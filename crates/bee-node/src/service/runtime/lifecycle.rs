@@ -89,10 +89,9 @@ pub(super) fn first_start_marker(directory: &Path) -> Result<Option<(u64, u64)>>
     let service = directory.join("service");
     match fs::symlink_metadata(&service) {
         Ok(metadata) => {
-            // SAFETY: geteuid 只读取本进程的有效用户 ID。
             if !metadata.is_dir()
                 || metadata.file_type().is_symlink()
-                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.uid() != rustix::process::geteuid().as_raw()
                 || metadata.permissions().mode() & 0o077 != 0
             {
                 return Err(Error::Invalid("UNSAFE_SERVICE_DIRECTORY"));

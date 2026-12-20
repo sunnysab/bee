@@ -118,7 +118,7 @@ impl Forwarding {
                 } else if policy.facts.0.checked_add(1) == Some(facts.0) {
                     node.management_plane
                         .as_ref()
-                        .and_then(|plane| plane.changed_member_addresses.as_deref())
+                        .and_then(|plane| plane.changed_member_addresses())
                 } else {
                     None
                 };
@@ -302,7 +302,7 @@ impl Bridge {
             }
             _ => return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied)),
         };
-        let flow = ip_flow(&received.packet)?;
+        let flow = super::flow::from_view(ip)?;
         let quote = hop::quoted_error(ip, &received.packet, node.transports.tun_mtu);
         let quoted = quote.as_deref().map(PacketView::parse).transpose()?;
         if quoted.is_some_and(|quoted| {

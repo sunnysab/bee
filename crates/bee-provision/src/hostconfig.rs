@@ -216,8 +216,7 @@ pub fn create(options: Options) -> Result<Value> {
         peering_routing,
         output,
     } = options;
-    // SAFETY: geteuid 只读取本进程的有效用户 ID。
-    if unsafe { libc::geteuid() } != 0 {
+    if rustix::process::geteuid().as_raw() != 0 {
         return Err(Error::Rpc(RpcFailure::HostConfigRequiresRoot));
     }
     let bytes = render_policy(&tun_name, &prefixes, &coexist, peering_routing)?;

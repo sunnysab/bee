@@ -320,17 +320,7 @@ fn rejoin_package(file: &str) -> Result<String> {
     {
         return Err(bad());
     }
-    let digit = |byte| match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(bad()),
-    };
-    let package = text
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[a, b]| Ok(digit(a)? << 4 | digit(b)?))
-        .collect::<Result<Vec<_>, CliError>>()?;
+    let package = bee_core::encoding::decode_vec(text).ok_or_else(bad)?;
     Ok(signing_input_base64(&package))
 }
 

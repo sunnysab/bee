@@ -3,16 +3,13 @@ use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
-    ffi::{CString, OsStr},
+    ffi::OsStr,
     fs::{File, OpenOptions},
     io::Read,
     net::{IpAddr, Ipv4Addr},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt},
-        },
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
     },
     path::Path,
 };
@@ -538,7 +535,7 @@ fn pin_parent<'a>(path: &'a Path, code: &'static str) -> Result<(File, &'a OsStr
         directory = open_at(
             &directory,
             component,
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
         )?;
         check_directory(&directory)?;
     }
@@ -558,7 +555,11 @@ pub fn executable(path: &Path) -> Result<File> {
     let file = open_at(
         &directory,
         name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOCTTY,
     )
     .map_err(executable_error)?;
     check_executable(&file)?;
@@ -629,7 +630,11 @@ fn open_config(path: &Path) -> Result<File> {
     let file = open_at(
         &directory,
         name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOCTTY,
     )?;
     check_file(&file)?;
     Ok(file)
@@ -665,22 +670,15 @@ fn prefixes(values: &[String]) -> Result<Vec<Prefix>> {
 
 /// One `openat` relative to a pinned descriptor. `O_NOFOLLOW` makes the named entry itself the
 /// only possible target, so a symlink in any position is refused instead of resolved.
-fn open_at(directory: &File, name: &OsStr, flags: libc::c_int) -> Result<File> {
-    let name = CString::new(name.as_bytes()).map_err(|_| Error::Invalid(HOST_CONFIG_PATH))?;
-    // SAFETY: `directory` is a live descriptor, `name` is NUL-terminated and outlives the call,
-    // and `flags` is a plain integer. On success the result is a new descriptor owned below.
-    let descriptor = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-    if descriptor < 0 {
-        let error = std::io::Error::last_os_error();
-        return Err(match error.raw_os_error() {
-            Some(libc::ELOOP) => Error::Host(HostError::HostConfigSymlink),
-            Some(libc::ENOTDIR) => Error::Host(HostError::HostConfigDirectory),
-            Some(libc::ENAMETOOLONG) => Error::Invalid(HOST_CONFIG_PATH),
+fn open_at(directory: &File, name: &OsStr, flags: rustix::fs::OFlags) -> Result<File> {
+    rustix::fs::openat(directory, name, flags, rustix::fs::Mode::empty())
+        .map(File::from)
+        .map_err(|error| match error {
+            rustix::io::Errno::LOOP => Error::Host(HostError::HostConfigSymlink),
+            rustix::io::Errno::NOTDIR => Error::Host(HostError::HostConfigDirectory),
+            rustix::io::Errno::NAMETOOLONG => Error::Invalid(HOST_CONFIG_PATH),
             _ => Error::Host(HostError::HostConfigOpen),
-        });
-    }
-    // SAFETY: a non-negative openat result is a freshly created descriptor owned by this scope.
-    Ok(File::from(unsafe { OwnedFd::from_raw_fd(descriptor) }))
+        })
 }
 
 /// Every ancestor of the document must be a real directory that only root can change.

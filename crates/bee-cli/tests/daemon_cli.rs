@@ -136,10 +136,10 @@ fn local_control_failures_stay_at_exit_one() {
 
 #[test]
 fn a_result_that_stdout_cannot_take_is_reported_on_stderr() {
-    let Ok(device) = fs::OpenOptions::new().write(true).open("/dev/full") else {
-        eprintln!("skipping: /dev/full is unavailable in this environment");
-        return;
-    };
+    let device = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("this test requires a writable /dev/full device");
     let control = FakeControl::new();
     let server = control.serve(Some("{\"event\":\"stopped\"}\n"));
     let result = Command::new(env!("CARGO_BIN_EXE_bee"))

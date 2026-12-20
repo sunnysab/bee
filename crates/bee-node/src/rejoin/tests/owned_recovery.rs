@@ -232,8 +232,7 @@ fn isolated_mapping(bytes: &[u8], effective_uid: u32) -> io::Result<()> {
 }
 
 fn uid() -> u32 {
-    // SAFETY: geteuid has no arguments or pointer outputs.
-    unsafe { libc::geteuid() }
+    rustix::process::geteuid().as_raw()
 }
 
 fn ancestors(path: &Path) -> io::Result<()> {
@@ -432,9 +431,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> PhaseResult<()> {
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use bee_core::encoding::hex;
 
 fn event(
     job: &Job,
@@ -483,35 +480,26 @@ fn command(job: &Job) -> PhaseResult<Command> {
             .deadline()
             .checked_sub(monotonic_ns()?)
             .ok_or_else(invalid)?;
-        let milliseconds = remaining.div_ceil(1_000_000).min(1000) as i32;
-        let mut descriptor = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: descriptor is a writable single pollfd, valid for the duration of poll.
-        let ready = unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
+        let stdin = io::stdin();
+        let mut events = [rustix::event::PollFd::new(
+            &stdin,
+            rustix::event::PollFlags::IN,
+        )];
+        let timeout = std::time::Duration::from_nanos(remaining.min(1_000_000_000))
+            .try_into()
+            .unwrap();
+        match rustix::event::poll(&mut events, Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(io::Error::from(error).into()),
+            Ok(_) => {}
         }
-        if ready == 0 {
-            continue;
-        }
+        // 仅消费一个字节，不让缓冲读取预取下一行而导致后续等待超时。
         let mut byte = [0u8];
-        // SAFETY: byte is writable for one byte. Read directly from the polled descriptor;
-        // a buffered Stdin read could prefetch bytes and make the next poll wait indefinitely.
-        let read = unsafe { libc::read(libc::STDIN_FILENO, byte.as_mut_ptr().cast(), 1) };
-        if read < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
-        }
+        let read = match rustix::io::read(&stdin, &mut byte[..]) {
+            Ok(n) => n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
         if read != 1 {
             return Err(invalid().into());
         }

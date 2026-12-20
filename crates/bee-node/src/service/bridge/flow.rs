@@ -12,7 +12,10 @@ pub fn tcp_flow(packet: &[u8]) -> Result<FlowKey> {
 }
 
 pub fn ip_flow(packet: &[u8]) -> Result<FlowKey> {
-    let packet = PacketView::parse(packet)?;
+    from_view(PacketView::parse(packet)?)
+}
+
+pub(super) fn from_view(packet: PacketView<'_>) -> Result<FlowKey> {
     Ok(flow_key(packet, packet.tun_transport()?))
 }
 

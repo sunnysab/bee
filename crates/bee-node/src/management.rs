@@ -165,6 +165,19 @@ enum WritePolicy {
     NodeAcl,
 }
 
+/// Linux 宿主规则的物化进度；提交和内核确认不是同一时刻。
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct HostPolicy {
+    kernel_routes: Option<(u64, u64, u64)>,
+    bridge_firewall: bool,
+    host_node_acl: bool,
+    // None 要求全部失效。可定位的变更只清理相关成员地址及变动规则匹配的连接。
+    changed_member_addresses: Option<Vec<std::net::IpAddr>>,
+    pending_acl: Option<(NodeId, bee_core::management::ResourceId)>,
+    udp_deferred_since: Option<Instant>,
+}
+
 pub(crate) struct Plane {
     state: Arc<State>,
     ready: Arc<AtomicBool>,
@@ -192,21 +205,10 @@ pub(crate) struct Plane {
     routes_required: bool,
     routes_version: u64,
     #[cfg(target_os = "linux")]
-    kernel_routes: Option<(u64, u64, u64)>,
+    host: HostPolicy,
     worker: Option<JoinHandle<()>>,
     busy: bool,
     write_policy: WritePolicy,
-    #[cfg(target_os = "linux")]
-    bridge_firewall: bool,
-    #[cfg(target_os = "linux")]
-    host_node_acl: bool,
-    #[cfg(target_os = "linux")]
-    // None 要求全部失效。可定位的变更只清理相关成员地址及变动规则匹配的连接。
-    pub(crate) changed_member_addresses: Option<Vec<std::net::IpAddr>>,
-    #[cfg(target_os = "linux")]
-    pending_acl: Option<(NodeId, bee_core::management::ResourceId)>,
-    #[cfg(target_os = "linux")]
-    udp_deferred_since: Option<Instant>,
     disabled: bool,
     round: u64,
     proposal_at: u64,
@@ -217,12 +219,18 @@ pub(crate) struct Plane {
     proposals: VecDeque<Op>,
 }
 impl Plane {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn changed_member_addresses(&self) -> Option<&[std::net::IpAddr]> {
+        self.host.changed_member_addresses.as_deref()
+    }
+
     // 地址或策略变更时，未读报文留在有界 socket 队列，恢复后逐包验证当前授权。
     // UDP 同时承载控制报文，慢盘或路由异常不能无限推迟接收。
     #[cfg(target_os = "linux")]
     pub(crate) fn defer_udp_receive(&self) -> bool {
         !self.disabled
             && self
+                .host
                 .udp_deferred_since
                 .is_some_and(|start| start.elapsed() < std::time::Duration::from_millis(50))
     }
@@ -390,20 +398,10 @@ impl Plane {
             routes_required: false,
             routes_version: 0,
             #[cfg(target_os = "linux")]
-            kernel_routes: None,
+            host: HostPolicy::default(),
             worker: Some(worker),
             busy: false,
             write_policy: WritePolicy::Pause,
-            #[cfg(target_os = "linux")]
-            bridge_firewall: false,
-            #[cfg(target_os = "linux")]
-            host_node_acl: false,
-            #[cfg(target_os = "linux")]
-            changed_member_addresses: None,
-            #[cfg(target_os = "linux")]
-            pending_acl: None,
-            #[cfg(target_os = "linux")]
-            udp_deferred_since: None,
             disabled: false,
             round: 1,
             proposal_at: 0,
@@ -580,7 +578,7 @@ impl Plane {
         {
             return None;
         }
-        self.pending_acl
+        self.host.pending_acl
     }
 
     fn enqueue_candidate(&mut self, candidate: Candidate) -> Result<()> {
@@ -621,7 +619,7 @@ impl Plane {
                 WritePolicy::AddAllow
             }
             #[cfg(target_os = "linux")]
-            Some(Action::RemoveFirewallRule(remove)) if confirmed && self.bridge_firewall => {
+            Some(Action::RemoveFirewallRule(remove)) if confirmed && self.host.bridge_firewall => {
                 WritePolicy::Firewall(Arc::new(PendingFirewall {
                     context: remove.context,
                     rule: remove.rule,
@@ -629,7 +627,7 @@ impl Plane {
                 }))
             }
             #[cfg(target_os = "linux")]
-            Some(Action::PutFirewallRule(put)) if confirmed && self.bridge_firewall => {
+            Some(Action::PutFirewallRule(put)) if confirmed && self.host.bridge_firewall => {
                 WritePolicy::Firewall(Arc::new(PendingFirewall {
                     context: put.rule.context,
                     rule: put.rule.rule,
@@ -641,22 +639,22 @@ impl Plane {
         };
         #[cfg(target_os = "linux")]
         {
-            self.pending_acl = update
+            self.host.pending_acl = update
                 .as_ref()
                 .filter(|_| confirmed)
                 .and_then(|action| self.acl_scope(action));
-            if self.host_node_acl
-                && let Some((subject, resource)) = self.pending_acl
+            if self.host.host_node_acl
+                && let Some((subject, resource)) = self.host.pending_acl
                 && self.state.guest_policy(&resource).is_none()
                 && self.acl_addresses(subject, resource).is_some()
             {
                 self.write_policy = WritePolicy::NodeAcl;
             }
-            self.udp_deferred_since = (self.routes_required
+            self.host.udp_deferred_since = (self.routes_required
                 && confirmed
                 && self.write_policy == WritePolicy::Pause
                 && (candidate.configuration.is_none()
-                    || self.pending_acl.is_some()
+                    || self.host.pending_acl.is_some()
                     || matches!(
                         update,
                         Some(Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_))
@@ -1289,8 +1287,8 @@ impl Plane {
             Ok(Ok(published)) => {
                 let previous = self.state.head().0;
                 #[cfg(target_os = "linux")]
-                if self.bridge_firewall && self.write_policy != WritePolicy::RenewApproval {
-                    self.changed_member_addresses = self.changed_addresses(&published);
+                if self.host.bridge_firewall && self.write_policy != WritePolicy::RenewApproval {
+                    self.host.changed_member_addresses = self.changed_addresses(&published);
                 }
                 self.state = published.configuration;
                 self.addresses = published.addresses;
@@ -1303,13 +1301,13 @@ impl Plane {
                     WritePolicy::AddAllow | WritePolicy::Firewall(_) | WritePolicy::NodeAcl
                 ) && self.routes_required
                 {
-                    self.udp_deferred_since = Some(Instant::now());
+                    self.host.udp_deferred_since = Some(Instant::now());
                 }
                 self.write_policy = WritePolicy::Pause;
                 self.busy = false;
                 #[cfg(target_os = "linux")]
                 if !self.routes_required {
-                    self.pending_acl = None;
+                    self.host.pending_acl = None;
                 }
                 if self.disabled && !self.state.is_unavailable() {
                     let mut failed = (*self.state).clone();
@@ -1371,7 +1369,7 @@ impl Plane {
                 self.write_policy = WritePolicy::Pause;
                 #[cfg(target_os = "linux")]
                 {
-                    self.pending_acl = None;
+                    self.host.pending_acl = None;
                 }
                 if !failure.retryable {
                     self.disabled = true;
@@ -1843,8 +1841,8 @@ impl Node {
             .management_plane
             .as_mut()
             .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
-        plane.bridge_firewall = true;
-        plane.host_node_acl = host_node_acl;
+        plane.host.bridge_firewall = true;
+        plane.host.host_node_acl = host_node_acl;
         Ok(())
     }
 
@@ -1914,8 +1912,8 @@ impl Node {
             // 写盘时仍在确认旧转发表，不能撤掉本轮的临时拒绝。
             None
         } else {
-            plane.udp_deferred_since = None;
-            plane.pending_acl.take().map(|_| plane.clock.1)
+            plane.host.udp_deferred_since = None;
+            plane.host.pending_acl.take().map(|_| plane.clock.1)
         };
         if let Some(view) = &mut self.access_gate.management_view {
             view.routes_version = version;
@@ -1945,7 +1943,7 @@ impl Node {
         {
             return Err(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"));
         }
-        plane.kernel_routes = Some((address, routing, kernel));
+        plane.host.kernel_routes = Some((address, routing, kernel));
         Ok(())
     }
 
@@ -1959,7 +1957,7 @@ impl Node {
             plane.routes_version = 0;
             #[cfg(target_os = "linux")]
             {
-                plane.kernel_routes = None;
+                plane.host.kernel_routes = None;
             }
         }
         if let Some(view) = &mut self.access_gate.management_view {
@@ -1971,7 +1969,7 @@ impl Node {
     #[cfg(target_os = "linux")]
     pub(crate) fn kernel_route_version(&self) -> Option<u64> {
         let plane = self.management_plane.as_ref()?;
-        let (address, routing, kernel) = plane.kernel_routes?;
+        let (address, routing, kernel) = plane.host.kernel_routes?;
         (self.managed_business_ready()
             && self
                 .address_view()
@@ -2270,6 +2268,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         {
             self.access_gate.pending_acl = plane
+                .host
                 .pending_acl
                 .filter(|_| plane.write_policy == WritePolicy::NodeAcl);
         }

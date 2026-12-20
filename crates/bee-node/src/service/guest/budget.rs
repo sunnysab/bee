@@ -3,9 +3,9 @@
 //! The v2 ledger keeps the two-slot reservation transaction and adds a durable tombstone
 //! set for GrantIDs the caller has proven irrevocably expired or revoked. Reclamation is
 //! explicit, never LRU: an old account is released only after its tombstone is durable.
-use crate::fs::slot_checksum as checksum;
 use bee_core::RpcFailure;
 use bee_core::{Error, Result, StoreError};
+use bee_local_config::slot_checksum as checksum;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -320,8 +320,7 @@ impl Ledger {
             Err(error) => return Err(error.into()),
         };
         let metadata = file.metadata()?;
-        // SAFETY: geteuid only returns the current effective uid.
-        let uid = unsafe { libc::geteuid() };
+        let uid = rustix::process::geteuid().as_raw();
         if !metadata.is_file()
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o7777 != 0o600
@@ -1293,7 +1292,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn parent_drop_releases_a_lock_while_a_forked_child_still_has_the_descriptor() {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::fd::AsRawFd;
 
         const CHILD_ENV: &str = "BEE_GUEST_LEDGER_FORK_TEST_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
@@ -1339,15 +1338,7 @@ mod tests {
             temp.open(false),
             Err(Error::Store(StoreError::GuestBudgetLocked))
         ));
-        let mut pipe = [-1; 2];
-        // SAFETY: pipe is writable storage for exactly two descriptors.
-        assert_eq!(
-            unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
-            0
-        );
-        // SAFETY: pipe2 created these descriptors and each is immediately owned exactly once.
-        let reader = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
-        let writer = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
+        let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
         // SAFETY: the child calls only async-signal-safe libc operations and never runs Rust drops.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
@@ -1367,19 +1358,15 @@ mod tests {
         }
         let child = Child(pid);
         drop(writer);
-        let mut poll = libc::pollfd {
-            fd: reader.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: poll and the byte read below use initialized storage of their stated lengths.
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 1000) }, 1);
-        let mut ready = 0u8;
-        assert_eq!(
-            unsafe { libc::read(reader.as_raw_fd(), (&mut ready as *mut u8).cast(), 1) },
-            1
-        );
-        assert_eq!(ready, 1);
+        let mut events = [rustix::event::PollFd::new(
+            &reader,
+            rustix::event::PollFlags::IN,
+        )];
+        let timeout = std::time::Duration::from_secs(1).try_into().unwrap();
+        assert_eq!(rustix::event::poll(&mut events, Some(&timeout)).unwrap(), 1);
+        let mut ready = [0u8];
+        assert_eq!(rustix::io::read(&reader, &mut ready[..]).unwrap(), 1);
+        assert_eq!(ready, [1]);
         assert!(matches!(
             temp.open(false),
             Err(Error::Store(StoreError::GuestBudgetLocked))

@@ -4,7 +4,7 @@ use std::{
     io,
     mem::size_of,
     net::UdpSocket,
-    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
 };
 
 /// Linux SO_MEMINFO 读取的接收缓冲占用与丢弃计数。
@@ -47,56 +47,37 @@ fn require(ok: bool, code: &'static str) -> Result<()> {
 }
 
 pub fn udp_fd(ipv6: bool) -> io::Result<OwnedFd> {
-    let domain = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
-    // SAFETY: socket has no pointer arguments; successful ownership is transferred once.
-    let fd = unsafe {
-        libc::socket(
-            domain,
-            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is a newly created, uniquely owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socket_with};
+    socket_with(
+        if ipv6 {
+            AddressFamily::INET6
+        } else {
+            AddressFamily::INET
+        },
+        SocketType::DGRAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(Into::into)
 }
 
 pub fn namespace_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
-    let mut value = 0u64;
-    let mut length = size_of::<u64>() as libc::socklen_t;
-    // SAFETY: fd is borrowed for the call; value and length are writable and advertise their
-    // sizes, and getsockopt retains neither pointer.
-    if unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_NETNS_COOKIE,
-            std::ptr::from_mut(&mut value).cast(),
-            &mut length,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error().into());
-    }
-    require(
-        length as usize == size_of::<u64>() && value != 0,
-        "NATIVE_SOCKET_NAMESPACE",
-    )?;
-    Ok(value)
+    read_cookie(fd, libc::SO_NETNS_COOKIE, "NATIVE_SOCKET_NAMESPACE")
 }
 
 pub fn socket_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
+    read_cookie(fd, libc::SO_COOKIE, "NATIVE_SOCKET_COOKIE")
+}
+
+fn read_cookie(fd: BorrowedFd<'_>, option: libc::c_int, code: &'static str) -> Result<u64> {
     let mut value = 0u64;
     let mut length = size_of::<u64>() as libc::socklen_t;
-    // SAFETY: fd is borrowed for the call; value and length are writable and advertise their
-    // sizes, and getsockopt retains neither pointer.
+    // SAFETY: 内核写入借用期内的 u64 与长度；两种 cookie 均要求完整的非零值。
     if unsafe {
         libc::getsockopt(
             fd.as_raw_fd(),
             libc::SOL_SOCKET,
-            libc::SO_COOKIE,
+            option,
             std::ptr::from_mut(&mut value).cast(),
             &mut length,
         )
@@ -104,10 +85,11 @@ pub fn socket_cookie(fd: BorrowedFd<'_>) -> Result<u64> {
     {
         return Err(io::Error::last_os_error().into());
     }
-    require(
-        length as usize == size_of::<u64>() && value != 0,
-        "NATIVE_SOCKET_COOKIE",
-    )?;
+    validate_cookie(value, length, code)
+}
+
+fn validate_cookie(value: u64, length: libc::socklen_t, code: &'static str) -> Result<u64> {
+    require(length as usize == size_of::<u64>() && value != 0, code)?;
     Ok(value)
 }
 
@@ -116,6 +98,16 @@ pub fn same_namespace(actual: u64, proven: u64, anchor: u64) -> Result<()> {
         actual != 0 && actual == proven && actual == anchor,
         "NATIVE_SOCKET_NAMESPACE",
     )
+}
+
+/// 对比套接字和调用线程的网络命名空间，不借用可能已过时的接口缓存。
+pub fn check_socket_namespace(socket: &UdpSocket) -> Result<()> {
+    let code = "NATIVE_SOCKET_NAMESPACE";
+    let reference = udp_fd(false).map_err(|_| bee_core::Error::Invalid(code))?;
+    let actual = namespace_cookie(socket.as_fd()).map_err(|_| bee_core::Error::Invalid(code))?;
+    let expected =
+        namespace_cookie(reference.as_fd()).map_err(|_| bee_core::Error::Invalid(code))?;
+    require(actual == expected, code)
 }
 
 pub fn check_socket_namespace_fd(observer: &UdpSocket, socket: BorrowedFd<'_>) -> Result<()> {
@@ -238,4 +230,21 @@ fn set_udp_option(
     } else {
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn current_namespace_socket_and_cookie_validation() {
+    let socket = UdpSocket::from(udp_fd(false).unwrap());
+    check_socket_namespace(&socket).unwrap();
+    assert!(socket.local_addr().is_ok());
+    let value = namespace_cookie(socket.as_fd()).unwrap();
+    assert!(same_namespace(value, value, value).is_ok());
+    assert!(same_namespace(value, value ^ 1, value).is_err());
+    assert!(same_namespace(0, value, value).is_err());
+    let len = size_of::<u64>() as libc::socklen_t;
+    let code = "NATIVE_SOCKET_NAMESPACE";
+    assert!(validate_cookie(value, 0, code).is_err());
+    assert!(validate_cookie(value, len + 1, code).is_err());
+    assert!(validate_cookie(0, len, code).is_err());
 }

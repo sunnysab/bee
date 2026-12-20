@@ -2360,14 +2360,16 @@ fn pending_udp_error_cannot_abort_control_or_change_its_peers_budget() {
     socket
         .send_to(b"unrelated", decoy.local_addr().unwrap())
         .unwrap();
-    let mut pending = libc::pollfd {
-        fd: socket.as_raw_fd(),
-        events: libc::POLLERR,
-        revents: 0,
-    };
-    // SAFETY: pending is one live pollfd and the socket remains open for the bounded wait.
-    assert_eq!(unsafe { libc::poll(&mut pending, 1, 100) }, 1);
-    assert_ne!(pending.revents & libc::POLLERR, 0);
+    let mut pending = [rustix::event::PollFd::new(
+        &**socket,
+        rustix::event::PollFlags::ERR,
+    )];
+    let timeout = std::time::Duration::from_millis(100).try_into().unwrap();
+    assert_eq!(
+        rustix::event::poll(&mut pending, Some(&timeout)).unwrap(),
+        1
+    );
+    assert!(pending[0].revents().contains(rustix::event::PollFlags::ERR));
 
     let path = node.install(vec![node.id(), peer], 60, WALL, 0).unwrap();
     assert!(

@@ -1,10 +1,10 @@
-//! 节点共享的单线程 Tokio 任务执行器和就绪状态。描述符封装位于 `bee-platform`。
+//! 节点共享的单线程 Tokio 任务执行器和就绪状态。描述符封装位于 `bee-io`。
 use std::io;
 
 #[cfg(any(unix, windows))]
-pub(crate) use bee_platform::socket::Io;
+pub(crate) use bee_io::Io;
 #[cfg(any(test, target_os = "linux", windows))]
-pub(crate) use bee_platform::socket::handle;
+pub(crate) use bee_io::handle;
 
 #[derive(Default)]
 pub(crate) struct Readiness {

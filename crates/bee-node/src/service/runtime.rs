@@ -96,10 +96,7 @@ fn body(v: &Value) -> Result<Vec<u8>> {
     {
         return Err(bad());
     }
-    (0..h.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| bad()))
-        .collect()
+    bee_core::encoding::decode_vec(h.as_bytes()).ok_or_else(bad)
 }
 
 pub(super) fn commands() -> mpsc::Receiver<Option<Vec<u8>>> {
@@ -932,7 +929,7 @@ async fn serve_config(
             for notice in withdrawals {
                 link.install_remote_withdrawal(notice)?;
             }
-            link.transit_dirty = false;
+            link.governance.transit_dirty = false;
             if let Some((authority, delegation, local_file)) = renewal {
                 node.enable_link_grant_renewal(context, authority, delegation, initial)?;
                 let link = node.peering.dynamic_links.get_mut(&context.bytes()).expect("registered link");
@@ -1357,7 +1354,7 @@ async fn serve_config(
                     "config_submit"=>{
                         keys(&v,&["op","body"])?;let raw=text(&v,"body")?;
                         if raw.len()>2*bee_core::management::MAX_OP || raw.len()%2!=0 || !raw.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(bad());}
-                        let bytes=(0..raw.len()).step_by(2).map(|i|u8::from_str_radix(&raw[i..i+2],16).map_err(|_|bad())).collect::<Result<Vec<_>>>()?;
+                        let bytes=bee_core::encoding::decode_vec(raw.as_bytes()).ok_or_else(bad)?;
                         let proposal=bee_core::management::Op::decode(&bytes)?;let id=proposal.id()?;node.submit_config(proposal,wall,now)?;
                         Ok(json!({"event":"config_queued","id":id.to_string(),"committed":false}))
                     },

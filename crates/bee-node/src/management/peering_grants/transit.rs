@@ -225,7 +225,7 @@ impl Node {
         let mut due = Vec::new();
         // 每轮只准备一个直邻发送批次，避免大量许可同时到期挤满治理队列。
         'links: for link in self.peering.dynamic_links.values_mut() {
-            let Some(renewal) = link.renewal.as_mut() else {
+            let Some(renewal) = link.governance.renewal.as_mut() else {
                 continue;
             };
             if renewal.authority != own
@@ -291,7 +291,7 @@ impl Node {
             .peering
             .dynamic_links
             .values()
-            .filter_map(|link| link.renewal.as_ref())
+            .filter_map(|link| link.governance.renewal.as_ref())
             .filter(|renewal| renewal.authority == peer)
             .find_map(|renewal| {
                 renewal
@@ -331,7 +331,8 @@ impl Node {
             .get_mut(&context.bytes())
             .expect("registered link");
         link.publish_transit(index, grant);
-        link.renewal
+        link.governance
+            .renewal
             .as_mut()
             .expect("pending renewal")
             .transit_requests

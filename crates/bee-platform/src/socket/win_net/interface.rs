@@ -571,7 +571,7 @@ impl Interface {
 
 pub fn check_sockets(
     interfaces: &[(Interface, u64)],
-    sockets: &[crate::socket::Io<UdpSocket>],
+    sockets: &[bee_io::Io<UdpSocket>],
     policy: &dyn TransportPolicy,
 ) -> Result<()> {
     if interfaces.len() != sockets.len() {
@@ -590,7 +590,7 @@ pub fn check_sockets(
 
 pub fn check_socket(
     interfaces: &[(Interface, u64)],
-    socket: &crate::socket::Io<UdpSocket>,
+    socket: &bee_io::Io<UdpSocket>,
     policy: &dyn TransportPolicy,
 ) -> Result<SnapshotLease> {
     let (interface, _) = interfaces
@@ -605,7 +605,7 @@ pub fn check_socket(
 
 pub fn check_socket_with_snapshot(
     interfaces: &[(Interface, u64)],
-    socket: &crate::socket::Io<UdpSocket>,
+    socket: &bee_io::Io<UdpSocket>,
     policy: &dyn TransportPolicy,
     adapters: &SnapshotLease,
 ) -> Result<()> {

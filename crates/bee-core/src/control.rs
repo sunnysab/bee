@@ -922,10 +922,7 @@ mod envelope_vectors {
     #[test]
     fn published_ack_signature_uses_exact_received_bytes() {
         let hex = "4354524c010f0800cd000102030405060708090a0b0c0d0e0f111111111111000000000000000000000000000000000000000000000000000003a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b822222222222222222222222222222222222222222222222222222222222222220000000000000001000000006553f100000000006553f22c0013aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000001a66180c83c1cd7a323884e7b689939cb44de84cb0c7e4ab695147e377d4501cb10756ac1fe6ee3bd320875019a181df964b02734bd065b164609565e2f2f705";
-        let bytes: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|n| u8::from_str_radix(&hex[n..n + 2], 16).unwrap())
-            .collect();
+        let bytes = crate::encoding::decode_mixed_vec(hex.as_bytes()).unwrap();
         let frame = bee_wire::envelope::SignedFrame::decode(&bytes, UDP_MAX).unwrap();
         assert_eq!(bytes.len(), 230);
         let decoded = Envelope::decode(

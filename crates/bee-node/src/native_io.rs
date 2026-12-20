@@ -2,6 +2,19 @@ use super::*;
 #[cfg(windows)]
 use bee_core::RpcFailure;
 
+#[cfg(target_os = "linux")]
+pub(super) const UDP_BATCH: usize = native::UDP_BATCH;
+#[cfg(not(target_os = "linux"))]
+pub(super) const UDP_BATCH: usize = 1;
+
+pub(crate) fn is_message_too_large(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    let code = windows::Win32::Networking::WinSock::WSAEMSGSIZE.0;
+    #[cfg(not(windows))]
+    let code = libc::EMSGSIZE;
+    error.raw_os_error() == Some(code)
+}
+
 /// 只有已加密并添加 HopTag 的发送方，或已验证入口 HopAuth 的中继，才能声明免计。
 #[derive(Clone, Copy)]
 pub(crate) enum UdpPayload<'a> {
@@ -464,9 +477,11 @@ impl NativeIo {
     ) -> Result<usize> {
         #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native {
-            return socket.try_core(tokio::io::Interest::WRITABLE, |socket| {
-                native::send_udp(permit, socket, peer, address, payload)
-            });
+            return bee_platform::socket::try_udp(
+                socket,
+                tokio::io::Interest::WRITABLE,
+                |socket| native::send_udp(permit, socket, peer, address, payload),
+            );
         }
         #[cfg(target_os = "windows")]
         let interface_lease = {
@@ -487,7 +502,7 @@ impl NativeIo {
             None => policy.check_endpoint(bee_core::native::Protocol::Udp, address)?,
         }
         payload.charge(policy)?;
-        socket.try_core(tokio::io::Interest::WRITABLE, |socket| {
+        bee_platform::socket::try_udp(socket, tokio::io::Interest::WRITABLE, |socket| {
             #[cfg(target_os = "windows")]
             if let Some(lease) = &interface_lease {
                 lease.ensure_fresh()?;
@@ -501,6 +516,60 @@ impl NativeIo {
             }
             Ok(sent)
         })
+    }
+
+    pub(super) fn can_batch_send(&self) -> bool {
+        cfg!(target_os = "linux") && self.native.is_none()
+    }
+
+    pub(super) fn send_udp_frames(
+        &self,
+        socket: &runtime::Io<UdpSocket>,
+        peer: NodeId,
+        address: SocketAddr,
+        payload: UdpPayload<'_>,
+        frames: &[&[u8]],
+    ) -> Result<usize> {
+        #[cfg(target_os = "linux")]
+        if frames.len() > 1 {
+            if self.native.is_some() || !matches!(payload, UdpPayload::AuthenticatedData(_)) {
+                return Err(Error::Invalid("INVALID_DATA_BATCH"));
+            }
+            self.transport_policy()
+                .check_peer(bee_core::native::Protocol::Udp, peer, address)?;
+            return socket
+                .try_io(tokio::io::Interest::WRITABLE, |socket| {
+                    native::send_batch(socket, address, frames)
+                })
+                .map_err(Error::Io);
+        }
+        self.send_udp_checked(socket, Some(peer), address, payload)
+            .map(|sent| usize::from(sent == frames[0].len()))
+    }
+
+    pub(super) fn can_batch_receive(&self, limit: usize) -> bool {
+        cfg!(target_os = "linux") && self.native.is_none() && limit > 1
+    }
+
+    pub(super) fn recv_udp_batch(
+        &self,
+        socket: &runtime::Io<UdpSocket>,
+        buffers: &mut [[u8; 65536]],
+        received: &mut [(usize, SocketAddr)],
+    ) -> Option<Result<usize>> {
+        #[cfg(target_os = "linux")]
+        if self.can_batch_receive(buffers.len()) {
+            return Some(
+                socket
+                    .try_io(tokio::io::Interest::READABLE, |socket| {
+                        native::recv_batch(socket, buffers, received)
+                    })
+                    .map_err(Error::Io),
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (socket, buffers, received);
+        None
     }
 
     pub(super) fn recv_udp(
@@ -524,22 +593,28 @@ impl NativeIo {
         }
         #[cfg(target_os = "windows")]
         let interface_lease = self.check_direct_socket(socket, false)?;
-        let received = socket.try_core(tokio::io::Interest::READABLE, |raw| {
-            #[cfg(target_os = "linux")]
-            if let Some(permit) = &self.native {
-                return native::recv_udp(permit, raw, buffer);
-            }
-            #[cfg(target_os = "windows")]
-            if let Some((Some(interface), _)) = self
-                .direct_interfaces
-                .iter()
-                .flatten()
-                .find(|(_, generation)| *generation == socket.generation())
-            {
-                return permit::receive::recv(raw, buffer, interface.local(), interface.index());
-            }
-            raw.recv_from(buffer).map_err(Into::into)
-        })?;
+        let received =
+            bee_platform::socket::try_udp(socket, tokio::io::Interest::READABLE, |raw| {
+                #[cfg(target_os = "linux")]
+                if let Some(permit) = &self.native {
+                    return native::recv_udp(permit, raw, buffer);
+                }
+                #[cfg(target_os = "windows")]
+                if let Some((Some(interface), _)) = self
+                    .direct_interfaces
+                    .iter()
+                    .flatten()
+                    .find(|(_, generation)| *generation == socket.generation())
+                {
+                    return permit::receive::recv(
+                        raw,
+                        buffer,
+                        interface.local(),
+                        interface.index(),
+                    );
+                }
+                raw.recv_from(buffer).map_err(Into::into)
+            })?;
         #[cfg(target_os = "windows")]
         {
             self.check_received_udp(socket.local_addr()?, received.1)?;

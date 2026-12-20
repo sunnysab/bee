@@ -62,9 +62,8 @@ pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>, ConfigError> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     let m = f.metadata()?;
-    // SAFETY: geteuid 仅返回当前进程的有效 UID。
     if !m.is_file()
-        || m.uid() != unsafe { libc::geteuid() }
+        || m.uid() != rustix::process::geteuid().as_raw()
         || m.permissions().mode() & 0o077 != 0
         || m.len() > max as u64
     {

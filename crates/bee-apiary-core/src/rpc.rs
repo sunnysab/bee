@@ -171,14 +171,11 @@ impl<const N: usize> Hex<N> {
 
     /// 严格解析小写十六进制；长度或字符不符时返回 `None`。
     pub fn from_hex(text: &str) -> Option<Self> {
-        let raw = text.as_bytes();
-        if raw.len() != Self::LEN {
+        if text.len() != Self::LEN {
             return None;
         }
         let mut bytes = [0u8; N];
-        for (byte, pair) in bytes.iter_mut().zip(raw.as_chunks::<2>().0) {
-            *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-        }
+        base16ct::lower::decode(text, &mut bytes).ok()?;
         Some(Self(bytes))
     }
 
@@ -189,9 +186,7 @@ impl<const N: usize> Hex<N> {
 
     /// 小写十六进制文本。
     pub fn to_hex(&self) -> String {
-        let mut text = String::with_capacity(Self::LEN);
-        push_hex(&mut text, &self.0);
-        text
+        base16ct::lower::encode_string(&self.0)
     }
 }
 
@@ -203,7 +198,13 @@ impl<const N: usize> From<[u8; N]> for Hex<N> {
 
 impl<const N: usize> fmt::Display for Hex<N> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.to_hex())
+        let mut encoded = [0; 128];
+        for chunk in self.0.chunks(64) {
+            formatter.write_str(
+                base16ct::lower::encode_str(chunk, &mut encoded).expect("sufficient output buffer"),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -218,22 +219,6 @@ impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
         let text = String::deserialize(deserializer)?;
         Self::from_hex(&text)
             .ok_or_else(|| de::Error::custom("Expected lowercase hexadecimal of the fixed length"))
-    }
-}
-
-fn nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn push_hex(out: &mut String, bytes: &[u8]) {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes {
-        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
     }
 }
 

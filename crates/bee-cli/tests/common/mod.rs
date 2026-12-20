@@ -79,7 +79,7 @@ pub fn cli(args: &[impl AsRef<OsStr>]) -> Output {
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bee_core::encoding::hex(bytes)
 }
 
 pub fn wall() -> u64 {

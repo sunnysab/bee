@@ -3,7 +3,7 @@
 //! The store persists already accepted public signed objects plus restore hints
 //! (observed expiry / historical parent). Typed service handling must still restore members,
 //! Policy/Grant/Consent state and verify any current lease before authorizing.
-use crate::journal::Journal;
+use crate::{journal::Journal, slot_checksum};
 use bee_core::RpcFailure;
 use bee_core::{
     Error, NetworkId, NodeId, Result, StoreError,
@@ -21,15 +21,6 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
-
-fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update(prefix);
-    hash.update(bytes);
-    hash.finalize().into()
-}
 
 const PREFIX: usize = 42;
 const CAPACITY: usize = 4096;
@@ -295,8 +286,7 @@ impl Store {
         file.try_lock()
             .map_err(|_| Error::Store(StoreError::ServiceStateLocked))?;
         let metadata = file.metadata()?;
-        // SAFETY: geteuid has no arguments and only returns the effective uid.
-        let uid = unsafe { libc::geteuid() };
+        let uid = rustix::process::geteuid().as_raw();
         if !metadata.is_file()
             || metadata.uid() != uid
             || metadata.permissions().mode() & 0o077 != 0

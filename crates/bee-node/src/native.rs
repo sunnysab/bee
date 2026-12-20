@@ -122,11 +122,18 @@ fn observe_device(fd: RawFd, name: &CString) -> Result<([u8; libc::IFNAMSIZ], us
             && actual.get(..length) == Some(name.as_bytes_with_nul()),
         "NATIVE_SOCKET_DEVICE",
     )?;
-    // SAFETY: name is NUL-terminated and remains live throughout the call.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    if index == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    // Look up the name in the calling thread's namespace, not the socket's namespace.
+    let current = rustix::net::socket_with(
+        rustix::net::AddressFamily::INET,
+        rustix::net::SocketType::DGRAM,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(io::Error::from)?;
+    let name = name
+        .to_str()
+        .map_err(|_| Error::Invalid("NATIVE_SOCKET_DEVICE_NAME"))?;
+    let index = rustix::net::netdevice::name_to_index(&current, name).map_err(io::Error::from)?;
     Ok((actual, length, index))
 }
 
@@ -199,6 +206,7 @@ fn bind_direct_pmtu_device_for_addresses(
     let Some(index) = direct_interface_index(local, addresses) else {
         return false;
     };
+    // Interface names are arbitrary bytes on Linux; rustix's name lookup requires UTF-8.
     let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
     // SAFETY: name is writable for IFNAMSIZ bytes, as required by if_indextoname.
     if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
@@ -215,28 +223,11 @@ pub(crate) fn bind_udp(permit: &HostPermit, local: SocketAddr) -> Result<UdpSock
     let name = device_name(&interface.name)?;
     let fd = udp_fd(local.is_ipv6())?;
     set_device(fd.as_raw_fd(), &name, interface.index)?;
+    let socket = socket2::SockRef::from(&fd);
     if local.is_ipv6() {
-        let only: libc::c_int = 1;
-        // SAFETY: only is a live c_int with the exact option length.
-        if unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                libc::IPV6_V6ONLY,
-                std::ptr::from_ref(&only).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
+        socket.set_only_v6(true)?;
     }
-    let address = Address::new(local);
-    let (pointer, length) = address.parts();
-    // SAFETY: pointer refers to the live, correctly sized sockaddr of the socket family.
-    if unsafe { libc::bind(fd.as_raw_fd(), pointer, length) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    socket.bind(&local.into())?;
     let socket = UdpSocket::from(fd);
     check_udp_socket(permit, &socket)?;
     Ok(socket)
@@ -265,12 +256,11 @@ pub(crate) fn check_udp_socket(permit: &HostPermit, socket: &UdpSocket) -> Resul
             &device_name(&interface.name)?,
             interface.index,
         )?;
-        // SAFETY: F_GETFL takes no third argument and does not mutate the descriptor.
-        let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        require(flags & libc::O_NONBLOCK != 0, "NATIVE_SOCKET_BLOCKING")?;
+        let flags = rustix::fs::fcntl_getfl(socket).map_err(io::Error::from)?;
+        require(
+            flags.contains(rustix::fs::OFlags::NONBLOCK),
+            "NATIVE_SOCKET_BLOCKING",
+        )?;
         Ok(local)
     })();
     if result.is_err() {
@@ -707,11 +697,9 @@ pub(crate) mod socket_test {
         static ACTIVE: RefCell<Option<Rc<RefCell<State>>>> = const { RefCell::new(None) };
     }
     pub(crate) fn identity(fd: RawFd) -> (u64, u64) {
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: stat points to writable storage and fstat does not retain it.
-        assert_eq!(unsafe { libc::fstat(fd, stat.as_mut_ptr()) }, 0);
-        // SAFETY: successful fstat initialized the entire structure.
-        let stat = unsafe { stat.assume_init() };
+        // SAFETY: test callers retain ownership of the live socket throughout this query.
+        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let stat = rustix::fs::fstat(fd).unwrap();
         (stat.st_dev, stat.st_ino)
     }
     fn matches(state: &State, fd: RawFd) -> bool {
@@ -989,8 +977,7 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         assert!(bind_direct_pmtu_device(&socket));
         let name = device_name("lo").unwrap();
-        // SAFETY: name is a valid NUL-terminated interface name.
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        let index = rustix::net::netdevice::name_to_index(&socket, "lo").unwrap();
         assert_ne!(index, 0);
         check_device(socket.as_raw_fd(), &name, index).unwrap();
     }
@@ -1183,12 +1170,10 @@ mod tests {
     #[test]
     fn unbound_socket_is_owned_nonblocking_and_cloexec() {
         let fd = udp_fd(false).unwrap();
-        // SAFETY: both fcntl queries take no third argument and fd is live.
-        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-        // SAFETY: F_GETFD takes no third argument and fd is live.
-        let descriptor_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
-        assert_ne!(flags & libc::O_NONBLOCK, 0);
-        assert_ne!(descriptor_flags & libc::FD_CLOEXEC, 0);
+        let flags = rustix::fs::fcntl_getfl(&fd).unwrap();
+        let descriptor_flags = rustix::io::fcntl_getfd(&fd).unwrap();
+        assert!(flags.contains(rustix::fs::OFlags::NONBLOCK));
+        assert!(descriptor_flags.contains(rustix::io::FdFlags::CLOEXEC));
         let socket = UdpSocket::from(fd);
         assert_eq!(socket.local_addr().unwrap(), "0.0.0.0:0".parse().unwrap());
         // No bind or packet I/O: an unbound socket must not pass device readback.

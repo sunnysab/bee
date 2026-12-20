@@ -1,7 +1,7 @@
 //! Linux 出口变化与同接口 UDP 监听更新。
 use crate::status::{TransportStatusResponse, TransportWaitResponse};
 use crate::{Node, bind, bind_plan, native, runtime::Io};
-use bee_platform::routes::watch::RouteWatch;
+use bee_io::routes::RouteWatch;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,

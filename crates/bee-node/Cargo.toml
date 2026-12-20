@@ -38,12 +38,12 @@ required-features = ["test-harness"]
 [features]
 default = ["telemetry"]
 telemetry = []
-connectivity = ["dep:zeroize"]
+connectivity = []
 connectivity-dht = ["dep:mainline", "connectivity"]
 connectivity-mapping = ["connectivity", "dep:portmapper"]
 test-harness = ["bee-local-config/test-harness"]
 fuzzing = ["connectivity"]
-isolated-kernel-fixture = ["bee-core/isolated-kernel-fixture"]
+isolated-kernel-fixture = ["bee-core/isolated-kernel-fixture", "dep:nix"]
 otel = ["telemetry", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
 
 [dependencies]
@@ -51,6 +51,7 @@ bee-platform = { path = "../bee-platform" }
 bee-core = { path = "../bee-core" }
 base64.workspace = true
 bee-interface = { path = "../bee-interface" }
+bee-io = { path = "../bee-io" }
 bee-local-config = { path = "../bee-local-config" }
 bee-wire = { path = "../bee-wire" }
 bee-path = { path = "../bee-path" }
@@ -60,15 +61,19 @@ serde.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 hmac.workspace = true
-zeroize = { workspace = true, optional = true }
 libc.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "signal"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client"], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "time"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 bee-provision = { path = "../bee-provision" }
+socket2 = { version = "0.6.7", features = ["all"] }
+nix = { version = "0.32.0", features = ["net"], optional = true }
 mainline = { path = "../../vendor/mainline", default-features = false, features = ["async"], optional = true }
 portmapper = { path = "../../vendor/portmapper", optional = true }
 serde_path_to_error = "0.1"
@@ -90,7 +95,12 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { version = "0.32.0", features = ["net"] }
+rustix = { workspace = true, features = ["pipe"] }
+
 [dev-dependencies]
+internet-checksum.workspace = true
 mimalloc = "0.1.52"
 bee-platform = { path = "../bee-platform", features = ["test-harness"] }
 bee-local-config = { path = "../bee-local-config", features = ["test-harness"] }

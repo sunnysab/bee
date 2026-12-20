@@ -472,34 +472,21 @@ impl Node {
                     return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
                 }
             }
-            let send_one = |node: &mut Node| {
-                node.send_udp_frame_raw(endpoint.socket, Some(next), address, payload)
-                    .map(|n| usize::from(n == bytes.len()))
-            };
+            // The transport chooses a batch or one datagram; only the accepted prefix is counted.
             #[cfg(target_os = "linux")]
-            let sent = if frames.len() > 1 {
-                // 同一目的地址、路径、长度和授权的成员帧一次提交，前置检查沿用单帧路径。
-                if self.native_io.native.is_some()
-                    || !matches!(payload, UdpPayload::AuthenticatedData(_))
-                {
-                    return Err(Error::Invalid("INVALID_DATA_BATCH"));
-                }
-                self.check_host_endpoint(address.ip())?;
-                self.transport_policy().check_peer(
-                    bee_core::native::Protocol::Udp,
-                    next,
-                    address,
-                )?;
-                self.transports.sockets[endpoint.socket]
-                    .try_io(tokio::io::Interest::WRITABLE, |socket| {
-                        crate::native::send_batch(socket, address, frames)
-                    })
-                    .map_err(Error::Io)
-            } else {
-                send_one(self)
-            };
-            #[cfg(not(target_os = "linux"))]
-            let sent = send_one(self);
+            self.check_host_endpoint(address.ip())?;
+            self.check_native_sockets()?;
+            let socket = self
+                .transports
+                .sockets
+                .get(endpoint.socket)
+                .ok_or(Error::Invalid("NO_SOCKET"))?;
+            let sent = self
+                .native_io
+                .send_udp_frames(socket, next, address, payload, frames);
+            if sent.is_err() {
+                self.check_native()?;
+            }
             count = match sent {
                 Ok(n) => n,
                 Err(error) => {
@@ -508,7 +495,7 @@ impl Node {
                     {
                         // The errno on an unconnected socket can belong to any earlier datagram.
                         // Only a matching kernel-local failure or authenticated quotation can lower it.
-                        let emsgsize = io.raw_os_error() == Some(libc::EMSGSIZE);
+                        let emsgsize = crate::native_io::is_message_too_large(io);
                         let failed = key.filter(|_| emsgsize).map(|key| (key, bytes.len()));
                         if self.drain_udp_errors(endpoint.socket, now, failed) && !emsgsize {
                             return Err(Error::Invalid("UDP_ASYNC_ERROR"));

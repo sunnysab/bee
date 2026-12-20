@@ -43,25 +43,12 @@ fn wall() -> Result<u64> {
     test_support::unix_time("MAPPING_FIXTURE_CLOCK")
 }
 fn socket_cookie(socket: &UdpSocket) -> Result<u64> {
-    let mut value = 0u64;
-    let mut len = std::mem::size_of::<u64>() as libc::socklen_t;
-    // SAFETY: value and len are correctly sized writable objects for this live socket.
-    let rc = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_NETNS_COOKIE,
-            std::ptr::from_mut(&mut value).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    if len as usize != std::mem::size_of::<u64>() || value == 0 {
-        return Err(Error::Invalid("MAPPING_FIXTURE_COOKIE"));
-    }
-    Ok(value)
+    bee_platform::udp::namespace_cookie(std::os::fd::AsFd::as_fd(socket)).map_err(|error| {
+        match error {
+            Error::Io(_) => error,
+            _ => Error::Invalid("MAPPING_FIXTURE_COOKIE"),
+        }
+    })
 }
 
 #[derive(Default)]
@@ -1075,39 +1062,32 @@ fn read_ack(fd: RawFd, deadline: Instant) -> Result<String> {
         if remaining.is_zero() {
             return Err(Error::Invalid("MAPPING_FIXTURE_ACK_TIMEOUT"));
         }
-        let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
-        let mut poll = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one initialized pollfd is borrowed for the call and never outlives it.
-        let ready = unsafe { libc::poll(std::ptr::from_mut(&mut poll), 1, millis) };
-        if ready < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
-        }
-        if ready == 0 {
-            return Err(Error::Invalid("MAPPING_FIXTURE_ACK_TIMEOUT"));
+        // SAFETY: inherited_fd 已核实该管道打开，监督进程的协议保证本线程不关闭它。
+        let pipe = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let mut events = [rustix::event::PollFd::new(
+            &pipe,
+            rustix::event::PollFlags::IN,
+        )];
+        let timeout = remaining
+            .min(std::time::Duration::from_millis(i32::MAX as u64))
+            .try_into()
+            .unwrap();
+        match rustix::event::poll(&mut events, Some(&timeout)) {
+            Ok(0) => return Err(Error::Invalid("MAPPING_FIXTURE_ACK_TIMEOUT")),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(std::io::Error::from(error).into()),
+            Ok(_) => {}
         }
         let mut buffer = [0u8; 8];
-        // SAFETY: `fd` is the inherited read end borrowed for this call and the buffer is writable
-        // for its whole length; this process never closes or owns the descriptor.
-        let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-        if read < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
-        }
+        let read = match rustix::io::read(pipe, &mut buffer[..]) {
+            Ok(n) => n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        };
         if read == 0 {
             return Err(Error::Invalid("MAPPING_FIXTURE_ACK_EOF"));
         }
-        line.extend_from_slice(&buffer[..read as usize]);
+        line.extend_from_slice(&buffer[..read]);
         if line.contains(&b'\n') {
             return String::from_utf8(line).map_err(|_| Error::Invalid("MAPPING_FIXTURE_ACK_LINE"));
         }

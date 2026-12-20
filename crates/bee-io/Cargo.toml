@@ -1,0 +1,21 @@
+[package]
+name = "bee-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "跨平台套接字就绪通知、非阻塞帧设备和路由变化监听"
+
+[dependencies]
+tokio = { workspace = true, features = ["rt", "net", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+netlink-sys.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }

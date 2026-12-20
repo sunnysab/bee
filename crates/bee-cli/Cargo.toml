@@ -44,4 +44,5 @@ bee-node = { path = "../bee-node", default-features = false, features = ["test-h
 mainline = { path = "../../vendor/mainline", default-features = false, features = ["async", "node"] }
 
 [target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["event", "process"] }
 libc.workspace = true

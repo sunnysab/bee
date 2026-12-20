@@ -850,7 +850,7 @@ pub struct Session {
 }
 /// 分片与计数预留由发送者按序完成。工作项独占计数范围，只能消费一次。
 pub struct SealPacket {
-    plan: Vec<(u8, Vec<u8>)>,
+    plan: SealPlan,
     first: u64,
     label: u16,
     ttl: u8,
@@ -859,24 +859,47 @@ pub struct SealPacket {
     aad: DataAad,
 }
 
+enum SealPlan {
+    Whole(Vec<u8>),
+    Fragments(Vec<(u8, Vec<u8>)>),
+}
+
 impl SealPacket {
     pub fn seal(self) -> Result<Vec<Vec<u8>>> {
-        self.plan
-            .into_iter()
-            .enumerate()
-            .map(|(i, (prefix, mut payload))| {
-                if prefix == bee_wire::fragment::DATA_PREFIX {
-                    payload[..8].copy_from_slice(&self.first.to_be_bytes());
-                }
+        match self.plan {
+            SealPlan::Whole(mut frame) => {
                 let header = DataHeader {
                     ttl: self.ttl,
                     label: self.label,
-                    counter: self.first + i as u64,
+                    counter: self.first,
                 };
-                self.aad
-                    .seal(&self.send, &payload, prefix, header, self.hop_auth)
-            })
-            .collect()
+                frame[..HEADER_LEN]
+                    .copy_from_slice(&header.encode_with_prefix(bee_wire::DATA_PREFIX)?);
+                self.aad.seal_buffer(
+                    &self.send,
+                    &mut frame,
+                    bee_wire::DATA_PREFIX,
+                    header.counter,
+                )?;
+                Ok(vec![frame])
+            }
+            SealPlan::Fragments(plan) => plan
+                .into_iter()
+                .enumerate()
+                .map(|(i, (prefix, mut payload))| {
+                    if prefix == bee_wire::fragment::DATA_PREFIX {
+                        payload[..8].copy_from_slice(&self.first.to_be_bytes());
+                    }
+                    let header = DataHeader {
+                        ttl: self.ttl,
+                        label: self.label,
+                        counter: self.first + i as u64,
+                    };
+                    self.aad
+                        .seal(&self.send, &payload, prefix, header, self.hop_auth)
+                })
+                .collect(),
+        }
     }
 }
 
@@ -889,22 +912,32 @@ impl DataAad {
         header: DataHeader,
         hop_auth: bool,
     ) -> Result<Vec<u8>> {
-        let counter = header.counter;
-        let header = header.encode_with_prefix(prefix)?;
-        let len = header.len() + payload.len() + bee_wire::TAG_LEN;
+        let encoded = header.encode_with_prefix(prefix)?;
+        let len = encoded.len() + payload.len() + bee_wire::TAG_LEN;
         if len > u16::MAX as usize {
             return Err(Error::Transport(crate::TransportError::MtuTooSmall));
         }
         let mut out = Vec::with_capacity(len + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 });
-        out.extend_from_slice(&header);
+        out.extend_from_slice(&encoded);
         out.extend_from_slice(payload);
+        self.seal_buffer(key, &mut out, prefix, header.counter)?;
+        Ok(out)
+    }
+
+    fn seal_buffer(
+        &self,
+        key: &DataKey,
+        out: &mut Vec<u8>,
+        prefix: u8,
+        counter: u64,
+    ) -> Result<()> {
         let tag = key.seal(
             counter,
             &self.encode(prefix, self.send_direction),
             &mut out[HEADER_LEN..],
         )?;
         out.extend_from_slice(&tag);
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -1176,6 +1209,13 @@ impl Session {
         )
     }
 
+    fn whole_packet_fits(packet: &[u8], frame_budget: usize, hop_auth: bool) -> bool {
+        let overhead =
+            HEADER_LEN + bee_wire::TAG_LEN + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
+        (bee_wire::DATA_FRAME_MIN..=bee_wire::DATA_FRAME_MAX).contains(&frame_budget)
+            && packet.len() <= frame_budget - overhead
+    }
+
     /// Packetize before reserving one atomic, non-reusable Counter range for the whole IP packet.
     pub fn encrypt_packet(
         &self,
@@ -1186,6 +1226,17 @@ impl Session {
         hop_auth: bool,
         now: u64,
     ) -> Result<Vec<Vec<u8>>> {
+        if Self::whole_packet_fits(packet, frame_budget, hop_auth) {
+            validate_ip(packet)?;
+            return Ok(vec![self.seal(
+                packet,
+                bee_wire::DATA_PREFIX,
+                self.reserve(1, now)?,
+                label,
+                ttl,
+                hop_auth,
+            )?]);
+        }
         self.prepare_packet(packet, label, ttl, frame_budget, hop_auth, now)?
             .seal()
     }
@@ -1199,11 +1250,25 @@ impl Session {
         hop_auth: bool,
         now: u64,
     ) -> Result<SealPacket> {
-        let plan = crate::packetizer::packetize(packet, frame_budget, hop_auth, 0)?;
-        if plan.len() > 1 && self.fragmentation != Some(true) {
-            return Err(Error::Session(SessionError::FragmentationNotNegotiated));
-        }
-        let first = self.reserve(plan.len() as u64, now)?;
+        let (plan, count) = if Self::whole_packet_fits(packet, frame_budget, hop_auth) {
+            validate_ip(packet)?;
+            let capacity = HEADER_LEN
+                + packet.len()
+                + bee_wire::TAG_LEN
+                + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
+            let mut frame = Vec::with_capacity(capacity);
+            frame.resize(HEADER_LEN, 0);
+            frame.extend_from_slice(packet);
+            (SealPlan::Whole(frame), 1)
+        } else {
+            let plan = crate::packetizer::packetize(packet, frame_budget, hop_auth, 0)?;
+            if plan.len() > 1 && self.fragmentation != Some(true) {
+                return Err(Error::Session(SessionError::FragmentationNotNegotiated));
+            }
+            let count = plan.len() as u64;
+            (SealPlan::Fragments(plan), count)
+        };
+        let first = self.reserve(count, now)?;
         Ok(SealPacket {
             plan,
             first,
@@ -1719,15 +1784,9 @@ pub(crate) mod tests {
     #[test]
     fn fixed_crypto_vector() {
         fn bytes(s: &str) -> [u8; 32] {
-            let mut out = [0; 32];
-            for (i, b) in out.iter_mut().enumerate() {
-                *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
-            }
-            out
+            crate::encoding::decode_mixed(s).unwrap()
         }
-        fn hex(s: &[u8]) -> String {
-            s.iter().map(|b| format!("{b:02x}")).collect()
-        }
+        use crate::encoding::hex;
         // RFC 7748 static keys; deterministic ephemeral keys are test-only.
         let a = Identity::fixture(
             [11; 32],

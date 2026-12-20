@@ -398,58 +398,24 @@ impl Node {
         for socket_index in socket_indices {
             self.drain_udp_errors(socket_index, now, None);
             let mut remaining = Self::UDP_RECEIVE_BATCH;
-            #[cfg(target_os = "linux")]
-            let mut received = [(0, SocketAddr::from(([0; 4], 0))); crate::native::UDP_BATCH];
-            #[cfg(not(target_os = "linux"))]
-            let mut received = [(0, SocketAddr::from(([0; 4], 0)))];
+            let mut received = [(0, SocketAddr::from(([0; 4], 0))); crate::native_io::UDP_BATCH];
             while remaining > 0 {
                 // 当前批次的控制帧也可能触发治理写入。
                 if !self.udp_receive_enabled() {
                     break;
                 }
                 let limit = buffers.len().min(remaining);
-                let batch =
-                    cfg!(target_os = "linux") && self.native_io.native.is_none() && limit > 1;
-                let result = if batch {
-                    #[cfg(target_os = "linux")]
-                    {
-                        self.check_native()?;
-                        let socket = &self.transports.sockets[socket_index];
-                        socket
-                            .try_io(tokio::io::Interest::READABLE, |socket| {
-                                crate::native::recv_batch(
-                                    socket,
-                                    &mut buffers[..limit],
-                                    &mut received,
-                                )
-                            })
-                            .map_err(Error::Io)
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    unreachable!()
-                } else {
-                    #[cfg(all(test, target_os = "windows"))]
-                    let receive = crate::native_io::windows_tests::fail_once(
-                        self.id(),
-                        crate::native_io::windows_tests::Fault::Receive,
-                    )
-                    .and_then(|()| self.recv_udp_checked(socket_index, &mut buffers[0]));
-                    #[cfg(not(all(test, target_os = "windows")))]
-                    let receive = self.recv_udp_checked(socket_index, &mut buffers[0]);
-                    receive.map(|v| {
-                        received[0] = v;
-                        1
-                    })
-                };
-                let count = match result {
-                    Ok(0) => break,
-                    Ok(count) => count,
+                let result =
+                    self.recv_udp_batch_checked(socket_index, &mut buffers[..limit], &mut received);
+                let (count, batch) = match result {
+                    Ok((0, _)) => break,
+                    Ok(result) => result,
                     Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
                     Err(error) => {
                         remaining -= 1;
                         self.check_native()?;
                         if matches!(&error, Error::Io(e) if self.drain_udp_errors(socket_index, now, None)
-                            || e.raw_os_error() == Some(libc::EMSGSIZE))
+                            || crate::native_io::is_message_too_large(e))
                         {
                             continue;
                         }
@@ -601,7 +567,10 @@ impl Node {
     pub(crate) fn record_drop_count(&mut self, error: Error, count: u64) {
         self.record_drop_class(crate::telemetry::DropReason::from_error(&error), count);
     }
-    #[cfg(all(target_os = "linux", feature = "connectivity"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(feature = "connectivity-dht", feature = "connectivity-mapping")
+    ))]
     pub(crate) fn record_drop_code(&mut self, reason: &'static str, count: u64) {
         self.record_drop_class(crate::telemetry::DropReason::classify(reason), count);
     }
@@ -906,6 +875,28 @@ impl Node {
             SessionScope::Member(self.trust.network),
             &self.session_engine.sessions.keys().copied().collect(),
         );
+    }
+
+    fn recv_udp_batch_checked(
+        &mut self,
+        index: usize,
+        buffers: &mut [[u8; 65536]],
+        received: &mut [(usize, SocketAddr)],
+    ) -> Result<(usize, bool)> {
+        if self.native_io.can_batch_receive(buffers.len()) {
+            self.check_native()?;
+        }
+        let socket = &self.transports.sockets[index];
+        if let Some(result) = self.native_io.recv_udp_batch(socket, buffers, received) {
+            return result.map(|count| (count, true));
+        }
+        #[cfg(all(test, target_os = "windows"))]
+        crate::native_io::windows_tests::fail_once(
+            self.id(),
+            crate::native_io::windows_tests::Fault::Receive,
+        )?;
+        received[0] = self.recv_udp_checked(index, &mut buffers[0])?;
+        Ok((1, false))
     }
 
     /// 只校验 socket 和端点；UDP 字节在分流时按认证结果计费。

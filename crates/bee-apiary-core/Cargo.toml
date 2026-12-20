@@ -8,6 +8,7 @@ description = "管理 API 的纯编解码层：信封、认证帧、错误码与
 repository.workspace = true
 
 [dependencies]
+base16ct.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true

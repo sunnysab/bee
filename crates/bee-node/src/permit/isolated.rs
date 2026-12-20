@@ -23,13 +23,7 @@ fn read(path: &str, code: &'static str) -> Result<String> {
     Ok(text)
 }
 fn namespace(file: &std::fs::File, code: &'static str) -> Result<u64> {
-    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: a live fd and correctly sized writable statfs output, initialized on success.
-    require(
-        unsafe { libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) } == 0,
-        code,
-    )?;
-    let info = unsafe { info.assume_init() };
+    let info = rustix::fs::fstatfs(file).map_err(|_| invalid(code))?;
     let metadata = file.metadata().map_err(|_| invalid(code))?;
     require(
         info.f_type as u64 == NSFS_MAGIC && metadata.ino() != 0,
@@ -93,8 +87,10 @@ fn unprivileged() -> Result<()> {
         unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1,
         "NATIVE_FIXTURE_ACTOR",
     )?;
-    // SAFETY: geteuid has no arguments and does not modify process state.
-    require(unsafe { libc::geteuid() } == 0, "NATIVE_FIXTURE_ACTOR")
+    require(
+        rustix::process::geteuid().as_raw() == 0,
+        "NATIVE_FIXTURE_ACTOR",
+    )
 }
 fn allowed_address(ip: IpAddr, discovery: bool, mapping: bool) -> bool {
     ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -131,7 +127,9 @@ fn check_interface_facts(
     )
 }
 fn only_loopback() -> Result<()> {
-    // SAFETY: if_nameindex returns a terminated owned interface-name table for this thread's netns.
+    // This check also runs on async paths. The general interface dump creates and waits for a
+    // helper thread, so retain the direct libc snapshot instead of adding that wait.
+    // SAFETY: if_nameindex returns a terminated owned table for the calling thread's netns.
     let names = unsafe { libc::if_nameindex() };
     require(!names.is_null(), "NATIVE_FIXTURE_INTERFACE_SET")?;
     struct Names(*mut libc::if_nameindex);
@@ -142,13 +140,13 @@ fn only_loopback() -> Result<()> {
         }
     }
     let _names = Names(names);
-    // SAFETY: the first entry exists; require it is a real interface before reading the sentinel.
+    // SAFETY: a non-null successful table has a first entry and a terminating sentinel.
     let first = unsafe { &*names };
     require(
         first.if_index != 0 && !first.if_name.is_null(),
         "NATIVE_FIXTURE_INTERFACE_SET",
     )?;
-    // SAFETY: the kernel returns a NUL-terminated name and a sentinel after the first entry.
+    // SAFETY: the first name is NUL-terminated and another entry follows it.
     require(
         unsafe { CStr::from_ptr(first.if_name) } == c"lo"
             && unsafe { (*names.add(1)).if_index } == 0,

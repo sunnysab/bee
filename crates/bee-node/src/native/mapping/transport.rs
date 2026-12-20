@@ -15,7 +15,9 @@ use std::ffi::CString;
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+#[cfg(test)]
+use std::os::fd::RawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex, MutexGuard, Weak,
@@ -142,39 +144,9 @@ fn checked_request(protocol: Protocol, bytes: &[u8]) -> io::Result<Request> {
 /// A search leaves from the declared mesh address toward the ssdp group. Without these options
 /// the kernel picks an unrelated interface, or refuses the multicast send outright.
 fn ssdp_multicast(socket: &UdpSocket, source: Ipv4Addr) -> io::Result<()> {
-    let option = |name: libc::c_int, value: libc::c_int| {
-        // SAFETY: the fd is owned and the option value has the size passed alongside it.
-        unsafe {
-            let value = value as libc::c_int;
-            libc::setsockopt(
-                std::os::fd::AsRawFd::as_raw_fd(socket),
-                libc::IPPROTO_IP,
-                name,
-                std::ptr::from_ref(&value).cast(),
-                std::mem::size_of_val(&value) as libc::socklen_t,
-            )
-        }
-    };
-    let interface = u32::from_ne_bytes(source.octets());
-    // SAFETY: the fd is owned and the address buffer is a live in_addr-sized value.
-    if unsafe {
-        libc::setsockopt(
-            std::os::fd::AsRawFd::as_raw_fd(socket),
-            libc::IPPROTO_IP,
-            libc::IP_MULTICAST_IF,
-            std::ptr::from_ref(&interface).cast(),
-            std::mem::size_of_val(&interface) as libc::socklen_t,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    for (name, value) in [(libc::IP_MULTICAST_LOOP, 1), (libc::IP_MULTICAST_TTL, 1)] {
-        if option(name, value) < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
+    socket2::SockRef::from(socket).set_multicast_if_v4(&source)?;
+    socket.set_multicast_loop_v4(true)?;
+    socket.set_multicast_ttl_v4(1)
 }
 
 /// One attempt's own Add facts; the proof target of a first creation.
@@ -790,15 +762,12 @@ impl Inner {
             .check_mapping_target(mapping_protocol(protocol)?, Transport::Udp, target)
             .map_err(core_error)?;
         let local = socket.local_addr()?;
-        // SAFETY: F_GETFL/F_GETFD inspect the live owned FD and have no pointer arguments.
-        let flags = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFL) };
-        let descriptor = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_GETFD) };
+        let flags = rustix::fs::fcntl_getfl(socket);
+        let descriptor = rustix::io::fcntl_getfd(socket);
         if local.ip() != std::net::IpAddr::V4(*self.mesh.ip())
             || local.port() == 0
-            || flags < 0
-            || flags & libc::O_NONBLOCK == 0
-            || descriptor < 0
-            || descriptor & libc::FD_CLOEXEC == 0
+            || !flags.is_ok_and(|flags| flags.contains(rustix::fs::OFlags::NONBLOCK))
+            || !descriptor.is_ok_and(|flags| flags.contains(rustix::io::FdFlags::CLOEXEC))
             // An SSDP search is sent to the group address from an unconnected socket, so the
             // connected-peer rule is a mapping-protocol fact only.
             || connected && protocol != Protocol::UpnpSsdp && socket.peer_addr()? != target
@@ -817,30 +786,27 @@ impl Inner {
 
     /// Establishes the descriptor flags this attempt is verified against before it is used, so the
     /// later readback checks the host's own invariant instead of a library default.
-    fn describe(&self, fd: RawFd) -> io::Result<()> {
-        // SAFETY: F_GETFL/F_SETFL/F_SETFD take no pointer arguments and fd is owned.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0
-            || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-            || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+    fn describe(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        let flags = rustix::fs::fcntl_getfl(fd)?;
+        rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)?;
+        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
         Ok(())
     }
 
     /// Revalidates the TCP attempt boundary: permit, namespace, exact target, device, descriptor
     /// flags and the declared mesh address. The observer carries the `HostPermit` namespace
     /// verdict, and the actual TCP descriptor is compared against it by kernel cookie.
-    fn http_boundary(&self, fd: RawFd, local: SocketAddr, target: SocketAddr) -> io::Result<()> {
+    fn http_boundary(
+        &self,
+        fd: BorrowedFd<'_>,
+        local: SocketAddr,
+        target: SocketAddr,
+    ) -> io::Result<()> {
         self.observed_mesh()?;
         // `observed_mesh` just proved this observer socket's namespace through `HostPermit`. The
         // actual TCP descriptor is compared with it and with a fresh socket, so a foreign or
         // unobservable descriptor cannot inherit that verdict.
-        // SAFETY: fd is the live descriptor owned by the caller's socket for this call.
-        if let Err(error) = bee_platform::udp::check_socket_namespace_fd(&self.observer, unsafe {
-            BorrowedFd::borrow_raw(fd)
-        }) {
+        if let Err(error) = bee_platform::udp::check_socket_namespace_fd(&self.observer, fd) {
             self.permit.close();
             return Err(core_error(error));
         }
@@ -848,20 +814,18 @@ impl Inner {
             .core()
             .check_mapping_target(MappingProtocol::Upnp, Transport::Tcp, target)
             .map_err(core_error)?;
-        // SAFETY: F_GETFL/F_GETFD inspect the live owned FD and have no pointer arguments.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        let descriptor = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        let flags = rustix::fs::fcntl_getfl(fd);
+        let descriptor = rustix::io::fcntl_getfd(fd);
         if local.ip() != std::net::IpAddr::V4(*self.mesh.ip())
             || local.port() == 0
-            || flags < 0
-            || flags & libc::O_NONBLOCK == 0
-            || descriptor < 0
-            || descriptor & libc::FD_CLOEXEC == 0
+            || !flags.is_ok_and(|flags| flags.contains(rustix::fs::OFlags::NONBLOCK))
+            || !descriptor.is_ok_and(|flags| flags.contains(rustix::io::FdFlags::CLOEXEC))
         {
             self.permit.close();
             return Err(deny("NATIVE_MAPPING_SOCKET_CHANGED"));
         }
-        if let Err(error) = super::super::check_device(fd, &self.device, self.interface) {
+        if let Err(error) = super::super::check_device(fd.as_raw_fd(), &self.device, self.interface)
+        {
             self.permit.close();
             return Err(core_error(error));
         }
@@ -997,11 +961,8 @@ impl HttpStream {
         if self.failed.load(Ordering::Acquire) {
             return Err(deny("NATIVE_MAPPING_SOCKET_EXHAUSTED"));
         }
-        self.inner.http_boundary(
-            self.stream.as_raw_fd(),
-            self.stream.local_addr()?,
-            self.target,
-        )
+        self.inner
+            .http_boundary(self.stream.as_fd(), self.stream.local_addr()?, self.target)
     }
 
     fn check(&self) -> io::Result<()> {
@@ -1401,12 +1362,8 @@ impl controlled::Factory for Factory {
         let socket = UdpSocket::from(bee_platform::udp::udp_fd(false)?);
         super::super::set_device(socket.as_raw_fd(), &self.inner.device, self.inner.interface)
             .map_err(core_error)?;
-        let local = super::super::Address::new(SocketAddrV4::new(*self.inner.mesh.ip(), 0).into());
-        let (address, length) = local.parts();
-        // SAFETY: address and length refer to a live, initialized sockaddr for this family.
-        if unsafe { libc::bind(socket.as_raw_fd(), address, length) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let local = SocketAddr::from(SocketAddrV4::new(*self.inner.mesh.ip(), 0));
+        socket2::SockRef::from(&socket).bind(&local.into())?;
         self.inner.socket(&socket, protocol, false)?;
         if protocol == Protocol::UpnpSsdp {
             // A search is multicast: pin it to the declared interface before it leaves.
@@ -1414,24 +1371,13 @@ impl controlled::Factory for Factory {
         }
         #[cfg(all(test, feature = "isolated-kernel-fixture"))]
         {
-            let mut cookie = 0u64;
-            let mut length = std::mem::size_of::<u64>() as libc::socklen_t;
-            // SAFETY: both output objects are correctly sized and the owned socket is live.
-            if unsafe {
-                libc::getsockopt(
-                    socket.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_NETNS_COOKIE,
-                    std::ptr::from_mut(&mut cookie).cast(),
-                    &mut length,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if length as usize != std::mem::size_of::<u64>() || cookie == 0 {
-                return Err(deny("NATIVE_MAPPING_SOCKET_COOKIE"));
-            }
+            let cookie =
+                bee_platform::udp::namespace_cookie(socket.as_fd()).map_err(
+                    |error| match error {
+                        bee_core::Error::Io(io) => io,
+                        _ => deny("NATIVE_MAPPING_SOCKET_COOKIE"),
+                    },
+                )?;
             // Metadata only: the preceding production checks validate device/index and namespace.
             eprintln!(
                 "native_mapping_control scope={} origin={scope:?} protocol={protocol:?} live={} local={} gateway={} checked_device_index={} namespace_cookie={cookie}",
@@ -1637,7 +1583,7 @@ impl controlled::Factory for Factory {
                     .acquire_connection()
                     .map_err(core_error)?;
                 let socket = tokio::net::TcpSocket::new_v4()?;
-                self.inner.describe(socket.as_raw_fd())?;
+                self.inner.describe(socket.as_fd())?;
                 super::super::set_device(
                     socket.as_raw_fd(),
                     &self.inner.device,
@@ -1646,8 +1592,7 @@ impl controlled::Factory for Factory {
                 .map_err(core_error)?;
                 socket.bind(std::net::SocketAddr::from((*self.inner.mesh.ip(), 0)))?;
                 let local = socket.local_addr()?;
-                self.inner
-                    .http_boundary(socket.as_raw_fd(), local, target)?;
+                self.inner.http_boundary(socket.as_fd(), local, target)?;
                 // The connect shares the same absolute deadline as every later byte.
                 let stream = tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
@@ -3675,35 +3620,16 @@ mod tests {
     // alone cannot mean "the peer closed normally"; its identity is a different socket.
     #[test]
     fn codec_a_bound_unconnected_socket_shares_enotconn_without_an_exchange() {
-        use std::os::fd::FromRawFd;
-        // SAFETY: a fresh descriptor with no pointer arguments; its ownership moves into the stream.
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_INET,
-                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
-        assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
-        // SAFETY: fd was just created and is not owned anywhere else.
-        let socket = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-        let address = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: 0,
-            sin_addr: libc::in_addr {
-                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
-            },
-            sin_zero: [0; 8],
-        };
-        // SAFETY: address is a live sockaddr_in of this socket's family with its exact length.
-        let bound = unsafe {
-            libc::bind(
-                socket.as_raw_fd(),
-                std::ptr::from_ref(&address).cast(),
-                std::mem::size_of_val(&address) as libc::socklen_t,
-            )
-        };
-        assert_eq!(bound, 0, "bind: {}", io::Error::last_os_error());
+        let fd = rustix::net::socket_with(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        socket2::SockRef::from(&fd).bind(&address.into()).unwrap();
+        let socket = std::net::TcpStream::from(fd);
         let local = socket.local_addr().unwrap();
         assert_ne!(local.port(), 0);
         assert_eq!(
@@ -3869,35 +3795,16 @@ mod tests {
     // Case D: a bound but never connected socket has no peer, so it cannot produce an identity.
     #[test]
     fn codec_identity_capture_refuses_a_bound_unconnected_socket() {
-        use std::os::fd::FromRawFd;
-        // SAFETY: a fresh descriptor with no pointer arguments; its ownership moves into the stream.
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_INET,
-                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
-        assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
-        // SAFETY: fd was just created and is not owned anywhere else.
-        let socket = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-        let address = libc::sockaddr_in {
-            sin_family: libc::AF_INET as libc::sa_family_t,
-            sin_port: 0,
-            sin_addr: libc::in_addr {
-                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
-            },
-            sin_zero: [0; 8],
-        };
-        // SAFETY: address is a live sockaddr_in of this socket's family with its exact length.
-        let bound = unsafe {
-            libc::bind(
-                socket.as_raw_fd(),
-                std::ptr::from_ref(&address).cast(),
-                std::mem::size_of_val(&address) as libc::socklen_t,
-            )
-        };
-        assert_eq!(bound, 0, "bind: {}", io::Error::last_os_error());
+        let fd = rustix::net::socket_with(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        socket2::SockRef::from(&fd).bind(&address.into()).unwrap();
+        let socket = std::net::TcpStream::from(fd);
         assert_ne!(socket.local_addr().unwrap().port(), 0);
         let runtime = current_runtime();
         let stream = runtime

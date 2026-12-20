@@ -218,25 +218,27 @@ pub(crate) struct DynamicIngress<'a> {
     pub(crate) forwarding: super::ForwardingSession,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct DynamicGovernance {
+    pub(crate) transit_dirty: bool,
+    transit_pending: std::collections::BTreeSet<usize>,
+    pub(crate) transit_withdrawals:
+        std::collections::BTreeMap<usize, bee_core::peering::transit::TransitWithdrawal>,
+    pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
+    rotation: rotation::Rotation,
+}
+
 pub(crate) struct DynamicLink {
     pub(super) id: PeerLinkId,
     pub(super) trust: DynamicPeeringTrust,
     pub(crate) local_grant: MemberGrant,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) transit_grants: Vec<bee_core::peering::transit::VerifiedTransitGrant>,
-    #[cfg(target_os = "linux")]
-    pub(crate) transit_dirty: bool,
-    #[cfg(target_os = "linux")]
-    transit_pending: std::collections::BTreeSet<usize>,
-    #[cfg(target_os = "linux")]
-    pub(crate) transit_withdrawals:
-        std::collections::BTreeMap<usize, bee_core::peering::transit::TransitWithdrawal>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) local_declaration: Option<(Arc<ExportDeclaration>, [u8; 32])>,
     #[cfg(target_os = "linux")]
-    pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
-    #[cfg(target_os = "linux")]
-    rotation: rotation::Rotation,
+    pub(crate) governance: DynamicGovernance,
     pub(super) endpoints: Vec<SocketAddr>,
     // 解析结果不占用静态端点，也不改变已经认证的通道。
     dns_candidates: Vec<SocketAddr>,
@@ -254,6 +256,36 @@ pub(crate) struct DynamicLink {
 }
 
 impl DynamicLink {
+    fn new(
+        id: PeerLinkId,
+        trust: DynamicPeeringTrust,
+        local_grant: MemberGrant,
+        transit_grants: Vec<bee_core::peering::transit::VerifiedTransitGrant>,
+        local_declaration: Option<(Arc<ExportDeclaration>, [u8; 32])>,
+        endpoints: Vec<SocketAddr>,
+        route: Option<PeeringRoute>,
+    ) -> Self {
+        Self {
+            id,
+            trust,
+            local_grant,
+            transit_grants,
+            local_declaration,
+            #[cfg(target_os = "linux")]
+            governance: DynamicGovernance::default(),
+            endpoints,
+            dns_candidates: Vec::new(),
+            route,
+            attempt: None,
+            active: None,
+            retiring: None,
+            last_rejection: None,
+            traffic: Default::default(),
+            rebind_pending: false,
+            next_attempt_ms: 0,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn keepalive_status(&self) -> Option<PeeringKeepaliveStatus> {
         let entry = self.active.as_ref()?;
@@ -626,41 +658,23 @@ impl Node {
                 None
             };
             contexts.push(context);
-            links.push(DynamicLink {
+            links.push(DynamicLink::new(
                 id,
                 trust,
                 local_grant,
-                transit_grants: transit_grants
+                transit_grants
                     .into_iter()
                     .map(|grant| grant.verify())
                     .collect::<Result<_>>()?,
                 local_declaration,
                 endpoints,
-                dns_candidates: Vec::new(),
-                #[cfg(target_os = "linux")]
-                renewal: None,
-                #[cfg(target_os = "linux")]
-                rotation: Default::default(),
-                #[cfg(target_os = "linux")]
-                transit_dirty: false,
-                #[cfg(target_os = "linux")]
-                transit_pending: Default::default(),
-                #[cfg(target_os = "linux")]
-                transit_withdrawals: Default::default(),
-                route: Some(PeeringRoute {
+                Some(PeeringRoute {
                     context,
                     local_gateway: id.local_node,
                     export_prefixes,
                     import_prefixes,
                 }),
-                attempt: None,
-                active: None,
-                retiring: None,
-                last_rejection: None,
-                traffic: Default::default(),
-                rebind_pending: false,
-                next_attempt_ms: 0,
-            });
+            ));
         }
         #[cfg(target_os = "linux")]
         self.validate_peering_routes(&[], &links)?;
@@ -882,37 +896,17 @@ impl Node {
             }
         };
         entry.flight.replies.push((Some(payload), output));
-        let registered = self
-            .peering
-            .dynamic_links
-            .entry(key)
-            .or_insert_with(|| DynamicLink {
-                id: link,
-                trust: entry.trust.clone(),
-                local_grant: attempt.grant,
-                transit_grants: Vec::new(),
-                local_declaration: None,
-                endpoints: Vec::new(),
-                dns_candidates: Vec::new(),
-                #[cfg(target_os = "linux")]
-                renewal: None,
-                #[cfg(target_os = "linux")]
-                rotation: Default::default(),
-                #[cfg(target_os = "linux")]
-                transit_dirty: false,
-                #[cfg(target_os = "linux")]
-                transit_pending: Default::default(),
-                #[cfg(target_os = "linux")]
-                transit_withdrawals: Default::default(),
-                route: None,
-                attempt: None,
-                active: None,
-                retiring: None,
-                last_rejection: None,
-                traffic: Default::default(),
-                rebind_pending: false,
-                next_attempt_ms: 0,
-            });
+        let registered = self.peering.dynamic_links.entry(key).or_insert_with(|| {
+            DynamicLink::new(
+                link,
+                entry.trust.clone(),
+                attempt.grant,
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+            )
+        });
         registered.next_attempt_ms = now.saturating_add(RETRY_MS);
         registered.attempt = Some(DynamicAttempt::Pending(Box::new(entry)));
         Ok(())
@@ -1318,10 +1312,10 @@ impl Node {
         {
             let id = link.id;
             // 重启可能发生在本地保存和对端确认之间。新会话重新同步本机许可。
-            if renewal.is_none() && link.renewal.is_some() {
+            if renewal.is_none() && link.governance.renewal.is_some() {
                 for (index, grant) in link.transit_grants.iter().enumerate() {
                     if grant.node_id() == id.local_node {
-                        link.transit_pending.insert(index);
+                        link.governance.transit_pending.insert(index);
                     }
                 }
             }
@@ -3709,7 +3703,7 @@ mod tests {
         deliver(gateway, 11);
         let _lost = datagram(&c);
         assert!(gateway.receive_peering_ip(WALL, 11).is_none());
-        assert!(only_link(&c).transit_pending.contains(&0));
+        assert!(only_link(&c).governance.transit_pending.contains(&0));
         let pending = only_link(&c).transit_status(WALL).unwrap();
         assert_eq!(pending.pending_ack, 1);
         assert_eq!(pending.earliest_expires, renewed.expires);
@@ -3726,7 +3720,7 @@ mod tests {
         c.send_transit_updates(fallback.bytes(), WALL, 11).unwrap();
         deliver(gateway, 11);
         deliver(&mut c, 11);
-        assert!(only_link(&c).transit_pending.is_empty());
+        assert!(only_link(&c).governance.transit_pending.is_empty());
         assert_eq!(only_link(&c).transit_status(WALL).unwrap().pending_ack, 0);
         assert!(c.receive_peering_ip(WALL, 11).is_none());
         let label = gateway
@@ -3877,7 +3871,7 @@ mod tests {
         };
         assert!(can_import(gateway));
         c.withdraw_revoked_transit(wall, now);
-        let notice = &only_link(&c).transit_withdrawals[&0];
+        let notice = &only_link(&c).governance.transit_withdrawals[&0];
         let mut altered = notice.encode();
         *altered.last_mut().unwrap() ^= 1;
         let invalid = bee_core::peering::transit::TransitWithdrawal::decode(&altered).unwrap();
@@ -3905,7 +3899,7 @@ mod tests {
             contexts[0]
         );
         c.poll(wall, now + 2).unwrap();
-        assert!(only_link(&c).transit_pending.is_empty());
+        assert!(only_link(&c).governance.transit_pending.is_empty());
         assert!(
             gateway
                 .peering_forwarding_session(fallback, wall, now + 2)
@@ -3925,13 +3919,19 @@ mod tests {
             Err(Error::Rpc(RpcFailure::TransitSignatureDenied))
         ));
         assert!(
-            !gateway.peering.dynamic_links[&fallback.bytes()].transit_withdrawals[&0].from_root()
+            !gateway.peering.dynamic_links[&fallback.bytes()]
+                .governance
+                .transit_withdrawals[&0]
+                .from_root()
         );
         gateway
             .receive_transit_withdrawal(direct.bytes(), label, proof, wall, now + 3)
             .unwrap();
         assert!(
-            gateway.peering.dynamic_links[&fallback.bytes()].transit_withdrawals[&0].from_root()
+            gateway.peering.dynamic_links[&fallback.bytes()]
+                .governance
+                .transit_withdrawals[&0]
+                .from_root()
         );
     }
 

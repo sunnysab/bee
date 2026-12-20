@@ -52,9 +52,7 @@ const SUMMARY_ANSWERS: u8 = 3;
 /// 答复过 Summary 之后仍保留接收记录多久，供有限次重摘要。
 const SUMMARY_RETAIN_MS: u64 = 500;
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use bee_core::encoding::hex;
 
 /// 一个批次内的 Chunk 上限：只约束一次 owner poll 的工作量，不按每秒计。
 fn chunk_batch(chunks: u32) -> usize {

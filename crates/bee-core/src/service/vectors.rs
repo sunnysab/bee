@@ -162,14 +162,7 @@ fn fixtures() -> Vec<(&'static str, Record)> {
         ("consent", consent),
     ]
 }
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut value = String::new();
-    for b in bytes {
-        write!(value, "{b:02x}").unwrap();
-    }
-    value
-}
+use crate::encoding::hex;
 #[test]
 fn signed_object_layout_vectors() {
     let mut actual = String::new();

@@ -473,11 +473,7 @@ fn core_error(error: CoreError) -> ApiaryError {
 /// 应答帧前 [`FRAME_PREFIX`] 字节的十六进制，供运维对照上游实际发出的内容。
 fn frame_prefix(reply: &[u8]) -> String {
     let take = reply.len().min(FRAME_PREFIX);
-    let mut text = String::with_capacity(take * 2);
-    for byte in &reply[..take] {
-        text.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
-        text.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
-    }
+    let mut text = bee_core::encoding::hex(&reply[..take]);
     if reply.len() > take {
         text.push_str("...");
     }

@@ -14,31 +14,13 @@ use std::{
     path::Path,
 };
 
-#[cfg(unix)]
-fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update(prefix);
-    hash.update(bytes);
-    hash.finalize().into()
-}
+use crate::slot_checksum;
 
 #[cfg(unix)]
 use std::{
     fs::OpenOptions,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
 };
-
-#[cfg(windows)]
-fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update(prefix);
-    hash.update(bytes);
-    hash.finalize().into()
-}
 
 const PREFIX: usize = 42;
 const CAPACITY: usize = 512;
@@ -208,8 +190,7 @@ impl Store {
             file.try_lock()
                 .map_err(|_| Error::Store(StoreError::AuthorizationStoreLocked))?;
             let metadata = file.metadata()?;
-            // SAFETY: geteuid has no arguments and only returns the effective uid.
-            let uid = unsafe { libc::geteuid() };
+            let uid = rustix::process::geteuid().as_raw();
             if !metadata.is_file()
                 || metadata.uid() != uid
                 || metadata.permissions().mode() & 0o077 != 0

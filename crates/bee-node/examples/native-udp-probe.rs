@@ -54,23 +54,10 @@ fn has_tamper_margin(wall: u64, long_end: u64) -> bool {
         .is_some_and(|deadline| deadline < long_end)
 }
 #[cfg(target_os = "linux")]
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+use bee_core::encoding::hex;
 #[cfg(target_os = "linux")]
 fn network(text: &str) -> Result<[u8; 6]> {
-    require(
-        text.len() == 12
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "NETWORK_HEX",
-    )?;
-    let mut out = [0; 6];
-    for (i, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let digit = |b| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
-        out[i] = digit(pair[0]) * 16 + digit(pair[1]);
-    }
+    let out = bee_core::encoding::decode(text).ok_or("NETWORK_HEX")?;
     require(out != [0; 6], "NETWORK_ZERO")?;
     Ok(out)
 }
@@ -106,8 +93,7 @@ fn inherited_key(fd: RawFd, sealed: bool) -> Result<File> {
     // no close or allocation occurs between the borrowed query and ownership transfer.
     let file = unsafe { File::from_raw_fd(fd) };
     let metadata = file.metadata().map_err(|_| "KEY_METADATA")?;
-    // SAFETY: geteuid and F_GET_SEALS have no pointer arguments.
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     // SAFETY: querying seals does not mutate the live descriptor.
     let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
     let target = fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| "KEY_MEMFD")?;
@@ -446,10 +432,9 @@ fn permit_window(path: &Path, addresses: &[SocketAddr], public: [u8; 32]) -> Res
         .open(path)
         .map_err(|_| "PERMIT_SNAPSHOT_OPEN")?;
     let m = file.metadata().map_err(|_| "PERMIT_SNAPSHOT_METADATA")?;
-    // SAFETY: geteuid takes no pointers and has no side effects.
     require(
         m.is_file()
-            && m.uid() == unsafe { libc::geteuid() }
+            && m.uid() == rustix::process::geteuid().as_raw()
             && m.mode() & 0o7777 == 0o600
             && m.len() <= 65536,
         "PERMIT_SNAPSHOT_PROTECTION",

@@ -1,5 +1,5 @@
 //! Linux rtnetlink route/address/link watcher for the owning service loop.
-use crate::socket::Io;
+use crate::Io;
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
 use std::{
     collections::BTreeSet,

@@ -179,8 +179,7 @@ impl Audit {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(parent)?;
         let metadata = parent.metadata()?;
-        // SAFETY: geteuid 只读取当前进程的有效用户 ID。
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
             return Err(UNSAFE);
         }
         let directory =
@@ -612,16 +611,14 @@ fn segment_name(segment: usize) -> String {
 }
 
 fn valid_file(metadata: &fs::Metadata) -> bool {
-    // SAFETY: geteuid 只读取当前进程的有效用户 ID。
     metadata.is_file()
-        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.uid() == rustix::process::geteuid().as_raw()
         && metadata.mode() & 0o7777 == 0o600
         && metadata.nlink() == 1
 }
 
 fn valid_dir(metadata: &fs::Metadata) -> bool {
-    // SAFETY: 同上。
     metadata.is_dir()
-        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.uid() == rustix::process::geteuid().as_raw()
         && metadata.mode() & 0o7777 == 0o700
 }

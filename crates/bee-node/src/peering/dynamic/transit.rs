@@ -25,6 +25,7 @@ impl DynamicLink {
             .filter(|g| g.expires <= wall)
             .count();
         let pending = self
+            .governance
             .transit_pending
             .iter()
             .filter(|&&i| self.transit_grants[i].expires > wall)
@@ -33,8 +34,9 @@ impl DynamicLink {
             configured: self.transit_grants.len(),
             earliest_expires: expires,
             expired,
-            withdrawn: self.transit_withdrawals.len(),
+            withdrawn: self.governance.transit_withdrawals.len(),
             root_revoked: self
+                .governance
                 .transit_withdrawals
                 .values()
                 .filter(|w| w.from_root())
@@ -71,19 +73,22 @@ impl DynamicLink {
     fn remember_withdrawal(&mut self, index: usize, withdrawal: TransitWithdrawal) {
         // 迟到的持有人通知不得覆盖独立的治理根证明。
         if self
+            .governance
             .transit_withdrawals
             .get(&index)
             .is_none_or(|old| !old.from_root() && withdrawal.from_root())
         {
-            self.transit_withdrawals.insert(index, withdrawal);
-            self.transit_dirty = true;
+            self.governance
+                .transit_withdrawals
+                .insert(index, withdrawal);
+            self.governance.transit_dirty = true;
         }
     }
 
     pub(crate) fn publish_transit(&mut self, index: usize, grant: VerifiedTransitGrant) {
         self.transit_grants[index] = grant;
-        self.transit_pending.insert(index);
-        self.transit_dirty = true;
+        self.governance.transit_pending.insert(index);
+        self.governance.transit_dirty = true;
     }
 }
 
@@ -100,7 +105,7 @@ impl Node {
             }
             for (index, grant) in link.transit_grants.iter().enumerate() {
                 if grant.expires > wall
-                    && !link.transit_withdrawals.contains_key(&index)
+                    && !link.governance.transit_withdrawals.contains_key(&index)
                     && let Some(withdrawal) = grant.withdrawal(&self.identity, state)
                 {
                     due.push((key, index, withdrawal));
@@ -113,8 +118,10 @@ impl Node {
                 .dynamic_links
                 .get_mut(&key)
                 .expect("已登记链路");
-            link.transit_withdrawals.insert(index, withdrawal);
-            link.transit_pending.insert(index);
+            link.governance
+                .transit_withdrawals
+                .insert(index, withdrawal);
+            link.governance.transit_pending.insert(index);
             if let Err(error) = self.send_transit_frame(key, Outbound::Configured(index), now) {
                 self.record_drop(error);
             }
@@ -162,6 +169,7 @@ impl Node {
             .filter(|(other, i, grant)| {
                 grant.expires > wall
                     && !self.peering.dynamic_links[other]
+                        .governance
                         .transit_withdrawals
                         .contains_key(i)
             })
@@ -238,17 +246,21 @@ impl Node {
             }
             return Ok(());
         }
-        let own_ack = link.transit_withdrawals.iter().find_map(|(&index, sent)| {
-            (sent == &withdrawal && link.transit_grants[index].node_id() == link.id.local_node)
-                .then_some(index)
-        });
+        let own_ack = link
+            .governance
+            .transit_withdrawals
+            .iter()
+            .find_map(|(&index, sent)| {
+                (sent == &withdrawal && link.transit_grants[index].node_id() == link.id.local_node)
+                    .then_some(index)
+            });
         let link = self
             .peering
             .dynamic_links
             .get_mut(&key)
             .expect("已登记链路");
         if let Some(index) = own_ack {
-            link.transit_pending.remove(&index);
+            link.governance.transit_pending.remove(&index);
             return Ok(());
         }
         link.install_remote_withdrawal(withdrawal.clone())?;
@@ -262,18 +274,19 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let link = &self.peering.dynamic_links[&key];
-        if link.transit_pending.is_empty() {
+        if link.governance.transit_pending.is_empty() {
             return Ok(());
         }
         let state = self.authorized_config()?;
         let pending: Vec<_> = link
+            .governance
             .transit_pending
             .iter()
             .copied()
             .filter(|&i| {
                 let grant = &link.transit_grants[i];
                 grant.expires > wall
-                    && (link.transit_withdrawals.contains_key(&i)
+                    && (link.governance.transit_withdrawals.contains_key(&i)
                         || grant.scope.approved_revision(state).ok() == Some(grant.revision))
             })
             .collect();
@@ -297,7 +310,7 @@ impl Node {
             .ok_or(Error::Rpc(RpcFailure::PeeringOutputUnavailable))?;
         let data = &entry.session.data;
         let mut frame = match message {
-            Outbound::Configured(index) => match link.transit_withdrawals.get(&index) {
+            Outbound::Configured(index) => match link.governance.transit_withdrawals.get(&index) {
                 Some(notice) => {
                     data.encrypt_transit_withdrawal(notice, remote.label, now / 1000)?
                 }
@@ -363,7 +376,7 @@ impl Node {
             .iter()
             .position(|current| current.same_authorization(&grant))
             .ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))?;
-        if link.transit_withdrawals.contains_key(&index) {
+        if link.governance.transit_withdrawals.contains_key(&index) {
             return Err(Error::Rpc(RpcFailure::TransitWithdrawn));
         }
         let current = link.transit_grants[index].original();
@@ -375,6 +388,7 @@ impl Node {
                 .dynamic_links
                 .get_mut(&key)
                 .expect("active link")
+                .governance
                 .transit_pending
                 .remove(&index);
             return Ok(());
@@ -411,7 +425,7 @@ impl Node {
                 .get_mut(&key)
                 .expect("active link");
             link.transit_grants[index] = grant;
-            link.transit_dirty = true;
+            link.governance.transit_dirty = true;
         }
         self.send_transit_frame(key, Outbound::Configured(index), now)
     }

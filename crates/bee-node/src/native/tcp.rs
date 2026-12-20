@@ -1,13 +1,12 @@
 //! Linux TCP ownership boundary. No raw descriptor or unguarded stream escapes this module.
-use super::{Address, check_device, device_name, require, set_device};
+use super::{check_device, device_name, require, set_device};
 use crate::permit::HostPermit;
 use crate::runtime::Io;
 use bee_core::NodeId;
 use bee_core::native::{ConnectionLease, Interface, Protocol};
 use std::io::{self, Read, Write};
-use std::mem::size_of;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::Interest;
@@ -41,77 +40,27 @@ fn interface(permit: &HostPermit, local: SocketAddr, outbound: bool) -> io::Resu
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "NATIVE_INTERFACE_DENIED"))
 }
 fn tcp_fd(ipv6: bool) -> io::Result<OwnedFd> {
-    // SAFETY: socket has no pointer arguments; the fresh descriptor is adopted once.
-    let fd = unsafe {
-        libc::socket(
-            if ipv6 { libc::AF_INET6 } else { libc::AF_INET },
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fd is a fresh, uniquely owned socket descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let reuse: libc::c_int = 1;
-    // SAFETY: reuse is readable for its exact size; no SO_REUSEPORT sharing is enabled.
-    if unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_REUSEADDR,
-            std::ptr::from_ref(&reuse).cast(),
-            size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+    let fd = rustix::net::socket_with(
+        if ipv6 {
+            AddressFamily::INET6
+        } else {
+            AddressFamily::INET
+        },
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let socket = socket2::SockRef::from(&fd);
+    socket.set_reuse_address(true)?;
     if ipv6 {
-        let only: libc::c_int = 1;
-        // SAFETY: only is readable and the supplied length is its exact size.
-        if unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                libc::IPV6_V6ONLY,
-                std::ptr::from_ref(&only).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        socket.set_only_v6(true)?;
     }
     Ok(fd)
 }
-fn option(fd: RawFd, level: libc::c_int, name: libc::c_int) -> io::Result<libc::c_int> {
-    let mut value: libc::c_int = 0;
-    let mut length = size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: value and length are writable, correctly sized output objects.
-    if unsafe {
-        libc::getsockopt(
-            fd,
-            level,
-            name,
-            std::ptr::from_mut(&mut value).cast(),
-            &mut length,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    require(
-        length as usize == size_of::<libc::c_int>(),
-        "NATIVE_SOCKET_OPTION",
-    )
-    .map_err(denied)?;
-    Ok(value)
-}
 fn check_bound(
     permit: &HostPermit,
-    fd: RawFd,
+    fd: BorrowedFd<'_>,
     actual: SocketAddr,
     local: SocketAddr,
     outbound: bool,
@@ -120,26 +69,22 @@ fn check_bound(
     require(actual == local, "NATIVE_SOCKET_LOCAL").map_err(denied)?;
     let interface = interface(permit, local, outbound)?;
     check_device(
-        fd,
+        fd.as_raw_fd(),
         &device_name(&interface.name).map_err(denied)?,
         interface.index,
     )
     .map_err(denied)?;
-    // SAFETY: these fcntl queries take no third argument and do not mutate fd.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    // SAFETY: F_GETFD takes no third argument and fd remains owned by the caller.
-    let descriptor_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 || descriptor_flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let flags = rustix::fs::fcntl_getfl(fd)?;
+    let descriptor_flags = rustix::io::fcntl_getfd(fd)?;
     require(
-        flags & libc::O_NONBLOCK != 0 && descriptor_flags & libc::FD_CLOEXEC != 0,
+        flags.contains(rustix::fs::OFlags::NONBLOCK)
+            && descriptor_flags.contains(rustix::io::FdFlags::CLOEXEC),
         "NATIVE_SOCKET_FLAGS",
     )
     .map_err(denied)?;
     if local.is_ipv6() {
         require(
-            option(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)? == 1,
+            socket2::SockRef::from(&fd).only_v6()?,
             "NATIVE_SOCKET_V6ONLY",
         )
         .map_err(denied)?;
@@ -156,12 +101,7 @@ fn bind(permit: &HostPermit, local: SocketAddr, outbound: bool) -> io::Result<Ow
         interface.index,
     )
     .map_err(denied)?;
-    let address = Address::new(local);
-    let (pointer, length) = address.parts();
-    // SAFETY: pointer refers to the live, correctly sized sockaddr of this socket's family.
-    if unsafe { libc::bind(fd.as_raw_fd(), pointer, length) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    socket2::SockRef::from(&fd).bind(&local.into())?;
     Ok(fd)
 }
 fn connect_wait(deadline: Instant, now: Instant) -> io::Result<libc::c_int> {
@@ -178,11 +118,10 @@ enum Failure {
     Carrier(io::Error),
     Revoked(io::Error),
 }
-fn connect_status(error: libc::c_int) -> Result<(), Failure> {
-    if error == 0 {
-        Ok(())
-    } else {
-        Err(Failure::Carrier(io::Error::from_raw_os_error(error)))
+fn connect_status(error: Option<io::Error>) -> Result<(), Failure> {
+    match error {
+        Some(error) => Err(Failure::Carrier(error)),
+        None => Ok(()),
     }
 }
 /// A reset can surface as ENOTCONN from peer_addr while the local endpoint, device and permit
@@ -245,7 +184,7 @@ impl GuardedTcp {
         let check_local = || {
             check_bound(
                 &permit,
-                socket.as_raw_fd(),
+                socket.as_fd(),
                 socket.local_addr().map_err(Failure::Revoked)?,
                 local,
                 true,
@@ -256,11 +195,7 @@ impl GuardedTcp {
             check_local()?;
             check_cancel()?;
             connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
-            let address = Address::new(remote);
-            let (pointer, length) = address.parts();
-            // SAFETY: pointer refers to a live sockaddr; the socket is owned and nonblocking.
-            if unsafe { libc::connect(socket.as_raw_fd(), pointer, length) } < 0 {
-                let error = io::Error::last_os_error();
+            if let Err(error) = socket2::SockRef::from(&*socket).connect(&remote.into()) {
                 if error.raw_os_error() != Some(libc::EINPROGRESS) {
                     return Err(Failure::Carrier(error));
                 }
@@ -273,38 +208,31 @@ impl GuardedTcp {
                         .map_err(|error| Failure::Revoked(denied(error)))?;
                     let timeout =
                         connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
-                    let mut poll = libc::pollfd {
-                        fd: socket.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
+                    let mut poll = [rustix::event::PollFd::new(
+                        &*socket,
+                        rustix::event::PollFlags::OUT,
+                    )];
+                    let timeout = rustix::event::Timespec {
+                        tv_sec: 0,
+                        tv_nsec: (timeout * 1_000_000) as _,
                     };
-                    // SAFETY: poll points to one live pollfd and the wait is bounded.
-                    let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
-                    if ready < 0 {
-                        let error = io::Error::last_os_error();
-                        if error.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        return Err(Failure::Carrier(error));
-                    }
+                    let ready = match rustix::event::poll(&mut poll, Some(&timeout)) {
+                        Ok(ready) => ready,
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(error) => return Err(Failure::Carrier(error.into())),
+                    };
                     connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
                     if ready == 0 {
                         continue;
                     }
-                    connect_status(
-                        option(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)
-                            .map_err(Failure::Carrier)?,
-                    )?;
+                    connect_status(socket.take_error().map_err(Failure::Carrier)?)?;
                     break;
                 }
             }
             connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
             // Cancellation after readiness still drops only this connection and its lease.
             check_cancel()?;
-            connect_status(
-                option(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR)
-                    .map_err(Failure::Carrier)?,
-            )
+            connect_status(socket.take_error().map_err(Failure::Carrier)?)
         })()
         .map_err(|failure| settle(&permit, failure))?;
         let mut stream = Self {
@@ -341,7 +269,7 @@ impl GuardedTcp {
             })?;
             check_bound(
                 &self.permit,
-                socket.as_raw_fd(),
+                socket.as_fd(),
                 socket.local_addr().map_err(Failure::Revoked)?,
                 self.local,
                 self.peer.is_some(),
@@ -488,10 +416,7 @@ pub(crate) struct GuardedListener {
 impl GuardedListener {
     pub(crate) fn bind(permit: HostPermit, local: SocketAddr) -> io::Result<Self> {
         let fd = bind(&permit, local, false)?;
-        // SAFETY: fd is an owned, bound TCP socket; backlog is bounded by the shared lease limit.
-        if unsafe { libc::listen(fd.as_raw_fd(), 64) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        socket2::SockRef::from(&fd).listen(64)?;
         let mut listener = Self {
             socket: Some(Io::from(TcpListener::from(fd))),
             permit,
@@ -514,7 +439,7 @@ impl GuardedListener {
             })?;
             check_bound(
                 &self.permit,
-                socket.as_raw_fd(),
+                socket.as_fd(),
                 socket.local_addr()?,
                 self.local,
                 false,
@@ -535,21 +460,11 @@ impl GuardedListener {
         let descriptor = self.socket.as_ref().expect("checked listener").try_io(
             Interest::READABLE,
             |listener| {
-                // SAFETY: null address outputs are allowed; accept4 atomically installs both
-                // descriptor flags on the fresh socket.
-                let fd = unsafe {
-                    libc::accept4(
-                        listener.as_raw_fd(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                    )
-                };
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: accept4 returned a fresh, uniquely owned descriptor.
-                Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+                rustix::net::accept_with(
+                    listener,
+                    rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
+                )
+                .map_err(Into::into)
             },
         )?;
         let socket = TcpStream::from(descriptor);
@@ -600,23 +515,7 @@ mod tests {
         client.set_read_timeout(Some(Duration::from_secs(5)))?;
         let (server, _) = listener.accept()?;
         drop(listener);
-        let linger = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        // SAFETY: linger is readable for its exact size and fd is live until the drop below.
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    server.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    std::ptr::from_ref(&linger).cast(),
-                    size_of::<libc::linger>() as libc::socklen_t,
-                )
-            },
-            0
-        );
+        socket2::SockRef::from(&server).set_linger(Some(Duration::ZERO))?;
         drop(server);
         // Drain until the reset surfaces, so peer_addr reports the loss when classified.
         let mut byte = [0u8; 1];
@@ -693,25 +592,20 @@ mod tests {
     fn unbound_tcp_flags_v6only_and_missing_device_fail_closed() {
         for ipv6 in [false, true] {
             let fd = tcp_fd(ipv6).unwrap();
-            assert_eq!(
-                option(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR).unwrap(),
-                1
+            let socket = socket2::SockRef::from(&fd);
+            assert!(socket.reuse_address().unwrap());
+            assert!(
+                rustix::fs::fcntl_getfl(&fd)
+                    .unwrap()
+                    .contains(rustix::fs::OFlags::NONBLOCK)
             );
-            // SAFETY: both queries have no pointer or third argument and fd is live.
-            assert_ne!(
-                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
-                0
-            );
-            // SAFETY: F_GETFD has no third argument and does not mutate fd.
-            assert_ne!(
-                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
-                0
+            assert!(
+                rustix::io::fcntl_getfd(&fd)
+                    .unwrap()
+                    .contains(rustix::io::FdFlags::CLOEXEC)
             );
             if ipv6 {
-                assert_eq!(
-                    option(fd.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY).unwrap(),
-                    1
-                );
+                assert!(socket.only_v6().unwrap());
             }
             assert!(check_device(fd.as_raw_fd(), &device_name("lo").unwrap(), 1).is_err());
         }
@@ -852,16 +746,10 @@ mod tests {
     #[test]
     fn fixed_listener_address_can_rebind_after_active_close() -> io::Result<()> {
         let fd = tcp_fd(false)?;
-        let address = Address::new("127.0.0.1:0".parse().unwrap());
-        let (pointer, length) = address.parts();
-        // SAFETY: test-only loopback sockaddr is live; this does not use a native permit.
-        if unsafe { libc::bind(fd.as_raw_fd(), pointer, length) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: fd is an owned bound TCP socket and backlog is a small test constant.
-        if unsafe { libc::listen(fd.as_raw_fd(), 1) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let socket = socket2::SockRef::from(&fd);
+        socket.bind(&address.into())?;
+        socket.listen(1)?;
         let listener = TcpListener::from(fd);
         let address = listener.local_addr()?;
         let mut client = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
@@ -877,12 +765,7 @@ mod tests {
         drop(server);
         drop(client);
         let fd = tcp_fd(false)?;
-        let address = Address::new(address);
-        let (pointer, length) = address.parts();
-        // SAFETY: rebinding only the exact loopback address owned by this test.
-        if unsafe { libc::bind(fd.as_raw_fd(), pointer, length) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        socket2::SockRef::from(&fd).bind(&address.into())?;
         Ok(())
     }
     #[test]
@@ -944,7 +827,7 @@ mod tests {
             let permit = node.native_io.native.as_ref().unwrap();
             let other = permit.clone();
             // Inject the kernel's SO_ERROR directly; no socket or device privileges are needed.
-            let error = connect_status(libc::EACCES)
+            let error = connect_status(Some(io::Error::from_raw_os_error(libc::EACCES)))
                 .map_err(|failure| settle(permit, failure))
                 .unwrap_err();
             assert_eq!(error.raw_os_error(), Some(libc::EACCES));

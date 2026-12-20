@@ -852,8 +852,7 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(parent)?;
     let metadata = dir.metadata()?;
-    // SAFETY: geteuid only reports the caller's effective UID.
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
         return Err(Error::Invalid("UNSAFE_CONFIG_DIRECTORY"));
     }
     let anchored = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));

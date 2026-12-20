@@ -366,7 +366,6 @@ impl Node {
                 return None;
             }
             Some(MappingFingerprint {
-                #[cfg(target_os = "linux")]
                 native: if self.native_io.native.is_some() {
                     Some(self.port_mapping.as_ref()?.announcement_owner()?)
                 } else {

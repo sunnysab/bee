@@ -2,6 +2,7 @@
 use super::{Args, Result, bad};
 use crate::cli::error::CliError;
 use bee_node::management::epoch::{self, Inspection, ResetPlan};
+use bee_node::management_rpc::hex;
 use serde_json::json;
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
@@ -252,8 +253,4 @@ fn emit(options: &Options, value: &serde_json::Value, human: &str) -> Result<()>
         write!(out, "{human}")?;
     }
     Ok(())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bee_node::management_rpc::hex(bytes)
 }

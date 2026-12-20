@@ -84,8 +84,7 @@ fn invalid(reason: &'static str) -> Error {
 
 #[cfg(unix)]
 fn uid() -> u32 {
-    // SAFETY: geteuid has no arguments or side effects.
-    unsafe { libc::geteuid() }
+    rustix::process::geteuid().as_raw()
 }
 
 /// A pinned instance directory is removed only after this process successfully bound its socket.
@@ -111,8 +110,7 @@ impl RuntimeDirectory {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(base)?;
         let metadata = parent.metadata()?;
-        // SAFETY: geteuid/getegid return the current effective identity without side effects.
-        let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let (user, group) = (uid(), rustix::process::getegid().as_raw());
         if !metadata.is_dir()
             || metadata.uid() != user
             || metadata.gid() != group
@@ -177,29 +175,18 @@ impl Drop for RuntimeDirectory {
         if !self.bound || !self.created {
             return;
         }
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: the pinned parent and NUL-terminated name are live; fstatat initializes stat on success.
-        let status = unsafe {
-            libc::fstatat(
-                self.parent.as_raw_fd(),
-                self.name.as_ptr(),
-                stat.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if status == 0 {
-            // SAFETY: a successful fstatat initialized the structure.
-            let stat = unsafe { stat.assume_init() };
-            if stat.st_dev == self.device && stat.st_ino == self.inode {
-                // SAFETY: unlinkat removes only the same now-empty directory; nonempty directories are kept.
-                unsafe {
-                    libc::unlinkat(
-                        self.parent.as_raw_fd(),
-                        self.name.as_ptr(),
-                        libc::AT_REMOVEDIR,
-                    );
-                }
-            }
+        if let Ok(stat) = rustix::fs::statat(
+            &self.parent,
+            self.name.as_c_str(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) && stat.st_dev == self.device
+            && stat.st_ino == self.inode
+        {
+            let _ = rustix::fs::unlinkat(
+                &self.parent,
+                self.name.as_c_str(),
+                rustix::fs::AtFlags::REMOVEDIR,
+            );
         }
     }
 }
@@ -266,24 +253,13 @@ impl SocketPath {
         })
     }
 
-    fn metadata(&self) -> io::Result<libc::stat> {
-        // SAFETY: both pointers are valid for the duration of fstatat, and the directory
-        // descriptor stays open. AT_SYMLINK_NOFOLLOW inspects the named entry itself.
-        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let result = unsafe {
-            libc::fstatat(
-                self.directory.as_raw_fd(),
-                self.name.as_ptr(),
-                stat.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if result == -1 {
-            Err(io::Error::last_os_error())
-        } else {
-            // SAFETY: successful fstatat initialized the complete stat structure.
-            Ok(unsafe { stat.assume_init() })
-        }
+    fn metadata(&self) -> io::Result<rustix::fs::Stat> {
+        rustix::fs::statat(
+            &self.directory,
+            self.name.as_c_str(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(Into::into)
     }
 
     fn unlink_if(&self, device: u64, inode: u64) {
@@ -291,12 +267,12 @@ impl SocketPath {
             .metadata()
             .is_ok_and(|stat| stat.st_dev == device && stat.st_ino == inode)
         {
-            // SAFETY: the descriptor and NUL-terminated name are valid. Only the entry whose
-            // identity we recorded is removed; same-uid malicious replacement is outside the
-            // trusted-directory boundary, as with all controls available to that uid.
-            unsafe {
-                libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0);
-            }
+            // Same-uid replacement is outside the trusted-directory boundary.
+            let _ = rustix::fs::unlinkat(
+                &self.directory,
+                self.name.as_c_str(),
+                rustix::fs::AtFlags::empty(),
+            );
         }
     }
 }

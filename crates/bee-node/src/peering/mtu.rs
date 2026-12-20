@@ -145,7 +145,7 @@ impl Node {
         let sent = self.send_udp_frame(endpoint.socket, Some(key.peer), endpoint.address, payload);
         #[cfg(target_os = "linux")]
         if let Err(Error::Io(e)) = &sent {
-            let failed = (e.raw_os_error() == Some(libc::EMSGSIZE)).then_some((key, bytes.len()));
+            let failed = crate::native_io::is_message_too_large(e).then_some((key, bytes.len()));
             self.drain_udp_errors(endpoint.socket, now, failed);
         }
         #[cfg(not(target_os = "linux"))]

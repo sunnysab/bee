@@ -270,19 +270,8 @@ mod hex_bytes_vec {
     use super::*;
 
     fn decode(text: &str) -> std::result::Result<Vec<u8>, String> {
-        if !text.len().is_multiple_of(2)
-            || !text
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err("invalid lowercase hexadecimal".to_owned());
-        }
-        (0..text.len())
-            .step_by(2)
-            .map(|index| {
-                u8::from_str_radix(&text[index..index + 2], 16).map_err(|error| error.to_string())
-            })
-            .collect()
+        bee_core::encoding::decode_vec(text.as_bytes())
+            .ok_or_else(|| "invalid lowercase hexadecimal".to_owned())
     }
 
     pub fn serialize<S: serde::Serializer>(

@@ -92,8 +92,7 @@ pub(crate) fn check_state(path: &Path, initialize: bool) -> Result<()> {
         }
         Err(error) => return Err(error.into()),
     };
-    // SAFETY: geteuid only reads this process's effective uid.
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || metadata.uid() != uid

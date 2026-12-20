@@ -7,9 +7,8 @@ use std::{
 };
 fn check(file: &File) -> Result<()> {
     let metadata = file.metadata()?;
-    // SAFETY: geteuid returns this process's uid and has no pointer arguments.
     if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.permissions().mode() & 0o077 != 0
     {
         return Err(Error::Rpc(bee_core::RpcFailure::UnsafeIdentityFile));

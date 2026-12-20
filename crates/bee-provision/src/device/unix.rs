@@ -43,9 +43,8 @@ pub fn protected(path: &Path, max: usize, failure: RpcFailure) -> Result<Vec<u8>
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
-    // SAFETY: geteuid 只读取本进程的有效用户 ID。
     let owner = metadata.uid();
-    let allowed = owner == 0 || owner == unsafe { libc::geteuid() };
+    let allowed = owner == 0 || owner == rustix::process::geteuid().as_raw();
     if !metadata.is_file()
         || !allowed
         || metadata.permissions().mode() & 0o777 != 0o600
@@ -70,9 +69,8 @@ pub fn ticket_file(path: &Path) -> Result<Ticket> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
-    // SAFETY: geteuid 只读取本进程的有效用户 ID。
     if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.permissions().mode() & 0o777 != 0o600
         || metadata.len() != TICKET_LEN as u64
     {
@@ -160,10 +158,9 @@ pub fn checked_directory(path: &Path) -> Result<PathBuf> {
     }
     let metadata =
         fs::symlink_metadata(path).map_err(|_| Error::Rpc(RpcFailure::UnsafeStateDirectory))?;
-    // SAFETY: geteuid 只读取本进程的有效用户 ID。
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.permissions().mode() & 0o777 != 0o700
     {
         return Err(Error::Rpc(RpcFailure::UnsafeStateDirectory));
@@ -201,10 +198,9 @@ pub fn checked_config_output(path: &Path) -> Result<()> {
         .ok_or(Error::Rpc(RpcFailure::BadConfigOutputPath))?;
     let metadata = fs::symlink_metadata(parent)
         .map_err(|_| Error::Rpc(RpcFailure::UnsafeConfigOutputDirectory))?;
-    // SAFETY: geteuid 只读取本进程的有效用户 ID。
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.permissions().mode() & 0o077 != 0
     {
         return Err(Error::Rpc(RpcFailure::UnsafeConfigOutputDirectory));

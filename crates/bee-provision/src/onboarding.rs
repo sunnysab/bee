@@ -487,10 +487,9 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
     let state = directory.join("state");
     match fs::symlink_metadata(&state) {
         Ok(metadata) => {
-            // SAFETY: geteuid 只读取本进程的有效用户 ID。
             if !metadata.is_dir()
                 || metadata.file_type().is_symlink()
-                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.uid() != rustix::process::geteuid().as_raw()
                 || metadata.permissions().mode() & 0o077 != 0
             {
                 return Err(Error::Rpc(RpcFailure::UnsafeStateDirectory));

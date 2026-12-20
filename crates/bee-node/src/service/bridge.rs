@@ -1041,7 +1041,8 @@ impl Bridge {
                 break;
             };
             self.stats.reads += 1;
-            if let Ok(view) = bee_core::packet::PacketView::parse(&packet) {
+            let parsed = bee_core::packet::PacketView::parse(&packet);
+            if let Ok(view) = &parsed {
                 let destination = view.destination();
                 if destination.is_multicast()
                     || destination == IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
@@ -1052,7 +1053,7 @@ impl Bridge {
                     } else if node.multicast_enabled()
                         && local.contains(&view.source())
                         && packet[if destination.is_ipv4() { 8 } else { 7 }] > 0
-                        && ip_flow(&packet).is_ok_and(|flow| {
+                        && flow::from_view(*view).is_ok_and(|flow| {
                             flow.protocol == 17
                                 && Some(flow.destination_port) == self.multicast_port
                         })
@@ -1068,7 +1069,7 @@ impl Bridge {
                     continue;
                 }
             }
-            let flow = match ip_flow(&packet) {
+            let flow = match parsed.and_then(flow::from_view) {
                 Ok(flow) => flow,
                 Err(_) => {
                     if bee_core::multicast::membership_candidate(&packet).is_some() {
@@ -1276,7 +1277,7 @@ impl Bridge {
                 view.source() == key.source
                     && view.destination() == key.group
                     && packet[if key.group.is_ipv4() { 8 } else { 7 }] > 0
-                    && ip_flow(&packet).is_ok_and(|flow| {
+                    && flow::from_view(view).is_ok_and(|flow| {
                         flow.protocol == 17
                             && key.protocol == 17
                             && Some(flow.destination_port) == self.multicast_port

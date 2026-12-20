@@ -31,21 +31,12 @@ fn invalid() -> io::Error {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bee_core::encoding::hex(bytes)
 }
 
 fn unhex(text: &str) -> Result<Vec<u8>> {
-    if !text.len().is_multiple_of(2)
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "BAD_PUBLIC_HEX").into());
-    }
-    Ok((0..text.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&text[index..index + 2], 16))
-        .collect::<std::result::Result<Vec<_>, _>>()?)
+    bee_core::encoding::decode_vec(text.as_bytes())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "BAD_PUBLIC_HEX").into())
 }
 
 fn fresh(path: &Path) -> Result<()> {
@@ -365,8 +356,7 @@ impl Drop for Temporary {
 
 #[test]
 fn prepare_recovery_fixture() -> Result<()> {
-    // SAFETY: geteuid returns the effective uid and has no pointer arguments.
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     if let Some(destination) = std::env::var_os("MESH_RECOVERY_FIXTURE") {
         let path = PathBuf::from(destination);
         drill_destination(&path, uid)?;

@@ -22,10 +22,7 @@ fn grant_cli_signs_expected_grant() {
     let issuer_path = dir.join("issuer");
     let issuer = bee_local_config::identity::create(&issuer_path).unwrap();
     let subject = Identity::generate().unwrap().public();
-    let public = subject
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let public = bee_core::encoding::hex(&subject);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

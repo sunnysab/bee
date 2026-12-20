@@ -54,7 +54,9 @@ struct Outbound {
 pub struct Framed<S> {
     io: S,
     input: Vec<u8>,
+    input_start: usize,
     output: VecDeque<Outbound>,
+    output_bytes: usize,
     clock: u64,
     activity: u64,
     partial: Option<u64>,
@@ -112,7 +114,9 @@ impl<S: StreamIo> Framed<S> {
         Self {
             io,
             input: Vec::with_capacity(MAX_FRAME + 2),
+            input_start: 0,
             output: VecDeque::new(),
+            output_bytes: 0,
             clock: now,
             activity: now,
             partial: None,
@@ -151,7 +155,12 @@ impl<S: StreamIo> Framed<S> {
     #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn discard_local_publications(&mut self, current: Option<u64>) {
         self.output.retain(|frame| {
-            frame.offset > 0 || frame.publication.is_none() || frame.publication == current
+            let keep =
+                frame.offset > 0 || frame.publication.is_none() || frame.publication == current;
+            if !keep {
+                self.output_bytes -= frame.bytes.len();
+            }
+            keep
         });
     }
     fn enqueue_tagged(
@@ -165,19 +174,14 @@ impl<S: StreamIo> Framed<S> {
             return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
         }
         if self.output.len() >= MAX_QUEUE
-            || self
-                .output
-                .iter()
-                .map(|frame| frame.bytes.len())
-                .sum::<usize>()
-                .saturating_add(frame.len() + 2)
-                > MAX_QUEUE_BYTES
+            || self.output_bytes.saturating_add(frame.len() + 2) > MAX_QUEUE_BYTES
         {
             return Err(error(io::ErrorKind::WouldBlock, "STREAM_BACKPRESSURE"));
         }
         let mut out = Vec::with_capacity(frame.len() + 2);
         out.extend((frame.len() as u16).to_be_bytes());
         out.extend(frame);
+        self.output_bytes += out.len();
         self.output.push_back(Outbound {
             bytes: out,
             offset: 0,
@@ -238,6 +242,12 @@ impl<S: StreamIo> Framed<S> {
         {
             return Err(error(io::ErrorKind::Other, "STREAM_MEMBER_FRAME_STATE"));
         }
+        self.output_bytes -= self
+            .output
+            .iter()
+            .skip(start)
+            .map(|frame| frame.bytes.len())
+            .sum::<usize>();
         self.output.truncate(start);
         Ok(())
     }
@@ -280,11 +290,12 @@ impl<S: StreamIo> Framed<S> {
         if self.terminal.is_some() {
             return true;
         }
-        self.input.get(..2).is_some_and(|prefix| {
+        let input = &self.input[self.input_start..];
+        input.get(..2).is_some_and(|prefix| {
             let len = u16::from_be_bytes([prefix[0], prefix[1]]) as usize;
             !viable_prefix(len)
-                || oversized_without_control_header(self.guest, len, &self.input)
-                || self.input.len() >= len + 2
+                || oversized_without_control_header(self.guest, len, input)
+                || input.len() >= len + 2
         })
     }
 
@@ -372,6 +383,7 @@ impl<S: StreamIo> Framed<S> {
             };
             // First-byte commit: a partial length prefix already belongs to the stream.
             if frame.offset == 0 && frame.publication.is_some() && frame.publication != current {
+                self.output_bytes -= frame.bytes.len();
                 self.output.pop_front();
                 continue;
             }
@@ -390,6 +402,7 @@ impl<S: StreamIo> Framed<S> {
                         if let Some((packet, true)) = &frame.member {
                             member(packet, true)?;
                         }
+                        self.output_bytes -= frame.bytes.len();
                         self.output.pop_front();
                         self.sent_frames += 1;
                     }
@@ -405,28 +418,27 @@ impl<S: StreamIo> Framed<S> {
         }
         let mut frames = Vec::new();
         for _ in 0..16 {
-            while self.input.len() >= 2 {
-                let len = u16::from_be_bytes([self.input[0], self.input[1]]) as usize;
-                if !viable_prefix(len)
-                    || oversized_without_control_header(self.guest, len, &self.input)
-                {
+            while self.input.len() - self.input_start >= 2 {
+                let input = &self.input[self.input_start..];
+                let len = u16::from_be_bytes([input[0], input[1]]) as usize;
+                if !viable_prefix(len) || oversized_without_control_header(self.guest, len, input) {
                     return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
                 }
-                if len > MAX_FRAME && self.input.len() < 6 {
+                if len > MAX_FRAME && input.len() < 6 {
                     break;
                 }
-                if self.input.len() < len + 2 {
+                if input.len() < len + 2 {
                     break;
                 }
                 self.check_carrier()?;
-                let frame = self.input[2..2 + len].to_vec();
+                let frame = self.input[self.input_start + 2..self.input_start + 2 + len].to_vec();
                 if !fits(self.guest, &frame) {
                     return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
                 }
                 frames.push(frame);
-                self.input.drain(..2 + len);
+                self.input_start += 2 + len;
                 self.received_frames += 1;
-                self.partial = if self.input.is_empty() {
+                self.partial = if self.input_start == self.input.len() {
                     None
                 } else {
                     Some(now)
@@ -435,9 +447,21 @@ impl<S: StreamIo> Framed<S> {
                     return Ok(frames);
                 }
             }
-            let mut buffer = [0u8; MAX_FRAME + 2];
-            let room = (MAX_CONTROL_FRAME + 2 - self.input.len()).min(buffer.len());
-            match self.io.read(&mut buffer[..room]) {
+            // Compact only before the next read, not once per decoded frame.
+            if self.input_start != 0 {
+                self.input.copy_within(self.input_start.., 0);
+                self.input.truncate(self.input.len() - self.input_start);
+                self.input_start = 0;
+            }
+            let len = self.input.len();
+            let room = (MAX_CONTROL_FRAME + 2 - len).min(MAX_FRAME + 2);
+            // Read directly into initialized spare space, keeping growth bounded to the frame limit.
+            self.input.reserve_exact(room);
+            self.input.resize(len + room, 0);
+            let read = self.io.read(&mut self.input[len..]);
+            self.input
+                .truncate(len + read.as_ref().copied().unwrap_or(0));
+            match read {
                 Ok(0) => {
                     let error = error(io::ErrorKind::UnexpectedEof, "STREAM_EOF");
                     if frames.is_empty() {
@@ -446,13 +470,10 @@ impl<S: StreamIo> Framed<S> {
                     self.terminal = Some(error);
                     return Ok(frames);
                 }
-                Ok(n) => {
-                    if self.input.is_empty() {
+                Ok(_) => {
+                    if len == 0 {
                         self.partial = Some(now);
                     }
-                    // Avoid geometric Vec growth beyond the largest single inbound frame.
-                    self.input.reserve_exact(n);
-                    self.input.extend_from_slice(&buffer[..n]);
                     self.activity = now;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -925,7 +946,9 @@ mod tests {
             .poll_tracked_publication(0, Some(1), |_, _, _| unreachable!())
             .unwrap();
         assert_eq!(stream.queued_frames(), 4);
+        assert_eq!(stream.output_bytes, 120);
         stream.discard_local_publications(Some(2));
+        assert_eq!(stream.output_bytes, 90);
         assert_eq!(
             stream.queued_frames(),
             3,
@@ -942,6 +965,7 @@ mod tests {
             .unwrap();
         assert_eq!(accounted, 30);
         assert_eq!(stream.sent_frames, 2);
+        assert_eq!(stream.output_bytes, 0);
         let mut receiver = mock(stream.io.writes.clone(), MAX_FRAME + 2);
         assert_eq!(
             receiver.poll(1).unwrap(),
@@ -961,13 +985,16 @@ mod tests {
                 .poll_tracked_publication(0, Some(1), |_, _, _| unreachable!())
                 .unwrap();
             assert_eq!(stream.io.writes.len(), committed);
+            assert_eq!(stream.output_bytes, 90);
             stream.discard_local_publications(None);
             assert_eq!(stream.queued_frames(), 2);
+            assert_eq!(stream.output_bytes, 60);
             stream.io.write_limit = None;
             stream
                 .poll_tracked_publication(1, None, |_, _, _| unreachable!())
                 .unwrap();
             assert_eq!(stream.queued_frames(), 0);
+            assert_eq!(stream.output_bytes, 0);
             let mut receiver = mock(stream.io.writes.clone(), MAX_FRAME + 2);
             assert_eq!(
                 receiver.poll(1).unwrap(),
@@ -1051,6 +1078,18 @@ mod tests {
         assert_eq!(stream.queued_path(path), (0, 0));
         assert_eq!(&stream.io.writes[..2], &44u16.to_be_bytes());
         assert_eq!(&stream.io.writes[2..46], frame.as_slice());
+        // 四轮只写出 64 字节；第二帧虽然只剩 12 字节，仍占用完整的 30 字节。
+        assert_eq!(stream.output_bytes, 30);
+        stream.poll(4).unwrap();
+        assert_eq!(&stream.io.writes[46..48], &28u16.to_be_bytes());
+        assert_eq!(&stream.io.writes[48..], &[0x22; 28]);
+        assert_eq!(stream.output_bytes, 0);
+        stream.enqueue_path(path, &frame).unwrap();
+        stream.enqueue_path(path, &frame).unwrap();
+        stream.discard_member_tail(1).unwrap();
+        assert_eq!(stream.output_bytes, 46);
+        stream.discard_member_tail(1).unwrap();
+        assert_eq!(stream.output_bytes, 0);
     }
 
     #[test]
@@ -1079,6 +1118,7 @@ mod tests {
             assert!(bytes > 0 && bytes < MAX_FRAME + 2);
             assert_eq!(complete, 0);
             assert_eq!(stream.queued_path(path), (1, MAX_FRAME + 2 - bytes));
+            assert_eq!(stream.output_bytes, MAX_FRAME + 2);
             let before = bytes;
             stream.io.blocked = true;
             assert!(
@@ -1140,6 +1180,17 @@ mod tests {
             }
             assert_eq!(out, [frame.clone(), frame.clone()]);
         }
+        let short_frame = vec![0x22; 28];
+        let mut wire = Vec::new();
+        for _ in 0..40 {
+            wire.extend(28u16.to_be_bytes());
+            wire.extend(&short_frame);
+        }
+        let mut stream = mock(wire, MAX_FRAME + 2);
+        assert_eq!(stream.poll(0).unwrap(), vec![short_frame.clone(); 32]);
+        assert!(stream.buffered());
+        assert_eq!(stream.poll(1).unwrap(), vec![short_frame; 8]);
+        assert!(!stream.buffered());
     }
     #[test]
     fn malformed_lengths_half_open_eof_clock_rollback_and_bounded_backpressure() {
@@ -1254,8 +1305,20 @@ mod tests {
             frames.enqueue(&control).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        assert_eq!(frames.output_bytes, queued);
         assert!(frames.retained_bytes() >= queued);
         assert!(frames.retained_bytes() <= MAX_QUEUE_BYTES + frames.input.capacity());
+        frames.io.write_limit = Some(1);
+        frames.poll(0).unwrap();
+        assert_eq!(frames.output_bytes, queued);
+        assert_eq!(
+            frames.enqueue(&control).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        frames.io.write_limit = None;
+        frames.poll(1).unwrap();
+        assert!(frames.output_bytes < queued);
+        frames.enqueue(&control).unwrap();
     }
     #[cfg(target_os = "linux")]
     #[test]
@@ -1265,6 +1328,7 @@ mod tests {
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
             let permit = node.native_io.native.as_ref().unwrap().clone();
             let mut frames = mock(Vec::new(), 1474);
+            frames.output_bytes = 30;
             frames.output.push_back(Outbound {
                 bytes: vec![0; 30],
                 offset: 0,

@@ -821,10 +821,7 @@ mod tests {
             .find(|line| line.starts_with(&format!("{name} ")))
             .unwrap();
         let hex = line.split_whitespace().nth(2).unwrap();
-        let bytes = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect::<Vec<_>>();
+        let bytes = crate::encoding::decode_mixed_vec(hex.as_bytes()).unwrap();
         Record::decode(&bytes).unwrap()
     }
     fn lab() -> (Identity, Identity, Members, Policy, State, Id) {

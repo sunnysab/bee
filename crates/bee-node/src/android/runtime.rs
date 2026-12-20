@@ -10,8 +10,8 @@ use bee_core::{
     EpochId, Error, NetworkId, NodeId, PathId, Result, identity::Trust, membership::Members,
     policy::DirectPolicy,
 };
+use bee_io::FrameDevice;
 use bee_local_config::journal::Journal;
-use bee_platform as platform;
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::fd::{AsRawFd, OwnedFd},
@@ -131,25 +131,28 @@ pub(crate) fn set_tun(fd: OwnedFd) -> Result<()> {
     {
         return Err(Error::Invalid("RUNTIME_NOT_RUNNING"));
     }
-    // Android TUN is a character device; datagram sockets are supported for host tests.
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: fd is owned and stat points to writable storage for one stat structure.
-    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: successful fstat initialized the entire structure.
-    let kind = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT;
-    if kind != libc::S_IFCHR && kind != libc::S_IFSOCK {
+    // Android TUN 是字符设备，宿主测试还使用数据报套接字。
+    let stat = rustix::fs::fstat(&fd).map_err(std::io::Error::from)?;
+    let kind = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+    if !matches!(
+        kind,
+        rustix::fs::FileType::CharacterDevice | rustix::fs::FileType::Socket
+    ) {
         return Err(bee_core::DecodeError::InvalidValue {
             field: "device descriptor",
             reason: "not a character device or socket",
         }
         .into());
     }
-    let device = platform::Attached::adopt(platform::DeviceSpec {
-        fd,
-        name: "bee0".into(),
-        vnet: false,
+    let device = FrameDevice::adopt(fd).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidInput {
+            Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "device descriptor",
+                reason: "must be nonblocking",
+            })
+        } else {
+            Error::Io(error)
+        }
     })?;
     *running
         .tun
@@ -439,7 +442,7 @@ const PATH_WAIT_MS: u64 = 5_000;
 
 /// 队列随 TUN 一起替换，旧设备的包不能进入新一代隧道。
 struct Tun {
-    device: platform::Attached,
+    device: FrameDevice,
     pending: Vec<PendingPacket>,
 }
 
@@ -476,7 +479,7 @@ impl PendingPacket {
 }
 
 impl Tun {
-    fn new(device: platform::Attached) -> Self {
+    fn new(device: FrameDevice) -> Self {
         Self {
             device,
             pending: Vec::new(),
@@ -537,7 +540,7 @@ fn transfer_tun(
             break;
         };
         if let Err(error) = tun.device.write_frame(&received.packet) {
-            node.record_drop(error);
+            node.record_drop(error.into());
         }
     }
     Ok(())
@@ -739,14 +742,7 @@ mod tests {
             socket.set_nonblocking(true).unwrap();
         }
         let mut devices = [tun_a, tun_b]
-            .map(|tun| {
-                platform::Attached::adopt(platform::DeviceSpec {
-                    fd: tun.into(),
-                    name: "bee0".into(),
-                    vnet: false,
-                })
-                .unwrap()
-            })
+            .map(|tun| FrameDevice::adopt(tun.into()).unwrap())
             .map(Tun::new);
         let mut paths = [MemberPaths::default(), MemberPaths::default()];
         let mut buffer = [0; 65536];
@@ -910,12 +906,7 @@ mod tests {
         // SAFETY: pipe2 returned two new descriptors, each transferred exactly once.
         let _reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
         let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
-        let device = platform::Attached::adopt(platform::DeviceSpec {
-            fd: writer,
-            name: "bee0".into(),
-            vnet: false,
-        })
-        .unwrap();
+        let device = FrameDevice::adopt(writer).unwrap();
         let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
         let mut paths = MemberPaths::default();
         assert!(matches!(

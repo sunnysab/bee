@@ -17,12 +17,12 @@ use std::{
 
 /// 64 个十六进制字符的节点标识，与真实身份同宽。
 fn node(byte: u8) -> String {
-    format!("{byte:02x}").repeat(32)
+    bee_core::encoding::hex(&[byte; 32])
 }
 
 /// 32 个十六进制字符的路径标识，与真实路径同宽。
 fn path_id(byte: u8) -> String {
-    format!("{byte:02x}").repeat(16)
+    bee_core::encoding::hex(&[byte; 16])
 }
 
 fn short_node(byte: u8) -> String {

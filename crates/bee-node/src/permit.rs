@@ -19,7 +19,7 @@ use bee_core::policy::TransportPolicy;
 use bee_core::{Error, NetworkId, NodeId, Result};
 use serde::Deserialize;
 use std::collections::BTreeSet;
-#[cfg(any(test, feature = "isolated-kernel-fixture"))]
+#[cfg(feature = "isolated-kernel-fixture")]
 use std::ffi::CStr;
 #[cfg(test)]
 use std::ffi::CString;
@@ -53,18 +53,7 @@ fn require(ok: bool, code: &'static str) -> Result<()> {
     }
 }
 fn hex<const N: usize>(value: &str) -> Result<[u8; N]> {
-    require(
-        value.len() == N * 2
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "NATIVE_HEX",
-    )?;
-    let mut out = [0; N];
-    for (i, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let digit = |b| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
-        out[i] = digit(pair[0]) * 16 + digit(pair[1]);
-    }
+    let out = bee_core::encoding::decode(value).ok_or(Error::Invalid("NATIVE_HEX"))?;
     require(out != [0; N], "NATIVE_ZERO_ID")?;
     Ok(out)
 }
@@ -415,8 +404,7 @@ fn read_protected(path: &Path) -> Result<Vec<u8>> {
     let metadata = file
         .metadata()
         .map_err(|_| Error::Invalid("NATIVE_FILE_METADATA"))?;
-    // SAFETY: geteuid has no pointer arguments and does not modify process state.
-    let euid = unsafe { libc::geteuid() };
+    let euid = rustix::process::geteuid().as_raw();
     check_file_metadata(&metadata, euid)?;
     let mut bytes = Vec::new();
     file.take((MAX_JSON + 1) as u64)
@@ -490,61 +478,31 @@ fn kernel_reference(interface: &Interface) -> Result<Kernel> {
                 .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
         "NATIVE_OS_NAME",
     )?;
-    let name =
-        CString::new(interface.name.as_str()).map_err(|_| Error::Invalid("NATIVE_OS_NAME"))?;
-    // SAFETY: name is NUL-terminated and remains alive for the call.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    // getifaddrs 与生产侧的 ioctl/proc 独立。地址按标签匹配，不能只按
+    // ifindex 收集，否则会把 probe0:alias 之类的地址计入 probe0。
+    use nix::net::if_::{InterfaceFlags, if_nametoindex};
+    let index =
+        if_nametoindex(interface.name.as_str()).map_err(|_| Error::Invalid("NATIVE_OS_INDEX"))?;
     require(index != 0 && index == interface.index, "NATIVE_OS_INDEX")?;
-    let mut head = std::ptr::null_mut();
-    // SAFETY: head is writable; on success the list is owned until freeifaddrs below.
-    require(
-        unsafe { libc::getifaddrs(&mut head) } == 0,
-        "NATIVE_OS_ADDRESSES",
-    )?;
-    struct Addresses(*mut libc::ifaddrs);
-    impl Drop for Addresses {
-        fn drop(&mut self) {
-            // SAFETY: this is the original successful getifaddrs allocation, freed once.
-            unsafe { libc::freeifaddrs(self.0) };
-        }
-    }
-    let _allocation = Addresses(head);
-    let mut cursor = head;
     let mut addresses = BTreeSet::new();
-    let mut physical_flags = true;
-    #[cfg(feature = "isolated-kernel-fixture")]
-    let mut loopback = false;
-    while !cursor.is_null() {
-        // SAFETY: all nodes, names and sockaddr pointers belong to the live getifaddrs list;
-        // family is checked before casting and no pointer escapes this loop.
-        unsafe {
-            let entry = &*cursor;
-            if !entry.ifa_name.is_null() && CStr::from_ptr(entry.ifa_name) == name.as_c_str() {
-                physical_flags &=
-                    entry.ifa_flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as u32 == 0;
-                #[cfg(feature = "isolated-kernel-fixture")]
-                {
-                    loopback |= entry.ifa_flags & libc::IFF_LOOPBACK as u32 != 0;
-                }
-                if !entry.ifa_addr.is_null() {
-                    match i32::from((*entry.ifa_addr).sa_family) {
-                        libc::AF_INET => {
-                            let addr = &*entry.ifa_addr.cast::<libc::sockaddr_in>();
-                            addresses.insert(IpAddr::V4(Ipv4Addr::from(
-                                addr.sin_addr.s_addr.to_ne_bytes(),
-                            )));
-                        }
-                        libc::AF_INET6 => {
-                            let addr = &*entry.ifa_addr.cast::<libc::sockaddr_in6>();
-                            addresses.insert(IpAddr::V6(Ipv6Addr::from(addr.sin6_addr.s6_addr)));
-                        }
-                        _ => {}
-                    }
-                }
+    let mut flags = InterfaceFlags::empty();
+    for entry in nix::ifaddrs::getifaddrs().map_err(|_| Error::Invalid("NATIVE_OS_ADDRESSES"))? {
+        if entry.interface_name != interface.name {
+            continue;
+        }
+        flags |= entry.flags;
+        if let Some(address) = entry.address {
+            if let Some(v4) = address.as_sockaddr_in() {
+                addresses.insert(IpAddr::V4(v4.ip()));
+            } else if let Some(v6) = address.as_sockaddr_in6() {
+                addresses.insert(IpAddr::V6(v6.ip()));
             }
-            cursor = entry.ifa_next;
         }
     }
+    let physical_flags =
+        !flags.intersects(InterfaceFlags::IFF_LOOPBACK | InterfaceFlags::IFF_POINTOPOINT);
+    #[cfg(feature = "isolated-kernel-fixture")]
+    let loopback = flags.contains(InterfaceFlags::IFF_LOOPBACK);
     // Point lookup only: a kernel device symlink is required, not a JSON physical label.
     let physical = physical_flags
         && Path::new("/sys/class/net")
@@ -631,7 +589,7 @@ impl HostPermit {
     /// This grants no source, listener, device, or I/O authority.
     pub fn check_socket_namespace(&self, socket: &std::net::UdpSocket) -> Result<()> {
         self.check()?;
-        let result = discovery::check_socket_namespace(socket);
+        let result = bee_platform::udp::check_socket_namespace(socket);
         if result.is_err() {
             self.close();
         }
@@ -986,7 +944,7 @@ pub(crate) mod tests {
     }
 
     pub(super) fn encode(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        bee_core::encoding::hex(bytes)
     }
 
     /// The refusal label of one call, for the tests that still compare labels.

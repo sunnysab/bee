@@ -27,7 +27,7 @@ use std::{
 };
 
 use bee_core::membership::TICKET_LEN;
-use std::{fmt::Write as _, io::Read};
+use std::io::Read;
 #[cfg(unix)]
 use std::{
     fs::{self, OpenOptions},
@@ -378,9 +378,8 @@ impl TicketStore {
 
 fn ticket_name(trust: &PeeringTrust) -> String {
     let mut name = format!("peering-{}-", u8::from(trust.prefers_initiation()));
-    for byte in trust.context().bytes().into_iter().chain(trust.authority()) {
-        write!(name, "{byte:02x}").expect("String writes cannot fail");
-    }
+    bee_core::encoding::push_hex(&mut name, &trust.context().bytes());
+    bee_core::encoding::push_hex(&mut name, &trust.authority());
     name
 }
 

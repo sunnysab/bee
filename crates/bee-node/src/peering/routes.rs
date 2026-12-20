@@ -248,7 +248,7 @@ impl Node {
             .ok_or(Error::Rpc(RpcFailure::PeeringTransitDenied))?;
         let mut last = Error::Rpc(RpcFailure::PeeringTransitDenied);
         for (index, transit) in link.transit_grants.iter().enumerate() {
-            if forwarding && link.transit_withdrawals.contains_key(&index) {
+            if forwarding && link.governance.transit_withdrawals.contains_key(&index) {
                 continue;
             }
             // 批准和签名绑定整对 CIDR，实际包地址由 authorize 单独核对。

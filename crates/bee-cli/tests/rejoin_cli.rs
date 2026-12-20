@@ -78,11 +78,7 @@ fn request_subject(line: &str) -> [u8; 32] {
     let hex = line.strip_suffix('\n').expect("newline-terminated request");
     assert_eq!(hex.len(), 2 * REQUEST_LEN);
     assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
-    let request: Vec<_> = pairs
-        .iter()
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect();
+    let request = bee_core::encoding::decode_mixed_vec(hex.as_bytes()).unwrap();
     let fields = request.strip_prefix(b"RJNQ").expect("RJNQ request");
     let (version, fields) = fields.split_first_chunk::<2>().unwrap();
     assert_eq!(u16::from_be_bytes(*version), 1);

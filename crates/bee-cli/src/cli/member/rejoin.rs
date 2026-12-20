@@ -5,7 +5,7 @@ use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 use bee_node::management_rpc::hex;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::os::fd::RawFd;
+use std::os::fd::AsFd;
 use std::{path::PathBuf, process::ExitCode, time::Instant};
 
 #[derive(clap::Subcommand)]
@@ -33,21 +33,9 @@ fn unhex(bytes: &[u8], max: usize) -> Result<Vec<u8>> {
     if bytes.len() > max * 2 || !bytes.len().is_multiple_of(2) {
         return Err(bad());
     }
-    bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| {
-            let digit = |c: u8| match c {
-                b'0'..=b'9' => Ok(c - b'0'),
-                b'a'..=b'f' => Ok(c - b'a' + 10),
-                _ => Err(bad()),
-            };
-            Ok(digit(b[0])? * 16 + digit(b[1])?)
-        })
-        .collect()
+    bee_core::encoding::decode_vec(bytes).ok_or_else(bad)
 }
-fn write_until(fd: RawFd, bytes: &[u8], deadline: Instant) -> Result<()> {
+fn write_until(fd: impl AsFd, bytes: &[u8], deadline: Instant) -> Result<()> {
     bee_platform::stdio::write_until(fd, bytes, deadline).map_err(stdio_error)
 }
 
@@ -67,14 +55,15 @@ impl Options {
             text.into_bytes()
         };
         line.push(b'\n');
-        write_until(1, &line, deadline)
+        write_until(std::io::stdout(), &line, deadline)
     }
 }
 
 /// 严格读取一行有界的十六进制证明。
 fn receive(deadline: Instant) -> Result<Vec<u8>> {
-    let bytes = bee_platform::stdio::read_until_line(0, MAX_BUNDLE * 2 + 1, deadline)
-        .map_err(stdio_error)?;
+    let bytes =
+        bee_platform::stdio::read_until_line(std::io::stdin(), MAX_BUNDLE * 2 + 1, deadline)
+            .map_err(stdio_error)?;
     unhex(&bytes, MAX_BUNDLE)
 }
 
@@ -89,7 +78,7 @@ impl Command {
                 if uncertain {
                     line.push_str("身份文件可能已发布。请核对原目录，不要重新初始化。\n");
                 }
-                let _ = write_until(2, line.as_bytes(), deadline);
+                let _ = write_until(std::io::stderr(), line.as_bytes(), deadline);
                 if !uncertain && let Some(key) = crate::cli::diagnostic::hint_key(&error) {
                     crate::cli::diagnostic::print_hint(key);
                 }
@@ -123,11 +112,7 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io::Write,
-        os::fd::{AsRawFd, FromRawFd},
-        time::Duration,
-    };
+    use std::{io::Write, os::fd::FromRawFd, time::Duration};
 
     #[test]
     fn production_session_limit_is_sixty_seconds() {
@@ -161,7 +146,7 @@ mod tests {
             }
         }
         let started = Instant::now();
-        let result = write_until(writer.as_raw_fd(), b"public request\n", started + wait);
+        let result = write_until(&writer, b"public request\n", started + wait);
         assert!(matches!(
             result,
             Err(Error::Rpc(RpcFailure::RejoinSessionExpired))

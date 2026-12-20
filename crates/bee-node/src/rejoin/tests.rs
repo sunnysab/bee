@@ -434,8 +434,7 @@ fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
         let metadata = std::fs::symlink_metadata(&path).unwrap();
         assert!(metadata.is_file());
         assert_eq!(metadata.nlink(), 1);
-        // SAFETY: geteuid has no arguments and only reads the effective uid.
-        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());
         assert_eq!(metadata.mode() & 0o7777, 0o600);
         entries.insert(
             relative,

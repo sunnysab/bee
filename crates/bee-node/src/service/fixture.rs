@@ -191,9 +191,7 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
     fs::File::open(directory)?.sync_all()?;
     Ok(())
 }
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+use bee_core::encoding::hex;
 #[cfg(test)]
 mod tests {
     use super::*;

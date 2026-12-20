@@ -32,17 +32,9 @@ pub struct JoinedMember {
     config_path: String,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use bee_core::encoding::hex;
 fn public_key(text: &str) -> Result<[u8; 32], String> {
-    if text.len() != 64 || !text.is_ascii() {
-        return Err("BAD_PUBLIC_KEY".into());
-    }
-    let mut key = [0; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).map_err(|_| "BAD_PUBLIC_KEY")?;
-    }
+    let key = bee_core::encoding::decode_mixed_radix(text).ok_or("BAD_PUBLIC_KEY")?;
     if key == [0; 32] {
         return Err("BAD_PUBLIC_KEY".into());
     }

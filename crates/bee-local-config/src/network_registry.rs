@@ -153,12 +153,7 @@ impl std::str::FromStr for Instance {
 
 impl Instance {
     pub fn for_network(network: bee_core::NetworkId) -> Self {
-        use std::fmt::Write;
-        let mut name = String::with_capacity(network.len() * 2);
-        for byte in network {
-            write!(name, "{byte:02x}").expect("写入 String 不会失败");
-        }
-        Self(name)
+        Self(bee_core::encoding::hex(&network))
     }
 
     pub fn as_str(&self) -> &str {
@@ -294,22 +289,12 @@ fn absolute_path(value: &serde_json::Value, field: &str) -> io::Result<PathBuf> 
 }
 
 fn hex<const N: usize>(value: &str, what: &str) -> io::Result<[u8; N]> {
-    if value.len() != N * 2
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(invalid(format!(
+    bee_core::encoding::decode(value).ok_or_else(|| {
+        invalid(format!(
             "{what} must be {} lowercase hexadecimal characters",
             N * 2
-        )));
-    }
-    let mut bytes = [0; N];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
-            .map_err(|_| invalid("invalid hexadecimal"))?;
-    }
-    Ok(bytes)
+        ))
+    })
 }
 
 fn parse_raw(path: &Path, bytes: &[u8]) -> io::Result<RawNetwork> {

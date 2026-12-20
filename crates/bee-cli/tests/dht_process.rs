@@ -77,7 +77,7 @@ const COMMAND: Duration = Duration::from_secs(20);
 const PEER: Duration = Duration::from_secs(90);
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bee_core::encoding::hex(bytes)
 }
 
 /// One owned child that is always reaped, including while a panicking assertion unwinds past it.
@@ -135,20 +135,18 @@ fn reap(child: &mut Child, budget: Duration, what: &str) -> ExitStatus {
 /// EOF, even if a descendant keeps a write end open after the child exits.
 fn capture_output(child: Child, budget: Duration) -> io::Result<Output> {
     let mut child = Guarded::new(child);
-    let mut stdout = child.child().stdout.take().expect("piped stdout");
-    let mut stderr = child.child().stderr.take().expect("piped stderr");
-    let mut fds = [stdout.as_raw_fd(), stderr.as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    let mut pipes: [&mut dyn Read; 2] = [&mut stdout, &mut stderr];
+    use rustix::event::{PollFd, PollFlags, poll};
+    use std::os::fd::OwnedFd;
+    let stdout = child.child().stdout.take().expect("piped stdout");
+    let stderr = child.child().stderr.take().expect("piped stderr");
+    let pipes = [OwnedFd::from(stdout), OwnedFd::from(stderr)];
+    let mut open = [true; 2];
     let mut output = [Vec::new(), Vec::new()];
     let mut buffer = [0; 8192];
     let deadline = Instant::now() + budget;
     loop {
         if let Some(status) = child.child().try_wait()?
-            && fds.iter().all(|fd| fd.fd < 0)
+            && !open.contains(&true)
         {
             let [stdout, stderr] = output;
             return Ok(Output {
@@ -162,26 +160,33 @@ fn capture_output(child: Child, budget: Duration) -> io::Result<Output> {
             return Err(io::ErrorKind::TimedOut.into());
         }
         // Wake periodically to check child exit, even when the pipes are already closed.
-        let millis = left.as_millis().clamp(1, 10) as libc::c_int;
-        // SAFETY: `fds` is a live, writable array of pollfd entries for the two owned pipes.
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
+        let timeout = left.min(Duration::from_millis(10)).try_into().unwrap();
+        let mut fds = pipes
+            .each_ref()
+            .map(|pipe| PollFd::new(pipe, PollFlags::IN));
+        let mut active = 0;
+        for (i, &enabled) in open.iter().enumerate() {
+            if enabled {
+                fds.swap(active, i);
+                active += 1;
             }
-            return Err(error);
         }
-        for ((fd, pipe), bytes) in fds.iter_mut().zip(&mut pipes).zip(&mut output) {
-            if fd.revents == 0 {
+        match poll(&mut fds[..active], Some(&timeout)) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        // 每个已就绪的管道只读一块，让另一端和截止时间也能得到处理。
+        let mut events = fds[..active].iter();
+        for (i, enabled) in open.iter_mut().enumerate() {
+            if !*enabled || events.next().unwrap().revents().is_empty() {
                 continue;
             }
-            // Each pipe has only one reader. Read one chunk per ready pipe so that even a busy
-            // writer cannot starve the other stream or prevent us from checking the deadline.
-            match pipe.read(&mut buffer) {
-                Ok(0) => fd.fd = -1, // poll ignores this entry from now on
-                Ok(n) => bytes.extend_from_slice(&buffer[..n]),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
-                Err(error) => return Err(error),
+            match rustix::io::read(&pipes[i], &mut buffer[..]) {
+                Ok(0) => *enabled = false,
+                Ok(n) => output[i].extend_from_slice(&buffer[..n]),
+                Err(rustix::io::Errno::INTR) => (),
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -420,12 +425,10 @@ fn fixture(dir: &Path) -> Fixture {
         })
         .collect();
     let root = public["roots"][0].as_str().unwrap();
-    let authority: Vec<_> = (0..32)
-        .map(|index| u8::from_str_radix(&root[index * 2..index * 2 + 2], 16).unwrap())
-        .collect();
+    let authority = bee_core::encoding::decode_mixed::<32>(root).unwrap();
     Fixture {
         network: nodes[0].grant.claims.network,
-        authority: authority.try_into().unwrap(),
+        authority,
         nodes,
     }
 }

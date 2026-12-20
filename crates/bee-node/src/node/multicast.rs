@@ -197,7 +197,7 @@ fn session_key(node: &Node, c: &Control) -> SessionKey {
     }
 }
 fn node_name(id: &NodeId) -> String {
-    id.iter().map(|b| format!("{b:02x}")).collect()
+    bee_core::encoding::hex(id)
 }
 
 impl State {

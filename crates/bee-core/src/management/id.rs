@@ -49,10 +49,11 @@ macro_rules! identifier {
 
         impl std::fmt::Display for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                for byte in self.0 {
-                    write!(f, "{byte:02x}")?;
-                }
-                Ok(())
+                let mut encoded = [0; $size * 2];
+                f.write_str(
+                    base16ct::lower::encode_str(&self.0, &mut encoded)
+                        .expect("exact output length"),
+                )
             }
         }
 
@@ -60,17 +61,7 @@ macro_rules! identifier {
             type Err = crate::Error;
             fn from_str(value: &str) -> crate::Result<Self> {
                 let bad = IdentifierError::$bad;
-                if value.len() != 2 * $size
-                    || !value
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    return Err(bad.into());
-                }
-                let mut bytes = [0; $size];
-                for (index, byte) in bytes.iter_mut().enumerate() {
-                    *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).map_err(|_| bad)?;
-                }
+                let bytes = crate::encoding::decode(value).ok_or(bad)?;
                 ($parse)(bytes)
             }
         }

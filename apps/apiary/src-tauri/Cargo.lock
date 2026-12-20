@@ -343,6 +343,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 name = "bee-apiary-core"
 version = "0.4.1"
 dependencies = [
+ "base16ct",
  "ed25519-dalek",
  "serde",
  "serde_json",
@@ -356,6 +357,7 @@ name = "bee-core"
 version = "0.4.1"
 dependencies = [
  "aws-lc-rs",
+ "base16ct",
  "bee-dataplane",
  "bee-wire",
  "blake3",
@@ -365,6 +367,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hkdf",
  "hmac",
+ "internet-checksum",
  "libc",
  "serde",
  "sha2",
@@ -389,6 +392,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bee-io"
+version = "0.4.1"
+dependencies = [
+ "libc",
+ "netlink-sys",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
 name = "bee-local-config"
 version = "0.4.1"
 dependencies = [
@@ -396,6 +409,7 @@ dependencies = [
  "bee-wire",
  "hmac",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -412,9 +426,12 @@ dependencies = [
  "arc-swap",
  "bee-core",
  "bee-interface",
+ "bee-io",
  "bee-local-config",
+ "internet-checksum",
  "libc",
  "netlink-sys",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -432,6 +449,7 @@ dependencies = [
  "bee-platform",
  "ed25519-dalek",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -2170,6 +2188,12 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "hybrid-array",
 ]
+
+[[package]]
+name = "internet-checksum"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc6d6206008e25125b1f97fbe5d309eb7b85141cf9199d52dbd3729a1584dd16"
 
 [[package]]
 name = "ipnet"

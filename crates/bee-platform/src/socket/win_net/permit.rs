@@ -137,7 +137,7 @@ impl HostPermit {
         self
     }
 
-    pub fn check_sockets(&self, sockets: &[crate::socket::Io<std::net::UdpSocket>]) -> Result<()> {
+    pub fn check_sockets(&self, sockets: &[bee_io::Io<std::net::UdpSocket>]) -> Result<()> {
         self.check()?;
         let result = interface::check_sockets(&self.interfaces, sockets, &*self.policy);
         if result
@@ -151,7 +151,7 @@ impl HostPermit {
 
     pub fn check_socket(
         &self,
-        socket: &crate::socket::Io<std::net::UdpSocket>,
+        socket: &bee_io::Io<std::net::UdpSocket>,
     ) -> Result<interface::SnapshotLease> {
         self.check()?;
         let result = interface::check_socket(&self.interfaces, socket, &*self.policy);
@@ -223,7 +223,7 @@ impl HostPermit {
 
     pub fn tcp_matches_udp(
         &self,
-        udp: &crate::socket::Io<std::net::UdpSocket>,
+        udp: &bee_io::Io<std::net::UdpSocket>,
         interface: &interface::Interface,
         lease: &interface::SnapshotLease,
     ) -> Result<()> {
@@ -262,7 +262,7 @@ impl HostPermit {
 
     pub fn recv_udp(
         &self,
-        socket: &crate::socket::Io<std::net::UdpSocket>,
+        socket: &bee_io::Io<std::net::UdpSocket>,
         buffer: &mut [u8],
     ) -> Result<(usize, std::net::SocketAddr, interface::SnapshotLease)> {
         let lease = self.check_socket(socket)?;
@@ -271,21 +271,22 @@ impl HostPermit {
             .iter()
             .find(|(_, generation)| *generation == socket.generation())
             .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
-        let (length, remote) = socket.try_core(tokio::io::Interest::READABLE, |socket| {
-            let received = receive::recv(socket, buffer, interface.local(), interface.index())?;
-            if lease.ensure_fresh().is_err() {
-                return Err(Error::Transport(
-                    bee_core::TransportError::PolicyDatagramDenied,
-                ));
-            }
-            Ok(received)
-        })?;
+        let (length, remote) =
+            crate::socket::try_udp(socket, tokio::io::Interest::READABLE, |socket| {
+                let received = receive::recv(socket, buffer, interface.local(), interface.index())?;
+                if lease.ensure_fresh().is_err() {
+                    return Err(Error::Transport(
+                        bee_core::TransportError::PolicyDatagramDenied,
+                    ));
+                }
+                Ok(received)
+            })?;
         Ok((length, remote, lease))
     }
 
     pub fn check_udp_send(
         &self,
-        socket: &crate::socket::Io<std::net::UdpSocket>,
+        socket: &bee_io::Io<std::net::UdpSocket>,
     ) -> Result<interface::SnapshotLease> {
         let lease = self.check_socket(socket)?;
         let (interface, _) = self
@@ -305,7 +306,7 @@ impl HostPermit {
 
     pub fn check_udp_accept(
         &self,
-        socket: &crate::socket::Io<std::net::UdpSocket>,
+        socket: &bee_io::Io<std::net::UdpSocket>,
         remote: std::net::SocketAddr,
     ) -> Result<()> {
         let (interface, _) = self

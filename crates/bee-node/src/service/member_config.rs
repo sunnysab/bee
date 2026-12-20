@@ -3055,9 +3055,7 @@ mod routing_tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    fn hex(value: &[u8]) -> String {
-        value.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
+    use bee_core::encoding::hex;
 }
 
 #[cfg(test)]
@@ -3179,7 +3177,9 @@ mod tests {
                     .contains(code)
             );
         }
-        let peers: Vec<String> = (1u8..=129).map(|n| format!("{n:02x}").repeat(32)).collect();
+        let peers: Vec<String> = (1u8..=129)
+            .map(|n| bee_core::encoding::hex(&[n; 32]))
+            .collect();
         let mut oversized = rule;
         oversized["peers"] = serde_json::json!(peers);
         assert!(
@@ -3650,7 +3650,7 @@ mod tests {
         let text = |id: u8, priority: u32| {
             format!(
                 "[[packet_acl]]\nrule = '{}'\npriority = {priority}\nsrc = 'any'\ndst = '10.0.0.0/8'\nproto = 'udp'\ndst_ports = '8000-8100'\neffect = 'deny'\n",
-                format!("{id:02x}").repeat(16),
+                bee_core::encoding::hex(&[id; 16]),
             )
         };
         let parse = |text: &str| {

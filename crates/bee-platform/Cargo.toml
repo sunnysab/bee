@@ -13,15 +13,18 @@ test-harness = []
 [dependencies]
 bee-core = { path = "../bee-core" }
 bee-interface = { path = "../bee-interface" }
+bee-io = { path = "../bee-io" }
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "time"] }
 libc.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "sync"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bee-local-config = { path = "../bee-local-config" }
-netlink-sys = "0.9"
+internet-checksum.workspace = true
+netlink-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tun-rs.workspace = true

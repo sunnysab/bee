@@ -15,7 +15,7 @@ use std::{
     io::{ErrorKind, Read},
     net::IpAddr,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, OwnedFd},
         unix::fs::MetadataExt,
     },
     process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
@@ -23,14 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut result = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(result, "{byte:02x}");
-    }
-    result
-}
+use bee_core::encoding::hex;
 
 /// `IFNAMSIZ` including the NUL. A local value instead of a `libc` constant: this is a number,
 /// not a layout, and the repo already keeps ABI values like this local.
@@ -1247,24 +1240,25 @@ impl Resource {
             Ok(_) => return Err(lost(&mut state, HostError::NamespaceChanged)),
             Err(_) => return Err(lost(&mut state, HostError::TunLost)),
         }
-        // 在已打开的 netlink socket 上查询双向映射，避免 libc 为每个方向创建临时 socket。
-        let fd = self.watcher.as_raw_fd();
-        let mut request = crate::tun::request(&self.name);
-        let expected = request.ifr_name;
-        // SAFETY: watcher 存活，接口名在创建时已验证，request 是可写的 Linux ifreq。
-        if unsafe { libc::ioctl(fd, libc::SIOCGIFINDEX as _, &mut request) } != 0 {
-            return Err(lost(&mut state, HostError::TunLost));
-        }
-        // SAFETY: 成功的 SIOCGIFINDEX 已写入 ifru_ifindex。
-        if unsafe { request.ifr_ifru.ifru_ifindex } as u32 != self.index {
+        // Reuse the namespace-pinned watcher for both directions of the mapping.
+        let index = rustix::net::netdevice::name_to_index(&self.watcher, &self.name)
+            .map_err(|_| lost(&mut state, HostError::TunLost))?;
+        if index != self.index {
             return Err(lost(&mut state, HostError::TunIndex));
         }
-        request.ifr_name.fill(0);
-        // SAFETY: 同一个 ifreq 仍持有刚查询的索引，ifr_name 可供内核写入。
-        if unsafe { libc::ioctl(fd, libc::SIOCGIFNAME as _, &mut request) } != 0 {
-            return Err(lost(&mut state, HostError::TunLost));
-        }
-        if request.ifr_name != expected {
+        let name = rustix::net::netdevice::index_to_name_inlined(&self.watcher, index).map_err(
+            |error| {
+                lost(
+                    &mut state,
+                    if error == rustix::io::Errno::ILSEQ {
+                        HostError::TunName
+                    } else {
+                        HostError::TunLost
+                    },
+                )
+            },
+        )?;
+        if name.as_str() != self.name {
             return Err(lost(&mut state, HostError::TunName));
         }
         Ok(())
@@ -1404,8 +1398,10 @@ fn write_document(mut pipe: ChildStdin, document: &str, deadline: Instant) -> Re
 fn require_tool_net_admin() -> Result<()> {
     // Linux UAPI：普通可执行文件通过 ambient capability，或通过未禁用的 root exec 规则获得权限。
     const CAP_NET_ADMIN: libc::c_ulong = 12;
-    // SAFETY: 这些查询只接受整数参数，不修改当前线程，也不访问指针。
-    let (ambient, uid, euid, securebits, bounding) = unsafe {
+    let uid = rustix::process::getuid().as_raw();
+    let euid = rustix::process::geteuid().as_raw();
+    // SAFETY: 这些 prctl 查询只接受整数参数，不修改当前线程，也不访问指针。
+    let (ambient, securebits, bounding) = unsafe {
         (
             libc::prctl(
                 libc::PR_CAP_AMBIENT,
@@ -1414,8 +1410,6 @@ fn require_tool_net_admin() -> Result<()> {
                 0 as libc::c_ulong,
                 0 as libc::c_ulong,
             ),
-            libc::getuid(),
-            libc::geteuid(),
             libc::prctl(libc::PR_GET_SECUREBITS, 0, 0, 0, 0),
             libc::prctl(
                 libc::PR_CAPBSET_READ,
@@ -1792,42 +1786,27 @@ fn rule_destination(entry: &serde_json::Map<String, Value>) -> Option<(IpAddr, u
 /// empty.
 fn pending(fd: &OwnedFd) -> std::io::Result<Option<usize>> {
     loop {
-        // SAFETY: Linux 的 netlink socket 支持用 MSG_TRUNC 查询完整报文长度；长度为零时不写缓冲区。
-        let size = unsafe {
-            libc::recv(
-                fd.as_raw_fd(),
-                std::ptr::null_mut(),
-                0,
-                libc::MSG_PEEK | libc::MSG_TRUNC,
-            )
-        };
-        if size < 0 {
-            let error = std::io::Error::last_os_error();
-            match error.kind() {
-                ErrorKind::Interrupted => continue,
-                ErrorKind::WouldBlock => return Ok(None),
-                _ => return Err(error),
-            }
+        match rustix::net::recv(
+            fd,
+            &mut [0u8; 0][..],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
+        ) {
+            Ok((_, size)) => return Ok(Some(size)),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::AGAIN) => return Ok(None),
+            Err(error) => return Err(error.into()),
         }
-        return Ok(Some(size as usize));
     }
 }
 
 /// Consumes one datagram into a buffer sized exactly to its reported length.
 fn take(fd: &OwnedFd, buffer: &mut [u8]) -> std::io::Result<usize> {
     loop {
-        // SAFETY: `buffer` is live and writable for its whole length and `fd` owns the netlink
-        // socket that `pending` just measured.
-        let size =
-            unsafe { libc::recv(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
-        if size < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
+        match rustix::net::recv(fd, &mut *buffer, rustix::net::RecvFlags::empty()) {
+            Ok((size, _)) => return Ok(size),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
         }
-        return Ok(size as usize);
     }
 }
 
@@ -1840,25 +1819,20 @@ fn lost(state: &mut State, code: HostError) -> Error {
 /// Opens a netlink socket subscribed to link notifications. Non-blocking, close-on-exec, and bound
 /// before the device exists so no removal can be missed.
 fn watch() -> Result<OwnedFd> {
-    // SAFETY: plain socket(2); the returned descriptor is owned immediately below.
-    let raw = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            libc::NETLINK_ROUTE,
-        )
-    };
-    if raw < 0 {
-        return Err(Error::Host(HostError::LinkWatch));
-    }
-    // SAFETY: `raw` was just created here and is not aliased anywhere else.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let fd = rustix::net::socket_with(
+        rustix::net::AddressFamily::NETLINK,
+        rustix::net::SocketType::RAW,
+        rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|_| Error::Host(HostError::LinkWatch))?;
     // SAFETY: sockaddr_nl is C plain old data where all zero is a valid value.
     let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
     // Port id 0 lets the kernel assign a unique local port id.
     address.nl_pid = 0;
     address.nl_groups = RTMGRP_LINK;
+    // rustix does not expose a netlink sockaddr for bind; retain the Linux ABI call here.
     // SAFETY: bind reads exactly the live sockaddr_nl whose length is passed.
     let bound = unsafe {
         libc::bind(
@@ -1952,34 +1926,25 @@ fn netns() -> Result<(u64, u64)> {
 }
 
 fn index_of(name: &str) -> Result<u32> {
-    let name = c_name(name)?;
-    // SAFETY: NUL-terminated C string that outlives the call.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    if index == 0 {
-        return Err(Error::Host(HostError::TunIndex));
+    if name.is_empty() || name.len() >= IF_NAME_MAX || name.as_bytes().contains(&0) {
+        return Err(Error::Host(HostError::TunName));
     }
-    Ok(index)
+    let socket = std::os::unix::net::UnixDatagram::unbound()
+        .map_err(|_| Error::Host(HostError::TunIndex))?;
+    rustix::net::netdevice::name_to_index(&socket, name)
+        .map_err(|_| Error::Host(HostError::TunIndex))
 }
 
 fn name_of(index: u32) -> Result<String> {
-    let mut buffer: [libc::c_char; IF_NAME_MAX] = [0; IF_NAME_MAX];
-    // SAFETY: the kernel writes at most IFNAMSIZ bytes including the NUL into this live buffer.
-    let written = unsafe { libc::if_indextoname(index, buffer.as_mut_ptr()) };
-    if written.is_null() {
-        return Err(Error::Host(HostError::TunIndex));
-    }
-    // SAFETY: the kernel NUL-terminated the name inside the buffer.
-    let name = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) };
-    name.to_str()
-        .map(str::to_owned)
-        .map_err(|_| Error::Host(HostError::TunName))
-}
-
-fn c_name(name: &str) -> Result<std::ffi::CString> {
-    if name.is_empty() || name.len() >= IF_NAME_MAX {
-        return Err(Error::Host(bee_core::HostError::TunName));
-    }
-    std::ffi::CString::new(name).map_err(|_| Error::Host(bee_core::HostError::TunName))
+    let socket = std::os::unix::net::UnixDatagram::unbound()
+        .map_err(|_| Error::Host(HostError::TunIndex))?;
+    rustix::net::netdevice::index_to_name(&socket, index).map_err(|error| {
+        Error::Host(if error == rustix::io::Errno::ILSEQ {
+            HostError::TunName
+        } else {
+            HostError::TunIndex
+        })
+    })
 }
 
 fn pin_ip() -> Result<File> {
@@ -2498,10 +2463,11 @@ fn supervise(child: &mut Child, capture: bool, deadline: Instant) -> Result<(Exi
     } else {
         None
     };
-    // SAFETY: pidfd_open 仅接收本进程尚未回收的子进程号和整数标志。
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
-    // SAFETY: 成功返回的新描述符由当前作用域独占。
-    let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) });
+    let pidfd = rustix::process::pidfd_open(
+        rustix::process::Pid::from_child(child),
+        rustix::process::PidfdFlags::empty(),
+    )
+    .ok();
     let mut output = Vec::new();
     loop {
         let status = match child.try_wait() {
@@ -2529,37 +2495,34 @@ fn supervise(child: &mut Child, capture: bool, deadline: Instant) -> Result<(Exi
             continue;
         };
         let mut events = [
-            pidfd.as_raw_fd(),
-            pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-        ]
-        .map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        let timeout = remaining
+            rustix::event::PollFd::new(pidfd, rustix::event::PollFlags::IN),
+            rustix::event::PollFd::new(pidfd, rustix::event::PollFlags::IN),
+        ];
+        let count = if let Some(stdout) = &pipe {
+            events[1] = rustix::event::PollFd::new(stdout, rustix::event::PollFlags::IN);
+            2
+        } else {
+            1
+        };
+        let millis = remaining
             .as_nanos()
             .div_ceil(1_000_000)
-            .min(i32::MAX as u128) as i32;
-        // SAFETY: 描述符在调用期间有效，负值由 poll 忽略。
-        let ready = unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, timeout) };
-        if ready < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            .min(i32::MAX as u128) as u64;
+        let timeout = Duration::from_millis(millis)
+            .try_into()
+            .expect("bounded timeout");
+        if let Err(error) = rustix::event::poll(&mut events[..count], Some(&timeout))
+            && error != rustix::io::Errno::INTR
+        {
             return Err(abandon(child, HostError::IpWait));
         }
     }
 }
 
 fn set_nonblocking(pipe: &ChildStdout) -> Result<()> {
-    // SAFETY: fcntl on the live descriptor owned by `pipe`; both commands take no pointer.
-    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(Error::Host(HostError::IpOutput));
-    }
-    // SAFETY: as above, with the non-blocking bit added to the current flags.
-    if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(Error::Host(HostError::IpOutput));
-    }
-    Ok(())
+    let flags = rustix::fs::fcntl_getfl(pipe).map_err(|_| Error::Host(HostError::IpOutput))?;
+    rustix::fs::fcntl_setfl(pipe, flags | rustix::fs::OFlags::NONBLOCK)
+        .map_err(|_| Error::Host(HostError::IpOutput))
 }
 
 /// 读到 EOF 返回 true，暂时无数据返回 false。输出超过上限时由调用方回收子进程。
@@ -2598,10 +2561,10 @@ mod tests {
     #[test]
     fn a_pinned_elf_executes_without_inheriting_its_descriptor() {
         let file = File::open(std::env::current_exe().unwrap()).unwrap();
-        // SAFETY: this scope owns the live file; F_GETFD takes no pointer argument.
-        assert_ne!(
-            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
-            0
+        assert!(
+            rustix::io::fcntl_getfd(&file)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
         );
         let mut child = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .arg("--list")

@@ -186,9 +186,8 @@ impl Store {
             .map_err(|_| Error::Store(StoreError::IpamLocked))?;
         #[cfg(unix)]
         let metadata = file.metadata()?;
-        // SAFETY: geteuid has no arguments and only returns the effective uid.
         #[cfg(unix)]
-        let uid = unsafe { libc::geteuid() };
+        let uid = rustix::process::geteuid().as_raw();
         #[cfg(unix)]
         if !metadata.is_file()
             || metadata.uid() != uid

@@ -2337,7 +2337,7 @@ fn local_send_error(error: &Error) -> bool {
             "UDP_ASYNC_ERROR" | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"
         ),
         Error::Io(error) => {
-            error.raw_os_error() == Some(libc::EMSGSIZE)
+            crate::native_io::is_message_too_large(error)
                 || matches!(
                     error.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted

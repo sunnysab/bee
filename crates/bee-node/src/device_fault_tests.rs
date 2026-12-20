@@ -688,10 +688,7 @@ fn late_ready_request_generation_and_reopened_journal_cannot_revive() {
     let next_used = reserved.end - node.signer.remaining();
     assert!(next_used > old_request.sequence && next_used > ready_confirmation.sequence);
     let old_bytes = std::fs::read(&file).unwrap();
-    let old_hash: String = Sha256::digest(&old_bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let old_hash = bee_core::encoding::hex(&Sha256::digest(&old_bytes));
     let metadata = std::fs::metadata(&file).unwrap();
     let old_identity = (metadata.dev(), metadata.ino());
     let before = snapshot(node);

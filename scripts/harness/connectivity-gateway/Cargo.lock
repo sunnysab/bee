@@ -154,6 +154,7 @@ name = "bee-core"
 version = "0.4.1"
 dependencies = [
  "aws-lc-rs",
+ "base16ct",
  "bee-dataplane",
  "bee-wire",
  "blake3",
@@ -163,6 +164,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hkdf",
  "hmac",
+ "internet-checksum",
  "libc",
  "serde",
  "sha2",
@@ -187,6 +189,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bee-io"
+version = "0.4.1"
+dependencies = [
+ "libc",
+ "netlink-sys",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
 name = "bee-local-config"
 version = "0.4.1"
 dependencies = [
@@ -194,6 +206,7 @@ dependencies = [
  "bee-wire",
  "hmac",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -210,6 +223,7 @@ dependencies = [
  "base64",
  "bee-core",
  "bee-interface",
+ "bee-io",
  "bee-local-config",
  "bee-path",
  "bee-platform",
@@ -219,16 +233,17 @@ dependencies = [
  "jni 0.22.5",
  "libc",
  "portmapper",
+ "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sha2",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "toml_edit",
  "tun-rs",
  "windows 0.101.0",
- "zeroize",
 ]
 
 [[package]]
@@ -246,9 +261,12 @@ dependencies = [
  "arc-swap",
  "bee-core",
  "bee-interface",
+ "bee-io",
  "bee-local-config",
+ "internet-checksum",
  "libc",
  "netlink-sys",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -266,6 +284,7 @@ dependencies = [
  "bee-platform",
  "ed25519-dalek",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1331,6 +1350,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "internet-checksum"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc6d6206008e25125b1f97fbe5d309eb7b85141cf9199d52dbd3729a1584dd16"
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1484,6 +1509,12 @@ dependencies = [
  "cfg-if",
  "windows-link 0.2.1",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litemap"
@@ -2213,6 +2244,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

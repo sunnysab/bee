@@ -4,7 +4,7 @@ use bee_core::{Error, Result};
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
 const LIMIT: usize = 64 * 1024;
@@ -20,14 +20,10 @@ fn request(name: &str) -> libc::ifreq {
 }
 
 fn index(fd: &OwnedFd, name: &str, expected: u32) -> Result<u32> {
-    let mut req = request(name);
-    // SAFETY: fd is live and req is a writable Linux ifreq with a terminated interface name.
-    let result = unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFINDEX as _, &mut req) };
-    require(result == 0, "NATIVE_OS_INDEX")?;
-    // SAFETY: a successful SIOCGIFINDEX initializes the ifru_ifindex union member.
-    let value = unsafe { req.ifr_ifru.ifru_ifindex };
-    require(value > 0 && value as u32 == expected, "NATIVE_OS_INDEX")?;
-    Ok(value as u32)
+    let value = rustix::net::netdevice::name_to_index(fd, name)
+        .map_err(|_| Error::Invalid("NATIVE_OS_INDEX"))?;
+    require(value != 0 && value == expected, "NATIVE_OS_INDEX")?;
+    Ok(value)
 }
 
 fn flags(fd: &OwnedFd, name: &str) -> Result<i32> {
@@ -111,21 +107,12 @@ fn ipv4(fd: &OwnedFd, name: &str, addresses: &mut BTreeSet<IpAddr>) -> Result<()
 }
 
 fn hex_number(value: &[u8], max_digits: usize) -> Result<u32> {
-    require(!value.is_empty() && value.len() <= max_digits, ADDRESSES)?;
-    let mut out = 0u32;
-    for &b in value {
-        let digit = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => return Err(Error::Invalid(ADDRESSES)),
-        };
-        out = out
-            .checked_mul(16)
-            .and_then(|v| v.checked_add(u32::from(digit)))
-            .ok_or(Error::Invalid(ADDRESSES))?;
-    }
-    Ok(out)
+    require(
+        !value.is_empty() && value.len() <= max_digits && value.iter().all(u8::is_ascii_hexdigit),
+        ADDRESSES,
+    )?;
+    let text = std::str::from_utf8(value).map_err(|_| Error::Invalid(ADDRESSES))?;
+    u32::from_str_radix(text, 16).map_err(|_| Error::Invalid(ADDRESSES))
 }
 
 fn parse_ipv6(
@@ -147,10 +134,9 @@ fn parse_ipv6(
             .filter(|s| !s.is_empty())
             .collect();
         require(fields.len() == 6 && fields[0].len() == 32, ADDRESSES)?;
-        let mut octets = [0u8; 16];
-        for (out, pair) in octets.iter_mut().zip(fields[0].as_chunks::<2>().0) {
-            *out = hex_number(pair, 2)? as u8;
-        }
+        let text = std::str::from_utf8(fields[0]).map_err(|_| Error::Invalid(ADDRESSES))?;
+        let octets =
+            bee_core::encoding::decode_mixed::<16>(text).ok_or(Error::Invalid(ADDRESSES))?;
         let observed_index = hex_number(fields[1], 8)?;
         let prefix = hex_number(fields[2], 2)?;
         let scope = hex_number(fields[3], 2)?;
@@ -205,11 +191,13 @@ pub(super) fn kernel(interface: &Interface) -> Result<Kernel> {
                 .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
         "NATIVE_OS_NAME",
     )?;
-    // SAFETY: socket takes no pointers and returns a new descriptor on success.
-    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    require(raw >= 0, ADDRESSES)?;
-    // SAFETY: raw is a newly created descriptor transferred exactly once to OwnedFd.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let fd = rustix::net::socket_with(
+        rustix::net::AddressFamily::INET,
+        rustix::net::SocketType::DGRAM,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|_| Error::Invalid(ADDRESSES))?;
     let index = index(&fd, &interface.name, interface.index)?;
     let flags = flags(&fd, &interface.name)?;
     let mut addresses = BTreeSet::new();
@@ -306,9 +294,15 @@ mod tests {
 
     #[test]
     #[ignore = "requires a parent-provided isolated network namespace with configured loopback addresses"]
-    fn isolated_namespace_matches_getifaddrs() {
-        // SAFETY: the static interface name is NUL-terminated and valid for the call.
-        let index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+    fn isolated_namespace_matches_netlink() {
+        let fd = rustix::net::socket_with(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::DGRAM,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let index = rustix::net::netdevice::name_to_index(&fd, "lo").unwrap();
         assert_ne!(index, 0);
         let interface = Interface {
             name: "lo".into(),
@@ -347,9 +341,8 @@ mod tests {
                 );
             };
             let interface = |name: &str| {
-                let name_c = std::ffi::CString::new(name).unwrap();
-                // SAFETY: name_c is terminated and remains live for the query.
-                let index = unsafe { libc::if_nametoindex(name_c.as_ptr()) };
+                // 跨越 unshare 后，旧 socket 仍属于原命名空间。
+                let index = nix::net::if_::if_nametoindex(name).unwrap();
                 assert_ne!(index, 0);
                 Interface {
                     name: name.into(),
@@ -480,7 +473,7 @@ mod tests {
             assert!(actual.addresses.contains(&"192.0.2.20".parse().unwrap()));
             assert!(actual.addresses.contains(&"2001:db8::21".parse().unwrap()));
             let socket = std::net::UdpSocket::bind("192.0.2.10:0").unwrap();
-            super::super::discovery::check_socket_namespace(&socket).unwrap();
+            bee_platform::udp::check_socket_namespace(&socket).unwrap();
             ip(&["address", "del", "192.0.2.10/24", "dev", "probe0"]);
             ip(&["-6", "address", "del", "2001:db8::10/64", "dev", "probe0"]);
             let after = compare(&declared);
@@ -532,7 +525,7 @@ mod tests {
                     .addresses
                     .contains(&"192.0.2.20".parse::<IpAddr>().unwrap())
             );
-            assert!(super::super::discovery::check_socket_namespace(&socket).is_err());
+            assert!(bee_platform::udp::check_socket_namespace(&socket).is_err());
         })
         .join()
         .unwrap();

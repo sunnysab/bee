@@ -60,9 +60,7 @@ pub(super) fn command_line(reader: &mut impl BufRead) -> Option<String> {
 pub(super) const TRACE_PREFIX: &str = "NAT_TRACE ";
 // Leave room for libtest's test-name prefix inside the 4096-byte command-line limit.
 const TRACE_LINE_LIMIT: usize = 4000;
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use bee_core::encoding::hex;
 fn trace_line(snapshot: &Value) -> String {
     let body = snapshot.to_string();
     let body = if TRACE_PREFIX.len() + body.len() < TRACE_LINE_LIMIT {

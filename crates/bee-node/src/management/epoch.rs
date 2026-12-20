@@ -365,9 +365,7 @@ pub fn describe(inspection: &Inspection) -> serde_json::Value {
     })
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use bee_core::encoding::hex;
 
 /// Identity of a store as `(network, owner, root, epoch)`, for comparing two hosts' files.
 pub fn context(state_file: &Path) -> Result<(NetworkId, NodeId, [u8; 32], u64)> {

@@ -1,5 +1,4 @@
 use super::egress::FrameContext;
-#[cfg(target_os = "linux")]
 use super::send::FrameSend;
 use super::{Endpoint, Node, Received};
 use crate::egress::TransmitOutcome;
@@ -265,7 +264,8 @@ impl Node {
                             bytes[data_len..].copy_from_slice(&tag);
                             self.transmit_forward_frame(bytes, now, context)?
                         } else {
-                            let mut output = bytes[..data_len].to_vec();
+                            let mut output = Vec::with_capacity(data_len + tag.len());
+                            output.extend_from_slice(&bytes[..data_len]);
                             output.extend(tag);
                             self.transmit_forward_frame(&output, now, context)?
                         }
@@ -689,8 +689,6 @@ impl Node {
         following: impl Iterator<Item = &'a (Destination, Vec<Vec<u8>>)>,
         now: u64,
     ) -> Result<(usize, TransmitOutcome)> {
-        #[cfg(not(target_os = "linux"))]
-        let _ = following;
         let Destination {
             path,
             route,
@@ -713,14 +711,13 @@ impl Node {
                 via_relay: route.next != route.peer,
                 ..metrics::PathMetrics::default()
             });
-        #[cfg(target_os = "linux")]
         if let [first] = frames
             && !endpoint.tcp
             && !self.egress.enabled()
             && matches!(route.mode, IngressMode::HopAuth { .. })
-            && self.native_io.native.is_none()
+            && self.native_io.can_batch_send()
         {
-            let mut batch = [first.as_slice(); crate::native::UDP_BATCH];
+            let mut batch = [first.as_slice(); crate::native_io::UDP_BATCH];
             let mut count = 1;
             for (next, frames) in following.take(batch.len() - 1) {
                 let [frame] = frames.as_slice() else { break };

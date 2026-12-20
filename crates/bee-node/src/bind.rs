@@ -547,7 +547,7 @@ mod tests {
     #[test]
     #[ignore = "需要父进程持有隔离 netns、双栈 beemtutest0 和 /dev/net/tun"]
     fn isolated_dummy_bind_mtu_updates_owned_tun() {
-        use std::{ffi::CString, net::UdpSocket};
+        use std::net::UdpSocket;
 
         assert!(std::env::var_os("BEE_LAB_OWNED_NETNS_OPT_IN").is_some());
         let pid: u32 = std::env::var("BEE_LAB_NETNS_PID").unwrap().parse().unwrap();
@@ -586,9 +586,8 @@ mod tests {
                 false,
                 mtu4.max(bee_platform::tun::MTU),
             )?;
-            let name = CString::new(TUN).unwrap();
-            // SAFETY: CString 包含有效且以 NUL 结尾的固定接口名。
-            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+            let index = rustix::net::netdevice::name_to_index(&socket4, TUN)
+                .map_err(std::io::Error::from)?;
             assert_ne!(index, 0);
             let mut tun = bee_platform::tun::Tun::from_owned_file(file, TUN, index, false)?;
             assert_eq!(tun.mtu(), mtu4.max(bee_platform::tun::MTU));

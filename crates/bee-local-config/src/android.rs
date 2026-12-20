@@ -137,9 +137,8 @@ pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
-    // SAFETY: geteuid 只读取本进程的有效 UID，不接收指针。
     if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.permissions().mode() & 0o077 != 0
         || metadata.len() > max as u64
     {
@@ -162,15 +161,8 @@ pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
 }
 
 pub fn hex32(text: &str) -> Result<[u8; 32]> {
-    if text.len() != 64 || !text.is_ascii() {
-        return Err(invalid("node ID", "expected 32 hexadecimal bytes"));
-    }
-    let mut out = [0u8; 32];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
-            .map_err(|_| invalid("node ID", "expected 32 hexadecimal bytes"))?;
-    }
-    Ok(out)
+    bee_core::encoding::decode_mixed_radix(text)
+        .ok_or_else(|| invalid("node ID", "expected 32 hexadecimal bytes"))
 }
 
 pub fn realm(text: &str) -> Result<bee_core::management::RealmId> {
@@ -239,8 +231,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hex_ids_reject_everything_but_thirty_two_lowercase_bytes() {
-        assert!(hex32(&"ab".repeat(32)).is_ok());
+    fn hex_ids_require_thirty_two_radix_pairs() {
+        assert_eq!(hex32(&"ab".repeat(32)).unwrap(), [0xab; 32]);
+        assert_eq!(hex32(&"AB".repeat(32)).unwrap(), [0xab; 32]);
+        assert_eq!(hex32(&"+a".repeat(32)).unwrap(), [10; 32]);
         for bad in [
             "",
             "ab",

@@ -86,9 +86,10 @@ fn guard() -> Result<PathBuf> {
     let path =
         PathBuf::from(std::env::var("BEE_PERF_INPUT").map_err(|_| Error::Invalid("PERF_INPUT"))?);
     let meta = fs::symlink_metadata(&path)?;
-    // SAFETY: geteuid has no arguments and performs no IO.
     require(
-        meta.is_dir() && meta.mode() & 0o7777 == 0o700 && meta.uid() == unsafe { libc::geteuid() },
+        meta.is_dir()
+            && meta.mode() & 0o7777 == 0o700
+            && meta.uid() == rustix::process::geteuid().as_raw(),
         "PERF_INPUT_PERMISSIONS",
     )?;
     Ok(path)

@@ -515,14 +515,7 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
     }
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(out, "{byte:02x}").expect("writing into String");
-    }
-    out
-}
+pub(crate) use bee_core::encoding::hex;
 
 #[cfg(test)]
 mod tests {

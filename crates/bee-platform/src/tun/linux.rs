@@ -82,7 +82,7 @@ const TUN_OFFLOAD: u32 = 0x07;
 
 #[derive(Debug)]
 pub struct Tun {
-    file: Option<crate::socket::Io<File>>,
+    file: Option<bee_io::Io<File>>,
     name: String,
     mtu: usize,
     owned_identity: Option<(u32, u64)>,
@@ -177,13 +177,8 @@ impl Tun {
         if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNGETIFF, &mut actual) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        // SAFETY: fcntl inspects the live owned descriptor without transferring ownership.
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-        // SAFETY: same owned descriptor; no pointer argument is required for F_GETFD.
-        let descriptor_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
-        if flags < 0 || descriptor_flags < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        let flags = rustix::fs::fcntl_getfl(&file).map_err(std::io::Error::from)?;
+        let descriptor_flags = rustix::io::fcntl_getfd(&file).map_err(std::io::Error::from)?;
         // SAFETY: TUNGETIFF initialized the flags and a NUL-terminated IFNAMSIZ name.
         let matches = unsafe {
             actual.ifr_ifru.ifru_flags & (IFF_TUN | IFF_NO_PI) == IFF_TUN | IFF_NO_PI
@@ -191,8 +186,8 @@ impl Tun {
                 && std::ffi::CStr::from_ptr(actual.ifr_name.as_ptr()).to_bytes() == name.as_bytes()
                 && libc::if_nametoindex(actual.ifr_name.as_ptr()) == index
                 && index != 0
-                && flags & libc::O_NONBLOCK != 0
-                && descriptor_flags & libc::FD_CLOEXEC != 0
+                && flags.contains(rustix::fs::OFlags::NONBLOCK)
+                && descriptor_flags.contains(rustix::io::FdFlags::CLOEXEC)
         };
         if !matches {
             return Err(Error::Host(HostError::HostTunDescriptorMismatch));
@@ -289,7 +284,8 @@ impl Tun {
         self.file = None;
         // A closed handle hands out nothing: a segment cached before the close is business data
         // that must not reach a caller once the device is gone.
-        self.segments.clear();
+        self.segments = VecDeque::new();
+        self.scratch = Vec::new();
     }
 
     pub fn name(&self) -> &str {
@@ -324,7 +320,8 @@ impl Tun {
                 return Ok(None);
             };
             match decode_frame_at(frame, mtu) {
-                Ok(segments) => {
+                Ok(DecodedFrame::Packet(packet)) => return Ok(Some(packet)),
+                Ok(DecodedFrame::Segments(segments)) => {
                     self.segments = segments;
                     return Ok(self.segments.pop_front());
                 }
@@ -400,7 +397,7 @@ impl Tun {
     }
 
     /// 短写不能拆成第二帧重试；队列满时向上层报告 WouldBlock。
-    fn write_frame(file: Option<&crate::socket::Io<File>>, frame: &[u8]) -> Result<()> {
+    fn write_frame(file: Option<&bee_io::Io<File>>, frame: &[u8]) -> Result<()> {
         let file = file.ok_or(Error::Host(HostError::TunDeviceClosed))?;
         loop {
             match file.try_io(tokio::io::Interest::WRITABLE, |mut fd| fd.write(frame)) {
@@ -448,7 +445,7 @@ pub fn in_owned_namespace<T: Send + 'static>(
         return Err(Error::Host(HostError::TunNamespaceInodeMismatch));
     }
     // The shared executor must inherit the caller's namespace, never the setup thread's.
-    let runtime = crate::socket::handle();
+    let runtime = bee_io::handle();
     std::thread::spawn(move || {
         // SAFETY: a new thread enters only the verified, caller-owned namespace and then exits.
         if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
@@ -759,10 +756,18 @@ impl Header {
 /// caller as if it were a plain packet.
 #[cfg(test)]
 fn decode_frame(frame: &mut [u8]) -> Result<VecDeque<Vec<u8>>> {
-    decode_frame_at(frame, MTU)
+    Ok(match decode_frame_at(frame, MTU)? {
+        DecodedFrame::Packet(packet) => VecDeque::from([packet]),
+        DecodedFrame::Segments(segments) => segments,
+    })
 }
 
-fn decode_frame_at(frame: &mut [u8], mtu: usize) -> Result<VecDeque<Vec<u8>>> {
+enum DecodedFrame {
+    Packet(Vec<u8>),
+    Segments(VecDeque<Vec<u8>>),
+}
+
+fn decode_frame_at(frame: &mut [u8], mtu: usize) -> Result<DecodedFrame> {
     if frame.len() < VNET_HDR {
         return Err(Error::Decode(DecodeError::InvalidValue {
             field: "virtio network header",
@@ -784,32 +789,26 @@ fn decode_frame_at(frame: &mut [u8], mtu: usize) -> Result<VecDeque<Vec<u8>>> {
             reason: "unsupported offload flags",
         }));
     }
-    let mut segments = VecDeque::new();
     match header.gso_type {
-        GSO_NONE => segments.push_back(plain(packet, &header, mtu)?),
-        GSO_TCPV4 | GSO_TCPV6 => split(packet, &header, &mut segments, mtu)?,
+        GSO_NONE => Ok(DecodedFrame::Packet(plain(packet, &header, mtu)?)),
+        GSO_TCPV4 | GSO_TCPV6 => Ok(DecodedFrame::Segments(split(packet, &header, mtu)?)),
         // UDP segmentation, ECN marking and a UDP tunnel are all frames this module would have to
         // rebuild by other rules; they are refused instead of being forwarded as TCP or as plain.
-        _ => {
-            return Err(Error::Decode(DecodeError::InvalidValue {
-                field: "GSO type",
-                reason: "unsupported segmentation type",
-            }));
-        }
+        _ => Err(Error::Decode(DecodeError::InvalidValue {
+            field: "GSO type",
+            reason: "unsupported segmentation type",
+        })),
     }
-    Ok(segments)
 }
 
 /// One packet that needs no segmentation. `NEEDS_CSUM` is completed in place; without it the
 /// packet is forwarded byte for byte, because nothing in the header asks for a repair.
-fn plain(packet: &[u8], header: &Header, mtu: usize) -> Result<Vec<u8>> {
+fn plain(packet: &mut [u8], header: &Header, mtu: usize) -> Result<Vec<u8>> {
     validate_packet_at(packet, mtu)?;
-    let mut packet = packet.to_vec();
-    if header.flags & NEEDS_CSUM == 0 {
-        return Ok(packet);
+    if header.flags & NEEDS_CSUM != 0 {
+        complete(packet, header)?;
     }
-    complete(&mut packet, header)?;
-    Ok(packet)
+    Ok(packet.to_vec())
 }
 
 /// The device's own completion rule: sum from `csum_start` with the stored field included, fold,
@@ -847,12 +846,7 @@ fn complete(packet: &mut [u8], header: &Header) -> Result<()> {
 /// Cuts one TCP super packet into MTU-sized segments. Every rule below is refused rather than
 /// guessed around: a header whose lengths, offsets or type do not describe exactly this packet
 /// would otherwise produce segments with a wrong payload, sequence or checksum.
-fn split(
-    packet: &mut [u8],
-    header: &Header,
-    out: &mut VecDeque<Vec<u8>>,
-    mtu: usize,
-) -> Result<()> {
+fn split(packet: &mut [u8], header: &Header, mtu: usize) -> Result<VecDeque<Vec<u8>>> {
     if packet.len() > SUPER_MAX {
         return Err(Error::Decode(DecodeError::InvalidValue {
             field: "GSO packet length",
@@ -958,12 +952,12 @@ fn split(
         csum_offset: header.csum_offset as u16,
     };
     let written = tun_rs::gso_split(packet, virtio, &mut buffers, &mut sizes, 0, version == 6)?;
-    for (mut segment, size) in buffers.into_iter().zip(sizes).take(written) {
+    buffers.truncate(written);
+    for (segment, size) in buffers.iter_mut().zip(sizes) {
         segment.truncate(size);
-        validate_packet_at(&segment, mtu)?;
-        out.push_back(segment);
+        validate_packet_at(segment, mtu)?;
     }
-    Ok(())
+    Ok(VecDeque::from(buffers))
 }
 
 /// IPv4 header length from IHL, or the fixed IPv6 header. Extension headers are not walked, so a
@@ -1087,7 +1081,7 @@ impl TcpRun {
             packet[4..6].copy_from_slice(&(len - 40).to_be_bytes());
         }
         // CHECKSUM_PARTIAL 需要未取反的伪头和。每个原始分段的完整校验和已经独立核对。
-        let seed = fold(pseudo_sum(packet, ip, packet[0] >> 4));
+        let seed = pseudo_sum(packet, ip, packet[0] >> 4);
         packet[ip + TCP_CSUM_OFFSET..ip + TCP_CSUM_OFFSET + 2].copy_from_slice(&seed.to_be_bytes());
         self.frame
     }
@@ -1131,40 +1125,21 @@ impl Tun {
     }
 }
 
-/// Big-endian 16-bit one's complement sum with the caller's carry-in added. An odd trailing byte
-/// is padded on the right, as in RFC 1071.
-fn ones_sum(data: &[u8], initial: u32) -> u32 {
-    let mut sum = initial;
-    let (pairs, rest) = data.as_chunks::<2>();
-    for word in pairs {
-        sum += u32::from(u16::from_be_bytes(*word));
-    }
-    if let [last] = rest {
-        sum += u32::from(u16::from_be_bytes([*last, 0]));
-    }
-    sum
-}
-
-/// Folds every carry back into the 16-bit field.
-fn fold(mut sum: u32) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
-}
-
 /// Pseudo-header contribution of one segment: both addresses, the zero/protocol word and the
 /// transport length. The MTU bound above keeps the length inside `u16`.
-fn pseudo_sum(segment: &[u8], ip: usize, version: u8) -> u32 {
+fn pseudo_sum(segment: &[u8], ip: usize, version: u8) -> u16 {
     let length = (segment.len() - ip) as u16;
     let addresses = if version == 4 {
         &segment[12..20]
     } else {
         &segment[8..40]
     };
-    let sum = ones_sum(addresses, 0);
-    let sum = ones_sum(&[0, TCP_PROTOCOL], sum);
-    ones_sum(&length.to_be_bytes(), sum)
+    let mut sum = internet_checksum::Checksum::new();
+    sum.add_bytes(addresses);
+    sum.add_bytes(&[0, TCP_PROTOCOL]);
+    sum.add_bytes(&length.to_be_bytes());
+    // 卸载头需要未取反的伪首部和。
+    !u16::from_be_bytes(sum.checksum())
 }
 
 /// Recomputes an IPv4 header checksum over the header itself.
@@ -2329,7 +2304,7 @@ mod tests {
         reply[32] = 0x50;
         reply[33] = flags;
         reply[34..36].copy_from_slice(&65535u16.to_be_bytes());
-        let sum = !fold(ones_sum(&reply[20..], pseudo_sum(&reply, 20, 4)));
+        let sum = !tun_rs::checksum(&reply[20..], u64::from(pseudo_sum(&reply, 20, 4)));
         reply[36..38].copy_from_slice(&sum.to_be_bytes());
         fix_ipv4(&mut reply[..20]);
         reply

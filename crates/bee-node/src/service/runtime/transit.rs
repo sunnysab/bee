@@ -117,7 +117,7 @@ impl Writer {
             for (key, error) in self.finish().await? {
                 node.record_drop(error);
                 if let Some(link) = node.peering.dynamic_links.get_mut(&key) {
-                    link.transit_dirty = true;
+                    link.governance.transit_dirty = true;
                 }
             }
         }
@@ -126,7 +126,7 @@ impl Writer {
             .dynamic_links
             .iter_mut()
             .filter_map(|(&key, link)| {
-                std::mem::take(&mut link.transit_dirty).then(|| {
+                std::mem::take(&mut link.governance.transit_dirty).then(|| {
                     (
                         key,
                         link.transit_grants
@@ -135,6 +135,7 @@ impl Writer {
                             .map(|(index, grant)| {
                                 // 本机停用由治理视图重建，接收方需要保留对端签名。
                                 let notice = link
+                                    .governance
                                     .transit_withdrawals
                                     .get(&index)
                                     .filter(|_| grant.subject != link.local_grant.subject)

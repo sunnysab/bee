@@ -33,3 +33,15 @@ pub mod network_config;
 #[cfg(all(test, unix))]
 mod test_support;
 pub mod toml_config;
+
+/// 双槽持久记录的校验值。域标识、文件前缀和槽内容的顺序属于磁盘格式。
+pub fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    Sha256::new()
+        .chain_update(domain)
+        .chain_update(prefix)
+        .chain_update(bytes)
+        .finalize()
+        .into()
+}

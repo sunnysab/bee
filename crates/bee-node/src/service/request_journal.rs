@@ -144,8 +144,7 @@ impl Journal {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(parent)?;
         let metadata = parent.metadata()?;
-        // SAFETY: geteuid 只读取当前进程的有效用户 ID。
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
             return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
         }
         let directory = PathBuf::from(format!(
@@ -162,8 +161,7 @@ impl Journal {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&directory)?;
         let metadata = dir.metadata()?;
-        // SAFETY: geteuid 只读取当前进程的有效用户 ID。
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
             return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
         }
         let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
@@ -176,7 +174,7 @@ impl Journal {
             .open(path.join("lock"))?;
         let metadata = lock.metadata()?;
         if !metadata.is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.uid() != rustix::process::geteuid().as_raw()
             || metadata.mode() & 0o077 != 0
         {
             return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
@@ -371,7 +369,7 @@ impl Journal {
             Ok(metadata)
                 if self.initialized
                     && metadata.is_file()
-                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.uid() == rustix::process::geteuid().as_raw()
                     && metadata.mode() & 0o077 == 0 => {}
             Err(error) if !self.initialized && error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),

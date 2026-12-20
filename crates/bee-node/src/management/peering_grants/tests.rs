@@ -183,6 +183,7 @@ fn direct_member_renews_over_authenticated_udp_and_replays_are_idempotent() {
     assert_eq!(grant.expires, grant.not_before + 300);
     assert_eq!(grant.addresses, old.addresses);
     let renewal = node.peering.dynamic_links[&context.bytes()]
+        .governance
         .renewal
         .as_ref()
         .unwrap();
@@ -245,6 +246,7 @@ fn self_issuance_protects_the_reservation_and_respects_live_denial() {
     assert!(issued.sequence > old.sequence);
     assert!(
         node.peering.dynamic_links[&context.bytes()]
+            .governance
             .renewal
             .as_ref()
             .unwrap()
@@ -269,6 +271,7 @@ fn self_issuance_protects_the_reservation_and_respects_live_denial() {
         Err(Error::Ipam(bee_core::IpamError::ClaimConflict))
     ));
     let renewal = node.peering.dynamic_links[&context.bytes()]
+        .governance
         .renewal
         .as_ref()
         .unwrap();
@@ -354,6 +357,7 @@ fn rotation_switches_issuer_and_immediately_renews_without_waiting_for_expiry() 
     let (context, grant) = node.local_peering_grant(PURPOSE).unwrap();
     let old = grant.clone();
     let renewal = node.peering.dynamic_links[&context.bytes()]
+        .governance
         .renewal
         .as_ref()
         .unwrap();

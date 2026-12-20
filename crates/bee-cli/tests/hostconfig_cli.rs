@@ -114,11 +114,11 @@ fn the_entry_needs_root_to_write_policy() {
     let dir = &owned.0;
     let output = host_config(dir);
     // 参数合法的普通用户请求在写文件前被拒。
-    // 以 root 跑测试时这条不成立，此时跳过而不是假装通过。
-    // SAFETY: geteuid 只读取本进程的有效用户 ID。
-    if unsafe { libc::geteuid() } == 0 {
-        return;
-    }
+    assert_ne!(
+        rustix::process::geteuid().as_raw(),
+        0,
+        "this permission test must run as a non-root user"
+    );
     // 语义等价的 CIDR 拼写也必须走到同一个 root 检查，而不是在参数阶段被字符串规则拒绝。
     for prefix in ["172.29.0.0/16", "FD00::/8", "fd42:0006::/32", "10.0.0.0/08"] {
         assert_eq!(

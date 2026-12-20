@@ -70,8 +70,7 @@ fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(bad)?;
     let metadata = std::fs::symlink_metadata(parent)
         .map_err(|_| Error::Rpc(RpcFailure::UnsafeProvisionConfigFile))?;
-    // SAFETY: geteuid 仅读取当前进程的有效 UID。
-    let allowed = metadata.uid() == 0 || metadata.uid() == unsafe { libc::geteuid() };
+    let allowed = metadata.uid() == 0 || metadata.uid() == rustix::process::geteuid().as_raw();
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || !allowed

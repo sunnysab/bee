@@ -106,9 +106,7 @@ fn commit_id(node: &Node, sequence: u64) -> Option<bee_core::management::CommitI
         .commit_id(sequence)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use bee_core::encoding::hex;
 
 /// Drops datagrams that were already queued before a filter existed: a BPF program never
 /// retroactively discards the receive queue.

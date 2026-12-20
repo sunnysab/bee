@@ -21,7 +21,6 @@ use std::{
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
     },
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -178,10 +177,7 @@ fn issue(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(lock_path)?;
-    // SAFETY: flock is called with a live file descriptor; the lock lasts until it closes.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    lock.lock()?;
     let authority = bee_local_config::identity::load(&directory.join("authority.identity"))?;
     let original_config = protected(
         &directory.join("network.toml"),

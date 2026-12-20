@@ -30,8 +30,10 @@ fn ip(args: &[&str]) -> Result<String> {
 }
 
 fn owned_namespace() -> Result<(File, File, File)> {
-    // SAFETY: geteuid has no arguments or side effects.
-    require(unsafe { libc::geteuid() } == 0, "BINDING_FIXTURE_EUID")?;
+    require(
+        rustix::process::geteuid().as_raw() == 0,
+        "BINDING_FIXTURE_EUID",
+    )?;
     let rows = fs::read_to_string("/proc/self/uid_map")?
         .lines()
         .map(|row| {

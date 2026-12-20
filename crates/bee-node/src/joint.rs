@@ -26,7 +26,6 @@ use bee_local_config::journal::Journal;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::{CStr, CString},
     fs,
     mem::size_of,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
@@ -69,9 +68,7 @@ fn is_blocked(error: &Error) -> bool {
 fn require(ok: bool, code: &'static str) -> Result<()> {
     if ok { Ok(()) } else { Err(invalid(code)) }
 }
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
+use bee_core::encoding::hex;
 /// Only fixed codes and the bare errno leave this process; never format a whole `Error`.
 fn describe(error: &Error) -> Value {
     match error {
@@ -587,52 +584,19 @@ struct Loopback {
     up: bool,
 }
 fn loopback() -> Result<Loopback> {
-    let name = CString::new("lo").expect("static name");
-    // SAFETY: name is NUL-terminated and live for the call.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    require(index != 0, "LO_INDEX")?;
-    let mut head = std::ptr::null_mut();
-    // SAFETY: head is writable; the returned list stays owned until freeifaddrs below.
-    require(unsafe { libc::getifaddrs(&mut head) } == 0, "LO_ADDRESSES")?;
-    struct List(*mut libc::ifaddrs);
-    impl Drop for List {
-        fn drop(&mut self) {
-            // SAFETY: this is the original successful getifaddrs allocation, freed once.
-            unsafe { libc::freeifaddrs(self.0) };
-        }
-    }
-    let _list = List(head);
-    let mut cursor = head;
+    use nix::net::if_::{InterfaceFlags, if_nametoindex};
+    let index = if_nametoindex("lo").map_err(|_| invalid("LO_INDEX"))?;
     let mut addresses = Vec::new();
     let mut up = false;
-    while !cursor.is_null() {
-        // SAFETY: every entry belongs to the live list, and the family is checked before casting.
-        unsafe {
-            let entry = &*cursor;
-            require(
-                !entry.ifa_name.is_null() && CStr::from_ptr(entry.ifa_name) == name.as_c_str(),
-                "ISOLATED_INTERFACE_SET",
-            )?;
-            if CStr::from_ptr(entry.ifa_name) == name.as_c_str() {
-                up |= entry.ifa_flags & libc::IFF_UP as u32 != 0;
-                if !entry.ifa_addr.is_null() {
-                    match i32::from((*entry.ifa_addr).sa_family) {
-                        libc::AF_INET => addresses.push(IpAddr::V4(Ipv4Addr::from(
-                            (*entry.ifa_addr.cast::<libc::sockaddr_in>())
-                                .sin_addr
-                                .s_addr
-                                .to_ne_bytes(),
-                        ))),
-                        libc::AF_INET6 => addresses.push(IpAddr::V6(Ipv6Addr::from(
-                            (*entry.ifa_addr.cast::<libc::sockaddr_in6>())
-                                .sin6_addr
-                                .s6_addr,
-                        ))),
-                        _ => {}
-                    }
-                }
+    for entry in nix::ifaddrs::getifaddrs().map_err(|_| invalid("LO_ADDRESSES"))? {
+        require(entry.interface_name == "lo", "ISOLATED_INTERFACE_SET")?;
+        up |= entry.flags.contains(InterfaceFlags::IFF_UP);
+        if let Some(address) = entry.address {
+            if let Some(v4) = address.as_sockaddr_in() {
+                addresses.push(IpAddr::V4(v4.ip()));
+            } else if let Some(v6) = address.as_sockaddr_in6() {
+                addresses.push(IpAddr::V6(v6.ip()));
             }
-            cursor = entry.ifa_next;
         }
     }
     require(
@@ -673,11 +637,7 @@ impl DeviceFlags {
     }
 }
 fn control_socket() -> Result<OwnedFd> {
-    // SAFETY: socket has no pointer arguments; a successful descriptor is owned once.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    require(fd >= 0, "LO_SOCKET")?;
-    // SAFETY: fd is a newly created, uniquely owned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    bee_platform::udp::udp_fd(false).map_err(|_| invalid("LO_SOCKET"))
 }
 fn lo_flags() -> Result<DeviceFlags> {
     let fd = control_socket()?;

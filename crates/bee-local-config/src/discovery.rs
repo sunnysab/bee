@@ -383,8 +383,7 @@ fn private() -> OpenOptions {
 }
 
 fn euid() -> u32 {
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    unsafe { libc::geteuid() }
+    rustix::process::geteuid().as_raw()
 }
 
 /// Rejects symlinks, FIFOs, devices, foreign owners and any group/world permission bit.

@@ -196,7 +196,7 @@ fn responder(
         eprintln!(
             "native_isolated_dht responder request={} from={peer} tid={}",
             measured.kind,
-            tid.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            bee_core::encoding::hex(&tid)
         );
         let nodes = advertised(holder_id, answering, advertise_undeclared);
         let mut response = Vec::new();
@@ -917,7 +917,7 @@ fn fixture(seed: bool) -> Result<()> {
         }
         eprintln!(
             "native_isolated_dht stage=seed readable={readable} announced={announced} key={}",
-            key.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            bee_core::encoding::hex(&key)
         );
         if !readable {
             return Err(Error::Invalid("NATIVE_DHT_FIXTURE_SEED_UNREADABLE"));

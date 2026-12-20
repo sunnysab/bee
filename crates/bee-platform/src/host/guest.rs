@@ -147,11 +147,10 @@ pub struct Device {
 impl Device {
     pub fn current() -> Result<Self> {
         let ns = std::fs::metadata("/proc/thread-self/ns/net")?;
-        // SAFETY: the interface name is a static NUL-terminated C string.
-        let index = unsafe { libc::if_nametoindex(c"bee-guest0".as_ptr()) };
-        if index == 0 {
-            return Err(Error::Host(HostError::GuestTunLost));
-        }
+        let socket = std::os::unix::net::UnixDatagram::unbound()
+            .map_err(|_| Error::Host(HostError::GuestTunLost))?;
+        let index = rustix::net::netdevice::name_to_index(&socket, "bee-guest0")
+            .map_err(|_| Error::Host(HostError::GuestTunLost))?;
         Ok(Self {
             netns: (ns.dev(), ns.ino()),
             index,

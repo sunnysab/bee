@@ -504,9 +504,7 @@ fn submit_propagate_observe(
     })
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+use bee_core::encoding::hex;
 #[test]
 fn local_governance_removal_commits_offline_and_denies_business() {
     let root = Identity::generate().unwrap();

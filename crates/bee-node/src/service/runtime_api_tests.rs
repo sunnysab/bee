@@ -701,10 +701,7 @@ fn member_rows_expose_the_acl_resource_and_no_principal() {
         assert!(!items.is_empty(), "fixture 里至少有一个成员");
         for row in items {
             let raw = row["node"].as_str().unwrap();
-            let mut node = [0u8; 32];
-            for (i, byte) in node.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).unwrap();
-            }
+            let node = bee_core::encoding::decode_mixed::<32>(raw).unwrap();
             assert_eq!(
                 row["resource"],
                 json!(gov::node_resource(&node).to_string()),

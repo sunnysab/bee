@@ -12,7 +12,6 @@
 //! separate, opt-in part of the same version: only a node that publishes a prefix asks for them.
 use crate::host::policy::PEERING_RULE_PROTOCOL;
 use crate::tun::in_owned_namespace;
-pub mod watch;
 use bee_core::{DecodeError, Error, HostError, Result, routing::CidrPrefix};
 use std::{
     collections::BTreeSet,

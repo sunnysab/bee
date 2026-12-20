@@ -37,13 +37,7 @@ fn fixture(name: &str) -> Record {
         .find(|line| line.starts_with(&format!("{name} ")))
         .unwrap();
     let hex = line.split_whitespace().nth(2).unwrap();
-    Record::decode(
-        &(0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap()
+    Record::decode(&bee_core::encoding::decode_mixed_vec(hex.as_bytes()).unwrap()).unwrap()
 }
 
 fn owner() -> Identity {

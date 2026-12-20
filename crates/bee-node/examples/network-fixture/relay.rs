@@ -11,8 +11,8 @@
 //! `neighbor_ready` line and one final `result` line. Private keys, Hop/Session/business keys,
 //! raw payloads and ciphertext never leave the process; neither does an internal frame length.
 use super::helpers::{
-    IPV4_HEADER as INNER_HEADER, Lines, Probe, ResourceFields, StatsFields, Verdict, checksum, hex,
-    now_ms, resources_json, stats_json, unhex, wait_until,
+    Lines, Probe, ResourceFields, StatsFields, Verdict, hex, inner_packet, now_ms, resources_json,
+    stats_json, unhex, wait_until,
 };
 use bee_core::{
     EpochId, Error, NetworkId, NodeId,
@@ -52,8 +52,6 @@ const STEP_MS: u64 = 2;
 const WALL: u64 = 1_800_000_000;
 const LEASE: u16 = 60;
 const TTL: u8 = 8;
-const INNER_PROTOCOL: u8 = 253;
-const MARKER: &[u8] = b"mesh-pair-v1";
 
 /// The role and its permissions are fixed at compile time; nothing about them is configurable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -478,7 +476,7 @@ fn endpoint(
     measured.path_active = true;
     let mut counters = Vec::with_capacity(PACKETS);
     for seq in 0..PACKETS as u8 {
-        let packet = inner_packet(role, seq);
+        let packet = inner_packet(role.byte(), seq);
         let wire = node
             .send_ip(path, &packet, TTL, Some(false), now_ms(started))
             .map_err(|error| {
@@ -498,7 +496,7 @@ fn endpoint(
     // The expected deliveries are the counterpart's packets, not our own.
     let other = role.counterpart().expect("endpoint role");
     let expected: Vec<Vec<u8>> = (0..PACKETS as u8)
-        .map(|seq| inner_packet(other, seq))
+        .map(|seq| inner_packet(other.byte(), seq))
         .collect();
     let mut verified = [false; PACKETS];
     let mut conformant = true;
@@ -927,31 +925,6 @@ fn nodes_json(peers: &BTreeMap<Role, NodeId>) -> Value {
     )
 }
 
-/// One fixed, complete and checksummed IPv4 packet per (role, sequence), so the receiving side can
-/// compare the delivered bytes against its own expected packet. Shape and payload are the ones the
-/// controlled single-NAT pair already uses.
-fn inner_packet(role: Role, seq: u8) -> Vec<u8> {
-    let (source, destination) = if role == Role::A {
-        ([10, 250, 0, 1], [10, 250, 0, 2])
-    } else {
-        ([10, 250, 0, 2], [10, 250, 0, 1])
-    };
-    let mut header = [0u8; INNER_HEADER];
-    header[0] = 0x45;
-    let length = (INNER_HEADER + MARKER.len() + 2) as u16;
-    header[2..4].copy_from_slice(&length.to_be_bytes());
-    header[8] = 64;
-    header[9] = INNER_PROTOCOL;
-    header[12..16].copy_from_slice(&source);
-    header[16..20].copy_from_slice(&destination);
-    checksum(&mut header);
-    let mut packet = header.to_vec();
-    packet.extend(MARKER);
-    packet.push(role.byte());
-    packet.push(seq);
-    packet
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,6 +1022,7 @@ mod tests {
 
     #[test]
     fn roles_addresses_and_permissions_are_compile_time_fixed() {
+        assert_eq!((Role::A.byte(), Role::B.byte(), Role::R.byte()), (0, 1, 2));
         assert!(Role::A.data() && !Role::A.relay());
         assert!(Role::B.data() && !Role::B.relay());
         assert!(Role::R.relay() && !Role::R.data());
@@ -1252,37 +1226,6 @@ mod tests {
         let single = BTreeMap::from([(Role::R, [1u8; 16])]);
         assert!(distinct_epochs(&single));
         assert!(distinct_epochs(&BTreeMap::new()));
-    }
-
-    #[test]
-    fn synthetic_packets_are_valid_and_role_specific() {
-        for role in [Role::A, Role::B] {
-            for seq in 0..PACKETS as u8 {
-                let packet = inner_packet(role, seq);
-                assert_eq!(packet.len(), INNER_HEADER + MARKER.len() + 2);
-                assert_eq!(packet[0], 0x45);
-                assert_eq!(
-                    u16::from_be_bytes([packet[2], packet[3]]) as usize,
-                    packet.len()
-                );
-                assert_eq!(packet[9], INNER_PROTOCOL);
-                let sum: u32 = packet[..INNER_HEADER]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
-                    .sum();
-                assert_eq!(sum, 0xffff);
-                assert_eq!(&packet[INNER_HEADER..INNER_HEADER + MARKER.len()], MARKER);
-                assert_eq!(packet[packet.len() - 2], role.byte());
-                assert_eq!(packet[packet.len() - 1], seq);
-            }
-        }
-        let a = inner_packet(Role::A, 0);
-        let b = inner_packet(Role::B, 0);
-        assert_eq!(a[12..16], b[16..20]);
-        assert_ne!(a, b);
-        assert_ne!(inner_packet(Role::A, 1), a);
     }
 
     #[test]

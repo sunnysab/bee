@@ -425,7 +425,7 @@ impl Node {
             .dynamic_links
             .get_mut(&context.bytes())
             .expect("checked link");
-        link.renewal = Some(GrantRenewal {
+        link.governance.renewal = Some(GrantRenewal {
             authority,
             context,
             delegation,
@@ -476,7 +476,7 @@ impl Node {
         let Some(link) = self.peering.dynamic_links.get_mut(&context.bytes()) else {
             return Ok(());
         };
-        let Some(renewal) = link.renewal.as_mut() else {
+        let Some(renewal) = link.governance.renewal.as_mut() else {
             return Ok(());
         };
         if let Some(next) =
@@ -526,6 +526,7 @@ impl Node {
             .get(&context.bytes())
             .ok_or(Error::Rpc(RpcFailure::PeeringNotConfigured))?;
         let renewal = link
+            .governance
             .renewal
             .as_ref()
             .ok_or(Error::Rpc(RpcFailure::PeeringNotConfigured))?;
@@ -586,7 +587,7 @@ impl Node {
             .peering
             .dynamic_links
             .values()
-            .filter_map(|link| link.renewal.as_ref())
+            .filter_map(|link| link.governance.renewal.as_ref())
             .find(|r| r.authority == peer && r.request_id == Some(request_id))
             .ok_or(Error::Invalid("PEERING_UNEXPECTED_RESPONSE"))?;
         self.install_local_grant(renewal.context, MemberGrant::decode(bytes)?, wall, now)
@@ -606,7 +607,7 @@ impl Node {
             .dynamic_links
             .values()
             .filter_map(|link| {
-                let renewal = link.renewal.as_ref()?;
+                let renewal = link.governance.renewal.as_ref()?;
                 (now >= renewal.retry_at
                     && (link.local_grant.declaration != renewal.digest
                         || link.local_grant.expires <= wall.saturating_add(60)))
@@ -633,7 +634,7 @@ impl Node {
             .dynamic_links
             .get_mut(&context.bytes())
             .expect("scheduled link");
-        let renewal = link.renewal.as_mut().expect("scheduled renewal");
+        let renewal = link.governance.renewal.as_mut().expect("scheduled renewal");
         let current = &link.local_grant;
         let authority = renewal.authority;
         let request = PeeringGrantRequest {

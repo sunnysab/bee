@@ -252,26 +252,10 @@ fn is_unicast_source(source: IpAddr) -> bool {
     }
 }
 
-fn fold_sum(mut sum: u32) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
-}
-
-fn add_sum(mut sum: u32, bytes: &[u8]) -> u32 {
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u32::from(u16::from_be_bytes(*chunk));
-    }
-    if let Some(&last) = remainder.first() {
-        sum += u32::from(last) << 8;
-    }
-    fold_sum(sum) as u32
-}
-
 fn checksum_valid(bytes: &[u8]) -> bool {
-    fold_sum(add_sum(0, bytes)) == 0xffff
+    let mut sum = internet_checksum::Checksum::new();
+    sum.add_bytes(bytes);
+    sum.checksum() == [0, 0]
 }
 
 fn ipv6_checksum_valid(
@@ -284,13 +268,13 @@ fn ipv6_checksum_valid(
         Ok(length) => length,
         Err(_) => return false,
     };
-    let mut sum = 0u32;
-    sum = add_sum(sum, &source.octets());
-    sum = add_sum(sum, &destination.octets());
-    sum = add_sum(sum, &length.to_be_bytes());
-    sum = add_sum(sum, &[0, 0, 0, next_header]);
-    sum = add_sum(sum, payload);
-    fold_sum(sum) == 0xffff
+    let mut sum = internet_checksum::Checksum::new();
+    sum.add_bytes(&source.octets());
+    sum.add_bytes(&destination.octets());
+    sum.add_bytes(&length.to_be_bytes());
+    sum.add_bytes(&[0, 0, 0, next_header]);
+    sum.add_bytes(payload);
+    sum.checksum() == [0, 0]
 }
 
 fn parse_ipv4_options(options: &[u8]) -> Result<bool, MembershipError> {

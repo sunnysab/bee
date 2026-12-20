@@ -413,8 +413,7 @@ mod tests {
     use super::*;
 
     pub(crate) fn unhex<const N: usize>(text: &str) -> [u8; N] {
-        assert_eq!(text.len(), N * 2);
-        std::array::from_fn(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap())
+        crate::encoding::decode_mixed(text).unwrap()
     }
 
     #[test]

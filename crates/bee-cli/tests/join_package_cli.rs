@@ -506,10 +506,11 @@ fn substituted_governance_root_is_rejected() {
 
 #[test]
 fn failed_config_publication_can_be_retried() {
-    // SAFETY: geteuid takes no pointers and only returns the current effective UID.
-    if unsafe { libc::geteuid() } == 0 {
-        return;
-    }
+    assert_ne!(
+        rustix::process::geteuid().as_raw(),
+        0,
+        "this permission test must run as a non-root user"
+    );
     let fixture = Fixture::new();
     let output_dir = directory(fixture.root.path(), "output");
     let output = output_dir.join("member.toml");

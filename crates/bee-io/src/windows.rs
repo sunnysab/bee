@@ -244,18 +244,6 @@ impl<T: Socket> Io<T> {
         }
         result
     }
-    pub fn try_core<R>(
-        &self,
-        interest: Interest,
-        operation: impl FnOnce(&T) -> bee_core::Result<R>,
-    ) -> bee_core::Result<R> {
-        self.try_io(interest, |inner| match operation(inner) {
-            Err(bee_core::Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
-                Err(error)
-            }
-            result => Ok(result),
-        })?
-    }
 }
 impl<T: Socket> From<T> for Io<T> {
     fn from(inner: T) -> Self {

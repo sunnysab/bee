@@ -720,19 +720,14 @@ impl Node {
                 route,
             ),
             None => Client::new_bound_with_route(Config::default(), binding.clone(), route),
-        }
-        .map_err(|source| {
+        };
+        #[cfg(not(target_os = "linux"))]
+        let client = Client::new_bound_with_route(Config::default(), binding.clone(), route);
+        let client = client.map_err(|source| {
             Error::PortMapping(bee_core::PortMappingError::ClientFailed {
                 source: Box::new(source),
             })
         })?;
-        #[cfg(not(target_os = "linux"))]
-        let client = Client::new_bound_with_route(Config::default(), binding.clone(), route)
-            .map_err(|source| {
-                Error::PortMapping(bee_core::PortMappingError::ClientFailed {
-                    source: Box::new(source),
-                })
-            })?;
         #[cfg(target_os = "linux")]
         let native = native.map(|(factory, _)| factory);
         #[cfg(target_os = "linux")]

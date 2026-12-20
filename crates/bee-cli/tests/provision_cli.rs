@@ -42,7 +42,7 @@ fn toml_config(value: &Value) -> Vec<u8> {
     toml_edit::ser::to_string(value).unwrap().into_bytes()
 }
 fn array32(text: &str) -> [u8; 32] {
-    std::array::from_fn(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).unwrap())
+    bee_core::encoding::decode_mixed(text).unwrap()
 }
 
 #[test]

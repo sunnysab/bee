@@ -7,21 +7,14 @@
 //! is retryable; a short write or a failed sync leaves the outcome ambiguous and requires
 //! a locked reopen. The caller owns a trusted parent directory and runs this file work on
 //! a bounded background worker.
-use bee_core::{RpcFailure, StoreError};
-fn slot_checksum(domain: &[u8], prefix: &[u8], bytes: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(domain);
-    hash.update(prefix);
-    hash.update(bytes);
-    hash.finalize().into()
-}
 #[cfg(windows)]
 use crate::ProtectedDir;
+use crate::slot_checksum;
 use bee_core::{
     Error, NetworkId, NodeId, Result, ipam,
     management::{RealmId, State},
 };
+use bee_core::{RpcFailure, StoreError};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
@@ -293,9 +286,8 @@ impl Store {
                 }
             })?;
         let metadata = file.metadata()?;
-        // SAFETY: geteuid has no arguments and only returns the effective uid.
         #[cfg(unix)]
-        let uid = unsafe { libc::geteuid() };
+        let uid = rustix::process::geteuid().as_raw();
         #[cfg(unix)]
         if !metadata.is_file()
             || metadata.uid() != uid
@@ -409,9 +401,8 @@ impl Store {
             .map_err(|_| Error::Store(StoreError::ManagementLocked))?;
         #[cfg(unix)]
         let metadata = file.metadata()?;
-        // SAFETY: geteuid has no arguments and only returns the effective uid.
         #[cfg(unix)]
-        let uid = unsafe { libc::geteuid() };
+        let uid = rustix::process::geteuid().as_raw();
         #[cfg(unix)]
         if !metadata.is_file()
             || metadata.uid() != uid

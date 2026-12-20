@@ -154,8 +154,7 @@ impl FrameContext {
 
 struct QueuedFrame {
     seq: u64,
-    bytes: Vec<u8>,
-    memory: usize,
+    bytes: Box<[u8]>,
     wire_cost: usize,
     expires_at: u64,
     context: FrameContext,
@@ -216,12 +215,12 @@ impl Egress {
         &mut self,
         owner: OwnerKey,
         context: FrameContext,
-        bytes: Vec<u8>,
+        bytes: &[u8],
         endpoint: Endpoint,
         now: u64,
     ) -> Result<()> {
         if self.budget.queued_frames() >= MAX_QUEUE_ITEMS
-            || self.budget.queued_bytes().saturating_add(bytes.capacity()) > MAX_QUEUE_BYTES
+            || self.budget.queued_bytes().saturating_add(bytes.len()) > MAX_QUEUE_BYTES
         {
             self.budget.note_queue_full();
             return Err(Error::Transport(bee_core::TransportError::EgressQueueFull));
@@ -255,7 +254,7 @@ impl Egress {
         } else {
             WIRE_IPV4_OVERHEAD
         });
-        let memory = bytes.capacity();
+        let memory = bytes.len();
         let expires_at = now.saturating_add(if context.class() == EgressClass::Control {
             CONTROL_QUEUE_AGE_MS
         } else {
@@ -270,8 +269,7 @@ impl Egress {
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         let frame = QueuedFrame {
             seq,
-            bytes,
-            memory,
+            bytes: bytes.into(),
             wire_cost: cost,
             expires_at,
             context,
@@ -297,7 +295,7 @@ impl Egress {
             let before = queue.frames.len();
             queue.frames.retain(|frame| {
                 if frame.expires_at <= now {
-                    removed_memory = removed_memory.saturating_add(frame.memory);
+                    removed_memory = removed_memory.saturating_add(frame.bytes.len());
                     removed_count += 1;
                     false
                 } else {
@@ -350,7 +348,7 @@ impl Egress {
             && let Some(index) = queue.frames.iter().position(|frame| frame.seq == seq)
         {
             let frame = queue.frames.remove(index).expect("index checked");
-            removed_memory = Some(frame.memory);
+            removed_memory = Some(frame.bytes.len());
             empty = queue.frames.is_empty();
             if empty {
                 queue.deficit = 0;
@@ -376,7 +374,7 @@ impl Egress {
             let before = queue.frames.len();
             queue.frames.retain(|frame| {
                 if matches(frame.context) {
-                    removed_memory = removed_memory.saturating_add(frame.memory);
+                    removed_memory = removed_memory.saturating_add(frame.bytes.len());
                     removed_count += 1;
                     false
                 } else {
@@ -403,7 +401,7 @@ impl Egress {
             .owners
             .values()
             .flat_map(|queue| queue.frames.iter())
-            .map(|frame| frame.memory)
+            .map(|frame| frame.bytes.len())
             .sum();
         let count: usize = self.owners.values().map(|queue| queue.frames.len()).sum();
         self.owners.clear();
@@ -508,7 +506,7 @@ impl Egress {
             }
             (frame, empty, rotate)
         };
-        self.budget.note_dequeued(frame.memory, 1);
+        self.budget.note_dequeued(frame.bytes.len(), 1);
         if empty {
             self.owners.remove(&owner);
             self.active[idx].retain(|key| *key != owner);
@@ -523,7 +521,7 @@ impl Egress {
 
     fn requeue_front(&mut self, owner: OwnerKey, frame: QueuedFrame) {
         let idx = owner.index();
-        let memory = frame.memory;
+        let memory = frame.bytes.len();
         if let Some(queue) = self.owners.get_mut(&owner) {
             queue.frames.push_front(frame);
         } else {
@@ -987,8 +985,7 @@ impl Node {
         if !ordered && self.egress.budget.check(class, cost, now) {
             return Ok(false);
         }
-        self.egress
-            .enqueue(owner, context, bytes.to_vec(), endpoint, now)?;
+        self.egress.enqueue(owner, context, bytes, endpoint, now)?;
         Ok(true)
     }
 }

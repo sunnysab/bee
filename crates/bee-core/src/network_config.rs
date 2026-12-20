@@ -144,14 +144,7 @@ fn check_entries<K: Eq, T: Clone>(
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use fmt::Write as _;
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(text, "{byte:02x}");
-    }
-    text
-}
+use crate::encoding::hex;
 
 struct Hex<const N: usize>([u8; N]);
 
@@ -161,13 +154,7 @@ impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
     ) -> std::result::Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         let bad = || de::Error::custom("invalid identifier");
-        if text.len() != 2 * N || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(bad());
-        }
-        let mut id = [0; N];
-        for (i, byte) in id.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
-        }
+        let id = crate::encoding::decode_mixed(&text).ok_or_else(bad)?;
         if id == [0; N] {
             return Err(bad());
         }

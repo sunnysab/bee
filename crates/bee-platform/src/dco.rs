@@ -398,15 +398,15 @@ fn request(family: u16, command: u8, attrs: &[(u16, &[u8])], ack: bool) -> io::R
     if socket.send_to(&message, &kernel, 0)? != message.len() {
         return Err(io::ErrorKind::WriteZero.into());
     }
-    let mut poll = libc::pollfd {
-        fd: socket.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    match unsafe { libc::poll(&mut poll, 1, 1000) } {
-        -1 => return Err(io::Error::last_os_error()),
-        0 => return Err(io::ErrorKind::TimedOut.into()),
-        _ => {}
+    let mut events = [rustix::event::PollFd::new(
+        &socket,
+        rustix::event::PollFlags::IN,
+    )];
+    let timeout = std::time::Duration::from_secs(1)
+        .try_into()
+        .expect("bounded timeout");
+    if rustix::event::poll(&mut events, Some(&timeout))? == 0 {
+        return Err(io::ErrorKind::TimedOut.into());
     }
     let mut reply = vec![
         0u8;

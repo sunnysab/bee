@@ -91,8 +91,8 @@ impl Peering {
             if old.peering_approval(&key) == next.peering_approval(&key) {
                 continue;
             }
-            link.rotation.window = None;
-            let Some(files) = &link.rotation.files else {
+            link.governance.rotation.window = None;
+            let Some(files) = &link.governance.rotation.files else {
                 continue;
             };
             let Some(approval) = next.peering_approval(&key) else {
@@ -127,7 +127,7 @@ impl Peering {
                 .min(wall)
                 .saturating_add(WINDOW_SECS)
                 .min(trust.declaration.expires);
-            link.rotation.window = Some(Window {
+            link.governance.rotation.window = Some(Window {
                 previous: trust.clone(),
                 next_op: approval.op,
                 until,
@@ -153,7 +153,7 @@ impl DynamicPeeringTrust {
             .peering
             .dynamic_links
             .get(&context.bytes())
-            .and_then(|link| link.rotation.window.as_ref())
+            .and_then(|link| link.governance.rotation.window.as_ref())
         else {
             return false;
         };
@@ -175,7 +175,7 @@ impl DynamicLink {
         observations: PathBuf,
         expectation: PathBuf,
     ) {
-        self.rotation.files = Some(ImportFiles {
+        self.governance.rotation.files = Some(ImportFiles {
             declaration,
             observations,
             expectation,
@@ -183,7 +183,7 @@ impl DynamicLink {
     }
 
     pub(crate) fn rotating_local(&mut self, previous: [u8; 32], next: [u8; 32]) {
-        self.rotation.local_change = Some((previous, next));
+        self.governance.rotation.local_change = Some((previous, next));
     }
 
     pub(super) fn handshake_trust(
@@ -196,7 +196,7 @@ impl DynamicLink {
             return Ok(&self.trust);
         }
         // 已经完成新版 READY 的链路只为在途 DATA 保留旧接收通道，禁止重新降级握手。
-        let Some(window) = self.rotation.window.as_ref() else {
+        let Some(window) = self.governance.rotation.window.as_ref() else {
             return Ok(&self.trust);
         };
         if window.open(wall, now)
@@ -212,30 +212,36 @@ impl DynamicLink {
     }
 
     pub(super) fn retire_rotation(&mut self, wall: u64, now: u64) {
-        if let Some((_, next)) = self.rotation.local_change
+        if let Some((_, next)) = self.governance.rotation.local_change
             && self
                 .active
                 .as_ref()
                 .is_some_and(|entry| entry.local_grant.declaration == next)
         {
-            self.rotation.local_change = None;
+            self.governance.rotation.local_change = None;
         }
-        if let Some(window) = self.rotation.window.as_mut()
+        if let Some(window) = self.governance.rotation.window.as_mut()
             && !window.open(wall, now)
         {
             // 待观察文件更新时也锁定截止时间，墙钟回拨不恢复旧权限。
             window.deadline_ms = 0;
         }
-        if self.rotation.window.as_ref().is_some_and(|window| {
-            self.trust.approval_op == window.next_op
-                && (!window.open(wall, now)
-                    || (self
-                        .active
-                        .as_ref()
-                        .is_some_and(|entry| entry.trust.approval_op == window.next_op)
-                        && self.retiring.is_none()))
-        }) {
-            self.rotation.window = None;
+        if self
+            .governance
+            .rotation
+            .window
+            .as_ref()
+            .is_some_and(|window| {
+                self.trust.approval_op == window.next_op
+                    && (!window.open(wall, now)
+                        || (self
+                            .active
+                            .as_ref()
+                            .is_some_and(|entry| entry.trust.approval_op == window.next_op)
+                            && self.retiring.is_none()))
+            })
+        {
+            self.governance.rotation.window = None;
         }
     }
 
@@ -244,21 +250,31 @@ impl DynamicLink {
         old: &DynamicPeeringEntry,
         new: &DynamicPeeringEntry,
     ) -> (bool, bool) {
-        let local = self.rotation.local_change
+        let local = self.governance.rotation.local_change
             == Some((old.local_grant.declaration, new.local_grant.declaration));
-        let remote = self.rotation.window.as_ref().is_some_and(|window| {
-            window.previous.approval_op == old.trust.approval_op
-                && window.next_op == new.trust.approval_op
-        });
+        let remote = self
+            .governance
+            .rotation
+            .window
+            .as_ref()
+            .is_some_and(|window| {
+                window.previous.approval_op == old.trust.approval_op
+                    && window.next_op == new.trust.approval_op
+            });
         (local, remote)
     }
 
     pub(crate) fn rotation_status(&self, wall: u64, now: u64) -> PeeringDeclarationStatus {
-        let window = self.rotation.window.as_ref().filter(|w| w.open(wall, now));
+        let window = self
+            .governance
+            .rotation
+            .window
+            .as_ref()
+            .filter(|w| w.open(wall, now));
         let phase = match window {
             Some(w) if self.trust.approval_op == w.previous.approval_op => "pending",
             Some(_) => "dual_open",
-            None if self.rotation.window.is_some() => "expired",
+            None if self.governance.rotation.window.is_some() => "expired",
             None => "active",
         };
         let session = self.active.as_ref();
@@ -267,9 +283,13 @@ impl DynamicLink {
             previous_until: window.map(|w| w.until),
             remote_version: self.trust.expected.version,
             remote_expires: self.trust.declaration.expires,
-            auto_renew: self.renewal.is_some(),
+            auto_renew: self.governance.renewal.is_some(),
             local_version: self.local_grant.version,
-            local_declaration_expires: self.renewal.as_ref().map(|r| r.declaration_expires()),
+            local_declaration_expires: self
+                .governance
+                .renewal
+                .as_ref()
+                .map(|r| r.declaration_expires()),
             local_sequence: self.local_grant.sequence,
             local_expires: self.local_grant.expires,
             session_local_version: session.map(|s| s.local_grant.version),
@@ -284,13 +304,13 @@ impl Node {
         let Some(link) = self.peering.dynamic_links.get(&key) else {
             return Ok(());
         };
-        let Some(window) = &link.rotation.window else {
+        let Some(window) = &link.governance.rotation.window else {
             return Ok(());
         };
         if link.trust.approval_op == window.next_op {
             return Ok(());
         }
-        let files = link.rotation.files.as_ref().ok_or(DENIED)?;
+        let files = link.governance.rotation.files.as_ref().ok_or(DENIED)?;
         let approval = self
             .authorized_config()?
             .peering_approval(&link.trust.approval_key)

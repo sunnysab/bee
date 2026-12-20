@@ -274,18 +274,7 @@ mod tests {
             .find(|line| line.starts_with("exposure "))
             .unwrap();
         let hex = line.split_whitespace().nth(2).unwrap().as_bytes();
-        let nibble = |byte: u8| match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            _ => panic!("invalid fixture hex"),
-        };
-        assert_eq!(hex.len() % 2, 0);
-        let record: Vec<u8> = hex
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| nibble(pair[0]) * 16 + nibble(pair[1]))
-            .collect();
+        let record = crate::encoding::decode_vec(hex).expect("invalid fixture hex");
         let len = usize::from(u16::from_be_bytes(array(&record, 83)));
         assert_eq!(len, 109);
         let body = &record[85..85 + len];

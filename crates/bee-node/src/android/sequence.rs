@@ -33,9 +33,8 @@ pub(super) fn open(
         Err(error) => return Err(error.into()),
     };
     let metadata = file.metadata()?;
-    // SAFETY: geteuid reads only the effective UID of this process.
     if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.permissions().mode() & 0o077 != 0
     {
         return Err(Error::Store(bee_core::StoreError::UnsafeSequenceJournal));

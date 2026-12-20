@@ -38,10 +38,7 @@ pub(super) fn bytes(value: &str, max: usize) -> Result<Vec<u8>> {
     {
         return Err(bad());
     }
-    (0..value.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&value[i..i + 2], 16).map_err(|_| bad()))
-        .collect()
+    bee_core::encoding::decode_vec(value.as_bytes()).ok_or_else(bad)
 }
 fn list<'a>(value: &'a Value, key: &str, max: usize) -> Result<&'a [Value]> {
     let v = value.get(key).and_then(Value::as_array).ok_or_else(bad)?;

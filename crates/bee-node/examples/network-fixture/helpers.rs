@@ -31,6 +31,32 @@ pub(super) fn wait_until(
 
 pub(super) const MAX_INPUT: usize = 4096;
 pub(super) const IPV4_HEADER: usize = 20;
+const INNER_PROTOCOL: u8 = 253;
+const MARKER: &[u8] = b"mesh-pair-v1";
+
+/// Construct the fixed IPv4 packet shared by the pair and relay fixtures.
+pub(super) fn inner_packet(role: u8, seq: u8) -> Vec<u8> {
+    let (source, destination) = if role == 0 {
+        ([10, 250, 0, 1], [10, 250, 0, 2])
+    } else {
+        ([10, 250, 0, 2], [10, 250, 0, 1])
+    };
+    let mut header = [0u8; IPV4_HEADER];
+    header[0] = 0x45;
+    let length = (IPV4_HEADER + MARKER.len() + 2) as u16;
+    header[2..4].copy_from_slice(&length.to_be_bytes());
+    header[8] = 64;
+    header[9] = INNER_PROTOCOL;
+    header[12..16].copy_from_slice(&source);
+    header[16..20].copy_from_slice(&destination);
+    checksum(&mut header);
+    let mut packet = Vec::with_capacity(usize::from(length));
+    packet.extend(header);
+    packet.extend(MARKER);
+    packet.push(role);
+    packet.push(seq);
+    packet
+}
 
 pub(super) struct Probe {
     pub(super) verdict: Verdict,
@@ -142,38 +168,14 @@ impl Lines {
     }
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-pub(super) fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
-    if text.len() != N * 2
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (index, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
+pub(super) use bee_core::encoding::{decode as unhex, hex};
 
 /// Set the RFC 791 checksum on the fixtures' fixed-width IPv4 headers.
 pub(super) fn checksum(header: &mut [u8; IPV4_HEADER]) {
     header[10..12].fill(0);
-    let mut sum: u32 = header
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
-        .sum();
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    header[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    let mut checksum = internet_checksum::Checksum::new();
+    checksum.add_bytes(header);
+    header[10..12].copy_from_slice(&checksum.checksum());
 }
 
 /// The scenario reports intentionally expose different subsets of the node's counters.
@@ -270,6 +272,37 @@ pub(super) fn resources_json(resources: &Resources, fields: ResourceFields) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_packets_are_valid_and_role_specific() {
+        for role in [0, 1] {
+            for seq in 0..8 {
+                let packet = inner_packet(role, seq);
+                assert_eq!(packet.len(), IPV4_HEADER + MARKER.len() + 2);
+                assert_eq!(packet[0], 0x45);
+                assert_eq!(
+                    u16::from_be_bytes([packet[2], packet[3]]) as usize,
+                    packet.len()
+                );
+                assert_eq!(packet[9], INNER_PROTOCOL);
+                let sum: u32 = packet[..IPV4_HEADER]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
+                    .sum();
+                assert_eq!(sum, 0xffff);
+                assert_eq!(&packet[IPV4_HEADER..IPV4_HEADER + MARKER.len()], MARKER);
+                assert_eq!(packet[packet.len() - 2], role);
+                assert_eq!(packet[packet.len() - 1], seq);
+            }
+        }
+        let a = inner_packet(0, 0);
+        let b = inner_packet(1, 0);
+        assert_eq!(a[12..16], b[16..20]);
+        assert_ne!(a, b);
+        assert_ne!(inner_packet(0, 1), a);
+    }
 
     #[test]
     fn line_keeps_the_next_document_and_accepts_eof_without_a_newline() {
