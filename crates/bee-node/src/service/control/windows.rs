@@ -11,13 +11,16 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+#[cfg(test)]
+use tokio::net::windows::named_pipe::NamedPipeClient;
 use tokio::{
-    net::windows::named_pipe::{NamedPipeClient, NamedPipeServer},
+    net::windows::named_pipe::NamedPipeServer,
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
 
+#[cfg(test)]
 pub(super) fn connect_slots(path: &Path) -> std::io::Result<NamedPipeClient> {
     pipe::connect_slots(path, CONNECTIONS)
 }
@@ -183,11 +186,9 @@ impl Stream for Peer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        admin_client, client,
-        framing::{read_line, write_all},
-    };
+    use super::super::framing::{read_line, write_all};
     use super::*;
+    use bee_apiary_client::{admin_client, client};
     use bee_core::identity::Identity;
     use std::path::PathBuf;
     use tokio::time::timeout;

@@ -1,0 +1,22 @@
+[package]
+name = "bee-apiary-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bee 本地控制入口客户端：认证帧、连接约束与请求结果交付"
+
+[dependencies]
+bee-apiary-core = { path = "../bee-apiary-core" }
+bee-core = { path = "../bee-core" }
+bee-io = { path = "../bee-io" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+bee-platform = { path = "../bee-platform" }

@@ -514,7 +514,7 @@ fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status>
 }
 
 fn legacy_status(socket: &Path) -> Result<Value> {
-    let value = bee_node::control(socket, r#"{"op":"status"}"#)?;
+    let value = bee_apiary_client::control(socket, r#"{"op":"status"}"#)?;
     if value["event"] != "status" {
         bail!("运行状态响应无效");
     }

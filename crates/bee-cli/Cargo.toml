@@ -44,3 +44,6 @@ mainline = { path = "../../vendor/mainline", default-features = false, features 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["event", "process"] }
 libc.workspace = true
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+bee-apiary-client = { path = "../bee-apiary-client" }

@@ -265,7 +265,8 @@ fn start(args: &Measurement) -> Result<Started, Failure> {
 
 /// 发一条本地命令。明确拒绝与结果未知分开报告，调用方据此决定退出码，不重放。
 fn control(socket: &Path, command: &Value) -> Result<Value, Failure> {
-    let value = bee_node::control(socket, &command.to_string()).map_err(Failure::control)?;
+    let value =
+        bee_apiary_client::control(socket, &command.to_string()).map_err(Failure::control)?;
     if value.get("event").and_then(Value::as_str) == Some("command_error") {
         return Err(Failure::rejected(
             value

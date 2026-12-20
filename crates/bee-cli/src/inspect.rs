@@ -125,7 +125,7 @@ impl Failure {
 
 fn query(socket: &Path, op: &str) -> std::result::Result<Value, Failure> {
     let command = json!({"op": op}).to_string();
-    let value = bee_node::control(socket, &command).map_err(Failure::Control)?;
+    let value = bee_apiary_client::control(socket, &command).map_err(Failure::Control)?;
     if value["event"] == "command_error" {
         return Err(Failure::Rejected(
             value["reason"].as_str().map(str::to_owned),

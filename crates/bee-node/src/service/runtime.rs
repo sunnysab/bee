@@ -2022,7 +2022,7 @@ mod tests {
                 while !socket.exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                let status = super::super::control::client(
+                let status = bee_apiary_client::client(
                     &socket,
                     r#"{"v":1,"id":"offline","method":"node.status","params":{}}"#,
                 )
@@ -2035,7 +2035,7 @@ mod tests {
                     "BIND_ADDRESS_UNAVAILABLE"
                 );
                 assert_eq!(result["bind"], json!([]));
-                super::super::control::client(&socket, r#"{"op":"stop"}"#)
+                bee_apiary_client::client(&socket, r#"{"op":"stop"}"#)
                     .await
                     .unwrap();
                 result.clone()
@@ -2062,10 +2062,10 @@ mod tests {
                 while !socket.exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                let status = super::super::control::client(&socket, r#"{"op":"status"}"#)
+                let status = bee_apiary_client::client(&socket, r#"{"op":"status"}"#)
                     .await
                     .unwrap();
-                let typed = super::super::control::client(
+                let typed = bee_apiary_client::client(
                     &socket,
                     r#"{"v":1,"id":"peering","method":"node.status","params":{}}"#,
                 )
@@ -2082,7 +2082,7 @@ mod tests {
                 {
                     assert!(resources[key].is_u64(), "{key}");
                 }
-                super::super::control::client(&socket, r#"{"op":"stop"}"#)
+                bee_apiary_client::client(&socket, r#"{"op":"stop"}"#)
                     .await
                     .unwrap();
                 status

@@ -122,7 +122,6 @@ mod crypto;
 #[path = "service/control.rs"]
 mod local_control;
 #[cfg(any(target_os = "linux", windows))]
-pub use local_control::{MAX_INPUT as CONTROL_REQUEST_LIMIT, control, control_admin};
 mod native_io;
 mod node;
 #[cfg(any(target_os = "linux", windows))]

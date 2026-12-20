@@ -8,11 +8,11 @@ use crate::cli::error::CliError;
 use bee::{
     BenchMeasurementStatus, BenchRunState, BenchTarget, DhtMode, MappingConfig, TicketClaims,
 };
+use bee_apiary_client::MAX_REQUEST_BYTES as REQUEST_LIMIT;
 use bee_core::{
     membership::{TICKET_LEN, Ticket},
     transport::TransportKind,
 };
-use bee_node::CONTROL_REQUEST_LIMIT as REQUEST_LIMIT;
 use bee_node::management_rpc::{decode, signing_input_base64};
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};

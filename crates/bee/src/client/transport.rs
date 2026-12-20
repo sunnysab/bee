@@ -1,4 +1,8 @@
 use super::*;
+use bee_apiary_core::{
+    error::ErrorCode,
+    rpc::{Id, IdempotencyKey, Method as RpcMethod, Request, Response, ResponseBody},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -141,7 +145,7 @@ impl Client {
 
     /// 校验幂等请求键；无效时返回 `ClientError::InvalidKey`。
     pub fn request_key(key: &str) -> Result<&str, ClientError> {
-        if bee_node::valid_request_key(key) {
+        if IdempotencyKey::new(key).is_ok() {
             Ok(key)
         } else {
             Err(ClientError::InvalidKey)
@@ -154,19 +158,28 @@ impl Client {
         params: Value,
         key: Option<&str>,
     ) -> Result<Value, ClientError> {
-        // 每个连接只提交一个请求，响应必须回显同一 ID。
+        // 每个连接只提交一次请求，响应必须回显同一 ID。
         const ID: &str = "bee-cli";
-        let mut request = json!({"v":1,"id":ID,"method":method.as_str(),"params":params});
+        let id = Id::new(ID).map_err(|_| ClientError::InvalidResponse)?;
+        let method = RpcMethod::new(method.as_str()).map_err(|_| ClientError::InvalidResponse)?;
+        let mut request =
+            Request::new(id, method, params).map_err(|_| ClientError::InvalidResponse)?;
         if let Some(key) = key {
-            request["idempotency_key"] = key.into();
+            request = request.with_idempotency_key(
+                IdempotencyKey::new(key).map_err(|_| ClientError::InvalidKey)?,
+            );
         }
-        let request = request.to_string();
-        if request.len() >= bee_node::CONTROL_REQUEST_LIMIT {
+        let frame = request.encode().map_err(|error| match error.code() {
+            ErrorCode::RequestTooLarge => ClientError::TooLarge,
+            _ => ClientError::InvalidResponse,
+        })?;
+        if frame.len() >= bee_apiary_client::MAX_REQUEST_BYTES {
             return Err(ClientError::TooLarge);
         }
-        let mut response = match &self.admin {
-            Some(admin) => bee_node::control_admin(&self.socket, &request, admin),
-            None => bee_node::control(&self.socket, &request),
+        let request = std::str::from_utf8(&frame).map_err(|_| ClientError::InvalidResponse)?;
+        let response = match &self.admin {
+            Some(admin) => bee_apiary_client::control_admin_frame(&self.socket, request, admin),
+            None => bee_apiary_client::control_frame(&self.socket, request),
         }
         .map_err(|error| match error {
             Error::OutcomeUnknown { operation, .. } => ClientError::Unknown {
@@ -175,31 +188,27 @@ impl Client {
             },
             other => ClientError::Transport(other),
         })?;
-        if response["v"] != 1 {
-            return Err(ClientError::InvalidResponse);
-        }
+        let response = Response::decode(&response).map_err(|_| ClientError::InvalidResponse)?;
         // 管理认证在读取请求前完成，因此认证失败时尚无请求 ID。
-        let unauthenticated = response.get("id") == Some(&Value::Null)
-            && response.get("result").is_none()
-            && response["error"]["code"] == "UNAUTHENTICATED";
-        if response["id"] != ID && !unauthenticated {
+        let unauthenticated = response.id().is_none()
+            && response
+                .error_body()
+                .is_some_and(|error| error.code == ErrorCode::Unauthenticated);
+        if response.id().map(Id::as_str) != Some(ID) && !unauthenticated {
             return Err(ClientError::InvalidResponse);
         }
-        let response = response
-            .as_object_mut()
-            .ok_or(ClientError::InvalidResponse)?;
-        match (response.remove("result"), response.remove("error")) {
-            (Some(result @ Value::Object(_)), None) => Ok(result),
-            (None, Some(error)) => {
-                let code = error["code"].as_str().ok_or(ClientError::InvalidResponse)?;
-                let reason = error["reason"].as_str().unwrap_or(code).to_owned();
-                let message = error["message"].as_str().unwrap_or_default().to_owned();
-                let operation = match code {
+        match response.body() {
+            ResponseBody::Result(result @ Value::Object(_)) => Ok(result.clone()),
+            ResponseBody::Error(error) => {
+                let code = error.code.as_str().to_owned();
+                let reason = error.reason().to_owned();
+                let message = error.message.clone();
+                let operation = match code.as_str() {
                     "RESULT_UNKNOWN" => UncertainOperation::Management,
                     "REJOIN_PUBLISH_UNCERTAIN" => UncertainOperation::RejoinPublish,
                     _ => {
                         return Err(ClientError::Rejected {
-                            code: code.to_owned(),
+                            code,
                             reason,
                             message,
                         });

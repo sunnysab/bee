@@ -220,6 +220,8 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 name = "bee"
 version = "0.4.1"
 dependencies = [
+ "bee-apiary-client",
+ "bee-apiary-core",
  "bee-core",
  "bee-local-config",
  "bee-node",
@@ -227,6 +229,20 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "bee-apiary-client"
+version = "0.4.1"
+dependencies = [
+ "bee-apiary-core",
+ "bee-core",
+ "bee-io",
+ "bee-platform",
+ "libc",
+ "rustix",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -248,6 +264,7 @@ version = "0.4.1"
 dependencies = [
  "anyhow",
  "bee",
+ "bee-apiary-client",
  "bee-core",
  "bee-local-config",
  "bee-node",
@@ -358,6 +375,8 @@ name = "bee-node"
 version = "0.4.1"
 dependencies = [
  "base64",
+ "bee-apiary-client",
+ "bee-apiary-core",
  "bee-core",
  "bee-interface",
  "bee-io",

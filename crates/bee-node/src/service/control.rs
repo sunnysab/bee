@@ -1,12 +1,8 @@
 //! 受目录与 socket 权限约束的本地控制；协议状态由成员持有。
-use crate::{
-    Error, Result,
-    management_rpc::{self, Hex},
-};
-use bee_core::{RpcFailure, UncertainOperation::Control};
-use serde::{Deserialize, Serialize};
+use crate::{Error, Result, management_rpc};
+use bee_apiary_core::auth::{Challenge, admin_input};
+use bee_core::UncertainOperation::Control;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::{
     ffi::CString,
@@ -51,7 +47,7 @@ pub use windows::Server;
 
 pub const MAX_INPUT: usize = 64 * 1024;
 const ADMIN_PREFIX: usize = 129;
-const MAX_CHALLENGE: usize = 512;
+
 const MAX_OUTPUT: usize = 256 * 1024;
 const CONNECTIONS: usize = 8;
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -299,23 +295,6 @@ pub struct AdminAccess {
     pub local_operator: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AdminChallenge {
-    v: u8,
-    network: Hex<6>,
-    nonce: Hex<32>,
-}
-
-fn admin_input(network: &[u8; 6], nonce: &[u8; 32], request: &[u8]) -> Vec<u8> {
-    let mut input = Vec::with_capacity(b"bee-admin-request-v1\0".len() + 96);
-    input.extend_from_slice(b"bee-admin-request-v1\0");
-    input.extend_from_slice(network);
-    input.extend_from_slice(nonce);
-    input.extend_from_slice(&Sha256::digest(request));
-    input
-}
-
 pub struct Request {
     pub bytes: Vec<u8>,
     pub reply: oneshot::Sender<Value>,
@@ -548,13 +527,10 @@ async fn authenticate_admin(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     let nonce = bee_core::random::<32>()?;
-    let challenge = AdminChallenge {
-        v: 1,
-        network: Hex(access.network),
-        nonce: Hex(nonce),
-    };
-    let mut encoded = serde_json::to_vec(&challenge).map_err(|_| invalid("CONTROL_AUTH_FAILED"))?;
-    encoded.push(b'\n');
+    let challenge = Challenge::new(access.network, nonce);
+    let encoded = challenge
+        .encode_line()
+        .map_err(|_| invalid("CONTROL_AUTH_FAILED"))?;
     timeout_at(deadline, write_all(stream, &encoded))
         .await
         .map_err(|_| invalid("CONTROL_AUTH_FAILED"))??;
@@ -655,121 +631,10 @@ async fn write_response(stream: &impl Stream, value: Value) -> Result<()> {
     Ok(())
 }
 
-/// 在同步调用方中提交一条本地命令。
-pub fn control(path: &Path, command: &str) -> Result<Value> {
-    crate::runtime::handle().block_on(client(path, command))
-}
-
-/// 在同步调用方中以指定身份提交一条管理命令。
-pub fn control_admin(
-    path: &Path,
-    command: &str,
-    identity: &bee_core::identity::Identity,
-) -> Result<Value> {
-    crate::runtime::handle().block_on(admin_client(path, command, identity))
-}
-
-/// Executes exactly one local request. Once bytes have been submitted, any missing or invalid
-/// result is unknown: a transport failure cannot reverse an already committed command.
-pub async fn client(path: &Path, command: &str) -> Result<Value> {
-    client_inner(path, command, None).await
-}
-
-pub async fn admin_client(
-    path: &Path,
-    command: &str,
-    identity: &bee_core::identity::Identity,
-) -> Result<Value> {
-    client_inner(path, command, Some(identity)).await
-}
-
-async fn client_inner(
-    path: &Path,
-    command: &str,
-    identity: Option<&bee_core::identity::Identity>,
-) -> Result<Value> {
-    if identity.is_some() && command.len() >= MAX_INPUT {
-        return Err(RpcFailure::RequestTooLarge.into());
-    }
-    if command.len() >= MAX_INPUT || command.contains('\n') || command.contains('\r') {
-        return Err(invalid("BAD_CONTROL_COMMAND"));
-    }
-    let request: Value =
-        serde_json::from_str(command).map_err(|_| invalid("BAD_CONTROL_COMMAND"))?;
-    let wait = identity.is_some() && is_wait(&request);
-    let deadline = Instant::now() + DEADLINE;
-    #[cfg(unix)]
-    let stream = {
-        let path = SocketPath::open(path, false)?;
-        let stat = path.metadata()?;
-        let directory = path.directory.metadata()?;
-        let mode = stat.st_mode & 0o7777;
-        let shared = matches!(mode, 0o660 | 0o666)
-            && stat.st_uid == directory.uid()
-            && stat.st_gid == directory.gid();
-        let private = mode == 0o600 && stat.st_uid == uid() && stat.st_uid == directory.uid();
-        if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK || !(shared || private) {
-            return Err(invalid("UNSAFE_CONTROL_SOCKET"));
-        }
-        timeout_at(deadline, UnixStream::connect(&path.anchored))
-            .await
-            .map_err(|_| invalid("CONTROL_CONNECT_TIMEOUT"))??
-    };
-    #[cfg(windows)]
-    let stream = windows::connect_slots(path)?;
-    client_exchange(stream, command, identity, deadline, wait).await
-}
-
-async fn client_exchange(
-    stream: impl Stream,
-    command: &str,
-    identity: Option<&bee_core::identity::Identity>,
-    deadline: Instant,
-    wait: bool,
-) -> Result<Value> {
-    let mut request = if let Some(identity) = identity {
-        let challenge = timeout_at(deadline, read_line(&stream, MAX_CHALLENGE))
-            .await
-            .map_err(|_| invalid("CONTROL_AUTH_HANDSHAKE_FAILED"))?
-            .map_err(|_| invalid("CONTROL_AUTH_HANDSHAKE_FAILED"))?;
-        if challenge.contains(&b'\r') {
-            return Err(invalid("CONTROL_AUTH_HANDSHAKE_FAILED"));
-        }
-        let challenge: AdminChallenge = serde_json::from_slice(&challenge)
-            .map_err(|_| invalid("CONTROL_AUTH_HANDSHAKE_FAILED"))?;
-        if challenge.v != 1 {
-            return Err(invalid("CONTROL_AUTH_HANDSHAKE_FAILED"));
-        }
-        let input = admin_input(&challenge.network.0, &challenge.nonce.0, command.as_bytes());
-        let signature = identity.sign(&input);
-        let mut request = management_rpc::hex(&signature).into_bytes();
-        request.push(b' ');
-        request.extend_from_slice(command.as_bytes());
-        request
-    } else {
-        command.as_bytes().to_vec()
-    };
-    request.push(b'\n');
-    // 写入报错时内核仍可能已收到完整请求。开始提交后，不能仅凭连接错误决定重试。
-    let deadline = if wait {
-        Instant::now() + WAIT_DEADLINE
-    } else {
-        deadline
-    };
-    timeout_at(deadline, async {
-        write_all(&stream, &request).await?;
-        let response = read_line(&stream, MAX_OUTPUT).await?;
-        serde_json::from_slice(&response)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    })
-    .await
-    .map_err(result_timeout)?
-    .map_err(|error| Control.caused_by(error))
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use bee_apiary_client::client;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Directory(PathBuf);
@@ -1151,8 +1016,8 @@ mod tests {
             };
             let mut server = Server::bind_pair(&member, Some((&path, access))).unwrap();
             let stream = UnixStream::connect(&path).await.unwrap();
-            let _: AdminChallenge =
-                serde_json::from_slice(&read_line(&stream, MAX_CHALLENGE).await.unwrap()).unwrap();
+            let _: Challenge =
+                serde_json::from_slice(&read_line(&stream, 512).await.unwrap()).unwrap();
             let mut bytes = vec![b' '; MAX_INPUT + ADMIN_PREFIX + 1];
             *bytes.last_mut().unwrap() = b'\n';
             write_all(&stream, &bytes).await.unwrap();

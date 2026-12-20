@@ -216,9 +216,9 @@ async fn call(
     let raw = command.to_string();
     let client = async {
         if let Some(actor) = actor {
-            control::admin_client(&admin, &raw, actor).await
+            bee_apiary_client::admin_client(&admin, &raw, actor).await
         } else {
-            control::client(&legacy, &raw).await
+            bee_apiary_client::client(&legacy, &raw).await
         }
     };
     tokio::pin!(client);

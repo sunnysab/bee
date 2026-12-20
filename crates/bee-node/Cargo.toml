@@ -80,3 +80,9 @@ bee-local-config = { path = "../bee-local-config", features = ["test-support"] }
 bee-provision = { path = "../bee-provision", features = ["test-support"] }
 # The UPnP fixture is judged by the same IGD client the product uses.
 igd-next = { version = "=0.18.0", path = "../../vendor/igd-next", features = ["aio_tokio"] }
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+bee-apiary-core = { path = "../bee-apiary-core" }
+
+[target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
+bee-apiary-client = { path = "../bee-apiary-client" }

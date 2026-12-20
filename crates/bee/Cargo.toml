@@ -22,3 +22,7 @@ bee-provision = { path = "../bee-provision" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+bee-apiary-client = { path = "../bee-apiary-client" }
+bee-apiary-core = { path = "../bee-apiary-core" }
