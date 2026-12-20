@@ -1,6 +1,10 @@
 //! 受目录与 socket 权限约束的本地控制；协议状态由成员持有。
 use crate::{Error, Result, management_rpc};
-use bee_apiary_core::auth::{Challenge, admin_input};
+use bee_apiary_core::{
+    auth::{Challenge, admin_input},
+    error::ErrorCode,
+    rpc::ErrorBody,
+};
 use bee_core::UncertainOperation::Control;
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -67,7 +71,8 @@ pub(super) fn error_with_reason(
     reason: &'static str,
     message: &str,
 ) -> Value {
-    json!({"v":1,"id":id,"error":{"code":code,"reason":reason,"message":message,"retryable":matches!(code,"RESOURCE_EXHAUSTED"|"RATE_LIMITED"|"WAIT_TIMEOUT"|"CURSOR_EXPIRED"|"STALE_VERSION"|"MANAGEMENT_UNAVAILABLE"|"MISSING_DEPENDENCY")}})
+    let error = ErrorBody::with_reason(ErrorCode::from_wire(code), reason, message);
+    json!({"v":1,"id":id,"error":error})
 }
 
 fn result_timeout(elapsed: tokio::time::error::Elapsed) -> Error {
