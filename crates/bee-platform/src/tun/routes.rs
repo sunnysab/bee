@@ -89,9 +89,9 @@ fn forward(luid: NET_LUID_LH, prefix: CidrPrefix) -> MIB_IPFORWARD_ROW2 {
     row.Metric = 0;
     row.Protocol = RouteProtocolNetMgmt;
     row.Origin = NlroManual;
-    row.Immortal = true;
+    row.Immortal = 1;
     // InitializeIpForwardEntry 默认开启自动配置；Bee 只安装显式授权的路由。
-    row.AutoconfigureAddress = false;
+    row.AutoconfigureAddress = 0;
     row
 }
 
@@ -100,10 +100,10 @@ fn owned_route(row: &MIB_IPFORWARD_ROW2) -> bool {
         && row.Origin == NlroManual
         && row.Metric == 0
         && row.SitePrefixLength == 0
-        && !row.Loopback
-        && !row.AutoconfigureAddress
-        && !row.Publish
-        && row.Immortal
+        && row.Loopback == 0
+        && row.AutoconfigureAddress == 0
+        && row.Publish == 0
+        && row.Immortal != 0
 }
 
 fn route_details(row: &MIB_IPFORWARD_ROW2) -> String {
@@ -114,10 +114,10 @@ fn route_details(row: &MIB_IPFORWARD_ROW2) -> String {
         row.Origin.0,
         row.Metric,
         row.SitePrefixLength,
-        row.Loopback,
-        row.AutoconfigureAddress,
-        row.Publish,
-        row.Immortal,
+        row.Loopback != 0,
+        row.AutoconfigureAddress != 0,
+        row.Publish != 0,
+        row.Immortal != 0,
     )
 }
 
@@ -138,10 +138,10 @@ fn ip_interface(luid: NET_LUID_LH, family: ADDRESS_FAMILY) -> io::Result<MIB_IPI
 
 fn interface_configured(row: &MIB_IPINTERFACE_ROW) -> bool {
     row.NlMtu == MTU as u32
-        && !row.ForwardingEnabled
-        && !row.WeakHostSend
-        && !row.WeakHostReceive
-        && row.DisableDefaultRoutes
+        && row.ForwardingEnabled == 0
+        && row.WeakHostSend == 0
+        && row.WeakHostReceive == 0
+        && row.DisableDefaultRoutes != 0
         && row.DadTransmits == 0
         && row.RouterDiscoveryBehavior == RouterDiscoveryDisabled
 }
@@ -153,10 +153,10 @@ pub(super) fn configure(device: &Device) -> io::Result<()> {
         // GetIpInterfaceEntry 可能返回 SetIpInterfaceEntry 不接受的现有值。
         row.SitePrefixLength = 0;
         row.NlMtu = MTU as u32;
-        row.ForwardingEnabled = false;
-        row.WeakHostSend = false;
-        row.WeakHostReceive = false;
-        row.DisableDefaultRoutes = true;
+        row.ForwardingEnabled = 0;
+        row.WeakHostSend = 0;
+        row.WeakHostReceive = 0;
+        row.DisableDefaultRoutes = 1;
         // Wintun 为三层设备，不存在可探查的二层邻居；本机地址冲突由 IP Helper 另行检查。
         row.DadTransmits = 0;
         row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
@@ -376,7 +376,7 @@ impl Routes {
             // SAFETY: row 为以本设备和目标地址为键的可写结构。
             unsafe { GetUnicastIpAddressEntry(&mut row) }.ok()?;
             if row.CreationTimeStamp != created
-                || row.SkipAsSource
+                || row.SkipAsSource != 0
                 || row.OnLinkPrefixLength != host_prefix(ip).prefix_len()
                 || (row.DadState != IpDadStateTentative && row.DadState != IpDadStatePreferred)
             {

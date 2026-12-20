@@ -1,4 +1,5 @@
 use super::egress::FrameContext;
+#[cfg(target_os = "linux")]
 use super::send::FrameSend;
 use super::{Endpoint, Node, Received};
 use crate::egress::TransmitOutcome;
