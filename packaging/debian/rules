@@ -11,6 +11,8 @@ override_dh_auto_build:
 
 override_dh_auto_install:
 	install -Dm755 $(BEE_PREBUILT) debian/bee/usr/lib/bee/bee
+	install -Dm644 debian/bee-prebuilt-notices debian/bee/usr/share/doc/bee/THIRD-PARTY
+	install -Dm644 ../LICENSE debian/bee/usr/share/licenses/bee/LICENSE
 	install -d debian/bee/usr/bin debian/bee/usr/lib/systemd/system
 	ln -s /usr/lib/bee/bee debian/bee/usr/bin/bee
 	sed 's|/usr/local/libexec/bee/bee|/usr/lib/bee/bee|g' systemd/bee@.service > debian/bee/usr/lib/systemd/system/bee@.service

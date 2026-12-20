@@ -1,9 +1,24 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: bee
 Source: https://github.com/sunnysab/bee
+Comment: This binary package contains Bee CLI and its packaging files.
+ Third-party Rust dependency notices are installed in
+ /usr/share/doc/bee/THIRD-PARTY.gz. The source tree also contains components
+ under other licenses; see their own license files.
 
 Files: *
 Copyright: Bee Mesh contributors
-License: GPL-3
- This program is free software under GNU GPL version 3 only.
- See /usr/share/common-licenses/GPL-3 for the complete text.
+License: GPL-3.0-only
+
+License: GPL-3.0-only
+ This program is free software: you can redistribute it and/or modify it under
+ the terms of the GNU General Public License version 3 as published by the
+ Free Software Foundation.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT
+ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ FOR A PARTICULAR PURPOSE. See the GNU General Public License for details.
+ .
+ On Debian systems the full text of the GNU General Public License version 3
+ can be found in /usr/share/common-licenses/GPL-3. The license distributed with
+ Bee is also installed in /usr/share/licenses/bee/LICENSE.

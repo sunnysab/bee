@@ -1,0 +1,26 @@
+# prepare.sh 生成的 makepkg 输入；源文件在仓库其他位置。
+/bee-cli/bee
+/bee-cli/bee-aarch64
+/bee-cli/bee@.service
+/bee-cli/bee-dns@.service
+/bee-cli/bee.sysusers
+/bee-cli/bee-cli.conf
+/bee-cli/LICENSE
+/bee-cli/THIRD-PARTY
+/bee-cli/SOURCES
+/bee-apiary/apiary
+/bee-apiary/apiary.conf
+/bee-apiary/bee-apiary.conf
+/bee-apiary/io.github.sunnysab.apiary.policy
+/bee-apiary/join-group
+/bee-apiary/apiary-install.md
+/bee-apiary/32x32.png
+/bee-apiary/128x128.png
+/bee-apiary/256x256.png
+/bee-apiary/512x512.png
+/bee-apiary/apiary.svg
+/bee-apiary/LICENSE
+/bee-apiary/SOURCES
+/*/src/
+/*/pkg/
+/*/*.pkg.tar.zst

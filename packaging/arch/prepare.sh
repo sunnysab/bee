@@ -42,7 +42,8 @@ copy_source "$repo/packaging/systemd/bee@.service"         "$here/bee-cli/bee@.s
 copy_source "$repo/packaging/systemd/bee-dns@.service"     "$here/bee-cli/bee-dns@.service"
 copy_source "$repo/packaging/sysusers/bee.conf"           "$here/bee-cli/bee.sysusers"
 copy_source "$repo/packaging/tmpfiles/bee-cli.conf"       "$here/bee-cli/bee-cli.conf"
-copy_source "$repo/LICENSE"                           "$here/bee-cli/LICENSE"
+copy_source "$repo/LICENSE"                               "$here/bee-cli/LICENSE"
+python3 "$repo/packaging/notices.py" > "$here/bee-cli/THIRD-PARTY"
 
 x86_64_bee=$target_dir/release/bee
 aarch64_bee=$target_dir/aarch64-unknown-linux-musl/release/bee
@@ -53,7 +54,7 @@ fi
 install -Dm755 -- "$x86_64_bee" "$here/bee-cli/bee"
 (
     cd "$here/bee-cli"
-    inputs=(bee bee@.service bee-dns@.service bee.sysusers bee-cli.conf LICENSE)
+    inputs=(bee bee@.service bee-dns@.service bee.sysusers bee-cli.conf LICENSE THIRD-PARTY)
     if [[ -x $aarch64_bee ]]; then
         install -m755 -- "$aarch64_bee" bee-aarch64
         inputs+=(bee-aarch64)
@@ -73,8 +74,10 @@ copy_source "$repo/packaging/polkit/io.github.sunnysab.apiary.policy" \
     "$here/bee-apiary/io.github.sunnysab.apiary.policy"
 # 助手以 root 运行，必须保留可执行位。
 install -Dm755 -- "$repo/packaging/bee-apiary/join-group" "$here/bee-apiary/join-group"
-copy_source "$repo/docs/apiary-install.md"                "$here/bee-apiary/apiary-install.md"
-copy_source "$repo/LICENSE"                           "$here/bee-apiary/LICENSE"
+# 安装后不再处于 docs 目录，改为指向仓库文档；不修改原始指南。
+sed -E 's|\]\(([A-Za-z0-9_-]+\.md)(#[^)]*)?\)|](https://github.com/sunnysab/bee/blob/master/docs/\1\2)|g' \
+    "$repo/docs/apiary-install.md" > "$here/bee-apiary/apiary-install.md"
+copy_source "$repo/LICENSE"                               "$here/bee-apiary/LICENSE"
 
 # 图标按 hicolor 规范命名（`256x256`），不是打包器 deb 里的 `256x256@2`。
 for size in 32 128 256 512; do

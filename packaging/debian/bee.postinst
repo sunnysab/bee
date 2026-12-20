@@ -11,16 +11,23 @@ if [ "$1" = configure ]; then
             instance=${conf##*/}
             instance=${instance%.conf}
             [ -f "/etc/bee/networks.d/$instance.toml" ] || continue
-            systemctl enable "bee-dns@$instance.service" >/dev/null 2>&1 || true
+            if ! systemctl enable "bee-dns@$instance.service"; then
+                echo "bee: 启用 DNS 实例 $instance 失败。" >&2
+                exit 1
+            fi
         done
         if [ -n "${2:-}" ] && ! systemctl try-restart 'bee@*.service'; then
             echo 'bee: 重启正在运行的成员实例失败，请检查 systemctl status 与 journalctl。' >&2
+            exit 1
         fi
+        if [ -n "${2:-}" ]; then
+            echo 'Bee 已升级，已尝试重启运行中的 bee@*.service 实例。'
+        fi
+    elif [ -n "${2:-}" ]; then
+        echo 'Bee 已升级；systemd 未运行，未重启成员实例。'
     fi
-    if [ -n "${2:-}" ]; then
-        echo 'Bee 已升级，正在运行的 bee@*.service 实例已重启。'
-    else
-        echo 'Bee 已安装，未启用或启动实例。'
+    if [ -z "${2:-}" ]; then
+        echo 'Bee 已安装，未启用或启动成员实例。'
         echo '请先准备成员配置、状态和 /etc/bee/networks.d/实例名.toml，再启用 bee@实例名.service。'
     fi
 fi

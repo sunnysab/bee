@@ -1,6 +1,6 @@
-# Maintainer: Bee Mesh contributors
+# Maintainer: Bee Mesh contributors <i@sunnysab.cn>
 pkgname=bee-cli
-pkgver=0.4.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc='Bee Mesh member'
 arch=('x86_64' 'aarch64')
@@ -17,8 +17,8 @@ install=bee-cli.install
 
 # 全部 source 都是 prepare.sh 从仓库复制来的常规文件（不是符号链接：本仓库的
 # core.symlinks=false 会在新检出里把链接变成内容为路径的文本文件）。散列只从
-# prepare.sh 生成的 SOURCES 读取，未刷新副本时 makepkg 直接失败而不是静默打包旧内容。
-source=('bee@.service' 'bee-dns@.service' 'bee.sysusers' 'bee-cli.conf' 'LICENSE')
+# prepare.sh 生成的 SOURCES 读取；原文件更新后必须重新运行 prepare.sh 刷新副本。
+source=('bee@.service' 'bee-dns@.service' 'bee.sysusers' 'bee-cli.conf' 'LICENSE' 'THIRD-PARTY')
 source_x86_64=('bee')
 source_aarch64=('bee-aarch64')
 
@@ -27,7 +27,7 @@ if [[ ! -f SOURCES ]]; then
     return 1
 fi
 sum_of() { awk -v f="$1" '$2 == f { print $1 }' SOURCES; }
-sha256sums=("$(sum_of bee@.service)" "$(sum_of bee-dns@.service)" "$(sum_of bee.sysusers)" "$(sum_of bee-cli.conf)" "$(sum_of LICENSE)")
+sha256sums=("$(sum_of bee@.service)" "$(sum_of bee-dns@.service)" "$(sum_of bee.sysusers)" "$(sum_of bee-cli.conf)" "$(sum_of LICENSE)" "$(sum_of THIRD-PARTY)")
 sha256sums_x86_64=("$(sum_of bee)")
 # 没有 aarch64 产物时数组留 SKIP 只是为了在 x86_64 上可解析；CARCH=aarch64 时下面
 # 的检查会先报出该怎么准备它，而不是让 makepkg 报 "not found in the build directory"。
@@ -52,4 +52,5 @@ package() {
     install -Dm644 "$srcdir/bee.sysusers" "$pkgdir/usr/lib/sysusers.d/bee.conf"
     install -Dm644 "$srcdir/bee-cli.conf" "$pkgdir/usr/lib/tmpfiles.d/bee-cli.conf"
     install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 "$srcdir/THIRD-PARTY" "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY"
 }

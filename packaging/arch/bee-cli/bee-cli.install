@@ -44,17 +44,20 @@ enable_dns_units() {
         instance=${conf##*/}
         instance=${instance%.conf}
         [[ -f /etc/bee/networks.d/$instance.toml ]] || continue
-        systemctl enable "bee-dns@$instance.service" >/dev/null 2>&1 || true
+        systemctl enable "bee-dns@$instance.service" || {
+            printf 'bee-cli: 启用 DNS 实例 %s 失败。\n' "$instance" >&2
+            return 1
+        }
     done
 }
 
 post_install() {
     prepare_member || return 1
     if [[ -d /run/systemd/system ]]; then
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        enable_dns_units
+        systemctl daemon-reload || return 1
+        enable_dns_units || return 1
     fi
-    echo 'Bee CLI 已安装，但服务未启用、未启动。'
+    echo 'Bee CLI 已安装，但成员服务未启用、未启动。'
     echo '请先准备成员配置、状态和 /etc/bee/networks.d/实例名.toml，再启用对应实例。'
     echo '  sudo systemctl enable --now bee@实例名.service'
 }
@@ -62,13 +65,16 @@ post_install() {
 post_upgrade() {
     prepare_member || return 1
     if [[ -d /run/systemd/system ]]; then
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        enable_dns_units
+        systemctl daemon-reload || return 1
+        enable_dns_units || return 1
         if ! systemctl try-restart 'bee@*.service'; then
             printf 'bee-cli: 重启正在运行的成员实例失败，请检查 systemctl status 与 journalctl。\n' >&2
+            return 1
         fi
+        echo 'Bee CLI 已升级，已尝试重启运行中的 bee@*.service 实例。'
+    else
+        echo 'Bee CLI 已升级；systemd 未运行，未重启成员实例。'
     fi
-    echo 'Bee CLI 已升级，正在运行的 bee@*.service 实例已重启。'
 }
 
 pre_remove() {

@@ -1,25 +1,33 @@
+bee (0.4.1) unstable; urgency=medium
+
+  * 支持多网络跨网策略路由，优先保留主表中的非默认路由。
+  * 允许本机用户查询公开成员状态；管理操作仍须认证。
+  * 区分软件包更新和运行实例重启结果。
+
+ -- Bee Mesh contributors <i@sunnysab.cn>  Sun, 20 Dec 2026 12:00:00 +0800
+
 bee (0.4.0) unstable; urgency=medium
 
   * 更新成员与桌面管理端版本。
   * 安装分域 DNS 服务模板，并在升级时自动重启运行中的成员实例。
 
- -- Bee Mesh contributors <bee@localhost>  Sat, 19 Dec 2026 21:30:00 +0800
+ -- Bee Mesh contributors <i@sunnysab.cn>  Sat, 19 Dec 2026 21:30:00 +0800
 
 bee (0.3.0) unstable; urgency=medium
 
   * 更新成员与桌面管理端版本。
 
- -- Bee Mesh contributors <bee@localhost>  Sun, 20 Dec 2026 00:00:00 +0800
+ -- Bee Mesh contributors <i@sunnysab.cn>  Sun, 20 Dec 2026 00:00:00 +0800
 
 bee (0.2.0) unstable; urgency=medium
 
   * 支持同网有状态防火墙、节点默认访问策略和多实例管理。
   * 修复直连 UDP 路径复核期间的帧预算提升问题。
 
- -- Bee Mesh contributors <bee@localhost>  Fri, 18 Dec 2026 18:24:00 +0800
+ -- Bee Mesh contributors <i@sunnysab.cn>  Fri, 18 Dec 2026 18:24:00 +0800
 
 bee (0.1.0) unstable; urgency=medium
 
   * Package the upstream x86_64 release binary and systemd units.
 
- -- Bee Mesh contributors <bee@localhost>  Wed, 02 Dec 2026 00:00:00 +0000
+ -- Bee Mesh contributors <i@sunnysab.cn>  Wed, 02 Dec 2026 00:00:00 +0000

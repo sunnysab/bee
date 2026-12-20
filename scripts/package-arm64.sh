@@ -40,6 +40,7 @@ fi
 binary_sha=$(sha256sum "$binary" | cut -d' ' -f1)
 out=$(mktemp -d "$target_dir/bee-arm64.XXXXXXXX")
 archive="$out/bee-aarch64-unknown-linux-musl.tar.gz"
-tar -C "$(dirname "$binary")" -czf "$archive" bee
+python3 packaging/notices.py > "$out/THIRD-PARTY"
+tar -czf "$archive" LICENSE -C "$out" THIRD-PARTY -C "$(dirname "$binary")" bee
 printf 'SHA-256: %s\nBinary: %s\nArchive: %s\n' "$binary_sha" "$binary" "$archive"
 printf 'Arch CLI 打包：运行 `packaging/arch/prepare.sh --cli-only` 复制 %s，然后在 packaging/arch/bee-cli 运行 makepkg。\n' "$binary"

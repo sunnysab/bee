@@ -1,7 +1,7 @@
 Source: bee
 Section: net
 Priority: optional
-Maintainer: Bee Mesh contributors <bee@localhost>
+Maintainer: Bee Mesh contributors <i@sunnysab.cn>
 Build-Depends: debhelper-compat (= 13)
 Standards-Version: 4.6.2
 Rules-Requires-Root: no

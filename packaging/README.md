@@ -1,5 +1,19 @@
 # 原生软件包
 
+## 许可和对应源码
+
+Bee 用户态代码及 Apiary 自有代码使用 GPL-3.0-only，完整许可见仓库根目录的 `LICENSE`。Arch、Debian、ARM64 压缩包和 Windows 安装包均携带该许可；第三方组件仍遵循各自的许可证。Linux 内核模块及其两份共享数据面文件使用 GPL-2.0-or-later，不能将用户态许可替代为内核模块的许可。
+
+这些配方使用预编译二进制，生成的二进制包或 `SOURCES` 校验清单本身不是对应源码。分发者须为每个 CLI、Apiary 或内核模块二进制提供与该构建完全对应的源码，包括本地修改、相关构建与安装脚本、锁文件以及构建所需的相应依赖源码和许可声明；适用时还须提供 GPL 要求的安装信息。内核模块可保留下述 `bee-dco.tar`，但仍须核对它与实际发布的模块及构建输入一致。源码与二进制应以相同版本或提交标识关联，并按各组件许可提供。
+
+通过下载服务发布二进制时，在同一发布页同时提供对应源码归档及获取方式，在发布说明中标出对应的二进制、源码版本、构建脚本和构建命令；确保接收者可以在同一地点获取完整对应源码。通过其他渠道分发时，也须按适用许可证提供对应源码及获取说明。当前源码版本尚未发布，仓库地址或标签本身不能证明对应源码资产已经提供；发布前须由分发者实际准备并核对。
+
+## 第三方声明
+
+CLI 打包需要 Python 3.9 以上和 Cargo。`python3 packaging/notices.py` 按锁文件汇总 Linux x86_64、ARM64 和 Windows x64 默认构建的普通依赖，去重相同许可文本，输出 `THIRD-PARTY`。首次运行可能下载锁定的依赖，离线构建前先运行 `cargo fetch --locked`。使用自定义 feature 或另行链接原生库时，分发者须另外核对所含组件及其声明。源码中的本地补丁见[依赖维护说明](../docs/development.md#本地维护的依赖)。
+
+Arch 将声明安装在 `/usr/share/licenses/bee-cli/`，Debian 将声明压缩为 `/usr/share/doc/bee/THIRD-PARTY.gz`，ARM64 压缩包和 Windows 安装目录将它与程序放在一起。Windows 使用自定义 `INPUT_DIR` 时也要把 `THIRD-PARTY` 放入该目录。此生成器不覆盖 Apiary；分发 Apiary 时须另行核对并提供其包含的第三方组件声明。
+
 ## Windows x64
 
 在 Arch Linux 上用 cargo-xwin 交叉编译 MSVC 目标，再用 [NSIS 3 脚本](windows/installer.nsi) 生成安装包。需要已安装 Rust、rustup 和 makensis。在仓库根目录执行：
@@ -9,12 +23,15 @@ sudo pacman -S --needed clang llvm lld cmake ninja
 rustup target add x86_64-pc-windows-msvc
 cargo install --locked cargo-xwin
 XWIN_SDK_VERSION=10.0.22621 cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p bee-cli
+python3 packaging/notices.py > target/x86_64-pc-windows-msvc/release/THIRD-PARTY
 makensis -WX packaging/windows/installer.nsi
 ```
 
 首次构建需要下载微软 CRT 和 Windows SDK。cargo-xwin 0.21.4 自动选择 SDK 26100 时可能找不到 x86_64 头文件，以上命令指定已验证的 SDK 22621。构建和打包无需 Wine。
 
-输出为 `target/x86_64-pc-windows-msvc/release/bee-cli-windows-x64-setup.exe`。以管理员身份运行，安装到 `C:\Program Files\Bee`（以系统的 Program Files 为准）。用 `& "$env:ProgramFiles\Bee\bee.exe" version` 核对。安装程序不修改 PATH，不启动成员，也不安装驱动；host 模式的 Wintun 和权限要求见 [Windows 前台成员](../docs/member-daemon.md#windows-前台成员)。
+输出为 `target/x86_64-pc-windows-msvc/release/bee-cli-windows-x64-setup.exe`。安装和卸载均需管理员权限，通过 UAC 提权；安装到 64 位系统的 `Program Files\Bee`，注册到 64 位卸载项。用 64 位 PowerShell 执行 `& "$env:ProgramFiles\Bee\bee.exe" version` 核对。安装程序不修改 PATH，不启动成员，也不安装驱动；host 模式的 Wintun 和权限要求见 [Windows 前台成员](../docs/member-daemon.md#windows-前台成员)。
+
+此配方只生成 x64 二进制和安装程序，不是原生 ARM64 包。Windows 11 ARM64 需要系统提供 x64 模拟；应在目标设备验证程序和所需驱动兼容性。32 位进程中的 `ProgramFiles` 可能指向 `Program Files (x86)`，在 ARM64 上尤其不要据此推断安装目录；请从 64 位 PowerShell 使用 `$env:ProgramFiles` 或从「已安装的应用」启动卸载程序。
 
 `makensis -WX -DAPIARY packaging/windows/installer.nsi` 使用 `apps\apiary\src-tauri\target\x86_64-pc-windows-msvc\release\apiary.exe`，在同目录生成 `apiary-windows-x64-setup.exe`，安装到 `$env:ProgramFiles\Apiary` 并创建开始菜单快捷方式。此入口只封装已有的独立 Windows 可执行文件，不移植或安装本机管理链路。当前仓库的桌面管理链路依赖 Linux，不能据此构建可用的 Windows Apiary；缺少产物时脚本拒绝打包。
 
@@ -24,7 +41,7 @@ makensis -WX packaging/windows/installer.nsi
 
 两套配方均使用当前源码构建的预编译二进制，要求支持 `member run --instance`：x86_64（Debian 称为 amd64）动态链接 glibc，要求 glibc 2.39 以上；aarch64（Debian 称为 arm64）以 musl 静态链接，不依赖 glibc。musl 使用内置域名解析器，不读取 `/etc/nsswitch.conf`。使用此静态二进制打包的 arm64 `.deb` 不会因为在 Ubuntu 22.04 上打包而产生 glibc 2.35 依赖；如果另行使用在该系统动态链接的二进制，则须另行检查并说明其 glibc 下限。需要运行 systemd、`/dev/net/tun`、`CAP_NET_ADMIN` 以及 `iproute2` 和 `nftables`。宿主模式启动时需要 `ip` 和 `nft`，无需启用 nftables 服务。Bee 只在 `/usr/bin` 和 `/usr/sbin` 查找工具，要求实际使用的文件和父目录归 root 所有、不是符号链接且组和其他用户不可写。更多网络与主机要求见[两台 Linux 主机（host 模式）](../docs/two-member-quickstart.md#两台-linux-主机host-模式)。
 
-两个包都创建服务账户和公共目录，不启用、不启动新实例。`bee-cli` 升级时只重启正在运行的 `bee@*.service` 实例；已停止或未启用的实例保持原状态。`bee-cli` 同时安装分域 DNS 模板，并在实例已有 `/etc/bee/dns.d/<实例名>.conf` 与 `/etc/bee/networks.d/<实例名>.toml` 时启用对应的 `bee-dns@<实例名>.service`。服务模板使用 `ProtectSystem=strict`。请在启动前创建对应的 `/etc/bee/member/<实例名>`，否则 systemd 可能以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
+两个包都创建服务账户和公共目录，不启用、不启动新实例。`bee-cli` 升级时只重启正在运行的 `bee@*.service` 实例；已停止或未启用的实例保持原状态。`bee-cli` 同时安装分域 DNS 模板，并在实例已有 `/etc/bee/dns.d/<实例名>.conf` 与 `/etc/bee/networks.d/<实例名>.toml` 时启用对应的 `bee-dns@<实例名>.service`。systemd 未运行时不会重启或启用这些服务；reload、DNS 启用或重启失败时安装脚本报告错误。Arch 的 pacman 事务仍可能完成，请检查事务输出及实例状态；Debian 配置脚本失败后须排查并重新配置软件包。服务模板使用 `ProtectSystem=strict`。请在启动前创建对应的 `/etc/bee/member/<实例名>`，否则 systemd 可能以 `226/NAMESPACE` 拒绝启动。安装之前若已存在 `bee` 账户，管理员须确认它是无额外组、不可登录、以 `/var/lib/bee` 为主目录的非 root 账户，主组也必须是非 root 的 `bee` 组。与安装脚本不同，软件包不会校验既有账户或路径，也不会备份被替换的旧二进制和单元；升级前应停服务并按[运维指南](../docs/operations.md)备份状态。
 
 ## Linux 内核模块
 
@@ -37,7 +54,7 @@ CLI 与 GUI 包均不包含 `bee_dco`。每个发行版可选 DKMS 源码包或�
 | `arch` | `bee-dco-<kernel.release>` | `/usr/lib/modules/<kernel.release>/extramodules/bee_dco.ko` |
 | `deb` | `bee-dco-<kernel.release>` | `/lib/modules/<kernel.release>/updates/bee_dco.ko` |
 
-在仓库根目录使用 Bash、GNU make 和 GNU tar。Arch 使用同架构的非 root 构建环境和 `base-devel`，`makepkg` 会检查包依赖（DKMS 包需要 `dkms` 和 `rust`）。Debian 使用 `dpkg-deb`。每条命令使用新目录，保留 `bee-dco.tar`。归档包含 Kbuild、C 和 Rust 源码、共享数据面文件及 GPL 第 2 版或更高版本许可证。制作 DKMS 包无需指定内核。
+在仓库根目录使用 Bash、GNU make 和 GNU tar。Arch 使用同架构的非 root 构建环境和 `base-devel`，`makepkg` 会检查包依赖（DKMS 包需要 `dkms` 和 `rust`）。Debian 使用 `dpkg-deb`。每条命令使用新目录，保留 `bee-dco.tar`。归档包含 Kbuild、C 和 Rust 源码、共享数据面文件及 GPL-2.0-or-later 许可证。制作 DKMS 包无需指定内核。
 
 ```bash
 set -euo pipefail
@@ -121,13 +138,15 @@ modinfo -F sig_hashalgo bee_dco
 
 ## 下载发布包
 
-发布资产位于 GitHub 仓库 `sunnysab/bee` 的 Releases。下载对应版本的软件包：
+当前源码版本为 0.4.1，尚未发布。标签不代表一定有软件包。下载旧版前先列出资产，确认有目标平台的包后再下载。以下以 `v0.4.0` 为例，旧版不包含后续修复：
 
 ```sh
-gh release download v0.4.0 -R sunnysab/bee -p '*.deb' -p '*.pkg.tar.zst'
+gh release view v0.4.0 -R sunnysab/bee --json assets --jq '.assets[].name'
+# 仅在列表中有对应资产时执行，例如下载 amd64 Debian 包：
+gh release download v0.4.0 -R sunnysab/bee -p '*_amd64.deb'
 ```
 
-发布包只提供软件包，不提供裸二进制资产；重打包时从对应架构的软件包中提取并校验二进制。arm64 Debian 包由 musl 静态二进制和 Debian 软件包文件手工组装，打包步骤见[在 Linux 上交叉打包 ARM64 CLI](../docs/development.md#在-linux-上交叉打包-arm64-cli)。
+从源码构建 ARM64 的 musl 静态二进制见[交叉打包 ARM64 CLI](../docs/development.md#在-linux-上交叉打包-arm64-cli)，再按下文的 Debian 或 Arch 配方打包。
 
 ## Arch Linux
 
@@ -171,8 +190,8 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 
 单元、sysusers/tmpfiles、polkit 规则、许可证与图标都由 `prepare.sh` 从仓库里的唯一
 源文件复制到打包目录（`makepkg` 不接受子目录或 `..` 形式的 source），并逐项记进
-`SOURCES`。PKGBUILD 的 `sha256sums` 只从 `SOURCES` 读取：改了源文件却忘了重跑
-`prepare.sh` 时，`makepkg` 会在校验时直接失败，而不会静默打包旧内容。
+`SOURCES`。PKGBUILD 的 `sha256sums` 从 `SOURCES` 读取，可检查准备后的副本是否被改动；
+它不能检测仓库原文件是否更新，因此每次打包前都必须重新运行 `prepare.sh`。
 
 这里用普通复制而不是符号链接：本仓库设置了 `core.symlinks=false`，符号链接在全新
 检出里会变成内容为链接目标字符串的几字节文本文件，`makepkg` 会把它当成单元文件打进包。
@@ -181,7 +200,7 @@ arm64 的 `bee` 由 `scripts/package-arm64.sh` 产出（musl 静态链接）；�
 安装：
 
 ```sh
-sudo pacman -U bee-cli-0.4.0-1-x86_64.pkg.tar.zst bee-apiary-0.4.0-1-x86_64.pkg.tar.zst
+sudo pacman -U bee-cli-0.4.1-1-x86_64.pkg.tar.zst bee-apiary-0.4.0-1-x86_64.pkg.tar.zst
 ```
 
 `bee-cli` 把程序安装到 `/usr/bin/bee`，模板安装到 `/usr/lib/systemd/system/bee@.service` 和 `/usr/lib/systemd/system/bee-dns@.service`。本机定制请使用 `systemctl edit bee@实例名.service` 或 `/etc/systemd/system` 下的覆盖单元，避免升级时覆盖。账户和目录规则分别安装在 `/usr/lib/sysusers.d/bee.conf` 和 `/usr/lib/tmpfiles.d/bee-cli.conf`，由 pacman 钩子重新加载 systemd 配置。
@@ -206,13 +225,14 @@ case "$arch" in
   *) exit 1 ;;
 esac
 binary=$(realpath "$binary")
+python3 packaging/notices.py > packaging/debian/bee-prebuilt-notices
 cd packaging
 install -m755 "$binary" "debian/bee-prebuilt-$arch"
 dpkg-buildpackage -b -us -uc -tc \
   --buildinfo-file="debian/bee_${version}_${arch}.buildinfo" \
   --changes-file="debian/bee_${version}_${arch}.changes"
 mv "../bee_${version}_${arch}.deb" debian/
-rm -f "debian/bee-prebuilt-$arch"
+rm -f "debian/bee-prebuilt-$arch" debian/bee-prebuilt-notices
 ```
 
 Debian 包将程序放到 `/usr/lib/bee/bee`，由 `/usr/bin/bee` 链接。模板位于 `/usr/lib/systemd/system/bee@.service` 和 `/usr/lib/systemd/system/bee-dns@.service`。安装时由 sysusers 创建账户，按 `/usr/lib/tmpfiles.d/bee.conf` 建立目录；升级时重启正在运行的 `bee@*.service` 实例，并按已有的 DNS 配置启用对应模板。生成的二进制包移到 `packaging/debian/`，与配方放在一起且不纳入 Git。

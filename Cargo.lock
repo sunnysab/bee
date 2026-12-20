@@ -218,7 +218,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bee"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bee-core",
  "bee-local-config",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "bee-apiary-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "bee-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "bee",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "bee-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aws-lc-rs",
  "bee-dataplane",
@@ -288,11 +288,11 @@ dependencies = [
 
 [[package]]
 name = "bee-dataplane"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "bee-interface"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "futures-util",
  "netlink-packet-route 0.34.0",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "bee-local-config"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bee-core",
  "bee-wire",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "bee-node"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64",
  "bee-core",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "bee-path"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bee-core",
  "thiserror 2.0.21",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "bee-platform"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arc-swap",
  "bee-core",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "bee-provision"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bee-core",
  "bee-local-config",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "bee-wire"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bee-dataplane",
  "proptest",

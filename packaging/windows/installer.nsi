@@ -50,12 +50,18 @@ Function .onInit
 FunctionEnd
 
 Section "${PRODUCT}"
+  ClearErrors
   SetOutPath "$INSTDIR"
   ; 不在文件占用时跳过更新，避免将旧版本登记成新版本。
   SetOverwrite try
-  ClearErrors
   File "${INPUT_DIR}\${EXE}"
   IfErrors failed
+  File "..\..\LICENSE"
+  IfErrors failed
+  !ifndef APIARY
+    File "${INPUT_DIR}\THIRD-PARTY"
+    IfErrors failed
+  !endif
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfErrors failed
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT}"
@@ -90,9 +96,25 @@ Section "Uninstall"
   ${EndIf}
   !ifdef APIARY
     Delete "$SMPROGRAMS\Apiary.lnk"
+    IfErrors cleanup_failed
+  !endif
+  IfFileExists "$INSTDIR\LICENSE" 0 +3
+  Delete "$INSTDIR\LICENSE"
+  IfErrors cleanup_failed
+  !ifndef APIARY
+    IfFileExists "$INSTDIR\THIRD-PARTY" 0 +3
+    Delete "$INSTDIR\THIRD-PARTY"
+    IfErrors cleanup_failed
   !endif
   DeleteRegKey HKLM "${UNINSTALL_KEY}"
+  IfErrors cleanup_failed
   Delete "$INSTDIR\Uninstall.exe"
   ; 只移除空目录，不删除身份、成员配置或其他用户文件。
   RMDir "$INSTDIR"
+  Goto cleanup_done
+  cleanup_failed:
+    MessageBox MB_ICONSTOP|MB_OK "无法移除许可文件、快捷方式或卸载登记，请检查权限后重试。" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  cleanup_done:
 SectionEnd

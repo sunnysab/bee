@@ -1,4 +1,3 @@
-# Maintainer: Bee Mesh contributors
 pkgname=bee-apiary
 pkgver=0.4.0
 pkgrel=1
@@ -16,7 +15,7 @@ install=bee-apiary.install
 
 # 全部 source 都是 prepare.sh 从仓库复制来的常规文件（不是符号链接：本仓库的
 # core.symlinks=false 会在新检出里把链接变成内容为路径的文本文件）。散列只从
-# prepare.sh 生成的 SOURCES 读取，未刷新副本时 makepkg 直接失败而不是静默打包旧内容。
+# prepare.sh 生成的 SOURCES 读取；原文件更新后必须重新运行 prepare.sh 刷新副本。
 source=('apiary' 'apiary.conf' 'bee-apiary.conf'
         'io.github.sunnysab.apiary.policy' 'join-group' 'apiary.desktop'
         '32x32.png' '128x128.png' '256x256.png' '512x512.png' 'apiary.svg'

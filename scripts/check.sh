@@ -13,17 +13,22 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 expect_line() {
     local file=$1 line=$2
     if ! grep -Fqx -- "$line" "$file"; then
-        echo "$file does not match workspace version $version: expected '$line'" >&2
+        echo "$file: expected '$line'" >&2
         exit 1
     fi
 }
-expect_line apps/apiary/package.json "  \"version\": \"$version\","
-expect_line apps/apiary/src-tauri/Cargo.toml "version = \"$version\""
-expect_line apps/apiary/src-tauri/tauri.conf.json "  \"version\": \"$version\","
 expect_line packaging/arch/bee-cli/PKGBUILD "pkgver=$version"
-expect_line packaging/arch/bee-apiary/PKGBUILD "pkgver=$version"
-expect_line packaging/debian/changelog "bee ($version) unstable; urgency=medium"
-expect_line apps/apiary/src-tauri/gen/android/app/build.gradle.kts "        versionName = \"$version\""
+if [[ $(head -1 packaging/debian/changelog) != "bee ($version) "* ]]; then
+    echo "packaging/debian/changelog: expected bee ($version) in the first entry" >&2
+    exit 1
+fi
+
+# 管理端独立发版，不能用 CLI 的版本覆盖桌面或 Android 包版本。
+apiary=$(python3 -c 'import json; print(json.load(open("apps/apiary/package.json"))["version"])')
+expect_line apps/apiary/src-tauri/Cargo.toml "version = \"$apiary\""
+expect_line apps/apiary/src-tauri/tauri.conf.json "  \"version\": \"$apiary\","
+expect_line packaging/arch/bee-apiary/PKGBUILD "pkgver=$apiary"
+expect_line apps/apiary/src-tauri/gen/android/app/build.gradle.kts "        versionName = \"$apiary\""
 
 # The default feature set is what an operator installs, so it gets its own compile and clippy
 # pass; `--all-targets` covers examples, benches and integration tests.
@@ -47,8 +52,12 @@ cargo check --manifest-path fuzz/Cargo.toml --locked
 
 # Every shell entry point must at least parse; none of these are executed here.
 echo '== bash -n (shell entry points)'
-for script in scripts/*.sh scripts/harness/*.sh; do
+for script in scripts/*.sh scripts/harness/*.sh packaging/*.sh packaging/arch/*.sh packaging/arch/*/{PKGBUILD,*.install}; do
     bash -n "$script"
+done
+
+for script in packaging/debian/*.{postinst,postrm,prerm}; do
+    sh -n "$script"
 done
 
 # Exercise the non-lab CLI as well as the opt-in scenario commands.
