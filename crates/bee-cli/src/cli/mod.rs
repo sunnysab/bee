@@ -1,4 +1,7 @@
-use std::process::ExitCode;
+use std::{
+    ffi::{OsStr, OsString},
+    process::ExitCode,
+};
 
 #[cfg(target_os = "linux")]
 mod admin;
@@ -87,32 +90,33 @@ enum Command {
     Doctor(doctor::Options),
 }
 
-pub(crate) fn run(args: &[String]) -> ExitCode {
-    let cli =
-        match Cli::try_parse_from(std::iter::once("bee").chain(args.iter().map(String::as_str))) {
-            Ok(cli) => cli,
-            Err(error) => {
-                if error.use_stderr() {
-                    let code = match args {
-                        [group, ..] if group == "doctor" => "DOCTOR_BAD_ARGUMENTS",
-                        [group, action, ..] if group == "member" && action == "bench" => {
-                            if error.kind() == clap::error::ErrorKind::InvalidValue {
-                                "BENCH_BAD_CHANNEL"
-                            } else {
-                                "BENCH_BAD_ARGUMENTS"
-                            }
+pub(crate) fn run(args: &[OsString]) -> ExitCode {
+    let cli = match Cli::try_parse_from(
+        std::iter::once(OsStr::new("bee")).chain(args.iter().map(OsString::as_os_str)),
+    ) {
+        Ok(cli) => cli,
+        Err(error) => {
+            if error.use_stderr() {
+                let code = match args {
+                    [group, ..] if group == OsStr::new("doctor") => "DOCTOR_BAD_ARGUMENTS",
+                    [group, action, ..]
+                        if group == OsStr::new("member") && action == OsStr::new("bench") =>
+                    {
+                        if error.kind() == clap::error::ErrorKind::InvalidValue {
+                            "BENCH_BAD_CHANNEL"
+                        } else {
+                            "BENCH_BAD_ARGUMENTS"
                         }
-                        _ if error.kind() == clap::error::ErrorKind::InvalidSubcommand => {
-                            "未知命令"
-                        }
-                        _ => "BAD_ARGUMENTS",
-                    };
-                    eprintln!("{code}");
-                }
-                let _ = error.print();
-                return ExitCode::from(error.exit_code() as u8);
+                    }
+                    _ if error.kind() == clap::error::ErrorKind::InvalidSubcommand => "未知命令",
+                    _ => "BAD_ARGUMENTS",
+                };
+                eprintln!("{code}");
             }
-        };
+            let _ = error.print();
+            return ExitCode::from(error.exit_code() as u8);
+        }
+    };
     match cli.command {
         None if cli.version => version::run(version::Version::default()),
         None => match Cli::command().print_help() {

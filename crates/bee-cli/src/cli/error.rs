@@ -26,6 +26,7 @@ pub(crate) enum CliError {
     },
 
     /// 参数取值不符合该项要求，命令尚未发出请求；`source` 保留解析失败。
+    #[cfg(target_os = "linux")]
     #[error("{source}")]
     InvalidValue {
         #[source]
@@ -125,7 +126,9 @@ impl CliError {
     /// 对外退出类别。
     pub(crate) fn exit(&self) -> Exit {
         match self {
-            Self::BadArguments { .. } | Self::InvalidValue { .. } => Exit::Usage,
+            Self::BadArguments { .. } => Exit::Usage,
+            #[cfg(target_os = "linux")]
+            Self::InvalidValue { .. } => Exit::Usage,
             Self::Client(source) => client_exit(source),
             Self::Core(source) => core_exit(source),
             Self::BadResponse
@@ -249,19 +252,20 @@ pub(crate) fn report_anyhow(error: &anyhow::Error) -> ProcessExit {
 
 /// 命令编排失败的完整对外文本和退出类别。
 pub(crate) fn describe(error: &anyhow::Error) -> (String, Exit) {
-    let chain: Vec<_> = error.chain().collect();
-    // 第一个已知的语义错误是根因；它之前的链层都是 anyhow 附加的操作上下文。
-    let found = chain
-        .iter()
-        .enumerate()
-        .find_map(|(index, layer)| classify(*layer).map(|(text, exit)| (index, text, exit)));
-    let (index, text, exit) =
-        found.unwrap_or_else(|| (chain.len(), format!("{error:#}"), Exit::Failure));
-    let mut rendered = text;
-    for context in chain[..index].iter().rev() {
-        rendered.push_str(&context.to_string());
+    // 已分类的根因使用稳定文案，外层操作提示从内向外追加。
+    let mut contexts = Vec::new();
+    for layer in error.chain() {
+        if let Some((mut text, exit)) = classify(layer) {
+            for context in contexts.into_iter().rev() {
+                use std::fmt::Write;
+                write!(text, "{context}").expect("写入 String 不会失败");
+            }
+            return (text, exit);
+        }
+        contexts.push(layer);
     }
-    (rendered, exit)
+    // anyhow 的备用格式已经包含完整错误链，不再追加一次上下文。
+    (format!("{error:#}"), Exit::Failure)
 }
 
 /// 只取对外文本，用于把失败原因写入 JSON 结果字段。
@@ -280,6 +284,7 @@ fn classify(layer: &(dyn StdError + 'static)) -> Option<(String, Exit)> {
     if let Some(error) = layer.downcast_ref::<bee_core::Error>() {
         return Some((core_text(error), core_exit(error)));
     }
+    #[cfg(target_os = "linux")]
     if let Some(error) = layer.downcast_ref::<bee::network_registry::SelectionError>() {
         return Some((error.to_string(), Exit::Usage));
     }

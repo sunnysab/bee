@@ -12,9 +12,7 @@ name = "bee"
 path = "src/main.rs"
 
 [features]
-# The shipping `bee` binary carries connectivity, DHT, port mapping and local telemetry by
-# default: a member that cannot discover or be reached is not a usable member, and removing a
-# feature requires an explicit strip by the caller.
+# 正式版默认启用连接发现、DHT、端口映射和本地遥测；调用方可显式裁剪功能。
 default = ["connectivity", "connectivity-dht", "connectivity-mapping", "telemetry"]
 connectivity = ["bee/connectivity"]
 connectivity-dht = ["connectivity", "bee/connectivity-dht"]

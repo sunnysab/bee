@@ -48,7 +48,7 @@ pub(in crate::cli) fn command() -> Command {
         group("dns", "管理网络 DNS 名称").subcommands([
             page(action("list", "分页列出 DNS 配置")),
             signed(action("set-domain", "设置网络域名")).arg(
-                required("--domain", "DOMAIN").help("小写单标签网络名加 .bee，例如 sunnysab.bee"),
+                required("--domain", "DOMAIN").help("小写单标签网络名加 .bee，例如 office.bee"),
             ),
             signed(action("set-node", "设置节点名称")).args([
                 required("--node-id", "HEX"),

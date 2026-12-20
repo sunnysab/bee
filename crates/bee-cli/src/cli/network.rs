@@ -32,7 +32,7 @@ pub(super) struct Create {
     /// 节点间默认访问策略
     #[arg(long, value_enum, default_value = "allow")]
     node_default: NodeDefault,
-    /// 随治理记录分发的网络域名，例如 sunnysab.bee
+    /// 随治理记录分发的网络域名，例如 office.bee
     #[arg(long, value_name = "DOMAIN")]
     dns_domain: Option<String>,
     /// 新建网络目录的绝对路径
