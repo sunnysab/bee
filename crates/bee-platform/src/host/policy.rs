@@ -671,6 +671,9 @@ fn prefixes(values: &[String]) -> Result<Vec<Prefix>> {
 /// One `openat` relative to a pinned descriptor. `O_NOFOLLOW` makes the named entry itself the
 /// only possible target, so a symlink in any position is refused instead of resolved.
 fn open_at(directory: &File, name: &OsStr, flags: rustix::fs::OFlags) -> Result<File> {
+    if name.as_bytes().contains(&0) {
+        return Err(Error::Invalid(HOST_CONFIG_PATH));
+    }
     rustix::fs::openat(directory, name, flags, rustix::fs::Mode::empty())
         .map(File::from)
         .map_err(|error| match error {
