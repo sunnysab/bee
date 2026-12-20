@@ -183,7 +183,7 @@ dmesg | tail -n 30
 
 ### 自动化内核端点端到端验证
 
-`qemu-endpoint.py` 在隔离 QEMU 客体中完整验证内核端点、模块自动加载、回退和真实 UDP 业务流量。宿主端生成临时网络、身份、票据和成员配置，通过 `debugfs` 注入根镜像副本；两台客体仅通过 QEMU 用户态 socket 网卡互联，不接触宿主网卡、路由或防火墙。客体先以尚未安装模块的配置 `kernel_endpoint = "auto"` 启动用户态成员，确认 `DCO_FAMILY_NOT_FOUND` 回退；随后把 `bee_dco` 及依赖安装到模块目录并运行 `depmod`，通过 `config.reload` 触发 Generic Netlink 查询自动加载模块，检查 `kernel_endpoint.active`、`kernel_dataplane.active_endpoints`、`bee0` 与内核计数器，执行双向 64 次 UDP 回显并核对发送/接收字节，然后停止成员、卸载模块并验证 `bee0` 消失。
+`qemu-endpoint.py` 在隔离 QEMU 客体中完整验证内核端点、模块自动加载、回退和真实 UDP 业务流量。宿主端生成临时网络、身份、票据和成员配置，通过 `debugfs` 注入根镜像副本；两台客体仅通过 QEMU 用户态 socket 网卡互联，不接触宿主网卡、路由或防火墙。客体先以尚未安装模块的配置 `kernel_endpoint = "auto"` 启动用户态成员，确认 `DCO_FAMILY_NOT_FOUND` 回退；随后把 `bee_dco` 及依赖安装到模块目录并运行 `depmod`，先以无特权 UID 向 Generic Netlink 查询 `bee_dco` family 验证自动加载，卸载模块后通过 `config.reload` 触发成员查询再次自动加载，检查 `kernel_endpoint.active`、`kernel_dataplane.active_endpoints`、`bee0` 与内核计数器，执行双向 64 次 UDP 回显并核对发送/接收字节，然后停止成员、卸载模块并验证 `bee0` 消失。
 
 前提：宿主机安装 QEMU、`debugfs`、`e2fsck` 和 GNU `cp`；基础 ext4 根镜像包含 Python 3、`ip`、`mount`、`kmod`（提供 `insmod`、`rmmod`、`modinfo`，客体脚本按需建立 `modprobe`/`depmod` 链接）；准备好可执行的 `bee`。模块目录须包含 `failover.ko`、`net_failover.ko`、`virtio_net.ko`、`udp_tunnel.ko` 和 `ip6_udp_tunnel.ko`。`bee_dco.ko` 可用 `--module` 直接提供，或用 `--kernel-build` 在临时目录构建；不同发行版编译内核模块时用 `--rustc` 和 `--rustc-lib-dir` 指定与内核 Rust 元数据匹配的编译器。
 
