@@ -3847,6 +3847,17 @@ priority = 5200";
             .unwrap();
         assert_eq!(resource.owned_policy_rules.len(), 2);
         let rules: Value = serde_json::from_slice(&ip(&["-j", "-4", "rule", "show"])).unwrap();
+        let snapshot = resource.rule_snapshot("-4", deadline()).unwrap();
+        assert_eq!(
+            policy_rules_present(
+                resource.config.peering_routing.unwrap(),
+                &resource.owned_policy_rules,
+                "-4",
+                &snapshot
+            )
+            .unwrap(),
+            resource.owned_policy_rules
+        );
         let entries = rules.as_array().unwrap();
         let has = |priority: u64, key: &str, value: &str| {
             entries.iter().any(|entry| {
@@ -3935,6 +3946,8 @@ priority = 5200";
         };
         let endpoints = BTreeSet::new();
         let deadline = || Instant::now() + super::super::TIMEOUT;
+        routes.apply_host(&desired, &endpoints, deadline()).unwrap();
+        // 再次验证同一版本时，实际内核规则必须能匹配已归属集合。
         routes.apply_host(&desired, &endpoints, deadline()).unwrap();
         let check = routes.host_check(&endpoints).unwrap();
         assert!(check.run(deadline()).unwrap());
