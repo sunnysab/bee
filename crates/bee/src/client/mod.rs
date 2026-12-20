@@ -85,6 +85,7 @@ pub struct Client {
 }
 
 impl Client {
+    /// 指定本地控制入口；构造客户端不会建立连接。
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
@@ -92,11 +93,13 @@ impl Client {
         }
     }
 
+    /// 从身份文件加载管理认证身份。失败时不会发起请求。
     pub fn with_admin(mut self, file: &Path) -> Result<Self, ClientError> {
         self.admin = Some(bee_local_config::identity::load(file).map_err(ClientError::Transport)?);
         Ok(self)
     }
 
+    /// 返回已加载的管理身份公钥；未指定身份时返回 `None`。
     pub fn admin_public_key(&self) -> Option<[u8; 32]> {
         self.admin.as_ref().map(Identity::public)
     }

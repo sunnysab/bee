@@ -106,6 +106,11 @@ pub(super) struct Source {
 }
 
 impl Source {
+    /// 从受保护的配置文件读取有界输入，再保留原始内容供热重载使用。
+    fn load(path: &Path) -> Result<Self> {
+        Self::parse(path.to_path_buf(), protected(path, MAX_CONFIG_BYTES)?)
+    }
+
     pub(super) fn parse(path: PathBuf, bytes: Vec<u8>) -> Result<Self> {
         let (document, value) = parse_toml(&bytes)?;
         Ok(Self {
@@ -2099,7 +2104,7 @@ impl Config {
         permit_path: Option<&Path>,
         mode: runtime::Mode,
     ) -> Result<Self> {
-        let source = Source::parse(path.to_path_buf(), protected(path, MAX_CONFIG_BYTES)?)?;
+        let source = Source::load(path)?;
         let value = &source.value;
         let removed: Vec<_> = ["duration_seconds", "business_pid", "business_inode"]
             .into_iter()

@@ -338,6 +338,11 @@ impl Collection {
 
 pub use bee_core::encoding::hex;
 
+/// 判断幂等请求键是否由 16 至 128 个可打印 ASCII 字节组成。
+pub fn valid_request_key(key: &str) -> bool {
+    (16..=128).contains(&key.len()) && key.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
 pub fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {
     bee_core::encoding::decode(value).ok_or(BAD)
 }

@@ -139,9 +139,9 @@ impl Client {
         Ok(submission)
     }
 
+    /// 校验幂等请求键；无效时返回 `ClientError::InvalidKey`。
     pub fn request_key(key: &str) -> Result<&str, ClientError> {
-        if (16..=128).contains(&key.len()) && key.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-        {
+        if bee_node::valid_request_key(key) {
             Ok(key)
         } else {
             Err(ClientError::InvalidKey)

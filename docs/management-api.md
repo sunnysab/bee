@@ -383,11 +383,13 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 
 重新入网时，若身份文件已发布但目录同步未确认，服务返回 `REJOIN_PUBLISH_UNCERTAIN`。CLI 以退出码 `4` 结束。请按[重新入网说明](member-rejoin.md)在原绝对路径核对现有状态，不要重新初始化。
 
-本页新增的非治理写命令可用 `--key KEY` 指定原 key；省略时 CLI 生成 32 位十六进制 key。这些写不是治理提案，不使用 `--signer`、`--proof` 或 `--wait`；签名或证明按各 RPC 要求提供。所有只读命令均不产生信封幂等 key。
+非治理写命令可用 `--key KEY` 指定原 key；省略时 CLI 生成 32 位十六进制 key。这些写不是治理提案，不使用 `--signer`、`--proof` 或 `--wait`；签名或证明按各 RPC 要求提供。所有只读命令均不产生信封幂等 key。
 
 静态 `admin_audit = true` 启用 keyed 写审计，需要管理 socket。`admin_audit_dir` 缺省 `/var/log/bee/management-audit`，是规范绝对目录，父目录必须预先存在并受保护；审计目录 0700，日志和锁 0600，不能跟随符号链接。`admin_audit_rotate_segments` 可选 2–8（含活动段）；每段 ≤16 MiB，轮转不删除、不覆盖，达到总容量拒绝新的审计写。启动校验网络、节点、段头、序号、结构和尾部；已有目录里的日志缺失或损坏会拒绝启动，不补建、不截断。应和节点状态整套保存。
 
 记录不含参数、签名和凭证；通过准入的新 keyed 请求先持久化 `attempt`，再记已知 `succeeded`、`failed`、`cancelled` 或 `unknown`，审计终态先于请求日志 outcome。`succeeded` 不等同结果送达或物化，只有 `cancelled` 证明没有交给 owner；缺终态不能断言未执行。`audit.list {cursor?,limit?,after_seq?}` 需全网 `DELEGATE_ADMIN`，只读本机最近持久化的 4096 条内存摘要。`after_seq` 是排他下界的规范十进制字符串；早于窗口返回 `CURSOR_EXPIRED`，关闭审计返回 `UNSUPPORTED`，审计不可读不以空窗口冒充正常。
+
+如果日志出现 `MANAGEMENT_AUDIT_TERMINAL_UNCONFIRMED`，表示终态未能确认写入。请检查审计目录的容量、权限和存储错误，再用原幂等键核对请求结果与实际资源状态。不能仅根据审计记录缺失判断操作失败。
 
 ## 提交事件
 

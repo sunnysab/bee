@@ -1,4 +1,19 @@
 //! Bee 应用接口。离线入网只安装本机材料，运行成员和连接本地管理入口是独立操作。
+//!
+//! 本地管理客户端是同步接口；创建客户端和校验请求键不会连接节点。
+//! 写入结果未知时，应保留原幂等键并查询结果，不要盲目换键重试。
+//!
+//! ```
+//! # #[cfg(any(target_os = "linux", windows))]
+//! # {
+//! use bee::Client;
+//!
+//! let client = Client::new("/path/to/member.sock");
+//! let key = Client::request_key("example-request-key").unwrap();
+//! assert_eq!(key, "example-request-key");
+//! assert!(client.admin_public_key().is_none());
+//! # }
+//! ```
 pub use bee_core::firewall::{Direction, FirewallRule};
 pub use bee_core::identity::Identity;
 pub use bee_core::management::{
