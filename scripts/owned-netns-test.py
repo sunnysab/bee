@@ -6,6 +6,7 @@ import pathlib
 import select
 import subprocess
 import sys
+import time
 
 
 def main() -> int:
@@ -38,9 +39,18 @@ def run_owned(binary: str, test: str) -> int:
         inode = os.stat(f'/proc/{keeper.pid}/ns/net').st_ino
         env = dict(os.environ, BEE_TEST_OWNED_KERNEL='1', BEE_TEST_OWNED_ROUTES_PID=str(keeper.pid),
                    BEE_TEST_OWNED_ROUTES_INODE=str(inode))
+        deadline = time.monotonic() + 85
+        selection = subprocess.run(
+            [binary, test, '--exact', '--ignored', '--list'],
+            env=env, timeout=max(0.001, deadline - time.monotonic()),
+            capture_output=True, text=True, check=False,
+        )
+        if selection.returncode != 0 or [line for line in selection.stdout.splitlines()
+                                        if line.endswith((': test', ': benchmark'))] != [test + ': test']:
+            raise RuntimeError('OWNED_TEST_NOT_FOUND_OR_NOT_IGNORED: ' + test)
         return subprocess.run(
             [binary, test, '--exact', '--ignored', '--nocapture', '--test-threads=1'],
-            env=env, timeout=85, check=False,
+            env=env, timeout=max(0.001, deadline - time.monotonic()), check=False,
         ).returncode
     finally:
         keeper.terminate()
