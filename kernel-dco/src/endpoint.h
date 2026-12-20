@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 #ifndef BEE_DCO_ENDPOINT_H
 #define BEE_DCO_ENDPOINT_H
 

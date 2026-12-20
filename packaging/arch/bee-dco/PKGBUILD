@@ -1,4 +1,3 @@
-# Maintainer: Bee Mesh contributors
 _release=$(modinfo -F vermagic ./bee_dco.ko)
 _release=${_release%% *}
 [[ $_release =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || return 1

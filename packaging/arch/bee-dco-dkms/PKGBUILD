@@ -1,4 +1,3 @@
-# Maintainer: Bee Mesh contributors
 pkgname=bee-dco-dkms
 pkgver=0.1.0
 pkgrel=2

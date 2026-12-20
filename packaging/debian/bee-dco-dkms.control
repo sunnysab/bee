@@ -1,7 +1,7 @@
 Package: bee-dco-dkms
 Version: @VERSION@-2
 Architecture: all
-Maintainer: Bee Mesh contributors <bee@localhost>
+Maintainer: Bee Mesh contributors <i@sunnysab.cn>
 Section: kernel
 Priority: optional
 Depends: dkms (>= 3.0.0), rustc

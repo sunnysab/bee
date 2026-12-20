@@ -1,7 +1,7 @@
 Package: @PACKAGE@
 Version: @VERSION@-1
 Architecture: @ARCH@
-Maintainer: Bee Mesh contributors <bee@localhost>
+Maintainer: Bee Mesh contributors <i@sunnysab.cn>
 Section: kernel
 Priority: optional
 Depends: kmod

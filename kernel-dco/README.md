@@ -2,6 +2,8 @@
 
 `bee_dco.ko` 是 Linux 可选内核数据面模块，在初始网络命名空间创建三层虚拟网卡 `bee0`。它可以在一个 IPv4 或 IPv6 UDP socket 上中继 Bee DATA，或作为 IPv4 或 IPv6 业务的加密端点。中继逐跳验证和生成 HopAuth，保留端到端密文和计数器。端点使用 ChaCha20-Poly1305 加解密。`bee-dataplane` 为内核和用户态提供相同的 DATA 头编解码、AEAD 附加数据编码和重放窗口算法。
 
+内核模块及其与用户态共享的 `crates/bee-dataplane/src/data.rs`、`replay.rs` 使用 GPL-2.0-or-later 许可证，许可证正文见 [`LICENSE`](LICENSE)。Linux 的 `MODULE_LICENSE("GPL")` 是内核识别的模块许可标志，具体许可版本以源码中的 SPDX 标识为准。
+
 Linux 上的 `Node::bind_relay` 支持专用中继，`bee_platform::dco::Binding` 提供显式控制接口。常规 `Node::bind` 和成员守护进程默认使用用户态后端。纯中继成员可通过 [`kernel_relay`](../docs/member-daemon.md#内核中继) 启用自动授权，端点成员可通过 [`kernel_endpoint`](../docs/member-daemon.md#内核端点) 启用内核数据面。模块仅处理已授权的 Bee DATA，其他 UDP 负载交给用户态。
 
 模块向 Generic Netlink 注册 family `bee_dco`，并声明模块别名 `net-pf-16-proto-16-family-bee_dco`。安装到 `/lib/modules/<kernel.release>/` 并执行 `depmod` 后，成员在 `--mode userspace` 下选择 `kernel_endpoint` 或 `kernel_relay` 时，查询 `bee_dco` family 会触发内核请求 `modprobe` 加载当前内核对应的 `bee_dco`；成员进程不需要 `CAP_SYS_MODULE`，也不需要单独的 systemd 加载服务。模块缺失、签名被拒绝或加载失败时，`"auto"` 按能力检查失败回退用户态，显式 `true` 报错。也可以显式执行 `modprobe bee_dco` 预加载。验证和回归使用隔离 QEMU 客体，避免不匹配模块影响宿主内核。
