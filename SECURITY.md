@@ -2,7 +2,9 @@
 
 ## 报告漏洞
 
-不要在公开 issue、讨论或 PR 中披露未修复漏洞。请通过 GitHub 仓库的私密漏洞报告提交：进入 `sunnysab/bee` 仓库的 Security → Report a vulnerability。报告请包含受影响版本、复现条件、影响和已知缓解方式；不要附带真实用户私钥、身份文件或生产凭据。
+请发邮件至 [i@sunnysab.cn](mailto:i@sunnysab.cn)。如果仓库的 Security 页面显示 `Report a vulnerability`，也可以使用该私密入口。不要在公开 issue、讨论或 PR 中披露未修复漏洞。
+
+请说明 `bee version --verbose` 显示的版本、操作系统、复现条件、影响和已知缓解方式。提交前删去日志、配置中的真实身份材料、票据和凭据，使用最小示例说明问题。
 
 ## 支持范围
 

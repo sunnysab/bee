@@ -8,7 +8,7 @@ NetworkID 是 6 字节的短编号，配置与命令行使用 12 位小写十六
 
 用 `bee network create --name NAME [--cidr CIDR]... /absolute/admin/network` 创建新网络；输出目录必须不存在，父目录必须已存在。命令生成 `authority.identity`、`network.toml` 和签名的 `genesis.snap`，其中同一管理员身份同时作为 Authority 和治理根；妥善备份并保护该私钥。初始快照没有成员、票据或 ACL，也不生成设备配置。网络声明 `network.toml` 最多 8 MiB，离线签发时它和 `genesis.snap` 均须为当前用户或 root 持有的 0600 普通文件。
 
-如需让成员通过名称访问，创建网络时指定 `--dns-domain sunnysab.bee`，签发时用 `bee network member add --name laptop` 指定节点短名。名称绑定到成员身份，地址由治理视图提供，不需要逐台维护静态地址表。成员还需启用[本地 DNS 监听](member-daemon.md#magic-dns)。
+如需让成员通过名称访问，创建网络时指定 `--dns-domain office.bee`，签发时用 `bee network member add --name laptop` 指定节点短名。名称绑定到成员身份，地址由治理视图提供，不需要逐台维护静态地址表。成员还需启用[本地 DNS 监听](member-daemon.md#magic-dns)。
 
 `network create`、`network profile`、`network member add` 和 `network member refresh` 默认显示文本。脚本读取时加 `--json`。
 

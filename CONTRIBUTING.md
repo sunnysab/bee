@@ -1,5 +1,7 @@
 # 参与开发
 
+请确认你有权按[目标文件适用的许可](README.md#许可)提交贡献。引入第三方代码时保留原始版权和许可声明，并说明来源与改动。
+
 Bee 使用 Rust 编写，公开文档为中文，提交标题和正文统一使用英文的 Conventional Commits 格式。
 
 ## 环境
@@ -9,7 +11,17 @@ Bee 使用 Rust 编写，公开文档为中文，提交标题和正文统一使�
 
 ## 本地检查
 
-从仓库根目录运行：
+从仓库根目录开始。修改某个 crate 时先运行对应检查，以下命令不需要管理员权限：
+
+```bash
+cargo check --locked -p bee-cli
+cargo test --locked -p bee --doc
+cargo test --locked -p bee-path
+```
+
+库的依赖方向和对外接口见[开发指南](docs/development.md#依赖方向与维护边界)。修改 CLI 后按 [README](README.md#本机双成员演示) 验证普通用户流程。只改文档时先核对命令、链接与适用平台，不需要运行涉及宿主网络的实验。
+
+完整检查需要 Linux 和可非交互执行的 `sudo -n unshare --net`；它只在新命名空间中启用回环，随后以原用户运行测试。环境不支持时可用 `BEE_SKIP_ISOLATED=1 bash scripts/check.sh` 执行其他部分，提交时注明跳过项。具备条件时执行：
 
 ```bash
 bash scripts/check.sh

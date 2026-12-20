@@ -15,6 +15,23 @@
 | [bee-cli](../crates/bee-cli) | 命令行、部署入口和构建版本信息 |
 | [bee-apiary-core](../crates/bee-apiary-core) | 管理 API 的纯编解码层：信封、认证帧、错误码与定长标识符 |
 
+## 依赖方向与维护边界
+
+第三方 Rust 应用从 `bee` 接入。`bee-cli` 负责参数、输出和进程退出码；离线签发与安装由 `bee-provision` 执行，运行中的请求由 `bee-node` 处理。不要在 CLI 中另写一套治理规则。`bee` 重新导出的领域类型和响应类型也是 SDK 接口，调整它们前须核对调用方。当前从同一份源码使用路径依赖，不要求用户从 crates.io 安装内部 crate。
+
+协议修改先区分帧格式（`bee-wire`）、会话和治理语义（`bee-core`）与运行时调度（`bee-node`）。`bee-path` 决定路径，不负责发送。设备、路由和系统权限由 `bee-platform` 处理。用户态与内核共用的帧定义在 `bee-dataplane`，不要单独改一端。管理请求以[管理 API](management-api.md)为准，SDK 与服务端共用幂等键校验；管理端已接受请求不等于状态已提交或规则已生效。
+
+### 本地维护的依赖
+
+| 上游与本地差异 | 保留原因 |
+| --- | --- |
+| [mainline 8.0.1](../vendor/mainline/PATCHES.md) | 受控数据报、查询许可与队列上限 |
+| [portmapper 0.20.0](../vendor/portmapper/PATCHES.md) | 限定映射绑定、确认租约归属和关停释放 |
+| [igd-next 0.18.0](../vendor/igd-next/PATCHES.md) | 约束网关发现和 SOAP 传输，限制响应开销 |
+| [xml-rs 0.8.29](../vendor/xml-rs-budget/PATCHES.md) | 限制实体展开和命名空间复制的累计开销 |
+
+升级时从各 `PATCHES.md` 指定的上游版本比对差异，只保留上游尚未提供的行为。同步修改来源说明、许可和引用它的锁文件，运行受影响的依赖测试、连通性测试和 fuzz 构建。CLI 打包时核对[第三方声明](../packaging/README.md#第三方声明)，尤其注意新增的原生依赖和未随包提供许可文本的依赖。
+
 ## Rust 应用接入
 
 应用可通过 `bee` 库创建身份、加入成员包、运行成员和查询状态。依赖路径相对于调用方的 Cargo.toml。Linux 上另有 `bee::network` 和 `bee::network_registry`；`bee::ticket` 在 Linux 和 Windows 都可用。库不依赖 Clap。
@@ -64,7 +81,7 @@ target/debug/bee tools scenario --json all
 
 ### 发布版本
 
-版本号以根 `Cargo.toml` 的 `[workspace.package].version` 为唯一基准。`scripts/check.sh` 核对根 `Cargo.toml`、`apps/apiary/package.json`、`apps/apiary/src-tauri/Cargo.toml`、`apps/apiary/src-tauri/tauri.conf.json`、Android 应用的 `versionName`、两个 Arch `PKGBUILD` 和 `packaging/debian/changelog` 中的版本一致。更新版本时同步修改这些位置和 [CHANGELOG.md](../CHANGELOG.md)，软件包构建见[打包说明](../packaging/README.md)。
+Bee 库和 CLI 以根 `Cargo.toml` 的 `[workspace.package].version` 为准。`scripts/check.sh` 分别核对 Bee 的 Arch 配方与 Debian 最新条目，以及以 `apps/apiary/package.json` 为准的管理端各包版本。两者独立发版，更新共享库时仍要同步引用它的锁文件。维护 [CHANGELOG.md](../CHANGELOG.md) 时，将尚无发行包的源码变更标为未发布，不移动旧标签。构建见[打包说明](../packaging/README.md)。
 
 ### 在 Linux 上交叉打包 ARM64 CLI
 
@@ -150,7 +167,7 @@ native 任务声明全部 Rust 源文件与 NDK 链接器为输入、复制后�
 
 默认 `cargo test` 不运行带 `#[ignore]` 的用例；这些用例需要 root、隔离的 network namespace、TUN 或真实网关，按本节对应脚本和参数显式执行，例如 `cargo test ... -- --ignored --exact <name>`。CI 运行 `scripts/check.sh` 和隔离 loopback 套件，不自动执行这些用例。
 
-测试身份、私有策略文件、抓包与临时输出不纳入源码；用可信短路径作为 `TMPDIR`，避免 Unix socket 路径过长。
+测试身份、私有策略文件、抓包与临时输出不纳入源码。如果 Unix socket 报路径过长，请缩短测试目录路径。
 
 ### Linux 成员集中重连
 
