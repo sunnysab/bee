@@ -619,30 +619,27 @@ impl State {
     /// Drops expired attempt facts and their records; a minted tombstone lives one lease window.
     fn prune(&mut self, now: Instant) {
         let window = Duration::from_secs(u64::from(UPNP_LEASE_SECS));
-        let expired = self
-            .http_scopes
-            .iter()
-            .filter_map(|(scope, attempt)| {
-                // Only this attempt's own UPnP record can extend its window; another protocol's
-                // record on the same number says nothing about this attempt.
-                let record = self.policy.records.iter().find(|record| {
-                    matches!(record.request, Request::Upnp(_)) && record.token.socket == *scope
-                });
-                let deadline = match record {
-                    Some(record) => record.expires.max(attempt.minted + window),
-                    None => attempt.minted + window,
-                };
-                (now >= deadline).then_some(*scope)
-            })
-            .collect::<Vec<_>>();
-        for scope in expired {
-            self.http_scopes.remove(&scope);
+        let records = &mut self.policy.records;
+        self.http_scopes.retain(|scope, attempt| {
+            // Only this attempt's own UPnP record can extend its window; another protocol's
+            // record on the same number says nothing about this attempt.
+            let record = records.iter().find(|record| {
+                matches!(record.request, Request::Upnp(_)) && record.token.socket == *scope
+            });
+            let deadline = match record {
+                Some(record) => record.expires.max(attempt.minted + window),
+                None => attempt.minted + window,
+            };
+            if now < deadline {
+                return true;
+            }
             // Only this attempt's UPnP record goes with it; another protocol never shared the
             // number and must never lose its cleanup right to an HTTP scope expiry.
-            self.policy.records.retain(|record| {
-                !(matches!(record.request, Request::Upnp(_)) && record.token.socket == scope)
+            records.retain(|record| {
+                !(matches!(record.request, Request::Upnp(_)) && record.token.socket == *scope)
             });
-        }
+            false
+        });
         self.policy.prune(now);
     }
 

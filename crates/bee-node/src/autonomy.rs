@@ -1745,11 +1745,14 @@ impl Node {
             {
                 s.first_links.remove(&(peer, transport));
             }
-            let bytes = f.bytes.clone();
             let deadline = f.deadline;
-            if f.targets.is_empty() {
+            let bytes = if f.targets.is_empty() {
+                let bytes = std::mem::take(&mut f.bytes);
                 s.queue.remove(index);
-            }
+                bytes
+            } else {
+                f.bytes.clone()
+            };
             // Never flush stale local provenance or force-validate withdrawn recipients.
             if !self.current_local_record(&key, &bytes, now)
                 || !self.gossip_peers(now).contains(&peer)

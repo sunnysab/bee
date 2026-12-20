@@ -151,8 +151,8 @@ fn fill_past_hint_ttl_and_refuse(
 fn full_prefix_budget_remains_closed_after_old_hint_ttl() {
     let admission = fill_past_hint_ttl_and_refuse(
         MAX_PREFIXES,
-        |index| format!("11.{index}.0.1:4000"),
-        "12.0.0.1:4000",
+        |index| format!("198.51.{index}.1:4000"),
+        "203.0.113.1:4000",
     );
     assert_eq!(admission.prefixes.len(), MAX_PREFIXES);
 }
@@ -161,8 +161,8 @@ fn full_prefix_budget_remains_closed_after_old_hint_ttl() {
 fn full_attempt_budget_remains_closed_after_old_hint_ttl() {
     let admission = fill_past_hint_ttl_and_refuse(
         MAX_CONTAINER,
-        |index| format!("11.{}.0.{}:4000", index % MAX_PREFIXES, index + 1),
-        "11.0.0.250:4000",
+        |index| format!("198.51.{}.{}:4000", index % MAX_PREFIXES, index + 1),
+        "198.51.0.250:4000",
     );
     assert_eq!(admission.attempts.len(), MAX_CONTAINER);
 }
@@ -476,13 +476,13 @@ fn a_full_container_and_a_full_prefix_table_refuse_new_entries_only() {
     // The prefix table is the only remaining bound for this half of the case.
     admission.attempts.clear();
     for index in 0..MAX_PREFIXES as u8 {
-        admission.prefixes.insert([11, index, 0], Prefix::new(0));
+        admission.prefixes.insert([198, 51, index], Prefix::new(0));
     }
     // A prefix the table never saw is refused instead of evicting a live bucket.
-    let fresh = snapshot(2, 4, &["12.0.0.1:1"]);
+    let fresh = snapshot(2, 4, &["203.0.113.1:1"]);
     assert!(admission.poll(&fresh, &seeds, 4, 2_000).is_empty());
     // A remembered prefix is still usable.
-    let known = snapshot(3, 4, &["11.5.0.1:1"]);
+    let known = snapshot(3, 4, &["198.51.5.1:1"]);
     assert_eq!(admission.poll(&known, &seeds, 4, 2_000).len(), 1);
 }
 

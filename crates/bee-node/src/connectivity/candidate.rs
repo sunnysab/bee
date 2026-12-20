@@ -124,21 +124,19 @@ mod tests {
     fn discovered_targets_need_hop_auth_and_a_unicast_shape() {
         // The shape rule is the policy's, not a scope's: loopback, private, shared and global
         // unicast addresses are all ordinary transport targets.
-        for accepted in ["8.8.4.4:9000", "10.0.0.1:9000", "127.0.0.1:9000"] {
+        for accepted in ["192.0.2.4:9000", "10.0.0.1:9000", "127.0.0.1:9000"] {
             assert!(is_unicast_target(accepted.parse().unwrap()), "{accepted}");
         }
-        for refused in ["0.0.0.0:9000", "255.255.255.255:9000", "8.8.4.4:0"] {
+        for refused in ["0.0.0.0:9000", "255.255.255.255:9000", "192.0.2.4:0"] {
             assert!(!is_unicast_target(refused.parse().unwrap()), "{refused}");
         }
-        assert!(is_unicast_target(
-            "[2001:4860:4860::8888]:9000".parse().unwrap()
-        ));
+        assert!(is_unicast_target("[2001:db8::1]:9000".parse().unwrap()));
         assert!(!is_unicast_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
         assert!(is_unicast_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
         // A discovered tuple is only attempted under HopAuth; the identity, not the address,
         // is what the caller asserts, so a Node without HopAuth refuses first.
         for hop_auth in [false, true] {
-            let admitted = hop_auth && is_unicast_target("8.8.4.4:9000".parse().unwrap());
+            let admitted = hop_auth && is_unicast_target("192.0.2.4:9000".parse().unwrap());
             assert_eq!(admitted, hop_auth);
         }
     }

@@ -40,7 +40,7 @@ use std::{
 /// One role per reserved isolated loopback port; the middle role carries the injected fault.
 const PORTS: [u16; 3] = [47817, 47819, 47821];
 const ROLES: [&str; 3] = ["A", "R", "B"];
-const HOSTS: [&str; 3] = ["local", "work", "archlinux30"];
+const HOSTS: [&str; 3] = ["local", "work", "node-a"];
 const FAMILY_DEADLINE: Duration = Duration::from_secs(30);
 const FD_LIMIT: u64 = 64;
 const BUSINESS_LIMIT: usize = 1 << 20;

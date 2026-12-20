@@ -907,12 +907,12 @@ pub(crate) mod tests {
             (Host::new("local").unwrap(), Group::new("local").unwrap()),
             (Host::new("work").unwrap(), Group::new("work").unwrap()),
             (
-                Host::new("archlinux30").unwrap(),
-                Group::new("archlinux-lan").unwrap(),
+                Host::new("node-a").unwrap(),
+                Group::new("shared-lan").unwrap(),
             ),
             (
-                Host::new("archlinux31").unwrap(),
-                Group::new("archlinux-lan").unwrap(),
+                Host::new("node-b").unwrap(),
+                Group::new("shared-lan").unwrap(),
             ),
         ];
         let publics: Vec<_> = std::iter::once(node.identity.public())

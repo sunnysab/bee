@@ -211,13 +211,16 @@ impl Snapshot {
             );
         }
         for address in addresses {
-            if let std::collections::btree_map::Entry::Vacant(entry) = links.entry(address.index) {
-                let name = name_of(address.index)?;
-                entry.insert(
-                    serde_json::json!({"ifindex": address.index, "ifname": name, "addr_info": []}),
-                );
-            }
-            links.get_mut(&address.index).ok_or_else(malformed)?["addr_info"]
+            let link = match links.entry(address.index) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let name = name_of(address.index)?;
+                    entry.insert(
+                        serde_json::json!({"ifindex": address.index, "ifname": name, "addr_info": []}),
+                    )
+                }
+            };
+            link["addr_info"]
                 .as_array_mut()
                 .ok_or_else(malformed)?
                 .push(serde_json::json!({

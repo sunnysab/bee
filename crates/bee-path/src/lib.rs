@@ -671,7 +671,8 @@ impl Installer {
             Phase::Draining => return Ok(Vec::new()),
             _ => {}
         }
-        let hops = p.hops.clone();
+        let next = p.hops[1];
+        let recipient = p.hops[p.hops.len() - 1];
         let generation = p.generation;
         let retired = self.retirement(now);
         let p = self.paths.get_mut(&path).expect("checked");
@@ -682,8 +683,8 @@ impl Installer {
         p.refresh_at = 0;
         p.pending.clear();
         Ok(vec![Effect::New {
-            next: hops[1],
-            recipient: hops[hops.len() - 1],
+            next,
+            recipient,
             payload: Payload::Release { path, generation },
         }])
     }
@@ -704,18 +705,10 @@ impl Installer {
             if p.phase == Phase::Dead {
                 continue;
             }
-            let (index, n, hops, generation, phase, label, lease, epoch) = (
-                p.index,
-                p.hops.len(),
-                p.hops.clone(),
-                p.generation,
-                p.phase,
-                p.label,
-                p.lease,
-                p.epoch,
-            );
+            let (index, generation, phase, label, lease) =
+                (p.index, p.generation, p.phase, p.label, p.lease);
             // 待安装路径已绑定的逐跳代次过期后，后续 COMMIT 或 READY 无法再通过校验。
-            if !self.authorized(&hops, index, epoch, access)
+            if !self.authorized(&p.hops, index, p.epoch, access)
                 || (phase == Phase::Pending && !self.current_modes(id, access))
             {
                 effects.extend(self.abort_path(id, now, REASON_REVOKED));
@@ -754,9 +747,10 @@ impl Installer {
                     if deadline <= now {
                         effects.extend(self.abort_path(id, now, REASON_EXPIRED));
                     } else if now >= refresh_at {
+                        let p = &self.paths[&id];
                         effects.push(Effect::New {
-                            next: hops[1],
-                            recipient: hops[n - 1],
+                            next: p.hops[1],
+                            recipient: p.hops[p.hops.len() - 1],
                             payload: Payload::Refresh {
                                 path: id,
                                 generation,

@@ -922,7 +922,7 @@ fn exhausted_discovery_prefix_preserves_global_credit_for_another_prefix() {
     assert_eq!(admission.attempts.len(), PREFIX_LIMIT as usize);
     assert_eq!(admission.prefixes[&[192, 0, 2]].last, 0);
 
-    let other = "192.0.3.1:4000".parse().unwrap();
+    let other = "198.51.100.1:4000".parse().unwrap();
     batch.hints.push(other);
     assert_eq!(admission.poll(&batch, &[seed], 1, 1), vec![(seed, other)]);
 }
@@ -932,7 +932,7 @@ fn exhausted_global_discovery_budget_does_not_charge_or_create_prefixes() {
     let mut admission = Admission::new();
     assert!(admission.budget.take(ATTEMPTS_BURST as usize, 0));
     let existing: SocketAddrV4 = "192.0.2.1:4000".parse().unwrap();
-    let other = "192.0.3.1:4000".parse().unwrap();
+    let other = "198.51.100.1:4000".parse().unwrap();
     let prefix = prefix_of(existing);
     admission.prefixes.insert(prefix, Prefix::new(0));
     let batch = Snapshot {

@@ -232,7 +232,7 @@ fn literal_public_offer_can_reuse_only_the_same_live_socket_and_signed_body() {
     };
     let (wall, now) = (1005, 5000);
     let own = node.id();
-    let bound: SocketAddr = "219.218.158.30:48101".parse().unwrap();
+    let bound: SocketAddr = "11.0.0.4:48101".parse().unwrap();
     let mut body = node
         .enrollment
         .as_ref()

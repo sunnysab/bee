@@ -743,13 +743,12 @@ impl Admission {
         self.attempts.retain(|_, attempt| {
             attempt.active(now) || now.saturating_sub(attempt.last) < ATTEMPT_RETENTION_MS
         });
-        let named: BTreeSet<[u8; 3]> = self
-            .attempts
-            .keys()
-            .map(|(_, address)| prefix_of(*address))
-            .collect();
+        let attempts = &self.attempts;
         self.prefixes.retain(|prefix, entry| {
-            named.contains(prefix) || now.saturating_sub(entry.last) < PREFIX_RETENTION_MS
+            now.saturating_sub(entry.last) < PREFIX_RETENTION_MS
+                || attempts
+                    .keys()
+                    .any(|(_, address)| prefix_of(*address) == *prefix)
         });
     }
 

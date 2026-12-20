@@ -551,11 +551,13 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
             actual: spec.hosts.len() as u64,
         }),
     )?;
-    let mut names = BTreeSet::new();
+    let mut host_names = BTreeSet::new();
     let mut keys = BTreeSet::new();
     for host in &spec.hosts {
         require(
-            host.public_key != [0; 32] && names.insert(host.host) && keys.insert(host.public_key),
+            host.public_key != [0; 32]
+                && host_names.insert(host.host)
+                && keys.insert(host.public_key),
             Error::Decode(crate::DecodeError::InvalidValue {
                 field: "native host binding",
                 reason: "invalid, duplicate, or not authorized",
@@ -629,7 +631,7 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
         require(
             topology.socket(endpoint.address)
                 && topology.protocol(endpoint.protocol)
-                && spec.hosts.iter().any(|h| h.host == endpoint.host)
+                && host_names.contains(&endpoint.host)
                 && endpoints.insert(endpoint),
             Error::Decode(crate::DecodeError::InvalidValue {
                 field: "native endpoint",
@@ -1220,16 +1222,15 @@ impl NativePermit {
         if self.inner.spec.allowed_endpoints.is_empty() {
             return self.check_peer_any(peer, remote);
         }
-        let endpoints: Vec<_> = self
+        let mut endpoints = self
             .inner
             .spec
             .allowed_endpoints
             .iter()
-            .filter(|endpoint| endpoint.protocol == protocol && endpoint.address == remote)
-            .collect();
-        require(!endpoints.is_empty(), Self::datagram_denied())?;
+            .filter(|endpoint| endpoint.protocol == protocol && endpoint.address == remote);
+        let first = endpoints.next().ok_or_else(Self::datagram_denied)?;
         require(
-            endpoints.iter().any(|endpoint| {
+            std::iter::once(first).chain(endpoints).any(|endpoint| {
                 self.inner
                     .spec
                     .hosts

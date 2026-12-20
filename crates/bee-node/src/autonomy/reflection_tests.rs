@@ -237,7 +237,7 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
             .own
             .clone();
         let peer = bee_core::identity::node_id(&ticket.claims.subject);
-        let remote: SocketAddr = "183.162.100.65:52007".parse().unwrap();
+        let remote: SocketAddr = "11.0.0.4:52007".parse().unwrap();
         let node = &mut lab.nodes[1];
         node.transports.neighbors.clear();
         node.path_runtime.routes.clear();

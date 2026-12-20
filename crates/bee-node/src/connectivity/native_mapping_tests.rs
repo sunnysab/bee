@@ -2577,11 +2577,11 @@ fn igd_table_grants_a_reserved_port_and_keeps_foreign_entries() {
     // The remote host is part of the key, so the same external port may be held per remote host
     // and a delete that names another one does not match.
     let mut routed = ours(49_152, 60, now);
-    routed.remote_host = "11.0.0.7".into();
+    routed.remote_host = "192.0.2.7".into();
     routed.description = "routed".into();
     assert_eq!(ledger.add(routed), Ok(()));
-    assert!(!ledger.delete("11.0.0.8", 49_152, "UDP"));
-    assert!(ledger.delete("11.0.0.7", 49_152, "UDP"));
+    assert!(!ledger.delete("192.0.2.8", 49_152, "UDP"));
+    assert!(ledger.delete("192.0.2.7", 49_152, "UDP"));
     // The allocator steps over the port another fixture role owns, without ever handing it out.
     let skipped = ledger
         .add_any(ours(0, 60, now), Some(SKIPPED_PORT - 1))

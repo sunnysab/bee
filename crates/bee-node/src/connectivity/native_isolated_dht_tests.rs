@@ -83,7 +83,7 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
             ],
         }],
         allowed_endpoints: vec![
-            test_support::endpoint(Host::new("archlinux30").unwrap(), BOOTSTRAP),
+            test_support::endpoint(Host::new("node-a").unwrap(), BOOTSTRAP),
             test_support::endpoint(Host::new("work").unwrap(), HOLDER),
             test_support::endpoint(Host::new("local").unwrap(), SOURCE),
             test_support::endpoint(Host::new("work").unwrap(), MESH),
@@ -1488,7 +1488,7 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
                 Host::new("work").unwrap(),
                 peer.unwrap_or_else(|| ids[1].public()),
             ),
-            host(Host::new("archlinux30").unwrap(), ids[2].public()),
+            host(Host::new("node-a").unwrap(), ids[2].public()),
         ],
         interfaces: vec![Interface {
             name: "lo".into(),
@@ -1504,7 +1504,7 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
             endpoint(Host::new("local").unwrap(), source),
             // The storage node and the only bootstrap are the declared DHT targets.
             endpoint(Host::new("work").unwrap(), HOLDER),
-            endpoint(Host::new("archlinux30").unwrap(), BOOTSTRAP),
+            endpoint(Host::new("node-a").unwrap(), BOOTSTRAP),
         ]
         .into_iter()
         .chain(

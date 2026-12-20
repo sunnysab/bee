@@ -1639,6 +1639,11 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
         let mut probes = [Vec::new(), Vec::new()];
         let mut requests = [Vec::new(), Vec::new()];
         let mut first_both_ready = [None, None];
+        let mut first_hint = [None, None];
+        let mut first_offer = [None, None];
+        let mut first_relay = [None, None];
+        let mut last_attempt = [None, None];
+        let mut attempt_history = [Vec::new(), Vec::new()];
         sites.lab.nodes[1].connect_mesh(peers[1]).unwrap();
         sites.lab.nodes[2].connect_mesh(peers[0]).unwrap();
         let started = std::time::Instant::now();
@@ -1649,7 +1654,9 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
                     "drop_final_request={drop_final_request}; simulated={}ms elapsed={:?}; \
                      gateway_received={:?}, gateway_sent={:?}, outbound_until={:?}, \
                      rejected={}, dropped={}; held={:?}, requests={requests:?}, \
-                     probes={probes:?}, first_both_ready={first_both_ready:?}; nodes={:?}",
+                     probes={probes:?}, first_both_ready={first_both_ready:?}, \
+                     first_hint={first_hint:?}, first_offer={first_offer:?}, \
+                     first_relay={first_relay:?}, attempt_history={attempt_history:?}; nodes={:?}",
                     $now,
                     started.elapsed(),
                     sites.gateway_received,
@@ -1733,8 +1740,41 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
                     node.poll(WALL + now / 1000, now).unwrap();
                     worked |=
                         pending || (node.stats.udp_sent_frames, node.stats.stun_requests) != sent;
-                    if idx != 0 && node.diagnostic_punch_ready(peers[2 - idx]) {
-                        first_both_ready[idx - 1].get_or_insert(now);
+                    if idx != 0 {
+                        let peer = peers[2 - idx];
+                        let state = &node.enrollment.as_ref().unwrap().autonomy;
+                        let hints = state.directory.current(&peer, now);
+                        let publication = node.current_local_publication(now);
+                        let relay = node.punch_relay(peer, now).is_some();
+                        if hints.is_some_and(|(_, hints)| !hints.is_empty()) {
+                            first_hint[idx - 1].get_or_insert(now);
+                        }
+                        if first_offer[idx - 1].is_none()
+                            && publication.is_some()
+                            && !node.bootstrap_observations(now).is_empty()
+                        {
+                            first_offer[idx - 1] = Some(now);
+                        }
+                        if relay {
+                            first_relay[idx - 1].get_or_insert(now);
+                        }
+                        if let Some(attempted) = state.directory.attempted(&peer)
+                            && attempted.last_attempt != last_attempt[idx - 1]
+                        {
+                            last_attempt[idx - 1] = attempted.last_attempt;
+                            attempt_history[idx - 1].push((
+                                now,
+                                attempted,
+                                publication,
+                                relay,
+                                hints.map(|(_, hints)| {
+                                    hints.iter().map(|hint| hint.address).collect::<Vec<_>>()
+                                }),
+                            ));
+                        }
+                        if node.diagnostic_punch_ready(peer) {
+                            first_both_ready[idx - 1].get_or_insert(now);
+                        }
                     }
                 }
                 assert!(

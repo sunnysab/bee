@@ -55,7 +55,7 @@ pub(super) fn identities() -> Result<[Identity; 3]> {
 
 pub(super) fn hosts(ids: &[Identity; 3]) -> Vec<HostBinding> {
     ids.iter()
-        .zip(["local", "work", "archlinux30"])
+        .zip(["local", "work", "node-a"])
         .map(|(id, host)| HostBinding {
             host: Host::new(host).unwrap(),
             public_key: id.public(),

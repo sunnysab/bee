@@ -37,7 +37,7 @@ fn fixture(control_objects_per_second: u16) -> Result<(Spec, HostPermit, [Identi
     let hosts = [
         Host::new("local").unwrap(),
         Host::new("work").unwrap(),
-        Host::new("archlinux30").unwrap(),
+        Host::new("node-a").unwrap(),
     ];
     // SAFETY: the static interface name is NUL-terminated and lives through the call.
     let index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
@@ -129,7 +129,7 @@ fn owned_native_dht_socket_rejects_targets_then_sends_locally() -> Result<()> {
     let status = Arc::new(IoStatus::default());
     let mut io = NativeDhtIo::new(permit.clone(), source, status.clone())?;
     assert!(io.check_target("11.0.0.2:47820".parse().unwrap()).is_err());
-    assert!(io.check_target("8.8.8.8:6882".parse().unwrap()).is_err());
+    assert!(io.check_target("192.0.2.1:6882".parse().unwrap()).is_err());
     assert!(io.check_target(router).is_ok());
     let payload = b"owned fixture transport";
     assert_eq!(io.send_to(payload, router)?, payload.len());
