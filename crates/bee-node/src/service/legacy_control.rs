@@ -3,7 +3,7 @@
 //! 领域层只返回类型化记录；这里负责旧控制协议的字段形状，随后由运行时写出。
 
 use crate::bench::{BenchRunStart, BenchRunView};
-use crate::management_rpc::{BenchMeasurementStatus, BenchRunState, hex};
+use crate::management_rpc::{BenchMeasurementStatus, BenchRunState, GuestBundle, hex};
 use bee_core::{Error, Result, RpcFailure};
 use serde_json::{Value, json};
 
@@ -35,4 +35,9 @@ pub(super) fn bench_status(view: BenchRunView) -> Result<Value> {
         "done": done,
         "channels": channels,
     }))
+}
+
+/// 旧协议把组内证明包装为带事件名的响应。
+pub(super) fn guest_bundle(bundle: GuestBundle) -> Value {
+    json!({"event": "guest_bundle", "bundle": bundle})
 }

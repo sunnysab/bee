@@ -2532,7 +2532,8 @@ fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
     let (mut lab, guest, grant, _) = guest_carrier_fixture();
     let net = lab.nodes[1].trust.network;
     let roots = lab.nodes[1].enrollment.as_ref().unwrap().roots.clone();
-    let bundle = lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap();
+    let bundle =
+        serde_json::to_value(lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap()).unwrap();
     assert_eq!(bundle["policies"].as_array().unwrap().len(), 2);
     assert_eq!(bundle["tickets"].as_array().unwrap().len(), 2);
     let mut proof =
@@ -2595,7 +2596,8 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     let roots = lab.nodes[1].enrollment.as_ref().unwrap().roots.clone();
     let original_members = lab.nodes[1].trust.members.len();
     let original_sessions = lab.nodes[1].session_count();
-    let bundle = lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap();
+    let bundle =
+        serde_json::to_value(lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap()).unwrap();
     let mut proof = Proof::read(&bundle, net, roots, guest.public(), WALL + 3, 3500).unwrap();
     let ctx = proof.context(WALL + 3, 3500).unwrap();
     let mapping = Mapping::new(&ctx).unwrap();

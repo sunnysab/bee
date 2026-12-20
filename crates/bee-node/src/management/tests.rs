@@ -1146,8 +1146,10 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
                 == 4
     });
     let wall = WALL + now / 1000;
-    let first = lab.nodes[0].guest_bundle(grant, 0, wall, now).unwrap();
-    let second = lab.nodes[0].guest_bundle(grant, 1, wall, now).unwrap();
+    let first =
+        serde_json::to_value(lab.nodes[0].guest_bundle(grant, 0, wall, now).unwrap()).unwrap();
+    let second =
+        serde_json::to_value(lab.nodes[0].guest_bundle(grant, 1, wall, now).unwrap()).unwrap();
     assert_ne!(first["guest_addresses"], second["guest_addresses"]);
     assert!(
         lab.nodes[0]
@@ -1214,7 +1216,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
     let wall = WALL + now / 1000;
     assert!(lab.nodes[0].guest_bundle(grant, 0, wall, now).is_err());
     assert_eq!(
-        lab.nodes[0].guest_bundle(grant, 1, wall, now).unwrap()["guest_addresses"],
+        serde_json::to_value(lab.nodes[0].guest_bundle(grant, 1, wall, now).unwrap()).unwrap()["guest_addresses"],
         second["guest_addresses"]
     );
     let plane = lab.nodes[0].management_plane.as_ref().unwrap();

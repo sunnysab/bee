@@ -247,12 +247,11 @@ impl Node {
         index: usize,
         wall: u64,
         now: u64,
-    ) -> Result<Value> {
+    ) -> Result<GuestBundle> {
         self.guest_capability(grant, index, wall, now)?;
         // Before the immutable plane borrow: a managed Member persists its own ACTIVE pair here.
         let addresses = self.guest_address_pair(grant, index, wall, now)?;
-        serde_json::to_value(self.export_guest_bundle_record(grant, index, addresses)?)
-            .map_err(|_| bad())
+        self.export_guest_bundle_record(grant, index, addresses)
     }
 
     pub(in crate::service) fn guest_bundle_descriptor(&self, grant: [u8; 32]) -> Result<Grant> {
