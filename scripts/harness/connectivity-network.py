@@ -1466,13 +1466,28 @@ def run_case(args, case, binary):
             return environment + ([str(binary), TEST + test, '--exact', '--ignored', '--nocapture',
                                    '--test-threads=1'])
 
-        entry['argv'] = test_argv(selected_cases(args.process_restart, args.restart_fault,
-                                                 args.tcp_recovery, args.lifecycle_cycles,
-                                                 args.wan_mismatch)[case])
+        selected = selected_cases(args.process_restart, args.restart_fault,
+                                  args.tcp_recovery, args.lifecycle_cycles, args.wan_mismatch)[case]
+        entry['argv'] = test_argv(selected)
+        tests = [OWNER, selected]
+        if case in RESTART_CASES:
+            tests.append('owned_sigkill_child_holds_a_mapping_until_killed')
+        for test in tests:
+            output = ns_run(module, holders['client'], environment + [str(binary), TEST + test,
+                            '--exact', '--ignored', '--list'],
+                            timeout=remaining(case_started, budget))
+            require([line for line in output.splitlines()
+                     if line.endswith((': test', ': benchmark'))] == [TEST + test + ': test'],
+                    'OWNED_TEST_NOT_FOUND_OR_NOT_IGNORED: ' + TEST + test)
         owner = spawn_logged(module, fixture, holders['client'], test_argv(OWNER),
                              directory / 'owner.log')
         owner.wait(timeout=remaining(case_started, budget))
         require(owner.returncode == 0, 'OWNER_PROCESS_FAILED')
+        owner_records = [json.loads(line.partition('NETWORK_JSON ')[2])
+                         for line in (directory / 'owner.log').read_text().splitlines()
+                         if 'NETWORK_JSON ' in line]
+        require(owner_records == [{'case': 'owner', 'status': 'RECORDED', 'identities': 5}],
+                'OWNER_RECORD_MISSING_OR_INVALID')
         query = ['nft', '-j', 'list', 'counter', 'inet', 'carrier', 'inbound_drop']
         before = None
         if case == 'double-nat':

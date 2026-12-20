@@ -496,7 +496,10 @@ def source_check(manifest):
     names = [entry['path'] for entry in manifest['files']]
     # The sibling self-test is loaded only by --selfcheck, not by reviewed runs.
     common = {'Cargo.toml', 'Cargo.lock', 'crates/bee-node/Cargo.toml',
-              'crates/bee-node/src/permit.rs', 'crates/bee-node/src/connectivity/join_tests.rs',
+              'crates/bee-node/src/lib.rs', 'crates/bee-node/src/permit.rs',
+              'crates/bee-node/src/permit/fixture.rs', 'crates/bee-node/src/connectivity.rs',
+              'crates/bee-node/src/connectivity/join_tests.rs',
+              'crates/bee-node/src/connectivity/test_support.rs',
               'crates/bee-core/src/native.rs', 'scripts/harness/native-mapping.py'}
     mapping = {'crates/bee-node/src/connectivity/mapping.rs',
                'crates/bee-node/src/connectivity/native_mapping_tests.rs',
@@ -1316,6 +1319,30 @@ def build_cache():
     return cache
 
 
+FIXTURE_AUTH_ENV = 'BEE_FIXTURE_AUTHORIZATION_JSON'
+FIXTURE_BUILD = ['cargo', 'test', '-p', 'bee-node', '--lib', '--all-features', '--locked',
+                 '--no-run', '--message-format=json']
+
+
+def clean_fixture_env(environ):
+    return {key: value for key, value in environ.items()
+            if not key.startswith(('MESH_NATIVE_', 'BEE_NATIVE_')) and key != FIXTURE_AUTH_ENV}
+
+
+def fixture_build_env(environ, scratch, build_dir, grant_raw):
+    env = clean_fixture_env(environ)
+    env.update(TMPDIR=str(scratch), CARGO_BUILD_JOBS='2', CARGO_INCREMENTAL='0',
+               CARGO_PROFILE_DEV_DEBUG='0', CARGO_TARGET_DIR=str(build_dir))
+    env[FIXTURE_AUTH_ENV] = grant_raw.decode()
+    return env
+
+
+def fixture_artifact(item):
+    return (item.get('reason') == 'compiler-artifact' and item.get('executable')
+            and item.get('target', {}).get('name') == 'bee_node'
+            and item.get('profile', {}).get('test'))
+
+
 def run(args):
     os.umask(0o077)
     require(args.case in CASES, 'unknown case')
@@ -1401,16 +1428,10 @@ def run(args):
     build_dir = build_cache()
     scratch = directory / 'scratch'
     scratch.mkdir(mode=0o700)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('MESH_NATIVE_')}
-    env['TMPDIR'] = str(scratch)
-    env.update(CARGO_BUILD_JOBS='2', CARGO_INCREMENTAL='0', CARGO_PROFILE_DEV_DEBUG='0',
-               CARGO_TARGET_DIR=str(build_dir), MESH_NATIVE_SOURCE_SHA256=sha(manifest_raw),
-               MESH_NATIVE_REVIEW_SHA256=sha(review_raw), MESH_NATIVE_AUTHORIZATION_SHA256=sha(grant_raw),
-               MESH_NATIVE_AUTHORIZATION_JSON=grant_raw.decode())
+    env = fixture_build_env(os.environ, scratch, build_dir, grant_raw)
     # Dependencies come from the pre-warmed cache; --locked pins the lock file and Cargo still
     # checks the sums. Registry time inside this window spends the same 45 s deadline.
-    argv = ['cargo', 'test', '-p', 'mesh-lab', '--lib', '--all-features', '--locked',
-            '--no-run', '--message-format=json']
+    argv = FIXTURE_BUILD
     remaining = min(grant['created_at'] + 45 - time.time(),
                     clock['monotonic'] + lead_seconds(grant, clock) + 45 - time.monotonic())
     require(remaining > 0, 'build deadline')
@@ -1427,8 +1448,7 @@ def run(args):
     artifacts = []
     for line in (directory / 'build.jsonl').read_text().splitlines():
         item = json.loads(line)
-        if (item.get('reason') == 'compiler-artifact' and item.get('executable')
-                and item.get('target', {}).get('name') == 'mesh_lab' and item.get('profile', {}).get('test')):
+        if fixture_artifact(item):
             artifacts.append(item)
     require(len(artifacts) == 1, 'fixture artifact ambiguity')
     binary = Path(artifacts[0]['executable'])
@@ -1456,7 +1476,7 @@ def run(args):
         anchors = [os.open('/proc/thread-self/ns/' + n, os.O_RDONLY | os.O_CLOEXEC) for n in ('user', 'net')]
         user, net = [os.fstat(fd).st_ino for fd in anchors]
         require(user > 0 and net > 0, 'namespace anchors')
-        launch_env = {k: v for k, v in env.items() if not k.startswith('MESH_NATIVE_')}
+        launch_env = clean_fixture_env(env)
         launch_env.update(BEE_NATIVE_HOST_USERNS=str(user), BEE_NATIVE_HOST_NETNS=str(net))
         gate_read, gate_write = os.pipe2(os.O_CLOEXEC)
         verify_read, verify_write = os.pipe2(os.O_CLOEXEC)

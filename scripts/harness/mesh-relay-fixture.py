@@ -185,6 +185,7 @@ EXIT = dict(MATRIX.EXIT)  # PASS 0, FAIL 1, BLOCKED 2, NOT_TESTED 3
 SOURCE_FILES = ('mesh-fixture.py', 'owned_runtime.py', 'mesh-nat-fixture.py', 'usernat.py',
                 'axis-selfcheck.py', 'stun-server.py', 'relay-witness.py',
                 'mesh-relay-fixture.py', 'crates/bee-node/examples/network-fixture/main.rs',
+                'crates/bee-node/examples/network-fixture/helpers.rs',
                 'crates/bee-node/examples/network-fixture/relay.rs')
 SOURCE_PATHS = {'mesh-fixture.py': FIXTURE_PATH, 'mesh-nat-fixture.py': NAT_PATH,
                 'owned_runtime.py': os.path.join(HERE, 'owned_runtime.py'),
@@ -193,6 +194,8 @@ SOURCE_PATHS = {'mesh-fixture.py': FIXTURE_PATH, 'mesh-nat-fixture.py': NAT_PATH
                 'mesh-relay-fixture.py': DRIVER_PATH,
                 'crates/bee-node/examples/network-fixture/main.rs':
                     os.path.join(REPO_ROOT, 'crates/bee-node/examples/network-fixture/main.rs'),
+                'crates/bee-node/examples/network-fixture/helpers.rs':
+                    os.path.join(REPO_ROOT, 'crates/bee-node/examples/network-fixture/helpers.rs'),
                 'crates/bee-node/examples/network-fixture/relay.rs':
                     os.path.join(REPO_ROOT, 'crates/bee-node/examples/network-fixture/relay.rs')}
 REPORT_KEYS = ('status', 'mode', 'scenario_id', 'scope', 'preflight', 'source_sha256',
@@ -2374,6 +2377,8 @@ def recovery_checks(checks):
 
 def self_test():
     checks = [f'missing source: {name}' for name, digest in source_hashes().items() if digest is None]
+    if 'crates/bee-node/examples/network-fixture/helpers.rs' not in SOURCE_FILES:
+        checks.append('the source manifest omits the shared packet helpers')
     for name, check in (('report', self_check), ('setup', setup_checks),
                         ('budget', budget_checks), ('gate', gate_checks),
                         ('actor', actor_checks), ('witness', witness_checks),

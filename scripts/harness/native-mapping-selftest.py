@@ -22,6 +22,27 @@ def install(module):
 def selfcheck():
     from unittest.mock import patch
 
+    # Synthetic metadata only: no fixture authorization is created or executed.
+    synthetic = b'{"synthetic":"non-authorizing"}'
+    inherited = {'MESH_NATIVE_AUTHORIZATION_JSON': 'old', 'BEE_NATIVE_HOST_USERNS': 'old',
+                 FIXTURE_AUTH_ENV: 'old', 'PATH': '/synthetic/bin'}
+    build_env = fixture_build_env(inherited, '/scratch', '/build', synthetic)
+    require(build_env[FIXTURE_AUTH_ENV] == synthetic.decode()
+            and 'MESH_NATIVE_AUTHORIZATION_JSON' not in build_env
+            and 'BEE_NATIVE_HOST_USERNS' not in build_env
+            and build_env['PATH'] == '/synthetic/bin', 'fixture build environment')
+    require(clean_fixture_env(build_env).get(FIXTURE_AUTH_ENV) is None,
+            'fixture authorization leaked into launch environment')
+    require(FIXTURE_BUILD == ['cargo', 'test', '-p', 'bee-node', '--lib', '--all-features',
+                              '--locked', '--no-run', '--message-format=json'],
+            'fixture build target')
+    artifact = {'reason': 'compiler-artifact', 'executable': '/synthetic/test',
+                'target': {'name': 'bee_node'}, 'profile': {'test': True}}
+    require(fixture_artifact(artifact)
+            and not fixture_artifact({**artifact, 'target': {'name': 'mesh_lab'}})
+            and not fixture_artifact({**artifact, 'profile': {'test': False}})
+            and not fixture_artifact({**artifact, 'executable': None}), 'fixture test artifact')
+
     require(set(CASES) - {'chain-ticket-data', 'upnp-default-rx-budget', 'chain-mapping-denied',
                           'chain-dht-denied'}
             == {'pmp', 'pcp', 'upnp', 'dht', 'dht-empty', 'dht-sigterm', 'dht-cancel',
@@ -1327,7 +1348,7 @@ def selfcheck():
         def synthetic_wall_jump():
             if marker.exists():
                 raise RuntimeError('selfcheck clock jump')
-        clean_env = {k: v for k, v in os.environ.items() if not k.startswith('MESH_NATIVE_')}
+        clean_env = clean_fixture_env(os.environ)
         # The namespace's own reserved-port guard: the same shell text the fixture setup runs, here
         # against a temporary file and synthetic host anchors. This is our own metadata plus owned
         # bash children only - no unshare, no host sysctl, no socket, no network - and it proves

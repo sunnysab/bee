@@ -368,6 +368,13 @@ def owned_pair(args, directory):
             return (environment + ([] if mode is None else [f'BEE_PERF_MODE={mode}'])
                     + [str(executable), TEST + case, '--exact', '--ignored', '--nocapture', '--test-threads=1'])
 
+        mode_test = 'owned_unresponsive_mode' if args.unresponsive_discovery else 'owned_mode'
+        for test in ('owned_holder', mode_test):
+            output = command(client, environment + [str(executable), TEST + test,
+                             '--exact', '--ignored', '--list'])
+            require([line for line in output.splitlines()
+                     if line.endswith((': test', ': benchmark'))] == [TEST + test + ': test'],
+                    'OWNED_TEST_NOT_FOUND_OR_NOT_IGNORED: ' + TEST + test)
         holder_argv = test_argv('owned_holder')
         report['holder_argv'] = client.command(holder_argv)[0]
         holder = log_process(client, fixture, directory, 'holder', holder_argv)
@@ -396,7 +403,7 @@ def owned_pair(args, directory):
             if mode == 'ON':
                 require(command(router, ['nft', 'list', 'table', 'inet', 'filter']) == gateway_baseline,
                         'OFF_CHANGED_GATEWAY_RULES')
-            argv = test_argv('owned_unresponsive_mode' if args.unresponsive_discovery else 'owned_mode', mode)
+            argv = test_argv(mode_test, mode)
             entry = {'mode': mode, 'argv': client.command(argv)[0], 'status': 'FAILED', 'result': None,
                      'data_progress': unobserved_progress('NO_MODE_REPORT')}
             report['modes'].append(entry)

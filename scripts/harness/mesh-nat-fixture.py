@@ -236,6 +236,7 @@ SOURCE_FILES = (
     'nat-selfcheck.py', 'stun-server.py', 'mesh-nat-fixture.py',
     'mesh-nat-selftest.py',
     'crates/bee-node/examples/network-fixture/main.rs',
+    'crates/bee-node/examples/network-fixture/helpers.rs',
     'crates/bee-node/examples/network-fixture/probe.rs',
     'crates/bee-node/examples/network-fixture/peer.rs',
 )
@@ -251,6 +252,8 @@ SOURCE_PATHS = {
     'mesh-nat-selftest.py': SELFTEST_PATH,
     'crates/bee-node/examples/network-fixture/main.rs':
         os.path.join(REPO_ROOT, 'crates/bee-node/examples/network-fixture/main.rs'),
+    'crates/bee-node/examples/network-fixture/helpers.rs':
+        os.path.join(REPO_ROOT, 'crates/bee-node/examples/network-fixture/helpers.rs'),
     'crates/bee-node/examples/network-fixture/probe.rs':
         os.path.join(REPO_ROOT, 'crates/bee-node/examples/network-fixture/probe.rs'),
     'crates/bee-node/examples/network-fixture/peer.rs':
