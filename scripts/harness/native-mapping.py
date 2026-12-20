@@ -487,13 +487,7 @@ def setup_head(gate_read, leaf):
             + reserved_guard(RESERVED_PROC, leaf) + 'ip link set lo up\n')
 
 
-def source_check(manifest):
-    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    require(head == manifest['base_head'], 'source HEAD changed')
-    require(not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'],
-                                        cwd=ROOT), 'tracked source changes')
-    require(1 <= len(manifest['files']) <= 128, 'source subset size')
-    names = [entry['path'] for entry in manifest['files']]
+def required_sources(case):
     # The sibling self-test is loaded only by --selfcheck, not by reviewed runs.
     common = {'Cargo.toml', 'Cargo.lock', 'crates/bee-node/Cargo.toml',
               'crates/bee-node/src/lib.rs', 'crates/bee-node/src/permit.rs',
@@ -512,19 +506,30 @@ def source_check(manifest):
            'crates/bee-node/src/connectivity/native_isolated_dht_tests.rs',
            'crates/bee-node/src/connectivity.rs', 'crates/bee-node/src/lib.rs',
            'vendor/mainline/Cargo.toml', 'vendor/mainline/src/rpc/socket.rs'}
-    if manifest.get('case') in CHAIN_CASES:
-        required = common | mapping | dht | CASE_SOURCES.get(manifest.get('case'), frozenset())
-    elif manifest.get('case') in PEER_CASES:
-        required = common | PEER_SOURCES | CASE_SOURCES.get(manifest.get('case'), frozenset())
-        if manifest.get('case') in RESTART_CASES:
+    if case in CHAIN_CASES:
+        required = common | mapping | dht | CASE_SOURCES.get(case, frozenset())
+    elif case in PEER_CASES:
+        required = common | PEER_SOURCES | CASE_SOURCES.get(case, frozenset())
+        if case in RESTART_CASES:
             required |= RESTART_SOURCES
-    elif manifest.get('case') in ISOLATED:
+    elif case in ISOLATED:
         required = common | dht
     else:
-        required = common | mapping | CASE_SOURCES.get(manifest.get('case'), frozenset())
-    if manifest.get('case') in SUPERVISED_CASES:
+        required = common | mapping | CASE_SOURCES.get(case, frozenset())
+    if case in SUPERVISED_CASES:
         # The namespace supervisor belongs to the supervised payloads and to no other case's subset.
         required = required | {'scripts/harness/lifecycle.py'}
+    return required
+
+
+def source_check(manifest):
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    require(head == manifest['base_head'], 'source HEAD changed')
+    require(not subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'],
+                                        cwd=ROOT), 'tracked source changes')
+    require(1 <= len(manifest['files']) <= 128, 'source subset size')
+    names = [entry['path'] for entry in manifest['files']]
+    required = required_sources(manifest.get('case'))
     require(len(names) == len(set(names)) and required.issubset(names), 'essential source inputs omitted')
     for entry in manifest['files']:
         relative = Path(entry['path'])

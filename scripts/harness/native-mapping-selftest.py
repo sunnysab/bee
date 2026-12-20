@@ -42,6 +42,38 @@ def selfcheck():
             and not fixture_artifact({**artifact, 'target': {'name': 'mesh_lab'}})
             and not fixture_artifact({**artifact, 'profile': {'test': False}})
             and not fixture_artifact({**artifact, 'executable': None}), 'fixture test artifact')
+    # Source manifests must include shared fixture code as well as case-specific files. Exercise
+    # the complete gate with synthetic digests and git answers; no source is modified.
+    required = required_sources('pmp')
+    require({'crates/bee-node/src/lib.rs', 'crates/bee-node/src/permit/fixture.rs',
+             'crates/bee-node/src/connectivity.rs',
+             'crates/bee-node/src/connectivity/test_support.rs'} <= required,
+            'essential fixture sources')
+
+    def synthetic_git(argv, **kwargs):
+        if argv[:2] == ['git', 'rev-parse']:
+            return 'synthetic-head\n'
+        if argv[:2] == ['git', 'status']:
+            return ''
+        raise AssertionError('unexpected git command')
+
+    def manifest_for(case):
+        return {'base_head': 'synthetic-head', 'case': case,
+                'files': [{'path': name, 'sha256': 'synthetic'}
+                          for name in sorted(required_sources(case))]}
+
+    with patch.object(MAIN.subprocess, 'check_output', side_effect=synthetic_git), \
+            patch.object(MAIN, 'sha', return_value='synthetic'):
+        source_check(manifest_for('pmp'))
+        incomplete = manifest_for('pmp')
+        incomplete['files'].pop()
+        try:
+            source_check(incomplete)
+        except RuntimeError as error:
+            require(str(error) == 'essential source inputs omitted',
+                    'missing essential source error changed')
+        else:
+            raise AssertionError('manifest without a required source was accepted')
 
     require(set(CASES) - {'chain-ticket-data', 'upnp-default-rx-budget', 'chain-mapping-denied',
                           'chain-dht-denied'}
