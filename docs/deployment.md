@@ -42,6 +42,6 @@ bee member stop --socket "$SOCKET"
 
 ## 多网络与共存
 
-每个成员实例应使用独立身份、状态、监听、控制 socket 和 TUN 名，且地址范围与外层路由不冲突。需要跨网访问时按[跨网 peering](peering.md)配置双方网关及授权；仅运行多个成员不会自动连通网络。
+每个成员实例应使用独立身份、状态、监听、控制 socket 和 TUN 名，且地址范围与外层路由不冲突。需要跨网访问时按[跨网 peering](peering.md)配置双方网关及授权；仅运行多个成员不会自动连通网络。双网络宿主同时配置跨网 peering 时，为每个需要导入前缀的实例配置独占的 `[peering_routing]` 私有表，避免与另一实例的成员地址和主表路由冲突；静态优先级不会在成员路径或中继失效后自动切换，详见[多网络策略路由 ADR](adr/0014-multi-network-policy-routing.md)。
 
 需要与其他覆盖网络共存时，先检查系统路由和策略规则，按 `bee member host-config --help` 配置合适的 fwmark 共存规则，避免 Bee 的外层流量进入自己的 TUN。修改后核对实际路由与业务往返。

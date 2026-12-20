@@ -86,6 +86,12 @@ B 网络的普通成员按对称关系配置。每份成员配置最多 32 项 p
 
 每侧管理员须通过其治理链提交匹配该 context 的 firewall 规则；成员级 ACL、packet ACL、Service 授权及网关 firewall 分别生效。`bee member status --json` 的 `peering.mappings[].context` 给出规则所需的 context，`role`、`handshake` 和 `last_rejection` 报告本机状态。治理 API 的 `management.prepare_op` / `management.submit_op` 接受 `put_firewall_rule` 操作，规则包含 context、规则 ID、优先级、发起方向、源目的前缀、协议、端口或 ICMP 类型、效果及有效期；签名和提交方式见[管理 API](management-api.md)。确认两边的规则和会话均有效，再以两端应用往返检查交付。
 
+### 多网络宿主的私有路由表
+
+同一主机同时运行多个网络实例时，在对应实例的 `host.toml` 增加 `[peering_routing]`，为它分配独占的私有路由表（1..=252）、位于 `32766` 之前的源规则起始优先级和位于 `32767` 之后的回退规则起始优先级，例如 `table = 100`、`source_priority = 10000`、`fallback_priority = 32768`。配置后该实例的 `import_prefixes` 只装入私有表，`export_prefixes` 安装源规则，`import_prefixes` 安装目的回退规则；每条规则带 `protocol 66` 标记并由实例持有清理。
+
+主表仍保存本地成员路由，未绑定源地址的普通主机流量优先使用主表，主表没有匹配路由时才静态进入该实例的私有表。该配置允许私有表导入前缀覆盖其他实例的本地地址和主表路由，但仍拒绝覆盖本实例地址、传输端点、占用同一张外部路由表或与 `coexist` 优先级冲突。每个实例最多生成 256 条策略规则，所有源/导入前缀仍须位于该实例的 `allowed_prefixes` 内；`default` 表中的外部匹配路由会先于回退规则生效。该机制不提供路径或中继失效后的动态切换，完整语义与验证见[多网络策略路由 ADR](adr/0014-multi-network-policy-routing.md)。
+
 ### 允许 A 访问 B 的 TCP 端口
 
 以下操作允许 A 网段向 B 网段的 TCP 22222 发起连接，有效期一小时。两侧管理员分别执行，使用各自网络具有 `MANAGE_PEERING` 权限的签名身份。将 `KEY` 设为本网管理员身份文件路径，`CTX` 取本网目标网关对的 context。使用非默认管理套接字时，给每条管理命令加上 `--socket "$ADMIN"`。委派签名还需提供 `--proof` 指定授权操作 ID。

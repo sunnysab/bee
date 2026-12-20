@@ -183,13 +183,24 @@ bee admin acl multicast-resource --role subscribe --domain 1 --group 239.192.0.4
 
 ## 宿主 TUN 入口
 
-宿主配置控制 TUN 名、允许的私有地址前缀、可选 GSO 与共存规则。未指定 `host_config` 时先读取 `/etc/bee/host.toml`，该文件不存在时才使用内置默认值。需要定制时由管理员创建 root 所有的配置，并在成员 TOML 顶层指定其绝对路径。`host-config` 不覆盖已有文件：
+宿主配置控制 TUN 名、允许的私有地址前缀、可选 GSO、共存规则与可选的私有 peering 策略路由表。未指定 `host_config` 时先读取 `/etc/bee/host.toml`，该文件不存在时才使用内置默认值。需要定制时由管理员创建 root 所有的配置，并在成员 TOML 顶层指定其绝对路径。`host-config` 不覆盖已有文件：
 
 ```bash
 sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.toml
 ```
 
-例如在成员配置的首个表之前加入 `host_config = "/etc/bee/host.toml"`。修改身份、监听、bootstrap、治理或 DHT 等成员设置时编辑服务实际读取的 `member.toml`；修改 TUN 名、允许的地址前缀、GSO 或共存规则时编辑它指向的 `host.toml`。两者是不同用途的文件，`host.toml` 由成员配置引用，不用于指定成员配置路径。host 配置接受 `tun_name`、`allowed_prefixes`、可选 `tun_gso` 和 `coexist`。地址范围应覆盖该成员要物化的地址，并与外层传输地址分开。`tun_gso` 省略时自动协商，`true` 强制，`false` 禁用。网卡和路由属于启动进程所在的 network namespace。
+例如在成员配置的首个表之前加入 `host_config = "/etc/bee/host.toml"`。修改身份、监听、bootstrap、治理或 DHT 等成员设置时编辑服务实际读取的 `member.toml`；修改 TUN 名、允许的地址前缀、GSO、共存规则或 peering 策略路由时编辑它指向的 `host.toml`。两者是不同用途的文件，`host.toml` 由成员配置引用，不用于指定成员配置路径。host 配置接受 `tun_name`、`allowed_prefixes`、可选 `tun_gso`、`coexist` 和 `peering_routing`。地址范围应覆盖该成员要物化的地址，并与外层传输地址分开。`tun_gso` 省略时自动协商，`true` 强制，`false` 禁用。网卡和路由属于启动进程所在的 network namespace。
+
+多网络宿主可在 `host.toml` 加入每个实例独占的私有表，把跨网 peering 的导入前缀与主表成员路由分开：
+
+```toml
+[peering_routing]
+table = 100
+source_priority = 10000
+fallback_priority = 32768
+```
+
+也可以用 `bee member host-config --peering-table 100 [--peering-source-priority 10000] [--peering-fallback-priority 32768]` 渲染同样的配置。实例的 `export_prefixes` 安装为源规则，`import_prefixes` 安装为位于 `main`/`default` 之后的回退规则；未绑定源地址的普通流量先查主表，因此本地成员 `/32` 路由优先，主表没有匹配路由时才静态回退到 peering 表。该机制不提供成员路径或中继失效后的自动切换；双网络宿主访问另一网络本地成员时不应依赖跨网回退。详见[多网络策略路由 ADR](adr/0014-multi-network-policy-routing.md)。
 
 在独立 user namespace 中以 root 运行 host 模式时，将宿主 UID/GID 0 映射为 namespace 内的 0。若成员文件或可执行文件位于普通用户的 `0700` 主目录内，再将该目录的 UID/GID 原样映射；仅映射 root 无法遍历所有者未映射的目录。成员文件和控制 socket 父目录仍须由运行用户所有，控制目录可使用 `0700`。如果实验需要与宿主的 `/etc/bee/host.toml` 分开，可显式指定另一个受保护的 `host_config`，或仅在独立 mount namespace 中遮盖 `/etc/bee`。使用 pasta 转发时，从外层附加到已建立的 network namespace（`--netns-only --netns`），保持 Bee 进程原有的 UID/GID 映射。
 
