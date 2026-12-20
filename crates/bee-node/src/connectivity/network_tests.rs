@@ -2783,7 +2783,7 @@ fn owned_ipv6_transport_stays_active_across_a_real_mapping_cycle() -> Result<()>
 /// membership), so no ACL entry is bypassed; a public injector would only replace the sender. When
 /// one exists, feed the identical bytes from a non-Node socket instead.
 #[test]
-#[ignore = "requires the owned network matrix runner"]
+#[ignore = "requires an owned user/net namespace with 10.77.0.1/29 on veth-a, default via 10.77.0.2, a private input directory and owner identities"]
 fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()> {
     let input = guard()?;
     let scratch = super::super::Scratch::new()?;
