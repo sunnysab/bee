@@ -598,7 +598,7 @@ mod tests {
     }
 }
 
-#[cfg(feature = "test-harness")]
+#[cfg(feature = "test-support")]
 impl Store {
     #[doc(hidden)]
     pub fn use_read_only_file_for_test(&mut self, path: &Path) -> Result<()> {

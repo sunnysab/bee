@@ -60,7 +60,7 @@ for script in packaging/debian/*.{postinst,postrm,prerm}; do
     sh -n "$script"
 done
 
-# Exercise the non-lab CLI as well as the opt-in scenario commands.
+# Exercise the production CLI.
 echo '== test (bee-cli, default features)'
 cargo test -p bee-cli --locked
 
@@ -72,8 +72,8 @@ cargo test -p bee-core -p bee-path -p bee-wire -p bee-io -p bee-platform -p bee-
 echo '== test (bee-node, default features)'
 cargo test -p bee-node --locked
 
-echo '== test (bee-node test-harness targets)'
-cargo test -p bee-node --features test-harness --locked --test recovery --example network-fixture
+echo '== test (bee-lab, including network-fixture)'
+cargo test -p bee-lab --locked
 
 # `bee-node` integration tests with all features exercise the connectivity backends end to end.
 echo '== test (bee-node integration, all features)'

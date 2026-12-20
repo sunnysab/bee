@@ -10,38 +10,13 @@ repository.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[[example]]
-name = "single-path-baseline"
-required-features = ["test-harness"]
-
-[[example]]
-name = "network-fixture"
-required-features = ["test-harness"]
-test = true
-
-[[example]]
-name = "device-joint"
-required-features = ["isolated-kernel-fixture"]
-
-[[example]]
-name = "dht-private-lab"
-required-features = ["test-harness", "connectivity-dht"]
-
-[[example]]
-name = "native-udp-probe"
-required-features = ["test-harness"]
-
-[[test]]
-name = "recovery"
-required-features = ["test-harness"]
-
 [features]
 default = ["telemetry"]
 telemetry = []
 connectivity = []
 connectivity-dht = ["dep:mainline", "connectivity"]
 connectivity-mapping = ["connectivity", "dep:portmapper"]
-test-harness = ["bee-local-config/test-harness"]
+test-support = ["bee-local-config/test-support"]
 fuzzing = ["connectivity"]
 isolated-kernel-fixture = ["bee-core/isolated-kernel-fixture", "dep:nix"]
 otel = ["telemetry", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp"]
@@ -100,10 +75,8 @@ nix = { version = "0.32.0", features = ["net"] }
 rustix = { workspace = true, features = ["pipe"] }
 
 [dev-dependencies]
-internet-checksum.workspace = true
-mimalloc = "0.1.52"
-bee-platform = { path = "../bee-platform", features = ["test-harness"] }
-bee-local-config = { path = "../bee-local-config", features = ["test-harness"] }
-bee-provision = { path = "../bee-provision", features = ["test-harness"] }
+bee-platform = { path = "../bee-platform", features = ["test-support"] }
+bee-local-config = { path = "../bee-local-config", features = ["test-support"] }
+bee-provision = { path = "../bee-provision", features = ["test-support"] }
 # The UPnP fixture is judged by the same IGD client the product uses.
 igd-next = { version = "=0.18.0", path = "../../vendor/igd-next", features = ["aio_tokio"] }

@@ -151,7 +151,7 @@ def run():
               'reason': None, 'mesh_protocol_tested': False, 'cleanup_complete': False,
               'env': None, 'actors': {}, 'source_sha256': HIDDEN.source_hashes()}
     report['source_sha256'].update({name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
-                                   for name in ('crates/bee-node/examples/network-fixture/dual.rs',
+                                   for name in ('crates/bee-lab/examples/network-fixture/dual.rs',
                                                 'scripts/harness/mesh-dual-fixture.py')})
     parent_links = None
     try:

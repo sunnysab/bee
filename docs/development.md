@@ -14,6 +14,7 @@
 | [bee-provision](../crates/bee-provision) | 离线建网、签发、成员包验证与安装 |
 | [bee](../crates/bee) | 应用入口、前台成员运行、本地管理客户端与节点状态 |
 | [bee-cli](../crates/bee-cli) | 命令行、部署入口和构建版本信息 |
+| [bee-lab](../crates/bee-lab) | 不发布的本地实验、场景与测试工具；不进入正式 CLI |
 | [bee-apiary-core](../crates/bee-apiary-core) | 管理 API 的纯编解码层：信封、认证帧、错误码与定长标识符 |
 
 ## 依赖方向与维护边界
@@ -70,15 +71,15 @@ bash scripts/check.sh
 
 检查脚本覆盖格式、Clippy、默认和全 feature 测试、裁剪默认 feature 的 CLI、独立 fuzz workspace、shell 语法与生产二进制的命令表。[CI](../.github/workflows/rust.yml) 检查连通性 feature 组合，并提供独立 loopback 环境。行为修改优先运行受影响 crate 或测试目标；需要真实 TUN、跨网络或网关的用例独立运行。
 
-默认构建启用 `connectivity`、`connectivity-dht`、`connectivity-mapping`、`telemetry`；关闭 `telemetry` 后（例如 `cargo build -p bee-cli --no-default-features`）保留 `telemetry` 的公共类型和快照形状，但计数器、采样与 OTel 导出均不编译，`Registry` 使用零开销空实现并报告零值。`otel` 按需启用并隐含 `telemetry`。构建测试工具时单独启用 `test-harness`，不要发布这份二进制：
+默认构建启用 `connectivity`、`connectivity-dht`、`connectivity-mapping`、`telemetry`；关闭 `telemetry` 后（例如 `cargo build -p bee-cli --no-default-features`）保留 `telemetry` 的公共类型和快照形状，但计数器、采样与 OTel 导出均不编译，`Registry` 使用零开销空实现并报告零值。`otel` 按需启用并隐含 `telemetry`。本地测试工具由不发布的 `bee-lab` 提供：
 
 ```bash
-cargo build -p bee-cli --features test-harness --locked
-target/debug/bee tools scenario direct
-target/debug/bee tools scenario --json all
+cargo build -p bee-lab --locked
+target/debug/bee-lab scenario direct
+target/debug/bee-lab scenario --json all
 ```
 
-`tools scenario` 使用 loopback，不创建 TUN 或路由；`tools fixture` 生成本机测试身份和票据。`network-fixture`、`native-udp-probe` 与 `single-path-baseline` examples 需要 `test-harness`，`dht-private-lab` 还需要 `connectivity-dht`，`device-joint` 则需要 `isolated-kernel-fixture`。[模糊测试](../fuzz/README.md)使用独立 workspace 的 `fuzzing` feature。
+`scenario` 使用 loopback，不创建 TUN 或路由；`fixture` 生成本机测试身份和票据。`bee-lab` 的 `network-fixture`、`native-udp-probe` 与 `single-path-baseline` examples 无需额外 feature，`dht-private-lab` 需要 `connectivity-dht`，`device-joint` 需要 `isolated-kernel-fixture`。需要同时运行成员和夹具的脚本用 `--binary` 指定正式 bee，用 `--lab-binary` 指定 bee-lab；基于 `netns-tcp-lab.py` 的实验则要求 bee-lab 与指定的 bee 位于同一目录。[模糊测试](../fuzz/README.md)使用独立 workspace 的 `fuzzing` feature。
 
 `bee --version` 输出产品名和版本号。`bee version --verbose` 还显示构建时的提交号、目标平台和编译器，加 `--json` 可供脚本读取。运行时不调用 Git。源码归档或构建环境无法取得提交号时，详细文本显示“未知”，JSON 的 `commit` 为 `null`。提交号仅标识构建时的 HEAD，不检查工作区是否有改动。
 

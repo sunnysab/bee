@@ -110,7 +110,7 @@ impl Node {
 
     /// Effective PMTU of one explicitly configured, actual socket/remote transport.
     /// 未配置或重新绑定的 UDP 元组使用 1200 字节的保守预算。
-    #[cfg(any(test, feature = "test-harness"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_transport_mtu(
         &mut self,
         peer: NodeId,
@@ -353,7 +353,7 @@ impl Node {
     }
 
     /// Install an explicit frame budget in a controlled lab topology.
-    #[cfg(any(test, feature = "test-harness"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn install_with_budget(
         &mut self,
         hops: Vec<NodeId>,
@@ -597,7 +597,7 @@ impl Node {
     }
 
     /// Record a host-confirmed application probe, never an unauthenticated peer claim.
-    #[cfg(any(test, feature = "test-harness"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_path_probe(&mut self, path: PathId, rtt_us: Option<u32>, now: u64) -> Result<()> {
         self.native_operation(|node| {
             let route = node

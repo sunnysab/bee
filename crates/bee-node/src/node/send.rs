@@ -151,7 +151,7 @@ impl Node {
     // Unattributed lab fault injection; normal DATA uses transmit_data or send_packet.
     #[cfg(any(
         test,
-        feature = "test-harness",
+        feature = "test-support",
         all(target_os = "linux", feature = "isolated-kernel-fixture")
     ))]
     pub(crate) fn transmit_bytes(
@@ -850,7 +850,7 @@ impl Node {
     }
     /// `send_new` 的唯一非测试调用方是 Linux 的自治/管理路径（`autonomy`、`management`、
     /// `routing`、`service`）；Android 不组装这类自命名的既有信封。
-    #[cfg(any(test, feature = "test-harness", target_os = "linux", windows))]
+    #[cfg(any(test, feature = "test-support", target_os = "linux", windows))]
     pub(crate) fn send_new(
         &mut self,
         next: NodeId,
@@ -862,7 +862,7 @@ impl Node {
         self.send_new_with(next, recipient, payload, wall, now, false)
     }
     /// 与 [`Self::send_new`] 同一组调用方，因此使用同一条平台门控。
-    #[cfg(any(test, feature = "test-harness", target_os = "linux", windows))]
+    #[cfg(any(test, feature = "test-support", target_os = "linux", windows))]
     fn send_new_with(
         &mut self,
         next: NodeId,

@@ -8,7 +8,7 @@ description = "Bee 的设备、路由与操作系统接口"
 repository.workspace = true
 
 [features]
-test-harness = []
+test-support = []
 
 [dependencies]
 bee-core = { path = "../bee-core" }

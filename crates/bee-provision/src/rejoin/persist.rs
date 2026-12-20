@@ -94,7 +94,7 @@ impl Session {
         self.verify(bundle, wall)?.publish(target, &mut checkpoint)
     }
 
-    #[cfg(feature = "test-harness")]
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn complete_with_checkpoint(
         self,

@@ -222,9 +222,9 @@ def worker_nat(cfg):
 def source_hashes():
     paths = {name: HERE / name for name in SOURCE_NAMES}
     paths.update({name: ROOT / name for name in (
-        'crates/bee-node/examples/network-fixture/main.rs',
-        'crates/bee-node/examples/network-fixture/helpers.rs',
-        'crates/bee-node/examples/network-fixture/hidden.rs',
+        'crates/bee-lab/examples/network-fixture/main.rs',
+        'crates/bee-lab/examples/network-fixture/helpers.rs',
+        'crates/bee-lab/examples/network-fixture/hidden.rs',
         'crates/bee-node/src/lib.rs', 'crates/bee-path/src/lib.rs')})
     return {name: hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
             for name, path in paths.items()}

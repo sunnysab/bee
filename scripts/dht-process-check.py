@@ -3,8 +3,8 @@
 
 脚本在自建的 user+network namespace 内运行，需要以 root 启动。两台 host 模式成员各用独立
 network namespace 管理 TUN，通过隔离 veth 网络互通。测试夹具公布 loopback UDP 端点，脚本
-在隔离 namespace 内用 nftables 地址转换保留这些端点。需要以 `test-harness` feature 构建 Bee，
-以 `test-harness,connectivity-dht` features 构建 `dht-private-lab`，并将 TMPDIR 指向短路径。
+在隔离 namespace 内用 nftables 地址转换保留这些端点。需要构建 bee 和 bee-lab，
+以 `connectivity-dht` feature 构建 bee-lab 的 `dht-private-lab`，并将 TMPDIR 指向短路径。
 这不验证物理双机或公网。
 
 工作线只有一条：成员静态配置里没有任何对端端点，两台成员只能通过共享密钥的私有 DHT 记录
@@ -351,7 +351,7 @@ class Plane:
 
 def fixture():
     directory = WORK / 'fixture'
-    checked([str(BINARY), 'tools', 'fixture', str(directory), '2'])
+    checked([str(LAB_BINARY), 'fixture', str(directory), '2'])
     public = json.loads((directory / 'public.json').read_text())
     require(public['authority_private_exported'] is False, 'FIXTURE_EXPORTED_AUTHORITY')
     require(len(public['members']) == 2, 'FIXTURE_MEMBER_COUNT')
@@ -571,9 +571,10 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
 
 # ---------------------------------------------------------------- 入口
 
-def inner(binary, router, out_dir, outer_netns_fd):
-    global BINARY, BASE, WORK
+def inner(binary, lab_binary, router, out_dir, outer_netns_fd):
+    global BINARY, LAB_BINARY, BASE, WORK
     BINARY = Path(binary)
+    LAB_BINARY = Path(lab_binary)
     BASE = load_base()
     require(Path('/proc/self/uid_map').read_text().split() != ['0', '0', '4294967295'],
             'OWNED_USER_NAMESPACE_REQUIRED')
@@ -949,12 +950,14 @@ def main():
                         help='bee binary under test')
     parser.add_argument('--router', type=Path, required=True,
                         help='local DHT router fixture: prints router_ready and accepts publish')
+    parser.add_argument('--lab-binary', type=Path, required=True, help='bee-lab 可执行文件')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--run', action='store_true')
     parser.add_argument('--inner', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--outer-netns-fd', type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     binary = str(args.binary.resolve(strict=True))
+    lab_binary = str(args.lab_binary.resolve(strict=True))
     router = str(args.router.resolve(strict=True))
     args.output.mkdir(parents=True, exist_ok=True)
     output = args.output.resolve()
@@ -965,7 +968,7 @@ def main():
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGALRM):
             signal.signal(number, interrupted)
         signal.alarm(DEADLINE)
-        status = inner(binary, router, output, args.outer_netns_fd)
+        status = inner(binary, lab_binary, router, output, args.outer_netns_fd)
         return 0 if status.startswith('PASS_') else 1
     if args.run:
         require(os.geteuid() == 0, 'HOST_MODE_REQUIRES_ROOT_OWNED_NETWORK_TOOLS')
@@ -982,7 +985,7 @@ def main():
                  'if [ -d /etc/bee ]; then mount -t tmpfs -o size=64k tmpfs /etc/bee; fi; '
                  'exec "$@"', 'bee-dht-process-check', sys.executable, '-B',
                  str(Path(__file__).resolve()),
-                 '--binary', binary, '--router', router,
+                 '--binary', binary, '--lab-binary', lab_binary, '--router', router,
                  '--inner', '--outer-netns-fd', str(outer.fileno()),
                  '--output', str(output)],
                 pass_fds=(outer.fileno(),), timeout=DEADLINE + 60)

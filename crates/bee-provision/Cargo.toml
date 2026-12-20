@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 connectivity = []
 connectivity-dht = ["connectivity"]
-test-harness = []
+test-support = []
 
 [dependencies]
 bee-core = { path = "../bee-core" }

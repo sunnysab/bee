@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """在独立 user/network namespace 中检查成员控制、停止和重启。
 
-需要使用 `cargo build -p bee-cli --features test-harness` 构建的 bee。
+需要分别构建 bee-cli 和 bee-lab，并通过 --binary 和 --lab-binary 指定。
 """
 import argparse
 import concurrent.futures
@@ -32,7 +32,7 @@ def checked(argv, timeout=20):
     return result.stdout
 
 
-def inner(binary, outer_netns_fd):
+def inner(binary, lab_binary, outer_netns_fd):
     require(Path('/proc/self/uid_map').read_text().split() != ['0', '0', '4294967295'],
             'OWNED_USER_NAMESPACE_REQUIRED')
     require(outer_netns_fd is not None and
@@ -45,7 +45,7 @@ def inner(binary, outer_netns_fd):
     with tempfile.TemporaryDirectory(prefix='bee-ctl-') as temporary:
         work = Path(temporary)
         fixture = work / 'fixture'
-        checked([binary, 'tools', 'fixture', str(fixture), '2'])
+        checked([lab_binary, 'fixture', str(fixture), '2'])
         public = json.loads((fixture / 'public.json').read_text())
         member = public['members'][0]
         state = work / 'state'
@@ -236,20 +236,22 @@ def inner(binary, outer_netns_fd):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--lab-binary', type=Path, required=True, help='bee-lab 可执行文件')
     parser.add_argument('--run', action='store_true', help='在新建隔离 namespace 中运行')
     parser.add_argument('--inner', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--outer-netns-fd', type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     binary = str(args.binary.resolve(strict=True))
+    lab_binary = str(args.lab_binary.resolve(strict=True))
     if args.inner:
-        inner(binary, args.outer_netns_fd)
+        inner(binary, lab_binary, args.outer_netns_fd)
         return 0
     if not args.run:
         parser.error('必须显式指定 --run')
     with open('/proc/self/ns/net', 'rb') as outer_netns:
         result = subprocess.run(['unshare', '--user', '--map-root-user', '--net', '--',
                                  sys.executable, '-B', str(Path(__file__).resolve()),
-                                 '--binary', binary, '--inner', '--outer-netns-fd',
+                                 '--binary', binary, '--lab-binary', lab_binary, '--inner', '--outer-netns-fd',
                                  str(outer_netns.fileno())],
                                 pass_fds=(outer_netns.fileno(),), timeout=150)
     return result.returncode

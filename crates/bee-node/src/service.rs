@@ -7,7 +7,7 @@ mod connectivity;
 use crate::local_control as control;
 pub mod dns;
 pub mod exposure;
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(any(test, feature = "test-support"))]
 pub mod fixture;
 mod guest;
 mod host_guard;

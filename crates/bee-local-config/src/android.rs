@@ -10,7 +10,7 @@ use bee_core::RpcFailure;
 use bee_core::{DecodeError, Error, Result};
 #[cfg(any(
     target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-harness"))
+    all(target_os = "linux", any(test, feature = "test-support"))
 ))]
 use std::{
     fs::OpenOptions,
@@ -23,7 +23,7 @@ use std::{net::SocketAddr, path::PathBuf};
 /// 配置上限；与 `service::member_config` 的同类边界保持同一量级。
 #[cfg(any(
     target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-harness"))
+    all(target_os = "linux", any(test, feature = "test-support"))
 ))]
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 /// 静态邻居上限，与监听地址上限同源。
@@ -119,7 +119,7 @@ pub fn parse(bytes: &[u8]) -> Result<Config> {
 
 #[cfg(any(
     target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-harness"))
+    all(target_os = "linux", any(test, feature = "test-support"))
 ))]
 pub fn load(path: &Path) -> Result<Config> {
     let bytes = protected(path, MAX_CONFIG_BYTES)?;
@@ -129,7 +129,7 @@ pub fn load(path: &Path) -> Result<Config> {
 /// 读取一份只对本 UID 开放、非符号链接的普通文件。
 #[cfg(any(
     target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-harness"))
+    all(target_os = "linux", any(test, feature = "test-support"))
 ))]
 pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new()
@@ -172,7 +172,7 @@ pub fn realm(text: &str) -> Result<bee_core::management::RealmId> {
 
 #[cfg(any(
     target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-harness"))
+    all(target_os = "linux", any(test, feature = "test-support"))
 ))]
 pub fn read_ticket(path: &Path) -> Result<bee_core::membership::Ticket> {
     bee_core::membership::Ticket::decode(&protected(path, bee_core::membership::TICKET_LEN)?)

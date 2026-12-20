@@ -46,12 +46,12 @@ pub struct SnapshotLease {
     adapters: Arc<Vec<WindowsAdapter>>,
     revision: u64,
     current_revision: Arc<AtomicU64>,
-    #[cfg(any(test, feature = "test-harness"))]
+    #[cfg(any(test, feature = "test-support"))]
     expired: bool,
 }
 impl SnapshotLease {
     pub fn ensure_fresh(&self) -> Result<()> {
-        #[cfg(any(test, feature = "test-harness"))]
+        #[cfg(any(test, feature = "test-support"))]
         if self.expired {
             return Err(pending(SnapshotPending::Stale));
         }
@@ -68,7 +68,7 @@ impl SnapshotLease {
         }
     }
 }
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(any(test, feature = "test-support"))]
 impl SnapshotLease {
     pub fn expired_for_test(&self) -> Self {
         let mut lease = self.clone();
@@ -250,7 +250,7 @@ fn snapshot_from(state: &SnapshotCache) -> Result<SnapshotLease> {
         adapters: Arc::clone(&current.adapters),
         revision: current.revision,
         current_revision: Arc::clone(&state.revision),
-        #[cfg(any(test, feature = "test-harness"))]
+        #[cfg(any(test, feature = "test-support"))]
         expired: false,
     })
 }
@@ -309,7 +309,7 @@ fn poll_snapshot_from(state: &SnapshotCache, cx: &mut Context<'_>) -> Poll<io::R
     }
 }
 
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(any(test, feature = "test-support"))]
 pub fn wait_for_snapshot() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while snapshot().is_err() {

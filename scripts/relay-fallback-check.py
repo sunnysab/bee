@@ -12,8 +12,7 @@
 a、b 的 wire_sent_data / 业务回显字节数与 exact）。任何断言失败都抛
 RuntimeError('RELAY_FALLBACK:...')，不降级为警告。调用者不需要手工加 unshare 参数：
 脚本检测到自己不在自有的 user+network namespace 里时，会自己在 unshare 里重跑自己，
-并把外层 netns 的 fd 交给子进程复核 inode。需要以 root 启动，使用带 `test-harness` feature
-的 Bee，并将 TMPDIR 指向短路径。
+并把外层 netns 的 fd 交给子进程复核 inode。需要以 root 启动，使用正式 Bee 和 bee-lab，并将 TMPDIR 指向短路径。
 """
 import argparse
 import importlib.util
@@ -250,7 +249,7 @@ def owned_namespace():
     return os.stat('/proc/self/ns/net').st_ino != parent_inode
 
 
-def inner(binary, deadline, outer_netns_fd):
+def inner(binary, lab_binary, deadline, outer_netns_fd):
     require(Path('/proc/self/uid_map').read_text().split() != HOST_UID_MAP,
             'RELAY_FALLBACK:OWNED_USER_NAMESPACE_REQUIRED')
     if outer_netns_fd is None:
@@ -552,7 +551,7 @@ def inner(binary, deadline, outer_netns_fd):
         failure = None
         try:
             fixture = work / 'fixture'
-            checked([binary, 'tools', 'fixture', str(fixture), '3'], timeout=60)
+            checked([lab_binary, 'fixture', str(fixture), '3'], timeout=60)
             public = json.loads((fixture / 'public.json').read_text())
             members = public['members']
             require(public.get('authority_private_exported') is False,
@@ -718,6 +717,7 @@ def inner(binary, deadline, outer_netns_fd):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, help='bee 可执行文件')
+    parser.add_argument('--lab-binary', type=Path, help='bee-lab 可执行文件')
     parser.add_argument('--deadline', type=int, default=None,
                         help=f'整体限时秒数，60..{HOLD_DEADLINE}（常用 {DEADLINE}）')
     parser.add_argument('--outer-netns-fd', type=int, default=None, help=argparse.SUPPRESS)
@@ -725,17 +725,18 @@ def main():
     args = parser.parse_args()
     if args.hold:
         return hold(HOLD_DEADLINE)
-    if args.binary is None or args.deadline is None:
-        parser.error('--binary and --deadline are required')
+    if args.binary is None or args.lab_binary is None or args.deadline is None:
+        parser.error('--binary, --lab-binary and --deadline are required')
     if not 60 <= args.deadline <= HOLD_DEADLINE:
         parser.error(f'--deadline must be within 60 and {HOLD_DEADLINE} seconds')
     try:
         binary = str(args.binary.resolve(strict=True))
+        lab_binary = str(args.lab_binary.resolve(strict=True))
     except OSError as error:
-        parser.error(f'--binary is not usable: {error}')
+        parser.error(f'--binary or --lab-binary is not usable: {error}')
     if args.outer_netns_fd is None and owned_namespace():
         # 调用者已手工把进程放进自有的 user+network namespace，无需再进一层。
-        return inner(binary, args.deadline, None)
+        return inner(binary, lab_binary, args.deadline, None)
     if args.outer_netns_fd is None:
         require(os.geteuid() == 0, 'RELAY_FALLBACK:HOST_MODE_REQUIRES_ROOT_OWNED_NETWORK_TOOLS')
         maps = ['--map-root-user']
@@ -752,7 +753,7 @@ def main():
                  'if [ -d /etc/bee ]; then mount -t tmpfs -o size=64k tmpfs /etc/bee; fi; '
                  'exec "$@"', 'bee-relay-fallback', sys.executable, '-B',
                  str(Path(__file__).resolve()),
-                 '--binary', binary, '--deadline', str(args.deadline),
+                 '--binary', binary, '--lab-binary', lab_binary, '--deadline', str(args.deadline),
                  '--outer-netns-fd', str(outer)],
                 stdin=subprocess.DEVNULL, pass_fds=(outer,))
         finally:
@@ -760,7 +761,7 @@ def main():
         if result.returncode != 0:
             parser.error('RELAY_FALLBACK:UNSHARE_FAILED:' + str(result.returncode))
         return result.returncode
-    return inner(binary, args.deadline, args.outer_netns_fd)
+    return inner(binary, lab_binary, args.deadline, args.outer_netns_fd)
 
 
 if __name__ == '__main__':

@@ -119,7 +119,7 @@ pub(super) fn packet_destination(
 }
 
 /// Exercise Android's actual access gate against an externally generated member snapshot.
-#[cfg(feature = "test-harness")]
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub fn test_snapshot_access(
     context: (NetworkId, [u8; 32], u64, management::RealmId),

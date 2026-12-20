@@ -1166,7 +1166,7 @@ impl NeighborTransports {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-harness"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_transport_mtu(
         &mut self,
         peer: NodeId,

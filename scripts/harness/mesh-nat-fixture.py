@@ -235,10 +235,10 @@ SOURCE_FILES = (
     'mesh-fixture.py', 'owned_runtime.py', 'usernat.py', 'usernat-lab.sh', 'axis-selfcheck.py',
     'nat-selfcheck.py', 'stun-server.py', 'mesh-nat-fixture.py',
     'mesh-nat-selftest.py',
-    'crates/bee-node/examples/network-fixture/main.rs',
-    'crates/bee-node/examples/network-fixture/helpers.rs',
-    'crates/bee-node/examples/network-fixture/probe.rs',
-    'crates/bee-node/examples/network-fixture/peer.rs',
+    'crates/bee-lab/examples/network-fixture/main.rs',
+    'crates/bee-lab/examples/network-fixture/helpers.rs',
+    'crates/bee-lab/examples/network-fixture/probe.rs',
+    'crates/bee-lab/examples/network-fixture/peer.rs',
 )
 SOURCE_PATHS = {
     'mesh-fixture.py': FIXTURE_PATH,
@@ -250,14 +250,14 @@ SOURCE_PATHS = {
     'stun-server.py': STUN_PATH,
     'mesh-nat-fixture.py': DRIVER_PATH,
     'mesh-nat-selftest.py': SELFTEST_PATH,
-    'crates/bee-node/examples/network-fixture/main.rs':
-        os.path.join(REPO_ROOT, 'crates/bee-node/examples/network-fixture/main.rs'),
-    'crates/bee-node/examples/network-fixture/helpers.rs':
-        os.path.join(REPO_ROOT, 'crates/bee-node/examples/network-fixture/helpers.rs'),
-    'crates/bee-node/examples/network-fixture/probe.rs':
-        os.path.join(REPO_ROOT, 'crates/bee-node/examples/network-fixture/probe.rs'),
-    'crates/bee-node/examples/network-fixture/peer.rs':
-        os.path.join(REPO_ROOT, 'crates/bee-node/examples/network-fixture/peer.rs'),
+    'crates/bee-lab/examples/network-fixture/main.rs':
+        os.path.join(REPO_ROOT, 'crates/bee-lab/examples/network-fixture/main.rs'),
+    'crates/bee-lab/examples/network-fixture/helpers.rs':
+        os.path.join(REPO_ROOT, 'crates/bee-lab/examples/network-fixture/helpers.rs'),
+    'crates/bee-lab/examples/network-fixture/probe.rs':
+        os.path.join(REPO_ROOT, 'crates/bee-lab/examples/network-fixture/probe.rs'),
+    'crates/bee-lab/examples/network-fixture/peer.rs':
+        os.path.join(REPO_ROOT, 'crates/bee-lab/examples/network-fixture/peer.rs'),
 }
 
 # One worker entry point runs inside a child netns and calls back into this file,

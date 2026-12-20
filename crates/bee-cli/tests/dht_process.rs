@@ -22,7 +22,7 @@
 //! ```text
 //! mkdir -p .tmp
 //! export TMPDIR="$PWD/.tmp" TMP="$PWD/.tmp" TEMP="$PWD/.tmp"
-//! BIN=$(cargo test -p bee-cli --locked --features test-harness --test dht_process --no-run --message-format=json \
+//! BIN=$(cargo test -p bee-cli --locked --test dht_process --no-run --message-format=json \
 //!   | jq -r 'select(.reason=="compiler-artifact" and .executable
 //!            and .target.name=="dht_process") | .executable' | tail -1)
 //! timeout -k 10s 400s sudo -n unshare --user --map-root-user --net --mount --propagation private -- \

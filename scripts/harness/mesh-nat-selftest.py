@@ -1224,7 +1224,7 @@ def self_test():
         return [f'no manifest source path: {name}' for name in sorted(missing_paths)]
     failures = [f'missing source: {name}' for name, digest in source_hashes().items() if digest is None]
     if not {'owned_runtime.py', 'mesh-fixture.py', 'mesh-nat-fixture.py', 'mesh-nat-selftest.py',
-            'crates/bee-node/examples/network-fixture/helpers.rs'} <= set(SOURCE_FILES):
+            'crates/bee-lab/examples/network-fixture/helpers.rs'} <= set(SOURCE_FILES):
         failures.append('the source manifest omits the shared fixture runtime or packet helpers')
     if SOURCE_PATHS.get('owned_runtime.py') != RUNTIME_PATH or not os.path.isfile(RUNTIME_PATH):
         failures.append('the shared fixture runtime is not the manifest\'s own sibling file')

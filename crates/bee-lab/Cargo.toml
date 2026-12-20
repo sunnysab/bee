@@ -1,0 +1,54 @@
+[package]
+name = "bee-lab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bee 本地实验与测试工具"
+publish = false
+
+[[bin]]
+name = "bee-lab"
+path = "src/main.rs"
+
+[[example]]
+name = "single-path-baseline"
+
+[[example]]
+name = "network-fixture"
+test = true
+
+[[example]]
+name = "device-joint"
+required-features = ["isolated-kernel-fixture"]
+
+[[example]]
+name = "dht-private-lab"
+required-features = ["connectivity-dht"]
+
+[[example]]
+name = "native-udp-probe"
+
+[features]
+connectivity-dht = ["bee-node/connectivity-dht"]
+isolated-kernel-fixture = ["bee-node/isolated-kernel-fixture"]
+
+[dependencies]
+bee-node = { path = "../bee-node", features = ["test-support"] }
+bee-core = { path = "../bee-core" }
+clap = { version = "4.6.10", features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+bee-local-config = { path = "../bee-local-config", features = ["test-support"] }
+bee-platform = { path = "../bee-platform", features = ["test-support"] }
+bee-path = { path = "../bee-path" }
+bee-wire = { path = "../bee-wire" }
+internet-checksum.workspace = true
+libc.workspace = true
+mimalloc = "0.1.52"
+mainline = { path = "../../vendor/mainline", default-features = false, features = ["async", "node"] }
+sha2.workspace = true
+rustix = { workspace = true, features = ["process"] }
+tempfile = "3.27.0"

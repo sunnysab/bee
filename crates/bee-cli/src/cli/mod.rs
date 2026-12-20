@@ -28,11 +28,11 @@ mod output;
 mod peering;
 #[cfg(any(target_os = "linux", windows))]
 mod ticket;
-#[cfg(any(target_os = "linux", feature = "test-harness"))]
+#[cfg(target_os = "linux")]
 mod tools;
 mod version;
 
-#[cfg(any(target_os = "linux", windows, feature = "test-harness"))]
+#[cfg(any(target_os = "linux", windows))]
 fn bad_arguments() -> ExitCode {
     diagnostic::Exit::Usage.process()
 }
@@ -81,8 +81,8 @@ enum Command {
     #[cfg(any(target_os = "linux", windows))]
     #[command(flatten)]
     Management(management::Management),
-    /// 使用本地控制与实验工具
-    #[cfg(any(target_os = "linux", feature = "test-harness"))]
+    /// 使用本地控制工具
+    #[cfg(target_os = "linux")]
     #[command(subcommand)]
     Tools(tools::Command),
     Version(version::Version),
@@ -138,7 +138,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         Some(Command::Ticket(command)) => ticket::run(command),
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Management(command)) => command.run(),
-        #[cfg(any(target_os = "linux", feature = "test-harness"))]
+        #[cfg(target_os = "linux")]
         Some(Command::Tools(command)) => tools::dispatch(command),
     }
 }

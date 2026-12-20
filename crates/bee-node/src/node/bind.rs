@@ -2,7 +2,7 @@ use crate::*;
 
 impl Node {
     /// Explicit isolated fallback policy: neither authentication nor DATA may use UDP.
-    #[cfg(any(test, feature = "test-harness"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn require_tcp(&mut self) {
         self.transports.tcp_only = true;
     }
@@ -15,7 +15,7 @@ impl Node {
     /// Every address must be loopback: a Node that skips HopAuth has no authenticated ingress,
     /// so it may never be reachable from off-host. The gate is enforced here, at the one place
     /// that can turn the mode on, instead of being re-derived by each caller.
-    #[cfg(any(test, feature = "test-harness"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn bind_trusted_lab(
         identity: Identity,
         trust: Trust,
@@ -173,10 +173,10 @@ impl Node {
         {
             return Err(Error::Invalid("BAD_BIND_ADDRESSES"));
         }
-        #[cfg(not(any(test, feature = "test-harness")))]
+        #[cfg(not(any(test, feature = "test-support")))]
         assert!(
             require_hop_auth,
-            "trusted ingress is only available in test-harness builds"
+            "trusted ingress is only available in test-support builds"
         );
         // Trusted mode is loopback-only for the same reason it exists: without HopAuth there is
         // no authenticated ingress, so a non-loopback listener would be reachable unauthenticated.

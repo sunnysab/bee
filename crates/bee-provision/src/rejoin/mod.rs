@@ -97,25 +97,25 @@ impl Session {
         &self.encoded_request
     }
 
-    #[cfg(feature = "test-harness")]
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn identity_for_test(&self) -> &Identity {
         &self.identity
     }
 
-    #[cfg(feature = "test-harness")]
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn node_id_for_test(&self) -> NodeId {
         self.identity.id()
     }
 
-    #[cfg(feature = "test-harness")]
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn public_for_test(&self) -> [u8; 32] {
         self.identity.public()
     }
 
-    #[cfg(feature = "test-harness")]
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn force_expired_for_test(&mut self) {
         self.started = Instant::now() - SESSION_LIMIT;

@@ -36,13 +36,13 @@ mod admission_tests;
     target_os = "linux",
     target_os = "android",
     test,
-    feature = "test-harness"
+    feature = "test-support"
 ))]
 pub(crate) mod android;
-#[cfg(all(target_os = "linux", feature = "test-harness"))]
+#[cfg(all(target_os = "linux", feature = "test-support"))]
 #[doc(hidden)]
 pub use android::test_android_startup;
-#[cfg(feature = "test-harness")]
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use android::test_snapshot_access;
 #[cfg(test)]
@@ -73,11 +73,11 @@ pub mod egress;
 mod egress_tests;
 #[cfg(any(target_os = "linux", windows))]
 pub mod enrollment;
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(any(test, feature = "test-support"))]
 pub mod experiment;
 #[cfg(any(
     test,
-    feature = "test-harness",
+    feature = "test-support",
     all(target_os = "linux", feature = "isolated-kernel-fixture")
 ))]
 mod fixture_packet;
@@ -135,7 +135,7 @@ pub(crate) use node::{Bucket, Datagram, Endpoint, Neighbor, PmtuKey, PmtuLimit, 
 #[cfg(test)]
 use node::{Cached, Pending};
 pub use node::{Node, ReadyTransport, Received, Resources, Stats};
-#[cfg(any(test, feature = "test-harness", target_os = "linux", windows))]
+#[cfg(any(test, feature = "test-support", target_os = "linux", windows))]
 pub(crate) use node::{address_fields, socket_address};
 #[cfg(test)]
 mod neighbor_tests;

@@ -650,6 +650,7 @@ def startup_udp_snapshot(actors):
 
 
 def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
+    """运行实验；bee-lab 必须与指定的 bee 位于同一目录。"""
     if Path('/proc/self/uid_map').read_text().split() == ['0', '0', '4294967295']:
         raise RuntimeError('OWNED_USER_NAMESPACE_REQUIRED')
     output.mkdir(mode=0o700, parents=False, exist_ok=False)
@@ -675,7 +676,7 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
     signal.signal(signal.SIGALRM, interrupted)
     signal.alarm(DEADLINE)
     try:
-        checked([str(binary), 'tools', 'fixture', str(fixture), '3'])
+        checked([str(binary.with_name('bee-lab')), 'fixture', str(fixture), '3'])
         public = json.loads((fixture / 'public.json').read_text())
         members = public['members']
         address_key = 'ipv6' if ipv6 else 'ipv4'

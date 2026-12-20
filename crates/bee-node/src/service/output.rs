@@ -1,5 +1,5 @@
 //! 有界事件交付；读者停止读不能阻塞 Mesh executor。
-//! 默认交付到 stdout；结构化本机场景的观测事件交付到 stderr，失败只丢弃该事件。
+//! 默认交付到 stdout；写入输出失败只丢弃该事件。
 use bee_core::{Error, Result};
 use serde_json::Value;
 use std::{
@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-/// 前台进程的事件输出由 CLI 选择。工作线程与主循环共享同一输出格式。
+/// 事件输出格式由调用方选择。工作线程与主循环共享同一输出格式。
 type EventWriter = fn(&Value) -> std::io::Result<()>;
 static WRITER: OnceLock<EventWriter> = OnceLock::new();
 
@@ -30,8 +30,6 @@ pub(super) fn write_event(value: &Value) -> std::io::Result<()> {
 
 enum Event {
     Value(Value),
-    #[cfg(feature = "test-harness")]
-    Stderr(Value),
     Flush(oneshot::Sender<std::io::Result<()>>),
 }
 
@@ -48,13 +46,6 @@ fn sender() -> &'static mpsc::Sender<Event> {
                                 break;
                             }
                         }
-                        #[cfg(feature = "test-harness")]
-                        Event::Stderr(value) => {
-                            let stderr = std::io::stderr();
-                            let mut stderr = stderr.lock();
-                            // 场景观测是 best-effort，stderr 失败不能关闭共享输出队列。
-                            let _ = writeln!(stderr, "{value}").and_then(|_| stderr.flush());
-                        }
                         Event::Flush(done) => {
                             let _ = done.send(std::io::stdout().lock().flush());
                         }
@@ -68,26 +59,6 @@ fn sender() -> &'static mpsc::Sender<Event> {
 }
 
 static LOG_LEVEL: AtomicU8 = AtomicU8::new(1);
-
-#[cfg(feature = "test-harness")]
-thread_local! {
-    static SCENARIO_STDERR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// 场景报告占用 stdout；仅在当前线程的场景执行期间将观测事件交给 stderr。
-#[cfg(feature = "test-harness")]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn with_scenario_stderr<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            SCENARIO_STDERR.with(|enabled| enabled.set(self.0));
-        }
-    }
-    let previous = SCENARIO_STDERR.with(|enabled| enabled.replace(true));
-    let _restore = Restore(previous);
-    run()
-}
 
 pub(crate) fn log_level(value: &str) -> Option<u8> {
     match value {
@@ -111,11 +82,6 @@ pub(crate) fn emit_level(level: &str, make_value: impl FnOnce() -> Value) {
     if enabled(level, LOG_LEVEL.load(Ordering::Relaxed)) {
         let mut value = make_value();
         value["level"] = Value::String(level.to_owned());
-        #[cfg(feature = "test-harness")]
-        if SCENARIO_STDERR.with(std::cell::Cell::get) {
-            let _ = sender().try_send(Event::Stderr(value));
-            return;
-        }
         emit_best_effort(value);
     }
 }

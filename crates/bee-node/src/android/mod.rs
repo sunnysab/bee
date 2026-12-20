@@ -5,24 +5,24 @@
 
 #[cfg(any(
     target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-harness"))
+    all(target_os = "linux", any(test, feature = "test-support"))
 ))]
 use bee_local_config::android as config;
 #[cfg(any(
     target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-harness"))
+    all(target_os = "linux", any(test, feature = "test-support"))
 ))]
 mod sequence;
-#[cfg(any(target_os = "android", test, feature = "test-harness"))]
+#[cfg(any(target_os = "android", test, feature = "test-support"))]
 mod view;
 
-#[cfg(feature = "test-harness")]
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use view::test_snapshot_access;
 
 /// Validate the configuration syntax and platform-independent Android runtime constraints.
 /// Run the Android configuration, identity, ticket, governance and node setup path on a host.
-#[cfg(all(target_os = "linux", feature = "test-harness"))]
+#[cfg(all(target_os = "linux", feature = "test-support"))]
 #[doc(hidden)]
 pub fn test_android_startup(path: &std::path::Path) -> bee_core::Result<()> {
     let config = config::load(path)?;
@@ -32,7 +32,7 @@ pub fn test_android_startup(path: &std::path::Path) -> bee_core::Result<()> {
 // 运行时本体只在 Android 目标上存在；配置解析与判定在宿主测试轮次也编译。
 #[cfg(any(
     target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-harness"))
+    all(target_os = "linux", any(test, feature = "test-support"))
 ))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod runtime;
@@ -43,7 +43,7 @@ pub(crate) use runtime::{last_error, set_tun, start, stop, take_tun_fd};
 #[cfg(any(
     target_os = "android",
     test,
-    all(target_os = "linux", feature = "test-harness")
+    all(target_os = "linux", feature = "test-support")
 ))]
 fn dial_if_due(last_dial: &mut Option<u64>, now: u64, dial: impl FnOnce()) {
     const DIAL_INTERVAL_MS: u64 = 5_000;

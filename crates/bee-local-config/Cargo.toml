@@ -8,7 +8,7 @@ description = "Bee 本机配置文件的读取与编辑"
 repository.workspace = true
 
 [features]
-test-harness = []
+test-support = []
 
 [dependencies]
 bee-core = { path = "../bee-core" }

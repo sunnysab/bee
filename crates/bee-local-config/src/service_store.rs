@@ -354,7 +354,7 @@ impl Store {
         })
     }
 
-    #[cfg(feature = "test-harness")]
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn fail_writes_for_test(&mut self, path: &Path) -> Result<()> {
         self.file = File::open(path)?;

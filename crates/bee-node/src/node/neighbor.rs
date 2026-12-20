@@ -1071,7 +1071,7 @@ impl Node {
         }
     }
 
-    #[cfg(any(test, feature = "test-harness"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn revoke_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
         if let Some(e) = self.enrollment.as_mut()
@@ -1087,7 +1087,7 @@ impl Node {
         self.retire_member(peer, wall, now);
     }
     /// 撤销成员租约时同步清除其会话、转发表和排队流量。
-    #[cfg(any(test, feature = "test-harness", target_os = "linux", windows))]
+    #[cfg(any(test, feature = "test-support", target_os = "linux", windows))]
     pub(crate) fn retire_member(&mut self, peer: NodeId, wall: u64, now: u64) {
         #[cfg(all(
             target_os = "linux",

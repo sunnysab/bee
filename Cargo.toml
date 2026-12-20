@@ -2,6 +2,7 @@
 members = [
     "crates/bee",
     "crates/bee-cli",
+    "crates/bee-lab",
     "crates/bee-provision",
     "crates/bee-node",
     "crates/bee-wire",

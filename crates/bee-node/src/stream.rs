@@ -612,7 +612,7 @@ pub async fn connect_direct(
 }
 
 /// A controlled real loopback TCP pair; authentication remains in the Mesh protocol.
-#[cfg(any(test, feature = "test-harness"))]
+#[cfg(any(test, feature = "test-support"))]
 pub fn lab_pair(now: u64) -> io::Result<(TcpFrames, TcpFrames)> {
     let listener = TcpListener::bind("[::1]:0")?;
     let tcp = TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(2))?;
