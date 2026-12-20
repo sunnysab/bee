@@ -76,9 +76,7 @@ const COMMAND: Duration = Duration::from_secs(20);
 /// A backend or client that prints one line and then serves one connection.
 const PEER: Duration = Duration::from_secs(90);
 
-fn hex(bytes: &[u8]) -> String {
-    bee_core::encoding::hex(bytes)
-}
+use bee_core::encoding::hex;
 
 /// One owned child that is always reaped, including while a panicking assertion unwinds past it.
 /// This is the same small mechanism the daemons use, not a second process framework.

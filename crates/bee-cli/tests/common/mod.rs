@@ -78,9 +78,7 @@ pub fn cli(args: &[impl AsRef<OsStr>]) -> Output {
     bee_command().args(args).output().unwrap()
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    bee_core::encoding::hex(bytes)
-}
+pub use bee_core::encoding::hex;
 
 pub fn wall() -> u64 {
     SystemTime::now()

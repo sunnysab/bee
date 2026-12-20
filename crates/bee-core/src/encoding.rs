@@ -37,12 +37,16 @@ pub fn decode_mixed<const N: usize>(value: &str) -> Option<[u8; N]> {
 
 /// 逐对解析允许正号的标识符。严格的协议字段应使用 `decode`。
 pub fn decode_mixed_radix<const N: usize>(value: &str) -> Option<[u8; N]> {
+    if let Some(result) = decode_mixed(value) {
+        return Some(result);
+    }
     if value.len() != N * 2 {
         return None;
     }
     let mut result = [0; N];
     for (out, pair) in result.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
-        *out = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+        let pair = [if pair[0] == b'+' { b'0' } else { pair[0] }, pair[1]];
+        base16ct::mixed::decode(pair, std::slice::from_mut(out)).ok()?;
     }
     Some(result)
 }

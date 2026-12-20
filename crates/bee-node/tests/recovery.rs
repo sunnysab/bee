@@ -30,9 +30,7 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "UNSAFE_RECOVERY_FIXTURE_PATH")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bee_core::encoding::hex(bytes)
-}
+use bee_core::encoding::hex;
 
 fn unhex(text: &str) -> Result<Vec<u8>> {
     bee_core::encoding::decode_vec(text.as_bytes())
