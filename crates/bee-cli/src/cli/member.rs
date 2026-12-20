@@ -100,6 +100,15 @@ pub(super) enum Command {
         /// 共存路由标记，可重复指定
         #[arg(long = "coexist-fwmark", value_name = "MARK/MASK@PRIO")]
         marks: Vec<String>,
+        /// 本实例私有 peering 路由表 ID；指定后启用跨网策略路由
+        #[arg(long, value_name = "TABLE")]
+        peering_table: Option<u32>,
+        /// 源规则起始优先级，默认 10000
+        #[arg(long, value_name = "PRIORITY")]
+        peering_source_priority: Option<u32>,
+        /// 目的回退规则起始优先级，默认 32768
+        #[arg(long, value_name = "PRIORITY")]
+        peering_fallback_priority: Option<u32>,
         /// 宿主策略文件的绝对路径
         output: PathBuf,
         /// 输出 JSON
@@ -177,6 +186,9 @@ pub(super) fn run(command: Command) -> ExitCode {
             tun_name,
             prefixes,
             marks,
+            peering_table,
+            peering_source_priority,
+            peering_fallback_priority,
             json,
         } => {
             use bee::hostconfig;
@@ -184,6 +196,13 @@ pub(super) fn run(command: Command) -> ExitCode {
                 "PROVISION_FAILED",
                 json,
                 hostconfig::Options::new(output, tun_name, prefixes, &marks)
+                    .and_then(|options| {
+                        options.with_peering_routing(
+                            peering_table,
+                            peering_source_priority,
+                            peering_fallback_priority,
+                        )
+                    })
                     .and_then(hostconfig::create),
             )
         }

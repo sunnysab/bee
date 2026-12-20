@@ -43,6 +43,8 @@ impl Platform for Linux {
             version: plan.version,
             addresses: plan.addresses.clone(),
             routes: plan.routes.clone(),
+            peering_routes: BTreeSet::new(),
+            peering_sources: BTreeSet::new(),
             // 平台边界只描述地址与路由；网关的转发与 NAT 属于宿主 helper，不属于这里。
             masquerade: BTreeSet::new(),
             forward: false,

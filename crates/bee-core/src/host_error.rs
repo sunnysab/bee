@@ -21,6 +21,14 @@ pub enum HostError {
     NatForeign,
     #[error("host coexistence rule conflict")]
     CoexistRuleConflict,
+    #[error("host policy routing is not configured")]
+    PolicyRoutingUnconfigured,
+    #[error("host policy table is already in use")]
+    PolicyTableConflict,
+    #[error("host policy rule conflict")]
+    PolicyRuleConflict,
+    #[error("host policy rule limit exceeded")]
+    PolicyRuleLimit,
     #[error("host link was removed")]
     LinkRemoved,
     #[error("host local configuration conflict")]

@@ -38,6 +38,10 @@ pub struct Desired {
     pub addresses: BTreeSet<IpAddr>,
     /// Prefixes steered into the owned link, from `/0` through a host route.
     pub routes: BTreeSet<CidrPrefix>,
+    /// 跨网 peering 的导入前缀；启用 `[peering_routing]` 时安装到实例私有表。
+    pub peering_routes: BTreeSet<CidrPrefix>,
+    /// 本实例跨网映射导出的本网前缀，用于按源地址选择私有表。
+    pub peering_sources: BTreeSet<CidrPrefix>,
     /// Prefixes whose traffic this node masquerades towards the underlay.
     ///
     /// These are the node's *own* published prefixes, taken from local configuration. A remote
@@ -55,6 +59,8 @@ impl Desired {
     fn validate(&self) -> Result<()> {
         if self.addresses.len() > MAX_ENTRIES
             || self.routes.len() > MAX_ENTRIES
+            || self.peering_routes.len() > MAX_ENTRIES
+            || self.peering_sources.len() > MAX_ENTRIES
             || self.masquerade.len() > MAX_ENTRIES
         {
             return Err(Error::Host(HostError::OwnedRoutesTooLarge));
@@ -62,6 +68,14 @@ impl Desired {
         // 地址永远只允许单播主机地址；主机路由沿用既有判定，保持既有行为逐字不变。
         if !self.addresses.iter().all(|address| unicast(*address))
             || !self.routes.iter().all(CidrPrefix::routable)
+            || !self
+                .peering_routes
+                .iter()
+                .all(|prefix| CidrPrefix::routable(prefix) && !prefix.is_default())
+            || !self
+                .peering_sources
+                .iter()
+                .all(|prefix| CidrPrefix::routable(prefix) && !prefix.is_default())
             || !self.masquerade.iter().all(CidrPrefix::routable)
         {
             return Err(Error::Decode(DecodeError::InvalidValue {
@@ -78,6 +92,26 @@ impl Desired {
             return Err(Error::Decode(DecodeError::InvalidValue {
                 field: "owned routes",
                 reason: "route covers a local address",
+            }));
+        }
+        if self.peering_routes.iter().any(|route| {
+            self.addresses
+                .iter()
+                .any(|address| route.contains(*address))
+        }) {
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "owned peering routes",
+                reason: "route covers a local address",
+            }));
+        }
+        if self
+            .peering_routes
+            .iter()
+            .any(|peer| self.routes.iter().any(|main| main.overlaps(peer)))
+        {
+            return Err(Error::Decode(DecodeError::InvalidValue {
+                field: "owned peering routes",
+                reason: "route overlaps main route",
             }));
         }
         // 转发与 NAT 只属于网关角色：没有转发就没有可伪装的流量。
@@ -125,6 +159,8 @@ enum Context {
 struct Pinned {
     addresses: BTreeSet<IpAddr>,
     routes: BTreeSet<CidrPrefix>,
+    peering_routes: BTreeSet<CidrPrefix>,
+    peering_sources: BTreeSet<CidrPrefix>,
     masquerade: BTreeSet<CidrPrefix>,
     forward: bool,
 }
@@ -133,6 +169,8 @@ impl Pinned {
     fn matches(&self, desired: &Desired) -> bool {
         self.addresses == desired.addresses
             && self.routes == desired.routes
+            && self.peering_routes == desired.peering_routes
+            && self.peering_sources == desired.peering_sources
             && self.masquerade == desired.masquerade
             && self.forward == desired.forward
     }
@@ -145,6 +183,8 @@ pub struct Routes {
     accepted: Option<(u64, Pinned)>,
     addresses: BTreeSet<IpAddr>,
     routes: BTreeSet<CidrPrefix>,
+    peering_routes: BTreeSet<CidrPrefix>,
+    peering_sources: BTreeSet<CidrPrefix>,
     /// Prefixes currently masqueraded; empty unless this instance is a gateway.
     masquerade: BTreeSet<CidrPrefix>,
     /// Whether the accepted version asks the kernel to forward. Forwarding is never turned back
@@ -163,6 +203,8 @@ impl Routes {
             accepted: None,
             addresses: BTreeSet::new(),
             routes: BTreeSet::new(),
+            peering_routes: BTreeSet::new(),
+            peering_sources: BTreeSet::new(),
             masquerade: BTreeSet::new(),
             forward: false,
         })
@@ -179,8 +221,17 @@ impl Routes {
             accepted: None,
             addresses: BTreeSet::new(),
             routes: BTreeSet::new(),
+            peering_routes: BTreeSet::new(),
+            peering_sources: BTreeSet::new(),
             masquerade: BTreeSet::new(),
             forward: false,
+        }
+    }
+
+    pub fn peering_table(&self) -> Option<u32> {
+        match &self.context {
+            Context::Host { resource, .. } => resource.peering_table(),
+            Context::Owned { .. } => None,
         }
     }
 
@@ -221,6 +272,8 @@ impl Routes {
         resource.validate(
             &desired.addresses,
             &desired.routes,
+            &desired.peering_routes,
+            &desired.peering_sources,
             &desired.masquerade,
             desired.forward,
             endpoints,
@@ -264,7 +317,13 @@ impl Routes {
         let Context::Host { resource, .. } = &self.context else {
             return Err(Error::Host(HostError::HostRoutesContextRequired));
         };
-        Ok(resource.materialized_check(&self.addresses, &self.routes, &self.masquerade, endpoints))
+        Ok(resource.materialized_check(
+            &self.addresses,
+            &self.routes,
+            &self.peering_routes,
+            &self.masquerade,
+            endpoints,
+        ))
     }
 
     /// Version of the last fully applied state; a failed `apply` never advances it.
@@ -279,9 +338,15 @@ impl Routes {
     pub fn apply(&mut self, desired: &Desired) -> Result<()> {
         desired.validate()?;
         self.check_version(desired)?;
+        let host = matches!(&self.context, Context::Host { .. });
+        if !host && (!desired.peering_routes.is_empty() || !desired.peering_sources.is_empty()) {
+            return Err(Error::Host(HostError::PolicyRoutingUnconfigured));
+        }
         if self.version == Some(desired.version)
             && self.addresses == desired.addresses
             && self.routes == desired.routes
+            && self.peering_routes == desired.peering_routes
+            && self.peering_sources == desired.peering_sources
             && self.masquerade == desired.masquerade
             && self.forward == desired.forward
         {
@@ -302,13 +367,52 @@ impl Routes {
         for prefix in delta.new_routes {
             self.route(true, prefix)?;
         }
+        if host
+            && (!self.peering_routes.is_empty()
+                || !desired.peering_routes.is_empty()
+                || !self.peering_sources.is_empty()
+                || !desired.peering_sources.is_empty())
+        {
+            let table = self
+                .peering_table()
+                .ok_or(Error::Host(HostError::PolicyRoutingUnconfigured))?;
+            for prefix in self
+                .peering_routes
+                .iter()
+                .filter(|prefix| !desired.peering_routes.contains(prefix))
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                self.policy_route(false, prefix, table)?;
+            }
+            for prefix in desired
+                .peering_routes
+                .iter()
+                .filter(|prefix| !self.peering_routes.contains(prefix))
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                self.policy_route(true, prefix, table)?;
+            }
+            let Context::Host { resource, deadline } = &mut self.context else {
+                unreachable!("checked above");
+            };
+            resource.sync_peering_rules(
+                &desired.peering_sources,
+                &desired.peering_routes,
+                *deadline,
+            )?;
+        }
         self.gateway(desired.forward, &desired.masquerade)?;
+        self.peering_sources = desired.peering_sources.clone();
         self.version = Some(desired.version);
         self.accepted = Some((
             desired.version,
             Pinned {
                 addresses: desired.addresses.clone(),
                 routes: desired.routes.clone(),
+                peering_routes: desired.peering_routes.clone(),
+                peering_sources: desired.peering_sources.clone(),
                 masquerade: desired.masquerade.clone(),
                 forward: desired.forward,
             },
@@ -322,12 +426,24 @@ impl Routes {
     /// turned back off: other local services may rely on it, and the decision not to restore a
     /// previous value is documented rather than silently applied.
     pub fn fence(&mut self) -> Result<()> {
+        if let Context::Host { resource, deadline } = &mut self.context {
+            resource.sync_peering_rules(&BTreeSet::new(), &BTreeSet::new(), *deadline)?;
+        }
+        let table = self.peering_table();
+        for prefix in self.peering_routes.iter().copied().collect::<Vec<_>>() {
+            self.policy_route(
+                false,
+                prefix,
+                table.ok_or(Error::Host(HostError::PolicyRoutingUnconfigured))?,
+            )?;
+        }
         for prefix in self.routes.iter().copied().collect::<Vec<_>>() {
             self.route(false, prefix)?;
         }
         for address in self.addresses.iter().copied().collect::<Vec<_>>() {
             self.address(false, address)?;
         }
+        self.peering_sources.clear();
         self.gateway(false, &BTreeSet::new())?;
         self.version = None;
         Ok(())
@@ -391,6 +507,37 @@ impl Routes {
             "dev",
             self.interface.as_str(),
         ]);
+        self.route_args(add, prefix, args)
+    }
+
+    fn policy_route(&mut self, add: bool, prefix: CidrPrefix, table: u32) -> Result<()> {
+        let text = prefix.to_string();
+        let table = table.to_string();
+        let args = command(&[
+            family(prefix.addr()),
+            "route",
+            if add { "add" } else { "del" },
+            text.as_str(),
+            "dev",
+            self.interface.as_str(),
+            "table",
+            table.as_str(),
+        ]);
+        let kind = if add {
+            HostError::OwnedIpRouteAdd
+        } else {
+            HostError::OwnedIpRouteDel
+        };
+        self.ip(kind, args)?;
+        if add {
+            self.peering_routes.insert(prefix);
+        } else {
+            self.peering_routes.remove(&prefix);
+        }
+        Ok(())
+    }
+
+    fn route_args(&mut self, add: bool, prefix: CidrPrefix, args: Vec<String>) -> Result<()> {
         self.ip(
             if add {
                 HostError::OwnedIpRouteAdd

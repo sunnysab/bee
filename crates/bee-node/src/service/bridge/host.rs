@@ -185,20 +185,28 @@ impl HostIo {
                 masquerade.clear();
             }
         }
-        // 跨网路由只为本机 TUN 引流，不打开内核转发或 NAT。
-        let mut peering_routes = false;
-        for prefix in node
-            .peering_routes()
-            .iter()
-            .flat_map(|route| &route.import_prefixes)
-        {
-            if route_conflicts(*prefix, local, &endpoints)
-                || addresses.keys().any(|address| prefix.contains(*address))
-            {
-                conflicting = conflicting.saturating_add(1);
-            } else {
-                routes.insert(*prefix);
-                peering_routes = true;
+        // 跨网路由只为本机 TUN 引流，不打开内核转发或 NAT。配置了私有策略表时，
+        // 导入前缀进入该表并由策略规则选择；否则保持旧行为写入主表。
+        let policy_table = self.routes.peering_table();
+        let mut peering_routes = BTreeSet::new();
+        let mut peering_sources = BTreeSet::new();
+        let mut applied_peering_routes = false;
+        for route in node.peering_routes() {
+            if policy_table.is_some() {
+                peering_sources.extend(route.export_prefixes.iter().copied());
+            }
+            for prefix in &route.import_prefixes {
+                if route_conflicts(*prefix, local, &endpoints)
+                    || addresses.keys().any(|address| prefix.contains(*address))
+                {
+                    conflicting = conflicting.saturating_add(1);
+                } else if policy_table.is_some() {
+                    peering_routes.insert(*prefix);
+                    applied_peering_routes = true;
+                } else {
+                    routes.insert(*prefix);
+                    applied_peering_routes = true;
+                }
             }
         }
         if conflicting > 0 {
@@ -208,6 +216,8 @@ impl HostIo {
             version: 0,
             addresses: local.iter().copied().collect(),
             routes,
+            peering_routes,
+            peering_sources,
             masquerade,
             forward,
         };
@@ -245,6 +255,7 @@ impl HostIo {
                 .copied()
                 .map(host_prefix)
                 .chain(desired.routes.iter().copied())
+                .chain(desired.peering_routes.iter().copied())
                 .chain(
                     desired
                         .masquerade
@@ -260,7 +271,7 @@ impl HostIo {
                     self.verified = false;
                     node.withdraw_address_forwarding();
                 })?;
-            if peering_routes {
+            if applied_peering_routes {
                 super::super::runtime::startup_stage("peering_routes_applied");
             }
             node.protect_host_routes(protected, false)?;

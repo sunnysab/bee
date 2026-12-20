@@ -23,6 +23,15 @@ const NAME_MAX: usize = 15;
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_PREFIXES: usize = 16;
 pub const MAX_COEXIST: usize = 8;
+/// 每个宿主实例最多生成多少条 peering 策略规则。
+pub const MAX_PEERING_RULES: usize = 256;
+pub const DEFAULT_PEERING_SOURCE_PRIORITY: u32 = 10000;
+pub const DEFAULT_PEERING_FALLBACK_PRIORITY: u32 = 32768;
+/// `ip rule` 中 `main`、`default` 固定优先级之间的边界。
+const MAIN_RULE_PRIORITY: u32 = 32766;
+const DEFAULT_RULE_PRIORITY: u32 = 32767;
+/// 策略路由规则自带的标记协议号；删除前用它和完整选择器共同确认归属。
+pub const PEERING_RULE_PROTOCOL: u16 = 66;
 /// One link never needs more addresses, routes or endpoints than this.
 const MAX_ENTRIES: usize = 512;
 const ROOT_UID: u32 = 0;
@@ -48,6 +57,8 @@ const HOST_PREFIX_SCOPE: &str = "HOST_PREFIX_SCOPE";
 const HOST_PREFIX_OVERLAP: &str = "HOST_PREFIX_OVERLAP";
 const HOST_VIEW_OVERLAP: &str = "HOST_VIEW_OVERLAP";
 const HOST_VIEW_OUTSIDE: &str = "HOST_VIEW_OUTSIDE";
+const HOST_PEERING_TABLE: &str = "HOST_PEERING_TABLE";
+const HOST_PEERING_PRIORITY: &str = "HOST_PEERING_PRIORITY";
 /// 可执行文件路径的可接受形状，与文档路径同一规则。
 const HOST_EXECUTABLE_PATH: &str = "HOST_EXECUTABLE_PATH";
 
@@ -184,6 +195,41 @@ pub fn check_coexist(entries: &[Coexist]) -> Result<()> {
     Ok(())
 }
 
+pub fn check_peering_routing(routing: PeeringRouting, coexist: &[Coexist]) -> Result<()> {
+    if !(1..=252).contains(&routing.table) {
+        return Err(Error::Invalid(HOST_PEERING_TABLE));
+    }
+    if !(1..MAIN_RULE_PRIORITY).contains(&routing.source_priority)
+        || routing.fallback_priority <= DEFAULT_RULE_PRIORITY
+        || routing
+            .fallback_priority
+            .checked_add(MAX_PEERING_RULES as u32)
+            .is_none()
+    {
+        return Err(Error::Invalid(HOST_PEERING_PRIORITY));
+    }
+    let reserved = routing
+        .source_priority
+        .saturating_add(MAX_PEERING_RULES as u32)
+        .min(MAIN_RULE_PRIORITY);
+    if coexist
+        .iter()
+        .any(|entry| (routing.source_priority..reserved).contains(&entry.priority))
+    {
+        return Err(Error::Invalid(HOST_PEERING_PRIORITY));
+    }
+    Ok(())
+}
+
+/// 每个实例的私有 peering 路由表及两条规则带的起始优先级。
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PeeringRouting {
+    pub table: u32,
+    pub source_priority: u32,
+    pub fallback_priority: u32,
+}
+
 /// The administrator document. Unknown or repeated fields are refused, including within the
 /// optional coexistence entries.
 #[derive(Deserialize)]
@@ -193,6 +239,8 @@ struct Raw {
     allowed_prefixes: Vec<String>,
     #[serde(default)]
     coexist: Vec<Coexist>,
+    #[serde(default)]
+    peering_routing: Option<PeeringRouting>,
     /// 缺省时自动协商；显式值只接受 TOML 布尔值。
     #[serde(default, deserialize_with = "deserialize_gso")]
     tun_gso: Option<bool>,
@@ -210,6 +258,7 @@ pub struct Config {
     pub tun_name: String,
     pub allowed_prefixes: Vec<Prefix>,
     pub coexist: Vec<Coexist>,
+    pub peering_routing: Option<PeeringRouting>,
     /// 缺省为自动协商，显式值指定是否强制启用。
     pub tun_gso: Option<bool>,
 }
@@ -224,6 +273,57 @@ impl Config {
                 .any(|prefix| prefix.address.is_ipv6())
     }
 
+    pub fn peering_table(&self) -> Option<u32> {
+        self.peering_routing.as_ref().map(|routing| routing.table)
+    }
+
+    /// 核对策略路由规则的容量、优先区间和源前缀授权。
+    pub fn check_peering(
+        &self,
+        sources: &BTreeSet<CidrPrefix>,
+        imports: &BTreeSet<CidrPrefix>,
+    ) -> Result<()> {
+        if sources.is_empty() && imports.is_empty() {
+            return Ok(());
+        }
+        let Some(routing) = self.peering_routing else {
+            return Err(Error::Host(HostError::PolicyRoutingUnconfigured));
+        };
+        if sources.len().saturating_add(imports.len()) > MAX_PEERING_RULES {
+            return Err(Error::Host(HostError::PolicyRuleLimit));
+        }
+        let source_end = routing
+            .source_priority
+            .checked_add(sources.len() as u32)
+            .ok_or(Error::Invalid(HOST_PEERING_PRIORITY))?;
+        let fallback_end = routing
+            .fallback_priority
+            .checked_add(imports.len() as u32)
+            .ok_or(Error::Invalid(HOST_PEERING_PRIORITY))?;
+        if source_end > MAIN_RULE_PRIORITY
+            || routing.fallback_priority <= DEFAULT_RULE_PRIORITY
+            || fallback_end == 0
+        {
+            return Err(Error::Invalid(HOST_PEERING_PRIORITY));
+        }
+        if self
+            .coexist
+            .iter()
+            .any(|entry| (routing.source_priority..source_end).contains(&entry.priority))
+        {
+            return Err(Error::Invalid(HOST_PEERING_PRIORITY));
+        }
+        for prefix in sources {
+            let inside = self.allowed_prefixes.iter().any(|allowed| {
+                allowed.contains(prefix.addr()) && allowed.length <= prefix.prefix_len()
+            });
+            if !inside {
+                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
+            }
+        }
+        Ok(())
+    }
+
     pub fn defaults() -> Result<Self> {
         Ok(Self {
             tun_name: DEFAULT_TUN_NAME.to_owned(),
@@ -232,6 +332,7 @@ impl Config {
                 .map(Prefix::parse)
                 .collect::<Result<_>>()?,
             coexist: Vec::new(),
+            peering_routing: None,
             tun_gso: None,
         })
     }
@@ -269,10 +370,14 @@ impl Config {
         let raw: Raw = bee_local_config::toml_config::deserialize(bytes)
             .map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
         check_coexist(&raw.coexist)?;
+        if let Some(routing) = raw.peering_routing {
+            check_peering_routing(routing, &raw.coexist)?;
+        }
         Ok(Self {
             tun_name: tun_name(&raw.tun_name)?,
             allowed_prefixes: prefixes(&raw.allowed_prefixes)?,
             coexist: raw.coexist,
+            peering_routing: raw.peering_routing,
             tun_gso: raw.tun_gso,
         })
     }
@@ -1339,6 +1444,130 @@ mod tests {
         assert!(
             missing == "HostConfigOpen" || missing == "HostConfigDirectory",
             "{missing}"
+        );
+    }
+
+    fn with_peering_routing(extra: &str) -> Vec<u8> {
+        let mut document = standard();
+        document.extend_from_slice(
+            format!(
+                "\n[peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 32768\n{extra}\n"
+            )
+            .as_bytes(),
+        );
+        document
+    }
+
+    #[test]
+    fn peering_routing_is_optional_and_strictly_validated() {
+        let config = Config::parse(&standard()).unwrap();
+        assert!(config.peering_routing.is_none());
+        assert_eq!(config.peering_table(), None);
+        let config = Config::parse(&with_peering_routing("")).unwrap();
+        assert_eq!(
+            config.peering_routing,
+            Some(PeeringRouting {
+                table: 100,
+                source_priority: 10000,
+                fallback_priority: 32768,
+            })
+        );
+        assert_eq!(config.peering_table(), Some(100));
+        let with_fields = |table: u32, source: u32, fallback: u32, extra: &str| -> Vec<u8> {
+            let mut doc = standard();
+            doc.extend_from_slice(
+                format!(
+                    "\n[peering_routing]\ntable = {table}\nsource_priority = {source}\nfallback_priority = {fallback}\n{extra}\n"
+                )
+                .as_bytes(),
+            );
+            doc
+        };
+        for table in [0, 253, 254, 255, 256, u32::MAX] {
+            assert_eq!(
+                code(Config::parse(&with_fields(table, 10000, 32768, ""))),
+                HOST_PEERING_TABLE,
+                "{table}"
+            );
+        }
+        assert_eq!(
+            code(Config::parse(&with_fields(
+                100,
+                10000,
+                32768,
+                "unknown = 1"
+            ))),
+            HOST_CONFIG_JSON
+        );
+        for (source, fallback) in [(0, 32768), (32766, 32768), (10000, 32767), (10000, 0)] {
+            assert_eq!(
+                code(Config::parse(&with_fields(100, source, fallback, ""))),
+                HOST_PEERING_PRIORITY,
+                "{source}/{fallback}"
+            );
+        }
+        // coexist 与源规则共用保留区间时拒绝。
+        let mut doc = standard();
+        doc.extend_from_slice(b"\n[[coexist]]\nfwmark = 1\nmask = 255\npriority = 10100\n");
+        doc.extend_from_slice(
+            b"\n[peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 32768\n",
+        );
+        assert_eq!(code(Config::parse(&doc)), HOST_PEERING_PRIORITY);
+    }
+
+    #[test]
+    fn peering_routing_checks_counts_priority_ranges_and_source_grant() {
+        let config = Config::parse(&with_peering_routing("")).unwrap();
+        let empty = BTreeSet::new();
+        let source_prefix = |value: &str| {
+            let (address, length) = value.split_once('/').unwrap();
+            CidrPrefix::new(address.parse().unwrap(), length.parse().unwrap()).unwrap()
+        };
+        let sources = BTreeSet::from([source_prefix("10.64.0.0/16")]);
+        let imports = BTreeSet::from([source_prefix("10.99.0.0/16")]);
+        config.check_peering(&sources, &imports).unwrap();
+        assert_eq!(
+            code(config.check_peering(&BTreeSet::from([source_prefix("192.168.1.0/24")]), &empty)),
+            HOST_VIEW_OUTSIDE
+        );
+        assert_eq!(
+            code(
+                config
+                    .check_peering(&BTreeSet::from([source_prefix("10.64.0.0/16")]), &empty)
+                    .map(|_| ())
+            ),
+            "OK"
+        );
+        // 129 个源规则 + 129 个回退规则超过单实例 256 条上限。
+        let many_sources: BTreeSet<_> = (0..129)
+            .map(|index| CidrPrefix::new(IpAddr::from([10, 64, index as u8, 0]), 24).unwrap())
+            .collect();
+        assert_eq!(many_sources.len(), 129);
+        let many_imports: BTreeSet<_> = (0..129)
+            .map(|index| CidrPrefix::new(IpAddr::from([10, 99, index as u8, 0]), 24).unwrap())
+            .collect();
+        let routing = config.peering_routing.unwrap();
+        assert_eq!(routing.source_priority, 10000);
+        // allowed_prefixes 不覆盖这些 10.99 前缀，但容量判断先于源前缀授权的是源前缀检查；
+        // 直接按两类计数之和判断容量。
+        assert_eq!(
+            code(config.check_peering(&many_sources, &many_imports)),
+            "PolicyRuleLimit"
+        );
+        let narrow = Config::parse(&with_peering_routing("")).unwrap();
+        let mut tight = narrow.clone();
+        tight.peering_routing = Some(PeeringRouting {
+            table: 100,
+            source_priority: 32765,
+            fallback_priority: 32768,
+        });
+        let two_sources = BTreeSet::from([
+            source_prefix("10.64.0.0/25"),
+            source_prefix("10.64.0.128/25"),
+        ]);
+        assert_eq!(
+            code(tight.check_peering(&two_sources, &empty)),
+            HOST_PEERING_PRIORITY
         );
     }
 }

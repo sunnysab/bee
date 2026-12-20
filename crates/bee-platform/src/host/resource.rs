@@ -4,7 +4,9 @@
 //! 所有路由表；所有命令执行固定的已验证文件，并共享本次应用的期限。
 
 use super::nat::{self, Ownership};
-use super::policy::{Coexist, Config, Prefix, parse_mark};
+use super::policy::{
+    Coexist, Config, MAX_PEERING_RULES, PEERING_RULE_PROTOCOL, PeeringRouting, Prefix, parse_mark,
+};
 use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use serde_json::Value;
 use std::{
@@ -73,6 +75,8 @@ pub struct Resource {
     closed: bool,
     /// Only rules for which this instance saw `ip rule add` succeed.
     owned_rules: Vec<Rule>,
+    /// Policy-routing rules created by this instance; cleanup removes only these.
+    owned_policy_rules: BTreeSet<PeeringRule>,
     state: Mutex<State>,
 }
 
@@ -106,6 +110,7 @@ struct State {
 struct Accepted {
     addresses: BTreeSet<IpAddr>,
     routes: BTreeSet<CidrPrefix>,
+    peering_routes: BTreeSet<CidrPrefix>,
     masquerade: BTreeSet<CidrPrefix>,
     forward: bool,
     endpoints: BTreeSet<IpAddr>,
@@ -120,6 +125,8 @@ struct Observation {
     /// Every non-default prefix in any table that captures traffic and does not belong to the
     /// recorded interface.
     routes: Vec<(IpAddr, u8)>,
+    /// Routing table IDs holding at least one route owned by another interface.
+    tables: BTreeSet<u32>,
 }
 
 struct Snapshot {
@@ -134,6 +141,8 @@ pub struct MaterializedCheck {
     name: String,
     addresses: BTreeSet<IpAddr>,
     routes: BTreeSet<CidrPrefix>,
+    peering_routes: BTreeSet<CidrPrefix>,
+    peering_table: Option<u32>,
     masquerade: BTreeSet<CidrPrefix>,
     endpoints: BTreeSet<IpAddr>,
 }
@@ -146,6 +155,8 @@ impl MaterializedCheck {
             name: "test".to_owned(),
             addresses: BTreeSet::new(),
             routes: BTreeSet::new(),
+            peering_routes: BTreeSet::new(),
+            peering_table: None,
             masquerade: BTreeSet::new(),
             endpoints: BTreeSet::new(),
         }
@@ -162,14 +173,29 @@ impl MaterializedCheck {
 
     pub fn run(self, deadline: Instant) -> Result<bool> {
         let snapshot = Snapshot::read(deadline, Some((self.index, &self.name)))?;
+        let observation = snapshot.foreign(self.index, &self.name)?;
         conflicts(
-            &snapshot.foreign(self.index, &self.name)?,
+            &observation,
             &self.addresses,
             &self.routes,
             &self.masquerade,
             &self.endpoints,
         )?;
-        snapshot.contains(self.index, &self.name, &self.addresses, &self.routes)
+        conflicts_peering(
+            &observation,
+            &self.addresses,
+            &self.peering_routes,
+            &self.endpoints,
+            self.peering_table,
+        )?;
+        snapshot.contains(
+            self.index,
+            &self.name,
+            &self.addresses,
+            &self.routes,
+            &self.peering_routes,
+            self.peering_table,
+        )
     }
 }
 
@@ -253,9 +279,13 @@ impl Snapshot {
     fn foreign(&self, index: u32, interface: &str) -> Result<Observation> {
         let mut routes = routes_of(interface, &self.v4, false)?;
         routes.extend(routes_of(interface, &self.v6, true)?);
+        let mut tables = BTreeSet::new();
+        tables_of(interface, &self.v4, &mut tables)?;
+        tables_of(interface, &self.v6, &mut tables)?;
         Ok(Observation {
             local: addresses_of(index, &self.links)?,
             routes,
+            tables,
         })
     }
 
@@ -265,6 +295,8 @@ impl Snapshot {
         interface: &str,
         addresses: &BTreeSet<IpAddr>,
         routes: &BTreeSet<CidrPrefix>,
+        peering_routes: &BTreeSet<CidrPrefix>,
+        peering_table: Option<u32>,
     ) -> Result<bool> {
         let malformed = || Error::Host(HostError::SnapshotMalformed);
         let Some(link) = self
@@ -302,14 +334,21 @@ impl Snapshot {
             return Ok(false);
         }
         let mut installed_routes = BTreeSet::new();
+        let mut installed_peering_routes = BTreeSet::new();
         for (value, ipv6) in [(&self.v4, false), (&self.v6, true)] {
             for entry in value.as_array().ok_or_else(malformed)? {
                 if let Some(prefix) = installed_route(entry, interface, ipv6)? {
                     installed_routes.insert(prefix);
                 }
+                if let Some(table) = peering_table
+                    && let Some(prefix) = installed_route_in_table(entry, interface, ipv6, table)?
+                {
+                    installed_peering_routes.insert(prefix);
+                }
             }
         }
-        Ok(routes.is_subset(&installed_routes))
+        Ok(routes.is_subset(&installed_routes)
+            && peering_routes.is_subset(&installed_peering_routes))
     }
 }
 
@@ -328,6 +367,34 @@ fn installed_route(entry: &Value, interface: &str, ipv6: bool) -> Result<Option<
     {
         return Ok(None);
     }
+    route_destination(entry, ipv6)
+}
+
+/// 确认私有策略表中的精确直连路由。
+fn installed_route_in_table(
+    entry: &Value,
+    interface: &str,
+    ipv6: bool,
+    table: u32,
+) -> Result<Option<CidrPrefix>> {
+    let entry_object = entry
+        .as_object()
+        .ok_or(Error::Host(HostError::SnapshotMalformed))?;
+    if entry["dev"].as_str() != Some(interface)
+        || snapshot_table(entry_object)? != Some(table)
+        || !entry
+            .get("type")
+            .is_none_or(|kind| kind.as_str() == Some("unicast"))
+        || ["gateway", "via", "nexthops", "nhid", "encap", "from", "tos"]
+            .iter()
+            .any(|key| entry.get(key).is_some())
+    {
+        return Ok(None);
+    }
+    route_destination(entry, ipv6)
+}
+
+fn route_destination(entry: &Value, ipv6: bool) -> Result<Option<CidrPrefix>> {
     let destination = entry["dst"]
         .as_str()
         .ok_or(Error::Host(HostError::SnapshotMalformed))?;
@@ -340,6 +407,44 @@ fn installed_route(entry: &Value, interface: &str, ipv6: bool) -> Result<Option<
         )?,
     };
     Ok(Some(CidrPrefix::new(address, width)?))
+}
+
+/// 解析路由条目的表号；缺省表示 `main`。
+fn snapshot_table(entry: &serde_json::Map<String, Value>) -> Result<Option<u32>> {
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
+    let Some(table) = entry.get("table") else {
+        return Ok(Some(254));
+    };
+    match table {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(malformed),
+        Value::String(text) => match text.as_str() {
+            "main" => Ok(Some(254)),
+            "default" => Ok(Some(253)),
+            "local" => Ok(Some(255)),
+            _ => text.parse::<u32>().map(Some).map_err(|_| malformed()),
+        },
+        _ => Err(malformed()),
+    }
+}
+
+/// 收集非本接口路由占用的表号；用于拒绝策略表与外部主机配置共用。
+fn tables_of(interface: &str, value: &Value, tables: &mut BTreeSet<u32>) -> Result<()> {
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
+    let entries = value.as_array().ok_or_else(malformed)?;
+    for entry in entries {
+        let entry = entry.as_object().ok_or_else(malformed)?;
+        if entry.get("dev").and_then(Value::as_str) == Some(interface) {
+            continue;
+        }
+        if let Some(table) = snapshot_table(entry)? {
+            tables.insert(table);
+        }
+    }
+    Ok(())
 }
 
 pub fn check_guest_binding(
@@ -423,9 +528,84 @@ fn rules(config: &Config, family: &str) -> impl Iterator<Item = Rule> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PeeringSelector {
+    Source(CidrPrefix),
+    Destination(CidrPrefix),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PeeringRule {
+    priority: u32,
+    selector: PeeringSelector,
+    table: u32,
+}
+
+impl PeeringRule {
+    fn family(&self) -> &'static str {
+        let prefix = match self.selector {
+            PeeringSelector::Source(prefix) | PeeringSelector::Destination(prefix) => prefix,
+        };
+        family_of_addr(prefix.addr())
+    }
+
+    fn args(&self, action: &str) -> Vec<String> {
+        let (selector, prefix) = match self.selector {
+            PeeringSelector::Source(prefix) => ("from", prefix),
+            PeeringSelector::Destination(prefix) => ("to", prefix),
+        };
+        [
+            self.family(),
+            "rule",
+            action,
+            "pref",
+            &self.priority.to_string(),
+            selector,
+            &prefix.to_string(),
+            "lookup",
+            &self.table.to_string(),
+            "protocol",
+            &PEERING_RULE_PROTOCOL.to_string(),
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+}
+
+fn family_of_addr(address: IpAddr) -> &'static str {
+    if address.is_ipv4() { "-4" } else { "-6" }
+}
+
+fn peering_rules(
+    routing: PeeringRouting,
+    sources: &BTreeSet<CidrPrefix>,
+    imports: &BTreeSet<CidrPrefix>,
+) -> BTreeSet<PeeringRule> {
+    let mut rules = BTreeSet::new();
+    for (index, prefix) in sources.iter().copied().enumerate() {
+        rules.insert(PeeringRule {
+            priority: routing.source_priority + index as u32,
+            selector: PeeringSelector::Source(prefix),
+            table: routing.table,
+        });
+    }
+    for (index, prefix) in imports.iter().copied().enumerate() {
+        rules.insert(PeeringRule {
+            priority: routing.fallback_priority + index as u32,
+            selector: PeeringSelector::Destination(prefix),
+            table: routing.table,
+        });
+    }
+    rules
+}
+
 impl Resource {
     pub fn index(&self) -> u32 {
         self.index
+    }
+
+    pub fn peering_table(&self) -> Option<u32> {
+        self.config.peering_table()
     }
 
     /// 创建同一进程持有的 TUN；不创建其他 Bee 进程。
@@ -481,6 +661,7 @@ impl Resource {
             nat_marker,
             closed: false,
             owned_rules: Vec::new(),
+            owned_policy_rules: BTreeSet::new(),
             state: Mutex::new(State::default()),
         };
         resource.check()?;
@@ -521,6 +702,84 @@ impl Resource {
             self.owned_rules.push(rule);
         }
         self.check()
+    }
+
+    /// 把当前策略规则集合收敛到 desired；只记录本实例成功添加过的规则。
+    pub(crate) fn sync_peering_rules(
+        &mut self,
+        sources: &BTreeSet<CidrPrefix>,
+        imports: &BTreeSet<CidrPrefix>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let Some(routing) = self.config.peering_routing else {
+            if sources.is_empty() && imports.is_empty() && self.owned_policy_rules.is_empty() {
+                return Ok(());
+            }
+            return Err(Error::Host(HostError::PolicyRoutingUnconfigured));
+        };
+        let desired = peering_rules(routing, sources, imports);
+        let mut present = BTreeSet::new();
+        // 先把两个地址族的当前规则都核对完，避免冲突发现时已经做了部分写入。
+        for family in ["-4", "-6"] {
+            let snapshot = self.rule_snapshot(family, deadline)?;
+            let found = policy_rules_present(routing, &self.owned_policy_rules, family, &snapshot)?;
+            present.extend(found);
+        }
+        let owned: Vec<_> = self
+            .owned_policy_rules
+            .iter()
+            .filter(|rule| !desired.contains(*rule))
+            .copied()
+            .collect();
+        for rule in owned {
+            if present.contains(&rule) {
+                self.change_policy_rule(rule, "del", HostError::IpRuleDel, deadline)?;
+            }
+            self.owned_policy_rules.remove(&rule);
+        }
+        let missing: Vec<_> = desired
+            .iter()
+            .filter(|rule| !present.contains(*rule))
+            .copied()
+            .collect();
+        for rule in missing {
+            self.change_policy_rule(rule, "add", HostError::IpRuleAdd, deadline)?;
+            self.owned_policy_rules.insert(rule);
+        }
+        Ok(())
+    }
+
+    fn change_policy_rule(
+        &self,
+        rule: PeeringRule,
+        operation: &str,
+        error: HostError,
+        deadline: Instant,
+    ) -> Result<()> {
+        let args = rule.args(operation);
+        check_peering_rule_args(&self.config, &args)?;
+        self.check()?;
+        self.execute(error, &args, false, deadline).map(|_| ())
+    }
+
+    fn cleanup_policy_rules(&self, deadline: Instant) -> Result<()> {
+        if self.owned_policy_rules.is_empty() {
+            return Ok(());
+        }
+        for family in ["-4", "-6"] {
+            let snapshot = self.rule_snapshot(family, deadline)?;
+            let rules: Vec<_> = self
+                .owned_policy_rules
+                .iter()
+                .filter(|rule| rule.family() == family)
+                .copied()
+                .collect();
+            let found = present_policy_rules(&rules, family, &snapshot)?;
+            for rule in rules.into_iter().filter(|rule| found.contains(rule)) {
+                self.change_policy_rule(rule, "del", HostError::IpRuleDel, deadline)?;
+            }
+        }
+        Ok(())
     }
 
     fn rule_snapshot(&self, family: &str, deadline: Instant) -> Result<Value> {
@@ -601,6 +860,8 @@ impl Resource {
         &self,
         addresses: &BTreeSet<IpAddr>,
         routes: &BTreeSet<CidrPrefix>,
+        peering_routes: &BTreeSet<CidrPrefix>,
+        peering_sources: &BTreeSet<CidrPrefix>,
         masquerade: &BTreeSet<CidrPrefix>,
         forward: bool,
         endpoints: &BTreeSet<IpAddr>,
@@ -608,12 +869,29 @@ impl Resource {
     ) -> Result<()> {
         // The independent host grant is checked first, including its 512-entry limits; no snapshot
         // is taken for a view outside it.
-        self.config.check_addresses(addresses, routes, endpoints)?;
+        let mut all_routes = routes.clone();
+        all_routes.extend(peering_routes.iter().copied());
         self.config
-            .check_gateway(routes, masquerade, forward, endpoints)?;
+            .check_addresses(addresses, &all_routes, endpoints)?;
+        self.config.check_peering(peering_sources, peering_routes)?;
+        self.config
+            .check_gateway(&all_routes, masquerade, forward, endpoints)?;
         self.check()?;
         let observation = self.observe(deadline)?;
         conflicts(&observation, addresses, routes, masquerade, endpoints)?;
+        conflicts_peering(
+            &observation,
+            addresses,
+            peering_routes,
+            endpoints,
+            self.config.peering_table(),
+        )?;
+        if let Some(routing) = self.config.peering_routing {
+            for family in ["-4", "-6"] {
+                let snapshot = self.rule_snapshot(family, deadline)?;
+                policy_rules_present(routing, &self.owned_policy_rules, family, &snapshot)?;
+            }
+        }
         let mut state = self.lock();
         if state.dead {
             return Err(Error::Host(HostError::TunLost));
@@ -621,6 +899,7 @@ impl Resource {
         state.accepted = Some(Accepted {
             addresses: addresses.clone(),
             routes: routes.clone(),
+            peering_routes: peering_routes.clone(),
             masquerade: masquerade.clone(),
             forward,
             endpoints: endpoints.clone(),
@@ -632,6 +911,7 @@ impl Resource {
         &self,
         addresses: &BTreeSet<IpAddr>,
         routes: &BTreeSet<CidrPrefix>,
+        peering_routes: &BTreeSet<CidrPrefix>,
         masquerade: &BTreeSet<CidrPrefix>,
         endpoints: &BTreeSet<IpAddr>,
     ) -> MaterializedCheck {
@@ -640,6 +920,8 @@ impl Resource {
             name: self.name.clone(),
             addresses: addresses.clone(),
             routes: routes.clone(),
+            peering_routes: peering_routes.clone(),
+            peering_table: self.config.peering_table(),
             masquerade: masquerade.clone(),
             endpoints: endpoints.clone(),
         }
@@ -682,6 +964,13 @@ impl Resource {
                 &accepted.routes,
                 &accepted.masquerade,
                 &accepted.endpoints,
+            )?;
+            conflicts_peering(
+                &observation,
+                &accepted.addresses,
+                &accepted.peering_routes,
+                &accepted.endpoints,
+                self.config.peering_table(),
             )?;
             // 伪装只能属于一个打开了转发的版本；两者是同一个网关状态的两面。
             // NAT 表的归属由 `sync_gateway` 自己核验，那里才是唯一会写这张表的地方；
@@ -1028,6 +1317,12 @@ impl Resource {
                 result = result.and(self.cleanup_rules(family, deadline));
             }
         }
+        if result.is_ok() && !self.owned_policy_rules.is_empty() {
+            result = result.and(self.cleanup_policy_rules(deadline));
+            if result.is_ok() {
+                self.owned_policy_rules.clear();
+            }
+        }
         if result.is_ok() {
             self.closed = true;
         }
@@ -1133,6 +1428,213 @@ fn nft_path() -> &'static str {
 
 fn pin_nft() -> Result<File> {
     super::policy::executable(std::path::Path::new(nft_path()))
+}
+
+fn reserved_policy_priority(routing: PeeringRouting, priority: u32) -> bool {
+    let source_end = routing
+        .source_priority
+        .saturating_add(MAX_PEERING_RULES as u32)
+        .min(32766);
+    let fallback_end = routing
+        .fallback_priority
+        .saturating_add(MAX_PEERING_RULES as u32);
+    (routing.source_priority..source_end).contains(&priority)
+        || (routing.fallback_priority..fallback_end).contains(&priority)
+}
+
+fn rule_table(entry: &serde_json::Map<String, Value>) -> Result<Option<u32>> {
+    snapshot_table(entry)
+}
+
+fn rule_protocol(entry: &serde_json::Map<String, Value>) -> Option<u32> {
+    match entry.get("protocol")? {
+        Value::String(text) => text.parse().ok(),
+        Value::Number(number) => number.as_u64().and_then(|value| u32::try_from(value).ok()),
+        _ => None,
+    }
+}
+
+fn rule_prefix(
+    entry: &serde_json::Map<String, Value>,
+    key: &str,
+    len_key: &str,
+    ipv6: bool,
+) -> Result<Option<CidrPrefix>> {
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
+    let Some(value) = entry.get(key) else {
+        return Ok(None);
+    };
+    let text = value.as_str().ok_or_else(malformed)?;
+    if text == "all" {
+        return Ok(None);
+    }
+    let (address_text, inline_len) = match text.split_once('/') {
+        Some((address, len)) => (address, Some(len.parse::<u8>().map_err(|_| malformed())?)),
+        None => (text, None),
+    };
+    let address = address_text.parse::<IpAddr>().map_err(|_| malformed())?;
+    if address.is_ipv6() != ipv6 {
+        return Err(malformed());
+    }
+    let length = match entry.get(len_key) {
+        Some(length) => {
+            u8::try_from(length.as_u64().ok_or_else(malformed)?).map_err(|_| malformed())?
+        }
+        None => inline_len.unwrap_or(if ipv6 { 128 } else { 32 }),
+    };
+    CidrPrefix::new(address, length)
+        .map(Some)
+        .map_err(|_| Error::Host(HostError::SnapshotMalformed))
+}
+
+fn peering_rule_matches(
+    rule: &PeeringRule,
+    entry: &serde_json::Map<String, Value>,
+    ipv6: bool,
+) -> Result<bool> {
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
+    if !entry.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "priority" | "src" | "srclen" | "dst" | "dstlen" | "table" | "protocol"
+        )
+    }) {
+        return Ok(false);
+    }
+    let priority = entry
+        .get("priority")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(malformed)?;
+    if priority != rule.priority
+        || rule_table(entry)? != Some(rule.table)
+        || rule_protocol(entry) != Some(u32::from(PEERING_RULE_PROTOCOL))
+        || entry.get("action").is_some()
+    {
+        return Ok(false);
+    }
+    let source = rule_prefix(entry, "src", "srclen", ipv6)?;
+    let destination = rule_prefix(entry, "dst", "dstlen", ipv6)?;
+    Ok(match rule.selector {
+        PeeringSelector::Source(prefix) => source == Some(prefix) && destination.is_none(),
+        PeeringSelector::Destination(prefix) => source.is_none() && destination == Some(prefix),
+    })
+}
+
+/// 核对外部规则没有占用本实例的表和保留优先级，并返回当前快照中存在的已归属规则。
+fn policy_rules_present(
+    routing: PeeringRouting,
+    owned: &BTreeSet<PeeringRule>,
+    family: &str,
+    snapshot: &Value,
+) -> Result<BTreeSet<PeeringRule>> {
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
+    let entries = snapshot.as_array().ok_or_else(malformed)?;
+    let ipv6 = family == "-6";
+    let mut found = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.as_object().ok_or_else(malformed)?;
+        let priority = entry
+            .get("priority")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(malformed)?;
+        let mut matched = false;
+        for rule in owned.iter().filter(|rule| rule.family() == family) {
+            if peering_rule_matches(rule, entry, ipv6)? {
+                found.insert(rule.clone());
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        if rule_table(entry)? == Some(routing.table) {
+            return Err(Error::Host(HostError::PolicyTableConflict));
+        }
+        if reserved_policy_priority(routing, priority) {
+            return Err(Error::Host(HostError::PolicyRuleConflict));
+        }
+    }
+    Ok(found)
+}
+
+fn present_policy_rules(
+    rules: &[PeeringRule],
+    family: &str,
+    snapshot: &Value,
+) -> Result<BTreeSet<PeeringRule>> {
+    let malformed = || Error::Host(HostError::SnapshotMalformed);
+    let entries = snapshot.as_array().ok_or_else(malformed)?;
+    let ipv6 = family == "-6";
+    let mut found = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.as_object().ok_or_else(malformed)?;
+        for rule in rules {
+            if peering_rule_matches(rule, entry, ipv6)? {
+                found.insert(rule.clone());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn check_peering_rule_args(config: &Config, args: &[String]) -> Result<()> {
+    let text = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let [
+        family @ ("-4" | "-6"),
+        "rule",
+        "add" | "del",
+        "pref",
+        priority,
+        selector @ ("from" | "to"),
+        prefix,
+        "lookup",
+        table,
+        "protocol",
+        protocol,
+    ] = text.as_slice()
+    else {
+        return Err(refused());
+    };
+    let routing = config
+        .peering_routing
+        .ok_or(Error::Host(HostError::PolicyRoutingUnconfigured))?;
+    let prefix = route_prefix(family, prefix)?;
+    let priority: u32 = priority.parse().map_err(|_| refused())?;
+    let table: u32 = table.parse().map_err(|_| refused())?;
+    if prefix.is_default() {
+        return Err(refused());
+    }
+    let family_matches = (*family == "-4") == prefix.addr().is_ipv4();
+    let priority_kind_matches = match *selector {
+        "from" => {
+            priority >= routing.source_priority
+                && priority
+                    < routing
+                        .source_priority
+                        .saturating_add(MAX_PEERING_RULES as u32)
+                        .min(32766)
+        }
+        "to" => {
+            priority >= routing.fallback_priority
+                && priority
+                    < routing
+                        .fallback_priority
+                        .saturating_add(MAX_PEERING_RULES as u32)
+        }
+        _ => false,
+    };
+    if family_matches
+        && priority_kind_matches
+        && table == routing.table
+        && protocol.parse::<u16>().ok() == Some(PEERING_RULE_PROTOCOL)
+    {
+        Ok(())
+    } else {
+        Err(refused())
+    }
 }
 
 /// Reads only the priorities the administrator reserved for this family. Other rules need not
@@ -1478,6 +1980,30 @@ fn check_args(config: &Config, args: &[String], accepted: Option<&Accepted>) -> 
                 _ => Err(refused()),
             }
         }
+        [
+            family,
+            "route",
+            operation,
+            prefix,
+            "dev",
+            device,
+            "table",
+            table,
+        ] => {
+            let target = route_prefix(family, prefix)?;
+            if *device != name {
+                return Err(refused());
+            }
+            let table: u32 = table.parse().map_err(|_| refused())?;
+            if config.peering_table() != Some(table) {
+                return Err(refused());
+            }
+            match *operation {
+                "add" => peering_route_add(target, accepted),
+                "del" => Ok(()),
+                _ => Err(refused()),
+            }
+        }
         // Read-only observation, used by the helper's own checks and by tests. No operands.
         ["-4" | "-6", "route", "show"] => Ok(()),
         _ => Err(refused()),
@@ -1494,7 +2020,9 @@ fn installs(args: &[String]) -> bool {
     let text = args.iter().map(String::as_str).collect::<Vec<_>>();
     matches!(
         text.as_slice(),
-        [_, "address", "add", ..] | [_, "route", "add", ..]
+        [_, "address", "add", ..]
+            | [_, "route", "add", _, "dev", _]
+            | [_, "route", "add", _, "dev", _, "table", _]
     )
 }
 
@@ -1548,6 +2076,21 @@ fn address_add(address: IpAddr, accepted: Option<&Accepted>) -> Result<()> {
 fn route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<()> {
     let accepted = accepted.ok_or(Error::Host(HostError::ViewNotValidated))?;
     if !accepted.routes.contains(&prefix) {
+        return Err(Error::Host(HostError::RouteUnplanned));
+    }
+    if accepted
+        .endpoints
+        .iter()
+        .any(|endpoint| prefix.contains(*endpoint))
+    {
+        return Err(Error::Host(HostError::EndpointConflict));
+    }
+    Ok(())
+}
+
+fn peering_route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<()> {
+    let accepted = accepted.ok_or(Error::Host(HostError::ViewNotValidated))?;
+    if !accepted.peering_routes.contains(&prefix) {
         return Err(Error::Host(HostError::RouteUnplanned));
     }
     if accepted
@@ -1767,6 +2310,36 @@ pub fn check_endpoints(
 /// A requested address or route may not be an address of another interface, may not fall inside
 /// any other interface's capturing non-default prefix (LAN, VPN, another TUN, any routing table)
 /// and may not be an endpoint. A `throw` rule is not such a prefix.
+/// 私有 peering 表的冲突规则：允许与外部地址和主表路由重叠，但仍不得覆盖本实例地址、
+/// 端点，也不得与外部接口共用一个表。
+fn conflicts_peering(
+    observation: &Observation,
+    addresses: &BTreeSet<IpAddr>,
+    peering_routes: &BTreeSet<CidrPrefix>,
+    endpoints: &BTreeSet<IpAddr>,
+    table: Option<u32>,
+) -> Result<()> {
+    if peering_routes.is_empty() && table.is_none() {
+        return Ok(());
+    }
+    let table = table.ok_or(Error::Host(HostError::PolicyRoutingUnconfigured))?;
+    if observation.tables.contains(&table) {
+        return Err(Error::Host(HostError::PolicyTableConflict));
+    }
+    check_endpoints(
+        &BTreeSet::new(),
+        peering_routes,
+        &BTreeSet::new(),
+        endpoints,
+    )?;
+    for route in peering_routes {
+        if addresses.iter().any(|address| route.contains(*address)) {
+            return Err(Error::Host(HostError::LocalConflict));
+        }
+    }
+    Ok(())
+}
+
 fn conflicts(
     observation: &Observation,
     addresses: &BTreeSet<IpAddr>,
@@ -1990,6 +2563,7 @@ mod tests {
         Accepted {
             addresses: set(addresses),
             routes: prefixes(routes),
+            peering_routes: BTreeSet::new(),
             masquerade: BTreeSet::new(),
             forward: false,
             endpoints: set(endpoints),
@@ -2589,7 +3163,11 @@ priority = 5200";
             v4: serde_json::json!([{"dst": "10.7.0.2", "dev": "bee0"}]),
             v6: serde_json::json!([{"dst": "fd00::2", "dev": "bee0", "table": "main"}]),
         };
-        assert!(snapshot.contains(4, "bee0", &addresses, &routes).unwrap());
+        assert!(
+            snapshot
+                .contains(4, "bee0", &addresses, &routes, &BTreeSet::new(), None)
+                .unwrap()
+        );
         let observed = snapshot.v6.clone();
         for replacement in [
             serde_json::json!([]),
@@ -2597,11 +3175,19 @@ priority = 5200";
             serde_json::json!([{"dst": "fd00::2", "dev": "bee0", "gateway": "fd00::3"}]),
         ] {
             snapshot.v6 = replacement;
-            assert!(!snapshot.contains(4, "bee0", &addresses, &routes).unwrap());
+            assert!(
+                !snapshot
+                    .contains(4, "bee0", &addresses, &routes, &BTreeSet::new(), None)
+                    .unwrap()
+            );
         }
         snapshot.v6 = observed;
         snapshot.links[0]["addr_info"].as_array_mut().unwrap().pop();
-        assert!(!snapshot.contains(4, "bee0", &addresses, &routes).unwrap());
+        assert!(
+            !snapshot
+                .contains(4, "bee0", &addresses, &routes, &BTreeSet::new(), None)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -2675,6 +3261,7 @@ priority = 5200";
         let observation = Observation {
             local: foreign,
             routes: v4.into_iter().chain(v6).collect(),
+            tables: BTreeSet::new(),
         };
         let empty = BTreeSet::new();
         let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
@@ -2731,6 +3318,7 @@ priority = 5200";
         let policy_table = Observation {
             local: BTreeSet::new(),
             routes: vec![("198.18.0.0".parse().unwrap(), 15u8)],
+            tables: BTreeSet::new(),
         };
         assert_eq!(
             failure(conflicts(
@@ -2765,6 +3353,7 @@ priority = 5200";
         let observation = Observation {
             local: foreign,
             routes: v4.into_iter().chain(v6).collect(),
+            tables: BTreeSet::new(),
         };
         let empty = BTreeSet::new();
         let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
@@ -2838,6 +3427,7 @@ priority = 5200";
         let observation = Observation {
             local: BTreeSet::new(),
             routes: captured,
+            tables: BTreeSet::new(),
         };
         let empty = BTreeSet::new();
         let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
@@ -2890,6 +3480,7 @@ priority = 5200";
             let observation = Observation {
                 local: BTreeSet::new(),
                 routes: routes_of("bee0", &beside, true).expect("mixed snapshot"),
+                tables: BTreeSet::new(),
             };
             assert_eq!(
                 failure(conflicts(
@@ -3074,12 +3665,14 @@ priority = 5200";
             nat_marker: "test-nat".to_owned(),
             closed: true,
             owned_rules: Vec::new(),
+            owned_policy_rules: BTreeSet::new(),
             state: Mutex::new(State {
                 dead: false,
                 forwarding_written: BTreeSet::new(),
                 accepted: Some(Accepted {
                     addresses: set(&["10.7.0.1"]),
                     routes: prefixes(&["10.7.0.2/32"]),
+                    peering_routes: BTreeSet::new(),
                     masquerade: BTreeSet::new(),
                     forward: false,
                     endpoints: set(&[]),
@@ -3255,6 +3848,333 @@ priority = 5200";
         assert!(
             !table_exists(),
             "withdrawing the gateway must delete the table"
+        );
+    }
+
+    const PEERING_ROUTING: &str = "\
+[peering_routing]
+table = 100
+source_priority = 10000
+fallback_priority = 32768";
+
+    #[test]
+    fn peering_rules_have_exact_argv_and_ownership_markers() {
+        use serde_json::json;
+        let config = config(PEERING_ROUTING);
+        let routing = config.peering_routing.unwrap();
+        let sources = prefixes(&["10.97.0.0/16"]);
+        let imports = prefixes(&["10.99.0.0/16"]);
+        let desired = peering_rules(routing, &sources, &imports);
+        let source = desired
+            .iter()
+            .find(|rule| matches!(rule.selector, PeeringSelector::Source(_)))
+            .copied()
+            .unwrap();
+        let fallback = desired
+            .iter()
+            .find(|rule| matches!(rule.selector, PeeringSelector::Destination(_)))
+            .copied()
+            .unwrap();
+        assert_eq!(
+            source.args("add"),
+            words(&[
+                "-4",
+                "rule",
+                "add",
+                "pref",
+                "10000",
+                "from",
+                "10.97.0.0/16",
+                "lookup",
+                "100",
+                "protocol",
+                "66",
+            ])
+        );
+        assert_eq!(
+            fallback.args("del"),
+            words(&[
+                "-4",
+                "rule",
+                "del",
+                "pref",
+                "32768",
+                "to",
+                "10.99.0.0/16",
+                "lookup",
+                "100",
+                "protocol",
+                "66",
+            ])
+        );
+        assert!(check_peering_rule_args(&config, &source.args("add")).is_ok());
+        assert!(check_peering_rule_args(&config, &fallback.args("del")).is_ok());
+        let mut wrong = source.args("add");
+        wrong[8] = "101".to_owned();
+        assert_eq!(
+            failure(check_peering_rule_args(&config, &wrong)),
+            "CommandRefused"
+        );
+        let snapshot = json!([
+            {"priority": 0, "src": "all", "table": "local"},
+            {"priority": 10000, "src": "10.97.0.0", "srclen": 16, "table": "100", "protocol": "66"},
+            {"priority": 32768, "src": "all", "dst": "10.99.0.0", "dstlen": 16, "table": "100", "protocol": "66"},
+            {"priority": 5200, "src": "all", "fwmark": "0x80000", "fwmask": "0xff0000", "action": "prohibit"}
+        ]);
+        assert_eq!(
+            policy_rules_present(routing, &desired, "-4", &snapshot).unwrap(),
+            desired
+        );
+        // 同优先级的未知规则不能被当作本实例的规则。
+        let mut wrong = snapshot.clone();
+        wrong[1]["protocol"] = json!("65");
+        assert_eq!(
+            failure(policy_rules_present(
+                routing,
+                &BTreeSet::new(),
+                "-4",
+                &wrong
+            )),
+            "PolicyTableConflict"
+        );
+        let mut priority = snapshot.clone();
+        priority[1] = json!({
+            "priority": 10000, "src": "all", "table": "main"
+        });
+        assert_eq!(
+            failure(policy_rules_present(
+                routing,
+                &BTreeSet::new(),
+                "-4",
+                &priority
+            )),
+            "PolicyRuleConflict"
+        );
+        // 任何优先级引用本实例私有表的外部规则都要拒绝。
+        let mut occupied = snapshot.clone();
+        occupied.as_array_mut().unwrap().push(json!({
+            "priority": 11000, "src": "all", "table": "100"
+        }));
+        assert_eq!(
+            failure(policy_rules_present(routing, &desired, "-4", &occupied)),
+            "PolicyTableConflict"
+        );
+        let mut malformed = snapshot.clone();
+        malformed[1]["srclen"] = json!("x");
+        assert_eq!(
+            failure(policy_rules_present(routing, &desired, "-4", &malformed)),
+            "SnapshotMalformed"
+        );
+    }
+
+    #[test]
+    fn peering_route_args_require_the_configured_table_and_planned_prefix() {
+        let peering_config = config(PEERING_ROUTING);
+        let mut view = accepted(&[], &[], &[]);
+        view.peering_routes = prefixes(&["10.99.0.0/16"]);
+        let planned = words(&[
+            "-4",
+            "route",
+            "add",
+            "10.99.0.0/16",
+            "dev",
+            "bee0",
+            "table",
+            "100",
+        ]);
+        assert!(check_args(&peering_config, &planned, Some(&view)).is_ok());
+        assert!(installs(&planned));
+        let withdrawn = words(&[
+            "-4",
+            "route",
+            "del",
+            "10.99.0.0/16",
+            "dev",
+            "bee0",
+            "table",
+            "100",
+        ]);
+        assert!(check_args(&peering_config, &withdrawn, Some(&view)).is_ok());
+        assert!(!installs(&withdrawn));
+        let unplanned = words(&[
+            "-4",
+            "route",
+            "add",
+            "10.98.0.0/16",
+            "dev",
+            "bee0",
+            "table",
+            "100",
+        ]);
+        assert_eq!(
+            failure(check_args(&peering_config, &unplanned, Some(&view))),
+            "RouteUnplanned"
+        );
+        let wrong_table = words(&[
+            "-4",
+            "route",
+            "add",
+            "10.99.0.0/16",
+            "dev",
+            "bee0",
+            "table",
+            "101",
+        ]);
+        assert_eq!(
+            failure(check_args(&peering_config, &wrong_table, Some(&view))),
+            "CommandRefused"
+        );
+        assert_eq!(
+            failure(check_args(&peering_config, &planned, None)),
+            "ViewNotValidated"
+        );
+        let no_policy = config("");
+        assert_eq!(
+            failure(check_args(&no_policy, &planned, Some(&view))),
+            "CommandRefused"
+        );
+    }
+
+    #[test]
+    fn private_table_conflicts_allow_foreign_overlap_but_guard_endpoints_and_table() {
+        let observation = Observation {
+            local: BTreeSet::from(["10.97.0.2".parse().unwrap()]),
+            routes: vec![("10.97.0.1".parse().unwrap(), 32u8)],
+            tables: BTreeSet::from([254]),
+        };
+        let own = BTreeSet::from(["10.99.0.2".parse().unwrap()]);
+        let routes = prefixes(&["10.97.0.0/16"]);
+        let empty = BTreeSet::new();
+        assert!(
+            conflicts_peering(&observation, &own, &routes, &empty, Some(100)).is_ok(),
+            "private table may overlap another interface's address and routes"
+        );
+        assert_eq!(
+            failure(conflicts_peering(
+                &observation,
+                &BTreeSet::from(["10.97.0.2".parse().unwrap()]),
+                &routes,
+                &empty,
+                Some(100)
+            )),
+            "LocalConflict"
+        );
+        assert_eq!(
+            failure(conflicts_peering(
+                &observation,
+                &own,
+                &routes,
+                &BTreeSet::from(["10.97.0.9".parse().unwrap()]),
+                Some(100)
+            )),
+            "EndpointConflict"
+        );
+        let occupied = Observation {
+            tables: BTreeSet::from([100]),
+            ..observation
+        };
+        assert_eq!(
+            failure(conflicts_peering(
+                &occupied,
+                &own,
+                &routes,
+                &empty,
+                Some(100)
+            )),
+            "PolicyTableConflict"
+        );
+        assert_eq!(
+            failure(conflicts_peering(
+                &Observation {
+                    local: BTreeSet::new(),
+                    routes: vec![],
+                    tables: BTreeSet::new(),
+                },
+                &own,
+                &routes,
+                &empty,
+                None
+            )),
+            "PolicyRoutingUnconfigured"
+        );
+        assert!(conflicts_peering(&occupied, &own, &BTreeSet::new(), &empty, None).is_ok());
+        assert_eq!(
+            failure(conflicts_peering(
+                &occupied,
+                &own,
+                &BTreeSet::new(),
+                &empty,
+                Some(100)
+            )),
+            "PolicyTableConflict"
+        );
+    }
+
+    #[test]
+    fn snapshot_contains_verifies_private_table_routes() {
+        let mut snapshot = Snapshot {
+            links: serde_json::json!([{
+                "ifindex": 4,
+                "ifname": "bee0",
+                "addr_info": []
+            }]),
+            v4: serde_json::json!([
+                {"dst": "10.99.0.0/16", "dev": "bee0", "table": 100},
+                {"dst": "10.97.0.0/16", "dev": "bee0", "table": "main"}
+            ]),
+            v6: serde_json::json!([]),
+        };
+        let empty_addresses = BTreeSet::<IpAddr>::new();
+        let empty_routes = BTreeSet::<CidrPrefix>::new();
+        let peering = prefixes(&["10.99.0.0/16"]);
+        assert!(
+            snapshot
+                .contains(
+                    4,
+                    "bee0",
+                    &empty_addresses,
+                    &empty_routes,
+                    &peering,
+                    Some(100)
+                )
+                .unwrap()
+        );
+        assert!(
+            !snapshot
+                .contains(
+                    4,
+                    "bee0",
+                    &empty_addresses,
+                    &empty_routes,
+                    &peering,
+                    Some(101)
+                )
+                .unwrap()
+        );
+        assert!(
+            !snapshot
+                .contains(
+                    4,
+                    "bee0",
+                    &empty_addresses,
+                    &empty_routes,
+                    &prefixes(&["10.97.0.0/16"]),
+                    Some(100)
+                )
+                .unwrap()
+        );
+        snapshot.v4[0]["gateway"] = serde_json::json!("10.7.0.9");
+        assert!(
+            !snapshot
+                .contains(
+                    4,
+                    "bee0",
+                    &empty_addresses,
+                    &empty_routes,
+                    &peering,
+                    Some(100)
+                )
+                .unwrap()
         );
     }
 }

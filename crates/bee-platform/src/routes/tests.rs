@@ -30,6 +30,8 @@ fn desired(version: u64, addresses: &[&str], routes: &[&str]) -> Desired {
         version,
         addresses: set(addresses),
         routes: prefixes(routes),
+        peering_routes: BTreeSet::new(),
+        peering_sources: BTreeSet::new(),
         masquerade: BTreeSet::new(),
         forward: false,
     }
@@ -244,6 +246,8 @@ fn desired_rejects_overlap_and_oversized_sets() {
         version: 1,
         addresses: count(limit),
         routes: BTreeSet::new(),
+        peering_routes: BTreeSet::new(),
+        peering_sources: BTreeSet::new(),
         masquerade: BTreeSet::new(),
         forward: false,
     };
@@ -253,6 +257,8 @@ fn desired_rejects_overlap_and_oversized_sets() {
         version: 1,
         addresses: count(limit + 1),
         routes: BTreeSet::new(),
+        peering_routes: BTreeSet::new(),
+        peering_sources: BTreeSet::new(),
         masquerade: BTreeSet::new(),
         forward: false,
     };
@@ -267,6 +273,8 @@ fn desired_rejects_overlap_and_oversized_sets() {
             .iter()
             .flat_map(|address| prefixes(&[&address.to_string()]))
             .collect(),
+        peering_routes: BTreeSet::new(),
+        peering_sources: BTreeSet::new(),
         masquerade: BTreeSet::new(),
         forward: false,
     };
@@ -321,6 +329,8 @@ fn delta_withdraws_stale_entries_and_never_repeats_shared_ones() {
         version: 3,
         addresses: next.addresses.clone(),
         routes: next.routes.clone(),
+        peering_routes: BTreeSet::new(),
+        peering_sources: BTreeSet::new(),
         masquerade: BTreeSet::new(),
         forward: false,
     };
@@ -345,6 +355,8 @@ fn an_unchanged_materialized_view_never_spawns_an_ip_command() {
         Pinned {
             addresses: view.addresses.clone(),
             routes: view.routes.clone(),
+            peering_routes: BTreeSet::new(),
+            peering_sources: BTreeSet::new(),
             masquerade: BTreeSet::new(),
             forward: false,
         },
@@ -362,6 +374,8 @@ fn a_same_version_rewrite_is_refused_while_a_new_version_is_not() {
         Pinned {
             addresses: set(&["10.20.0.1"]),
             routes: prefixes(&["10.20.0.2"]),
+            peering_routes: BTreeSet::new(),
+            peering_sources: BTreeSet::new(),
             masquerade: BTreeSet::new(),
             forward: false,
         },
@@ -402,6 +416,8 @@ fn host_install_version_tracks_the_route_restored_after_endpoint_removal() {
         Pinned {
             addresses: before.addresses.clone(),
             routes: before.routes.clone(),
+            peering_routes: BTreeSet::new(),
+            peering_sources: BTreeSet::new(),
             masquerade: BTreeSet::new(),
             forward: false,
         },
@@ -577,6 +593,8 @@ fn desired_refuses_nat_without_forwarding() {
         version: 1,
         addresses: BTreeSet::new(),
         routes: BTreeSet::new(),
+        peering_routes: BTreeSet::new(),
+        peering_sources: BTreeSet::new(),
         masquerade: prefixes(&["10.30.0.0/24"]),
         forward: false,
     };
@@ -598,6 +616,8 @@ fn gateway_prefixes_are_routable_but_reserved_ones_are_not() {
         version: 1,
         addresses: BTreeSet::new(),
         routes: prefixes(&["10.30.0.0/24", "0.0.0.0/0", "fc00:30::/48"]),
+        peering_routes: BTreeSet::new(),
+        peering_sources: BTreeSet::new(),
         masquerade: BTreeSet::new(),
         forward: false,
     };
@@ -608,6 +628,8 @@ fn gateway_prefixes_are_routable_but_reserved_ones_are_not() {
             version: 1,
             addresses: BTreeSet::new(),
             routes: prefixes(&[reserved]),
+            peering_routes: BTreeSet::new(),
+            peering_sources: BTreeSet::new(),
             masquerade: BTreeSet::new(),
             forward: false,
         };
@@ -630,4 +652,48 @@ fn host_prefix_spelling_is_unchanged() {
         .unwrap();
         assert_eq!(prefix.to_string(), expected);
     }
+}
+
+#[test]
+fn desired_keeps_private_peering_routes_disjoint_from_local_and_main_routes() {
+    let mut covered = desired(1, &["10.20.0.1"], &["10.20.0.2"]);
+    covered.peering_routes = prefixes(&["10.20.0.0/16"]);
+    covered.peering_sources = prefixes(&["10.21.0.0/16"]);
+    assert!(matches!(
+        covered.validate(),
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "owned peering routes",
+            reason: "route covers a local address"
+        }))
+    ));
+
+    let mut overlap = desired(1, &[], &["10.20.0.0/24"]);
+    overlap.peering_routes = prefixes(&["10.20.0.0/16"]);
+    assert!(matches!(
+        overlap.validate(),
+        Err(Error::Decode(DecodeError::InvalidValue {
+            field: "owned peering routes",
+            reason: "route overlaps main route"
+        }))
+    ));
+
+    let mut default = desired(1, &[], &[]);
+    default.peering_routes = prefixes(&["0.0.0.0/0"]);
+    assert!(default.validate().is_err());
+
+    let mut valid = desired(1, &["10.20.0.1"], &["10.20.0.2"]);
+    valid.peering_routes = prefixes(&["10.99.0.0/16"]);
+    valid.peering_sources = prefixes(&["10.20.0.0/16"]);
+    assert!(valid.validate().is_ok());
+}
+
+#[test]
+fn owned_namespace_refuses_private_peering_routes() {
+    let mut routes = Routes::new(1, 1, "bee0").unwrap();
+    let mut view = desired(1, &["10.20.0.1"], &["10.20.0.2"]);
+    view.peering_sources = prefixes(&["10.20.0.0/16"]);
+    assert!(matches!(
+        routes.apply(&view),
+        Err(Error::Host(HostError::PolicyRoutingUnconfigured))
+    ));
 }
