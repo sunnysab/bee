@@ -2,40 +2,22 @@ use super::*;
 
 /// 同一治理视图内按服务端顺序合并的记录。未受管的本地查询可以没有治理视图。
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Listing<T = Value, V = Value> {
+pub struct Listing<T, V> {
     pub items: Vec<T>,
     pub view: V,
 }
 
 /// 服务端返回的一页记录，保留游标供调用方继续查询。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Page<T = Value, V = Value> {
+pub struct Page<T, V> {
     pub items: Vec<T>,
     pub view: V,
     pub next_cursor: Option<String>,
 }
 
-impl From<Listing<Value, Value>> for Value {
-    fn from(list: Listing<Value, Value>) -> Value {
-        Value::Object(
-            [
-                ("items".to_owned(), Value::Array(list.items)),
-                ("view".to_owned(), list.view),
-                ("next_cursor".to_owned(), Value::Null),
-            ]
-            .into_iter()
-            .collect(),
-        )
-    }
-}
-
 impl Client {
     /// 读取完整集合。视图变化时丢弃部分结果，由调用方决定是否重新查询。
-    pub fn list(&self, collection: Collection) -> Result<Listing, ClientError> {
-        self.list_pages(collection)
-    }
-
-    fn list_pages(&self, collection: Collection) -> Result<Listing, ClientError> {
+    fn list_pages(&self, collection: Collection) -> Result<Listing<Value, Value>, ClientError> {
         self.collect_pages(
             collection.method(),
             collection.max_items(),
@@ -50,7 +32,7 @@ impl Client {
         max_items: usize,
         allow_null_view: bool,
         mut params: impl FnMut(Option<&str>, usize) -> Value,
-    ) -> Result<Listing, ClientError> {
+    ) -> Result<Listing<Value, Value>, ClientError> {
         let mut items = Vec::new();
         let mut view = None;
         let mut cursor = None;
@@ -149,7 +131,7 @@ impl Client {
         Self::decode_listing(listing)
     }
 
-    fn decode_listing<T, V>(listing: Listing) -> Result<Listing<T, V>, ClientError>
+    fn decode_listing<T, V>(listing: Listing<Value, Value>) -> Result<Listing<T, V>, ClientError>
     where
         T: DeserializeOwned,
         V: DeserializeOwned,
