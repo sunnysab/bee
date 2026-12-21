@@ -299,7 +299,7 @@ def require_owned_namespace():
 
 
 def status(actor):
-    return actor.command({'op': 'status'}, 'status')
+    return actor.command('local.status', 'status')
 
 
 def observe(value):

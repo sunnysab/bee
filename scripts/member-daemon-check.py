@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 
+from control_protocol import decode, request
 from toml_config import dumps as config_toml
 
 
@@ -88,16 +89,21 @@ def inner(binary, lab_binary, outer_netns_fd):
                                        f'{Path(log.name).read_text()[:2048]}')
                 if control_socket.is_socket():
                     try:
-                        control('status', 'status')
+                        control('local.status', 'status')
                         return process
                     except (RuntimeError, ValueError):
                         pass
                 time.sleep(0.05)
             raise RuntimeError('MEMBER_START_TIMEOUT')
 
-        def control(op, event):
-            value = json.loads(checked([binary, 'tools', 'control', '--json', str(control_socket),
-                                        json.dumps({'op': op})]))
+        def control(method, event, params=None):
+            value = decode(
+                json.loads(
+                    checked([binary, 'tools', 'control', '--json', str(control_socket),
+                             json.dumps(request(method, params))])
+                ),
+                method,
+            )
             require(value.get('event') == event, f'UNEXPECTED_RESPONSE:{value}')
             return value
 
@@ -132,9 +138,10 @@ def inner(binary, lab_binary, outer_netns_fd):
             status = json.loads(checked([binary, 'member', 'status', '--socket',
                                          str(control_socket), '--json']))
             require(isinstance(status, dict), 'BAD_STATUS_RESPONSE')
-            operations = [('status', 'status'), ('statistics', 'statistics'),
-                          ('guest_status', 'guest_host_status'), ('config_status', 'config_status'),
-                          ('status', 'status'), ('statistics', 'statistics')]
+            operations = [('local.status', 'status'), ('local.statistics', 'statistics'),
+                          ('local.guest_status', 'guest_host_status'),
+                          ('local.config_status', 'config_status'),
+                          ('local.status', 'status'), ('local.statistics', 'statistics')]
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 replies = list(pool.map(lambda item: control(*item), operations))
             require([reply['event'] for reply in replies] == [item[1] for item in operations],
@@ -145,7 +152,7 @@ def inner(binary, lab_binary, outer_netns_fd):
                                        capture_output=True, text=True, timeout=15)
             require(duplicate.returncode != 0 and control_socket.is_socket(),
                     'DUPLICATE_START_NOT_REJECTED')
-            control('status', 'status')
+            control('local.status', 'status')
             cases['concurrent_start_rejected_without_disturbing_owner'] = True
             response = json.loads(checked([binary, 'member', 'stop', '--json', '--socket',
                                            str(control_socket)]))
@@ -160,8 +167,8 @@ def inner(binary, lab_binary, outer_netns_fd):
             process = start(closed_stdout=True)
             time.sleep(1)
             require(process.poll() is None, 'MEMBER_EXITED_ON_CLOSED_STDOUT')
-            control('status', 'status')
-            control('stop', 'stopped')
+            control('local.status', 'status')
+            control('local.stop', 'stopped')
             stopped(process)
             cases['closed_stdout_control_and_stop'] = True
             process = start()
@@ -171,9 +178,15 @@ def inner(binary, lab_binary, outer_netns_fd):
             spec.loader.exec_module(lab)
             service = public['service']
             body = lab.definition_body(service, list(reversed(public['members'])))
-            definition = json.loads(checked([binary, 'tools', 'control', '--json', str(control_socket),
-                json.dumps({'op': 'definition', 'body': body.hex(),
-                            'expires': int(time.time()) + 150})]))
+            definition = decode(
+                json.loads(
+                    checked([binary, 'tools', 'control', '--json', str(control_socket),
+                             json.dumps(request('local.definition',
+                                                {'body': body.hex(),
+                                                 'expires': int(time.time()) + 150}))])
+                ),
+                'local.definition',
+            )
             require(definition.get('event') == 'definition', f'BAD_DEFINITION:{definition}')
             service_state = state / 'service/service.state'
             require(body in service_state.read_bytes(), 'DEFINITION_NOT_DURABLE')
@@ -183,18 +196,28 @@ def inner(binary, lab_binary, outer_netns_fd):
                 mutation.settimeout(5)
                 stopping.settimeout(5)
                 mutation.connect(str(control_socket))
-                mutation.sendall((json.dumps({'op': 'instance', 'body': instance.hex()}) + '\n').encode())
+                mutation.sendall(
+                    (json.dumps(request('local.instance', {'body': instance.hex()})) + '\n').encode()
+                )
                 stopping.connect(str(control_socket))
-                stopping.sendall(b'{"op":"stop"}\n')
+                stopping.sendall(
+                    (json.dumps(request('local.stop')) + '\n').encode()
+                )
                 try:
                     with mutation.makefile('rb') as response:
                         line = response.readline(256 * 1024 + 1)
                 except (TimeoutError, ConnectionResetError, ConnectionAbortedError):
                     line = b''
                 require(len(line) <= 256 * 1024, 'CONCURRENT_RESPONSE_TOO_LARGE')
-                changed = json.loads(line) if line.endswith(b'\n') else {'event': 'result_unknown'}
+                changed = (
+                    decode(json.loads(line), 'local.instance')
+                    if line.endswith(b'\n')
+                    else {'event': 'result_unknown'}
+                )
                 with stopping.makefile('rb') as response:
-                    stop_result = json.loads(response.readline(256 * 1024 + 1))
+                    stop_result = decode(
+                        json.loads(response.readline(256 * 1024 + 1)), 'local.stop'
+                    )
                 require(stop_result.get('event') == 'stopped', 'CONCURRENT_STOP_NOT_COMPLETE')
                 persisted = instance in service_state.read_bytes()
                 if changed.get('event') == 'instance':
@@ -216,7 +239,7 @@ def inner(binary, lab_binary, outer_netns_fd):
                     'STALE_SOCKET_SILENTLY_REMOVED')
             control_socket.unlink()
             process = start()
-            control('stop', 'stopped')
+            control('local.stop', 'stopped')
             stopped(process)
             cases['sigkill_stale_socket_and_restart'] = True
             print(json.dumps({'status': 'PASS_OWNED_MEMBER_CONTROL', 'cases': cases}), flush=True)

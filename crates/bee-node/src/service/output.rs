@@ -1,6 +1,6 @@
 //! 有界事件交付；读者停止读不能阻塞 Mesh executor。
 //! 默认交付到 stdout；写入输出失败只丢弃该事件。
-use super::event::NodeEvent;
+use super::event::{NodeEvent, StoppedDetails};
 use bee_core::{Error, Result};
 use serde_json::{Value, json};
 use std::{
@@ -108,26 +108,29 @@ impl NodeEvent {
                 "tun": tun,
             }),
             NodeEvent::Stopped => json!({"event": "stopped"}),
-            NodeEvent::StoppedDetailed {
-                scheduler,
-                path_metrics_total,
-                path_metrics_report_limit,
-                path_metrics,
-                bridge,
-                egress,
-                multicast,
-                mesh,
-            } => json!({
-                "event": "stopped",
-                "scheduler": scheduler,
-                "path_metrics_total": path_metrics_total,
-                "path_metrics_report_limit": path_metrics_report_limit,
-                "path_metrics": path_metrics,
-                "bridge": bridge,
-                "egress": egress,
-                "multicast": multicast,
-                "mesh": mesh,
-            }),
+            NodeEvent::StoppedDetailed(details) => {
+                let StoppedDetails {
+                    scheduler,
+                    path_metrics_total,
+                    path_metrics_report_limit,
+                    path_metrics,
+                    bridge,
+                    egress,
+                    multicast,
+                    mesh,
+                } = details.as_ref();
+                json!({
+                    "event": "stopped",
+                    "scheduler": scheduler,
+                    "path_metrics_total": path_metrics_total,
+                    "path_metrics_report_limit": path_metrics_report_limit,
+                    "path_metrics": path_metrics,
+                    "bridge": bridge,
+                    "egress": egress,
+                    "multicast": multicast,
+                    "mesh": mesh,
+                })
+            }
             NodeEvent::MemberStartup { stage, unix_us } => {
                 json!({"event": "member_startup", "stage": stage, "unix_us": unix_us})
             }
@@ -438,7 +441,7 @@ pub(super) fn write_event(event: &PublishedEvent) -> std::io::Result<()> {
 }
 
 enum Event {
-    Published(PublishedEvent),
+    Published(Box<PublishedEvent>),
     Flush(oneshot::Sender<std::io::Result<()>>),
 }
 
@@ -505,7 +508,7 @@ pub(super) fn emit_best_effort(event: NodeEvent) {
 
 fn send(event: PublishedEvent) -> Result<()> {
     sender()
-        .try_send(Event::Published(event))
+        .try_send(Event::Published(Box::new(event)))
         .map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => {
                 Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputBackpressure)

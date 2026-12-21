@@ -279,7 +279,7 @@ LocalSystem 服务创建的成员命名管道允许本机已认证用户连接�
 
 ## 控制权限与结果
 
-成员控制 socket 的父目录须为运行用户所有的安全目录。实例运行目录 `/run/bee/<实例名>` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0666`；任意本机用户可连接并查询状态与统计。成员控制还包含 `stop` 等本地写操作，非服务 UID 的本地控制只允许 `status` 和 `statistics`（版本化公开读取见[管理 API](management-api.md)），`stop` 等仍需服务 UID（`bee`）或 root。以下假设 `SOCKET` 是配置的绝对路径：
+成员控制 socket 的父目录须为运行用户所有的安全目录。实例运行目录 `/run/bee/<实例名>` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0666`；任意本机用户可连接并查询状态与统计。本地控制使用 `bee-apiary-core` 的版本化 RPC 信封，非服务 UID 只允许 `local.status` 和 `local.statistics`；`local.stop` 等本地写操作及其他本地控制方法仍需服务 UID（`bee`）或 root。以下假设 `SOCKET` 是配置的绝对路径：
 
 ```bash
 bee member status --socket "$SOCKET"
@@ -289,7 +289,7 @@ bee member stats --socket "$SOCKET" --json
 bee member stop --socket "$SOCKET"
 ```
 
-`member show --json` 输出本地控制命令 `status` 返回的单行 JSON，包含调度路径、对端和路径指标。文本模式会按需另查单调时钟，以显示路径剩余寿命。管理 RPC 的节点身份和治理就绪状态请用 `member status --json` 查询。
+`member show --json` 输出本地控制方法 `local.status` 结果中的单行 JSON，包含调度路径、对端和路径指标。文本模式会按需另查单调时钟，以显示路径剩余寿命。管理 RPC 的节点身份和治理就绪状态请用 `member status --json` 查询。
 
 停止响应成功表示清理已完成。强制终止可能留下 socket，须确认实例已退出且路径属于该实例后再处理。管理 socket 的权限和请求语义见[管理 API](management-api.md)。
 

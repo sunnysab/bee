@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 from toml_config import dumps as config_toml
+from control_protocol import decode, request
 import queue
 import re
 import signal
@@ -458,11 +459,14 @@ class Actor:
                 return row
             require(time.monotonic() < end, 'CHILD_EVENT_DEADLINE')
 
-    def command(self, value, event, timeout=20):
+    def command(self, method, event, params=None, timeout=20):
         require(self.control is not None, 'MEMBER_CONTROL_SOCKET_REQUIRED')
-        reply = self.runner.run([*self.control, json.dumps(value)], self.name + '-control',
-                                timeout=timeout)
-        row = json.loads(reply)
+        reply = self.runner.run(
+            [*self.control, json.dumps(request(method, params))],
+            self.name + '-control',
+            timeout=timeout,
+        )
+        row = decode(json.loads(reply), method)
         require(row.get('event') == event, 'UNEXPECTED_MEMBER_COMMAND_EVENT')
         return row
 
@@ -616,7 +620,7 @@ def head_status(actor, head, require_address=True):
     end = time.monotonic() + actor.runner.budget()
     while True:
         require(time.monotonic() < end, 'MATERIALIZATION_DEADLINE')
-        row = actor.command({'op': 'config_status'}, 'config_status',
+        row = actor.command('local.config_status', 'config_status',
                             timeout=end - time.monotonic())
         if (row['head'] == head and row['acl_materialized']
                 and (not require_address or (row['business_materialized']
@@ -671,7 +675,7 @@ def member_startup(member, allow_unconfigured=False):
 
 
 def finish_member(runner, member, keeper, info):
-    member.command({'op': 'stop'}, 'stopped')
+    member.command('local.stop', 'stopped')
     require(member.exited() == 0, 'MEMBER_UNCLEAN_EXIT')
     links = json.loads(runner.run(
         ['nsenter', f'--net=/proc/{info["pid"]}/ns/net', '--', 'ip', '-j', 'link', 'show'],
@@ -691,8 +695,10 @@ def definition(actor, plan):
             + bytes.fromhex(plan['subject_node']) + struct.pack('>H', 8080))
     require(len(bytes.fromhex(service['id'])) == 16 and service['port'] == 8443,
             'FIXTURE_SERVICE_CONTRACT')
-    return actor.command({'op': 'definition', 'body': body.hex(),
-                          'expires': int(time.time()) + 600}, 'definition')['id']
+    return actor.command(
+        'local.definition', 'definition',
+        {'body': body.hex(), 'expires': int(time.time()) + 600},
+    )['id']
 
 
 def restored_definition(actor, plan, receipt):
@@ -700,8 +706,8 @@ def restored_definition(actor, plan, receipt):
     node = plan['subject_node']
     body = (bytes.fromhex(service) + os.urandom(16) + bytes.fromhex(receipt)
             + bytes.fromhex(node) + struct.pack('>HH', 8080, 1))
-    actor.command({'op': 'instance', 'body': body.hex()}, 'instance')
-    row = actor.command({'op': 'candidates', 'service': service}, 'candidates')
+    actor.command('local.instance', 'instance', {'body': body.hex()})
+    row = actor.command('local.candidates', 'candidates', {'service': service})
     require(any(item['definition'] == receipt and item['node'] == node
                 and item['port'] == 8080 for item in row['items']),
             'RESTORED_DEFINITION_CANDIDATE_MISSING')
@@ -950,8 +956,9 @@ def execute(args, socket_directory):
                      'public.json', 'recovery-plan.json'):
             protected(fixture / name)
         plan = read_private(fixture / 'recovery-plan.json')
-        require(len(plan['configure']) == 3 and plan['advance']['op'] == 'config_submit'
-                and all(row['op'] == 'config_submit' for row in plan['configure']),
+        require(len(plan['configure']) == 3
+                and plan['advance']['method'] == 'local.config_submit'
+                and all(row['method'] == 'local.config_submit' for row in plan['configure']),
                 'FIXTURE_SIGNED_COMMAND_CONTRACT')
         live = private / 'live'
         make_directory(live)
@@ -966,7 +973,7 @@ def execute(args, socket_directory):
                                             socket_directory, host_config)
         startup = member_startup(member, allow_unconfigured=True)
         for head, command in enumerate(plan['configure'], start=1):
-            member.command(command, 'config_queued')
+            member.command(command['method'], 'config_queued', command['params'])
             # A queued receipt is not a commit; dependent proposals need the prior durable view.
             head_status(member, head, require_address=False)
         heads['S0'] = head_status(member, 3)
@@ -983,7 +990,7 @@ def execute(args, socket_directory):
         member, keeper, info = start_member(runner, args.binary, private, plan, False, 'advance',
                                             socket_directory, host_config)
         member_startup(member)
-        member.command(plan['advance'], 'config_queued')
+        member.command(plan['advance']['method'], 'config_queued', plan['advance']['params'])
         heads['S1'] = head_status(member, 4)
         report['advanced_stop'] = finish_member(runner, member, keeper, info)
         original = manifest(live)

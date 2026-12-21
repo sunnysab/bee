@@ -6,6 +6,19 @@ use crate::status::WindowsTunStatus;
 use serde::Serialize;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 
+/// 停机统计快照；装箱以避免放大 [`NodeEvent`] 的每个值。
+#[derive(Clone, Debug, Serialize)]
+pub struct StoppedDetails {
+    pub scheduler: SchedulerStatus,
+    pub path_metrics_total: usize,
+    pub path_metrics_report_limit: usize,
+    pub path_metrics: Vec<PathMetricsRecord>,
+    pub bridge: crate::service::bridge::Stats,
+    pub egress: EgressStats,
+    pub multicast: Option<MulticastStatus>,
+    pub mesh: MeshStatus,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct GuestCapStatus {
     pub index: usize,
@@ -57,16 +70,7 @@ pub enum NodeEvent {
         tun: Option<WindowsTunStatus>,
     },
     Stopped,
-    StoppedDetailed {
-        scheduler: SchedulerStatus,
-        path_metrics_total: usize,
-        path_metrics_report_limit: usize,
-        path_metrics: Vec<PathMetricsRecord>,
-        bridge: crate::service::bridge::Stats,
-        egress: EgressStats,
-        multicast: Option<MulticastStatus>,
-        mesh: MeshStatus,
-    },
+    StoppedDetailed(Box<StoppedDetails>),
     MemberStartup {
         stage: &'static str,
         unix_us: u128,
@@ -76,7 +80,7 @@ pub enum NodeEvent {
         guest: String,
         public: String,
         network: String,
-        tun: &'static str,
+        tun: String,
         ordinary_member_node_created: bool,
         business_pid: u32,
         business_inode: u64,

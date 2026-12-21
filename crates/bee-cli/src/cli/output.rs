@@ -30,7 +30,7 @@ pub(super) fn events(json: bool) -> bee_core::Result<()> {
             bee_node::service::NodeEvent::Ready { .. }
             | bee_node::service::NodeEvent::WindowsReady { .. } => "成员已就绪",
             bee_node::service::NodeEvent::Stopped
-            | bee_node::service::NodeEvent::StoppedDetailed { .. } => "成员已停止",
+            | bee_node::service::NodeEvent::StoppedDetailed(_) => "成员已停止",
             bee_node::service::NodeEvent::GuestReady { .. } => "访客已就绪",
             bee_node::service::NodeEvent::GuestStopped { .. } => "访客已停止",
             bee_node::service::NodeEvent::MemberStartup { .. } => "成员启动",

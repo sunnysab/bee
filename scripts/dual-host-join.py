@@ -26,6 +26,7 @@ import time
 import tomllib
 from pathlib import Path
 from queue import Empty
+from control_protocol import decode, request
 from toml_config import dumps as config_toml
 
 DEADLINE = 600
@@ -162,18 +163,21 @@ class Plane:
         self.configs[index] = config
         return actor, ready
 
-    def control(self, index, command, event=None):
+    def control(self, index, method, event=None, params=None):
         socket_path = self.configs[index]['control_socket']
-        result = run([str(BINARY), 'tools', 'control', '--json', socket_path, json.dumps(command)])
+        result = run(
+            [str(BINARY), 'tools', 'control', '--json', socket_path,
+             json.dumps(request(method, params))]
+        )
         require(result.returncode in (0, 3),
                 f'CONTROL_EXIT:{result.returncode}:{result.stderr[:400]}')
-        value = json.loads(result.stdout)
+        value = decode(json.loads(result.stdout), method)
         if event:
             require(value.get('event') == event, f'CONTROL_EVENT:{value}')
         return value
 
     def active_paths(self, index):
-        status = self.control(index, {'op': 'status'}, 'status')
+        status = self.control(index, 'local.status', 'status')
         paths = [row['active_paths'] for row in status['diagnostics']['reachable']]
         live = [len(row['live_endpoints']) for row in status['diagnostics']['neighbors']]
         return {'active_paths': paths, 'live_endpoints': live,
@@ -272,7 +276,7 @@ with socket.socket(family, socket.SOCK_DGRAM) as client:
         return rows
 
     def stop_clean(self, index):
-        self.control(index, {'op': 'stop'}, 'stopped')
+        self.control(index, 'local.stop', 'stopped')
         require(self.daemons[index].process.wait(timeout=15) == 0, 'NONZERO_GRACEFUL_EXIT')
         require(not Path(self.configs[index]['control_socket']).exists(), 'SOCKET_NOT_REMOVED')
         links = json.loads(checked(ns_command(self.slots[index], 'ip', '-j', 'link', 'show')))
@@ -421,7 +425,7 @@ def reserve_onboarding_ipv6(plane, governance):
     authority_file, pool, devices = governance
     assigned = [f'fd42:6::{index + 1}' for index in range(2)]
     for device, address in zip(devices, assigned):
-        BASE.wait_until(lambda: plane.control(0, {'op': 'config_status'},
+        BASE.wait_until(lambda: plane.control(0, 'local.config_status',
                                                'config_status')['acl_materialized'],
                         'onboarding governance materialized', timeout=20)
         result = run([str(BINARY), 'admin', '--json', 'ipam', 'reserve', '--socket',
@@ -429,7 +433,7 @@ def reserve_onboarding_ipv6(plane, governance):
                       '--signer', str(authority_file), '--claim', secrets.token_hex(32),
                       '--pool', pool, '--node-id', device['node'], '--address', address])
         if result.returncode:
-            state = plane.control(0, {'op': 'config_status'}, 'config_status')
+            state = plane.control(0, 'local.config_status', 'config_status')
             stderr = Path(plane.daemons[0].stderr.name).read_text()
             raise RuntimeError(f'ONBOARD_IPV6_RESERVE:{address}:{result.stderr.strip()}:'
                                f'{state}:MEMBER_STDERR:{stderr}')

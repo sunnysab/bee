@@ -177,7 +177,10 @@ fn generate(path: &Path) -> Result<()> {
                 },
                 action,
             )?;
-            Ok(json!({"op": "config_submit", "body": hex(&op.encode()?)}))
+            Ok(json!({
+                "method": "local.config_submit",
+                "params": {"body": hex(&op.encode()?)},
+            }))
         })
         .collect::<Result<Vec<_>>>()?;
     let plan = json!({
@@ -278,8 +281,8 @@ fn assert_fixture(path: &Path, uid: u32) -> Result<()> {
         .enumerate()
     {
         assert_eq!(command.as_object().unwrap().len(), 2);
-        assert_eq!(command["op"], "config_submit");
-        let bytes = unhex(command["body"].as_str().unwrap())?;
+        assert_eq!(command["method"], "local.config_submit");
+        let bytes = unhex(command["params"]["body"].as_str().unwrap())?;
         let op = Op::decode(&bytes)?;
         op.verify(network, 1, now)?;
         assert_eq!(op.encode()?, bytes);

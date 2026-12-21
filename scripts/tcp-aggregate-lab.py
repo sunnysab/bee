@@ -344,7 +344,7 @@ def backend(base, address, port, label, io_timeout=90):
 
 
 def status(actor):
-    return actor.command({'op': 'status'}, 'status')
+    return actor.command('local.status', 'status')
 
 
 def observe_status(value):

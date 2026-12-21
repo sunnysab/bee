@@ -105,9 +105,7 @@ impl Server {
         }
         self.receiver.close();
         while let Ok(Some(request)) = self.receiver.try_recv() {
-            let _ = request
-                .reply
-                .send(json!({"event":"command_error","reason":"CONTROL_STOPPING"}));
+            let _ = request.reply.send(super::stopping_response(&request.bytes));
         }
     }
 

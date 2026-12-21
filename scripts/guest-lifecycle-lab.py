@@ -149,8 +149,11 @@ def scenario(ctx):
         return actor
 
     def publish(body, op='policy', expires=None):
-        return running[0].command({'op': op, 'body': body.hex(),
-                                   'expires': int(time.time()) + 120 if expires is None else expires}, op)['id']
+        return running[0].command(
+            'local.' + op, op,
+            {'body': body.hex(),
+             'expires': int(time.time()) + 120 if expires is None else expires},
+        )['id']
 
     def status(name):
         row = guests[name]['actor'].command({'op': 'status'}, 'guest_status')
@@ -159,7 +162,7 @@ def scenario(ctx):
         return row
 
     def host():
-        row = running[1].command({'op': 'guest_status'}, 'guest_host_status')
+        row = running[1].command('local.guest_status', 'guest_host_status')
         report['latest_host_status'] = row
         return row
 
@@ -235,7 +238,7 @@ def scenario(ctx):
         return rows
 
     def ordinary():
-        rows = [a.command({'op': 'status'}, 'status') for a in running]
+        rows = [a.command('local.status', 'status') for a in running]
         require(all(row['members'] == 3 for row in rows), 'ORDINARY_MEMBERS_CHANGED')
         cases['ordinary_members_latest'] = rows
 
@@ -249,8 +252,10 @@ def scenario(ctx):
     for name in ('A', 'B'):
         key_path = work / (name + '.id')
         key = json.loads(base.checked([str(ctx['binary']), 'guest', 'key-create', '--json', public['network'], str(key_path)]))
-        resource = running[0].command({'op': 'guest_resource', 'guest': key['guest'],
-                                      'local_service': guest.LOCAL}, 'guest_resource')['id']
+        resource = running[0].command(
+            'local.guest_resource', 'guest_resource',
+            {'guest': key['guest'], 'local_service': guest.LOCAL},
+        )['id']
         guest.authorize_guest_resource(ctx, resource)
         bodies = [epoch_body, guest.policy(public['service']['id'], key['guest'], 2),
                   guest.policy(resource, member['node'], 3)]
@@ -314,7 +319,8 @@ def scenario(ctx):
     base.wait_until(lambda: host()['active_flows'] == 0, 'released quota flow drain')
     begun = time.monotonic()
     cases['06_revoke_B'] = running[2].command(
-        {'op': 'revoke', 'kind': 1, 'target': guests['B']['grant']}, 'revoked')
+        'local.revoke', 'revoked',
+        {'kind': 1, 'target': guests['B']['grant']})
     base.wait_until(lambda: not bindings('B'), 'B Grant bindings revoked', timeout=1)
     elapsed = time.monotonic() - begun
     require(elapsed <= 1, 'REVOCATION_ONE_SECOND_BOUND')
@@ -407,7 +413,8 @@ def scenario(ctx):
                              [reverse_raw[-32:].hex()])
     begun = time.monotonic()
     cases['09_reverse_deny'] = running[2].command(
-        {'op': 'policy', 'body': deny_body.hex(), 'expires': int(time.time()) + 120}, 'policy')
+        'local.policy', 'policy',
+        {'body': deny_body.hex(), 'expires': int(time.time()) + 120})
     closed(reverse_watch, '09_reverse_closed', begun)
     refusal = refused_current('A', 'GUEST_CAP_POLICY_NOT_CURRENT', [2])
     cases['09_current_policy_refusal'] = refusal
@@ -421,8 +428,10 @@ def scenario(ctx):
     b_reverse_watch = watch('B', 3, '10_B_reverse')
     epoch_revoke_body = guest.policy('00' * 16, '00' * 32, 0, 3, [epoch])
     begun = time.monotonic()
-    epoch_revoke = running[2].command({'op': 'policy', 'body': epoch_revoke_body.hex(),
-                                      'expires': int(time.time()) + 120}, 'policy')['id']
+    epoch_revoke = running[2].command(
+        'local.policy', 'policy',
+        {'body': epoch_revoke_body.hex(), 'expires': int(time.time()) + 120},
+    )['id']
     cases['10_epoch_revoke'] = epoch_revoke
     closed(forward_watch, '10_A_closed', begun)
     closed(b_reverse_watch, '10_B_closed', begun)
@@ -479,7 +488,8 @@ def scenario(ctx):
     b_identity_watch = watch('B', 3, '13_B_identity')
     begun = time.monotonic()
     cases['13_guest_identity_revoked'] = running[2].command(
-        {'op': 'revoke', 'kind': 2, 'target': guests['B']['key']['guest']}, 'revoked')
+        'local.revoke', 'revoked',
+        {'kind': 2, 'target': guests['B']['key']['guest']})
     closed(b_identity_watch, '13_B_identity_closed', begun)
     base.wait_until(lambda: not bindings('B'), 'Guest identity bindings removed', timeout=1)
     ready('A', [2])
@@ -498,7 +508,8 @@ def scenario(ctx):
             and guests['A']['current_body'][80:112].hex() == new_epoch, 'SERVICE_TEST_STALE_GRANT')
     begun = time.monotonic()
     cases['14_definition_withdrawn'] = running[0].command(
-        {'op': 'withdraw', 'kind': 6, 'target': definition}, 'withdrawn')
+        'local.withdraw', 'withdrawn',
+        {'kind': 6, 'target': definition})
     closed(service_watch, '14_service_closed', begun)
     cases['14_current_service_refusal'] = refused_current('A', 'GUEST_SERVICE_NOT_PUBLISHED')
     require(time.time() < guests['A']['expires'], 'SERVICE_CLOSE_CONFUSED_WITH_TTL')

@@ -6,7 +6,9 @@ use bee_apiary_core::{
     rpc::{Id, Response},
 };
 use bee_core::UncertainOperation::Control;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 #[cfg(unix)]
 use std::{
     ffi::CString,
@@ -111,6 +113,21 @@ pub(super) fn result(id: impl Into<RpcId>, result: Value) -> Value {
 /// 构造共享 RPC 信封的错误响应。
 pub(super) fn error(id: impl Into<RpcId>, code: &'static str, message: &'static str) -> Value {
     error_with_reason(id, code, code, message)
+}
+
+/// 停止期间拒绝已排队但未执行的请求，并回显原请求 id。
+fn stopping_response(bytes: &[u8]) -> Value {
+    let id = serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|value| value.get("id").cloned())
+        .map(RpcId::from)
+        .unwrap_or_default();
+    error_with_reason(
+        id,
+        "MANAGEMENT_UNAVAILABLE",
+        "CONTROL_STOPPING",
+        "The member is stopping",
+    )
 }
 
 /// 构造带具体业务 reason 的共享 RPC 错误响应。
@@ -466,9 +483,7 @@ impl Server {
         }
         self.receiver.close();
         while let Ok(Some(request)) = self.receiver.try_recv() {
-            let _ = request.reply.send(json!({
-                "event": "command_error", "reason": "CONTROL_STOPPING"
-            }));
+            let _ = request.reply.send(stopping_response(&request.bytes));
         }
     }
 
@@ -1134,16 +1149,22 @@ mod tests {
                 let path = directory.0.join("control.sock");
                 let mut server = Server::bind(&path).unwrap();
                 let client_path = path.clone();
-                let waiting =
-                    tokio::spawn(async move { client(&client_path, r#"{"op":"mutation"}"#).await });
+                let waiting = tokio::spawn(async move {
+                    client(
+                        &client_path,
+                        r#"{"v":1,"id":"stop-test","method":"local.definition","params":{}}"#,
+                    )
+                    .await
+                });
                 while server.receiver.is_empty() {
                     tokio::task::yield_now().await;
                 }
                 server.stop_accepting();
-                assert_eq!(
-                    waiting.await.unwrap().unwrap(),
-                    json!({"event":"command_error","reason":"CONTROL_STOPPING"})
-                );
+                let response = waiting.await.unwrap().unwrap();
+                assert_eq!(response["v"], 1);
+                assert_eq!(response["id"], "stop-test");
+                assert_eq!(response["error"]["code"], "MANAGEMENT_UNAVAILABLE");
+                assert_eq!(response["error"]["reason"], "CONTROL_STOPPING");
                 assert!(server.receiver.try_recv().is_err());
                 server.close().await.unwrap();
             })

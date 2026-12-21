@@ -10,15 +10,6 @@ use serde_json::json;
 pub(super) async fn reply(stop_reply: StopReply, result: &Result<()>) -> Result<()> {
     if let Some(pending) = stop_reply {
         let (reply, value) = match pending {
-            PendingStop::Legacy(reply) => {
-                let value = match result {
-                    Ok(()) => json!({"event": "stopped"}),
-                    Err(error) => {
-                        json!({"event": "command_error", "reason": error.to_string()})
-                    }
-                };
-                (reply, value)
-            }
             PendingStop::Local { reply, id } => {
                 let id_value = json!(id.as_str());
                 let value = match result {

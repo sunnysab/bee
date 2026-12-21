@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from control_protocol import decode, request
 from toml_config import dumps as config_toml
 import queue
 import select
@@ -286,13 +287,14 @@ def inner(binary, lab_binary, deadline, outer_netns_fd):
     with tempfile.TemporaryDirectory(prefix='bee-relay-') as temporary:
         work = Path(temporary)
 
-        def control(index, command, event=None):
+        def control(index, method, event=None, params=None):
             result = subprocess.run(
-                [binary, 'tools', 'control', '--json', configs[index]['control_socket'], json.dumps(command)],
+                [binary, 'tools', 'control', '--json', configs[index]['control_socket'],
+                 json.dumps(request(method, params))],
                 capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
             require(result.returncode in (0, 3),
                     f'RELAY_FALLBACK:CONTROL_EXIT:{result.returncode}:{result.stderr[:400]}')
-            value = json.loads(result.stdout)
+            value = decode(json.loads(result.stdout), method)
             refused = value.get('event') == 'command_error'
             require(result.returncode == (3 if refused else 0),
                     f'RELAY_FALLBACK:CONTROL_EXIT_CODE_MISMATCH:{result.returncode}:{value}')
@@ -302,7 +304,7 @@ def inner(binary, lab_binary, deadline, outer_netns_fd):
             return value
 
         def status(index):
-            return control(index, {'op': 'status'}, 'status')
+            return control(index, 'local.status', 'status')
 
         def name_of(node_id):
             for index, member in enumerate(members):
@@ -349,7 +351,7 @@ def inner(binary, lab_binary, deadline, outer_netns_fd):
         forwarding = {'value': None}
 
         def home_relay_forwarded():
-            document = control(HOME, {'op': 'statistics'}, 'statistics')
+            document = control(HOME, 'local.statistics', 'statistics')
             value = counter_by_name(document, RELAY_COUNTER)
             require(isinstance(value, int) and not isinstance(value, bool),
                     'RELAY_FALLBACK:RELAY_COUNTER_MISSING')
@@ -513,7 +515,7 @@ def inner(binary, lab_binary, deadline, outer_netns_fd):
             require_flows(phase, flows, 'b', 'home' if expected == 'relay' else 'b')
 
         def stop_daemon(index):
-            control(index, {'op': 'stop'}, 'stopped')
+            control(index, 'local.stop', 'stopped')
             require(daemons[index].process.wait(timeout=15) == 0,
                     f'RELAY_FALLBACK:DAEMON_EXIT:{index}')
             require(not Path(configs[index]['control_socket']).exists(),
@@ -531,7 +533,7 @@ def inner(binary, lab_binary, deadline, outer_netns_fd):
                 if actor is None or actor.process.poll() is not None:
                     continue
                 try:
-                    control(index, {'op': 'stop'}, 'stopped')
+                    control(index, 'local.stop', 'stopped')
                     require(actor.process.wait(timeout=15) == 0,
                             f'RELAY_FALLBACK:DAEMON_EXIT:{index}')
                 except Exception as error:  # 只为记录，不掩盖主结果

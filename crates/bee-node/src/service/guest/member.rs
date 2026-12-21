@@ -2,17 +2,17 @@
 use super::super::{runtime::hex, tcp};
 use super::{budget::Ledger, host::Host, mapping};
 use crate::Node;
+use crate::member_control::{LocalGuestBinding, LocalGuestStatus};
 use bee_core::Result;
 use bee_platform::host::guest::{Device, Network};
 use bee_platform::host::policy::Config;
 use bee_platform::tun::{MTU, Tun, create_exclusive_with_mtu};
-use serde::Serialize;
 use std::{
     collections::{
         BTreeMap, BTreeSet,
         btree_map::{Entry, OccupiedEntry},
     },
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 type Key = ([u8; 32], usize, bool);
@@ -38,35 +38,6 @@ pub(in crate::service) struct Member {
     next: u64,
     networks: BTreeMap<Owned, Network>,
 }
-/// 成员侧 Guest 转发状态；旧协议与展示层只在边界编码字段。
-#[derive(Serialize)]
-pub(in crate::service) struct GuestHostStatus {
-    enabled: bool,
-    listen: Option<SocketAddr>,
-    clients: usize,
-    active_flows: usize,
-    backpressure_drops: u64,
-    rejected: u64,
-    last_error: Option<String>,
-    tun: &'static str,
-    bindings: Vec<GuestHostBindingStatus>,
-}
-
-#[derive(Serialize)]
-struct GuestHostBindingStatus {
-    grant: String,
-    index: usize,
-    guest: String,
-    direction: u8,
-    port: u16,
-    guest4: Ipv4Addr,
-    member4: Ipv4Addr,
-    guest6: Ipv6Addr,
-    member6: Ipv6Addr,
-    proxies: usize,
-    healthy_backends: usize,
-}
-
 impl Member {
     pub fn open(node: &Node, bind: SocketAddr, budget: Ledger, policy: Config) -> Result<Self> {
         #[cfg(target_os = "linux")]
@@ -242,10 +213,10 @@ impl Member {
         drop(retired);
         Ok(())
     }
-    pub(in crate::service) fn status(&self) -> GuestHostStatus {
+    pub(in crate::service) fn status(&self) -> LocalGuestStatus {
         let diagnostics = self.host.diagnostics();
         let last_error = diagnostics.2.map(str::to_owned);
-        GuestHostStatus {
+        LocalGuestStatus::Enabled {
             enabled: true,
             listen: self.host.address().ok(),
             clients: diagnostics.0,
@@ -253,12 +224,12 @@ impl Member {
             backpressure_drops: self.host.backpressure_drops(),
             rejected: diagnostics.1,
             last_error,
-            tun: "bee-guest0",
+            tun: self.tun.name().to_owned(),
             bindings: self
                 .host
                 .bindings()
                 .into_iter()
-                .map(|binding| GuestHostBindingStatus {
+                .map(|binding| LocalGuestBinding {
                     grant: hex(&binding.grant),
                     index: binding.index,
                     guest: hex(&binding.guest),

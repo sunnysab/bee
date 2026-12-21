@@ -2,6 +2,7 @@
 use super::host::{self, Host};
 use super::{NodeEvent, PublishedEvent};
 use crate::{Limits, Node, enrollment, local_control as control};
+use bee_apiary_core::rpc::Id;
 use bee_core::{
     DecodeError, Error, Result, RpcFailure,
     membership::{TICKET_LEN, Ticket},
@@ -14,13 +15,14 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::oneshot;
 
-use crate::management_rpc::{Hex, Identifier, decode, hex};
+use crate::management_rpc::{Hex, Identifier, hex};
 
 const BAD_CONFIG: Error = Error::Decode(DecodeError::InvalidValue {
     field: "member configuration",
@@ -299,7 +301,7 @@ fn emit(event: NodeEvent) -> Result<()> {
 pub use super::run::{Mode, RunOptions};
 
 pub(super) struct ServiceControl {
-    pub stop: tokio::sync::oneshot::Receiver<()>,
+    pub stop: oneshot::Receiver<()>,
     pub ready: Box<dyn FnOnce()>,
 }
 
@@ -335,7 +337,7 @@ pub(super) fn run_service(config_path: &Path, service: ServiceControl) -> Result
         .block_on(serve(config_path, Mode::Host, Some(service)))
 }
 
-async fn wait_signal(receiver: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+async fn wait_signal(receiver: &mut Option<oneshot::Receiver<()>>) {
     match receiver {
         Some(receiver) => {
             let _ = receiver.await;
@@ -352,7 +354,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     let mut console_stop = if service_stop.is_none() {
         let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
         let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (sender, receiver) = oneshot::channel();
         tokio::spawn(async move {
             tokio::select! {
                 _ = ctrl_c.recv() => {}
@@ -549,10 +551,9 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
 
     let start = Instant::now();
     enum WindowsStop {
-        Legacy(tokio::sync::oneshot::Sender<Value>),
         Local {
-            reply: tokio::sync::oneshot::Sender<Value>,
-            id: bee_apiary_core::rpc::Id,
+            reply: oneshot::Sender<Value>,
+            id: Id,
         },
     }
     let mut stop_reply: Option<WindowsStop> = None;
@@ -647,11 +648,18 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                                     });
                                     let _ = request.reply.send(response);
                                 }
+                                _ => {
+                                    let error = Error::Rpc(RpcFailure::Unsupported);
+                                    let _ = request.reply.send(super::local_protocol::failure(
+                                        json!(local.id.as_str()),
+                                        &error,
+                                    ));
+                                }
                             },
                         }
                         continue;
                     }
-                    match command(
+                    let response = command(
                         &mut node,
                         &request,
                         wall,
@@ -659,10 +667,8 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                         mode,
                         host.as_ref(),
                         statistics.mode(),
-                    ) {
-                        Some(response) => { let _ = request.reply.send(response); }
-                        None => { stop_reply = Some(WindowsStop::Legacy(request.reply)); break; }
-                    }
+                    );
+                    let _ = request.reply.send(response);
                 }
                 ready = async {
                     match host.as_ref() {
@@ -734,13 +740,6 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     drop(node);
     if let Some(pending) = stop_reply {
         match pending {
-            WindowsStop::Legacy(reply) => {
-                let value = match &result {
-                    Ok(()) => json!({"event":"stopped"}),
-                    Err(error) => json!({"event":"command_error","reason":error.to_string()}),
-                };
-                let _ = reply.send(value);
-            }
             WindowsStop::Local { reply, id } => {
                 let id_value = json!(id.as_str());
                 let value = match &result {
@@ -817,79 +816,19 @@ fn command(
     mode: Mode,
     host: Option<&Host>,
     statistics_mode: &'static str,
-) -> Option<Value> {
-    let invalid = || json!({"event":"command_error","reason":"BAD_SERVICE_CONFIG_OR_COMMAND"});
+) -> Value {
     let Ok(value) = serde_json::from_slice::<Value>(&request.bytes) else {
-        return Some(invalid());
+        return control::error(Value::Null, "INVALID_ARGUMENT", "Invalid request");
     };
-    if value == json!({"op":"statistics"}) {
-        let value =
-            crate::member_status::MemberStatistics::capture(node, wall, now, statistics_mode);
-        let mut response = match serde_json::to_value(value) {
-            Ok(response) => response,
-            Err(_) => return Some(invalid()),
-        };
-        response["event"] = json!("statistics");
-        return Some(response);
-    }
-    if value == json!({"op":"stop"}) && request.admin.is_none() {
-        if request.trusted {
-            return None;
-        }
-        return Some(json!({"event":"command_error","reason":"UNSUPPORTED"}));
-    }
-    if request.admin.is_none()
-        && matches!(
-            value.get("op").and_then(Value::as_str),
-            Some("bench_start" | "bench_status")
-        )
-    {
-        if !request.trusted {
-            return Some(json!({"event":"command_error","reason":"UNSUPPORTED"}));
-        }
-        let response = serde_json::from_value::<BenchCommand>(value)
-            .map_err(|_| BAD_CONFIG)
-            .and_then(|command| match command {
-                BenchCommand::Start { target, channel } => {
-                    let peer = match target.parse::<IpAddr>() {
-                        Ok(address) => node.bench_resolve(address, now)?,
-                        Err(_) => decode::<32>(&target)?,
-                    };
-                    node.bench_start(
-                        peer,
-                        channel.as_deref().map(crate::bench::channel).transpose()?,
-                        now,
-                    )
-                    .map(crate::service::legacy_control::bench_started)
-                }
-                BenchCommand::Status { run_id } => node
-                    .bench_status(u32::from_be_bytes(decode::<4>(&run_id)?))
-                    .and_then(crate::service::legacy_control::bench_status),
-            });
-        return Some(
-            response.unwrap_or_else(
-                |error| json!({"event":"command_error","reason":error.to_string()}),
-            ),
-        );
-    }
     let mut status = || -> Result<Value> {
         serde_json::to_value(status_view(node, wall, now, mode, host)?)
             .map_err(|_| Error::Rpc(RpcFailure::Internal))
     };
-    if value == json!({"op":"status"}) {
-        return Some(match status() {
-            Ok(mut status) => {
-                status["event"] = json!("status");
-                status
-            }
-            Err(error) => json!({"event":"command_error","reason":error.to_string()}),
-        });
-    }
     let Some(id) = value.get("id").filter(|v| {
         v.as_str()
             .is_some_and(|id| !id.is_empty() && id.len() <= 128)
     }) else {
-        return Some(invalid());
+        return control::error(Value::Null, "INVALID_ARGUMENT", "Invalid request");
     };
     let reply = |result: Result<Value>| match result {
         Ok(result) => control::result(id.clone(), result),
@@ -897,49 +836,35 @@ fn command(
             control::error_with_reason(id.clone(), "INTERNAL", "INTERNAL", &error.to_string())
         }
     };
-    Some(
-        if value == json!({"v":1,"id":id,"method":"node.status","params":{}}) {
-            reply(status())
-        } else if value == json!({"v":1,"id":id,"method":"observability.statistics","params":{}}) {
-            reply(
-                crate::management_rpc::observability_statistics(
-                    statistics_mode,
-                    node.statistics_registry().snapshot(wall, now),
-                )
-                .and_then(|response| {
-                    serde_json::to_value(response)
-                        .map_err(|_| Error::Rpc(bee_core::RpcFailure::Internal))
-                }),
+    if value == json!({"v":1,"id":id,"method":"node.status","params":{}}) {
+        reply(status())
+    } else if value == json!({"v":1,"id":id,"method":"observability.statistics","params":{}}) {
+        reply(
+            crate::management_rpc::observability_statistics(
+                statistics_mode,
+                node.statistics_registry().snapshot(wall, now),
             )
-        } else if value["v"] == 1
-            && matches!(
-                value["method"].as_str(),
-                Some("events.subscribe" | "management.wait_commit")
-            )
-        {
-            control::error(
-                id.clone(),
-                "UNSUPPORTED",
-                "Streaming and commit waits are unavailable on Windows",
-            )
-        } else {
-            control::error(
-                id.clone(),
-                "INVALID_ARGUMENT",
-                "Unsupported member control request",
-            )
-        },
-    )
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "op", deny_unknown_fields)]
-enum BenchCommand {
-    #[serde(rename = "bench_start")]
-    Start {
-        target: String,
-        channel: Option<String>,
-    },
-    #[serde(rename = "bench_status")]
-    Status { run_id: String },
+            .and_then(|response| {
+                serde_json::to_value(response)
+                    .map_err(|_| Error::Rpc(bee_core::RpcFailure::Internal))
+            }),
+        )
+    } else if value["v"] == 1
+        && matches!(
+            value["method"].as_str(),
+            Some("events.subscribe" | "management.wait_commit")
+        )
+    {
+        control::error(
+            id.clone(),
+            "UNSUPPORTED",
+            "Streaming and commit waits are unavailable on Windows",
+        )
+    } else {
+        control::error(
+            id.clone(),
+            "INVALID_ARGUMENT",
+            "Unsupported member control request",
+        )
+    }
 }

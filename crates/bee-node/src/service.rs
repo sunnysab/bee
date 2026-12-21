@@ -7,13 +7,12 @@ mod connectivity;
 use crate::local_control as control;
 pub mod dns;
 mod event;
-pub use event::NodeEvent;
+pub use event::{NodeEvent, StoppedDetails};
 pub mod exposure;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;
 mod guest;
 mod host_guard;
-mod legacy_control;
 mod local_protocol;
 mod mgmt_api;
 mod reload;

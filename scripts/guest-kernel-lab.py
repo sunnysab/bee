@@ -150,7 +150,7 @@ def wait_governance(ctx, op):
     head = base.wait_until(committed, f'Guest fixture governance commit {op}')
 
     def materialized():
-        states = [actor.command({'op': 'config_status'}, 'config_status') for actor in running]
+        states = [actor.command('local.config_status', 'config_status') for actor in running]
         return all(row['head_id'] == head and row['acl_materialized'] for row in states)
 
     base.wait_until(materialized, f'Guest fixture governance materialized on all Members: {op}')
@@ -159,8 +159,8 @@ def wait_governance(ctx, op):
 def guest_bundle(actor, grant_id, index):
     def active():
         try:
-            return actor.command({'op': 'guest_bundle', 'grant': grant_id, 'index': index},
-                                 'guest_bundle')['bundle']
+            return actor.command('local.guest_bundle', 'guest_bundle',
+                                 {'grant': grant_id, 'index': index})['bundle']
         except RuntimeError as error:
             if str(error) not in ('MEMBER_COMMAND:MANAGEMENT_GUEST_ADDRESS_PENDING',
                                   'MEMBER_COMMAND:GUEST_MANAGEMENT_UNAVAILABLE'):
@@ -184,17 +184,19 @@ def scenario(ctx, faults=False):
         str(ctx['binary']), 'guest', 'key-create', '--json', public['network'], str(key_path)
     ]))
     guest = key['guest']
-    resource = running[0].command({
-        'op': 'guest_resource', 'guest': guest, 'local_service': LOCAL
-    }, 'guest_resource')['id']
+    resource = running[0].command(
+        'local.guest_resource', 'guest_resource',
+        {'guest': guest, 'local_service': LOCAL},
+    )['id']
     install_guest_pools(ctx)
     authorize_guest_resource(ctx, resource)
     member = public['members'][1]
 
     def publish(body):
-        return running[0].command({
-            'op': 'policy', 'body': body.hex(), 'expires': int(time.time()) + 150
-        }, 'policy')['id']
+        return running[0].command(
+            'local.policy', 'policy',
+            {'body': body.hex(), 'expires': int(time.time()) + 150},
+        )['id']
 
     epoch_body = policy('00' * 16, '00' * 32, 0)
     forward_body = policy(public['service']['id'], guest, 2)
@@ -205,9 +207,10 @@ def scenario(ctx, faults=False):
         capability(resource, member['node'], 8443, 3, reverse),
     ]
     body = grant(key['public'], guest, epoch, caps, budget=(64 if faults else 8) * 1024 * 1024)
-    grant_id = running[0].command({
-        'op': 'guest_grant', 'body': body.hex(), 'expires': int(time.time()) + 120
-    }, 'guest_grant')['id']
+    grant_id = running[0].command(
+        'local.guest_grant', 'guest_grant',
+        {'body': body.hex(), 'expires': int(time.time()) + 120},
+    )['id']
     state = work / 'state-1' / 'service' / 'service.state'
     base.wait_until(lambda: all(
         part in state.read_bytes() for part in (epoch_body, forward_body, reverse_body, body)
@@ -283,12 +286,12 @@ def scenario(ctx, faults=False):
 
     status = base.wait_until(active, 'both Guest kernel leaf directions')
     cases['active_guest'] = status
-    host = running[1].command({'op': 'guest_status'}, 'guest_host_status')
+    host = running[1].command('local.guest_status', 'guest_host_status')
     cases['active_member'] = host
     require(len(host['bindings']) == 2 and host['enabled'], 'HOST_NOT_AUTHENTICATED')
     host = base.wait_until(lambda: (
         row if any(b['direction'] == 2 and b['healthy_backends'] == 2 for b in row['bindings']) else None
-    ) if (row := running[1].command({'op': 'guest_status'}, 'guest_host_status')) else None,
+    ) if (row := running[1].command('local.guest_status', 'guest_host_status')) else None,
         'authorized Member leaf backend health')
     cases['healthy_member'] = host
     cases['live_carrier_sockets'] = base.checked(base.ns_command(
@@ -333,7 +336,7 @@ def scenario(ctx, faults=False):
                 and starts[0]['rcvbuf_paused'] <= 8192, 'BOUNDED_STALL_WINDOW_NOT_RESTORED')
         cases['explicit_backend_stall'] = {'started': starts[0], 'finished': finishes[0]}
         cases['guest_after_stress'] = actor.command({'op': 'status'}, 'guest_status')
-        cases['member_after_stress'] = running[1].command({'op': 'guest_status'}, 'guest_host_status')
+        cases['member_after_stress'] = running[1].command('local.guest_status', 'guest_host_status')
         cases['loss_final'] = fault_actor.command({'op': 'status'}, 'carrier_fault_status')
 
     for keeper, name in [(info, 'guest'), (keepers[1], 'member')]:
@@ -346,12 +349,13 @@ def scenario(ctx, faults=False):
             )))
     begun = time.monotonic()
     tightened = policy(public['service']['id'], guest, 2, 2, [forward])
-    cases['direction_revoke'] = running[2].command({
-        'op': 'policy', 'body': tightened.hex(), 'expires': int(time.time()) + 90
-    }, 'policy')
+    cases['direction_revoke'] = running[2].command(
+        'local.policy', 'policy',
+        {'body': tightened.hex(), 'expires': int(time.time()) + 90},
+    )
 
     def forward_gone():
-        row = running[1].command({'op': 'guest_status'}, 'guest_host_status')
+        row = running[1].command('local.guest_status', 'guest_host_status')
         return row if len(row['bindings']) == 1 and row['bindings'][0]['direction'] == 3 else None
 
     cases['independent_direction_remaining'] = base.wait_until(
@@ -365,13 +369,13 @@ def scenario(ctx, faults=False):
     }, 'guest_cap_stopped')
 
     def none_left():
-        row = running[1].command({'op': 'guest_status'}, 'guest_host_status')
+        row = running[1].command('local.guest_status', 'guest_host_status')
         return row if not row['bindings'] else None
 
     cases['all_guest_paths_closed'] = base.wait_until(
         none_left, 'explicit local Consent stop', timeout=1
     )
-    cases['ordinary_members_unchanged'] = running[1].command({'op': 'status'}, 'status')
+    cases['ordinary_members_unchanged'] = running[1].command('local.status', 'status')
     require(cases['ordinary_members_unchanged']['members'] == 3, 'GUEST_BECAME_MEMBER')
     try:
         actor.command({'op': 'policy', 'body': forward_body.hex(),

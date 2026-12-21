@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from control_protocol import decode, request
 from toml_config import dumps as config_toml
 
 MAX_LINE = 64 * 1024
@@ -531,11 +532,15 @@ class MemberActor(Actor):
                                     'host', str(config)), output, name,
                          stdin=subprocess.DEVNULL)
 
-    def command(self, command, event):
-        row = json.loads(checked([*self.control_argv, json.dumps(command)], allowed_exits=(0, 3)))
+    def command(self, method, event=None, params=None):
+        reply = json.loads(
+            checked([*self.control_argv, json.dumps(request(method, params))], allowed_exits=(0, 3))
+        )
+        row = decode(reply, method)
         if row['event'] == 'command_error':
             raise RuntimeError('MEMBER_COMMAND:' + row['reason'])
-        require(row['event'] == event, 'MEMBER_COMMAND_EVENT:' + row['event'])
+        if event is not None:
+            require(row['event'] == event, 'MEMBER_COMMAND_EVENT:' + row['event'])
         return row
 
 
@@ -796,8 +801,9 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
         sid = service['id']
         body = definition_body(service, members)
         definition = running[0].command(
-            {'op': 'definition', 'body': body.hex(), 'expires': int(time.time()) + 150},
+            'local.definition',
             'definition',
+            {'body': body.hex(), 'expires': int(time.time()) + 150},
         )['id']
         for index in (1, 2):
             state = work / f'state-{index}' / 'service' / 'service.state'
@@ -806,17 +812,17 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
                 'signed definition gossip',
             )
             running[index].command(
+                'local.instance',
+                'instance',
                 {
-                    'op': 'instance',
                     'body': instance_body(
                         service, members[index], index, definition
                     ).hex(),
                 },
-                'instance',
             )
 
         def two_candidates():
-            row = running[0].command({'op': 'candidates', 'service': sid}, 'candidates')
+            row = running[0].command('local.candidates', 'candidates', {'service': sid})
             return row if len(row['items']) == 2 else None
 
         candidates = wait_until(two_candidates, 'two signed instance candidates')
@@ -849,12 +855,12 @@ def execute(binary, output, ipv6=False, scenario=None, configure_member=None):
                 )
             )
             report['cases']['vip_listener'] = running[0].command(
-                {'op': 'proxy', 'service': sid, 'ipv6': ipv6}, 'proxy'
+                'local.proxy', 'proxy', {'service': sid, 'ipv6': ipv6}
             )
 
             def proxy_status():
                 return running[0].command(
-                    {'op': 'proxy_status', 'service': sid}, 'proxy_status'
+                    'local.proxy_status', 'proxy_status', {'service': sid}
                 )
 
             def spawn_case(name):

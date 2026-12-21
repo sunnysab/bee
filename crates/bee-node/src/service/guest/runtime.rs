@@ -997,6 +997,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
         start,
     };
     let mut tun = Tun::open_in_owned_namespace(pid, inode, "bee-guest0")?;
+    let tun_name = tun.name().to_owned();
     let mut caps = Vec::new();
     let mut waiting = Vec::new();
     let mut indices = BTreeSet::new();
@@ -1181,7 +1182,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
         guest: hex(&guest_id(network, &identity.public())),
         public: hex(&identity.public()),
         network: hex(&network),
-        tun: "bee-guest0",
+        tun: tun_name,
         ordinary_member_node_created: false,
         business_pid: pid,
         business_inode: inode,
@@ -1235,7 +1236,11 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         return Err(Error::Guest(bee_core::GuestError::CredentialNoAddresses));
                     }
                     let mapping = Mapping::new(&ctx)?;
-                    if occupied.iter().flatten().any(|other| collide(*other, mapping)) {
+                    if occupied
+                        .iter()
+                        .flatten()
+                        .any(|other| collide(*other, mapping))
+                    {
                         return Err(Error::Guest(bee_core::GuestError::MappingCollision));
                     }
                     entry.managed.floor.accept(update.reply, ctx.grant_id())?;
@@ -1245,9 +1250,20 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 })();
                 match staged {
                     Ok((proof, ctx, mapping)) => {
-                        let Waiting { dial, managed, backend } = waiting.swap_remove(at);
+                        let Waiting {
+                            dial,
+                            managed,
+                            backend,
+                        } = waiting.swap_remove(at);
                         occupied[proof.index] = Some(mapping);
-                        caps.push(Cap::staged(proof, ctx, mapping, dial, backend, Some(managed)));
+                        caps.push(Cap::staged(
+                            proof,
+                            ctx,
+                            mapping,
+                            dial,
+                            backend,
+                            Some(managed),
+                        ));
                     }
                     Err(error) => {
                         emit(NodeEvent::GuestCredentialRejected {
@@ -1259,8 +1275,20 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 }
             }
             for cap in &mut caps {
-                if let Err(error) = cap.managed_tick(&run, &mut env(&identity, &mut sender, &mut labels), &mut journal, (wall, now), &occupied).await {
-                    let fresh = cap.managed.as_ref().is_some_and(|managed| managed.freshness.active(wall, now));
+                if let Err(error) = cap
+                    .managed_tick(
+                        &run,
+                        &mut env(&identity, &mut sender, &mut labels),
+                        &mut journal,
+                        (wall, now),
+                        &occupied,
+                    )
+                    .await
+                {
+                    let fresh = cap
+                        .managed
+                        .as_ref()
+                        .is_some_and(|managed| managed.freshness.active(wall, now));
                     if !fresh || !cap.ready {
                         cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
                     }
@@ -1272,7 +1300,11 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 occupied[cap.proof.index] = Some(cap.mapping);
             }
             poll_caps(&mut caps, |cap| {
-                if cap.managed.as_ref().is_some_and(|managed| managed.floor.terminal()) {
+                if cap
+                    .managed
+                    .as_ref()
+                    .is_some_and(|managed| managed.floor.terminal())
+                {
                     if let Some((_, job)) = cap.connecting.take() {
                         retiring_jobs.push(job);
                     }
@@ -1320,13 +1352,16 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     }
                     let result = cap.retriable(now, |cap| {
                         cap.refresh(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
-                        cap.link.as_mut().expect("ready carrier has a link").send_ip(
-                            &mut env(&identity, &mut sender, &mut labels),
-                            &cap.ctx,
-                            &packet,
-                            wall,
-                            now,
-                        )?;
+                        cap.link
+                            .as_mut()
+                            .expect("ready carrier has a link")
+                            .send_ip(
+                                &mut env(&identity, &mut sender, &mut labels),
+                                &cap.ctx,
+                                &packet,
+                                wall,
+                                now,
+                            )?;
                         cap.drain(&mut env(&identity, &mut sender, &mut labels), wall, now)
                     });
                     if let Err(error) = result {
@@ -1347,7 +1382,11 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 next_proxy = now.saturating_add(100);
             }
             for _ in 0..16 {
-                let bytes = match queued_command.take().map(Ok).unwrap_or_else(|| input.try_recv()) {
+                let bytes = match queued_command
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| input.try_recv())
+                {
                     Ok(Some(bytes)) => bytes,
                     Ok(None) => {
                         stop = true;
@@ -1400,18 +1439,24 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     })?,
                 }
             }
-            if stop { break; }
+            if stop {
+                break;
+            }
             queued_command = wait(&mut input, true, Duration::from_millis(20), |cx| {
                 let mut readiness = crate::runtime::Readiness::default();
                 readiness.add(tun.poll_ready(cx));
                 for cap in &mut caps {
-                    if let Some(io) = &mut cap.io { readiness.add(io.poll_ready(cx)); }
+                    if let Some(io) = &mut cap.io {
+                        readiness.add(io.poll_ready(cx));
+                    }
                 }
                 readiness.finish()
-            }).await?;
+            })
+            .await?;
         }
         Ok(())
-    }.await;
+    }
+    .await;
     waiting.clear();
     let now = start.elapsed().as_millis() as u64;
     let mut cleanup_error = None;

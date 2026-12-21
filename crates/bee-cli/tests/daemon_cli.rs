@@ -80,28 +80,36 @@ impl Drop for FakeControl {
 fn control_exit_codes_separate_acceptance_rejection_and_unknown_results() {
     let control = FakeControl::new();
 
-    let server = control.serve(Some("{\"event\":\"status\"}\n"));
-    let accepted = run_control(control.socket(), r#"{"op":"status"}"#);
+    let status_request = r#"{"v":1,"id":"local.status","method":"local.status","params":{}}"#;
+    let status_success = "{\"v\":1,\"id\":\"local.status\",\"result\":{}}\n";
+    let server = control.serve(Some(status_success));
+    let accepted = run_control(control.socket(), status_request);
     assert_eq!(accepted.status.code(), Some(0), "{accepted:?}");
-    assert_eq!(accepted.stdout, b"{\"event\":\"status\"}\n");
+    let accepted_value: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    assert_eq!(accepted_value["v"], 1);
+    assert_eq!(accepted_value["id"], "local.status");
+    assert_eq!(accepted_value["result"], serde_json::json!({}));
     assert!(accepted.stderr.is_empty(), "{accepted:?}");
     // 协议行仍是调用方 JSON 加换行，未变。
-    assert_eq!(server.join().unwrap(), "{\"op\":\"status\"}\n");
+    assert_eq!(server.join().unwrap(), format!("{status_request}\n"));
 
-    let server = control.serve(Some(
-        "{\"event\":\"command_error\",\"reason\":\"MANAGEMENT_NOT_ENABLED\"}\n",
-    ));
-    let rejected = run_control(control.socket(), r#"{"op":"config_status"}"#);
+    let config_request =
+        r#"{"v":1,"id":"local.config_status","method":"local.config_status","params":{}}"#;
+    let config_error = "{\"v\":1,\"id\":\"local.config_status\",\"error\":{\"code\":\"INTERNAL\",\"reason\":\"MANAGEMENT_NOT_ENABLED\",\"message\":\"management disabled\",\"retryable\":false}}\n";
+    let server = control.serve(Some(config_error));
+    let rejected = run_control(control.socket(), config_request);
     assert_eq!(rejected.status.code(), Some(3), "{rejected:?}");
     // 拒绝也是 owner 交付的结果，仍在 stdout 上保持 JSON。
     let value: serde_json::Value = serde_json::from_slice(&rejected.stdout).unwrap();
-    assert_eq!(value["event"], "command_error");
-    assert_eq!(value["reason"], "MANAGEMENT_NOT_ENABLED");
+    assert_eq!(value["error"]["code"], "INTERNAL");
+    assert_eq!(value["error"]["reason"], "MANAGEMENT_NOT_ENABLED");
     assert!(rejected.stderr.is_empty(), "{rejected:?}");
     server.join().unwrap();
 
+    let instance_request =
+        r#"{"v":1,"id":"local.instance","method":"local.instance","params":{"body":""}}"#;
     let server = control.serve(None);
-    let unknown = run_control(control.socket(), r#"{"op":"instance"}"#);
+    let unknown = run_control(control.socket(), instance_request);
     assert_eq!(unknown.status.code(), Some(4), "{unknown:?}");
     assert!(unknown.stdout.is_empty(), "{unknown:?}");
     let stderr = String::from_utf8(unknown.stderr).unwrap();
@@ -110,13 +118,16 @@ fn control_exit_codes_separate_acceptance_rejection_and_unknown_results() {
         stderr.contains("control request outcome is unknown"),
         "{stderr}"
     );
-    assert_eq!(server.join().unwrap(), "{\"op\":\"instance\"}\n");
+    assert_eq!(server.join().unwrap(), format!("{instance_request}\n"));
 }
 
 #[test]
 fn local_control_failures_stay_at_exit_one() {
     let control = FakeControl::new();
-    let missing = run_control(control.socket(), r#"{"op":"status"}"#);
+    let missing = run_control(
+        control.socket(),
+        r#"{"v":1,"id":"local.status","method":"local.status","params":{}}"#,
+    );
     assert_eq!(missing.status.code(), Some(1), "{missing:?}");
     assert!(missing.stdout.is_empty(), "{missing:?}");
     let stderr = String::from_utf8(missing.stderr).unwrap();

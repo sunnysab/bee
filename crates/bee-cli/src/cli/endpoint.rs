@@ -101,7 +101,7 @@ pub(super) fn control(socket: &std::path::Path, command: &str, json: bool) -> Ex
     // 区分明确拒绝和结果未知，避免调用方重放可能已生效的命令。
     match bee_apiary_client::control(socket, command) {
         Ok(value) => {
-            let rejected = value["event"] == "command_error";
+            let rejected = value.get("error").is_some();
             match super::output::write(&value, json) {
                 Ok(()) => {
                     if rejected {

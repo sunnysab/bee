@@ -597,7 +597,13 @@ impl Member {
 
     /// Exit code 3 is an explicit refusal carried by the delivered JSON; 0 is acceptance. The
     /// client itself is bounded, so a hung daemon cannot hold the test open.
-    fn control_or(&self, command: Value) -> Value {
+    fn control_or(&self, method: &str, params: Value) -> Value {
+        let command = json!({
+            "v": 1,
+            "id": method,
+            "method": method,
+            "params": params,
+        });
         let child = match Command::new(env!("CARGO_BIN_EXE_bee"))
             .args(["tools", "control", "--json"])
             .arg(&self.socket)
@@ -612,7 +618,26 @@ impl Member {
         };
         match capture_output(child, COMMAND) {
             Ok(output) if matches!(output.status.code(), Some(0 | 3)) => {
-                serde_json::from_slice(&output.stdout).unwrap_or(json!({"unreadable": true}))
+                let reply: Value =
+                    serde_json::from_slice(&output.stdout).unwrap_or(json!({"unreadable": true}));
+                if let Some(error) = reply.get("error") {
+                    json!({
+                        "event": "command_error",
+                        "reason": error.get("reason").cloned().unwrap_or(json!("UNKNOWN")),
+                    })
+                } else {
+                    let mut result = reply.get("result").cloned().unwrap_or(Value::Null);
+                    if let Value::Object(fields) = &mut result {
+                        let event = match method {
+                            "local.status" => "status",
+                            "local.statistics" => "statistics",
+                            "local.stop" => "stopped",
+                            _ => method,
+                        };
+                        fields.insert("event".to_owned(), json!(event));
+                    }
+                    result
+                }
             }
             Ok(output) => json!({
                 "exit": output.status.code(),
@@ -625,8 +650,8 @@ impl Member {
         }
     }
 
-    fn control(&self, command: Value) -> Value {
-        let reply = self.control_or(command);
+    fn control(&self, method: &str, params: Value) -> Value {
+        let reply = self.control_or(method, params);
         assert!(
             reply.get("event").is_some(),
             "{}: control failed: {reply}; {}",
@@ -637,13 +662,13 @@ impl Member {
     }
 
     fn status(&self) -> Value {
-        let reply = self.control(json!({"op": "status"}));
+        let reply = self.control("local.status", json!({}));
         assert_eq!(reply["event"], "status", "{}: {reply}", self.role);
         reply
     }
 
     fn counters(&self) -> BTreeMap<String, u64> {
-        let reply = self.control(json!({"op": "statistics"}));
+        let reply = self.control("local.statistics", json!({}));
         assert_eq!(reply["event"], "statistics", "{}: {reply}", self.role);
         let names = reply["counter_names"].as_array().unwrap();
         let values = reply["snapshot"]["counters"].as_array().unwrap();
@@ -753,7 +778,7 @@ fn phase_diagnostics(cell: &Cell, phase: &Phase) -> String {
         rows.push(json!({
             "role": member.role,
             "exited": member.daemon.is_none(),
-            "status": member.control_or(json!({"op": "status"})),
+            "status": member.control_or("local.status", json!({})),
             "stderr_tail": member.stderr_tail(600),
         }));
     }
@@ -973,7 +998,7 @@ impl Cell {
         let member = self.member(role);
         let deadline = Instant::now() + budget;
         while Instant::now() < deadline {
-            if let Value::Object(reply) = member.control_or(json!({"op": "status"}))
+            if let Value::Object(reply) = member.control_or("local.status", json!({}))
                 && reply.get("event").and_then(Value::as_str) == Some("status")
                 && reply.get("members").and_then(Value::as_u64) == Some(2)
             {
@@ -983,7 +1008,7 @@ impl Cell {
         }
         panic!(
             "{role} never answered in {budget:?}: status={} stderr={}",
-            member.control_or(json!({"op": "status"})),
+            member.control_or("local.status", json!({})),
             member.stderr_text()
         );
     }

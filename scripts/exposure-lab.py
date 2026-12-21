@@ -64,9 +64,10 @@ def policy_body(service, effect, parents=()):
     )
 
 
-def expect_error(actor, command, code):
+def expect_error(actor, control, code):
+    method, params = control
     try:
-        actor.command(command, 'exposed')
+        actor.command(method, 'exposed', params)
     except RuntimeError as error:
         require(
             str(error).startswith('MEMBER_COMMAND:') and code in str(error),
@@ -362,16 +363,17 @@ def run(ctx):
         return spawn(mode).wait(event, timeout=8)
 
     def expose(exposure):
-        return {'op': 'expose', 'exposure': exposure}
+        return ('local.expose', {'exposure': exposure})
 
     def activate(exposure):
-        row = running[0].command(expose(exposure), 'exposed')
+        method, params = expose(exposure)
+        row = running[0].command(method, 'exposed', params)
         require(row['listen'] == f'{ADDRESS}:{PORT}', 'UNEXPECTED_EXPOSURE_LISTENER')
         return row
 
     def status(exposure):
         return running[0].command(
-            {'op': 'exposure_status', 'exposure': exposure}, 'exposure_status'
+            'local.exposure_status', 'exposure_status', {'exposure': exposure}
         )
 
     def drained(exposure):
@@ -384,8 +386,9 @@ def run(ctx):
     def publish_policy(actor, effect, parents=()):
         body = policy_body(service, effect, parents)
         row = actor.command(
-            {'op': 'policy', 'body': body.hex(), 'expires': int(time.time()) + 120},
+            'local.policy',
             'policy',
+            {'body': body.hex(), 'expires': int(time.time()) + 120},
         )
         return row['id'], body
 
@@ -399,12 +402,12 @@ def run(ctx):
         exposure = bytes([number]).hex() * 16
         body = lease_body(exposure, sid, head, address, public)
         receipt = running[0].command(
+            'local.exposure_lease',
+            'exposure_lease',
             {
-                'op': 'exposure_lease',
                 'body': body.hex(),
                 'expires': expires if expires is not None else int(time.time()) + 60,
             },
-            'exposure_lease',
         )
         cases[f'lease_{number}'] = {'exposure': exposure, 'receipt': receipt}
         return exposure
@@ -473,7 +476,9 @@ def run(ctx):
     held.wait('held', timeout=8)
     started = time.monotonic()
     cases['independent_revoke'] = running[1].command(
-        {'op': 'revoke', 'kind': 3, 'target': exposure + '00' * 16}, 'revoked'
+        'local.revoke',
+        'revoked',
+        {'kind': 3, 'target': exposure + '00' * 16},
     )
     shutdown_observed(exposure, held, started, 'revocation')
     cases['retired_id'] = expect_error(running[0], expose(exposure), 'EXPOSURE_RETIRED')
@@ -513,18 +518,20 @@ def run(ctx):
         'listener': result('refused', 'refused'),
     }
 
-    latest = running[0].command({'op': 'candidates', 'service': service}, 'candidates')
+    latest = running[0].command('local.candidates', 'candidates', {'service': service})
     require(len(latest['items']) == 2, 'EXPECTED_TWO_CURRENT_INSTANCES')
     definitions = {item['definition'] for item in latest['items']}
     require(len(definitions) == 1, 'REGISTRY_DEFINITION_MISMATCH')
     # Withdraw the shared definition to avoid racing the instance renewal ObjectIDs.
     cases['withdraw_definition'] = running[0].command(
-        {'op': 'withdraw', 'kind': 6, 'target': next(iter(definitions))}, 'withdrawn'
+        'local.withdraw',
+        'withdrawn',
+        {'kind': 6, 'target': next(iter(definitions))},
     )
     base.wait_until(
         lambda: (
             not running[0].command(
-                {'op': 'candidates', 'service': service}, 'candidates'
+                'local.candidates', 'candidates', {'service': service}
             )['items']
         ),
         'all signed backends withdrawn',
@@ -605,27 +612,27 @@ def run(ctx):
             ctx['public']['service'], [members[0], members[2]]
         )
         definition = running[0].command(
+            'local.definition',
+            'definition',
             {
-                'op': 'definition',
                 'body': new_body.hex(),
                 'expires': int(time.time()) + 60,
             },
-            'definition',
         )['id']
         gossip(new_body, 2)
         instance = running[2].command(
+            'local.instance',
+            'instance',
             {
-                'op': 'instance',
                 'body': base.instance_body(
                     ctx['public']['service'], members[2], 7, definition
                 ).hex(),
             },
-            'instance',
         )['id']
 
         def tls_candidate():
             row = running[0].command(
-                {'op': 'candidates', 'service': service}, 'candidates'
+                'local.candidates', 'candidates', {'service': service}
             )
             items = row['items']
             return (
@@ -668,7 +675,7 @@ def run(ctx):
         )
         drained(exposure)
         cases['mtls_stop'] = running[0].command(
-            {'op': 'stop_exposure', 'exposure': exposure}, 'exposure_stopped'
+            'local.stop_exposure', 'exposure_stopped', {'exposure': exposure}
         )
         cases['mtls_stopped_listener'] = result('refused', 'refused')
     finally:
@@ -715,7 +722,7 @@ def self_test():
     )
 
     class FakeActor:
-        def command(self, command, event):
+        def command(self, method, event, params):
             raise RuntimeError('MEMBER_COMMAND:EXPOSURE_DISABLED')
 
     class FakeStream:
@@ -741,9 +748,9 @@ def self_test():
         pass
     else:
         raise RuntimeError('FORWARDED_DATA_COUNTED_AS_REJECTION')
-    expect_error(FakeActor(), {}, 'EXPOSURE_DISABLED')
+    expect_error(FakeActor(), ('local.expose', {}), 'EXPOSURE_DISABLED')
     try:
-        expect_error(FakeActor(), {}, 'EXPOSURE_RETIRED')
+        expect_error(FakeActor(), ('local.expose', {}), 'EXPOSURE_RETIRED')
     except RuntimeError as error:
         require(
             str(error).startswith('WRONG_COMMAND_ERROR:'), 'ERROR_CHECK_FALSE_POSITIVE'

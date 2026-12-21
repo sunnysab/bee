@@ -18,10 +18,15 @@ use self::running::{
     ManagedExposure, ManagedProxy, RetiringProxies, maintain_exposures, maintain_proxies,
     pause_proxies, retire_exposure,
 };
+use super::local_protocol::{self as local, Command, LocalRequest};
 use super::{bridge::Bridge, member_config, *};
 #[cfg(test)]
 use crate::Limits;
 use crate::management_rpc::{Hex, RoutingObservation};
+use crate::member_control::{
+    LocalExposed, LocalExposureStatus, LocalExposureStopped, LocalGuestStatus, LocalProxyBackend,
+    LocalProxyStarted, LocalProxyStatus, LocalProxyStopped,
+};
 use crate::member_status::{
     AutonomyResourcesStatus, BridgeStatus, EnabledTopologyStatus, LocalNodeGossipStatus,
     MemberStatistics, MemberStatus, NodeGossipEventStatus, TopologyLinkStatus, TopologyNodeStatus,
@@ -33,76 +38,64 @@ use crate::status::{
 };
 #[cfg(test)]
 use crate::status::{PeerStatus, bound_device, diagnostics, peer_status};
+use bee_apiary_core::rpc::Id;
 use bee_core::NodeId;
 use gateway::GatewayResolver;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 #[cfg(test)]
 use std::net::TcpListener;
 use std::{
     io::{BufRead, Read},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 const MAX_JSON: usize = 64 * 1024;
-fn bad() -> Error {
-    Error::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND")
-}
-/// legacy `proxy` 命令原先把运行表容量与重复项共用一个拒绝文本。共享启动路径把两者拆开后，
-/// legacy 入口在这里还原原响应，触发条件与位置不变；typed 入口自己映射。
-fn legacy_proxy_error(error: Error) -> Error {
-    match error {
-        Error::Rpc(RpcFailure::ServiceProxyCapacity) => {
-            Error::Rpc(RpcFailure::ServiceProxyResourceOrDuplicate)
-        }
-        other => other,
-    }
-}
 pub(super) fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
-    v.get(k).and_then(Value::as_str).ok_or_else(bad)
+    v.get(k)
+        .and_then(Value::as_str)
+        .ok_or(Error::Rpc(RpcFailure::InvalidArgument))
 }
 pub(super) fn number(v: &Value, k: &str) -> Result<u64> {
-    v.get(k).and_then(Value::as_u64).ok_or_else(bad)
+    v.get(k)
+        .and_then(Value::as_u64)
+        .ok_or(Error::Rpc(RpcFailure::InvalidArgument))
 }
 pub(super) fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
-    let o = v.as_object().ok_or_else(bad)?;
+    let o = v
+        .as_object()
+        .ok_or(Error::Rpc(RpcFailure::InvalidArgument))?;
     if o.keys().any(|k| !allowed.contains(&k.as_str())) {
-        return Err(bad());
+        return Err(Error::Rpc(RpcFailure::InvalidArgument));
     }
     Ok(())
 }
 pub(super) fn decode<const N: usize>(v: &str) -> Result<[u8; N]> {
-    crate::management_rpc::decode(v).map_err(|_| bad())
+    crate::management_rpc::decode(v).map_err(|_| Error::Rpc(RpcFailure::InvalidArgument))
 }
 pub(super) use crate::management_rpc::hex;
 pub(super) fn wall() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| bad())?
+        .map_err(|_| Error::Rpc(RpcFailure::Internal))?
         .as_secs())
 }
 pub(super) fn emit(event: NodeEvent) -> Result<()> {
     super::output::emit(event)
 }
 
-fn reply_to(reply: tokio::sync::oneshot::Sender<Value>, result: Result<Value>) {
-    let value =
-        result.unwrap_or_else(|error| json!({"event":"command_error","reason":error.to_string()}));
-    let _ = reply.send(value);
+fn local_success<T: serde::Serialize>(id: &Id, result: Result<T>) -> Result<Value> {
+    result.and_then(|value| local::success(id, value))
 }
 
-fn body(v: &Value) -> Result<Vec<u8>> {
-    let h = text(v, "body")?;
-    if h.len() > 1250
-        || h.len() % 2 != 0
-        || !h
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(bad());
+fn local_response(id: &Id, result: Result<Value>) -> Value {
+    match result {
+        Ok(response) => response,
+        Err(error) => local::failure(Value::String(id.as_str().to_owned()), &error),
     }
-    bee_core::encoding::decode_vec(h.as_bytes()).ok_or_else(bad)
 }
 
 pub(super) fn commands() -> mpsc::Receiver<Option<Vec<u8>>> {
@@ -252,53 +245,6 @@ pub(super) fn routing_view(node: &Node) -> Option<RoutingObservation> {
     node.routing_observation().map(RoutingObservation::from)
 }
 
-#[cfg(feature = "connectivity-dht")]
-fn dht_seeds_refresh_command(node: &mut Node, value: &Value) -> Result<Value> {
-    keys(value, &["op"])?;
-    let count = node.refresh_discovery_seeds()?;
-    Ok(json!({"event":"dht_seeds_refreshed","seeds_count":count}))
-}
-
-/// Local STUN management only: one explicit request on an already-bound socket, or a read of the
-/// existing observation table. That table is a local fact, never a Neighbor, Path or Hint.
-fn stun_command(node: &mut Node, v: &Value, now: u64) -> Result<Value> {
-    match text(v, "op")? {
-        "stun_status" => {
-            keys(v, &["op"])?;
-            let observations = node
-                .stun_observations(now)
-                .into_iter()
-                .map(|o| {
-                    json!({
-                        "socket": o.socket,
-                        "local_addr": o.local_addr,
-                        "server": o.server,
-                        "external_addr": o.external_addr,
-                        "observed_at": o.observed_at,
-                        "expires_at": o.expires_at,
-                    })
-                })
-                .collect::<Vec<_>>();
-            Ok(json!({"event":"stun_status","observations":observations}))
-        }
-        "stun" => {
-            keys(v, &["op", "socket", "server"])?;
-            let socket = usize::try_from(number(v, "socket")?).map_err(|_| bad())?;
-            // A literal address only: no name resolution and no automatic or repeated probe.
-            let server = text(v, "server")?
-                .parse::<SocketAddr>()
-                .map_err(|_| bad())?;
-            // Scope, permit, family, slot, rate and transaction checks all stay in begin_stun.
-            node.begin_stun(socket, server, now)?;
-            // The transaction id never leaves the Node, and nothing is marked as authenticated.
-            Ok(json!({"event":"stun_started","socket":socket,"server":server}))
-        }
-        _ => Err(Error::Service(
-            bee_core::ServiceError::ServiceCommandNotAllowed,
-        )),
-    }
-}
-
 /// Native data-plane readiness. The lab controller already owns target intents, BFS control
 /// routes (including relayed hops), the session handshake, the planner and path installation, so
 /// the native loop drives it instead of rebuilding a worse subset of it.
@@ -432,16 +378,20 @@ async fn serve(
 }
 
 pub(super) struct ManagementStop {
-    pub reply: tokio::sync::oneshot::Sender<Value>,
+    pub reply: oneshot::Sender<Value>,
     pub id: Value,
     pub journal: Option<(super::request_journal::Journal, super::mgmt_api::Trail)>,
     pub key: String,
 }
+enum LocalOutcome {
+    Immediate(Value),
+    Deferred(Result<Value>),
+}
+
 pub(super) enum PendingStop {
-    Legacy(tokio::sync::oneshot::Sender<Value>),
     Local {
-        reply: tokio::sync::oneshot::Sender<Value>,
-        id: bee_apiary_core::rpc::Id,
+        reply: oneshot::Sender<Value>,
+        id: Id,
     },
     Management(Box<ManagementStop>),
 }
@@ -1017,7 +967,7 @@ async fn serve_config(
         }
     }
     let mut queued_command = None;
-    let mut deferred_response: Option<(Result<Value>, tokio::sync::oneshot::Sender<Value>)> = None;
+    let mut deferred_response: Option<(Result<Value>, Id, oneshot::Sender<Value>)> = None;
     let start = host_start;
     let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
@@ -1262,10 +1212,14 @@ async fn serve_config(
             }
 
             if !node.service_pending()
-                && let Some((response, reply)) = deferred_response.take()
+                && let Some((response, id, reply)) = deferred_response.take()
             {
-                let durable = node.service_plane.as_ref().map(|plane| plane.store.ensure_healthy()).unwrap_or(Ok(()));
-                reply_to(reply, durable.and(response));
+                let durable = node
+                    .service_plane
+                    .as_ref()
+                    .map(|plane| plane.store.ensure_healthy())
+                    .unwrap_or(Ok(()));
+                let _ = reply.send(local_response(&id, durable.and(response)));
             }
             for _ in 0..16 {
                 if node.service_pending() || deferred_response.is_some() { break; }
@@ -1296,55 +1250,270 @@ async fn serve_config(
                     }
                     continue;
                 }
-                if let Some(local) = super::local_protocol::parse(&bytes, trusted || admin.is_some()) {
-                    match local {
+                if let Some(parsed) = local::parse(&bytes, trusted || admin.is_some()) {
+                    match parsed {
                         Err(response) => { let _ = reply.send(response); }
-                        Ok(local) => match local.command {
-                            super::local_protocol::Command::Status => {
-                                let result = member_status(&mut node, &bridge, wall, now)
-                                    .and_then(|value| super::local_protocol::success(&local.id, value));
-                                let response = result.unwrap_or_else(|error| {
-                                    super::local_protocol::failure(json!(local.id.as_str()), &error)
-                                });
-                                let _ = reply.send(response);
+                        Ok(LocalRequest { id, command }) => {
+                            let outcome = match command {
+                                Command::Status => LocalOutcome::Immediate(local_response(
+                                    &id,
+                                    local_success(
+                                        &id,
+                                        member_status(&mut node, &bridge, wall, now),
+                                    ),
+                                )),
+                                Command::Statistics => {
+                                    let value = MemberStatistics::capture(&mut node, wall, now, statistics_mode);
+                                    LocalOutcome::Immediate(local_response(&id, local_success(&id, Ok(value))))
+                                }
+                                Command::Stop => {
+                                    *stop_reply = Some(PendingStop::Local { reply, id });
+                                    stop = true;
+                                    break;
+                                }
+                                Command::BenchStart(params) => {
+                                    let result = local::bench_peer(
+                                        &params.target,
+                                        |address| bridge.bench_resolve(&node, address, now),
+                                    )
+                                    .and_then(|peer| {
+                                        local::bench_start(
+                                            &mut node,
+                                            peer,
+                                            params.channel.as_deref(),
+                                            now,
+                                        )
+                                    });
+                                    LocalOutcome::Immediate(local_response(
+                                        &id,
+                                        local_success(&id, result),
+                                    ))
+                                }
+                                Command::BenchStatus(run_id) => {
+                                    let result = local::bench_status(&node, run_id);
+                                    LocalOutcome::Immediate(local_response(
+                                        &id,
+                                        local_success(&id, result),
+                                    ))
+                                }
+                                Command::ConfigSubmit(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::config_submit(&mut node, &params, wall, now),
+                                )),
+                                Command::ConfigStatus => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::config_status(&node),
+                                )),
+                                Command::Stun(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::stun(&mut node, &params, now),
+                                )),
+                                Command::StunStatus => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    Ok(local::stun_status(&mut node, now)),
+                                )),
+                                #[cfg(feature = "connectivity-dht")]
+                                Command::DhtSeedsRefresh => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::dht_seeds_refresh(&mut node),
+                                )),
+                                #[cfg(feature = "connectivity-dht")]
+                                Command::DhtSecretRotate(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::dht_secret_rotate(&mut node, &params),
+                                )),
+                                Command::Disconnect(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::disconnect(&mut node, &params, wall, now),
+                                )),
+                                Command::Definition(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::definition(&mut node, &params, wall, now),
+                                )),
+                                Command::Instance(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::instance(&mut node, &params, wall, now),
+                                )),
+                                Command::Policy(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::policy(&mut node, &params, wall, now),
+                                )),
+                                Command::Candidates(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::candidates(&mut node, &params, wall, now),
+                                )),
+                                Command::Proxy(params) => {
+                                    let mut running = Running::new(
+                                        &mut proxies,
+                                        &mut exposures,
+                                        &mut retiring,
+                                        host_mode,
+                                        guest.as_ref(),
+                                    );
+                                    let result = running
+                                        .bind_proxy(&mut node, params.service.0, params.ipv6, wall, now)
+                                        .map(|listen| LocalProxyStarted {
+                                            listen,
+                                            service: params.service,
+                                        });
+                                    LocalOutcome::Deferred(local_success(&id, result))
+                                }
+                                Command::StopProxy(params) => {
+                                    let mut running = Running::new(
+                                        &mut proxies,
+                                        &mut exposures,
+                                        &mut retiring,
+                                        host_mode,
+                                        guest.as_ref(),
+                                    );
+                                    let result = if running.stop_proxy(params.service.0) {
+                                        Ok(LocalProxyStopped {
+                                            service: params.service,
+                                        })
+                                    } else {
+                                        Err(Error::Rpc(RpcFailure::NotFound))
+                                    };
+                                    LocalOutcome::Deferred(local_success(&id, result))
+                                }
+                                Command::ProxyStatus(params) => {
+                                    let result = proxies
+                                        .get(&params.service.0)
+                                        .map(|entry| {
+                                            let stats = entry.proxy.stats();
+                                            LocalProxyStatus {
+                                                active: stats.active,
+                                                bytes: stats.bytes,
+                                                accepted: stats.accepted,
+                                                rejected: stats.rejected,
+                                                selections: stats.backend_selections,
+                                                healthy: stats.healthy_backends,
+                                                backends: stats
+                                                    .backends
+                                                    .into_iter()
+                                                    .map(|backend| LocalProxyBackend {
+                                                        addr: backend.addr,
+                                                        healthy: backend.healthy,
+                                                        selected: backend.selected,
+                                                    })
+                                                    .collect(),
+                                            }
+                                        })
+                                        .ok_or(Error::Rpc(RpcFailure::NotFound));
+                                    LocalOutcome::Deferred(local_success(&id, result))
+                                }
+                                Command::GuestResource(params) => LocalOutcome::Deferred(
+                                    local_success(&id, Ok(local::guest_resource(&node, &params))),
+                                ),
+                                Command::GuestGrant(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::guest_grant(&mut node, &params, wall, now),
+                                )),
+                                Command::GuestBundle(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::guest_bundle(&mut node, &params, wall, now),
+                                )),
+                                Command::GuestStatus => {
+                                    let status = guest
+                                        .as_ref()
+                                        .map(|active| active.status())
+                                        .unwrap_or_else(|| LocalGuestStatus::Disabled {
+                                            enabled: false,
+                                            bindings: Vec::new(),
+                                        });
+                                    LocalOutcome::Deferred(local_success(&id, Ok(status)))
+                                }
+                                Command::ExposureLease(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::exposure_lease(&mut node, &params, wall, now),
+                                )),
+                                Command::Expose(params) => {
+                                    let result = if !exposure_enabled {
+                                        Err(Error::Service(bee_core::ServiceError::ExposureDisabled))
+                                    } else {
+                                        let mut running = Running::new(
+                                            &mut proxies,
+                                            &mut exposures,
+                                            &mut retiring,
+                                            host_mode,
+                                            guest.as_ref(),
+                                        );
+                                        running
+                                            .bind_exposure(&mut node, params.exposure.0, None, wall, now)
+                                            .map(|listen| LocalExposed {
+                                                exposure: params.exposure,
+                                                listen,
+                                            })
+                                    };
+                                    LocalOutcome::Deferred(local_success(&id, result))
+                                }
+                                Command::ExposureStatus(params) => {
+                                    let status = exposures.get(&params.exposure.0).map_or(
+                                        LocalExposureStatus::Stopped {
+                                            listening: false,
+                                            active: 0,
+                                        },
+                                        |entry| {
+                                            let stats = entry.proxy.stats();
+                                            LocalExposureStatus::Listening {
+                                                listening: true,
+                                                active: stats.active,
+                                                accepted: stats.accepted,
+                                                rejected: stats.rejected,
+                                                bytes: stats.bytes,
+                                                selections: stats.backend_selections,
+                                            }
+                                        },
+                                    );
+                                    LocalOutcome::Deferred(local_success(&id, Ok(status)))
+                                }
+                                Command::StopExposure(params) => {
+                                    let result = if retire_exposure(
+                                        &mut exposures,
+                                        &mut retiring,
+                                        params.exposure.0,
+                                    ) {
+                                        Ok(LocalExposureStopped {})
+                                    } else {
+                                        Err(Error::Rpc(RpcFailure::NotFound))
+                                    };
+                                    LocalOutcome::Deferred(local_success(&id, result))
+                                }
+                                Command::Withdraw(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::withdraw(&mut node, &params, wall, now),
+                                )),
+                                Command::Revoke(params) => LocalOutcome::Deferred(local_success(
+                                    &id,
+                                    local::revoke(&mut node, &params, wall, now),
+                                )),
+                            };
+                            match outcome {
+                                LocalOutcome::Immediate(response) => {
+                                    let _ = reply.send(response);
+                                }
+                                LocalOutcome::Deferred(result) => {
+                                    if node.management_pending() || node.service_pending() {
+                                        pause_proxies(&proxies, &exposures);
+                                        next_proxy_refresh = now;
+                                    }
+                                    if node.service_pending() {
+                                        if matches!(&result, Err(Error::Rpc(RpcFailure::ServiceCommitBusy))) {
+                                            queued_command = Some(Some(super::control::Request {
+                                                bytes,
+                                                reply,
+                                                admin,
+                                                trusted,
+                                                subscription: None,
+                                            }));
+                                        } else {
+                                            deferred_response = Some((result, id, reply));
+                                        }
+                                        break;
+                                    }
+                                    let _ = reply.send(local_response(&id, result));
+                                }
                             }
-                            super::local_protocol::Command::Statistics => {
-                                let value = MemberStatistics::capture(&mut node, wall, now, statistics_mode);
-                                let response = super::local_protocol::success(&local.id, value)
-                                    .unwrap_or_else(|error| super::local_protocol::failure(json!(local.id.as_str()), &error));
-                                let _ = reply.send(response);
-                            }
-                            super::local_protocol::Command::Stop => {
-                                *stop_reply = Some(PendingStop::Local { reply, id: local.id });
-                                stop = true;
-                                break;
-                            }
-                            super::local_protocol::Command::BenchStart(params) => {
-                                let result = super::local_protocol::bench_peer(
-                                    &params.target,
-                                    |address| bridge.bench_resolve(&node, address, now),
-                                )
-                                .and_then(|peer| super::local_protocol::bench_start(
-                                    &mut node,
-                                    peer,
-                                    params.channel.as_deref(),
-                                    now,
-                                ))
-                                .and_then(|value| super::local_protocol::success(&local.id, value));
-                                let response = result.unwrap_or_else(|error| {
-                                    super::local_protocol::failure(serde_json::json!(local.id.as_str()), &error)
-                                });
-                                let _ = reply.send(response);
-                            }
-                            super::local_protocol::Command::BenchStatus(run_id) => {
-                                let result = super::local_protocol::bench_status(&node, run_id)
-                                    .and_then(|value| super::local_protocol::success(&local.id, value));
-                                let response = result.unwrap_or_else(|error| {
-                                    super::local_protocol::failure(serde_json::json!(local.id.as_str()), &error)
-                                });
-                                let _ = reply.send(response);
-                            }
-                        },
+                        }
                     }
                     continue;
                 }
@@ -1364,131 +1533,11 @@ async fn serve_config(
                     }
                     continue;
                 }
-                let command:Result<Value>=serde_json::from_slice::<Value>(&bytes).map_err(|_|bad()).and_then(|v|{
-                let op=text(&v,"op")?;match op {
-                    "status"=>{
-                        keys(&v,&["op"])?;
-                        let mut status = serde_json::to_value(member_status(&mut node, &bridge, wall, now)?)
-                            .map_err(|_| Error::Rpc(RpcFailure::Internal))?;
-                        status["event"] = json!("status");
-                        Ok(status)
-                    },
-                    "statistics"=>{
-                        keys(&v,&["op"])?;
-                        let value = MemberStatistics::capture(&mut node, wall, now, statistics_mode);
-                        let mut response = serde_json::to_value(value)
-                            .map_err(|_| Error::Rpc(RpcFailure::Internal))?;
-                        response["event"] = json!("statistics");
-                        Ok(response)
-                    },
-                    "config_submit"=>{
-                        keys(&v,&["op","body"])?;let raw=text(&v,"body")?;
-                        if raw.len()>2*bee_core::management::MAX_OP || raw.len()%2!=0 || !raw.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){return Err(bad());}
-                        let bytes=bee_core::encoding::decode_vec(raw.as_bytes()).ok_or_else(bad)?;
-                        let proposal=bee_core::management::Op::decode(&bytes)?;let id=proposal.id()?;node.submit_config(proposal,wall,now)?;
-                        Ok(json!({"event":"config_queued","id":id.to_string(),"committed":false}))
-                    },
-                    "config_status"=>{keys(&v,&["op"])?;let state=node.management_state().ok_or(Error::Governance(bee_core::management::GovernanceError::NotEnabled))?;let view=node.address_view();Ok(json!({"event":"config_status","head":state.head().0,"head_id":state.head().1.to_string(),"digest":hex(&state.digest()?),"acl_materialized":node.management_ready(),"address_forwarding_ready":node.managed_business_ready(),"kernel_route_version":node.kernel_route_version(),"business_materialized":node.kernel_route_version().is_some(),"addresses":view.map(|view|view.entries.into_iter().map(|entry|json!({"id":entry.id.to_string(),"node":hex(&entry.node),"address":entry.address,"kind":entry.kind as u8,"valid_until":entry.valid_until})).collect::<Vec<_>>()).unwrap_or_default()}))},
-                    "stun"|"stun_status"=>stun_command(&mut node,&v,now),
-                    #[cfg(feature="connectivity-dht")]
-                    "dht_seeds_refresh"=>dht_seeds_refresh_command(&mut node,&v),
-                    #[cfg(feature="connectivity-dht")]
-                    "dht_secret_rotate"=>{
-                        keys(&v,&["op","overlap_ms"])?;
-                        let overlap = if v.get("overlap_ms").is_some() { number(&v,"overlap_ms")? } else { 0 };
-                        node.rotate_discovery_secret(overlap)?;
-                        Ok(json!({"event":"dht_secret_rotation_queued","overlap_ms":overlap}))
-                    },
-                    // Local intent only: drops this node's own demand so the same controller and
-                    // path machinery must rebuild it. No peer state, grant or Trust is edited.
-                    "disconnect"=>{
-                        keys(&v,&["op","peer"])?;
-                        let peer=decode::<32>(text(&v,"peer")?)?;
-                        if peer==node.id(){return Err(bad());}
-                        node.disconnect_mesh(peer,wall,now)?;
-                        Ok(json!({"event":"disconnected","peer":hex(&peer)}))
-                    },
-                    "definition"=>{keys(&v,&["op","body","expires"])?;let d=bee_core::service::registry::Definition::decode_body(&body(&v)?)?;let id=node.submit_service_definition(d,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"definition","id":hex(&id)}))},
-                    "instance"=>{keys(&v,&["op","body"])?;let i=bee_core::service::registry::Instance::decode_body(&body(&v)?)?;let id=node.submit_service_instance(i,wall,now)?;Ok(json!({"event":"instance","id":hex(&id)}))},
-                    "policy"=>{keys(&v,&["op","body","expires"])?;let e=policy::Event::decode_body(&body(&v)?)?;let id=node.submit_policy(e,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"policy","id":hex(&id)}))},
-                    "candidates"=>{keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;let list=node.service_candidates(service,wall,now)?;Ok(json!({"event":"candidates","items":list.iter().map(|c|json!({"node":hex(&c.target),"port":c.port,"definition":hex(&c.definition),"instance":hex(&c.instance)})).collect::<Vec<_>>()}))},
-                    "proxy"=>{
-                        keys(&v,&["op","service","ipv6"])?;
-                        let service=decode::<16>(text(&v,"service")?)?;let family6=v.get("ipv6").and_then(Value::as_bool).ok_or_else(bad)?;
-                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,host_mode,guest.as_ref());
-                        let listen=running.bind_proxy(&mut node,service,family6,wall,now).map_err(legacy_proxy_error)?;
-                        Ok(json!({"event":"proxy","listen":listen,"service":hex(&service)}))
-                    }
-                    "stop_proxy"=>{
-                        keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;
-                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,host_mode,guest.as_ref());
-                        if !running.stop_proxy(service){return Err(bad());}
-                        Ok(json!({"event":"proxy_stopped","service":hex(&service)}))
-                    }
-                    "proxy_status"=>{
-                        keys(&v,&["op","service"])?;let service=decode::<16>(text(&v,"service")?)?;
-                        let p=proxies.get(&service).ok_or_else(bad)?;let s=p.proxy.stats();
-                        Ok(json!({"event":"proxy_status","active":s.active,"bytes":s.bytes,"accepted":s.accepted,"rejected":s.rejected,"selections":s.backend_selections,"healthy":s.healthy_backends,"backends":s.backends.iter().map(|b|json!({"addr":b.addr,"healthy":b.healthy,"selected":b.selected})).collect::<Vec<_>>()}))
-                    }
-                    "guest_resource"=>{keys(&v,&["op","guest","local_service"])?;let resource=bee_core::service::grant::guest_service_id(node.trust.network,&decode::<32>(text(&v,"guest")?)?,&decode::<16>(text(&v,"local_service")?)?);Ok(json!({"event":"guest_resource","id":hex(&resource)}))}
-                    "guest_grant"=>{keys(&v,&["op","body","expires"])?;let grant=bee_core::service::grant::Grant::decode_body(&body(&v)?,node.trust.network)?;let id=node.submit_guest_grant(grant,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"guest_grant","id":hex(&id)}))}
-                    "guest_bundle"=>{keys(&v,&["op","grant","index"])?;let bundle=node.guest_bundle(decode::<32>(text(&v,"grant")?)?,usize::try_from(number(&v,"index")?).map_err(|_|bad())?,wall,now)?;Ok(super::legacy_control::guest_bundle(bundle))}
-                    "guest_status"=>{keys(&v,&["op"])?;Ok(super::legacy_control::guest_host_status(guest.as_ref().map(|g|g.status()))?)}
-                    "exposure_lease"=>{keys(&v,&["op","body","expires"])?;let lease=bee_core::service::exposure::Lease::decode_body(&body(&v)?)?;let id=node.submit_exposure_lease(lease,number(&v,"expires")?,wall,now)?;Ok(json!({"event":"exposure_lease","id":hex(&id)}))}
-                    "withdraw"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.submit_service_withdrawal(kind,decode::<32>(text(&v,"target")?)?,wall,now)?;Ok(json!({"event":"withdrawn","id":hex(&id)}))}
-                    "revoke"=>{keys(&v,&["op","kind","target"])?;let kind=u8::try_from(number(&v,"kind")?).map_err(|_|bad())?;let id=node.submit_guest_revocation(bee_core::service::grant::Revocation {target_kind:kind,target:decode::<32>(text(&v,"target")?)?},wall,now)?;Ok(json!({"event":"revoked","id":hex(&id)}))}
-                    "expose"=>{
-                        keys(&v,&["op","exposure"])?;
-                        if !exposure_enabled{return Err(Error::Service(bee_core::ServiceError::ExposureDisabled));}
-                        let id=decode::<16>(text(&v,"exposure")?)?;
-                        let mut running=Running::new(&mut proxies,&mut exposures,&mut retiring,host_mode,guest.as_ref());
-                        let listen=running.bind_exposure(&mut node,id,None,wall,now)?;
-                        Ok(json!({"event":"exposed","exposure":hex(&id),"listen":listen}))
-                    }
-                    "exposure_status"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;let entry=exposures.get(&id);Ok(match entry {Some(e)=>{let s=e.proxy.stats();json!({"event":"exposure_status","listening":true,"active":s.active,"accepted":s.accepted,"rejected":s.rejected,"bytes":s.bytes,"selections":s.backend_selections})},None=>json!({"event":"exposure_status","listening":false,"active":0})})}
-                    "stop_exposure"=>{keys(&v,&["op","exposure"])?;let id=decode::<16>(text(&v,"exposure")?)?;if !retire_exposure(&mut exposures,&mut retiring,id){return Err(bad());}Ok(json!({"event":"exposure_stopped"}))}
-                    "stop"=>{keys(&v,&["op"])?;stop=true;Ok(json!({"event":"stopping"}))},
-                    "bench_start"=>{
-                        keys(&v,&["op","target","channel"])?;
-                        let target=text(&v,"target")?;
-                        let peer=match target.parse::<std::net::IpAddr>() {
-                            Ok(address)=>bridge.bench_resolve(&node,address,now)?,
-                            Err(_)=>decode::<32>(target)?,
-                        };
-                        let channel=v.get("channel").map(|_|crate::bench::channel(text(&v,"channel")?)).transpose()?;
-                        node.bench_start(peer,channel,now).map(super::legacy_control::bench_started)
-                    },
-                    "bench_status"=>{
-                        keys(&v,&["op","run_id"])?;
-                        let id=u32::from_be_bytes(decode::<4>(text(&v,"run_id")?)?);
-                        node.bench_status(id).and_then(super::legacy_control::bench_status)
-                    },
-                    _=>Err(Error::Service(bee_core::ServiceError::ServiceCommandNotAllowed)),
-                }
-            });
-                if node.management_pending() || node.service_pending() {
-                    pause_proxies(&proxies, &exposures);
-                    next_proxy_refresh = now;
-                }
-                if node.service_pending() {
-                    if matches!(&command, Err(Error::Rpc(RpcFailure::ServiceCommitBusy))) {
-                        queued_command = Some(Some(super::control::Request {
-                            bytes,
-                            reply,
-                            admin,
-                            trusted,
-                            subscription: None,
-                        }));
-                    } else {
-                        deferred_response = Some((command, reply));
-                    }
-                    break;
-                }
-                if stop && command.is_ok() {
-                    *stop_reply = Some(PendingStop::Legacy(reply));
-                    break;
-                }
-                reply_to(reply, command);
+                let _ = reply.send(super::control::error(
+                    Value::Null,
+                    "INVALID_ARGUMENT",
+                    "Invalid request",
+                ));
             }
             if stop { break; }
             let commands_enabled = queued_command.is_none() && deferred_response.is_none() && !node.service_pending();
@@ -1572,12 +1621,12 @@ async fn serve_config(
     let transit_cleanup = transit_writer.flush(&mut node, &service_dir, true).await;
     let service_cleanup = node.shutdown_service().await.and(transit_cleanup);
     service_closed = true;
-    if let Some((response, reply)) = deferred_response {
+    if let Some((response, id, reply)) = deferred_response {
         let response = match &service_cleanup {
             Ok(()) => response,
             Err(_) => Err(Error::Rpc(RpcFailure::ServicePersistenceFailed)),
         };
-        reply_to(reply, response);
+        let _ = reply.send(local_response(&id, response));
     }
     result.and(dns_cleanup)?;
     relay_cleanup?;
@@ -1589,16 +1638,18 @@ async fn serve_config(
     proxy_cleanup?;
     service_cleanup?;
     let now = start.elapsed().as_millis() as u64;
-    stopped_event = Some(NodeEvent::StoppedDetailed {
-        scheduler: scheduler_status(&node, now, &node.mesh_path_views(now)),
-        path_metrics_total: node.resources().path_metrics,
-        path_metrics_report_limit: 64,
-        path_metrics: path_metrics(&node),
-        bridge: bridge.stats.clone(),
-        egress: node.egress_stats(now),
-        multicast: node.multicast_status(now),
-        mesh: mesh_status(&node),
-    });
+    stopped_event = Some(NodeEvent::StoppedDetailed(Box::new(
+        crate::service::event::StoppedDetails {
+            scheduler: scheduler_status(&node, now, &node.mesh_path_views(now)),
+            path_metrics_total: node.resources().path_metrics,
+            path_metrics_report_limit: 64,
+            path_metrics: path_metrics(&node),
+            bridge: bridge.stats.clone(),
+            egress: node.egress_stats(now),
+            multicast: node.multicast_status(now),
+            mesh: mesh_status(&node),
+        },
+    )));
     Ok(())
     }.await;
     let dns_cleanup = match dns.take() {
@@ -1647,6 +1698,7 @@ mod tests {
         *,
     };
     use crate::fs::read_protected as protected;
+    use crate::member_control::EncodedBody;
     use bee_core::membership::{TICKET_LEN, TicketClaims};
     use bee_local_config::identity;
     use std::path::PathBuf;
@@ -1747,8 +1799,8 @@ mod tests {
             assert!(decode::<16>(&h).is_err());
         }
         assert!(keys(&json!({"op":"status","extra":1}), &["op"]).is_err());
-        assert!(body(&json!({"body":"f"})).is_err());
-        assert!(body(&json!({"body":"ab".repeat(626)})).is_err());
+        assert!(EncodedBody("f".to_owned()).decode(625).is_err());
+        assert!(EncodedBody("ab".repeat(626)).decode(625).is_err());
     }
     // Re-sign the live UDP4 adjacency for the other transports to exercise the status
     // JSON contract without setting up native carriers.
@@ -2096,9 +2148,13 @@ mod tests {
                 while !socket.exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                let status = bee_apiary_client::client(&socket, r#"{"op":"status"}"#)
-                    .await
-                    .unwrap();
+                let status = bee_apiary_client::client(
+                    &socket,
+                    r#"{"v":1,"id":"status","method":"local.status","params":{}}"#,
+                )
+                .await
+                .unwrap()["result"]
+                    .clone();
                 let typed = bee_apiary_client::client(
                     &socket,
                     r#"{"v":1,"id":"peering","method":"node.status","params":{}}"#,
@@ -2116,9 +2172,12 @@ mod tests {
                 {
                     assert!(resources[key].is_u64(), "{key}");
                 }
-                bee_apiary_client::client(&socket, r#"{"op":"stop"}"#)
-                    .await
-                    .unwrap();
+                bee_apiary_client::client(
+                    &socket,
+                    r#"{"v":1,"id":"stop","method":"local.stop","params":{}}"#,
+                )
+                .await
+                .unwrap();
                 status
             };
             let (daemon, status) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2793,11 +2852,13 @@ mod tests {
     fn seeds_refresh_control_rejects_extra_fields_and_disabled_discovery() {
         let mut lab = crate::autonomy::tests::Lab::new(1);
         let node = &mut lab.nodes[0];
-        let extra = serde_json::json!({"op":"dht_seeds_refresh","seeds":[]});
-        assert!(super::dht_seeds_refresh_command(node, &extra).is_err());
-        let valid = serde_json::json!({"op":"dht_seeds_refresh"});
+        let extra = br#"{"v":1,"id":"x","method":"local.dht_seeds_refresh","params":{"seeds":[]}}"#;
         assert!(matches!(
-            super::dht_seeds_refresh_command(node, &valid),
+            super::local_protocol::parse(extra, true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            super::local_protocol::dht_seeds_refresh(node),
             Err(bee_core::Error::Discovery(
                 bee_core::DiscoveryError::Disabled
             ))
@@ -2812,9 +2873,10 @@ mod tests {
         let node = &mut lab.nodes[0];
         let local = node.addresses().unwrap()[0];
         // No observation exists, and asking does not create one or send anything.
-        assert_eq!(
-            stun_command(node, &json!({"op":"stun_status"}), 0).unwrap(),
-            json!({"event":"stun_status","observations":[]})
+        assert!(
+            super::local_protocol::stun_status(node, 0)
+                .observations
+                .is_empty()
         );
         assert_eq!(node.stats.stun_requests, 0);
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2822,13 +2884,23 @@ mod tests {
         let address = server.local_addr().unwrap();
         // Exact keys, a real index, a literal address and the socket's own family are required.
         for refused in [
-            json!({"op":"stun","socket":0,"server":address.to_string(),"ipv6":false}),
-            json!({"op":"stun","socket":2,"server":address.to_string()}),
-            json!({"op":"stun","socket":0,"server":"[::1]:3478"}),
-            json!({"op":"stun","socket":0,"server":"localhost:3478"}),
-            json!({"op":"stun_status","socket":0}),
+            json!({"socket":0,"server":address.to_string(),"ipv6":false}),
+            json!({"socket":0,"server":"localhost:3478"}),
+            json!({"socket":0}),
         ] {
-            assert!(stun_command(node, &refused, 0).is_err(), "{refused}");
+            assert!(serde_json::from_value::<crate::member_control::StunParams>(refused).is_err());
+        }
+        for params in [
+            crate::member_control::StunParams {
+                socket: 2,
+                server: address,
+            },
+            crate::member_control::StunParams {
+                socket: 0,
+                server: "[::1]:3478".parse().unwrap(),
+            },
+        ] {
+            assert!(super::local_protocol::stun(node, &params, 0).is_err());
         }
         assert_eq!(node.stats.stun_requests, 0);
         let (members, neighbors, paths, sessions) = (
@@ -2837,17 +2909,18 @@ mod tests {
             node.path_runtime.paths.path_count(),
             node.session_count(),
         );
-        let started = stun_command(
+        let started = super::local_protocol::stun(
             node,
-            &json!({"op":"stun","socket":0,"server":address.to_string()}),
+            &crate::member_control::StunParams {
+                socket: 0,
+                server: address,
+            },
             0,
         )
         .unwrap();
         // The reply names only the real socket and server, never the transaction or a verdict.
-        assert_eq!(
-            started,
-            json!({"event":"stun_started","socket":0,"server":address.to_string()})
-        );
+        assert_eq!(started.socket, 0);
+        assert_eq!(started.server, address);
         assert_eq!(node.stats.stun_requests, 1);
         // Loopback delivery may trail the completed send, so wait for the real datagram.
         let mut buffer = [0; 64];
@@ -2881,18 +2954,16 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert!(observed, "the loopback reply was never delivered");
-        let status = stun_command(node, &json!({"op":"stun_status"}), 0).unwrap();
-        let observations = status["observations"].as_array().unwrap();
-        assert_eq!(observations.len(), 1);
-        let entry = observations[0].as_object().unwrap();
+        let status = super::local_protocol::stun_status(node, 0);
+        assert_eq!(status.observations.len(), 1);
+        let entry = &status.observations[0];
         // Exactly the local facts recorded from the received tuple, and no copied transaction id.
-        assert_eq!(entry.len(), 6);
-        assert_eq!(entry["socket"], json!(0));
-        assert_eq!(entry["local_addr"], json!(local.to_string()));
-        assert_eq!(entry["server"], json!(address.to_string()));
-        assert_eq!(entry["external_addr"], json!(from.to_string()));
-        assert_eq!(entry["observed_at"], json!(0));
-        assert!(entry["expires_at"].as_u64().unwrap() > 0);
+        assert_eq!(entry.socket, 0);
+        assert_eq!(entry.local_addr, local);
+        assert_eq!(entry.server, address);
+        assert_eq!(entry.external_addr, from);
+        assert_eq!(entry.observed_at, 0);
+        assert!(entry.expires_at > 0);
         // 首次采集只记录出口。休眠后墙钟前进，短时间内的多次变化合并。
         let mut changes = network::Changes::default();
         assert!(!changes.poll(true, 1000, 0));
@@ -2946,7 +3017,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .all(|event| event["event"] != json!("target_registered")),
+                .all(|event| event["event"].as_str() != Some("target_registered")),
             "an already registered peer must not be re-registered: {events:?}"
         );
     }
@@ -3019,7 +3090,7 @@ mod tests {
         assert!(
             first
                 .iter()
-                .any(|event| event["event"] == json!("target_registered")),
+                .any(|event| event["event"].as_str() == Some("target_registered")),
             "{first:?}"
         );
         assert!(lab.nodes[1].mesh_target_registered(peer));
@@ -3030,7 +3101,7 @@ mod tests {
             establish(&mut lab.nodes[1], 1000, 1999, &mut state)
                 .iter()
                 .map(|event| event.to_value())
-                .all(|event| event["event"] != json!("target_registered"))
+                .all(|event| event["event"].as_str() != Some("target_registered"))
         );
         // Once the signed topology is real, the controller completes the session and a path.
         lab.pump(1000, 6_000);

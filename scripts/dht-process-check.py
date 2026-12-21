@@ -28,6 +28,7 @@ import traceback
 from toml_config import dumps as config_toml
 from pathlib import Path
 from queue import Empty
+from control_protocol import decode, request
 
 DEADLINE = 600
 ROOT = Path(__file__).resolve().parent.parent
@@ -258,18 +259,21 @@ class Plane:
         self.readies[index] = ready
         return ready
 
-    def control(self, index, command, event=None):
+    def control(self, index, method, event=None, params=None):
         socket_path = self.configs[index]['control_socket']
-        result = run([str(BINARY), 'tools', 'control', '--json', socket_path, json.dumps(command)])
+        result = run(
+            [str(BINARY), 'tools', 'control', '--json', socket_path,
+             json.dumps(request(method, params))]
+        )
         require(result.returncode in (0, 3),
                 f'CONTROL_EXIT:{result.returncode}:{result.stderr[:400]}')
-        value = json.loads(result.stdout)
+        value = decode(json.loads(result.stdout), method)
         if event:
             require(value.get('event') == event, f'CONTROL_EVENT:{value}')
         return value
 
     def status(self, index):
-        return self.control(index, {'op': 'status'}, 'status')
+        return self.control(index, 'local.status', 'status')
 
     def wait_control(self, timeout=20):
         """有界等待两侧控制 socket 都能应答，确认成员已进入处理循环。"""
@@ -332,7 +336,7 @@ class Plane:
         return ready['node_ipv4'], ready['node_ipv6']
 
     def stop_clean(self, index):
-        reply = self.control(index, {'op': 'stop'}, 'stopped')
+        reply = self.control(index, 'local.stop', 'stopped')
         try:
             code = self.daemons[index].process.wait(timeout=20)
         except subprocess.TimeoutExpired:

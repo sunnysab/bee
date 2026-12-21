@@ -1,5 +1,4 @@
 //! 运行中的代理、Exposure 和退役任务表。
-use super::bad;
 use crate::Node;
 use crate::management_rpc::{ExposureStatus, ProxyBackendStatus, ProxyStatus};
 use bee_core::{Error, Result, RpcFailure};
@@ -312,7 +311,7 @@ impl<'a> Running<'a> {
 fn exposure_deadline(plan: &crate::service::exposure::Plan, now: u64) -> Result<Instant> {
     let expiry = UNIX_EPOCH
         .checked_add(Duration::from_secs(plan.expires))
-        .ok_or_else(bad)?;
+        .ok_or(Error::Rpc(RpcFailure::InvalidArgument))?;
     let left = expiry
         .duration_since(SystemTime::now())
         .map_err(|_| Error::Rpc(RpcFailure::ExposureExpired))?;
