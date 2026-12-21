@@ -352,14 +352,7 @@ fn create_slots_inner(
 ) -> io::Result<Vec<NamedPipeServer>> {
     let user = User::current()?;
     (0..count)
-        .map(|index| {
-            first_instance(
-                &slot_path(path, index)?,
-                1,
-                &user,
-                administrators_only,
-            )
-        })
+        .map(|index| first_instance(&slot_path(path, index)?, 1, &user, administrators_only))
         .collect()
 }
 

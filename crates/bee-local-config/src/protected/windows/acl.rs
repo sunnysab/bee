@@ -14,8 +14,8 @@ use windows::{
                 GetSecurityInfo, SE_FILE_OBJECT,
             },
             CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-            GetAclInformation, GetSecurityDescriptorControl, GetTokenInformation,
-            INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+            GetAclInformation, GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE,
+            IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
             SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
             WinCreatorOwnerRightsSid, WinLocalSystemSid,
         },
@@ -186,9 +186,8 @@ pub(super) fn public_creation_descriptor(user: &User) -> io::Result<Descriptor> 
             "public registry directory requires an administrator",
         ));
     };
-    let sddl = format!(
-        "O:{owner}D:P(A;;0x1301ff;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x001200a9;;;AU)"
-    );
+    let sddl =
+        format!("O:{owner}D:P(A;;0x1301ff;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x001200a9;;;AU)");
     descriptor_from_sddl(&sddl)
 }
 

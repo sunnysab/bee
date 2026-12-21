@@ -287,8 +287,8 @@ pub fn control_socket(
             .ok_or(SelectionError::NoAdmin(network.instance))
     } else {
         let directory = directory();
-        let registry = load_public(&directory)
-            .map_err(|error| SelectionError::Registry(directory, error))?;
+        let registry =
+            load_public(&directory).map_err(|error| SelectionError::Registry(directory, error))?;
         let network = registry.select(instance)?;
         network
             .member_socket
@@ -586,8 +586,7 @@ fn record<T: Registration>(
                     ),
                 });
                 result.errors.push(EntryError {
-                    path: directory
-                        .join(format!("{}.toml", result.networks[previous].instance())),
+                    path: directory.join(format!("{}.toml", result.networks[previous].instance())),
                     message: format!(
                         "duplicate network also registered by {}",
                         network.instance()

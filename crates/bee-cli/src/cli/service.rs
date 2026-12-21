@@ -134,9 +134,10 @@ pub(super) fn run(command: Command) -> ExitCode {
             let instance = options.instance.as_str();
             let result = windows_service::status(instance)
                 .map_err(io_error)
-                .and_then(|info| serde_json::to_value(info).map_err(|error| {
-                    bee_core::Error::Io(std::io::Error::other(error))
-                }));
+                .and_then(|info| {
+                    serde_json::to_value(info)
+                        .map_err(|error| bee_core::Error::Io(std::io::Error::other(error)))
+                });
             report("SERVICE_FAILED", json, result)
         }
         Command::Run(options) => {

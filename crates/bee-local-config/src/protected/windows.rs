@@ -26,13 +26,13 @@ use windows::{
         },
         Storage::FileSystem::{
             FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_DISPOSITION_INFO, FileDispositionInfo, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE,
-            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
+            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+            FileDispositionInfo, GetFileType, GetFinalPathNameByHandleW,
             GetVolumeInformationByHandleW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-            MoveFileExW, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
-            SetFileInformationByHandle, VOLUME_NAME_NT,
+            MoveFileExW, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+            VOLUME_NAME_NT,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -408,11 +408,13 @@ impl ProtectedDir {
                     .to_str()
                     .is_some_and(|name| name.eq_ignore_ascii_case("ProgramData"))
             {
-                check_object_type(&directory, true)
-                    .map_err(|error| error_at(&physical_path, name.to_string_lossy(), scope_name, error))?;
+                check_object_type(&directory, true).map_err(|error| {
+                    error_at(&physical_path, name.to_string_lossy(), scope_name, error)
+                })?;
             } else {
-                check_object(&directory, &user, true, scope)
-                    .map_err(|error| error_at(&physical_path, name.to_string_lossy(), scope_name, error))?;
+                check_object(&directory, &user, true, scope).map_err(|error| {
+                    error_at(&physical_path, name.to_string_lossy(), scope_name, error)
+                })?;
             }
             pinned.push(directory);
             physical_path.push(name);
@@ -603,8 +605,7 @@ impl SharedDir {
     }
 
     fn walk(path: &Path, create: bool) -> io::Result<Self> {
-        let bad_path =
-            || io::Error::new(io::ErrorKind::InvalidInput, "invalid shared directory");
+        let bad_path = || io::Error::new(io::ErrorKind::InvalidInput, "invalid shared directory");
         let mut components = path.components();
         let Some(Component::Prefix(prefix)) = components.next() else {
             return Err(bad_path());
@@ -734,14 +735,8 @@ impl SharedDir {
 
     pub(crate) fn write_new_file(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         let descriptor = public_creation_descriptor(&self.user)?;
-        let mut file = open_component_with(
-            self.parent(),
-            name,
-            false,
-            true,
-            false,
-            Some(&descriptor),
-        )?;
+        let mut file =
+            open_component_with(self.parent(), name, false, true, false, Some(&descriptor))?;
         check_object(&file, &self.user, false, Scope::PublicRead)?;
         file.write_all(bytes)?;
         file.flush()?;
@@ -750,8 +745,7 @@ impl SharedDir {
 
     pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle;
-        let file =
-            open_component_with_delete(self.parent(), name, false, false, true, None, true)?;
+        let file = open_component_with_delete(self.parent(), name, false, false, true, None, true)?;
         check_object(&file, &self.user, false, Scope::PublicRead)?;
         let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         // SAFETY: file 是已打开且具有 DELETE 权限的常规文件；结构体大小与 API 匹配。

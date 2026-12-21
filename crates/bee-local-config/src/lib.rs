@@ -23,12 +23,12 @@ pub mod network_registry;
 mod protected;
 #[cfg(target_os = "linux")]
 pub mod service_store;
-#[cfg(windows)]
-pub use protected::{ProtectedDir, service_log_dir};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use protected::open_readonly;
 #[cfg(any(target_os = "linux", windows))]
 pub use protected::{ConfigError, ConfigIssue, protected};
+#[cfg(windows)]
+pub use protected::{ProtectedDir, service_log_dir};
 pub mod network_config;
 #[cfg(all(test, unix))]
 mod test_support;

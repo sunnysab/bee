@@ -12,9 +12,9 @@ use std::{
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{ProtectedDir, open_readonly, protected, service_log_dir};
-#[cfg(windows)]
 pub(crate) use windows::SharedDir;
+#[cfg(windows)]
+pub use windows::{ProtectedDir, open_readonly, protected, service_log_dir};
 
 /// A protected file failed validation, or could not be read.
 #[derive(Debug, thiserror::Error)]
