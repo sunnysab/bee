@@ -1,8 +1,10 @@
 //! Wintun 设备和环形缓冲区的独占句柄。
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     ffi::c_void,
     io,
+    path::Path,
     ptr::{self, NonNull},
     sync::{
         Arc,
@@ -11,10 +13,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{
-            ERROR_BUFFER_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-            ERROR_NO_MORE_ITEMS, ERROR_NOT_FOUND, FreeLibrary, HANDLE, HMODULE,
-        },
+        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, FreeLibrary, HANDLE, HMODULE},
         NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH},
         Security::{CheckTokenMembership, CreateWellKnownSid, PSID, WinBuiltinAdministratorsSid},
         System::{
@@ -30,6 +29,8 @@ use windows::{
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 const RING_CAPACITY: u32 = 0x40000;
+const ADAPTER_NAME_PREFIX: &str = "Bee ";
+const ADAPTER_DESCRIPTION_PREFIX: &str = "Bee Virtual Network ";
 type Raw = *mut c_void;
 
 struct Library(HMODULE);
@@ -203,15 +204,84 @@ pub(super) struct Device {
     pub generation: u64,
 }
 
+#[derive(Clone)]
+struct InterfaceRecord {
+    guid: GUID,
+    alias: String,
+    description: String,
+}
+
+fn wide_text(value: &[u16]) -> String {
+    let length = value
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(value.len());
+    String::from_utf16_lossy(&value[..length])
+}
+
+fn interface_records() -> io::Result<Vec<InterfaceRecord>> {
+    let mut table = ptr::null_mut();
+    // SAFETY: IP Helper 把输出指针写为成功分配的表。
+    unsafe { GetIfTable2(&mut table) }.ok()?;
+    // SAFETY: 成功返回的表含 NumEntries 行，直到 FreeMibTable 时有效。
+    let records = unsafe {
+        let rows = std::slice::from_raw_parts(
+            ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        rows.iter()
+            .map(|row| InterfaceRecord {
+                guid: row.InterfaceGuid,
+                alias: wide_text(&row.Alias),
+                description: wide_text(&row.Description),
+            })
+            .collect()
+    };
+    unsafe { FreeMibTable(table.cast()) };
+    Ok(records)
+}
+
+fn parse_adapter_number(value: &str, prefix: &str) -> Option<u32> {
+    let suffix = value.strip_prefix(prefix)?;
+    let digits = suffix.split_whitespace().next()?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number = digits.parse::<u32>().ok()?;
+    (number > 0).then_some(number)
+}
+
+fn next_free_number(occupied: &BTreeSet<u32>) -> Option<u32> {
+    let mut number = 1u32;
+    while occupied.contains(&number) {
+        number = number.checked_add(1)?;
+    }
+    Some(number)
+}
+
+fn read_saved_number(path: &Path, guid: u128) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut fields = text.split_whitespace();
+    let saved = u128::from_str_radix(fields.next()?, 16).ok()?;
+    let number = fields.next()?.parse::<u32>().ok()?;
+    (saved == guid && number > 0 && fields.next().is_none()).then_some(number)
+}
+
+fn save_number(path: &Path, guid: u128, number: u32) -> io::Result<()> {
+    std::fs::write(path, format!("{guid:032x} {number}\n"))
+}
+
 /// 绑定到网络与成员身份的 Wintun 标识；准备阶段不创建设备。
 pub struct TunnelIdentity {
     guid: GUID,
     name: String,
     wide: Vec<u16>,
+    description: String,
+    description_wide: Vec<u16>,
 }
 
 impl TunnelIdentity {
-    pub async fn prepare(mut instance: [u8; 16]) -> io::Result<Self> {
+    pub async fn prepare(mut instance: [u8; 16], state_file: Option<&Path>) -> io::Result<Self> {
         use std::time::Duration;
         use tokio::time::{Instant, sleep_until};
 
@@ -219,49 +289,69 @@ impl TunnelIdentity {
         instance[6] = (instance[6] & 0x0f) | 0x80;
         instance[8] = (instance[8] & 0x3f) | 0x80;
         let guid = GUID::from_u128(u128::from_be_bytes(instance));
-        let name = format!("Bee-{:032x}", guid.to_u128());
-        let wide = name.encode_utf16().chain([0]).collect();
-        let identity = Self { guid, name, wide };
+        let guid_key = guid.to_u128();
+        let saved = state_file.and_then(|path| read_saved_number(path, guid_key));
+        let mut selected = None;
         // 旧进程退出后，Windows 可能仍在异步拆除设备。仅等待同一实例的接口。
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut delay = Duration::from_millis(100);
-        while identity.present()? {
-            if Instant::now() >= deadline {
-                return Err(occupied());
+        loop {
+            let records = interface_records()?;
+            if let Some(current) = records.iter().find(|record| record.guid == guid) {
+                selected = parse_adapter_number(&current.alias, ADAPTER_NAME_PREFIX)
+                    .or_else(|| {
+                        parse_adapter_number(&current.description, ADAPTER_DESCRIPTION_PREFIX)
+                    })
+                    .or(selected);
+                if Instant::now() >= deadline {
+                    return Err(occupied());
+                }
+                sleep_until((Instant::now() + delay).min(deadline)).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+                continue;
             }
-            sleep_until((Instant::now() + delay).min(deadline)).await;
-            delay = (delay * 2).min(Duration::from_secs(2));
+            let mut occupied = BTreeSet::new();
+            for record in &records {
+                if let Some(number) = parse_adapter_number(&record.alias, ADAPTER_NAME_PREFIX)
+                    .or_else(|| {
+                        parse_adapter_number(&record.description, ADAPTER_DESCRIPTION_PREFIX)
+                    })
+                {
+                    occupied.insert(number);
+                }
+            }
+            let number = match selected.or(saved) {
+                Some(number) if !occupied.contains(&number) => number,
+                _ => next_free_number(&occupied)
+                    .ok_or_else(|| io::Error::other("BEETUNNEL_EXHAUSTED"))?,
+            };
+            if let Some(path) = state_file {
+                save_number(path, guid_key, number)?;
+            }
+            let name = format!("{ADAPTER_NAME_PREFIX}{number}");
+            let description = format!("{ADAPTER_DESCRIPTION_PREFIX}{number}");
+            let wide = name.encode_utf16().chain([0]).collect();
+            let description_wide = description.encode_utf16().chain([0]).collect();
+            return Ok(Self {
+                guid,
+                name,
+                wide,
+                description,
+                description_wide,
+            });
         }
-        Ok(identity)
     }
 
     fn present(&self) -> io::Result<bool> {
-        let mut by_name = NET_LUID_LH::default();
-        let mut by_guid = NET_LUID_LH::default();
-        // SAFETY: 名称以 NUL 结尾，两个输出参数分别独占可写存储。
-        let alias =
-            unsafe { ConvertInterfaceAliasToLuid(PCWSTR(self.wide.as_ptr()), &mut by_name) };
-        let guid = unsafe { ConvertInterfaceGuidToLuid(&self.guid, &mut by_guid) };
-        for (status, luid) in [(alias, by_name), (guid, by_guid)] {
-            if matches!(status, ERROR_INVALID_PARAMETER | ERROR_NOT_FOUND) {
-                continue;
-            }
-            status.ok()?;
-            let mut row = MIB_IF_ROW2 {
-                InterfaceLuid: luid,
-                ..Default::default()
-            };
-            // SAFETY: LUID 查询成功，row 是有效的独占输出存储。
-            let status = unsafe { GetIfEntry2Ex(MibIfEntryNormalWithoutStatistics, &mut row) };
-            // 名称/GUID 映射可能比接口行保留更久；只有明确不存在才能继续。
-            if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND) {
-                continue;
-            }
-            status.ok()?;
-            if row.InterfaceGuid != self.guid || !row.Alias.starts_with(&self.wide) {
-                return Err(occupied());
-            }
+        let records = interface_records()?;
+        if records.iter().any(|record| record.guid == self.guid) {
             return Ok(true);
+        }
+        if records
+            .iter()
+            .any(|record| record.alias.eq_ignore_ascii_case(&self.name))
+        {
+            return Err(occupied());
         }
         Ok(false)
     }
@@ -284,11 +374,19 @@ impl Device {
             guid: requested,
             name,
             wide,
+            description,
+            description_wide,
         } = identity;
         let mut luid = NET_LUID_LH::default();
         // SAFETY: 两个名称是 NUL 结尾的宽字符串；GUID 在同步调用期间有效。
         // 只调用创建 API，绝不按名称打开或接管已有的适配器。
-        let handle = unsafe { (api.create)(PCWSTR(wide.as_ptr()), w!("Bee"), &requested) };
+        let handle = unsafe {
+            (api.create)(
+                PCWSTR(wide.as_ptr()),
+                PCWSTR(description_wide.as_ptr()),
+                &requested,
+            )
+        };
         let handle = NonNull::new(handle).ok_or_else(io::Error::last_os_error)?;
         let adapter = Adapter { api, handle };
         // SAFETY: Adapter 持有设备句柄，LUID 输出指向可写存储。
@@ -296,6 +394,7 @@ impl Device {
         let row = interface(luid)?;
         if row.InterfaceGuid != requested
             || !row.Alias.starts_with(&wide)
+            || !wide_text(&row.Description).starts_with(&description)
             || row.InterfaceIndex == 0
         {
             return Err(io::Error::other("WINDOWS_HOST_DEVICE_IDENTITY"));

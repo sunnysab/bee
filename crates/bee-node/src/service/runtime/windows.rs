@@ -386,7 +386,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         tokio::select! {
             _ = wait_signal(&mut service_stop) => return Ok(()),
             _ = wait_signal(&mut console_stop) => return Ok(()),
-            identity = Host::prepare(network, device.id()) => Some(identity?),
+            identity = Host::prepare(network, device.id(), &config.state_dir) => Some(identity?),
         }
     } else {
         None

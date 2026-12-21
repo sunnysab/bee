@@ -7,7 +7,7 @@ use bee_platform::{
     AddressPlan, Applied,
     tun::{MTU, Tunnel, TunnelIdentity, host_prefix},
 };
-use std::{collections::BTreeMap, future::pending, io, net::IpAddr};
+use std::{collections::BTreeMap, future::pending, io, net::IpAddr, path::Path};
 
 const BATCH: usize = 32;
 const PATH_WAIT_MS: u64 = 5_000;
@@ -77,7 +77,11 @@ fn gateway_allowed(node: &Node, gateway: NodeId, now: u64) -> bool {
 }
 
 impl Host {
-    pub async fn prepare(network: bee_core::NetworkId, member: NodeId) -> Result<TunnelIdentity> {
+    pub async fn prepare(
+        network: bee_core::NetworkId,
+        member: NodeId,
+        state_dir: &Path,
+    ) -> Result<TunnelIdentity> {
         // 网络与成员共同标识一个本机实例。重建适配器后仍能匹配原来的接口规则。
         use sha2::{Digest, Sha256};
         let digest = Sha256::new()
@@ -85,7 +89,12 @@ impl Host {
             .chain_update(network)
             .chain_update(member)
             .finalize();
-        Ok(TunnelIdentity::prepare(*digest.first_chunk::<16>().expect("SHA-256 digest")).await?)
+        let slot_file = state_dir.join("windows-adapter");
+        Ok(TunnelIdentity::prepare(
+            *digest.first_chunk::<16>().expect("SHA-256 digest"),
+            Some(&slot_file),
+        )
+        .await?)
     }
 
     pub fn open(node: &mut Node, identity: TunnelIdentity) -> Result<Self> {
