@@ -8,6 +8,7 @@ use super::policy::{
     Coexist, Config, MAX_PEERING_RULES, PEERING_RULE_PROTOCOL, PeeringRouting, Prefix, parse_mark,
 };
 use bee_core::{Error, HostError, Result, routing::CidrPrefix};
+use bee_interface::{AddressInfo, RouteInfo};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -122,10 +123,69 @@ struct Observation {
     tables: BTreeSet<u32>,
 }
 
+#[derive(Debug, Clone)]
 struct Snapshot {
-    links: Value,
-    v4: Value,
-    v6: Value,
+    links: Vec<LinkSnapshot>,
+    v4: Vec<RouteInfo>,
+    v6: Vec<RouteInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct LinkSnapshot {
+    index: u32,
+    name: String,
+    addresses: Vec<AddressInfo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteKind {
+    Unicast,
+    Local,
+    Broadcast,
+    Anycast,
+    Multicast,
+    Blackhole,
+    Unreachable,
+    Prohibit,
+    Throw,
+    Nat,
+}
+
+impl RouteKind {
+    fn from_code(code: u8) -> Result<Self> {
+        Ok(match code {
+            1 => Self::Unicast,
+            2 => Self::Local,
+            3 => Self::Broadcast,
+            4 => Self::Anycast,
+            5 => Self::Multicast,
+            6 => Self::Blackhole,
+            7 => Self::Unreachable,
+            8 => Self::Prohibit,
+            9 => Self::Throw,
+            10 => Self::Nat,
+            _ => return Err(Error::Host(HostError::SnapshotMalformed)),
+        })
+    }
+
+    fn address_derived(self) -> bool {
+        matches!(
+            self,
+            Self::Local | Self::Broadcast | Self::Anycast | Self::Nat
+        )
+    }
+
+    fn forwarding(self) -> bool {
+        matches!(
+            self,
+            Self::Unicast
+                | Self::Multicast
+                | Self::Blackhole
+                | Self::Unreachable
+                | Self::Prohibit
+                | Self::Throw
+        )
+    }
 }
 
 /// 与宿主资源的可变状态分离，供后台线程核对一次已安装的内容。
@@ -194,13 +254,16 @@ impl MaterializedCheck {
 
 impl Snapshot {
     fn read(deadline: Instant, owned: Option<(u32, &str)>) -> Result<Self> {
-        let malformed = || Error::Host(HostError::SnapshotMalformed);
         let addresses = bee_interface::addresses(deadline)?;
-        let mut links = std::collections::BTreeMap::<u32, Value>::new();
+        let mut links = std::collections::BTreeMap::<u32, LinkSnapshot>::new();
         if let Some((index, name)) = owned {
             links.insert(
                 index,
-                serde_json::json!({"ifindex": index, "ifname": name, "addr_info": []}),
+                LinkSnapshot {
+                    index,
+                    name: name.to_owned(),
+                    addresses: Vec::new(),
+                },
             );
         }
         for address in addresses {
@@ -208,77 +271,38 @@ impl Snapshot {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let name = name_of(address.index)?;
-                    entry.insert(
-                        serde_json::json!({"ifindex": address.index, "ifname": name, "addr_info": []}),
-                    )
+                    entry.insert(LinkSnapshot {
+                        index: address.index,
+                        name,
+                        addresses: Vec::new(),
+                    })
                 }
             };
-            link["addr_info"]
-                .as_array_mut()
-                .ok_or_else(malformed)?
-                .push(serde_json::json!({
-                    "family": if address.ip.is_ipv4() { "inet" } else { "inet6" },
-                    "local": address.ip.to_string(),
-                    "prefixlen": address.prefix_len,
-                    "tentative": address.flags.tentative,
-                    "dadfailed": address.flags.duplicate,
-                }));
+            link.addresses.push(address);
         }
-        let routes = |family| -> Result<Value> {
+        let routes = |family| -> Result<Vec<RouteInfo>> {
             let mut entries = Vec::new();
             for route in bee_interface::routes(family, deadline)? {
-                let kind = match route.kind {
-                    1 => "unicast",
-                    2 => "local",
-                    3 => "broadcast",
-                    4 => "anycast",
-                    5 => "multicast",
-                    6 => "blackhole",
-                    7 => "unreachable",
-                    8 => "prohibit",
-                    9 => "throw",
-                    10 => "nat",
-                    _ => return Err(malformed()),
-                };
-                let mut entry = serde_json::json!({
-                    "dst": format!("{}/{}", route.destination, route.prefix_len),
-                    "type": kind,
-                    "table": route.table,
-                    "protocol": route.protocol,
-                });
-                if let Some(index) = route.interface {
-                    entry["dev"] = name_of(index)?.into();
-                }
-                for (present, key) in [
-                    (route.has_gateway, "gateway"),
-                    (route.has_via, "via"),
-                    (route.has_multipath, "nexthops"),
-                    (route.has_nhid, "nhid"),
-                    (route.has_encap, "encap"),
-                    (route.has_source, "from"),
-                    (route.has_tos, "tos"),
-                ] {
-                    if present {
-                        entry[key] = true.into();
-                    }
-                }
-                entries.push(entry);
+                route_kind(&route)?;
+                route_destination(&route, matches!(family, bee_interface::AddressFamily::Ipv6))?;
+                entries.push(route);
             }
-            Ok(Value::Array(entries))
+            Ok(entries)
         };
         Ok(Self {
-            links: Value::Array(links.into_values().collect()),
+            links: links.into_values().collect(),
             v4: routes(bee_interface::AddressFamily::Ipv4)?,
             v6: routes(bee_interface::AddressFamily::Ipv6)?,
         })
     }
 
     fn foreign(&self, index: u32, interface: &str) -> Result<Observation> {
-        let mut routes = routes_of(interface, &self.v4, false)?;
-        routes.extend(routes_of(interface, &self.v6, true)?);
+        let ours = (!interface.is_empty()).then_some(index);
+        let mut routes = routes_of(ours, &self.v4, false)?;
+        routes.extend(routes_of(ours, &self.v6, true)?);
         let mut tables = BTreeSet::new();
-        tables_of(interface, &self.v4, &mut tables)?;
-        tables_of(interface, &self.v6, &mut tables)?;
+        tables_of(ours, &self.v4, &mut tables)?;
+        tables_of(ours, &self.v6, &mut tables)?;
         Ok(Observation {
             local: addresses_of(index, &self.links)?,
             routes,
@@ -295,36 +319,18 @@ impl Snapshot {
         peering_routes: &BTreeSet<CidrPrefix>,
         peering_table: Option<u32>,
     ) -> Result<bool> {
-        let malformed = || Error::Host(HostError::SnapshotMalformed);
         let Some(link) = self
             .links
-            .as_array()
-            .ok_or_else(malformed)?
             .iter()
-            .find(|link| {
-                link["ifindex"].as_u64() == Some(u64::from(index))
-                    && link["ifname"].as_str() == Some(interface)
-            })
+            .find(|link| link.index == index && link.name == interface)
         else {
             return Ok(false);
         };
         let mut installed_addresses = BTreeSet::new();
-        if let Some(entries) = link.get("addr_info") {
-            for entry in entries.as_array().ok_or_else(malformed)? {
-                let Some(address) = entry["local"]
-                    .as_str()
-                    .and_then(|ip| ip.parse::<IpAddr>().ok())
-                else {
-                    continue;
-                };
-                let width = if address.is_ipv4() { 32 } else { 128 };
-                if entry["prefixlen"].as_u64() == Some(width)
-                    && !["tentative", "dadfailed"]
-                        .iter()
-                        .any(|key| entry[key].as_bool() == Some(true))
-                {
-                    installed_addresses.insert(address);
-                }
+        for address in &link.addresses {
+            let width = if address.ip.is_ipv4() { 32 } else { 128 };
+            if address.prefix_len == width && !address.flags.tentative && !address.flags.duplicate {
+                installed_addresses.insert(address.ip);
             }
         }
         if !addresses.is_subset(&installed_addresses) {
@@ -332,13 +338,13 @@ impl Snapshot {
         }
         let mut installed_routes = BTreeSet::new();
         let mut installed_peering_routes = BTreeSet::new();
-        for (value, ipv6) in [(&self.v4, false), (&self.v6, true)] {
-            for entry in value.as_array().ok_or_else(malformed)? {
-                if let Some(prefix) = installed_route(entry, interface, ipv6)? {
+        for (routes, ipv6) in [(&self.v4, false), (&self.v6, true)] {
+            for route in routes {
+                if let Some(prefix) = installed_route(route, index, ipv6)? {
                     installed_routes.insert(prefix);
                 }
                 if let Some(table) = peering_table
-                    && let Some(prefix) = installed_route_in_table(entry, interface, ipv6, table)?
+                    && let Some(prefix) = installed_route_in_table(route, index, ipv6, table)?
                 {
                     installed_peering_routes.insert(prefix);
                 }
@@ -349,81 +355,58 @@ impl Snapshot {
     }
 }
 
-fn snapshot_protocol(entry: &serde_json::Map<String, Value>) -> Result<Option<u32>> {
-    let malformed = || Error::Host(HostError::SnapshotMalformed);
-    let Some(value) = entry.get("protocol") else {
-        return Ok(None);
-    };
-    let protocol = match value {
-        Value::Number(number) => number
-            .as_u64()
-            .and_then(|value| u8::try_from(value).ok())
-            .map(u32::from),
-        Value::String(text) => text.parse::<u8>().ok().map(u32::from),
-        _ => None,
+/// 确认主表中的精确直连路由；同名前缀在其他表或通过其他下一跳不算已安装。
+fn route_kind(route: &RouteInfo) -> Result<RouteKind> {
+    RouteKind::from_code(route.kind)
+}
+
+fn route_flags(route: &RouteInfo) -> bool {
+    route.has_gateway
+        || route.has_via
+        || route.has_multipath
+        || route.has_nhid
+        || route.has_encap
+        || route.has_source
+        || route.has_tos
+}
+
+fn route_destination(route: &RouteInfo, ipv6: bool) -> Result<CidrPrefix> {
+    if route.destination.is_ipv6() != ipv6 {
+        return Err(Error::Host(HostError::SnapshotMalformed));
     }
-    .ok_or_else(malformed)?;
-    Ok(Some(protocol))
+    CidrPrefix::new(route.destination, route.prefix_len)
+        .map_err(|_| Error::Host(HostError::SnapshotMalformed))
 }
 
 /// 确认主表中的精确直连路由；同名前缀在其他表或通过其他下一跳不算已安装。
-fn installed_route(entry: &Value, interface: &str, ipv6: bool) -> Result<Option<CidrPrefix>> {
-    if entry["dev"].as_str() != Some(interface)
-        || entry.as_object().map_or(Ok(None), snapshot_protocol)?
-            == Some(u32::from(PEERING_RULE_PROTOCOL))
-        || !entry.get("table").is_none_or(|table| {
-            matches!(table.as_str(), Some("main" | "254")) || table.as_u64() == Some(254)
-        })
-        || !entry
-            .get("type")
-            .is_none_or(|kind| kind.as_str() == Some("unicast"))
-        || ["gateway", "via", "nexthops", "nhid", "encap", "from", "tos"]
-            .iter()
-            .any(|key| entry.get(key).is_some())
+fn installed_route(route: &RouteInfo, index: u32, ipv6: bool) -> Result<Option<CidrPrefix>> {
+    if route.interface != Some(index)
+        || u16::from(route.protocol) == PEERING_RULE_PROTOCOL
+        || route.table != 254
+        || route_kind(route)? != RouteKind::Unicast
+        || route_flags(route)
     {
         return Ok(None);
     }
-    route_destination(entry, ipv6)
+    Ok(Some(route_destination(route, ipv6)?))
 }
 
 /// 确认私有策略表中的精确直连路由。
 fn installed_route_in_table(
-    entry: &Value,
-    interface: &str,
+    route: &RouteInfo,
+    index: u32,
     ipv6: bool,
     table: u32,
 ) -> Result<Option<CidrPrefix>> {
-    let entry_object = entry
-        .as_object()
-        .ok_or(Error::Host(HostError::SnapshotMalformed))?;
-    if entry["dev"].as_str() != Some(interface)
-        || snapshot_table(entry_object)? != Some(table)
-        || snapshot_protocol(entry_object)? != Some(u32::from(PEERING_RULE_PROTOCOL))
-        || !entry
-            .get("type")
-            .is_none_or(|kind| kind.as_str() == Some("unicast"))
-        || ["gateway", "via", "nexthops", "nhid", "encap", "from", "tos"]
-            .iter()
-            .any(|key| entry.get(key).is_some())
+    if route.interface != Some(index)
+        || route.table != table
+        || u16::from(route.protocol) != PEERING_RULE_PROTOCOL
+        || route_kind(route)? != RouteKind::Unicast
+        || route_flags(route)
     {
         return Ok(None);
     }
-    route_destination(entry, ipv6)
-}
-
-fn route_destination(entry: &Value, ipv6: bool) -> Result<Option<CidrPrefix>> {
-    let destination = entry["dst"]
-        .as_str()
-        .ok_or(Error::Host(HostError::SnapshotMalformed))?;
-    let (address, width) = match destination {
-        "default" if ipv6 => (std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
-        "default" => (std::net::Ipv4Addr::UNSPECIFIED.into(), 0),
-        _ => prefix_of(
-            destination.strip_prefix("unicast ").unwrap_or(destination),
-            ipv6,
-        )?,
-    };
-    Ok(Some(CidrPrefix::new(address, width)?))
+    Ok(Some(route_destination(route, ipv6)?))
 }
 
 /// 解析路由条目的表号；缺省表示 `main`。
@@ -449,17 +432,12 @@ fn snapshot_table(entry: &serde_json::Map<String, Value>) -> Result<Option<u32>>
 }
 
 /// 收集非本接口路由占用的表号；用于拒绝策略表与外部主机配置共用。
-fn tables_of(interface: &str, value: &Value, tables: &mut BTreeSet<u32>) -> Result<()> {
-    let malformed = || Error::Host(HostError::SnapshotMalformed);
-    let entries = value.as_array().ok_or_else(malformed)?;
-    for entry in entries {
-        let entry = entry.as_object().ok_or_else(malformed)?;
-        if entry.get("dev").and_then(Value::as_str) == Some(interface) {
+fn tables_of(ours: Option<u32>, routes: &[RouteInfo], tables: &mut BTreeSet<u32>) -> Result<()> {
+    for route in routes {
+        if ours.is_some_and(|index| route.interface == Some(index)) {
             continue;
         }
-        if let Some(table) = snapshot_table(entry)? {
-            tables.insert(table);
-        }
+        tables.insert(route.table);
     }
     Ok(())
 }
@@ -2150,61 +2128,15 @@ fn peering_route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<
 }
 
 /// Local addresses of every interface except the recorded one, which owns its own objects.
-fn addresses_of(ours: u32, value: &serde_json::Value) -> Result<BTreeSet<IpAddr>> {
-    let malformed = || Error::Host(HostError::SnapshotMalformed);
-    let links = value.as_array().ok_or_else(malformed)?;
+/// Local addresses of every interface except the recorded one, which owns its own objects.
+fn addresses_of(ours: u32, links: &[LinkSnapshot]) -> Result<BTreeSet<IpAddr>> {
     let mut foreign = BTreeSet::new();
     for link in links {
-        let link = link.as_object().ok_or_else(malformed)?;
-        let index = link
-            .get("ifindex")
-            .and_then(|value| value.as_u64())
-            .and_then(|index| u32::try_from(index).ok())
-            .ok_or_else(malformed)?;
-        if link
-            .get("ifname")
-            .and_then(|value| value.as_str())
-            .is_none()
-        {
-            return Err(malformed());
-        }
-        let Some(entries) = link.get("addr_info") else {
+        if link.index == ours {
             continue;
-        };
-        let entries = entries.as_array().ok_or_else(malformed)?;
-        for entry in entries {
-            let entry = entry.as_object().ok_or_else(malformed)?;
-            let family = entry
-                .get("family")
-                .and_then(|value| value.as_str())
-                .ok_or_else(malformed)?;
-            let text = entry
-                .get("local")
-                .and_then(|value| value.as_str())
-                .ok_or_else(malformed)?;
-            let known_family = matches!(family, "inet" | "inet6");
-            let Ok(address) = text.parse::<IpAddr>() else {
-                // A non-IP family (`link`, the hardware address) carries no overlapping address;
-                // an unparsable `inet`/`inet6` entry is malformed.
-                if known_family {
-                    return Err(malformed());
-                }
-                continue;
-            };
-            let consistent = match family {
-                "inet" => address.is_ipv4(),
-                "inet6" => address.is_ipv6(),
-                // A family this module does not model may still own an IP address, so it is
-                // refused instead of being treated as unrelated.
-                _ => return Err(malformed()),
-            };
-            if !consistent {
-                return Err(malformed());
-            }
-            if index == ours {
-                continue;
-            }
-            foreign.insert(address);
+        }
+        for address in &link.addresses {
+            foreign.insert(address.ip);
         }
     }
     Ok(foreign)
@@ -2216,107 +2148,45 @@ fn addresses_of(ours: u32, value: &serde_json::Value) -> Result<BTreeSet<IpAddr>
 /// checking a member instance's main-table conflicts. The `local` table holds addresses rather
 /// than forwarding prefixes. A `throw` rule is dropped after its shape was validated, because it
 /// cannot capture the prefix. Malformed entries fail closed.
-fn routes_of(ours: &str, value: &serde_json::Value, ipv6: bool) -> Result<Vec<(IpAddr, u8)>> {
-    let malformed = || Error::Host(HostError::SnapshotMalformed);
-    let entries = value.as_array().ok_or_else(malformed)?;
+fn routes_of(ours: Option<u32>, routes: &[RouteInfo], ipv6: bool) -> Result<Vec<(IpAddr, u8)>> {
     let mut prefixes = Vec::new();
-    for entry in entries {
-        let entry = entry.as_object().ok_or_else(malformed)?;
-        // iproute2 可以用名称或数字表示路由表。普通成员单独核对本机地址；Guest 前置
-        // 检查也把 local 表中手动配置的目的前缀计入冲突。
-        if let Some(table) = entry.get("table") {
-            if !ours.is_empty()
-                && (matches!(table.as_str(), Some("local" | "255")) || table.as_u64() == Some(255))
-            {
-                continue;
-            }
-            if table.as_str().is_none() && table.as_u64().is_none() {
-                return Err(malformed());
-            }
+    for route in routes {
+        let kind = route_kind(route)?;
+        // 普通成员单独核对本机地址；Guest 前置检查也把 local 表中手动配置的目的前缀计入冲突。
+        if route.table == 255 && ours.is_some() {
+            continue;
         }
         // 本机其他 Bee 实例的私有 peering 表路由带专用协议标记；它们按策略规则与主表协作，
         // 不构成主表路由的主机覆盖冲突。Guest 检查仍把这类路由视为普通覆盖。
-        if !ours.is_empty() && snapshot_protocol(entry)? == Some(u32::from(PEERING_RULE_PROTOCOL)) {
+        if ours.is_some() && u16::from(route.protocol) == PEERING_RULE_PROTOCOL {
             continue;
         }
-        // The type is a key of its own and, in some iproute2 releases, also the first word of the
-        // destination. Both have to describe the same rule: an entry that names two types is
-        // refused instead of being attributed to either one.
-        let declared = entry
-            .get("type")
-            .map(|kind| kind.as_str().ok_or_else(malformed))
-            .transpose()?;
-        let destination = entry
-            .get("dst")
-            .and_then(|value| value.as_str())
-            .ok_or_else(malformed)?;
-        let (kind, destination) = match destination.split_once(' ') {
-            Some((kind, rest)) if declared.is_none_or(|named| named == kind) => (kind, rest),
-            Some(_) => return Err(malformed()),
-            None => (declared.unwrap_or("unicast"), destination),
-        };
-        if address_derived(kind) {
-            if !ours.is_empty() {
-                // 普通成员的本地地址通过地址快照检查。
-                continue;
-            }
-        } else if !forwarding(kind) {
-            return Err(malformed());
+        if kind.address_derived() && ours.is_some() {
+            // 普通成员的本地地址通过地址快照检查。
+            continue;
         }
-        let device = match entry.get("dev") {
-            None => None,
-            Some(device) => Some(device.as_str().ok_or_else(malformed)?),
-        };
+        if !kind.address_derived() && !kind.forwarding() {
+            return Err(Error::Host(HostError::SnapshotMalformed));
+        }
+        let prefix = route_destination(route, ipv6)?;
         // The default route is never itself an overlap; a prefix of length zero is the same route
         // written differently.
-        if destination == "default" {
+        if prefix.prefix_len() == 0 {
             continue;
         }
-        let prefix = prefix_of(destination, ipv6)?;
-        if prefix.1 == 0 {
-            continue;
-        }
-        if !ours.is_empty() && device == Some(ours) {
+        if ours.is_some() && route.interface == ours {
             continue;
         }
         // A `throw` rule does not capture the prefix: it only records that this table has no
         // matching route, and policy-rule iteration continues, so an identical host route in
         // another table stays usable. Every other forwarding type, including the ones that drop
         // traffic, keeps its coverage.
-        if kind == "throw" {
+        if kind == RouteKind::Throw {
             continue;
         }
-        prefixes.push(prefix);
+        prefixes.push((prefix.addr(), prefix.prefix_len()));
     }
     Ok(prefixes)
-}
-
-/// Route types that describe an address or a mapping, so they never describe a prefix.
-fn address_derived(kind: &str) -> bool {
-    matches!(kind, "local" | "broadcast" | "anycast" | "nat")
-}
-
-/// Route types that carry a destination prefix.
-fn forwarding(kind: &str) -> bool {
-    matches!(
-        kind,
-        "unicast" | "multicast" | "unreachable" | "blackhole" | "prohibit" | "throw"
-    )
-}
-
-/// `ip` omits the prefix length of a full-length host route, so a bare address is `/32` or `/128`.
-fn prefix_of(text: &str, ipv6: bool) -> Result<(IpAddr, u8)> {
-    let malformed = || Error::Host(HostError::SnapshotMalformed);
-    let (address, bits) = match text.split_once('/') {
-        Some((address, bits)) => (address, bits.parse::<u8>().map_err(|_| malformed())?),
-        None => (text, if ipv6 { 128 } else { 32 }),
-    };
-    let address = address.parse::<IpAddr>().map_err(|_| malformed())?;
-    let widest = if ipv6 { 128 } else { 32 };
-    if address.is_ipv6() != ipv6 || bits > widest {
-        return Err(malformed());
-    }
-    Ok((address, bits))
 }
 
 fn covers(prefix: (IpAddr, u8), address: IpAddr) -> bool {
@@ -2607,6 +2477,56 @@ mod tests {
                 CidrPrefix::new(address.parse().unwrap(), len).unwrap()
             })
             .collect()
+    }
+
+    fn address_info(index: u32, address: &str, prefix_len: u8) -> AddressInfo {
+        AddressInfo {
+            index,
+            ip: address.parse().expect("test address"),
+            prefix_len,
+            flags: Default::default(),
+        }
+    }
+
+    fn link_snapshot(index: u32, name: &str, addresses: &[&str]) -> LinkSnapshot {
+        LinkSnapshot {
+            index,
+            name: name.to_owned(),
+            addresses: addresses
+                .iter()
+                .map(|text| {
+                    let (address, len) = text.split_once('/').expect("test address prefix");
+                    address_info(index, address, len.parse().expect("test prefix length"))
+                })
+                .collect(),
+        }
+    }
+
+    fn route_info(dst: &str, dev: Option<u32>) -> RouteInfo {
+        let ipv6 = dst.contains(':');
+        let (destination, prefix_len) = if dst == "default" {
+            (if ipv6 { "::" } else { "0.0.0.0" }.to_owned(), 0)
+        } else {
+            let (address, len) = dst
+                .split_once('/')
+                .unwrap_or((dst, if ipv6 { "128" } else { "32" }));
+            (address.to_owned(), len.parse().expect("test route length"))
+        };
+        RouteInfo {
+            destination: destination.parse().expect("test route destination"),
+            prefix_len,
+            table: 254,
+            kind: 1,
+            protocol: 0,
+            interface: dev,
+            has_gateway: false,
+            has_via: false,
+            has_multipath: false,
+            has_nhid: false,
+            has_encap: false,
+            has_source: false,
+            has_tos: false,
+        }
     }
 
     fn accepted(addresses: &[&str], routes: &[&str], endpoints: &[&str]) -> Accepted {
@@ -3110,84 +3030,64 @@ priority = 5200";
 
     #[test]
     fn prefix_coverage_masks_host_and_bare_forms() {
-        let v4 = |text: &str| prefix_of(text, false).expect("ipv4 prefix");
-        let v6 = |text: &str| prefix_of(text, true).expect("ipv6 prefix");
-        assert_eq!(v4("10.9.9.9"), ("10.9.9.9".parse().unwrap(), 32));
-        assert_eq!(v6("fd00::1"), ("fd00::1".parse().unwrap(), 128));
-        assert_eq!(v4("10.0.0.0/8"), ("10.0.0.0".parse().unwrap(), 8));
-        assert!(covers(v4("10.0.0.0/8"), "10.1.2.3".parse().unwrap()));
-        assert!(!covers(v4("10.0.0.0/8"), "11.1.2.3".parse().unwrap()));
-        assert!(covers(v4("10.9.9.9"), "10.9.9.9".parse().unwrap()));
-        assert!(!covers(v4("10.9.9.9"), "10.9.9.8".parse().unwrap()));
-        assert!(covers(v6("fd00::/8"), "fd12::1".parse().unwrap()));
-        assert!(!covers(v6("fd00::/8"), "fe80::1".parse().unwrap()));
-        assert!(covers(v6("fd00::1"), "fd00::1".parse().unwrap()));
-        assert!(!covers(v6("fd00::1"), "fd00::2".parse().unwrap()));
+        let v4 = |address: &str, bits: u8| (address.parse().unwrap(), bits);
+        let v6 = |address: &str, bits: u8| (address.parse().unwrap(), bits);
+        assert!(covers(v4("10.0.0.0", 8), "10.1.2.3".parse().unwrap()));
+        assert!(!covers(v4("10.0.0.0", 8), "11.1.2.3".parse().unwrap()));
+        assert!(covers(v4("10.9.9.9", 32), "10.9.9.9".parse().unwrap()));
+        assert!(!covers(v4("10.9.9.9", 32), "10.9.9.8".parse().unwrap()));
+        assert!(covers(v6("fd00::", 8), "fd12::1".parse().unwrap()));
+        assert!(!covers(v6("fd00::", 8), "fe80::1".parse().unwrap()));
+        assert!(covers(v6("fd00::1", 128), "fd00::1".parse().unwrap()));
+        assert!(!covers(v6("fd00::1", 128), "fd00::2".parse().unwrap()));
         // A zero-length prefix covers its family without shifting by the full width.
-        assert!(covers(v4("0.0.0.0/0"), "10.0.0.1".parse().unwrap()));
-        assert!(covers(v6("::/0"), "fd00::1".parse().unwrap()));
-        assert!(!covers(v4("10.0.0.0/8"), "fd00::1".parse().unwrap()));
-        for malformed in ["", "10.0.0.0/33", "10.0.0.0/x", "fd00::/8", "10.0.0.0/"] {
-            assert_eq!(
-                failure(prefix_of(malformed, false)),
-                "SnapshotMalformed",
-                "{malformed}"
-            );
-        }
-        for malformed in ["fd00::/129", "10.0.0.0/8"] {
-            assert_eq!(
-                failure(prefix_of(malformed, true)),
-                "SnapshotMalformed",
-                "{malformed}"
-            );
-        }
+        assert!(covers(v4("0.0.0.0", 0), "10.0.0.1".parse().unwrap()));
+        assert!(covers(v6("::", 0), "fd00::1".parse().unwrap()));
+        assert!(!covers(v4("10.0.0.0", 8), "fd00::1".parse().unwrap()));
     }
 
     type Prefixes = Vec<(IpAddr, u8)>;
 
     fn snapshot() -> (BTreeSet<IpAddr>, Prefixes, Prefixes) {
-        let links = serde_json::json!([
-            {
-                "ifindex": 1,
-                "ifname": "lo",
-                "addr_info": [
-                    {"family": "inet", "local": "127.0.0.1", "prefixlen": 8},
-                    {"family": "inet6", "local": "::1", "prefixlen": 128}
-                ]
+        let links = vec![
+            link_snapshot(1, "lo", &["127.0.0.1/8", "::1/128"]),
+            link_snapshot(4, "bee0", &["10.7.0.1/32"]),
+            link_snapshot(5, "lan0", &["192.168.1.5/24"]),
+        ];
+        let v4 = vec![
+            RouteInfo {
+                has_gateway: true,
+                ..route_info("default", Some(5))
             },
-            {
-                "ifindex": 4,
-                "ifname": "bee0",
-                "addr_info": [{"family": "inet", "local": "10.7.0.1", "prefixlen": 32}]
-            },
-            {
-                "ifindex": 5,
-                "ifname": "lan0",
-                "addr_info": [{"family": "inet", "local": "192.168.1.5", "prefixlen": 24}]
-            }
-        ]);
-        let v4 = serde_json::json!([
-            {"dst": "default", "dev": "lan0", "gateway": "192.168.1.1"},
-            {"dst": "0.0.0.0/0", "dev": "vpn0"},
-            {"dst": "192.168.1.0/24", "dev": "lan0", "prefsrc": "192.168.1.5"},
-            {"dst": "10.7.0.0/32", "dev": "bee0"},
-            {"dst": "10.99.0.9", "dev": "wan0"},
+            route_info("0.0.0.0/0", Some(6)),
+            route_info("192.168.1.0/24", Some(5)),
+            route_info("10.7.0.0/32", Some(4)),
+            route_info("10.99.0.9", Some(7)),
             // Other tables are listed by `table all` and are still coverage.
-            {"dst": "198.18.0.0/15", "dev": "vip0", "table": "100"},
+            RouteInfo {
+                table: 100,
+                ..route_info("198.18.0.0/15", Some(8))
+            },
             // Address-derived entries describe no forwarding prefix.
-            {"type": "local", "dst": "192.168.1.5", "dev": "lan0"},
-            {"type": "broadcast", "dst": "192.168.1.255", "dev": "lan0"}
-        ]);
-        let v6 = serde_json::json!([
-            {"dst": "default", "dev": "lan0"},
-            {"dst": "fd00:99::/64", "dev": "vpn0"},
-            {"dst": "fdff::1/128", "dev": "bee0"}
-        ]);
+            RouteInfo {
+                kind: 2,
+                ..route_info("192.168.1.5", Some(5))
+            },
+            RouteInfo {
+                kind: 3,
+                ..route_info("192.168.1.255", Some(5))
+            },
+        ];
+        let v6 = vec![
+            route_info("::/0", Some(5)),
+            route_info("fd00:99::/64", Some(9)),
+            route_info("fdff::1/128", Some(4)),
+        ];
         let addresses = addresses_of(4, &links).expect("address snapshot");
         (
             addresses,
-            routes_of("bee0", &v4, false).expect("ipv4 route snapshot"),
-            routes_of("bee0", &v6, true).expect("ipv6 route snapshot"),
+            routes_of(Some(4), &v4, false).expect("ipv4 route snapshot"),
+            routes_of(Some(4), &v6, true).expect("ipv6 route snapshot"),
         )
     }
 
@@ -3206,12 +3106,9 @@ priority = 5200";
         let addresses = set(&["10.7.0.1", "fd00::1"]);
         let routes = prefixes(&["10.7.0.2", "fd00::2"]);
         let mut snapshot = Snapshot {
-            links: serde_json::json!([{"ifindex": 4, "ifname": "bee0", "addr_info": [
-                {"family": "inet", "local": "10.7.0.1", "prefixlen": 32},
-                {"family": "inet6", "local": "fd00::1", "prefixlen": 128}
-            ]}]),
-            v4: serde_json::json!([{"dst": "10.7.0.2", "dev": "bee0"}]),
-            v6: serde_json::json!([{"dst": "fd00::2", "dev": "bee0", "table": "main"}]),
+            links: vec![link_snapshot(4, "bee0", &["10.7.0.1/32", "fd00::1/128"])],
+            v4: vec![route_info("10.7.0.2", Some(4))],
+            v6: vec![route_info("fd00::2", Some(4))],
         };
         assert!(
             snapshot
@@ -3220,9 +3117,15 @@ priority = 5200";
         );
         let observed = snapshot.v6.clone();
         for replacement in [
-            serde_json::json!([]),
-            serde_json::json!([{"dst": "fd00::2", "dev": "bee0", "table": 100}]),
-            serde_json::json!([{"dst": "fd00::2", "dev": "bee0", "gateway": "fd00::3"}]),
+            vec![],
+            vec![RouteInfo {
+                table: 100,
+                ..route_info("fd00::2", Some(4))
+            }],
+            vec![RouteInfo {
+                has_gateway: true,
+                ..route_info("fd00::2", Some(4))
+            }],
         ] {
             snapshot.v6 = replacement;
             assert!(
@@ -3232,7 +3135,7 @@ priority = 5200";
             );
         }
         snapshot.v6 = observed;
-        snapshot.links[0]["addr_info"].as_array_mut().unwrap().pop();
+        snapshot.links[0].addresses.pop();
         assert!(
             !snapshot
                 .contains(4, "bee0", &addresses, &routes, &BTreeSet::new(), None)
@@ -3246,20 +3149,27 @@ priority = 5200";
         let addresses = set(&["10.240.1.3", "fd42:7::3"]);
         let routes = prefixes(&["10.240.1.2", "fd42:7::2"]);
         let mut snapshot = Snapshot {
-            links: serde_json::json!([]),
-            v4: serde_json::json!([{"dst": "default", "dev": "wan0"}]),
-            v6: serde_json::json!([]),
+            links: vec![],
+            v4: vec![route_info("default", Some(6))],
+            v6: vec![],
         };
         let check = |snapshot: &Snapshot| {
             check_guest_snapshot(snapshot, &config, &addresses, &routes, &BTreeSet::new())
         };
         check(&snapshot).unwrap();
-        snapshot.v4 = serde_json::json!([{"dst": "10.240.0.0/16", "dev": "lan0", "table": 100}]);
+        snapshot.v4 = vec![RouteInfo {
+            table: 100,
+            ..route_info("10.240.0.0/16", Some(5))
+        }];
         assert_eq!(failure(check(&snapshot)), "RouteConflict");
-        snapshot.v4 = serde_json::json!([]);
-        snapshot.v6 = serde_json::json!([{"type": "local", "dst": "fd42:7::/64", "dev": "lo", "table": "local"}]);
+        snapshot.v4 = vec![];
+        snapshot.v6 = vec![RouteInfo {
+            kind: 2,
+            table: 255,
+            ..route_info("fd42:7::/64", Some(1))
+        }];
         assert_eq!(failure(check(&snapshot)), "RouteConflict");
-        snapshot.v6 = serde_json::json!([]);
+        snapshot.v6 = vec![];
         assert_eq!(
             failure(check_guest_snapshot(
                 &snapshot,
@@ -3436,28 +3346,33 @@ priority = 5200";
     #[test]
     fn only_forwarding_routes_from_other_tables_are_coverage() {
         // Address-derived types describe an address, not a prefix.
-        for kind in ["local", "broadcast", "anycast", "nat"] {
-            let value = serde_json::json!([{"type": kind, "dst": "10.7.0.9", "dev": "lan0"}]);
+        for kind in [2u8, 3, 4, 10] {
+            let routes = vec![RouteInfo {
+                kind,
+                ..route_info("10.7.0.9", Some(5))
+            }];
             assert!(
-                routes_of("bee0", &value, false).expect(kind).is_empty(),
+                routes_of(Some(4), &routes, false)
+                    .expect("address-derived route")
+                    .is_empty(),
                 "{kind}"
             );
         }
         // The local table is likewise an address view, never a forwarding prefix.
-        let local_table = serde_json::json!([{"dst": "10.7.0.9", "dev": "lan0", "table": "local"}]);
-        assert!(routes_of("bee0", &local_table, false).unwrap().is_empty());
+        let local_table = vec![RouteInfo {
+            table: 255,
+            ..route_info("10.7.0.9", Some(5))
+        }];
+        assert!(routes_of(Some(4), &local_table, false).unwrap().is_empty());
         // Every forwarding type that captures its prefix is coverage, including the ones that drop
         // traffic. `throw` does not capture it and is asserted separately.
-        for kind in [
-            "unicast",
-            "multicast",
-            "unreachable",
-            "blackhole",
-            "prohibit",
-        ] {
-            let value = serde_json::json!([{"type": kind, "dst": "10.7.0.0/24", "dev": "lan0"}]);
+        for kind in [1u8, 5, 7, 6, 8] {
+            let routes = vec![RouteInfo {
+                kind,
+                ..route_info("10.7.0.0/24", Some(5))
+            }];
             assert_eq!(
-                routes_of("bee0", &value, false).expect(kind),
+                routes_of(Some(4), &routes, false).expect("forwarding route"),
                 vec![("10.7.0.0".parse().unwrap(), 24u8)],
                 "{kind}"
             );
@@ -3466,19 +3381,27 @@ priority = 5200";
 
     #[test]
     fn bee_private_table_routes_only_skip_member_main_conflict_check() {
-        let marked = serde_json::json!([{"dst": "10.97.0.0/16", "dev": "bee1", "table": 100, "protocol": 66}]);
-        let unmarked = serde_json::json!([{"dst": "10.97.0.0/16", "dev": "bee1", "table": 100}]);
+        let marked = vec![RouteInfo {
+            table: 100,
+            protocol: 66,
+            ..route_info("10.97.0.0/16", Some(6))
+        }];
+        let unmarked = vec![RouteInfo {
+            table: 100,
+            protocol: 0,
+            ..route_info("10.97.0.0/16", Some(6))
+        }];
         assert!(
-            routes_of("bee0", &marked, false).unwrap().is_empty(),
+            routes_of(Some(4), &marked, false).unwrap().is_empty(),
             "another Bee instance's marked private table route is not main coverage"
         );
         assert_eq!(
-            routes_of("bee0", &unmarked, false).unwrap(),
+            routes_of(Some(4), &unmarked, false).unwrap(),
             vec![("10.97.0.0".parse::<IpAddr>().unwrap(), 16u8)],
             "an external policy-table route still conflicts with main routes"
         );
         assert_eq!(
-            routes_of("", &marked, false).unwrap().len(),
+            routes_of(None, &marked, false).unwrap().len(),
             1,
             "guest checks still see marked private-table routes"
         );
@@ -3488,11 +3411,15 @@ priority = 5200";
     fn a_throw_rule_never_captures_the_mirrored_prefix() {
         // The shape a policy table reports for a mirror of this instance's own /128: host routes
         // are printed without a prefix length, the type is explicit and it names the loopback.
-        let mirrored = serde_json::json!([
-            {"type": "throw", "dst": "fd00::2", "dev": "lo", "table": 220},
-            {"dst": "fd00:99::/64", "dev": "vpn0"}
-        ]);
-        let captured = routes_of("bee0", &mirrored, true).expect("route snapshot");
+        let mirrored = vec![
+            RouteInfo {
+                kind: 9,
+                table: 220,
+                ..route_info("fd00::2", Some(1))
+            },
+            route_info("fd00:99::/64", Some(10)),
+        ];
+        let captured = routes_of(Some(4), &mirrored, true).expect("route snapshot");
         assert_eq!(captured, vec![("fd00:99::".parse().unwrap(), 64u8)]);
         let observation = Observation {
             local: BTreeSet::new(),
@@ -3536,20 +3463,22 @@ priority = 5200";
         );
         // The same /128 written as a forwarding or a terminating rule keeps its coverage: next to
         // the `throw`, only the `throw` is ignored and that other rule still refuses.
-        for kind in [
-            "unicast",
-            "multicast",
-            "unreachable",
-            "blackhole",
-            "prohibit",
-        ] {
-            let beside = serde_json::json!([
-                {"type": "throw", "dst": "fd00::2", "dev": "lo", "table": 220},
-                {"type": kind, "dst": "fd00::2", "dev": "wan0", "table": 210}
-            ]);
+        for kind in [1u8, 5, 7, 6, 8] {
+            let beside = vec![
+                RouteInfo {
+                    kind: 9,
+                    table: 220,
+                    ..route_info("fd00::2", Some(1))
+                },
+                RouteInfo {
+                    kind,
+                    table: 210,
+                    ..route_info("fd00::2", Some(11))
+                },
+            ];
             let observation = Observation {
                 local: BTreeSet::new(),
-                routes: routes_of("bee0", &beside, true).expect("mixed snapshot"),
+                routes: routes_of(Some(4), &beside, true).expect("mixed snapshot"),
                 tables: BTreeSet::new(),
             };
             assert_eq!(
@@ -3575,97 +3504,50 @@ priority = 5200";
                 "{kind}"
             );
         }
-        // The word in front of the destination, alone and beside the type, is the same rule. A
-        // host route may also carry its full prefix length explicitly.
-        for value in [
-            serde_json::json!([{"dst": "throw fd00::2", "dev": "lo"}]),
-            serde_json::json!([{"type": "throw", "dst": "throw fd00::2", "dev": "lo"}]),
-            serde_json::json!([{"type": "throw", "dst": "fd00::2/128", "dev": "lo"}]),
-        ] {
-            let prefixes = routes_of("bee0", &value, true).expect("throw rendering");
-            assert!(prefixes.is_empty(), "{value}");
-        }
-        // Dropping `throw` never admits a malformed, contradictory or wrong-family entry.
-        for value in [
-            serde_json::json!([{"type": "throw", "dev": "lo"}]),
-            serde_json::json!([{"type": "throw", "dst": "throw", "dev": "lo"}]),
-            serde_json::json!([{"type": "throw", "dst": "fd00::/129", "dev": "lo"}]),
-            serde_json::json!([{"type": "throw", "dst": "10.7.0.0/24", "dev": "lo"}]),
-            serde_json::json!([{"type": "throw", "dst": "weird fd00::1", "dev": "lo"}]),
-            serde_json::json!([{"type": "throw", "dst": "unicast fd00::1", "dev": "lo"}]),
-            serde_json::json!([{"type": "unicast", "dst": "throw fd00::1", "dev": "lo"}]),
-            serde_json::json!([{"type": "unicast", "dst": "local fd00::1", "dev": "lo"}]),
-            serde_json::json!([{"type": "nat", "dst": "unicast fd00::1", "dev": "lo"}]),
-            serde_json::json!([{"type": "local", "dst": "throw fd00::1", "dev": "lo"}]),
-        ] {
-            assert_eq!(
-                failure(routes_of("bee0", &value, true)),
-                "SnapshotMalformed",
-                "{value}"
-            );
-        }
     }
 
     #[test]
     fn malformed_snapshots_are_refused() {
-        let malformed = [
-            serde_json::json!({}),
-            serde_json::json!([1]),
-            serde_json::json!([{"ifname": "lan0", "addr_info": []}]),
-            serde_json::json!([{"ifindex": 5, "addr_info": []}]),
-            serde_json::json!([{"ifindex": 5, "ifname": "lan0", "addr_info": {}}]),
-            serde_json::json!([{
-                "ifindex": 5,
-                "ifname": "lan0",
-                "addr_info": [{"family": "inet", "local": "not-an-address"}]
-            }]),
-            serde_json::json!([{
-                "ifindex": 5,
-                "ifname": "lan0",
-                "addr_info": [{"family": "inet6", "local": "192.168.1.5"}]
-            }]),
-            serde_json::json!([{
-                "ifindex": 5,
-                "ifname": "lan0",
-                "addr_info": [{"family": "inet"}]
-            }]),
-        ];
-        for value in malformed {
+        for kind in [0u8, 11, 255] {
             assert_eq!(
-                failure(addresses_of(4, &value)),
+                failure(RouteKind::from_code(kind)),
                 "SnapshotMalformed",
-                "{value}"
+                "{kind}"
             );
         }
-        // A hardware address of a non-IP family cannot overlap any IP prefix, so it is ignored
-        // instead of making the whole snapshot unusable.
-        let link_only = serde_json::json!([{
-            "ifindex": 5,
-            "ifname": "lan0",
-            "addr_info": [{"family": "link", "local": "aa:bb:cc:dd:ee:ff"}]
-        }]);
-        let addresses = addresses_of(4, &link_only).expect("link family is ignored");
-        assert!(addresses.is_empty());
-        let malformed_routes = [
-            serde_json::json!({"dst": "10.0.0.0/8"}),
-            serde_json::json!([{"dev": "lan0"}]),
-            serde_json::json!([{"dst": "10.0.0.0/8", "dev": 7}]),
-            serde_json::json!([{"dst": "fd00::/8", "dev": "lan0"}]),
-            serde_json::json!([{"dst": "10.0.0.0/33", "dev": "lan0"}]),
-            serde_json::json!([{"dst": "10.0.0.0/x", "dev": "lan0"}]),
-            serde_json::json!([{"dst": "10.0.0.0/8", "dev": "lan0", "type": 7}]),
-            serde_json::json!([{"dst": "10.0.0.0/8", "dev": "lan0", "type": "weird"}]),
-            serde_json::json!([{"dst": "unicast 10.0.0.1", "dev": "lan0", "type": "throw"}]),
-            serde_json::json!([{"dst": "weird 10.0.0.1", "dev": "lan0"}]),
-            serde_json::json!([{"dst": "10.0.0.0/8", "dev": "lan0", "table": {"id": 100}}]),
-        ];
-        for value in malformed_routes {
-            assert_eq!(
-                failure(routes_of("bee0", &value, false)),
-                "SnapshotMalformed",
-                "{value}"
-            );
-        }
+        let v6 = route_info("fd00::/8", Some(5));
+        assert_eq!(failure(route_destination(&v6, false)), "SnapshotMalformed");
+        let v4 = route_info("10.0.0.0/8", Some(5));
+        assert_eq!(failure(route_destination(&v4, true)), "SnapshotMalformed");
+        let invalid_v4 = RouteInfo {
+            prefix_len: 33,
+            ..route_info("10.0.0.0", Some(5))
+        };
+        assert_eq!(
+            failure(route_destination(&invalid_v4, false)),
+            "SnapshotMalformed"
+        );
+        let invalid_v6 = RouteInfo {
+            prefix_len: 129,
+            ..route_info("fd00::", Some(5))
+        };
+        assert_eq!(
+            failure(route_destination(&invalid_v6, true)),
+            "SnapshotMalformed"
+        );
+        let unknown = RouteInfo {
+            kind: 99,
+            ..route_info("10.0.0.0/8", Some(5))
+        };
+        assert_eq!(
+            failure(routes_of(Some(4), &[unknown], false)),
+            "SnapshotMalformed"
+        );
+        let wrong_family = vec![route_info("fd00::/8", Some(5))];
+        assert_eq!(
+            failure(routes_of(Some(4), &wrong_family, false)),
+            "SnapshotMalformed"
+        );
     }
 
     #[test]
@@ -4490,16 +4372,16 @@ fallback_priority = 10256";
     #[test]
     fn snapshot_contains_verifies_private_table_routes() {
         let mut snapshot = Snapshot {
-            links: serde_json::json!([{
-                "ifindex": 4,
-                "ifname": "bee0",
-                "addr_info": []
-            }]),
-            v4: serde_json::json!([
-                {"dst": "10.99.0.0/16", "dev": "bee0", "table": 100, "protocol": 66},
-                {"dst": "10.97.0.0/16", "dev": "bee0", "table": "main"}
-            ]),
-            v6: serde_json::json!([]),
+            links: vec![link_snapshot(4, "bee0", &[])],
+            v4: vec![
+                RouteInfo {
+                    table: 100,
+                    protocol: 66,
+                    ..route_info("10.99.0.0/16", Some(4))
+                },
+                route_info("10.97.0.0/16", Some(4)),
+            ],
+            v6: vec![],
         };
         let empty_addresses = BTreeSet::<IpAddr>::new();
         let empty_routes = BTreeSet::<CidrPrefix>::new();
@@ -4528,7 +4410,7 @@ fallback_priority = 10256";
                 )
                 .unwrap()
         );
-        snapshot.v4[0].as_object_mut().unwrap().remove("protocol");
+        snapshot.v4[0].protocol = 0;
         assert!(
             !snapshot
                 .contains(
@@ -4542,7 +4424,7 @@ fallback_priority = 10256";
                 .unwrap(),
             "a private-table route without the Bee protocol marker must not be adopted"
         );
-        snapshot.v4[0]["protocol"] = serde_json::json!(66);
+        snapshot.v4[0].protocol = 66;
         assert!(
             !snapshot
                 .contains(
@@ -4555,7 +4437,7 @@ fallback_priority = 10256";
                 )
                 .unwrap()
         );
-        snapshot.v4[0]["gateway"] = serde_json::json!("10.7.0.9");
+        snapshot.v4[0].has_gateway = true;
         assert!(
             !snapshot
                 .contains(
