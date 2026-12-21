@@ -2185,7 +2185,8 @@ mod tests {
             entry["traffic"],
             json!({
                 "tx_frames":0,"tx_bytes":0,"rx_frames":0,"rx_bytes":0,
-                "tx_packets":0,"tx_fragmented_packets":0,"rx_packets":0,"rx_reassembled_packets":0
+                "tx_packets":0,"tx_fragmented_packets":0,"rx_packets":0,"rx_reassembled_packets":0,
+                "relay_tx_frames":0,"relay_tx_bytes":0,"relay_rx_frames":0,"relay_rx_bytes":0
             })
         );
         let lock = format!("peering-1-{}{remote_authority}.lock", hex(&context.bytes()));

@@ -181,6 +181,8 @@ fn help_lists_only_immediate_commands() {
                 "transit-approve",
                 "transit-issue",
                 "transit-revoke",
+                "relay-approve",
+                "relay-revoke",
                 "expectation",
                 "grant",
             ],
