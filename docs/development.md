@@ -24,7 +24,7 @@
 
 第三方 Rust 应用从 `bee` 接入。`bee-cli` 负责参数、输出和进程退出码；离线签发与安装由 `bee-provision` 执行，运行中的请求由 `bee-node` 处理。不要在 CLI 中另写一套治理规则。`bee` 重新导出的领域类型和响应类型也是 SDK 接口，调整它们前须核对调用方。当前从同一份源码使用路径依赖，不要求用户从 crates.io 安装内部 crate。
 
-协议修改先区分帧格式（`bee-wire`）、会话和治理语义（`bee-core`）与运行时调度（`bee-node`）。`bee-path` 决定路径，不负责发送。设备、路由和系统权限由 `bee-platform` 处理。用户态与内核共用的帧定义在 `bee-dataplane`，不要单独改一端。管理请求以[管理 API](management-api.md)为准，SDK 与服务端共用幂等键校验；管理端已接受请求不等于状态已提交或规则已生效。
+协议修改先区分帧格式（`bee-wire`）、会话和治理语义（`bee-core`）与运行时调度（`bee-node`）。`bee-path` 决定路径，不负责发送。设备、路由和系统权限由 `bee-platform` 处理。用户态与内核共用的帧定义在 `bee-dataplane`，不要单独改一端。管理请求以[管理 API](management-api.md)为准，SDK 与服务端共用幂等键校验；管理端已接受请求不等于状态已提交或规则已生效。管理 RPC 与成员本地控制共用 `bee-apiary-core` 的版本化信封和错误体；领域记录定义在 `bee-node` 的 `management_rpc` 与 `member_control`，运行时只在协议边界把这些类型编码为 JSON。
 
 ### 本地维护的依赖
 
@@ -60,7 +60,7 @@ fn status(socket: &std::path::Path) -> Result<bee::NodeStatusResponse, bee::Clie
 
 票据入网可用 `bee::network::profile::create` 生成可信配置，再通过 `bee::member::Profile::load` 加载。设备端用 `initialize` 创建身份，并通过 `join_with_ticket` 安装成员配置。需要生成发现材料时为 `bee` 启用 `connectivity`，接入私有 DHT 时启用 `connectivity-dht`。
 
-管理操作使用 `Client::with_admin` 读取身份。强类型子接口已经封装幂等键、游标和常见请求结构；未覆盖的方法仍可按[管理协议](management-api.md)调用底层 `call` 查询或用 `write` 提交带幂等键的请求。使用 `client.list(bee::Collection::AclRules)` 一次读取同一视图的所有 ACL 记录，返回的通用 `Listing<serde_json::Value>` 包含 `items` 和 `view`；强类型列表使用 `Listing<T, GovernanceView>`，其中 `items` 已是解析后的记录。分页中途视图变化或游标过期时，从第一页重新读取。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原参数，先查询写入结果，避免重复提交。
+管理操作使用 `Client::with_admin` 读取身份。强类型子接口已经封装幂等键、游标、分页和常见请求结构；配置校验与热重载使用类型化的 `ConfigPatch`、`ConfigSnapshot`、`ConfigValidation` 和 `ConfigReloadStatus`，可通过 `ConfigPatch::new` 或 `ConfigPatch::from_toml` 构造补丁。列表查询返回 `Listing<T, GovernanceView>`，其中 `items` 和治理视图都已解析为类型化记录；分页中途视图变化或游标过期时返回 `ClientError::ViewChanged`，从第一页重新读取。`Client::call` 与 `Client::write` 仅作为未覆盖扩展方法的低层逃生接口，直接使用线上 JSON `Value`、不校验业务字段；普通业务应使用类型化子接口。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原始参数，用 `client.requests().get(...)` 查询写入结果，避免换键重复提交。
 
 ## 构建与检查
 

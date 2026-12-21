@@ -238,7 +238,7 @@ bee member stop --socket '\\.\pipe\<配置中的管道名>'
 
 Windows 上可用 `bee doctor --config C:\path\to\member.toml` 读取受保护的成员配置、核对身份与票据材料并查询运行状态；没有 `--instance` 注册表。`--only dataplane` 按运行状态中的 `mode` 和 Wintun `applied` 字段报告 userspace 或 host 模式。
 
-Windows 成员与 Linux 使用相同的 `[statistics]` 配置和本地 `statistics` 控制响应，公共客户端 `observability().statistics()` 与本地控制协议可读取固定形状的计数快照。`mode = "off"`、`"builtin"` 和 `"otel"` 与其他平台一致；本地采集需要构建时启用 `telemetry` feature（默认启用），关闭后配置仍可解析但所有计数为零；`otel` 还要求启用 `otel` feature，并配置经过校验的 `http://` Collector 基地址。`bee member show`、`bee member stats` 及 `bee.stats.v1` 文档在 Windows 同样可用；Windows 状态暂不报告 `bridge` 明细、`mesh.udp_sockets` 和 PMTU 明细，相关字段保持为空或省略。
+Windows 成员与 Linux 使用相同的 `[statistics]` 配置和本地 `local.statistics` 控制结果，公共客户端 `observability().statistics()` 与本地控制协议可读取固定形状的计数快照。`mode = "off"`、`"builtin"` 和 `"otel"` 与其他平台一致；本地采集需要构建时启用 `telemetry` feature（默认启用），关闭后配置仍可解析但所有计数为零；`otel` 还要求启用 `otel` feature，并配置经过校验的 `http://` Collector 基地址。`bee member show`、`bee member stats` 及 `bee.stats.v1` 文档在 Windows 同样可用；Windows 状态暂不报告 `bridge` 明细、`mesh.udp_sockets` 和 PMTU 明细，相关字段保持为空或省略。
 
 Windows `host` 模式支持本机与本网成员通信，也可通过指定的 Linux 网关访问已授权的跨网前缀：IPv4 使用 RFC 1918 地址，IPv6 使用 ULA，使用从治理视图确认的 `/32`、`/128`，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、Guest、Service 代理、跨网网关转发或 raw socket；可在操作系统防火墙中按应用、接口、端口配置访问范围。
 
@@ -279,7 +279,7 @@ LocalSystem 服务创建的成员命名管道允许本机已认证用户连接�
 
 ## 控制权限与结果
 
-成员控制 socket 的父目录须为运行用户所有的安全目录。实例运行目录 `/run/bee/<实例名>` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0666`；任意本机用户可连接并查询状态与统计。本地控制使用 `bee-apiary-core` 的版本化 RPC 信封，非服务 UID 只允许 `local.status` 和 `local.statistics`；`local.stop` 等本地写操作及其他本地控制方法仍需服务 UID（`bee`）或 root。以下假设 `SOCKET` 是配置的绝对路径：
+成员控制 socket 的父目录须为运行用户所有的安全目录。实例运行目录 `/run/bee/<实例名>` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0666`；任意本机用户可连接并查询状态与统计。本地控制使用 `bee-apiary-core` 的版本化 RPC 信封，非服务 UID 只允许 `local.status` 和 `local.statistics`；`local.stop` 等本地写操作及其他本地控制方法仍需服务 UID（`bee`）或 root。请求形如 `{"v":1,"id":"check-1","method":"local.status","params":{}}`，成功返回 `{"v":1,"id":"check-1","result":{…}}`，拒绝返回带 `code`、`reason`、`message` 和 `retryable` 的 `error` 对象。`bee member status/show/stats/stop/bench` 使用同一组类型化 `local.*` 方法；`bee tools control` 可发送原始版本化信封用于调试。停机期间已排队但尚未执行的请求以 `MANAGEMENT_UNAVAILABLE` / `CONTROL_STOPPING` 拒绝，且不声称请求已执行。以下假设 `SOCKET` 是配置的绝对路径：
 
 ```bash
 bee member status --socket "$SOCKET"

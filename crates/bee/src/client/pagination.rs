@@ -98,6 +98,8 @@ impl Client {
         Self::decode_listing(listing)
     }
 
+    /// 对公开类型化查询的通用分页实现；`base` 仅组装游标与 limit 的协议参数对象，
+    /// 不构成公开接口契约。调用方的业务参数和返回值均保持类型化。
     pub(super) fn paged_typed<T, V>(
         &self,
         method: Method,

@@ -53,7 +53,7 @@ bee guest run [--policy FILE] [--json] <config>
 
 访客事件默认输出文本。脚本读取 stdout 时使用 `--json`，每个事件占一行。输入格式与输出选项独立。
 
-Guest stdin 接受逐行 JSON：`{"op":"status"}`、`{"op":"stop_cap","index":0}`、`{"op":"stop"}`。`status` 给出 `member4/member6`、`guest4/guest6` 和签名端口；Guest→Member 访问该 cap 的 Member leaf 与端口，Member→Guest 仅由授权 Member 连接对应 Guest leaf 与端口。反向需要 Guest 明确配置后端并创建 Consent；缺映射时不产生 Consent。`stop_cap` 只停对应项，不授予反向权利。
+Guest stdin 接受逐行 JSON：`{"op":"status"}`、`{"op":"stop_cap","index":0}`、`{"op":"stop"}`。`status` 给出 `member4/member6`、`guest4/guest6` 和签名端口；Guest→Member 访问该 cap 的 Member leaf 与端口，Member→Guest 仅由授权 Member 连接对应 Guest leaf 与端口。反向需要 Guest 明确配置后端并创建 Consent；缺映射时不产生 Consent。`stop_cap` 只停对应项，不授予反向权利。该 stdin 行协议只属于 Guest 进程，独立于成员的版本化本地控制 RPC；Guest 在入口把命令解析为类型化命令，事件与状态由类型化记录在输出边界编码。
 
 配置 `credential_pin` 后，同一 Grant 的凭证变化可就地更新；同 lineage 的后续 Grant 沿用额度，不因续期重置。Grant 撤销关闭对应能力，Guest 撤销关闭该身份的能力并退役 GuestID。拉取只由已准备好 ACTIVE 地址对的受管目标成员提供；协议见[Guest 凭证拉取](protocol-encoding.md#guest-凭证拉取)。
 

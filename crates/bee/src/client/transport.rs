@@ -53,7 +53,11 @@ impl ClientError {
 }
 
 impl Client {
-    /// 调用不需要幂等键的管理方法。
+    /// 低层逃生接口：按线上 JSON 参数调用任意不需要幂等键的方法并返回原始 `result`。
+    ///
+    /// 普通业务查询应优先使用 `node`、`members`、`services`、`guest` 等类型化子接口；
+    /// 这里只用于尚无类型化包装的扩展方法或精确穿透测试。参数与返回值形状以
+    /// [`docs/management-api.md`](../../../../docs/management-api.md) 为准，客户端不再校验业务字段。
     pub fn call(&self, method: Method, params: Value) -> Result<Value, ClientError> {
         self.exchange(method, params, None)
     }
@@ -65,7 +69,11 @@ impl Client {
     ) -> Result<T, ClientError> {
         serde_json::from_value(self.call(method, params)?).map_err(|_| ClientError::InvalidResponse)
     }
-    /// 写入操作可指定幂等键。提交后结果无法确认时，错误保留方法名和实际使用的键。
+    /// 低层写入门：按线上 JSON 参数提交写方法，省略 `key` 时生成幂等键并返回原始 `result`。
+    ///
+    /// 普通业务写入应优先使用类型化子接口；只有尚无类型化包装的写方法才直接调用这里。
+    /// 提交后结果无法确认时返回 [`ClientError::WriteUnknown`] 并保留方法名与实际使用的幂等键，
+    /// 调用方须先通过请求日志核对结果，不能换键重放。
     pub fn write(
         &self,
         method: Method,

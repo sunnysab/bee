@@ -2,6 +2,18 @@
 
 这些工具为 NAT、直连、中继、故障切换、端口映射、DHT 和 Guest 准备测试拓扑，不是部署组件。正式使用从 [Bee 首页](../../README.md)开始。涉及网络变更的入口须显式执行，只在有权操作的隔离主机或自有 user/network namespace 中运行；先读对应的 `--help`，检查角色、端口和回收范围。
 
+## 构建与自检
+
+先在仓库根目录构建测试二进制的正式 CLI 与实验工具：
+
+```bash
+cargo build -p bee-cli -p bee-lab --locked
+cargo build -p bee-lab --locked --features connectivity-dht
+cargo build -p bee-lab --locked --example network-fixture
+```
+
+需要私有 DHT 或隔离内核夹具时，按本文末尾的 feature 说明追加构建。脚本通过 `--binary` 和 `--lab-binary` 接受显式路径，不会猜测构建目录。
+
 ## 无网络自检与 loopback
 
 ```bash

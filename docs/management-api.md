@@ -22,11 +22,19 @@ member_socket = "/run/bee/office/member.sock"
 
 ## 连接与消息
 
-- `member.sock`（实例路径 `/run/bee/<实例名>/member.sock`）在打包服务中为 `bee:bee`、权限 `0666`，父目录为 `0755`；任意本机用户可连接。版本化 API 支持 `node.status`、`connectivity.status`、无作者参数的 `management.head`、`management.op_status`、`members.get`、`acl.evaluate` 六项读取。非服务 UID 通过成员 socket 只允许这些公开读取、本地 `status` 与 `statistics`；`stop` 等其他本地控制仍只允许服务 UID（`bee`）或 root。
+- `member.sock`（实例路径 `/run/bee/<实例名>/member.sock`）在打包服务中为 `bee:bee`、权限 `0666`，父目录为 `0755`；任意本机用户可连接。版本化 API 支持 `node.status`、`connectivity.status`、无作者参数的 `management.head`、`management.op_status`、`members.get`、`acl.evaluate` 六项读取。非服务 UID 通过成员 socket 只允许这些公开读取以及本地 `local.status`、`local.statistics`；`local.stop` 等其他本地控制仍只允许服务 UID（`bee`）或 root。
 - `admin.sock`（由成员配置指定，权限 `0666`）可由任意本机用户连接，不比较调用者 UID，且需证明持有 `admin_public_key` 对应私钥。服务端发送一行 `{"v":1,"network":"…","nonce":"…"}`；网络标识为 6 字节，CSPRNG nonce 为 32 字节，均以小写十六进制表示。客户端用 Ed25519 签名 `"bee-admin-request-v1\0" || network[6] || nonce[32] || SHA-256(request_bytes)[32]`，摘要不含末尾换行。发送 64 字节签名的十六进制、ASCII 空格、原始 JSON 请求、一字节 LF。请求原文不能含 CR/LF。私钥不通过 socket。每项权限从当前治理状态重新检查；配置公钥签名不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
 - 请求如 `{"v":1,"id":"check-1","method":"node.status","params":{}}`；需要幂等的请求另加 `idempotency_key`。`id` 为 1–128 UTF-8 字节，`method` 最多 64 字节；拒绝未知信封字段、重复键和不符合方法结构的参数。成功 `{"v":1,"id":"check-1","result":…}`；失败用 `error:{code,reason,message,retryable,details?}`，超长 ID 的错误回帧使用 `null`。`code` 是稳定的失败类别，`reason` 是具体业务原因或短码，`message` 是固定的人类可读补充说明；`retryable` 表示此次请求能否按原参数重试，`WAIT_TIMEOUT` 的 `details` 是当前操作状态，无法获取时为 `null`。客户端优先按 `reason` 匹配恢复提示，再按 `code` 分类。
 - 普通连接一请求一响应，最多八个连接，普通期限 5 秒。输入 ≤64 KiB、输出 ≤256 KiB，不交付截断的 JSON。定长标识符用小写十六进制，秒与较大的序号按字段用规范十进制字符串（无前导零，零写 `"0"`）。
 - 本页列出的 `bee admin` 命令可用 `--help` 查看完整参数，查询默认向 stdout 写入文本，脚本读取结构化结果时请显式指定 `--json`。退出码 `0` 表示结果已交付，`2` 为参数错误，`3` 为服务端明确拒绝，`4` 为结果未知或写结果无法交付，`5` 表示已输出结果但缺少票据、rejoin 请求或完整的终态 bench 测量。其他本机错误为 `1`。
+
+## Rust 客户端
+
+`bee` 库的 `Client` 是同步管理客户端：`Client::new(socket)` 连接成员或管理 socket，`Client::with_admin(key_file)` 加载管理认证身份。节点状态、成员、治理、ACL、IPAM、服务、Guest、Exposure、Proxy、可观测性、测速和配置重载均通过强类型子接口访问；错误响应解析为 `ClientError::Rejected { code, reason, message }`，恢复逻辑应优先按 `reason` 判断，再按 `code` 分类。分页查询对同一治理视图合并记录，视图变化或游标过期返回 `ClientError::ViewChanged`；写入结果无法确认时返回 `ClientError::WriteUnknown` 或带 `UncertainOperation` 的错误，应保留原幂等键和参数并用 `client.requests().get(method, key, &params)` 查询，不能直接重放。
+
+`Client::call`（只读）和 `Client::write`（写入，自动生成或保留幂等键）是明确的低层逃生接口：参数和 `result` 为线上 JSON `Value`，不校验业务字段，只用于尚未提供类型化封装的方法或精确协议测试；普通业务不要绕过类型化子接口。`requests().get*` 也必须保留原请求的完整 JSON 参数对象以执行幂等比对，因此该查询继续接受 `Value`。配置补丁使用类型化的 `ConfigPatch`，与 `config.get`、`config.validate`、`config.reload` 的返回记录共用同一组模型。
+
+成员本地控制通过 `client.local_control()` 提供 `status`、`statistics`、`stop`、`bench_start` 与 `bench_status` 类型化方法；`bee tools control` 保留为发送版本化 JSON 信封的原始调试入口。
 
 ## 方法与作用域
 
