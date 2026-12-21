@@ -409,28 +409,6 @@ fn installed_route_in_table(
     Ok(Some(route_destination(route, ipv6)?))
 }
 
-/// 解析路由条目的表号；缺省表示 `main`。
-fn snapshot_table(entry: &serde_json::Map<String, Value>) -> Result<Option<u32>> {
-    let malformed = || Error::Host(HostError::SnapshotMalformed);
-    let Some(table) = entry.get("table") else {
-        return Ok(Some(254));
-    };
-    match table {
-        Value::Number(number) => number
-            .as_u64()
-            .and_then(|value| u32::try_from(value).ok())
-            .map(Some)
-            .ok_or_else(malformed),
-        Value::String(text) => match text.as_str() {
-            "main" => Ok(Some(254)),
-            "default" => Ok(Some(253)),
-            "local" => Ok(Some(255)),
-            _ => text.parse::<u32>().map(Some).map_err(|_| malformed()),
-        },
-        _ => Err(malformed()),
-    }
-}
-
 /// 收集非本接口路由占用的表号；用于拒绝策略表与外部主机配置共用。
 fn tables_of(ours: Option<u32>, routes: &[RouteInfo], tables: &mut BTreeSet<u32>) -> Result<()> {
     for route in routes {
@@ -793,10 +771,11 @@ impl Resource {
         Ok(())
     }
 
-    fn rule_snapshot(&self, family: &str, deadline: Instant) -> Result<Value> {
+    fn rule_snapshot(&self, family: &str, deadline: Instant) -> Result<RuleSnapshot> {
         let args = ["-j", family, "rule", "show"].map(str::to_owned);
         check_args(&self.config, &args, None)?;
-        self.read_json(HostError::IpRuleShow, &args, deadline)
+        let value = self.read_json(HostError::IpRuleShow, &args, deadline)?;
+        RuleSnapshot::parse(&value)
     }
 
     fn change_rule(
@@ -1456,84 +1435,267 @@ fn reserved_policy_priority(routing: PeeringRouting, priority: u32) -> bool {
         || (routing.fallback_priority..fallback_end).contains(&priority)
 }
 
-fn rule_table(entry: &serde_json::Map<String, Value>) -> Result<Option<u32>> {
-    snapshot_table(entry)
+#[derive(Debug, Clone)]
+struct RuleSnapshot {
+    entries: Vec<RuleEntry>,
 }
 
-fn rule_protocol(entry: &serde_json::Map<String, Value>) -> Option<u32> {
-    match entry.get("protocol")? {
-        Value::String(text) => text.parse().ok(),
-        Value::Number(number) => number.as_u64().and_then(|value| u32::try_from(value).ok()),
-        _ => None,
+#[derive(Debug, Clone, Default)]
+struct RuleKeys {
+    priority: bool,
+    src: bool,
+    srclen: bool,
+    dst: bool,
+    dstlen: bool,
+    table: bool,
+    protocol: bool,
+    suppress_prefixlen: bool,
+    action: bool,
+    fwmark: bool,
+    fwmask: bool,
+    unknown: bool,
+}
+
+impl RuleKeys {
+    fn peering_allows(&self, suppress_configured: bool) -> bool {
+        !self.unknown
+            && !self.action
+            && !self.fwmark
+            && !self.fwmask
+            && (!self.suppress_prefixlen || suppress_configured)
+    }
+
+    fn coexist_allows(&self) -> bool {
+        !self.unknown && !self.srclen && !self.table && !self.suppress_prefixlen
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RulePrefixField {
+    Missing,
+    All,
+    Valid {
+        address: IpAddr,
+        inline_len: Option<u8>,
+    },
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RuleLengthField {
+    Missing,
+    Invalid,
+    Value(u8),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RuleTableField {
+    Missing,
+    Invalid,
+    Value(u32),
+}
+
+impl RuleTableField {
+    fn get(self) -> Result<Option<u32>> {
+        match self {
+            Self::Missing => Ok(Some(254)),
+            Self::Invalid => Err(Error::Host(HostError::SnapshotMalformed)),
+            Self::Value(table) => Ok(Some(table)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MarkField {
+    Missing,
+    Invalid,
+    Value(u32),
+}
+
+#[derive(Debug, Clone)]
+struct RuleEntry {
+    keys: RuleKeys,
+    priority: Option<u32>,
+    source: RulePrefixField,
+    source_len: RuleLengthField,
+    destination: RulePrefixField,
+    destination_len: RuleLengthField,
+    table: RuleTableField,
+    protocol: Option<u32>,
+    suppress_prefixlen: Option<u8>,
+    action_prohibit: bool,
+    fwmark: Option<u32>,
+    fwmask: MarkField,
+}
+
+fn mark_value(value: &Value) -> Option<u32> {
+    value
+        .as_str()
+        .and_then(parse_mark)
+        .or_else(|| value.as_u64().and_then(|number| u32::try_from(number).ok()))
+}
+
+fn prefix_field(value: Option<&Value>) -> RulePrefixField {
+    let Some(value) = value else {
+        return RulePrefixField::Missing;
+    };
+    let Some(text) = value.as_str() else {
+        return RulePrefixField::Invalid;
+    };
+    if text == "all" {
+        return RulePrefixField::All;
+    }
+    let (address_text, inline_len) = match text.split_once('/') {
+        Some((address, len)) => {
+            let Ok(len) = len.parse::<u8>() else {
+                return RulePrefixField::Invalid;
+            };
+            (address, Some(len))
+        }
+        None => (text, None),
+    };
+    match address_text.parse::<IpAddr>() {
+        Ok(address) => RulePrefixField::Valid {
+            address,
+            inline_len,
+        },
+        Err(_) => RulePrefixField::Invalid,
+    }
+}
+
+fn length_field(value: Option<&Value>) -> RuleLengthField {
+    let Some(value) = value else {
+        return RuleLengthField::Missing;
+    };
+    match value.as_u64().and_then(|value| u8::try_from(value).ok()) {
+        Some(length) => RuleLengthField::Value(length),
+        None => RuleLengthField::Invalid,
+    }
+}
+
+impl RuleSnapshot {
+    fn parse(value: &Value) -> Result<Self> {
+        let malformed = || Error::Host(HostError::SnapshotMalformed);
+        let entries = value.as_array().ok_or_else(malformed)?;
+        let mut parsed = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let entry = entry.as_object().ok_or_else(malformed)?;
+            let mut keys = RuleKeys::default();
+            for key in entry.keys() {
+                match key.as_str() {
+                    "priority" => keys.priority = true,
+                    "src" => keys.src = true,
+                    "srclen" => keys.srclen = true,
+                    "dst" => keys.dst = true,
+                    "dstlen" => keys.dstlen = true,
+                    "table" => keys.table = true,
+                    "protocol" => keys.protocol = true,
+                    "suppress_prefixlen" => keys.suppress_prefixlen = true,
+                    "action" => keys.action = true,
+                    "fwmark" => keys.fwmark = true,
+                    "fwmask" => keys.fwmask = true,
+                    _ => keys.unknown = true,
+                }
+            }
+            let priority = entry
+                .get("priority")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            let table = match entry.get("table") {
+                None => RuleTableField::Missing,
+                Some(Value::Number(number)) => number
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .map_or(RuleTableField::Invalid, RuleTableField::Value),
+                Some(Value::String(text)) => match text.as_str() {
+                    "main" => RuleTableField::Value(254),
+                    "default" => RuleTableField::Value(253),
+                    "local" => RuleTableField::Value(255),
+                    _ => text
+                        .parse::<u32>()
+                        .map_or(RuleTableField::Invalid, RuleTableField::Value),
+                },
+                Some(_) => RuleTableField::Invalid,
+            };
+            let protocol = match entry.get("protocol") {
+                Some(Value::String(text)) => text.parse().ok(),
+                Some(Value::Number(number)) => {
+                    number.as_u64().and_then(|value| u32::try_from(value).ok())
+                }
+                _ => None,
+            };
+            let fwmask = match entry.get("fwmask") {
+                None => MarkField::Missing,
+                Some(value) => match mark_value(value) {
+                    Some(mark) => MarkField::Value(mark),
+                    None => MarkField::Invalid,
+                },
+            };
+            parsed.push(RuleEntry {
+                keys,
+                priority,
+                source: prefix_field(entry.get("src")),
+                source_len: length_field(entry.get("srclen")),
+                destination: prefix_field(entry.get("dst")),
+                destination_len: length_field(entry.get("dstlen")),
+                table,
+                protocol,
+                suppress_prefixlen: entry
+                    .get("suppress_prefixlen")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u8::try_from(value).ok()),
+                action_prohibit: entry.get("action").and_then(Value::as_str) == Some("prohibit"),
+                fwmark: entry.get("fwmark").and_then(mark_value),
+                fwmask,
+            });
+        }
+        Ok(Self { entries: parsed })
     }
 }
 
 fn rule_prefix(
-    entry: &serde_json::Map<String, Value>,
-    key: &str,
-    len_key: &str,
+    field: RulePrefixField,
+    length_field: RuleLengthField,
     ipv6: bool,
 ) -> Result<Option<CidrPrefix>> {
     let malformed = || Error::Host(HostError::SnapshotMalformed);
-    let Some(value) = entry.get(key) else {
-        return Ok(None);
+    let (address, inline_len) = match field {
+        RulePrefixField::Missing | RulePrefixField::All => return Ok(None),
+        RulePrefixField::Invalid => return Err(malformed()),
+        RulePrefixField::Valid {
+            address,
+            inline_len,
+        } => (address, inline_len),
     };
-    let text = value.as_str().ok_or_else(malformed)?;
-    if text == "all" {
-        return Ok(None);
-    }
-    let (address_text, inline_len) = match text.split_once('/') {
-        Some((address, len)) => (address, Some(len.parse::<u8>().map_err(|_| malformed())?)),
-        None => (text, None),
-    };
-    let address = address_text.parse::<IpAddr>().map_err(|_| malformed())?;
     if address.is_ipv6() != ipv6 {
         return Err(malformed());
     }
-    let length = match entry.get(len_key) {
-        Some(length) => {
-            u8::try_from(length.as_u64().ok_or_else(malformed)?).map_err(|_| malformed())?
-        }
-        None => inline_len.unwrap_or(if ipv6 { 128 } else { 32 }),
+    let length = match length_field {
+        RuleLengthField::Missing => inline_len.unwrap_or(if ipv6 { 128 } else { 32 }),
+        RuleLengthField::Invalid => return Err(malformed()),
+        RuleLengthField::Value(length) => length,
     };
     CidrPrefix::new(address, length)
         .map(Some)
         .map_err(|_| Error::Host(HostError::SnapshotMalformed))
 }
 
-fn peering_rule_matches(
-    rule: &PeeringRule,
-    entry: &serde_json::Map<String, Value>,
-    ipv6: bool,
-) -> Result<bool> {
+fn peering_rule_matches(rule: &PeeringRule, entry: &RuleEntry, ipv6: bool) -> Result<bool> {
     let malformed = || Error::Host(HostError::SnapshotMalformed);
-    if !entry.keys().all(|key| {
-        matches!(
-            key.as_str(),
-            "priority" | "src" | "srclen" | "dst" | "dstlen" | "table" | "protocol"
-        ) || (key == "suppress_prefixlen" && rule.suppress_prefixlen.is_some())
-    }) {
+    if !entry.keys.peering_allows(rule.suppress_prefixlen.is_some()) {
         return Ok(false);
     }
-    let priority = entry
-        .get("priority")
-        .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(malformed)?;
-    let suppress = match entry.get("suppress_prefixlen") {
-        Some(value) => value.as_u64().and_then(|value| u8::try_from(value).ok()),
-        None => None,
-    };
+    let priority = entry.priority.ok_or_else(malformed)?;
     if priority != rule.priority
-        || rule_table(entry)? != Some(rule.table)
-        || rule_protocol(entry) != Some(u32::from(PEERING_RULE_PROTOCOL))
-        || suppress != rule.suppress_prefixlen
-        || entry.get("action").is_some()
+        || entry.table.get()? != Some(rule.table)
+        || entry.protocol != Some(u32::from(PEERING_RULE_PROTOCOL))
+        || entry.suppress_prefixlen != rule.suppress_prefixlen
+        || entry.keys.action
     {
         return Ok(false);
     }
-    let source = rule_prefix(entry, "src", "srclen", ipv6)?;
-    let destination = rule_prefix(entry, "dst", "dstlen", ipv6)?;
+    let source = rule_prefix(entry.source, entry.source_len, ipv6)?;
+    let destination = rule_prefix(entry.destination, entry.destination_len, ipv6)?;
     Ok(match rule.selector {
         PeeringSelector::Source(prefix) => source == Some(prefix) && destination.is_none(),
         PeeringSelector::Destination(prefix) => source.is_none() && destination == Some(prefix),
@@ -1541,23 +1703,18 @@ fn peering_rule_matches(
 }
 
 /// 核对外部规则没有占用本实例的表和保留优先级，并返回当前快照中存在的已归属规则。
+/// 核对外部规则没有占用本实例的表和保留优先级，并返回当前快照中存在的已归属规则。
 fn policy_rules_present(
     routing: PeeringRouting,
     owned: &BTreeSet<PeeringRule>,
     family: &str,
-    snapshot: &Value,
+    snapshot: &RuleSnapshot,
 ) -> Result<BTreeSet<PeeringRule>> {
     let malformed = || Error::Host(HostError::SnapshotMalformed);
-    let entries = snapshot.as_array().ok_or_else(malformed)?;
     let ipv6 = family == "-6";
     let mut found = BTreeSet::new();
-    for entry in entries {
-        let entry = entry.as_object().ok_or_else(malformed)?;
-        let priority = entry
-            .get("priority")
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
-            .ok_or_else(malformed)?;
+    for entry in &snapshot.entries {
+        let priority = entry.priority.ok_or_else(malformed)?;
         let mut matched = false;
         for rule in owned.iter().filter(|rule| rule.family() == family) {
             if peering_rule_matches(rule, entry, ipv6)? {
@@ -1569,7 +1726,7 @@ fn policy_rules_present(
         if matched {
             continue;
         }
-        if rule_table(entry)? == Some(routing.table) {
+        if entry.table.get()? == Some(routing.table) {
             return Err(Error::Host(HostError::PolicyTableConflict));
         }
         if reserved_policy_priority(routing, priority) {
@@ -1582,14 +1739,11 @@ fn policy_rules_present(
 fn present_policy_rules(
     rules: &[PeeringRule],
     family: &str,
-    snapshot: &Value,
+    snapshot: &RuleSnapshot,
 ) -> Result<BTreeSet<PeeringRule>> {
-    let malformed = || Error::Host(HostError::SnapshotMalformed);
-    let entries = snapshot.as_array().ok_or_else(malformed)?;
     let ipv6 = family == "-6";
     let mut found = BTreeSet::new();
-    for entry in entries {
-        let entry = entry.as_object().ok_or_else(malformed)?;
+    for entry in &snapshot.entries {
         for rule in rules {
             if peering_rule_matches(rule, entry, ipv6)? {
                 found.insert(*rule);
@@ -1690,16 +1844,13 @@ fn check_peering_rule_args(config: &Config, args: &[String]) -> Result<()> {
 
 /// Reads only the priorities the administrator reserved for this family. Other rules need not
 /// have the same shape; at our priorities unfamiliar selectors are collisions, not matches.
-fn existing_rules(desired: &[Rule], snapshot: &Value) -> Result<Vec<Rule>> {
+/// Reads only the priorities the administrator reserved for this family. Other rules need not
+/// have the same shape; at our priorities unfamiliar selectors are collisions, not matches.
+fn existing_rules(desired: &[Rule], snapshot: &RuleSnapshot) -> Result<Vec<Rule>> {
     let malformed = || Error::Host(HostError::SnapshotMalformed);
     let mut found = Vec::new();
-    for entry in snapshot.as_array().ok_or_else(malformed)? {
-        let entry = entry.as_object().ok_or_else(malformed)?;
-        let priority = entry
-            .get("priority")
-            .and_then(Value::as_u64)
-            .and_then(|priority| u32::try_from(priority).ok())
-            .ok_or_else(malformed)?;
+    for entry in &snapshot.entries {
+        let priority = entry.priority.ok_or_else(malformed)?;
         let mut same_priority = desired
             .iter()
             .filter(|rule| rule.selector.priority == priority);
@@ -1717,45 +1868,45 @@ fn existing_rules(desired: &[Rule], snapshot: &Value) -> Result<Vec<Rule>> {
     Ok(found)
 }
 
-fn rule_matches(rule: Rule, entry: &serde_json::Map<String, Value>) -> bool {
-    if !entry.keys().all(|key| {
-        matches!(
-            key.as_str(),
-            "priority" | "src" | "dst" | "dstlen" | "fwmark" | "fwmask" | "action" | "protocol"
-        )
-    }) || entry.get("src").and_then(Value::as_str) != Some("all")
-        || entry.get("action").and_then(Value::as_str) != Some("prohibit")
+fn rule_matches(rule: Rule, entry: &RuleEntry) -> bool {
+    if !entry.keys.coexist_allows()
+        || !matches!(entry.source, RulePrefixField::All)
+        || !entry.action_prohibit
     {
         return false;
     }
-    let number = |value: &Value| {
-        value
-            .as_str()
-            .and_then(parse_mark)
-            .or_else(|| value.as_u64().and_then(|number| u32::try_from(number).ok()))
-    };
     // iproute2 omits the mask when all bits are selected.
-    let mask = entry.get("fwmask").map_or(Some(u32::MAX), number);
-    entry.get("fwmark").and_then(number) == Some(rule.selector.fwmark)
+    let mask = match entry.fwmask {
+        MarkField::Missing => Some(u32::MAX),
+        MarkField::Invalid => None,
+        MarkField::Value(mask) => Some(mask),
+    };
+    entry.fwmark == Some(rule.selector.fwmark)
         && mask == Some(rule.selector.mask)
         && rule_destination(entry) == Some((rule.destination.address, rule.destination.length))
 }
 
-fn rule_destination(entry: &serde_json::Map<String, Value>) -> Option<(IpAddr, u8)> {
-    let text = entry.get("dst")?.as_str()?;
+fn rule_destination(entry: &RuleEntry) -> Option<(IpAddr, u8)> {
+    let RulePrefixField::Valid {
+        address,
+        inline_len,
+    } = entry.destination
+    else {
+        return None;
+    };
     // Older iproute2 appends the length to `dst` instead of printing a separate `dstlen`.
-    if let Some((address, length)) = text.split_once('/') {
-        return if entry.contains_key("dstlen") {
+    if let Some(length) = inline_len {
+        return if entry.keys.dstlen {
             None
         } else {
-            Some((address.parse().ok()?, length.parse().ok()?))
+            Some((address, length))
         };
     }
-    let address: IpAddr = text.parse().ok()?;
-    let length = match entry.get("dstlen") {
-        Some(length) => u8::try_from(length.as_u64()?).ok()?,
-        None if address.is_ipv4() => 32,
-        None => 128,
+    let length = match entry.destination_len {
+        RuleLengthField::Value(length) => length,
+        RuleLengthField::Missing if address.is_ipv4() => 32,
+        RuleLengthField::Missing => 128,
+        RuleLengthField::Invalid => return None,
     };
     Some((address, length))
 }
@@ -2529,6 +2680,10 @@ mod tests {
         }
     }
 
+    fn rule_snapshot(value: &Value) -> RuleSnapshot {
+        RuleSnapshot::parse(value).expect("test rule snapshot")
+    }
+
     fn accepted(addresses: &[&str], routes: &[&str], endpoints: &[&str]) -> Accepted {
         Accepted {
             addresses: set(addresses),
@@ -2897,7 +3052,7 @@ priority = 5200";
             "fwmark":"0x80000","fwmask":"0xff0000","action":"prohibit"});
         let foreign = json!({"priority":5210,"src":"all","table":"main"});
         assert_eq!(
-            existing_rules(&desired, &json!([first, foreign, second])).unwrap(),
+            existing_rules(&desired, &rule_snapshot(&json!([first, foreign, second]))).unwrap(),
             desired
         );
         for (field, value) in [
@@ -2911,16 +3066,19 @@ priority = 5200";
             let mut wrong = first.clone();
             wrong[field] = value;
             assert_eq!(
-                failure(existing_rules(&desired, &json!([wrong]))),
+                failure(existing_rules(&desired, &rule_snapshot(&json!([wrong])))),
                 "CoexistRuleConflict"
             );
         }
         assert_eq!(
-            failure(existing_rules(&desired, &json!([first, first]))),
+            failure(existing_rules(
+                &desired,
+                &rule_snapshot(&json!([first, first]))
+            )),
             "CoexistRuleConflict"
         );
         assert_eq!(
-            failure(existing_rules(&desired, &json!({}))),
+            failure(RuleSnapshot::parse(&json!({}))),
             "SnapshotMalformed"
         );
     }
@@ -4138,7 +4296,7 @@ fallback_priority = 10256";
             {"priority": 5200, "src": "all", "fwmark": "0x80000", "fwmask": "0xff0000", "action": "prohibit"}
         ]);
         assert_eq!(
-            policy_rules_present(routing, &desired, "-4", &snapshot).unwrap(),
+            policy_rules_present(routing, &desired, "-4", &rule_snapshot(&snapshot)).unwrap(),
             desired
         );
         // 同优先级的未知规则不能被当作本实例的规则。
@@ -4149,7 +4307,7 @@ fallback_priority = 10256";
                 routing,
                 &BTreeSet::new(),
                 "-4",
-                &wrong
+                &rule_snapshot(&wrong)
             )),
             "PolicyTableConflict"
         );
@@ -4162,7 +4320,7 @@ fallback_priority = 10256";
                 routing,
                 &BTreeSet::new(),
                 "-4",
-                &priority
+                &rule_snapshot(&priority)
             )),
             "PolicyRuleConflict"
         );
@@ -4173,7 +4331,7 @@ fallback_priority = 10256";
                 routing,
                 &desired,
                 "-4",
-                &wrong_preference
+                &rule_snapshot(&wrong_preference)
             )),
             "PolicyRuleConflict"
         );
@@ -4183,13 +4341,23 @@ fallback_priority = 10256";
             "priority": 11000, "src": "all", "table": "100"
         }));
         assert_eq!(
-            failure(policy_rules_present(routing, &desired, "-4", &occupied)),
+            failure(policy_rules_present(
+                routing,
+                &desired,
+                "-4",
+                &rule_snapshot(&occupied)
+            )),
             "PolicyTableConflict"
         );
         let mut malformed = snapshot.clone();
         malformed[1]["srclen"] = json!("x");
         assert_eq!(
-            failure(policy_rules_present(routing, &desired, "-4", &malformed)),
+            failure(policy_rules_present(
+                routing,
+                &desired,
+                "-4",
+                &rule_snapshot(&malformed)
+            )),
             "SnapshotMalformed"
         );
     }
