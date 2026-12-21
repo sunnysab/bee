@@ -531,6 +531,27 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
                                 let _ = request.reply.send(response);
                             }
                             Ok(local) => match local.command {
+                                super::local_protocol::Command::Status => {
+                                    let result = status_view(&mut node, wall, now, mode, host.as_ref())
+                                        .and_then(|value| super::local_protocol::success(&local.id, value));
+                                    let response = result.unwrap_or_else(|error| {
+                                        super::local_protocol::failure(json!(local.id.as_str()), &error)
+                                    });
+                                    let _ = request.reply.send(response);
+                                }
+                                super::local_protocol::Command::Statistics => {
+                                    let value = crate::member_status::MemberStatistics::capture(
+                                        &mut node,
+                                        wall,
+                                        now,
+                                        statistics.mode(),
+                                    );
+                                    let response = super::local_protocol::success(&local.id, value)
+                                        .unwrap_or_else(|error| {
+                                            super::local_protocol::failure(json!(local.id.as_str()), &error)
+                                        });
+                                    let _ = request.reply.send(response);
+                                }
                                 super::local_protocol::Command::Stop => {
                                     stop_reply = Some(WindowsStop::Local {
                                         reply: request.reply,
@@ -694,6 +715,50 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     emit(json!({"event":"stopped"}))
 }
 
+fn status_view(
+    node: &mut Node,
+    wall: u64,
+    now: u64,
+    mode: Mode,
+    host: Option<&Host>,
+) -> Result<crate::member_status::MemberStatus> {
+    let dht = crate::status::DhtStatus::Unsupported(crate::status::DhtUnsupported {
+        enabled: false,
+        feature_available: false,
+    });
+    let connectivity_summary = crate::status::connectivity_summary(node, now, dht, None);
+    let paths = node.mesh_path_views(now);
+    let mappings = node
+        .peering_routes()
+        .iter()
+        .map(crate::status::PeeringMapping::member)
+        .collect::<Vec<_>>();
+    let peering = crate::status::PeeringStatus {
+        configured: !mappings.is_empty(),
+        mappings,
+    };
+    let node_status = node.status(wall);
+    let mut status = crate::member_status::MemberStatus::capture(node, wall, now, &paths, peering)?;
+    status.node_id = Some(Hex(node_status.node_id));
+    status.network_id = Some(Hex(node_status.network_id));
+    status.management_ready = Some(node_status.management_ready);
+    status.address_forwarding_ready = Some(node_status.address_forwarding_ready);
+    status.ipv4 = node_status.ipv4;
+    status.ipv6 = node_status.ipv6;
+    status.resources = Some(node_status.resources);
+    status.mode = Some(mode.as_str().to_owned());
+    status.tun = host.map(Host::status);
+    status.bind = Some(node.addresses()?);
+    status.management = Some(crate::status::management_status(node));
+    status.connectivity_summary = Some(connectivity_summary);
+    if let Some(state) = node.management_state() {
+        let (seq, commit_id) = state.head();
+        status.head = Some(crate::management_rpc::HeadRef { seq, commit_id });
+    }
+    status.neighbors = Some(node.live(now).len());
+    Ok(status)
+}
+
 fn command(
     node: &mut Node,
     request: &control::Request,
@@ -708,11 +773,13 @@ fn command(
         return Some(invalid());
     };
     if value == json!({"op":"statistics"}) {
-        let mut response = crate::telemetry::statistics_event(
-            statistics_mode,
-            node.statistics_snapshot(wall, now),
-        );
-        response["relay_punch_events"] = json!([]);
+        let value =
+            crate::member_status::MemberStatistics::capture(node, wall, now, statistics_mode);
+        let mut response = match serde_json::to_value(value) {
+            Ok(response) => response,
+            Err(_) => return Some(invalid()),
+        };
+        response["event"] = json!("statistics");
         return Some(response);
     }
     if value == json!({"op":"stop"}) && request.admin.is_none() {
@@ -750,49 +817,8 @@ fn command(
         );
     }
     let mut status = || -> Result<Value> {
-        let paths = node.mesh_path_views(now);
-        let mut status = json!(node.status(wall));
-        status["alias"] = json!(node.alias);
-        let peers = crate::status::peer_status(node);
-        status["governance_dns"] = json!(crate::status::governance_dns(node, &peers, wall, now));
-        status["peers"] = json!(peers);
-        status["bridge"] = json!({});
-        status["mesh"] = crate::status::mesh_status(node);
-        status["capability"] = crate::status::capability_status(node);
-        status["scheduler"] = crate::status::scheduler_status(node, now, &paths);
-        status["path_metrics"] = json!(crate::status::path_metrics(node));
-        status["path_metrics_total"] = json!(node.resources().path_metrics);
-        status["path_metrics_report_limit"] = json!(64);
-        status["path_metrics_transport_order"] = json!(bee_core::transport::TransportKind::NAMES);
-        status["path_quality_source"] = json!("host_confirmed_application_probe");
-        status["diagnostics"] = crate::status::diagnostics(node, now, &paths)?;
-        status["mode"] = json!(mode.as_str());
-        status["tun"] = json!(host.map(Host::status));
-        status["bind"] = json!(node.addresses()?);
-        status["transport"] = json!(node.transport_status);
-        status["members"] = json!(node.member_count());
-        status["management"] = json!(crate::status::management_status(node));
-        let mappings = node
-            .peering_routes()
-            .iter()
-            .map(crate::status::PeeringMapping::member)
-            .collect::<Vec<_>>();
-        status["peering"] = json!(crate::status::PeeringStatus {
-            configured: !mappings.is_empty(),
-            mappings,
-        });
-        let dht = crate::status::DhtStatus::Unsupported(crate::status::DhtUnsupported {
-            enabled: false,
-            feature_available: false,
-        });
-        status["connectivity_summary"] =
-            json!(crate::status::connectivity_summary(node, now, dht, None));
-        if let Some(state) = node.management_state() {
-            let (seq, commit_id) = state.head();
-            status["head"] = json!(crate::status::HeadRef { seq, commit_id });
-        }
-        status["neighbors"] = json!(node.live(now).len());
-        Ok(status)
+        serde_json::to_value(status_view(node, wall, now, mode, host)?)
+            .map_err(|_| Error::Rpc(RpcFailure::Internal))
     };
     if value == json!({"op":"status"}) {
         return Some(match status() {

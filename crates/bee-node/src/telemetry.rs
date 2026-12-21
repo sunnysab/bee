@@ -963,21 +963,3 @@ mod node;
 pub mod otel;
 #[cfg(all(test, feature = "telemetry"))]
 mod tests;
-
-/// 本地控制接口的统计响应；不同平台只追加各自的事件列表。
-pub(crate) fn statistics_event(mode: &'static str, snapshot: Snapshot) -> serde_json::Value {
-    serde_json::json!({
-        "event": "statistics",
-        "mode": mode,
-        "snapshot": snapshot,
-        "counter_names": Counter::ALL.map(|counter| counter.name()).to_vec(),
-        "gauge_names": Gauge::ALL.map(|gauge| gauge.name()).to_vec(),
-        "drop_reasons": DropReason::ALL.map(|reason| reason.name()).to_vec(),
-        "mapping_failure_reasons": MappingFailure::ALL.map(|reason| reason.name()).to_vec(),
-        "lookup_size_buckets": LookupSize::ALL.map(|bucket| bucket.name()).to_vec(),
-        "claim_states": CLAIM_STATES,
-        "histogram_names": HistogramKind::ALL.map(|kind| kind.name()).to_vec(),
-        "histogram_bounds_us": BOUNDS_US,
-        "transport_order": TransportKind::NAMES,
-    })
-}

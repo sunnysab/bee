@@ -1,13 +1,16 @@
 //! 成员本地控制协议的类型化请求与响应记录。
 //!
 //! 信封、错误体与字段上限复用 `bee-apiary-core` 的版本化 RPC；这里只定义本地成员控制
-//! 自己的方法名、参数和结果。服务端与 CLI 共用这些记录，旧式 `{"op":...}` 协议只由
-//! 兼容适配层编码。
+//! 自己的方法名、参数和结果，服务端与 CLI 共用这些记录。
 
 use crate::management_rpc::{BenchStatus, Hex};
 use serde::{Deserialize, Serialize};
 
 /// 停止当前成员。
+/// 读取成员本地状态。
+pub const STATUS_METHOD: &str = "local.status";
+/// 读取成员本地统计快照。
+pub const STATISTICS_METHOD: &str = "local.statistics";
 pub const STOP_METHOD: &str = "local.stop";
 /// 启动一轮本地测速。
 pub const BENCH_START_METHOD: &str = "local.bench_start";

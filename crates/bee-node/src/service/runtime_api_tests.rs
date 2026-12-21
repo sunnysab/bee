@@ -1061,6 +1061,34 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
             local_status.status.state,
             crate::management_rpc::BenchRunState::Running
         );
+        let local_status_request = local_protocol::parse(
+            br#"{"v":1,"id":"local-status","method":"local.status","params":{}}"#,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(local_status_request.command, LocalCommand::Status));
+        let local_statistics_request = local_protocol::parse(
+            br#"{"v":1,"id":"local-statistics","method":"local.statistics","params":{}}"#,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(local_statistics_request.command, LocalCommand::Statistics));
+        let denied = match local_protocol::parse(
+            br#"{"v":1,"id":"local-stop","method":"local.stop","params":{}}"#,
+            false,
+        )
+        .unwrap()
+        {
+            Err(response) => response,
+            Ok(_) => panic!("untrusted local stop was accepted"),
+        };
+        assert_eq!(denied["error"]["code"], "UNSUPPORTED");
+        let statistics =
+            crate::member_status::MemberStatistics::capture(&mut lab.nodes[0], NOW, NOW, "builtin");
+        assert_eq!(statistics.mode, "builtin");
+        assert_eq!(statistics.counter_names.len(), crate::telemetry::Counter::COUNT);
         lab.nodes[0].bench_tick(NOW + 26_000);
         let failed = root(&mut lab, &mut rpc, "node.bench_status", run_id, None).await;
         assert_eq!(failed["result"]["state"], "failed");

@@ -7,6 +7,10 @@ mod participant;
 mod policy;
 
 use super::{Bucket, Endpoint, Node};
+use crate::member_status::{
+    MulticastParticipantStatus, MulticastParticipantTreeStatus, MulticastPeerStatus,
+    MulticastSourceStatus, MulticastSourceTreeStatus, MulticastStatus,
+};
 use bee_core::{
     DecodeError, EpochId, Error, MulticastError, NodeId, Result,
     control::{Envelope, Payload},
@@ -195,9 +199,6 @@ fn session_key(node: &Node, c: &Control) -> SessionKey {
         protocol: c.protocol,
         flow_tag: c.flow_tag,
     }
-}
-fn node_name(id: &NodeId) -> String {
-    bee_core::encoding::hex(id)
 }
 
 impl State {
@@ -477,28 +478,48 @@ impl Node {
             Ok(())
         })
     }
-    pub(crate) fn multicast_status(&self, now: u64) -> serde_json::Value {
-        let Some(m) = &self.multicast else {
-            return serde_json::Value::Null;
-        };
+    pub(crate) fn multicast_status(&self, now: u64) -> Option<MulticastStatus> {
+        let m = self.multicast.as_ref()?;
         let (egress, relay) = m.reservations.reserved(now);
-        let peers:Vec<_>=m.peers.keys().map(|id|serde_json::json!({"peer":node_name(id),"ready":m.link(self,*id,now).is_ok(),"e2e":self.session_epoch(*id).is_some(),"wire_bytes":m.stats.sent.get(id).copied().unwrap_or_default()})).collect();
-        let sources: Vec<_> = m.sources.iter().map(|(k, s)| s.status(k, now)).collect();
-        let plans: Vec<_> = m
+        let peers = m
+            .peers
+            .keys()
+            .map(|id| MulticastPeerStatus {
+                peer: *id,
+                ready: m.link(self, *id, now).is_ok(),
+                e2e: self.session_epoch(*id).is_some(),
+                wire_bytes: m.stats.sent.get(id).copied().unwrap_or_default(),
+            })
+            .collect();
+        let sources = m.sources.iter().map(|(k, s)| s.status(k, now)).collect();
+        let plans = m
             .participants
             .iter()
             .map(|(k, p)| p.status(k, now))
             .collect();
         let stats = &m.stats;
-        serde_json::json!({
-            "enabled":true,"peers":peers,"sources":sources,"plans":plans,
-            "reserved_bps":egress,"reserved_relay_bps":relay,
-            "published_bytes":stats.published,"received":stats.received,"forwarded":stats.forwarded,
-            "delivered":stats.delivered,"wire_bytes":stats.wire_bytes,"retired":stats.retired,
-            "oversize":stats.too_large,"denied":stats.denied,"control_failures":stats.control_failures,
-            "sequence_gaps":stats.sequence_gaps,"queue_drops":stats.queue_drops,"rate_drops":stats.rate_drops,
-            "send_failed":stats.send_failed,"last_error":stats.last_error,
-            "egress": self.egress_stats(now)
+        Some(MulticastStatus {
+            enabled: true,
+            peers,
+            sources,
+            plans,
+            reserved_bps: egress,
+            reserved_relay_bps: relay,
+            published_bytes: stats.published,
+            received: stats.received,
+            forwarded: stats.forwarded,
+            delivered: stats.delivered,
+            wire_bytes: stats.wire_bytes,
+            retired: stats.retired,
+            oversize: stats.too_large,
+            denied: stats.denied,
+            control_failures: stats.control_failures,
+            sequence_gaps: stats.sequence_gaps,
+            queue_drops: stats.queue_drops,
+            rate_drops: stats.rate_drops,
+            send_failed: stats.send_failed,
+            last_error: stats.last_error.clone(),
+            egress: self.egress_stats(now).into(),
         })
     }
 }

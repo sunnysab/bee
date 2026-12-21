@@ -8,7 +8,7 @@ use crate::local_control as control;
 use crate::management_rpc::{Hex, decode};
 use crate::member_control::{
     BENCH_START_METHOD, BENCH_STATUS_METHOD, BenchStartParams, BenchStatusParams,
-    LocalBenchStarted, LocalBenchStatus, STOP_METHOD,
+    LocalBenchStarted, LocalBenchStatus, STATISTICS_METHOD, STATUS_METHOD, STOP_METHOD,
 };
 use bee_apiary_core::{
     ErrorCode,
@@ -25,12 +25,13 @@ pub(super) struct LocalRequest {
 }
 
 pub(super) enum Command {
+    Status,
+    Statistics,
     Stop,
     BenchStart(BenchStartParams),
     BenchStatus(Hex<4>),
 }
 
-/// 识别并严格解码一个 `local.*` 请求；其他方法交由管理 RPC 或旧协议处理。
 pub(super) fn parse(
     bytes: &[u8],
     authorized: bool,
@@ -57,13 +58,6 @@ pub(super) fn parse(
         Ok(request) => {
             let id = request.id().clone();
             let id_value = json!(id.as_str());
-            if !authorized {
-                return Some(Err(control::error(
-                    id_value,
-                    "UNSUPPORTED",
-                    "Method or feature unavailable",
-                )));
-            }
             if request.idempotency_key().is_some() {
                 return Some(Err(control::error(
                     id_value,
@@ -71,13 +65,38 @@ pub(super) fn parse(
                     "Unexpected idempotency key",
                 )));
             }
+            let empty = request
+                .params()
+                .as_object()
+                .is_some_and(|params| params.is_empty());
+            let denied =
+                |id_value| control::error(id_value, "UNSUPPORTED", "Method or feature unavailable");
             let command = match request.method() {
+                STATUS_METHOD => {
+                    if !empty {
+                        return Some(Err(control::error(
+                            id_value,
+                            "INVALID_ARGUMENT",
+                            "Invalid request",
+                        )));
+                    }
+                    Command::Status
+                }
+                STATISTICS_METHOD => {
+                    if !empty {
+                        return Some(Err(control::error(
+                            id_value,
+                            "INVALID_ARGUMENT",
+                            "Invalid request",
+                        )));
+                    }
+                    Command::Statistics
+                }
                 STOP_METHOD => {
-                    if !request
-                        .params()
-                        .as_object()
-                        .is_some_and(|params| params.is_empty())
-                    {
+                    if !authorized {
+                        return Some(Err(denied(id_value)));
+                    }
+                    if !empty {
                         return Some(Err(control::error(
                             id_value,
                             "INVALID_ARGUMENT",
@@ -87,6 +106,9 @@ pub(super) fn parse(
                     Command::Stop
                 }
                 BENCH_START_METHOD => {
+                    if !authorized {
+                        return Some(Err(denied(id_value)));
+                    }
                     match serde_json::from_value::<BenchStartParams>(request.params().clone()) {
                         Ok(params) => Command::BenchStart(params),
                         Err(_) => {
@@ -99,6 +121,9 @@ pub(super) fn parse(
                     }
                 }
                 BENCH_STATUS_METHOD => {
+                    if !authorized {
+                        return Some(Err(denied(id_value)));
+                    }
                     match serde_json::from_value::<BenchStatusParams>(request.params().clone()) {
                         Ok(params) => Command::BenchStatus(params.run_id),
                         Err(_) => {
@@ -110,20 +135,13 @@ pub(super) fn parse(
                         }
                     }
                 }
-                _ => {
-                    return Some(Err(control::error(
-                        id_value,
-                        "UNSUPPORTED",
-                        "Method or feature unavailable",
-                    )));
-                }
+                _ => return Some(Err(denied(id_value))),
             };
             Ok(LocalRequest { id, command })
         }
     })
 }
 
-/// 解析 `local.bench_start` 的目标；地址只通过调用方提供的已确认视图解析。
 pub(super) fn bench_peer(
     target: &str,
     resolve: impl FnOnce(IpAddr) -> Result<NodeId>,

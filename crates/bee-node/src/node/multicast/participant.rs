@@ -58,9 +58,29 @@ impl Participant {
             broadcast: BroadcastBudget::new(),
         }
     }
-    pub fn status(&self, k: &SessionKey, now: u64) -> serde_json::Value {
-        let rows:Vec<_>=self.active.iter().flat_map(|p|p.rows.values()).map(|r|serde_json::json!({"tree":r.tree,"parent":node_name(&r.parent.peer),"children":r.children.iter().map(|c|node_name(&c.peer)).collect::<Vec<_>>(),"frame_budget":r.frame_budget,"local_delivery":r.local_delivery && self.subscribed})).collect();
-        serde_json::json!({"publisher":node_name(&k.publisher),"source":k.source,"group":k.group,"subscribed":self.subscribed,"active":self.active.as_ref().map(|p|p.version),"pending":self.pending.as_ref().map(|p|p.version),"lease_ms":self.active.as_ref().map(|p|p.expires.saturating_sub(now)),"trees":rows})
+    pub fn status(&self, k: &SessionKey, now: u64) -> MulticastParticipantStatus {
+        let trees = self
+            .active
+            .iter()
+            .flat_map(|p| p.rows.values())
+            .map(|r| MulticastParticipantTreeStatus {
+                tree: r.tree,
+                parent: r.parent.peer,
+                children: r.children.iter().map(|c| c.peer).collect(),
+                frame_budget: r.frame_budget,
+                local_delivery: r.local_delivery && self.subscribed,
+            })
+            .collect();
+        MulticastParticipantStatus {
+            publisher: k.publisher,
+            source: k.source,
+            group: k.group,
+            subscribed: self.subscribed,
+            active: self.active.as_ref().map(|p| p.version),
+            pending: self.pending.as_ref().map(|p| p.version),
+            lease_ms: self.active.as_ref().map(|p| p.expires.saturating_sub(now)),
+            trees,
+        }
     }
     pub fn membership_changed(
         &mut self,

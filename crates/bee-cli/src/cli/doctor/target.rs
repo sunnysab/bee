@@ -1,5 +1,5 @@
 //! 对照目标业务与本机配置、运行状态，不发起连接。
-use super::{Level, Report, Status, gateway_checks, legacy_status, peering_advice};
+use super::{Level, Report, Status, gateway_checks, handshake_name, local_status, peering_advice};
 use anyhow::Result;
 use bee_core::{
     PeerContextId,
@@ -58,7 +58,7 @@ impl Target {
         );
         let status = match status {
             Ok(status) => {
-                self.address(report, &status.node);
+                self.address(report, &status.response.node);
                 Some(status)
             }
             Err(error) => {
@@ -73,19 +73,23 @@ impl Target {
         self.peering(report, config, status.as_ref());
         self.acl(report, config);
         if let Some(socket) = socket {
-            match legacy_status(socket) {
+            match local_status(socket) {
                 Ok(view) => {
-                    self.routes(report, &view["topology"]["routing"]);
-                    self.flows(report, &view["scheduler"], number);
-                    if let Some(reasons) = view["mesh"]["drop_reasons"].as_object() {
-                        for (reason, count) in reasons {
-                            if count.as_u64().is_some_and(|n| n > 0) {
-                                report.add(
-                                    "drop_reason",
-                                    Level::Warning,
-                                    format!("进程累计 {reason} × {count}，无法归因到本次目标"),
-                                );
-                            }
+                    let routing = match &view.topology {
+                        Some(bee::member_status::TopologyStatus::Enabled(topology)) => {
+                            topology.routing.as_ref()
+                        }
+                        _ => None,
+                    };
+                    self.routes(report, routing);
+                    self.flows(report, &view.scheduler, number);
+                    for (reason, count) in &view.mesh.drop_reasons {
+                        if *count > 0 {
+                            report.add(
+                                "drop_reason",
+                                Level::Warning,
+                                format!("进程累计 {reason} × {count}，无法归因到本次目标"),
+                            );
                         }
                     }
                 }
@@ -100,26 +104,31 @@ impl Target {
         report.add("next", Level::Ok, format!("核对地址归属、两端有效规则和 {protocol} {} 监听，再对照双端应用收发及 bee member stats --json 的计数变化", self.port));
     }
 
-    fn flows(&self, report: &mut Report, scheduler: &Value, protocol: u8) {
-        let ip = self.ip.to_string();
+    fn flows(
+        &self,
+        report: &mut Report,
+        scheduler: &bee::member_status::SchedulerStatus,
+        protocol: u8,
+    ) {
+        let ip = self.ip;
         let mut found = false;
-        for flow in entries(&scheduler["flows"]) {
-            if flow["destination"] != ip
-                || flow["protocol"] != protocol
-                || flow["destination_port"] != self.port.get()
+        for flow in &scheduler.flows {
+            if flow.destination != ip
+                || flow.protocol != protocol
+                || flow.destination_port != self.port.get()
             {
                 continue;
             }
             found = true;
-            let path = flow["path"].as_str();
-            let installed = entries(&scheduler["paths"])
-                .iter()
-                .find(|p| path.is_some() && p["path"].as_str() == path);
-            let (level, route) = match installed
-                .and_then(|p| Some((p["peer"].as_str()?, p["next_hop"].as_str()?)))
-            {
-                Some((peer, next)) if peer == next => (Level::Ok, format!("直连 {peer}")),
-                Some((peer, next)) => (Level::Ok, format!("经 {next} 中继至 {peer}")),
+            let installed = scheduler.paths.iter().find(|path| path.path == flow.path);
+            let (level, route) = match installed {
+                Some(path) if path.peer == path.next_hop => {
+                    (Level::Ok, format!("直连 {}", hex(&path.peer)))
+                }
+                Some(path) => (
+                    Level::Ok,
+                    format!("经 {} 中继至 {}", hex(&path.next_hop), hex(&path.peer)),
+                ),
                 None => (Level::Warning, "未见对应的已安装路径，下一跳未知".into()),
             };
             report.add(
@@ -127,20 +136,15 @@ impl Target {
                 level,
                 format!(
                     "源地址 {}，源端口 {}，绑定路径 {}，{route}。绑定不证明业务送达",
-                    flow["source"],
-                    flow["source_port"],
-                    path.unwrap_or("未知")
+                    flow.source,
+                    flow.source_port,
+                    hex(&flow.path)
                 ),
             );
         }
         if !found
-            || [("flows", "flows_total"), ("paths", "paths_total")]
-                .iter()
-                .any(|&(key, total)| {
-                    scheduler[total]
-                        .as_u64()
-                        .is_some_and(|n| n > entries(&scheduler[key]).len() as u64)
-                })
+            || scheduler.flows_total > scheduler.flows.len()
+            || scheduler.paths_total > scheduler.paths.len()
         {
             report.add(
                 "flow_view",
@@ -158,14 +162,11 @@ impl Target {
         Prefix::new(prefix.address(), prefix.prefix_len()).is_some_and(|p| p.contains(self.ip))
     }
 
-    fn matches_prefix(&self, value: &Value) -> bool {
-        value
-            .as_str()
-            .and_then(|s| s.parse().ok())
-            .is_some_and(|p| self.covers(p))
+    fn matches_prefix(&self, value: &str) -> bool {
+        value.parse::<Cidr>().ok().is_some_and(|p| self.covers(p))
     }
 
-    fn routes(&self, report: &mut Report, routing: &Value) {
+    fn routes(&self, report: &mut Report, routing: Option<&bee::RoutingObservation>) {
         if reserved_destination(self.ip) {
             report.add(
                 "route",
@@ -174,25 +175,25 @@ impl Target {
             );
             return;
         }
-        if !routing.is_object() {
+        let Some(routing) = routing else {
             report.add(
                 "route",
                 Level::Warning,
                 "路由公告未启用或状态不可用，无法判断子网和出口路由",
             );
             return;
-        }
-        if routing["version"].as_u64().is_none() || routing["materialized"] != routing["version"] {
+        };
+        if routing.materialized != routing.version {
             report.add(
                 "route",
                 Level::Warning,
                 format!(
                     "路由表版本 {}，已安装版本 {}，无法确认当前公告已生效",
-                    routing["version"], routing["materialized"]
+                    routing.version, routing.materialized
                 ),
             );
         }
-        for prefix in entries(&routing["blocked_prefixes"]) {
+        for prefix in &routing.blocked_prefixes {
             if self.matches_prefix(prefix) {
                 report.add(
                     "route",
@@ -202,32 +203,34 @@ impl Target {
                 return;
             }
         }
-        for conflict in entries(&routing["conflicts"]) {
-            if self.matches_prefix(&conflict["prefix"]) {
+        for conflict in &routing.conflicts {
+            if self.matches_prefix(&conflict.prefix) {
                 report.add(
                     "route",
                     Level::Warning,
                     format!(
                         "前缀 {} 存在冲突，不能回退到覆盖路由，请核对公告组",
-                        conflict["prefix"]
+                        conflict.prefix
                     ),
                 );
                 return;
             }
         }
-        let best = entries(&routing["routes"])
+        let best = routing
+            .routes
             .iter()
             .filter_map(|route| {
-                let prefix = route["prefix"].as_str()?.parse::<Cidr>().ok()?;
-                (route["status"] == "active" && self.covers(prefix)).then_some((prefix, route))
+                let prefix = route.advertisement.prefix.parse::<Cidr>().ok()?;
+                (route.status == bee::RoutingRouteStatus::Active && self.covers(prefix))
+                    .then_some((prefix, route))
             })
             .max_by_key(|(prefix, _)| prefix.prefix_len());
         match best {
             Some((prefix, _)) if prefix.prefix_len() == 0 && is_lan(self.ip) => {
-                let action = match routing["exit_allow_lan"].as_bool() {
-                    Some(true) => "绕过出口",
-                    Some(false) => "拒绝",
-                    None => "处理方式未知",
+                let action = if routing.exit_allow_lan {
+                    "绕过出口"
+                } else {
+                    "拒绝"
                 };
                 report.add(
                     "route",
@@ -240,7 +243,7 @@ impl Target {
                 Level::Ok,
                 format!(
                     "最长匹配的活动公告 {prefix}，公告节点 {}，尚不能确认实际选路",
-                    route["advertiser"]
+                    hex(&route.advertisement.advertiser)
                 ),
             ),
             None => report.add(
@@ -285,25 +288,28 @@ impl Target {
             entries(dynamic)
         };
         let mappings = status
-            .map(|s| entries(&s.details["peering"]["mappings"]))
+            .and_then(|status| status.response.peering.as_ref())
+            .map(|peering| peering.mappings.as_slice())
             .unwrap_or_default();
         let mut configured = false;
         for mapping in entries(&config["peering"]).iter().chain(dynamic) {
-            for prefix in entries(&mapping["import_prefixes"])
-                .iter()
-                .filter(|p| self.matches_prefix(p))
-            {
+            for prefix in entries(&mapping["import_prefixes"]).iter().filter(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|prefix| self.matches_prefix(prefix))
+            }) {
                 configured = true;
                 let network = mapping["remote_network"].as_str().unwrap_or("未知");
+                let prefix = prefix.as_str().unwrap_or("未知");
                 let mut detail = format!("配置中匹配跨网导入前缀 {prefix}，远端网络 {network}");
                 if let Some(gateway) = mapping["local_gateway"].as_str() {
                     detail.push_str(&format!("，配置的本侧网关 {gateway}"));
                 }
                 report.add("peering", Level::Ok, detail);
-                if let Some(expected) = status.and_then(|s| context_id(&s.node, mapping))
-                    && !mappings
-                        .iter()
-                        .any(|m| m["context"] == expected && m["target_route"].is_string())
+                if let Some(expected) = status.and_then(|s| context_id(&s.response.node, mapping))
+                    && !mappings.iter().any(|mapping| {
+                        hex(&mapping.context) == expected && mapping.target_route.is_some()
+                    })
                 {
                     report.add("gateway", Level::Warning, format!(
                         "运行状态未见匹配目标的静态上下文 {expected}，请核对网关身份和已加载的导入前缀"
@@ -316,34 +322,38 @@ impl Target {
         }
         let mut matched = false;
         for runtime in mappings {
-            let Some(route) = runtime["target_route"].as_str() else {
+            let Some(route) = runtime.target_route else {
                 continue;
             };
             matched = true;
-            let context = runtime["context"].as_str().unwrap_or("未知");
-            gateway_checks(report, runtime, context);
-            let handshake = runtime["handshake"].as_str().unwrap_or("未知");
+            let context = hex(&runtime.context);
+            gateway_checks(report, runtime, &context);
+            let handshake = handshake_name(runtime.handshake);
             let (selection, usable) = match route {
-                "preferred" => ("跨网导入优先映射", true),
-                "alternate" => ("其他已安装的跨网映射", true),
-                "pending" => ("跨网映射尚未安装", false),
-                "invalid_host" => ("目标不是可用的跨网主机地址，请核对导入前缀和目标 IP", false),
-                _ => ("跨网映射状态未知", false),
+                bee::PeeringTargetRoute::Preferred => ("跨网导入优先映射", true),
+                bee::PeeringTargetRoute::Alternate => ("其他已安装的跨网映射", true),
+                bee::PeeringTargetRoute::Pending => ("跨网映射尚未安装", false),
+                bee::PeeringTargetRoute::InvalidHost => {
+                    ("目标不是可用的跨网主机地址，请核对导入前缀和目标 IP", false)
+                }
             };
-            let ready = matches!(handshake, "established" | "not_applicable");
+            let ready = matches!(
+                runtime.handshake,
+                bee::PeeringHandshakeState::Established | bee::PeeringHandshakeState::NotApplicable
+            );
             let level = if usable && ready {
                 Level::Ok
             } else {
                 Level::Warning
             };
-            let gateway = runtime["local_gateway"].as_str().unwrap_or("未知");
+            let gateway = hex(&runtime.local_gateway);
             let mut detail = format!("{selection}，上下文 {context}，本侧网关 {gateway}");
-            if handshake == "not_applicable" {
+            if runtime.handshake == bee::PeeringHandshakeState::NotApplicable {
                 detail.push_str("，请在网关检查跨网会话");
             } else {
                 detail.push_str(&format!("，握手 {handshake}"));
             }
-            if let Some(reason) = runtime["last_rejection"].as_str() {
+            if let Some(reason) = runtime.last_rejection.as_deref() {
                 detail.push_str(&format!("，最近拒绝原因 {reason}，不能归因到目标端口"));
                 if !ready {
                     detail.push('。');

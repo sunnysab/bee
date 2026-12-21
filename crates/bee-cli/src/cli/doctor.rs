@@ -20,6 +20,22 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 const DEFAULT_PORT: u16 = 51830;
+fn hex_bytes(bytes: &[u8]) -> String {
+    bee_core::encoding::hex(bytes)
+}
+
+fn peer_configured(config: &Value) -> bool {
+    config.get("peering").is_some() || config.get("peering_dynamic").is_some()
+}
+
+fn handshake_name(state: bee::PeeringHandshakeState) -> &'static str {
+    match state {
+        bee::PeeringHandshakeState::Waiting => "waiting",
+        bee::PeeringHandshakeState::Handshaking => "handshaking",
+        bee::PeeringHandshakeState::Established => "established",
+        bee::PeeringHandshakeState::NotApplicable => "not_applicable",
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -383,20 +399,29 @@ fn expected_binds(config: &Value) -> Result<Vec<(Option<usize>, ExpectedBind)>> 
     Ok(binds)
 }
 
-fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool)> {
+#[derive(Clone, Copy)]
+struct PortStatus<'a> {
+    bind: Option<&'a [SocketAddr]>,
+    transport: Option<&'a bee::TransportStatusResponse>,
+}
+
+impl<'a> From<&'a bee::NodeStatusResponse> for PortStatus<'a> {
+    fn from(status: &'a bee::NodeStatusResponse) -> Self {
+        Self {
+            bind: status.bind.as_deref(),
+            transport: status.transport.as_ref(),
+        }
+    }
+}
+
+fn compare_ports(config: &Value, status: PortStatus<'_>) -> Result<(String, bool, bool)> {
     let declared = expected_binds(config)?;
     let waits = status
-        .get("transport")
-        .and_then(|transport| transport.get("waiting"))
-        .and_then(Value::as_array)
-        .cloned()
+        .transport
+        .map(|transport| transport.waiting.as_slice())
         .unwrap_or_default();
-    let waiting_all = waits.iter().any(|wait| wait.get("declaration").is_none());
-    let waiting: BTreeSet<usize> = waits
-        .iter()
-        .filter_map(|wait| wait.get("declaration").and_then(Value::as_u64))
-        .filter_map(|index| usize::try_from(index).ok())
-        .collect();
+    let waiting_all = waits.iter().any(|wait| wait.declaration.is_none());
+    let waiting: BTreeSet<usize> = waits.iter().filter_map(|wait| wait.declaration).collect();
     let active: Vec<&ExpectedBind> = declared
         .iter()
         .filter(|(index, _)| match index {
@@ -406,18 +431,12 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool)>
         .map(|(_, bind)| bind)
         .collect();
     let actual = status
-        .get("bind")
-        .and_then(Value::as_array)
+        .bind
         .context("运行状态缺少 bind")?
         .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .and_then(|s| s.parse::<SocketAddr>().ok())
-                .filter(|address| address.port() != 0)
-                .ok_or_else(|| anyhow!("运行状态中的 bind 无效"))
-        })
-        .collect::<Result<BTreeSet<_>>>()?;
+        .copied()
+        .filter(|address| address.port() != 0)
+        .collect::<BTreeSet<_>>();
     let ports: BTreeSet<u16> = active
         .iter()
         .map(|bind| match bind {
@@ -466,13 +485,11 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool)>
         || (interface_ports.is_empty() && !addresses.is_empty() && actual.len() != addresses.len());
     let waiting_note = waits
         .iter()
-        .filter_map(|wait| {
-            let reason = wait.get("reason").and_then(Value::as_str)?;
+        .map(|wait| {
             let declaration = wait
-                .get("declaration")
-                .and_then(Value::as_u64)
+                .declaration
                 .map_or_else(|| "auto".to_owned(), |index| index.to_string());
-            Some(format!("{declaration}:{reason}"))
+            format!("{declaration}:{}", wait.reason)
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -486,11 +503,9 @@ fn compare_ports(config: &Value, status: &Value) -> Result<(String, bool, bool)>
     }
     Ok((message, !interface_ports.is_empty(), !ephemeral.is_empty()))
 }
-/// 所有诊断项读取同一次 RPC 的结果，路径和治理扩展保留在原始响应中。
+/// 所有诊断项读取同一次类型化 RPC 的结果。
 struct Status {
-    node: bee::NodeStatus,
-    platform: bee::PlatformStatus,
-    details: Value,
+    response: bee::NodeStatusResponse,
 }
 
 fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status> {
@@ -504,21 +519,14 @@ fn node_status(socket: &Path, target: Option<&target::Target>) -> Result<Status>
     let response = bee::Client::new(socket)
         .status_at(target)
         .with_context(|| format!("无法读取 {} 的运行状态", socket.display()))?;
-    let details = serde_json::to_value(&response)
-        .with_context(|| format!("{} 返回的运行状态格式无效", socket.display()))?;
-    Ok(Status {
-        node: response.node,
-        platform: response.platform,
-        details,
-    })
+    Ok(Status { response })
 }
 
-fn legacy_status(socket: &Path) -> Result<Value> {
-    let value = bee_apiary_client::control(socket, r#"{"op":"status"}"#)?;
-    if value["event"] != "status" {
-        bail!("运行状态响应无效");
-    }
-    Ok(value)
+fn local_status(socket: &Path) -> Result<bee::member_status::MemberStatus> {
+    bee::Client::new(socket)
+        .local_control()
+        .status()
+        .map_err(anyhow::Error::from)
 }
 
 fn kernel_dataplane(status: &bee::PlatformStatus) -> Option<(Level, String)> {
@@ -568,27 +576,23 @@ fn kernel_dataplane(status: &bee::PlatformStatus) -> Option<(Level, String)> {
 }
 
 fn dataplane(status: &Status) -> (Level, String) {
-    if let Some(result) = kernel_dataplane(&status.platform) {
+    if let Some(result) = kernel_dataplane(&status.response.platform) {
         return result;
     }
-    match status.details["mode"].as_str() {
+    match status.response.mode.as_deref() {
         Some("userspace") => (
             Level::Ok,
             "Windows 成员按配置使用用户态数据面，不创建或接管 TUN".into(),
         ),
-        Some("host") => match status.details.get("tun").and_then(Value::as_object) {
-            Some(tun) => match tun.get("applied").filter(|value| value.is_object()) {
-                Some(applied) => {
-                    let name = tun.get("name").and_then(Value::as_str).unwrap_or("Wintun");
-                    let version = applied.get("version").and_then(Value::as_u64).unwrap_or(0);
-                    let generation = applied.get("generation").and_then(Value::as_u64).unwrap_or(0);
-                    (
-                        Level::Ok,
-                        format!(
-                            "Windows host 模式使用 Wintun {name}，已应用配置版本 {version}（设备代次 {generation}）"
-                        ),
-                    )
-                }
+        Some("host") => match status.response.tun.as_ref() {
+            Some(tun) => match tun.applied {
+                Some(applied) => (
+                    Level::Ok,
+                    format!(
+                        "Windows host 模式使用 Wintun {}，已应用配置版本 {}（设备代次 {}）",
+                        tun.name, applied.version, applied.generation
+                    ),
+                ),
                 None => (
                     Level::Warning,
                     "Windows host 模式已创建 Wintun，但地址配置尚未确认生效；请核对成员地址转发视图和治理状态".into(),
@@ -643,90 +647,90 @@ fn peering_advice(reason: &str) -> &'static str {
     }
 }
 
-fn gateway_checks(report: &mut Report, mapping: &Value, context: &str) {
-    let mtu = &mapping["pmtu"];
-    if mtu.get("frame_budget") == Some(&Value::Null) {
-        let socket = &mtu["socket"];
-        report.add("peering_mtu", Level::Warning, format!(
-            "{context} 出口 socket={socket} 无法发送跨网 DATA，UDP 载荷上限低于 1200 字节。用 bee member show 核对 local_max、peer_max 和 cap，检查出口网卡与中间隧道的 MTU。恢复后确认 budget 至少为 1200"
-        ));
-    } else if matches!(mtu["state"].as_str(), Some("error" | "disabled")) {
-        report.add("peering_mtu", Level::Warning, format!(
-            "{context} 基础帧探测未获确认。核对两端 UDP 收发、路径 MTU 和丢包。节点会自动重试，用 bee member show 查看 confirmed 和 event"
-        ));
+fn gateway_checks(report: &mut Report, mapping: &bee::PeeringMapping, context: &str) {
+    if let Some(mtu) = mapping.pmtu.as_ref() {
+        if mtu.frame_budget.is_none() {
+            report.add("peering_mtu", Level::Warning, format!(
+                "{context} 出口 socket={} 无法发送跨网 DATA，UDP 载荷上限低于 1200 字节。用 bee member show 核对 local_max、peer_max 和 cap，检查出口网卡与中间隧道的 MTU。恢复后确认 budget 至少为 1200",
+                mtu.base.socket
+            ));
+        } else if matches!(mtu.base.state.as_str(), "error" | "disabled") {
+            report.add("peering_mtu", Level::Warning, format!(
+                "{context} 基础帧探测未获确认。核对两端 UDP 收发、路径 MTU 和丢包。节点会自动重试，用 bee member show 查看 confirmed 和 event"
+            ));
+        }
     }
-    let keepalive = &mapping["keepalive"];
-    if keepalive["remote_mtu_blocked"] == true {
-        report.add("peering_mtu", Level::Warning, format!(
-            "{context} 对端报告其发送方向无法承载最小 DATA 帧。请在对端用 bee member show 核对同一上下文的出口 MTU，恢复后等待下一次签名保活"
-        ));
+    if let Some(keepalive) = mapping.keepalive.as_ref() {
+        if keepalive.remote_mtu_blocked {
+            report.add("peering_mtu", Level::Warning, format!(
+                "{context} 对端报告其发送方向无法承载最小 DATA 帧。请在对端用 bee member show 核对同一上下文的出口 MTU，恢复后等待下一次签名保活"
+            ));
+        }
+        if keepalive.deprioritized {
+            let detail = if keepalive.local_mtu_blocked || keepalive.remote_mtu_blocked {
+                "直连帧预算不足，已降低直连优先级。核对代发网关的许可和防火墙，两端帧预算和保活均恢复后自动优先使用直连"
+            } else {
+                "直连保活连续未获应答，已降低直连优先级。核对双向 UDP、备用网关过境许可和两端防火墙，恢复应答后自动优先使用直连"
+            };
+            report.add(
+                "peering_keepalive",
+                Level::Warning,
+                format!("{context} {detail}"),
+            );
+        }
     }
-    if keepalive["deprioritized"] == true {
-        let detail = if keepalive["local_mtu_blocked"] == true
-            || keepalive["remote_mtu_blocked"] == true
-        {
-            "直连帧预算不足，已降低直连优先级。核对代发网关的许可和防火墙，两端帧预算和保活均恢复后自动优先使用直连"
-        } else {
-            "直连保活连续未获应答，已降低直连优先级。核对双向 UDP、备用网关过境许可和两端防火墙，恢复应答后自动优先使用直连"
-        };
-        report.add(
-            "peering_keepalive",
-            Level::Warning,
-            format!("{context} {detail}"),
-        );
-    }
-    let Some(candidates) = mapping["gateway_candidates"].as_array() else {
+    let Some(candidates) = mapping.gateway_candidates.as_deref() else {
         return;
     };
-    let (level, selection) = match (
-        mapping.get("selected_gateway"),
-        mapping.get("selected_context"),
-    ) {
-        (Some(Value::String(gateway)), Some(Value::String(selected))) => {
+    let (level, selection) = match (mapping.selected_gateway, mapping.selected_context) {
+        (Some(Some(gateway)), Some(Some(selected))) => {
+            let gateway_text = hex_bytes(&gateway);
+            let selected_text = hex_bytes(&selected);
             let usable = candidates.iter().any(|candidate| {
-                candidate["gateway"].as_str() == Some(gateway)
-                    && candidate["context"].as_str() == Some(selected)
-                    && candidate["advertised"] == true
-                    && candidate["path_ready"] == true
+                candidate.gateway == gateway
+                    && candidate.context == selected
+                    && candidate.advertised
+                    && candidate.path_ready
             });
             if usable {
                 (
                     Level::Ok,
-                    format!("成员已选网关 {gateway}，已选上下文 {selected}"),
+                    format!("成员已选网关 {gateway_text}，已选上下文 {selected_text}"),
                 )
             } else {
                 (
                     Level::Warning,
                     format!(
-                        "已选网关 {gateway} 的上下文 {selected} 缺少有效公告或可用路径，请复查网关选择"
+                        "已选网关 {gateway_text} 的上下文 {selected_text} 缺少有效公告或可用路径，请复查网关选择"
                     ),
                 )
             }
         }
-        (Some(Value::Null), Some(Value::Null)) => (
+        (Some(None), Some(None)) => (
             Level::Warning,
             "成员未选中网关，请核对路径、成员权限和可达性公告".into(),
         ),
         _ => (Level::Warning, "成员未完整报告网关选择".into()),
     };
-    let recovery = mapping["recovering_gateway"]
-        .as_str()
-        .map(|gateway| format!("。等待优先网关 {gateway} 再次发布可达性公告"))
+    let recovery = mapping
+        .recovering_gateway
+        .and_then(|gateway| gateway)
+        .map(|gateway| format!("。等待优先网关 {} 再次发布可达性公告", hex_bytes(&gateway)))
         .unwrap_or_default();
     let candidates = candidates
         .iter()
         .map(|candidate| {
-            let gateway = candidate["gateway"].as_str().unwrap_or("unknown");
-            let context = candidate["context"].as_str().unwrap_or("unknown");
-            let advertisement = match candidate["advertised"].as_bool() {
-                Some(true) => "有效",
-                Some(false) => "未见有效公告",
-                None => "未报告",
+            let gateway = hex_bytes(&candidate.gateway);
+            let context = hex_bytes(&candidate.context);
+            let advertisement = if candidate.advertised {
+                "有效"
+            } else {
+                "未见有效公告"
             };
-            let path = match candidate["path_ready"].as_bool() {
-                Some(true) => "可用",
-                Some(false) => "不可用，请检查到该网关的路径策略和邻居连接",
-                None => "未报告",
+            let path = if candidate.path_ready {
+                "可用"
+            } else {
+                "不可用，请检查到该网关的路径策略和邻居连接"
             };
             format!(
                 "网关 {gateway}，上下文 {context}，可达性公告 {advertisement}，本网业务路径 {path}"
@@ -823,7 +827,7 @@ fn inspect(options: &Options) -> Report {
         match status
             .as_ref()
             .map_err(|error| anyhow!("{error:#}"))
-            .and_then(|s| compare_ports(&config, &s.details))
+            .and_then(|status| compare_ports(&config, PortStatus::from(&status.response)))
         {
             Ok((message, interface, ephemeral)) => {
                 report.add("ports", Level::Ok, message);
@@ -852,17 +856,18 @@ fn inspect(options: &Options) -> Report {
             .map(|v| v.as_secs())
             .map_err(|error| anyhow!("{error}"));
         let ticket = match &now {
-            Ok(now) => ticket_check(&config, owner, *now, status.as_ref().ok().map(|s| &s.node)),
+            Ok(now) => ticket_check(
+                &config,
+                owner,
+                *now,
+                status.as_ref().ok().map(|s| &s.response.node),
+            ),
             Err(error) => Err(anyhow!("{error:#}")),
         };
         report.result("ticket", ticket);
         match &status {
-            Ok(Status {
-                node,
-                details: value,
-                ..
-            }) if value.get("management").is_none_or(Value::is_null) => {
-                let (level, detail) = if node.management_ready {
+            Ok(Status { response }) if response.management.is_none() => {
+                let (level, detail) = if response.node.management_ready {
                     (
                         Level::Warning,
                         "运行状态未报告治理视图，无法核对治理头；本机报告 management_ready=true",
@@ -875,30 +880,33 @@ fn inspect(options: &Options) -> Report {
                 };
                 report.add("governance", level, detail);
             }
-            Ok(Status {
-                node,
-                details: value,
-                ..
-            }) if value["management"]["enabled"] == true
-                && node.management_ready
-                && value["head"]["seq"]
-                    .as_str()
-                    .and_then(|sequence| sequence.parse::<u64>().ok())
-                    .is_some() =>
+            Ok(Status { response })
+                if response
+                    .management
+                    .as_ref()
+                    .is_some_and(|management| management.enabled)
+                    && response.node.management_ready
+                    && response
+                        .head
+                        .as_ref()
+                        .and_then(|head| head.as_ref())
+                        .is_some() =>
             {
+                let head = response
+                    .head
+                    .as_ref()
+                    .and_then(|head| head.as_ref())
+                    .expect("head presence checked");
                 report.add(
                     "governance",
                     Level::Ok,
-                    format!(
-                        "本机运行视图 head {}；未核对远端或重新读取治理链",
-                        value["head"]["seq"].as_str().unwrap_or("?")
-                    ),
+                    format!("本机运行视图 head {}；未核对远端或重新读取治理链", head.seq),
                 );
             }
-            Ok(Status { details: value, .. }) => report.add(
+            Ok(Status { response }) => report.add(
                 "governance",
                 Level::Error,
-                format!("治理运行视图不可用: {}", value["management"]),
+                format!("治理运行视图不可用: {:?}", response.management),
             ),
             Err(error) => report.add(
                 "governance",
@@ -906,79 +914,83 @@ fn inspect(options: &Options) -> Report {
                 format!("无法读取运行中的治理视图: {error:#}"),
             ),
         }
-        if let (Ok(Status { details: value, .. }), Ok(now)) = (&status, now) {
-            if value.get("peering").is_none() {
-                if config.get("peering").is_some() || config.get("peering_dynamic").is_some() {
-                    report.add(
-                        "peering",
-                        Level::Warning,
-                        "配置了跨网连接，运行状态未报告声明",
-                    );
-                }
-            } else if let Some(mappings) = value["peering"]["mappings"].as_array() {
-                if mappings.is_empty()
-                    && (config.get("peering").is_some() || config.get("peering_dynamic").is_some())
-                {
-                    report.add(
-                        "peering",
-                        Level::Warning,
-                        "配置了跨网连接，运行状态未报告声明",
-                    );
-                }
-                for mapping in mappings {
-                    // 静态网关和经本网成员转发的路由没有动态声明。
-                    if mapping["control"].is_object() || mapping["handshake"] == "not_applicable" {
-                        continue;
-                    }
-                    let context = mapping["context"].as_str().unwrap_or("unknown");
-                    if !mapping["declaration"].is_object() {
+        if let (Ok(Status { response }), Ok(now)) = (&status, now) {
+            let configured = peer_configured(&config);
+            match &response.peering {
+                None => {
+                    if configured {
                         report.add(
                             "peering",
                             Level::Warning,
-                            format!("{context} 未报告跨网声明，无法判断有效期"),
+                            "配置了跨网连接，运行状态未报告声明",
                         );
-                        continue;
                     }
-                    let declaration = &mapping["declaration"];
-                    for (field, label, advice) in [
-                        (
-                            "local_expires",
-                            "本网成员凭据",
-                            "核对续签服务或更新 grant_file",
-                        ),
-                        (
-                            "remote_expires",
-                            "对端导出声明",
-                            "核对对端声明版本和治理批准",
-                        ),
-                        (
-                            "local_declaration_expires",
-                            "本网导出声明",
-                            "核对 renewal 中的声明和治理批准",
-                        ),
-                    ] {
-                        if field == "local_declaration_expires"
-                            && declaration["auto_renew"] == false
+                }
+                Some(peering) => {
+                    if peering.mappings.is_empty() && configured {
+                        report.add(
+                            "peering",
+                            Level::Warning,
+                            "配置了跨网连接，运行状态未报告声明",
+                        );
+                    }
+                    for mapping in &peering.mappings {
+                        // 静态网关和经本网成员转发的路由没有动态声明。
+                        if mapping.control.is_some()
+                            || mapping.handshake == bee::PeeringHandshakeState::NotApplicable
                         {
                             continue;
                         }
-                        match declaration[field].as_u64() {
-                            Some(expires) if expires <= now => report.add(
-                                "peering",
-                                Level::Error,
-                                format!("{context} {label} 已过期 ({field}={expires})。{advice}"),
-                            ),
-                            None => report.add(
+                        let context = hex_bytes(&mapping.context);
+                        let Some(declaration) = mapping.declaration.as_ref() else {
+                            report.add(
                                 "peering",
                                 Level::Warning,
-                                format!("{context} 缺少 {field}，无法判断有效期"),
+                                format!("{context} 未报告跨网声明，无法判断有效期"),
+                            );
+                            continue;
+                        };
+                        for (field, label, advice, value) in [
+                            (
+                                "local_expires",
+                                "本网成员凭据",
+                                "核对续签服务或更新 grant_file",
+                                Some(declaration.local_expires),
                             ),
-                            _ => {}
+                            (
+                                "remote_expires",
+                                "对端导出声明",
+                                "核对对端声明版本和治理批准",
+                                Some(declaration.remote_expires),
+                            ),
+                            (
+                                "local_declaration_expires",
+                                "本网导出声明",
+                                "核对 renewal 中的声明和治理批准",
+                                declaration.local_declaration_expires,
+                            ),
+                        ] {
+                            if field == "local_declaration_expires" && !declaration.auto_renew {
+                                continue;
+                            }
+                            match value {
+                                Some(expires) if expires <= now => report.add(
+                                    "peering",
+                                    Level::Error,
+                                    format!(
+                                        "{context} {label} 已过期 ({field}={expires})。{advice}"
+                                    ),
+                                ),
+                                None => report.add(
+                                    "peering",
+                                    Level::Warning,
+                                    format!("{context} 缺少 {field}，无法判断有效期"),
+                                ),
+                                _ => {}
+                            }
                         }
                     }
                 }
-            } else {
-                report.add("peering", Level::Warning, "运行状态不包含跨网声明视图");
             }
         }
     }
@@ -989,90 +1001,97 @@ fn inspect(options: &Options) -> Report {
         };
         report.add("dataplane", level, detail);
     }
-    let status = status.map(|status| status.details);
     if selected(options, Section::Connectivity) {
         match &status {
-            Ok(value) => {
-                for mapping in value["peering"]["mappings"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                {
-                    let context = mapping["context"].as_str().unwrap_or("unknown");
-                    if let Some(dns) = mapping.get("dns") {
-                        let (level, detail) = match dns["state"].as_str() {
-                            Some("ready") => (
+            Ok(Status { response }) => {
+                let mappings = response
+                    .peering
+                    .as_ref()
+                    .map(|peering| peering.mappings.as_slice())
+                    .unwrap_or_default();
+                for mapping in mappings {
+                    let context = hex_bytes(&mapping.context);
+                    if let Some(dns) = &mapping.dns {
+                        let (level, detail) = match dns {
+                            bee::GatewayDnsStatus::Ready { candidates } => (
                                 Level::Ok,
                                 format!(
-                                    "有 {} 个 DNS 拨号候选，是否建立会话请看握手状态",
-                                    dns["candidates"]
+                                    "有 {candidates} 个 DNS 拨号候选，是否建立会话请看握手状态"
                                 ),
                             ),
-                            Some("pending") => (
+                            bee::GatewayDnsStatus::Pending => (
                                 Level::Warning,
-                                "正在等待首次域名解析结果，请稍后复查".into(),
+                                "正在等待首次域名解析结果，请稍后复查".to_owned(),
                             ),
-                            Some("unavailable") => (
+                            bee::GatewayDnsStatus::Unavailable => (
                                 Level::Warning,
-                                "没有有效的域名解析结果，请核对系统解析器和域名记录".into(),
+                                "没有有效的域名解析结果，请核对系统解析器和域名记录".to_owned(),
                             ),
-                            Some("filtered") => (
+                            bee::GatewayDnsStatus::Filtered => (
                                 Level::Warning,
-                                "解析地址全部被过滤，请检查地址冲突和 UDP 传输策略".into(),
+                                "解析地址全部被过滤，请检查地址冲突和 UDP 传输策略".to_owned(),
                             ),
-                            _ => (Level::Warning, "域名解析状态未知".into()),
                         };
                         report.add("peering_dns", level, format!("{context} {detail}"));
                     }
-                    gateway_checks(&mut report, mapping, context);
-                    let transit = &mapping["transit"];
-                    if let Some(count) = transit["withdrawn"].as_u64().filter(|&n| n > 0) {
-                        let revoked = transit["root_revoked"].as_u64().unwrap_or(0);
-                        report.add("peering_transit", Level::Warning, format!(
-                            "{context} 有 {count} 份过境许可已停用，其中 {revoked} 份有治理根撤销证明。若需恢复，请确认新的治理批准修订号并重新签发和部署许可"
-                        ));
+                    gateway_checks(&mut report, mapping, &context);
+                    if let Some(transit) = mapping.transit.as_ref() {
+                        if transit.withdrawn > 0 {
+                            report.add("peering_transit", Level::Warning, format!(
+                                "{context} 有 {} 份过境许可已停用，其中 {} 份有治理根撤销证明。若需恢复，请确认新的治理批准修订号并重新签发和部署许可",
+                                transit.withdrawn,
+                                transit.root_revoked
+                            ));
+                        }
+                        if transit.expired > 0 {
+                            report.add("peering_transit", Level::Error, format!(
+                                "{context} 有 {} 份过境许可已过期。请核对治理批准，用 bee peering transit-issue 重新签发并部署到两端",
+                                transit.expired
+                            ));
+                        }
+                        if transit.pending_ack > 0 {
+                            report.add("peering_transit", Level::Warning, format!(
+                                "{context} 有 {} 份过境许可待对端确认。下次保活会重发，若持续未确认，请核对跨网会话和两端配置的许可范围与修订号",
+                                transit.pending_ack
+                            ));
+                        }
                     }
-                    if let Some(count) = transit["expired"].as_u64().filter(|&n| n > 0) {
-                        report.add("peering_transit", Level::Error, format!(
-                            "{context} 有 {count} 份过境许可已过期。请核对治理批准，用 bee peering transit-issue 重新签发并部署到两端"
-                        ));
-                    }
-                    if let Some(count) = transit["pending_ack"].as_u64().filter(|&n| n > 0) {
-                        report.add("peering_transit", Level::Warning, format!(
-                            "{context} 有 {count} 份过境许可待对端确认。下次保活会重发，若持续未确认，请核对跨网会话和两端配置的许可范围与修订号"
-                        ));
-                    }
-                    let handshake = mapping["handshake"].as_str().unwrap_or("unknown");
-                    match handshake {
-                        "not_applicable" if config.get("peering_dynamic").is_some() => {
-                            let gateway = mapping["local_gateway"].as_str().unwrap_or("unknown");
+                    let handshake = handshake_name(mapping.handshake);
+                    match mapping.handshake {
+                        bee::PeeringHandshakeState::NotApplicable
+                            if config.get("peering_dynamic").is_some() =>
+                        {
+                            let gateway = hex_bytes(&mapping.local_gateway);
                             report.add("peering_gateway", Level::Ok, format!(
                                 "{context} 已安装经本网网关 {gateway} 的备用路由。直连正常时优先，代发是否可用还需核对网关的过境许可和防火墙"
                             ));
                         }
-                        "not_applicable" => continue,
-                        "established" => report.add(
+                        bee::PeeringHandshakeState::NotApplicable => continue,
+                        bee::PeeringHandshakeState::Established => report.add(
                             "peering_handshake",
                             Level::Ok,
                             format!("{context} 已建立跨网会话，业务收发需另行验证"),
                         ),
                         _ => {
-                            let reason = mapping["last_rejection"].as_str().unwrap_or("暂无");
+                            let reason = mapping.last_rejection.as_deref().unwrap_or("暂无");
                             let advice = peering_advice(reason);
-                            report.add("peering_handshake", Level::Warning, format!("{context} 握手状态 {handshake}，最近拒绝原因 {reason}。{advice}"));
+                            report.add(
+                                "peering_handshake",
+                                Level::Warning,
+                                format!( "{context} 握手状态 {handshake}，最近拒绝原因 {reason}。{advice}"),
+                            );
                         }
                     }
                 }
-                let dht = value
-                    .get("connectivity_summary")
-                    .and_then(|summary| summary.get("dht"));
+                let summary = response.connectivity_summary.as_ref();
+                let dht = summary.map(|summary| &summary.dht);
                 match dht {
-                    Some(dht) if dht["enabled"] == true => report.add(
+                    Some(bee::DhtStatus::Available(dht)) if dht.enabled => report.add(
                         "dht",
                         Level::Warning,
                         format!(
                             "已启用，最近错误 {}；运行状态不报告 bootstrap 是否成功",
-                            dht["last_error"]
+                            dht.last_error.as_deref().unwrap_or("null")
                         ),
                     ),
                     Some(_) => report.add(
@@ -1090,7 +1109,9 @@ fn inspect(options: &Options) -> Report {
                     .get("bootstraps")
                     .and_then(Value::as_array)
                     .is_some_and(Vec::is_empty);
-                if empty_bootstraps && dht.is_none_or(|dht| dht["enabled"] != true) {
+                let dht_enabled =
+                    matches!(dht, Some(bee::DhtStatus::Available(dht)) if dht.enabled);
+                if empty_bootstraps && !dht_enabled {
                     report.add(
                         "bootstrap",
                         Level::Warning,
@@ -1103,38 +1124,28 @@ fn inspect(options: &Options) -> Report {
                         "未主动探测 bootstrap；UDP 端口不能通过普通连接判断可达性",
                     );
                 }
-                match socket.map(legacy_status).transpose() {
-                    Ok(Some(legacy)) => {
-                        if let Some(peers) = legacy["diagnostics"]["reachable"].as_array() {
-                            let reachable = peers
-                                .iter()
-                                .filter(|peer| peer["active_paths"].as_u64().is_some_and(|n| n > 0))
-                                .count();
-                            let unavailable = peers
-                                .iter()
-                                .filter(|peer| peer["active_paths"].as_u64() == Some(0))
-                                .map(|peer| peer["peer"].as_str().unwrap_or("unknown"))
-                                .collect::<Vec<_>>();
-                            let unknown = peers
-                                .iter()
-                                .filter(|peer| peer["active_paths"].as_u64().is_none())
-                                .count();
-                            let level = if unavailable.is_empty() && unknown == 0 {
-                                Level::Ok
-                            } else {
-                                Level::Warning
-                            };
-                            report.add(
-                                "peers",
-                                level,
-                                format!(
-                                    "本机已有活动路径 {reachable}/{}；无活动路径 {unavailable:?}；状态未知 {unknown}",
-                                    peers.len()
-                                ),
-                            );
+                match socket.map(local_status).transpose() {
+                    Ok(Some(view)) => {
+                        let peers = &view.diagnostics.reachable;
+                        let reachable = peers.iter().filter(|peer| peer.active_paths > 0).count();
+                        let unavailable = peers
+                            .iter()
+                            .filter(|peer| peer.active_paths == 0)
+                            .map(|peer| hex_bytes(&peer.peer))
+                            .collect::<Vec<_>>();
+                        let level = if unavailable.is_empty() {
+                            Level::Ok
                         } else {
-                            report.add("peers", Level::Warning, "运行状态不包含 peer 路径");
-                        }
+                            Level::Warning
+                        };
+                        report.add(
+                            "peers",
+                            level,
+                            format!(
+                                "本机已有活动路径 {reachable}/{}；无活动路径 {unavailable:?}；状态未知 0",
+                                peers.len()
+                            ),
+                        );
                     }
                     Ok(None) => report.add("peers", Level::Warning, "缺少控制入口"),
                     Err(error) => report.add(
@@ -1148,22 +1159,33 @@ fn inspect(options: &Options) -> Report {
         }
     }
     if selected(options, Section::Firewall) {
-        let external = status
-            .as_ref()
-            .ok()
-            .and_then(|s| s["connectivity_summary"]["stun"].as_array())
-            .map(|samples| {
-                samples
-                    .iter()
-                    .filter_map(|entry| entry["external"].as_str())
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
-        let binds = status
-            .as_ref()
-            .ok()
-            .map(|s| s["bind"].to_string())
-            .unwrap_or_else(|| "未知".into());
+        let external = match &status {
+            Ok(Status { response }) => response
+                .connectivity_summary
+                .as_ref()
+                .map(|summary| {
+                    summary
+                        .stun
+                        .iter()
+                        .map(|entry| entry.external.to_string())
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default(),
+            Err(_) => BTreeSet::new(),
+        };
+        let binds = match &status {
+            Ok(Status { response }) => response
+                .bind
+                .as_ref()
+                .map(|bind| {
+                    bind.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|| "未知".into()),
+            Err(_) => "未知".into(),
+        };
         report.add(
             "firewall",
             Level::Warning,
@@ -1176,53 +1198,71 @@ fn inspect(options: &Options) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type PortWait = (Option<usize>, &'static str);
+    fn check(
+        config: &Value,
+        bind: &[&'static str],
+        state: Option<(&'static str, &[PortWait])>,
+    ) -> Result<(String, bool, bool)> {
+        let bind = bind
+            .iter()
+            .map(|address| address.parse::<SocketAddr>().unwrap())
+            .collect::<Vec<_>>();
+        let transport = state.map(|(state, waits)| bee::TransportStatusResponse {
+            state: state.to_owned(),
+            waiting: waits
+                .iter()
+                .map(|(declaration, reason)| bee::TransportWaitResponse {
+                    declaration: *declaration,
+                    reason: (*reason).to_owned(),
+                })
+                .collect(),
+        });
+        compare_ports(
+            config,
+            PortStatus {
+                bind: Some(&bind),
+                transport: transport.as_ref(),
+            },
+        )
+    }
     #[test]
     fn ports_match_and_mismatch() {
         let config = json!({"bind":["192.0.2.1:47822"]});
-        let waiting = json!({"bind":[],"transport":{"state":"offline","waiting":[{"declaration":0,"reason":"BIND_ADDRESS_UNAVAILABLE"}]}});
-        let (message, _, _) = compare_ports(&config, &waiting).unwrap();
-        assert!(message.contains("等待 0:BIND_ADDRESS_UNAVAILABLE"));
-        let partial = json!({"bind":["192.0.2.2:47822"],"transport":{"state":"partial","waiting":[{"declaration":0,"reason":"BIND_ADDRESS_UNAVAILABLE"}]}});
+        let waiting = check(
+            &config,
+            &[],
+            Some(("offline", &[(Some(0), "BIND_ADDRESS_UNAVAILABLE")])),
+        )
+        .unwrap();
+        assert!(waiting.0.contains("等待 0:BIND_ADDRESS_UNAVAILABLE"));
         assert!(
-            compare_ports(
+            check(
                 &json!({"bind":["192.0.2.1:47822", "192.0.2.2:47822"]}),
-                &partial
+                &["192.0.2.2:47822"],
+                Some(("partial", &[(Some(0), "BIND_ADDRESS_UNAVAILABLE")])),
             )
             .is_ok()
         );
-        let automatic = json!({"bind":[],"transport":{"state":"offline","waiting":[{"reason":"BIND_AUTO_EMPTY"}]}});
-        assert!(compare_ports(&json!({}), &automatic).is_ok());
-        assert!(compare_ports(&config, &json!({"bind":["192.0.2.1:47822"]})).is_ok());
-        assert!(compare_ports(&config, &json!({"bind":["192.0.2.1:47823"]})).is_err());
-        assert!(compare_ports(&config, &json!({"bind":["192.0.2.2:47822"]})).is_err());
         assert!(
-            compare_ports(
-                &config,
-                &json!({"bind":["192.0.2.1:47822", "192.0.2.2:47822"]})
+            check(
+                &json!({}),
+                &[],
+                Some(("offline", &[(None, "BIND_AUTO_EMPTY")])),
             )
-            .is_err()
+            .is_ok()
         );
+        assert!(check(&config, &["192.0.2.1:47822"], None).is_ok());
+        assert!(check(&config, &["192.0.2.1:47823"], None).is_err());
+        assert!(check(&config, &["192.0.2.2:47822"], None).is_err());
+        assert!(check(&config, &["192.0.2.1:47822", "192.0.2.2:47822"], None,).is_err());
         let ephemeral = json!({"bind":["127.0.0.1:0"]});
-        assert!(
-            compare_ports(&ephemeral, &json!({"bind":["127.0.0.1:47822"]}))
-                .unwrap()
-                .2
-        );
-        assert!(compare_ports(&ephemeral, &json!({"bind":["127.0.0.2:47822"]})).is_err());
-        assert!(compare_ports(&ephemeral, &json!({"bind":["127.0.0.1:0"]})).is_err());
-        assert!(
-            compare_ports(
-                &ephemeral,
-                &json!({"bind":["127.0.0.1:47822", "127.0.0.1:47823"]})
-            )
-            .is_err()
-        );
+        assert!(check(&ephemeral, &["127.0.0.1:47822"], None).unwrap().2);
+        assert!(check(&ephemeral, &["127.0.0.2:47822"], None).is_err());
+        assert!(check(&ephemeral, &["127.0.0.1:0"], None).is_err());
+        assert!(check(&ephemeral, &["127.0.0.1:47822", "127.0.0.1:47823"], None,).is_err());
         let interface = json!({"bind":["eth0"],"listen_port":47822});
-        assert!(
-            compare_ports(&interface, &json!({"bind":["192.0.2.1:47822"]}))
-                .unwrap()
-                .1
-        );
+        assert!(check(&interface, &["192.0.2.1:47822"], None).unwrap().1);
     }
     #[test]
     fn missing_material_is_an_error() {

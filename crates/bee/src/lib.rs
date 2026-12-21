@@ -67,6 +67,11 @@ pub use bee_node::management_rpc::{
     RoutingConflictRecord, RoutingExpiryRecord, RoutingObservation, RoutingRefused,
     RoutingRouteRecord, RoutingRouteStatus, StatisticsMode, TransitGrantIssued,
 };
+
+#[cfg(any(target_os = "linux", windows))]
+pub mod member_status {
+    pub use bee_node::member_status::*;
+}
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::member_control::{
     BenchStartParams, BenchStatusParams, LocalBenchStarted, LocalBenchStatus, LocalStopped,
@@ -81,7 +86,8 @@ pub use bee_node::status::{
     PeeringControlStatus, PeeringDeclarationStatus, PeeringHandshakeState, PeeringKeepaliveStatus,
     PeeringMapping, PeeringPmtuStatus, PeeringRole, PeeringStatus, PeeringTargetRoute,
     PeeringTrafficStatus, PeeringTransitStatus, PlatformStatus, PunchAnnouncementRejectionStatus,
-    ResourceUsage, StunObservationStatus, WindowsTunApplied, WindowsTunStatus,
+    ResourceUsage, StunObservationStatus, TransportStatusResponse, TransportWaitResponse,
+    WindowsTunApplied, WindowsTunStatus,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{

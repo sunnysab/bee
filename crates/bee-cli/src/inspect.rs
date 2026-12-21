@@ -11,10 +11,15 @@ mod display;
 mod document;
 
 use crate::cli::diagnostic::Exit;
-use bee::PlatformStatus;
+use bee::member_status::{
+    BridgeStatus, GovernanceDnsStatus, MemberStatistics, MemberStatus, MeshStatus, MulticastStatus,
+    NeighborPmtuStatus, NeighborProbeStatus,
+};
+use bee::{Client, ClientError};
+use bee::{ConnectivitySummary, PeeringStatus, PlatformStatus};
 use bee_core::{Error, Result};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use bee_node::metrics::PathMetrics;
+use serde::Serialize;
 use std::{collections::BTreeMap, io::Write, path::Path};
 
 /// 输出格式的固定版本；字段增删必须换版本。
@@ -26,53 +31,12 @@ fn invalid(code: &'static str) -> Error {
     Error::Invalid(code)
 }
 
-fn object<'a>(value: &'a Value, key: &str, code: &'static str) -> Result<&'a Value> {
-    value
-        .get(key)
-        .filter(|value| value.is_object())
-        .ok_or_else(|| invalid(code))
-}
-
-fn array<'a>(value: &'a Value, key: &str, code: &'static str) -> Result<&'a [Value]> {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .ok_or_else(|| invalid(code))
-}
-
-fn number(value: &Value, key: &str, code: &'static str) -> Result<u64> {
-    value
-        .get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| invalid(code))
-}
-
-fn flag(value: &Value, key: &str, code: &'static str) -> Result<bool> {
-    value
-        .get(key)
-        .and_then(Value::as_bool)
-        .ok_or_else(|| invalid(code))
-}
-
-fn text<'a>(value: &'a Value, key: &str, code: &'static str) -> Result<&'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid(code))
-}
-
-/// 可选的字符串数组：缺失当空列表，不打印占位。
-fn strings<'a>(value: &'a Value, key: &str) -> Vec<&'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_array)
-        .map(|values| values.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
+fn hex_bytes(bytes: &[u8]) -> String {
+    bee_core::encoding::hex(bytes)
 }
 
 pub(crate) enum Failure {
-    Control(Error),
+    Control(ClientError),
     Rejected(Option<String>),
     Render(Error),
     Incomplete,
@@ -84,11 +48,41 @@ impl From<Error> for Failure {
     }
 }
 
+impl From<ClientError> for Failure {
+    fn from(error: ClientError) -> Self {
+        match error {
+            ClientError::Rejected { reason, .. } => Self::Rejected(Some(reason)),
+            other => Self::Control(other),
+        }
+    }
+}
+
+fn client_hint(error: &ClientError) -> Option<&'static str> {
+    match error {
+        ClientError::Transport(source) => crate::cli::diagnostic::hint_key(source),
+        ClientError::Unknown {
+            source: Some(source),
+            ..
+        } => crate::cli::diagnostic::hint_key(source),
+        ClientError::WriteUnknown { source, .. } => client_hint(source),
+        _ => None,
+    }
+}
+
+fn uncertain(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Transport(Error::OutcomeUnknown { .. })
+            | ClientError::Unknown { .. }
+            | ClientError::WriteUnknown { .. }
+    )
+}
+
 impl Failure {
     pub(crate) fn exit(&self) -> Exit {
         match self {
             Self::Rejected(_) => Exit::Rejected,
-            Self::Control(Error::OutcomeUnknown { .. }) => Exit::Unknown,
+            Self::Control(error) if uncertain(error) => Exit::Unknown,
             Self::Incomplete => Exit::Incomplete,
             _ => Exit::Failure,
         }
@@ -96,7 +90,10 @@ impl Failure {
 
     pub(crate) fn hint_code(&self, command: &str) -> String {
         match self {
-            Self::Control(error) | Self::Render(error) => crate::cli::diagnostic::hint_key(error)
+            Self::Control(error) => client_hint(error)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{command}_CONTROL_FAILED")),
+            Self::Render(error) => crate::cli::diagnostic::hint_key(error)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{command}_CONTROL_FAILED")),
             Self::Rejected(_) => format!("{command}_CONTROL_REJECTED"),
@@ -106,9 +103,8 @@ impl Failure {
 
     pub(crate) fn message(&self, command: &str) -> String {
         match self {
-            Self::Control(error @ Error::OutcomeUnknown { .. }) | Self::Render(error) => {
-                error.to_string()
-            }
+            Self::Control(error) if uncertain(error) => error.to_string(),
+            Self::Render(error) => error.to_string(),
             Self::Control(_) => format!("{command}_CONTROL_FAILED"),
             Self::Rejected(_) => format!("{command}_CONTROL_REJECTED"),
             Self::Incomplete => "STATS_STATISTICS_UNAVAILABLE".into(),
@@ -123,52 +119,50 @@ impl Failure {
     }
 }
 
-fn query(socket: &Path, op: &str) -> std::result::Result<Value, Failure> {
-    let command = json!({"op": op}).to_string();
-    let value = bee_apiary_client::control(socket, &command).map_err(Failure::Control)?;
-    if value["event"] == "command_error" {
-        return Err(Failure::Rejected(
-            value["reason"].as_str().map(str::to_owned),
-        ));
-    }
-    Ok(value)
+fn status(socket: &Path) -> std::result::Result<MemberStatus, Failure> {
+    Client::new(socket)
+        .local_control()
+        .status()
+        .map_err(Failure::from)
+}
+
+fn statistics(socket: &Path) -> std::result::Result<MemberStatistics, Failure> {
+    Client::new(socket)
+        .local_control()
+        .statistics()
+        .map_err(Failure::from)
 }
 
 /// 只用来把路径过期时间换算成相对秒；这次附带查询失败只是少了刻度，不影响主结果。
 fn statistics_monotonic(socket: &Path) -> Option<u64> {
-    let value = query(socket, "statistics").ok()?;
-    value.get("snapshot")?.get("monotonic_ms")?.as_u64()
+    Some(statistics(socket).ok()?.snapshot.monotonic_ms)
 }
 
 /// `scheduler.paths[]` 的一项：已安装路径的 status 视图。
-struct InstalledPath<'a> {
-    path: &'a str,
-    peer: &'a str,
-    next_hop: &'a str,
+struct InstalledPath {
+    path: String,
+    peer: String,
+    next_hop: String,
     kind: String,
     socket: Option<u64>,
-    local: &'a str,
-    dev: Option<&'a str>,
-    remote: &'a str,
+    local: String,
+    dev: Option<String>,
+    remote: String,
     expires_at_ms: u64,
 }
 
-impl<'a> InstalledPath<'a> {
-    fn parse(value: &'a Value, code: &'static str) -> Result<Self> {
+impl InstalledPath {
+    fn parse(value: &bee::member_status::SchedulerPathStatus, _code: &'static str) -> Result<Self> {
         Ok(Self {
-            path: text(value, "path", code)?,
-            peer: text(value, "peer", code)?,
-            next_hop: text(value, "next_hop", code)?,
-            // status 用 Debug 名字给出传输种类，输出统一成小写。
-            kind: text(value, "kind", code)?.to_ascii_lowercase(),
-            socket: value.get("socket").and_then(Value::as_u64),
-            local: text(value, "local", code)?,
-            dev: value
-                .get("dev")
-                .and_then(Value::as_str)
-                .filter(|dev| !dev.is_empty()),
-            remote: text(value, "remote", code)?,
-            expires_at_ms: number(value, "expires_at_ms", code)?,
+            path: hex_bytes(&value.path),
+            peer: hex_bytes(&value.peer),
+            next_hop: hex_bytes(&value.next_hop),
+            kind: value.kind.to_ascii_lowercase(),
+            socket: Some(value.socket as u64),
+            local: value.local.to_string(),
+            dev: value.dev.clone().filter(|dev| !dev.is_empty()),
+            remote: value.remote.to_string(),
+            expires_at_ms: value.expires_at_ms,
         })
     }
 
@@ -225,24 +219,25 @@ static NO_METRICS: Metrics = Metrics {
 };
 
 impl Metrics {
-    fn parse(value: &Value, code: &'static str) -> Result<Self> {
-        Ok(Self {
-            probe_sent: number(value, "probe_sent", code)?,
-            probe_received: number(value, "probe_received", code)?,
-            // Hop/Label 校验通过的接收帧；不含 TCP framing。
-            rx_frames: number(value, "rx_verified_frames", code)?,
-            rx_bytes: number(value, "rx_verified_bytes", code)?,
-            // null 表示还没有应用探针样本，保持未知。
-            rtt_us: value.get("rtt_us").and_then(Value::as_u64),
-            loss_ppm: value.get("loss_ppm").and_then(Value::as_u64),
-            via_relay: flag(value, "via_relay", code)?,
-            transports: transports_of(
-                array(value, "transports", code)?,
-                "tx_frames",
-                "rx_frames",
-                code,
-            )?,
-        })
+    fn parse(value: &PathMetrics) -> Self {
+        Self {
+            probe_sent: value.probe_sent,
+            probe_received: value.probe_received,
+            rx_frames: value.rx_verified_frames,
+            rx_bytes: value.rx_verified_bytes,
+            rtt_us: value.rtt_us.map(u64::from),
+            loss_ppm: value.loss_ppm.map(u64::from),
+            via_relay: value.via_relay,
+            transports: std::array::from_fn(|index| {
+                let transport = &value.transports[index];
+                Counters {
+                    tx_frames: transport.tx_frames,
+                    tx_bytes: transport.tx_bytes,
+                    rx_frames: transport.rx_frames,
+                    rx_bytes: transport.rx_bytes,
+                }
+            }),
+        }
     }
 
     /// 任一分方向的帧或字节非零就算有流量；只认已记录的累计值。
@@ -263,63 +258,40 @@ impl Metrics {
 }
 
 /// 控制响应中的数值按位置编码，顺序不一致时不能套用本机标签。
-fn check_transport_order(value: &Value, key: &str, code: &'static str) -> Result<()> {
-    if !array(value, key, code)?
-        .iter()
-        .map(Value::as_str)
-        .eq(TRANSPORTS.map(Some))
-    {
+fn check_transport_order<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    code: &'static str,
+) -> Result<()> {
+    if !values.into_iter().eq(TRANSPORTS) {
         return Err(invalid(code));
     }
     Ok(())
 }
 
-fn transports_of(
-    values: &[Value],
-    tx_frames: &str,
-    rx_frames: &str,
-    code: &'static str,
-) -> Result<[Counters; 4]> {
-    if values.len() != TRANSPORTS.len() {
-        return Err(invalid(code));
-    }
-    let mut counters = [Counters::ZERO; 4];
-    for (slot, value) in counters.iter_mut().zip(values) {
-        *slot = Counters {
-            tx_frames: number(value, tx_frames, code)?,
-            tx_bytes: number(value, "tx_bytes", code)?,
-            rx_frames: number(value, rx_frames, code)?,
-            rx_bytes: number(value, "rx_bytes", code)?,
-        };
-    }
-    Ok(counters)
-}
-
-/// `diagnostics.neighbors[]` 的一项：只对真邻居存在。
-struct Neighbor<'a> {
-    configured: Vec<&'a str>,
-    live: Vec<&'a str>,
-    hop_epoch: bool,
-    validated_tuples: u64,
-    probes: &'a [Value],
-    pmtu: &'a [Value],
-}
-
 /// 一个远端成员。`active_paths` 为 `None` 表示它只出现在 `scheduler.paths` 里，
 /// 不是 `diagnostics.reachable` 成员，因此没有成员级计数可写。
-struct PeerView<'a> {
-    node: &'a str,
-    name: Option<&'a str>,
+struct PeerView {
+    node: String,
+    name: Option<String>,
     active_paths: Option<u64>,
+}
+
+struct Neighbor<'a> {
+    configured: Vec<String>,
+    live: Vec<String>,
+    hop_epoch: bool,
+    validated_tuples: u64,
+    probes: &'a [NeighborProbeStatus],
+    pmtu: &'a [NeighborPmtuStatus],
 }
 
 /// `status` 响应的只读整理结果，`show` 与 `stats` 共用同一份字段解读。
 struct StatusView<'a> {
     members: u64,
     platform: PlatformStatus,
-    bridge: &'a Value,
-    mesh: &'a Value,
-    multicast: Option<&'a Value>,
+    bridge: BridgeStatus,
+    mesh: &'a MeshStatus,
+    multicast: Option<&'a MulticastStatus>,
     native: bool,
     native_closed: bool,
     /// 只读取节点报告的传输策略，不从原生传输能力推断。
@@ -327,121 +299,121 @@ struct StatusView<'a> {
     mode: Option<&'a str>,
     paths_total: u64,
     flows_total: u64,
-    paths: Vec<InstalledPath<'a>>,
-    metrics: BTreeMap<&'a str, Metrics>,
-    neighbors: BTreeMap<&'a str, Neighbor<'a>>,
-    names: BTreeMap<&'a str, Option<&'a str>>,
-    governance_dns: Option<&'a Value>,
-    governance_names: BTreeMap<&'a str, &'a str>,
-    peers: Vec<PeerView<'a>>,
+    paths: Vec<InstalledPath>,
+    metrics: BTreeMap<String, Metrics>,
+    neighbors: BTreeMap<String, Neighbor<'a>>,
+    names: BTreeMap<String, Option<String>>,
+    governance_dns: Option<&'a GovernanceDnsStatus>,
+    governance_names: BTreeMap<String, String>,
+    peers: Vec<PeerView>,
+    connectivity: Option<&'a ConnectivitySummary>,
+    peering: Option<&'a PeeringStatus>,
 }
 
 impl<'a> StatusView<'a> {
-    fn parse(status: &'a Value, code: &'static str) -> Result<Self> {
-        let platform = PlatformStatus::deserialize(status).map_err(|_| invalid(code))?;
-        // 这两块原样交给 `stats`，只校验它们是对象。
-        let bridge = object(status, "bridge", code)?;
-        let mesh = object(status, "mesh", code)?;
-        let capability = object(status, "capability", code)?;
-        let scheduler = object(status, "scheduler", code)?;
-        let paths = array(scheduler, "paths", code)?
+    fn parse(status: &'a MemberStatus, code: &'static str) -> Result<Self> {
+        let platform = PlatformStatus {
+            kernel_endpoint: status.kernel_endpoint.clone(),
+            kernel_relay: status.kernel_relay.clone(),
+            kernel_dataplane: status.kernel_dataplane.clone(),
+            kernel_route_version: None,
+            business_materialized: None,
+        };
+        check_transport_order(
+            status
+                .path_metrics_transport_order
+                .iter()
+                .map(String::as_str),
+            code,
+        )?;
+        let paths = status
+            .scheduler
+            .paths
             .iter()
             .map(|path| InstalledPath::parse(path, code))
             .collect::<Result<Vec<_>>>()?;
-        check_transport_order(status, "path_metrics_transport_order", code)?;
-        let metrics = array(status, "path_metrics", code)?
+        let metrics = status
+            .path_metrics
             .iter()
-            .map(|entry| {
-                Ok((
-                    text(entry, "path", code)?,
-                    Metrics::parse(object(entry, "metrics", code)?, code)?,
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let diagnostics = object(status, "diagnostics", code)?;
-        let neighbors = array(diagnostics, "neighbors", code)?
+            .map(|record| (hex_bytes(&record.path), Metrics::parse(&record.metrics)))
+            .collect::<BTreeMap<_, _>>();
+        let neighbors = status
+            .diagnostics
+            .neighbors
             .iter()
             .map(|neighbor| {
-                Ok((
-                    text(neighbor, "peer", code)?,
+                (
+                    hex_bytes(&neighbor.peer),
                     Neighbor {
-                        configured: strings(neighbor, "configured"),
-                        live: strings(neighbor, "live_endpoints"),
-                        hop_epoch: flag(neighbor, "hop_epoch_installed", code)?,
-                        validated_tuples: number(neighbor, "live_validated_tuples", code)?,
-                        probes: neighbor
-                            .get("probes")
-                            .and_then(Value::as_array)
-                            .map(Vec::as_slice)
-                            .unwrap_or_default(),
-                        pmtu: neighbor
-                            .get("pmtu")
-                            .and_then(Value::as_array)
-                            .map(Vec::as_slice)
-                            .unwrap_or_default(),
+                        configured: neighbor
+                            .configured
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                        live: neighbor
+                            .live_endpoints
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                        hop_epoch: neighbor.hop_epoch_installed,
+                        validated_tuples: neighbor.live_validated_tuples as u64,
+                        probes: &neighbor.probes,
+                        pmtu: &neighbor.pmtu,
                     },
-                ))
+                )
             })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+            .collect::<BTreeMap<_, _>>();
         let mut names = BTreeMap::new();
-        if let Some(entries) = status.get("peers").and_then(Value::as_array) {
-            for entry in entries {
-                if let Some(node) = entry["node"].as_str() {
-                    names.entry(node).or_insert_with(|| entry["name"].as_str());
-                }
-            }
+        for peer in &status.peers {
+            names
+                .entry(hex_bytes(&peer.node))
+                .or_insert_with(|| peer.name.clone());
         }
-        let governance_dns = status
-            .get("governance_dns")
-            .filter(|value| value.is_object());
+        let governance_dns = status.governance_dns.as_ref();
         let governance_names = governance_dns
-            .and_then(|dns| dns.get("members"))
-            .and_then(Value::as_array)
             .into_iter()
-            .flatten()
-            .filter_map(|entry| Some((entry["node"].as_str()?, entry["name"].as_str()?)))
-            .filter(|(_, name)| !name.is_empty())
+            .flat_map(|dns| &dns.members)
+            .filter(|member| !member.name.is_empty())
+            .map(|member| (hex_bytes(&member.node), member.name.clone()))
             .collect();
         let mut peers = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         // 先保留可达成员的报告顺序，再补上只出现在路径明细中的对端。
-        for reachable in array(diagnostics, "reachable", code)? {
-            let node = text(reachable, "peer", code)?;
-            seen.insert(node);
+        for reachable in &status.diagnostics.reachable {
+            let node = hex_bytes(&reachable.peer);
+            seen.insert(node.clone());
             peers.push(PeerView {
+                name: names.get(&node).cloned().flatten(),
                 node,
-                name: names.get(node).copied().flatten(),
-                active_paths: Some(number(reachable, "active_paths", code)?),
+                active_paths: Some(reachable.active_paths as u64),
             });
         }
         for path in &paths {
-            if seen.insert(path.peer) {
+            if seen.insert(path.peer.clone()) {
                 peers.push(PeerView {
-                    node: path.peer,
-                    name: names.get(path.peer).copied().flatten(),
+                    node: path.peer.clone(),
+                    name: names.get(&path.peer).cloned().flatten(),
                     active_paths: None,
                 });
             }
         }
+        let policy = match status.policy.as_str() {
+            "direct" => "direct",
+            "file" => "file",
+            _ => "unknown",
+        };
         Ok(Self {
-            members: number(status, "members", code)?,
+            members: status.members as u64,
             platform,
-            bridge,
-            mesh,
-            multicast: status.get("multicast").filter(|value| value.is_object()),
-            native: flag(capability, "native", code)?,
-            native_closed: flag(capability, "closed", code)?,
-            // 缺字段的旧 daemon 只报告它确实提供了什么：没有 `policy` 就说 `unknown`，
-            // 不从 `native` 推断。
-            policy: match status.get("policy").and_then(Value::as_str) {
-                Some("direct") => "direct",
-                Some("file") => "file",
-                _ => "unknown",
-            },
-            // 没有控制器配置时 status 给 null，这里只说没有模式，不猜一个默认值。
-            mode: scheduler.get("mode").and_then(Value::as_str),
-            paths_total: number(scheduler, "paths_total", code)?,
-            flows_total: number(scheduler, "flows_total", code)?,
+            bridge: status.bridge.clone().unwrap_or_default(),
+            mesh: &status.mesh,
+            multicast: status.multicast.as_ref(),
+            native: status.capability.native,
+            native_closed: status.capability.closed,
+            policy,
+            mode: status.scheduler.mode.as_deref(),
+            paths_total: status.scheduler.paths_total as u64,
+            flows_total: status.scheduler.flows_total as u64,
             paths,
             metrics,
             neighbors,
@@ -449,6 +421,8 @@ impl<'a> StatusView<'a> {
             governance_dns,
             governance_names,
             peers,
+            connectivity: status.connectivity.as_ref(),
+            peering: status.peering.as_ref(),
         })
     }
 
@@ -473,7 +447,7 @@ impl<'a> StatusView<'a> {
     fn observed(&self, peer: &str) -> &'static str {
         let mut observed = "none";
         for path in self.paths.iter().filter(|path| path.peer == peer) {
-            if let Some(metrics) = self.metrics.get(path.path)
+            if let Some(metrics) = self.metrics.get(&path.path)
                 && !metrics.silent()
             {
                 match metrics.observed() {
@@ -498,53 +472,41 @@ struct StatisticsView {
 }
 
 impl StatisticsView {
-    fn parse(statistics: &Value, code: &'static str) -> Result<Self> {
-        let snapshot = object(statistics, "snapshot", code)?;
-        check_transport_order(statistics, "transport_order", "STATS_SCHEMA_MISMATCH")?;
+    fn parse(statistics: &MemberStatistics, _code: &'static str) -> Result<Self> {
+        check_transport_order(
+            statistics.transport_order.iter().map(String::as_str),
+            "STATS_SCHEMA_MISMATCH",
+        )?;
+        let snapshot = &statistics.snapshot;
         Ok(Self {
-            event_time: number(snapshot, "event_time", code)?,
-            monotonic_ms: number(snapshot, "monotonic_ms", code)?,
-            counters: paired(
-                array(snapshot, "counters", code)?,
-                array(statistics, "counter_names", code)?,
-            )?,
-            gauges: paired(
-                array(snapshot, "gauges", code)?,
-                array(statistics, "gauge_names", code)?,
-            )?,
-            drops: paired(
-                array(snapshot, "drops", code)?,
-                array(statistics, "drop_reasons", code)?,
-            )?,
-            transports: transports_of(
-                array(snapshot, "transports", code)?,
-                "tx_packets",
-                "rx_packets",
-                code,
-            )?,
+            event_time: snapshot.event_time,
+            monotonic_ms: snapshot.monotonic_ms,
+            counters: paired(&snapshot.counters, &statistics.counter_names)?,
+            gauges: paired(&snapshot.gauges, &statistics.gauge_names)?,
+            drops: paired(&snapshot.drops, &statistics.drop_reasons)?,
+            transports: std::array::from_fn(|index| {
+                let transport = &snapshot.transports[index];
+                Counters {
+                    tx_frames: transport.tx_packets,
+                    tx_bytes: transport.tx_bytes,
+                    rx_frames: transport.rx_packets,
+                    rx_bytes: transport.rx_bytes,
+                }
+            }),
         })
     }
 }
 
 /// 名称与数值一一对应；长度不相等是协议不一致，不截断也不补零。
-fn paired(values: &[Value], names: &[Value]) -> Result<Vec<(String, u64)>> {
+fn paired(values: &[u64], names: &[String]) -> Result<Vec<(String, u64)>> {
     if values.len() != names.len() {
         return Err(invalid("STATS_SCHEMA_MISMATCH"));
     }
-    values
+    Ok(values
         .iter()
         .zip(names)
-        .map(|(value, name)| {
-            let name = name
-                .as_str()
-                .ok_or_else(|| invalid("STATS_SCHEMA_MISMATCH"))?;
-            let value = value
-                .as_u64()
-                .ok_or_else(|| invalid("STATS_SCHEMA_MISMATCH"))?;
-            // 名称按给定拼写转小写，值按同下标取，不重排。
-            Ok((name.to_ascii_lowercase(), value))
-        })
-        .collect()
+        .map(|(value, name)| (name.to_ascii_lowercase(), *value))
+        .collect())
 }
 
 /// 计数快照的可得性；不可得时 status 部分照常输出，原因跟着一起交付。
@@ -562,16 +524,28 @@ impl Snapshot<'_> {
     }
 }
 
+#[derive(Serialize)]
+struct StatusDocument<'a> {
+    event: &'static str,
+    #[serde(flatten)]
+    status: &'a MemberStatus,
+}
+
 /// JSON 交付本地 status 响应。相对时间只供文本展示，不额外写入机器输出。
 pub(crate) fn show(
     socket: &Path,
     json: bool,
     out: &mut impl Write,
 ) -> std::result::Result<(), Failure> {
-    let status = query(socket, "status")?;
+    let status = status(socket)?;
     let view = StatusView::parse(&status, "SHOW_BAD_STATUS")?;
     if json {
-        writeln!(out, "{status}").map_err(Error::from)?;
+        let line = serde_json::to_string(&StatusDocument {
+            event: "status",
+            status: &status,
+        })
+        .map_err(|_| Failure::from(invalid("SHOW_BAD_STATUS")))?;
+        writeln!(out, "{line}").map_err(Error::from)?;
     } else {
         // 相对过期时间只能用 daemon 自己的单调时钟；有路径时才多查一次。
         let monotonic = if view.paths.is_empty() {
@@ -579,7 +553,7 @@ pub(crate) fn show(
         } else {
             statistics_monotonic(socket)
         };
-        display::show(socket, monotonic, &status, &view, out)?;
+        display::show(socket, monotonic, &view, out)?;
     }
     Ok(())
 }
@@ -591,9 +565,9 @@ pub(crate) fn stats(
     out: &mut impl Write,
 ) -> std::result::Result<(), Failure> {
     const BAD: &str = "STATS_BAD_STATUS";
-    let status = query(socket, "status")?;
+    let status = status(socket)?;
     let view = StatusView::parse(&status, BAD)?;
-    match query(socket, "statistics") {
+    match statistics(socket) {
         Ok(statistics) => {
             let statistics = StatisticsView::parse(&statistics, BAD)?;
             emit(&view, socket, &Snapshot::Ready(&statistics), json, out, BAD)?;

@@ -95,6 +95,8 @@ pub mod management;
 pub mod management_rpc;
 #[cfg(any(target_os = "linux", windows))]
 pub mod member_control;
+#[cfg(any(target_os = "linux", windows))]
+pub mod member_status;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub use management_rpc::valid_request_key;
 pub mod metrics;

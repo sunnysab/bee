@@ -7,7 +7,6 @@ use bee_platform::{
     AddressPlan, Applied,
     tun::{MTU, Tunnel, TunnelIdentity, host_prefix},
 };
-use serde_json::{Value, json};
 use std::{collections::BTreeMap, future::pending, io, net::IpAddr};
 
 const BATCH: usize = 32;
@@ -104,12 +103,19 @@ impl Host {
             waiting_bytes: 0,
         })
     }
-
-    pub fn status(&self) -> Value {
-        json!({"name":self.device.name(),"index":self.device.index(),"mtu":MTU,
-            "ring_full_drops":self.ring_full,
-            "waiting_packets":self.waiting.len(),"waiting_bytes":self.waiting_bytes,
-            "applied":self.applied.map(|a| json!({"version":a.version,"generation":a.generation}))})
+    pub fn status(&self) -> crate::status::WindowsTunStatus {
+        crate::status::WindowsTunStatus {
+            name: self.device.name().to_owned(),
+            index: self.device.index(),
+            mtu: MTU,
+            ring_full_drops: self.ring_full,
+            waiting_packets: self.waiting.len(),
+            waiting_bytes: self.waiting_bytes,
+            applied: self.applied.map(|a| crate::status::WindowsTunApplied {
+                version: a.version,
+                generation: a.generation,
+            }),
+        }
     }
 
     pub async fn ready(&self) -> Result<()> {

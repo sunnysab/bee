@@ -1,8 +1,12 @@
 //! `show`/`stats` 的输出契约：只用假的本地控制服务，不需要 daemon、网络、root 或 TUN。
+#![recursion_limit = "512"]
 #![cfg(target_os = "linux")]
 
 mod common;
 
+use bee_node::telemetry::{
+    BOUNDS_US, CLAIM_STATES, Counter, DropReason, Gauge, HistogramKind, LookupSize, MappingFailure,
+};
 use common::{OwnedDir, bee_command, cli, set_mode};
 use serde_json::{Value, json};
 use std::{
@@ -74,49 +78,100 @@ fn metrics(tx_frames: u64, via_relay: bool, rtt_us: Option<u64>) -> Value {
 ///
 /// 形状与 daemon 的真实 `status` 回执一致：`policy` 是 daemon 自己报告的 `direct`／`file`，
 /// 与 `ready` 事件里同名字段同源。这里的假服务只是把那份回执照原样给出来。
+fn connectivity() -> Value {
+    json!({
+        "dht": {"enabled": false, "feature_available": false},
+        "mapping": null,
+        "mapping_samples": [],
+        "punch": [],
+        "punch_announcement_rejections": [],
+        "direct_probe_events": [],
+        "stun": []
+    })
+}
+
+fn topology() -> Value {
+    json!({
+        "autonomy": null,
+        "recent_node_gossip": [],
+        "local_node_gossip": {"sequence": null, "pending": [], "peers": []},
+        "nodes": [],
+        "links": [],
+        "routes": [],
+        "routing": null
+    })
+}
+
+/// 一份 `status` 响应：一个直连对端、一个经下一跳中继的对端。
 fn status(monotonic: u64, policy: &'static str) -> Value {
     let direct_peer = node(0xa1);
     let relay_peer = node(0xb2);
     let next_hop = node(0xc3);
     let direct_path = path_id(0x10);
     let relay_path = path_id(0x20);
+    let zero_resources = json!({
+        "handshakes": 0, "sessions": 0, "hop_epochs": 0, "paths": 0, "labels": 0,
+        "pending": 0, "reassembly_groups": 0, "reassembly_reserved_bytes": 0,
+        "retained_packet_bytes": 0, "path_metrics": 0
+    });
+    let empty_queue = || {
+        json!({
+            "pending": 0, "sent": 0, "total_wait_ms": 0, "max_wait_ms": 0,
+            "full": 0, "invalidated": 0, "send_failed": 0
+        })
+    };
     json!({
         "event": "status",
+        "alias": "bee",
+        "policy": policy,
+        "governance_dns": null,
+        "transport": null,
+        "kernel_dataplane": null,
+        "multicast": null,
         "members": 3,
+        "peers": [],
         "bridge": {
-            "reads": 4, "writes": 5, "dropped": 0, "sent": 6, "queued_packets": 0,
-            "queued_retained_bytes": 0, "queue_peak_bytes": 0, "paced": 0,
-            "address_conflicts": 0,
+            "reads": 4, "writes": 5, "no_tun": 0, "dropped": 0,
+            "membership_controls": 0, "membership_accepted": 0, "membership_rejected": 0,
+            "membership_transitions": 0, "membership_authorized": 0, "membership_denied": 0,
+            "membership_last_rejection": null, "membership_last_denial": null,
+            "sent": 6, "queued": 0, "queued_packets": 0, "queued_retained_bytes": 0,
+            "queue_peak_bytes": 0, "paced": 0, "path_wait": empty_queue(),
+            "path_wait_expired": 0, "aggregate_queue": empty_queue()
         },
         "mesh": {
             "sent_data": 7, "delivered": 8, "wire_sent_data": 9, "dropped": 0,
             "drop_reasons": {"MTU_TOO_SMALL": 2, "IO_ERROR": 11},
+            "reassembly_expired": 0, "reassembly_evicted": 0,
             "udp_sent_frames": 1, "tcp_sent_frames": 0,
             "tcp_sent_frames_semantics": "legacy_enqueued_frames",
             "tcp_received_frames": 0, "control_errors": 0,
-            "stun_requests": 0, "stun_replies": 0, "stun_rejected": 0,
+            "stun_requests": 0, "stun_replies": 0, "stun_rejected": 0
         },
         "capability": {"native": true, "closed": false},
-        // 运行期报告自己使用的传输策略：`direct` 没有 allowlist，`file` 来自策略文件。
-        "policy": policy,
         "scheduler": {
-            "mode": "mesh",
-            "paths_total": 2,
-            "flows_total": 1,
+            "mode": "mesh", "policy_generation": 1, "policy_state": "advisory",
+            "blocked_peers": [], "fallback_count": 0, "bind_stale": false,
+            "aggregate": null, "aggregate_queue": [],
+            "paths_total": 2, "path_report_limit": 64,
+            "flows_total": 1, "flow_report_limit": 128, "flows": [],
             "paths": [
                 {
-                    // 直连的下一跳就是本对端本身。
                     "path": direct_path, "peer": direct_peer, "epoch": path_id(0x30),
                     "next_hop": direct_peer, "kind": "Udp4", "label": 1, "generation": 1,
                     "socket": 0, "local": "127.0.0.1:40000",
                     "remote": "127.0.0.1:40001", "expires_at_ms": monotonic + 12_000,
+                    "dev": null, "rule_origin": null, "route_constraint": null,
+                    "family_constraint": "any", "outer_family": "ipv4", "fallback_reason": null
                 },
                 {
                     "path": relay_path, "peer": relay_peer, "epoch": path_id(0x31),
                     "next_hop": next_hop, "kind": "Udp4", "label": 2, "generation": 1,
                     "socket": 0, "local": "127.0.0.1:40000",
                     "remote": "127.0.0.1:40002", "expires_at_ms": monotonic + 30_000,
-                },
+                    "dev": null, "rule_origin": null, "route_constraint": null,
+                    "family_constraint": "any", "outer_family": "ipv4", "fallback_reason": null
+                }
             ],
         },
         "path_metrics_transport_order": ["udp4", "udp6", "tcp4", "tcp6"],
@@ -140,33 +195,46 @@ fn status(monotonic: u64, policy: &'static str) -> Value {
                     "peer": direct_peer,
                     "configured": ["127.0.0.1:40001"],
                     "live_endpoints": ["127.0.0.1:40001"],
+                    "probes": [],
+                    "pmtu": [],
                     "hop_epoch_installed": true,
                     "live_validated_tuples": 1,
                 },
             ],
-            "resources": {},
+            "resources": zero_resources,
         },
-        "connectivity": {},
-        "topology": {"nodes": [], "links": [], "routes": []},
+        "connectivity": connectivity(),
+        "topology": topology(),
     })
 }
 
-/// 一份 `statistics` 响应；`names` 与 `counters` 的长度由调用方决定，用来构造不一致。
-fn statistics(monotonic: u64, event_time: u64, names: &[&str], counters: usize) -> Value {
+fn counter_names() -> Vec<&'static str> {
+    Counter::ALL.iter().map(|counter| counter.name()).collect()
+}
+
+fn statistics(monotonic: u64, event_time: u64, names: &[&str]) -> Value {
+    let counters = (0..Counter::COUNT as u64).collect::<Vec<_>>();
+    let gauges = (0..Gauge::COUNT as u64).collect::<Vec<_>>();
+    let drops = (0..DropReason::COUNT as u64).collect::<Vec<_>>();
+    let mapping_failures = (0..MappingFailure::COUNT as u64).collect::<Vec<_>>();
+    let lookup_results = (0..LookupSize::COUNT as u64).collect::<Vec<_>>();
+    let buckets = (0..BOUNDS_US.len() + 1).map(|_| 0u64).collect::<Vec<_>>();
+    let histograms = (0..HistogramKind::COUNT)
+        .map(|_| json!({"buckets": buckets, "count": 0, "sum_us": 0}))
+        .collect::<Vec<_>>();
     json!({
-        "event": "statistics",
         "mode": "basic",
         "snapshot": {
             "enabled": true,
             "event_time": event_time,
             "monotonic_ms": monotonic,
-            "counters": (0..counters as u64).collect::<Vec<_>>(),
-            "gauges": [1, 2],
-            "drops": [0, 0, 3],
-            "mapping_failures": [0, 0, 0, 0, 0],
-            "lookup_results": [0, 0, 0, 0],
+            "counters": counters,
+            "gauges": gauges,
+            "drops": drops,
+            "mapping_failures": mapping_failures,
+            "lookup_results": lookup_results,
             "claims": [0, 0, 0, 0, 0, 0, 0, 0],
-            "histograms": [],
+            "histograms": histograms,
             "transports": [
                 {"tx_packets": 1, "tx_bytes": 100, "rx_packets": 1, "rx_bytes": 90},
                 {"tx_packets": 0, "tx_bytes": 0, "rx_packets": 0, "rx_bytes": 0},
@@ -175,29 +243,39 @@ fn statistics(monotonic: u64, event_time: u64, names: &[&str], counters: usize) 
             ],
         },
         "counter_names": names,
-        "gauge_names": ["neighbors", "routes"],
-        "drop_reasons": ["malformed", "unauthorized", "capacity"],
-        "mapping_failure_reasons": ["scope", "policy", "binding", "backend", "other"],
-        "lookup_size_buckets": ["empty", "1_8", "9_32", "33_64"],
-        "claim_states": ["empty", "pending", "ready", "revoked"],
-        "histogram_names": ["path_rtt_micros"],
-        "histogram_bounds_us": [1000],
+        "gauge_names": Gauge::ALL.iter().map(|gauge| gauge.name()).collect::<Vec<_>>(),
+        "drop_reasons": DropReason::ALL.iter().map(|reason| reason.name()).collect::<Vec<_>>(),
+        "mapping_failure_reasons": MappingFailure::ALL.iter().map(|reason| reason.name()).collect::<Vec<_>>(),
+        "lookup_size_buckets": LookupSize::ALL.iter().map(|bucket| bucket.name()).collect::<Vec<_>>(),
+        "claim_states": CLAIM_STATES,
+        "histogram_names": HistogramKind::ALL.iter().map(|kind| kind.name()).collect::<Vec<_>>(),
+        "histogram_bounds_us": BOUNDS_US,
         "transport_order": ["udp4", "udp6", "tcp4", "tcp6"],
+        "relay_punch_events": []
     })
 }
 
 const TRANSPORTS: [&str; 4] = ["udp4", "udp6", "tcp4", "tcp6"];
 
-const COUNTERS: [&str; 3] = [
-    "packets_sent_total",
-    "bytes_sent_total",
-    "packets_received_total",
-];
-
 fn line(value: &Value) -> String {
-    format!("{value}\n")
+    format!("{}\n", json!({"v": 1, "id": "bee-cli", "result": value}))
 }
 
+fn error_line(code: &str, reason: &str) -> String {
+    format!(
+        "{}\n",
+        json!({
+            "v": 1,
+            "id": "bee-cli",
+            "error": {
+                "code": code,
+                "reason": reason,
+                "message": reason,
+                "retryable": false,
+            },
+        })
+    )
+}
 /// 测试自有的本地控制 socket：按顺序回放给定的行，无需 daemon 或 TUN。
 struct FakeControl {
     _directory: OwnedDir,
@@ -288,9 +366,10 @@ fn single_json(output: &Output) -> Value {
 #[test]
 fn stats_json_is_one_stable_document() {
     let control = FakeControl::new();
+    let names = counter_names();
     let server = control.serve(vec![
         line(&status(5_000, "direct")),
-        line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
+        line(&statistics(5_000, 1_700_000_000, &names)),
     ]);
     let document = single_json(&stats(control.socket(), true));
     assert_eq!(document["schema"], "bee.stats.v1");
@@ -314,8 +393,8 @@ fn stats_json_is_one_stable_document() {
     assert_eq!(document["monotonic_ms"].as_u64(), Some(5_000));
     // 计数与名称一一对应，长度等于假服务给出的名称数。
     let counters = document["counters"].as_array().expect("counters array");
-    assert_eq!(counters.len(), COUNTERS.len());
-    for (index, (counter, name)) in counters.iter().zip(COUNTERS).enumerate() {
+    assert_eq!(counters.len(), names.len());
+    for (index, (counter, name)) in counters.iter().zip(names).enumerate() {
         // 名称来自 counter_names，值来自同下标的 counters 槽。
         assert_eq!(counter["name"], name);
         assert_eq!(counter["value"].as_u64(), Some(index as u64));
@@ -384,7 +463,7 @@ fn show_and_stats_name_the_policy_file_the_daemon_reports() {
     let control = FakeControl::new();
     let server = control.serve(vec![
         line(&status(5_000, "file")),
-        line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
+        line(&statistics(5_000, 1_700_000_000, &counter_names())),
     ]);
     let shown = show(control.socket());
     assert_eq!(shown.status.code(), Some(0), "{shown:?}");
@@ -400,7 +479,7 @@ fn show_and_stats_name_the_policy_file_the_daemon_reports() {
 
     let server = control.serve(vec![
         line(&status(5_000, "file")),
-        line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
+        line(&statistics(5_000, 1_700_000_000, &counter_names())),
     ]);
     let document = single_json(&stats(control.socket(), true));
     assert_eq!(document["native"]["policy"], "file");
@@ -418,24 +497,50 @@ fn show_summarizes_observations_without_inventing_routes() {
     current["peers"] = json!([{ "node": node(0xc3), "name": "relay\nname" }]);
     current["path_metrics"].as_array_mut().unwrap().remove(1);
     current["diagnostics"]["neighbors"][0]["probes"] = json!([
-        {"address":"127.0.0.1:40001","socket":0,"transport":"udp","metrics":{"rtt_us":2200}},
-        {"address":"127.0.0.1:40001","socket":1,"transport":"udp","metrics":{"rtt_us":9999}}
+        {"address":"127.0.0.1:40001","socket":0,"transport":"udp",
+         "metrics":{"probe_sent":2,"probe_received":2,"rtt_us":2200,"loss_ppm":0}},
+        {"address":"127.0.0.1:40001","socket":1,"transport":"udp",
+         "metrics":{"probe_sent":2,"probe_received":2,"rtt_us":9999,"loss_ppm":0}}
     ]);
     current["diagnostics"]["reachable"]
         .as_array_mut()
         .unwrap()
         .push(json!({"peer":node(0xd4),"active_paths":1}));
     current["connectivity"] = json!({
-        "dht": {"enabled":true,"hints_count":0,"last_error":"DISCOVERY_LOOKUP_EMPTY",
-                "announce_enabled":true,"last_announce_error":"DHT_PUT_FAILED"},
-        "mapping": {"local":"192.168.2.5:47818","external":"198.51.100.1:47818"},
-        "stun": [{"socket":0,"external":"198.51.100.1:47818"},
-                 {"socket":0,"external":"198.51.100.1:47818"},
-                 {"socket":1,"external":"198.51.100.1:47819"}],
-        "punch": [{"state":"direct","candidates":[{"proved":false}]},
-                  {"state":"authenticating","candidates":[{"proved":true}]}],
+        "dht": {
+            "enabled": true, "read_only": false, "cleanup_pending": false, "local": null,
+            "announce_enabled": true, "sequence": null, "generation": null,
+            "hints_count": 0, "last_error": "DISCOVERY_LOOKUP_EMPTY",
+            "last_announce_error": "DHT_PUT_FAILED"
+        },
+        "mapping": {
+            "socket": 0, "local": "192.168.2.5:47818",
+            "external": "198.51.100.1:47818", "generation": 1,
+            "observed_at": 0, "expires_at": 60_000, "public_reachability_proven": false
+        },
+        "mapping_samples": [],
+        "stun": [
+            {"socket":0,"generation":1,"local":"127.0.0.1:40000","server":"192.0.2.1:3478",
+             "external":"198.51.100.1:47818","observed_at":0,"expires_at":60_000},
+            {"socket":0,"generation":1,"local":"127.0.0.1:40000","server":"192.0.2.1:3478",
+             "external":"198.51.100.1:47818","observed_at":0,"expires_at":60_000},
+            {"socket":1,"generation":1,"local":"127.0.0.1:40000","server":"192.0.2.1:3478",
+             "external":"198.51.100.1:47819","observed_at":0,"expires_at":60_000}
+        ],
+        "punch": [
+            {"peer": vec![0u8;32], "generation":1, "transaction": vec![0u8;16],
+             "announcement": null,
+             "candidates":[{"address":"127.0.0.1:40000","socket":0,"generation":1,"proved":false}],
+             "state":"direct", "reason":"", "sent":0, "received":0, "deadline_ms":0},
+            {"peer": vec![0u8;32], "generation":1, "transaction": vec![0u8;16],
+             "announcement": null,
+             "candidates":[{"address":"127.0.0.1:40001","socket":0,"generation":1,"proved":true}],
+             "state":"authenticating", "reason":"", "sent":0, "received":0, "deadline_ms":0}
+        ],
+        "punch_announcement_rejections": [],
+        "direct_probe_events": []
     });
-    let server = control.serve(vec![line(&current), line(&statistics(1000, 0, &[], 0))]);
+    let server = control.serve(vec![line(&current), line(&statistics(1000, 0, &[]))]);
     let result = show(&control.socket);
     assert!(result.status.success());
     assert_eq!(server.join().unwrap().len(), 2);
@@ -505,7 +610,7 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
     }]});
     let server = control.serve(vec![
         line(&current),
-        line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
+        line(&statistics(5_000, 1_700_000_000, &counter_names())),
     ]);
     let output = show(control.socket());
     assert!(output.status.success(), "{output:?}");
@@ -529,10 +634,10 @@ fn show_prints_one_block_per_peer_without_secrets() {
     let control = FakeControl::new();
     let mut current = status(5_000, "direct");
     current["scheduler"]["paths"][0]["dev"] = json!("eth0");
-    current["kernel_endpoint"] =
-        json!({"enabled":true,"requested":"auto","active":true,"active_paths":2});
-    current["kernel_relay"] = json!({"enabled":false,"active":false});
-    current["kernel_dataplane"] = json!({"mode":"endpoint","active":false,"active_endpoints":0});
+    current["kernel_endpoint"] = json!({"enabled":true,"requested":"auto","active":true,"fallback_reason":null,"active_paths":2});
+    current["kernel_relay"] = json!({"enabled":false,"active":false,"requested":null,"fallback_reason":null,"active_paths":null});
+    current["kernel_dataplane"] =
+        json!({"mode":"endpoint","active":false,"active_endpoints":0,"counters":{}});
     current["path_metrics"][1]["metrics"]["rx_verified_frames"] = json!(0);
     current["path_metrics"][1]["metrics"]["rx_verified_bytes"] = json!(0);
     current["peers"] = json!([
@@ -547,7 +652,7 @@ fn show_prints_one_block_per_peer_without_secrets() {
     ]});
     let server = control.serve(vec![
         line(&current),
-        line(&statistics(5_000, 1_700_000_000, &COUNTERS, COUNTERS.len())),
+        line(&statistics(5_000, 1_700_000_000, &counter_names())),
     ]);
     let output = show(control.socket());
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -559,9 +664,11 @@ fn show_prints_one_block_per_peer_without_secrets() {
         "{text}"
     );
     assert!(
-        text.contains("  组网转发  发送数据=7 已交付=8 丢弃=0\n  MTU  帧空间不足=2\n"),
+        text.contains("  组网转发  发送数据=7 已交付=8 丢弃=0"),
         "{text}"
     );
+    assert!(text.contains("  分片重组  过期=0 淘汰=0"), "{text}");
+    assert!(text.contains("  MTU  帧空间不足=2"), "{text}");
     // 每个对端一个块：假服务只给了两个 reachable 成员。
     assert_eq!(text.matches("\n对端  ").count(), 2, "{text}");
     let direct_block = format!(
@@ -630,7 +737,7 @@ fn show_prints_one_block_per_peer_without_secrets() {
     for dev in [Value::Null, json!("")] {
         let mut current = status(5_000, "direct");
         current["scheduler"]["paths"][0]["dev"] = dev;
-        let server = control.serve(vec![line(&current), line(&statistics(5_000, 0, &[], 0))]);
+        let server = control.serve(vec![line(&current), line(&statistics(5_000, 0, &[]))]);
         let output = show(control.socket());
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
@@ -648,7 +755,7 @@ fn show_omits_mtu_when_counter_is_zero_or_missing() {
         let control = FakeControl::new();
         let mut current = status(5_000, "direct");
         current["mesh"]["drop_reasons"] = drop_reasons;
-        let server = control.serve(vec![line(&current), line(&statistics(5_000, 0, &[], 0))]);
+        let server = control.serve(vec![line(&current), line(&statistics(5_000, 0, &[]))]);
         let output = show(control.socket());
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
@@ -680,10 +787,10 @@ fn both_commands_report_a_missing_socket_as_a_local_failure() {
 #[test]
 fn a_rejected_command_exits_three_with_a_single_delivered_result() {
     let control = FakeControl::new();
-    let server = control.serve(vec![line(&json!({
-        "event": "command_error",
-        "reason": "MANAGEMENT_NOT_ENABLED",
-    }))]);
+    let server = control.serve(vec![error_line(
+        "MANAGEMENT_UNAVAILABLE",
+        "MANAGEMENT_NOT_ENABLED",
+    )]);
     let shown = show(control.socket());
     assert_eq!(shown.status.code(), Some(3), "{shown:?}");
     // 稳定错误与控制的拒绝 JSON 只能出现在一边。
@@ -700,10 +807,10 @@ fn a_rejected_command_exits_three_with_a_single_delivered_result() {
     );
     assert_eq!(server.join().unwrap().len(), 1);
 
-    let server = control.serve(vec![line(&json!({
-        "event": "command_error",
-        "reason": "MANAGEMENT_NOT_ENABLED",
-    }))]);
+    let server = control.serve(vec![error_line(
+        "MANAGEMENT_UNAVAILABLE",
+        "MANAGEMENT_NOT_ENABLED",
+    )]);
     let counted = stats(control.socket(), true);
     assert_eq!(counted.status.code(), Some(3), "{counted:?}");
     assert_ne!(
@@ -717,14 +824,10 @@ fn a_rejected_command_exits_three_with_a_single_delivered_result() {
 #[test]
 fn mismatched_counter_names_fail_instead_of_truncating() {
     let control = FakeControl::new();
+    let names = counter_names();
     let server = control.serve(vec![
         line(&status(5_000, "direct")),
-        line(&statistics(
-            5_100,
-            1_700_000_000,
-            &COUNTERS[..2],
-            COUNTERS.len(),
-        )),
+        line(&statistics(5_100, 1_700_000_000, &names[..2])),
     ]);
     let output = stats(control.socket(), true);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -740,10 +843,7 @@ fn statistics_unavailable_still_delivers_the_status_part() {
     let control = FakeControl::new();
     let server = control.serve(vec![
         line(&status(5_000, "direct")),
-        line(&json!({
-            "event": "command_error",
-            "reason": "MANAGEMENT_NOT_ENABLED",
-        })),
+        error_line("MANAGEMENT_UNAVAILABLE", "MANAGEMENT_NOT_ENABLED"),
     ]);
     let output = stats(control.socket(), true);
     // 退出码 5：stdout 仍是完整可解析的 `bee.stats.v1`，只是 `statistics` 部分不可得。
@@ -767,10 +867,10 @@ fn statistics_unavailable_still_delivers_the_status_part() {
 #[test]
 fn stats_options_are_order_independent() {
     let control = FakeControl::new();
-    let server = control.serve(vec![line(&json!({
-        "event": "command_error",
-        "reason": "MANAGEMENT_NOT_ENABLED",
-    }))]);
+    let server = control.serve(vec![error_line(
+        "MANAGEMENT_UNAVAILABLE",
+        "MANAGEMENT_NOT_ENABLED",
+    )]);
     let output = bee_command()
         .args(["member", "stats", "--socket"])
         .arg(control.socket())

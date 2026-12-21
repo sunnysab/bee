@@ -1,6 +1,6 @@
 //! bee.stats.v1 的机器输出。字段顺序和枚举值独立于终端语言。
 use super::{Counters, InstalledPath, PeerView, SCHEMA, Snapshot, StatusView};
-use serde_json::Value;
+use bee::member_status::{BridgeStatus, MeshStatus, MulticastStatus, NeighborProbeStatus};
 
 pub(super) fn encode(view: &StatusView, snapshot: &Snapshot<'_>) -> serde_json::Result<String> {
     serde_json::to_string(&document(view, snapshot))
@@ -129,7 +129,7 @@ struct MemberStats<'a> {
     validated_tuples: Option<u64>,
     /// 每项是邻居端点的探测统计，不代表端到端路径质量。
     #[serde(skip_serializing_if = "Option::is_none")]
-    neighbor_probes: Option<&'a [Value]>,
+    neighbor_probes: Option<&'a [NeighborProbeStatus]>,
     route: &'static str,
     observed: &'static str,
 }
@@ -158,10 +158,10 @@ struct Document<'a> {
     units: Units,
     members: u64,
     native: Native,
-    bridge: &'a Value,
-    mesh: &'a Value,
+    bridge: &'a BridgeStatus,
+    mesh: &'a MeshStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    multicast: Option<&'a Value>,
+    multicast: Option<&'a MulticastStatus>,
     scheduler: SchedulerStats<'a>,
     paths: Vec<PathStats<'a>>,
     members_detail: Vec<MemberStats<'a>>,
@@ -182,11 +182,11 @@ fn path_stats<'a>(
     path: &'a InstalledPath,
     monotonic: Option<u64>,
 ) -> PathStats<'a> {
-    let metrics = view.metrics_of(path.path);
+    let metrics = view.metrics_of(&path.path);
     PathStats {
-        path: path.path,
-        peer: path.peer,
-        next_hop: path.next_hop,
+        path: &path.path,
+        peer: &path.peer,
+        next_hop: &path.next_hop,
         direct: path.direct(),
         kind: &path.kind,
         expires_in_ms: monotonic.map(|now| expires_in(path.expires_at_ms, now)),
@@ -202,15 +202,15 @@ fn path_stats<'a>(
 /// 一个 reachable 成员的详情；只出现在 paths 里的对端没有成员计数，不在这里编造。
 fn member_stats<'a>(view: &'a StatusView, peer: &'a PeerView) -> Option<MemberStats<'a>> {
     let active_paths = peer.active_paths?;
-    let neighbor = view.neighbors.get(peer.node);
+    let neighbor = view.neighbors.get(&peer.node);
     Some(MemberStats {
-        node: peer.node,
+        node: peer.node.as_str(),
         active_paths,
         hop_epoch_installed: neighbor.map(|neighbor| neighbor.hop_epoch),
         validated_tuples: neighbor.map(|neighbor| neighbor.validated_tuples),
         neighbor_probes: neighbor.map(|neighbor| neighbor.probes),
-        route: view.route(peer.node),
-        observed: view.observed(peer.node),
+        route: view.route(&peer.node),
+        observed: view.observed(&peer.node),
     })
 }
 
@@ -232,7 +232,7 @@ fn document<'a>(view: &'a StatusView, snapshot: &'a Snapshot<'_>) -> Document<'a
             closed: view.native_closed,
             policy: view.policy,
         },
-        bridge: view.bridge,
+        bridge: &view.bridge,
         mesh: view.mesh,
         multicast: view.multicast,
         scheduler: SchedulerStats {

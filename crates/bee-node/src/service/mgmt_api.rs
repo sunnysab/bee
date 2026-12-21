@@ -3886,17 +3886,36 @@ fn neighbor_values(node: &Node, wall: u64, now: u64) -> Vec<Value> {
     }).collect()
 }
 fn topology_values(node: &Node, wall: u64, now: u64) -> Result<Vec<Value>> {
-    let mut view = runtime::topology_view(node, wall, now)?;
+    let crate::member_status::TopologyStatus::Enabled(view) =
+        runtime::topology_view(node, wall, now)?
+    else {
+        return Ok(Vec::new());
+    };
+    let view = *view;
     let mut result = Vec::new();
-    for (name, kind) in [("nodes", "node"), ("links", "link"), ("routes", "route")] {
-        if let Some(items) = view.get_mut(name).and_then(Value::as_array_mut) {
-            items.sort_unstable_by_key(Value::to_string);
-            result.extend(items.drain(..).map(|mut item| {
-                item["kind"] = json!(kind);
-                item
-            }));
-        }
-    }
+    let mut nodes = view
+        .nodes
+        .into_iter()
+        .map(|item| json!({"node": hex(&item.node), "relay": item.relay, "kind": "node"}))
+        .collect::<Vec<_>>();
+    nodes.sort_unstable_by_key(Value::to_string);
+    result.extend(nodes);
+    let mut links = view
+        .links
+        .into_iter()
+        .map(|item| {
+            json!({"a": hex(&item.a), "b": hex(&item.b), "transport": item.transport, "kind": "link"})
+        })
+        .collect::<Vec<_>>();
+    links.sort_unstable_by_key(Value::to_string);
+    result.extend(links);
+    let mut routes = view
+        .routes
+        .into_iter()
+        .map(|item| json!({"peer": hex(&item.peer), "next": hex(&item.next), "kind": "route"}))
+        .collect::<Vec<_>>();
+    routes.sort_unstable_by_key(Value::to_string);
+    result.extend(routes);
     Ok(result)
 }
 

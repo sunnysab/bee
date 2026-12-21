@@ -232,8 +232,22 @@ impl Source {
             broadcast: BroadcastBudget::new(),
         })
     }
-    pub fn status(&self, k: &SessionKey, now: u64) -> serde_json::Value {
-        let trees:Vec<_>=self.active.iter().flat_map(|p|p.roots.iter().enumerate().map(|(i,c)|serde_json::json!({"tree":i,"safe_bps":p.scheduler.safe_rate(i as u8),"children":c.iter().map(|l|node_name(&l.peer)).collect::<Vec<_>>(),"budget":p.budgets[i]}))).collect();
+    pub fn status(&self, k: &SessionKey, now: u64) -> MulticastSourceStatus {
+        let trees = self
+            .active
+            .iter()
+            .flat_map(|p| {
+                p.roots
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, c)| MulticastSourceTreeStatus {
+                        tree: i,
+                        safe_bps: p.scheduler.safe_rate(i as u8),
+                        children: c.iter().map(|l| l.peer).collect(),
+                        budget: p.budgets[i],
+                    })
+            })
+            .collect();
         let mutual = self
             .links
             .iter()
@@ -246,7 +260,18 @@ impl Source {
                         .is_some_and(|r| r.epoch == edge.epoch && r.expires > now)
             })
             .count();
-        serde_json::json!({"source":k.source,"group":k.group,"subscriptions":self.leases.iter_active(now).count(),"capacity_reports":self.capacity.len(),"mutual_links":mutual,"relays":self.capacity.values().filter(|c|c.relay>0).count(),"active":self.active.as_ref().map(|p|p.version),"pending":self.pending.as_ref().map(|p|p.version),"receivers":self.active.as_ref().map_or(0,|p|p.receivers.len()),"trees":trees})
+        MulticastSourceStatus {
+            source: k.source,
+            group: k.group,
+            subscriptions: self.leases.iter_active(now).count(),
+            capacity_reports: self.capacity.len(),
+            mutual_links: mutual,
+            relays: self.capacity.values().filter(|c| c.relay > 0).count(),
+            active: self.active.as_ref().map(|p| p.version),
+            pending: self.pending.as_ref().map(|p| p.version),
+            receivers: self.active.as_ref().map_or(0, |p| p.receivers.len()),
+            trees,
+        }
     }
     pub fn restart(&mut self, peer: NodeId, old: EpochId, next: Option<EpochId>) {
         if let Some(new) = next {

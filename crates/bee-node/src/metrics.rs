@@ -20,7 +20,7 @@ pub(crate) fn link_cost(rtt_us: Option<u32>, probed: bool) -> u32 {
 /// Per-transport totals. TCP `tx_bytes` counts bytes returned by `write`, while
 /// `tx_frames` only advances for a fully written frame. UDP counts a frame only
 /// after a successful `send_to`; enqueue is never treated as online send.
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransportMetrics {
     pub tx_frames: u64,
     pub tx_bytes: u64,
@@ -29,7 +29,7 @@ pub struct TransportMetrics {
 }
 
 /// 邻居端点的应用探测统计；丢包率表示整个探测周期未收到确认的比例。
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeMetrics {
     pub probe_sent: u64,
     pub probe_received: u64,
@@ -57,7 +57,7 @@ impl ProbeMetrics {
 }
 
 /// Metrics for one authenticated path and installer generation.
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PathMetrics {
     pub generation: u32,
     pub udp_sent_frames: u64,

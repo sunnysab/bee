@@ -2,11 +2,17 @@
 use crate::{
     Node, ReadyTransport, Resources,
     autonomy::PunchStatus,
-    management_rpc::{Hex, hex},
+    management_rpc::Hex,
+    member_status::{
+        AggregateFlowStatus, AggregateQueueStatus, AggregateStatus, BootstrapObservationStatus,
+        CapabilityStatus, DiagnosticsStatus, GovernanceDnsMember, GovernanceDnsStatus, MeshStatus,
+        NeighborPmtuStatus, NeighborProbeStatus, NeighborStatus, PathMetricsRecord,
+        ReachablePeerStatus, SchedulerFlowStatus, SchedulerPathStatus, SchedulerStatus,
+        UdpReceiveStatus, UdpSocketStatus,
+    },
 };
 use bee_core::{NetworkId, NodeId};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
@@ -823,7 +829,7 @@ pub(crate) fn governance_dns(
     peers: &[PeerStatus],
     wall: u64,
     now: u64,
-) -> Option<Value> {
+) -> Option<GovernanceDnsStatus> {
     let state = node.authorized_config().ok()?;
     let view = node.access_gate.management_view.as_ref()?;
     let wall = wall.max(view.wall_at(Some(now)));
@@ -835,10 +841,16 @@ pub(crate) fn governance_dns(
             state
                 .node_names()
                 .get(&peer.node)
-                .map(|name| json!({"node": hex(&peer.node), "name": name}))
+                .map(|name| GovernanceDnsMember {
+                    node: peer.node,
+                    name: name.to_string(),
+                })
         })
         .collect::<Vec<_>>();
-    Some(json!({"domain": state.dns_domain(), "members": members}))
+    Some(GovernanceDnsStatus {
+        domain: state.dns_domain().map(str::to_owned),
+        members,
+    })
 }
 
 pub(crate) fn peer_status(node: &Node) -> Vec<PeerStatus> {
@@ -854,7 +866,7 @@ pub(crate) fn peer_status(node: &Node) -> Vec<PeerStatus> {
         .collect()
 }
 
-pub(crate) fn capability_status(node: &Node) -> Value {
+pub(crate) fn capability_status(node: &Node) -> CapabilityStatus {
     let native = node.native_io.native.is_some();
     #[cfg(any(target_os = "linux", windows))]
     let closed = node
@@ -864,55 +876,69 @@ pub(crate) fn capability_status(node: &Node) -> Value {
         .is_some_and(|permit| permit.check().is_err());
     #[cfg(not(any(target_os = "linux", windows)))]
     let closed = false;
-    json!({"native": native, "closed": closed})
+    CapabilityStatus { native, closed }
 }
 
-pub(crate) fn mesh_status(node: &Node) -> Value {
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut mesh = json!({
-        "sent_data": node.stats.sent_data,
-        "delivered": node.stats.delivered,
-        "wire_sent_data": node.stats.wire_sent_data,
-        "dropped": node.stats.dropped,
-        "drop_reasons": node.stats.drop_reasons,
-        "reassembly_expired": node.reassembler.expired_groups(),
-        "reassembly_evicted": node.reassembler.evicted_groups(),
-        "udp_sent_frames": node.stats.udp_sent_frames,
-        "tcp_sent_frames": node.stats.tcp_sent_frames,
-        "tcp_sent_frames_semantics": "legacy_enqueued_frames",
-        "tcp_received_frames": node.stats.tcp_received_frames,
-        "control_errors": node.stats.control_errors,
-        "stun_requests": node.stats.stun_requests,
-        "stun_replies": node.stats.stun_replies,
-        "stun_rejected": node.stats.stun_rejected,
-    });
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsFd;
-        let sockets: Vec<_> = node
-            .transports
-            .sockets
-            .iter()
-            .enumerate()
-            .map(|(index, socket)| {
-                json!({
-                    "socket": index,
-                    "local": socket.local_addr().ok(),
-                    "cookie": bee_platform::udp::socket_cookie(socket.as_fd()).ok().map(|id| id.to_string()),
-                    "receive": bee_platform::udp::udp_receive(socket),
+pub(crate) fn mesh_status(node: &Node) -> MeshStatus {
+    let udp_sockets = {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsFd;
+            node.transports
+                .sockets
+                .iter()
+                .enumerate()
+                .map(|(index, socket)| UdpSocketStatus {
+                    socket: index,
+                    local: socket.local_addr().ok(),
+                    cookie: bee_platform::udp::socket_cookie(socket.as_fd())
+                        .ok()
+                        .map(|id| id.to_string()),
+                    receive: bee_platform::udp::udp_receive(socket).map(|receive| {
+                        UdpReceiveStatus {
+                            memory_bytes: receive.memory_bytes,
+                            buffer_bytes: receive.buffer_bytes,
+                            drops: receive.drops,
+                        }
+                    }),
                 })
-            })
-            .collect();
-        mesh["udp_sockets"] = json!(sockets);
+                .collect()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    };
+    MeshStatus {
+        sent_data: node.stats.sent_data,
+        delivered: node.stats.delivered,
+        wire_sent_data: node.stats.wire_sent_data,
+        dropped: node.stats.dropped,
+        drop_reasons: node
+            .stats
+            .drop_reasons
+            .iter()
+            .map(|(reason, count)| (reason.name().to_owned(), *count))
+            .collect(),
+        reassembly_expired: node.reassembler.expired_groups(),
+        reassembly_evicted: node.reassembler.evicted_groups(),
+        udp_sent_frames: node.stats.udp_sent_frames,
+        tcp_sent_frames: node.stats.tcp_sent_frames,
+        tcp_sent_frames_semantics: "legacy_enqueued_frames".to_owned(),
+        tcp_received_frames: node.stats.tcp_received_frames,
+        control_errors: node.stats.control_errors,
+        stun_requests: node.stats.stun_requests,
+        stun_replies: node.stats.stun_replies,
+        stun_rejected: node.stats.stun_rejected,
+        udp_sockets,
     }
-    mesh
 }
 
-pub(crate) fn path_metrics(node: &Node) -> Vec<Value> {
+pub(crate) fn path_metrics(node: &Node) -> Vec<PathMetricsRecord> {
     node.path_metrics()
         .into_iter()
         .take(64)
-        .map(|(path, metrics)| json!({"path": hex(&path), "metrics": metrics}))
+        .map(|(path, metrics)| PathMetricsRecord { path, metrics })
         .collect()
 }
 
@@ -920,14 +946,24 @@ pub(crate) fn diagnostics(
     node: &Node,
     now: u64,
     paths: &[ReadyTransport],
-) -> bee_core::Result<Value> {
+) -> bee_core::Result<DiagnosticsStatus> {
     let neighbors = node
         .transports
         .neighbors
         .iter()
         .map(|(peer, neighbor)| {
-            let configured = neighbor.configured.iter().map(SocketAddr::to_string);
-            let pmtu: Vec<Value> = {
+            let configured = neighbor.configured.iter().copied().collect::<Vec<_>>();
+            let probes = neighbor
+                .probes
+                .iter()
+                .map(|(endpoint, metrics)| NeighborProbeStatus {
+                    address: endpoint.address,
+                    socket: endpoint.socket,
+                    transport: if endpoint.tcp { "tcp" } else { "udp" }.to_owned(),
+                    metrics: metrics.clone(),
+                })
+                .collect::<Vec<_>>();
+            let pmtu = {
                 #[cfg(target_os = "linux")]
                 {
                     neighbor
@@ -948,46 +984,40 @@ pub(crate) fn diagnostics(
                                 .pmtud
                                 .get(&(*peer, endpoint))
                                 .filter(|state| state.key == key);
-                            let mut status = serde_json::to_value(node.udp_mtu_status(
-                                endpoint,
-                                node.pmtu_capability(key).is_some(),
-                                state,
-                                node.observed_udp_limit(*peer, endpoint, now),
-                                now,
-                            ))
-                            .ok()?;
-                            status["address"] = json!(address);
-                            Some(status)
+                            Some(NeighborPmtuStatus {
+                                base: node.udp_mtu_status(
+                                    endpoint,
+                                    node.pmtu_capability(key).is_some(),
+                                    state,
+                                    node.observed_udp_limit(*peer, endpoint, now),
+                                    now,
+                                ),
+                                address,
+                            })
                         })
-                        .collect()
+                        .collect::<Vec<_>>()
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
                     let _ = peer;
-                    Vec::new()
+                    Vec::<NeighborPmtuStatus>::new()
                 }
             };
-            json!({
-                "peer": hex(peer),
-                "configured": configured.collect::<Vec<_>>(),
-                "live_endpoints": neighbor.live_endpoints(now),
-                "probes": neighbor.probes.iter().map(|(endpoint, metrics)| json!({
-                    "address": endpoint.address,
-                    "socket": endpoint.socket,
-                    "transport": if endpoint.tcp { "tcp" } else { "udp" },
-                    "metrics": metrics,
-                })).collect::<Vec<_>>(),
-                "pmtu": pmtu,
-                "hop_epoch_installed": node.neighbor_epoch(*peer).is_some(),
-                "live_validated_tuples": neighbor
+            NeighborStatus {
+                peer: *peer,
+                configured,
+                live_endpoints: neighbor.live_endpoints(now).into_iter().collect(),
+                probes,
+                pmtu,
+                hop_epoch_installed: node.neighbor_epoch(*peer).is_some(),
+                live_validated_tuples: neighbor
                     .validated
                     .values()
                     .filter(|until| **until > now)
                     .count(),
-            })
+            }
         })
         .collect::<Vec<_>>();
-    let resources = node.resources();
     let mut counts = BTreeMap::new();
     for path in paths {
         *counts.entry(path.peer).or_insert(0usize) += 1;
@@ -997,29 +1027,31 @@ pub(crate) fn diagnostics(
         .members
         .keys()
         .filter(|peer| **peer != node.id())
-        .map(|peer| {
-            json!({
-                "peer": hex(peer),
-                "active_paths": counts.get(peer).copied().unwrap_or_default(),
-            })
+        .map(|peer| ReachablePeerStatus {
+            peer: *peer,
+            active_paths: counts.get(peer).copied().unwrap_or_default(),
         })
         .collect::<Vec<_>>();
-    Ok(json!({
-        "bind": node.addresses()?,
-        "bootstrap_observations": node.bootstrap_observations(now).into_iter().map(|fact| json!({
-            "bootstrap": hex(&fact.bootstrap),
-            "socket": fact.socket,
-            "local": fact.local_addr,
-            "server": fact.server,
-            "external": fact.external_addr,
-            "observed_at": fact.observed_at,
-            "expires_at": fact.expires_at,
-        })).collect::<Vec<_>>(),
-        "tcp_carriers": node.transports.tcp.len(),
-        "reachable": reachable,
-        "neighbors": neighbors,
-        "resources": resources.status(),
-    }))
+    Ok(DiagnosticsStatus {
+        bind: node.addresses()?,
+        bootstrap_observations: node
+            .bootstrap_observations(now)
+            .into_iter()
+            .map(|fact| BootstrapObservationStatus {
+                bootstrap: fact.bootstrap,
+                socket: fact.socket,
+                local: fact.local_addr,
+                server: fact.server,
+                external: fact.external_addr,
+                observed_at: fact.observed_at,
+                expires_at: fact.expires_at,
+            })
+            .collect(),
+        tcp_carriers: node.transports.tcp.len(),
+        reachable,
+        neighbors,
+        resources: node.resources().status(),
+    })
 }
 
 pub(crate) fn bound_device(
@@ -1046,38 +1078,89 @@ pub(crate) fn bound_device(
     }
 }
 
-pub(crate) fn scheduler_status(node: &Node, now: u64, paths: &[ReadyTransport]) -> Value {
+pub(crate) fn scheduler_status(node: &Node, now: u64, paths: &[ReadyTransport]) -> SchedulerStatus {
     let flows = node.mesh_flow_bindings();
     let (generation, state, blocked, fallback_count, bind_stale) = node.policy_status();
-    json!({
-        "mode":node.path_mode().map(|mode|mode.as_str()),
-        "policy_generation":generation,"policy_state":state,
-        "blocked_peers":blocked.iter().map(|peer|hex(peer)).collect::<Vec<_>>(),
-        "fallback_count":fallback_count,"bind_stale":bind_stale,
-        "aggregate":node.aggregate_config().map(|config|json!({
-            "flow":{"source":config.flow.source,"destination":config.flow.destination,
-                "source_port":config.flow.source_port,"destination_port":config.flow.destination_port,"protocol":config.flow.protocol},
-            "capacity_bps":config.capacity_bps,"latency_us":config.latency_us,
-            "latency_source":"application_probe_half_rtt_or_configured_one_way_model",
-        })),
-        "aggregate_queue":node.aggregate_queue(now).into_iter().map(|(path,wait)|json!({"path":hex(&path),"estimated_wait_us":wait})).collect::<Vec<_>>(),
-        "paths_total":paths.len(),"path_report_limit":64,
-        "flows_total":flows.len(),"flow_report_limit":128,
-        "paths":paths.iter().take(64).map(|view| {
-            let (origin, route, family, fallback) = node.path_policy_status(view, now);
-            json!({
-            "path":hex(&view.path),"peer":hex(&view.peer),"epoch":hex(&view.epoch),
-            "next_hop":hex(&view.next_hop),"kind":format!("{:?}",view.kind),
-            "label":view.label,"generation":view.generation,"socket":view.socket,
-            "local":view.local_addr,"remote":view.remote_addr,"expires_at_ms":view.expires_at,
-            "dev":bound_device(node.transports.sockets.get(view.socket).map(|socket| &**socket), view.kind, view.local_addr),
-            "rule_origin":origin,"route_constraint":route,"family_constraint":family,
-            "outer_family":if view.remote_addr.is_ipv6() { "ipv6" } else { "ipv4" },
-            "fallback_reason":fallback,
-        })}).collect::<Vec<_>>(),
-        "flows":flows.iter().take(128).map(|(flow,path)|json!({
-            "source":flow.source,"destination":flow.destination,"source_port":flow.source_port,
-            "destination_port":flow.destination_port,"protocol":flow.protocol,"path":hex(path),
-        })).collect::<Vec<_>>(),
-    })
+    SchedulerStatus {
+        mode: node.path_mode().map(|mode| mode.as_str().to_owned()),
+        policy_generation: generation,
+        policy_state: state.to_owned(),
+        blocked_peers: blocked.iter().map(|peer| Hex(*peer)).collect(),
+        fallback_count,
+        bind_stale,
+        aggregate: node.aggregate_config().map(|config| AggregateStatus {
+            flow: AggregateFlowStatus {
+                source: config.flow.source,
+                destination: config.flow.destination,
+                source_port: config.flow.source_port,
+                destination_port: config.flow.destination_port,
+                protocol: config.flow.protocol,
+            },
+            capacity_bps: config.capacity_bps,
+            latency_us: config.latency_us,
+            latency_source: "application_probe_half_rtt_or_configured_one_way_model".to_owned(),
+        }),
+        aggregate_queue: node
+            .aggregate_queue(now)
+            .into_iter()
+            .map(|(path, wait)| AggregateQueueStatus {
+                path: Hex(path),
+                estimated_wait_us: wait,
+            })
+            .collect(),
+        paths_total: paths.len(),
+        path_report_limit: 64,
+        flows_total: flows.len(),
+        flow_report_limit: 128,
+        paths: paths
+            .iter()
+            .take(64)
+            .map(|view| {
+                let (origin, route, family, fallback) = node.path_policy_status(view, now);
+                SchedulerPathStatus {
+                    path: view.path,
+                    peer: view.peer,
+                    epoch: view.epoch,
+                    next_hop: view.next_hop,
+                    kind: format!("{:?}", view.kind),
+                    label: view.label,
+                    generation: view.generation,
+                    socket: view.socket,
+                    local: view.local_addr,
+                    remote: view.remote_addr,
+                    expires_at_ms: view.expires_at,
+                    dev: bound_device(
+                        node.transports
+                            .sockets
+                            .get(view.socket)
+                            .map(|socket| &**socket),
+                        view.kind,
+                        view.local_addr,
+                    ),
+                    rule_origin: origin.map(str::to_owned),
+                    route_constraint: route.map(str::to_owned),
+                    family_constraint: family.to_owned(),
+                    outer_family: if view.remote_addr.is_ipv6() {
+                        "ipv6"
+                    } else {
+                        "ipv4"
+                    }
+                    .to_owned(),
+                    fallback_reason: fallback.map(str::to_owned),
+                }
+            })
+            .collect(),
+        flows: flows
+            .iter()
+            .take(128)
+            .map(|(flow, path)| SchedulerFlowStatus {
+                source: flow.source,
+                destination: flow.destination,
+                source_port: flow.source_port,
+                destination_port: flow.destination_port,
+                protocol: flow.protocol,
+                path: *path,
+            })
+            .collect(),
+    }
 }

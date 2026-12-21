@@ -21,12 +21,18 @@ use self::running::{
 use super::{bridge::Bridge, member_config, *};
 #[cfg(test)]
 use crate::Limits;
+use crate::management_rpc::{Hex, RoutingObservation};
+use crate::member_status::{
+    AutonomyResourcesStatus, BridgeStatus, EnabledTopologyStatus, LocalNodeGossipStatus,
+    MemberStatistics, MemberStatus, NodeGossipEventStatus, TopologyLinkStatus, TopologyNodeStatus,
+    TopologyRouteStatus, TopologyStatus,
+};
 use crate::status::{
     PeerGatewayCandidate, PeeringHandshakeState, PeeringMapping, PeeringStatus, PeeringTargetRoute,
-    capability_status, diagnostics, mesh_status, path_metrics, peer_status, scheduler_status,
+    mesh_status, path_metrics, scheduler_status,
 };
 #[cfg(test)]
-use crate::status::{PeerStatus, bound_device};
+use crate::status::{PeerStatus, bound_device, diagnostics, peer_status};
 use bee_core::NodeId;
 use gateway::GatewayResolver;
 use serde_json::{Value, json};
@@ -148,117 +154,102 @@ pub(super) async fn wait(
 /// Read-only connectivity facts for the local status command. Every value is read from state that
 /// already exists: no packet, Trust, Path, Hop epoch or metric is created by asking.
 /// Read-only view of the signed topology the controller plans from. Nothing is dialed or created.
-pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Value> {
+pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<TopologyStatus> {
     let Some(enrollment) = node.enrollment.as_ref() else {
-        return Ok(json!({"enabled": false}));
+        return Ok(TopologyStatus::Disabled { enabled: false });
     };
     let graph = enrollment
         .autonomy
         .topology
         .snapshot(&enrollment.members, wall, now);
-    let autonomy = node.autonomy_resources().map(|r| {
-        json!({
-            "dials": r.dials,
-            "hints": r.hints,
-            "candidate_peers": r.candidate_peers,
-            "node_slots": r.node_slots,
-            "link_slots": r.link_slots,
-            "bootstrap_seeds": r.bootstrap_seeds,
-            "accepted": r.accepted,
-            "sent": r.sent,
-        })
+    let autonomy = node.autonomy_resources().map(|r| AutonomyResourcesStatus {
+        dials: r.dials,
+        hints: r.hints,
+        candidate_peers: r.candidate_peers,
+        node_slots: r.node_slots,
+        link_slots: r.link_slots,
+        bootstrap_seeds: r.bootstrap_seeds,
+        accepted: r.accepted,
+        sent: r.sent,
     });
-    let node_event = |event: &crate::autonomy::NodeGossipEvent| {
-        json!({
-            "message_id": event.message_id.map(|id| hex(&id)),
-            "origin": hex(&event.origin),
-            "neighbor": hex(&event.neighbor),
-            "sequence": event.sequence,
-            "at_ms": event.at_ms,
-            "stage": event.stage,
-            "error": event.error,
-        })
+    let node_event = |event: &crate::autonomy::NodeGossipEvent| NodeGossipEventStatus {
+        message_id: event.message_id.map(Hex),
+        origin: event.origin,
+        neighbor: event.neighbor,
+        sequence: event.sequence,
+        at_ms: event.at_ms,
+        stage: event.stage.to_owned(),
+        error: event.error.map(str::to_owned),
     };
     let local_sequence = node.current_local_publication(now);
-    Ok(json!({
-        "autonomy": autonomy,
-        "recent_node_gossip": node.node_gossip_events().map(node_event).collect::<Vec<_>>(),
-        "local_node_gossip": {
-            "sequence": local_sequence,
-            "pending": local_sequence.into_iter().flat_map(|_| node.local_node_gossip_pending())
-                .map(|peer| hex(peer)).collect::<Vec<_>>(),
-            "peers": node.local_node_gossip_events(local_sequence).map(node_event).collect::<Vec<_>>(),
+    let pending = local_sequence
+        .into_iter()
+        .flat_map(|_| node.local_node_gossip_pending())
+        .map(|peer| Hex(*peer))
+        .collect();
+    Ok(TopologyStatus::Enabled(Box::new(EnabledTopologyStatus {
+        autonomy,
+        recent_node_gossip: node
+            .node_gossip_events()
+            .map(node_event)
+            .collect::<Vec<_>>(),
+        local_node_gossip: LocalNodeGossipStatus {
+            sequence: local_sequence,
+            pending,
+            peers: node
+                .local_node_gossip_events(local_sequence)
+                .map(node_event)
+                .collect::<Vec<_>>(),
         },
-        "nodes": graph.nodes.iter().map(|(id, view)| json!({
-            "node": hex(id),
-            "relay": view.relay,
-        })).collect::<Vec<_>>(),
-        "links": graph.links.iter().map(|link| json!({
-            "a": hex(&link.a),
-            "b": hex(&link.b),
-            // The signed adjacency's own transport; lowercase keeps the status view stable.
-            "transport": link.transport.name(),
-        })).collect::<Vec<_>>(),
-        "routes": node.path_runtime.routes.iter().map(|(peer, next)| json!({
-            "peer": hex(peer),
-            "next": hex(next),
-        })).collect::<Vec<_>>(),
-        "routing": routing_view(node),
-    }))
+        nodes: graph
+            .nodes
+            .iter()
+            .map(|(id, view)| TopologyNodeStatus {
+                node: *id,
+                relay: view.relay,
+            })
+            .collect(),
+        links: graph
+            .links
+            .iter()
+            .map(|link| TopologyLinkStatus {
+                a: link.a,
+                b: link.b,
+                transport: link.transport.name().to_owned(),
+            })
+            .collect(),
+        routes: node
+            .path_runtime
+            .routes
+            .iter()
+            .map(|(peer, next)| TopologyRouteStatus {
+                peer: *peer,
+                next: *next,
+            })
+            .collect(),
+        routing: routing_view(node),
+    })))
+}
+
+fn member_status(node: &mut Node, bridge: &Bridge, wall: u64, now: u64) -> Result<MemberStatus> {
+    let paths = node.mesh_path_views(now);
+    let connectivity = super::connectivity::status(node, now);
+    let peering = peering_status(node, wall, now, None);
+    let mut status = MemberStatus::capture(node, wall, now, &paths, peering)?;
+    status.bridge = Some(BridgeStatus::from(&bridge.stats));
+    status.egress = Some(node.egress_stats(now).into());
+    status.multicast = node.multicast_status(now);
+    status.kernel_relay = Some(node.kernel_status(bee_platform::dco::Mode::Relay, now));
+    status.kernel_endpoint = Some(node.kernel_status(bee_platform::dco::Mode::Endpoint, now));
+    status.kernel_dataplane = node.kernel_statistics();
+    status.connectivity = Some(connectivity);
+    status.topology = Some(topology_view(node, wall, now)?);
+    Ok(status)
 }
 
 /// 路由广告的只读观察：候选、选择、冲突、期限与物化状态；未启用时为 `null`。
-pub(super) fn routing_view(node: &Node) -> Value {
-    let Some(view) = node.routing_observation() else {
-        return Value::Null;
-    };
-    let advertisement = |ad: &bee_core::routing::RouteAdvertisement| {
-        json!({
-            "prefix": format!("{}/{}", ad.prefix.addr(), ad.prefix.prefix_len()),
-            "group": ad.group.as_str(),
-            "advertiser": hex(&ad.advertiser),
-            "mode": if ad.mode == bee_core::routing::AdvertiseMode::Exclusive {
-                "exclusive"
-            } else {
-                "failover"
-            },
-            "metric": ad.metric,
-            "masquerade": ad.masquerade,
-            "sequence": ad.sequence,
-        })
-    };
-    json!({
-        "version": view.version,
-        "materialized": view.materialized,
-        "now_ms": view.now_ms,
-        "exit_node": view.exit_node.map(|node| hex(&node)),
-        "exit_allow_lan": view.exit_allow_lan,
-        "blocked_prefixes": view.blocked_prefixes.iter()
-            .map(|prefix| format!("{}/{}", prefix.addr(), prefix.prefix_len()))
-            .collect::<Vec<_>>(),
-        "candidates": view.candidates.iter().map(advertisement).collect::<Vec<_>>(),
-        "routes": view.routes.iter().map(|route| {
-            let mut value = advertisement(&route.advertisement);
-            value["status"] = json!(match route.status {
-                bee_core::routing::RouteStatus::Active => "active",
-                bee_core::routing::RouteStatus::ConflictSuppressed => "conflict_suppressed",
-            });
-            value["standbys"] = json!(route.standbys.iter().map(|peer| hex(peer)).collect::<Vec<_>>());
-            value
-        }).collect::<Vec<_>>(),
-        "conflicts": view.conflicts.iter().map(|conflict| json!({
-            "prefix": format!("{}/{}", conflict.prefix.addr(), conflict.prefix.prefix_len()),
-            "groups": conflict.groups.iter().map(|group| group.as_str()).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
-        "expiries": view.expiries.iter().map(|(ad, expires)| json!({
-            "prefix": format!("{}/{}", ad.prefix.addr(), ad.prefix.prefix_len()),
-            "group": ad.group.as_str(),
-            "advertiser": hex(&ad.advertiser),
-            "expires": expires,
-        })).collect::<Vec<_>>(),
-        "withdrawn": view.withdrawn,
-        "refused": view.refused,
-    })
+pub(super) fn routing_view(node: &Node) -> Option<RoutingObservation> {
+    node.routing_observation().map(RoutingObservation::from)
 }
 
 #[cfg(feature = "connectivity-dht")]
@@ -1300,6 +1291,20 @@ async fn serve_config(
                     match local {
                         Err(response) => { let _ = reply.send(response); }
                         Ok(local) => match local.command {
+                            super::local_protocol::Command::Status => {
+                                let result = member_status(&mut node, &bridge, wall, now)
+                                    .and_then(|value| super::local_protocol::success(&local.id, value));
+                                let response = result.unwrap_or_else(|error| {
+                                    super::local_protocol::failure(json!(local.id.as_str()), &error)
+                                });
+                                let _ = reply.send(response);
+                            }
+                            super::local_protocol::Command::Statistics => {
+                                let value = MemberStatistics::capture(&mut node, wall, now, statistics_mode);
+                                let response = super::local_protocol::success(&local.id, value)
+                                    .unwrap_or_else(|error| super::local_protocol::failure(json!(local.id.as_str()), &error));
+                                let _ = reply.send(response);
+                            }
                             super::local_protocol::Command::Stop => {
                                 *stop_reply = Some(PendingStop::Local { reply, id: local.id });
                                 stop = true;
@@ -1354,46 +1359,17 @@ async fn serve_config(
                 let op=text(&v,"op")?;match op {
                     "status"=>{
                         keys(&v,&["op"])?;
-                        let paths = node.mesh_path_views(now);
-                        let peers = peer_status(&node);
-                        let governance_dns = crate::status::governance_dns(&node, &peers, wall, now);
-                        Ok(json!({
-                            "event":"status",
-                            "governance_dns":governance_dns,
-                            "alias":node.alias,
-                            // Same value the `ready` line reports, so `show`/`stats` can state how
-                            // this node is bound instead of guessing from a local configuration.
-                            "policy":node.policy_name(),
-                            "transport":node.transport_status.clone(),
-                            "kernel_relay":node.kernel_status(bee_platform::dco::Mode::Relay,now),
-                            "kernel_endpoint":node.kernel_status(bee_platform::dco::Mode::Endpoint,now),
-                            "kernel_dataplane":node.kernel_statistics(),
-                            "members":node.trust.members.len(),
-                            "peers":peers,
-                            "bridge":bridge.stats,
-                            "egress":node.egress_stats(now),
-                            "multicast":node.multicast_status(now),
-                            "mesh":mesh_status(&node),
-                            "capability":capability_status(&node),
-                            "scheduler":scheduler_status(&node,now,&paths),
-                            "peering":peering_status(&node,wall,now,None),
-                            "path_metrics":path_metrics(&node),
-                            "path_metrics_total":node.resources().path_metrics,
-                            "path_metrics_report_limit":64,
-                            "path_metrics_transport_order":bee_core::transport::TransportKind::NAMES,
-                            "path_quality_source":"host_confirmed_application_probe",
-                            "diagnostics":diagnostics(&node,now,&paths)?,
-                            "connectivity":super::connectivity::status(&mut node,now),
-                            "topology":topology_view(&node,wall,now)?,
-                        }))
+                        let mut status = serde_json::to_value(member_status(&mut node, &bridge, wall, now)?)
+                            .map_err(|_| Error::Rpc(RpcFailure::Internal))?;
+                        status["event"] = json!("status");
+                        Ok(status)
                     },
                     "statistics"=>{
                         keys(&v,&["op"])?;
-                        let relay_punch_events: Vec<_> = node.relay_punch_events().map(|event| {
-                            json!({"message_id":hex(&event.message_id),"at_ms":event.at_ms,"outcome":event.outcome})
-                        }).collect();
-                        let mut response = crate::telemetry::statistics_event(statistics_mode, node.statistics_snapshot(wall, now));
-                        response["relay_punch_events"] = json!(relay_punch_events);
+                        let value = MemberStatistics::capture(&mut node, wall, now, statistics_mode);
+                        let mut response = serde_json::to_value(value)
+                            .map_err(|_| Error::Rpc(RpcFailure::Internal))?;
+                        response["event"] = json!("statistics");
                         Ok(response)
                     },
                     "config_submit"=>{
@@ -1811,19 +1787,21 @@ mod tests {
     fn status_diagnostics_report_only_real_neighbors_and_emit_nothing() {
         let mut lab = crate::autonomy::tests::Lab::new(2);
         // Before any handshake nothing may be reported as a ready Neighbor, Hop epoch or Path.
-        assert_eq!(
-            diagnostics(&lab.nodes[0], 0, &lab.nodes[0].mesh_path_views(0)).unwrap()["neighbors"],
-            json!([])
+        assert!(
+            diagnostics(&lab.nodes[0], 0, &lab.nodes[0].mesh_path_views(0))
+                .unwrap()
+                .neighbors
+                .is_empty()
         );
         let view = diagnostics(&lab.nodes[1], 0, &lab.nodes[1].mesh_path_views(0)).unwrap();
         // A configured bootstrap is known, not yet authenticated or return-validated.
-        let seeded = view["neighbors"].as_array().unwrap();
+        let seeded = &view.neighbors;
         assert_eq!(seeded.len(), 1);
-        assert_eq!(seeded[0]["hop_epoch_installed"], json!(false));
-        assert_eq!(seeded[0]["live_validated_tuples"], json!(0));
-        assert_eq!(view["tcp_carriers"], json!(0));
-        assert_eq!(view["resources"]["hop_epochs"], json!(0));
-        assert_eq!(view["resources"]["paths"], json!(0));
+        assert!(!seeded[0].hop_epoch_installed);
+        assert_eq!(seeded[0].live_validated_tuples, 0);
+        assert_eq!(view.tcp_carriers, 0);
+        assert_eq!(view.resources.hop_epochs, 0);
+        assert_eq!(view.resources.paths, 0);
         lab.pump(0, 5000);
         seed_status_links(&mut lab, 1005, 5000);
         let remote = lab.nodes[0].id();
@@ -1844,15 +1822,17 @@ mod tests {
             node.session_count(),
         );
         let view = diagnostics(node, 5000, &node.mesh_path_views(5000)).unwrap();
-        let topology = topology_view(node, 1005, 5000).unwrap();
+        let TopologyStatus::Enabled(topology) = topology_view(node, 1005, 5000).unwrap() else {
+            panic!("topology should be enabled");
+        };
         let mut peers = [hex(&lab.nodes[0].id()), hex(&node.id())];
         peers.sort();
-        assert_eq!(
-            topology["links"],
-            json!(["udp4", "udp6", "tcp4", "tcp6"].map(|transport| {
-                json!({"a": peers[0], "b": peers[1], "transport": transport})
-            }))
-        );
+        assert_eq!(topology.links.len(), 4);
+        for (link, transport) in topology.links.iter().zip(["udp4", "udp6", "tcp4", "tcp6"]) {
+            assert_eq!(hex(&link.a), peers[0]);
+            assert_eq!(hex(&link.b), peers[1]);
+            assert_eq!(link.transport, transport);
+        }
         assert_eq!(
             node.stats.udp_sent_frames, sent.0,
             "a status read must not send"
@@ -1862,45 +1842,32 @@ mod tests {
         assert_eq!(node.trust.members.len(), members);
         assert_eq!(node.path_runtime.paths.path_count(), paths);
         assert_eq!(node.session_count(), sessions);
-        assert_eq!(view["bind"], json!(node.addresses().unwrap()));
-        let reported = view["neighbors"].as_array().unwrap();
+        assert_eq!(view.bind, node.addresses().unwrap());
+        let reported = &view.neighbors;
         assert_eq!(
-            reported
-                .iter()
-                .map(|n| n["peer"].as_str().unwrap().to_owned())
-                .collect::<Vec<_>>(),
+            reported.iter().map(|n| hex(&n.peer)).collect::<Vec<_>>(),
             node.transports
                 .neighbors
                 .keys()
-                .map(|id| hex(id))
+                .map(|peer| hex(peer))
                 .collect::<Vec<_>>()
         );
         for (reported, (peer, neighbor)) in reported.iter().zip(&node.transports.neighbors) {
             assert_eq!(
-                reported["hop_epoch_installed"],
-                json!(node.neighbor_epoch(*peer).is_some())
+                reported.hop_epoch_installed,
+                node.neighbor_epoch(*peer).is_some()
             );
             assert_eq!(
-                reported["live_validated_tuples"],
-                json!(
-                    neighbor
-                        .validated
-                        .values()
-                        .filter(|until| **until > 5000)
-                        .count()
-                )
+                reported.live_validated_tuples,
+                neighbor
+                    .validated
+                    .values()
+                    .filter(|until| **until > 5000)
+                    .count()
             );
         }
-        assert!(
-            reported
-                .iter()
-                .any(|n| n["hop_epoch_installed"] == json!(true))
-        );
-        assert!(
-            reported
-                .iter()
-                .any(|n| n["live_validated_tuples"].as_u64().unwrap() > 0)
-        );
+        assert!(reported.iter().any(|n| n.hop_epoch_installed));
+        assert!(reported.iter().any(|n| n.live_validated_tuples > 0));
     }
     #[test]
     fn exposure_rejects_lab_public_and_mismatched_native_context_before_io() {
