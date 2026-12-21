@@ -23,9 +23,12 @@ pub fn set_event_writer(writer: EventWriter) -> Result<()> {
 }
 
 pub(super) fn write_event(value: &Value) -> std::io::Result<()> {
-    let writer = WRITER.get_or_init(|| |value| writeln!(std::io::stdout().lock(), "{value}"));
-    writer(value)?;
-    std::io::stdout().lock().flush()
+    if let Some(writer) = WRITER.get() {
+        return writer(value);
+    }
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{value}")?;
+    out.flush()
 }
 
 enum Event {

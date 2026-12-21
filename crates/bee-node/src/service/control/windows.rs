@@ -9,7 +9,10 @@ use serde_json::json;
 use std::{
     io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 #[cfg(test)]
 use tokio::net::windows::named_pipe::NamedPipeClient;
@@ -37,7 +40,7 @@ impl Server {
         let member_pipes = pipe::create_slots(member, CONNECTIONS)?;
         let admin_pipes = admin
             .map(|(path, access)| {
-                pipe::create_slots(path, CONNECTIONS).map(|pipes| (pipes, access))
+                pipe::create_admin_slots(path, CONNECTIONS).map(|pipes| (pipes, access))
             })
             .transpose()?;
         let (sender, receiver) = mpsc::channel(16);
@@ -73,9 +76,13 @@ impl Server {
                     let (done, completed) = oneshot::channel();
                     let task = tokio::spawn(async move {
                         let deadline = Instant::now() + DEADLINE;
-                        let peer = Peer(&connection);
+                        let peer = Peer {
+                            pipe: &connection,
+                            trusted: AtomicU8::new(0),
+                        };
                         if let Ok(bytes) = read_request(&peer, admin, deadline).await {
-                            let trusted = admin.is_none();
+                            let trusted =
+                                admin.is_none() && peer.trusted.load(Ordering::Acquire) == 2;
                             let _ = submit(&peer, sender, admin, bytes, deadline, trusted).await;
                         }
                         // DisconnectNamedPipe 会丢弃尚未读取的响应。给客户端一个有界窗口，
@@ -164,24 +171,28 @@ impl Drop for Server {
 }
 
 /// 读到实际发送者的数据之后再查询其有效 SID，验证前不把请求交给控制协议。
-struct Peer<'a>(&'a NamedPipeServer);
+struct Peer<'a> {
+    pipe: &'a NamedPipeServer,
+    trusted: AtomicU8,
+}
 
 impl Stream for Peer<'_> {
     async fn readable(&self) -> io::Result<()> {
-        self.0.readable().await
+        self.pipe.readable().await
     }
     async fn writable(&self) -> io::Result<()> {
-        self.0.writable().await
+        self.pipe.writable().await
     }
     fn try_read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        let size = self.0.try_read(buffer)?;
+        let size = self.pipe.try_read(buffer)?;
         if size != 0 {
-            pipe::check_client(self.0)?;
+            let trusted = pipe::check_client(self.pipe)?;
+            self.trusted.store(u8::from(trusted) + 1, Ordering::Release);
         }
         Ok(size)
     }
     fn try_write(&self, buffer: &[u8]) -> io::Result<usize> {
-        self.0.try_write(buffer)
+        self.pipe.try_write(buffer)
     }
 }
 

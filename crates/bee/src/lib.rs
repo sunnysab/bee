@@ -102,7 +102,7 @@ pub mod member;
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_provision::identity;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use bee_local_config::network_registry;
 #[cfg(target_os = "linux")]
 pub use bee_provision::hostconfig;

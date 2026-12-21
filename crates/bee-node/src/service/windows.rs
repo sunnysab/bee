@@ -13,3 +13,4 @@ mod local_protocol;
 mod run;
 #[path = "runtime/windows.rs"]
 pub mod runtime;
+pub mod windows_service;

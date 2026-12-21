@@ -14,8 +14,9 @@ use windows::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
                 SDDL_REVISION_1,
             },
-            EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, RevertToSelf,
-            SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation,
+            IsWellKnownSid, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES,
+            TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -98,6 +99,10 @@ impl User {
         // SAFETY: 缓冲区由成功的 TokenUser 查询填充，SID 的存储随缓冲区保留。
         unsafe { (*(self.0.as_ptr().cast::<TOKEN_USER>())).User.Sid }
     }
+    fn is_system(&self) -> bool {
+        // SAFETY: SID 的存储由 self 的令牌缓冲区持有。
+        unsafe { IsWellKnownSid(self.sid(), WinLocalSystemSid).as_bool() }
+    }
     fn sid_string(&self) -> io::Result<String> {
         let mut text = PWSTR::null();
         // SAFETY: SID 有效，text 是可写的输出指针。
@@ -132,6 +137,24 @@ fn descriptor(owner: &str, client: &str) -> io::Result<LocalAllocation> {
     // 拒绝额外服务端实例，并通过 OWNER RIGHTS 关闭属主隐式的 WRITE_DAC。
     // NPFS 的客户端打开掩码不作为创建实例的判据；每个名称还独立限制为一个实例。
     let sddl = format!("O:{owner}D:P(D;;0x4;;;WD)(A;;RC;;;OW)(A;;0x{CLIENT_ACCESS:x};;;{client})");
+    descriptor_sddl(&sddl)
+}
+
+fn service_descriptor(owner: &str, administrators_only: bool) -> io::Result<LocalAllocation> {
+    // LocalSystem 服务允许本机登录用户查询状态，但只有管理员得到 member 控制的受信写权限；
+    // 管理控制管道只允许 SYSTEM 和管理员连接，管理请求仍要求签名挑战。
+    let local_users = if administrators_only {
+        String::new()
+    } else {
+        format!("(A;;0x{CLIENT_ACCESS:x};;;AU)")
+    };
+    let sddl = format!(
+        "O:{owner}D:P(D;;0x4;;;WD)(A;;RC;;;OW)(A;;0x{CLIENT_ACCESS:x};;;SY)(A;;0x{CLIENT_ACCESS:x};;;BA){local_users}"
+    );
+    descriptor_sddl(&sddl)
+}
+
+fn descriptor_sddl(sddl: &str) -> io::Result<LocalAllocation> {
     let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut security = PSECURITY_DESCRIPTOR::default();
     // SAFETY: wide 以 NUL 结尾，security 是可写的输出指针。
@@ -148,9 +171,18 @@ fn descriptor(owner: &str, client: &str) -> io::Result<LocalAllocation> {
 }
 
 /// 创建管道首实例。调用者持有句柄期间，同名首实例无法再次创建。
-fn first_instance(path: &Path, max_instances: usize) -> io::Result<NamedPipeServer> {
-    let sid = User::current()?.sid_string()?;
-    let security = descriptor(&sid, &sid)?;
+fn first_instance(
+    path: &Path,
+    max_instances: usize,
+    user: &User,
+    administrators_only: bool,
+) -> io::Result<NamedPipeServer> {
+    let sid = user.sid_string()?;
+    let security = if user.is_system() {
+        service_descriptor(&sid, administrators_only)?
+    } else {
+        descriptor(&sid, &sid)?
+    };
     create_instance(path, max_instances, &security)
 }
 
@@ -187,8 +219,23 @@ fn peer_user(pid: u32) -> io::Result<User> {
     User::from_process(HANDLE(process.as_raw_handle()))
 }
 
+fn admin_token(token: HANDLE) -> io::Result<bool> {
+    let mut sid = [0u32; 17];
+    let mut size = std::mem::size_of_val(&sid) as u32;
+    let sid = PSID(sid.as_mut_ptr().cast());
+    let mut member = false.into();
+    // SAFETY: SID 缓冲区对齐且长度准确，token 是有效令牌句柄。
+    unsafe {
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut size)
+            .map_err(system_error)?;
+        CheckTokenMembership(Some(token), sid, &mut member).map_err(system_error)?
+    };
+    Ok(member.as_bool())
+}
+
 /// 只在读到客户端数据后查询连接的有效账户。模拟身份不跨越任何 await。
-pub fn check_client(pipe: &NamedPipeServer) -> io::Result<()> {
+/// 前台成员返回 true；LocalSystem 服务成员只对管理员返回 true。
+pub fn check_client(pipe: &NamedPipeServer) -> io::Result<bool> {
     struct Revert;
     impl Drop for Revert {
         fn drop(&mut self) {
@@ -200,6 +247,7 @@ pub fn check_client(pipe: &NamedPipeServer) -> io::Result<()> {
     }
 
     let expected = User::current()?;
+    let service = expected.is_system();
     // SAFETY: pipe 持有连接的服务端句柄，调用只改变当前线程的模拟身份。
     unsafe { ImpersonateNamedPipeClient(HANDLE(pipe.as_raw_handle())) }.map_err(system_error)?;
     let impersonation = Revert;
@@ -210,8 +258,14 @@ pub fn check_client(pipe: &NamedPipeServer) -> io::Result<()> {
     // SAFETY: 成功取得的令牌句柄由 OwnedHandle 唯一接管。
     let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
     let actual = User::from_token(HANDLE(token.as_raw_handle()))?;
+    let trusted = if service {
+        admin_token(HANDLE(token.as_raw_handle()))?
+    } else {
+        check_account(&expected, &actual)?;
+        true
+    };
     drop(impersonation);
-    check_account(&expected, &actual)
+    Ok(trusted)
 }
 
 fn check_account(expected: &User, actual: &User) -> io::Result<()> {
@@ -266,7 +320,10 @@ fn connect(path: &Path) -> io::Result<NamedPipeClient> {
         .map_err(system_error)?;
     let expected = User::current()?;
     let actual = peer_user(pid)?;
-    check_account(&expected, &actual)?;
+    // LocalSystem 成员服务由服务账户创建；前台成员仍要求服务端和客户端是同一账户。
+    if !actual.is_system() {
+        check_account(&expected, &actual)?;
+    }
     Ok(pipe)
 }
 
@@ -280,8 +337,29 @@ fn slot_path(base: &Path, index: usize) -> io::Result<PathBuf> {
 }
 
 pub fn create_slots(path: &Path, count: usize) -> io::Result<Vec<NamedPipeServer>> {
+    create_slots_inner(path, count, false)
+}
+
+/// 管理管道在 LocalSystem 服务模式下只允许 SYSTEM 和管理员连接。
+pub fn create_admin_slots(path: &Path, count: usize) -> io::Result<Vec<NamedPipeServer>> {
+    create_slots_inner(path, count, true)
+}
+
+fn create_slots_inner(
+    path: &Path,
+    count: usize,
+    administrators_only: bool,
+) -> io::Result<Vec<NamedPipeServer>> {
+    let user = User::current()?;
     (0..count)
-        .map(|index| first_instance(&slot_path(path, index)?, 1))
+        .map(|index| {
+            first_instance(
+                &slot_path(path, index)?,
+                1,
+                &user,
+                administrators_only,
+            )
+        })
         .collect()
 }
 
@@ -318,7 +396,8 @@ mod tests {
     #[tokio::test]
     async fn client_refuses_server_without_single_instance_constraint() {
         let name = name();
-        let _server = first_instance(&name, 2).unwrap();
+        let user = User::current().unwrap();
+        let _server = first_instance(&name, 2, &user, false).unwrap();
         assert_eq!(
             connect(&name).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
@@ -341,7 +420,8 @@ mod tests {
     #[tokio::test]
     async fn second_server_instance_is_denied_even_when_capacity_exists() {
         let name = name();
-        let _server = first_instance(&name, 2).unwrap();
+        let user = User::current().unwrap();
+        let _server = first_instance(&name, 2, &user, false).unwrap();
         let duplicate = ServerOptions::new()
             .max_instances(2)
             .pipe_mode(PipeMode::Byte)

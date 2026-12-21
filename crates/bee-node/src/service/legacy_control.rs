@@ -42,7 +42,8 @@ pub(super) fn guest_bundle(bundle: GuestBundle) -> Value {
     json!({"event": "guest_bundle", "bundle": bundle})
 }
 
-/// 旧协议把成员侧 Guest 状态包装为事件响应。
+/// 旧协议把成员侧 Guest 状态包装为事件响应。Windows 不提供 Guest 运行时。
+#[cfg(target_os = "linux")]
 pub(super) fn guest_host_status(
     status: Option<super::guest::member::GuestHostStatus>,
 ) -> Result<Value> {

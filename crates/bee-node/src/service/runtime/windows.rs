@@ -295,6 +295,11 @@ fn emit(value: Value) -> Result<()> {
 
 pub use super::run::{Mode, RunOptions};
 
+pub(super) struct ServiceControl {
+    pub stop: tokio::sync::oneshot::Receiver<()>,
+    pub ready: Box<dyn FnOnce()>,
+}
+
 impl Mode {
     fn as_str(self) -> &'static str {
         match self {
@@ -316,12 +321,46 @@ pub fn run(options: RunOptions<'_>) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(serve(config_path, mode))
+        .block_on(serve(config_path, mode, None))
 }
 
-async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
-    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
-    let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
+pub(super) fn run_service(config_path: &Path, service: ServiceControl) -> Result<()> {
+    host::require_admin()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(config_path, Mode::Host, Some(service)))
+}
+
+async fn wait_signal(receiver: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+    match receiver {
+        Some(receiver) => {
+            let _ = receiver.await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) -> Result<()> {
+    let (mut service_stop, mut service_ready) = match service {
+        Some(ServiceControl { stop, ready }) => (Some(stop), Some(ready)),
+        None => (None, None),
+    };
+    let mut console_stop = if service_stop.is_none() {
+        let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+        let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = ctrl_c.recv() => {}
+                _ = ctrl_break.recv() => {}
+            }
+            let _ = sender.send(());
+        });
+        Some(receiver)
+    } else {
+        None
+    };
     let config = load_config(config_path)?;
     let statistics = crate::telemetry::config::parse(config.statistics.as_ref())?;
     let level = super::output::log_level(config.log_level.as_deref().unwrap_or("info"))
@@ -342,8 +381,8 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     // 等待旧设备释放期间不占用控制入口，也不提前冻结票据校验时钟。
     let tunnel = if mode == Mode::Host {
         tokio::select! {
-            _ = ctrl_c.recv() => return Ok(()),
-            _ = ctrl_break.recv() => return Ok(()),
+            _ = wait_signal(&mut service_stop) => return Ok(()),
+            _ = wait_signal(&mut console_stop) => return Ok(()),
             identity = Host::prepare(network, device.id()) => Some(identity?),
         }
     } else {
@@ -497,6 +536,9 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
         json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),
         "network":hex(&network),"bind":node.addresses()?,"mode":mode.as_str(),"tun":host.as_ref().map(Host::status)}),
     )?;
+    if let Some(ready) = service_ready.take() {
+        ready();
+    }
 
     let start = Instant::now();
     enum WindowsStop {
@@ -517,8 +559,8 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
             let delay = Duration::from_millis(if node.bench.running() { 10 } else { 50 });
             tokio::select! {
                 biased;
-                _ = ctrl_c.recv() => break,
-                _ = ctrl_break.recv() => break,
+                _ = wait_signal(&mut service_stop) => break,
+                _ = wait_signal(&mut console_stop) => break,
                 request = server.receiver.recv() => {
                     let Some(Some(request)) = request else {
                         return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped));
@@ -783,7 +825,10 @@ fn command(
         return Some(response);
     }
     if value == json!({"op":"stop"}) && request.admin.is_none() {
-        return None;
+        if request.trusted {
+            return None;
+        }
+        return Some(json!({"event":"command_error","reason":"UNSUPPORTED"}));
     }
     if request.admin.is_none()
         && matches!(
@@ -791,6 +836,9 @@ fn command(
             Some("bench_start" | "bench_status")
         )
     {
+        if !request.trusted {
+            return Some(json!({"event":"command_error","reason":"UNSUPPORTED"}));
+        }
         let response = serde_json::from_value::<BenchCommand>(value)
             .map_err(|_| BAD_CONFIG)
             .and_then(|command| match command {
