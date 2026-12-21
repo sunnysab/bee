@@ -224,28 +224,18 @@ impl Node {
             else {
                 continue;
             };
-            if !graph.nodes.contains_key(&own) {
-                graph.nodes.insert(
-                    own,
-                    NodeView {
-                        id: own,
-                        relay: own_member.relay,
-                        data: own_member.data,
-                        boot: self.boot_id(),
-                    },
-                );
-            }
-            if !graph.nodes.contains_key(peer) {
-                graph.nodes.insert(
-                    *peer,
-                    NodeView {
-                        id: *peer,
-                        relay: peer_member.relay,
-                        data: peer_member.data,
-                        boot: [1; 16],
-                    },
-                );
-            }
+            graph.nodes.entry(own).or_insert_with(|| NodeView {
+                id: own,
+                relay: own_member.relay,
+                data: own_member.data,
+                boot: self.boot_id(),
+            });
+            graph.nodes.entry(*peer).or_insert_with(|| NodeView {
+                id: *peer,
+                relay: peer_member.relay,
+                data: peer_member.data,
+                boot: [1; 16],
+            });
             if !graph.links.iter().any(|link| {
                 (link.a == own && link.b == *peer) || (link.a == *peer && link.b == own)
             }) {

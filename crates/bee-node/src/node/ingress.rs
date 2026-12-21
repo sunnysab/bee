@@ -12,6 +12,13 @@ use bee_core::{
 use bee_wire::{FrameKind, classify};
 use std::{collections::BTreeSet, net::SocketAddr};
 
+struct DatagramContext {
+    require_hop_auth: bool,
+    transport: Option<TransportKind>,
+    checked: Option<bee_core::session::CheckedFrame>,
+    forced: Option<(NodeId, Endpoint)>,
+}
+
 pub(super) struct AdmittedControl<'a> {
     envelope: &'a Envelope,
     raw: &'a [u8],
@@ -98,8 +105,19 @@ impl Node {
         )?;
         #[cfg(target_os = "windows")]
         self.check_native_sockets()?;
-        let result =
-            self.datagram_checked_active(socket_index, address, bytes, wall, now, context, None);
+        let result = self.datagram_checked_active(
+            socket_index,
+            address,
+            bytes,
+            wall,
+            now,
+            DatagramContext {
+                require_hop_auth: context.0,
+                transport: context.1,
+                checked: context.2,
+                forced: None,
+            },
+        );
         #[cfg(target_os = "windows")]
         let result = result.map_err(|error| {
             if crate::permit::interface::is_snapshot_unavailable(&error) {
@@ -144,8 +162,12 @@ impl Node {
             bytes,
             wall,
             now,
-            (require_hop_auth, None, None),
-            Some((peer, arrival)),
+            DatagramContext {
+                require_hop_auth,
+                transport: None,
+                checked: None,
+                forced: Some((peer, arrival)),
+            },
         )
     }
 
@@ -156,14 +178,14 @@ impl Node {
         bytes: &mut [u8],
         wall: u64,
         now: u64,
-        context: (
-            bool,
-            Option<TransportKind>,
-            Option<bee_core::session::CheckedFrame>,
-        ),
-        forced: Option<(NodeId, Endpoint)>,
+        context: DatagramContext,
     ) -> Result<()> {
-        let (require_hop_auth, transport, checked) = context;
+        let DatagramContext {
+            require_hop_auth,
+            transport,
+            checked,
+            forced,
+        } = context;
         let forced_peer = forced.map(|(peer, _)| peer);
         let forced_arrival = forced.map(|(_, endpoint)| endpoint);
         let socket_index = forced_arrival.map_or(socket_index, |endpoint| endpoint.socket);

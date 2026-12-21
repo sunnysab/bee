@@ -18,6 +18,17 @@ use std::{
 
 const RELAY_VALID_MS: u64 = 10_000;
 
+struct RelayAttach<'a> {
+    peer: NodeId,
+    approval: &'a PeeringRelay,
+    link_context: [u8; 32],
+    socket: usize,
+    expires_wall: u64,
+    session_deadline: u64,
+    wall: u64,
+    now: u64,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RelayPeer {
     pub(crate) relay: NodeId,
@@ -219,17 +230,17 @@ impl Node {
     }
 
     /// 确保 A 网对端以本机中继伪端点作为可认证邻居，并在需要时启动 NeighborAuth。
-    fn attach_relay_peer(
-        &mut self,
-        peer: NodeId,
-        approval: &PeeringRelay,
-        link_context: [u8; 32],
-        socket: usize,
-        expires_wall: u64,
-        session_deadline: u64,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn attach_relay_peer(&mut self, attach: RelayAttach<'_>) -> Result<()> {
+        let RelayAttach {
+            peer,
+            approval,
+            link_context,
+            socket,
+            expires_wall,
+            session_deadline,
+            wall,
+            now,
+        } = attach;
         let local = self.transports.udp_local(socket)?;
         let ipv6 = local.is_ipv6();
         let previous = self
@@ -272,7 +283,7 @@ impl Node {
         }
         self.path_runtime.routes.entry(peer).or_insert(peer);
         self.peering.relay.peers.insert(peer, binding);
-        if self.session_engine.hop_preferred.get(&peer).is_none()
+        if !self.session_engine.hop_preferred.contains_key(&peer)
             && !self
                 .session_engine
                 .handshakes
@@ -372,9 +383,16 @@ impl Node {
                 }
             } else {
                 self.detach_relay_peer(peer, wall, now);
-                if let Err(error) = self
-                    .attach_relay_peer(peer, &approval, key, socket, expires, deadline, wall, now)
-                {
+                if let Err(error) = self.attach_relay_peer(RelayAttach {
+                    peer,
+                    approval: &approval,
+                    link_context: key,
+                    socket,
+                    expires_wall: expires,
+                    session_deadline: deadline,
+                    wall,
+                    now,
+                }) {
                     self.record_drop(error);
                 }
             }
@@ -625,16 +643,16 @@ impl Node {
             Some(binding) => binding,
             None => {
                 self.detach_relay_peer(frame.source, wall, now);
-                self.attach_relay_peer(
-                    frame.source,
-                    &approval,
-                    context_key,
+                self.attach_relay_peer(RelayAttach {
+                    peer: frame.source,
+                    approval: &approval,
+                    link_context: context_key,
                     socket,
-                    deadline.0,
-                    deadline.1,
+                    expires_wall: deadline.0,
+                    session_deadline: deadline.1,
                     wall,
                     now,
-                )?;
+                })?;
                 self.peering
                     .relay
                     .peers
