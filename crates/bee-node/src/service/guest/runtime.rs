@@ -57,6 +57,121 @@ fn poll_caps<T>(
 fn bad() -> Error {
     Error::Invalid("BAD_GUEST_CONFIG_OR_COMMAND")
 }
+
+enum GuestCommand {
+    Status,
+    StopCap { index: usize },
+    Stop,
+}
+
+impl GuestCommand {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let value: Value = serde_json::from_slice(bytes).map_err(|_| bad())?;
+        match text(&value, "op")? {
+            "status" => {
+                keys(&value, &["op"])?;
+                Ok(Self::Status)
+            }
+            "stop_cap" => {
+                keys(&value, &["op", "index"])?;
+                let index = usize::try_from(number(&value, "index")?).map_err(|_| bad())?;
+                Ok(Self::StopCap { index })
+            }
+            "stop" => {
+                keys(&value, &["op"])?;
+                Ok(Self::Stop)
+            }
+            _ => Err(Error::Guest(bee_core::GuestError::CommandNotAllowed)),
+        }
+    }
+}
+
+struct GuestCapStatus {
+    index: usize,
+    grant: String,
+    ready: bool,
+    direction: u8,
+    port: u16,
+    guest4: std::net::Ipv4Addr,
+    member4: std::net::Ipv4Addr,
+    guest6: std::net::Ipv6Addr,
+    member6: std::net::Ipv6Addr,
+    proxies: usize,
+    healthy_backends: usize,
+    backpressure_drops: u64,
+    consent: Option<String>,
+}
+
+impl GuestCapStatus {
+    fn capture(cap: &Cap) -> Self {
+        Self {
+            index: cap.proof.index,
+            grant: hex(&cap.ctx.grant_id()),
+            ready: cap.ready,
+            direction: cap.ctx.capability().direction,
+            port: cap.mapping.target_port(),
+            guest4: cap.mapping.guest4(),
+            member4: cap.mapping.member4(),
+            guest6: cap.mapping.guest6(),
+            member6: cap.mapping.member6(),
+            proxies: cap.proxies.len(),
+            healthy_backends: cap
+                .proxies
+                .values()
+                .map(|p| p.stats().healthy_backends)
+                .sum(),
+            backpressure_drops: cap.backpressure_drops,
+            consent: cap.ctx.consent_id().map(|id| hex(&id)),
+        }
+    }
+
+    fn encode(self) -> Value {
+        json!({
+            "index": self.index,
+            "grant": self.grant,
+            "ready": self.ready,
+            "direction": self.direction,
+            "port": self.port,
+            "guest4": self.guest4,
+            "member4": self.member4,
+            "guest6": self.guest6,
+            "member6": self.member6,
+            "proxies": self.proxies,
+            "healthy_backends": self.healthy_backends,
+            "backpressure_drops": self.backpressure_drops,
+            "consent": self.consent,
+        })
+    }
+}
+
+enum GuestResponse {
+    Status {
+        pending_credentials: Vec<u8>,
+        caps: Vec<GuestCapStatus>,
+    },
+    CapStopped {
+        index: usize,
+    },
+    Stopping,
+}
+
+impl GuestResponse {
+    fn encode(self) -> Value {
+        match self {
+            Self::Status {
+                pending_credentials,
+                caps,
+            } => json!({
+                "event": "guest_status",
+                "ordinary_member_node_created": false,
+                "pending_credentials": pending_credentials,
+                "caps": caps.into_iter().map(GuestCapStatus::encode).collect::<Vec<_>>(),
+            }),
+            Self::CapStopped { index } => json!({"event": "guest_cap_stopped", "index": index}),
+            Self::Stopping => json!({"event": "stopping"}),
+        }
+    }
+}
 /// A stale snapshot is recoverable only while a remint still lands soon: past this window the
 /// authority itself is unreachable and the cap reports its original error instead of spinning.
 const REAUTHORIZE_GRACE_MS: u64 = 2_000;
@@ -1209,22 +1324,22 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         break;
                     }
                 };
-                let command = (|| -> Result<Value> {
-                    let value: Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
-                    match text(&value, "op")? {
-                        "status" => {
-                            keys(&value, &["op"])?;
-                            Ok(
-                                json!({"event":"guest_status","ordinary_member_node_created":false,"pending_credentials":waiting.iter().map(|cap| cap.managed.scope.index).collect::<Vec<_>>(),"caps":caps.iter().map(|cap|json!({"index":cap.proof.index,"grant":hex(&cap.ctx.grant_id()),"ready":cap.ready,"direction":cap.ctx.capability().direction,"port":cap.mapping.target_port(),"guest4":cap.mapping.guest4(),"member4":cap.mapping.member4(),"guest6":cap.mapping.guest6(),"member6":cap.mapping.member6(),"proxies":cap.proxies.len(),"healthy_backends":cap.proxies.values().map(|p|p.stats().healthy_backends).sum::<usize>(),"backpressure_drops":cap.backpressure_drops,"consent":cap.ctx.consent_id().map(|id|hex(&id))})).collect::<Vec<_>>()})
-                            )
-                        }
-                        "stop_cap" => {
-                            keys(&value, &["op", "index"])?;
-                            let index =
-                                usize::try_from(number(&value, "index")?).map_err(|_| bad())?;
-                            if let Some(at) = waiting.iter().position(|cap| usize::from(cap.managed.scope.index) == index) {
+                let command = (|| -> Result<GuestResponse> {
+                    match GuestCommand::parse(&bytes)? {
+                        GuestCommand::Status => Ok(GuestResponse::Status {
+                            pending_credentials: waiting
+                                .iter()
+                                .map(|cap| cap.managed.scope.index)
+                                .collect(),
+                            caps: caps.iter().map(GuestCapStatus::capture).collect(),
+                        }),
+                        GuestCommand::StopCap { index } => {
+                            if let Some(at) = waiting
+                                .iter()
+                                .position(|cap| usize::from(cap.managed.scope.index) == index)
+                            {
                                 waiting.swap_remove(at);
-                                return Ok(json!({"event":"guest_cap_stopped","index":index}));
+                                return Ok(GuestResponse::CapStopped { index });
                             }
                             let at = caps
                                 .iter()
@@ -1235,18 +1350,16 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                                 retiring_jobs.push(job);
                             }
                             cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
-                            Ok(json!({"event":"guest_cap_stopped","index":index}))
+                            Ok(GuestResponse::CapStopped { index })
                         }
-                        "stop" => {
-                            keys(&value, &["op"])?;
+                        GuestCommand::Stop => {
                             stop = true;
-                            Ok(json!({"event":"stopping"}))
+                            Ok(GuestResponse::Stopping)
                         }
-                        _ => Err(Error::Guest(bee_core::GuestError::CommandNotAllowed)),
                     }
                 })();
                 match command {
-                    Ok(value) => emit(value)?,
+                    Ok(response) => emit(response.encode())?,
                     Err(error) => {
                         emit(json!({"event":"command_error","reason":error.to_string()}))?
                     }
