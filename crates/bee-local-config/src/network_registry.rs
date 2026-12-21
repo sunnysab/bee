@@ -4,13 +4,17 @@ use bee_core::membership::{TICKET_LEN, Ticket};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+};
+#[cfg(unix)]
+use std::{
     fs::{self, OpenOptions},
-    io::{self, Read},
+    io::Read,
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
 };
 
 const MAX_CONFIG: usize = 64 * 1024;
@@ -135,7 +139,24 @@ pub fn valid_instance(instance: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
+#[cfg(target_os = "linux")]
 pub const DIRECTORY: &str = "/etc/bee/networks.d";
+
+/// 实例注册表目录。Windows 使用受保护的 ProgramData 公共只读目录。
+pub fn directory() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from(DIRECTORY)
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+            .join("Bee")
+            .join("networks.d")
+    }
+}
 
 /// 本机实例名与网络展示名称无关，默认使用网络 ID 的小写十六进制形式。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,8 +192,8 @@ pub enum SelectionError {
     InvalidName,
     #[error("不能同时指定实例和控制入口")]
     ConflictingTargets,
-    #[error("无法读取实例注册表 {DIRECTORY}，{0}")]
-    Registry(#[source] io::Error),
+    #[error("无法读取实例注册表 {path}，{error}", path = .0.display(), error = .1)]
+    Registry(PathBuf, #[source] io::Error),
     #[error("实例注册项 {} 无法使用，{}", .0.display(), .1)]
     InvalidEntry(PathBuf, String),
     #[error("实例 {0} 未注册")]
@@ -192,10 +213,11 @@ pub enum SelectionError {
 impl<T: Registration> Registry<T> {
     /// 自动选择时拒绝不完整的注册表，避免把读取失败误当成只有一个实例。
     pub fn select(&self, requested: Option<&Instance>) -> Result<&T, SelectionError> {
+        let directory = directory();
         if let Some(error) = self.errors.iter().find(|error| {
             requested.is_none_or(|instance| {
                 error.path.file_stem().and_then(|s| s.to_str()) == Some(instance.as_str())
-                    || error.path == Path::new(DIRECTORY)
+                    || error.path == directory
             })
         }) {
             return Err(SelectionError::InvalidEntry(
@@ -242,7 +264,8 @@ impl<T: Registration> Registry<T> {
 }
 
 pub fn resolve(instance: Option<&Instance>) -> Result<Network, SelectionError> {
-    let registry = load(Path::new(DIRECTORY)).map_err(SelectionError::Registry)?;
+    let directory = directory();
+    let registry = load(&directory).map_err(|error| SelectionError::Registry(directory, error))?;
     registry.select(instance).cloned()
 }
 
@@ -263,7 +286,9 @@ pub fn control_socket(
             .admin_socket
             .ok_or(SelectionError::NoAdmin(network.instance))
     } else {
-        let registry = load_public(Path::new(DIRECTORY)).map_err(SelectionError::Registry)?;
+        let directory = directory();
+        let registry = load_public(&directory)
+            .map_err(|error| SelectionError::Registry(directory, error))?;
         let network = registry.select(instance)?;
         network
             .member_socket
@@ -461,6 +486,7 @@ pub fn load_public(directory: &Path) -> io::Result<Registry<PublicNetwork>> {
     load_with(directory, parse_public)
 }
 
+#[cfg(unix)]
 fn load_with<T: Registration>(
     directory: &Path,
     parse: fn(&Path, &[u8]) -> io::Result<T>,
@@ -506,36 +532,68 @@ fn load_with<T: Registration>(
             }
             parse(&path, &bytes)
         })();
-        match parsed {
-            Ok(network) => {
-                if let Some(previous) = seen.get(network.network()).copied() {
-                    result.errors.push(EntryError {
-                        path: path.clone(),
-                        message: format!(
-                            "duplicate network also registered by {}",
-                            result.networks[previous].instance()
-                        ),
-                    });
-                    result.errors.push(EntryError {
-                        path: directory
-                            .join(format!("{}.toml", result.networks[previous].instance())),
-                        message: format!(
-                            "duplicate network also registered by {}",
-                            network.instance()
-                        ),
-                    });
-                    result.networks[previous].disable();
-                } else {
-                    seen.insert(network.network().to_owned(), result.networks.len());
-                    result.networks.push(network);
-                }
-            }
-            Err(error) => result.errors.push(EntryError {
-                path,
-                message: error.to_string(),
-            }),
-        }
+        record(&mut result, directory, path, parsed, &mut seen);
     }
+    finish(result)
+}
+
+#[cfg(windows)]
+fn load_with<T: Registration>(
+    directory: &Path,
+    parse: fn(&Path, &[u8]) -> io::Result<T>,
+) -> io::Result<Registry<T>> {
+    let directory_file = crate::protected::SharedDir::open(directory)?;
+    let mut result: Registry<T> = Registry::default();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for name in directory_file.entries()? {
+        let path = directory.join(&name);
+        let parsed = directory_file
+            .read_file(&name, MAX_CONFIG)
+            .and_then(|bytes| parse(&path, &bytes));
+        record(&mut result, directory, path, parsed, &mut seen);
+    }
+    finish(result)
+}
+
+fn record<T: Registration>(
+    result: &mut Registry<T>,
+    directory: &Path,
+    path: PathBuf,
+    parsed: io::Result<T>,
+    seen: &mut HashMap<String, usize>,
+) {
+    match parsed {
+        Ok(network) => {
+            if let Some(previous) = seen.get(network.network()).copied() {
+                result.errors.push(EntryError {
+                    path: path.clone(),
+                    message: format!(
+                        "duplicate network also registered by {}",
+                        result.networks[previous].instance()
+                    ),
+                });
+                result.errors.push(EntryError {
+                    path: directory
+                        .join(format!("{}.toml", result.networks[previous].instance())),
+                    message: format!(
+                        "duplicate network also registered by {}",
+                        network.instance()
+                    ),
+                });
+                result.networks[previous].disable();
+            } else {
+                seen.insert(network.network().to_owned(), result.networks.len());
+                result.networks.push(network);
+            }
+        }
+        Err(error) => result.errors.push(EntryError {
+            path,
+            message: error.to_string(),
+        }),
+    }
+}
+
+fn finish<T: Registration>(mut result: Registry<T>) -> io::Result<Registry<T>> {
     result
         .networks
         .sort_by(|a, b| a.instance().cmp(b.instance()));
@@ -543,7 +601,91 @@ fn load_with<T: Registration>(
     Ok(result)
 }
 
-#[cfg(test)]
+/// 为 Windows 服务写入一个公开只读实例注册项。
+#[cfg(windows)]
+pub fn register(instance: &str, name: &str, member_config: &Path) -> io::Result<()> {
+    if !valid_instance(instance) || name.trim().is_empty() {
+        return Err(invalid("invalid instance or network name"));
+    }
+    if !member_config.is_absolute() {
+        return Err(invalid("member_config must be an absolute file path"));
+    }
+    let config_text = member_config
+        .to_str()
+        .ok_or_else(|| invalid("member_config must be valid UTF-8"))?;
+    let member = protected(member_config, MAX_CONFIG)
+        .map_err(|error| invalid(format!("member_config: {error}")))?;
+    let member: serde_json::Value = crate::toml_config::value_tree(&member)
+        .map_err(|_| invalid("invalid member configuration"))?;
+    let ticket_path = member
+        .get("ticket_file")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| invalid("missing ticket_file"))?;
+    let ticket = protected(Path::new(ticket_path), TICKET_LEN)
+        .map_err(|error| invalid(format!("ticket_file: {error}")))?;
+    let ticket =
+        Ticket::decode(&ticket).map_err(|error| invalid(format!("invalid ticket: {error}")))?;
+    let control_socket = absolute_path(&member, "control_socket")?;
+    let control_socket = control_socket
+        .to_str()
+        .ok_or_else(|| invalid("control_socket must be valid UTF-8"))?;
+    let admin_socket = member
+        .get("admin_socket")
+        .map(|_| absolute_path(&member, "admin_socket"))
+        .transpose()?
+        .map(|path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("admin_socket must be valid UTF-8"))
+        })
+        .transpose()?;
+    let admin_public_key = member
+        .get("admin_public_key")
+        .or_else(|| member.get("admin_public"))
+        .map(|value| {
+            let text = value
+                .as_str()
+                .ok_or_else(|| invalid("invalid admin_public_key"))?;
+            hex::<32>(text, "public key")?;
+            Ok::<_, io::Error>(text.to_owned())
+        })
+        .transpose()?;
+    if admin_socket.is_some() != admin_public_key.is_some() {
+        return Err(invalid(
+            "admin_socket and admin_public_key must be configured together",
+        ));
+    }
+    let mut doc = toml_edit::DocumentMut::new();
+    doc["instance"] = toml_edit::value(instance);
+    doc["name"] = toml_edit::value(name);
+    doc["network"] = toml_edit::value(bee_core::encoding::hex(&ticket.claims.network));
+    doc["member_config"] = toml_edit::value(config_text);
+    doc["member_socket"] = toml_edit::value(control_socket);
+    if let Some(socket) = admin_socket {
+        doc["admin_socket"] = toml_edit::value(socket);
+    }
+    if let Some(key) = admin_public_key {
+        doc["admin_public_key"] = toml_edit::value(key);
+    }
+    let rendered = doc.to_string();
+    let file_name = format!("{instance}.toml");
+    parse_entry(Path::new(&file_name), rendered.as_bytes())
+        .map_err(|error| invalid(error.to_string()))?;
+    let registry = crate::protected::SharedDir::open_or_create(&directory())?;
+    registry.write_new_file(std::ffi::OsStr::new(&file_name), rendered.as_bytes())
+}
+
+/// 移除一个 Windows 实例注册项；目录或文件已经不存在时返回 NotFound。
+#[cfg(windows)]
+pub fn unregister(instance: &str) -> io::Result<()> {
+    if !valid_instance(instance) {
+        return Err(invalid("invalid instance name"));
+    }
+    let registry = crate::protected::SharedDir::open(&directory())?;
+    registry.remove_file(std::ffi::OsStr::new(&format!("{instance}.toml")))
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use bee_core::{identity::Identity, membership::TicketClaims};

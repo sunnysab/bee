@@ -17,14 +17,14 @@ pub mod ipam_store;
 pub mod journal;
 #[cfg(any(target_os = "linux", windows))]
 pub mod management_store;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod network_registry;
 #[cfg(any(target_os = "linux", windows))]
 mod protected;
 #[cfg(target_os = "linux")]
 pub mod service_store;
 #[cfg(windows)]
-pub use protected::ProtectedDir;
+pub use protected::{ProtectedDir, service_log_dir};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use protected::open_readonly;
 #[cfg(any(target_os = "linux", windows))]

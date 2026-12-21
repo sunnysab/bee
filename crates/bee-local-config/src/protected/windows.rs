@@ -1,9 +1,9 @@
 //! Windows 受保护文件读取：固定每个路径组件，并检查打开对象的所有者和 DACL。
 use super::ConfigError;
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -26,12 +26,13 @@ use windows::{
         },
         Storage::FileSystem::{
             FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
-            FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType,
-            GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, MOVEFILE_REPLACE_EXISTING,
-            MOVEFILE_WRITE_THROUGH, MoveFileExW, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
-            VOLUME_NAME_NT,
+            FILE_DISPOSITION_INFO, FileDispositionInfo, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE,
+            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
+            GetVolumeInformationByHandleW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            MoveFileExW, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
+            SetFileInformationByHandle, VOLUME_NAME_NT,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -39,7 +40,10 @@ use windows::{
 };
 
 mod acl;
-use acl::{Descriptor, Scope, User, creation_descriptor, safe_acl, system_error};
+use acl::{
+    Descriptor, Scope, User, creation_descriptor, public_creation_descriptor, safe_acl,
+    system_error,
+};
 
 fn valid_component(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
@@ -378,7 +382,8 @@ impl ProtectedDir {
                 "state directory requires NTFS",
             ));
         }
-        check_object(&root, &user, true, Scope::Ancestor)?;
+        check_object(&root, &user, true, Scope::Ancestor)
+            .map_err(|error| error_at(&physical_path, "root", "ancestor", error))?;
         let mut pinned = vec![root];
         for (index, name) in names.iter().enumerate() {
             let leaf = index + 1 == names.len();
@@ -389,16 +394,26 @@ impl ProtectedDir {
             } else {
                 open_component(parent, name, true)?
             };
-            check_object(
-                &directory,
-                &user,
-                true,
-                if leaf {
-                    Scope::Private
-                } else {
-                    Scope::Ancestor
-                },
-            )?;
+            let scope = if leaf {
+                Scope::Private
+            } else {
+                Scope::Ancestor
+            };
+            let scope_name = if leaf { "private" } else { "ancestor" };
+            // C:\ProgramData 的标准 Users 创建子项权限不能用于其余受保护目录；
+            // 这里只放宽该标准祖先，自身及其子目录仍按各自范围校验。
+            if index == 0
+                && !leaf
+                && name
+                    .to_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("ProgramData"))
+            {
+                check_object_type(&directory, true)
+                    .map_err(|error| error_at(&physical_path, name.to_string_lossy(), scope_name, error))?;
+            } else {
+                check_object(&directory, &user, true, scope)
+                    .map_err(|error| error_at(&physical_path, name.to_string_lossy(), scope_name, error))?;
+            }
             pinned.push(directory);
             physical_path.push(name);
         }
@@ -571,6 +586,187 @@ impl ProtectedDir {
     }
 }
 
+/// 供实例注册表使用的共享只读目录：管理员和 SYSTEM 可写，普通登录用户只能读取。
+pub(crate) struct SharedDir {
+    original: PathBuf,
+    pinned: Vec<File>,
+    user: User,
+}
+
+impl SharedDir {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        Self::walk(path, false)
+    }
+
+    pub(crate) fn open_or_create(path: &Path) -> io::Result<Self> {
+        Self::walk(path, true)
+    }
+
+    fn walk(path: &Path, create: bool) -> io::Result<Self> {
+        let bad_path =
+            || io::Error::new(io::ErrorKind::InvalidInput, "invalid shared directory");
+        let mut components = path.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            return Err(bad_path());
+        };
+        if !matches!(prefix.kind(), Prefix::Disk(_))
+            || !matches!(components.next(), Some(Component::RootDir))
+        {
+            return Err(bad_path());
+        }
+        let names = components
+            .map(|part| match part {
+                Component::Normal(name) if valid_component(name) => Ok(name),
+                _ => Err(bad_path()),
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        if names.is_empty() {
+            return Err(bad_path());
+        }
+        let user = User::current()?;
+        let volume = physical_volume_name(prefix.as_os_str())?;
+        let physical_path = PathBuf::from(format!(r"\\?\GLOBALROOT{}\", volume));
+        let root = OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&physical_path)?;
+        check_local_volume(&volume, &root)?;
+        let mut fs_name = [0u16; 16];
+        // SAFETY: 根句柄有效，输出缓冲区按 UTF-16 码元计数。
+        unsafe {
+            GetVolumeInformationByHandleW(
+                HANDLE(root.as_raw_handle()),
+                None,
+                None,
+                None,
+                None,
+                Some(&mut fs_name),
+            )
+        }
+        .map_err(system_error)?;
+        if fs_name[..5] != [78, 84, 70, 83, 0] {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared directory requires NTFS",
+            ));
+        }
+        check_object(&root, &user, true, Scope::Ancestor)?;
+        let mut pinned = vec![root];
+        for (index, name) in names.iter().enumerate() {
+            let leaf = index + 1 == names.len();
+            let parent = pinned.last().expect("root handle remains pinned");
+            let (directory, created) = match open_component(parent, name, true) {
+                Ok(directory) => (directory, false),
+                Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                    let descriptor = public_creation_descriptor(&user)?;
+                    (
+                        open_component_with(parent, name, true, false, false, Some(&descriptor))?,
+                        true,
+                    )
+                }
+                Err(error) => return Err(error),
+            };
+            // C:\ProgramData 由系统策略授予 Users 创建子项等权限，属于标准祖先；
+            // 其下的 Bee 与 networks.d 仍需通过更严格的 PublicRead 校验。
+            if index == 0
+                && name
+                    .to_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("ProgramData"))
+            {
+                check_object_type(&directory, true)?;
+            } else {
+                check_object(
+                    &directory,
+                    &user,
+                    true,
+                    if leaf || created {
+                        Scope::PublicRead
+                    } else {
+                        Scope::Ancestor
+                    },
+                )?;
+            }
+            pinned.push(directory);
+        }
+        Ok(Self {
+            original: path.to_path_buf(),
+            pinned,
+            user,
+        })
+    }
+
+    fn parent(&self) -> &File {
+        self.pinned.last().expect("root handle remains pinned")
+    }
+
+    pub(crate) fn entries(&self) -> io::Result<Vec<OsString>> {
+        let mut entries = Vec::new();
+        for item in std::fs::read_dir(&self.original)? {
+            entries.push(item?.file_name());
+        }
+        entries.sort();
+        Ok(entries)
+    }
+
+    pub(crate) fn read_file(&self, name: &OsStr, max: usize) -> io::Result<Vec<u8>> {
+        let mut file = open_component(self.parent(), name, false)?;
+        check_object(&file, &self.user, false, Scope::PublicRead)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > max as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared registry file exceeds the size limit",
+            ));
+        }
+        let mut bytes = Vec::new();
+        Read::by_ref(&mut file)
+            .take((max as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared registry file exceeds the size limit",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn write_new_file(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        let descriptor = public_creation_descriptor(&self.user)?;
+        let mut file = open_component_with(
+            self.parent(),
+            name,
+            false,
+            true,
+            false,
+            Some(&descriptor),
+        )?;
+        check_object(&file, &self.user, false, Scope::PublicRead)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()
+    }
+
+    pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        let file =
+            open_component_with_delete(self.parent(), name, false, false, true, None, true)?;
+        check_object(&file, &self.user, false, Scope::PublicRead)?;
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: file 是已打开且具有 DELETE 权限的常规文件；结构体大小与 API 匹配。
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                &disposition as *const _ as *const _,
+                std::mem::size_of_val(&disposition) as u32,
+            )
+        }
+        .map_err(system_error)
+    }
+}
+
 fn file_id(file: &File) -> io::Result<u64> {
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -588,7 +784,53 @@ fn file_id(file: &File) -> io::Result<u64> {
     Ok((u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow))
 }
 
+fn error_at(path: &Path, name: impl std::fmt::Display, scope: &str, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{} [{name}, {scope}]: {error}", path.display()),
+    )
+}
+
 fn check_object(file: &File, user: &User, directory: bool, scope: Scope) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    let attributes = metadata.file_attributes();
+    // SAFETY: file 持有有效文件句柄。
+    let disk_file = unsafe { GetFileType(HANDLE(file.as_raw_handle())) } == FILE_TYPE_DISK;
+    if !disk_file {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe protected object: not a disk object",
+        ));
+    }
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe protected object: reparse point",
+        ));
+    }
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != directory {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe protected object: unexpected object type",
+        ));
+    }
+    let mut reason = None;
+    if !safe_acl(file, user, scope, &mut reason)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "unsafe protected object: {}",
+                reason.unwrap_or("ACL rejected")
+            ),
+        ));
+    }
+    if !directory {
+        file_id(file)?;
+    }
+    Ok(())
+}
+
+fn check_object_type(file: &File, directory: bool) -> io::Result<()> {
     let metadata = file.metadata()?;
     let attributes = metadata.file_attributes();
     // SAFETY: file 持有有效文件句柄。
@@ -596,17 +838,38 @@ fn check_object(file: &File, user: &User, directory: bool, scope: Scope) -> io::
     if !disk_file
         || attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
         || (attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != directory
-        || !safe_acl(file, user, scope)?
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "unsafe protected object",
         ));
     }
-    if !directory {
-        file_id(file)?;
-    }
     Ok(())
+}
+
+/// 创建并返回 Windows 服务实例的受保护日志目录。
+pub fn service_log_dir(instance: &str) -> io::Result<PathBuf> {
+    if !crate::network_registry::valid_instance(instance) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid service instance",
+        ));
+    }
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("Bee");
+    SharedDir::open_or_create(&base)?;
+    let open_or_create = |path: &Path| match ProtectedDir::open(path) {
+        Ok(directory) => Ok(directory),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => ProtectedDir::create(path),
+        Err(error) => Err(error),
+    };
+    let logs = base.join("logs");
+    let _logs = open_or_create(&logs)?;
+    let target = logs.join(instance);
+    let _target = open_or_create(&target)?;
+    Ok(target)
 }
 
 /// 只接受本地盘符绝对路径；不跟随重解析点并固定祖先目录直到读取结束。
