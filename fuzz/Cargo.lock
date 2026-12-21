@@ -156,6 +156,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bee-apiary-core"
+version = "0.4.1"
+dependencies = [
+ "base16ct",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "bee-core"
 version = "0.4.1"
 dependencies = [
@@ -241,6 +254,7 @@ name = "bee-node"
 version = "0.4.1"
 dependencies = [
  "base64",
+ "bee-apiary-core",
  "bee-core",
  "bee-interface",
  "bee-io",

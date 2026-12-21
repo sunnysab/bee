@@ -735,7 +735,7 @@ fn read(mut file: File) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     fn document(name: &str, prefixes: &[&str]) -> Vec<u8> {
         toml_edit::ser::to_string(&json!({
