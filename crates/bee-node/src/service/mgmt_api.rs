@@ -18,6 +18,7 @@ use crate::{
     management_rpc::*,
     status::{HeadRef, NodeStatusResponse},
 };
+use bee_apiary_core::{ErrorCode, rpc::decode_request};
 use bee_core::{
     Error, NodeId, Result, RpcFailure,
     management::*,
@@ -52,10 +53,7 @@ const STREAM_LAG: u64 = 8;
 /// owner 同时只保留这么多等待下一条提交的 oneshot，与连接配额一致。
 use super::control::MAX_STREAMS;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Request {
-    v: u8,
     id: String,
     method: String,
     params: Unique,
@@ -131,56 +129,46 @@ pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Resul
     if !typed_only && envelope.get("v").is_none() {
         return None;
     }
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    Some(
-        serde_path_to_error::deserialize::<_, Request>(&mut deserializer)
-            .map_err(|err| log_parse_error("$", &err))
-            .ok()
-            .filter(|request| {
-                request.v == 1
-                    && (1..=128).contains(&request.id.len())
-                    && (1..=64).contains(&request.method.len())
-                    && request.params.0.is_object()
-                    && request
-                        .idempotency_key
-                        .as_deref()
-                        .is_none_or(valid_request_key)
-            })
-            .ok_or_else(|| {
-                error(
-                    envelope
-                        .get("id")
-                        .filter(|id| id.as_str().is_some_and(|id| id.len() <= 128))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                    "INVALID_ARGUMENT",
-                    "Invalid request",
-                )
-            })
-            .and_then(|request| {
-                let method = Method::parse(&request.method);
-                // An explicit null must not bypass the no-key contract on admin reads.
-                if typed_only
-                    && method.is_some_and(|method| audit::Method::from_rpc(method).is_none())
-                    && envelope.get("idempotency_key").is_some_and(Value::is_null)
-                {
-                    return Err(error(
-                        json!(request.id),
-                        "INVALID_ARGUMENT",
-                        "Invalid request",
-                    ));
+    Some(match decode_request(bytes) {
+        Ok(request) => {
+            let id = request.id().as_str().to_owned();
+            let method = request.method().to_owned();
+            let parsed = Method::parse(&method);
+            // An explicit null must not bypass the no-key contract on admin reads.
+            if typed_only
+                && parsed.is_some_and(|method| audit::Method::from_rpc(method).is_none())
+                && envelope.get("idempotency_key").is_some_and(Value::is_null)
+            {
+                Err(error(json!(id), "INVALID_ARGUMENT", "Invalid request"))
+            } else if !typed_only && !parsed.is_some_and(Method::is_public_read) {
+                Err(error(
+                    json!(id),
+                    "UNSUPPORTED",
+                    "Method or feature unavailable",
+                ))
+            } else {
+                Ok(Request {
+                    id,
+                    method,
+                    params: Unique(request.params().clone()),
+                    idempotency_key: request.idempotency_key().map(|key| key.as_str().to_owned()),
+                })
+            }
+        }
+        Err(rejected) => {
+            let (code, message) = match rejected.code() {
+                ErrorCode::RequestTooLarge => {
+                    ("REQUEST_TOO_LARGE", "The request exceeds the input limit")
                 }
-                if !typed_only && !method.is_some_and(Method::is_public_read) {
-                    Err(error(
-                        json!(request.id),
-                        "UNSUPPORTED",
-                        "Method or feature unavailable",
-                    ))
-                } else {
-                    Ok(request)
-                }
-            }),
-    )
+                _ => ("INVALID_ARGUMENT", "Invalid request"),
+            };
+            let id = rejected
+                .reply_id()
+                .map(|id| json!(id.as_str()))
+                .unwrap_or(Value::Null);
+            Err(error(id, code, message))
+        }
+    })
 }
 
 pub(super) use super::control::{error, error_with_reason};
