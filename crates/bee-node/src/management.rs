@@ -223,6 +223,9 @@ pub(crate) struct Plane {
     busy: bool,
     write_policy: WritePolicy,
     disabled: bool,
+    /// Unavailable evidence observed while a persist was in flight; written onto the
+    /// published successor so a fork or capacity latch is not replaced by a host withdrawal.
+    pending_latch: Option<State>,
     round: u64,
     proposal_at: u64,
     auto_pin_seen: Option<(u64, u64)>,
@@ -416,6 +419,7 @@ impl Plane {
             busy: false,
             write_policy: WritePolicy::Pause,
             disabled: false,
+            pending_latch: None,
             round: 1,
             proposal_at: 0,
             auto_pin_seen: None,
@@ -490,6 +494,21 @@ impl Plane {
             configuration: Some(candidate),
             addresses,
         })
+    }
+
+    /// Persist an unavailable candidate observed during an in-flight write onto the
+    /// published successor so its latch reason and diagnostics reach disk.
+    fn persist_pending_latch(&mut self) -> Result<bool> {
+        let Some(latched) = self.pending_latch.take() else {
+            return Ok(false);
+        };
+        if self.state.is_unavailable() {
+            return Ok(false);
+        }
+        let mut failed = (*self.state).clone();
+        failed.carry_latch_from(&latched);
+        self.persist(failed)?;
+        Ok(true)
     }
     fn single_update(current: &State, next: &State) -> Option<bee_core::management::Action> {
         let (seq, previous) = current.head();
@@ -700,6 +719,10 @@ impl Plane {
                 if candidate.is_unavailable() {
                     self.disabled = true;
                     self.ready.store(false, Ordering::Release);
+                    match &mut self.pending_latch {
+                        Some(existing) => existing.carry_latch_from(&candidate),
+                        slot => *slot = Some(candidate),
+                    }
                 }
             } else {
                 self.persist(candidate)?;
@@ -1322,7 +1345,9 @@ impl Plane {
                 if !self.routes_required {
                     self.host.pending_acl = None;
                 }
-                if self.disabled && !self.state.is_unavailable() {
+                if self.persist_pending_latch()? {
+                    // The latch now owns the worker; tick resumes after it publishes.
+                } else if self.disabled && !self.state.is_unavailable() {
                     let mut failed = (*self.state).clone();
                     failed.disable();
                     self.persist(failed)?;
@@ -1387,6 +1412,9 @@ impl Plane {
                 if !failure.retryable {
                     self.disabled = true;
                     self.ready.store(false, Ordering::Release);
+                } else if self.pending_latch.is_some() {
+                    // A retryable failure does not withdraw a latch observed while busy.
+                    let _ = self.persist_pending_latch();
                 }
                 return Err(failure.error);
             }

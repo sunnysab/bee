@@ -520,6 +520,25 @@ impl State {
         self.diagnose(DiagnosticKind::RootEquivocation, subject);
     }
 
+    /// Carry a latched reason and its diagnostics from a view that cannot replace this
+    /// one. The host may observe a fork or a refused record while a newer candidate is
+    /// still being persisted; that successor must keep the evidence instead of degrading
+    /// to a generic host withdrawal.
+    pub fn carry_latch_from(&mut self, source: &State) {
+        if !source.unavailable {
+            return;
+        }
+        self.unavailable = true;
+        if source.termination.is_some() {
+            self.termination = source.termination;
+        }
+        for row in &source.diagnostics {
+            if !self.diagnostics.contains(row) {
+                self.diagnose(row.kind, row.subject);
+            }
+        }
+    }
+
     /// Latches an unretainable record and leaves a diagnostic naming what overflowed.
     fn terminate(&mut self, termination: Termination) {
         self.unavailable = true;
