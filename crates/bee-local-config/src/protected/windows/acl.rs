@@ -302,6 +302,7 @@ pub(super) fn safe_acl(
         *reason = Some("ACL size overflow");
         return Ok(false);
     };
+    let privileged = user.is_admin_member();
     let mut explicit_owner_rights = false;
     for index in 0..info.AceCount {
         let mut ptr = std::ptr::null_mut();
@@ -348,7 +349,7 @@ pub(super) fn safe_acl(
         let owner_rights = unsafe { IsWellKnownSid(sid, WinCreatorOwnerRightsSid).as_bool() };
         if scope != Scope::Ancestor {
             explicit_owner_rights |= owner_rights;
-            if scope == Scope::Private {
+            if scope == Scope::Private && !privileged {
                 // 普通运行账户不负责重新授权；管理员、SYSTEM 仍可执行系统管理。
                 // SAFETY: 两个 SID 都已验证。
                 let is_user = unsafe { EqualSid(user.sid(), sid).is_ok() };
