@@ -40,8 +40,8 @@ pub use bee_node::management_rpc::{
     AUDIT_WINDOW_LIMIT, AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase,
     AddressRecord, AuditMethod, AuditOutcome, AuditReason, AuditRecord, AuditWindow,
     CapabilityGrant, CapabilityRecord, Collection, CommitRecord, ConfigChange,
-    ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigReloadState,
-    ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
+    ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigPatch,
+    ConfigReloadState, ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
     ConnectivityPolicyRecord, ExposureStateChange, ExposureStatus, FirewallRuleRecord,
     GovernanceHead, GovernanceView, GuestAddressPreparation, GuestBindingStatus, GuestGrantDto,
     GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationKind, GuestRevocationTarget,
@@ -104,6 +104,7 @@ pub use bee_provision::identity;
 
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_local_config::network_registry;
+pub use bee_local_config::toml_config::{ConfigValue, InvalidConfig};
 #[cfg(target_os = "linux")]
 pub use bee_provision::hostconfig;
 #[cfg(any(target_os = "linux", windows))]

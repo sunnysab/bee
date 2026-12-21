@@ -20,11 +20,12 @@ pub(crate) struct Selection {
 }
 
 impl Preference {
-    pub(crate) fn parse(value: &serde_json::Value) -> Option<Self> {
+    pub(crate) fn parse(value: &bee_local_config::toml_config::ConfigValue) -> Option<Self> {
+        use bee_local_config::toml_config::ConfigValue;
         match value {
-            serde_json::Value::Bool(true) => Some(Self::Kernel),
-            serde_json::Value::Bool(false) => Some(Self::Userspace),
-            serde_json::Value::String(s) if s == "auto" => Some(Self::Auto),
+            ConfigValue::Bool(true) => Some(Self::Kernel),
+            ConfigValue::Bool(false) => Some(Self::Userspace),
+            ConfigValue::String(s) if s == "auto" => Some(Self::Auto),
             _ => None,
         }
     }

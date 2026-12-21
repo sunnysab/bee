@@ -1113,8 +1113,14 @@ fn reload_stun_interface_uses_opened_socket_order_and_preserves_old_config_on_er
         assert_eq!(addresses.len(), 2);
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         server.set_nonblocking(true).unwrap();
-        let patch = json!({"connectivity":{"stun":[{"interface":"eno1","server":server.local_addr().unwrap().to_string()}]}});
-        let bad = json!({"connectivity":{"stun":[{"interface":"missing","server":server.local_addr().unwrap().to_string()}]}});
+        let patch = crate::management_rpc::ConfigPatch::from_value(
+            member_config::fixture_value(json!({"connectivity":{"stun":[{"interface":"eno1","server":server.local_addr().unwrap().to_string()}]}})),
+        )
+        .unwrap();
+        let bad = crate::management_rpc::ConfigPatch::from_value(
+            member_config::fixture_value(json!({"connectivity":{"stun":[{"interface":"missing","server":server.local_addr().unwrap().to_string()}]}})),
+        )
+        .unwrap();
         for (names, expected) in [
             (vec![Some("eno2".to_owned()), Some("eno1".to_owned())], 1),
             (vec![Some("eno1".to_owned()), Some("eno2".to_owned())], 0),
@@ -1236,7 +1242,7 @@ fn guest_bundle_is_read_only_and_reuses_the_exact_signed_proof_closure() {
         assert!(bundle.get("guest_addresses").is_none());
         let roots = lab.nodes[1].enrollment.as_ref().unwrap().roots.clone();
         let mut proof = crate::service::guest::bundle::Proof::read(
-            bundle,
+            &member_config::fixture_value(bundle.clone()),
             NET,
             roots,
             guest.public(),
@@ -1923,7 +1929,7 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
         );
         let roots = lab.nodes[0].enrollment.as_ref().unwrap().roots.clone();
         let original = Proof::read(
-            &exported["result"]["bundle"],
+            &member_config::fixture_value(exported["result"]["bundle"].clone()),
             NET,
             roots.clone(),
             guest.public(),

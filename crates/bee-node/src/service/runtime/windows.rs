@@ -7,6 +7,7 @@ use bee_core::{
     policy::DirectPolicy,
 };
 use bee_local_config::identity;
+use bee_local_config::toml_config::ConfigValue;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -35,7 +36,7 @@ struct Config {
     bind: Vec<SocketAddr>,
     control_socket: PathBuf,
     log_level: Option<String>,
-    statistics: Option<Value>,
+    statistics: Option<ConfigValue>,
     dns: Option<DnsConfig>,
     admin_socket: Option<PathBuf>,
     admin_public: Option<Hex<32>>,
@@ -243,8 +244,8 @@ impl WindowsBindings {
 
 fn load_config(path: &Path) -> Result<Config> {
     let bytes = protected(path, 64 * 1024)?;
-    let value = bee_local_config::toml_config::value_tree(&bytes).map_err(|_| BAD_CONFIG)?;
-    let config: Config = serde_json::from_value(value).map_err(|error| {
+    let document = bee_local_config::toml_config::document(&bytes).map_err(|_| BAD_CONFIG)?;
+    let config: Config = toml_edit::de::from_document(document).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("BAD_MEMBER_CONFIG: {error}"),

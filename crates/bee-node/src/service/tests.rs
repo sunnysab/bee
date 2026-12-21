@@ -2536,12 +2536,13 @@ fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
         serde_json::to_value(lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap()).unwrap();
     assert_eq!(bundle["policies"].as_array().unwrap().len(), 2);
     assert_eq!(bundle["tickets"].as_array().unwrap().len(), 2);
+    let config = super::member_config::fixture_value(bundle.clone());
     let mut proof =
-        Proof::read(&bundle, net, roots.clone(), guest.public(), WALL + 3, 3500).unwrap();
+        Proof::read(&config, net, roots.clone(), guest.public(), WALL + 3, 3500).unwrap();
     assert!(proof.context(WALL + 3, 3500).is_ok());
     assert!(
         Proof::read(
-            &bundle,
+            &config,
             net,
             vec![Identity::generate().unwrap().public()],
             guest.public(),
@@ -2552,7 +2553,17 @@ fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
     );
     let mut wrong = bundle.clone();
     wrong["network"] = serde_json::json!("fe".repeat(6));
-    assert!(Proof::read(&wrong, net, roots.clone(), guest.public(), WALL + 3, 3500).is_err());
+    assert!(
+        Proof::read(
+            &super::member_config::fixture_value(wrong),
+            net,
+            roots.clone(),
+            guest.public(),
+            WALL + 3,
+            3500
+        )
+        .is_err()
+    );
     let mut leaking = bundle.clone();
     let known: Vec<_> = leaking["policies"]
         .as_array()
@@ -2571,7 +2582,14 @@ fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
         .unwrap();
     leaking["policies"].as_array_mut().unwrap().push(serde_json::json!({"record":super::runtime::hex(&extra.record.encode().unwrap()),"ticket":super::runtime::hex(&extra.ticket.encode().unwrap()),"expired":extra.expired,"historical":extra.historical}));
     assert!(matches!(
-        Proof::read(&leaking, net, roots, guest.public(), WALL + 3, 3500),
+        Proof::read(
+            &super::member_config::fixture_value(leaking),
+            net,
+            roots,
+            guest.public(),
+            WALL + 3,
+            3500
+        ),
         Err(Error::Guest(
             bee_core::GuestError::UnrelatedPolicyDisclosure
         ))
@@ -2598,6 +2616,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     let original_sessions = lab.nodes[1].session_count();
     let bundle =
         serde_json::to_value(lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap()).unwrap();
+    let bundle = super::member_config::fixture_value(bundle);
     let mut proof = Proof::read(&bundle, net, roots, guest.public(), WALL + 3, 3500).unwrap();
     let ctx = proof.context(WALL + 3, 3500).unwrap();
     let mapping = Mapping::new(&ctx).unwrap();

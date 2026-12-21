@@ -26,8 +26,10 @@ use bee_core::{
 };
 use bee_local_config::identity;
 use bee_local_config::journal::Journal;
+use bee_local_config::toml_config::ConfigValue;
 use bee_platform::host::guest::Network;
 use bee_platform::tun::Tun;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -263,7 +265,7 @@ impl Managed {
         roots: &[[u8; 32]],
         (wall, now): (u64, u64),
     ) -> Result<Proof> {
-        let value = serde_json::from_slice(&update.bundle).map_err(|_| bad())?;
+        let value: ConfigValue = serde_json::from_slice(&update.bundle).map_err(|_| bad())?;
         let proof = Proof::read(
             &value,
             self.scope.network,
@@ -335,15 +337,20 @@ struct LocalBackend {
 }
 
 impl LocalBackend {
-    fn read(value: &Value, cap: Capability) -> Result<Option<Self>> {
+    fn read(value: &GuestCapConfig, cap: Capability) -> Result<Option<Self>> {
         if cap.direction != 3 {
-            if value.get("local_service").is_some() || value.get("backend").is_some() {
+            if value.local_service.is_some() || value.backend.is_some() {
                 return Err(bad());
             }
             return Ok(None);
         }
-        let id = decode::<16>(text(value, "local_service")?)?;
-        let address: SocketAddr = text(value, "backend")?.parse().map_err(|_| bad())?;
+        let id = decode::<16>(value.local_service.as_deref().ok_or_else(bad)?)?;
+        let address: SocketAddr = value
+            .backend
+            .as_deref()
+            .ok_or_else(bad)?
+            .parse()
+            .map_err(|_| bad())?;
         if !address.ip().is_loopback() || address.port() != cap.port {
             return Err(Error::Guest(
                 bee_core::GuestError::ExplicitLocalMappingRequired,
@@ -866,33 +873,67 @@ fn selected(mapping: Mapping, packet: &[u8]) -> bool {
         _ => false,
     }
 }
-fn cap_source(value: &Value, native: bool) -> Result<Option<SocketAddr>> {
+struct GuestCapConfig {
+    bundle: Option<ConfigValue>,
+    endpoint: Option<String>,
+    source: Option<String>,
+    local_service: Option<String>,
+    backend: Option<String>,
+    credential_pin: Option<String>,
+    credential_source: Option<String>,
+}
+
+impl GuestCapConfig {
+    fn parse(value: &ConfigValue) -> Result<Self> {
+        let object = value.as_object().ok_or_else(bad)?;
+        if object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "bundle"
+                    | "endpoint"
+                    | "source"
+                    | "local_service"
+                    | "backend"
+                    | "credential_pin"
+                    | "credential_source"
+            )
+        }) {
+            return Err(bad());
+        }
+        let text = |key: &str| -> Result<Option<String>> {
+            match value.get(key) {
+                None => Ok(None),
+                Some(value) => value
+                    .as_str()
+                    .map(|text| Some(text.to_owned()))
+                    .ok_or_else(bad),
+            }
+        };
+        Ok(Self {
+            bundle: value.get("bundle").cloned(),
+            endpoint: text("endpoint")?,
+            source: text("source")?,
+            local_service: text("local_service")?,
+            backend: text("backend")?,
+            credential_pin: text("credential_pin")?,
+            credential_source: text("credential_source")?,
+        })
+    }
+}
+
+fn cap_source(value: &GuestCapConfig, native: bool) -> Result<Option<SocketAddr>> {
     if !native {
-        keys(
-            value,
-            &[
-                "bundle",
-                "endpoint",
-                "local_service",
-                "backend",
-                "credential_pin",
-            ],
-        )?;
+        if value.source.is_some() || value.credential_source.is_some() {
+            return Err(bad());
+        }
         return Ok(None);
     }
-    keys(
-        value,
-        &[
-            "bundle",
-            "endpoint",
-            "source",
-            "local_service",
-            "backend",
-            "credential_pin",
-            "credential_source",
-        ],
-    )?;
-    let source: SocketAddr = text(value, "source")?.parse().map_err(|_| bad())?;
+    let source: SocketAddr = value
+        .source
+        .as_deref()
+        .ok_or_else(bad)?
+        .parse()
+        .map_err(|_| bad())?;
     if source.ip().is_unspecified() || source.port() == 0 {
         return Err(Error::Guest(
             bee_core::GuestError::ExactNativeSourceRequired,
@@ -923,29 +964,56 @@ pub async fn run_native_async(path: &Path, permit_path: &Path) -> Result<()> {
     result.and(flushed)
 }
 
-fn parse_config(bytes: &[u8]) -> Result<Value> {
-    let cfg = bee_local_config::toml_config::value_tree(bytes).map_err(|_| bad())?;
-    keys(
-        &cfg,
-        &[
-            "identity_file",
-            "sequence_file",
-            "network",
-            "roots",
-            "initialize",
-            "business_pid",
-            "business_inode",
-            "duration_seconds",
-            "capabilities",
-        ],
-    )?;
-    Ok(cfg)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuestConfig {
+    identity_file: String,
+    sequence_file: String,
+    network: String,
+    roots: Vec<String>,
+    initialize: bool,
+    business_pid: u64,
+    business_inode: u64,
+    duration_seconds: u64,
+    capabilities: Vec<ConfigValue>,
+}
+
+struct GuestConfig {
+    identity_file: String,
+    sequence_file: String,
+    network: String,
+    roots: Vec<String>,
+    initialize: bool,
+    business_pid: u64,
+    business_inode: u64,
+    duration_seconds: u64,
+    capabilities: Vec<Result<GuestCapConfig>>,
+}
+
+fn parse_config(bytes: &[u8]) -> Result<GuestConfig> {
+    let raw: RawGuestConfig =
+        bee_local_config::toml_config::deserialize(bytes).map_err(|_| bad())?;
+    if raw.capabilities.is_empty() || raw.capabilities.len() > 4 {
+        return Err(bad());
+    }
+    let capabilities = raw.capabilities.iter().map(GuestCapConfig::parse).collect();
+    Ok(GuestConfig {
+        identity_file: raw.identity_file,
+        sequence_file: raw.sequence_file,
+        network: raw.network,
+        roots: raw.roots,
+        initialize: raw.initialize,
+        business_pid: raw.business_pid,
+        business_inode: raw.business_inode,
+        duration_seconds: raw.duration_seconds,
+        capabilities,
+    })
 }
 
 async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let cfg = parse_config(&protected(path, 64 * 1024)?)?;
-    let identity = Arc::new(identity::load(Path::new(text(&cfg, "identity_file")?))?);
-    let network = decode::<6>(text(&cfg, "network")?)?;
+    let identity = Arc::new(identity::load(Path::new(&cfg.identity_file))?);
+    let network = decode::<6>(&cfg.network)?;
     #[cfg(target_os = "linux")]
     let permit = permit_path
         .map(|path| crate::permit::load(path, network, identity.id()))
@@ -954,21 +1022,18 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     if permit_path.is_some() {
         return Err(Error::Invalid("NATIVE_LINUX_REQUIRED"));
     }
+    if cfg.roots.is_empty() || cfg.roots.len() > 4 {
+        return Err(bad());
+    }
     let roots = cfg
-        .get("roots")
-        .and_then(Value::as_array)
-        .filter(|v| !v.is_empty() && v.len() <= 4)
-        .ok_or_else(bad)?
+        .roots
         .iter()
-        .map(|v| decode::<32>(v.as_str().ok_or_else(bad)?))
+        .map(|value| decode::<32>(value))
         .collect::<Result<Vec<_>>>()?;
     let start = Instant::now();
     let initial = wall()?;
-    let sequence = Path::new(text(&cfg, "sequence_file")?);
-    let initialize = cfg
-        .get("initialize")
-        .and_then(Value::as_bool)
-        .ok_or_else(bad)?;
+    let sequence = Path::new(&cfg.sequence_file);
+    let initialize = cfg.initialize;
     if !sequence.is_absolute() || sequence.try_exists()? == initialize {
         return Err(Error::Guest(bee_core::GuestError::SequenceRequiredOrExists));
     }
@@ -980,9 +1045,9 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     }
     let mut sender = ControlSender::with_sequence_range(journal.reserve(65536)?)?;
     let mut labels = Labels::default();
-    let pid = u32::try_from(number(&cfg, "business_pid")?).map_err(|_| bad())?;
-    let inode = number(&cfg, "business_inode")?;
-    let duration = number(&cfg, "duration_seconds")?;
+    let pid = u32::try_from(cfg.business_pid).map_err(|_| bad())?;
+    let inode = cfg.business_inode;
+    let duration = cfg.duration_seconds;
     if !(1..=900).contains(&duration) {
         return Err(bad());
     }
@@ -993,19 +1058,15 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
         start,
     };
     let mut tun = Tun::open_in_owned_namespace(pid, inode, "bee-guest0")?;
-    let values = cfg
-        .get("capabilities")
-        .and_then(Value::as_array)
-        .filter(|v| !v.is_empty() && v.len() <= 4)
-        .ok_or_else(bad)?;
     let mut caps = Vec::new();
     let mut waiting = Vec::new();
     let mut indices = BTreeSet::new();
     let mut current = None;
-    for value in values {
+    for value in cfg.capabilities {
         let result: Result<Option<Cap>> = async {
-            let source = cap_source(value, permit_path.is_some())?;
-            let seed = value.get("bundle").ok_or_else(bad)?;
+            let value = value?;
+            let source = cap_source(&value, permit_path.is_some())?;
+            let seed = value.bundle.as_ref().ok_or_else(bad)?;
             let (record, descriptor, index) = bundle::descriptor(seed, network, identity.public())?;
             let id = record.id()?;
             if current.is_some_and(|old| old != id) || !indices.insert(index) {
@@ -1013,8 +1074,13 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             }
             current = Some(id);
             let capability = descriptor.capabilities[index];
-            let backend = LocalBackend::read(value, capability)?;
-            let endpoint: SocketAddr = text(value, "endpoint")?.parse().map_err(|_| bad())?;
+            let backend = LocalBackend::read(&value, capability)?;
+            let endpoint: SocketAddr = value
+                .endpoint
+                .as_deref()
+                .ok_or_else(bad)?
+                .parse()
+                .map_err(|_| bad())?;
             if endpoint.port() == 0 || (permit_path.is_none() && !endpoint.ip().is_loopback()) {
                 return Err(Error::Service(
                     bee_core::ServiceError::ServiceGuestRealNetworkPermitRequired,
@@ -1027,14 +1093,17 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 #[cfg(target_os = "linux")]
                 permit: permit.clone(),
             };
-            if let Some(pin) = value.get("credential_pin") {
+            if let Some(pin) = value.credential_pin.as_deref() {
                 record.verify_signature(network)?;
-                let pin = decode::<32>(pin.as_str().ok_or_else(bad)?)?;
+                let pin = decode::<32>(pin)?;
                 if bee_core::identity::node_id(&pin) != capability.member {
                     return Err(Error::Guest(bee_core::GuestError::CredentialPinScope));
                 }
                 let pull_source = if let Some(data_source) = source {
-                    let pull: SocketAddr = text(value, "credential_source")?
+                    let pull: SocketAddr = value
+                        .credential_source
+                        .as_deref()
+                        .ok_or_else(bad)?
                         .parse()
                         .map_err(|_| bad())?;
                     if pull.ip().is_unspecified() || pull.port() == 0 || pull == data_source {
@@ -1078,7 +1147,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 // Unlike business authorization, a bootstrap lookup can outlive this Grant.
                 return Ok(None);
             }
-            if value.get("credential_source").is_some() {
+            if value.credential_source.is_some() {
                 return Err(bad());
             }
             let mut proof =
@@ -1412,15 +1481,21 @@ mod cleanup_tests {
     #[test]
     fn guest_config_is_strict_toml_but_bundle_keeps_its_shape() {
         let bytes = br#"
+identity_file = "/identity"
+sequence_file = "/sequence"
 network = "abc"
+roots = ["0101010101010101010101010101010101010101010101010101010101010101"]
+initialize = true
+business_pid = 1
+business_inode = 1
+duration_seconds = 1
 capabilities = [{ endpoint = "127.0.0.1:1", bundle = { format = "bee-guest-bundle-v1", tickets = ["one"] } }]
 "#;
         let config = parse_config(bytes).unwrap();
-        assert_eq!(
-            config["capabilities"][0]["bundle"]["format"],
-            "bee-guest-bundle-v1"
-        );
-        assert_eq!(config["capabilities"][0]["bundle"]["tickets"][0], "one");
+        let value = config.capabilities[0].as_ref().unwrap();
+        let seed = value.bundle.as_ref().unwrap();
+        assert_eq!(seed["format"], "bee-guest-bundle-v1");
+        assert_eq!(seed["tickets"][0], "one");
         for bytes in [
             &br#"{"network":"abc"}"#[..],
             &b"network = 'abc'\nnetwork = 'def'\n"[..],
@@ -1434,17 +1509,20 @@ capabilities = [{ endpoint = "127.0.0.1:1", bundle = { format = "bee-guest-bundl
 
     #[test]
     fn source_is_explicit_and_exclusive_to_native_scope() {
-        let mut value = json!({"bundle":{}, "endpoint":"192.0.2.2:49001"});
+        let mut value = GuestCapConfig::parse(&crate::service::member_config::fixture_value(
+            json!({"bundle": {}, "endpoint": "192.0.2.2:49001"}),
+        ))
+        .unwrap();
         assert_eq!(cap_source(&value, false).unwrap(), None);
         assert!(cap_source(&value, true).is_err());
-        value["source"] = json!("192.0.2.1:49002");
+        value.source = Some("192.0.2.1:49002".into());
         assert!(cap_source(&value, false).is_err());
         assert_eq!(
             cap_source(&value, true).unwrap(),
             Some("192.0.2.1:49002".parse().unwrap())
         );
         for source in ["192.0.2.1:0", "0.0.0.0:49002", "[::]:49002", "192.0.2.1"] {
-            value["source"] = json!(source);
+            value.source = Some(source.into());
             assert!(cap_source(&value, true).is_err(), "accepted {source}");
         }
     }

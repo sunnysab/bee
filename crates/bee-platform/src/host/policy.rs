@@ -784,12 +784,10 @@ mod tests {
         assert!(config.allowed_prefixes[1].contains(v6));
         assert!(!config.allowed_prefixes[1].contains("fc00::1".parse().unwrap()));
 
-        let mut unknown: Value = bee_local_config::toml_config::value_tree(&standard()).unwrap();
-        unknown["business_pid"] = json!(1);
+        let mut unknown = bee_local_config::toml_config::document(&standard()).unwrap();
+        unknown["business_pid"] = toml_edit::value(1);
         assert_eq!(
-            code(Config::parse(
-                toml_edit::ser::to_string(&unknown).unwrap().as_bytes()
-            )),
+            code(Config::parse(unknown.to_string().as_bytes())),
             HOST_CONFIG_JSON
         );
         for invalid in [

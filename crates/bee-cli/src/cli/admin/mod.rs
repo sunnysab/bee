@@ -222,21 +222,18 @@ fn run_command(client: &Client, mut args: Args<'_>) -> anyhow::Result<()> {
                 .map(number::<u64>)
                 .transpose()?;
             args.finish()?;
-            let value = bee_local_config::toml_config::value_tree(&read_bounded(
-                Path::new(path),
-                64 * 1024,
-            )?)
-            .map_err(|_| bad())?;
+            let patch = bee::ConfigPatch::from_toml(&read_bounded(Path::new(path), 64 * 1024)?)
+                .map_err(|_| bad())?;
             let generation = match generation {
                 Some(generation) => generation,
                 None => client.rpc.config().get()?.generation,
             };
             if *command == "reload" {
-                let result = client.rpc.config().reload(generation, value, durable)?;
+                let result = client.rpc.config().reload(generation, patch, durable)?;
                 let result = Client::value(&result)?;
                 return client.output_mutation(&result);
             }
-            Client::value(&client.rpc.config().validate(generation, value)?)?
+            Client::value(&client.rpc.config().validate(generation, patch)?)?
         }
         ["config", "reload-status", id] => {
             args.finish()?;

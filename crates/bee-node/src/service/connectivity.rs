@@ -4,8 +4,8 @@ use crate::Node;
 use crate::status::DhtAvailable;
 use crate::status::{ConnectivitySummary, DhtStatus, MappingObservationStatus};
 use bee_core::{Error, Result};
-use serde_json::Value;
-#[cfg(any(test, feature = "connectivity-mapping"))]
+use bee_local_config::toml_config::ConfigValue;
+#[cfg(feature = "connectivity-mapping")]
 use serde_json::json;
 use std::net::SocketAddr;
 
@@ -67,7 +67,7 @@ struct Dht {
 fn bad() -> Error {
     Error::Invalid("BAD_CONNECTIVITY_CONFIG")
 }
-fn keys(value: &Value, allowed: &[&str]) -> Result<()> {
+fn keys(value: &ConfigValue, allowed: &[&str]) -> Result<()> {
     let object = value.as_object().ok_or_else(bad)?;
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(bad());
@@ -75,11 +75,11 @@ fn keys(value: &Value, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 #[cfg(any(feature = "connectivity-mapping", feature = "connectivity-dht"))]
-fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
-    value.get(key).and_then(Value::as_str).ok_or_else(bad)
+fn text<'a>(value: &'a ConfigValue, key: &str) -> Result<&'a str> {
+    value.get(key).and_then(ConfigValue::as_str).ok_or_else(bad)
 }
 #[cfg(any(feature = "connectivity-mapping", feature = "connectivity-dht"))]
-fn source_socket(config: &Value) -> Result<Option<usize>> {
+fn source_socket(config: &ConfigValue) -> Result<Option<usize>> {
     config
         .get("source_socket")
         .map(|value| {
@@ -93,17 +93,17 @@ fn source_socket(config: &Value) -> Result<Option<usize>> {
 }
 
 #[cfg(feature = "connectivity-dht")]
-fn flag(value: &Value, key: &str) -> Result<bool> {
+fn flag(value: &ConfigValue, key: &str) -> Result<bool> {
     match value.get(key) {
         None => Ok(false),
-        Some(Value::Bool(value)) => Ok(*value),
+        Some(ConfigValue::Bool(value)) => Ok(*value),
         _ => Err(bad()),
     }
 }
 
 impl Config {
     #[cfg(test)]
-    pub(super) fn parse(value: Option<&Value>) -> Result<Self> {
+    pub(super) fn parse(value: Option<&ConfigValue>) -> Result<Self> {
         let mut config = Self::parse_backends(value)?;
         let binds = vec!["127.0.0.1:1".parse().expect("valid address"); crate::MAX_BIND_ADDRESSES];
         let interfaces = vec![None; binds.len()];
@@ -115,7 +115,7 @@ impl Config {
         self.stun = stun;
     }
 
-    pub(super) fn parse_backends(value: Option<&Value>) -> Result<Self> {
+    pub(super) fn parse_backends(value: Option<&ConfigValue>) -> Result<Self> {
         let Some(value) = value else {
             return Ok(Self::default());
         };
@@ -219,7 +219,8 @@ impl Config {
                     .get("seed_ids")
                     .map(|ids| {
                         let ids: Vec<crate::management_rpc::Hex<32>> =
-                            serde_json::from_value(ids.clone()).map_err(|_| bad())?;
+                            bee_local_config::toml_config::deserialize_value_text(ids)
+                                .map_err(|_| bad())?;
                         let ids: Vec<_> = ids.into_iter().map(|id| id.0).collect();
                         if seeds_file.is_none()
                             || !(1..=4).contains(&ids.len())
@@ -284,7 +285,7 @@ impl Config {
                 };
                 let bootstrap = dht
                     .get("bootstrap")
-                    .and_then(Value::as_array)
+                    .and_then(ConfigValue::as_array)
                     .ok_or_else(bad)?;
                 if (bootstrap.is_empty() && read_only == Some(true))
                     || bootstrap.len() > crate::connectivity::dht::MAX_BOOTSTRAP
@@ -672,7 +673,16 @@ pub(super) fn status(node: &mut Node, now: u64) -> ConnectivitySummary {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "connectivity-dht")]
+    use super::ConfigValue as Value;
     use super::*;
+    mod serde_json {
+        pub use crate::__bee_config_json as json;
+        #[cfg(feature = "connectivity-dht")]
+        pub use ::serde_json::to_value;
+    }
+    use self::serde_json::json;
+
     #[test]
     fn defaults_are_off_and_config_is_bounded() {
         assert!(Config::parse(None).unwrap().stun.is_empty());

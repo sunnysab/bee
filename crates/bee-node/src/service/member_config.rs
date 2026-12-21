@@ -17,8 +17,8 @@ use bee_core::{
 };
 use bee_local_config::identity;
 use bee_local_config::network_config;
+use bee_local_config::toml_config::{ConfigValue, deserialize_value_text};
 use bee_path::manager::{AggregateConfig, FlowKey, Manager, ScheduleMode};
-use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -82,7 +82,7 @@ fn key_path(parent: &str, key: &str) -> String {
     }
 }
 
-fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, Value)> {
+fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, ConfigValue)> {
     let bad = || diagnostic_with_reason("BAD_MEMBER_CONFIG_TOML", "$", "invalid TOML document");
     let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
     let document = text.parse::<DocumentMut>().map_err(|error| {
@@ -93,8 +93,7 @@ fn parse_toml(bytes: &[u8]) -> Result<(DocumentMut, Value)> {
             bad()
         }
     })?;
-    let value =
-        bee_local_config::toml_config::value_tree_from_document(&document).map_err(|_| bad())?;
+    let value = ConfigValue::from_document(&document).map_err(|_| bad())?;
     Ok((document, value))
 }
 
@@ -102,7 +101,7 @@ pub(super) struct Source {
     pub path: PathBuf,
     pub bytes: Vec<u8>,
     pub document: DocumentMut,
-    pub value: Value,
+    pub value: ConfigValue,
 }
 
 impl Source {
@@ -123,13 +122,13 @@ impl Source {
 }
 
 struct Field<'a> {
-    value: &'a Value,
+    value: &'a ConfigValue,
     path: String,
 }
 impl<'a> Field<'a> {
     fn child(&self, key: &str) -> Self {
         Self {
-            value: self.value.get(key).unwrap_or(&Value::Null),
+            value: self.value.get(key).unwrap_or(&ConfigValue::Null),
             path: key_path(&self.path, key),
         }
     }
@@ -364,11 +363,11 @@ fn parse_stun<'a>(connectivity: &Field<'a>) -> Result<Vec<StunEntry<'a>>> {
 }
 
 pub(super) fn resolve_stun(
-    value: Option<&Value>,
+    value: Option<&ConfigValue>,
     binds: &[SocketAddr],
     interfaces: &[Option<String>],
 ) -> Result<Vec<(usize, SocketAddr)>> {
-    let empty = Value::Null;
+    let empty = ConfigValue::Null;
     preflight_stun(
         &Field {
             value: value.unwrap_or(&empty),
@@ -527,7 +526,10 @@ const LIMIT_FIELDS: [&str; 12] = [
     "max_connections",
 ];
 
-pub(super) fn limits_config(value: Option<&Value>, base: &crate::Limits) -> Result<crate::Limits> {
+pub(super) fn limits_config(
+    value: Option<&ConfigValue>,
+    base: &crate::Limits,
+) -> Result<crate::Limits> {
     let Some(value) = value else {
         return Ok(base.clone());
     };
@@ -565,7 +567,7 @@ pub(super) fn limits_config(value: Option<&Value>, base: &crate::Limits) -> Resu
     Ok(limits)
 }
 
-pub(super) fn parse_egress(value: Option<&Value>) -> Result<Option<EgressConfig>> {
+pub(super) fn parse_egress(value: Option<&ConfigValue>) -> Result<Option<EgressConfig>> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -605,7 +607,7 @@ pub(super) fn parse_egress(value: Option<&Value>) -> Result<Option<EgressConfig>
         })
 }
 pub(super) fn parse_multicast(
-    value: Option<&Value>,
+    value: Option<&ConfigValue>,
 ) -> Result<(
     bee_core::multicast::authorization::LocalMulticastSelection,
     Option<crate::node::multicast::Config>,
@@ -719,12 +721,12 @@ pub(super) fn parse_multicast(
     Ok((selection, Some(config)))
 }
 
-pub(super) fn parse_path_mode(value: Option<&Value>) -> Result<ScheduleMode> {
+pub(super) fn parse_path_mode(value: Option<&ConfigValue>) -> Result<ScheduleMode> {
     match value {
         None => Ok(ScheduleMode::Failover),
-        Some(Value::String(mode)) if mode == "failover" => Ok(ScheduleMode::Failover),
-        Some(Value::String(mode)) if mode == "flow_balance" => Ok(ScheduleMode::FlowBalance),
-        Some(Value::String(mode)) if mode == "aggregate" => Ok(ScheduleMode::Aggregate),
+        Some(ConfigValue::String(mode)) if mode == "failover" => Ok(ScheduleMode::Failover),
+        Some(ConfigValue::String(mode)) if mode == "flow_balance" => Ok(ScheduleMode::FlowBalance),
+        Some(ConfigValue::String(mode)) if mode == "aggregate" => Ok(ScheduleMode::Aggregate),
         _ => Err(DecodeError::InvalidValue {
             field: "$.path_mode",
             reason: "expected failover, flow_balance, or aggregate",
@@ -734,7 +736,7 @@ pub(super) fn parse_path_mode(value: Option<&Value>) -> Result<ScheduleMode> {
 }
 
 pub(super) fn parse_aggregate(
-    value: Option<&Value>,
+    value: Option<&ConfigValue>,
     mode: ScheduleMode,
 ) -> Result<Option<AggregateConfig>> {
     let Some(value) = value else {
@@ -1586,7 +1588,7 @@ fn interface_policies(
 }
 
 pub(super) fn path_policy_options(
-    value: &Value,
+    value: &ConfigValue,
     local: bee_core::NodeId,
 ) -> Result<(Option<CompiledPathPolicy>, PolicyAuthority)> {
     path_policy_config(
@@ -1685,7 +1687,7 @@ fn parse_bind_plan(
 ) -> Result<(bind_plan::BindPlan, Vec<String>)> {
     let automatic = cfg
         .optional("bind")
-        .is_none_or(|field| field.value.as_array().is_some_and(Vec::is_empty));
+        .is_none_or(|field| field.value.as_array().is_some_and(|items| items.is_empty()));
     if automatic {
         return Ok((
             bind_plan::BindPlan::automatic(true, Vec::new()).with_automatic_port(listen_port),
@@ -1840,8 +1842,8 @@ fn local_options(cfg: &Field<'_>) -> Result<(Option<PathBuf>, Vec<LocalPacketAcl
     if let Some(packet_acl) = cfg.optional("packet_acl") {
         for field in packet_acl.array(0..=usize::MAX)? {
             let spec: LocalPacketAclSpec =
-                serde_json::from_value(field.value.clone()).map_err(|error| {
-                    if network_config::unknown_field(&error.to_string()) {
+                deserialize_value_text(field.value).map_err(|error| {
+                    if network_config::unknown_field(&error) {
                         field.error("UNKNOWN_MEMBER_CONFIG_FIELD")
                     } else {
                         field.error("BAD_PACKET_ACL_SPEC")
@@ -1881,7 +1883,7 @@ fn audit_directory(field: &Field<'_>) -> Result<(PathBuf, OsString)> {
 }
 
 pub(super) fn hot_options(
-    value: &Value,
+    value: &ConfigValue,
     node: &crate::Node,
     wall: u64,
     reload_bootstraps: bool,
@@ -2627,8 +2629,48 @@ impl Config {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_value(value: serde_json::Value) -> ConfigValue {
+    match value {
+        serde_json::Value::Null => ConfigValue::Null,
+        serde_json::Value::Bool(value) => ConfigValue::Bool(value),
+        serde_json::Value::Number(value) => {
+            if let Some(value) = value.as_i64() {
+                ConfigValue::Integer(value)
+            } else if let Some(value) = value.as_u64() {
+                ConfigValue::Unsigned(value)
+            } else {
+                ConfigValue::String(value.to_string())
+            }
+        }
+        serde_json::Value::String(value) => ConfigValue::String(value),
+        serde_json::Value::Array(values) => {
+            ConfigValue::Array(values.into_iter().map(fixture_value).collect())
+        }
+        serde_json::Value::Object(values) => ConfigValue::Table(
+            values
+                .into_iter()
+                .map(|(key, value)| (key, fixture_value(value)))
+                .collect(),
+        ),
+    }
+}
+
+#[cfg(test)]
+#[macro_export]
+macro_rules! __bee_config_json {
+    ($($tokens:tt)*) => {
+        $crate::service::member_config::fixture_value(::serde_json::json!($($tokens)*))
+    };
+}
+
+#[cfg(test)]
 mod routing_tests {
+    use super::ConfigValue as Value;
     use super::*;
+    mod serde_json {
+        pub use crate::__bee_config_json as json;
+        pub type Value = super::super::ConfigValue;
+    }
 
     fn routing(value: serde_json::Value) -> Result<bee_core::routing::Config> {
         routing_config(Field {
@@ -2830,13 +2872,19 @@ mod routing_tests {
     #[test]
     fn a_routing_patch_requires_a_restart_instead_of_being_ignored() {
         // `routing` 是已知字段，但不在热重载白名单里；patch 必须显式要求重启。
-        let patch = serde_json::json!({"routing": {"accept_subnets": true}});
+        let patch = crate::management_rpc::ConfigPatch::from_value(serde_json::json!({
+            "routing": {"accept_subnets": true}
+        }))
+        .unwrap();
         assert!(matches!(
             crate::service::reload::flatten(&patch),
             Err(Error::Rpc(RpcFailure::RestartRequired))
         ));
         // 白名单字段仍然可热重载，说明拒绝来自字段表而不是整个 patch 被拒。
-        assert!(crate::service::reload::flatten(&serde_json::json!({"packet_acl": []})).is_ok());
+        let patch =
+            crate::management_rpc::ConfigPatch::from_value(serde_json::json!({"packet_acl": []}))
+                .unwrap();
+        assert!(crate::service::reload::flatten(&patch).is_ok());
     }
 
     /// 动态 peering 需要独立的根公钥、声明、观察记录、期望值和本机凭据。
@@ -3060,7 +3108,12 @@ mod routing_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::ConfigValue as Value;
     use super::*;
+    mod serde_json {
+        pub use crate::__bee_config_json as json;
+        pub use ::serde_json::from_slice;
+    }
 
     #[test]
     fn retired_member_fields_are_rejected_before_loading_identity() {

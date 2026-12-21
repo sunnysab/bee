@@ -1686,13 +1686,14 @@ mod tests {
     #[test]
     fn scheduler_mode_is_explicit_and_does_not_enable_aggregation() {
         use bee_path::manager::ScheduleMode;
+        let config = member_config::fixture_value;
         assert_eq!(parse_path_mode(None).unwrap(), ScheduleMode::Failover);
         assert_eq!(
-            parse_path_mode(Some(&json!("flow_balance"))).unwrap(),
+            parse_path_mode(Some(&config(json!("flow_balance")))).unwrap(),
             ScheduleMode::FlowBalance
         );
         assert_eq!(
-            parse_path_mode(Some(&json!("aggregate"))).unwrap(),
+            parse_path_mode(Some(&config(json!("aggregate")))).unwrap(),
             ScheduleMode::Aggregate
         );
         assert!(parse_aggregate(None, ScheduleMode::Aggregate).is_err());
@@ -1702,25 +1703,25 @@ mod tests {
                 .is_none()
         );
         for invalid in [json!(true), json!(""), json!(null)] {
-            assert!(parse_path_mode(Some(&invalid)).is_err());
+            assert!(parse_path_mode(Some(&config(invalid))).is_err());
         }
-        let config = json!({"source":"172.29.1.1","destination":"172.29.1.2",
+        let aggregate = config(json!({"source":"172.29.1.1","destination":"172.29.1.2",
             "source_port":20000,"destination_port":8080,
-            "capacity_bps":[1500000,1500000],"latency_us":[10000,10000]});
+            "capacity_bps":[1500000,1500000],"latency_us":[10000,10000]}));
         assert_eq!(
-            parse_aggregate(Some(&config), ScheduleMode::Aggregate)
+            parse_aggregate(Some(&aggregate), ScheduleMode::Aggregate)
                 .unwrap()
                 .unwrap()
                 .flow
                 .protocol,
             6
         );
-        assert!(parse_aggregate(Some(&config), ScheduleMode::FlowBalance).is_err());
-        let mut bad_config = config.clone();
-        bad_config["latency_us"] = json!([100]);
+        assert!(parse_aggregate(Some(&aggregate), ScheduleMode::FlowBalance).is_err());
+        let mut bad_config = aggregate.clone();
+        bad_config["latency_us"] = config(json!([100]));
         assert!(parse_aggregate(Some(&bad_config), ScheduleMode::Aggregate).is_err());
-        bad_config = config;
-        bad_config["source_port"] = json!(65536);
+        bad_config = aggregate;
+        bad_config["source_port"] = config(json!(65536));
         assert!(parse_aggregate(Some(&bad_config), ScheduleMode::Aggregate).is_err());
     }
     #[test]

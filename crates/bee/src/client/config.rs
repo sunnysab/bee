@@ -21,7 +21,7 @@ impl Config<'_> {
     pub fn validate(
         &self,
         base_generation: u64,
-        patch: Value,
+        patch: ConfigPatch,
     ) -> Result<ConfigValidation, ClientError> {
         self.client.call_as(
             Method::ConfigValidate,
@@ -32,7 +32,7 @@ impl Config<'_> {
     pub fn reload(
         &self,
         base_generation: u64,
-        patch: Value,
+        patch: ConfigPatch,
         durable: bool,
     ) -> Result<ConfigReloadStatus, ClientError> {
         self.client.write_as(

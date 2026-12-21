@@ -15,14 +15,15 @@ use bee_core::{
 use bee_local_config::discovery::{DiscoverySecret, DiscoverySeeds};
 use bee_local_config::identity;
 use bee_local_config::network_registry::Instance;
+use bee_local_config::toml_config::ConfigValue;
 use common::{
     MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex, path_text, protected,
     ticket_file, unicast,
 };
 use common::{bind_addresses, checked_directory, wall};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{ErrorKind, Write},
     net::{IpAddr, SocketAddr, SocketAddrV4, ToSocketAddrs},
@@ -167,15 +168,20 @@ impl Profile {
     /// 校验一份已经读出的文档字节，检查项与 `load` 完全相同。生成器在写盘之前用它复核
     /// 自己要写出的字节，因此不会留下校验不通过的文档。
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
-        let tree = bee_local_config::toml_config::value_tree(bytes)
+        let document = bee_local_config::toml_config::document(bytes)
             .map_err(|_| Error::Rpc(RpcFailure::BadNetworkProfile))?;
-        let keys_allowed = |value: &Value, allowed: &[&str]| {
-            value
-                .as_object()
-                .is_none_or(|object| object.keys().all(|key| allowed.contains(&key.as_str())))
+        let keys_allowed = |table: &toml_edit::Table, allowed: &[&str]| {
+            table.iter().all(|(key, _)| allowed.contains(&key))
+        };
+        let bootstrap_allowed = match document.as_table().get("bootstrap") {
+            Some(toml_edit::Item::Table(table)) => keys_allowed(table, &["public", "ticket_file"]),
+            Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) => table
+                .iter()
+                .all(|(key, _)| matches!(key, "public" | "ticket_file")),
+            _ => true,
         };
         if !keys_allowed(
-            &tree,
+            document.as_table(),
             &[
                 "alias",
                 "network",
@@ -187,13 +193,11 @@ impl Profile {
                 "bootstrap_endpoints",
                 "dht_bootstrap",
             ],
-        ) || tree
-            .get("bootstrap")
-            .is_some_and(|value| !keys_allowed(value, &["public", "ticket_file"]))
+        ) || !bootstrap_allowed
         {
             return Err(Error::Rpc(RpcFailure::BadNetworkProfileField));
         }
-        let raw: RawProfile = bee_local_config::toml_config::deserialize(bytes)
+        let raw: RawProfile = bee_local_config::toml_config::from_document(&document)
             .map_err(|_| Error::Rpc(RpcFailure::BadNetworkProfile))?;
         if raw.alias.is_empty()
             || raw.alias.len() > MAX_ALIAS
@@ -458,14 +462,27 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         // 公告开关来自 profile：`member join` 不替操作员打开 DHT 公告，但也不会把它写成固定值。
         // 已退役的 `allow_unverified_announce` 不再写出：公告路径自己比对 DHT 已确认的
         // WAN 元组，成员配置里留一个兼容用的死键只会让读者以为它还管着什么。
-        Some(json!({
-            "dht": {
-                "secret_file": path_text(&secret_file),
-                "seeds_file": path_text(&seeds_file),
-                "bootstrap": profile.dht_bootstrap.to_vec(),
-                "announce": announce || profile.announce,
-            }
-        }))
+        let mut dht = BTreeMap::new();
+        dht.insert("secret_file".into(), path_text(&secret_file).into());
+        dht.insert("seeds_file".into(), path_text(&seeds_file).into());
+        dht.insert(
+            "bootstrap".into(),
+            ConfigValue::Array(
+                profile
+                    .dht_bootstrap
+                    .iter()
+                    .cloned()
+                    .map(ConfigValue::from)
+                    .collect(),
+            ),
+        );
+        dht.insert(
+            "announce".into(),
+            ConfigValue::Bool(announce || profile.announce),
+        );
+        let mut connectivity = BTreeMap::new();
+        connectivity.insert("dht".into(), ConfigValue::Table(dht));
+        Some(ConfigValue::Table(connectivity))
     };
     #[cfg(not(feature = "connectivity-dht"))]
     if !profile.dht_bootstrap.is_empty() {
@@ -473,7 +490,7 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         return Err(Error::Rpc(RpcFailure::ConnectivityFeatureDisabled));
     }
     #[cfg(not(feature = "connectivity-dht"))]
-    let dht: Option<Value> = None;
+    let dht: Option<ConfigValue> = None;
     let config_path = match output.target {
         JoinTarget::Member => directory.join("member.toml"),
         JoinTarget::Node => directory.join("node.toml"),
@@ -510,16 +527,13 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         dht,
     );
     if let Some(instance) = output.instance {
-        member.insert("control_socket".into(), json!(instance.member_socket()));
+        let socket = instance.member_socket();
+        member.insert("control_socket", ConfigValue::String(path_text(&socket)));
     }
     if output.replace && existing {
-        replace_config_file(
-            &config_path,
-            Value::Object(member),
-            output.instance.is_none(),
-        )?;
+        replace_config_file(&config_path, member, output.instance.is_none())?;
     } else {
-        write_config(&config_path, &Value::Object(member))?;
+        write_config(&config_path, &member)?;
     }
     Ok(TicketInstallation {
         node_id: device.id(),
@@ -632,7 +646,7 @@ pub fn discovery(
     Err(Error::Rpc(RpcFailure::ConnectivityFeatureDisabled))
 }
 
-fn member_bytes(member: &Value) -> Result<Vec<u8>> {
+fn member_bytes(member: &ConfigValue) -> Result<Vec<u8>> {
     let bad = || Error::Rpc(RpcFailure::JoinConfigInvalid);
     let mut doc = toml_edit::ser::to_document(member).map_err(|_| bad())?;
     let bootstraps = std::mem::take(&mut doc["bootstraps"])
@@ -711,7 +725,8 @@ fn member_bytes(member: &Value) -> Result<Vec<u8>> {
     }
     let bytes = doc.to_string().into_bytes();
     if bytes.len() > MAX_MEMBER_CONFIG
-        || bee_local_config::toml_config::value_tree(&bytes).map_err(|_| bad())? != *member
+        || bee_local_config::toml_config::deserialize::<ConfigValue>(&bytes).map_err(|_| bad())?
+            != *member
     {
         return Err(bad());
     }
@@ -719,7 +734,7 @@ fn member_bytes(member: &Value) -> Result<Vec<u8>> {
 }
 
 /// 新成员配置只建立一次：`O_EXCL`、0600、不跟随符号链接，并且内容与目录一起落盘。
-fn write_config(path: &Path, member: &Value) -> Result<()> {
+fn write_config(path: &Path, member: &ConfigValue) -> Result<()> {
     let bytes = member_bytes(member)?;
     let parent = path
         .parent()
@@ -755,6 +770,15 @@ fn write_config(path: &Path, member: &Value) -> Result<()> {
 /// 首次 `member join` 与显式改写的唯一构造点：两条路径写出同一份字段和取值。
 ///
 /// `initialize` 仍写 `true`：恢复与否由 `service/.first-start` 决定，不由这份文档里的开关决定。
+fn table<const N: usize>(entries: [(&str, ConfigValue); N]) -> ConfigValue {
+    ConfigValue::Table(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
 fn member_document(
     profile: &Profile,
     identity_path: &Path,
@@ -762,40 +786,62 @@ fn member_document(
     state: &Path,
     binds: &[String],
     endpoints: &[SocketAddr],
-    dht: Option<Value>,
-) -> Map<String, Value> {
-    let mut member = Map::new();
-    member.insert("alias".into(), json!(profile.alias));
-    member.insert("identity_file".into(), json!(path_text(identity_path)));
-    member.insert("ticket_file".into(), json!(path_text(ticket_path)));
-    member.insert(
+    dht: Option<ConfigValue>,
+) -> ConfigValue {
+    let mut entries = BTreeMap::new();
+    entries.insert("alias".into(), ConfigValue::String(profile.alias.clone()));
+    entries.insert(
+        "identity_file".into(),
+        ConfigValue::String(path_text(identity_path)),
+    );
+    entries.insert(
+        "ticket_file".into(),
+        ConfigValue::String(path_text(ticket_path)),
+    );
+    entries.insert(
         "roots".into(),
-        json!(
+        ConfigValue::Array(
             profile
                 .authorities
                 .iter()
-                .map(|authority| hex(authority))
-                .collect::<Vec<_>>()
+                .map(|authority| ConfigValue::String(hex(authority)))
+                .collect(),
         ),
     );
-    member.insert("state_dir".into(), json!(path_text(state)));
-    member.insert("bind".into(), json!(binds));
-    member.insert(
+    entries.insert("state_dir".into(), ConfigValue::String(path_text(state)));
+    entries.insert(
+        "bind".into(),
+        ConfigValue::Array(binds.iter().cloned().map(ConfigValue::String).collect()),
+    );
+    entries.insert(
         "bootstraps".into(),
-        json!([{
-            "ticket_file": path_text(&profile.bootstrap_ticket),
-            "endpoints": endpoints.iter().map(SocketAddr::to_string).collect::<Vec<_>>(),
-        }]),
+        ConfigValue::Array(vec![table([
+            (
+                "ticket_file",
+                ConfigValue::String(path_text(&profile.bootstrap_ticket)),
+            ),
+            (
+                "endpoints",
+                ConfigValue::Array(
+                    endpoints
+                        .iter()
+                        .map(|endpoint| ConfigValue::String(endpoint.to_string()))
+                        .collect(),
+                ),
+            ),
+        ])]),
     );
     if let Some(dht) = dht {
-        member.insert("connectivity".into(), dht);
+        entries.insert("connectivity".into(), dht);
     }
-    member.insert("initialize".into(), json!(true));
-    member.insert(
+    entries.insert("initialize".into(), ConfigValue::Bool(true));
+    entries.insert(
         "control_socket".into(),
-        json!(Instance::for_network(profile.network).member_socket()),
+        ConfigValue::String(path_text(
+            &Instance::for_network(profile.network).member_socket(),
+        )),
     );
-    member
+    ConfigValue::Table(entries)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -813,7 +859,7 @@ struct PublishedConfigError(#[source] Error);
 /// 失败时是否删掉本次备份取决于替换是否已经生效：`rename` 生效后旧文档就不在了，备份是
 /// 唯一的回滚依据，因此即使后面的目录 `fsync` 失败也必须保留它，并按结果未知返回；只有
 /// 替换尚未生效时才清理临时文件和备份。
-fn replace_config_file(path: &Path, mut member: Value, preserve_socket: bool) -> Result<()> {
+fn replace_config_file(path: &Path, mut member: ConfigValue, preserve_socket: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -839,14 +885,14 @@ fn replace_config_file(path: &Path, mut member: Value, preserve_socket: bool) ->
     let replaced = (|| -> Result<()> {
         let old = protected(path, MAX_MEMBER_CONFIG, RpcFailure::JoinConfigRequired)?;
         if preserve_socket {
-            let config = bee_local_config::toml_config::value_tree(&old)
+            let config: ConfigValue = bee_local_config::toml_config::deserialize(&old)
                 .map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?;
             if let Some(socket) = config.get("control_socket") {
                 let path = socket
                     .as_str()
                     .filter(|s| Path::new(s).is_absolute())
                     .ok_or(Error::Rpc(RpcFailure::JoinControlSocket))?;
-                member["control_socket"] = json!(path);
+                member.insert("control_socket", ConfigValue::String(path.to_owned()));
             }
         }
         let bytes = member_bytes(&member)?;
@@ -930,7 +976,7 @@ mod tests {
             "03".repeat(32),
         );
         let profile = Profile::parse(source.as_bytes()).unwrap();
-        let member = Value::Object(member_document(
+        let member = member_document(
             &profile,
             Path::new("/identity"),
             Path::new("/ticket"),
@@ -938,11 +984,11 @@ mod tests {
             &profile.bind,
             &["127.0.0.1:47818".parse().unwrap()],
             None,
-        ));
+        );
         let bytes = member_bytes(&member).unwrap();
-        let parsed = bee_local_config::toml_config::value_tree(&bytes).unwrap();
+        let parsed: ConfigValue = bee_local_config::toml_config::deserialize(&bytes).unwrap();
         assert_eq!(parsed["alias"], "lab-home");
-        assert_eq!(parsed["bind"], json!(["eno1:47817"]));
+        assert_eq!(parsed["bind"][0], "eno1:47817");
         let default_profile =
             Profile::parse(source.split_once('\n').unwrap().1.as_bytes()).unwrap();
         assert_eq!(default_profile.alias, "bee");

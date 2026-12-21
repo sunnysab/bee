@@ -301,11 +301,28 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn absolute_path(value: &serde_json::Value, field: &str) -> io::Result<PathBuf> {
-    let text = value
-        .get(field)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| invalid(format!("missing {field}")))?;
+/// 成员配置中注册表需要核对的路径和公钥视图；其余成员字段不在此处解释。
+#[derive(Deserialize)]
+struct MemberConfigView {
+    #[serde(default)]
+    ticket_file: Option<String>,
+    #[serde(default)]
+    control_socket: Option<String>,
+    #[serde(default)]
+    admin_socket: Option<String>,
+    #[serde(default)]
+    admin_public_key: Option<String>,
+    #[cfg(windows)]
+    #[serde(default)]
+    admin_public: Option<String>,
+}
+
+fn member_view(bytes: &[u8]) -> io::Result<MemberConfigView> {
+    crate::toml_config::deserialize(bytes).map_err(|_| invalid("invalid member configuration"))
+}
+
+fn absolute_text(text: Option<&str>, field: &str) -> io::Result<PathBuf> {
+    let text = text.ok_or_else(|| invalid(format!("missing {field}")))?;
     let path = PathBuf::from(text);
     if !path.is_absolute() || path.file_name().is_none() || text.as_bytes().contains(&0) {
         return Err(invalid(format!("invalid {field}")));
@@ -402,11 +419,10 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
     let expected = hex::<6>(&raw.network, "network identifier")?;
     let member = protected(&raw.member_config, MAX_CONFIG)
         .map_err(|e| invalid(format!("member_config: {e}")))?;
-    let member: serde_json::Value = crate::toml_config::value_tree(&member)
-        .map_err(|_| invalid("invalid member configuration"))?;
+    let member = member_view(&member)?;
     let ticket_path = member
-        .get("ticket_file")
-        .and_then(serde_json::Value::as_str)
+        .ticket_file
+        .as_deref()
         .ok_or_else(|| invalid("missing ticket_file"))?;
     let ticket = protected(Path::new(ticket_path), TICKET_LEN)
         .map_err(|e| invalid(format!("ticket_file: {e}")))?;
@@ -414,7 +430,7 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
     if ticket.claims.network != expected {
         return Err(invalid("network does not match member ticket"));
     }
-    let member_socket = absolute_path(&member, "control_socket")?;
+    let member_socket = absolute_text(member.control_socket.as_deref(), "control_socket")?;
     if raw
         .member_socket
         .as_ref()
@@ -425,17 +441,14 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
         ));
     }
     let admin_socket = member
-        .get("admin_socket")
-        .map(|_| absolute_path(&member, "admin_socket"))
+        .admin_socket
+        .as_deref()
+        .map(|socket| absolute_text(Some(socket), "admin_socket"))
         .transpose()?;
     let admin_public_key = member
-        .get("admin_public_key")
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| invalid("invalid admin_public_key"))
-                .and_then(|text| hex::<32>(text, "public key"))
-        })
+        .admin_public_key
+        .as_deref()
+        .map(|text| hex::<32>(text, "public key"))
         .transpose()?;
     if admin_socket.is_some() != admin_public_key.is_some() {
         return Err(invalid(
@@ -615,23 +628,23 @@ pub fn register(instance: &str, name: &str, member_config: &Path) -> io::Result<
         .ok_or_else(|| invalid("member_config must be valid UTF-8"))?;
     let member = protected(member_config, MAX_CONFIG)
         .map_err(|error| invalid(format!("member_config: {error}")))?;
-    let member: serde_json::Value = crate::toml_config::value_tree(&member)
-        .map_err(|_| invalid("invalid member configuration"))?;
+    let member = member_view(&member)?;
     let ticket_path = member
-        .get("ticket_file")
-        .and_then(serde_json::Value::as_str)
+        .ticket_file
+        .as_deref()
         .ok_or_else(|| invalid("missing ticket_file"))?;
     let ticket = protected(Path::new(ticket_path), TICKET_LEN)
         .map_err(|error| invalid(format!("ticket_file: {error}")))?;
     let ticket =
         Ticket::decode(&ticket).map_err(|error| invalid(format!("invalid ticket: {error}")))?;
-    let control_socket = absolute_path(&member, "control_socket")?;
+    let control_socket = absolute_text(member.control_socket.as_deref(), "control_socket")?;
     let control_socket = control_socket
         .to_str()
         .ok_or_else(|| invalid("control_socket must be valid UTF-8"))?;
     let admin_socket = member
-        .get("admin_socket")
-        .map(|_| absolute_path(&member, "admin_socket"))
+        .admin_socket
+        .as_deref()
+        .map(|socket| absolute_text(Some(socket), "admin_socket"))
         .transpose()?
         .map(|path| {
             path.to_str()
@@ -640,12 +653,10 @@ pub fn register(instance: &str, name: &str, member_config: &Path) -> io::Result<
         })
         .transpose()?;
     let admin_public_key = member
-        .get("admin_public_key")
-        .or_else(|| member.get("admin_public"))
-        .map(|value| {
-            let text = value
-                .as_str()
-                .ok_or_else(|| invalid("invalid admin_public_key"))?;
+        .admin_public_key
+        .as_deref()
+        .or(member.admin_public.as_deref())
+        .map(|text| {
             hex::<32>(text, "public key")?;
             Ok::<_, io::Error>(text.to_owned())
         })

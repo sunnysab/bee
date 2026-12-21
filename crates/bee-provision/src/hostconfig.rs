@@ -257,12 +257,19 @@ mod tests {
 
     #[test]
     fn the_default_document_has_no_privilege_separation_fields() {
-        let value = bee_local_config::toml_config::value_tree(&rendered()).unwrap();
+        let value: bee_local_config::toml_config::ConfigValue =
+            bee_local_config::toml_config::deserialize(&rendered()).unwrap();
         for field in ["member_config", "runtime_uid", "runtime_gid"] {
             assert!(value.get(field).is_none(), "{field}");
         }
-        assert_eq!(value["tun_name"], json!(DEFAULT_TUN_NAME));
-        assert_eq!(value["allowed_prefixes"], json!(DEFAULT_PREFIXES));
+        assert_eq!(value["tun_name"].as_str(), Some(DEFAULT_TUN_NAME));
+        let prefixes: Vec<_> = value["allowed_prefixes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(bee_local_config::toml_config::ConfigValue::as_str)
+            .collect();
+        assert_eq!(prefixes, DEFAULT_PREFIXES);
     }
 
     #[test]

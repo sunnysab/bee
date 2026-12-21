@@ -29,6 +29,7 @@ use bee_core::{
         policy, registry,
     },
 };
+use bee_local_config::toml_config::ConfigValue;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, de};
 use serde_json::{Value, json};
@@ -724,19 +725,58 @@ struct SeedsReplace {
     base_generation: Decimal,
 }
 
-fn connectivity_patch(method: Method, params: Value, reload: &Reload) -> Result<(u64, Value)> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigValidateParams {
+    base_generation: Decimal,
+    patch: ConfigPatch,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigReloadParams {
+    base_generation: Decimal,
+    patch: ConfigPatch,
+    durable: bool,
+}
+
+fn config_table<const N: usize>(entries: [(&str, ConfigValue); N]) -> ConfigValue {
+    ConfigValue::Table(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
+fn config_patch(field: &str, value: ConfigValue) -> ConfigPatch {
+    let mut fields = BTreeMap::new();
+    fields.insert(field.to_owned(), value);
+    ConfigPatch::new(fields)
+}
+
+fn connectivity_patch(
+    method: Method,
+    params: Value,
+    reload: &Reload,
+) -> Result<(u64, ConfigPatch)> {
     let (field, value, base) = match method {
         Method::ConnectivityMappingSet => {
             let p: MappingSet = typed(params)?;
             let value = match (p.enabled, p.local_addr, p.gateway_addr, p.interface) {
-                (false, None, None, None) => Value::Null,
+                (false, None, None, None) => ConfigValue::Null,
                 (true, Some(local), Some(gateway), Some(interface)) => {
-                    let mut value =
-                        json!({"local_addr":local,"gateway_addr":gateway,"interface":interface});
+                    let mut entries = BTreeMap::new();
+                    entries.insert("local_addr".into(), ConfigValue::String(local.to_string()));
+                    entries.insert(
+                        "gateway_addr".into(),
+                        ConfigValue::String(gateway.to_string()),
+                    );
+                    entries.insert("interface".into(), ConfigValue::String(interface));
                     if let Some(socket) = reload.mapping_source_socket() {
-                        value["source_socket"] = json!(socket);
+                        entries.insert("source_socket".into(), ConfigValue::Integer(socket as i64));
                     }
-                    value
+                    ConfigValue::Table(entries)
                 }
                 _ => return Err(BAD),
             };
@@ -750,9 +790,22 @@ fn connectivity_patch(method: Method, params: Value, reload: &Reload) -> Result<
             if !cfg!(feature = "connectivity-dht") {
                 return Err(Error::Rpc(RpcFailure::Unsupported));
             }
+            let mode = match p.mode {
+                DhtModeName::Off => "off",
+                DhtModeName::Lookup => "lookup",
+                DhtModeName::Announce => "announce",
+            };
             (
                 "connectivity.dht",
-                json!({"mode":p.mode,"bootstrap":p.bootstrap}),
+                config_table([
+                    ("mode", ConfigValue::String(mode.into())),
+                    (
+                        "bootstrap",
+                        ConfigValue::Array(
+                            p.bootstrap.into_iter().map(ConfigValue::String).collect(),
+                        ),
+                    ),
+                ]),
                 p.base_generation,
             )
         }
@@ -763,7 +816,15 @@ fn connectivity_patch(method: Method, params: Value, reload: &Reload) -> Result<
             }
             (
                 "connectivity.seeds",
-                json!({"seed_ids":p.seeds}),
+                config_table([(
+                    "seed_ids",
+                    ConfigValue::Array(
+                        p.seeds
+                            .into_iter()
+                            .map(|seed| ConfigValue::String(hex(&seed.0)))
+                            .collect(),
+                    ),
+                )]),
                 Some(p.base_generation),
             )
         }
@@ -771,7 +832,7 @@ fn connectivity_patch(method: Method, params: Value, reload: &Reload) -> Result<
     };
     Ok((
         base.map_or_else(|| reload.generation(), |base| base.0),
-        json!({field:value}),
+        config_patch(field, value),
     ))
 }
 
@@ -956,9 +1017,6 @@ fn key<const N: usize>(value: &Value, name: &str) -> Result<[u8; N]> {
 }
 fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
     runtime::keys(value, allowed).map_err(|_| BAD)
-}
-fn integer(value: &Value, name: &str) -> Result<u64> {
-    Ok(typed::<Decimal>(value.get(name).cloned().ok_or(BAD)?)?.0)
 }
 
 impl Dispatcher {
@@ -1555,11 +1613,11 @@ impl Dispatcher {
         }
         let executed = authorization.and_then(|()| {
             if method == Method::ConfigReload {
-                fields(&params, &["base_generation", "patch", "durable"])?;
+                let request: ConfigReloadParams = typed(params)?;
                 let applied = self.reload.as_mut().ok_or(INTERNAL)?.apply(
-                    integer(&params, "base_generation")?,
-                    &params["patch"],
-                    params["durable"].as_bool().ok_or(BAD)?,
+                    request.base_generation.0,
+                    &request.patch,
+                    request.durable,
                     context,
                 )?;
                 Ok(applied)
@@ -2449,17 +2507,11 @@ impl Dispatcher {
                 Ok(value)
             }
             Method::ConfigValidate => {
-                fields(&params, &["base_generation", "patch"])?;
+                let request: ConfigValidateParams = typed(params)?;
                 self.reload
                     .as_ref()
                     .ok_or(INTERNAL)?
-                    .validate(
-                        integer(&params, "base_generation")?,
-                        &params["patch"],
-                        node,
-                        wall,
-                        now,
-                    )
+                    .validate(request.base_generation.0, &request.patch, node, wall, now)
                     .map(|check| check.encode())
             }
             Method::ConfigReloadStatus => {
@@ -3486,7 +3538,8 @@ fn authorize(
             if !network(MANAGE_PEERING) {
                 return Err(DENIED);
             }
-            let patch = reload::flatten(params.get("patch").ok_or(BAD)?)?;
+            let patch: ConfigPatch = typed(params.get("patch").cloned().ok_or(BAD)?)?;
+            let patch = reload::flatten(&patch)?;
             !patch.contains_key("packet_acl") || network(MANAGE_ACL)
         }
         Method::MembersGet | Method::MembersList => network(MANAGE_MEMBERS),

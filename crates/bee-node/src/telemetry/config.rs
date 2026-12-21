@@ -1,7 +1,7 @@
 //! 成员配置中的统计模式解析；Linux 与 Windows 前台共用。
 
 use bee_core::{Error, Result};
-use serde_json::Value;
+use bee_local_config::toml_config::ConfigValue;
 use std::io;
 
 const LOCATION: &str = "$.statistics";
@@ -47,7 +47,7 @@ impl Config {
     }
 }
 
-pub(crate) fn parse(value: Option<&Value>) -> Result<Config> {
+pub(crate) fn parse(value: Option<&ConfigValue>) -> Result<Config> {
     let Some(value) = value else {
         return Ok(Config {
             mode: "builtin",
@@ -66,7 +66,7 @@ pub(crate) fn parse(value: Option<&Value>) -> Result<Config> {
     }
     let mode = object
         .get("mode")
-        .and_then(Value::as_str)
+        .and_then(ConfigValue::as_str)
         .ok_or_else(|| invalid("$.statistics.mode"))?;
     match mode {
         "off" | "builtin" => {
@@ -87,7 +87,7 @@ pub(crate) fn parse(value: Option<&Value>) -> Result<Config> {
             {
                 let endpoint = object
                     .get("endpoint")
-                    .and_then(Value::as_str)
+                    .and_then(ConfigValue::as_str)
                     .ok_or_else(|| invalid("$.statistics.endpoint"))?;
                 crate::telemetry::otel::endpoint_url(endpoint)
                     .map_err(|_| diagnostic("OTEL_BAD_ENDPOINT", "$.statistics.endpoint"))?;
@@ -104,7 +104,10 @@ pub(crate) fn parse(value: Option<&Value>) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    mod serde_json {
+        pub use crate::__bee_config_json as json;
+    }
+    use self::serde_json::json;
 
     #[test]
     fn statistics_modes_are_explicit_and_feature_gated() {

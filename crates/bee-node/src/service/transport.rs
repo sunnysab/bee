@@ -3,11 +3,12 @@
 //! 这里的三类事件（监听、附加成功、附加失败）都是观测：日志通道关闭只能丢掉这一行，
 //! 不能再被当成握手或重试的失败。
 use super::output::emit_best_effort;
-use super::runtime::{decode, keys, text};
+use super::runtime::decode;
 use crate::{Bucket, Node, permit::HostPermit, stream, tcp::SignalRole};
 use bee_core::{Error, NodeId, Result, control::Payload, native::Protocol};
+use bee_local_config::toml_config::ConfigValue;
 use bee_wire::envelope::STREAM_MAX;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::BTreeMap,
     io,
@@ -66,7 +67,23 @@ pub(super) struct Config {
 fn invalid() -> Error {
     Error::Invalid("SERVICE_TCP_CONFIG_OR_CONTEXT")
 }
-fn address(value: &Value) -> Result<SocketAddr> {
+fn command_error() -> Error {
+    Error::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND")
+}
+fn keys(value: &ConfigValue, allowed: &[&str]) -> Result<()> {
+    let object = value.as_object().ok_or_else(command_error)?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(command_error());
+    }
+    Ok(())
+}
+fn text<'a>(value: &'a ConfigValue, key: &str) -> Result<&'a str> {
+    value
+        .get(key)
+        .and_then(ConfigValue::as_str)
+        .ok_or_else(command_error)
+}
+fn address(value: &ConfigValue) -> Result<SocketAddr> {
     let address: SocketAddr = value
         .as_str()
         .ok_or_else(invalid)?
@@ -96,16 +113,16 @@ impl Config {
     /// Without a permit the carrier runs over ordinary OS streams, so the shape rules are the
     /// only thing this can check here; a permit-backed member still resolves every address
     /// through its own listeners and endpoints when the carrier opens.
-    pub(super) fn parse(value: Option<&Value>, _native: bool) -> Result<Option<Self>> {
+    pub(super) fn parse(value: Option<&ConfigValue>, _native: bool) -> Result<Option<Self>> {
         let Some(value) = value else { return Ok(None) };
         keys(value, &["listen", "dial"])?;
         let listeners = value
             .get("listen")
-            .and_then(Value::as_array)
+            .and_then(ConfigValue::as_array)
             .ok_or_else(invalid)?;
         let dials = value
             .get("dial")
-            .and_then(Value::as_array)
+            .and_then(ConfigValue::as_array)
             .ok_or_else(invalid)?;
         if listeners.len() > 4 || dials.len() > 4 {
             return Err(invalid());
@@ -1040,9 +1057,14 @@ fn hint(node: &Node, frame: &[u8]) -> Result<NodeId> {
 
 #[cfg(test)]
 mod tests {
+    use super::ConfigValue as Value;
     use super::*;
     use crate::experiment::{WALL, setup_hop};
     use std::net::TcpListener;
+    mod serde_json {
+        pub use crate::__bee_config_json as json;
+    }
+    use self::serde_json::json;
 
     fn unlinked_pair() -> ([Node; 2], [NodeId; 2]) {
         let [mut a, mut b]: [Node; 2] = setup_hop(2, &[], false).unwrap().try_into().ok().unwrap();

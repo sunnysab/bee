@@ -1,8 +1,6 @@
 //! Minimal public Guest proof closure; never ordinary Guest membership or a directory dump.
-use super::super::{
-    runtime::{decode, keys, number, text},
-    *,
-};
+use super::super::runtime::decode;
+use super::*;
 use crate::management_rpc::{GuestBundle, GuestBundleAddresses, GuestBundlePolicy};
 use bee_core::RpcFailure;
 use bee_core::membership::TICKET_LEN;
@@ -11,10 +9,8 @@ use bee_core::service::{
     grant::{Consent, Grant},
     guest::State as Guests,
 };
+use bee_local_config::toml_config::ConfigValue;
 use bee_wire::control::SERVICE_OBJECT_MAX;
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, Ipv6Addr},
@@ -29,6 +25,19 @@ pub(super) mod refresh;
 fn bad() -> Error {
     Error::Invalid("BAD_GUEST_BUNDLE")
 }
+fn keys(value: &ConfigValue, allowed: &[&str]) -> Result<()> {
+    let object = value.as_object().ok_or_else(bad)?;
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(bad());
+    }
+    Ok(())
+}
+fn text<'a>(value: &'a ConfigValue, key: &str) -> Result<&'a str> {
+    value.get(key).and_then(ConfigValue::as_str).ok_or_else(bad)
+}
+fn number(value: &ConfigValue, key: &str) -> Result<u64> {
+    value.get(key).and_then(ConfigValue::as_u64).ok_or_else(bad)
+}
 pub(super) fn bytes(value: &str, max: usize) -> Result<Vec<u8>> {
     if value.len() > max * 2
         || !value.len().is_multiple_of(2)
@@ -40,15 +49,18 @@ pub(super) fn bytes(value: &str, max: usize) -> Result<Vec<u8>> {
     }
     bee_core::encoding::decode_vec(value.as_bytes()).ok_or_else(bad)
 }
-fn list<'a>(value: &'a Value, key: &str, max: usize) -> Result<&'a [Value]> {
-    let v = value.get(key).and_then(Value::as_array).ok_or_else(bad)?;
+fn list<'a>(value: &'a ConfigValue, key: &str, max: usize) -> Result<&'a [ConfigValue]> {
+    let v = value
+        .get(key)
+        .and_then(ConfigValue::as_array)
+        .ok_or_else(bad)?;
     if v.is_empty() || v.len() > max {
         return Err(bad());
     }
     Ok(v)
 }
 /// One exact optional address-selection hint; the same unicast/ULA rule a bound context enforces.
-fn addresses(value: &Value) -> Result<(Ipv4Addr, Ipv6Addr)> {
+fn addresses(value: &ConfigValue) -> Result<(Ipv4Addr, Ipv6Addr)> {
     keys(value, &["ipv4", "ipv6"])?;
     let ipv4: Ipv4Addr = text(value, "ipv4")?.parse().map_err(|_| bad())?;
     let ipv6: Ipv6Addr = text(value, "ipv6")?.parse().map_err(|_| bad())?;
@@ -69,7 +81,7 @@ fn addresses(value: &Value) -> Result<(Ipv4Addr, Ipv6Addr)> {
 /// The protected bootstrap pins identity and scope even after its authorization expires.
 /// This never makes the returned Grant current; only `Proof::read` can do that.
 pub(super) fn descriptor(
-    value: &Value,
+    value: &ConfigValue,
     network: bee_core::NetworkId,
     guest: [u8; 32],
 ) -> Result<(Record, Grant, usize)> {
@@ -105,7 +117,7 @@ pub(in crate::service) struct Proof {
 impl Proof {
     /// Network and roots MUST come from protected operator pins, not from this imported bundle.
     pub fn read(
-        value: &Value,
+        value: &ConfigValue,
         network: bee_core::NetworkId,
         roots: Vec<[u8; 32]>,
         guest: [u8; 32],
@@ -148,11 +160,11 @@ impl Proof {
                 ticket: Ticket::decode(&bytes(text(value, "ticket")?, TICKET_LEN)?)?,
                 expired: value
                     .get("expired")
-                    .and_then(Value::as_bool)
+                    .and_then(ConfigValue::as_bool)
                     .ok_or_else(bad)?,
                 historical: value
                     .get("historical")
-                    .and_then(Value::as_bool)
+                    .and_then(ConfigValue::as_bool)
                     .ok_or_else(bad)?,
             });
         }
@@ -367,6 +379,11 @@ impl Node {
 #[cfg(test)]
 mod address_tests {
     use super::*;
+    mod serde_json {
+        pub use crate::__bee_config_json as json;
+    }
+    use self::serde_json::json;
+
     #[test]
     fn address_hints_are_strict_and_never_expand_bundle_keys() {
         assert!(addresses(&json!({"ipv4":"10.90.0.1","ipv6":"fd90::1"})).is_ok());

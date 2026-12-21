@@ -401,7 +401,7 @@ pub use bench::{
     BenchRunState, BenchSent, BenchStartState, BenchStarted, BenchStatus,
 };
 pub use config::{
-    ConfigChange, ConfigChangeClassification, ConfigEffective, ConfigEffectiveState,
+    ConfigChange, ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigPatch,
     ConfigReloadState, ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
 };
 pub use connectivity::{

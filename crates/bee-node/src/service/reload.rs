@@ -1,9 +1,11 @@
 //! Owner-side compare-and-swap of the local TOML declaration.
 use super::{connectivity, member_config, runtime};
+use crate::management_rpc::ConfigPatch;
 use crate::{Node, fs::read_protected as protected};
 use bee_core::RpcFailure;
 use bee_core::{Error, Result};
-use serde_json::{Value, json};
+use bee_local_config::toml_config::ConfigValue;
+use serde_json::json;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, OpenOptions},
@@ -27,8 +29,8 @@ fn log_rejected(field: Option<&str>, reason: &str) {
     });
 }
 
-fn patch_field(patch: &Value) -> Option<String> {
-    let fields = patch.as_object()?;
+fn patch_field(patch: &ConfigPatch) -> Option<String> {
+    let fields = patch.fields();
     if fields.len() != 1 {
         return None;
     }
@@ -57,7 +59,7 @@ fn changed_field(fields: &[&'static str]) -> Option<&'static str> {
 struct Candidate {
     dataplane: Option<crate::dco::Selection>,
     document: DocumentMut,
-    value: Value,
+    value: ConfigValue,
     fields: connectivity::ReloadFields,
     changes: Vec<&'static str>,
     acl: Vec<bee_core::management::PacketFilterRule>,
@@ -88,7 +90,7 @@ pub(super) struct ReloadChange {
 }
 
 impl ReloadChange {
-    fn encode(&self) -> Value {
+    fn encode(&self) -> serde_json::Value {
         json!({"field": self.field, "classification": "live"})
     }
 }
@@ -120,7 +122,7 @@ struct ReloadEffective {
 }
 
 impl ReloadEffective {
-    fn encode(&self) -> Value {
+    fn encode(&self) -> serde_json::Value {
         json!({
             "durable": self.durable,
             "source_changed": self.source_changed,
@@ -141,7 +143,7 @@ pub(super) struct ReloadStatus {
 }
 
 impl ReloadStatus {
-    pub(super) fn encode(&self) -> Value {
+    pub(super) fn encode(&self) -> serde_json::Value {
         let mut value = json!({
             "reload_id": &self.reload_id,
             "generation": self.generation.to_string(),
@@ -160,12 +162,12 @@ impl ReloadStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ReloadView {
     generation: u64,
-    config: Value,
+    config: ConfigValue,
     effective: ReloadEffective,
 }
 
 impl ReloadView {
-    pub(super) fn encode(&self) -> Value {
+    pub(super) fn encode(&self) -> serde_json::Value {
         json!({
             "generation": self.generation.to_string(),
             "source_format": "toml",
@@ -181,7 +183,7 @@ pub(super) struct ReloadCheck {
 }
 
 impl ReloadCheck {
-    pub(super) fn encode(&self) -> Value {
+    pub(super) fn encode(&self) -> serde_json::Value {
         json!({
             "valid": true,
             "changes": self.changes.iter().map(ReloadChange::encode).collect::<Vec<_>>(),
@@ -192,7 +194,7 @@ impl ReloadCheck {
 
 pub(super) enum Apply {
     Complete(ReloadStatus),
-    Other(Value),
+    Other(serde_json::Value),
     Write {
         worker: tokio::task::JoinHandle<Result<bool>>,
         prepared: Box<PreparedReload>,
@@ -204,7 +206,7 @@ pub(super) struct Reload {
     bind_interfaces: Vec<Option<String>>,
     disk: Vec<u8>,
     document: DocumentMut,
-    value: Value,
+    value: ConfigValue,
     generation: u64,
     status: VecDeque<ReloadStatus>,
     pending: Option<Activation>,
@@ -244,7 +246,10 @@ impl Reload {
         for field in ["identity_file", "ticket_file"] {
             redact(&mut config, field);
         }
-        if let Some(bootstraps) = config.get_mut("bootstraps").and_then(Value::as_array_mut) {
+        if let Some(bootstraps) = config
+            .get_mut("bootstraps")
+            .and_then(ConfigValue::as_array_mut)
+        {
             for bootstrap in bootstraps {
                 redact(bootstrap, "ticket_file");
             }
@@ -314,7 +319,7 @@ impl Reload {
     fn prepare(
         &self,
         generation: u64,
-        patch: &Value,
+        patch: &ConfigPatch,
         base: &DocumentMut,
         node: &Node,
         wall: u64,
@@ -358,7 +363,7 @@ impl Reload {
                 "bootstraps" => {
                     reload_bootstraps = true;
                     if value.is_null() {
-                        *value = json!([]);
+                        *value = ConfigValue::Array(Vec::new());
                     }
                     replace(document.as_table_mut(), "bootstraps", value)?;
                     changes.push("bootstraps");
@@ -401,13 +406,14 @@ impl Reload {
                             if !parent.contains_key("dht")
                                 && (value.is_null()
                                     || value.as_object().is_some_and(|fields| {
-                                        fields.get("mode").and_then(Value::as_str) == Some("off")
+                                        fields.get("mode").and_then(ConfigValue::as_str)
+                                            == Some("off")
                                             && fields.iter().all(|(key, value)| {
                                                 key == "mode"
                                                     || (key == "bootstrap"
                                                         && value
                                                             .as_array()
-                                                            .is_some_and(Vec::is_empty))
+                                                            .is_some_and(<[ConfigValue]>::is_empty))
                                             })
                                     }))
                             {
@@ -417,7 +423,9 @@ impl Reload {
                             }
                             let dht = table(parent, "dht")?;
                             if value.is_null() {
-                                *value = json!({"mode":"off"});
+                                let mut off = BTreeMap::new();
+                                off.insert("mode".into(), ConfigValue::String("off".into()));
+                                *value = ConfigValue::Table(off);
                             }
                             let updates = value.as_object().ok_or(BAD)?;
                             for (key, new) in updates {
@@ -440,7 +448,7 @@ impl Reload {
                                 .and_then(|v| v.get("seed_ids"))
                             {
                                 // A selection may narrow pins in a protected file, never replace its trust source.
-                                if !ids.is_array()
+                                if ids.as_array().is_none()
                                     || !dht.contains_key("seeds_file")
                                     || dht.get("mode").and_then(Item::as_str) == Some("off")
                                 {
@@ -449,13 +457,13 @@ impl Reload {
                                 replace(dht, "seed_ids", ids)?;
                             } else {
                                 let stored = match value {
-                                    Value::Null | Value::String(_) => &*value,
-                                    Value::Object(value) if value.len() == 1 => {
+                                    ConfigValue::Null | ConfigValue::String(_) => &*value,
+                                    ConfigValue::Table(value) if value.len() == 1 => {
                                         value.get("seeds_file").ok_or(BAD)?
                                     }
                                     _ => return Err(BAD),
                                 };
-                                if !(stored.is_null() || stored.is_string()) {
+                                if !(stored.is_null() || stored.as_str().is_some()) {
                                     return Err(BAD);
                                 }
                                 replace(dht, "seeds_file", stored)?;
@@ -473,8 +481,7 @@ impl Reload {
         if rendered.len() > member_config::MAX_CONFIG_BYTES {
             return Err(BAD);
         }
-        let value =
-            bee_local_config::toml_config::value_tree(rendered.as_bytes()).map_err(|_| BAD)?;
+        let value = ConfigValue::from_document(&document).map_err(|_| BAD)?;
         let (acl, connectivity, bootstraps) = member_config::hot_options(
             &value,
             node,
@@ -515,7 +522,7 @@ impl Reload {
     pub fn validate(
         &self,
         generation: u64,
-        patch: &Value,
+        patch: &ConfigPatch,
         node: &Node,
         wall: u64,
         now: u64,
@@ -529,7 +536,7 @@ impl Reload {
     pub fn apply(
         &mut self,
         generation: u64,
-        patch: &Value,
+        patch: &ConfigPatch,
         durable: bool,
         context: &mut super::mgmt_api::Context<'_>,
     ) -> Result<Apply> {
@@ -543,7 +550,7 @@ impl Reload {
     fn apply_inner(
         &mut self,
         generation: u64,
-        patch: &Value,
+        patch: &ConfigPatch,
         durable: bool,
         context: &mut super::mgmt_api::Context<'_>,
     ) -> Result<Apply> {
@@ -882,16 +889,18 @@ fn changes(candidate: &Candidate) -> Vec<ReloadChange> {
         .collect()
 }
 
-fn redact(config: &mut Value, key: &str) {
+fn redact(config: &mut ConfigValue, key: &str) {
     if let Some(field) = config.get_mut(key) {
-        *field = json!({"configured":true});
+        let mut marked = BTreeMap::new();
+        marked.insert("configured".into(), ConfigValue::Bool(true));
+        *field = ConfigValue::Table(marked);
     }
 }
 
-pub(super) fn flatten(patch: &Value) -> Result<BTreeMap<String, Value>> {
+pub(super) fn flatten(patch: &ConfigPatch) -> Result<BTreeMap<String, ConfigValue>> {
     let mut fields = BTreeMap::new();
-    for (key, value) in patch.as_object().ok_or(BAD)? {
-        if key == "connectivity" || (key == "path_policy" && value.is_object()) {
+    for (key, value) in patch.fields() {
+        if (key == "connectivity" || key == "path_policy") && value.is_object() {
             for (field, value) in value.as_object().ok_or(BAD)? {
                 if fields
                     .insert(format!("{key}.{field}"), value.clone())
@@ -936,11 +945,16 @@ fn table<'a>(parent: &'a mut Table, name: &str) -> Result<&'a mut Table> {
     entry.as_table_mut().ok_or(BAD)
 }
 
-fn replace(parent: &mut Table, key: &str, value: &Value) -> Result<()> {
+fn replace(parent: &mut Table, key: &str, value: &ConfigValue) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct PatchField<'a> {
+        field: &'a ConfigValue,
+    }
     if value.is_null() {
         parent.remove(key);
     } else {
-        let mut wrapped = toml_edit::ser::to_document(&json!({"field":value})).map_err(|_| BAD)?;
+        let mut wrapped =
+            toml_edit::ser::to_document(&PatchField { field: value }).map_err(|_| BAD)?;
         let mut item = wrapped.remove("field").ok_or(BAD)?;
         if let Some(old) = parent.get_mut(key) {
             decorate(&mut item, old);
@@ -1075,19 +1089,25 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
 #[cfg(test)]
 mod tests {
     use super::patch_field;
+    use crate::management_rpc::ConfigPatch;
+    use crate::service::member_config::fixture_value;
     use serde_json::json;
+
+    fn patch(value: serde_json::Value) -> ConfigPatch {
+        ConfigPatch::from_value(fixture_value(value)).unwrap()
+    }
 
     #[test]
     fn rejected_field_is_a_bounded_key_not_a_value() {
         assert_eq!(
-            patch_field(&json!({"typo": "secret"})).as_deref(),
+            patch_field(&patch(json!({"typo": "secret"}))).as_deref(),
             Some("typo")
         );
         assert_eq!(
-            patch_field(&json!({"connectivity": {"wrong": "secret"}})).as_deref(),
+            patch_field(&patch(json!({"connectivity": {"wrong": "secret"}}))).as_deref(),
             Some("connectivity.wrong")
         );
-        assert_eq!(patch_field(&json!({"bad\nkey": 1})), None);
-        assert_eq!(patch_field(&json!({"a": 1, "b": 2})), None);
+        assert_eq!(patch_field(&patch(json!({"bad\nkey": 1}))), None);
+        assert_eq!(patch_field(&patch(json!({"a": 1, "b": 2}))), None);
     }
 }
