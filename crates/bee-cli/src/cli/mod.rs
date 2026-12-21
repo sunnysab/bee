@@ -26,6 +26,8 @@ mod network;
 mod output;
 #[cfg(any(target_os = "linux", windows))]
 mod peering;
+#[cfg(windows)]
+mod service;
 #[cfg(any(target_os = "linux", windows))]
 mod ticket;
 #[cfg(target_os = "linux")]
@@ -62,6 +64,10 @@ enum Command {
     #[cfg(any(target_os = "linux", windows))]
     #[command(subcommand)]
     Member(member::Command),
+    /// 管理 Windows 网络实例服务
+    #[cfg(windows)]
+    #[command(subcommand)]
+    Service(service::Command),
     /// 运行访客或创建访客密钥
     #[cfg(target_os = "linux")]
     #[command(subcommand)]
@@ -130,6 +136,8 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
         Some(Command::Guest(command)) => guest::run(command),
         #[cfg(any(target_os = "linux", windows))]
         Some(Command::Member(command)) => member::run(command),
+        #[cfg(windows)]
+        Some(Command::Service(command)) => service::run(command),
         #[cfg(target_os = "linux")]
         Some(Command::Network(command)) => network::run(command),
         #[cfg(any(target_os = "linux", windows))]

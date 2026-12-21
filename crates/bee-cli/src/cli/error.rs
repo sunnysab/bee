@@ -26,7 +26,7 @@ pub(crate) enum CliError {
     },
 
     /// 参数取值不符合该项要求，命令尚未发出请求；`source` 保留解析失败。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[error("{source}")]
     InvalidValue {
         #[source]
@@ -127,7 +127,7 @@ impl CliError {
     pub(crate) fn exit(&self) -> Exit {
         match self {
             Self::BadArguments { .. } => Exit::Usage,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Self::InvalidValue { .. } => Exit::Usage,
             Self::Client(source) => client_exit(source),
             Self::Core(source) => core_exit(source),
@@ -284,7 +284,7 @@ fn classify(layer: &(dyn StdError + 'static)) -> Option<(String, Exit)> {
     if let Some(error) = layer.downcast_ref::<bee_core::Error>() {
         return Some((core_text(error), core_exit(error)));
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(error) = layer.downcast_ref::<bee::network_registry::SelectionError>() {
         return Some((error.to_string(), Exit::Usage));
     }

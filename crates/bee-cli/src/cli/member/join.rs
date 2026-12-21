@@ -28,6 +28,12 @@ pub(in crate::cli) struct Join {
     /// 指定配置文件的绝对路径，父目录须为当前用户专用目录
     #[arg(long, value_name = "PATH")]
     config_output: Option<PathBuf>,
+    /// 本机监听地址，最多四项
+    #[arg(long, value_name = "IP:PORT|IFACE:PORT")]
+    bind: Vec<String>,
+    /// 引导票据与对端地址，可重复指定
+    #[arg(long, requires = "package", num_args = 2, value_names = ["TICKET", "IP:PORT"])]
+    bootstrap: Vec<String>,
     #[cfg(target_os = "linux")]
     #[command(flatten)]
     device: Device,
@@ -50,12 +56,6 @@ struct Device {
     /// 覆盖可信网络配置中的引导地址
     #[arg(long, requires = "ticket", value_name = "HOST:PORT")]
     bootstrap_endpoint: Option<String>,
-    /// 本机监听地址，最多四项
-    #[arg(long, value_name = "IP:PORT|IFACE:PORT")]
-    bind: Vec<String>,
-    /// 引导票据与对端地址，可重复指定
-    #[arg(long, requires="package", num_args=2, value_names=["TICKET","IP:PORT"])]
-    bootstrap: Vec<String>,
     /// 本机服务实例名，默认使用网络 ID
     #[arg(long, conflicts_with = "local_socket")]
     instance: Option<bee::network_registry::Instance>,
@@ -83,8 +83,7 @@ impl Join {
     }
 
     pub(super) fn install(&self) -> Result<Value> {
-        #[cfg(target_os = "linux")]
-        let binds: Vec<_> = self.device.bind.iter().map(String::as_str).collect();
+        let binds: Vec<_> = self.bind.iter().map(String::as_str).collect();
         #[cfg(target_os = "linux")]
         if let (Some(ticket), Some(profile)) = (&self.device.ticket, &self.device.network) {
             use bee::member::{self, JoinTarget, TicketJoin};
@@ -119,18 +118,17 @@ impl Join {
             .ok_or(Error::Invalid("BAD_ONBOARDING_ARGUMENTS"))?;
         let mut options = bee::member::JoinOptions::new(package, &self.directory);
         options.config_output = self.config_output.as_deref();
-        #[cfg(target_os = "linux")]
         let mut peers = Vec::new();
+        for pair in self.bootstrap.as_chunks::<2>().0 {
+            let address = pair[1]
+                .parse()
+                .map_err(|_| Error::Rpc(bee_core::RpcFailure::JoinBootstrapAddress))?;
+            peers.push((std::path::Path::new(&pair[0]), address));
+        }
+        options.bootstraps = &peers;
+        options.binds = &binds;
         #[cfg(target_os = "linux")]
         {
-            for pair in self.device.bootstrap.as_chunks::<2>().0 {
-                let address = pair[1]
-                    .parse()
-                    .map_err(|_| Error::Rpc(bee_core::RpcFailure::JoinBootstrapAddress))?;
-                peers.push((std::path::Path::new(&pair[0]), address));
-            }
-            options.bootstraps = &peers;
-            options.binds = &binds;
             use bee::member::ControlLocation;
             options.control = match self.device.instance.as_ref() {
                 Some(instance) => ControlLocation::Instance(instance),

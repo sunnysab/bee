@@ -6,12 +6,8 @@ use std::{path::PathBuf, process::ExitCode};
 /// 本地控制入口解析失败。
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum EndpointError {
-    /// Windows 上未指定成员控制命名管道。
-    #[cfg(windows)]
-    #[error("MEMBER_SOCKET_REQUIRED")]
-    SocketRequired,
     /// 实例注册表或显式目标无法解析。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[error("INSTANCE_SELECTION_FAILED: {source}。也可用 --socket 显式指定控制入口。")]
     Selection {
         #[source]
@@ -23,26 +19,17 @@ pub(crate) enum EndpointError {
 pub(crate) struct Endpoint {
     /// 本地控制入口，显式指定时跳过实例注册表
     #[arg(long, value_name = "PATH")]
-    #[cfg_attr(windows, arg(required = true))]
     pub(super) socket: Option<PathBuf>,
     /// 已启用的本机实例名
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[arg(long, conflicts_with = "socket", value_name = "NAME")]
     pub(super) instance: Option<bee::network_registry::Instance>,
 }
 
 impl Endpoint {
     fn resolve(self, admin: bool) -> Result<PathBuf, EndpointError> {
-        #[cfg(target_os = "linux")]
-        {
-            bee::network_registry::control_socket(self.socket, self.instance.as_ref(), admin)
-                .map_err(|source| EndpointError::Selection { source })
-        }
-        #[cfg(windows)]
-        {
-            let _ = admin;
-            self.socket.ok_or(EndpointError::SocketRequired)
-        }
+        bee::network_registry::control_socket(self.socket, self.instance.as_ref(), admin)
+            .map_err(|source| EndpointError::Selection { source })
     }
 
     pub(crate) fn with_member(self, run: impl FnOnce(PathBuf) -> ExitCode) -> ExitCode {

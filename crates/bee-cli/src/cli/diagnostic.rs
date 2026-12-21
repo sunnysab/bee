@@ -334,7 +334,6 @@ pub(crate) fn hint(code: &str) -> Option<&'static str> {
         "REJOIN_BUSY" => "已有重新入网操作在进行；请等待完成或稍后重试。",
         "REJOIN_RECOVERY_WALL_ROLLBACK" => "检测到系统时钟回拨；请校正时钟后再继续恢复。",
         "CURSOR_EXPIRED" => "列表查询期间视图已变化，请重新执行查询。",
-        "MEMBER_SOCKET_REQUIRED" => "Windows 上请用 --socket 指定成员命名管道。",
         "SHOW_BAD_STATUS" | "STATS_BAD_STATUS" => {
             "节点返回的状态字段不完整或格式无效；请核对两端版本。"
         }

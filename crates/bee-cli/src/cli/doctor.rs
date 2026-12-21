@@ -101,7 +101,7 @@ enum Section {
 /// 只读检查成员配置与运行状态
 #[derive(clap::Args)]
 #[command(
-    after_help = "请在成员运行账号下读取受保护的配置和材料。指定目标时只检查本机状态，不向目标发包。Windows 上除 version 外须用 --config 指定配置。"
+    after_help = "请在成员运行账号下读取受保护的配置和材料。指定目标时只检查本机状态，不向目标发包。Windows 上除 version 外须用 --config 或 --instance 指定配置。"
 )]
 pub(super) struct Options {
     /// 目标 IP，须指定 TCP 或 UDP 端口
@@ -117,8 +117,7 @@ pub(super) struct Options {
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
     /// 从注册表读取指定实例的配置和控制入口
-    #[cfg(target_os = "linux")]
-    #[arg(long,conflicts_with_all=["socket","config"],value_name="NAME")]
+    #[arg(long, conflicts_with_all = ["socket", "config"], value_name = "NAME")]
     instance: Option<bee::network_registry::Instance>,
     /// 覆盖配置中的本地控制入口
     #[arg(long, requires = "config", value_name = "PATH")]
@@ -758,31 +757,17 @@ fn inspect(options: &Options) -> Report {
     }
     let path = match &options.config {
         Some(path) => path.clone(),
-        None => {
-            #[cfg(target_os = "linux")]
-            {
-                match bee::network_registry::resolve(options.instance.as_ref()) {
-                    Ok(network) => network.member_config,
-                    Err(error) => {
-                        report.add(
-                            "config",
-                            Level::Error,
-                            format!("{error}。也可用 --config 指定成员配置文件。"),
-                        );
-                        return report;
-                    }
-                }
-            }
-            #[cfg(windows)]
-            {
+        None => match bee::network_registry::resolve(options.instance.as_ref()) {
+            Ok(network) => network.member_config,
+            Err(error) => {
                 report.add(
                     "config",
                     Level::Error,
-                    "缺少成员配置路径。请用 --config 指定成员配置文件。",
+                    format!("{error}。也可用 --config 指定成员配置文件。"),
                 );
                 return report;
             }
-        }
+        },
     };
     let (config, owner) = match load_config(&path) {
         Ok(config) => config,

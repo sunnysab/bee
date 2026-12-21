@@ -41,7 +41,7 @@ pub(super) fn events(json: bool) -> bee_core::Result<()> {
                 item(&mut out, value, 2)?;
             }
         }
-        Ok(())
+        out.flush()
     })
 }
 
