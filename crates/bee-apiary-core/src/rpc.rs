@@ -641,6 +641,16 @@ impl Response {
         }
     }
 
+    /// 不带请求 id 的结果体，仅供服务端持久化已执行写请求的结果快照。
+    ///
+    /// 线上成功响应必须回显请求 id，不能直接发送此帧。
+    pub fn unaddressed_result(result: Value) -> Self {
+        Self {
+            id: None,
+            body: ResponseBody::Result(result),
+        }
+    }
+
     /// 错误响应；无法确定合法 id 时传 `None`，线上写 `null`。
     pub fn error(id: Option<Id>, code: ErrorCode, message: impl Into<String>) -> Self {
         Self {

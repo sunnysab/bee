@@ -884,7 +884,7 @@ fn command(
         return Some(invalid());
     };
     let reply = |result: Result<Value>| match result {
-        Ok(result) => json!({"v":1,"id":id,"result":result}),
+        Ok(result) => control::result(id.clone(), result),
         Err(error) => {
             control::error_with_reason(id.clone(), "INTERNAL", "INTERNAL", &error.to_string())
         }

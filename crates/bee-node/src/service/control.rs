@@ -3,7 +3,7 @@ use crate::{Error, Result, management_rpc};
 use bee_apiary_core::{
     auth::{Challenge, admin_input},
     error::ErrorCode,
-    rpc::ErrorBody,
+    rpc::{Id, Response},
 };
 use bee_core::UncertainOperation::Control;
 use serde_json::{Value, json};
@@ -61,18 +61,71 @@ fn is_wait(value: &Value) -> bool {
         && value.get("method").and_then(Value::as_str) == Some("management.wait_commit")
 }
 
-pub(super) fn error(id: Value, code: &'static str, message: &'static str) -> Value {
+/// 线上响应 id：合法请求回显原 id，无法确认时写 `null`。
+#[derive(Clone, Debug, Default)]
+pub(super) struct RpcId(Option<Id>);
+
+impl From<Id> for RpcId {
+    fn from(id: Id) -> Self {
+        Self(Some(id))
+    }
+}
+
+impl From<&Id> for RpcId {
+    fn from(id: &Id) -> Self {
+        Self(Some(id.clone()))
+    }
+}
+
+impl From<Option<Id>> for RpcId {
+    fn from(id: Option<Id>) -> Self {
+        Self(id)
+    }
+}
+
+impl From<Value> for RpcId {
+    fn from(value: Value) -> Self {
+        Self::from(&value)
+    }
+}
+
+impl From<&Value> for RpcId {
+    fn from(value: &Value) -> Self {
+        Self(value.as_str().and_then(|id| Id::new(id).ok()))
+    }
+}
+
+fn encode_response(response: Response) -> Value {
+    serde_json::to_value(response).expect("JSON RPC response contains only JSON values")
+}
+
+/// 构造共享 RPC 信封的成功响应。
+pub(super) fn result(id: impl Into<RpcId>, result: Value) -> Value {
+    let id = id
+        .into()
+        .0
+        .expect("successful RPC response requires a valid request id");
+    encode_response(Response::result(id, result))
+}
+
+/// 构造共享 RPC 信封的错误响应。
+pub(super) fn error(id: impl Into<RpcId>, code: &'static str, message: &'static str) -> Value {
     error_with_reason(id, code, code, message)
 }
 
+/// 构造带具体业务 reason 的共享 RPC 错误响应。
 pub(super) fn error_with_reason(
-    id: Value,
+    id: impl Into<RpcId>,
     code: &'static str,
     reason: &'static str,
     message: &str,
 ) -> Value {
-    let error = ErrorBody::with_reason(ErrorCode::from_wire(code), reason, message);
-    json!({"v":1,"id":id,"error":error})
+    encode_response(Response::error_with_reason(
+        id.into().0,
+        ErrorCode::from_wire(code),
+        reason,
+        message,
+    ))
 }
 
 fn result_timeout(elapsed: tokio::time::error::Elapsed) -> Error {

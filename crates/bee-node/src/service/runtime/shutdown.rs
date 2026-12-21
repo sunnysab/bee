@@ -3,6 +3,7 @@ use super::super::{local_protocol, mgmt_api};
 use super::{PendingStop, StopReply, wall};
 use crate::management_rpc::{NodeStopState, NodeStopped};
 use crate::member_control::LocalStopped;
+use bee_apiary_core::rpc::Response;
 use bee_core::{Error, Result, RpcFailure};
 use serde_json::json;
 
@@ -41,8 +42,9 @@ pub(super) async fn reply(stop_reply: StopReply, result: &Result<()>) -> Result<
                             state: NodeStopState::Stopped,
                         })
                         .map_err(|_| Error::Invalid("MANAGEMENT_STOP_RESPONSE"))?;
-                        let mut saved = json!({"v":1,"id":null,"result":stopped});
-                        let outcome = saved.clone();
+                        let outcome =
+                            serde_json::to_value(Response::unaddressed_result(stopped.clone()))
+                                .map_err(|_| Error::Invalid("MANAGEMENT_STOP_RESPONSE"))?;
                         let wall = wall().unwrap_or(0);
                         let audit_enabled = trail.enabled();
                         let persisted = tokio::task::spawn_blocking(move || {
@@ -58,10 +60,7 @@ pub(super) async fn reply(stop_reply: StopReply, result: &Result<()>) -> Result<
                         })
                         .await;
                         match persisted {
-                            Ok((true, Ok(()))) => {
-                                saved["id"] = id;
-                                saved
-                            }
+                            Ok((true, Ok(()))) => mgmt_api::result(id, stopped),
                             Ok((false, _)) => {
                                 // 固定文案，不含任何请求参数；安全停止已执行，审计缺口不伪装成成功。
                                 eprintln!("MANAGEMENT_AUDIT_STOP_UNCONFIRMED");

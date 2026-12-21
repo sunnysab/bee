@@ -12,7 +12,7 @@ use crate::member_control::{
 };
 use bee_apiary_core::{
     ErrorCode,
-    rpc::{Id, Response, decode_request},
+    rpc::{Id, decode_request},
 };
 use bee_core::{Error, NodeId, Result, RpcFailure};
 use serde::Serialize;
@@ -177,8 +177,7 @@ pub(super) fn bench_status(node: &Node, run_id: Hex<4>) -> Result<LocalBenchStat
 /// 编码版本化成功响应。
 pub(super) fn success(id: &Id, result: impl Serialize) -> Result<Value> {
     let result = serde_json::to_value(result).map_err(|_| Error::Rpc(RpcFailure::Internal))?;
-    let response = Response::result(id.clone(), result);
-    serde_json::to_value(response).map_err(|_| Error::Rpc(RpcFailure::Internal))
+    Ok(control::result(id, result))
 }
 
 /// 将本地控制操作错误编码为与管理 RPC 一致的错误体。

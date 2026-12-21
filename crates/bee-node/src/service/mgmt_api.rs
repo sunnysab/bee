@@ -171,10 +171,7 @@ pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Resul
     })
 }
 
-pub(super) use super::control::{error, error_with_reason};
-fn result(id: Value, value: Value) -> Value {
-    json!({"v":1,"id":id,"result":value})
-}
+pub(super) use super::control::{error, error_with_reason, result};
 
 pub(super) struct Context<'a> {
     pub node: &'a mut Node,
@@ -383,6 +380,18 @@ enum Emit {
     Close(Error),
 }
 
+/// 订阅后续的持久化通知帧；沿用现有顶层 `event` 形状，不包在 `result` 里。
+#[derive(serde::Serialize)]
+struct CommitPersistedFrame<'a> {
+    v: u8,
+    id: &'a Value,
+    event: &'static str,
+    network: String,
+    epoch: String,
+    seq: String,
+    commit_id: String,
+}
+
 /// 首帧与后续帧都先在这条路径上对当前全网 `DELEGATE_ADMIN` 重新鉴权。
 ///
 /// “提交进行中暂不发”只适用于已经登记过的后续帧：首帧的初始授权不可用立即失败。
@@ -471,18 +480,19 @@ fn stream_emit(stream: &Stream, node: &Node, wall: u64) -> Emit {
         (Some(persisted), Ok(computed)) if persisted == computed => persisted,
         _ => return Emit::Close(Error::Rpc(RpcFailure::CursorExpired)),
     };
-    Emit::Frame {
-        next,
-        value: json!({
-            "v":1,
-            "id":stream.id,
-            "event":"commit_persisted",
-            "network":hex(&state.network()),
-            "epoch":state.epoch().to_string(),
-            "seq":next.to_string(),
-            "commit_id":commit_id.to_string(),
-        }),
-    }
+    let value = match encode(CommitPersistedFrame {
+        v: 1,
+        id: &stream.id,
+        event: "commit_persisted",
+        network: hex(&state.network()),
+        epoch: state.epoch().to_string(),
+        seq: next.to_string(),
+        commit_id: commit_id.to_string(),
+    }) {
+        Ok(value) => value,
+        Err(error) => return Emit::Close(error),
+    };
+    Emit::Frame { next, value }
 }
 
 /// `events.subscribe` 的唯一可接受参数；逐帧重鉴权也用同一形状。
