@@ -2,9 +2,9 @@
 
 版本 1 为 Linux Unix socket 上的逐行 JSON RPC。成员配置见[成员本地控制](member-daemon.md#控制权限与结果)。此页只描述下列本机方法；不提供远程管理、多个配置公钥、强同 UID 隔离、事件历史重放或 Guest 私钥导出。
 
-Linux 上，`member status`、`member connectivity`、`member show`、`member stats`、`member bench`、`member stop` 和在线管理命令可以用 `--socket PATH` 直接连接，也可以用 `--instance NAME` 选择已启用的实例。两个选项互斥。使用管理身份时，注册实例必须配置 `admin_socket`。显式指定路径会跳过注册表。
+Linux 和 Windows 上，`member status`、`member show`、`member stats`、`member bench`、`member stop` 和在线管理命令可以用 `--socket PATH` 直接连接，也可以用 `--instance NAME` 选择已启用的实例。两个选项互斥。使用管理身份时，注册实例必须配置 `admin_socket`。显式指定路径会跳过注册表。Windows 的 `member connectivity` 尚不提供。
 
-未指定目标时读取 `/etc/bee/networks.d`，只启用一个实例时自动选中。多个实例同时启用时，可以在其中一个注册项写入 `default = true`；默认实例不唯一或存在无法读取、格式错误或重复网络的注册项时，自动选择报错。显式 `--instance` 不受其他无关注册项错误影响，但所选注册项无效或禁用时仍会报错。注册表不存在或不可读时不会猜测实例或套接字路径。
+未指定目标时，Linux 读取 `/etc/bee/networks.d`（root:root 0755、文件 0644），Windows 读取 `%ProgramData%\Bee\networks.d`（SYSTEM 和 Administrators 可写，普通登录用户只读），只启用一个实例时自动选中。多个实例同时启用时，可以在其中一个注册项写入 `default = true`；默认实例不唯一或存在无法读取、格式错误或重复网络的注册项时，自动选择报错。显式 `--instance` 不受其他无关注册项错误影响，但所选注册项无效或禁用时仍会报错。注册表不存在或不可读时不会猜测实例或套接字路径。
 
 普通 socket 命令只读取公开注册项，不读取成员配置或票据。要使用自动选择或 `--instance`，注册项必须提供与成员配置的 `control_socket` 一致的 `member_socket` 绝对路径，例如 `/etc/bee/networks.d/office.toml`：
 

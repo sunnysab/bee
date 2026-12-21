@@ -50,6 +50,20 @@ Function .onInit
 FunctionEnd
 
 Section "${PRODUCT}"
+  !ifndef APIARY
+    ; 升级前只停止指向当前安装目录的本产品服务，并记录需要恢复的实例。
+    InitPluginsDir
+    SetOutPath "$PLUGINSDIR"
+    File "bee-services.ps1"
+    nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\bee-services.ps1" stop "$INSTDIR\${EXE}" "$PLUGINSDIR\running-services.txt"'
+    Pop $0
+    Pop $1
+    ${If} $0 != "0"
+      MessageBox MB_ICONSTOP|MB_OK "无法停止正在运行的 Bee 服务：$1" /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+  !endif
   ClearErrors
   SetOutPath "$INSTDIR"
   ; 不在文件占用时跳过更新，避免将旧版本登记成新版本。
@@ -75,18 +89,45 @@ Section "${PRODUCT}"
     CreateShortcut "$SMPROGRAMS\Apiary.lnk" "$INSTDIR\${EXE}"
   !endif
   IfErrors failed
+  !ifndef APIARY
+    ; 替换完成后恢复升级前正在运行的实例；启动失败不回滚已写入的程序文件。
+    nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\bee-services.ps1" start "$INSTDIR\${EXE}" "$PLUGINSDIR\running-services.txt"'
+    Pop $2
+    Pop $3
+    ${If} $2 != "0"
+      MessageBox MB_ICONEXCLAMATION|MB_OK "Bee 程序已更新，但部分服务未能重新启动：$3" /SD IDOK
+      DetailPrint "service restart failed: $3"
+    ${EndIf}
+  !endif
   Goto done
   failed:
     MessageBox MB_ICONSTOP|MB_OK "安装失败，请关闭 ${PRODUCT} 并检查目录权限。" /SD IDOK
     SetErrorLevel 1
     Abort
   done:
+  !ifndef APIARY
+    RMDir /r "$PLUGINSDIR"
+  !endif
 SectionEnd
 
 Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
   StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCT}"
+  !ifndef APIARY
+    ; 停止并移除本安装目录对应的 Bee 服务，保留用户配置、身份和状态。
+    InitPluginsDir
+    SetOutPath "$PLUGINSDIR"
+    File "bee-services.ps1"
+    nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\bee-services.ps1" uninstall "$INSTDIR\${EXE}"'
+    Pop $0
+    Pop $1
+    ${If} $0 != "0"
+      MessageBox MB_ICONSTOP|MB_OK "无法停止或移除 Bee 服务：$1" /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+  !endif
   ClearErrors
   Delete "$INSTDIR\${EXE}"
   ${If} ${Errors}
@@ -117,4 +158,7 @@ Section "Uninstall"
     SetErrorLevel 1
     Abort
   cleanup_done:
+  !ifndef APIARY
+    RMDir /r "$PLUGINSDIR"
+  !endif
 SectionEnd

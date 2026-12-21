@@ -29,7 +29,7 @@ makensis -WX packaging/windows/installer.nsi
 
 首次构建需要下载微软 CRT 和 Windows SDK。cargo-xwin 0.21.4 自动选择 SDK 26100 时可能找不到 x86_64 头文件，以上命令指定已验证的 SDK 22621。构建和打包无需 Wine。
 
-输出为 `target/x86_64-pc-windows-msvc/release/bee-cli-windows-x64-setup.exe`。安装和卸载均需管理员权限，通过 UAC 提权；安装到 64 位系统的 `Program Files\Bee`，注册到 64 位卸载项。用 64 位 PowerShell 执行 `& "$env:ProgramFiles\Bee\bee.exe" version` 核对。安装程序不修改 PATH，不启动成员，也不安装驱动；host 模式的 Wintun 和权限要求见 [Windows 前台成员](../docs/member-daemon.md#windows-前台成员)。
+输出为 `target/x86_64-pc-windows-msvc/release/bee-cli-windows-x64-setup.exe`。安装和卸载均需管理员权限，通过 UAC 提权；安装到 64 位系统的 `Program Files\Bee`，注册到 64 位卸载项。用 64 位 PowerShell 执行 `& "$env:ProgramFiles\Bee\bee.exe" version` 核对。安装程序不修改 PATH，不自动创建成员实例，也不安装驱动；实例由管理员用 `bee service install` 注册为 `Bee-<instance>` 服务。升级前安装程序会停止指向当前安装目录的运行中实例并在替换后恢复；卸载会停止并移除这些服务，保留用户配置、身份和状态。host 模式的 Wintun 和权限要求见 [Windows 前台成员](../docs/member-daemon.md#windows-前台成员)。
 
 此配方只生成 x64 二进制和安装程序，不是原生 ARM64 包。Windows 11 ARM64 需要系统提供 x64 模拟；应在目标设备验证程序和所需驱动兼容性。32 位进程中的 `ProgramFiles` 可能指向 `Program Files (x86)`，在 ARM64 上尤其不要据此推断安装目录；请从 64 位 PowerShell 使用 `$env:ProgramFiles` 或从「已安装的应用」启动卸载程序。
 

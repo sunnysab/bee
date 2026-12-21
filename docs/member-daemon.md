@@ -258,6 +258,25 @@ server = "192.0.2.1:3478"
 
 发送前会复查源地址、目标成员、访问权限、调度方式和会话。地址视图版本变化、主机路由配置变更或失效、已绑定的会话更换时，相关待发包会被丢弃。进入发送流程后，即使发送失败也不会自动重发。
 
+## Windows 服务
+
+Windows 为每个网络实例注册一个服务控制管理器（SCM）服务，行为与 Linux 的 `bee@<instance>.service` 对应。先以提升权限的管理员账户准备成员配置和材料，再注册实例：
+
+```powershell
+bee member join --package C:\ProgramData\Bee\incoming\package `
+  --bind 192.168.50.20:48120 --bootstrap C:\ProgramData\Bee\incoming\peer.tckt 203.0.113.10:48120 `
+  "$env:LOCALAPPDATA\BeeMember"
+bee service install --instance office --config "$env:LOCALAPPDATA\BeeMember\member.toml" --name office.bee
+bee service start --instance office
+bee service status --instance office --json
+```
+
+`service install` 在 `%ProgramData%\Bee\networks.d\<instance>.toml` 写入公开只读实例注册项（SYSTEM 和 Administrators 可写，普通登录用户只读），并创建显示名为 `Bee Mesh (<instance>)` 的服务。服务名是 `Bee-<instance>`，启动命令为 `"<安装目录>\bee.exe" service run --instance <instance>`，以 LocalSystem 运行并启用自动启动；失败恢复策略为 60 秒内最多三次、每次延迟 2 秒重启。`service uninstall` 停止并删除服务，同时移除注册项，但保留成员配置、身份和状态。`--instance` 同时适用于 `member run/status/stop/show/stats` 和 `doctor`；未指定时自动选择唯一的启用实例。
+
+服务日志写入 `%ProgramData%\Bee\logs\<instance>\member.jsonl`，单个文件达到 8 MiB 后轮换为 `member.jsonl.1`。服务进程没有控制台，事件不再输出到 stdout。Windows 服务只运行 host 模式，需要已安装 Wintun DLL；首次启动可能需要管理员在 Windows 防火墙中按程序、接口和端口放行入站通信。
+
+LocalSystem 服务创建的成员命名管道允许本机已认证用户连接：普通用户只能查询状态和统计，`member stop` 与 `bench` 控制需要管理员令牌；管理管道只允许 SYSTEM 和 Administrators 连接，管理请求仍需签名挑战。前台运行的非服务成员继续沿用同一账户校验。安装包升级前会停止指向当前安装目录的 `Bee-*` 服务，写入文件后恢复升级前正在运行的实例；卸载时停止并移除这些服务。
+
 ## 控制权限与结果
 
 成员控制 socket 的父目录须为运行用户所有的安全目录。实例运行目录 `/run/bee/<实例名>` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0666`；任意本机用户可连接并查询状态与统计。成员控制还包含 `stop` 等本地写操作，非服务 UID 的本地控制只允许 `status` 和 `statistics`（版本化公开读取见[管理 API](management-api.md)），`stop` 等仍需服务 UID（`bee`）或 root。以下假设 `SOCKET` 是配置的绝对路径：

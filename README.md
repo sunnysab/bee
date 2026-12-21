@@ -21,7 +21,7 @@ Bee 用 Rust 实现了一个点对点虚拟网络。你可以给家里的服务�
 | Linux ARM64 | `bee-aarch64-unknown-linux-musl.tar.gz` | 解压后直接运行 `./bee` |
 | Windows x64 | `bee-cli-windows-x64-setup.exe` | 运行安装程序，在安装目录使用 `bee.exe` |
 
-Linux 软件包提供 `bee` 命令和 systemd 服务模板。安装后运行 `bee version` 查看版本，运行 `bee --help` 查看命令。Windows 安装程序不修改 `PATH`，网络接口需要单独准备 Wintun，见 [Windows 前台成员](docs/member-daemon.md#windows-前台成员)。
+Linux 软件包提供 `bee` 命令和 systemd 服务模板。安装后运行 `bee version` 查看版本，运行 `bee --help` 查看命令。Windows 安装程序不修改 `PATH`，网络接口需要单独准备 Wintun；管理员可用 `bee service install` 按网络实例注册服务，见 [Windows 服务](docs/member-daemon.md#windows-服务)。
 
 ## 本机双成员演示
 
