@@ -21,50 +21,80 @@ pub(crate) enum Ownership {
     Foreign,
 }
 
-/// Reads the ownership of [`TABLE`] out of one `nft -j list tables` document.
+/// 一张已解析的 nftables 表条目。
+#[derive(Debug, Clone)]
+struct TableEntry {
+    name: String,
+    family: Option<String>,
+    comment: Option<String>,
+    handle: Option<u64>,
+}
+
+/// nft -j list tables 在协议边界解析后的文档。
+#[derive(Debug, Clone)]
+pub(crate) struct NftDocument {
+    tables: Vec<TableEntry>,
+}
+
+impl NftDocument {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+        let malformed = || Error::Host(HostError::NatSnapshotMalformed);
+        let document: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| malformed())?;
+        let entries = document
+            .get("nftables")
+            .and_then(|value| value.as_array())
+            .ok_or_else(malformed)?;
+        let mut tables = Vec::new();
+        for entry in entries {
+            let Some(table) = entry.get("table") else {
+                continue;
+            };
+            let table = table.as_object().ok_or_else(malformed)?;
+            let name = table
+                .get("name")
+                .and_then(|value| value.as_str())
+                .ok_or_else(malformed)?
+                .to_owned();
+            tables.push(TableEntry {
+                name,
+                family: table
+                    .get("family")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned),
+                comment: table
+                    .get("comment")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned),
+                handle: table.get("handle").and_then(|value| value.as_u64()),
+            });
+        }
+        Ok(Self { tables })
+    }
+}
+
+/// Reads the ownership of TABLE out of one parsed nft -j list tables document.
 ///
-/// Every `table` entry is inspected, so a second table of the same name (impossible in nftables,
+/// Every table entry is inspected, so a second table of the same name (impossible in nftables,
 /// but not impossible in a doctored document) cannot hide behind the first. A document that does
 /// not have the expected shape is refused instead of being read as "absent".
-pub(crate) fn ownership(document: &serde_json::Value, marker: &str) -> Result<Ownership> {
+pub(crate) fn ownership(document: &NftDocument, marker: &str) -> Result<Ownership> {
     let malformed = || Error::Host(HostError::NatSnapshotMalformed);
-    let entries = document
-        .get("nftables")
-        .and_then(|value| value.as_array())
-        .ok_or_else(malformed)?;
     let mut found = Ownership::Absent;
-    for entry in entries {
-        let Some(table) = entry.get("table") else {
-            continue;
-        };
-        let table = table.as_object().ok_or_else(malformed)?;
-        let name = table
-            .get("name")
-            .and_then(|value| value.as_str())
-            .ok_or_else(malformed)?;
-        if name != TABLE {
+    for table in &document.tables {
+        if table.name != TABLE {
             continue;
         }
-        let family = table
-            .get("family")
-            .and_then(|value| value.as_str())
-            .ok_or_else(malformed)?;
+        let family = table.family.as_deref().ok_or_else(malformed)?;
         if family != FAMILY {
             // A table of this name in another family is also ours to leave alone, but it is not
             // the one this module creates; report it as foreign so the caller refuses to guess.
             found = Ownership::Foreign;
             continue;
         }
-        let comment = table.get("comment").and_then(|value| value.as_str());
-        found = if comment == Some(marker) {
+        found = if table.comment.as_deref() == Some(marker) {
             match found {
                 Ownership::Foreign => Ownership::Foreign,
-                _ => Ownership::Ours(
-                    table
-                        .get("handle")
-                        .and_then(|h| h.as_u64())
-                        .ok_or_else(malformed)?,
-                ),
+                _ => Ownership::Ours(table.handle.ok_or_else(malformed)?),
             }
         } else {
             Ownership::Foreign
@@ -298,20 +328,25 @@ mod tests {
 
     #[test]
     fn ownership_distinguishes_absent_ours_and_foreign() {
-        let absent = serde_json::json!({"nftables": [{"metainfo": {}}]});
+        let parse = |bytes: &[u8]| NftDocument::parse(bytes).unwrap();
+        let absent = parse(br#"{"nftables": [{"metainfo": {}}]}"#);
         assert_eq!(ownership(&absent, MARKER).unwrap(), Ownership::Absent);
-        let ours = serde_json::json!({"nftables": [
-            {"metainfo": {}},
-            {"table": {"family": "inet", "name": "bee_nat", "comment": MARKER, "handle": 42}}
-        ]});
+        let ours = parse(
+            br#"{"nftables": [
+                {"metainfo": {}},
+                {"table": {"family": "inet", "name": "bee_nat", "comment": "bee-nat-v1-test", "handle": 42}}
+            ]}"#,
+        );
         assert_eq!(ownership(&ours, MARKER).unwrap(), Ownership::Ours(42));
         assert_eq!(
             ownership(&ours, "different-instance").unwrap(),
             Ownership::Foreign
         );
-        let foreign = serde_json::json!({"nftables": [
-            {"table": {"family": "inet", "name": "bee_nat", "comment": null}}
-        ]});
+        let foreign = parse(
+            br#"{"nftables": [
+                {"table": {"family": "inet", "name": "bee_nat", "comment": null}}
+            ]}"#,
+        );
         assert_eq!(ownership(&foreign, MARKER).unwrap(), Ownership::Foreign);
         assert!(deletion(Ownership::Foreign).is_err());
         assert!(deletion(Ownership::Absent).unwrap().is_none());

@@ -1093,9 +1093,8 @@ impl Resource {
             None,
             deadline,
         )?;
-        let value: Value = serde_json::from_slice(&document)
-            .map_err(|_| Error::Host(HostError::NatSnapshotMalformed))?;
-        nat::ownership(&value, &self.nat_marker)
+        let document = nat::NftDocument::parse(&document)?;
+        nat::ownership(&document, &self.nat_marker)
     }
 
     fn nft_call(
