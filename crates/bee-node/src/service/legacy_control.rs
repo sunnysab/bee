@@ -41,3 +41,20 @@ pub(super) fn bench_status(view: BenchRunView) -> Result<Value> {
 pub(super) fn guest_bundle(bundle: GuestBundle) -> Value {
     json!({"event": "guest_bundle", "bundle": bundle})
 }
+
+/// 旧协议把成员侧 Guest 状态包装为事件响应。
+pub(super) fn guest_host_status(
+    status: Option<super::guest::member::GuestHostStatus>,
+) -> Result<Value> {
+    match status {
+        Some(status) => {
+            let mut value =
+                serde_json::to_value(status).map_err(|_| Error::Rpc(RpcFailure::Internal))?;
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert("event".to_owned(), json!("guest_host_status"));
+            }
+            Ok(value)
+        }
+        None => Ok(json!({"event":"guest_host_status","enabled":false,"bindings":[]})),
+    }
+}

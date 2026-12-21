@@ -6,13 +6,13 @@ use bee_core::Result;
 use bee_platform::host::guest::{Device, Network};
 use bee_platform::host::policy::Config;
 use bee_platform::tun::{MTU, Tun, create_exclusive_with_mtu};
-use serde_json::{Value, json};
+use serde::Serialize;
 use std::{
     collections::{
         BTreeMap, BTreeSet,
         btree_map::{Entry, OccupiedEntry},
     },
-    net::SocketAddr,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 type Key = ([u8; 32], usize, bool);
@@ -38,6 +38,35 @@ pub(in crate::service) struct Member {
     next: u64,
     networks: BTreeMap<Owned, Network>,
 }
+/// 成员侧 Guest 转发状态；旧协议与展示层只在边界编码字段。
+#[derive(Serialize)]
+pub(in crate::service) struct GuestHostStatus {
+    enabled: bool,
+    listen: Option<SocketAddr>,
+    clients: usize,
+    active_flows: usize,
+    backpressure_drops: u64,
+    rejected: u64,
+    last_error: Option<String>,
+    tun: &'static str,
+    bindings: Vec<GuestHostBindingStatus>,
+}
+
+#[derive(Serialize)]
+struct GuestHostBindingStatus {
+    grant: String,
+    index: usize,
+    guest: String,
+    direction: u8,
+    port: u16,
+    guest4: Ipv4Addr,
+    member4: Ipv4Addr,
+    guest6: Ipv6Addr,
+    member6: Ipv6Addr,
+    proxies: usize,
+    healthy_backends: usize,
+}
+
 impl Member {
     pub fn open(node: &Node, bind: SocketAddr, budget: Ledger, policy: Config) -> Result<Self> {
         #[cfg(target_os = "linux")]
@@ -213,8 +242,50 @@ impl Member {
         drop(retired);
         Ok(())
     }
-    pub fn status(&self) -> Value {
-        json!({"event":"guest_host_status","enabled":true,"listen":self.host.address().ok(),"clients":self.host.diagnostics().0,"active_flows":self.host.total_flows(),"backpressure_drops":self.host.backpressure_drops(),"rejected":self.host.diagnostics().1,"last_error":self.host.diagnostics().2,"tun":"bee-guest0","bindings":self.host.bindings().iter().map(|b|json!({"grant":hex(&b.grant),"index":b.index,"guest":hex(&b.guest),"direction":b.cap.direction,"port":b.cap.port,"guest4":b.mapping.guest4(),"member4":b.mapping.member4(),"guest6":b.mapping.guest6(),"member6":b.mapping.member6(),"proxies":self.proxies.keys().filter(|(grant,index,_)|*grant==b.grant && *index==b.index).count(),"healthy_backends":self.proxies.iter().filter(|((grant,index,_),_)|*grant==b.grant && *index==b.index).map(|(_,p)|p.stats().healthy_backends).sum::<usize>()})).collect::<Vec<_>>()})
+    pub(in crate::service) fn status(&self) -> GuestHostStatus {
+        let diagnostics = self.host.diagnostics();
+        let last_error = diagnostics.2.map(str::to_owned);
+        GuestHostStatus {
+            enabled: true,
+            listen: self.host.address().ok(),
+            clients: diagnostics.0,
+            active_flows: self.host.total_flows(),
+            backpressure_drops: self.host.backpressure_drops(),
+            rejected: diagnostics.1,
+            last_error,
+            tun: "bee-guest0",
+            bindings: self
+                .host
+                .bindings()
+                .into_iter()
+                .map(|binding| GuestHostBindingStatus {
+                    grant: hex(&binding.grant),
+                    index: binding.index,
+                    guest: hex(&binding.guest),
+                    direction: binding.cap.direction,
+                    port: binding.cap.port,
+                    guest4: binding.mapping.guest4(),
+                    member4: binding.mapping.member4(),
+                    guest6: binding.mapping.guest6(),
+                    member6: binding.mapping.member6(),
+                    proxies: self
+                        .proxies
+                        .keys()
+                        .filter(|(grant, index, _)| {
+                            *grant == binding.grant && *index == binding.index
+                        })
+                        .count(),
+                    healthy_backends: self
+                        .proxies
+                        .iter()
+                        .filter(|((grant, index, _), _)| {
+                            *grant == binding.grant && *index == binding.index
+                        })
+                        .map(|(_, proxy)| proxy.stats().healthy_backends)
+                        .sum(),
+                })
+                .collect(),
+        }
     }
     /// 当前本机已配置的转发绑定，按 `(Grant 对象 ID, 能力项序号)` 报告。
     ///
