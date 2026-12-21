@@ -1643,7 +1643,7 @@ impl Dispatcher {
                 });
                 return None;
             }
-            Ok(reload::Apply::Complete(status)) => Ok(status.encode()),
+            Ok(reload::Apply::Complete(status)) => encode(status),
             Ok(reload::Apply::Other(value)) => Ok(value),
             Err(err) => Err(err),
         };
@@ -1809,7 +1809,7 @@ impl Dispatcher {
                             .as_mut()
                             .expect("重载状态存在")
                             .finish_write(*prepared, written, context)
-                            .map(|status| status.encode());
+                            .and_then(encode);
                         let trail = self.trail(Method::ConfigReload, principal, attempt);
                         self.finish_execution(trail, executed, reply, id, key, context.wall);
                     }
@@ -2502,9 +2502,9 @@ impl Dispatcher {
             }
             Method::ConfigGet => {
                 fields(&params, &[])?;
-                let mut value = self.reload.as_ref().ok_or(INTERNAL)?.get().encode();
-                value["head"] = json!(node.management_state().map(head_ref));
-                Ok(value)
+                let mut snapshot = self.reload.as_ref().ok_or(INTERNAL)?.get();
+                snapshot.head = node.management_state().map(head_ref);
+                encode(snapshot)
             }
             Method::ConfigValidate => {
                 let request: ConfigValidateParams = typed(params)?;
@@ -2512,7 +2512,7 @@ impl Dispatcher {
                     .as_ref()
                     .ok_or(INTERNAL)?
                     .validate(request.base_generation.0, &request.patch, node, wall, now)
-                    .map(|check| check.encode())
+                    .and_then(encode)
             }
             Method::ConfigReloadStatus => {
                 fields(&params, &["reload_id"])?;
@@ -2520,7 +2520,7 @@ impl Dispatcher {
                     .as_ref()
                     .ok_or(INTERNAL)?
                     .status(runtime::text(&params, "reload_id")?)
-                    .map(|status| status.encode())
+                    .and_then(encode)
             }
             Method::ManagementHead => {
                 fields(&params, &["author_public", "capability_proof"])?;

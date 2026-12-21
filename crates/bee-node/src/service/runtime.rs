@@ -82,8 +82,8 @@ pub(super) fn wall() -> Result<u64> {
         .map_err(|_| bad())?
         .as_secs())
 }
-pub(super) fn emit(value: Value) -> Result<()> {
-    super::output::emit(value)
+pub(super) fn emit(event: NodeEvent) -> Result<()> {
+    super::output::emit(event)
 }
 
 fn reply_to(reply: tokio::sync::oneshot::Sender<Value>, result: Result<Value>) {
@@ -311,7 +311,7 @@ struct EstablishState {
     retry: std::collections::BTreeMap<NodeId, u64>,
 }
 
-fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -> Vec<Value> {
+fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -> Vec<NodeEvent> {
     state.retry.retain(|peer, _| {
         node.trust
             .members
@@ -340,14 +340,17 @@ fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -
             .retry
             .insert(peer, now.saturating_add(ESTABLISH_RETRY_MS));
         events.push(match node.connect_mesh(peer) {
-            Ok(()) => json!({"event":"target_registered","peer":hex(&peer)}),
-            Err(error) => {
-                json!({"event":"target_error","peer":hex(&peer),"detail":error.to_string()})
-            }
+            Ok(()) => NodeEvent::TargetRegistered { peer: hex(&peer) },
+            Err(error) => NodeEvent::TargetError {
+                peer: hex(&peer),
+                detail: error.to_string(),
+            },
         });
     }
     if let Err(error) = node.controller_tick(wall, now) {
-        events.push(json!({"event":"controller_error","detail":error.to_string()}));
+        events.push(NodeEvent::ControllerError {
+            detail: error.to_string(),
+        });
     }
     events
 }
@@ -1159,7 +1162,7 @@ async fn serve_config(
             // A probe with no answer must not block the next attempt forever: the lab controller
             // expires half-open handshakes itself, and a native loop has no other mechanism.
             if node.expire_initial_handshakes(now) > 0 {
-                let _ = emit(json!({"event":"handshake_expired"}));
+                let _ = emit(NodeEvent::HandshakeExpired);
             }
             if let Err(error) = node.poll_with_buffer(wall, now, &mut udp_buffer) {
                 let recover = dynamic_bindings
@@ -1241,10 +1244,14 @@ async fn serve_config(
             node.bench_tick(now);
             if let Some(active) = &mut guest && let Err(error) = active.pump(&mut node, wall, now) {
                 if let Err(cleanup) = active.close(&mut node, wall, now) {
-                    let _ = emit(json!({"event":"guest_cleanup_failed","reason":cleanup.to_string()}));
+                    let _ = emit(NodeEvent::GuestCleanupFailed {
+                        reason: cleanup.to_string(),
+                    });
                 }
                 guest = None;
-                let _ = emit(json!({"event":"guest_host_disabled","reason":error.to_string()}));
+                let _ = emit(NodeEvent::GuestHostDisabled {
+                    reason: error.to_string(),
+                });
             }
             if !node.management_pending() && !node.service_pending() && now >= next_proxy_refresh {
                 maintain_proxies(&mut node, &mut proxies, wall, now);
@@ -1580,9 +1587,16 @@ async fn serve_config(
     proxy_cleanup?;
     service_cleanup?;
     let now = start.elapsed().as_millis() as u64;
-    stopped_event = Some(
-        json!({"event":"stopped","scheduler":scheduler_status(&node,now,&node.mesh_path_views(now)),"path_metrics_total":node.resources().path_metrics,"path_metrics_report_limit":64,"path_metrics":path_metrics(&node),"bridge":bridge.stats,"egress":node.egress_stats(now),"multicast":node.multicast_status(now),"mesh":mesh_status(&node)}),
-    );
+    stopped_event = Some(NodeEvent::StoppedDetailed {
+        scheduler: scheduler_status(&node, now, &node.mesh_path_views(now)),
+        path_metrics_total: node.resources().path_metrics,
+        path_metrics_report_limit: 64,
+        path_metrics: path_metrics(&node),
+        bridge: bridge.stats.clone(),
+        egress: node.egress_stats(now),
+        multicast: node.multicast_status(now),
+        mesh: mesh_status(&node),
+    });
     Ok(())
     }.await;
     let dns_cleanup = match dns.take() {
@@ -2922,7 +2936,10 @@ mod tests {
         // Pretend the cap is already consumed by this single peer.
         lab.nodes[1].connect_mesh(peer).unwrap();
         assert!(lab.nodes[1].mesh_target_registered(peer));
-        let events = establish(&mut lab.nodes[1], 1000, 0, &mut state);
+        let events: Vec<_> = establish(&mut lab.nodes[1], 1000, 0, &mut state)
+            .into_iter()
+            .map(|event| event.to_value())
+            .collect();
         assert!(
             events
                 .iter()
@@ -2992,7 +3009,10 @@ mod tests {
         let peer = lab.nodes[0].id();
         // Intent is registered before any topology is known; no Path is created by asking.
         assert!(!lab.nodes[1].mesh_target_registered(peer));
-        let first = establish(&mut lab.nodes[1], 1000, 0, &mut state);
+        let first: Vec<_> = establish(&mut lab.nodes[1], 1000, 0, &mut state)
+            .into_iter()
+            .map(|event| event.to_value())
+            .collect();
         assert!(
             first
                 .iter()
@@ -3006,6 +3026,7 @@ mod tests {
         assert!(
             establish(&mut lab.nodes[1], 1000, 1999, &mut state)
                 .iter()
+                .map(|event| event.to_value())
                 .all(|event| event["event"] != json!("target_registered"))
         );
         // Once the signed topology is real, the controller completes the session and a path.

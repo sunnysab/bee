@@ -630,8 +630,9 @@ impl SessionEngine {
                         #[cfg(target_os = "linux")]
                         if first_session {
                             crate::service::output::emit_level("info", || {
-                                serde_json::json!({"event":"session_ready",
-                                    "peer":crate::management_rpc::hex(&prepared.peer)})
+                                crate::service::NodeEvent::SessionReady {
+                                    peer: crate::management_rpc::hex(&prepared.peer),
+                                }
                             });
                         }
                     }

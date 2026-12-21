@@ -591,10 +591,11 @@ impl Changes {
 }
 
 fn watch_error(error: io::Error) {
-    crate::service::output::emit_level(
-        "warn",
-        || serde_json::json!({"event": "route_watch_unavailable", "error": error.to_string()}),
-    );
+    crate::service::output::emit_level("warn", || {
+        crate::service::NodeEvent::RouteWatchUnavailable {
+            error: error.to_string(),
+        }
+    });
 }
 
 // 仅提前已经进入最后一次退避的握手。内核邻居状态不提供身份或路径证明。

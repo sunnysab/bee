@@ -1,5 +1,7 @@
 //! A separate same-binary Guest role: private per-cap crypto, never an ordinary Member Node.
 use super::super::{
+    NodeEvent,
+    event::GuestCapStatus,
     runtime::{commands, decode, emit, hex, keys, number, text, wait, wall},
     tcp,
 };
@@ -30,7 +32,7 @@ use bee_local_config::toml_config::ConfigValue;
 use bee_platform::host::guest::Network;
 use bee_platform::tun::Tun;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr, TcpStream},
@@ -88,22 +90,6 @@ impl GuestCommand {
     }
 }
 
-struct GuestCapStatus {
-    index: usize,
-    grant: String,
-    ready: bool,
-    direction: u8,
-    port: u16,
-    guest4: std::net::Ipv4Addr,
-    member4: std::net::Ipv4Addr,
-    guest6: std::net::Ipv6Addr,
-    member6: std::net::Ipv6Addr,
-    proxies: usize,
-    healthy_backends: usize,
-    backpressure_drops: u64,
-    consent: Option<String>,
-}
-
 impl GuestCapStatus {
     fn capture(cap: &Cap) -> Self {
         Self {
@@ -124,53 +110,6 @@ impl GuestCapStatus {
                 .sum(),
             backpressure_drops: cap.backpressure_drops,
             consent: cap.ctx.consent_id().map(|id| hex(&id)),
-        }
-    }
-
-    fn encode(self) -> Value {
-        json!({
-            "index": self.index,
-            "grant": self.grant,
-            "ready": self.ready,
-            "direction": self.direction,
-            "port": self.port,
-            "guest4": self.guest4,
-            "member4": self.member4,
-            "guest6": self.guest6,
-            "member6": self.member6,
-            "proxies": self.proxies,
-            "healthy_backends": self.healthy_backends,
-            "backpressure_drops": self.backpressure_drops,
-            "consent": self.consent,
-        })
-    }
-}
-
-enum GuestResponse {
-    Status {
-        pending_credentials: Vec<u8>,
-        caps: Vec<GuestCapStatus>,
-    },
-    CapStopped {
-        index: usize,
-    },
-    Stopping,
-}
-
-impl GuestResponse {
-    fn encode(self) -> Value {
-        match self {
-            Self::Status {
-                pending_credentials,
-                caps,
-            } => json!({
-                "event": "guest_status",
-                "ordinary_member_node_created": false,
-                "pending_credentials": pending_credentials,
-                "caps": caps.into_iter().map(GuestCapStatus::encode).collect::<Vec<_>>(),
-            }),
-            Self::CapStopped { index } => json!({"event": "guest_cap_stopped", "index": index}),
-            Self::Stopping => json!({"event": "stopping"}),
         }
     }
 }
@@ -1233,12 +1172,22 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
         match result {
             Ok(Some(cap)) => caps.push(cap),
             Ok(None) => {}
-            Err(error) => emit(json!({"event":"guest_cap_error","reason":error.to_string()}))?,
+            Err(error) => emit(NodeEvent::GuestCapError {
+                reason: error.to_string(),
+            })?,
         }
     }
-    emit(
-        json!({"event":"guest_ready","guest":hex(&guest_id(network,&identity.public())),"public":hex(&identity.public()),"network":hex(&network),"tun":"bee-guest0","ordinary_member_node_created":false,"business_pid":pid,"business_inode":inode,"caps":caps.len(),"pending_credentials":waiting.len()}),
-    )?;
+    emit(NodeEvent::GuestReady {
+        guest: hex(&guest_id(network, &identity.public())),
+        public: hex(&identity.public()),
+        network: hex(&network),
+        tun: "bee-guest0",
+        ordinary_member_node_created: false,
+        business_pid: pid,
+        business_inode: inode,
+        caps: caps.len(),
+        pending_credentials: waiting.len(),
+    })?;
     let mut input = commands();
     let mut queued_command = None;
     let mut stop = false;
@@ -1267,7 +1216,12 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     } else {
                         at += 1;
                     }
-                    emit(json!({"event":"guest_cap_closed","index":index,"reason":persisted.err().map_or_else(|| "GRANT_REVOKED".into(), |error| error.to_string())}))?;
+                    emit(NodeEvent::GuestCapClosed {
+                        index: usize::from(index),
+                        reason: persisted
+                            .err()
+                            .map_or_else(|| "GRANT_REVOKED".to_owned(), |error| error.to_string()),
+                    })?;
                     continue;
                 }
                 let staged = (|| -> Result<_> {
@@ -1296,7 +1250,10 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         caps.push(Cap::staged(proof, ctx, mapping, dial, backend, Some(managed)));
                     }
                     Err(error) => {
-                        emit(json!({"event":"guest_credential_rejected","index":index,"reason":error.to_string()}))?;
+                        emit(NodeEvent::GuestCredentialRejected {
+                            index: usize::from(index),
+                            reason: error.to_string(),
+                        })?;
                         at += 1;
                     }
                 }
@@ -1307,7 +1264,10 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     if !fresh || !cap.ready {
                         cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
                     }
-                    emit(json!({"event":"guest_credential_rejected","index":cap.proof.index,"reason":error.to_string()}))?;
+                    emit(NodeEvent::GuestCredentialRejected {
+                        index: cap.proof.index,
+                        reason: error.to_string(),
+                    })?;
                 }
                 occupied[cap.proof.index] = Some(cap.mapping);
             }
@@ -1316,7 +1276,11 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     if let Some((_, job)) = cap.connecting.take() {
                         retiring_jobs.push(job);
                     }
-                    emit(json!({"event":"guest_cap_closed","index":cap.proof.index,"reason":"GUEST_ID_REVOKED"}))?;                    return Ok(false);
+                    emit(NodeEvent::GuestCapClosed {
+                        index: cap.proof.index,
+                        reason: "GUEST_ID_REVOKED".to_owned(),
+                    })?;
+                    return Ok(false);
                 }
                 if cap.io.is_none() && cap.managed.is_some() {
                     return Ok(true);
@@ -1330,9 +1294,10 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                     Ok(()) => Ok(true),
                     Err(error) => {
                         cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
-                        emit(
-                            json!({"event":"guest_cap_closed","index":cap.proof.index,"reason":error.to_string()}),
-                        )?;
+                        emit(NodeEvent::GuestCapClosed {
+                            index: cap.proof.index,
+                            reason: error.to_string(),
+                        })?;
                         Ok(cap.managed.is_some())
                     }
                 }
@@ -1365,9 +1330,10 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         cap.drain(&mut env(&identity, &mut sender, &mut labels), wall, now)
                     });
                     if let Err(error) = result {
-                        emit(
-                            json!({"event":"guest_packet_rejected","index":cap.proof.index,"reason":error.to_string()}),
-                        )?;
+                        emit(NodeEvent::GuestPacketRejected {
+                            index: cap.proof.index,
+                            reason: error.to_string(),
+                        })?;
                         cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
                     }
                 }
@@ -1393,9 +1359,9 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                         break;
                     }
                 };
-                let command = (|| -> Result<GuestResponse> {
+                let command = (|| -> Result<NodeEvent> {
                     match GuestCommand::parse(&bytes)? {
-                        GuestCommand::Status => Ok(GuestResponse::Status {
+                        GuestCommand::Status => Ok(NodeEvent::GuestStatus {
                             pending_credentials: waiting
                                 .iter()
                                 .map(|cap| cap.managed.scope.index)
@@ -1408,7 +1374,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                                 .position(|cap| usize::from(cap.managed.scope.index) == index)
                             {
                                 waiting.swap_remove(at);
-                                return Ok(GuestResponse::CapStopped { index });
+                                return Ok(NodeEvent::GuestCapStopped { index });
                             }
                             let at = caps
                                 .iter()
@@ -1419,19 +1385,19 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                                 retiring_jobs.push(job);
                             }
                             cap.close(&mut env(&identity, &mut sender, &mut labels), wall, now)?;
-                            Ok(GuestResponse::CapStopped { index })
+                            Ok(NodeEvent::GuestCapStopped { index })
                         }
                         GuestCommand::Stop => {
                             stop = true;
-                            Ok(GuestResponse::Stopping)
+                            Ok(NodeEvent::Stopping)
                         }
                     }
                 })();
                 match command {
-                    Ok(response) => emit(response.encode())?,
-                    Err(error) => {
-                        emit(json!({"event":"command_error","reason":error.to_string()}))?
-                    }
+                    Ok(response) => emit(response)?,
+                    Err(error) => emit(NodeEvent::CommandError {
+                        reason: error.to_string(),
+                    })?,
                 }
             }
             if stop { break; }
@@ -1471,7 +1437,9 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     if let Some(error) = cleanup_error {
         return Err(error);
     }
-    emit(json!({"event":"guest_stopped","ordinary_member_node_created":false}))
+    emit(NodeEvent::GuestStopped {
+        ordinary_member_node_created: false,
+    })
 }
 
 #[cfg(test)]
@@ -1509,10 +1477,14 @@ capabilities = [{ endpoint = "127.0.0.1:1", bundle = { format = "bee-guest-bundl
 
     #[test]
     fn source_is_explicit_and_exclusive_to_native_scope() {
-        let mut value = GuestCapConfig::parse(&crate::service::member_config::fixture_value(
-            json!({"bundle": {}, "endpoint": "192.0.2.2:49001"}),
-        ))
-        .unwrap();
+        let config = ConfigValue::Table(BTreeMap::from([
+            (
+                "endpoint".to_owned(),
+                ConfigValue::String("192.0.2.2:49001".to_owned()),
+            ),
+            ("bundle".to_owned(), ConfigValue::Table(BTreeMap::new())),
+        ]));
+        let mut value = GuestCapConfig::parse(&config).unwrap();
         assert_eq!(cap_source(&value, false).unwrap(), None);
         assert!(cap_source(&value, true).is_err());
         value.source = Some("192.0.2.1:49002".into());

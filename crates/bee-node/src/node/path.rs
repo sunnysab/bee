@@ -89,10 +89,11 @@ impl Node {
         for (path, peer) in before {
             if self.path_runtime.paths.phase(path) != Some(bee_path::Phase::Active) {
                 crate::service::output::emit_level("warn", || {
-                    serde_json::json!({
-                        "event":"path_lost", "peer":crate::management_rpc::hex(&peer),
-                        "path_id":crate::management_rpc::hex(&path), "reason":reason
-                    })
+                    crate::service::NodeEvent::PathLost {
+                        peer: crate::management_rpc::hex(&peer),
+                        path_id: crate::management_rpc::hex(&path),
+                        reason,
+                    }
                 });
             }
         }

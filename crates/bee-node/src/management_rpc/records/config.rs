@@ -87,6 +87,7 @@ pub struct ConfigValidation {
 #[serde(rename_all = "snake_case")]
 pub enum ConfigReloadState {
     Active,
+    Applying,
     Degraded,
     Blocked,
 }

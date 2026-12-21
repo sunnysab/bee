@@ -1,4 +1,5 @@
 use bee_node::experiment::{SCENARIOS, run};
+use bee_node::service::PublishedEvent;
 use clap::Parser;
 use serde_json::json;
 #[cfg(target_os = "linux")]
@@ -89,10 +90,10 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// 结构化场景报告独占 stdout；观测事件走 stderr。
-fn stderr_event(value: &serde_json::Value) -> std::io::Result<()> {
+fn stderr_event(event: &PublishedEvent) -> std::io::Result<()> {
     let stderr = std::io::stderr();
     let mut out = stderr.lock();
-    writeln!(out, "{value}")?;
+    writeln!(out, "{}", event.to_value())?;
     out.flush()
 }
 

@@ -560,10 +560,9 @@ impl DnsPublisher {
         let domain = state.dns_domain().unwrap_or(DEFAULT_DOMAIN);
         let zone = next.zone(state, domain).unwrap_or_else(|error| {
             // 不发布半份记录，也不保留已撤销的旧地址。仅在发布内容变化时报告。
-            super::output::emit_level(
-                "warn",
-                || serde_json::json!({"event":"dns_zone_rejected", "reason":error.to_string()}),
-            );
+            super::output::emit_level("warn", || super::NodeEvent::DnsZoneRejected {
+                reason: error.to_string(),
+            });
             DnsZone::new(domain, DEFAULT_TTL).unwrap_or_default()
         });
         server.update_zone(zone);

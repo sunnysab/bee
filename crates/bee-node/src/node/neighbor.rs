@@ -1033,9 +1033,10 @@ impl Node {
             .retain(|(owner, _), _| *owner != peer);
         if self.session_engine.preferred.remove(&peer).is_some() {
             crate::service::output::emit_level("warn", || {
-                serde_json::json!({
-                    "event":"session_dropped", "peer":crate::management_rpc::hex(&peer), "reason":"policy_changed"
-                })
+                crate::service::NodeEvent::SessionDropped {
+                    peer: crate::management_rpc::hex(&peer),
+                    reason: "policy_changed",
+                }
             });
         }
         self.session_engine
@@ -1103,9 +1104,10 @@ impl Node {
         if self.enrollment.is_some() && peer == self.id() {
             for owner in self.session_engine.preferred.keys() {
                 crate::service::output::emit_level("warn", || {
-                    serde_json::json!({
-                        "event":"session_dropped", "peer":crate::management_rpc::hex(owner), "reason":"local_member_retired"
-                    })
+                    crate::service::NodeEvent::SessionDropped {
+                        peer: crate::management_rpc::hex(owner),
+                        reason: "local_member_retired",
+                    }
                 });
             }
             self.session_engine.sessions.clear();
@@ -1172,9 +1174,10 @@ impl Node {
         #[cfg(target_os = "linux")]
         if removed {
             crate::service::output::emit_level("warn", || {
-                serde_json::json!({
-                    "event":"session_dropped", "peer":crate::management_rpc::hex(&peer), "reason":"member_retired"
-                })
+                crate::service::NodeEvent::SessionDropped {
+                    peer: crate::management_rpc::hex(&peer),
+                    reason: "member_retired",
+                }
             });
         }
         self.mark_down(peer, wall, now);

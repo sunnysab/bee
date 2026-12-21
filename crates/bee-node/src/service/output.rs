@@ -1,7 +1,8 @@
 //! 有界事件交付；读者停止读不能阻塞 Mesh executor。
 //! 默认交付到 stdout；写入输出失败只丢弃该事件。
+use super::event::NodeEvent;
 use bee_core::{Error, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     io::Write,
     sync::{
@@ -11,28 +12,433 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+/// 领域事件及可选日志级别；只在输出边界序列化。
+pub struct PublishedEvent {
+    event: NodeEvent,
+    level: Option<&'static str>,
+}
+
+impl PublishedEvent {
+    pub(super) fn new(event: NodeEvent, level: Option<&'static str>) -> Self {
+        Self { event, level }
+    }
+
+    pub fn event(&self) -> &NodeEvent {
+        &self.event
+    }
+
+    pub fn level(&self) -> Option<&'static str> {
+        self.level
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut value = self.event.to_value();
+        if let Some(level) = self.level {
+            value["level"] = Value::String(level.to_owned());
+        }
+        value
+    }
+}
+
+impl NodeEvent {
+    pub fn to_value(&self) -> Value {
+        match self {
+            NodeEvent::Ready {
+                node,
+                public,
+                network,
+                bind,
+                node_ipv4,
+                node_ipv6,
+                mode,
+                tun,
+                path_mode,
+                policy,
+            } => json!({
+                "event": "ready",
+                "node": node,
+                "public": public,
+                "network": network,
+                "bind": bind,
+                "node_ipv4": node_ipv4,
+                "node_ipv6": node_ipv6,
+                "mode": mode,
+                "tun": tun,
+                "path_mode": path_mode,
+                "policy": policy,
+            }),
+            NodeEvent::Started {
+                node,
+                public,
+                network,
+                bind,
+                node_ipv4,
+                node_ipv6,
+                mode,
+                tun,
+                path_mode,
+                policy,
+            } => json!({
+                "event": "started",
+                "node": node,
+                "public": public,
+                "network": network,
+                "bind": bind,
+                "node_ipv4": node_ipv4,
+                "node_ipv6": node_ipv6,
+                "mode": mode,
+                "tun": tun,
+                "path_mode": path_mode,
+                "policy": policy,
+            }),
+            NodeEvent::WindowsReady {
+                node,
+                public,
+                network,
+                bind,
+                mode,
+                tun,
+            } => json!({
+                "event": "ready",
+                "node": node,
+                "public": public,
+                "network": network,
+                "bind": bind,
+                "mode": mode,
+                "tun": tun,
+            }),
+            NodeEvent::Stopped => json!({"event": "stopped"}),
+            NodeEvent::StoppedDetailed {
+                scheduler,
+                path_metrics_total,
+                path_metrics_report_limit,
+                path_metrics,
+                bridge,
+                egress,
+                multicast,
+                mesh,
+            } => json!({
+                "event": "stopped",
+                "scheduler": scheduler,
+                "path_metrics_total": path_metrics_total,
+                "path_metrics_report_limit": path_metrics_report_limit,
+                "path_metrics": path_metrics,
+                "bridge": bridge,
+                "egress": egress,
+                "multicast": multicast,
+                "mesh": mesh,
+            }),
+            NodeEvent::MemberStartup { stage, unix_us } => {
+                json!({"event": "member_startup", "stage": stage, "unix_us": unix_us})
+            }
+            NodeEvent::HandshakeExpired => json!({"event": "handshake_expired"}),
+            NodeEvent::GuestReady {
+                guest,
+                public,
+                network,
+                tun,
+                ordinary_member_node_created,
+                business_pid,
+                business_inode,
+                caps,
+                pending_credentials,
+            } => json!({
+                "event": "guest_ready",
+                "guest": guest,
+                "public": public,
+                "network": network,
+                "tun": tun,
+                "ordinary_member_node_created": ordinary_member_node_created,
+                "business_pid": business_pid,
+                "business_inode": business_inode,
+                "caps": caps,
+                "pending_credentials": pending_credentials,
+            }),
+            NodeEvent::GuestStopped {
+                ordinary_member_node_created,
+            } => json!({
+                "event": "guest_stopped",
+                "ordinary_member_node_created": ordinary_member_node_created,
+            }),
+            NodeEvent::GuestStatus {
+                pending_credentials,
+                caps,
+            } => json!({
+                "event": "guest_status",
+                "ordinary_member_node_created": false,
+                "pending_credentials": pending_credentials,
+                "caps": caps,
+            }),
+            NodeEvent::GuestCapStopped { index } => {
+                json!({"event": "guest_cap_stopped", "index": index})
+            }
+            NodeEvent::Stopping => json!({"event": "stopping"}),
+            NodeEvent::GuestCapError { reason } => {
+                json!({"event": "guest_cap_error", "reason": reason})
+            }
+            NodeEvent::GuestCapClosed { index, reason } => {
+                json!({"event": "guest_cap_closed", "index": index, "reason": reason})
+            }
+            NodeEvent::GuestCredentialRejected { index, reason } => json!({
+                "event": "guest_credential_rejected",
+                "index": index,
+                "reason": reason,
+            }),
+            NodeEvent::GuestPacketRejected { index, reason } => json!({
+                "event": "guest_packet_rejected",
+                "index": index,
+                "reason": reason,
+            }),
+            NodeEvent::GuestCleanupFailed { reason } => {
+                json!({"event": "guest_cleanup_failed", "reason": reason})
+            }
+            NodeEvent::GuestHostDisabled { reason } => {
+                json!({"event": "guest_host_disabled", "reason": reason})
+            }
+            NodeEvent::CommandError { reason } => {
+                json!({"event": "command_error", "reason": reason})
+            }
+            NodeEvent::TcpListening { local } => {
+                json!({"event": "tcp_listening", "local": local})
+            }
+            NodeEvent::TcpAttached {
+                peer,
+                local,
+                remote,
+                udp_slot,
+                logical,
+            } => json!({
+                "event": "tcp_attached",
+                "peer": peer,
+                "local": local,
+                "remote": remote,
+                "udp_slot": udp_slot,
+                "logical": logical,
+            }),
+            NodeEvent::TcpAttachFailed { peer, reason } => {
+                json!({"event": "tcp_attach_failed", "peer": peer, "reason": reason})
+            }
+            NodeEvent::UdpProbe { peer, result } => {
+                json!({"event": "udp_probe", "peer": peer, "result": result})
+            }
+            NodeEvent::MappingRebindCancelled { error } => {
+                json!({"event": "mapping_rebind_cancelled", "error": error})
+            }
+            NodeEvent::MappingRebindFailed { error, retry } => json!({
+                "event": "mapping_rebind_failed",
+                "error": error,
+                "retry": retry,
+            }),
+            NodeEvent::DiscoveryRecoveryDial {
+                source,
+                result,
+                peer,
+                remote,
+                elapsed_ms,
+            } => json!({
+                "event": "discovery_recovery_dial",
+                "source": source,
+                "result": result,
+                "peer": peer,
+                "remote": remote,
+                "elapsed_ms": elapsed_ms,
+            }),
+            NodeEvent::DiscoveryNeighborRecovered {
+                peer,
+                remote,
+                elapsed_ms,
+            } => json!({
+                "event": "discovery_neighbor_recovered",
+                "peer": peer,
+                "remote": remote,
+                "elapsed_ms": elapsed_ms,
+            }),
+            NodeEvent::DiscoveryNeighborLost { peer, previous_udp } => json!({
+                "event": "discovery_neighbor_lost",
+                "peer": peer,
+                "previous_udp": previous_udp,
+            }),
+            NodeEvent::DnsZoneRejected { reason } => {
+                json!({"event": "dns_zone_rejected", "reason": reason})
+            }
+            NodeEvent::RouteWatchUnavailable { error } => {
+                json!({"event": "route_watch_unavailable", "error": error})
+            }
+            NodeEvent::PathEstablished {
+                peer,
+                path_id,
+                kind,
+                local,
+                remote,
+            } => json!({
+                "event": "path_established",
+                "peer": peer,
+                "path_id": path_id,
+                "kind": kind,
+                "local": local,
+                "remote": remote,
+            }),
+            NodeEvent::PathLost {
+                peer,
+                path_id,
+                reason,
+            } => json!({
+                "event": "path_lost",
+                "peer": peer,
+                "path_id": path_id,
+                "reason": reason,
+            }),
+            NodeEvent::SessionReady { peer } => json!({"event": "session_ready", "peer": peer}),
+            NodeEvent::SessionDropped { peer, reason } => {
+                json!({"event": "session_dropped", "peer": peer, "reason": reason})
+            }
+            NodeEvent::PeeringHandshakeStarted {
+                context,
+                remote_network,
+                remote_gateway,
+                endpoint,
+            } => json!({
+                "event": "peering_handshake_started",
+                "context": context,
+                "remote_network": remote_network,
+                "remote_gateway": remote_gateway,
+                "endpoint": endpoint,
+            }),
+            NodeEvent::PeeringHandshakeEstablished {
+                context,
+                remote_gateway,
+                role,
+            } => json!({
+                "event": "peering_handshake_established",
+                "context": context,
+                "remote_gateway": remote_gateway,
+                "role": role,
+            }),
+            NodeEvent::PeeringHandshakeFailed { context, reason } => json!({
+                "event": "peering_handshake_failed",
+                "context": context,
+                "reason": reason,
+            }),
+            NodeEvent::PeeringKeepaliveMissed {
+                context,
+                missed_count,
+            } => json!({
+                "event": "peering_keepalive_missed",
+                "context": context,
+                "missed_count": missed_count,
+            }),
+            NodeEvent::PeeringSessionRevoked {
+                context,
+                reason,
+                idle_secs,
+            } => {
+                let mut value = json!({
+                    "event": "peering_session_revoked",
+                    "context": context,
+                    "reason": reason,
+                });
+                if let Some(idle_secs) = idle_secs {
+                    value["idle_secs"] = json!(idle_secs);
+                }
+                value
+            }
+            NodeEvent::PolicyUpdated {
+                peer,
+                dht_allow,
+                mapping_allow,
+                outcome,
+                reason,
+            } => json!({
+                "event": "policy_updated",
+                "peer": peer,
+                "dht_allow": dht_allow,
+                "mapping_allow": mapping_allow,
+                "outcome": outcome,
+                "reason": reason,
+            }),
+            NodeEvent::FirewallRuleChanged {
+                context,
+                rule_id,
+                effect,
+                outcome,
+                reason,
+            } => json!({
+                "event": "firewall_rule_changed",
+                "context": context,
+                "rule_id": rule_id,
+                "effect": effect,
+                "outcome": outcome,
+                "reason": reason,
+            }),
+            NodeEvent::TicketRejected { peer, reason } => {
+                json!({"event": "ticket_rejected", "peer": peer, "reason": reason})
+            }
+            NodeEvent::TicketAdmitted { peer, revision } => json!({
+                "event": "ticket_admitted",
+                "peer": peer,
+                "revision": revision,
+            }),
+            NodeEvent::MemberExpired { peer } => {
+                json!({"event": "member_expired", "peer": peer})
+            }
+            NodeEvent::ConfigRejected { field, reason } => json!({
+                "event": "config_rejected",
+                "field": field,
+                "reason": reason,
+            }),
+            NodeEvent::ConfigReloaded { changed_fields } => json!({
+                "event": "config_reloaded",
+                "changed_fields": changed_fields,
+            }),
+            NodeEvent::TargetRegistered { peer } => {
+                json!({"event": "target_registered", "peer": peer})
+            }
+            NodeEvent::TargetError { peer, detail } => {
+                json!({"event": "target_error", "peer": peer, "detail": detail})
+            }
+            NodeEvent::ControllerError { detail } => {
+                json!({"event": "controller_error", "detail": detail})
+            }
+            NodeEvent::ServiceStarting { instance, service } => json!({
+                "event": "service_starting",
+                "instance": instance,
+                "service": service,
+            }),
+            NodeEvent::ServiceError { instance, error } => json!({
+                "event": "service_error",
+                "instance": instance,
+                "error": error,
+            }),
+            NodeEvent::ServiceStopped { instance } => {
+                json!({"event": "service_stopped", "instance": instance})
+            }
+        }
+    }
+}
+
 /// 事件输出格式由调用方选择。工作线程与主循环共享同一输出格式。
-type EventWriter = fn(&Value) -> std::io::Result<()>;
+type EventWriter = fn(&PublishedEvent) -> std::io::Result<()>;
 static WRITER: OnceLock<EventWriter> = OnceLock::new();
 
 /// 在进程开始交付事件前调用一次。未指定时直接交付原始 JSON 行。
-pub fn set_event_writer(writer: EventWriter) -> Result<()> {
+pub fn set_event_writer(writer: fn(&PublishedEvent) -> std::io::Result<()>) -> Result<()> {
     WRITER
         .set(writer)
         .map_err(|_| Error::Invalid("EVENT_WRITER_ALREADY_SET"))
 }
 
-pub(super) fn write_event(value: &Value) -> std::io::Result<()> {
+pub(super) fn write_event(event: &PublishedEvent) -> std::io::Result<()> {
     if let Some(writer) = WRITER.get() {
-        return writer(value);
+        return writer(event);
     }
+    let value = event.to_value();
     let mut out = std::io::stdout().lock();
     writeln!(out, "{value}")?;
     out.flush()
 }
 
 enum Event {
-    Value(Value),
+    Published(PublishedEvent),
     Flush(oneshot::Sender<std::io::Result<()>>),
 }
 
@@ -44,8 +450,8 @@ fn sender() -> &'static mpsc::Sender<Event> {
             .spawn(move || {
                 while let Some(event) = receiver.blocking_recv() {
                     match event {
-                        Event::Value(value) => {
-                            if write_event(&value).is_err() {
+                        Event::Published(event) => {
+                            if write_event(&event).is_err() {
                                 break;
                             }
                         }
@@ -81,17 +487,25 @@ fn enabled(level: &str, threshold: u8) -> bool {
     log_level(level).is_some_and(|level| level >= threshold)
 }
 
-pub(crate) fn emit_level(level: &str, make_value: impl FnOnce() -> Value) {
+pub(crate) fn emit_level(level: &'static str, make_event: impl FnOnce() -> NodeEvent) {
     if enabled(level, LOG_LEVEL.load(Ordering::Relaxed)) {
-        let mut value = make_value();
-        value["level"] = Value::String(level.to_owned());
-        emit_best_effort(value);
+        let _ = send(PublishedEvent::new(make_event(), Some(level)));
     }
 }
 
-pub(super) fn emit(value: Value) -> Result<()> {
+pub(super) fn emit(event: NodeEvent) -> Result<()> {
+    send(PublishedEvent::new(event, None))
+}
+
+/// 仅作为观测：读者关闭或通道满时只丢掉这一行，不改变业务与清理结果。
+/// 交付仍是有界的，这里不重试。
+pub(super) fn emit_best_effort(event: NodeEvent) {
+    let _ = send(PublishedEvent::new(event, None));
+}
+
+fn send(event: PublishedEvent) -> Result<()> {
     sender()
-        .try_send(Event::Value(value))
+        .try_send(Event::Published(event))
         .map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => {
                 Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputBackpressure)
@@ -100,12 +514,6 @@ pub(super) fn emit(value: Value) -> Result<()> {
                 Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputClosed)
             }
         })
-}
-
-/// 仅作为观测：读者关闭或通道满时只丢掉这一行，不改变业务与清理结果。
-/// 交付仍是有界的，这里不重试。
-pub(super) fn emit_best_effort(value: Value) {
-    let _ = emit(value);
 }
 
 pub(super) async fn flush() -> Result<()> {

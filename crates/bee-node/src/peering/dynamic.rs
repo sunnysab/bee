@@ -1129,11 +1129,12 @@ impl Node {
         link.next_attempt_ms = now.saturating_add(RETRY_MS);
         #[cfg(target_os = "linux")]
         crate::service::output::emit_level("info", || {
-            serde_json::json!({"event":"peering_handshake_started",
-                "context":crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
-                "remote_network":crate::management_rpc::hex(&id.remote_network),
-                "remote_gateway":crate::management_rpc::hex(&id.remote_node),
-                "endpoint":address.to_string()})
+            crate::service::NodeEvent::PeeringHandshakeStarted {
+                context: crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
+                remote_network: crate::management_rpc::hex(&id.remote_network),
+                remote_gateway: crate::management_rpc::hex(&id.remote_node),
+                endpoint: address.to_string(),
+            }
         });
         Ok(())
     }
@@ -1320,10 +1321,15 @@ impl Node {
                 }
             }
             crate::service::output::emit_level("info", || {
-                serde_json::json!({"event":"peering_handshake_established",
-                    "context":crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
-                    "remote_gateway":crate::management_rpc::hex(&id.remote_node),
-                    "role":if id.local_role == Role::Member { "initiator" } else { "responder" }})
+                crate::service::NodeEvent::PeeringHandshakeEstablished {
+                    context: crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
+                    remote_gateway: crate::management_rpc::hex(&id.remote_node),
+                    role: if id.local_role == Role::Member {
+                        "initiator"
+                    } else {
+                        "responder"
+                    },
+                }
             });
         }
         link.last_rejection = None;
@@ -1420,9 +1426,12 @@ impl Node {
             }) {
                 #[cfg(target_os = "linux")]
                 crate::service::output::emit_level("warn", || {
-                    serde_json::json!({"event":"peering_handshake_failed",
-                        "context":crate::management_rpc::hex(&SessionScope::Dynamic(link.id).bytes()),
-                        "reason":reason})
+                    crate::service::NodeEvent::PeeringHandshakeFailed {
+                        context: crate::management_rpc::hex(
+                            &SessionScope::Dynamic(link.id).bytes(),
+                        ),
+                        reason: reason.to_owned(),
+                    }
                 });
                 link.last_rejection
                     .get_or_insert_with(|| reason.to_string());
@@ -1442,9 +1451,11 @@ impl Node {
                     link.last_rejection = Some("PEERING_KEEPALIVE_TIMEOUT".to_string());
                     #[cfg(target_os = "linux")]
                     crate::service::output::emit_level("warn", || {
-                        serde_json::json!({"event":"peering_session_revoked",
-                            "context":crate::management_rpc::hex(&key),
-                            "reason":"PEERING_KEEPALIVE_TIMEOUT"})
+                        crate::service::NodeEvent::PeeringSessionRevoked {
+                            context: crate::management_rpc::hex(&key),
+                            reason: "PEERING_KEEPALIVE_TIMEOUT",
+                            idle_secs: None,
+                        }
                     });
                 }
                 retired.push(entry);

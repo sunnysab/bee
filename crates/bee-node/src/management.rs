@@ -59,25 +59,38 @@ fn governance_event(
     action: &bee_core::management::Action,
     outcome: &'static str,
     reason: Option<&'static str>,
-) -> serde_json::Value {
+) -> crate::service::NodeEvent {
     use bee_core::management::{Action, DhtMode, Effect};
     match action {
-        Action::SetConnectivityPolicy(policy) => serde_json::json!({
-            "event":"policy_updated", "peer":crate::management_rpc::hex(&policy.node),
-            "dht_allow":match policy.dht_allow { DhtMode::Off => "off", DhtMode::Lookup => "lookup", DhtMode::Announce => "announce" },
-            "mapping_allow":policy.mapping_allow, "outcome":outcome, "reason":reason
-        }),
-        Action::PutFirewallRule(put) => serde_json::json!({
-            "event":"firewall_rule_changed", "context":crate::management_rpc::hex(&put.rule.context),
-            "rule_id":put.rule.rule.to_string(),
-            "effect":match put.rule.effect { Effect::Allow => "allow", Effect::Deny => "deny" },
-            "outcome":outcome, "reason":reason
-        }),
-        Action::RemoveFirewallRule(remove) => serde_json::json!({
-            "event":"firewall_rule_changed", "context":crate::management_rpc::hex(&remove.context),
-            "rule_id":remove.rule.to_string(), "effect":"removed", "outcome":outcome, "reason":reason
-        }),
-        _ => serde_json::Value::Null,
+        Action::SetConnectivityPolicy(policy) => crate::service::NodeEvent::PolicyUpdated {
+            peer: crate::management_rpc::hex(&policy.node),
+            dht_allow: match policy.dht_allow {
+                DhtMode::Off => "off",
+                DhtMode::Lookup => "lookup",
+                DhtMode::Announce => "announce",
+            },
+            mapping_allow: policy.mapping_allow,
+            outcome,
+            reason,
+        },
+        Action::PutFirewallRule(put) => crate::service::NodeEvent::FirewallRuleChanged {
+            context: crate::management_rpc::hex(&put.rule.context),
+            rule_id: put.rule.rule.to_string(),
+            effect: match put.rule.effect {
+                Effect::Allow => "allow",
+                Effect::Deny => "deny",
+            },
+            outcome,
+            reason,
+        },
+        Action::RemoveFirewallRule(remove) => crate::service::NodeEvent::FirewallRuleChanged {
+            context: crate::management_rpc::hex(&remove.context),
+            rule_id: remove.rule.to_string(),
+            effect: "removed",
+            outcome,
+            reason,
+        },
+        _ => unreachable!("governance action is filtered before logging"),
     }
 }
 

@@ -5,8 +5,6 @@ use crate::status::DhtAvailable;
 use crate::status::{ConnectivitySummary, DhtStatus, MappingObservationStatus};
 use bee_core::{Error, Result};
 use bee_local_config::toml_config::ConfigValue;
-#[cfg(feature = "connectivity-mapping")]
-use serde_json::json;
 use std::net::SocketAddr;
 
 #[derive(Default)]
@@ -505,10 +503,9 @@ impl Config {
             Ok(false) => return,
             Err(error) => {
                 self.rebinding = None;
-                super::output::emit_level(
-                    "warn",
-                    || json!({"event":"mapping_rebind_cancelled","error":error.to_string()}),
-                );
+                super::output::emit_level("warn", || super::NodeEvent::MappingRebindCancelled {
+                    error: error.to_string(),
+                });
                 return;
             }
         }
@@ -523,10 +520,9 @@ impl Config {
             && !matches!(cleanup.await, Ok(Ok(())))
         {
             self.rebinding = None;
-            super::output::emit_level(
-                "warn",
-                || json!({"event":"mapping_rebind_cancelled","error":"PORT_MAPPING_SHUTDOWN_FAILED"}),
-            );
+            super::output::emit_level("warn", || super::NodeEvent::MappingRebindCancelled {
+                error: "PORT_MAPPING_SHUTDOWN_FAILED".to_owned(),
+            });
             return;
         }
         if now < request.retry_at || !node.transports.udp_available(request.socket) {
@@ -556,10 +552,10 @@ impl Config {
             self.rebinding = None;
         }
         if let Err(error) = result {
-            super::output::emit_level(
-                "warn",
-                || json!({"event":"mapping_rebind_failed","error":error.to_string(),"retry":self.rebinding.is_some()}),
-            );
+            super::output::emit_level("warn", || super::NodeEvent::MappingRebindFailed {
+                error: error.to_string(),
+                retry: self.rebinding.is_some(),
+            });
         }
     }
 

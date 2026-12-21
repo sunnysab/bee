@@ -8,7 +8,6 @@ use crate::{Bucket, Node, permit::HostPermit, stream, tcp::SignalRole};
 use bee_core::{Error, NodeId, Result, control::Payload, native::Protocol};
 use bee_local_config::toml_config::ConfigValue;
 use bee_wire::envelope::STREAM_MAX;
-use serde_json::json;
 use std::{
     collections::BTreeMap,
     io,
@@ -501,7 +500,7 @@ impl Transport {
             };
             transport.listeners.push(listener);
             // 监听已建立：这是一条观测，不能因日志通道关闭而让传输启动失败。
-            emit_best_effort(json!({"event":"tcp_listening","local":local}));
+            emit_best_effort(super::NodeEvent::TcpListening { local: *local });
         }
         Ok(transport)
     }
@@ -594,11 +593,10 @@ impl Transport {
                     Err(Error::Io(error)) => format!("io:{:?}", error.raw_os_error()),
                     Err(_) => "other".to_string(),
                 };
-                emit_best_effort(json!({
-                    "event":"udp_probe",
-                    "peer":super::runtime::hex(&peer),
-                    "result":classification,
-                }));
+                emit_best_effort(super::NodeEvent::UdpProbe {
+                    peer: super::runtime::hex(&peer),
+                    result: classification,
+                });
                 attempt.observe_probe(probed, now);
             }
         }
@@ -655,14 +653,13 @@ impl Transport {
         )?;
         self.authenticating.insert(peer, now.saturating_add(WINDOW));
         // 附加已经成功。这一行只是观测：写不出去不能把它反成附加失败，也不能引发重试。
-        emit_best_effort(json!({
-            "event":"tcp_attached",
-            "peer":super::runtime::hex(&peer),
-            "local":local,
-            "remote":remote,
-            "udp_slot":mapping.socket,
-            "logical":mapping.logical,
-        }));
+        emit_best_effort(super::NodeEvent::TcpAttached {
+            peer: super::runtime::hex(&peer),
+            local,
+            remote,
+            udp_slot: mapping.socket,
+            logical: mapping.logical,
+        });
         Ok(())
     }
 
@@ -787,11 +784,10 @@ impl Transport {
                 }
             };
             if let Err(reason) = outcome {
-                emit_best_effort(json!({
-                    "event":"tcp_attach_failed",
-                    "peer":super::runtime::hex(&peer),
-                    "reason":reason,
-                }));
+                emit_best_effort(super::NodeEvent::TcpAttachFailed {
+                    peer: super::runtime::hex(&peer),
+                    reason,
+                });
                 self.attempts.entry(peer).or_default().retry(now);
             }
         }

@@ -141,9 +141,10 @@ impl Node {
         #[cfg(target_os = "linux")]
         for peer in self.session_engine.preferred.keys() {
             crate::service::output::emit_level("warn", || {
-                serde_json::json!({
-                    "event":"session_dropped", "peer":crate::management_rpc::hex(peer), "reason":"native_closed"
-                })
+                crate::service::NodeEvent::SessionDropped {
+                    peer: crate::management_rpc::hex(peer),
+                    reason: "native_closed",
+                }
             });
         }
         self.label_rates.clear();

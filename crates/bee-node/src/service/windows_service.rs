@@ -2,11 +2,11 @@
 //!
 //! 服务运行在 LocalSystem 账户下，由当前可执行文件的 `service run --instance NAME`
 //! 入口启动；成员配置、状态和命名管道安全仍由各自的成员实例持有。
-use super::{output, runtime};
+use super::{NodeEvent, PublishedEvent, output, runtime};
 use bee_core::Error;
 use bee_local_config::network_registry::{self, Instance};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     ffi::{OsStr, c_void},
     fs::File,
@@ -416,9 +416,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     match initialize_and_run(&instance) {
         Ok(()) => set_status(SERVICE_STOPPED, 0, 0, 0),
         Err(error) => {
-            let _ = log_event(
-                &json!({"event":"service_error","instance":instance,"error":error.to_string()}),
-            );
+            let _ = log_event(NodeEvent::ServiceError {
+                instance: instance.clone(),
+                error: error.to_string(),
+            });
             record_startup_error(&instance, &error);
             set_status(SERVICE_STOPPED, ERROR_SERVICE_SPECIFIC_ERROR.0, 0, 0);
         }
@@ -447,12 +448,12 @@ fn initialize_and_run(instance: &str) -> io::Result<()> {
     *STOP.lock().map_err(|_| io::Error::other("STOP_LOCK"))? = Some(sender);
     let result = (|| -> io::Result<()> {
         init_log(instance)?;
-        output::set_event_writer(log_event).map_err(|error| io::Error::other(error.to_string()))?;
-        log_event(&json!({
-            "event":"service_starting",
-            "instance":instance,
-            "service":service_name(instance),
-        }))?;
+        output::set_event_writer(log_published)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        log_event(NodeEvent::ServiceStarting {
+            instance: instance.to_owned(),
+            service: service_name(instance),
+        })?;
         let selected: Instance =
             instance
                 .parse::<Instance>()
@@ -477,7 +478,9 @@ fn initialize_and_run(instance: &str) -> io::Result<()> {
         let _ = stop.take();
     }
     if result.is_ok() {
-        let _ = log_event(&json!({"event":"service_stopped","instance":instance}));
+        let _ = log_event(NodeEvent::ServiceStopped {
+            instance: instance.to_owned(),
+        });
     }
     result
 }
@@ -524,7 +527,15 @@ fn rotate_log(log: &mut LogFile) -> io::Result<File> {
     Ok(file)
 }
 
-fn log_event(value: &Value) -> io::Result<()> {
+fn log_event(event: NodeEvent) -> io::Result<()> {
+    log_value(&event.to_value())
+}
+
+fn log_published(event: &PublishedEvent) -> io::Result<()> {
+    log_value(&event.to_value())
+}
+
+fn log_value(value: &Value) -> io::Result<()> {
     let Some(log) = LOG.get() else {
         return Ok(());
     };

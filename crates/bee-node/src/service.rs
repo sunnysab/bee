@@ -6,6 +6,8 @@ pub mod bridge;
 mod connectivity;
 use crate::local_control as control;
 pub mod dns;
+mod event;
+pub use event::NodeEvent;
 pub mod exposure;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;
@@ -23,7 +25,7 @@ pub use guest::runtime::{
 pub mod guest_admission;
 pub(crate) mod member_config;
 pub(crate) mod output;
-pub use output::set_event_writer;
+pub use output::{PublishedEvent, set_event_writer};
 mod persistence;
 pub mod proxy;
 mod registry;

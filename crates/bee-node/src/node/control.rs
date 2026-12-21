@@ -564,13 +564,13 @@ impl Node {
                         })
                         .ok();
                     crate::service::output::emit_level("info", || {
-                        let kind = transport.as_ref().map(|transport| transport.kind.name());
-                        serde_json::json!({"event":"path_established",
-                            "peer":crate::management_rpc::hex(&route.peer),
-                            "path_id":crate::management_rpc::hex(&path),
-                            "kind":kind,
-                            "local":transport.as_ref().map(|t| t.local_addr.to_string()),
-                            "remote":transport.as_ref().map(|t| t.remote_addr.to_string())})
+                        crate::service::NodeEvent::PathEstablished {
+                            peer: crate::management_rpc::hex(&route.peer),
+                            path_id: crate::management_rpc::hex(&path),
+                            kind: transport.as_ref().map(|transport| transport.kind.name()),
+                            local: transport.as_ref().map(|t| t.local_addr.to_string()),
+                            remote: transport.as_ref().map(|t| t.remote_addr.to_string()),
+                        }
                     });
                 }
                 if established.is_some_and(|(_, route)| route.next == route.peer) {

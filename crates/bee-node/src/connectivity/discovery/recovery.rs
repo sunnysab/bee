@@ -36,11 +36,13 @@ impl Recovery {
     pub(super) fn log_dial(&self, peer: NodeId, remote: SocketAddrV4, now: u64, result: &str) {
         if let Some(start) = self.neighbors.get(&peer).and_then(|n| n.lost_at) {
             crate::service::output::emit_level("info", || {
-                serde_json::json!({
-                    "event":"discovery_recovery_dial", "source":"dht", "result":result,
-                    "peer":crate::management_rpc::hex(&peer), "remote":remote,
-                    "elapsed_ms":now.saturating_sub(start)
-                })
+                crate::service::NodeEvent::DiscoveryRecoveryDial {
+                    source: "dht",
+                    result: result.to_owned(),
+                    peer: crate::management_rpc::hex(&peer),
+                    remote,
+                    elapsed_ms: now.saturating_sub(start),
+                }
             });
         }
     }
@@ -82,12 +84,11 @@ impl Recovery {
                 };
                 if let Some(start) = neighbor.lost_at.take() {
                     crate::service::output::emit_level("info", || {
-                        serde_json::json!({
-                            "event":"discovery_neighbor_recovered",
-                            "peer":crate::management_rpc::hex(&peer),
-                            "remote":endpoint.address,
-                            "elapsed_ms":now.saturating_sub(start)
-                        })
+                        crate::service::NodeEvent::DiscoveryNeighborRecovered {
+                            peer: crate::management_rpc::hex(&peer),
+                            remote: endpoint.address,
+                            elapsed_ms: now.saturating_sub(start),
+                        }
                     });
                 }
                 continue;
@@ -98,11 +99,10 @@ impl Recovery {
             let start = *neighbor.lost_at.get_or_insert_with(|| {
                 neighbor.next = 0;
                 crate::service::output::emit_level("warn", || {
-                    serde_json::json!({
-                        "event":"discovery_neighbor_lost",
-                        "peer":crate::management_rpc::hex(&peer),
-                        "previous_udp":neighbor.last_udp
-                    })
+                    crate::service::NodeEvent::DiscoveryNeighborLost {
+                        peer: crate::management_rpc::hex(&peer),
+                        previous_udp: neighbor.last_udp,
+                    }
                 });
                 now
             });

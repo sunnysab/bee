@@ -1663,7 +1663,7 @@ fn governance_observation_distinguishes_commit_from_rejection() {
         rule: [4; 16].try_into().unwrap(),
         expected_op: OpId::NONE,
     });
-    let committed = super::governance_event(&removal, "committed", None);
+    let committed = super::governance_event(&removal, "committed", None).to_value();
     assert_eq!(committed["event"], "firewall_rule_changed");
     assert_eq!(committed["effect"], "removed");
     assert_eq!(committed["outcome"], "committed");
@@ -1672,7 +1672,7 @@ fn governance_observation_distinguishes_commit_from_rejection() {
         dht_allow: DhtMode::Lookup,
         mapping_allow: false,
     });
-    let rejected = super::governance_event(&policy, "rejected", Some("STALE_VERSION"));
+    let rejected = super::governance_event(&policy, "rejected", Some("STALE_VERSION")).to_value();
     assert_eq!(rejected["event"], "policy_updated");
     assert_eq!(rejected["dht_allow"], "lookup");
     assert_eq!(rejected["outcome"], "rejected");

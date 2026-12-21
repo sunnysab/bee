@@ -1917,10 +1917,15 @@ impl Node {
             {
                 peer.last_rejection = None;
                 crate::service::output::emit_level("info", || {
-                    serde_json::json!({"event":"peering_handshake_established",
-                        "context":crate::management_rpc::hex(&trust.context().bytes()),
-                        "remote_gateway":crate::management_rpc::hex(&trust.remote().1),
-                        "role":if attempt.initiator { "initiator" } else { "responder" }})
+                    crate::service::NodeEvent::PeeringHandshakeEstablished {
+                        context: crate::management_rpc::hex(&trust.context().bytes()),
+                        remote_gateway: crate::management_rpc::hex(&trust.remote().1),
+                        role: if attempt.initiator {
+                            "initiator"
+                        } else {
+                            "responder"
+                        },
+                    }
                 });
             }
             // 只有双方签名的 READY 指向同一仍有效的旧会话，才沿用连接跟踪。
@@ -2097,9 +2102,10 @@ impl Node {
             .is_some_and(|attempt| attempt.deadline <= now)
         {
             crate::service::output::emit_level("warn", || {
-                serde_json::json!({"event":"peering_handshake_failed",
-                    "context":crate::management_rpc::hex(&peer.config.trust.context().bytes()),
-                    "reason":"PEERING_HANDSHAKE_TIMEOUT"})
+                crate::service::NodeEvent::PeeringHandshakeFailed {
+                    context: crate::management_rpc::hex(&peer.config.trust.context().bytes()),
+                    reason: "PEERING_HANDSHAKE_TIMEOUT".to_owned(),
+                }
             });
         }
         #[cfg(target_os = "linux")]
@@ -2144,16 +2150,22 @@ impl Node {
                 let missed_count = ch.keepalive.pending.len();
                 if missed_count >= 3 && missed_count.is_multiple_of(3) {
                     crate::service::output::emit_level("debug", || {
-                        serde_json::json!({"event":"peering_keepalive_missed",
-                            "context":crate::management_rpc::hex(&trust.context().bytes()),
-                            "missed_count":missed_count})
+                        crate::service::NodeEvent::PeeringKeepaliveMissed {
+                            context: crate::management_rpc::hex(&trust.context().bytes()),
+                            missed_count,
+                        }
                     });
                 }
                 crate::service::output::emit_level("warn", || {
-                    serde_json::json!({"event":"peering_session_revoked",
-                        "context":crate::management_rpc::hex(&trust.context().bytes()),
-                        "reason":"PEERING_KEEPALIVE_TIMEOUT",
-                        "idle_secs":now.saturating_sub(ch.keepalive.deadline.saturating_sub(KEEPALIVE_TIMEOUT_MS)) / 1000})
+                    crate::service::NodeEvent::PeeringSessionRevoked {
+                        context: crate::management_rpc::hex(&trust.context().bytes()),
+                        reason: "PEERING_KEEPALIVE_TIMEOUT",
+                        idle_secs: Some(
+                            now.saturating_sub(
+                                ch.keepalive.deadline.saturating_sub(KEEPALIVE_TIMEOUT_MS),
+                            ) / 1000,
+                        ),
+                    }
                 });
             }
             self.retire_peering_channel(trust.context(), &ch, now);
@@ -2279,11 +2291,12 @@ impl Node {
                 #[cfg(target_os = "linux")]
                 crate::service::output::emit_level("info", || {
                     let (remote_network, remote_gateway) = trust.remote();
-                    serde_json::json!({"event":"peering_handshake_started",
-                        "context":crate::management_rpc::hex(&trust.context().bytes()),
-                        "remote_network":crate::management_rpc::hex(&remote_network),
-                        "remote_gateway":crate::management_rpc::hex(&remote_gateway),
-                        "endpoint":endpoint.address.to_string()})
+                    crate::service::NodeEvent::PeeringHandshakeStarted {
+                        context: crate::management_rpc::hex(&trust.context().bytes()),
+                        remote_network: crate::management_rpc::hex(&remote_network),
+                        remote_gateway: crate::management_rpc::hex(&remote_gateway),
+                        endpoint: endpoint.address.to_string(),
+                    }
                 });
                 node.flush_peering(peer, wall, now)
             });

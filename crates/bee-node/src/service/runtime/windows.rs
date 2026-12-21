@@ -1,5 +1,6 @@
 //! Windows 的成员配置、前台循环和命名管道入口。
 use super::host::{self, Host};
+use super::{NodeEvent, PublishedEvent};
 use crate::{Limits, Node, enrollment, local_control as control};
 use bee_core::{
     DecodeError, Error, Result, RpcFailure,
@@ -290,8 +291,8 @@ fn ticket(path: &Path) -> Result<Ticket> {
     Ticket::decode(&protected(path, TICKET_LEN)?)
 }
 
-fn emit(value: Value) -> Result<()> {
-    super::output::write_event(&value)?;
+fn emit(event: NodeEvent) -> Result<()> {
+    super::output::write_event(&PublishedEvent::new(event, None))?;
     Ok(())
 }
 
@@ -534,10 +535,14 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         Err(error) if crate::permit::interface::is_snapshot_unavailable(&error) => {}
         Err(error) => return Err(error),
     }
-    emit(
-        json!({"event":"ready","node":hex(&node.id()),"public":hex(&node.identity.public()),
-        "network":hex(&network),"bind":node.addresses()?,"mode":mode.as_str(),"tun":host.as_ref().map(Host::status)}),
-    )?;
+    emit(NodeEvent::WindowsReady {
+        node: hex(&node.id()),
+        public: hex(&node.identity.public()),
+        network: hex(&network),
+        bind: node.addresses()?,
+        mode: mode.as_str(),
+        tun: host.as_ref().map(Host::status),
+    })?;
     if let Some(ready) = service_ready.take() {
         ready();
     }
@@ -756,7 +761,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     }
     result.and(server.close().await)?;
     let _ = super::output::flush().await;
-    emit(json!({"event":"stopped"}))
+    emit(NodeEvent::Stopped)
 }
 
 fn status_view(

@@ -1,8 +1,8 @@
 //! 常驻服务首次启动标记、启动事件和退出信号。
 use super::emit;
+use crate::service::NodeEvent;
 use crate::{Node, service::GUEST_BUDGET};
 use bee_core::{Error, Result};
-use serde_json::json;
 use std::{
     fs::{self, OpenOptions},
     net::SocketAddr,
@@ -24,9 +24,10 @@ pub(crate) fn startup_stage(stage: &'static str) {
         && let Ok(at) = SystemTime::now().duration_since(UNIX_EPOCH)
     {
         // 在调用点取样，便于与同一主机的内核路由、ICMP 时间戳对照。
-        super::output::emit_best_effort(
-            json!({"event":"member_startup","stage":stage,"unix_us":at.as_micros()}),
-        );
+        super::output::emit_best_effort(NodeEvent::MemberStartup {
+            stage,
+            unix_us: at.as_micros(),
+        });
     }
 }
 
@@ -227,9 +228,34 @@ pub(super) fn publish_ready(
     if host_mode && event == "ready" {
         notify_systemd_ready()?;
     }
-    let _ = emit(
-        json!({"event":event,"node":crate::management_rpc::hex(&node.id()),"public":crate::management_rpc::hex(&node.identity.public()),"network":crate::management_rpc::hex(&node.trust.network),"bind":node.addresses()?,"node_ipv4":node.business_ip(node.id(), false, wall),"node_ipv6":node.business_ip(node.id(), true, wall),"mode":if host_mode { "host" } else { "userspace" },"tun":tun_name,"path_mode":path_mode,"policy":node.policy_name()}),
-    );
+    let event = match event {
+        "ready" => NodeEvent::Ready {
+            node: crate::management_rpc::hex(&node.id()),
+            public: crate::management_rpc::hex(&node.identity.public()),
+            network: crate::management_rpc::hex(&node.trust.network),
+            bind: node.addresses()?,
+            node_ipv4: node.business_ip(node.id(), false, wall),
+            node_ipv6: node.business_ip(node.id(), true, wall),
+            mode: if host_mode { "host" } else { "userspace" },
+            tun: tun_name.map(str::to_owned),
+            path_mode: path_mode.to_owned(),
+            policy: node.policy_name(),
+        },
+        "started" => NodeEvent::Started {
+            node: crate::management_rpc::hex(&node.id()),
+            public: crate::management_rpc::hex(&node.identity.public()),
+            network: crate::management_rpc::hex(&node.trust.network),
+            bind: node.addresses()?,
+            node_ipv4: node.business_ip(node.id(), false, wall),
+            node_ipv6: node.business_ip(node.id(), true, wall),
+            mode: if host_mode { "host" } else { "userspace" },
+            tun: tun_name.map(str::to_owned),
+            path_mode: path_mode.to_owned(),
+            policy: node.policy_name(),
+        },
+        _ => unreachable!("startup event is ready or started"),
+    };
+    let _ = emit(event);
     Ok(())
 }
 

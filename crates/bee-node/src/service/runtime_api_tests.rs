@@ -1127,7 +1127,7 @@ fn reload_stun_interface_uses_opened_socket_order_and_preserves_old_config_on_er
         ] {
             let source = member_config::Source::parse(lab.dir.join("member.toml"), Vec::new()).unwrap();
             let mut reload = Reload::new(source, names).unwrap();
-            assert_eq!(reload.validate(1, &patch, &lab.nodes[0], WALL, NOW).unwrap().encode()["valid"], true);
+            assert!(reload.validate(1, &patch, &lab.nodes[0], WALL, NOW).unwrap().valid);
             let before = reload.get();
             assert!(reload.validate(1, &bad, &lab.nodes[0], WALL, NOW).unwrap_err().to_string().contains(".interface"));
             assert_eq!(reload.get(), before);

@@ -16,23 +16,26 @@ pub(super) fn events(json: bool) -> bee_core::Result<()> {
     if json {
         return Ok(());
     }
-    bee_node::service::set_event_writer(|value| {
+    bee_node::service::set_event_writer(|published| {
+        let value = published.to_value();
         let mut out = io::stdout().lock();
         let Some(fields) = value.as_object() else {
-            return text(&mut out, value, 0);
+            return text(&mut out, &value, 0);
         };
         let event = fields
             .get("event")
             .and_then(Value::as_str)
             .unwrap_or("事件");
-        let title = match event {
-            "ready" => "成员已就绪",
-            "stopped" => "成员已停止",
-            "guest_ready" => "访客已就绪",
-            "guest_stopped" => "访客已停止",
-            "member_startup" => "成员启动",
-            "command_error" => "命令执行失败",
-            other => other,
+        let title = match published.event() {
+            bee_node::service::NodeEvent::Ready { .. }
+            | bee_node::service::NodeEvent::WindowsReady { .. } => "成员已就绪",
+            bee_node::service::NodeEvent::Stopped
+            | bee_node::service::NodeEvent::StoppedDetailed { .. } => "成员已停止",
+            bee_node::service::NodeEvent::GuestReady { .. } => "访客已就绪",
+            bee_node::service::NodeEvent::GuestStopped { .. } => "访客已停止",
+            bee_node::service::NodeEvent::MemberStartup { .. } => "成员启动",
+            bee_node::service::NodeEvent::CommandError { .. } => "命令执行失败",
+            _ => event,
         };
         writeln!(out, "{}", title.escape_debug())?;
         for (key, value) in fields {
