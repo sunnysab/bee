@@ -146,7 +146,8 @@ impl WindowsBindings {
                 error,
                 Error::Rpc(RpcFailure::WindowsInterfaceChanged | RpcFailure::WindowsInterfaceBind)
                     | Error::Invalid(
-                        "WINDOWS_INTERFACE_ADDRESS"
+                        "NATIVE_RESULT_UNCERTAIN"
+                            | "WINDOWS_INTERFACE_ADDRESS"
                             | "WINDOWS_INTERFACE_IDENTITY"
                             | "WINDOWS_INTERFACE_INDEX"
                             | "WINDOWS_INTERFACE_SCOPE"
