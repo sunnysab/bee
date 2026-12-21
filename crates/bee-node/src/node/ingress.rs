@@ -63,6 +63,7 @@ impl Node {
         now: u64,
         context: (bool, Option<TransportKind>),
     ) -> Result<()> {
+        self.clock_wall = wall;
         // 非批量入口也必须在 DATA 分流前回收已退役的标签和分片。
         if !self.peering.dynamic_links.is_empty() && classify(bytes) == FrameKind::Data {
             self.reap_dynamic_peering_sessions(wall, now);
@@ -97,7 +98,8 @@ impl Node {
         )?;
         #[cfg(target_os = "windows")]
         self.check_native_sockets()?;
-        let result = self.datagram_checked_active(socket_index, address, bytes, wall, now, context);
+        let result =
+            self.datagram_checked_active(socket_index, address, bytes, wall, now, context, None);
         #[cfg(target_os = "windows")]
         let result = result.map_err(|error| {
             if crate::permit::interface::is_snapshot_unavailable(&error) {
@@ -107,6 +109,44 @@ impl Node {
             }
         });
         result
+    }
+
+    /// 从已认证的跨网 peering 中继会话送入一个成员帧；伪端点必须仍处于中继授权验证期内。
+    pub(crate) fn datagram_relay_at(
+        &mut self,
+        peer: NodeId,
+        bytes: &mut [u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let binding = self
+            .peering
+            .relay
+            .peers
+            .get(&peer)
+            .cloned()
+            .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+        let arrival = Endpoint {
+            address: binding.synthetic,
+            socket: binding.socket,
+            tcp: false,
+        };
+        if self
+            .validated_until(peer, arrival)
+            .is_none_or(|until| until <= now)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
+        let require_hop_auth = self.transports.require_hop_auth;
+        self.datagram_checked_active(
+            binding.socket,
+            binding.synthetic,
+            bytes,
+            wall,
+            now,
+            (require_hop_auth, None, None),
+            Some((peer, arrival)),
+        )
     }
 
     fn datagram_checked_active(
@@ -121,9 +161,15 @@ impl Node {
             Option<TransportKind>,
             Option<bee_core::session::CheckedFrame>,
         ),
+        forced: Option<(NodeId, Endpoint)>,
     ) -> Result<()> {
         let (require_hop_auth, transport, checked) = context;
-        let udp_arrival = matches!(transport, Some(TransportKind::Udp4 | TransportKind::Udp6));
+        let forced_peer = forced.map(|(peer, _)| peer);
+        let forced_arrival = forced.map(|(_, endpoint)| endpoint);
+        let socket_index = forced_arrival.map_or(socket_index, |endpoint| endpoint.socket);
+        let address = forced_arrival.map_or(address, |endpoint| endpoint.address);
+        let udp_arrival = forced_arrival.is_none()
+            && matches!(transport, Some(TransportKind::Udp4 | TransportKind::Udp6));
         self.check_native()?;
         let kind = classify(bytes);
         // DATA 前缀只决定是否推迟扣费。控制、探测和无 HopAuth 的实验端口先扣再处理。
@@ -137,35 +183,40 @@ impl Node {
         } else {
             UDP_MAX
         };
-        let arrival = Endpoint {
+        let arrival = forced_arrival.unwrap_or(Endpoint {
             address,
             socket: socket_index,
             tcp: control_limit == bee_wire::envelope::STREAM_MAX,
-        };
+        });
         let local = self.transports.udp_local(socket_index)?;
         if local.is_ipv6() != address.is_ipv6() {
             return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
         }
-        if let Some(result) = self.peering_datagram(arrival, local, &kind, bytes, (wall, now)) {
+        if forced_arrival.is_none()
+            && let Some(result) = self.peering_datagram(arrival, local, &kind, bytes, (wall, now))
+        {
             if defer_charge && result.is_err() {
                 self.transport_policy().charge_bytes(bytes.len())?;
             }
             return result;
         }
-        let known = if arrival.tcp {
-            self.transports
-                .tcp
-                .get(&(socket_index, address))
-                .map(|edge| edge.peer)
-        } else {
-            self.tuple_owner(address)
-        };
+        let known = forced_peer.or_else(|| {
+            if arrival.tcp {
+                self.transports
+                    .tcp
+                    .get(&(socket_index, address))
+                    .map(|edge| edge.peer)
+            } else {
+                self.tuple_owner(address)
+            }
+        });
         let validated = known.is_some_and(|peer| {
             self.validated_until(peer, arrival)
                 .is_some_and(|until| until > now)
         });
         #[cfg(any(target_os = "linux", windows))]
-        let member_introduction = kind == FrameKind::Control
+        let member_introduction = forced_arrival.is_none()
+            && kind == FrameKind::Control
             && self.enrollment.is_some()
             && validated
             && bee_wire::envelope::SignedFrame::decode(bytes, control_limit).is_ok_and(|frame| {
@@ -184,7 +235,8 @@ impl Node {
             });
         #[cfg(not(any(target_os = "linux", windows)))]
         let member_introduction = false;
-        let cookie_admission = require_hop_auth && (!validated || member_introduction);
+        let cookie_admission =
+            forced_arrival.is_none() && require_hop_auth && (!validated || member_introduction);
         if cookie_admission {
             self.stats.unverified_input_bytes = self
                 .stats
@@ -209,9 +261,12 @@ impl Node {
                     }));
                 }
                 #[cfg(target_os = "linux")]
-                self.native_io
-                    .check_ingress(local, address, known, transport)?;
-                if !arrival.tcp
+                if forced_arrival.is_none() {
+                    self.native_io
+                        .check_ingress(local, address, known, transport)?;
+                }
+                if forced_arrival.is_none()
+                    && !arrival.tcp
                     && let Some(result) = self.stun_at(socket_index, address, bytes, now)
                 {
                     return result;
@@ -258,9 +313,12 @@ impl Node {
             }));
         }
         #[cfg(target_os = "linux")]
-        let dynamic_udp4 = self
-            .native_io
-            .check_ingress(local, address, known, transport)?;
+        let dynamic_udp4 = if forced_arrival.is_none() {
+            self.native_io
+                .check_ingress(local, address, known, transport)?
+        } else {
+            false
+        };
         if kind == FrameKind::Pmtu {
             if !udp_arrival || !validated || !self.transports.pmtu_platform_ready(socket_index) {
                 return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
@@ -338,7 +396,8 @@ impl Node {
         }
         // A strict pending match is the only frame STUN may take. Everything else keeps its
         // existing Cookie, DATA and Control path, including unknown tuples.
-        if !arrival.tcp
+        if forced_arrival.is_none()
+            && !arrival.tcp
             && let Some(result) = self.stun_at(socket_index, address, bytes, now)
         {
             return result;

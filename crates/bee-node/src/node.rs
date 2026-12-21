@@ -253,6 +253,7 @@ pub struct Node {
     next_probe_at: Option<u64>,
     pub(crate) last_maintenance: Option<u64>,
     pub(crate) clock_ms: u64,
+    pub(crate) clock_wall: u64,
     pub(crate) packet_acl_epoch: u64,
     pub(crate) egress: egress::Egress,
     #[cfg(target_os = "linux")]

@@ -670,6 +670,71 @@ impl Action {
                     },
                 }))
             }
+            25 => {
+                if body.len() < 144 {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering relay",
+                        reason: "invalid encoding length",
+                    }));
+                }
+                let remote_network = fixed::<6>(&body[..6]);
+                let remote_root = nonzero(fixed::<32>(&body[6..38]), "peering relay remote root")?;
+                let relay = nonzero(fixed::<32>(&body[38..70]), "peering relay node")?;
+                let count = usize::from(body[70]);
+                if !(1..=PEERING_RELAY_MAX_NODES).contains(&count) || body.len() != 112 + 32 * count
+                {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering relay",
+                        reason: "invalid node count or encoding length",
+                    }));
+                }
+                let mut nodes = Vec::with_capacity(count);
+                let mut last = [0u8; 32];
+                for index in 0..count {
+                    let start = 71 + index * 32;
+                    let node =
+                        nonzero(fixed::<32>(&body[start..start + 32]), "peering relay node")?;
+                    if node == last {
+                        return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                            field: "peering relay",
+                            reason: "nodes must be strictly ordered and unique",
+                        }));
+                    }
+                    last = node;
+                    nodes.push(node);
+                }
+                let tail = 71 + count * 32;
+                let valid_until = match u64::from_be_bytes(fixed::<8>(&body[tail..tail + 8])) {
+                    0 => {
+                        return Err(Error::Decode(crate::DecodeError::ZeroField {
+                            field: "peering relay expiration",
+                        }));
+                    }
+                    value => value,
+                };
+                let expected_op = OpId::from_bytes(fixed::<32>(&body[tail + 8..tail + 40]));
+                let enabled = flag(body[tail + 40])?;
+                if remote_network == [0; 6] {
+                    return Err(Error::Decode(crate::DecodeError::ZeroField {
+                        field: "peering relay remote network",
+                    }));
+                }
+                if nodes.binary_search(&relay).is_ok() {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering relay",
+                        reason: "relay node cannot also be a local endpoint",
+                    }));
+                }
+                Ok(Self::PeeringRelay(PeeringRelay {
+                    remote_network,
+                    remote_root,
+                    relay,
+                    nodes,
+                    valid_until,
+                    expected_op,
+                    enabled,
+                }))
+            }
             20 => {
                 exact(body.len(), 1)?;
                 Ok(Self::SetNodeDefault(match body[0] {
@@ -777,6 +842,19 @@ impl Action {
                 out.extend_from_slice(&approval.limits);
                 out.extend_from_slice(approval.expected_op.as_bytes());
                 out.push(u8::from(approval.enabled));
+            }
+            Self::PeeringRelay(relay) => {
+                out.push(25);
+                out.extend_from_slice(&relay.remote_network);
+                out.extend_from_slice(&relay.remote_root);
+                out.extend_from_slice(&relay.relay);
+                out.push(relay.nodes.len() as u8);
+                for node in &relay.nodes {
+                    out.extend_from_slice(node);
+                }
+                out.extend_from_slice(&relay.valid_until.to_be_bytes());
+                out.extend_from_slice(relay.expected_op.as_bytes());
+                out.push(u8::from(relay.enabled));
             }
             Self::GrantCapability(grant) => {
                 out.push(1);

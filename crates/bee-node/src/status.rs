@@ -205,6 +205,42 @@ pub struct WindowsTunApplied {
 pub struct PeeringStatus {
     pub configured: bool,
     pub mappings: Vec<PeeringMapping>,
+    #[serde(default, skip_serializing_if = "PeeringRelayStatus::is_empty")]
+    pub relay: PeeringRelayStatus,
+}
+
+/// 跨网中继的本地授权与流量投影；不暴露密文或密钥。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeeringRelayStatus {
+    pub configured: usize,
+    pub active: usize,
+    pub forwarded_frames: u64,
+    pub forwarded_bytes: u64,
+    pub rejected_frames: u64,
+    pub peers: Vec<PeeringRelayPeerStatus>,
+}
+
+impl PeeringRelayStatus {
+    pub fn is_empty(&self) -> bool {
+        self.configured == 0
+            && self.active == 0
+            && self.forwarded_frames == 0
+            && self.forwarded_bytes == 0
+            && self.rejected_frames == 0
+            && self.peers.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeeringRelayPeerStatus {
+    #[serde(with = "id")]
+    pub peer: NodeId,
+    #[serde(with = "id")]
+    pub relay: NodeId,
+    #[serde(with = "id")]
+    pub remote_network: NetworkId,
+    pub synthetic: SocketAddr,
+    pub valid_until: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +289,14 @@ pub struct PeeringTrafficStatus {
     pub tx_fragmented_packets: u64,
     pub rx_packets: u64,
     pub rx_reassembled_packets: u64,
+    #[serde(default)]
+    pub relay_tx_frames: u64,
+    #[serde(default)]
+    pub relay_tx_bytes: u64,
+    #[serde(default)]
+    pub relay_rx_frames: u64,
+    #[serde(default)]
+    pub relay_rx_bytes: u64,
 }
 
 /// Static gateway control-session counters.

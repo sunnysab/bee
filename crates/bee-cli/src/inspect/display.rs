@@ -389,6 +389,16 @@ fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result
                 traffic.rx_packets,
                 traffic.rx_reassembled_packets,
             )?;
+            if traffic.relay_tx_frames != 0 || traffic.relay_rx_frames != 0 {
+                writeln!(
+                    out,
+                    "    异网中继  发送帧={} 发送字节={} 接收帧={} 接收字节={}",
+                    traffic.relay_tx_frames,
+                    traffic.relay_tx_bytes,
+                    traffic.relay_rx_frames,
+                    traffic.relay_rx_bytes,
+                )?;
+            }
         }
         if let Some(mtu) = &mapping.pmtu {
             write!(
@@ -483,7 +493,20 @@ fn show_peer(
         }
     }
     for path in paths {
-        if path.direct() {
+        let relay = view.peering.and_then(|peering| {
+            let remote = path.remote.parse::<std::net::SocketAddr>().ok()?;
+            peering.relay.peers.iter().find(|binding| {
+                binding.synthetic == remote && hex_bytes(&binding.peer) == path.next_hop
+            })
+        });
+        if let Some(binding) = relay {
+            writeln!(
+                out,
+                "  已安装路由  异网中继 {} 网络={}",
+                short_node(&hex_bytes(&binding.relay)),
+                hex_bytes(&binding.remote_network)
+            )?;
+        } else if path.direct() {
             writeln!(out, "  已安装路由  直连")?;
         } else if let Some(name) = view.governance_names.get(&path.next_hop) {
             writeln!(
@@ -578,7 +601,9 @@ fn show_peer(
             writeln!(
                 out,
                 "  观测流量（累计）  {}",
-                if metrics.via_relay {
+                if relay.is_some() {
+                    "异网中继"
+                } else if metrics.via_relay {
                     "中继"
                 } else {
                     "直连"

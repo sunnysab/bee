@@ -204,6 +204,9 @@ impl Writer {
             Action::RemoveFirewallRule(remove) if remove.expected_op != OpId::NONE => {
                 parents.insert(remove.expected_op);
             }
+            Action::PeeringRelay(relay) if relay.expected_op != OpId::NONE => {
+                parents.insert(relay.expected_op);
+            }
             _ => {}
         }
         let claims = OperationClaims {
@@ -473,6 +476,9 @@ fn governance_action(
             command @ ("approve" | "transit-approve" | "transit-revoke"),
         ] => {
             return super::peering::approval(command, args, head.network, head.governance_public);
+        }
+        ["peering", command @ ("relay-approve" | "relay-revoke")] => {
+            return super::peering::relay(command, args, head.network);
         }
         ["acl", "set-default"] => Action::SetNodeDefault(effect(args)?),
         ["acl", "put"] => Action::PutAclRule(gov::PutAclRule {

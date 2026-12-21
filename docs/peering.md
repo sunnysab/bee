@@ -284,6 +284,29 @@ observations_file = "/var/lib/bee/peering/local-observations"
 
 申请方须与签发服务建立已认证的本网直邻连接；同机时直接调用签发函数。Ticket 和治理成员均须有 `data`、`relay` 权限。只签发一个在声明范围内、已物化的本网静态保留 IPv4 地址，按地址升序选择；动态地址和 Guest 地址不符合占用条件。凭据有效期受 Ticket、成员、地址、声明和 300 秒上限共同约束。剩余 60 秒时申请新凭据，失败后每 5 秒重试。签发与安装时重新读取本网观察文件并验证当前批准。启用自动续签后，常规续签只更新内存；声明轮换后，成员将首张新版凭据写回 `grant_file`，供下次启动使用。
 
+## 借用异网节点中继同网流量
+
+A1、A2 是 A 网成员，B1 是 B 网成员。A1、A2 需要相互信任，并各自与 B1 建立动态 UDP peering 会话。两条会话都可用时，B1 可以在它们之间转发 A 网的成员帧。A1 与 A2 仍在本网完成会话认证和业务加解密。B1 能看到成员标识、帧长度和时序，不持有 A1 与 A2 的业务会话密钥。该授权不允许 B 网主动访问 A 网业务，也不允许转发到第三个网络。
+
+中继默认关闭。普通 peering 批准和过境许可都不能代替中继授权。在两个网络分别使用全网 `MANAGE_PEERING` 权限提交以下操作。两侧的 `A1`、`A2`、`B1` 都填相同的节点 ID；在 A 侧将 `REMOTE_NETWORK` 和 `REMOTE_ROOT` 设为 B 的网络 ID 和治理公钥，在 B 侧则填写 A 的值。`KEY` 和 `ADMIN` 指向本侧的管理签名密钥和管理 socket。
+
+```bash
+relay=(--remote-network "$REMOTE_NETWORK" --remote-root "$REMOTE_ROOT" \
+  --relay "$B1" --nodes "$A1,$A2" --admin-key "$KEY" --signer "$KEY" \
+  --socket "$ADMIN" --wait --json)
+bee peering relay-approve "${relay[@]}" --valid-seconds 3600
+```
+
+分别保存两侧返回的 `op_id`，确认操作已提交且相关节点已应用。用 `bee member status --json` 核对 `peering.relay`，并从 A1 向 A2 发送实际业务，检查 B1 的[分链路流量](operations.md)和 A2 的接收结果。已有直连时，不能仅根据批准记录判断业务经过了 B1。
+
+要停用时，将 `OP` 设为本侧当前的操作编号，在相同的 Bash 环境执行：
+
+```bash
+bee peering relay-revoke "${relay[@]}" --expected-op "$OP"
+```
+
+撤销在本侧治理变更生效后阻止本侧继续使用或提供中继，不会替另一网络删除批准。更新或重新批准也要带上本侧最新的 `--expected-op`。
+
 ## 批准与撤销过境范围
 
 在 A 侧完成本网声明的观察和批准后，使用具有网络级 `MANAGE_PEERING` 权限的身份执行以下命令。沿用上文的 Bash 变量。源和目的按原始请求方向填写，必须分别在声明的源和目的范围内。每对地址段独立批准。批准范围不会自动签发许可或添加防火墙规则。

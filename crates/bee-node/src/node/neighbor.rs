@@ -184,7 +184,17 @@ impl Node {
             .neighbors
             .get(&peer)
             .map_or([false; 2], |neighbor| neighbor.confirmed_udp);
+        let relay_synthetic = self
+            .peering
+            .relay
+            .peers
+            .get(&peer)
+            .map(|binding| (binding.socket, binding.synthetic));
         move |endpoint| {
+            // 真实直连端点始终优先于跨网中继伪端点；伪端点只在直连不可用时承载路径。
+            if relay_synthetic == Some((endpoint.socket, endpoint.address)) {
+                return 9;
+            }
             // 双向公告只调整已验证候选的顺序，不阻止探测和恢复另一地址族。
             let family = usize::from(endpoint.address.is_ipv6());
             if !endpoint.tcp && !confirmed[family] && confirmed[1 - family] {
@@ -268,7 +278,7 @@ impl Node {
             self.endpoint_rank(peer, now),
         )
     }
-    pub(super) fn validated_until(&self, peer: NodeId, endpoint: Endpoint) -> Option<u64> {
+    pub(crate) fn validated_until(&self, peer: NodeId, endpoint: Endpoint) -> Option<u64> {
         self.transports.validated_until(peer, endpoint)
     }
     pub(crate) fn route_next(&self, to: NodeId) -> Result<NodeId> {

@@ -2427,6 +2427,7 @@ impl Node {
         result
     }
     pub(crate) fn management_tick(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.clock_wall = wall;
         if self.management_plane.is_none() {
             return Ok(());
         }

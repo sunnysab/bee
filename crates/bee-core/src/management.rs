@@ -367,6 +367,51 @@ pub struct PeeringApprovalEntry {
     pub op: OpId,
 }
 
+/// 允许同一网络的成员借异网指定节点进行加密中继的显式治理授权。
+///
+/// `relay` 是异网（本侧视角的远端网络）中的中继节点；`nodes` 是获准互相通信并
+/// 使用该中继的本网成员集合（在两侧批准中必须一致）。该对象独立于跨网声明、
+/// peering 许可、成员中继资格和过境许可，不能被任何一项推导。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringRelay {
+    pub remote_network: NetworkId,
+    pub remote_root: [u8; 32],
+    pub relay: NodeId,
+    pub nodes: Vec<NodeId>,
+    pub valid_until: u64,
+    pub expected_op: OpId,
+    pub enabled: bool,
+}
+
+pub const PEERING_RELAY_MAX_NODES: usize = 4;
+
+impl PeeringRelay {
+    /// 两侧分别以本侧网络编号派生同一规范的治理键。
+    pub fn key(&self, local_network: NetworkId) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"bee-peering-relay-v1\0");
+        h.update(&local_network);
+        h.update(&self.remote_network);
+        h.update(&self.remote_root);
+        h.update(&self.relay);
+        *h.finalize().as_bytes()
+    }
+
+    pub fn active_at(&self, wall: u64) -> bool {
+        self.enabled && (self.valid_until == PERMANENT || wall < self.valid_until)
+    }
+
+    pub fn allows(&self, node: &NodeId) -> bool {
+        self.nodes.binary_search(node).is_ok()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringRelayEntry {
+    pub relay: PeeringRelay,
+    pub op: OpId,
+}
+
 /// 固定长度的治理操作编码。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -403,6 +448,7 @@ pub enum Action {
     PutFirewallRule(PutFirewallRule),
     RemoveFirewallRule(RemoveFirewallRule),
     PeeringApproval(PeeringApproval),
+    PeeringRelay(PeeringRelay),
 }
 
 /// 治理操作的签名字段，包括网络、纪元、作者序号、有效期、授权证明和父操作。

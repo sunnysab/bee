@@ -2,6 +2,7 @@ use crate::RpcFailure;
 mod declaration;
 mod grant;
 mod link;
+pub mod relay;
 mod scope;
 pub mod transit;
 

@@ -303,6 +303,9 @@ impl Node {
                     | E2ePayload::TransitQuery(_) => {
                         return Err(Error::Rpc(RpcFailure::TransitWrongSession));
                     }
+                    E2ePayload::RelayFrame(_) => {
+                        return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+                    }
                     E2ePayload::Bench(message) => {
                         if !matches!(mode, IngressMode::HopAuth { .. }) {
                             return Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled));

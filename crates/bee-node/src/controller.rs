@@ -214,6 +214,56 @@ pub struct Resources {
     pub flows: usize,
 }
 impl Node {
+    /// 把当前获准的中继伪邻接投影到本网规划图；真实直连边存在时保持其更低的代价。
+    fn project_relay_graph(&self, graph: &mut GraphSnapshot) {
+        use bee_core::topology::{LinkView, NodeView};
+        let own = self.id();
+        for (peer, binding) in &self.peering.relay.peers {
+            let (Ok(own_member), Ok(peer_member)) =
+                (self.trust.member(&own), self.trust.member(peer))
+            else {
+                continue;
+            };
+            if !graph.nodes.contains_key(&own) {
+                graph.nodes.insert(
+                    own,
+                    NodeView {
+                        id: own,
+                        relay: own_member.relay,
+                        data: own_member.data,
+                        boot: self.boot_id(),
+                    },
+                );
+            }
+            if !graph.nodes.contains_key(peer) {
+                graph.nodes.insert(
+                    *peer,
+                    NodeView {
+                        id: *peer,
+                        relay: peer_member.relay,
+                        data: peer_member.data,
+                        boot: [1; 16],
+                    },
+                );
+            }
+            if !graph.links.iter().any(|link| {
+                (link.a == own && link.b == *peer) || (link.a == *peer && link.b == own)
+            }) {
+                let transport = if binding.synthetic.is_ipv6() {
+                    bee_core::transport::TransportKind::Udp6
+                } else {
+                    bee_core::transport::TransportKind::Udp4
+                };
+                graph.links.push(LinkView {
+                    a: own,
+                    b: *peer,
+                    transport,
+                    cost: 900_000,
+                });
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn interface_constraints(&self, mut constraints: PlanConstraints) -> PlanConstraints {
         if let Some(preference) = self.path_runtime.family_preferences.first()
@@ -1429,6 +1479,7 @@ impl Node {
             }
         }
         self.project_management_graph(&mut graph, wall, now);
+        self.project_relay_graph(&mut graph);
         self.control_routes(&graph, now);
         let edges: BTreeSet<_> = graph
             .links

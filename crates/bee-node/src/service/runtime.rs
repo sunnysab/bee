@@ -639,9 +639,11 @@ pub(crate) fn peering_status(
             mapping
         })
         .collect::<Vec<_>>();
+    let relay = node.peering_relay_status(wall, now);
     PeeringStatus {
-        configured: !mappings.is_empty(),
+        configured: !mappings.is_empty() || relay.configured > 0,
         mappings,
+        relay,
     }
 }
 

@@ -204,6 +204,7 @@ pub struct State {
     connectivity: BTreeMap<NodeId, ConnectivityEntry>,
     path_policies: BTreeMap<(NodeId, NodeId), PathPolicyEntry>,
     peering_approvals: BTreeMap<[u8; 32], PeeringApprovalEntry>,
+    peering_relays: BTreeMap<[u8; 32], PeeringRelayEntry>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -259,6 +260,7 @@ impl State {
             connectivity: BTreeMap::new(),
             path_policies: BTreeMap::new(),
             peering_approvals: BTreeMap::new(),
+            peering_relays: BTreeMap::new(),
             diagnostics: Vec::new(),
         })
     }
@@ -291,6 +293,18 @@ impl State {
             return None;
         }
         self.peering_approvals.get(key)
+    }
+
+    /// 本网络当前物化的中继授权；有效期和撤销由调用方按 `active_at` 判定。
+    pub fn peering_relay(&self, key: &[u8; 32]) -> Option<&PeeringRelayEntry> {
+        if self.unavailable {
+            return None;
+        }
+        self.peering_relays.get(key)
+    }
+
+    pub fn peering_relays(&self) -> impl Iterator<Item = &PeeringRelayEntry> {
+        self.peering_relays.values().filter(|_| !self.unavailable)
     }
 
     /// Current directed policy; removed entries are retained internally for CAS only.
@@ -1363,6 +1377,31 @@ impl State {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
             }
+            Action::PeeringRelay(relay) => {
+                require(mask, MANAGE_PEERING)?;
+                if scope != Scope::Network
+                    || relay.remote_network == self.network
+                    || relay.remote_root == [0; 32]
+                    || relay.relay == [0; 32]
+                    || relay.nodes.is_empty()
+                    || relay.nodes.len() > PEERING_RELAY_MAX_NODES
+                    || relay.nodes.windows(2).any(|pair| pair[0] >= pair[1])
+                    || relay.nodes.contains(&relay.relay)
+                    || (relay.valid_until != PERMANENT && relay.valid_until <= at)
+                {
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
+                }
+                let key = relay.key(self.network);
+                if relay.expected_op
+                    != self
+                        .peering_relays
+                        .get(&key)
+                        .map_or(OpId::NONE, |entry| entry.op)
+                {
+                    return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                }
+                check_rule_parent(op, relay.expected_op)?;
+            }
             Action::PeeringApproval(approval) => {
                 require(mask, MANAGE_PEERING)?;
                 if scope != Scope::Network {
@@ -1634,6 +1673,16 @@ impl State {
                     approval.import_key,
                     PeeringApprovalEntry {
                         approval: approval.clone(),
+                        op: id,
+                    },
+                );
+            }
+            Action::PeeringRelay(relay) => {
+                let key = relay.key(self.network);
+                self.peering_relays.insert(
+                    key,
+                    PeeringRelayEntry {
+                        relay: relay.clone(),
                         op: id,
                     },
                 );

@@ -19,11 +19,11 @@ pub use bee_core::identity::Identity;
 pub use bee_core::management::{
     Action, AddMember, AddressClaimId, AddressClaimKind, CapacityKind, CapacityTable, Commit,
     CommitId, DhtMode, Effect, GovernanceError, GrantCapability, Op, OpId, OperationClaims,
-    PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto, PeeringApproval, PoolId, PoolKind,
-    PrincipalId, PutAclRule, PutFirewallRule, PutPathPolicy, RealmId, ReleaseAddress,
-    RemoveAclRule, RemoveFirewallRule, RemoveMember, RemovePacketAclRule, RemovePathPolicy,
-    ReserveAddress, ResourceId, RevokeCapability, RuleId, Scope, SetConnectivityPolicy,
-    SetGuestPolicy, SetIpPool,
+    PERMANENT, PacketAddrMatch, PacketFilterRule, PacketProto, PeeringApproval, PeeringRelay,
+    PoolId, PoolKind, PrincipalId, PutAclRule, PutFirewallRule, PutPathPolicy, RealmId,
+    ReleaseAddress, RemoveAclRule, RemoveFirewallRule, RemoveMember, RemovePacketAclRule,
+    RemovePathPolicy, ReserveAddress, ResourceId, RevokeCapability, RuleId, Scope,
+    SetConnectivityPolicy, SetGuestPolicy, SetIpPool,
 };
 pub use bee_core::membership::{Ticket, TicketClaims};
 pub use bee_core::path_policy::{Enforcement, PathFamily, RoutePolicy};
@@ -84,10 +84,10 @@ pub use bee_node::status::{
     ManagementStatus, MappingObservationStatus, MappingSampleStatus, MappingSummaryStatus,
     MtuStatus, NodeStatus, NodeStatusResponse, PeerGatewayCandidate, PeerStatus,
     PeeringControlStatus, PeeringDeclarationStatus, PeeringHandshakeState, PeeringKeepaliveStatus,
-    PeeringMapping, PeeringPmtuStatus, PeeringRole, PeeringStatus, PeeringTargetRoute,
-    PeeringTrafficStatus, PeeringTransitStatus, PlatformStatus, PunchAnnouncementRejectionStatus,
-    ResourceUsage, StunObservationStatus, TransportStatusResponse, TransportWaitResponse,
-    WindowsTunApplied, WindowsTunStatus,
+    PeeringMapping, PeeringPmtuStatus, PeeringRelayPeerStatus, PeeringRelayStatus, PeeringRole,
+    PeeringStatus, PeeringTargetRoute, PeeringTrafficStatus, PeeringTransitStatus, PlatformStatus,
+    PunchAnnouncementRejectionStatus, ResourceUsage, StunObservationStatus,
+    TransportStatusResponse, TransportWaitResponse, WindowsTunApplied, WindowsTunStatus,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{

@@ -156,6 +156,7 @@ rpc_failures! {
     PeeringOccupancyCapacity => ("RESOURCE_EXHAUSTED", "PEERING_OCCUPANCY_CAPACITY", "The peering occupancy table is full"),
     PeeringSequenceExhausted => ("RESOURCE_EXHAUSTED", "PEERING_SEQUENCE_EXHAUSTED", "The peering issuance sequence is exhausted"),
     PeeringDenied => ("PERMISSION_DENIED", "PEERING_DENIED", "The peering policy denied this request"),
+    PeeringRelayDenied => ("PERMISSION_DENIED", "PEERING_RELAY_DENIED", "The peering relay policy denied this request"),
     PeeringRevoked => ("PERMISSION_DENIED", "PEERING_REVOKED", "The peering authorization has been revoked"),
     PeeringStaleGrant => ("STALE_VERSION", "PEERING_STALE_GRANT", "The peering grant is stale"),
     PeeringStaleWithdrawal => ("STALE_VERSION", "PEERING_STALE_WITHDRAWAL", "The peering withdrawal is stale"),

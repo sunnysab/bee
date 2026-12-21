@@ -270,6 +270,54 @@ pub(super) fn approval(
     }))
 }
 
+/// 构造中继批准的治理操作；两侧分别以自己的网络调用同一命令。
+pub(super) fn relay(
+    command: &str,
+    args: &mut Args<'_>,
+    local_network: bee_core::NetworkId,
+) -> Result<Action> {
+    let remote_network = crate::cli::decode(args.get("--remote-network")?)?;
+    let remote_root: [u8; 32] = crate::cli::decode(args.get("--remote-root")?)?;
+    let relay: bee_core::NodeId = crate::cli::decode(args.get("--relay")?)?;
+    let mut nodes = args
+        .get("--nodes")?
+        .split(',')
+        .map(|value| crate::cli::decode::<32>(value).map_err(CliError::from))
+        .collect::<Result<Vec<_>>>()?;
+    nodes.sort_unstable();
+    nodes.dedup();
+    let expected_op = args
+        .take("--expected-op")
+        .map(str::parse::<bee_core::management::OpId>)
+        .transpose()?
+        .unwrap_or(bee_core::management::OpId::NONE);
+    let revoke = command == "relay-revoke";
+    if revoke && expected_op == bee_core::management::OpId::NONE {
+        return Err(bad());
+    }
+    let valid_until = if revoke {
+        bee_core::management::PERMANENT
+    } else {
+        let seconds = super::number::<u64>(args.get("--valid-seconds")?)?;
+        bee_provision::unix_seconds()?
+            .checked_add(seconds)
+            .ok_or_else(bad)?
+    };
+    args.finish()?;
+    if remote_network == local_network {
+        return Err(CliError::precondition("PEERING_SAME_NETWORK"));
+    }
+    Ok(Action::PeeringRelay(bee_core::management::PeeringRelay {
+        remote_network,
+        remote_root,
+        relay,
+        nodes,
+        valid_until,
+        expected_op,
+        enabled: !revoke,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1012,6 +1012,8 @@ pub enum E2ePayload {
     Transit(Box<TransitGrant>),
     TransitWithdrawal(TransitWithdrawal),
     TransitQuery(TransitQuery),
+    /// 跨网中继携带的成员帧；对中继节点不透明，只在目标成员端点处理。
+    RelayFrame(Vec<u8>),
 }
 
 fn multicast_key(raw: &[u8; 32], hash: &[u8; 32]) -> Result<DataKey> {
@@ -1317,6 +1319,98 @@ impl Session {
         )
     }
 
+    /// 动态跨网会话携带一条密文中继帧；允许按该会话的帧预算分片。
+    pub fn encrypt_relay_frame(
+        &self,
+        frame: &[u8],
+        label: u16,
+        frame_budget: usize,
+        hop_auth: bool,
+        now: u64,
+    ) -> Result<Vec<Vec<u8>>> {
+        if !matches!(self.scope, SessionScope::Dynamic(_)) {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
+        crate::peering::relay::RelayFrame::decode(frame)?;
+        let overhead =
+            HEADER_LEN + bee_wire::TAG_LEN + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
+        if !(bee_wire::DATA_FRAME_MIN..=bee_wire::DATA_FRAME_MAX).contains(&frame_budget) {
+            return Err(DecodeError::OutOfRange {
+                field: "relay frame budget",
+                actual: frame_budget as u64,
+            }
+            .into());
+        }
+        if frame.len() + overhead <= frame_budget {
+            return Ok(vec![self.seal(
+                frame,
+                bee_wire::DATA_PREFIX,
+                self.reserve(1, now)?,
+                label,
+                1,
+                hop_auth,
+            )?]);
+        }
+        if frame.len() > bee_wire::fragment::MAX_PACKET_LEN {
+            return Err(DecodeError::OutOfRange {
+                field: "relay frame length",
+                actual: frame.len() as u64,
+            }
+            .into());
+        }
+        if self.fragmentation != Some(true) {
+            return Err(Error::Session(SessionError::FragmentationNotNegotiated));
+        }
+        let chunk_max = frame_budget
+            .checked_sub(overhead + bee_wire::fragment::HEADER_LEN)
+            .ok_or(DecodeError::OutOfRange {
+                field: "relay fragment budget",
+                actual: frame_budget as u64,
+            })?;
+        if chunk_max == 0 {
+            return Err(DecodeError::OutOfRange {
+                field: "relay fragment budget",
+                actual: frame_budget as u64,
+            }
+            .into());
+        }
+        let count = frame.len().div_ceil(chunk_max);
+        if count > bee_wire::fragment::MAX_FRAGMENTS {
+            return Err(DecodeError::OutOfRange {
+                field: "relay fragment count",
+                actual: count as u64,
+            }
+            .into());
+        }
+        let first = self.reserve(count as u64, now)?;
+        let total = u16::try_from(frame.len()).map_err(|_| DecodeError::OutOfRange {
+            field: "relay frame length",
+            actual: frame.len() as u64,
+        })?;
+        let mut frames = Vec::with_capacity(count);
+        for (index, chunk) in frame.chunks(chunk_max).enumerate() {
+            let offset = u16::try_from(index * chunk_max).map_err(|_| DecodeError::OutOfRange {
+                field: "relay fragment offset",
+                actual: (index * chunk_max) as u64,
+            })?;
+            let payload = bee_wire::fragment::FragmentHeader {
+                id: first,
+                total,
+                offset,
+            }
+            .encode(chunk)?;
+            frames.push(self.seal(
+                &payload,
+                bee_wire::fragment::DATA_PREFIX,
+                first + index as u64,
+                label,
+                1,
+                hop_auth,
+            )?);
+        }
+        Ok(frames)
+    }
+
     /// Bench frames reuse the same `0x11` frame, Counter range and AEAD as IP.
     /// Never fragmented: one message, one frame, so TTL/Label/HopTag behaviour is unchanged.
     pub fn encrypt_bench(
@@ -1350,6 +1444,7 @@ impl Session {
             E2ePayload::Transit(_)
             | E2ePayload::TransitWithdrawal(_)
             | E2ePayload::TransitQuery(_) => Err(Error::Invalid("TRANSIT_NOT_A_PACKET")),
+            E2ePayload::RelayFrame(_) => Err(Error::Invalid("RELAY_NOT_A_PACKET")),
         }
     }
 
@@ -1445,6 +1540,11 @@ impl Session {
             return Ok(E2ePayload::Transit(Box::new(TransitGrant::decode(
                 &plaintext,
             )?)));
+        }
+        if matches!(self.scope, SessionScope::Dynamic(_))
+            && crate::peering::relay::RelayFrame::is_frame(&plaintext)
+        {
+            return Ok(E2ePayload::RelayFrame(plaintext));
         }
         validate_ip(&plaintext)?;
         Ok(E2ePayload::Packet(plaintext))

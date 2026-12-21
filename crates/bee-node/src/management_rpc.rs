@@ -379,6 +379,35 @@ impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
 }
 pub use bee_core::management::Identifier;
 
+/// 固定宽度的十六进制列表；顺序与 Core 对象一致，不排序或去重。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HexList<const N: usize>(pub Vec<Hex<N>>);
+impl<const N: usize> From<Vec<[u8; N]>> for HexList<N> {
+    fn from(value: Vec<[u8; N]>) -> Self {
+        Self(value.into_iter().map(Hex).collect())
+    }
+}
+impl<const N: usize> From<HexList<N>> for Vec<[u8; N]> {
+    fn from(value: HexList<N>) -> Self {
+        value.0.into_iter().map(|Hex(bytes)| bytes).collect()
+    }
+}
+impl<const N: usize> Serialize for HexList<N> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+impl<'de, const N: usize> Deserialize<'de> for HexList<N> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Vec::<Hex<N>>::deserialize(deserializer).map(Self)
+    }
+}
+
 impl From<PrincipalId> for Hex<32> {
     fn from(value: PrincipalId) -> Self {
         Self(value.0)
@@ -697,6 +726,7 @@ actions! {
     PutFirewallRule => PutFirewallRule { rule: FirewallRuleDto, expected_op: Identifier<OpId> },
     RemoveFirewallRule => RemoveFirewallRule { context: Hex<32>, rule: Identifier<RuleId>, expected_op: Identifier<OpId> },
     PeeringApproval => PeeringApproval { import_key: Hex<32>, generation: Decimal, version: Decimal, digest: Hex<32>, limits: Hex<32>, expected_op: Identifier<OpId>, enabled: bool },
+    PeeringRelay => PeeringRelay { remote_network: Hex<6>, remote_root: Hex<32>, relay: Hex<32>, nodes: HexList<32>, valid_until: Decimal, expected_op: Identifier<OpId>, enabled: bool },
 }
 
 #[derive(Clone, Serialize, Deserialize)]

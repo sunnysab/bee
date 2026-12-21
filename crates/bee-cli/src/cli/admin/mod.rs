@@ -374,9 +374,8 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
         args.client()
             .map_err(anyhow::Error::from)
             .and_then(|client| match command {
-                "approve" | "transit-approve" | "transit-revoke" => {
-                    governance::mutate(&client, &mut args, &["peering", command])
-                }
+                "approve" | "transit-approve" | "transit-revoke" | "relay-approve"
+                | "relay-revoke" => governance::mutate(&client, &mut args, &["peering", command]),
                 _ => Err(bad().into()),
             }),
     )

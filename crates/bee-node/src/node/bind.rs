@@ -363,6 +363,7 @@ impl Node {
             next_probe_at: None,
             last_maintenance: None,
             clock_ms: 0,
+            clock_wall: 0,
             packet_acl_epoch: 0,
             egress: Default::default(),
             #[cfg(target_os = "linux")]

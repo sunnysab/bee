@@ -785,6 +785,7 @@ fn status_view(
     let peering = crate::status::PeeringStatus {
         configured: !mappings.is_empty(),
         mappings,
+        relay: Default::default(),
     };
     let node_status = node.status(wall);
     let mut status = crate::member_status::MemberStatus::capture(node, wall, now, &paths, peering)?;

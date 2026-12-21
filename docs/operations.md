@@ -6,6 +6,10 @@
 
 `show` 在每条成员路径下列出 `本路径 DATA`，在本机负责的跨网映射下单列 `跨网 DATA`。发送帧以实际发出为准，接收帧以通过 Hop/Label 校验为准；分片逐帧计数，字节含 Bee 帧头。成员路径按路径 ID 计数，回包可以使用不同的路径 ID。跨网计数按映射从进程启动累计；网关间的数据不会记在成员路径下。`bridge.reads`、`bridge.writes` 则按 TUN 收发的内层 IP 包计数。
 
+借用对端网络中继时，`bee member show` 在有中继流量的跨网连接下显示 `异网中继`。`bee member status --json` 中按 `peering.mappings[].context` 区分链路，`traffic.relay_tx_frames`、`relay_tx_bytes`、`relay_rx_frames`、`relay_rx_bytes` 统计完整中继信封，含信封头及其承载的成员控制帧或密文数据帧。发送要等所有分片成功，接收要通过外层认证并取得完整信封。接收不代表治理允许转发或最终交付。外层分片已计入 `跨网 DATA`，不能与信封字节相加。信封不计入 `跨网 IP`。
+
+例如 A1 经 B1 向 A2 发送一帧，B1 在 A1 对应的链路记一次接收，在 A2 对应的链路记一次发送。只统计成功代转的流量时看 `peering.relay.forwarded_frames` 和 `forwarded_bytes`，不把两个方向的链路计数相加。
+
 `bee member show` 的 `跨网控制` 对应 `bee member status --json` 中的 `peering.mappings[].control`，仅静态网关提供。计数按映射从进程启动累计。`sessions_established` 统计激活的会话，其中双方确认沿用原连接跟踪的换钥计入 `continuous_rekeys`。两项同时增加不代表业务断线。只有前者增加时，需要检查握手和路径变化，并用新连接复核。
 
 `keepalive_sent` 只统计成功发出的保活请求，`keepalive_acked` 只统计通过认证且与待确认请求匹配的应答。两者的累计差值包含已过期的请求。排查失联时，间隔超过 10 秒观察增量。如果请求持续增加但应答不再增加，检查对端服务、回程路径和映射。仅有 DATA 流量不能延长保活期限。

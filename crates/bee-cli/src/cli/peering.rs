@@ -136,6 +136,29 @@ pub(super) fn command() -> Command {
             "撤销指定修订号的过境批准",
         )))
         .arg(required("--expected-op", "HEX")),
+        signed(connection(
+            Command::new("relay-approve")
+                .about("批准同网成员借异网中继节点进行端到端密文中继")
+                .args([
+                    required("--remote-network", "HEX"),
+                    required("--remote-root", "HEX"),
+                    required("--relay", "NODE_ID"),
+                    required("--nodes", "NODE_ID,NODE_ID"),
+                    required("--valid-seconds", "N"),
+                    option("--expected-op", "HEX"),
+                ]),
+        )),
+        signed(connection(
+            Command::new("relay-revoke")
+                .about("撤销本网的中继批准，立即停止本地使用或接受")
+                .args([
+                    required("--remote-network", "HEX"),
+                    required("--remote-root", "HEX"),
+                    required("--relay", "NODE_ID"),
+                    required("--nodes", "NODE_ID,NODE_ID"),
+                    required("--expected-op", "HEX"),
+                ]),
+        )),
         expectation(),
         grant_command(),
     ];

@@ -235,6 +235,7 @@ impl Node {
 
     fn poll_active(&mut self, wall: u64, now: u64, buffers: &mut [[u8; 65536]]) -> Result<()> {
         self.clock_ms = now;
+        self.clock_wall = wall;
         self.check_native()?;
         #[cfg(target_os = "linux")]
         self.check_native_sockets()?;
@@ -521,6 +522,11 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         if let Err(error) = self.peering_dynamic_tick(wall, now) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Err(error) = self.peering_relay_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }

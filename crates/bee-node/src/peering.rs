@@ -74,6 +74,7 @@ mod windows_member;
 #[cfg(windows)]
 pub(crate) use windows_member::MemberMapping;
 mod mtu;
+mod relay;
 #[cfg(target_os = "linux")]
 pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;
 use dynamic::DynamicLink;
@@ -82,6 +83,7 @@ pub(crate) use dynamic::rotation::successor;
 pub use dynamic::{
     DynamicLinkConfig, DynamicPeeringAttempt, DynamicPeeringEntry, DynamicPeeringTrust,
 };
+pub(crate) use relay::RelayState;
 
 #[cfg(target_os = "linux")]
 mod routes;
@@ -165,6 +167,7 @@ pub(crate) struct Peering {
     observed_external: [Option<SocketAddr>; crate::MAX_BIND_ADDRESSES],
     peers: BTreeMap<[u8; 32], Peer>,
     pub(crate) dynamic_links: BTreeMap<[u8; 32], DynamicLink>,
+    pub(crate) relay: RelayState,
     last_ingress_context: Option<(bee_core::peering::PeerLinkId, PeerContextId)>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,
@@ -173,6 +176,11 @@ pub(crate) struct Peering {
     routes: Vec<PeeringRoute>,
     #[cfg(target_os = "linux")]
     pub(crate) gateway_groups: BTreeMap<PeerContextId, GatewayGroup>,
+}
+
+pub(super) enum PeerPayload {
+    Packet(Vec<u8>),
+    Relay(Vec<u8>),
 }
 
 #[derive(Default, serde::Serialize)]
@@ -185,6 +193,10 @@ pub(crate) struct PeeringTraffic {
     tx_fragmented_packets: u64,
     rx_packets: u64,
     rx_reassembled_packets: u64,
+    relay_tx_frames: u64,
+    relay_tx_bytes: u64,
+    relay_rx_frames: u64,
+    relay_rx_bytes: u64,
 }
 
 impl PeeringTraffic {
@@ -199,6 +211,10 @@ impl PeeringTraffic {
             tx_fragmented_packets: self.tx_fragmented_packets,
             rx_packets: self.rx_packets,
             rx_reassembled_packets: self.rx_reassembled_packets,
+            relay_tx_frames: self.relay_tx_frames,
+            relay_tx_bytes: self.relay_tx_bytes,
+            relay_rx_frames: self.relay_rx_frames,
+            relay_rx_bytes: self.relay_rx_bytes,
         }
     }
 
@@ -216,17 +232,24 @@ impl PeeringTraffic {
         epoch: EpochId,
         payload: E2ePayload,
         now: u64,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<PeerPayload>> {
         let packet = match payload {
-            E2ePayload::Packet(packet) => packet,
+            E2ePayload::RelayFrame(bytes) => return Ok(Some(PeerPayload::Relay(bytes))),
+            E2ePayload::Packet(packet) => PeerPayload::Packet(packet),
             E2ePayload::Fragment(fragment) => {
                 let Some(packet) =
                     reassembler.insert_scoped(scope, source, epoch, fragment, now)?
                 else {
                     return Ok(None);
                 };
+                if bee_core::peering::relay::RelayFrame::is_frame(&packet) {
+                    if !matches!(scope, SessionScope::Dynamic(_)) {
+                        return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+                    }
+                    return Ok(Some(PeerPayload::Relay(packet)));
+                }
                 self.rx_reassembled_packets += 1;
-                packet
+                PeerPayload::Packet(packet)
             }
             E2ePayload::Bench(_) => return Err(Error::Rpc(RpcFailure::PeeringBenchForbidden)),
             E2ePayload::Transit(_)
@@ -2036,7 +2059,7 @@ impl Node {
         peer.traffic.rx_frames += 1;
         peer.traffic.rx_bytes += bytes.len() as u64;
         let scope = SessionScope::Peering(trust.context());
-        let Some(packet) = peer.traffic.receive_packet(
+        let Some(payload) = peer.traffic.receive_packet(
             &mut self.reassembler,
             scope,
             source,
@@ -2046,6 +2069,9 @@ impl Node {
         )?
         else {
             return Ok(());
+        };
+        let PeerPayload::Packet(packet) = payload else {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         };
         self.telemetry.rx(endpoint.kind(), bytes.len());
         self.peering.inbox.push_back(Received {

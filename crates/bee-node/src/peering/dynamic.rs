@@ -245,7 +245,7 @@ pub(crate) struct DynamicLink {
     // 手动发起的单次会话由调用方安装路由，关闭时一并释放链路。
     pub(super) route: Option<PeeringRoute>,
     attempt: Option<DynamicAttempt>,
-    active: Option<DynamicPeeringEntry>,
+    pub(super) active: Option<DynamicPeeringEntry>,
     retiring: Option<RetiringChannel>,
     last_rejection: Option<String>,
     traffic: super::PeeringTraffic,
@@ -2347,6 +2347,73 @@ impl Node {
                 })
     }
 
+    pub(crate) fn send_dynamic_peering_relay(
+        &mut self,
+        context: PeerContextId,
+        frame: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.check_management_available()?;
+        let entry = self
+            .peering
+            .dynamic_session(context)
+            .filter(|entry| self.live_dynamic_forwarding(entry, wall, now))
+            .ok_or(Error::Rpc(RpcFailure::UnknownPeeringContext))?;
+        let remote = entry.remote_ready.expect("active peering ready");
+        let endpoint = entry.endpoint;
+        let instance = entry.instance;
+        if self.transports.tcp_only || endpoint.tcp {
+            return Err(Error::Rpc(RpcFailure::PeeringOutputUnavailable));
+        }
+        if !bee_core::transport::is_unicast_target(endpoint.address) {
+            return Err(Error::Rpc(RpcFailure::PeeringOutputInvalidTarget));
+        }
+        let key = self
+            .peering_key(instance.link.remote_node, endpoint, &entry.session.hop)
+            .ok_or(Error::Rpc(RpcFailure::PeeringOutputUnavailable))?;
+        let budget = self.peering_budget(key, remote.budget, now)?;
+        let mut frames = entry.session.data.encrypt_relay_frame(
+            frame,
+            remote.label,
+            budget,
+            true,
+            now / 1000,
+        )?;
+        let hop = &entry.session.hop.send;
+        for frame in &mut frames {
+            frame.extend(hop.tag(instance.handshake_id, 1, frame)?);
+        }
+        let mut tx_frames = 0;
+        let mut tx_bytes = 0;
+        let sent: Result<()> = frames.into_iter().try_for_each(|frame| {
+            self.send_peering_frame(
+                key,
+                crate::native_io::UdpPayload::AuthenticatedData(&frame),
+                now,
+            )?;
+            tx_frames += 1;
+            tx_bytes += frame.len() as u64;
+            self.stats.wire_sent_data += 1;
+            Ok(())
+        });
+        let link = self
+            .peering
+            .dynamic_links
+            .get_mut(&context.bytes())
+            .expect("active link");
+        link.traffic.tx_frames += tx_frames;
+        link.traffic.tx_bytes += tx_bytes;
+        sent?;
+        // 外层 DATA 按分片计；完整中继信封只记一次，不属于跨网 IP 包。
+        link.traffic.relay_tx_frames += 1;
+        link.traffic.relay_tx_bytes += frame.len() as u64;
+        self.stats.sent_data += 1;
+        let entry = link.active.as_mut().expect("active session");
+        entry.last_active_ms = entry.last_active_ms.max(now);
+        Ok(())
+    }
+
     pub(super) fn send_dynamic_peering_ip(
         &mut self,
         context: PeerContextId,
@@ -2526,7 +2593,7 @@ impl Node {
             self.telemetry.rx(endpoint.kind(), bytes.len());
             return self.receive_transit_update(key, label, *grant, wall, now);
         }
-        let Some(packet) = registered.traffic.receive_packet(
+        let Some(peer_payload) = registered.traffic.receive_packet(
             &mut self.reassembler,
             scope,
             source,
@@ -2538,18 +2605,28 @@ impl Node {
             return Ok(());
         };
         entry.last_active_ms = entry.last_active_ms.max(now);
-        self.peering.last_ingress_context = Some((link, context));
-        self.telemetry.rx(endpoint.kind(), bytes.len());
-        self.peering.inbox.push_back(Received {
-            scope,
-            socket: endpoint.socket,
-            ingress: source,
-            peer: source,
-            epoch,
-            packet,
-        });
-        self.stats.delivered += 1;
-        Ok(())
+        match peer_payload {
+            super::PeerPayload::Packet(packet) => {
+                self.peering.last_ingress_context = Some((link, context));
+                self.telemetry.rx(endpoint.kind(), bytes.len());
+                self.peering.inbox.push_back(Received {
+                    scope,
+                    socket: endpoint.socket,
+                    ingress: source,
+                    peer: source,
+                    epoch,
+                    packet,
+                });
+                self.stats.delivered += 1;
+                Ok(())
+            }
+            super::PeerPayload::Relay(raw) => {
+                registered.traffic.relay_rx_frames += 1;
+                registered.traffic.relay_rx_bytes += raw.len() as u64;
+                self.telemetry.rx(endpoint.kind(), bytes.len());
+                self.receive_relay_frame(link, key, endpoint.socket, raw, wall, now)
+            }
+        }
     }
 }
 
@@ -3437,13 +3514,23 @@ mod tests {
         assert_eq!(a.receive_peering_ip(WALL, 5).unwrap().packet, packet(20));
     }
 
-    #[test]
-    fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
+    struct TwoLinks {
+        a: Node,
+        c: Node,
+        gateway: Node,
+        root: Identity,
+        gateway_root: Identity,
+        issuer: Identity,
+        local: ExportDeclaration,
+        scope: bee_core::peering::transit::TransitScope,
+        contexts: Vec<PeerContextId>,
+    }
+
+    fn two_links(dir: &TempDir) -> TwoLinks {
         use super::super::tests::{approve, bind_member};
         use bee_core::membership::{Ticket, TicketClaims};
         use bee_core::peering::transit::{TransitGrant, TransitScope};
 
-        let dir = TempDir::new("bee-dynamic-two-live-links");
         let issuer = Identity::generate().unwrap();
         let root = Identity::generate().unwrap();
         let gateway_root = Identity::generate().unwrap();
@@ -3587,6 +3674,167 @@ mod tests {
         }
         assert_eq!(gateway.peering.dynamic_sessions().count(), 2);
         assert_eq!(gateway.peering_routes().len(), 2);
+        TwoLinks {
+            a,
+            c,
+            gateway,
+            root,
+            gateway_root,
+            issuer,
+            local,
+            scope,
+            contexts,
+        }
+    }
+
+    #[test]
+    fn peering_relay_requires_bilateral_approval_and_counts_each_link() {
+        use bee_core::management::{Action, Op, OpId, OperationClaims, PERMANENT, PeeringRelay};
+        let dir = TempDir::new("bee-peering-relay");
+        let TwoLinks {
+            mut a,
+            mut c,
+            mut gateway,
+            root,
+            gateway_root,
+            contexts,
+            ..
+        } = two_links(&dir);
+        a.admit_member_ticket(c.enrollment.as_ref().unwrap().own.clone(), WALL, 4)
+            .unwrap();
+        let relay = gateway.id();
+        let mut members = vec![a.id(), c.id()];
+        members.sort_unstable();
+        let approve = |node: &mut Node, signer: &Identity, remote: &Node, enabled: bool, now| {
+            let state = node.authorized_config().unwrap();
+            let network = node.trust.network;
+            let mut rule = PeeringRelay {
+                remote_network: remote.trust.network,
+                remote_root: remote.authorized_config().unwrap().root(),
+                relay,
+                nodes: members.clone(),
+                valid_until: WALL + 30,
+                expected_op: OpId::NONE,
+                enabled,
+            };
+            let key = rule.key(network);
+            let mut parents = Vec::new();
+            if let Some(entry) = state.peering_relay(&key) {
+                rule.expected_op = entry.op;
+                parents.push(entry.op);
+            }
+            let op = Op::signed(
+                signer,
+                OperationClaims {
+                    network,
+                    epoch: 1,
+                    author_seq: state.next_root_sequence().unwrap(),
+                    issued: WALL,
+                    expires: PERMANENT,
+                    capability_proof: OpId::NONE,
+                    parents,
+                },
+                Action::PeeringRelay(rule),
+            )
+            .unwrap();
+            if enabled {
+                let mut private = Vec::new();
+                signer.write_private(&mut private).unwrap();
+                node.attach_management_signer(
+                    Identity::read_private(&mut private.as_slice()).unwrap(),
+                )
+                .unwrap();
+            }
+            node.submit_config(op, WALL, now).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !node.authorized_config().is_ok_and(|s| {
+                s.peering_relay(&key)
+                    .is_some_and(|e| e.relay.enabled == enabled)
+            }) {
+                node.management_tick(WALL, now).unwrap();
+                assert!(std::time::Instant::now() < deadline);
+            }
+        };
+        let pump = |a: &mut Node, c: &mut Node, b: &mut Node, now| {
+            for _ in 0..16 {
+                for n in [&mut *a, &mut *b, &mut *c] {
+                    n.poll(WALL, now).unwrap();
+                }
+            }
+        };
+        assert!(a.peering.relay.peers.is_empty());
+        approve(&mut a, &root, &gateway, true, 5);
+        approve(&mut c, &root, &gateway, true, 5);
+        pump(&mut a, &mut c, &mut gateway, 6);
+        assert_eq!(gateway.peering.relay.forwarded_frames, 0);
+        assert!(gateway.peering.relay.rejected_frames > 0);
+        approve(&mut gateway, &gateway_root, &a, true, 7);
+        let peer = c.id();
+        for now in [100, 300, 600, 1000, 1500, 2000] {
+            pump(&mut a, &mut c, &mut gateway, now);
+        }
+        if a.session_epoch(peer).is_none() {
+            a.begin_session(peer, WALL, 2001).unwrap();
+            pump(&mut a, &mut c, &mut gateway, 2002);
+        }
+        assert!(a.session_epoch(peer).is_some());
+        assert_eq!(a.session_epoch(peer), c.session_epoch(a.id()));
+        let id = a.install(vec![a.id(), peer], 20, WALL, 2003).unwrap();
+        pump(&mut a, &mut c, &mut gateway, 2004);
+        let counts = |b: &Node| {
+            contexts
+                .iter()
+                .map(|ctx| b.peering.dynamic_links[&ctx.bytes()].traffic.status())
+                .collect::<Vec<_>>()
+        };
+        let before = counts(&gateway);
+        let forwarded = gateway.peering.relay.forwarded_frames;
+        let mut ip = crate::fixture_packet::ipv4(b"peering relay");
+        ip[12..16].copy_from_slice(&[10, 1, 0, 1]);
+        ip[16..20].copy_from_slice(&[10, 1, 0, 2]);
+        ip[10..12].fill(0);
+        let checksum = !tun_rs::checksum(&ip[..20], 0);
+        ip[10..12].copy_from_slice(&checksum.to_be_bytes());
+        a.send_ip(id, &ip, 8, Some(false), 2005).unwrap();
+        pump(&mut a, &mut c, &mut gateway, 2006);
+        assert_eq!(c.receive_ip().unwrap().packet, ip);
+        assert!(gateway.receive_ip().is_none());
+        assert!(gateway.receive_peering_ip(WALL, 2006).is_none());
+        let after = counts(&gateway);
+        assert_eq!(after[0].relay_rx_frames - before[0].relay_rx_frames, 1);
+        assert_eq!(after[1].relay_tx_frames - before[1].relay_tx_frames, 1);
+        let bytes = after[0].relay_rx_bytes - before[0].relay_rx_bytes;
+        assert!(bytes > ip.len() as u64);
+        assert_eq!(bytes, after[1].relay_tx_bytes - before[1].relay_tx_bytes);
+        assert_eq!(gateway.peering.relay.forwarded_frames, forwarded + 1);
+        assert_eq!(after[0].rx_packets, before[0].rx_packets);
+        assert_eq!(after[1].tx_packets, before[1].tx_packets);
+        approve(&mut gateway, &gateway_root, &a, false, 2007);
+        let denied = gateway.peering.relay.rejected_frames;
+        a.send_ip(id, &ip, 8, Some(false), 2008).unwrap();
+        pump(&mut a, &mut c, &mut gateway, 2009);
+        assert!(gateway.peering.relay.rejected_frames > denied);
+        assert_eq!(gateway.peering.relay.forwarded_frames, forwarded + 1);
+        assert!(c.receive_ip().is_none());
+        assert_eq!(gateway.peering.dynamic_sessions().count(), 2);
+        a.peering_relay_tick(WALL + 30, 30000).unwrap();
+        assert!(a.peering.relay.peers.is_empty());
+    }
+
+    #[test]
+    fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
+        let dir = TempDir::new("bee-dynamic-two-live-links");
+        let TwoLinks {
+            mut a,
+            mut c,
+            mut gateway,
+            root,
+            issuer,
+            local,
+            scope,
+            contexts,
+            ..
+        } = two_links(&dir);
         for (i, context) in contexts.iter().enumerate() {
             let route = gateway
                 .peering_import([10, 1, 0, (i + 1) as u8].into())
