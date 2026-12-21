@@ -82,8 +82,117 @@ pub(super) struct PreparedReload {
     bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReloadChange {
+    field: &'static str,
+}
+
+impl ReloadChange {
+    fn encode(&self) -> Value {
+        json!({"field": self.field, "classification": "live"})
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadState {
+    Active,
+    Applying,
+    Degraded,
+    Blocked,
+}
+
+impl ReloadState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Applying => "applying",
+            Self::Degraded => "degraded",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReloadEffective {
+    durable: bool,
+    source_changed: bool,
+    state: ReloadState,
+}
+
+impl ReloadEffective {
+    fn encode(&self) -> Value {
+        json!({
+            "durable": self.durable,
+            "source_changed": self.source_changed,
+            "state": self.state.as_str(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReloadStatus {
+    reload_id: String,
+    generation: u64,
+    changes: Vec<ReloadChange>,
+    durable: bool,
+    state: ReloadState,
+    error: Option<String>,
+    effective: ReloadEffective,
+}
+
+impl ReloadStatus {
+    pub(super) fn encode(&self) -> Value {
+        let mut value = json!({
+            "reload_id": &self.reload_id,
+            "generation": self.generation.to_string(),
+            "changes": self.changes.iter().map(ReloadChange::encode).collect::<Vec<_>>(),
+            "durable": self.durable,
+            "state": self.state.as_str(),
+        });
+        if let Some(error) = &self.error {
+            value["error"] = json!(error);
+        }
+        value["effective"] = self.effective.encode();
+        value
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ReloadView {
+    generation: u64,
+    config: Value,
+    effective: ReloadEffective,
+}
+
+impl ReloadView {
+    pub(super) fn encode(&self) -> Value {
+        json!({
+            "generation": self.generation.to_string(),
+            "source_format": "toml",
+            "config": self.config,
+            "effective": self.effective.encode(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReloadCheck {
+    changes: Vec<ReloadChange>,
+}
+
+impl ReloadCheck {
+    pub(super) fn encode(&self) -> Value {
+        json!({
+            "valid": true,
+            "changes": self.changes.iter().map(ReloadChange::encode).collect::<Vec<_>>(),
+            "warnings": [],
+        })
+    }
+}
+
 pub(super) enum Apply {
-    Complete(Value),
+    Complete(ReloadStatus),
+    Other(Value),
     Write {
         worker: tokio::task::JoinHandle<Result<bool>>,
         prepared: Box<PreparedReload>,
@@ -97,7 +206,7 @@ pub(super) struct Reload {
     document: DocumentMut,
     value: Value,
     generation: u64,
-    status: VecDeque<Value>,
+    status: VecDeque<ReloadStatus>,
     pending: Option<Activation>,
     writing: bool,
     disk_synced: bool,
@@ -130,7 +239,7 @@ impl Reload {
         })
     }
 
-    pub fn get(&self) -> Value {
+    pub fn get(&self) -> ReloadView {
         let mut config = self.value.clone();
         for field in ["identity_file", "ticket_file"] {
             redact(&mut config, field);
@@ -155,7 +264,11 @@ impl Reload {
         {
             redact(dht, "secret_file");
         }
-        json!({"generation":self.generation.to_string(),"source_format":"toml","config":config,"effective":self.effective()})
+        ReloadView {
+            generation: self.generation,
+            config,
+            effective: self.effective(),
+        }
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -166,7 +279,7 @@ impl Reload {
         self.value["connectivity"]["mapping"]["source_socket"].as_u64()
     }
 
-    fn effective(&self) -> Value {
+    fn effective(&self) -> ReloadEffective {
         let degraded = !self.disk_synced
             || self.source_changed
             || self.failed_bootstraps
@@ -174,17 +287,26 @@ impl Reload {
             || self.failed_connectivity.stun
             || self.failed_connectivity.mapping
             || self.failed_connectivity.dht;
-        json!({
-            "durable": !self.writing && self.pending.is_none() && !degraded && self.document.to_string().as_bytes() == self.disk,
-            "source_changed": self.source_changed,
-            "state": if self.writing || self.pending.is_some() { "applying" } else if degraded { "degraded" } else { "active" }
-        })
+        ReloadEffective {
+            durable: !self.writing
+                && self.pending.is_none()
+                && !degraded
+                && self.document.to_string().as_bytes() == self.disk,
+            source_changed: self.source_changed,
+            state: if self.writing || self.pending.is_some() {
+                ReloadState::Applying
+            } else if degraded {
+                ReloadState::Degraded
+            } else {
+                ReloadState::Active
+            },
+        }
     }
 
-    pub fn status(&self, id: &str) -> Result<Value> {
+    pub fn status(&self, id: &str) -> Result<ReloadStatus> {
         self.status
             .iter()
-            .find(|status| status["reload_id"] == id)
+            .find(|status| status.reload_id == id)
             .cloned()
             .ok_or(Error::Rpc(RpcFailure::NotFound))
     }
@@ -397,9 +519,11 @@ impl Reload {
         node: &Node,
         wall: u64,
         now: u64,
-    ) -> Result<Value> {
+    ) -> Result<ReloadCheck> {
         let candidate = self.prepare(generation, patch, &self.document, node, wall, now)?;
-        Ok(json!({"valid":true,"changes":changes(&candidate),"warnings":[]}))
+        Ok(ReloadCheck {
+            changes: changes(&candidate),
+        })
     }
 
     pub fn apply(
@@ -495,7 +619,7 @@ impl Reload {
         prepared: PreparedReload,
         result: Result<bool>,
         context: &mut super::mgmt_api::Context<'_>,
-    ) -> Result<Value> {
+    ) -> Result<ReloadStatus> {
         self.writing = false;
         let synced = match result {
             Ok(synced) => synced,
@@ -532,6 +656,14 @@ impl Reload {
         self.disk_synced = false;
     }
 
+    fn record_status(&mut self, status: ReloadStatus) -> ReloadStatus {
+        if self.status.len() == HISTORY {
+            self.status.pop_front();
+        }
+        self.status.push_back(status.clone());
+        status
+    }
+
     fn activate(
         &mut self,
         mut candidate: Candidate,
@@ -540,8 +672,9 @@ impl Reload {
         durable: bool,
         mut reason: Option<&'static str>,
         context: &mut super::mgmt_api::Context<'_>,
-    ) -> Value {
-        let mut status = json!({"reload_id":reload_id,"generation":generation.to_string(),"changes":changes(&candidate),"durable":durable && reason.is_none(),"state":"active"});
+    ) -> ReloadStatus {
+        let durable = durable && reason.is_none();
+        let changes = changes(&candidate);
         // 写盘期间策略可能变化；STUN 安装前重新检查当前节点的目标约束。
         if candidate
             .connectivity
@@ -557,31 +690,39 @@ impl Reload {
                 changed_field(&candidate.changes),
                 "CONNECTIVITY_ACTIVATION_FAILED",
             );
-            status["error"] = json!(reason.unwrap_or("CONNECTIVITY_ACTIVATION_FAILED"));
-            status["state"] = json!("degraded");
             self.generation = generation;
             self.failed_connectivity.stun = candidate.fields.stun;
-            status["effective"] = self.effective();
-            if self.status.len() == HISTORY {
-                self.status.pop_front();
-            }
-            self.status.push_back(status.clone());
-            return status;
+            let status = ReloadStatus {
+                reload_id,
+                generation,
+                changes,
+                durable,
+                state: ReloadState::Degraded,
+                error: Some(
+                    reason
+                        .unwrap_or("CONNECTIVITY_ACTIVATION_FAILED")
+                        .to_owned(),
+                ),
+                effective: self.effective(),
+            };
+            return self.record_status(status);
         }
         let node = &mut *context.node;
         if let Some((policy, authority)) = candidate.path_policy.take()
             && let Err(error) = node.set_path_policy(policy, authority, context.wall, context.now)
         {
-            log_rejected(changed_field(&candidate.changes), &error.to_string());
-            status["state"] = json!("blocked");
-            status["error"] = json!(error.to_string());
-            status["generation"] = json!(self.generation.to_string());
-            status["effective"] = self.effective();
-            if self.status.len() == HISTORY {
-                self.status.pop_front();
-            }
-            self.status.push_back(status.clone());
-            return status;
+            let message = error.to_string();
+            log_rejected(changed_field(&candidate.changes), &message);
+            let status = ReloadStatus {
+                reload_id,
+                generation: self.generation,
+                changes: changes.clone(),
+                durable,
+                state: ReloadState::Blocked,
+                error: Some(message),
+                effective: self.effective(),
+            };
+            return self.record_status(status);
         }
         node.set_local_packet_acl(candidate.acl);
         if let Some(pins) = candidate.bootstraps {
@@ -626,6 +767,7 @@ impl Reload {
         context
             .connectivity
             .take_reload(&mut candidate.connectivity, candidate.fields, node);
+        let mut state = ReloadState::Active;
         if candidate.fields.mapping || candidate.fields.dht {
             let stopped = connectivity::stop_changed(node, candidate.fields);
             self.pending = Some(Activation {
@@ -633,29 +775,32 @@ impl Reload {
                 connectivity: candidate.connectivity,
                 fields: candidate.fields,
             });
-            status["state"] = json!("applying");
+            state = ReloadState::Applying;
         }
-        if let Some(reason) = reason {
-            status["error"] = json!(reason);
-            if self.pending.is_none() {
-                status["state"] = json!("degraded");
-            }
+        let error = reason.map(str::to_owned);
+        if error.is_some() && self.pending.is_none() {
+            state = ReloadState::Degraded;
         }
-        if status["state"] == "active" {
+        if state == ReloadState::Active {
+            let fields: Vec<_> = changes.iter().map(|change| change.field).collect();
             super::output::emit_level(
                 "info",
-                || json!({"event":"config_reloaded", "changed_fields":candidate.changes}),
+                || json!({"event":"config_reloaded", "changed_fields":fields}),
             );
         }
         self.generation = generation;
         self.document = candidate.document;
         self.value = candidate.value;
-        status["effective"] = self.effective();
-        if self.status.len() == HISTORY {
-            self.status.pop_front();
-        }
-        self.status.push_back(status.clone());
-        status
+        let status = ReloadStatus {
+            reload_id,
+            generation,
+            changes,
+            durable,
+            state,
+            error,
+            effective: self.effective(),
+        };
+        self.record_status(status)
     }
 
     pub async fn tick(&mut self, node: &mut Node, now: u64) {
@@ -671,7 +816,6 @@ impl Reload {
             mut connectivity,
             fields,
         } = self.pending.take().expect("checked");
-        let status = self.status.back_mut().expect("reload record");
         let error = if !matches!(worker.await, Ok(Ok(()))) {
             Some("CONNECTIVITY_CLEANUP_FAILED")
         } else if connectivity.start(node, now).is_err() {
@@ -686,37 +830,36 @@ impl Reload {
         if fields.dht {
             self.failed_connectivity.dht = error.is_some();
         }
-        if let Some(error) = error {
-            let fields = status["changes"].as_array().and_then(|fields| {
-                (fields.len() == 1)
-                    .then(|| fields[0]["field"].as_str())
-                    .flatten()
-            });
-            log_rejected(fields, error);
-        }
-        if let Some(error) = error
-            && status.get("error").is_none()
-        {
-            status["error"] = json!(error);
-        }
-        status["state"] = json!(if status.get("error").is_some() {
-            "degraded"
-        } else {
-            "active"
-        });
-        if status["state"] == "active" {
-            super::output::emit_level("info", || {
-                let fields: Vec<_> = status["changes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|change| change["field"].as_str())
-                    .collect();
-                json!({"event":"config_reloaded", "changed_fields":fields})
-            });
+        let reloaded_fields = {
+            let status = self.status.back_mut().expect("reload record");
+            if let Some(error) = error {
+                let field = (status.changes.len() == 1).then(|| status.changes[0].field);
+                log_rejected(field, error);
+                if status.error.is_none() {
+                    status.error = Some(error.to_owned());
+                }
+            }
+            status.state = if status.error.is_some() {
+                ReloadState::Degraded
+            } else {
+                ReloadState::Active
+            };
+            (status.state == ReloadState::Active).then(|| {
+                status
+                    .changes
+                    .iter()
+                    .map(|change| change.field)
+                    .collect::<Vec<_>>()
+            })
+        };
+        if let Some(fields) = reloaded_fields {
+            super::output::emit_level(
+                "info",
+                || json!({"event":"config_reloaded", "changed_fields":fields}),
+            );
         }
         let effective = self.effective();
-        self.status.back_mut().expect("reload record")["effective"] = effective;
+        self.status.back_mut().expect("reload record").effective = effective;
     }
 
     pub async fn shutdown(&mut self) -> Result<()> {
@@ -730,11 +873,12 @@ impl Reload {
     }
 }
 
-fn changes(candidate: &Candidate) -> Vec<Value> {
+fn changes(candidate: &Candidate) -> Vec<ReloadChange> {
     candidate
         .changes
         .iter()
-        .map(|field| json!({"field":field,"classification":"live"}))
+        .copied()
+        .map(|field| ReloadChange { field })
         .collect()
 }
 

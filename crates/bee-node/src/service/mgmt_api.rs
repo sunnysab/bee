@@ -1559,7 +1559,7 @@ impl Dispatcher {
                 reload.apply(generation, &patch, false, context)
             } else {
                 self.execute(method, params, &mut target, admin, context)
-                    .map(reload::Apply::Complete)
+                    .map(reload::Apply::Other)
             }
         });
         let executed = match executed {
@@ -1575,7 +1575,8 @@ impl Dispatcher {
                 });
                 return None;
             }
-            Ok(reload::Apply::Complete(value)) => Ok(value),
+            Ok(reload::Apply::Complete(status)) => Ok(status.encode()),
+            Ok(reload::Apply::Other(value)) => Ok(value),
             Err(err) => Err(err),
         };
         let trail = self.trail(method, principal, attempt);
@@ -1739,7 +1740,8 @@ impl Dispatcher {
                             .reload
                             .as_mut()
                             .expect("重载状态存在")
-                            .finish_write(*prepared, written, context);
+                            .finish_write(*prepared, written, context)
+                            .map(|status| status.encode());
                         let trail = self.trail(Method::ConfigReload, principal, attempt);
                         self.finish_execution(trail, executed, reply, id, key, context.wall);
                     }
@@ -2432,19 +2434,23 @@ impl Dispatcher {
             }
             Method::ConfigGet => {
                 fields(&params, &[])?;
-                let mut value = self.reload.as_ref().ok_or(INTERNAL)?.get();
+                let mut value = self.reload.as_ref().ok_or(INTERNAL)?.get().encode();
                 value["head"] = json!(node.management_state().map(head_ref));
                 Ok(value)
             }
             Method::ConfigValidate => {
                 fields(&params, &["base_generation", "patch"])?;
-                self.reload.as_ref().ok_or(INTERNAL)?.validate(
-                    integer(&params, "base_generation")?,
-                    &params["patch"],
-                    node,
-                    wall,
-                    now,
-                )
+                self.reload
+                    .as_ref()
+                    .ok_or(INTERNAL)?
+                    .validate(
+                        integer(&params, "base_generation")?,
+                        &params["patch"],
+                        node,
+                        wall,
+                        now,
+                    )
+                    .map(|check| check.encode())
             }
             Method::ConfigReloadStatus => {
                 fields(&params, &["reload_id"])?;
@@ -2452,6 +2458,7 @@ impl Dispatcher {
                     .as_ref()
                     .ok_or(INTERNAL)?
                     .status(runtime::text(&params, "reload_id")?)
+                    .map(|status| status.encode())
             }
             Method::ManagementHead => {
                 fields(&params, &["author_public", "capability_proof"])?;
