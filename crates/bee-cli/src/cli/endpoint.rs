@@ -139,3 +139,40 @@ pub(super) fn control(socket: &std::path::Path, command: &str, json: bool) -> Ex
         }
     }
 }
+
+/// 通过类型化本地控制请求停止成员，保留既有输出形状与退出类别。
+pub(super) fn stop(socket: &std::path::Path, json: bool) -> ExitCode {
+    let client = bee::Client::new(socket);
+    match client.local_control().stop() {
+        Ok(_) => finish_local(json, serde_json::json!({"event":"stopped"}), false),
+        Err(bee::ClientError::Rejected { reason, .. }) => finish_local(
+            json,
+            serde_json::json!({"event":"command_error","reason":reason}),
+            true,
+        ),
+        Err(error) => {
+            eprintln!("CONTROL_FAILED: {error}");
+            if error.uncertain_operation().is_some() {
+                Exit::Unknown.process()
+            } else {
+                Exit::Failure.process()
+            }
+        }
+    }
+}
+
+fn finish_local(json: bool, value: serde_json::Value, rejected: bool) -> ExitCode {
+    match super::output::write(&value, json) {
+        Ok(()) => {
+            if rejected {
+                Exit::Rejected.process()
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(error) => {
+            eprintln!("CONTROL_RESULT_UNDELIVERED: {error}");
+            Exit::Unknown.process()
+        }
+    }
+}

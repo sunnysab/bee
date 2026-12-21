@@ -437,14 +437,21 @@ async fn serve(
     result.and(closed)
 }
 
-type StopReply = Option<(
-    tokio::sync::oneshot::Sender<Value>,
-    Option<(
-        Value,
-        Option<(super::request_journal::Journal, super::mgmt_api::Trail)>,
-        String,
-    )>,
-)>;
+pub(super) struct ManagementStop {
+    pub reply: tokio::sync::oneshot::Sender<Value>,
+    pub id: Value,
+    pub journal: Option<(super::request_journal::Journal, super::mgmt_api::Trail)>,
+    pub key: String,
+}
+pub(super) enum PendingStop {
+    Legacy(tokio::sync::oneshot::Sender<Value>),
+    Local {
+        reply: tokio::sync::oneshot::Sender<Value>,
+        id: bee_apiary_core::rpc::Id,
+    },
+    Management(Box<ManagementStop>),
+}
+type StopReply = Option<PendingStop>;
 
 fn configure_member_peering(
     node: &mut Node,
@@ -1237,7 +1244,7 @@ async fn serve_config(
                 bridge: &bridge,
                 running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()) };
             if let Some((reply, id, journal, key)) = rpc.poll_journal(&mut context).await {
-                *stop_reply = Some((reply, Some((id, journal, key))));
+                *stop_reply = Some(PendingStop::Management(Box::new(ManagementStop { reply, id, journal, key })));
                 break;
             }
             node.bench_tick(now);
@@ -1267,7 +1274,7 @@ async fn serve_config(
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     _ => return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped)),
                 };
-                let super::control::Request { bytes, reply, admin, mut subscription } = input;
+                let super::control::Request { bytes, reply, admin, mut subscription, trusted } = input;
                 // 订阅连接的内部动作先于 envelope 解析：它只由本机已认证连接构造，
                 // 外部 JSON 没有对应分支。已登记的后续拉取在这里消费；首帧登记继续走
                 // 下面的 typed 分派，由 `handle` 建位置并用同一授权视图回帧。
@@ -1289,6 +1296,44 @@ async fn serve_config(
                     }
                     continue;
                 }
+                if let Some(local) = super::local_protocol::parse(&bytes, trusted || admin.is_some()) {
+                    match local {
+                        Err(response) => { let _ = reply.send(response); }
+                        Ok(local) => match local.command {
+                            super::local_protocol::Command::Stop => {
+                                *stop_reply = Some(PendingStop::Local { reply, id: local.id });
+                                stop = true;
+                                break;
+                            }
+                            super::local_protocol::Command::BenchStart(params) => {
+                                let result = super::local_protocol::bench_peer(
+                                    &params.target,
+                                    |address| bridge.bench_resolve(&node, address, now),
+                                )
+                                .and_then(|peer| super::local_protocol::bench_start(
+                                    &mut node,
+                                    peer,
+                                    params.channel.as_deref(),
+                                    now,
+                                ))
+                                .and_then(|value| super::local_protocol::success(&local.id, value));
+                                let response = result.unwrap_or_else(|error| {
+                                    super::local_protocol::failure(serde_json::json!(local.id.as_str()), &error)
+                                });
+                                let _ = reply.send(response);
+                            }
+                            super::local_protocol::Command::BenchStatus(run_id) => {
+                                let result = super::local_protocol::bench_status(&node, run_id)
+                                    .and_then(|value| super::local_protocol::success(&local.id, value));
+                                let response = result.unwrap_or_else(|error| {
+                                    super::local_protocol::failure(serde_json::json!(local.id.as_str()), &error)
+                                });
+                                let _ = reply.send(response);
+                            }
+                        },
+                    }
+                    continue;
+                }
                 if let Some(request) = super::mgmt_api::parse(&bytes, admin.is_some()) {
                     match request {
                         Err(response) => { let _ = reply.send(response); }
@@ -1297,7 +1342,7 @@ async fn serve_config(
                                 bridge: &bridge,
                                 running: Running::new(&mut proxies, &mut exposures, &mut retiring, host_mode, guest.as_ref()) };
                             if let Some((reply, id, journal, key)) = rpc.handle(request, reply, admin, subscription, &mut context) {
-                                *stop_reply = Some((reply, Some((id, journal, key))));
+                                *stop_reply = Some(PendingStop::Management(Box::new(ManagementStop { reply, id, journal, key })));
                                 stop = true;
                                 break;
                             }
@@ -1446,6 +1491,7 @@ async fn serve_config(
                             bytes,
                             reply,
                             admin,
+                            trusted,
                             subscription: None,
                         }));
                     } else {
@@ -1454,7 +1500,7 @@ async fn serve_config(
                     break;
                 }
                 if stop && command.is_ok() {
-                    *stop_reply = Some((reply, None));
+                    *stop_reply = Some(PendingStop::Legacy(reply));
                     break;
                 }
                 reply_to(reply, command);
@@ -2035,9 +2081,13 @@ mod tests {
                     "BIND_ADDRESS_UNAVAILABLE"
                 );
                 assert_eq!(result["bind"], json!([]));
-                bee_apiary_client::client(&socket, r#"{"op":"stop"}"#)
-                    .await
-                    .unwrap();
+                let stopped = bee_apiary_client::client(
+                    &socket,
+                    r#"{"v":1,"id":"stop","method":"local.stop","params":{}}"#,
+                )
+                .await
+                .unwrap();
+                assert_eq!(stopped["result"], json!({}));
                 result.clone()
             };
             let (daemon, _) = tokio::time::timeout(Duration::from_secs(5), async {

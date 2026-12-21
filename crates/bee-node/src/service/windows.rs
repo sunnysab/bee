@@ -8,6 +8,8 @@ pub(crate) mod output;
 pub use output::set_event_writer;
 #[path = "legacy_control.rs"]
 mod legacy_control;
+#[path = "local_protocol.rs"]
+mod local_protocol;
 mod run;
 #[path = "runtime/windows.rs"]
 pub mod runtime;

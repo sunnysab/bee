@@ -156,7 +156,7 @@ pub(super) async fn serve_connection(
     } else {
         deadline
     };
-    submit(stream, sender, admin, bytes, deadline).await
+    submit(stream, sender, admin, bytes, deadline, trusted).await
 }
 
 /// 一帧最多等五秒的写窗口；订阅总期限在此同时生效。
@@ -182,6 +182,7 @@ async fn exchange(
             bytes,
             reply,
             admin: Some(admin),
+            trusted: false,
             subscription: Some(subscription),
         }))
         .await

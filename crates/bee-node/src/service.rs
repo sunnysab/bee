@@ -12,6 +12,7 @@ pub mod fixture;
 mod guest;
 mod host_guard;
 mod legacy_control;
+mod local_protocol;
 mod mgmt_api;
 mod reload;
 mod request_journal;

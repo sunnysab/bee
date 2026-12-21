@@ -499,7 +499,14 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
     )?;
 
     let start = Instant::now();
-    let mut stop_reply = None;
+    enum WindowsStop {
+        Legacy(tokio::sync::oneshot::Sender<Value>),
+        Local {
+            reply: tokio::sync::oneshot::Sender<Value>,
+            id: bee_apiary_core::rpc::Id,
+        },
+    }
+    let mut stop_reply: Option<WindowsStop> = None;
     let result: Result<()> = async {
         let mut next_targets = 0;
         let mut next_stun = 0;
@@ -516,6 +523,64 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
                     let Some(Some(request)) = request else {
                         return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped));
                     };
+                    if let Some(local) =
+                        super::local_protocol::parse(&request.bytes, request.trusted)
+                    {
+                        match local {
+                            Err(response) => {
+                                let _ = request.reply.send(response);
+                            }
+                            Ok(local) => match local.command {
+                                super::local_protocol::Command::Stop => {
+                                    stop_reply = Some(WindowsStop::Local {
+                                        reply: request.reply,
+                                        id: local.id,
+                                    });
+                                    break;
+                                }
+                                super::local_protocol::Command::BenchStart(params) => {
+                                    let result = super::local_protocol::bench_peer(
+                                        &params.target,
+                                        |address| node.bench_resolve(address, now),
+                                    )
+                                    .and_then(|peer| {
+                                        super::local_protocol::bench_start(
+                                            &mut node,
+                                            peer,
+                                            params.channel.as_deref(),
+                                            now,
+                                        )
+                                    })
+                                    .and_then(|value| {
+                                        super::local_protocol::success(&local.id, value)
+                                    });
+                                    let response = result.unwrap_or_else(|error| {
+                                        super::local_protocol::failure(
+                                            json!(local.id.as_str()),
+                                            &error,
+                                        )
+                                    });
+                                    let _ = request.reply.send(response);
+                                }
+                                super::local_protocol::Command::BenchStatus(run_id) => {
+                                    let result = super::local_protocol::bench_status(
+                                        &node, run_id,
+                                    )
+                                    .and_then(|value| {
+                                        super::local_protocol::success(&local.id, value)
+                                    });
+                                    let response = result.unwrap_or_else(|error| {
+                                        super::local_protocol::failure(
+                                            json!(local.id.as_str()),
+                                            &error,
+                                        )
+                                    });
+                                    let _ = request.reply.send(response);
+                                }
+                            },
+                        }
+                        continue;
+                    }
                     match command(
                         &mut node,
                         &request,
@@ -526,7 +591,7 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
                         statistics.mode(),
                     ) {
                         Some(response) => { let _ = request.reply.send(response); }
-                        None => { stop_reply = Some(request.reply); break; }
+                        None => { stop_reply = Some(WindowsStop::Legacy(request.reply)); break; }
                     }
                 }
                 ready = async {
@@ -597,12 +662,32 @@ async fn serve(config_path: &Path, mode: Mode) -> Result<()> {
         .and(host.map_or(Ok(()), |host| host.close(&mut node)))
         .and(node.shutdown_management().await);
     drop(node);
-    if let Some(reply) = stop_reply {
-        let value = match &result {
-            Ok(()) => json!({"event":"stopped"}),
-            Err(error) => json!({"event":"command_error","reason":error.to_string()}),
-        };
-        let _ = reply.send(value);
+    if let Some(pending) = stop_reply {
+        match pending {
+            WindowsStop::Legacy(reply) => {
+                let value = match &result {
+                    Ok(()) => json!({"event":"stopped"}),
+                    Err(error) => json!({"event":"command_error","reason":error.to_string()}),
+                };
+                let _ = reply.send(value);
+            }
+            WindowsStop::Local { reply, id } => {
+                let id_value = json!(id.as_str());
+                let value = match &result {
+                    Ok(()) => {
+                        super::local_protocol::success(&id, crate::member_control::LocalStopped {})
+                            .unwrap_or_else(|_| {
+                                super::local_protocol::failure(
+                                    id_value,
+                                    &Error::Rpc(RpcFailure::Internal),
+                                )
+                            })
+                    }
+                    Err(error) => super::local_protocol::failure(id_value, error),
+                };
+                let _ = reply.send(value);
+            }
+        }
     }
     result.and(server.close().await)?;
     let _ = super::output::flush().await;

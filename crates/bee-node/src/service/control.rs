@@ -304,6 +304,8 @@ pub struct Request {
     pub bytes: Vec<u8>,
     pub reply: oneshot::Sender<Value>,
     pub admin: Option<AdminAccess>,
+    /// 同一 UID 或 root 的成员控制连接；与签名管理员身份分开。
+    pub trusted: bool,
     /// 本机订阅连接的内部动作：只由订阅连接构造，这个分支不从 JSON 反序列化，
     /// 外部请求无法选到它，也没有同名方法可以伪造。
     #[cfg(unix)]
@@ -607,6 +609,7 @@ async fn submit(
     admin: Option<AdminAccess>,
     bytes: Vec<u8>,
     deadline: Instant,
+    trusted: bool,
 ) -> Result<()> {
     let (reply, response) = oneshot::channel();
     timeout_at(deadline, async {
@@ -616,6 +619,7 @@ async fn submit(
                 bytes,
                 reply,
                 admin,
+                trusted,
                 #[cfg(unix)]
                 subscription: None,
             }))

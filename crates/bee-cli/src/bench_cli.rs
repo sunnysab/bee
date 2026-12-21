@@ -12,12 +12,11 @@
 //! `completed` 给出这一轮停下来的原因。`reply` 是本端在回程上观察到的入站末跳，
 //! 不是对端的首跳。
 use crate::cli::diagnostic::Exit;
-use bee_core::Error;
-use serde_json::{Value, json};
+use bee::{BenchMeasurement, BenchMeasurementStatus, BenchRoute, BenchRunState, LocalBenchStatus};
 use std::{
     io::Write,
     net::IpAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
@@ -33,9 +32,9 @@ const TRANSPORTS: [&str; 4] = bee_core::transport::TransportKind::NAMES;
 #[derive(Debug, thiserror::Error)]
 pub enum Failure {
     #[error("{0}")]
-    ControlUnknown(#[source] Error),
+    ControlUnknown(#[source] bee::ClientError),
     #[error("BENCH_CONTROL_FAILED")]
-    Control(#[source] Error),
+    Control(#[source] bee::ClientError),
     #[error("BENCH_CONTROL_REJECTED: {0}")]
     Rejected(String),
     #[error("BENCH_CONTROL_REJECTED")]
@@ -51,8 +50,11 @@ pub enum Failure {
 }
 
 impl Failure {
-    fn control(error: Error) -> Self {
-        if matches!(error, Error::OutcomeUnknown { .. }) {
+    fn client(error: bee::ClientError) -> Self {
+        if let bee::ClientError::Rejected { reason, .. } = &error {
+            return Self::rejected(Some(reason.clone()));
+        }
+        if error.uncertain_operation().is_some() {
             Self::ControlUnknown(error)
         } else {
             Self::Control(error)
@@ -69,7 +71,7 @@ impl Failure {
     fn code(&self) -> &str {
         match self {
             Self::ControlUnknown(error) | Self::Control(error) => {
-                crate::cli::diagnostic::hint_key(error).unwrap_or("BENCH_CONTROL_FAILED")
+                client_hint(error).unwrap_or("BENCH_CONTROL_FAILED")
             }
             Self::Rejected(reason) => reason.as_str(),
             Self::RejectedWithoutReason => "BENCH_CONTROL_REJECTED",
@@ -87,6 +89,17 @@ impl Failure {
             Self::Incomplete(_) => Exit::Incomplete,
             _ => Exit::Failure,
         }
+    }
+}
+
+fn client_hint(error: &bee::ClientError) -> Option<&'static str> {
+    match error {
+        bee::ClientError::Transport(source) => crate::cli::diagnostic::hint_key(source),
+        bee::ClientError::Unknown {
+            source: Some(source),
+            ..
+        } => crate::cli::diagnostic::hint_key(source),
+        _ => None,
     }
 }
 
@@ -127,8 +140,9 @@ fn finish(args: Measurement) -> std::process::ExitCode {
 }
 
 fn measure(args: &Measurement) -> Result<(), Failure> {
-    let started = start(args)?;
-    let mut report = wait(args, &started)?;
+    let client = bee::Client::new(&args.socket);
+    let started = start(&client, args)?;
+    let mut report = wait(&client, &started)?;
     // 指定了单一通道时只呈现出那种传输的结果；其它传输不属于本次请求。
     if let Some(channel) = &args.channel {
         report
@@ -237,53 +251,31 @@ fn parse_target(value: &str) -> Result<String, &'static str> {
         .map_err(|_| "BENCH_BAD_TARGET：请指定完整节点 ID 或 IP 地址")
 }
 
-fn lower_hex(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 struct Started {
-    run_id: String,
-    peer: String,
+    run_id: [u8; 4],
+    peer: [u8; 32],
 }
 
-fn start(args: &Measurement) -> Result<Started, Failure> {
-    let mut command = json!({"op": "bench_start", "target": args.target.as_str()});
-    if let Some(channel) = &args.channel {
-        command["channel"] = json!(channel);
-    }
-    let value = control(&args.socket, &command)?;
-    if value.get("event").and_then(Value::as_str) != Some("bench_started") {
-        return Err(bad());
-    }
+fn start(client: &bee::Client, args: &Measurement) -> Result<Started, Failure> {
+    let started = client
+        .local_control()
+        .bench_start(&args.target, args.channel.as_deref())
+        .map_err(Failure::client)?;
     Ok(Started {
-        run_id: run_id(&value)?,
-        peer: node_id(&value, "peer")?,
+        run_id: started.run_id.0,
+        peer: started.peer.0,
     })
 }
 
-/// 发一条本地命令。明确拒绝与结果未知分开报告，调用方据此决定退出码，不重放。
-fn control(socket: &Path, command: &Value) -> Result<Value, Failure> {
-    let value =
-        bee_apiary_client::control(socket, &command.to_string()).map_err(Failure::control)?;
-    if value.get("event").and_then(Value::as_str) == Some("command_error") {
-        return Err(Failure::rejected(
-            value
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        ));
-    }
-    Ok(value)
-}
-
-/// 轮询到 `done` 或总时限。每次响应都核对 run 与对端，不把别的运行结果当成本次结果。
-fn wait(args: &Measurement, started: &Started) -> Result<Report, Failure> {
+/// 轮询到完成或总时限。每次响应都核对 run 与对端，不把别的运行结果当成本次结果。
+fn wait(client: &bee::Client, started: &Started) -> Result<Report, Failure> {
     let deadline = Instant::now() + WAIT_LIMIT;
     loop {
-        let command = json!({"op": "bench_status", "run_id": started.run_id.as_str()});
-        let report = read_report(&control(&args.socket, &command)?, started)?;
+        let status = client
+            .local_control()
+            .bench_status(started.run_id)
+            .map_err(Failure::client)?;
+        let report = read_report(status, started)?;
         if report.done {
             return Ok(report);
         }
@@ -302,36 +294,28 @@ struct Report {
     channels: Vec<Channel>,
 }
 
-fn read_report(value: &Value, started: &Started) -> Result<Report, Failure> {
-    if value.get("event").and_then(Value::as_str) != Some("bench_status")
-        || run_id(value)? != started.run_id
-        || node_id(value, "peer")? != started.peer
-    {
+fn read_report(status: LocalBenchStatus, started: &Started) -> Result<Report, Failure> {
+    if status.peer.0 != started.peer || status.status.run_id != started.run_id {
         return Err(bad());
     }
-    let done = value.get("done").and_then(Value::as_bool).ok_or_else(bad)?;
+    let done = status.status.state != BenchRunState::Running;
     // 没完成时列表还没开始，按空处理；完成时必须是数组。
     let channels = if done {
-        parse_channels(value)?
+        status
+            .status
+            .measurements
+            .into_iter()
+            .map(Channel::try_from)
+            .collect::<Result<Vec<_>, _>>()?
     } else {
         Vec::new()
     };
     Ok(Report {
-        run_id: started.run_id.clone(),
-        peer: started.peer.clone(),
+        run_id: bee_core::encoding::hex(&started.run_id),
+        peer: bee_core::encoding::hex(&started.peer),
         done,
         channels,
     })
-}
-
-fn parse_channels(value: &Value) -> Result<Vec<Channel>, Failure> {
-    value
-        .get("channels")
-        .and_then(Value::as_array)
-        .ok_or_else(bad)?
-        .iter()
-        .map(Channel::parse)
-        .collect()
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -400,19 +384,6 @@ struct Sent {
     window_ms: Option<u64>,
 }
 
-impl Sent {
-    fn parse(value: &Value) -> Result<Self, Failure> {
-        Ok(Self {
-            bytes: count(value.get("bytes"))?,
-            chunks: count(value.get("chunks"))?,
-            window_ms: match value.get("window_ms") {
-                None | Some(Value::Null) => None,
-                Some(_) => Some(count(value.get("window_ms"))?),
-            },
-        })
-    }
-}
-
 impl Channel {
     fn outcome(&self) -> &'static str {
         match self.status {
@@ -421,31 +392,82 @@ impl Channel {
             Status::Ok => "样本不完整",
         }
     }
+}
 
-    fn parse(value: &Value) -> Result<Self, Failure> {
+impl TryFrom<BenchMeasurement> for Channel {
+    type Error = Failure;
+
+    fn try_from(measurement: BenchMeasurement) -> Result<Self, Failure> {
+        let completed = match measurement.completed {
+            None => None,
+            Some(text) => Some(match text.as_str() {
+                "summary" => Completion::Summary,
+                "no_summary" => Completion::NoSummary,
+                "channel_timeout" => Completion::ChannelTimeout,
+                "run_timeout" => Completion::RunTimeout,
+                "send_error" => Completion::SendError,
+                _ => return Err(bad()),
+            }),
+        };
+        let error = match measurement.error {
+            None => None,
+            Some(text) if is_code(&text) => Some(text),
+            Some(_) => return Err(bad()),
+        };
+        let status = match measurement.status {
+            BenchMeasurementStatus::Ok => Status::Ok,
+            BenchMeasurementStatus::Failed | BenchMeasurementStatus::Running => Status::Failed,
+        };
+        let rtt = measurement
+            .rtt_ms
+            .map(|rtt| {
+                Ok::<_, Failure>(Rtt {
+                    p50: Some(sample(rtt.p50)?),
+                    p95: Some(sample(rtt.p95)?),
+                    sent: u64::from(rtt.sent),
+                    received: rtt.received as u64,
+                })
+            })
+            .transpose()?;
+        let offered_mbps = measurement.offered_mbps.map(sample).transpose()?;
+        let receive = measurement
+            .receive
+            .map(|receive| {
+                Ok::<_, Failure>(Receive {
+                    bytes: u64::from(receive.bytes),
+                    packets: u64::from(receive.packets),
+                    elapsed_ms: u64::from(receive.elapsed_ms),
+                    mbps: sample(receive.mbps)?,
+                })
+            })
+            .transpose()?;
+        let reply = measurement.reply.map(|reply| Reply {
+            transport: reply.transport.name(),
+            next_hop: bee_core::encoding::hex(&reply.next_hop),
+            varied: Some(reply.varied),
+        });
+        let route = match measurement.route {
+            BenchRoute::Direct => Route::Direct,
+            BenchRoute::Relay => Route::Relay,
+        };
         Ok(Self {
-            path: hex_id(value, "path", 32)?,
-            transport: choice(value, "transport", &TRANSPORTS)?,
-            next_hop: node_id(value, "next_hop")?,
-            route: serde::Deserialize::deserialize(&value["route"]).map_err(|_| bad())?,
-            status: serde::Deserialize::deserialize(&value["status"]).map_err(|_| bad())?,
-            completed: serde::Deserialize::deserialize(&value["completed"]).map_err(|_| bad())?,
-            error: optional_text(value, "error")?,
-            rtt: optional(value, "rtt_ms")?.map(Rtt::parse).transpose()?,
-            sent: value
-                .get("sent")
-                .map(Sent::parse)
-                .transpose()?
-                .ok_or_else(bad)?,
-            offered_mbps: optional_sample(value, "offered_mbps")?,
-            lost_chunks: match value.get("lost_chunks") {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(count(Some(value))?),
+            path: bee_core::encoding::hex(&measurement.path),
+            transport: measurement.transport.name(),
+            next_hop: bee_core::encoding::hex(&measurement.next_hop),
+            route,
+            status,
+            completed,
+            error,
+            rtt,
+            sent: Sent {
+                bytes: u64::from(measurement.sent.bytes),
+                chunks: u64::from(measurement.sent.chunks),
+                window_ms: measurement.sent.window_ms,
             },
-            receive: optional(value, "receive")?
-                .map(Receive::parse)
-                .transpose()?,
-            reply: optional(value, "reply")?.map(Reply::parse).transpose()?,
+            offered_mbps,
+            lost_chunks: measurement.lost_chunks.map(u64::from),
+            receive,
+            reply,
         })
     }
 }
@@ -463,17 +485,6 @@ struct Rtt {
     received: u64,
 }
 
-impl Rtt {
-    fn parse(value: &Value) -> Result<Self, Failure> {
-        Ok(Self {
-            p50: optional_sample(value, "p50")?,
-            p95: optional_sample(value, "p95")?,
-            sent: count(value.get("sent"))?,
-            received: count(value.get("received"))?,
-        })
-    }
-}
-
 #[derive(serde::Serialize)]
 struct Receive {
     /// 序号去重后的 Chunk 负载字节，不含 Bench/DATA/HopAuth 与传输层重传。
@@ -486,17 +497,6 @@ struct Receive {
     mbps: f64,
 }
 
-impl Receive {
-    fn parse(value: &Value) -> Result<Self, Failure> {
-        Ok(Self {
-            bytes: count(value.get("bytes"))?,
-            packets: count(value.get("packets"))?,
-            elapsed_ms: count(value.get("elapsed_ms"))?,
-            mbps: sample(value.get("mbps").ok_or_else(bad)?)?,
-        })
-    }
-}
-
 /// 回程方向：`transport`/`next_hop` 是本端在回程上实际观察到的入站末跳，
 /// 不是对端的首跳；`varied` 表示同一轮内出现过多种回程入站。
 #[derive(serde::Serialize)]
@@ -507,99 +507,23 @@ struct Reply {
     varied: Option<bool>,
 }
 
-impl Reply {
-    fn parse(value: &Value) -> Result<Self, Failure> {
-        let varied = match value.get("varied") {
-            None | Some(Value::Null) => None,
-            Some(Value::Bool(varied)) => Some(*varied),
-            Some(_) => return Err(bad()),
-        };
-        Ok(Self {
-            transport: choice(value, "transport", &TRANSPORTS)?,
-            next_hop: node_id(value, "next_hop")?,
-            varied,
-        })
-    }
-}
-
 fn bad() -> Failure {
     Failure::BadStatus
 }
 
 /// 可选的对象：缺键与 null 都表示这次没有这一项；其它形态由各自的解析拒绝。
-fn optional<'a>(value: &'a Value, key: &str) -> Result<Option<&'a Value>, Failure> {
-    match value.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => Ok(Some(value)),
-    }
-}
-
-fn choice(value: &Value, key: &str, allowed: &[&'static str]) -> Result<&'static str, Failure> {
-    let text = value.get(key).and_then(Value::as_str).ok_or_else(bad)?;
-    allowed
-        .iter()
-        .copied()
-        .find(|known| *known == text)
-        .ok_or_else(bad)
-}
-
-fn hex_id(value: &Value, key: &str, digits: usize) -> Result<String, Failure> {
-    let text = value.get(key).and_then(Value::as_str).ok_or_else(bad)?;
-    if text.len() != digits || !lower_hex(text) {
-        return Err(bad());
-    }
-    Ok(text.to_string())
-}
-
-fn node_id(value: &Value, key: &str) -> Result<String, Failure> {
-    hex_id(value, key, 64)
-}
-
-/// 运行标识只要求小写偶数长度 hex：它由 owner 分配，CLI 不假定固定宽度。
-fn run_id(value: &Value) -> Result<String, Failure> {
-    let text = value
-        .get("run_id")
-        .and_then(Value::as_str)
-        .ok_or_else(bad)?;
-    // 只要求非空、偶数长度、小写 hex；位宽由 owner 决定。
-    if text.is_empty() || !text.len().is_multiple_of(2) || !lower_hex(text) {
-        return Err(bad());
-    }
-    Ok(text.to_string())
-}
-
-/// 可选的稳定文本：缺键或 null 是未知；给了就必须是稳定错误码形态。
-fn optional_text(value: &Value, key: &str) -> Result<Option<String>, Failure> {
-    match value.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) if is_code(text) => Ok(Some(text.to_string())),
-        Some(_) => Err(bad()),
-    }
-}
-
 /// 非空可打印 ASCII，便于在两个终端上逐字比对。
 fn is_code(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
-fn count(value: Option<&Value>) -> Result<u64, Failure> {
-    value.and_then(Value::as_u64).ok_or_else(bad)
-}
-
-/// 可选的样本：缺键或 null 表示没有这个分位数，给了就必须是合法数值。
-fn optional_sample(value: &Value, key: &str) -> Result<Option<f64>, Failure> {
-    match value.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => sample(value).map(Some),
+/// 毫秒与吞吐都是非负有限数；NaN 和负数都不当成样本。
+fn sample(value: f64) -> Result<f64, Failure> {
+    if value.is_finite() && value >= 0.0 {
+        Ok(value)
+    } else {
+        Err(bad())
     }
-}
-
-/// 毫秒与吞吐都是非负有限数；NaN、负数和字符串都不当成样本。
-fn sample(value: &Value) -> Result<f64, Failure> {
-    value
-        .as_f64()
-        .filter(|number| number.is_finite() && *number >= 0.0)
-        .ok_or_else(bad)
 }
 
 /// 每个通道都成功，并且都有 p50、p95 与接收吞吐，才算完整结果。

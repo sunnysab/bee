@@ -158,10 +158,28 @@ impl Client {
         params: Value,
         key: Option<&str>,
     ) -> Result<Value, ClientError> {
+        self.exchange_named(method.as_str(), params, key)
+    }
+
+    pub(super) fn local_call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, ClientError> {
+        let value = self.exchange_named(method, params, None)?;
+        serde_json::from_value(value).map_err(|_| ClientError::InvalidResponse)
+    }
+
+    fn exchange_named(
+        &self,
+        method: &str,
+        params: Value,
+        key: Option<&str>,
+    ) -> Result<Value, ClientError> {
         // 每个连接只提交一次请求，响应必须回显同一 ID。
         const ID: &str = "bee-cli";
         let id = Id::new(ID).map_err(|_| ClientError::InvalidResponse)?;
-        let method = RpcMethod::new(method.as_str()).map_err(|_| ClientError::InvalidResponse)?;
+        let method = RpcMethod::new(method).map_err(|_| ClientError::InvalidResponse)?;
         let mut request =
             Request::new(id, method, params).map_err(|_| ClientError::InvalidResponse)?;
         if let Some(key) = key {

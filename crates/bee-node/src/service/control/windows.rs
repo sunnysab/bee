@@ -75,7 +75,8 @@ impl Server {
                         let deadline = Instant::now() + DEADLINE;
                         let peer = Peer(&connection);
                         if let Ok(bytes) = read_request(&peer, admin, deadline).await {
-                            let _ = submit(&peer, sender, admin, bytes, deadline).await;
+                            let trusted = admin.is_none();
+                            let _ = submit(&peer, sender, admin, bytes, deadline, trusted).await;
                         }
                         // DisconnectNamedPipe 会丢弃尚未读取的响应。给客户端一个有界窗口，
                         // 让它读完并关闭，然后才复用该实例。

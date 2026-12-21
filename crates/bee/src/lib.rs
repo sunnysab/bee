@@ -68,6 +68,10 @@ pub use bee_node::management_rpc::{
     RoutingRouteRecord, RoutingRouteStatus, StatisticsMode, TransitGrantIssued,
 };
 #[cfg(any(target_os = "linux", windows))]
+pub use bee_node::member_control::{
+    BenchStartParams, BenchStatusParams, LocalBenchStarted, LocalBenchStatus, LocalStopped,
+};
+#[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
     ConnectivitySummary, DhtAvailable, DhtStatus, DhtUnsupported, DirectProbeEventStatus,
     GatewayDnsStatus, HeadRef, KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus,
@@ -82,9 +86,9 @@ pub use bee_node::status::{
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{
     Acl, Audit, Bench, BenchTarget, Client, ClientError, Config, Connectivity, Exposure, Firewall,
-    Governance, Guest, Ipam, Listing, MappingConfig, Members, Network, NetworkExport, NodeControl,
-    Observability, Page, Peering, PolicyScope, Proxy, Rejoin, Requests, Services, Tickets,
-    TransitIssueRequest,
+    Governance, Guest, Ipam, Listing, LocalControl, MappingConfig, Members, Network, NetworkExport,
+    NodeControl, Observability, Page, Peering, PolicyScope, Proxy, Rejoin, Requests, Services,
+    Tickets, TransitIssueRequest,
 };
 
 #[cfg(any(target_os = "linux", windows))]

@@ -1,5 +1,6 @@
 use super::super::{
     control::{self, AdminAccess},
+    local_protocol::{self, Command as LocalCommand},
     mgmt_api::{Context, Dispatcher, parse},
     reload::Reload,
     request_journal::Journal,
@@ -1045,6 +1046,21 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
         .await;
         assert_eq!(running["result"]["state"], "running");
         assert_eq!(running["result"]["measurements"][0]["status"], "running");
+        let local = local_protocol::parse(
+            br#"{"v":1,"id":"local-run","method":"local.bench_status","params":{"run_id":"01020304"}}"#,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let LocalCommand::BenchStatus(local_id) = local.command else {
+            panic!("bench status command")
+        };
+        let local_status = local_protocol::bench_status(&lab.nodes[0], local_id).unwrap();
+        assert_eq!(local_status.peer.0, peer);
+        assert_eq!(
+            local_status.status.state,
+            crate::management_rpc::BenchRunState::Running
+        );
         lab.nodes[0].bench_tick(NOW + 26_000);
         let failed = root(&mut lab, &mut rpc, "node.bench_status", run_id, None).await;
         assert_eq!(failed["result"]["state"], "failed");

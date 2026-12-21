@@ -141,7 +141,7 @@ fn a_result_that_stdout_cannot_take_is_reported_on_stderr() {
         .open("/dev/full")
         .expect("this test requires a writable /dev/full device");
     let control = FakeControl::new();
-    let server = control.serve(Some("{\"event\":\"stopped\"}\n"));
+    let server = control.serve(Some("{\"v\":1,\"id\":\"bee-cli\",\"result\":{}}\n"));
     let result = Command::new(env!("CARGO_BIN_EXE_bee"))
         .args(["member", "stop", "--socket"])
         .arg(control.socket())
@@ -158,7 +158,10 @@ fn a_result_that_stdout_cannot_take_is_reported_on_stderr() {
     // 状态输出可能含拓扑，不能借 stderr 另存一份。
     assert!(!stderr.contains("event"), "{stderr}");
     assert!(!stderr.contains('{'), "{stderr}");
-    assert_eq!(server.join().unwrap(), "{\"op\":\"stop\"}\n");
+    assert_eq!(
+        server.join().unwrap(),
+        "{\"v\":1,\"id\":\"bee-cli\",\"method\":\"local.stop\",\"params\":{}}\n"
+    );
 }
 
 fn bounded_bee(path: &[&str]) -> Command {

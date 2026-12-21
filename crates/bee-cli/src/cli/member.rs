@@ -136,8 +136,9 @@ pub(super) fn run(command: Command) -> ExitCode {
         Command::Status(options) => options.status(),
         #[cfg(target_os = "linux")]
         Command::Connectivity(options) => options.connectivity(),
-        Command::Stop { control, json } => control
-            .with_member(|socket| super::endpoint::control(&socket, r#"{"op":"stop"}"#, json)),
+        Command::Stop { control, json } => {
+            control.with_member(|socket| super::endpoint::stop(&socket, json))
+        }
         Command::Show(Inspection { control, json }) => control.with_member(|socket| {
             inspection_result("SHOW", inspect::show(&socket, json, &mut std::io::stdout().lock()))
         }),
