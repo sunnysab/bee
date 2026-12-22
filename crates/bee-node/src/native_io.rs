@@ -41,6 +41,117 @@ impl<'a> UdpPayload<'a> {
     }
 }
 
+/// 一个内核消息可能包含多个逻辑数据报。零长 UDP 也占一个接收名额。
+#[derive(Clone, Copy)]
+pub(crate) struct UdpMessage {
+    pub(crate) length: usize,
+    pub(crate) segment: usize,
+    pub(crate) remote: SocketAddr,
+}
+
+impl UdpMessage {
+    pub(crate) fn single(length: usize, remote: SocketAddr) -> Self {
+        Self {
+            length,
+            segment: length.max(1),
+            remote,
+        }
+    }
+
+    pub(crate) fn count(self) -> usize {
+        self.length.div_ceil(self.segment).max(1)
+    }
+
+    /// 保留前 budget 段，返回剩余段的描述。空数据报也必须按到达顺序交付。
+    #[cfg(target_os = "linux")]
+    fn split_tail(&mut self, budget: usize) -> Option<Self> {
+        if self.count() <= budget {
+            return None;
+        }
+        let length = budget * self.segment;
+        let tail = Self {
+            length: self.length - length,
+            ..*self
+        };
+        self.length = length;
+        Some(tail)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct GroSocket {
+    generation: u64,
+    enabled: bool,
+    // 最多保留上一次 recvmmsg 超出轮次预算的部分，排空前不再读内核。
+    pending: VecDeque<(Option<UdpMessage>, Vec<u8>)>,
+    segments_per_message: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl GroSocket {
+    fn receive(
+        &mut self,
+        socket: &runtime::Io<UdpSocket>,
+        buffers: &mut [[u8; 65536]],
+        received: &mut [Option<UdpMessage>],
+        mut budget: usize,
+    ) -> Result<usize> {
+        if !self.pending.is_empty() {
+            let mut count = 0;
+            for (buffer, slot) in buffers.iter_mut().zip(received) {
+                if budget == 0 {
+                    break;
+                }
+                let Some((message, bytes)) = self.pending.front_mut() else {
+                    break;
+                };
+                *slot = *message;
+                let tail = slot.as_mut().and_then(|m| m.split_tail(budget));
+                let length = slot.map_or(0, |m| m.length);
+                let offset = bytes.len() - message.map_or(0, |m| m.length);
+                buffer[..length].copy_from_slice(&bytes[offset..offset + length]);
+                budget -= slot.map_or(1, UdpMessage::count);
+                if tail.is_some() {
+                    *message = tail;
+                } else {
+                    self.pending.pop_front();
+                }
+                count += 1;
+            }
+            return Ok(count);
+        }
+        // 按上一批的聚合度限制预读。估计偏低时仅复制跨轮次尾部，偏高时继续非阻塞读取。
+        let limit = buffers
+            .len()
+            .min(budget.div_ceil(self.segments_per_message));
+        let n = socket.try_io(tokio::io::Interest::READABLE, |raw| {
+            native::recv_batch(raw, &mut buffers[..limit], received)
+        })?;
+        let mut accepted = 0;
+        let mut total = 0;
+        for (slot, buffer) in received[..n].iter_mut().zip(buffers) {
+            let segments = slot.map_or(1, UdpMessage::count);
+            total += segments;
+            if budget == 0 {
+                let length = slot.map_or(0, |m| m.length);
+                self.pending.push_back((*slot, buffer[..length].to_vec()));
+                continue;
+            }
+            if let Some(tail) = slot.as_mut().and_then(|m| m.split_tail(budget)) {
+                let start = budget * tail.segment;
+                self.pending
+                    .push_back((Some(tail), buffer[start..start + tail.length].to_vec()));
+            }
+            accepted += 1;
+            budget = budget.saturating_sub(segments);
+        }
+        if n != 0 {
+            self.segments_per_message = total.div_ceil(n);
+        }
+        Ok(accepted)
+    }
+}
+
 /// The capability and policy behind this Node's transport I/O. Transaction depth and
 /// cross-component retirement remain owned by `Node`.
 ///
@@ -49,6 +160,10 @@ impl<'a> UdpPayload<'a> {
 pub(super) struct NativeIo {
     pub(super) native: Option<HostPermit>,
     policy: Arc<dyn TransportPolicy>,
+    #[cfg(target_os = "linux")]
+    gro: BTreeMap<usize, GroSocket>,
+    #[cfg(target_os = "linux")]
+    pub(super) gro_opt_in: bool,
     #[cfg(target_os = "windows")]
     direct_interfaces: Vec<Option<(Option<permit::interface::Interface>, u64)>>,
     #[cfg(target_os = "windows")]
@@ -64,6 +179,10 @@ impl NativeIo {
         Self {
             native,
             policy,
+            #[cfg(target_os = "linux")]
+            gro: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            gro_opt_in: false,
             #[cfg(target_os = "windows")]
             direct_interfaces: Vec::new(),
             #[cfg(target_os = "windows")]
@@ -551,12 +670,38 @@ impl NativeIo {
         cfg!(target_os = "linux") && self.native.is_none() && limit > 1
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn gro_pending(&self, generation: u64) -> bool {
+        self.gro
+            .values()
+            .any(|state| state.generation == generation && !state.pending.is_empty())
+    }
+
     pub(super) fn recv_udp_batch(
-        &self,
+        &mut self,
+        index: usize,
         socket: &runtime::Io<UdpSocket>,
         buffers: &mut [[u8; 65536]],
-        received: &mut [(usize, SocketAddr)],
+        received: &mut [Option<UdpMessage>],
+        budget: usize,
     ) -> Option<Result<usize>> {
+        #[cfg(target_os = "linux")]
+        if self.gro_opt_in && self.native.is_none() {
+            let generation = socket.generation();
+            let init = || GroSocket {
+                generation,
+                enabled: native::enable_udp_gro(socket),
+                pending: VecDeque::new(),
+                segments_per_message: 1,
+            };
+            let state = self.gro.entry(index).or_insert_with(init);
+            if state.generation != generation {
+                *state = init();
+            }
+            if state.enabled {
+                return Some(state.receive(socket, buffers, received, budget));
+            }
+        }
         #[cfg(target_os = "linux")]
         if self.can_batch_receive(buffers.len()) {
             return Some(
@@ -568,7 +713,7 @@ impl NativeIo {
             );
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = (socket, buffers, received);
+        let _ = (index, socket, buffers, received, budget);
         None
     }
 

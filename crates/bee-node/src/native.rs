@@ -7,7 +7,7 @@ pub(crate) mod mapping;
 pub(crate) mod member;
 #[cfg(target_os = "linux")]
 pub(crate) mod tcp;
-use crate::native_io::UdpPayload;
+use crate::native_io::{UdpMessage, UdpPayload};
 use crate::permit::HostPermit;
 use bee_core::native::{Interface, Protocol};
 use bee_core::transport::TransportKind;
@@ -382,14 +382,32 @@ fn udp_address(name: &libc::sockaddr_storage, len: libc::socklen_t) -> Option<So
 
 pub(crate) const UDP_BATCH: usize = 32;
 
-/// Direct 使用独立的完整数据报缓冲，避免把被截断的报文当作有效帧。
+pub(crate) fn enable_udp_gro(socket: &UdpSocket) -> bool {
+    let enabled: libc::c_int = 1;
+    // SAFETY: 内核在调用期间只读取这个已初始化的整数。
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_UDP,
+            libc::UDP_GRO,
+            std::ptr::from_ref(&enabled).cast(),
+            size_of::<libc::c_int>() as _,
+        ) == 0
+    }
+}
+
+/// 每个内核报文独立解析控制消息；非法项标为 None，不能丢弃同批其他报文。
+#[allow(clippy::unnecessary_cast)] // musl 和 glibc 的控制消息长度字段类型不同。
 pub(crate) fn recv_batch(
     socket: &UdpSocket,
     buffers: &mut [[u8; 65536]],
-    received: &mut [(usize, SocketAddr)],
+    received: &mut [Option<UdpMessage>],
 ) -> io::Result<usize> {
     let count = buffers.len().min(UDP_BATCH).min(received.len());
-    // SAFETY: 全零是有效的 C 结构初值；只访问内核实际返回的前 n 项。
+    // SAFETY: CMSG_SPACE 计算本机 ABI 下一个整数控制消息所需的对齐空间。
+    const SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) as usize };
+    let mut control = [[0usize; SPACE.div_ceil(size_of::<usize>())]; UDP_BATCH];
+    // SAFETY: 这些 C 结构可以全零初始化，内核仅写入本次调用提供的区域。
     let (mut names, mut vectors, mut messages): (
         [libc::sockaddr_storage; UDP_BATCH],
         [libc::iovec; UDP_BATCH],
@@ -403,14 +421,16 @@ pub(crate) fn recv_batch(
         header.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
         header.msg_iov = &mut vectors[i];
         header.msg_iovlen = 1;
+        header.msg_control = control[i].as_mut_ptr().cast();
+        header.msg_controllen = std::mem::size_of_val(&control[i]) as _;
     }
-    // SAFETY: 各个报文及其地址的可写区不重叠，所有指针仅在本次同步调用中使用。
+    // SAFETY: 各项地址、数据和控制缓冲相互独立，指针在同步调用期间有效。
     let n = unsafe {
         libc::recvmmsg(
             socket.as_raw_fd(),
             messages.as_mut_ptr(),
             count as _,
-            libc::MSG_DONTWAIT as _,
+            libc::MSG_DONTWAIT,
             std::ptr::null_mut(),
         )
     };
@@ -418,10 +438,49 @@ pub(crate) fn recv_batch(
         return Err(io::Error::last_os_error());
     }
     for i in 0..n as usize {
-        let msg = &messages[i];
-        let remote = udp_address(&names[i], msg.msg_hdr.msg_namelen)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-        received[i] = (msg.msg_len as usize, remote);
+        let header = &messages[i].msg_hdr;
+        let length = messages[i].msg_len as usize;
+        received[i] = (|| {
+            if header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
+                || length > buffers[i].len()
+            {
+                return None;
+            }
+            let remote = udp_address(&names[i], header.msg_namelen)?;
+            let used = header.msg_controllen as usize;
+            if used > std::mem::size_of_val(&control[i]) {
+                return None;
+            }
+            let mut message = UdpMessage::single(length, remote);
+            // SAFETY: 内核只写入已对齐的控制区，used 已检查。每次前进前校验当前头的长度。
+            unsafe {
+                let mut header_ptr = libc::CMSG_FIRSTHDR(header);
+                let mut seen = false;
+                while let Some(cmsg) = header_ptr.as_ref() {
+                    let remaining = control[i].as_ptr().addr() + used - header_ptr.addr();
+                    let len = cmsg.cmsg_len as usize;
+                    if len < libc::CMSG_LEN(0) as usize || len > remaining {
+                        return None;
+                    }
+                    if cmsg.cmsg_level == libc::IPPROTO_UDP && cmsg.cmsg_type == libc::UDP_GRO {
+                        if seen || len != libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize {
+                            return None;
+                        }
+                        // UDP_SEGMENT 发送参数是 u16，UDP_GRO 收到的段长是本机 int。
+                        let size = libc::CMSG_DATA(header_ptr)
+                            .cast::<libc::c_int>()
+                            .read_unaligned();
+                        if size <= 0 || size as usize > length {
+                            return None;
+                        }
+                        message.segment = size as usize;
+                        seen = true;
+                    }
+                    header_ptr = libc::CMSG_NXTHDR(header, header_ptr);
+                }
+            }
+            Some(message)
+        })();
     }
     Ok(n as usize)
 }
@@ -500,7 +559,10 @@ pub(crate) fn send_batch(
     // UDP_SEGMENT 让内核只查一次路由。分段尺寸仅对这次发送生效，每段仍是一帧完整的 DATA。
     if count > 1
         && (1..=bee_wire::DATA_FRAME_MAX).contains(&frames[0].len())
-        && frames[..count].iter().all(|f| f.len() == frames[0].len())
+        && frames[..count - 1]
+            .iter()
+            .all(|f| f.len() == frames[0].len())
+        && (1..=frames[0].len()).contains(&frames[count - 1].len())
     {
         let size = frames[0].len() as u16;
         let mut msg = messages[0].msg_hdr;
@@ -521,11 +583,13 @@ pub(crate) fn send_batch(
             libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_DONTWAIT)
         };
         if sent >= 0 {
-            return Ok(if sent as usize == count * usize::from(size) {
-                count
-            } else {
-                0
-            });
+            return Ok(
+                if sent as usize == (count - 1) * usize::from(size) + frames[count - 1].len() {
+                    count
+                } else {
+                    0
+                },
+            );
         }
         let error = io::Error::last_os_error();
         // 只有内核或出口不支持分段且整批未发出时才走逐报文提交。PMTU 和队列错误交还节点。
@@ -925,10 +989,11 @@ mod tests {
             );
             assert_eq!(send_batch(&tx, target, &[b"b", b"c"]).unwrap(), 2);
             let mut buffers = vec![[0; 65536]; 4];
-            let mut received = [(0, target); 4];
+            let mut received = [None; 4];
             assert_eq!(recv_batch(&rx, &mut buffers, &mut received).unwrap(), 3);
             for (i, expected) in b"abc".iter().enumerate() {
-                assert_eq!(received[i], (1, source));
+                let item = received[i].unwrap();
+                assert_eq!((item.length, item.remote), (1, source));
                 assert_eq!(buffers[i][0], *expected);
             }
             assert_eq!(

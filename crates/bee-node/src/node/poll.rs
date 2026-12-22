@@ -1,4 +1,5 @@
 use super::Node;
+use crate::native_io::UdpMessage;
 use crate::*;
 #[cfg(target_os = "linux")]
 use bee_core::RpcFailure;
@@ -143,6 +144,11 @@ impl Node {
         }
         if self.udp_receive_enabled() {
             for socket in &mut self.transports.sockets {
+                #[cfg(target_os = "linux")]
+                if self.native_io.gro_pending(socket.generation()) {
+                    readiness.add(std::task::Poll::Ready(Ok(())));
+                    continue;
+                }
                 readiness.add(socket.poll_read_ready(cx));
             }
         }
@@ -399,15 +405,19 @@ impl Node {
         for socket_index in socket_indices {
             self.drain_udp_errors(socket_index, now, None);
             let mut remaining = Self::UDP_RECEIVE_BATCH;
-            let mut received = [(0, SocketAddr::from(([0; 4], 0))); crate::native_io::UDP_BATCH];
+            let mut received = [None; crate::native_io::UDP_BATCH];
             while remaining > 0 {
                 // 当前批次的控制帧也可能触发治理写入。
                 if !self.udp_receive_enabled() {
                     break;
                 }
                 let limit = buffers.len().min(remaining);
-                let result =
-                    self.recv_udp_batch_checked(socket_index, &mut buffers[..limit], &mut received);
+                let result = self.recv_udp_batch_checked(
+                    socket_index,
+                    &mut buffers[..limit],
+                    &mut received,
+                    remaining,
+                );
                 let (count, batch) = match result {
                     Ok((0, _)) => break,
                     Ok(result) => result,
@@ -427,7 +437,21 @@ impl Node {
                         return Err(error);
                     }
                 };
+                let messages = &received[..count];
+                let count = messages
+                    .iter()
+                    .map(|m| m.map_or(1, UdpMessage::count))
+                    .sum::<usize>();
                 remaining -= count;
+                // 两遍遍历使用相同的逻辑顺序。只借用分段范围，不逐帧复制或分配缓冲区。
+                let frames = messages.iter().enumerate().flat_map(|(slot, message)| {
+                    (0..message.map_or(1, UdpMessage::count)).map(move |part| {
+                        message.map(|m| {
+                            let start = part * m.segment;
+                            (slot, start..m.length.min(start + m.segment), m.remote)
+                        })
+                    })
+                });
                 // 同批数据报使用同一对时钟。统一回收到期会话，逐包校验当前授权与标签。
                 if !self.peering.dynamic_links.is_empty() {
                     self.reap_dynamic_peering_sessions(wall, now);
@@ -437,18 +461,20 @@ impl Node {
                 let mut bytes = 0;
                 if batch
                     && self.crypto.parallel(count)
-                    && received[..count].iter().map(|(n, _)| *n).sum::<usize>()
+                    && messages.iter().flatten().map(|m| m.length).sum::<usize>()
                         >= crate::crypto::MIN_BATCH_BYTES
                     && !self.transports.trusted_sockets.contains(&socket_index)
                 {
-                    for (i, (buffer, &(n, address))) in
-                        buffers.iter().zip(&received[..count]).enumerate()
-                    {
+                    for (i, frame) in frames.clone().enumerate() {
+                        let Some((slot, range, address)) = frame else {
+                            continue;
+                        };
+                        let buffer = &buffers[slot][range];
                         if let Some(job) =
-                            self.prepare_member_frame(socket_index, address, &buffer[..n], now)
+                            self.prepare_member_frame(socket_index, address, buffer, now)
                         {
                             prepared[i] = true;
-                            bytes += n;
+                            bytes += buffer.len();
                             jobs.push(job);
                         }
                     }
@@ -464,9 +490,11 @@ impl Node {
                     jobs.clear();
                     None
                 };
-                for (i, (buffer, &(n, address))) in
-                    buffers.iter_mut().zip(&received[..count]).enumerate()
-                {
+                for (i, frame) in frames.enumerate() {
+                    let Some((slot, range, address)) = frame else {
+                        self.record_drop(Error::Io(ErrorKind::InvalidData.into()));
+                        continue;
+                    };
                     let check = checked
                         .as_mut()
                         .filter(|_| prepared[i])
@@ -486,7 +514,7 @@ impl Node {
                     if let Err(error) = self.datagram_checked(
                         socket_index,
                         address,
-                        &mut buffer[..n],
+                        &mut buffers[slot][range],
                         wall,
                         now,
                         (
@@ -887,13 +915,17 @@ impl Node {
         &mut self,
         index: usize,
         buffers: &mut [[u8; 65536]],
-        received: &mut [(usize, SocketAddr)],
+        received: &mut [Option<UdpMessage>],
+        budget: usize,
     ) -> Result<(usize, bool)> {
         if self.native_io.can_batch_receive(buffers.len()) {
             self.check_native()?;
         }
         let socket = &self.transports.sockets[index];
-        if let Some(result) = self.native_io.recv_udp_batch(socket, buffers, received) {
+        if let Some(result) = self
+            .native_io
+            .recv_udp_batch(index, socket, buffers, received, budget)
+        {
             return result.map(|count| (count, true));
         }
         #[cfg(all(test, target_os = "windows"))]
@@ -901,7 +933,8 @@ impl Node {
             self.id(),
             crate::native_io::windows_tests::Fault::Receive,
         )?;
-        received[0] = self.recv_udp_checked(index, &mut buffers[0])?;
+        let (length, remote) = self.recv_udp_checked(index, &mut buffers[0])?;
+        received[0] = Some(UdpMessage::single(length, remote));
         Ok((1, false))
     }
 

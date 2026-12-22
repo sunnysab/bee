@@ -673,7 +673,7 @@ impl Node {
             .map(|(_, outcome)| outcome)
     }
 
-    /// 只合并连续、同一出口的单帧包；分片、失败或切换路径都结束当前批次。
+    /// 只合并连续、同一出口的单帧包；分片包单独提交，避免部分发送时跨包结算。
     pub(crate) fn transmit_run<'a>(
         &mut self,
         destination: Destination,
@@ -714,12 +714,13 @@ impl Node {
                 via_relay: route.next != route.peer,
                 ..metrics::PathMetrics::default()
             });
-        if let [first] = frames
-            && !endpoint.tcp
+        let batchable = !endpoint.tcp
             && !self.egress.enabled()
             && matches!(route.mode, IngressMode::HopAuth { .. })
             && self.native_io.can_batch_send()
-        {
+            && !self.peering.relay.synthetic_for(route.next, endpoint);
+        if batchable && let [first] = frames {
+            let mut budget = None;
             let mut batch = [first.as_slice(); crate::native_io::UDP_BATCH];
             let mut count = 1;
             for (next, frames) in following.take(batch.len() - 1) {
@@ -727,7 +728,11 @@ impl Node {
                 if next.path != path
                     || next.route != route
                     || next.endpoint != endpoint
-                    || frame.len() != first.len()
+                    || (frame.len() > first.len()
+                        && frame.len()
+                            > *budget.get_or_insert_with(|| {
+                                self.outbound_budget(route.next, endpoint, now).unwrap_or(0)
+                            }))
                 {
                     break;
                 }
@@ -763,11 +768,44 @@ impl Node {
             acl_epoch: self.packet_acl_epoch,
         };
         let mut outcome = TransmitOutcome::default();
-        for frame in frames {
-            let part = self.transmit_source_frame(route.next, endpoint, frame, now, context)?;
-            self.stats.sent_data = self.stats.sent_data.saturating_add(part.sent as u64);
-            outcome.sent = outcome.sent.saturating_add(part.sent);
-            outcome.queued = outcome.queued.saturating_add(part.queued);
+        if batchable && frames.len() > 1 {
+            self.path_runtime.path_policy_family(
+                path,
+                Some(endpoint.address.is_ipv6()),
+                self.id(),
+            )?;
+            let mut offset = 0;
+            while offset < frames.len() {
+                let mut batch = [frames[offset].as_slice(); crate::native_io::UDP_BATCH];
+                let count = (frames.len() - offset).min(batch.len());
+                for (slot, frame) in batch[..count]
+                    .iter_mut()
+                    .zip(&frames[offset..offset + count])
+                {
+                    *slot = frame;
+                }
+                let part = self.transmit_frames_core(
+                    route.next,
+                    endpoint,
+                    FrameSend {
+                        frames: &batch[..count],
+                        data: Some((path, route.mode)),
+                        context: Some(context),
+                        bypass: false,
+                    },
+                    now,
+                )?;
+                self.stats.sent_data = self.stats.sent_data.saturating_add(part.sent as u64);
+                outcome.sent = outcome.sent.saturating_add(part.sent);
+                offset += part.sent;
+            }
+        } else {
+            for frame in frames {
+                let part = self.transmit_source_frame(route.next, endpoint, frame, now, context)?;
+                self.stats.sent_data = self.stats.sent_data.saturating_add(part.sent as u64);
+                outcome.sent = outcome.sent.saturating_add(part.sent);
+                outcome.queued = outcome.queued.saturating_add(part.queued);
+            }
         }
         #[cfg(target_os = "linux")]
         let overhead = if matches!(route.mode, IngressMode::HopAuth { .. }) {

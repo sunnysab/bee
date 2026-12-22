@@ -335,7 +335,7 @@ impl Node {
         }
         if matches!(kind, FrameKind::Data | FrameKind::Multicast) {
             let budget = self.outbound_budget(next, endpoint, now)?;
-            if bytes.len() > budget {
+            if frames.iter().any(|frame| frame.len() > budget) {
                 return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
             }
         }
@@ -515,7 +515,7 @@ impl Node {
             }
             self.stats.udp_sent_frames += count as u64;
         }
-        for _ in 0..count {
+        for bytes in &frames[..count] {
             if let Some(metrics) =
                 path.and_then(|path| self.path_runtime.path_metrics.get_mut(&path))
             {
@@ -553,7 +553,11 @@ impl Node {
         if kind == FrameKind::Data
             && let Some(path) = path
         {
-            self.note_controller_path_bytes(path, bytes.len().saturating_mul(count), now);
+            self.note_controller_path_bytes(
+                path,
+                frames[..count].iter().map(|frame| frame.len()).sum(),
+                now,
+            );
         }
         Ok(count)
     }

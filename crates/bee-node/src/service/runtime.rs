@@ -705,6 +705,8 @@ async fn serve_config(
             startup,
         )?
     };
+    // 仅用户态 host 成员独占的 UDP 监听可改变收包格式；DCO 和许可路径保留原语义。
+    node.native_io.gro_opt_in = host_mode && dataplane.is_none() && node.native_io.native.is_none();
     node.set_initial_path_policy(path_policy.unwrap_or_default(), governance)?;
     node.path_runtime.family_preferences = if dynamic_binds && bind_interfaces.is_empty() {
         vec![family_preference]
