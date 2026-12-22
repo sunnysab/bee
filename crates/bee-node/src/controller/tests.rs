@@ -2734,7 +2734,13 @@ fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
     let path = node.mesh_paths(peer, 10_100)[0];
     let endpoint = node.ready_data_endpoint(peer, 10_100, None).unwrap();
     let pending = node
-        .prepare_member_packet(path, &packet(), endpoint.address.is_ipv6(), 10_100)
+        .prepare_member_packet(
+            path,
+            &packet(),
+            endpoint.address.is_ipv6(),
+            Some((peer, endpoint)),
+            10_100,
+        )
         .unwrap();
     node.withdraw_endpoint(peer, endpoint);
     let (destination, frames) = pending.seal().unwrap();

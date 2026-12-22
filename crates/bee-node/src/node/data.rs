@@ -11,6 +11,8 @@ use bee_core::RpcFailure;
 struct SendOptions {
     single_frame: bool,
     #[cfg(target_os = "linux")]
+    outlet: Option<(NodeId, Endpoint)>,
+    #[cfg(target_os = "linux")]
     peering: Option<bee_core::PeerContextId>,
 }
 
@@ -366,6 +368,8 @@ impl Node {
             SendOptions {
                 single_frame: true,
                 #[cfg(target_os = "linux")]
+                outlet: None,
+                #[cfg(target_os = "linux")]
                 peering: None,
             },
         )?;
@@ -435,6 +439,8 @@ impl Node {
             SendOptions {
                 single_frame: false,
                 #[cfg(target_os = "linux")]
+                outlet: None,
+                #[cfg(target_os = "linux")]
                 peering,
             },
         )
@@ -491,6 +497,7 @@ impl Node {
         path: PathId,
         packet: &[u8],
         ipv6: bool,
+        outlet: Option<(NodeId, Endpoint)>,
         now: u64,
     ) -> Result<PreparedPacket> {
         self.prepare_packet(
@@ -501,6 +508,7 @@ impl Node {
             now,
             SendOptions {
                 single_frame: false,
+                outlet,
                 peering: None,
             },
         )
@@ -570,6 +578,18 @@ impl Node {
             .neighbors
             .get(&route.next)
             .ok_or(Error::Path(bee_core::PathError::NoNeighbor))?;
+        // 同批选路与预留计数之间没有投送。只复用匹配当前首跳和策略地址族的出口；
+        // 预算仍按本包路径计算，投送前还会检查端点是否已撤回。
+        #[cfg(target_os = "linux")]
+        let endpoint = match options.outlet {
+            Some((next, endpoint))
+                if next == route.next && ipv6 == Some(endpoint.address.is_ipv6()) =>
+            {
+                endpoint
+            }
+            _ => self.ready_data_endpoint(route.next, now, ipv6)?,
+        };
+        #[cfg(not(target_os = "linux"))]
         let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
         #[cfg(target_os = "linux")]
         if options.peering.is_some() && endpoint.tcp {

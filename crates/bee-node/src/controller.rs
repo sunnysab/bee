@@ -1054,17 +1054,9 @@ impl Node {
         now: u64,
     ) -> Result<Vec<Result<Selected>>> {
         self.native_operation(|node| {
-            if node.egress.enabled() {
-                return Ok(packets
-                    .drain(..)
-                    .map(|(peer, flow, packet)| {
-                        node.send_mesh_active(peer, flow, &packet, 8, now, None)
-                            .map(|(selected, _)| selected)
-                    })
-                    .collect());
-            }
-            // 有状态报文必须按投送顺序推进连接；受管 TCP 还要为队列保留原始包。
-            if node.member_firewall_configured()
+            // 出口调度与有状态报文必须按投送顺序推进；受管 TCP 还要为队列保留原始包。
+            if node.egress.enabled()
+                || node.member_firewall_configured()
                 || (node.access_gate.management_view.is_some() && !node.transports.tcp.is_empty())
             {
                 return Ok(packets
@@ -1099,7 +1091,12 @@ impl Node {
                     }
                     send
                 };
-                let job = node.prepare_member_packet(send.selected.path, &packet, send.ipv6, now);
+                let outlet = send
+                    .endpoint
+                    .filter(|ep| !ep.tcp)
+                    .map(|ep| (send.selected.next_hop, ep));
+                let job =
+                    node.prepare_member_packet(send.selected.path, &packet, send.ipv6, outlet, now);
                 Ok((send, job))
             });
             let mut sealed = workers.map(&mut jobs, |job: Result<_>| {

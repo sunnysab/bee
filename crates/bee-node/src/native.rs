@@ -592,10 +592,11 @@ pub(crate) fn send_batch(
             );
         }
         let error = io::Error::last_os_error();
-        // 只有内核或出口不支持分段且整批未发出时才走逐报文提交。PMTU 和队列错误交还节点。
+        // 内核不支持分段时直接回退。GSO 预检返回 EMSGSIZE 时，改由逐报文提交把
+        // 本机 PMTU 失败交给内核的错误队列，保持逐数据报归因；其它队列错误交还节点。
         if !matches!(
             error.raw_os_error(),
-            Some(libc::EINVAL | libc::EIO | libc::EOPNOTSUPP | libc::ENOPROTOOPT)
+            Some(libc::EINVAL | libc::EIO | libc::EOPNOTSUPP | libc::ENOPROTOOPT | libc::EMSGSIZE)
         ) {
             return Err(error);
         }
