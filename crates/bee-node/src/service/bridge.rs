@@ -955,6 +955,19 @@ impl Bridge {
         addresses: &BTreeMap<IpAddr, NodeId>,
         clock @ (_, now): (u64, u64),
     ) -> Result<()> {
+        self.host.as_mut().expect("host mode").send_cpu.enter();
+        let result = self.read_tun_batch(node, local, addresses, clock);
+        self.host.as_mut().expect("host mode").send_cpu.leave();
+        result
+    }
+
+    fn read_tun_batch(
+        &mut self,
+        node: &mut Node,
+        local: &[IpAddr],
+        addresses: &BTreeMap<IpAddr, NodeId>,
+        clock @ (_, now): (u64, u64),
+    ) -> Result<()> {
         let mut batch = Vec::new();
         for _ in 0..MAX_QUEUED_PACKETS {
             // The queue owns the read headroom, so a full queue leaves the packet in the kernel.

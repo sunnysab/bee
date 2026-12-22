@@ -1161,23 +1161,27 @@ impl Node {
             .session_epoch(peer)
             .ok_or(Error::Path(bee_core::PathError::NoSession))?;
         let mut mtu_too_small = false;
-        let stale: Vec<_> = self
+        let mut ready = Vec::new();
+        let mut stale = Vec::new();
+        for path in &self
             .enrollment
             .as_ref()
             .expect("enabled")
             .controller
             .targets[&peer]
             .paths
-            .iter()
-            .filter_map(|path| {
-                let error = path.transport(self, now).err()?;
-                mtu_too_small |= matches!(
-                    error,
-                    Error::Transport(bee_core::TransportError::MtuTooSmall)
-                );
-                Some(path.id)
-            })
-            .collect();
+        {
+            match path.transport(self, now) {
+                Ok(view) => ready.push(view),
+                Err(error) => {
+                    mtu_too_small |= matches!(
+                        error,
+                        Error::Transport(bee_core::TransportError::MtuTooSmall)
+                    );
+                    stale.push(path.id);
+                }
+            }
+        }
         for id in stale {
             self.enrollment
                 .as_mut()
@@ -1192,17 +1196,7 @@ impl Node {
                     bee_core::TransportError::AggregateMtuUnsupported,
                 ));
             }
-            for path in &self
-                .enrollment
-                .as_ref()
-                .expect("enabled")
-                .controller
-                .targets[&peer]
-                .paths
-            {
-                let Ok(view) = path.transport(self, now) else {
-                    continue;
-                };
+            for view in &ready {
                 if !matches!(
                     view.kind,
                     bee_core::transport::TransportKind::Udp4
@@ -1210,10 +1204,13 @@ impl Node {
                 ) {
                     continue;
                 }
-                let route = self.path_runtime.paths.route(path.id, now / 1000)?;
-                let ipv6 = view.kind == bee_core::transport::TransportKind::Udp6;
-                let endpoint = self.ready_data_endpoint(route.next, now, Some(ipv6))?;
-                let budget = self.effective_frame_budget(path.id, route, endpoint, now)?;
+                let route = self.path_runtime.paths.route(view.path, now / 1000)?;
+                let endpoint = crate::Endpoint {
+                    socket: view.socket,
+                    address: view.remote_addr,
+                    tcp: false,
+                };
+                let budget = self.effective_frame_budget(view.path, route, endpoint, now)?;
                 if packet.len() + 44 > budget
                     || !matches!(route.mode, bee_core::control::IngressMode::HopAuth { .. })
                 {
@@ -1243,21 +1240,31 @@ impl Node {
                 }
                 other => other,
             })?;
-        let ipv6 = self.enrollment.as_ref().unwrap().controller.targets[&peer]
-            .paths
-            .iter()
-            .find(|managed| managed.id == selected.path)
-            .and_then(|managed| managed.family)
-            .or(self
-                .path_runtime
-                .path_policy_family(selected.path, None, self.id())?)
-            .unwrap_or_else(|| {
-                self.ready_data_endpoint(selected.next_hop, now, None)
-                    .is_ok_and(|endpoint| endpoint.address.is_ipv6())
-            });
-        let endpoint = self
-            .ready_data_endpoint(selected.next_hop, now, Some(ipv6))
-            .ok();
+        let view = ready.iter().find(|view| view.path == selected.path).copied();
+        let ipv6 = view
+            .map(|view| {
+                matches!(
+                    view.kind,
+                    bee_core::transport::TransportKind::Udp6
+                        | bee_core::transport::TransportKind::Tcp6
+                )
+            })
+            .unwrap_or(matches!(
+                selected.kind,
+                bee_core::transport::TransportKind::Udp6
+                    | bee_core::transport::TransportKind::Tcp6
+            ));
+        let endpoint = view
+            .map(|view| crate::Endpoint {
+                socket: view.socket,
+                address: view.remote_addr,
+                tcp: matches!(
+                    view.kind,
+                    bee_core::transport::TransportKind::Tcp4
+                        | bee_core::transport::TransportKind::Tcp6
+                ),
+            })
+            .or_else(|| self.ready_data_endpoint(selected.next_hop, now, Some(ipv6)).ok());
         Ok(MeshSend {
             peer,
             flow,

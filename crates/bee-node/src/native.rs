@@ -486,14 +486,34 @@ pub(crate) fn recv_batch(
 }
 
 /// 多队列网卡的 XPS 可按当前 CPU 选发送队列。跨批迁移时，新队列会越过旧队列里的 DATA。
-/// 只在同步提交 TUN 批次时固定当前线程；其他任务和计算线程保留各自的调度范围。
+/// 同一轮同步 TUN 提交只固定一次当前线程，整轮结束后恢复其调度范围。
 #[derive(Default)]
-pub(crate) struct SendCpu(Option<usize>);
+pub(crate) struct SendCpu {
+    cpu: Option<usize>,
+    previous: Option<PreviousAffinity>,
+    depth: usize,
+}
 
 impl SendCpu {
     pub(crate) fn submit<T>(&mut self, send: impl FnOnce() -> T) -> T {
-        let _affinity = self.bind();
-        send()
+        self.enter();
+        let result = send();
+        self.leave();
+        result
+    }
+
+    pub(crate) fn enter(&mut self) {
+        if self.depth == 0 {
+            self.previous = self.bind();
+        }
+        self.depth = self.depth.saturating_add(1);
+    }
+
+    pub(crate) fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            self.previous = None;
+        }
     }
 
     fn bind(&mut self) -> Option<PreviousAffinity> {
@@ -505,7 +525,7 @@ impl SendCpu {
         }
         // 外部 cpuset 可以随时收窄，只从当前允许的 CPU 中选择。系统拒绝时沿用原调度。
         // SAFETY: 保存的编号在写入前已按 CPU_SETSIZE 检查，掩码在本次调用中有效。
-        let cpu = match self.0 {
+        let cpu = match self.cpu {
             Some(cpu) if unsafe { libc::CPU_ISSET(cpu, &allowed) } => cpu,
             _ => {
                 // SAFETY: sched_getcpu 仅查询调用线程正在运行的 CPU。
@@ -513,7 +533,7 @@ impl SendCpu {
                 if cpu >= libc::CPU_SETSIZE as usize {
                     return None;
                 }
-                self.0 = Some(cpu);
+                self.cpu = Some(cpu);
                 cpu
             }
         };

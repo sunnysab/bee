@@ -762,7 +762,6 @@ pub struct SealPacket {
     first: u64,
     label: u16,
     ttl: u8,
-    hop_auth: bool,
     send: Arc<DataKey>,
     aad: DataAad,
 }
@@ -774,33 +773,38 @@ enum SealPlan {
 
 impl SealPacket {
     pub fn seal(self) -> Result<Vec<Vec<u8>>> {
-        match self.plan {
-            SealPlan::Whole(mut frame) => {
+        let Self {
+            plan,
+            first,
+            label,
+            ttl,
+            send,
+            aad,
+        } = self;
+        match plan {
+            SealPlan::Whole(frame) => {
                 let header = DataHeader {
-                    ttl: self.ttl,
-                    label: self.label,
-                    counter: self.first,
+                    ttl,
+                    label,
+                    counter: first,
                 };
-                frame[..HEADER_LEN].copy_from_slice(&header.encode_with_prefix(bee_wire::DATA_PREFIX)?);
-                self.aad
-                    .seal_buffer(&self.send, &mut frame, bee_wire::DATA_PREFIX, header.counter)?;
-                Ok(vec![frame])
+                Ok(vec![aad.seal_frame(&send, frame, bee_wire::DATA_PREFIX, header)?])
             }
-            SealPlan::Fragments(plan) => plan
-                .into_iter()
-                .enumerate()
-                .map(|(i, (prefix, mut payload))| {
+            SealPlan::Fragments(plan) => {
+                let mut frames = Vec::with_capacity(plan.len());
+                for (i, (prefix, mut frame)) in plan.into_iter().enumerate() {
                     if prefix == bee_wire::fragment::DATA_PREFIX {
-                        payload[..8].copy_from_slice(&self.first.to_be_bytes());
+                        frame[HEADER_LEN..HEADER_LEN + 8].copy_from_slice(&first.to_be_bytes());
                     }
                     let header = DataHeader {
-                        ttl: self.ttl,
-                        label: self.label,
-                        counter: self.first + i as u64,
+                        ttl,
+                        label,
+                        counter: first + i as u64,
                     };
-                    self.aad.seal(&self.send, &payload, prefix, header, self.hop_auth)
-                })
-                .collect(),
+                    frames.push(aad.seal_frame(&send, frame, prefix, header)?);
+                }
+                Ok(frames)
+            }
         }
     }
 }
@@ -817,6 +821,12 @@ impl DataAad {
         out.extend_from_slice(payload);
         self.seal_buffer(key, &mut out, prefix, header.counter)?;
         Ok(out)
+    }
+
+    fn seal_frame(&self, key: &DataKey, mut frame: Vec<u8>, prefix: u8, header: DataHeader) -> Result<Vec<u8>> {
+        frame[..HEADER_LEN].copy_from_slice(&header.encode_with_prefix(prefix)?);
+        self.seal_buffer(key, &mut frame, prefix, header.counter)?;
+        Ok(frame)
     }
 
     fn seal_buffer(&self, key: &DataKey, out: &mut Vec<u8>, prefix: u8, counter: u64) -> Result<()> {
@@ -1118,7 +1128,7 @@ impl Session {
             frame.extend_from_slice(packet);
             (SealPlan::Whole(frame), 1)
         } else {
-            let plan = crate::packetizer::packetize(packet, frame_budget, hop_auth, 0)?;
+            let plan = crate::packetizer::packetize_for_seal(packet, frame_budget, hop_auth, 0)?;
             if plan.len() > 1 && self.fragmentation != Some(true) {
                 return Err(Error::Session(SessionError::FragmentationNotNegotiated));
             }
@@ -1131,7 +1141,6 @@ impl Session {
             first,
             label,
             ttl,
-            hop_auth,
             send: Arc::clone(&self.send),
             aad: self.aad,
         })

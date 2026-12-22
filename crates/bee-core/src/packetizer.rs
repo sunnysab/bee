@@ -72,12 +72,13 @@ pub fn frame_budget(mtu: Option<usize>, local: SocketAddr, remote: SocketAddr, k
     }
 }
 
-/// Splits one validated IP packet into `(prefix, body)` entries for encryption.
-///
-/// A packet that fits stays a whole Type=1 (`0x11`) packet; otherwise every
-/// entry is a Type=2 (`0x12`) pre-encryption fragment payload. The returned
-/// byte is the complete DATA prefix, not a low type nibble.
-pub fn packetize(packet: &[u8], frame_budget: usize, hop_auth: bool, fragment_id: u64) -> Result<Vec<(u8, Vec<u8>)>> {
+struct Split {
+    chunk_max: usize,
+    count: usize,
+    total: u16,
+}
+
+fn split_layout(packet: &[u8], frame_budget: usize, hop_auth: bool) -> Result<Option<Split>> {
     validate_ip(packet)?;
     if packet.len() > fragment::MAX_PACKET_LEN {
         return Err(DecodeError::OutOfRange {
@@ -95,7 +96,7 @@ pub fn packetize(packet: &[u8], frame_budget: usize, hop_auth: bool, fragment_id
     }
     let overhead = DATA_HEADER_LEN + TAG_LEN + if hop_auth { HOP_TAG_LEN } else { 0 };
     if packet.len() + overhead <= frame_budget {
-        return Ok(vec![(WHOLE_PREFIX, packet.to_vec())]);
+        return Ok(None);
     }
     // The DATA frame floor keeps this at 1144 or more, so it can never be zero.
     let chunk_max = frame_budget - overhead - fragment::HEADER_LEN;
@@ -112,19 +113,67 @@ pub fn packetize(packet: &[u8], frame_budget: usize, hop_auth: bool, fragment_id
         field: "IP packet length",
         actual: packet.len() as u64,
     })?;
-    let mut out = Vec::with_capacity(count);
-    for (index, chunk) in packet.chunks(chunk_max).enumerate() {
-        let offset = u16::try_from(index * chunk_max).map_err(|_| DecodeError::OutOfRange {
+    Ok(Some(Split {
+        chunk_max,
+        count,
+        total,
+    }))
+}
+
+/// Splits one validated IP packet into `(prefix, body)` entries for encryption.
+///
+/// A packet that fits stays a whole Type=1 (`0x11`) packet; otherwise every
+/// entry is a Type=2 (`0x12`) pre-encryption fragment payload. The returned
+/// byte is the complete DATA prefix, not a low type nibble.
+pub fn packetize(packet: &[u8], frame_budget: usize, hop_auth: bool, fragment_id: u64) -> Result<Vec<(u8, Vec<u8>)>> {
+    let Some(split) = split_layout(packet, frame_budget, hop_auth)? else {
+        return Ok(vec![(WHOLE_PREFIX, packet.to_vec())]);
+    };
+    let mut out = Vec::with_capacity(split.count);
+    for (index, chunk) in packet.chunks(split.chunk_max).enumerate() {
+        let offset = u16::try_from(index * split.chunk_max).map_err(|_| DecodeError::OutOfRange {
             field: "fragment offset",
-            actual: (index * chunk_max) as u64,
+            actual: (index * split.chunk_max) as u64,
         })?;
         let payload = FragmentHeader {
             id: fragment_id,
-            total,
+            total: split.total,
             offset,
         }
         .encode(chunk)?;
         out.push((fragment::DATA_PREFIX, payload));
+    }
+    Ok(out)
+}
+
+/// 构建带 DATA 帧头预留空间的分片帧，供 Session 直接原地加密和追加标签。
+pub(crate) fn packetize_for_seal(
+    packet: &[u8],
+    frame_budget: usize,
+    hop_auth: bool,
+    fragment_id: u64,
+) -> Result<Vec<(u8, Vec<u8>)>> {
+    let Some(split) = split_layout(packet, frame_budget, hop_auth)? else {
+        let capacity = DATA_HEADER_LEN + packet.len() + TAG_LEN + if hop_auth { HOP_TAG_LEN } else { 0 };
+        let mut frame = Vec::with_capacity(capacity);
+        frame.resize(DATA_HEADER_LEN, 0);
+        frame.extend_from_slice(packet);
+        return Ok(vec![(WHOLE_PREFIX, frame)]);
+    };
+    let reserve = DATA_HEADER_LEN + TAG_LEN + if hop_auth { HOP_TAG_LEN } else { 0 };
+    let mut out = Vec::with_capacity(split.count);
+    for (index, chunk) in packet.chunks(split.chunk_max).enumerate() {
+        let offset = u16::try_from(index * split.chunk_max).map_err(|_| DecodeError::OutOfRange {
+            field: "fragment offset",
+            actual: (index * split.chunk_max) as u64,
+        })?;
+        let mut frame = Vec::with_capacity(reserve + fragment::HEADER_LEN + chunk.len());
+        frame.resize(DATA_HEADER_LEN, 0);
+        frame.extend_from_slice(&fragment_id.to_be_bytes());
+        frame.extend_from_slice(&split.total.to_be_bytes());
+        frame.extend_from_slice(&offset.to_be_bytes());
+        frame.extend_from_slice(chunk);
+        out.push((fragment::DATA_PREFIX, frame));
     }
     Ok(out)
 }
