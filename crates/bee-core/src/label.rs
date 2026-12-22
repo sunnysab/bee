@@ -68,15 +68,7 @@ impl Binding {
         mode: IngressMode,
         lease_until: u64,
     ) -> Self {
-        let mut binding = Self::pending_ms(
-            network,
-            path,
-            generation,
-            ingress,
-            action,
-            mode,
-            millis(lease_until),
-        );
+        let mut binding = Self::pending_ms(network, path, generation, ingress, action, mode, millis(lease_until));
         binding.lease_until = lease_until;
         binding
     }
@@ -187,10 +179,7 @@ impl Labels {
     }
 
     fn insert(&mut self, label: u16, binding: Binding) {
-        self.slots[usize::from(label)] = Some(Box::new(Slot {
-            binding,
-            auth: None,
-        }));
+        self.slots[usize::from(label)] = Some(Box::new(Slot { binding, auth: None }));
         self.occupied.insert(label);
     }
 
@@ -228,13 +217,7 @@ impl Labels {
         self.activate_ms(label, path, generation, millis(now))
     }
 
-    pub fn activate_ms(
-        &mut self,
-        label: u16,
-        path: PathId,
-        generation: u32,
-        now: u64,
-    ) -> Result<()> {
+    pub fn activate_ms(&mut self, label: u16, path: PathId, generation: u32, now: u64) -> Result<()> {
         let b = self
             .slots
             .get_mut(label as usize)
@@ -325,9 +308,7 @@ impl Labels {
     /// 按 Label 顺序遍历仍占槽的绑定，包括隔离期内的绑定。
     pub fn bindings(&self) -> impl Iterator<Item = (u16, &Binding)> {
         self.occupied.iter().map(|&label| {
-            let slot = self.slots[usize::from(label)]
-                .as_ref()
-                .expect("occupied label");
+            let slot = self.slots[usize::from(label)].as_ref().expect("occupied label");
             (label, &slot.binding)
         })
     }
@@ -486,23 +467,11 @@ impl Labels {
     }
 
     /// No Session or AEAD state is accessible to this function. A failed check never edits bytes.
-    pub fn receive(
-        &mut self,
-        ingress: Ingress,
-        frame: &mut [u8],
-        now: u64,
-        policy: &RelayPolicy,
-    ) -> Result<Action> {
+    pub fn receive(&mut self, ingress: Ingress, frame: &mut [u8], now: u64, policy: &RelayPolicy) -> Result<Action> {
         self.receive_ms(ingress, frame, millis(now), policy)
     }
 
-    pub fn receive_ms(
-        &mut self,
-        ingress: Ingress,
-        frame: &mut [u8],
-        now: u64,
-        policy: &RelayPolicy,
-    ) -> Result<Action> {
+    pub fn receive_ms(&mut self, ingress: Ingress, frame: &mut [u8], now: u64, policy: &RelayPolicy) -> Result<Action> {
         self.receive_checked(ingress, frame, now, policy, None)
     }
 
@@ -620,9 +589,7 @@ mod tests {
             remote_role: Role::Gateway,
         };
         let scope = SessionScope::Dynamic(link);
-        let (send, _) =
-            crate::hop::derive_scoped(scope, [4; 32], [3; 32], &[5; 32], &[6; 32], &[7; 32])
-                .unwrap();
+        let (send, _) = crate::hop::derive_scoped(scope, [4; 32], [3; 32], &[5; 32], &[6; 32], &[7; 32]).unwrap();
         let key = Arc::new(send);
         let mut labels = Labels::default();
         let label = labels
@@ -656,29 +623,15 @@ mod tests {
         frame.extend(key.tag([9; 16], 1, &frame).unwrap());
         assert!(
             labels
-                .receive_scoped(
-                    SessionScope::Member([1; 6]),
-                    link.remote_node,
-                    label,
-                    &frame,
-                    1
-                )
+                .receive_scoped(SessionScope::Member([1; 6]), link.remote_node, label, &frame, 1)
                 .is_err()
         );
-        assert!(
-            labels
-                .receive_scoped(scope, [7; 32], label, &frame, 1)
-                .is_err()
-        );
+        assert!(labels.receive_scoped(scope, [7; 32], label, &frame, 1).is_err());
         assert_eq!(
             labels
                 .receive_scoped(scope, link.remote_node, label, &frame, 1)
                 .unwrap(),
-            (
-                link.remote_node,
-                [8; 16],
-                frame.len() - bee_wire::HOP_TAG_LEN
-            )
+            (link.remote_node, [8; 16], frame.len() - bee_wire::HOP_TAG_LEN)
         );
         assert!(
             labels
@@ -704,9 +657,7 @@ mod tests {
             .unwrap();
         assert_eq!(labels.get(label).unwrap().lease_until_ms(), 5_999);
         assert_eq!(labels.get(label).unwrap().lease_until, 6);
-        labels
-            .activate_ms(label, b.path, b.generation, 5_500)
-            .unwrap();
+        labels.activate_ms(label, b.path, b.generation, 5_500).unwrap();
         labels.refresh_ms(label, 8_999, 5_998).unwrap();
         assert!(labels.refresh_ms(label, 9_999, 8_999).is_err());
         labels.reap_ms(8_998);
@@ -804,8 +755,7 @@ mod tests {
         assert!(t.get(label).is_err());
     }
     fn hop_label() -> (Labels, Arc<HopKey>, Vec<u8>) {
-        let (key, _) =
-            crate::hop::derive([1; 6], [2; 32], [3; 32], &[9; 32], &[10; 32], &[11; 32]).unwrap();
+        let (key, _) = crate::hop::derive([1; 6], [2; 32], [3; 32], &[9; 32], &[10; 32], &[11; 32]).unwrap();
         let key = Arc::new(key);
         let mut labels = Labels::with_start(100);
         let mut b = binding();
@@ -844,9 +794,7 @@ mod tests {
             require_hop_auth: true,
         };
         labels.release(100, 0).unwrap();
-        labels
-            .receive(ingress, &mut frame.clone(), 0, &policy)
-            .unwrap();
+        labels.receive(ingress, &mut frame.clone(), 0, &policy).unwrap();
         assert!(
             labels.slots[100].as_ref().unwrap().auth.is_some(),
             "graceful drain retains its replay owner"
@@ -858,29 +806,17 @@ mod tests {
         );
         let retired = labels.get(100).unwrap();
         assert_eq!(
-            (
-                retired.path,
-                retired.generation,
-                retired.state,
-                retired.lease_until
-            ),
+            (retired.path, retired.generation, retired.state, retired.lease_until),
             ([3; 16], 1, State::Draining, 1)
         );
         assert_eq!(labels.occupied(), 1);
         assert!(labels.activate(100, [3; 16], 1, 1).is_err());
         assert!(labels.refresh(100, 60, 1).is_err());
         assert!(labels.authenticate(100, Arc::clone(&key)).is_err());
-        assert!(
-            labels
-                .receive(ingress, &mut frame.clone(), 1, &policy)
-                .is_err()
-        );
+        assert!(labels.receive(ingress, &mut frame.clone(), 1, &policy).is_err());
         labels.revoke(100, 1).unwrap();
         drop(key);
-        assert!(
-            weak.upgrade().is_none(),
-            "retired label must not retain a HopKey"
-        );
+        assert!(weak.upgrade().is_none(), "retired label must not retain a HopKey");
         assert_ne!(labels.allocate(binding()).unwrap(), 100);
     }
 
@@ -927,10 +863,7 @@ mod tests {
             ),
             (100, [2; 32], [3; 16], 1, key.epoch(), 1)
         );
-        assert_eq!(
-            labels.preview_candidate([1; 6], &wire, 0, &policy).unwrap(),
-            context
-        );
+        assert_eq!(labels.preview_candidate([1; 6], &wire, 0, &policy).unwrap(), context);
         policy.allow_relay = false;
         assert!(labels.preview_candidate([1; 6], &wire, 0, &policy).is_err());
         policy.allow_relay = true;
@@ -952,11 +885,7 @@ mod tests {
             labels.preview_candidate([1; 6], &wire, 0, &policy),
             Err(Error::Session(crate::SessionError::ReplayOrTooOld))
         ));
-        assert!(
-            labels
-                .preview_candidate([1; 6], &wire, 60, &policy)
-                .is_err()
-        );
+        assert!(labels.preview_candidate([1; 6], &wire, 60, &policy).is_err());
         assert_eq!(&wire[..4], &[0x11, 8, 0, 100]);
     }
 
@@ -981,8 +910,7 @@ mod tests {
             labels.receive(ingress, &mut frame.clone(), 0, &policy),
             Err(Error::Session(crate::SessionError::ReplayOrTooOld))
         ));
-        let (wrong, _) =
-            crate::hop::derive([1; 6], [2; 32], [3; 32], &[8; 32], &[10; 32], &[11; 32]).unwrap();
+        let (wrong, _) = crate::hop::derive([1; 6], [2; 32], [3; 32], &[8; 32], &[10; 32], &[11; 32]).unwrap();
         assert!(matches!(
             labels.authenticate(100, Arc::new(wrong)),
             Err(Error::Label(crate::LabelError::HopKeyMismatch))
@@ -1036,10 +964,7 @@ mod tests {
     fn full_space_and_local_scope() {
         let mut a = Labels::default();
         let mut b = Labels::default();
-        assert_eq!(
-            a.allocate(binding()).unwrap(),
-            b.allocate(binding()).unwrap()
-        );
+        assert_eq!(a.allocate(binding()).unwrap(), b.allocate(binding()).unwrap());
         for _ in 1..65535 {
             a.allocate(binding()).unwrap();
         }

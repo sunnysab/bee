@@ -99,24 +99,16 @@ pub struct RecordClaims {
 impl RecordClaims {
     fn validate(&self) -> Result<()> {
         if self.network == [0; 6] {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "network",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "network" }));
         }
         if self.sequence == 0 {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "sequence",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "sequence" }));
         }
         if self.issued == 0 {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "issued",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "issued" }));
         }
         if self.not_before == 0 {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "not before",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "not before" }));
         }
         // Revision is a role: FullMember objects need a revision, GuestConsent is the
         // only kind that must not carry one.
@@ -204,9 +196,7 @@ impl Record {
             }));
         }
         let body_len = usize::from(u16::from_be_bytes(
-            bytes[PREFIX_LEN - 2..PREFIX_LEN]
-                .try_into()
-                .expect("width checked"),
+            bytes[PREFIX_LEN - 2..PREFIX_LEN].try_into().expect("width checked"),
         ));
         // Rejects truncation, trailing bytes and an oversized declared body alike.
         let total = PREFIX_LEN + body_len + SIG_LEN;
@@ -220,9 +210,7 @@ impl Record {
             claims: RecordClaims {
                 kind: Kind::from_byte(bytes[4])?,
                 network: bytes[5..11].try_into().expect("width checked"),
-                issuer_revision: u64::from_be_bytes(
-                    bytes[43..51].try_into().expect("width checked"),
-                ),
+                issuer_revision: u64::from_be_bytes(bytes[43..51].try_into().expect("width checked")),
                 sequence: u64::from_be_bytes(bytes[51..59].try_into().expect("width checked")),
                 issued: u64::from_be_bytes(bytes[59..67].try_into().expect("width checked")),
                 not_before: u64::from_be_bytes(bytes[67..75].try_into().expect("width checked")),
@@ -230,9 +218,7 @@ impl Record {
             },
             origin: bytes[11..43].try_into().expect("width checked"),
             body: bytes[PREFIX_LEN..PREFIX_LEN + body_len].to_vec(),
-            signature: bytes[PREFIX_LEN + body_len..]
-                .try_into()
-                .expect("width checked"),
+            signature: bytes[PREFIX_LEN + body_len..].try_into().expect("width checked"),
         };
         record.validate()?;
         Ok(record)
@@ -257,10 +243,8 @@ impl Record {
                 reason: "network does not match expected network",
             }));
         }
-        let key = VerifyingKey::from_bytes(&self.origin)
-            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
-        let signature = Signature::from_slice(&self.signature)
-            .map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
+        let key = VerifyingKey::from_bytes(&self.origin).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+        let signature = Signature::from_slice(&self.signature).map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
         before_verify()?;
         key.verify_strict(&self.input(), &signature)
             .map_err(|_| Error::Rpc(RpcFailure::BadSignature))
@@ -306,9 +290,7 @@ impl Record {
 
     fn validate(&self) -> Result<()> {
         if self.origin == [0; 32] {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "origin",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "origin" }));
         }
         // Bounds the length field and the total record size by construction.
         if !(1..=MAX_BODY).contains(&self.body.len()) {
@@ -441,13 +423,10 @@ mod tests {
         assert_eq!(MAX_RECORD, bee_wire::control::SERVICE_OBJECT_MAX);
         assert_eq!(
             bee_wire::envelope::UDP_MAX,
-            bee_wire::envelope::HEADER_LEN
-                + bee_wire::envelope::BODY_MIN
-                + bee_wire::control::SERVICE_PAYLOAD_MAX
+            bee_wire::envelope::HEADER_LEN + bee_wire::envelope::BODY_MIN + bee_wire::control::SERVICE_PAYLOAD_MAX
         );
 
-        let record =
-            Record::signed(&issuer(), claims(Kind::ServiceDefinition), vec![0xab; 4]).unwrap();
+        let record = Record::signed(&issuer(), claims(Kind::ServiceDefinition), vec![0xab; 4]).unwrap();
         let bytes = record.encode().unwrap();
         // Fixed layout: 85-byte prefix + 4-byte body + 64-byte signature.
         assert_eq!(bytes.len(), 153);
@@ -486,11 +465,7 @@ mod tests {
         assert_eq!(large.len(), MAX_RECORD);
         assert_eq!(Record::decode(&large).unwrap().body.len(), MAX_BODY);
         assert!(matches!(
-            Record::signed(
-                &issuer(),
-                claims(Kind::ServiceInstance),
-                vec![1; MAX_BODY + 1]
-            ),
+            Record::signed(&issuer(), claims(Kind::ServiceInstance), vec![1; MAX_BODY + 1]),
             Err(Error::Decode(crate::DecodeError::InvalidValue {
                 field: "service body length",
                 reason: "outside permitted bounds"
@@ -666,33 +641,25 @@ mod tests {
         zero_issued.issued = 0;
         assert!(matches!(
             Record::signed(&issuer, zero_issued, vec![1]),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "issued"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "issued" }))
         ));
         let mut zero_not_before = claims(Kind::ServiceDefinition);
         zero_not_before.not_before = 0;
         assert!(matches!(
             Record::signed(&issuer, zero_not_before, vec![1]),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "not before"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "not before" }))
         ));
         let mut zero_sequence = claims(Kind::ServiceDefinition);
         zero_sequence.sequence = 0;
         assert!(matches!(
             Record::signed(&issuer, zero_sequence, vec![1]),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "sequence"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "sequence" }))
         ));
         let mut zero_network = claims(Kind::ServiceDefinition);
         zero_network.network = [0; 6];
         assert!(matches!(
             Record::signed(&issuer, zero_network, vec![1]),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "network"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "network" }))
         ));
 
         // Per-kind TTL caps, on the exact boundary and one second past it.
@@ -705,10 +672,7 @@ mod tests {
         ] {
             let mut claims = claims(kind);
             claims.expires = ISSUED + cap;
-            assert!(
-                Record::signed(&issuer, claims.clone(), vec![1]).is_ok(),
-                "{kind:?}"
-            );
+            assert!(Record::signed(&issuer, claims.clone(), vec![1]).is_ok(), "{kind:?}");
             claims.expires = ISSUED + cap + 1;
             assert!(
                 matches!(
@@ -797,8 +761,7 @@ mod tests {
     #[test]
     fn cross_kind_signature_swap_does_not_verify() {
         let issuer = issuer();
-        let definition =
-            Record::signed(&issuer, claims(Kind::ServiceDefinition), vec![3; 8]).unwrap();
+        let definition = Record::signed(&issuer, claims(Kind::ServiceDefinition), vec![3; 8]).unwrap();
         let instance = Record::signed(&issuer, claims(Kind::ServiceInstance), vec![3; 8]).unwrap();
         let mut swapped = definition.clone();
         swapped.signature = instance.signature;

@@ -81,12 +81,7 @@ fn addr_matches(rule: PacketAddrMatch, node: NodeId, ip: IpAddr) -> bool {
 
 /// First matching priority wins, with deny overriding allow at equal priority.
 /// Invalid rules, malformed packets and IP fragments return `Deny`.
-pub fn evaluate_packet_rules(
-    rules: &[PacketFilterRule],
-    src_node: NodeId,
-    dst_node: NodeId,
-    packet: &[u8],
-) -> Access {
+pub fn evaluate_packet_rules(rules: &[PacketFilterRule], src_node: NodeId, dst_node: NodeId, packet: &[u8]) -> Access {
     if rules.iter().any(|rule| !rule.is_valid()) {
         return Access::Deny;
     }
@@ -136,8 +131,7 @@ impl Packet {
     }
 
     fn matches(&self, rule: &PacketFilterRule) -> bool {
-        let port_matches =
-            |start, end, port| (start == 0 && end == 0) || (start..=end).contains(&port);
+        let port_matches = |start, end, port| (start == 0 && end == 0) || (start..=end).contains(&port);
         let ports_match = match self.ports {
             Some((src, dst)) => {
                 port_matches(rule.src_port_start, rule.src_port_end, src)

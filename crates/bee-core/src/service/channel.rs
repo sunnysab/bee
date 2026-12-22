@@ -155,8 +155,7 @@ impl VerifiedGuestContext {
         {
             return Err(Error::Guest(crate::GuestError::AddressContext));
         }
-        let proof =
-            ipam::guest_proof(self.binding.network, self.binding.grant, self.binding.index)?;
+        let proof = ipam::guest_proof(self.binding.network, self.binding.grant, self.binding.index)?;
         let pair = addresses.guest_addresses(
             proof,
             node_id(&self.binding.guest_public),
@@ -209,11 +208,7 @@ impl VerifiedGuestContext {
             return Err(Error::Guest(crate::GuestError::ChannelBindingMismatch));
         }
         // Actual authorization expiry is independent of the short snapshot freshness window.
-        if now_ms < self.minted
-            || now_ms >= self.deadline
-            || wall < self.wall
-            || wall >= self.expires
-        {
+        if now_ms < self.minted || now_ms >= self.deadline || wall < self.wall || wall >= self.expires {
             return Err(Error::Guest(crate::GuestError::ContextExpired));
         }
         if let Some(management) = &self.management {
@@ -244,16 +239,8 @@ pub struct GuestVerifier<'a> {
     policy: &'a mut PolicyState,
 }
 impl<'a> GuestVerifier<'a> {
-    pub fn new(
-        state: &'a mut GuestState,
-        members: &'a Members,
-        policy: &'a mut PolicyState,
-    ) -> Self {
-        Self {
-            state,
-            members,
-            policy,
-        }
+    pub fn new(state: &'a mut GuestState, members: &'a Members, policy: &'a mut PolicyState) -> Self {
+        Self { state, members, policy }
     }
     pub fn authorize(
         &mut self,
@@ -300,16 +287,10 @@ impl<'a> GuestVerifier<'a> {
             self.bound_record(policy_record, wall, now_ms, &mut deadline, &mut expires)?;
         }
         let consent = if cap.direction == 3 {
-            let local =
-                local_service.ok_or(Error::Guest(crate::GuestError::LocalServiceRequired))?;
-            let consent = self.state.consent(
-                (grant, index),
-                local,
-                self.members,
-                self.policy,
-                wall,
-                now_ms,
-            )?;
+            let local = local_service.ok_or(Error::Guest(crate::GuestError::LocalServiceRequired))?;
+            let consent = self
+                .state
+                .consent((grant, index), local, self.members, self.policy, wall, now_ms)?;
             let (r, consent_deadline) = self.state.channel_consent_record(&consent)?;
             r.check_time(wall)?;
             deadline = deadline.min(consent_deadline);
@@ -318,18 +299,15 @@ impl<'a> GuestVerifier<'a> {
         } else {
             None
         };
-        deadline =
-            deadline.min(now_ms.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)));
+        deadline = deadline.min(now_ms.saturating_add(expires.saturating_sub(wall).saturating_mul(1000)));
         let count = descriptor.capabilities.len() as u64;
         let connections = share(u64::from(descriptor.connection_limit), count, index) as u16;
         let rate = share(u64::from(descriptor.rate), count, index) as u32;
         let bytes = share(descriptor.byte_budget, count, index);
         if connections == 0 || rate == 0 || bytes == 0 {
-            return Err(Error::Guest(crate::GuestError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "capability share",
-                },
-            )));
+            return Err(Error::Guest(crate::GuestError::Decode(crate::DecodeError::ZeroField {
+                field: "capability share",
+            })));
         }
         let context = VerifiedGuestContext {
             binding: Binding {
@@ -358,14 +336,7 @@ impl<'a> GuestVerifier<'a> {
         context.check(context.binding, wall, now_ms)?;
         Ok(context)
     }
-    fn bound_record(
-        &self,
-        r: &Record,
-        wall: u64,
-        now: u64,
-        deadline: &mut u64,
-        expires: &mut u64,
-    ) -> Result<()> {
+    fn bound_record(&self, r: &Record, wall: u64, now: u64, deadline: &mut u64, expires: &mut u64) -> Result<()> {
         r.check_time(wall)?;
         let id = node_id(&r.origin);
         let issuer = self.members.get(&id, wall, now)?;
@@ -472,34 +443,18 @@ impl GuestHandshake {
         ctx.check(self.binding, wall, now_ms)?;
         self.inner.write()
     }
-    pub fn read(
-        &mut self,
-        message: &[u8],
-        ctx: &VerifiedGuestContext,
-        wall: u64,
-        now_ms: u64,
-    ) -> Result<()> {
+    pub fn read(&mut self, message: &[u8], ctx: &VerifiedGuestContext, wall: u64, now_ms: u64) -> Result<()> {
         ctx.check(self.binding, wall, now_ms)?;
         self.inner.read(message, &self.trust, wall)
     }
-    pub fn finish(
-        self,
-        ctx: &VerifiedGuestContext,
-        wall: u64,
-        now_ms: u64,
-    ) -> Result<GuestSession> {
+    pub fn finish(self, ctx: &VerifiedGuestContext, wall: u64, now_ms: u64) -> Result<GuestSession> {
         ctx.check(self.binding, wall, now_ms)?;
         Ok(GuestSession {
             inner: self.inner.finish(now_ms / 1000)?,
             binding: self.binding,
         })
     }
-    pub fn finish_neighbor(
-        self,
-        ctx: &VerifiedGuestContext,
-        wall: u64,
-        now_ms: u64,
-    ) -> Result<GuestNeighborSession> {
+    pub fn finish_neighbor(self, ctx: &VerifiedGuestContext, wall: u64, now_ms: u64) -> Result<GuestNeighborSession> {
         ctx.check(self.binding, wall, now_ms)?;
         Ok(GuestNeighborSession {
             peer: self.peer,
@@ -542,13 +497,7 @@ impl GuestSession {
         }
         self.inner.encrypt(packet, label, 1, now_ms / 1000)
     }
-    pub fn decrypt(
-        &mut self,
-        frame: &[u8],
-        ctx: &VerifiedGuestContext,
-        wall: u64,
-        now_ms: u64,
-    ) -> Result<Vec<u8>> {
+    pub fn decrypt(&mut self, frame: &[u8], ctx: &VerifiedGuestContext, wall: u64, now_ms: u64) -> Result<Vec<u8>> {
         ctx.check(self.binding, wall, now_ms)?;
         check_frame(frame)?;
         self.inner.decrypt(frame)
@@ -587,15 +536,8 @@ impl GuestNeighborSession {
         let binding = labels.get(label)?;
         if binding.scope != crate::SessionScope::Member(self.binding.network)
             || binding.ingress != self.peer
-            || binding.action
-                != (crate::label::Action::Deliver {
-                    peer: self.peer,
-                    epoch,
-                })
-            || binding.mode
-                != (bee_wire::control::IngressMode::HopAuth {
-                    epoch: self.epoch(),
-                })
+            || binding.action != (crate::label::Action::Deliver { peer: self.peer, epoch })
+            || binding.mode != (bee_wire::control::IngressMode::HopAuth { epoch: self.epoch() })
         {
             return Err(Error::Guest(crate::GuestError::LabelBinding));
         }
@@ -643,17 +585,9 @@ pub struct GuestIngress {
 }
 impl GuestIngress {
     /// Returns the DATA length without HopTag, retaining the original replay window.
-    pub fn verify(
-        &mut self,
-        wire: &[u8],
-        ctx: &VerifiedGuestContext,
-        wall: u64,
-        now_ms: u64,
-    ) -> Result<usize> {
+    pub fn verify(&mut self, wire: &[u8], ctx: &VerifiedGuestContext, wall: u64, now_ms: u64) -> Result<usize> {
         ctx.check(self.binding, wall, now_ms)?;
-        if !(bee_wire::MIN_LEN + bee_wire::HOP_TAG_LEN..=bee_wire::DATA_FRAME_MAX)
-            .contains(&wire.len())
-        {
+        if !(bee_wire::MIN_LEN + bee_wire::HOP_TAG_LEN..=bee_wire::DATA_FRAME_MAX).contains(&wire.len()) {
             return Err(Error::Guest(crate::GuestError::Decode(
                 crate::DecodeError::OutOfRange {
                     field: "frame length",
@@ -688,13 +622,7 @@ mod tests {
         grant: [u8; 32],
         head: Record,
     }
-    fn signed(
-        owner: &Identity,
-        network: NetworkId,
-        kind: Kind,
-        sequence: u64,
-        body: Vec<u8>,
-    ) -> Record {
+    fn signed(owner: &Identity, network: NetworkId, kind: Kind, sequence: u64, body: Vec<u8>) -> Record {
         Record::signed(
             owner,
             RecordClaims {
@@ -827,12 +755,9 @@ mod tests {
             };
             let mut i = make(&self.guest, ctx, true, path, WALL, 0).unwrap();
             let mut r = make(&self.owner, ctx, false, path, WALL, 0).unwrap();
-            r.read(&i.write(ctx, WALL, 0).unwrap(), ctx, WALL, 0)
-                .unwrap();
-            i.read(&r.write(ctx, WALL, 0).unwrap(), ctx, WALL, 0)
-                .unwrap();
-            r.read(&i.write(ctx, WALL, 0).unwrap(), ctx, WALL, 0)
-                .unwrap();
+            r.read(&i.write(ctx, WALL, 0).unwrap(), ctx, WALL, 0).unwrap();
+            i.read(&r.write(ctx, WALL, 0).unwrap(), ctx, WALL, 0).unwrap();
+            r.read(&i.write(ctx, WALL, 0).unwrap(), ctx, WALL, 0).unwrap();
             (i, r)
         }
     }
@@ -909,10 +834,7 @@ mod tests {
         let mut max_wire = max_frame.clone();
         max_wire.extend(ni.tag([3; 16], 1, &max_frame, &ctx, WALL, 0).unwrap());
         assert_eq!(max_wire.len(), bee_wire::DATA_FRAME_MAX);
-        assert_eq!(
-            ingress.verify(&max_wire, &ctx, WALL, 0).unwrap(),
-            max_frame.len()
-        );
+        assert_eq!(ingress.verify(&max_wire, &ctx, WALL, 0).unwrap(), max_frame.len());
         let mut over = max_wire.clone();
         over.push(0);
         assert!(ingress.verify(&over, &ctx, WALL, 0).is_err());
@@ -951,10 +873,7 @@ mod tests {
         let mut r = GuestHandshake::new(&lab.owner, &ctx, false, [7; 16], WALL, 0).unwrap();
         let first = i.write(&ctx, WALL, 0).unwrap();
         if r.read(&first, &ctx, WALL, 0).is_ok() {
-            assert!(
-                i.read(&r.write(&ctx, WALL, 0).unwrap(), &ctx, WALL, 0)
-                    .is_err()
-            );
+            assert!(i.read(&r.write(&ctx, WALL, 0).unwrap(), &ctx, WALL, 0).is_err());
         }
         assert!(i.write(&ctx, WALL, 500).is_err());
     }
@@ -1009,13 +928,7 @@ mod tests {
         };
         lab.policy
             .accept(
-                signed(
-                    &lab.owner,
-                    NET,
-                    Kind::Policy,
-                    4,
-                    event.encode_body().unwrap(),
-                ),
+                signed(&lab.owner, NET, Kind::Policy, 4, event.encode_body().unwrap()),
                 &lab.members,
                 WALL,
                 0,
@@ -1027,9 +940,7 @@ mod tests {
     fn deterministic_shares_never_raise_zero_or_exceed_total() {
         for count in 1..=4 {
             for total in 0..20 {
-                let parts: Vec<_> = (0..count)
-                    .map(|i| share(total, count, i as usize))
-                    .collect();
+                let parts: Vec<_> = (0..count).map(|i| share(total, count, i as usize)).collect();
                 assert_eq!(parts.iter().sum::<u64>(), total);
                 assert!(parts.windows(2).all(|p| p[0] >= p[1] && p[0] - p[1] <= 1));
             }

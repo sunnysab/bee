@@ -4,9 +4,7 @@
 //! 这里不复刻旧诊断短码。
 use crate::{
     DecodeError,
-    multicast::{
-        authorization::MulticastAuthError, lease::LeaseError, membership::MembershipError,
-    },
+    multicast::{authorization::MulticastAuthError, lease::LeaseError, membership::MembershipError},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

@@ -57,12 +57,7 @@ pub(crate) fn refill(bytes: &mut u128, control: &mut u128, limits: Limits, elaps
 
 /// Spend one datagram attempt atomically: both buckets must hold the charge before either is
 /// debited, so a refused attempt never leaves a partial charge behind.
-pub(crate) fn spend_datagram(
-    bytes: &mut u128,
-    control: &mut u128,
-    amount: usize,
-    error: TransportError,
-) -> Result<()> {
+pub(crate) fn spend_datagram(bytes: &mut u128, control: &mut u128, amount: usize, error: TransportError) -> Result<()> {
     let cost = (amount as u128).saturating_mul(UNIT);
     if cost > *bytes || UNIT > *control {
         return Err(error.into());
@@ -149,23 +144,13 @@ pub trait TransportPolicy: Send + Sync {
     fn check_outbound_source(&self, protocol: Protocol, local: SocketAddr) -> Result<u32>;
 
     /// Inbound source authority for one accepted datagram on a bound listener.
-    fn check_accept(
-        &self,
-        protocol: Protocol,
-        local: SocketAddr,
-        remote: SocketAddr,
-    ) -> Result<u32>;
+    fn check_accept(&self, protocol: Protocol, local: SocketAddr, remote: SocketAddr) -> Result<u32>;
 
     /// Discovery authority for a peer whose identity is not known yet.
     fn check_discovery_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()>;
 
     /// Discovery authority for an already allowlisted identity.
-    fn check_discovery_peer(
-        &self,
-        protocol: Protocol,
-        peer: NodeId,
-        remote: SocketAddr,
-    ) -> Result<()>;
+    fn check_discovery_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()>;
 
     /// Public DHT rendezvous target.
     fn check_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()>;
@@ -272,11 +257,7 @@ impl DirectPolicy {
 
     /// Refill to `now`. A monotonic clock that stepped backwards rebases the baseline instead
     /// of closing the policy, so a VM suspend/resume cannot retire a live node.
-    fn advance<'a>(
-        &self,
-        mut state: MutexGuard<'a, DirectState>,
-        now: Instant,
-    ) -> Result<MutexGuard<'a, DirectState>> {
+    fn advance<'a>(&self, mut state: MutexGuard<'a, DirectState>, now: Instant) -> Result<MutexGuard<'a, DirectState>> {
         self.check_alive()?;
         if now >= state.last_tick {
             let elapsed = now.saturating_duration_since(state.last_tick).as_nanos();
@@ -288,10 +269,7 @@ impl DirectPolicy {
     }
 
     fn require_identity(peer: NodeId) -> Result<()> {
-        require(
-            peer != [0; 32],
-            Error::Rpc(crate::RpcFailure::PermissionDenied),
-        )
+        require(peer != [0; 32], Error::Rpc(crate::RpcFailure::PermissionDenied))
     }
 
     fn require_endpoint(remote: SocketAddr) -> Result<()> {
@@ -304,11 +282,7 @@ impl DirectPolicy {
     /// Charge one bucket against `now`; test seams share the production arithmetic.
     fn charge(&self, amount: usize, control: bool, now: Instant) -> Result<()> {
         let mut state = self.advance(self.lock()?, now)?;
-        let balance = if control {
-            &mut state.control
-        } else {
-            &mut state.bytes
-        };
+        let balance = if control { &mut state.control } else { &mut state.bytes };
         spend(balance, amount, TransportError::PolicyRateLimited)
     }
 
@@ -407,12 +381,7 @@ impl TransportPolicy for DirectPolicy {
     /// bound listener, so a wildcard there only reports that the listener was bound to every
     /// interface, a choice [`TransportPolicy::check_bind`] already governs. The remote tuple
     /// still has to be a unicast target, so a group, broadcast or port-0 source is refused.
-    fn check_accept(
-        &self,
-        _protocol: Protocol,
-        local: SocketAddr,
-        remote: SocketAddr,
-    ) -> Result<u32> {
+    fn check_accept(&self, _protocol: Protocol, local: SocketAddr, remote: SocketAddr) -> Result<u32> {
         self.check_alive()?;
         require(
             local.port() != 0 && !local.ip().is_multicast() && is_unicast_target(remote),
@@ -425,12 +394,7 @@ impl TransportPolicy for DirectPolicy {
         self.check_endpoint(protocol, remote)
     }
 
-    fn check_discovery_peer(
-        &self,
-        protocol: Protocol,
-        peer: NodeId,
-        remote: SocketAddr,
-    ) -> Result<()> {
+    fn check_discovery_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
         self.check_peer(protocol, peer, remote)
     }
 
@@ -589,10 +553,7 @@ mod tests {
             );
             // A wildcard, group or broadcast address is never a local listener either, whatever
             // the port; only a concrete address may ask the OS for an ephemeral one.
-            assert!(
-                policy.check_bind(Protocol::Udp, address).is_err(),
-                "{address}"
-            );
+            assert!(policy.check_bind(Protocol::Udp, address).is_err(), "{address}");
             assert!(policy.interface_index(address.ip()).is_err(), "{address}");
         }
         // Port 0 is never a remote target, but it is a valid local listener request.
@@ -606,45 +567,24 @@ mod tests {
             SocketAddr::from((Ipv4Addr::new(192, 168, 1, 1), 0)),
             SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
         ] {
+            assert_eq!(policy.check_bind(Protocol::Udp, address).unwrap(), 0, "{address}");
             assert_eq!(
-                policy.check_bind(Protocol::Udp, address).unwrap(),
-                0,
-                "{address}"
-            );
-            assert_eq!(
-                policy
-                    .check_outbound_source(Protocol::Udp, address)
-                    .unwrap(),
+                policy.check_outbound_source(Protocol::Udp, address).unwrap(),
                 0,
                 "{address}"
             );
         }
-        assert!(
-            policy
-                .interface_index(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-                .is_err()
-        );
-        assert!(
-            policy
-                .interface_index(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)))
-                .is_err()
-        );
+        assert!(policy.interface_index(IpAddr::V4(Ipv4Addr::UNSPECIFIED)).is_err());
+        assert!(policy.interface_index(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))).is_err());
         // Zero identity is not a declared peer anywhere.
         assert!(matches!(
             policy.check_peer(Protocol::Udp, [0; 32], "8.8.8.8:4000".parse().unwrap()),
             Err(Error::Rpc(crate::RpcFailure::PermissionDenied))
         ));
         // Public DHT targets keep the conservative special-use block list.
-        assert!(
-            policy
-                .check_dht_endpoint("8.8.8.8:6881".parse().unwrap())
-                .is_ok()
-        );
+        assert!(policy.check_dht_endpoint("8.8.8.8:6881".parse().unwrap()).is_ok());
         for denied in ["100.64.1.3:6881", "10.0.0.1:6881", "8.8.8.8:0"] {
-            assert!(
-                policy.check_dht_endpoint(denied.parse().unwrap()).is_err(),
-                "{denied}"
-            );
+            assert!(policy.check_dht_endpoint(denied.parse().unwrap()).is_err(), "{denied}");
         }
     }
 
@@ -658,9 +598,7 @@ mod tests {
             let policy = &policy;
             scope.spawn(move || {
                 policy.check_peer(Protocol::Udp, [7; 32], endpoint).unwrap();
-                policy
-                    .check_accept(Protocol::Udp, endpoint, endpoint)
-                    .unwrap();
+                policy.check_accept(Protocol::Udp, endpoint, endpoint).unwrap();
                 policy.check_endpoint(Protocol::Udp, endpoint).unwrap();
                 tx.send(()).unwrap();
             });
@@ -734,13 +672,7 @@ mod tests {
         // A partial send refunds exactly the unsent remainder and nothing more.
         let policy = self::policy();
         let mut send = || Ok(3);
-        assert_eq!(
-            policy
-                .with_write_budget_at(4, tick, &mut send)
-                .unwrap()
-                .unwrap(),
-            3
-        );
+        assert_eq!(policy.with_write_budget_at(4, tick, &mut send).unwrap().unwrap(), 3);
         // Seven of the ten remaining bytes stay available: the reservation refunded only the
         // byte the syscall did not send.
         policy.charge(7, false, tick).unwrap();

@@ -17,11 +17,7 @@ impl Charge {
     }
 }
 
-pub(super) fn charge(
-    input: &MulticastInput,
-    plan: &MulticastPlan,
-    local: NodeId,
-) -> Option<Charge> {
+pub(super) fn charge(input: &MulticastInput, plan: &MulticastPlan, local: NodeId) -> Option<Charge> {
     let mut egress = 0u64;
     for tree in &plan.trees {
         let count = tree.branches.get(&local).map_or(0, Vec::len);
@@ -35,10 +31,6 @@ pub(super) fn charge(
     }
     Some(Charge {
         egress,
-        relay: if local == input.flow.publisher {
-            0
-        } else {
-            egress
-        },
+        relay: if local == input.flow.publisher { 0 } else { egress },
     })
 }

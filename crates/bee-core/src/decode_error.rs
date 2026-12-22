@@ -12,10 +12,7 @@ pub enum DecodeError {
         actual: usize,
     },
     #[error("invalid {field}: {reason}")]
-    InvalidValue {
-        field: &'static str,
-        reason: &'static str,
-    },
+    InvalidValue { field: &'static str, reason: &'static str },
     #[error("{field} must not be zero")]
     ZeroField { field: &'static str },
     #[error("{field} is out of range: {actual}")]

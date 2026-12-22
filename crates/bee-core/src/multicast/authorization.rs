@@ -60,12 +60,7 @@ impl GrantSource for State {
 ///
 /// `source = None` 表示组级角色授权；`Some(source)` 表示单个来源的细粒度授权/拒绝。
 /// 资源按角色、虚拟域、地址族、组和可选来源区分，避免把某个角色或组的许可当作其他角色或组。
-pub fn grant_resource(
-    role: MulticastRole,
-    domain: u32,
-    group: IpAddr,
-    source: Option<IpAddr>,
-) -> ResourceId {
+pub fn grant_resource(role: MulticastRole, domain: u32, group: IpAddr, source: Option<IpAddr>) -> ResourceId {
     let mut hash = blake3::Hasher::new();
     hash.update(b"bee-multicast-grant-v1\0");
     hash.update(&[role.tag()]);
@@ -233,18 +228,12 @@ fn source_valid_for_group(group: IpAddr, source: IpAddr) -> bool {
         return false;
     }
     match source {
-        IpAddr::V4(source) => {
-            !source.is_unspecified() && !source.is_multicast() && !source.is_broadcast()
-        }
+        IpAddr::V4(source) => !source.is_unspecified() && !source.is_multicast() && !source.is_broadcast(),
         IpAddr::V6(source) => !source.is_unspecified() && !source.is_multicast(),
     }
 }
 
-fn common_checks(
-    facts: &MemberFacts,
-    group: IpAddr,
-    scope: MulticastPathScope,
-) -> Result<(), MulticastAuthError> {
+fn common_checks(facts: &MemberFacts, group: IpAddr, scope: MulticastPathScope) -> Result<(), MulticastAuthError> {
     if !scope.allowed_by_default() {
         return Err(MulticastAuthError::PathScopeDenied);
     }
@@ -295,11 +284,7 @@ fn grant_group_allowed<G: GrantSource>(
     if !grants.available() {
         return Err(MulticastAuthError::GovernanceUnavailable);
     }
-    Ok(grants.access(
-        &facts.node,
-        &grant_resource(role, domain, group, None),
-        wall,
-    ) == Access::Allow)
+    Ok(grants.access(&facts.node, &grant_resource(role, domain, group, None), wall) == Access::Allow)
 }
 
 /// 统一的逐来源 Subscribe 判定，供有效订阅计算与逐包来源复查共用。
@@ -431,9 +416,7 @@ pub fn subscribe_source_allowed<G: GrantSource>(
     if !source_valid_for_group(group, source) {
         return Err(MulticastAuthError::InvalidSource);
     }
-    if is_ssm_group(group)
-        && !matches!(application, FilterState::Include(sources) if !sources.is_empty())
-    {
+    if is_ssm_group(group) && !matches!(application, FilterState::Include(sources) if !sources.is_empty()) {
         return Err(MulticastAuthError::SsmRequiresSource);
     }
     if !context.local.allows(MulticastRole::Subscribe, group) {

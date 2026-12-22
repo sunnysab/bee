@@ -96,12 +96,10 @@ impl State {
     }
 
     pub fn dns_alias_records(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
-        self.dns.alias_versions.keys().map(|name| {
-            (
-                name.as_str(),
-                self.dns.aliases.get(name).map(String::as_str),
-            )
-        })
+        self.dns
+            .alias_versions
+            .keys()
+            .map(|name| (name.as_str(), self.dns.aliases.get(name).map(String::as_str)))
     }
 
     pub(super) fn check_dns(&self, op: &Op, at: u64) -> Result<()> {
@@ -110,9 +108,7 @@ impl State {
         }
         if let Action::SetDnsAlias { name, target } = &op.action {
             if let Some(target) = target {
-                if !self.dns.alias_versions.contains_key(name)
-                    && self.dns.alias_versions.len() >= MAX_DNS_ALIASES
-                {
+                if !self.dns.alias_versions.contains_key(name) && self.dns.alias_versions.len() >= MAX_DNS_ALIASES {
                     return Err(GovernanceError::DnsAliasLimit.into());
                 }
                 if self

@@ -211,19 +211,13 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId, root: [u8; 32], epoch: u64) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "network",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "network" }));
         }
         if root == [0; 32] {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "root",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "root" }));
         }
         if epoch == 0 {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "epoch",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "epoch" }));
         }
         Ok(Self {
             network,
@@ -362,26 +356,14 @@ impl State {
     pub fn permits(&self, principal: PrincipalId, permission: u16, scope: Scope, at: u64) -> bool {
         self.can_request(principal, permission)
             && (principal == principal_id(&self.root)
-                || self
-                    .matching_grants(principal, permission, scope, at)
-                    .next()
-                    .is_some())
+                || self.matching_grants(principal, permission, scope, at).next().is_some())
     }
 
     fn can_request(&self, principal: PrincipalId, permission: u16) -> bool {
-        !self.unavailable
-            && !self.isolated.contains(&principal)
-            && permission != 0
-            && permission & !PERMISSIONS == 0
+        !self.unavailable && !self.isolated.contains(&principal) && permission != 0 && permission & !PERMISSIONS == 0
     }
 
-    pub fn permission_expiry(
-        &self,
-        principal: PrincipalId,
-        permission: u16,
-        scope: Scope,
-        at: u64,
-    ) -> Option<u64> {
+    pub fn permission_expiry(&self, principal: PrincipalId, permission: u16, scope: Scope, at: u64) -> Option<u64> {
         if !self.can_request(principal, permission) {
             return None;
         }
@@ -393,13 +375,7 @@ impl State {
             .max()
     }
 
-    pub fn capability_for(
-        &self,
-        principal: PrincipalId,
-        permission: u16,
-        scope: Scope,
-        at: u64,
-    ) -> Option<OpId> {
+    pub fn capability_for(&self, principal: PrincipalId, permission: u16, scope: Scope, at: u64) -> Option<OpId> {
         if self.unavailable || self.isolated.contains(&principal) {
             return None;
         }
@@ -426,9 +402,7 @@ impl State {
 
     /// Committed policies, including those for nodes that are not currently members.
     /// Use [`Self::connectivity_policy`] for authorization.
-    pub fn configured_connectivity_policies(
-        &self,
-    ) -> impl Iterator<Item = ConnectivityPolicyView> + '_ {
+    pub fn configured_connectivity_policies(&self) -> impl Iterator<Item = ConnectivityPolicyView> + '_ {
         self.connectivity
             .values()
             .filter(|_| !self.unavailable)
@@ -487,12 +461,9 @@ impl State {
         }
         for (index, commit) in history.iter().enumerate() {
             if commit.seq != index as u64 + 1 {
-                return Err(Error::ManagementState(
-                    crate::ManagementStateError::HistoryOrder,
-                ));
+                return Err(Error::ManagementState(crate::ManagementStateError::HistoryOrder));
             }
-            if commit.seq <= self.head.0 && self.commit_ids.get(&commit.seq) != Some(&commit.id()?)
-            {
+            if commit.seq <= self.head.0 && self.commit_ids.get(&commit.seq) != Some(&commit.id()?) {
                 return Err(Error::Governance(GovernanceError::SnapshotConflict));
             }
         }
@@ -551,8 +522,7 @@ impl State {
     /// Why this state latched, if it has. `None` on a healthy state or one restored from an
     /// image whose reason must be derived from its persisted diagnostics.
     pub fn termination(&self) -> Option<Termination> {
-        self.termination
-            .or_else(|| self.unavailable.then(|| self.classify()))
+        self.termination.or_else(|| self.unavailable.then(|| self.classify()))
     }
     /// Byte-budget usage from the same counters [`State::exhausted`] decides on.
     pub fn usage(&self) -> Usage {
@@ -588,9 +558,7 @@ impl State {
             return Err(Error::Governance(GovernanceError::Unavailable));
         }
         if root.public() != self.root {
-            return Err(Error::ManagementState(
-                crate::ManagementStateError::NotRootWriter,
-            ));
+            return Err(Error::ManagementState(crate::ManagementStateError::NotRootWriter));
         }
         self.validate_proposal(&op, at)?;
         Commit::signed(root, op, self.head.0 + 1, self.head.1, at)
@@ -611,26 +579,16 @@ impl State {
             {
                 true
             }
-            Action::RemoveAclRule(remove)
-                if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network =>
-            {
-                !self.ops.contains_key(&remove.expected)
-                    && op.claims.parents.contains(&remove.expected)
+            Action::RemoveAclRule(remove) if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network => {
+                !self.ops.contains_key(&remove.expected) && op.claims.parents.contains(&remove.expected)
             }
-            Action::RemovePacketAclRule(remove)
-                if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network =>
-            {
-                !self.ops.contains_key(&remove.expected)
-                    && op.claims.parents.contains(&remove.expected)
+            Action::RemovePacketAclRule(remove) if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network => {
+                !self.ops.contains_key(&remove.expected) && op.claims.parents.contains(&remove.expected)
             }
-            Action::PutFirewallRule(put)
-                if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network =>
-            {
+            Action::PutFirewallRule(put) if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network => {
                 self.missing_firewall_parent(op, put.expected_op)
             }
-            Action::RemoveFirewallRule(remove)
-                if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network =>
-            {
+            Action::RemoveFirewallRule(remove) if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network => {
                 self.missing_firewall_parent(op, remove.expected_op)
             }
             _ => false,
@@ -735,20 +693,12 @@ impl State {
             return Err(error.into());
         }
         let bytes = 2 + super::codec::commit_len(&commit.op, action);
-        Ok(self.apply(
-            commit,
-            id,
-            commit_id,
-            bytes,
-            checkpoint::FACT_FIXED + action,
-        ))
+        Ok(self.apply(commit, id, commit_id, bytes, checkpoint::FACT_FIXED + action))
     }
 
     /// A grant that is currently valid, including every ancestor in its proof chain.
     /// Committed grants and any direct revocation. Effective permissions still use `permits`.
-    pub fn configured_capabilities(
-        &self,
-    ) -> impl Iterator<Item = (OpId, &GrantCapability, Option<OpId>)> {
+    pub fn configured_capabilities(&self) -> impl Iterator<Item = (OpId, &GrantCapability, Option<OpId>)> {
         self.capabilities
             .iter()
             .map(|(id, entry)| (*id, &entry.grant, self.revocations.get(id).copied()))
@@ -765,16 +715,12 @@ impl State {
     }
 
     pub fn member(&self, node: &NodeId, at: u64) -> Option<MemberView> {
-        self.configured_member(node)
-            .filter(|member| at < member.expires)
+        self.configured_member(node).filter(|member| at < member.expires)
     }
 
     // 删除记录仍用于拒绝旧快照和身份复用，但不占当前成员名额。
     fn configured_member_count(&self) -> usize {
-        self.members
-            .values()
-            .filter(|entry| entry.removed.is_none())
-            .count()
+        self.members.values().filter(|entry| entry.removed.is_none()).count()
     }
 
     /// Committed, non-removed membership declarations, including expired entries.
@@ -843,11 +789,7 @@ impl State {
                 Effect::Allow => allowed = true,
             }
         }
-        if allowed {
-            Access::Allow
-        } else {
-            Access::Absent
-        }
+        if allowed { Access::Allow } else { Access::Absent }
     }
 
     /// Current version of one rule; a deleted rule never falls back to an older version.
@@ -898,10 +840,7 @@ impl State {
             return None;
         }
         let entry = self.packet_rules.get(id)?;
-        entry
-            .deleted
-            .is_none()
-            .then(|| (entry.rule.clone(), entry.op))
+        entry.deleted.is_none().then(|| (entry.rule.clone(), entry.op))
     }
 
     /// 当前所有已提交的防火墙规则及操作 ID，包括过期规则，不含已删除规则。
@@ -956,10 +895,7 @@ impl State {
     }
 
     pub fn iter_pools(&self) -> impl Iterator<Item = PoolView> + '_ {
-        self.pools
-            .values()
-            .filter(|_| !self.unavailable)
-            .map(PoolEntry::view)
+        self.pools.values().filter(|_| !self.unavailable).map(PoolEntry::view)
     }
 
     /// Reserved claims; two static claims for one address are both kept for IPAM to judge.
@@ -968,13 +904,7 @@ impl State {
     }
 
     /// 已被管理员显式释放的静态预留或自动固定记录；运行期自动固定不得重新创建同一地址。
-    pub fn released_static_reservation(
-        &self,
-        realm: RealmId,
-        pool: PoolId,
-        node: NodeId,
-        address: IpAddr,
-    ) -> bool {
+    pub fn released_static_reservation(&self, realm: RealmId, pool: PoolId, node: NodeId, address: IpAddr) -> bool {
         self.claims.values().any(|entry| {
             entry.released.is_some()
                 && entry.claim.kind.is_static()
@@ -1076,9 +1006,7 @@ impl State {
             let entry = self
                 .capabilities
                 .get(&cursor)
-                .ok_or(Error::ManagementState(
-                    crate::ManagementStateError::UnknownCapability,
-                ))?;
+                .ok_or(Error::ManagementState(crate::ManagementStateError::UnknownCapability))?;
             if entry.author == author {
                 return Ok(true);
             }
@@ -1118,9 +1046,7 @@ impl State {
 
     fn check_origin(&self, op: &Op, at: u64) -> Result<()> {
         if at < self.head_at {
-            return Err(Error::ManagementState(
-                crate::ManagementStateError::TimeRegression,
-            ));
+            return Err(Error::ManagementState(crate::ManagementStateError::TimeRegression));
         }
         if self.isolated.contains(&op.principal()) {
             return Err(Error::Governance(GovernanceError::AuthorIsolated));
@@ -1138,9 +1064,7 @@ impl State {
     }
 
     fn missing_firewall_parent(&self, op: &Op, expected: OpId) -> bool {
-        expected != OpId::NONE
-            && !self.ops.contains_key(&expected)
-            && op.claims.parents.contains(&expected)
+        expected != OpId::NONE && !self.ops.contains_key(&expected) && op.claims.parents.contains(&expected)
     }
 
     fn check_new_member_declaration(&self, action: &Action) -> Result<()> {
@@ -1175,9 +1099,7 @@ impl State {
                     if grant.mask & !parent.grant.mask != 0 {
                         return Err(Error::Governance(GovernanceError::MaskEscalation));
                     }
-                    if grant.not_before < parent.grant.not_before
-                        || grant.expires > parent.grant.expires
-                    {
+                    if grant.not_before < parent.grant.not_before || grant.expires > parent.grant.expires {
                         return Err(Error::Governance(GovernanceError::TermEscalation));
                     }
                     if self.chain_len(&proof) + 1 > MAX_PROOF_DEPTH {
@@ -1189,9 +1111,7 @@ impl State {
                 let target = self
                     .capabilities
                     .get(&revoke.grant)
-                    .ok_or(Error::ManagementState(
-                        crate::ManagementStateError::UnknownCapability,
-                    ))?;
+                    .ok_or(Error::ManagementState(crate::ManagementStateError::UnknownCapability))?;
                 if target.revoked.is_some() {
                     return Err(Error::Governance(GovernanceError::AlreadyRevoked));
                 }
@@ -1212,9 +1132,7 @@ impl State {
                 }
                 if self.node_default.is_none()
                     && (member.group.is_some()
-                        || self
-                            .configured_member(&member.node)
-                            .is_some_and(|m| m.group.is_some()))
+                        || self.configured_member(&member.node).is_some_and(|m| m.group.is_some()))
                 {
                     require(mask, MANAGE_ACL)?;
                 }
@@ -1345,13 +1263,12 @@ impl State {
                 if !covers(scope, Scope::Resource(claim.pool.resource())) {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
-                let pool = self.pools.get(&claim.pool).ok_or(Error::ManagementState(
-                    crate::ManagementStateError::UnknownPool,
-                ))?;
+                let pool = self
+                    .pools
+                    .get(&claim.pool)
+                    .ok_or(Error::ManagementState(crate::ManagementStateError::UnknownPool))?;
                 if claim.realm != pool.pool.realm {
-                    return Err(Error::ManagementState(
-                        crate::ManagementStateError::RealmMismatch,
-                    ));
+                    return Err(Error::ManagementState(crate::ManagementStateError::RealmMismatch));
                 }
                 if !super::codec::contains(pool.pool.address, pool.pool.prefix_len, claim.address) {
                     return Err(Error::Decode(crate::DecodeError::InvalidValue {
@@ -1363,18 +1280,14 @@ impl State {
                     return Err(Error::ManagementState(crate::ManagementStateError::Expired));
                 }
                 if !self.member_active(&claim.node, at) {
-                    return Err(Error::ManagementState(
-                        crate::ManagementStateError::NotAMember,
-                    ));
+                    return Err(Error::ManagementState(crate::ManagementStateError::NotAMember));
                 }
             }
             Action::ReleaseAddress(release) => {
                 let entry = self
                     .claims
                     .get(&release.claim)
-                    .ok_or(Error::ManagementState(
-                        crate::ManagementStateError::UnknownClaim,
-                    ))?;
+                    .ok_or(Error::ManagementState(crate::ManagementStateError::UnknownClaim))?;
                 if entry.released.is_some() {
                     return Err(Error::Governance(GovernanceError::ClaimReleased));
                 }
@@ -1411,12 +1324,7 @@ impl State {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
                 let key = relay.key(self.network);
-                if relay.expected_op
-                    != self
-                        .peering_relays
-                        .get(&key)
-                        .map_or(OpId::NONE, |entry| entry.op)
-                {
+                if relay.expected_op != self.peering_relays.get(&key).map_or(OpId::NONE, |entry| entry.op) {
                     return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
                 }
                 check_rule_parent(op, relay.expected_op)?;
@@ -1434,9 +1342,7 @@ impl State {
                     let old = &entry.approval;
                     let new_version = (approval.generation, approval.version);
                     let old_version = (old.generation, old.version);
-                    if new_version < old_version
-                        || (new_version == old_version && approval.digest != old.digest)
-                    {
+                    if new_version < old_version || (new_version == old_version && approval.digest != old.digest) {
                         return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
                     }
                     if !old.enabled && approval.enabled && new_version <= old_version {
@@ -1451,8 +1357,7 @@ impl State {
                 }
                 super::codec::validate_path_pair(&policy.node, &policy.peer)?;
                 let current = self.path_policies.get(&(policy.node, policy.peer));
-                let expected =
-                    current.map_or(OpId::NONE, |entry| entry.deleted.unwrap_or(entry.op));
+                let expected = current.map_or(OpId::NONE, |entry| entry.deleted.unwrap_or(entry.op));
                 if policy.expected_op != expected {
                     return Err(Error::Governance(GovernanceError::PathVersionConflict));
                 }
@@ -1532,10 +1437,7 @@ impl State {
     fn materialize(&mut self, action: &Action, id: OpId, author: PrincipalId, proof: OpId) {
         match action {
             Action::GrantCapability(grant) => {
-                self.grants_by_subject
-                    .entry(grant.subject)
-                    .or_default()
-                    .insert(id);
+                self.grants_by_subject.entry(grant.subject).or_default().insert(id);
                 self.capabilities.insert(
                     id,
                     Capability {
@@ -1564,9 +1466,7 @@ impl State {
             }
             Action::SetDnsDomain(domain) => self.dns.domain = Some((domain.clone(), id)),
             Action::SetNodeName { node, name } => self.dns.set(NameOwner::Node(*node), name, id),
-            Action::SetServiceName { service, name } => {
-                self.dns.set(NameOwner::Service(*service), name, id)
-            }
+            Action::SetServiceName { service, name } => self.dns.set(NameOwner::Service(*service), name, id),
             Action::SetDnsAlias { name, target } => self.dns.set_alias(name, target, id),
             Action::RemoveMember(member) => {
                 self.dns.nodes.remove(&member.node);
@@ -1729,22 +1629,10 @@ impl State {
         }
     }
 
-    fn apply(
-        &mut self,
-        commit: Commit,
-        id: OpId,
-        commit_id: CommitId,
-        bytes: usize,
-        fact: usize,
-    ) -> Apply {
+    fn apply(&mut self, commit: Commit, id: OpId, commit_id: CommitId, bytes: usize, fact: usize) -> Apply {
         let at = commit.committed_at;
         let author = commit.op.principal();
-        self.materialize(
-            &commit.op.action,
-            id,
-            author,
-            commit.op.claims.capability_proof,
-        );
+        self.materialize(&commit.op.action, id, author, commit.op.claims.capability_proof);
         self.authors
             .entry(author)
             .or_default()

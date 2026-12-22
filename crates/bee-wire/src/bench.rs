@@ -127,9 +127,7 @@ impl BenchMessage {
                 out.extend(budget_bytes.to_be_bytes());
             }
             Self::End {
-                sent_bytes,
-                elapsed_ms,
-                ..
+                sent_bytes, elapsed_ms, ..
             } => {
                 out.extend(sent_bytes.to_be_bytes());
                 out.extend(elapsed_ms.to_be_bytes());
@@ -223,12 +221,8 @@ impl BenchMessage {
                 Self::Summary {
                     run,
                     received_bytes: be32(&body[4..8]),
-                    received_packets: u16::from_be_bytes(
-                        body[8..10].try_into().expect("length checked"),
-                    ),
-                    elapsed_ms: u16::from_be_bytes(
-                        body[10..12].try_into().expect("length checked"),
-                    ),
+                    received_packets: u16::from_be_bytes(body[8..10].try_into().expect("length checked")),
+                    elapsed_ms: u16::from_be_bytes(body[10..12].try_into().expect("length checked")),
                 }
             }
         };
@@ -292,12 +286,7 @@ impl Receive {
     }
 
     /// Account within one admitted run. The caller enforces its monotonic deadline.
-    pub fn with_budget(
-        run: u32,
-        budget_ms: u16,
-        budget_bytes: u32,
-        max_packets: u16,
-    ) -> Result<Self, WireError> {
+    pub fn with_budget(run: u32, budget_ms: u16, budget_bytes: u32, max_packets: u16) -> Result<Self, WireError> {
         if run == 0 || budget_ms == 0 || budget_bytes == 0 || max_packets == 0 {
             return Err(WireError::Invalid);
         }
@@ -323,10 +312,7 @@ impl Receive {
         if self.sequences.contains(&seq) {
             return Ok(false);
         }
-        let bytes = self
-            .bytes
-            .checked_add(data_len as u32)
-            .ok_or(WireError::Invalid)?;
+        let bytes = self.bytes.checked_add(data_len as u32).ok_or(WireError::Invalid)?;
         if self.packets() >= self.max_packets || bytes > self.budget_bytes {
             return Err(WireError::Invalid);
         }
@@ -408,16 +394,10 @@ mod tests {
             data: vec![0; MAX_CHUNK],
         };
         let mut wire = chunk.encode().unwrap();
-        assert_eq!(
-            wire.len() + crate::HEADER_LEN + TAG_LEN + HOP_TAG_LEN,
-            DATA_FRAME_MIN
-        );
+        assert_eq!(wire.len() + crate::HEADER_LEN + TAG_LEN + HOP_TAG_LEN, DATA_FRAME_MIN);
         assert_eq!(BenchMessage::decode(&wire).unwrap(), chunk);
         wire.push(0);
-        assert!(matches!(
-            BenchMessage::decode(&wire),
-            Err(WireError::TooLong)
-        ));
+        assert!(matches!(BenchMessage::decode(&wire), Err(WireError::TooLong)));
         if let BenchMessage::Chunk { data, .. } = &mut chunk {
             data.push(0);
         }

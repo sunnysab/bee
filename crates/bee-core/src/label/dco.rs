@@ -32,23 +32,14 @@ impl Labels {
         self.relay_key(routes, now, true, None)
     }
 
-    pub fn handoff_relay(
-        &mut self,
-        routes: &[RelayRoute<'_>],
-        now: u64,
-    ) -> Result<(KernelKey, Vec<u8>)> {
+    pub fn handoff_relay(&mut self, routes: &[RelayRoute<'_>], now: u64) -> Result<(KernelKey, Vec<u8>)> {
         let mut windows = Vec::with_capacity(routes.len() * WINDOW_RECORD_BYTES);
         let key = self.relay_key(routes, now, false, Some(&mut windows))?;
         Ok((key, windows))
     }
 
     /// 只在内核停止接收并交回完整窗口后恢复用户态认证。
-    pub fn resume_relay(
-        &mut self,
-        routes: Vec<RelayIngress>,
-        windows: &[u8],
-        now: u64,
-    ) -> Result<()> {
+    pub fn resume_relay(&mut self, routes: Vec<RelayIngress>, windows: &[u8], now: u64) -> Result<()> {
         if routes.is_empty() {
             return Err(crate::DecodeError::InvalidValue {
                 field: "DCO relay routes",
@@ -66,10 +57,7 @@ impl Labels {
         }
         let mut restored = Vec::with_capacity(routes.len());
         let mut prior = 0;
-        for (route, record) in routes
-            .into_iter()
-            .zip(windows.as_chunks::<WINDOW_RECORD_BYTES>().0)
-        {
+        for (route, record) in routes.into_iter().zip(windows.as_chunks::<WINDOW_RECORD_BYTES>().0) {
             let binding = self.get(route.label)?;
             if route.label <= prior {
                 return Err(crate::DecodeError::Unordered {
@@ -118,10 +106,7 @@ impl Labels {
             restored.push((route.label, auth));
         }
         for (label, auth) in restored {
-            self.slots[usize::from(label)]
-                .as_mut()
-                .expect("已验证标签")
-                .auth = Some(auth);
+            self.slots[usize::from(label)].as_mut().expect("已验证标签").auth = Some(auth);
         }
         Ok(())
     }
@@ -190,10 +175,7 @@ impl Labels {
             record.extend(binding.scope.bytes());
             record.extend(binding.path);
             record.extend(binding.generation.to_be_bytes());
-            let IngressMode::HopAuth {
-                epoch: receive_epoch,
-            } = binding.mode
-            else {
+            let IngressMode::HopAuth { epoch: receive_epoch } = binding.mode else {
                 return Err(Error::Label(crate::LabelError::HopAuthNotInstalled));
             };
             record.extend(receive_epoch);
@@ -230,10 +212,7 @@ impl Labels {
         debug_assert_eq!(record.len(), size * routes.len());
         let key = KernelKey::install(role, ipv6, &record, lifetime)?;
         for route in routes {
-            self.slots[usize::from(route.label)]
-                .as_mut()
-                .expect("已验证标签")
-                .auth = None;
+            self.slots[usize::from(route.label)].as_mut().expect("已验证标签").auth = None;
         }
         Ok(key)
     }

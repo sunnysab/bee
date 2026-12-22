@@ -26,9 +26,7 @@
 //! resource and expects the host to remint (`Link::needs_reauth`).
 use super::{
     Kind, Record,
-    channel::{
-        GuestHandshake, GuestIngress, GuestNeighborSession, GuestSession, VerifiedGuestContext,
-    },
+    channel::{GuestHandshake, GuestIngress, GuestNeighborSession, GuestSession, VerifiedGuestContext},
     grant::{Capability, Consent, Grant, guest_service_id},
     guest_control,
     leaf::{Endpoint, Guard},
@@ -106,8 +104,7 @@ impl Selection {
                     || consent.grant != self.grant
                     || consent.member != self.cap.member
                     || consent.port != self.cap.port
-                    || guest_service_id(self.network, &grant.guest_id, &consent.local_service)
-                        != self.cap.resource
+                    || guest_service_id(self.network, &grant.guest_id, &consent.local_service) != self.cap.resource
                 {
                     return Err(Error::Guest(crate::GuestError::LinkConsentBinding));
                 }
@@ -286,13 +283,7 @@ impl Link {
         })
     }
 
-    fn check(
-        &mut self,
-        env: &Env<'_>,
-        ctx: &VerifiedGuestContext,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn check(&mut self, env: &Env<'_>, ctx: &VerifiedGuestContext, wall: u64, now: u64) -> Result<()> {
         ctx.leaf_check(wall, now)?;
         if Selection::of(ctx) != self.selection || env.identity.id() != self.local {
             return Err(Error::Guest(crate::GuestError::LinkContextBinding));
@@ -355,8 +346,7 @@ impl Link {
         if self.outgoing.len() >= OUT_MAX {
             return Err(Error::Guest(crate::GuestError::LinkOutgoingLimit));
         }
-        let admission =
-            matches!(payload, Payload::Signal { step: 1, .. }).then_some(&self.admission);
+        let admission = matches!(payload, Payload::Signal { step: 1, .. }).then_some(&self.admission);
         let frame = env.sender.encode_guest(
             env.identity,
             self.selection.network,
@@ -386,9 +376,7 @@ impl Link {
             return Err(Error::Guest(crate::GuestError::LinkHandshakeIdReuse));
         }
         let mut crypto = match mode {
-            SessionMode::NeighborAuth => {
-                GuestHandshake::new_neighbor(env.identity, ctx, true, id, wall, now)?
-            }
+            SessionMode::NeighborAuth => GuestHandshake::new_neighbor(env.identity, ctx, true, id, wall, now)?,
             SessionMode::EndToEnd => GuestHandshake::new(env.identity, ctx, true, id, wall, now)?,
             SessionMode::Peering => {
                 return Err(Error::Rpc(crate::RpcFailure::GuestPeeringForbidden));
@@ -396,9 +384,11 @@ impl Link {
         };
         let noise = crypto.write(ctx, wall, now)?;
         if noise.len() != 32 {
-            return Err(Error::Guest(crate::GuestError::Decode(
-                crate::DecodeError::length("initial noise", 32, 0),
-            )));
+            return Err(Error::Guest(crate::GuestError::Decode(crate::DecodeError::length(
+                "initial noise",
+                32,
+                0,
+            ))));
         }
         match mode {
             SessionMode::NeighborAuth => {
@@ -484,8 +474,7 @@ impl Link {
         wall: u64,
         now_ms: u64,
     ) -> Result<()> {
-        self.control_frame(env, ctx, frame, wall, now_ms)
-            .map(|_| ())
+        self.control_frame(env, ctx, frame, wall, now_ms).map(|_| ())
     }
 
     /// Internal form that also reports whether the frame was accepted or dropped locally.
@@ -517,14 +506,8 @@ impl Link {
                 Endpoint::Guest => self.selection.member_public,
                 Endpoint::Member => self.selection.guest_public,
             };
-            let decoded = guest_control::decode_if(
-                frame,
-                self.selection.network,
-                expected,
-                self.local,
-                wall,
-                before_verify,
-            );
+            let decoded =
+                guest_control::decode_if(frame, self.selection.network, expected, self.local, wall, before_verify);
             let Ok((envelope, admission)) = decoded else {
                 // A frame is not authenticated into any link state before dispatch, so
                 // its decoding refusal only drops the frame.
@@ -612,9 +595,7 @@ impl Link {
                     Err(Error::Guest(crate::GuestError::LinkReadyPhase))
                 }
             }
-            payload if !attached && self.session_ready => {
-                self.path_control(env, ctx, envelope.id, payload, wall, now)
-            }
+            payload if !attached && self.session_ready => self.path_control(env, ctx, envelope.id, payload, wall, now),
             _ => Err(Error::Guest(crate::GuestError::LinkControlPhase)),
         }
     }
@@ -652,12 +633,8 @@ impl Link {
                 return Err(Error::Guest(crate::GuestError::LinkSignalPhase));
             }
             let mut crypto = match mode {
-                SessionMode::NeighborAuth => {
-                    GuestHandshake::new_neighbor(env.identity, ctx, false, id, wall, now)?
-                }
-                SessionMode::EndToEnd => {
-                    GuestHandshake::new(env.identity, ctx, false, id, wall, now)?
-                }
+                SessionMode::NeighborAuth => GuestHandshake::new_neighbor(env.identity, ctx, false, id, wall, now)?,
+                SessionMode::EndToEnd => GuestHandshake::new(env.identity, ctx, false, id, wall, now)?,
                 SessionMode::Peering => {
                     return Err(Error::Rpc(crate::RpcFailure::GuestPeeringForbidden));
                 }
@@ -807,10 +784,7 @@ impl Link {
                     || request.hops != [self.peer, self.local]
                     || request.policy_hint != 0
                     || request.frame_budget != 1472
-                    || self
-                        .send_path
-                        .as_ref()
-                        .is_some_and(|p| p.id == request.path)
+                    || self.send_path.as_ref().is_some_and(|p| p.id == request.path)
                 {
                     return Err(Error::Guest(crate::GuestError::LinkRequestBinding));
                 }
@@ -895,20 +869,10 @@ impl Link {
                 }
                 send.label = label;
                 send.stage = 1;
-                self.emit(
-                    env,
-                    Payload::Commit {
-                        path,
-                        generation: 1,
-                    },
-                    wall,
-                )?;
+                self.emit(env, Payload::Commit { path, generation: 1 }, wall)?;
                 Ok(())
             }
-            Payload::Commit {
-                path,
-                generation: 1,
-            } => {
+            Payload::Commit { path, generation: 1 } => {
                 let receive = self
                     .receive_path
                     .as_mut()
@@ -987,14 +951,9 @@ impl Link {
                 )?;
                 Ok(())
             }
-            Payload::Release {
-                path,
-                generation: 1,
-            }
+            Payload::Release { path, generation: 1 }
             | Payload::Abort {
-                path,
-                generation: 1,
-                ..
+                path, generation: 1, ..
             } => {
                 if !self.send_path.as_ref().is_some_and(|p| p.id == path)
                     && !self.receive_path.as_ref().is_some_and(|p| p.id == path)
@@ -1010,13 +969,7 @@ impl Link {
 
     /// Poll at least every two seconds, with a newly authorized context, even when IP is idle.
     /// Refresh keeps the existing reliable carrier alive without any private DATA format.
-    pub fn tick(
-        &mut self,
-        env: &mut Env<'_>,
-        ctx: &VerifiedGuestContext,
-        wall: u64,
-        now_ms: u64,
-    ) -> Result<()> {
+    pub fn tick(&mut self, env: &mut Env<'_>, ctx: &VerifiedGuestContext, wall: u64, now_ms: u64) -> Result<()> {
         let result = (|| {
             self.check(env, ctx, wall, now_ms)?;
             self.guard.expire(now_ms);
@@ -1051,14 +1004,8 @@ impl Link {
         !self.closed
             && self.neighbor_ready
             && self.session_ready
-            && self
-                .send_path
-                .as_ref()
-                .is_some_and(|p| p.stage == 2 && now < p.until)
-            && self
-                .receive_path
-                .as_ref()
-                .is_some_and(|p| p.active && now < p.until)
+            && self.send_path.as_ref().is_some_and(|p| p.stage == 2 && now < p.until)
+            && self.receive_path.as_ref().is_some_and(|p| p.active && now < p.until)
     }
 
     /// The process-wide Label still carries this engine's exact active Deliver binding.
@@ -1097,13 +1044,7 @@ impl Link {
         result
     }
 
-    pub fn ready(
-        &mut self,
-        env: &mut Env<'_>,
-        ctx: &VerifiedGuestContext,
-        wall: u64,
-        now_ms: u64,
-    ) -> Result<bool> {
+    pub fn ready(&mut self, env: &mut Env<'_>, ctx: &VerifiedGuestContext, wall: u64, now_ms: u64) -> Result<bool> {
         let result = self.check(env, ctx, wall, now_ms).and_then(|()| {
             if !self.established(now_ms) {
                 Ok(false)
@@ -1124,9 +1065,7 @@ impl Link {
         wall: u64,
         now_ms: u64,
     ) -> Result<usize> {
-        let result = self
-            .check(env, ctx, wall, now_ms)
-            .map(|()| self.guard.active());
+        let result = self.check(env, ctx, wall, now_ms).map(|()| self.guard.active());
         self.finish(env, now_ms, result)
     }
 
@@ -1212,9 +1151,7 @@ impl Link {
         }
         let result = (|| {
             let receive = self.receive_path.as_mut().expect("ready receive path");
-            let Some(header) =
-                frame_or_drop(bee_wire::DataHeader::decode(frame).map_err(Error::from))?
-            else {
+            let Some(header) = frame_or_drop(bee_wire::DataHeader::decode(frame).map_err(Error::from))? else {
                 return Ok(false);
             };
             if header.label != receive.label {
@@ -1224,13 +1161,12 @@ impl Link {
             let Some(len) = frame_or_drop(receive.ingress.verify(frame, ctx, wall, now_ms))? else {
                 return Ok(false);
             };
-            let Some(packet) =
-                frame_or_drop(self.session.as_mut().expect("ready session").decrypt(
-                    &frame[..len],
-                    ctx,
-                    wall,
-                    now_ms,
-                ))?
+            let Some(packet) = frame_or_drop(self.session.as_mut().expect("ready session").decrypt(
+                &frame[..len],
+                ctx,
+                wall,
+                now_ms,
+            ))?
             else {
                 return Ok(false);
             };
@@ -1315,9 +1251,7 @@ impl Link {
         wall: u64,
         now_ms: u64,
     ) -> Result<()> {
-        let result = self
-            .check(env, ctx, wall, now_ms)
-            .map(|()| self.received.clear());
+        let result = self.check(env, ctx, wall, now_ms).map(|()| self.received.clear());
         self.finish(env, now_ms, result)
     }
     fn remote_endpoint(&self) -> Endpoint {
@@ -1328,13 +1262,7 @@ impl Link {
     }
 
     /// Always revokes owned labels, even if this last context has expired or changed.
-    pub fn close(
-        &mut self,
-        env: &mut Env<'_>,
-        ctx: &VerifiedGuestContext,
-        wall: u64,
-        now_ms: u64,
-    ) -> Result<()> {
+    pub fn close(&mut self, env: &mut Env<'_>, ctx: &VerifiedGuestContext, wall: u64, now_ms: u64) -> Result<()> {
         let result = ctx.leaf_check(wall, now_ms).and_then(|()| {
             if Selection::of(ctx) != self.selection || env.identity.id() != self.local {
                 Err(Error::Guest(crate::GuestError::LinkContextBinding))
@@ -1384,8 +1312,7 @@ fn stale(error: &Error) -> bool {
 fn context_failure(error: &Error) -> bool {
     matches!(
         error,
-        Error::Rpc(RpcFailure::GuestManagementUnavailable)
-            | Error::Guest(crate::GuestError::ChannelBindingMismatch)
+        Error::Rpc(RpcFailure::GuestManagementUnavailable) | Error::Guest(crate::GuestError::ChannelBindingMismatch)
     )
 }
 
@@ -1409,8 +1336,7 @@ fn channel_lost(error: &Error) -> bool {
         || binding_failure(error)
         || matches!(
             error,
-            Error::Session(crate::SessionError::RekeyRequired)
-                | Error::Invalid("BAD_HOP_CONTEXT" | "KEY_SIZE")
+            Error::Session(crate::SessionError::RekeyRequired) | Error::Invalid("BAD_HOP_CONTEXT" | "KEY_SIZE")
         )
 }
 
@@ -1424,9 +1350,9 @@ fn frame_or_drop<T>(result: Result<T>) -> Result<Option<T>> {
 fn new_id() -> Result<PathId> {
     let id = random::<16>()?;
     if id == [0; 16] {
-        return Err(Error::Guest(crate::GuestError::Decode(
-            crate::DecodeError::ZeroField { field: "random id" },
-        )));
+        return Err(Error::Guest(crate::GuestError::Decode(crate::DecodeError::ZeroField {
+            field: "random id",
+        })));
     }
     Ok(id)
 }
@@ -1550,12 +1476,7 @@ mod tests {
                     policy_head: head.id().unwrap(),
                 }],
             };
-            let grant = record(
-                &member,
-                Kind::GuestGrant,
-                3,
-                grant.encode_body(NET).unwrap(),
-            );
+            let grant = record(&member, Kind::GuestGrant, 3, grant.encode_body(NET).unwrap());
             let admission = Admission {
                 grant: grant.encode().unwrap(),
                 grant_id: grant.id().unwrap(),
@@ -1592,14 +1513,7 @@ mod tests {
         ip[33] = 2;
         ip
     }
-    fn pump(
-        a: &mut Link,
-        ae: &mut Env<'_>,
-        b: &mut Link,
-        be: &mut Env<'_>,
-        ctx: &VerifiedGuestContext,
-        now: u64,
-    ) {
+    fn pump(a: &mut Link, ae: &mut Env<'_>, b: &mut Link, be: &mut Env<'_>, ctx: &VerifiedGuestContext, now: u64) {
         let wall = WALL + now / 1000;
         for _ in 0..16 {
             let ab = a.drain_outgoing(ae, ctx, wall, now).unwrap();
@@ -1635,20 +1549,11 @@ mod tests {
             labels: &mut ml,
         };
         let mut guest = Link::initiate(&mut ge, &ctx, lab.admission.clone(), WALL, 0).unwrap();
-        let initial = guest
-            .drain_outgoing(&mut ge, &ctx, WALL, 0)
-            .unwrap()
-            .remove(0);
-        let (first, _) =
-            guest_control::decode(&initial, NET, lab.guest.public(), lab.member.id(), WALL)
-                .unwrap();
+        let initial = guest.drain_outgoing(&mut ge, &ctx, WALL, 0).unwrap().remove(0);
+        let (first, _) = guest_control::decode(&initial, NET, lab.guest.public(), lab.member.id(), WALL).unwrap();
         guest.apply_retry(&mut ge, &ctx, [9; 16], WALL, 0).unwrap();
-        let retry = guest
-            .drain_outgoing(&mut ge, &ctx, WALL, 0)
-            .unwrap()
-            .remove(0);
-        let (second, _) =
-            guest_control::decode(&retry, NET, lab.guest.public(), lab.member.id(), WALL).unwrap();
+        let retry = guest.drain_outgoing(&mut ge, &ctx, WALL, 0).unwrap().remove(0);
+        let (second, _) = guest_control::decode(&retry, NET, lab.guest.public(), lab.member.id(), WALL).unwrap();
         match (first.payload, second.payload) {
             (
                 Payload::Signal {
@@ -1671,12 +1576,9 @@ mod tests {
             }
             _ => panic!("expected initial and retried S1"),
         }
-        let mut member =
-            Link::accept(&mut me, &ctx, lab.admission.clone(), &retry, WALL, 0).unwrap();
+        let mut member = Link::accept(&mut me, &ctx, lab.admission.clone(), &retry, WALL, 0).unwrap();
         assert!(
-            !member
-                .control_frame(&mut me, &ctx, &retry, WALL, 0)
-                .unwrap(),
+            !member.control_frame(&mut me, &ctx, &retry, WALL, 0).unwrap(),
             "Exact duplicate is inert."
         );
         pump(&mut guest, &mut ge, &mut member, &mut me, &ctx, 0);
@@ -1705,10 +1607,7 @@ mod tests {
                 .is_err()
         );
         guest.send_ip(&mut ge, &ctx, &packet, wall, now).unwrap();
-        let data = guest
-            .drain_outgoing(&mut ge, &ctx, wall, now)
-            .unwrap()
-            .remove(0);
+        let data = guest.drain_outgoing(&mut ge, &ctx, wall, now).unwrap().remove(0);
         let mut tampered = data.clone();
         *tampered.last_mut().unwrap() ^= 1;
         assert!(
@@ -1720,11 +1619,7 @@ mod tests {
                 .verify(&tampered, &ctx, wall, now)
                 .is_err()
         );
-        assert!(
-            !member
-                .data_frame(&mut me, &ctx, &tampered, wall, now)
-                .unwrap()
-        );
+        assert!(!member.data_frame(&mut me, &ctx, &tampered, wall, now).unwrap());
         assert!(member.data_frame(&mut me, &ctx, &data, wall, now).unwrap());
         assert_eq!(
             member.active_flows(&mut me, &ctx, wall, now).unwrap(),
@@ -1737,20 +1632,10 @@ mod tests {
         );
         member.discard_received(&mut me, &ctx, wall, now).unwrap();
         assert_eq!(member.active_flows(&mut me, &ctx, wall, now).unwrap(), 0);
-        assert_eq!(
-            member.take_received(&mut me, &ctx, wall, now).unwrap(),
-            None
-        );
+        assert_eq!(member.take_received(&mut me, &ctx, wall, now).unwrap(), None);
         assert!(guest.send_ip(&mut ge, &ctx, &packet, wall, now).unwrap());
-        let retransmission = guest
-            .drain_outgoing(&mut ge, &ctx, wall, now)
-            .unwrap()
-            .remove(0);
-        assert!(
-            member
-                .data_frame(&mut me, &ctx, &retransmission, wall, now)
-                .unwrap()
-        );
+        let retransmission = guest.drain_outgoing(&mut ge, &ctx, wall, now).unwrap().remove(0);
+        assert!(member.data_frame(&mut me, &ctx, &retransmission, wall, now).unwrap());
         assert_eq!(
             member.take_received(&mut me, &ctx, wall, now).unwrap(),
             Some(packet.clone())
@@ -1765,19 +1650,9 @@ mod tests {
         }
         reply[33] = 0x12;
         member.send_ip(&mut me, &ctx, &reply, wall, now).unwrap();
-        let response = member
-            .drain_outgoing(&mut me, &ctx, wall, now)
-            .unwrap()
-            .remove(0);
-        assert!(
-            guest
-                .data_frame(&mut ge, &ctx, &response, wall, now)
-                .unwrap()
-        );
-        assert_eq!(
-            guest.take_received(&mut ge, &ctx, wall, now).unwrap(),
-            Some(reply)
-        );
+        let response = member.drain_outgoing(&mut me, &ctx, wall, now).unwrap().remove(0);
+        assert!(guest.data_frame(&mut ge, &ctx, &response, wall, now).unwrap());
+        assert_eq!(guest.take_received(&mut ge, &ctx, wall, now).unwrap(), Some(reply));
         let label = member.receive_path.as_ref().unwrap().label;
         let lease = me.labels.get(label).unwrap().lease_until_ms();
         assert_eq!(lease, 11_000, "refresh keeps millisecond precision");
@@ -1785,11 +1660,7 @@ mod tests {
         assert!(!member.closed, "a replayed DATA frame is frame-local");
         assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), lease);
         guest.close(&mut ge, &ctx, wall, now).unwrap();
-        assert!(
-            ge.labels
-                .bindings()
-                .all(|(_, b)| b.lease_until_ms() == 6_000)
-        );
+        assert!(ge.labels.bindings().all(|(_, b)| b.lease_until_ms() == 6_000));
     }
     #[test]
     fn pending_path_offer_and_ready_waits_expire_at_the_existing_deadline() {
@@ -1803,15 +1674,7 @@ mod tests {
                 sender: &mut sender,
                 labels: &mut labels,
             };
-            let mut link = Link::new(
-                &env,
-                &initial,
-                lab.admission.clone(),
-                Endpoint::Guest,
-                WALL,
-                0,
-            )
-            .unwrap();
+            let mut link = Link::new(&env, &initial, lab.admission.clone(), Endpoint::Guest, WALL, 0).unwrap();
             link.send_path = Some(SendPath {
                 id: [3; 16],
                 request: [4; 16],
@@ -1867,18 +1730,11 @@ mod tests {
                 sender: &mut ms,
                 labels: &mut ml,
             };
-            let mut guest =
-                Link::initiate(&mut ge, &ctx, lab.admission.clone(), WALL, now).unwrap();
+            let mut guest = Link::initiate(&mut ge, &ctx, lab.admission.clone(), WALL, now).unwrap();
             guest.drain_outgoing(&mut ge, &ctx, wall, now).unwrap();
-            guest
-                .apply_retry(&mut ge, &ctx, [9; 16], WALL, now)
-                .unwrap();
-            let retry = guest
-                .drain_outgoing(&mut ge, &ctx, wall, now)
-                .unwrap()
-                .remove(0);
-            let mut member =
-                Link::accept(&mut me, &ctx, lab.admission.clone(), &retry, WALL, now).unwrap();
+            guest.apply_retry(&mut ge, &ctx, [9; 16], WALL, now).unwrap();
+            let retry = guest.drain_outgoing(&mut ge, &ctx, wall, now).unwrap().remove(0);
+            let mut member = Link::accept(&mut me, &ctx, lab.admission.clone(), &retry, WALL, now).unwrap();
             pump(&mut guest, &mut ge, &mut member, &mut me, &ctx, now);
             assert!(guest.ready(&mut ge, &ctx, wall, now).unwrap());
             assert!(member.ready(&mut me, &ctx, wall, now).unwrap());
@@ -1906,18 +1762,11 @@ mod tests {
         };
         let packet = syn(Mapping::new(&ctx).unwrap());
         assert!(guest.send_ip(&mut ge, &ctx, &packet, wall, now).unwrap());
-        let wire = guest
-            .drain_outgoing(&mut ge, &ctx, wall, now)
-            .unwrap()
-            .remove(0);
+        let wire = guest.drain_outgoing(&mut ge, &ctx, wall, now).unwrap().remove(0);
 
         let mut bad_mac = wire.clone();
         *bad_mac.last_mut().unwrap() ^= 1;
-        assert!(
-            !member
-                .data_frame(&mut me, &ctx, &bad_mac, wall, now)
-                .unwrap()
-        );
+        assert!(!member.data_frame(&mut me, &ctx, &bad_mac, wall, now).unwrap());
         assert!(!member.data_frame(&mut me, &ctx, &[], wall, now).unwrap());
         assert!(
             !member
@@ -1926,18 +1775,10 @@ mod tests {
         );
         let mut oversize = wire.clone();
         oversize.resize(1201, 0);
-        assert!(
-            !member
-                .data_frame(&mut me, &ctx, &oversize, wall, now)
-                .unwrap()
-        );
+        assert!(!member.data_frame(&mut me, &ctx, &oversize, wall, now).unwrap());
         let mut foreign = wire.clone();
         foreign[2..4].copy_from_slice(&label.wrapping_add(1).to_be_bytes());
-        assert!(
-            !member
-                .data_frame(&mut me, &ctx, &foreign, wall, now)
-                .unwrap()
-        );
+        assert!(!member.data_frame(&mut me, &ctx, &foreign, wall, now).unwrap());
         assert!(!member.closed, "frame-local faults never retire the engine");
         assert!(member.receive_path.is_some());
         assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), lease);
@@ -1946,10 +1787,7 @@ mod tests {
         assert!(member.data_frame(&mut me, &ctx, &wire, wall, now).unwrap());
         assert!(!member.data_frame(&mut me, &ctx, &wire, wall, now).unwrap());
         assert!(!member.closed);
-        assert_eq!(
-            member.take_received(&mut me, &ctx, wall, now).unwrap(),
-            Some(packet)
-        );
+        assert_eq!(member.take_received(&mut me, &ctx, wall, now).unwrap(), Some(packet));
     }
     #[test]
     fn full_local_queues_drop_the_packet_without_retiring() {
@@ -1969,10 +1807,7 @@ mod tests {
         };
         let packet = syn(Mapping::new(&ctx).unwrap());
         assert!(guest.send_ip(&mut ge, &ctx, &packet, wall, now).unwrap());
-        let wire = guest
-            .drain_outgoing(&mut ge, &ctx, wall, now)
-            .unwrap()
-            .remove(0);
+        let wire = guest.drain_outgoing(&mut ge, &ctx, wall, now).unwrap().remove(0);
 
         for _ in 0..IP_MAX {
             member.received.push_back(vec![0]);
@@ -2039,10 +1874,7 @@ mod tests {
                 .unwrap(),
         );
         assert!(!member.data_frame(&mut me, &ctx, &wire, wall, now).unwrap());
-        assert_eq!(
-            member.take_received(&mut me, &ctx, wall, now).unwrap(),
-            None
-        );
+        assert_eq!(member.take_received(&mut me, &ctx, wall, now).unwrap(), None);
         assert!(!member.closed);
         assert_eq!(member.guard.active(), 0);
         assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), lease);
@@ -2065,11 +1897,7 @@ mod tests {
             labels: &mut ml,
         };
 
-        assert!(
-            !member
-                .control_frame(&mut me, &ctx, &[0; 40], wall, now)
-                .unwrap()
-        );
+        assert!(!member.control_frame(&mut me, &ctx, &[0; 40], wall, now).unwrap());
         guest
             .emit(
                 &mut ge,
@@ -2081,28 +1909,13 @@ mod tests {
                 wall,
             )
             .unwrap();
-        let signed = guest
-            .drain_outgoing(&mut ge, &ctx, wall, now)
-            .unwrap()
-            .remove(0);
-        assert!(
-            member
-                .control_frame(&mut me, &ctx, &signed, wall, now)
-                .unwrap()
-        );
+        let signed = guest.drain_outgoing(&mut ge, &ctx, wall, now).unwrap().remove(0);
+        assert!(member.control_frame(&mut me, &ctx, &signed, wall, now).unwrap());
         assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), 5_000);
         let mut bad_signature = signed.clone();
         *bad_signature.last_mut().unwrap() ^= 1;
-        assert!(
-            !member
-                .control_frame(&mut me, &ctx, &bad_signature, wall, now)
-                .unwrap()
-        );
-        assert!(
-            !member
-                .control_frame(&mut me, &ctx, &signed, wall, now)
-                .unwrap()
-        );
+        assert!(!member.control_frame(&mut me, &ctx, &bad_signature, wall, now).unwrap());
+        assert!(!member.control_frame(&mut me, &ctx, &signed, wall, now).unwrap());
         assert!(!member.closed);
         assert_eq!(me.labels.get(label).unwrap().state, State::Active);
     }
@@ -2132,10 +1945,7 @@ mod tests {
                 wall,
             )
             .unwrap();
-        let frame = guest
-            .drain_outgoing(&mut ge, &ctx, wall, now)
-            .unwrap()
-            .remove(0);
+        let frame = guest.drain_outgoing(&mut ge, &ctx, wall, now).unwrap().remove(0);
         assert!(matches!(
             member.handle_control(&mut me, &ctx, &frame, wall, now),
             Err(Error::Guest(crate::GuestError::LinkCommitBinding))
@@ -2161,24 +1971,10 @@ mod tests {
             labels: &mut ml,
         };
         guest
-            .emit(
-                &mut ge,
-                Payload::Release {
-                    path,
-                    generation: 1,
-                },
-                wall,
-            )
+            .emit(&mut ge, Payload::Release { path, generation: 1 }, wall)
             .unwrap();
-        let frame = guest
-            .drain_outgoing(&mut ge, &ctx, wall, now)
-            .unwrap()
-            .remove(0);
-        assert!(
-            member
-                .control_frame(&mut me, &ctx, &frame, wall, now)
-                .unwrap()
-        );
+        let frame = guest.drain_outgoing(&mut ge, &ctx, wall, now).unwrap().remove(0);
+        assert!(member.control_frame(&mut me, &ctx, &frame, wall, now).unwrap());
         assert!(member.closed);
         assert_eq!(me.labels.get(label).unwrap().lease_until_ms(), 0);
     }
@@ -2241,10 +2037,7 @@ mod tests {
             labels: &mut ml,
         };
         let error = member.ready(&mut me, &ctx, WALL, 500).unwrap_err();
-        assert!(matches!(
-            error,
-            Error::Guest(crate::GuestError::ContextStale)
-        ));
+        assert!(matches!(error, Error::Guest(crate::GuestError::ContextStale)));
         assert!(Link::needs_reauth(&error));
         assert!(Link::needs_reauth(&Error::Guest(
             crate::GuestError::ContextManagementStale
@@ -2254,10 +2047,7 @@ mod tests {
         assert!(member.ready(&mut me, &fresh, WALL, 500).unwrap());
         // Real authorization loss is still fatal.
         let error = member.ready(&mut me, &fresh, WALL + 3600, 501).unwrap_err();
-        assert!(matches!(
-            error,
-            Error::Guest(crate::GuestError::ContextExpired)
-        ));
+        assert!(matches!(error, Error::Guest(crate::GuestError::ContextExpired)));
         assert!(!Link::needs_reauth(&error));
         assert!(member.closed);
         assert!(member.receive_path.is_none());

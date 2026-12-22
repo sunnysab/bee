@@ -135,16 +135,20 @@ impl Event {
     }
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 54 {
-            return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::length("policy body", 54, bytes.len()),
-            )));
+            return Err(Error::Service(crate::ServiceError::Decode(crate::DecodeError::length(
+                "policy body",
+                54,
+                bytes.len(),
+            ))));
         }
         let count = usize::from(bytes[53]);
         let expected = 54 + 32 * count;
         if count > MAX_PARENTS || bytes.len() != expected {
-            return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::length("policy body", expected, bytes.len()),
-            )));
+            return Err(Error::Service(crate::ServiceError::Decode(crate::DecodeError::length(
+                "policy body",
+                expected,
+                bytes.len(),
+            ))));
         }
         let event = Self {
             key: Key {
@@ -233,9 +237,7 @@ impl State {
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "network id",
-                },
+                crate::DecodeError::ZeroField { field: "network id" },
             )));
         }
         Ok(Self {
@@ -268,8 +270,7 @@ impl State {
     /// A specific persisted policy row, excluding Allows suppressed by overflow denies.
     pub fn proof_row(&self, id: &Id) -> Option<&Snapshot> {
         if let Some(entry) = self.entries.get(id)
-            && (entry.event.effect != Effect::Allow
-                || !self.denied_keys.contains_key(&entry.event.key))
+            && (entry.event.effect != Effect::Allow || !self.denied_keys.contains_key(&entry.event.key))
         {
             return Some(&entry.fact);
         }
@@ -279,11 +280,7 @@ impl State {
     }
     pub fn snapshot(&self) -> Vec<Snapshot> {
         if self.denied_keys.is_empty() {
-            return self
-                .entries
-                .values()
-                .map(|entry| entry.fact.clone())
-                .collect();
+            return self.entries.values().map(|entry| entry.fact.clone()).collect();
         }
         let mut replaced = BTreeSet::new();
         let mut rows = Vec::with_capacity(self.entries.len());
@@ -351,19 +348,13 @@ impl State {
         r.check_time(wall)?;
         let ticket = members
             .ticket(&node_id(&r.origin))
-            .ok_or(Error::Service(
-                crate::ServiceError::PolicyIssuerNotCurrentMember,
-            ))?
+            .ok_or(Error::Service(crate::ServiceError::PolicyIssuerNotCurrentMember))?
             .clone();
         if r.claims.issued < ticket.claims.not_before || r.claims.issued >= ticket.claims.expires {
-            return Err(Error::Service(
-                crate::ServiceError::PolicyIssuedOutsideMembership,
-            ));
+            return Err(Error::Service(crate::ServiceError::PolicyIssuedOutsideMembership));
         }
         if !Self::current(&r, members, wall, now.max(self.clock)) {
-            return Err(Error::Service(
-                crate::ServiceError::PolicyIssuerNotCurrentMember,
-            ));
+            return Err(Error::Service(crate::ServiceError::PolicyIssuerNotCurrentMember));
         }
         self.insert(
             Snapshot {
@@ -393,9 +384,7 @@ impl State {
         Self::proof(&r, &ticket, members)?;
         let id = r.id()?;
         if !self.entries.contains_key(&id) && !self.wanted(id, members, wall, now.max(self.clock)) {
-            return Err(Error::Service(
-                crate::ServiceError::PolicyHistoricalParentNotRequested,
-            ));
+            return Err(Error::Service(crate::ServiceError::PolicyHistoricalParentNotRequested));
         }
         if Self::current(&r, members, wall, self.clock) && r.check_time(wall).is_ok() {
             return self.accept(r, members, wall, self.clock);
@@ -420,20 +409,11 @@ impl State {
             || ticket.claims.revision != r.claims.issuer_revision
             || ticket.claims.revoked
         {
-            return Err(Error::Service(
-                crate::ServiceError::PolicyHistoricalMemberProof,
-            ));
+            return Err(Error::Service(crate::ServiceError::PolicyHistoricalMemberProof));
         }
         Ok(())
     }
-    fn insert(
-        &mut self,
-        fact: Snapshot,
-        event: Event,
-        wall: u64,
-        now: u64,
-        restoring: bool,
-    ) -> Result<Apply> {
+    fn insert(&mut self, fact: Snapshot, event: Event, wall: u64, now: u64, restoring: bool) -> Result<Apply> {
         if self.unavailable {
             return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
         }
@@ -457,10 +437,7 @@ impl State {
         // Restore reproduces an already accepted snapshot, so it is bounded by the
         // total budgets but not by the slices reserved for new negative events.
         if !self.fits(key, effect, restoring) {
-            if !restoring
-                && effect != Effect::Allow
-                && self.entries.values().any(|entry| entry.event.key == key)
-            {
+            if !restoring && effect != Effect::Allow && self.entries.values().any(|entry| entry.event.key == key) {
                 self.denied_keys.entry(key).or_insert((id, entry));
             }
             return Ok(Apply::CapacityDenied);
@@ -472,30 +449,19 @@ impl State {
         });
         self.clock = clock;
         self.entries.insert(id, entry);
-        Ok(if conflict {
-            Apply::Conflict
-        } else {
-            Apply::Inserted
-        })
+        Ok(if conflict { Apply::Conflict } else { Apply::Inserted })
     }
     /// A positive event may not consume the global or per-key slots reserved for
     /// negative events. A negative event may use the whole budget. `restoring`
     /// reproduces accepted facts and therefore sees only the total budgets.
     fn fits(&self, key: Key, effect: Effect, restoring: bool) -> bool {
         let total = self.entries.len();
-        let key_total = self
-            .entries
-            .values()
-            .filter(|entry| entry.event.key == key)
-            .count();
+        let key_total = self.entries.values().filter(|entry| entry.event.key == key).count();
         if restoring {
             return total < MAX_EVENTS && key_total < MAX_KEY_EVENTS;
         }
         let (total_limit, key_limit) = if effect == Effect::Allow {
-            (
-                MAX_EVENTS - NEGATIVE_RESERVE,
-                MAX_KEY_EVENTS - KEY_NEGATIVE_RESERVE,
-            )
+            (MAX_EVENTS - NEGATIVE_RESERVE, MAX_KEY_EVENTS - KEY_NEGATIVE_RESERVE)
         } else {
             (MAX_EVENTS, MAX_KEY_EVENTS)
         };
@@ -504,11 +470,11 @@ impl State {
     fn wanted(&self, id: Id, members: &Members, wall: u64, now: u64) -> bool {
         let mut pending = Vec::new();
         let mut visited = BTreeSet::new();
-        for entry in self.entries.values().filter(|e| {
-            !e.fact.historical
-                && !e.fact.expired
-                && Self::current(&e.fact.record, members, wall, now)
-        }) {
+        for entry in self
+            .entries
+            .values()
+            .filter(|e| !e.fact.historical && !e.fact.expired && Self::current(&e.fact.record, members, wall, now))
+        {
             pending.extend(entry.event.parents.iter().copied());
         }
         while let Some(next) = pending.pop() {
@@ -591,9 +557,8 @@ impl State {
     fn decision_at(&self, key: Key, members: &Members, wall: u64, now: u64) -> Decision {
         let wall = wall.max(self.wall);
         let now = now.max(self.clock);
-        let expired = |entry: &Entry| {
-            entry.fact.expired || now >= entry.deadline || wall >= entry.fact.record.claims.expires
-        };
+        let expired =
+            |entry: &Entry| entry.fact.expired || now >= entry.deadline || wall >= entry.fact.record.claims.expires;
         if self.unavailable {
             return Decision::Unavailable;
         }
@@ -609,10 +574,7 @@ impl State {
                 Decision::Absent
             };
         }
-        if heads
-            .iter()
-            .any(|id| self.entries[id].event.effect != Effect::Allow)
-        {
+        if heads.iter().any(|id| self.entries[id].event.effect != Effect::Allow) {
             return Decision::Denied;
         }
         if heads.iter().all(|id| expired(&self.entries[id])) {
@@ -652,13 +614,7 @@ impl State {
         self.authorize_at(key, members, self.wall, self.clock)
     }
 
-    pub(super) fn authorize_at(
-        &self,
-        key: Key,
-        members: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Decision {
+    pub(super) fn authorize_at(&self, key: Key, members: &Members, wall: u64, now: u64) -> Decision {
         let specific = self.decision_at(key, members, wall, now);
         let group_kind = match key.subject_kind {
             1 => 3,
@@ -728,14 +684,10 @@ mod tests {
     const WALL: u64 = 1_800_000_000;
     fn lab() -> (Identity, Vec<Identity>, Members) {
         let root = Identity::generate().unwrap();
-        let actors = (0..3)
-            .map(|_| Identity::generate().unwrap())
-            .collect::<Vec<_>>();
+        let actors = (0..3).map(|_| Identity::generate().unwrap()).collect::<Vec<_>>();
         let mut members = Members::new(NET, vec![root.public()]).unwrap();
         for actor in &actors[..2] {
-            members
-                .apply(ticket(&root, actor, 1, false), WALL, 0)
-                .unwrap();
+            members.apply(ticket(&root, actor, 1, false), WALL, 0).unwrap();
         }
         (root, actors, members)
     }
@@ -768,13 +720,7 @@ mod tests {
     fn event(who: &Identity, sequence: u64, effect: Effect, parents: Vec<Id>) -> Record {
         event_until(who, key(), sequence, effect, parents, WALL + 60)
     }
-    fn event_key(
-        who: &Identity,
-        key: Key,
-        sequence: u64,
-        effect: Effect,
-        parents: Vec<Id>,
-    ) -> Record {
+    fn event_key(who: &Identity, key: Key, sequence: u64, effect: Effect, parents: Vec<Id>) -> Record {
         event_until(who, key, sequence, effect, parents, WALL + 60)
     }
     fn event_until(
@@ -797,13 +743,7 @@ mod tests {
                 not_before: WALL,
                 expires,
             },
-            Event {
-                key,
-                effect,
-                parents,
-            }
-            .encode_body()
-            .unwrap(),
+            Event { key, effect, parents }.encode_body().unwrap(),
         )
         .unwrap()
     }
@@ -813,18 +753,12 @@ mod tests {
         let mut s = State::new(NET).unwrap();
         let first = event(&a[0], 1, Effect::Allow, vec![]);
         s.accept(first.clone(), &m, WALL, 0).unwrap();
-        assert_eq!(
-            s.decision(key(), &m, WALL, 0),
-            Decision::Allow(first.id().unwrap())
-        );
+        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Allow(first.id().unwrap()));
         let second = event(&a[1], 1, Effect::Deny, vec![first.id().unwrap()]);
         s.accept(second, &m, WALL, 0).unwrap();
         assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Denied);
         let before = s.len();
-        assert!(
-            s.accept(event(&a[2], 1, Effect::Allow, vec![]), &m, WALL, 0)
-                .is_err()
-        );
+        assert!(s.accept(event(&a[2], 1, Effect::Allow, vec![]), &m, WALL, 0).is_err());
         assert_eq!(s.len(), before);
     }
     #[test]
@@ -841,10 +775,7 @@ mod tests {
         for r in [&deny, &allow, &base] {
             right.accept(r.clone(), &m, WALL, 0).unwrap();
         }
-        assert_eq!(
-            left.frontier(key(), &m, WALL, 1),
-            right.frontier(key(), &m, WALL, 1)
-        );
+        assert_eq!(left.frontier(key(), &m, WALL, 1), right.frontier(key(), &m, WALL, 1));
         assert_eq!(left.decision(key(), &m, WALL, 0), Decision::Denied);
         assert_eq!(right.decision(key(), &m, WALL, 0), Decision::Denied);
         left.accept(base.clone(), &m, WALL + 1, 1000).unwrap();
@@ -852,10 +783,7 @@ mod tests {
         let merged = event(&a[0], 3, Effect::Allow, left.frontier(key(), &m, WALL, 1));
         left.accept(merged.clone(), &m, WALL, 0).unwrap();
         right.accept(merged.clone(), &m, WALL, 0).unwrap();
-        assert_eq!(
-            left.decision(key(), &m, WALL, 0),
-            Decision::Allow(merged.id().unwrap())
-        );
+        assert_eq!(left.decision(key(), &m, WALL, 0), Decision::Allow(merged.id().unwrap()));
         assert_eq!(
             right.decision(key(), &m, WALL, 0),
             Decision::Allow(merged.id().unwrap())
@@ -870,10 +798,7 @@ mod tests {
         s.accept(next.clone(), &m, WALL, 0).unwrap();
         assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Unresolved);
         s.accept(root, &m, WALL, 0).unwrap();
-        assert_eq!(
-            s.decision(key(), &m, WALL, 0),
-            Decision::Allow(next.id().unwrap())
-        );
+        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Allow(next.id().unwrap()));
         assert_eq!(s.decision(key(), &m, WALL + 60, 60_000), Decision::Expired);
         assert_eq!(s.decision(key(), &m, WALL, 60_001), Decision::Expired);
     }
@@ -881,27 +806,14 @@ mod tests {
     fn expired_allow_is_the_causal_head_not_a_fallback_or_conflict() {
         let (_, a, m) = lab();
         let parent = event_until(&a[0], key(), 1, Effect::Allow, vec![], WALL + 120);
-        let child = event_until(
-            &a[1],
-            key(),
-            1,
-            Effect::Allow,
-            vec![parent.id().unwrap()],
-            WALL + 60,
-        );
+        let child = event_until(&a[1], key(), 1, Effect::Allow, vec![parent.id().unwrap()], WALL + 60);
         let mut s = State::new(NET).unwrap();
         s.accept(parent, &m, WALL, 0).unwrap();
         s.accept(child.clone(), &m, WALL, 0).unwrap();
         assert_eq!(s.frontier(key(), &m, WALL, 0), vec![child.id().unwrap()]);
-        assert_eq!(
-            s.decision(key(), &m, WALL, 0),
-            Decision::Allow(child.id().unwrap())
-        );
+        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Allow(child.id().unwrap()));
         // The expired child remains the head even though its parent is still valid.
-        assert_eq!(
-            s.frontier(key(), &m, WALL + 60, 60_000),
-            vec![child.id().unwrap()]
-        );
+        assert_eq!(s.frontier(key(), &m, WALL + 60, 60_000), vec![child.id().unwrap()]);
         assert_eq!(s.decision(key(), &m, WALL + 60, 60_000), Decision::Expired);
     }
     #[test]
@@ -925,10 +837,7 @@ mod tests {
         s.accept(old.clone(), &m, WALL, 0).unwrap();
         m.apply(ticket(&root, &a[0], 2, true), WALL, 1).unwrap();
         assert_eq!(s.decision(key(), &m, WALL, 1), Decision::IssuerInvalid);
-        assert!(
-            s.accept(event(&a[0], 2, Effect::Allow, vec![]), &m, WALL, 1)
-                .is_err()
-        );
+        assert!(s.accept(event(&a[0], 2, Effect::Allow, vec![]), &m, WALL, 1).is_err());
         let child = event(&a[1], 1, Effect::Allow, vec![old.id().unwrap()]);
         let mut remote = State::new(NET).unwrap();
         assert!(
@@ -938,9 +847,7 @@ mod tests {
         );
         remote.accept(child.clone(), &m, WALL, 1).unwrap();
         assert_eq!(remote.decision(key(), &m, WALL, 1), Decision::Unresolved);
-        remote
-            .accept_historical(old, old_ticket, &m, WALL, 1)
-            .unwrap();
+        remote.accept_historical(old, old_ticket, &m, WALL, 1).unwrap();
         assert_eq!(
             remote.decision(key(), &m, WALL, 1),
             Decision::Allow(child.id().unwrap())
@@ -953,10 +860,7 @@ mod tests {
         let mut s = State::new(NET).unwrap();
         let r = event(&a[0], 1, Effect::Allow, vec![]);
         s.accept(r.clone(), &m, WALL, 0).unwrap();
-        assert_eq!(
-            s.accept(r.clone(), &m, WALL + 59, 59_000).unwrap(),
-            Apply::Duplicate
-        );
+        assert_eq!(s.accept(r.clone(), &m, WALL + 59, 59_000).unwrap(), Apply::Duplicate);
         s.tick(WALL + 60, 60_000);
         let mut restored = State::restore(NET, s.snapshot(), false, &m, WALL, 0).unwrap();
         assert_eq!(restored.decision(key(), &m, WALL, 0), Decision::Expired);
@@ -974,17 +878,11 @@ mod tests {
         let first = event(&a[0], 1, Effect::Allow, vec![]);
         let equivocation = event(&a[0], 1, Effect::Allow, vec![first.id().unwrap()]);
         s.accept(first, &m, WALL, 0).unwrap();
-        assert_eq!(
-            s.accept(equivocation, &m, WALL, 0).unwrap(),
-            Apply::Conflict
-        );
+        assert_eq!(s.accept(equivocation, &m, WALL, 0).unwrap(), Apply::Conflict);
         assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Conflict);
         let merge = event(&a[1], 1, Effect::Allow, s.frontier(key(), &m, WALL, 1));
         s.accept(merge.clone(), &m, WALL, 0).unwrap();
-        assert_eq!(
-            s.decision(key(), &m, WALL, 0),
-            Decision::Allow(merge.id().unwrap())
-        );
+        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Allow(merge.id().unwrap()));
     }
     #[test]
     fn capacity_is_scoped_and_preserves_the_negative_reserve() {
@@ -992,10 +890,7 @@ mod tests {
         let mut s = State::new(NET).unwrap();
 
         // Invalid input is rejected before any budget is consumed.
-        assert!(
-            s.accept(event(&a[2], 1, Effect::Allow, vec![]), &m, WALL, 0)
-                .is_err()
-        );
+        assert!(s.accept(event(&a[2], 1, Effect::Allow, vec![]), &m, WALL, 0).is_err());
         assert!(!s.unavailable());
 
         let mut parents = vec![];
@@ -1017,17 +912,11 @@ mod tests {
         let allow = head.unwrap();
         assert_eq!(s.len(), MAX_KEY_EVENTS - KEY_NEGATIVE_RESERVE);
         assert!(!s.unavailable());
-        assert_eq!(
-            s.decision(key(), &m, WALL, 0),
-            Decision::Allow(allow.id().unwrap())
-        );
+        assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Allow(allow.id().unwrap()));
 
         // Deny is negative and may consume the slots Allow could not take.
         let deny = event(&a[1], 1, Effect::Deny, parents.clone());
-        assert_eq!(
-            s.accept(deny.clone(), &m, WALL, 0).unwrap(),
-            Apply::Inserted
-        );
+        assert_eq!(s.accept(deny.clone(), &m, WALL, 0).unwrap(), Apply::Inserted);
         parents = vec![deny.id().unwrap()];
         assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Denied);
         for sequence in 2..=KEY_NEGATIVE_RESERVE as u64 {
@@ -1036,12 +925,7 @@ mod tests {
             parents = vec![r.id().unwrap()];
         }
         assert_eq!(s.len(), MAX_KEY_EVENTS);
-        let over = event(
-            &a[1],
-            KEY_NEGATIVE_RESERVE as u64 + 1,
-            Effect::Deny,
-            parents,
-        );
+        let over = event(&a[1], KEY_NEGATIVE_RESERVE as u64 + 1, Effect::Deny, parents);
         assert_eq!(s.accept(over, &m, WALL, 0).unwrap(), Apply::CapacityDenied);
         assert_eq!(s.len(), MAX_KEY_EVENTS);
         assert!(!s.unavailable());
@@ -1052,21 +936,9 @@ mod tests {
             resource: [2; 16],
             ..key()
         };
-        let next = event_key(
-            &a[0],
-            other,
-            MAX_KEY_EVENTS as u64 + 1,
-            Effect::Allow,
-            vec![],
-        );
-        assert_eq!(
-            s.accept(next.clone(), &m, WALL, 0).unwrap(),
-            Apply::Inserted
-        );
-        assert_eq!(
-            s.decision(other, &m, WALL, 0),
-            Decision::Allow(next.id().unwrap())
-        );
+        let next = event_key(&a[0], other, MAX_KEY_EVENTS as u64 + 1, Effect::Allow, vec![]);
+        assert_eq!(s.accept(next.clone(), &m, WALL, 0).unwrap(), Apply::Inserted);
+        assert_eq!(s.decision(other, &m, WALL, 0), Decision::Allow(next.id().unwrap()));
         assert!(!s.unavailable());
     }
     #[test]
@@ -1191,10 +1063,7 @@ mod tests {
             ..key()
         };
         let allowed = event_key(&a[0], full, sequence + 1, Effect::Allow, vec![]);
-        assert_eq!(
-            s.accept(allowed, &m, WALL, 0).unwrap(),
-            Apply::CapacityDenied
-        );
+        assert_eq!(s.accept(allowed, &m, WALL, 0).unwrap(), Apply::CapacityDenied);
         assert_eq!(s.len(), positive);
         assert!(!s.unavailable());
 
@@ -1218,10 +1087,7 @@ mod tests {
 
         // A full global budget denies only the offered event, even a negative one.
         let overflow = event_key(&a[1], full, negative + 1, Effect::Revoke, vec![]);
-        assert_eq!(
-            s.accept(overflow, &m, WALL, 0).unwrap(),
-            Apply::CapacityDenied
-        );
+        assert_eq!(s.accept(overflow, &m, WALL, 0).unwrap(), Apply::CapacityDenied);
         assert_eq!(s.len(), MAX_EVENTS);
         assert!(!s.unavailable());
     }
@@ -1236,10 +1102,7 @@ mod tests {
             subject: [0x33; 32],
             ..key()
         };
-        assert_eq!(
-            s.authorize(specific, &m, WALL, 0),
-            Decision::Allow(group.id().unwrap())
-        );
+        assert_eq!(s.authorize(specific, &m, WALL, 0), Decision::Allow(group.id().unwrap()));
         let mut e = Event::decode_body(&group.body).unwrap();
         e.key = specific;
         e.effect = Effect::Deny;
@@ -1256,9 +1119,7 @@ mod tests {
         let mut s = State::new(NET).unwrap();
         assert!(matches!(
             s.accept(r, &m, WALL, 0),
-            Err(Error::Service(
-                crate::ServiceError::PolicyIssuedOutsideMembership
-            ))
+            Err(Error::Service(crate::ServiceError::PolicyIssuedOutsideMembership))
         ));
         assert!(s.is_empty());
     }
@@ -1295,21 +1156,14 @@ mod tests {
         }
         early.accept(old.clone(), &m, WALL, 0).unwrap();
         m.apply(ticket(&root, &a[0], 2, true), WALL, 1).unwrap();
-        late.accept_historical(old.clone(), proof, &m, WALL, 1)
-            .unwrap();
-        assert_eq!(
-            early.frontier(key(), &m, WALL, 1),
-            late.frontier(key(), &m, WALL, 1)
-        );
+        late.accept_historical(old.clone(), proof, &m, WALL, 1).unwrap();
+        assert_eq!(early.frontier(key(), &m, WALL, 1), late.frontier(key(), &m, WALL, 1));
         assert_eq!(early.decision(key(), &m, WALL, 1), Decision::Denied);
         assert_eq!(late.decision(key(), &m, WALL, 1), Decision::Denied);
         let merged = event(&a[2], 2, Effect::Allow, early.frontier(key(), &m, WALL, 1));
         for s in [&mut early, &mut late] {
             s.accept(merged.clone(), &m, WALL, 1).unwrap();
-            assert_eq!(
-                s.decision(key(), &m, WALL, 1),
-                Decision::Allow(merged.id().unwrap())
-            );
+            assert_eq!(s.decision(key(), &m, WALL, 1), Decision::Allow(merged.id().unwrap()));
             assert!(s.accept(old.clone(), &m, WALL, 1).is_err());
         }
     }
@@ -1330,14 +1184,10 @@ mod tests {
     #[test]
     fn later_member_admission_reclassifies_history_without_clearing_provenance() {
         let (root, a, mut early_members) = lab();
-        early_members
-            .apply(ticket(&root, &a[2], 1, false), WALL, 0)
-            .unwrap();
+        early_members.apply(ticket(&root, &a[2], 1, false), WALL, 0).unwrap();
         let mut late_members = Members::new(NET, vec![root.public()]).unwrap();
         for who in [&a[1], &a[2]] {
-            late_members
-                .apply(ticket(&root, who, 1, false), WALL, 0)
-                .unwrap();
+            late_members.apply(ticket(&root, who, 1, false), WALL, 0).unwrap();
         }
         let deny = event(&a[1], 1, Effect::Deny, vec![]);
         let x = event(&a[0], 2, Effect::Allow, vec![deny.id().unwrap()]);
@@ -1349,21 +1199,10 @@ mod tests {
             late.accept(r.clone(), &late_members, WALL, 0).unwrap();
         }
         early.accept(x.clone(), &early_members, WALL, 0).unwrap();
-        late.accept_historical(
-            x.clone(),
-            ticket(&root, &a[0], 1, false),
-            &late_members,
-            WALL,
-            0,
-        )
-        .unwrap();
-        assert_eq!(
-            late.decision(key(), &late_members, WALL, 0),
-            Decision::Denied
-        );
-        late_members
-            .apply(ticket(&root, &a[0], 1, false), WALL, 0)
+        late.accept_historical(x.clone(), ticket(&root, &a[0], 1, false), &late_members, WALL, 0)
             .unwrap();
+        assert_eq!(late.decision(key(), &late_members, WALL, 0), Decision::Denied);
+        late_members.apply(ticket(&root, &a[0], 1, false), WALL, 0).unwrap();
         assert_eq!(
             early.frontier(key(), &early_members, WALL, 0),
             late.frontier(key(), &late_members, WALL, 0)
@@ -1387,8 +1226,7 @@ mod tests {
                 .unwrap()
                 .historical
         );
-        let mut restored =
-            State::restore(NET, late.snapshot(), false, &late_members, WALL, 0).unwrap();
+        let mut restored = State::restore(NET, late.snapshot(), false, &late_members, WALL, 0).unwrap();
         assert_eq!(
             restored.decision(key(), &late_members, WALL, 0),
             Decision::Allow(v.id().unwrap())
@@ -1408,16 +1246,10 @@ mod tests {
             for r in order {
                 s.accept(r.clone(), &m, WALL, 0).unwrap();
             }
-            assert_eq!(
-                s.decision(key(), &m, WALL, 0),
-                Decision::Allow(x.id().unwrap())
-            );
+            assert_eq!(s.decision(key(), &m, WALL, 0), Decision::Allow(x.id().unwrap()));
             assert_eq!(s.decision(other, &m, WALL, 0), Decision::Conflict);
             let mut restored = State::restore(NET, s.snapshot(), false, &m, WALL, 0).unwrap();
-            assert_eq!(
-                restored.decision(key(), &m, WALL, 0),
-                Decision::Allow(x.id().unwrap())
-            );
+            assert_eq!(restored.decision(key(), &m, WALL, 0), Decision::Allow(x.id().unwrap()));
             assert_eq!(restored.decision(other, &m, WALL, 0), Decision::Conflict);
         }
     }
@@ -1446,10 +1278,7 @@ mod tests {
             assert_eq!(s.accept(filler, &m, WALL, 0).unwrap(), Apply::Inserted);
         }
         assert_eq!(s.len(), MAX_EVENTS);
-        assert_eq!(
-            s.decision(specific, &m, WALL, 0),
-            Decision::Allow(allow.id().unwrap())
-        );
+        assert_eq!(s.decision(specific, &m, WALL, 0), Decision::Allow(allow.id().unwrap()));
 
         let revoke = event_until(
             &a[1],
@@ -1459,10 +1288,7 @@ mod tests {
             vec![allow.id().unwrap()],
             WALL + 1,
         );
-        assert_eq!(
-            s.accept(revoke.clone(), &m, WALL, 0).unwrap(),
-            Apply::CapacityDenied
-        );
+        assert_eq!(s.accept(revoke.clone(), &m, WALL, 0).unwrap(), Apply::CapacityDenied);
         assert_eq!(s.decision(specific, &m, WALL, 0), Decision::Denied);
         s.tick(WALL + 1, 1000);
 

@@ -137,31 +137,21 @@ mod descriptor {
         }
 
         pub fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.register()?
-                .poll_read_ready(cx)
-                .map(|result| result.map(|_| ()))
+            self.register()?.poll_read_ready(cx).map(|result| result.map(|_| ()))
         }
 
         pub fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            self.register()?
-                .poll_write_ready(cx)
-                .map(|result| result.map(|_| ()))
+            self.register()?.poll_write_ready(cx).map(|result| result.map(|_| ()))
         }
 
-        pub fn try_io<R>(
-            &self,
-            interest: Interest,
-            operation: impl FnOnce(&T) -> io::Result<R>,
-        ) -> io::Result<R> {
+        pub fn try_io<R>(&self, interest: Interest, operation: impl FnOnce(&T) -> io::Result<R>) -> io::Result<R> {
             if interest.is_writable() && !T::INTEREST.is_writable() {
                 return operation(self);
             }
             match &self.registered {
                 Some(registered) => {
                     let mut operation = Some(operation);
-                    let result = registered.try_io(interest, |inner| {
-                        operation.take().expect("one I/O attempt")(inner)
-                    });
+                    let result = registered.try_io(interest, |inner| operation.take().expect("one I/O attempt")(inner));
                     // Sync protocol calls may precede the reactor's initial readiness event.
                     if result
                         .as_ref()
@@ -202,9 +192,7 @@ mod descriptor {
     impl<T: Read + Descriptor> Read for Io<T> {
         fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
             match &mut self.registered {
-                Some(registered) => {
-                    registered.try_io_mut(Interest::READABLE, |inner| inner.read(bytes))
-                }
+                Some(registered) => registered.try_io_mut(Interest::READABLE, |inner| inner.read(bytes)),
                 None => self.plain.as_mut().expect("owned descriptor").read(bytes),
             }
         }
@@ -213,9 +201,7 @@ mod descriptor {
     impl<T: Write + Descriptor> Write for Io<T> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             match &mut self.registered {
-                Some(registered) => {
-                    registered.try_io_mut(Interest::WRITABLE, |inner| inner.write(bytes))
-                }
+                Some(registered) => registered.try_io_mut(Interest::WRITABLE, |inner| inner.write(bytes)),
                 None => self.plain.as_mut().expect("owned descriptor").write(bytes),
             }
         }

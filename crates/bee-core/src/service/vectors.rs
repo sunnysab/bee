@@ -51,14 +51,7 @@ fn policy(
     assert_eq!(b.len(), 54);
     b
 }
-fn cap(
-    resource_kind: u8,
-    resource: [u8; 16],
-    member: [u8; 32],
-    port: u16,
-    direction: u8,
-    policy: &Record,
-) -> Vec<u8> {
+fn cap(resource_kind: u8, resource: [u8; 16], member: [u8; 32], port: u16, direction: u8, policy: &Record) -> Vec<u8> {
     let mut b = vec![resource_kind];
     b.extend(resource);
     b.extend(member);
@@ -75,21 +68,13 @@ fn fixtures() -> Vec<(&'static str, Record)> {
     let gid = hash(b"mesh-guest-id-v1\0", &[&NET, &guest.public()]);
     let namespace = [0x11; 16];
     let local = [0x21; 16];
-    let sid: [u8; 16] = hash(
-        b"mesh-service-id-v1\0",
-        &[&NET, &owner.public(), &namespace],
-    )[..16]
+    let sid: [u8; 16] = hash(b"mesh-service-id-v1\0", &[&NET, &owner.public(), &namespace])[..16]
         .try_into()
         .unwrap();
     let glocal: [u8; 16] = hash(b"mesh-guest-service-id-v1\0", &[&NET, &gid, &local])[..16]
         .try_into()
         .unwrap();
-    let epoch = sign(
-        &owner,
-        Kind::Policy,
-        1,
-        policy(4, [0; 16], 4, [0; 32], 4, 0),
-    );
+    let epoch = sign(&owner, Kind::Policy, 1, policy(4, [0; 16], 4, [0; 32], 4, 0));
     let forward = sign(&owner, Kind::Policy, 2, policy(1, sid, 2, gid, 1, 2));
     let reverse = sign(&owner, Kind::Policy, 3, policy(2, glocal, 1, member, 1, 3));
     let external = sign(&owner, Kind::Policy, 4, policy(1, sid, 5, [0; 32], 1, 4));
@@ -178,16 +163,9 @@ fn signed_object_layout_vectors() {
         let payload = carrier.encode().unwrap();
         assert_eq!(carrier.code(), 0x13);
         assert_eq!(payload.len(), bytes.len() + 4);
-        assert_eq!(
-            bee_wire::control::Payload::decode(0x13, &payload).unwrap(),
-            carrier
-        );
+        assert_eq!(bee_wire::control::Payload::decode(0x13, &payload).unwrap(), carrier);
 
-        actual.push_str(&format!(
-            "{name} {} {}\n",
-            hex(&r.id().unwrap()),
-            hex(&bytes)
-        ));
+        actual.push_str(&format!("{name} {} {}\n", hex(&r.id().unwrap()), hex(&bytes)));
     }
     assert_eq!(actual, include_str!("../../tests/data/service-objects.txt"));
 }

@@ -30,8 +30,7 @@ impl Context {
             || self.tree >= 16
             || self.plan == 0
             || self.protocol != 17
-            || !(self.group.is_multicast()
-                || matches!(self.group, IpAddr::V4(v) if !v.is_unspecified()))
+            || !(self.group.is_multicast() || matches!(self.group, IpAddr::V4(v) if !v.is_unspecified()))
         {
             return Err(Error::Multicast(crate::MulticastError::ProtectionContext));
         }
@@ -134,12 +133,7 @@ impl ContentKey {
         out.extend_from_slice(&epoch.to_be_bytes());
         out.extend_from_slice(&sequence.to_be_bytes());
         out.extend_from_slice(packet);
-        let tag = seal_aead(
-            self,
-            nonce(epoch, sequence),
-            &aad,
-            &mut out[multicast::HEADER_LEN..],
-        )?;
+        let tag = seal_aead(self, nonce(epoch, sequence), &aad, &mut out[multicast::HEADER_LEN..])?;
         out.extend_from_slice(&tag);
         let input = signature_input(&aad, &out[multicast::HEADER_LEN..], &[]);
         out.extend_from_slice(&identity.sign(&input));
@@ -148,35 +142,21 @@ impl ContentKey {
 
     /// Verifies the publisher before opening content; callers must separately
     /// enforce replay, authorization and inner packet policy before delivery.
-    pub fn open(
-        &self,
-        publisher_public: &[u8; 32],
-        context: &Context,
-        whole_frame: &[u8],
-    ) -> Result<Vec<u8>> {
+    pub fn open(&self, publisher_public: &[u8; 32], context: &Context, whole_frame: &[u8]) -> Result<Vec<u8>> {
         let frame = Frame::decode(whole_frame, bee_wire::DATA_FRAME_MAX)?;
         verify_frame(publisher_public, context, &frame)?;
         let aad = aad(context, frame.content_epoch, frame.sequence)?;
         let mut encrypted = Vec::with_capacity(frame.ciphertext.len() + bee_wire::TAG_LEN);
         encrypted.extend_from_slice(frame.ciphertext);
         encrypted.extend_from_slice(frame.content_tag);
-        let packet = open_aead(
-            self,
-            nonce(frame.content_epoch, frame.sequence),
-            &aad,
-            &encrypted,
-        )?;
+        let packet = open_aead(self, nonce(frame.content_epoch, frame.sequence), &aad, &encrypted)?;
         crate::session::validate_ip(&packet)?;
         Ok(packet)
     }
 }
 
 /// Verifies publisher identity and immutable content without the content key.
-pub fn verify_source(
-    publisher_public: &[u8; 32],
-    context: &Context,
-    whole_frame: &[u8],
-) -> Result<()> {
+pub fn verify_source(publisher_public: &[u8; 32], context: &Context, whole_frame: &[u8]) -> Result<()> {
     let frame = Frame::decode(whole_frame, bee_wire::DATA_FRAME_MAX)?;
     verify_frame(publisher_public, context, &frame)
 }
@@ -197,9 +177,7 @@ fn aad(context: &Context, epoch: u32, sequence: u64) -> Result<Vec<u8>> {
     if epoch == 0 {
         return Err(Error::Multicast(crate::MulticastError::InvalidEpoch));
     }
-    if sequence >> multicast::COUNTER_BITS != u64::from(context.tree)
-        || sequence & multicast::COUNTER_MAX == 0
-    {
+    if sequence >> multicast::COUNTER_BITS != u64::from(context.tree) || sequence & multicast::COUNTER_MAX == 0 {
         return Err(Error::Multicast(crate::MulticastError::InvalidSequence));
     }
     let mut out = b"mesh-multicast-content-v1\0".to_vec();
@@ -242,11 +220,7 @@ fn open_aead(key: &ContentKey, nonce: [u8; 12], aad: &[u8], data: &[u8]) -> Resu
     let mut out = data.to_vec();
     let len = key
         .cipher
-        .open_in_place(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(aad),
-            &mut out,
-        )
+        .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut out)
         .map_err(|_| Error::Multicast(crate::MulticastError::Authentication))?
         .len();
     out.truncate(len);

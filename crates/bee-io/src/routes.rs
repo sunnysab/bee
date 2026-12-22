@@ -90,9 +90,7 @@ fn read_changes(socket: &Io<Socket>, events: &mut RouteEvents) -> io::Result<boo
     let mut buf = [0; 4096];
     // 限制每次维护消耗的工作量；队列溢出时保守地重新确认一次。
     for _ in 0..64 {
-        let (len, sender) = match socket.try_io(Interest::READABLE, |s| {
-            s.recv_from(&mut buf.as_mut_slice(), 0)
-        }) {
+        let (len, sender) = match socket.try_io(Interest::READABLE, |s| s.recv_from(&mut buf.as_mut_slice(), 0)) {
             Ok(value) => value,
             Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
                 events.pending = true;

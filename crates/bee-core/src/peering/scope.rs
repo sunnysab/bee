@@ -38,7 +38,8 @@ pub(super) fn validate(prefixes: &[CidrPrefix]) -> Result<()> {
             return Err(crate::DecodeError::InvalidValue {
                 field: "peering scope prefixes",
                 reason: "prefixes must be distinct, routable, non-default, and not IPv4-mapped IPv6",
-            }.into());
+            }
+            .into());
         }
     }
     Ok(())
@@ -61,11 +62,7 @@ fn intersect(left: &[CidrPrefix], right: &[CidrPrefix]) -> Result<Vec<CidrPrefix
     Ok(prefixes
         .iter()
         .copied()
-        .filter(|item| {
-            !prefixes
-                .iter()
-                .any(|other| other != item && other.covers(item))
-        })
+        .filter(|item| !prefixes.iter().any(|other| other != item && other.covers(item)))
         .collect())
 }
 
@@ -78,14 +75,8 @@ pub fn effective_scope(left: &PeeringScope, right: &PeeringScope) -> Result<Peer
         })
     }
     Ok(PeeringScope {
-        publisher_to_recipient: direction(
-            &left.publisher_to_recipient,
-            &right.publisher_to_recipient,
-        )?,
-        recipient_to_publisher: direction(
-            &left.recipient_to_publisher,
-            &right.recipient_to_publisher,
-        )?,
+        publisher_to_recipient: direction(&left.publisher_to_recipient, &right.publisher_to_recipient)?,
+        recipient_to_publisher: direction(&left.recipient_to_publisher, &right.recipient_to_publisher)?,
     })
 }
 

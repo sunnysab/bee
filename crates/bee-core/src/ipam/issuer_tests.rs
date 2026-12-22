@@ -3,10 +3,7 @@ use crate::{
     ipam::issuer::{GrantIssuer, GrantRequest, Limits, RevocationTarget},
     management::{PeeringApproval, PeeringObservationKey, PeeringObservationStore, PeeringVersion},
     membership::{Ticket, TicketClaims},
-    peering::{
-        AddressScope, GrantAddress, GrantPurpose, MemberGrant, NetworkPairId, Withdrawal,
-        WithdrawalTarget,
-    },
+    peering::{AddressScope, GrantAddress, GrantPurpose, MemberGrant, NetworkPairId, Withdrawal, WithdrawalTarget},
 };
 use std::path::PathBuf;
 
@@ -255,12 +252,7 @@ fn peering_issuer_ticket_owner_and_reservation_checks() {
     let mut input = fields(&f.lab.gov, POOL4, host().id(), "10.0.0.61");
     input.authority_proof = f.lab.host_cap.into();
     state
-        .accept(
-            AddressClaim::signed(&host(), input).unwrap(),
-            &f.lab.gov,
-            NOW,
-            0,
-        )
+        .accept(AddressClaim::signed(&host(), input).unwrap(), &f.lab.gov, NOW, 0)
         .unwrap();
     state.tick(&f.lab.gov, NOW, OBSERVE_MS).unwrap();
     f.grant.addresses[0].generation = input.generation;
@@ -307,19 +299,12 @@ fn peering_issuer_revocation_scopes_restart_and_capacity() {
         WithdrawalTarget::Pair,
     ] {
         issuer.revoke(&f.withdrawal(target), &f.signer).unwrap();
-        assert!(
-            issuer
-                .is_revoked(RevocationTarget { pair, target }, 1)
-                .unwrap()
-        );
+        assert!(issuer.is_revoked(RevocationTarget { pair, target }, 1).unwrap());
     }
     assert!(issuer.issue(f.request()).is_err());
     assert!(
         issuer
-            .revoke(
-                &f.withdrawal(WithdrawalTarget::Gateway(host().id())),
-                &f.signer
-            )
+            .revoke(&f.withdrawal(WithdrawalTarget::Gateway(host().id())), &f.signer)
             .is_err()
     );
     drop(issuer);
@@ -329,11 +314,7 @@ fn peering_issuer_revocation_scopes_restart_and_capacity() {
         WithdrawalTarget::Issuer(f.signer.public()),
         WithdrawalTarget::Pair,
     ] {
-        assert!(
-            issuer
-                .is_revoked(RevocationTarget { pair, target }, 1)
-                .unwrap()
-        );
+        assert!(issuer.is_revoked(RevocationTarget { pair, target }, 1).unwrap());
     }
 }
 
@@ -362,16 +343,9 @@ fn peering_issuer_rejects_unexpired_previous_holder() {
             valid_until: NOW + 600,
         }),
     );
-    assert!(
-        issuer
-            .occupancy()
-            .check_view(&f.lab.gov, &f.ipam, NOW + 1)
-            .is_err()
-    );
+    assert!(issuer.occupancy().check_view(&f.lab.gov, &f.ipam, NOW + 1).is_err());
     f.ipam.tick(&f.lab.gov, NOW + 1, OBSERVE_MS + 1).unwrap();
-    f.ipam
-        .tick(&f.lab.gov, NOW + 1, OBSERVE_MS * 2 + 1)
-        .unwrap();
+    f.ipam.tick(&f.lab.gov, NOW + 1, OBSERVE_MS * 2 + 1).unwrap();
     f.ticket = Ticket::sign(
         TicketClaims {
             subject: peer().public(),

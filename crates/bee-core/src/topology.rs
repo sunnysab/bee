@@ -96,10 +96,7 @@ fn unique_hints(endpoints: &[EndpointHint]) -> Result<()> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
     /// 本网网关的已认证跨网上下文摘要。空列表撤销先前公布的可达性。
-    Gateways {
-        boot: [u8; 16],
-        contexts: Vec<[u8; 16]>,
-    },
+    Gateways { boot: [u8; 16], contexts: Vec<[u8; 16]> },
     Node {
         noise_static: [u8; 32],
         boot: [u8; 16],
@@ -200,16 +197,11 @@ impl Record {
                 field: "topology record",
             }));
         }
-        let payload_len = usize::from(u16::from_be_bytes(
-            bytes[67..69].try_into().expect("width checked"),
-        ));
+        let payload_len = usize::from(u16::from_be_bytes(bytes[67..69].try_into().expect("width checked")));
         if PREFIX_LEN + payload_len + SIG_LEN != bytes.len() {
-            return Err(crate::DecodeError::length(
-                "topology record",
-                PREFIX_LEN + payload_len + SIG_LEN,
-                bytes.len(),
-            )
-            .into());
+            return Err(
+                crate::DecodeError::length("topology record", PREFIX_LEN + payload_len + SIG_LEN, bytes.len()).into(),
+            );
         }
         let body = Body::decode(bytes[4], &bytes[PREFIX_LEN..PREFIX_LEN + payload_len])?;
         Ok(Self {
@@ -219,9 +211,7 @@ impl Record {
             issued: u64::from_be_bytes(bytes[51..59].try_into().expect("width checked")),
             expires: u64::from_be_bytes(bytes[59..67].try_into().expect("width checked")),
             body,
-            signature: bytes[PREFIX_LEN + payload_len..]
-                .try_into()
-                .expect("width checked"),
+            signature: bytes[PREFIX_LEN + payload_len..].try_into().expect("width checked"),
         })
     }
 
@@ -319,9 +309,7 @@ impl Record {
                 out.push(transport_byte(*transport));
                 out.extend(cost.to_be_bytes());
                 if let Body::CrossLink {
-                    peer_network,
-                    peering,
-                    ..
+                    peer_network, peering, ..
                 } = &self.body
                 {
                     out.extend(peer_network);
@@ -374,14 +362,10 @@ impl Record {
 
     fn check_body(&self) -> Result<()> {
         if self.sequence == 0 {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "sequence",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "sequence" }));
         }
         if self.public == [0; 32] {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "origin",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "origin" }));
         }
         match &self.body {
             Body::Gateways { boot, contexts } => {
@@ -437,9 +421,7 @@ impl Record {
                 ..
             } => {
                 if *neighbor == [0; 32] {
-                    return Err(Error::Decode(crate::DecodeError::ZeroField {
-                        field: "neighbor",
-                    }));
+                    return Err(Error::Decode(crate::DecodeError::ZeroField { field: "neighbor" }));
                 }
                 if *neighbor == self.id() {
                     return Err(Error::Decode(crate::DecodeError::InvalidValue {
@@ -453,9 +435,7 @@ impl Record {
                     }));
                 }
                 if proof == &[0; 32] {
-                    return Err(Error::Decode(crate::DecodeError::ZeroField {
-                        field: "link proof",
-                    }));
+                    return Err(Error::Decode(crate::DecodeError::ZeroField { field: "link proof" }));
                 }
                 if !(1..=MAX_COST).contains(cost) {
                     return Err(Error::Decode(crate::DecodeError::InvalidValue {
@@ -466,9 +446,7 @@ impl Record {
             }
         }
         if let Body::CrossLink {
-            peer_network,
-            peering,
-            ..
+            peer_network, peering, ..
         } = &self.body
         {
             if self.network == [0; 6] || *peer_network == [0; 6] || self.network == *peer_network {
@@ -495,10 +473,8 @@ impl Record {
         if self.expires <= wall {
             return Err(Error::Path(PathError::Expired));
         }
-        let key = VerifyingKey::from_bytes(&self.public)
-            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
-        let signature = Signature::from_slice(&self.signature)
-            .map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
+        let key = VerifyingKey::from_bytes(&self.public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+        let signature = Signature::from_slice(&self.signature).map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
         let mut input = DOMAIN.to_vec();
         input.extend(self.unsigned()?);
         key.verify_strict(&input, &signature)
@@ -571,9 +547,7 @@ impl Body {
     fn decode(kind: u8, payload: &[u8]) -> Result<Self> {
         match kind {
             KIND_GATEWAYS => {
-                if !(16..=16 * (1 + MAX_GATEWAY_HINTS)).contains(&payload.len())
-                    || !payload.len().is_multiple_of(16)
-                {
+                if !(16..=16 * (1 + MAX_GATEWAY_HINTS)).contains(&payload.len()) || !payload.len().is_multiple_of(16) {
                     return Err(Error::Decode(crate::DecodeError::InvalidValue {
                         field: "gateway record",
                         reason: "invalid boot, count, order or encoding",
@@ -610,9 +584,7 @@ impl Body {
                 Ok(Self::Node {
                     noise_static: payload[..32].try_into().expect("width checked"),
                     boot: payload[32..48].try_into().expect("width checked"),
-                    features: u64::from_be_bytes(
-                        payload[48..56].try_into().expect("width checked"),
-                    ),
+                    features: u64::from_be_bytes(payload[48..56].try_into().expect("width checked")),
                     relay: match payload[56] {
                         0 => false,
                         1 => true,
@@ -654,9 +626,7 @@ impl Body {
                     }
                 };
                 let transport = transport_from(payload[97])?;
-                let cost = u32::from_be_bytes(
-                    payload[98..LINK_PAYLOAD].try_into().expect("width checked"),
-                );
+                let cost = u32::from_be_bytes(payload[98..LINK_PAYLOAD].try_into().expect("width checked"));
                 if kind == KIND_LINK {
                     Ok(Self::Link {
                         neighbor,
@@ -669,9 +639,7 @@ impl Body {
                     })
                 } else {
                     Ok(Self::CrossLink {
-                        peer_network: payload[LINK_PAYLOAD..CROSS_PEER_END]
-                            .try_into()
-                            .expect("width checked"),
+                        peer_network: payload[LINK_PAYLOAD..CROSS_PEER_END].try_into().expect("width checked"),
                         neighbor,
                         boot,
                         peer_boot,
@@ -792,9 +760,7 @@ impl LinkSlot {
 
     fn matches_node(&self, outgoing: bool, boot: [u8; 16], revision: u64) -> bool {
         let Some(Body::Link {
-            boot: local,
-            peer_boot,
-            ..
+            boot: local, peer_boot, ..
         }) = self.record.as_ref().map(|record| &record.body)
         else {
             return false;
@@ -826,11 +792,7 @@ enum Decision {
     Replace,
 }
 
-fn decide(
-    existing: Option<(u64, [u8; 32])>,
-    sequence: u64,
-    fingerprint: [u8; 32],
-) -> Result<Decision> {
+fn decide(existing: Option<(u64, [u8; 32])>, sequence: u64, fingerprint: [u8; 32]) -> Result<Decision> {
     let Some((seen, seen_fingerprint)) = existing else {
         return Ok(Decision::Replace);
     };
@@ -905,18 +867,10 @@ impl Topology {
     /// Replay preflight only; callers still need signature and authorization checks before mutation.
     pub fn check_sequence(&self, record: &Record) -> Result<bool> {
         let prior = match &record.body {
-            Body::Gateways { .. } => self
-                .gateways
-                .get(&record.id())
-                .map(|s| (s.sequence, s.fingerprint)),
-            Body::Node { .. } => self
-                .nodes
-                .get(&record.id())
-                .map(|s| (s.sequence, s.fingerprint)),
+            Body::Gateways { .. } => self.gateways.get(&record.id()).map(|s| (s.sequence, s.fingerprint)),
+            Body::Node { .. } => self.nodes.get(&record.id()).map(|s| (s.sequence, s.fingerprint)),
             Body::Link {
-                neighbor,
-                transport,
-                ..
+                neighbor, transport, ..
             } => self
                 .links
                 .get(&(record.id(), *neighbor, *transport))
@@ -935,13 +889,7 @@ impl Topology {
     }
 
     /// Verify first, mutate second; quota and replay decisions never consume a slot.
-    pub fn insert(
-        &mut self,
-        record: Record,
-        members: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<bool> {
+    pub fn insert(&mut self, record: Record, members: &Members, wall: u64, now: u64) -> Result<bool> {
         if record.network != self.network {
             return Err(Error::Topology(TopologyError::NetworkMismatch));
         }
@@ -1000,17 +948,12 @@ impl Topology {
         };
         let link = match &record.body {
             Body::Link {
-                neighbor,
-                transport,
-                ..
+                neighbor, transport, ..
             } => Some((origin, *neighbor, *transport)),
             Body::Node { .. } | Body::Gateways { .. } | Body::CrossLink { .. } => None,
         };
         if let Some((boot, relay)) = node {
-            let existing = self
-                .nodes
-                .get(&origin)
-                .map(|slot| (slot.sequence, slot.fingerprint));
+            let existing = self.nodes.get(&origin).map(|slot| (slot.sequence, slot.fingerprint));
             match decide(existing, sequence, fingerprint)? {
                 Decision::Skip => return Ok(false),
                 Decision::Replace => {}
@@ -1027,9 +970,7 @@ impl Topology {
                 // retire stale payloads without removing their replay floors.
                 for ((owner, neighbor, _), slot) in &mut self.links {
                     let outgoing = *owner == origin;
-                    if (outgoing || *neighbor == origin)
-                        && !slot.matches_node(outgoing, boot, grant.revision)
-                    {
+                    if (outgoing || *neighbor == origin) && !slot.matches_node(outgoing, boot, grant.revision) {
                         slot.record = None;
                     }
                 }
@@ -1055,10 +996,7 @@ impl Topology {
                 reason: "unsupported in this context",
             }));
         };
-        let existing = self
-            .links
-            .get(&key)
-            .map(|slot| (slot.sequence, slot.fingerprint));
+        let existing = self.links.get(&key).map(|slot| (slot.sequence, slot.fingerprint));
         match decide(existing, sequence, fingerprint)? {
             Decision::Skip => return Ok(false),
             Decision::Replace => {}
@@ -1152,8 +1090,7 @@ impl Topology {
             }));
         };
         let forwarder_claims = members.get(&forwarder, wall, now)?;
-        if forwarder_claims.network != self.network
-            || (record.network != self.network && *peer_network != self.network)
+        if forwarder_claims.network != self.network || (record.network != self.network && *peer_network != self.network)
         {
             return Err(Error::Topology(TopologyError::NetworkMismatch));
         }
@@ -1181,16 +1118,9 @@ impl Topology {
                 reason: "unsupported in this context",
             }));
         };
-        let key = (
-            (record.network, record.id()),
-            (*peer_network, *neighbor),
-            *transport,
-        );
+        let key = ((record.network, record.id()), (*peer_network, *neighbor), *transport);
         let fingerprint = fingerprint(&record)?;
-        let prior = self
-            .cross_links
-            .get(&key)
-            .map(|s| (s.sequence, s.fingerprint));
+        let prior = self.cross_links.get(&key).map(|s| (s.sequence, s.fingerprint));
         if matches!(decide(prior, record.sequence, fingerprint)?, Decision::Skip) {
             return Ok(false);
         }
@@ -1218,10 +1148,7 @@ impl Topology {
             (local, peer, session.local_boot, session.peer_boot),
             (peer, local, session.peer_boot, session.local_boot),
         ] {
-            let Some(slot) = self
-                .cross_links
-                .get_mut(&(origin, target, session.transport))
-            else {
+            let Some(slot) = self.cross_links.get_mut(&(origin, target, session.transport)) else {
                 continue;
             };
             if slot.record.as_ref().is_some_and(|record| {
@@ -1298,10 +1225,7 @@ impl Topology {
     pub fn gateway_record(&self, id: &NodeId, wall: u64, now: u64) -> Option<&Record> {
         let node = self.nodes.get(id)?;
         let slot = self.gateways.get(id)?;
-        if !node.live(wall, now)
-            || !slot.live(wall, now)
-            || (node.boot, node.revision) != (slot.boot, slot.revision)
-        {
+        if !node.live(wall, now) || !slot.live(wall, now) || (node.boot, node.revision) != (slot.boot, slot.revision) {
             return None;
         }
         slot.record.as_ref()
@@ -1315,22 +1239,15 @@ impl Topology {
     }
 
     /// 出口恢复时重发断网期间无法送达的撤回公告，不延长原记录期限。
-    pub fn withdrawn_links(
-        &self,
-        origin: NodeId,
-        wall: u64,
-        now: u64,
-    ) -> impl Iterator<Item = &Record> {
-        self.links
-            .iter()
-            .filter_map(move |(&(author, _, _), slot)| {
-                let record = slot.record.as_ref()?;
-                (author == origin
-                    && slot.live(now)
-                    && record.expires > wall
-                    && matches!(record.body, Body::Link { up: false, .. }))
-                .then_some(record)
-            })
+    pub fn withdrawn_links(&self, origin: NodeId, wall: u64, now: u64) -> impl Iterator<Item = &Record> {
+        self.links.iter().filter_map(move |(&(author, _, _), slot)| {
+            let record = slot.record.as_ref()?;
+            (author == origin
+                && slot.live(now)
+                && record.expires > wall
+                && matches!(record.body, Body::Link { up: false, .. }))
+            .then_some(record)
+        })
     }
 
     pub fn records(&self, wall: u64, now: u64) -> Vec<Record> {
@@ -1422,14 +1339,7 @@ impl Topology {
             else {
                 continue;
             };
-            if (boot, peer_boot, peering, proof)
-                != (
-                    reverse_peer_boot,
-                    reverse_boot,
-                    reverse_peering,
-                    reverse_proof,
-                )
-            {
+            if (boot, peer_boot, peering, proof) != (reverse_peer_boot, reverse_boot, reverse_peering, reverse_proof) {
                 continue;
             }
             // 两份旧签名仍可互相匹配，本网网关的启动实例还必须与已知节点公告一致。
@@ -1438,10 +1348,7 @@ impl Topology {
             } else {
                 (b.1, peer_boot)
             };
-            if self
-                .known_boot(&local)
-                .is_some_and(|current| current != *advertised)
-            {
+            if self.known_boot(&local).is_some_and(|current| current != *advertised) {
                 continue;
             }
             let cost = *cost.max(reverse_cost);
@@ -1491,10 +1398,7 @@ impl Topology {
                 continue;
             };
             // A renewed or revoked ticket invalidates records signed under the old one.
-            if grant.network != self.network
-                || node_id(&grant.public) != *id
-                || grant.revision != slot.revision
-            {
+            if grant.network != self.network || node_id(&grant.public) != *id || grant.revision != slot.revision {
                 continue;
             }
             if slot.relay && !grant.relay {
@@ -1533,10 +1437,7 @@ impl Topology {
             {
                 continue;
             }
-            let (Some(near), Some(far)) = (
-                up_parts(slot.record.as_ref()),
-                up_parts(reverse.record.as_ref()),
-            ) else {
+            let (Some(near), Some(far)) = (up_parts(slot.record.as_ref()), up_parts(reverse.record.as_ref())) else {
                 continue;
             };
             let (a_boot, a_peer, a_proof, a_cost) = near;
@@ -1750,12 +1651,7 @@ mod tests {
         assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
         let snapshot = topology.snapshot(&members, WALL, NOW);
         assert!(snapshot.nodes.is_empty() && snapshot.links.is_empty());
-        assert!(
-            topology
-                .cross_adjacency(WALL + 20, NOW + 20_000)
-                .edges
-                .is_empty()
-        );
+        assert!(topology.cross_adjacency(WALL + 20, NOW + 20_000).edges.is_empty());
     }
 
     #[test]
@@ -1818,11 +1714,7 @@ mod tests {
         let old_a = make(&session, false, 1);
         let old_b = make(&session, true, 1);
         for record in [old_a.clone(), old_b.clone()] {
-            assert!(
-                topology
-                    .insert_cross_link(record, &session, WALL, NOW)
-                    .unwrap()
-            );
+            assert!(topology.insert_cross_link(record, &session, WALL, NOW).unwrap());
         }
         assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
 
@@ -1834,11 +1726,7 @@ mod tests {
             public: a.public(),
             ..grant(1, 1)
         };
-        assert!(
-            topology
-                .admit(local_record(1, 1), local_grant(), WALL, NOW)
-                .unwrap()
-        );
+        assert!(topology.admit(local_record(1, 1), local_grant(), WALL, NOW).unwrap());
         assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
 
         let mut variants = [session; 7];
@@ -1864,20 +1752,12 @@ mod tests {
             Body::Node { .. }
         ));
         for record in [old_a.clone(), old_b.clone()] {
-            assert!(
-                !topology
-                    .insert_cross_link(record, &session, WALL, NOW)
-                    .unwrap()
-            );
+            assert!(!topology.insert_cross_link(record, &session, WALL, NOW).unwrap());
         }
         assert!(topology.cross_adjacency(WALL, NOW).edges.is_empty());
 
         for record in [make(&other, false, 2), make(&other, true, 2)] {
-            assert!(
-                topology
-                    .insert_cross_link(record, &other, WALL, NOW)
-                    .unwrap()
-            );
+            assert!(topology.insert_cross_link(record, &other, WALL, NOW).unwrap());
         }
         topology.remove_cross_link_session(&session);
         assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
@@ -1886,11 +1766,7 @@ mod tests {
             Err(Error::Sequence(SequenceError::StaleSequence))
         ));
         // 本网网关重启后，两端仍然匹配的旧公告也不能为新实例提供跨网路径。
-        assert!(
-            topology
-                .admit(local_record(2, 9), local_grant(), WALL, NOW)
-                .unwrap()
-        );
+        assert!(topology.admit(local_record(2, 9), local_grant(), WALL, NOW).unwrap());
         assert!(topology.cross_adjacency(WALL, NOW).edges.is_empty());
         let restarted = CrossLinkSession {
             local_boot: [9; 16],
@@ -1903,12 +1779,7 @@ mod tests {
         }
         assert_eq!(topology.cross_adjacency(WALL, NOW).edges.len(), 1);
         topology.expire(WALL, NOW + 20_000);
-        assert!(
-            topology
-                .cross_adjacency(WALL, NOW + 20_000)
-                .edges
-                .is_empty()
-        );
+        assert!(topology.cross_adjacency(WALL, NOW + 20_000).edges.is_empty());
         assert!(
             !topology
                 .insert_cross_link(make(&restarted, true, 3), &restarted, WALL, NOW + 20_000)
@@ -2037,10 +1908,7 @@ mod tests {
 
         let mut hints = good.clone();
         hints[PREFIX_LEN + NODE_HINTS] = MAX_HINTS as u8 + 1;
-        assert!(matches!(
-            Record::decode(&hints),
-            Err(Error::Hint(HintError::TooMany))
-        ));
+        assert!(matches!(Record::decode(&hints), Err(Error::Hint(HintError::TooMany))));
 
         let mut status = link_record(1, 2, TransportKind::Udp4, (1, 2), 3, true, 1, 1, 100)
             .encode()
@@ -2091,9 +1959,7 @@ mod tests {
         ));
         assert!(matches!(
             Record::sign(node(), &identity, NET, 0, 100, 120),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "sequence"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "sequence" }))
         ));
         let mut zero_boot = node();
         if let Body::Node { boot, .. } = &mut zero_boot {
@@ -2130,14 +1996,7 @@ mod tests {
             }))
         ));
         assert!(matches!(
-            Record::sign(
-                link([9; 32], MAX_COST + 1, [8; 32]),
-                &identity,
-                NET,
-                1,
-                100,
-                120
-            ),
+            Record::sign(link([9; 32], MAX_COST + 1, [8; 32]), &identity, NET, 1, 100, 120),
             Err(Error::Decode(crate::DecodeError::InvalidValue {
                 field: "link cost",
                 reason: "outside permitted range"
@@ -2145,9 +2004,7 @@ mod tests {
         ));
         assert!(matches!(
             Record::sign(link([9; 32], 1, [0; 32]), &identity, NET, 1, 100, 120),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "link proof"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "link proof" }))
         ));
 
         let signed = Record::sign(link([9; 32], 5, [8; 32]), &identity, NET, 1, 100, 120).unwrap();
@@ -2293,10 +2150,7 @@ mod tests {
                 sequence,
                 1_020,
             );
-            assert!(
-                left.admit(record.clone(), grant(origin, 1), WALL, NOW)
-                    .unwrap()
-            );
+            assert!(left.admit(record.clone(), grant(origin, 1), WALL, NOW).unwrap());
             assert!(right.admit(record, grant(origin, 1), WALL, NOW).unwrap());
         }
         for record in right.records(WALL, NOW) {
@@ -2314,12 +2168,7 @@ mod tests {
         for public in 1..=MAX_NODES as u8 {
             assert!(
                 topology
-                    .admit(
-                        node_record(public, 1, public, 1_020),
-                        grant(public, 1),
-                        WALL,
-                        NOW
-                    )
+                    .admit(node_record(public, 1, public, 1_020), grant(public, 1), WALL, NOW)
                     .unwrap()
             );
         }
@@ -2339,17 +2188,7 @@ mod tests {
             assert!(
                 topology
                     .admit(
-                        link_record(
-                            1,
-                            neighbor,
-                            TransportKind::Udp4,
-                            (1, neighbor),
-                            3,
-                            true,
-                            1,
-                            1,
-                            1_020
-                        ),
+                        link_record(1, neighbor, TransportKind::Udp4, (1, neighbor), 3, true, 1, 1, 1_020),
                         grant(1, 1),
                         WALL,
                         NOW
@@ -2396,17 +2235,7 @@ mod tests {
         assert_eq!(topology.resources().1, MAX_LINKS);
         assert!(matches!(
             topology.admit(
-                link_record(
-                    201,
-                    202,
-                    TransportKind::Udp4,
-                    (201, 202),
-                    3,
-                    true,
-                    1,
-                    1,
-                    1_020
-                ),
+                link_record(201, 202, TransportKind::Udp4, (201, 202), 3, true, 1, 1, 1_020),
                 grant(201, 1),
                 WALL,
                 NOW
@@ -2536,13 +2365,7 @@ mod tests {
             );
             assert!(topology.admit(record, grant(origin, 1), WALL, NOW).unwrap());
         }
-        assert_eq!(
-            topology
-                .graph(WALL, NOW + 4_999, all_authorized)
-                .links
-                .len(),
-            1
-        );
+        assert_eq!(topology.graph(WALL, NOW + 4_999, all_authorized).links.len(), 1);
         let graph = topology.graph(WALL, NOW + 5_000, all_authorized);
         assert_eq!(graph.nodes.len(), 2);
         assert!(graph.links.is_empty());
@@ -2605,12 +2428,8 @@ mod tests {
         let (mut topology, a, b) = pair(1020);
         let first = link_record(a, b, TransportKind::Udp4, (a, b), 3, true, 1, 1, 1020);
         let second = link_record(b, a, TransportKind::Udp4, (b, a), 3, true, 1, 1, 1020);
-        topology
-            .admit(first.clone(), grant(a, 1), WALL, NOW)
-            .unwrap();
-        topology
-            .admit(second.clone(), grant(b, 1), WALL, NOW)
-            .unwrap();
+        topology.admit(first.clone(), grant(a, 1), WALL, NOW).unwrap();
+        topology.admit(second.clone(), grant(b, 1), WALL, NOW).unwrap();
         assert_eq!(topology.graph(WALL, NOW, all_authorized).links.len(), 1);
         topology
             .admit(node_record(a, 2, a, 1020), grant(a, 2), WALL, NOW)
@@ -2689,9 +2508,7 @@ mod tests {
             let (a_ticket, old_ticket, new_ticket) = (ticket(&a, 1), ticket(&b, 1), ticket(&b, 2));
             members.apply(a_ticket.clone(), WALL, NOW).unwrap();
             members.apply(old_ticket.clone(), WALL, NOW).unwrap();
-            topology
-                .insert(node(&a, 1, &a_ticket, 1), &members, WALL, NOW)
-                .unwrap();
+            topology.insert(node(&a, 1, &a_ticket, 1), &members, WALL, NOW).unwrap();
             if had_old_node {
                 topology
                     .insert(node(&b, 2, &old_ticket, 1), &members, WALL, NOW)
@@ -2699,18 +2516,11 @@ mod tests {
             }
             let stale = links(TransportKind::Udp4, 2);
             for record in &stale {
-                assert!(
-                    topology
-                        .insert(record.clone(), &members, WALL, NOW)
-                        .unwrap()
-                );
+                assert!(topology.insert(record.clone(), &members, WALL, NOW).unwrap());
             }
             members.apply(new_ticket.clone(), WALL, NOW).unwrap();
             let wrong_boot = links(TransportKind::Tcp4, 9);
-            for record in links(TransportKind::Udp6, 2)
-                .into_iter()
-                .chain(wrong_boot.clone())
-            {
+            for record in links(TransportKind::Udp6, 2).into_iter().chain(wrong_boot.clone()) {
                 assert!(topology.insert(record, &members, WALL, NOW).unwrap());
             }
             assert!(topology.snapshot(&members, WALL, NOW).links.is_empty());
@@ -2735,12 +2545,8 @@ mod tests {
         let (mut topology, a, b) = pair(1020);
         let old_a = link_record(a, b, TransportKind::Udp4, (a, b), 3, true, 1, 1, 1020);
         let old_b = link_record(b, a, TransportKind::Udp4, (b, a), 3, true, 1, 1, 1020);
-        topology
-            .admit(old_a.clone(), grant(a, 1), WALL, NOW)
-            .unwrap();
-        topology
-            .admit(old_b.clone(), grant(b, 1), WALL, NOW)
-            .unwrap();
+        topology.admit(old_a.clone(), grant(a, 1), WALL, NOW).unwrap();
+        topology.admit(old_b.clone(), grant(b, 1), WALL, NOW).unwrap();
         let next_a = link_record(a, b, TransportKind::Udp4, (a, 9), 4, true, 1, 2, 1020);
         let next_b = link_record(b, a, TransportKind::Udp4, (9, a), 4, true, 1, 2, 1020);
         topology.admit(next_a, grant(a, 1), WALL, NOW).unwrap();
@@ -2781,17 +2587,7 @@ mod tests {
             assert!(
                 topology
                     .admit(
-                        link_record(
-                            1,
-                            neighbor,
-                            TransportKind::Udp4,
-                            (1, neighbor),
-                            3,
-                            true,
-                            1,
-                            1,
-                            1_020
-                        ),
+                        link_record(1, neighbor, TransportKind::Udp4, (1, neighbor), 3, true, 1, 1, 1_020),
                         grant(1, 1),
                         WALL,
                         NOW
@@ -2814,11 +2610,7 @@ mod tests {
         assert_eq!(topology.resources().1, MAX_LINKS_PER_ORIGIN);
 
         // The retired bytes and their sequence floor survive even after expiry.
-        assert!(
-            !topology
-                .admit(first.clone(), grant(1, 1), WALL, expired_now)
-                .unwrap()
-        );
+        assert!(!topology.admit(first.clone(), grant(1, 1), WALL, expired_now).unwrap());
         assert!(matches!(
             topology.admit(
                 link_record(1, 2, TransportKind::Udp4, (1, 2), 9, true, 1, 1, 1_020),
@@ -2855,17 +2647,7 @@ mod tests {
             assert!(
                 topology
                     .admit(
-                        link_record(
-                            1,
-                            neighbor,
-                            TransportKind::Udp4,
-                            (1, neighbor),
-                            3,
-                            true,
-                            1,
-                            1,
-                            1_021
-                        ),
+                        link_record(1, neighbor, TransportKind::Udp4, (1, neighbor), 3, true, 1, 1, 1_021),
                         grant(1, 1),
                         WALL,
                         expired_now
@@ -2902,17 +2684,7 @@ mod tests {
             assert!(
                 topology
                     .admit(
-                        link_record(
-                            1,
-                            neighbor,
-                            TransportKind::Udp4,
-                            (1, neighbor),
-                            3,
-                            true,
-                            1,
-                            1,
-                            1_020
-                        ),
+                        link_record(1, neighbor, TransportKind::Udp4, (1, neighbor), 3, true, 1, 1, 1_020),
                         grant(1, 1),
                         WALL,
                         NOW
@@ -2931,17 +2703,7 @@ mod tests {
             assert!(
                 topology
                     .admit(
-                        link_record(
-                            1,
-                            neighbor,
-                            TransportKind::Udp4,
-                            (9, neighbor),
-                            4,
-                            true,
-                            1,
-                            1,
-                            1_020
-                        ),
+                        link_record(1, neighbor, TransportKind::Udp4, (9, neighbor), 4, true, 1, 1, 1_020),
                         grant(1, 1),
                         WALL,
                         NOW
@@ -2967,17 +2729,7 @@ mod tests {
             assert!(
                 topology
                     .admit(
-                        link_record(
-                            1,
-                            neighbor,
-                            TransportKind::Udp4,
-                            (9, neighbor),
-                            4,
-                            true,
-                            1,
-                            1,
-                            1_020
-                        ),
+                        link_record(1, neighbor, TransportKind::Udp4, (9, neighbor), 4, true, 1, 1, 1_020),
                         grant(1, 1),
                         WALL,
                         NOW

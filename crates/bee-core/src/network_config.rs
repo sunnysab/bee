@@ -117,11 +117,7 @@ impl NetworkConfig {
         check_entries(&self.ip_pools, |p| p.pool, Action::SetIpPool)?;
         check_entries(&self.ip_reservations, |c| c.claim, Action::ReserveAddress)?;
         check_entries(&self.guest_policies, |p| p.resource, Action::SetGuestPolicy)?;
-        check_entries(
-            &self.connectivity_policies,
-            |p| p.node,
-            Action::SetConnectivityPolicy,
-        )
+        check_entries(&self.connectivity_policies, |p| p.node, Action::SetConnectivityPolicy)
     }
 }
 
@@ -149,9 +145,7 @@ use crate::encoding::hex;
 struct Hex<const N: usize>([u8; N]);
 
 impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
-    fn deserialize<D: de::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         let bad = || de::Error::custom("invalid identifier");
         let id = crate::encoding::decode_mixed(&text).ok_or_else(bad)?;
@@ -215,16 +209,11 @@ pub struct Cidr {
 
 impl Cidr {
     pub fn new(address: IpAddr, prefix_len: u8) -> Result<Self> {
-        Prefix::new(address, prefix_len).ok_or(Error::Decode(
-            crate::DecodeError::InvalidValue {
-                field: "network configuration CIDR",
-                reason: "invalid or noncanonical prefix",
-            },
-        ))?;
-        Ok(Self {
-            address,
-            prefix_len,
-        })
+        Prefix::new(address, prefix_len).ok_or(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "network configuration CIDR",
+            reason: "invalid or noncanonical prefix",
+        }))?;
+        Ok(Self { address, prefix_len })
     }
 
     pub fn address(self) -> IpAddr {
@@ -257,10 +246,7 @@ impl FromStr for Cidr {
             })
         };
         let (address, len) = text.split_once('/').ok_or_else(bad)?;
-        Self::new(
-            address.parse().map_err(|_| bad())?,
-            decimal(len).ok_or_else(bad)?,
-        )
+        Self::new(address.parse().map_err(|_| bad())?, decimal(len).ok_or_else(bad)?)
     }
 }
 
@@ -289,10 +275,7 @@ impl From<PacketAddrMatch> for PacketSelector {
         match value {
             PacketAddrMatch::Any => Self::Any,
             PacketAddrMatch::Node(node) => Self::Node(node),
-            PacketAddrMatch::Cidr(address, prefix_len) => Self::Prefix(Cidr {
-                address,
-                prefix_len,
-            }),
+            PacketAddrMatch::Cidr(address, prefix_len) => Self::Prefix(Cidr { address, prefix_len }),
         }
     }
 }
@@ -324,8 +307,7 @@ impl<'de> Deserialize<'de> for PacketSelector {
             return Ok(Self::Any);
         }
         if let Some(node) = text.strip_prefix("node:") {
-            return Hex::deserialize(de::value::StrDeserializer::<D::Error>::new(node))
-                .map(|Hex(id)| Self::Node(id));
+            return Hex::deserialize(de::value::StrDeserializer::<D::Error>::new(node)).map(|Hex(id)| Self::Node(id));
         }
         text.parse().map(Self::Prefix).map_err(de::Error::custom)
     }
@@ -412,10 +394,7 @@ impl<'de> Deserialize<'de> for PacketPorts {
             }
             NumberText::Text(text) => {
                 let (first, last) = text.split_once('-').ok_or_else(bad)?;
-                (
-                    decimal(first).ok_or_else(bad)?,
-                    decimal(last).ok_or_else(bad)?,
-                )
+                (decimal(first).ok_or_else(bad)?, decimal(last).ok_or_else(bad)?)
             }
         };
         Self::new(first, last).map_err(de::Error::custom)
@@ -434,15 +413,9 @@ pub struct PacketAclSpec {
     #[serde(serialize_with = "serialize_selector")]
     pub dst: PacketSelector,
     pub proto: PacketProtocol,
-    #[serde(
-        serialize_with = "serialize_ports",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(serialize_with = "serialize_ports", skip_serializing_if = "Option::is_none")]
     pub src_ports: Option<PacketPorts>,
-    #[serde(
-        serialize_with = "serialize_ports",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(serialize_with = "serialize_ports", skip_serializing_if = "Option::is_none")]
     pub dst_ports: Option<PacketPorts>,
     #[serde(with = "EffectName")]
     pub effect: Effect,
@@ -460,10 +433,7 @@ pub fn serialize_selector<S: serde::Serializer>(
 ) -> std::result::Result<S::Ok, S::Error> {
     s.collect_str(selector)
 }
-fn serialize_ports<S: serde::Serializer>(
-    ports: &Option<PacketPorts>,
-    s: S,
-) -> std::result::Result<S::Ok, S::Error> {
+fn serialize_ports<S: serde::Serializer>(ports: &Option<PacketPorts>, s: S) -> std::result::Result<S::Ok, S::Error> {
     match ports {
         None => s.serialize_none(),
         Some(p) if p.first == p.last => s.serialize_u16(p.first),
@@ -525,10 +495,8 @@ impl PacketAclSpec {
         let families = [family(self.src), family(self.dst)];
         if !PacketFilterRule::from(self).is_valid()
             || matches!(families, [Some(a), Some(b)] if a != b)
-            || (PacketProto::from(self.proto) == PacketProto::Icmp
-                && families.contains(&Some(false)))
-            || (PacketProto::from(self.proto) == PacketProto::Icmpv6
-                && families.contains(&Some(true)))
+            || (PacketProto::from(self.proto) == PacketProto::Icmp && families.contains(&Some(false)))
+            || (PacketProto::from(self.proto) == PacketProto::Icmpv6 && families.contains(&Some(true)))
         {
             return Err(Error::Decode(crate::DecodeError::InvalidValue {
                 field: "packet ACL",
@@ -595,21 +563,14 @@ pub fn sort_packets(specs: &mut [PacketAclSpec]) {
     specs.sort_unstable_by_key(|spec| (spec.priority, spec.rule));
 }
 
-pub fn read_declarations(
-    view: &Declarations<'_>,
-    network: NetworkId,
-    epoch: u64,
-) -> Result<NetworkConfig> {
+pub fn read_declarations(view: &Declarations<'_>, network: NetworkId, epoch: u64) -> Result<NetworkConfig> {
     if network != view.network() || epoch != view.epoch() {
         return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
     }
     if view.node_default().is_none() && view.members().any(|member| member.group.is_some()) {
         return Err(GovernanceError::LegacyGroupsRequireMigration.into());
     }
-    let mut packet_acl: Vec<_> = view
-        .packet_rules()
-        .map(|(r, _)| PacketAclSpec::from(r))
-        .collect();
+    let mut packet_acl: Vec<_> = view.packet_rules().map(|(r, _)| PacketAclSpec::from(r)).collect();
     sort_packets(&mut packet_acl);
     Ok(NetworkConfig {
         network,
@@ -635,14 +596,8 @@ pub fn read_declarations(
         packet_acl,
         ip_pools: view.pools().map(|p| (p.pool, p.clone())).collect(),
         ip_reservations: view.claims().map(|c| (c.claim, c.clone())).collect(),
-        guest_policies: view
-            .guest_policies()
-            .map(|p| (p.resource, p.clone()))
-            .collect(),
-        connectivity_policies: view
-            .connectivity_policies()
-            .map(|p| (p.node, p.clone()))
-            .collect(),
+        guest_policies: view.guest_policies().map(|p| (p.resource, p.clone())).collect(),
+        connectivity_policies: view.connectivity_policies().map(|p| (p.node, p.clone())).collect(),
     })
 }
 
@@ -685,10 +640,7 @@ fn diff_names<const N: usize>(
     set: impl Fn([u8; N], Option<String>) -> Action,
 ) -> Delta {
     let mut delta = Delta::default();
-    let entry = |id: &[u8; N]| PlanEntry {
-        section,
-        id: hex(id),
-    };
+    let entry = |id: &[u8; N]| PlanEntry { section, id: hex(id) };
     for (id, old) in current {
         match desired.get(id) {
             Some(name) if name == old => {
@@ -776,12 +728,7 @@ pub fn plan_network_declarations(
     packet_versions: &BTreeMap<RuleId, OpId>,
 ) -> Result<NetworkPlan> {
     desired.validate()?;
-    if current.node_default.is_none()
-        && current
-            .members
-            .values()
-            .any(|member| member.group.is_some())
-    {
+    if current.node_default.is_none() && current.members.values().any(|member| member.group.is_some()) {
         return Err(GovernanceError::LegacyGroupsRequireMigration.into());
     }
     // 已迁移网络的历史组号不参与授权，比较时不产生清组操作。
@@ -800,10 +747,7 @@ pub fn plan_network_declarations(
     {
         return Err(Error::Invalid("NETWORK_CONFIG_CONTEXT_MISMATCH"));
     }
-    if current
-        .acl
-        .keys()
-        .any(|rule| !rule_versions.contains_key(rule))
+    if current.acl.keys().any(|rule| !rule_versions.contains_key(rule))
         || current
             .packet_acl
             .iter()
@@ -986,13 +930,11 @@ pub fn plan_network_declarations(
         &mut summary,
         Action::SetGuestPolicy,
         |resource, policy| {
-            policy
-                .enabled
-                .then_some(Action::SetGuestPolicy(SetGuestPolicy {
-                    resource: *resource,
-                    enabled: false,
-                    max_lease_secs: 0,
-                }))
+            policy.enabled.then_some(Action::SetGuestPolicy(SetGuestPolicy {
+                resource: *resource,
+                enabled: false,
+                max_lease_secs: 0,
+            }))
         },
     );
     let connectivity = diff(
@@ -1002,13 +944,13 @@ pub fn plan_network_declarations(
         &mut summary,
         Action::SetConnectivityPolicy,
         |node, policy| {
-            (policy.mapping_allow || policy.dht_allow != DhtMode::Off).then_some(
-                Action::SetConnectivityPolicy(SetConnectivityPolicy {
+            (policy.mapping_allow || policy.dht_allow != DhtMode::Off).then_some(Action::SetConnectivityPolicy(
+                SetConnectivityPolicy {
                     node: *node,
                     mapping_allow: false,
                     dht_allow: DhtMode::Off,
-                }),
-            )
+                },
+            ))
         },
     );
     for action in &reservations.upserts {
@@ -1019,15 +961,11 @@ pub fn plan_network_declarations(
             .ip_pools
             .get(&claim.pool)
             .or_else(|| current.ip_pools.get(&claim.pool))
-            .ok_or(Error::ManagementState(
-                crate::ManagementStateError::UnknownPool,
-            ))?;
+            .ok_or(Error::ManagementState(crate::ManagementStateError::UnknownPool))?;
         if !desired.members.contains_key(&claim.node) {
             return Err(Error::Governance(GovernanceError::UnknownMember));
         }
-        if claim.realm != pool.realm
-            || !Cidr::new(pool.address, pool.prefix_len)?.contains(claim.address)
-        {
+        if claim.realm != pool.realm || !Cidr::new(pool.address, pool.prefix_len)?.contains(claim.address) {
             return Err(Error::Decode(crate::DecodeError::InvalidValue {
                 field: "address reservation",
                 reason: "realm or address does not match pool",
@@ -1035,9 +973,10 @@ pub fn plan_network_declarations(
         }
     }
     // 拒绝策略先于放宽策略提交，避免规则替换时暂时扩大权限。
-    let (acl_denies, acl_allows): (Vec<_>, Vec<_>) = acl.upserts.into_iter().partition(
-        |action| matches!(action, Action::PutAclRule(rule) if rule.effect == Effect::Deny),
-    );
+    let (acl_denies, acl_allows): (Vec<_>, Vec<_>) = acl
+        .upserts
+        .into_iter()
+        .partition(|action| matches!(action, Action::PutAclRule(rule) if rule.effect == Effect::Deny));
     let (acl_restrict_removals, acl_grant_removals): (Vec<_>, Vec<_>) = acl.removals.into_iter().partition(
         |action| matches!(action, Action::RemoveAclRule(remove) if current.acl[&remove.rule].effect == Effect::Allow),
     );

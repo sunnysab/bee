@@ -110,12 +110,7 @@ impl PeerLinkId {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != PEER_LINK_ID_BYTES {
-            return Err(crate::DecodeError::length(
-                "peering link",
-                PEER_LINK_ID_BYTES,
-                bytes.len(),
-            )
-            .into());
+            return Err(crate::DecodeError::length("peering link", PEER_LINK_ID_BYTES, bytes.len()).into());
         }
         let local_network = bytes[32..38].try_into().expect("checked link length");
         let remote_network = bytes[70..76].try_into().expect("checked link length");
@@ -162,12 +157,9 @@ impl SessionInstance {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != SESSION_INSTANCE_BYTES {
-            return Err(crate::DecodeError::length(
-                "peering session instance",
-                SESSION_INSTANCE_BYTES,
-                bytes.len(),
-            )
-            .into());
+            return Err(
+                crate::DecodeError::length("peering session instance", SESSION_INSTANCE_BYTES, bytes.len()).into(),
+            );
         }
         let instance = Self {
             link: PeerLinkId::decode(&bytes[..PEER_LINK_ID_BYTES])?,
@@ -260,10 +252,7 @@ mod tests {
         let scope = SessionScope::Dynamic(link);
         let decoded = PeerLinkId::decode(&link.encode().unwrap()).unwrap();
         assert_eq!(scope.bytes(), SessionScope::Dynamic(decoded).bytes());
-        assert_eq!(
-            scope.bytes(),
-            SessionScope::Peering(link.context().unwrap()).bytes()
-        );
+        assert_eq!(scope.bytes(), SessionScope::Peering(link.context().unwrap()).bytes());
 
         let mut remote = link;
         std::mem::swap(&mut remote.local_network, &mut remote.remote_network);
@@ -382,16 +371,10 @@ mod tests {
     fn peering_prologue_matches_remote_view() {
         let value = instance();
         let mut remote = value;
-        std::mem::swap(
-            &mut remote.link.local_network,
-            &mut remote.link.remote_network,
-        );
+        std::mem::swap(&mut remote.link.local_network, &mut remote.link.remote_network);
         std::mem::swap(&mut remote.link.local_root, &mut remote.link.remote_root);
         std::mem::swap(&mut remote.link.local_node, &mut remote.link.remote_node);
         std::mem::swap(&mut remote.link.local_role, &mut remote.link.remote_role);
-        assert_eq!(
-            value.prologue(1, &[[7; 32]]),
-            remote.prologue(1, &[[7; 32]])
-        );
+        assert_eq!(value.prologue(1, &[[7; 32]]), remote.prologue(1, &[[7; 32]]));
     }
 }

@@ -123,12 +123,7 @@ impl TransitScope {
     /// 提交为独立的 `Action::PeeringApproval`。声明与范围已固定在键中，
     /// 因此代次固定为 1，版本只表示过境修订号。撤销用当前版本和 `enabled=false`，
     /// 恢复须提高版本。该批准适用于符合成员条件的转发者，不指定静态网关。
-    pub fn approval(
-        &self,
-        revision: u64,
-        expected_op: OpId,
-        enabled: bool,
-    ) -> Result<PeeringApproval> {
+    pub fn approval(&self, revision: u64, expected_op: OpId, enabled: bool) -> Result<PeeringApproval> {
         self.validate()?;
         if revision == 0 {
             return Err(Error::Rpc(RpcFailure::TransitRevisionDenied));
@@ -151,9 +146,7 @@ impl TransitScope {
         state
             .peering_approval(&key)
             .map(|entry| &entry.approval)
-            .filter(|a| {
-                a.enabled && a.generation == 1 && a.digest == self.declaration && a.limits == key
-            })
+            .filter(|a| a.enabled && a.generation == 1 && a.digest == self.declaration && a.limits == key)
             .map(|a| a.version)
             .ok_or(Error::Rpc(RpcFailure::TransitApprovalDenied))
     }
@@ -192,11 +185,12 @@ impl TransitGrant {
             return Err(DecodeError::InvalidValue {
                 field: "transit grant lifetime and revisions",
                 reason: "revisions and start time must be nonzero and lifetime must be positive and bounded",
-            }.into());
+            }
+            .into());
         }
         for public in [&self.subject, &self.issuer] {
-            let key = ed25519_dalek::VerifyingKey::from_bytes(public)
-                .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+            let key =
+                ed25519_dalek::VerifyingKey::from_bytes(public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
             if key.is_weak() {
                 return Err(Error::Rpc(RpcFailure::BadPublicKey));
             }
@@ -257,25 +251,15 @@ impl TransitGrant {
     /// 仅检查固定布局及字段规范性。接纳凭证须调用 `authorize`。
     pub fn decode(mut bytes: &[u8]) -> Result<Self> {
         if bytes.len() != TRANSIT_GRANT_BYTES {
-            return Err(crate::DecodeError::length(
-                "transit grant",
-                TRANSIT_GRANT_BYTES,
-                bytes.len(),
-            )
-            .into());
+            return Err(crate::DecodeError::length("transit grant", TRANSIT_GRANT_BYTES, bytes.len()).into());
         }
         if !bytes.starts_with(HEADER) {
-            return Err(crate::DecodeError::InvalidMagic {
-                field: "transit grant",
-            }
-            .into());
+            return Err(crate::DecodeError::InvalidMagic { field: "transit grant" }.into());
         }
         fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
-            let (field, rest) = bytes
-                .split_first_chunk()
-                .ok_or(DecodeError::UnexpectedEof {
-                    needed: N.saturating_sub(bytes.len()),
-                })?;
+            let (field, rest) = bytes.split_first_chunk().ok_or(DecodeError::UnexpectedEof {
+                needed: N.saturating_sub(bytes.len()),
+            })?;
             *bytes = rest;
             Ok(*field)
         }
@@ -370,9 +354,7 @@ impl TransitGrant {
         if self.node_id() != peer {
             return Err(Error::Rpc(RpcFailure::TransitHolderDenied));
         }
-        if expected.revision != Some(self.revision)
-            || self.ticket_revision != expected.ticket_revision
-        {
+        if expected.revision != Some(self.revision) || self.ticket_revision != expected.ticket_revision {
             return Err(Error::Rpc(RpcFailure::TransitRevisionDenied));
         }
         if !(self.not_before..self.expires).contains(&wall) {
@@ -408,9 +390,9 @@ impl TransitQuery {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = bytes.strip_prefix(QUERY).ok_or(DecodeError::InvalidMagic {
-            field: "transit query",
-        })?;
+        let body = bytes
+            .strip_prefix(QUERY)
+            .ok_or(DecodeError::InvalidMagic { field: "transit query" })?;
         let (key, rest) = body.split_first_chunk().ok_or(DecodeError::UnexpectedEof {
             needed: 32usize.saturating_sub(body.len()),
         })?;
@@ -425,10 +407,7 @@ impl TransitQuery {
             }
             .into());
         }
-        Ok(Self {
-            key: *key,
-            revision,
-        })
+        Ok(Self { key: *key, revision })
     }
 
     fn revoked(&self, state: &State, declaration: [u8; 32]) -> bool {
@@ -437,18 +416,12 @@ impl TransitQuery {
             approval.generation == 1
                 && approval.digest == declaration
                 && approval.limits == self.key
-                && (approval.version > self.revision
-                    || (approval.version == self.revision && !approval.enabled))
+                && (approval.version > self.revision || (approval.version == self.revision && !approval.enabled))
         })
     }
 
     /// 只为已撤销或被更高版本取代的批准签名。沉默不表示许可有效。
-    pub fn revocation(
-        &self,
-        root: &Identity,
-        state: &State,
-        declaration: [u8; 32],
-    ) -> Option<TransitWithdrawal> {
+    pub fn revocation(&self, root: &Identity, state: &State, declaration: [u8; 32]) -> Option<TransitWithdrawal> {
         if root.public() != state.root() || !self.revoked(state, declaration) {
             return None;
         }
@@ -502,12 +475,8 @@ impl TransitWithdrawal {
         } else {
             (&grant.subject, WITHDRAW_DOMAIN)
         };
-        identity::verify_signature(
-            signer,
-            &[domain, &self.authorization].concat(),
-            &self.signature,
-        )
-        .map_err(|_| Error::Rpc(RpcFailure::TransitSignatureDenied))
+        identity::verify_signature(signer, &[domain, &self.authorization].concat(), &self.signature)
+            .map_err(|_| Error::Rpc(RpcFailure::TransitSignatureDenied))
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -522,16 +491,15 @@ impl TransitWithdrawal {
             .ok_or(DecodeError::InvalidMagic {
                 field: "transit withdrawal",
             })?;
-        let (authorization, signature) =
-            body.split_first_chunk().ok_or(DecodeError::UnexpectedEof {
-                needed: 32usize.saturating_sub(body.len()),
-            })?;
+        let (authorization, signature) = body.split_first_chunk().ok_or(DecodeError::UnexpectedEof {
+            needed: 32usize.saturating_sub(body.len()),
+        })?;
         Ok(Self {
             root,
             authorization: *authorization,
-            signature: signature.try_into().map_err(|_| {
-                DecodeError::length("transit withdrawal signature", 64, signature.len())
-            })?,
+            signature: signature
+                .try_into()
+                .map_err(|_| DecodeError::length("transit withdrawal signature", 64, signature.len()))?,
         })
     }
 }
@@ -596,8 +564,7 @@ impl VerifiedTransitGrant {
         destination: IpAddr,
         wall: u64,
     ) -> Result<()> {
-        self.0
-            .check(expected, peer, peering, source, destination, wall)
+        self.0.check(expected, peer, peering, source, destination, wall)
     }
 }
 
@@ -653,14 +620,7 @@ mod tests {
             altered[index] ^= 1;
             if let Ok(value) = TransitGrant::decode(&altered) {
                 assert!(value.clone().verify().is_err());
-                assert!(
-                    identity::verify_signature(
-                        &value.issuer,
-                        &value.signing_input(),
-                        &value.signature
-                    )
-                    .is_err()
-                );
+                assert!(identity::verify_signature(&value.issuer, &value.signing_input(), &value.signature).is_err());
             }
         }
         let root = Identity::fixture([1; 32], [0; 32], [0; 32]);
@@ -695,41 +655,15 @@ mod tests {
             result
         };
         check(&expected).unwrap();
-        assert!(
-            grant
-                .authorize(&expected, [5; 32], peering, src, dst, 100)
-                .is_err()
-        );
-        assert!(
-            grant
-                .authorize(&expected, peer, [1; 16], src, dst, 100)
-                .is_err()
-        );
-        assert!(
-            grant
-                .authorize(&expected, peer, peering, dst, src, 100)
-                .is_err()
-        );
-        assert!(
-            grant
-                .authorize(&expected, peer, peering, src, src, 100)
-                .is_err()
-        );
+        assert!(grant.authorize(&expected, [5; 32], peering, src, dst, 100).is_err());
+        assert!(grant.authorize(&expected, peer, [1; 16], src, dst, 100).is_err());
+        assert!(grant.authorize(&expected, peer, peering, dst, src, 100).is_err());
+        assert!(grant.authorize(&expected, peer, peering, src, src, 100).is_err());
         for wall in [99, 400] {
-            assert!(
-                grant
-                    .authorize(&expected, peer, peering, src, dst, wall)
-                    .is_err()
-            );
+            assert!(grant.authorize(&expected, peer, peering, src, dst, wall).is_err());
         }
         for revision in [None, Some(6), Some(8)] {
-            assert!(
-                check(&TransitExpectation {
-                    revision,
-                    ..expected
-                })
-                .is_err()
-            );
+            assert!(check(&TransitExpectation { revision, ..expected }).is_err());
         }
         assert!(
             check(&TransitExpectation {

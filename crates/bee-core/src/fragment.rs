@@ -5,8 +5,7 @@
 //! plaintext on the wire. Quotas reserve the *declared* group length, so a peer
 //! announcing a large packet and sending a single byte still pays for it.
 use crate::{
-    DecodeError, EpochId, Error, FragmentError, NodeId, ReassemblyScope, Result, SessionScope,
-    session::validate_ip,
+    DecodeError, EpochId, Error, FragmentError, NodeId, ReassemblyScope, Result, SessionScope, session::validate_ip,
 };
 use bee_wire::fragment::{FragmentHeader, MAX_FRAGMENTS, MAX_PACKET_LEN};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,13 +81,7 @@ struct Group {
 impl Group {
     /// `Ok(true)` for an exact repeat, `Ok(false)` for a new range, `Err` when
     /// the group must be destroyed.
-    fn verdict(
-        &self,
-        total: u16,
-        start: usize,
-        end: usize,
-        chunk: &[u8],
-    ) -> std::result::Result<bool, FragmentError> {
+    fn verdict(&self, total: u16, start: usize, end: usize, chunk: &[u8]) -> std::result::Result<bool, FragmentError> {
         if self.total != total {
             return Err(FragmentError::Decode(DecodeError::length(
                 "fragment total",
@@ -261,11 +254,7 @@ impl Reassembler {
         self.retain_scoped_epochs(SessionScope::Member([0; 6]), live);
     }
 
-    pub fn retain_scoped_epochs(
-        &mut self,
-        scope: SessionScope,
-        live: &BTreeSet<(NodeId, EpochId)>,
-    ) {
+    pub fn retain_scoped_epochs(&mut self, scope: SessionScope, live: &BTreeSet<(NodeId, EpochId)>) {
         self.groups
             .retain(|key, _| key.0 != scope || live.contains(&(key.1, key.2)));
     }
@@ -281,10 +270,7 @@ impl Reassembler {
     }
 
     fn reserved(&self) -> usize {
-        self.groups
-            .values()
-            .map(|group| usize::from(group.total))
-            .sum()
+        self.groups.values().map(|group| usize::from(group.total)).sum()
     }
 
     fn source_usage(&self, scope: SessionScope, source: NodeId) -> (usize, usize) {
@@ -341,12 +327,7 @@ mod tests {
     }
 
     fn slice(packet: &[u8], id: u64, offset: usize, len: usize) -> AuthenticatedFragment {
-        frag(
-            id,
-            packet.len() as u16,
-            offset as u16,
-            &packet[offset..offset + len],
-        )
+        frag(id, packet.len() as u16, offset as u16, &packet[offset..offset + len])
     }
 
     fn put(
@@ -386,10 +367,7 @@ mod tests {
         // An exact repeat is idempotent and does not touch the reservation.
         assert!(feed(&mut r, slice(&p, 7, 0, 100)).is_none());
         assert_eq!(r.resources(), (1, 300));
-        assert_eq!(
-            feed(&mut r, slice(&p, 7, 100, 100)).as_deref(),
-            Some(&p[..])
-        );
+        assert_eq!(feed(&mut r, slice(&p, 7, 100, 100)).as_deref(), Some(&p[..]));
         assert_eq!(r.resources(), (0, 0));
         // Another FragmentID is an independent group.
         assert!(feed(&mut r, slice(&p, 8, 0, 100)).is_none());
@@ -456,12 +434,10 @@ mod tests {
         assert!(feed(&mut r, slice(&p, 1, 0, 100)).is_none());
         assert!(matches!(
             feed_result(&mut r, frag(1, 201, 0, &p[..100])),
-            Err(Error::Fragment(FragmentError::Decode(
-                DecodeError::InvalidLength {
-                    field: "fragment total",
-                    ..
-                }
-            )))
+            Err(Error::Fragment(FragmentError::Decode(DecodeError::InvalidLength {
+                field: "fragment total",
+                ..
+            })))
         ));
         assert_eq!(r.resources(), (0, 0));
 
@@ -573,10 +549,7 @@ mod tests {
             assert!(feed(&mut r, slice(&p, id, 1144, 264)).is_none());
         }
         assert!(feed(&mut r, slice(&p, next, 0, 1144)).is_none());
-        assert_eq!(
-            r.resources(),
-            (MAX_SOURCE_GROUPS, MAX_SOURCE_GROUPS * p.len())
-        );
+        assert_eq!(r.resources(), (MAX_SOURCE_GROUPS, MAX_SOURCE_GROUPS * p.len()));
         assert_eq!(r.evicted_groups(), 1);
         assert_eq!(r.expired_groups(), 0);
         // 最早的组已被替换；迟到的片不能再挤掉更新的组。

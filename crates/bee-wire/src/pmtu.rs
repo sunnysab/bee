@@ -43,11 +43,7 @@ impl<'a> Packet<'a> {
         }
         match kind {
             Kind::Request if bytes.len() != measured_len => return Err(WireError::Invalid),
-            Kind::Request
-                if bytes[HEADER_LEN..bytes.len() - MAC_LEN]
-                    .iter()
-                    .any(|b| *b != 0) =>
-            {
+            Kind::Request if bytes[HEADER_LEN..bytes.len() - MAC_LEN].iter().any(|b| *b != 0) => {
                 return Err(WireError::Invalid);
             }
             Kind::Ack if bytes.len() != MIN_LEN => return Err(WireError::Invalid),
@@ -65,12 +61,7 @@ impl<'a> Packet<'a> {
         Self::encode(Kind::Request, nonce, measured_len, epoch, mac)
     }
 
-    pub fn ack(
-        nonce: [u8; 16],
-        measured_len: u16,
-        epoch: [u8; 16],
-        mac: [u8; MAC_LEN],
-    ) -> Result<Vec<u8>, WireError> {
+    pub fn ack(nonce: [u8; 16], measured_len: u16, epoch: [u8; 16], mac: [u8; MAC_LEN]) -> Result<Vec<u8>, WireError> {
         Self::encode(Kind::Ack, nonce, measured_len, epoch, mac)
     }
 
@@ -125,9 +116,7 @@ impl<'a> Packet<'a> {
     }
 
     pub fn mac(&self) -> &[u8; MAC_LEN] {
-        self.bytes[self.bytes.len() - MAC_LEN..]
-            .try_into()
-            .expect("长度已校验")
+        self.bytes[self.bytes.len() - MAC_LEN..].try_into().expect("长度已校验")
     }
 }
 
@@ -150,17 +139,10 @@ mod tests {
                 assert_eq!(packet.epoch(), &[2; 16]);
                 assert_eq!(packet.measured_len(), size);
                 assert_eq!(packet.mac(), &[3; 16]);
-                assert_eq!(
-                    packet.authenticated_bytes(),
-                    &encoded[..encoded.len() - MAC_LEN]
-                );
+                assert_eq!(packet.authenticated_bytes(), &encoded[..encoded.len() - MAC_LEN]);
                 assert_eq!(
                     encoded.len(),
-                    if kind == Kind::Request {
-                        size as usize
-                    } else {
-                        MIN_LEN
-                    }
+                    if kind == Kind::Request { size as usize } else { MIN_LEN }
                 );
             }
         }

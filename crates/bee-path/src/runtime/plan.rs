@@ -34,9 +34,10 @@ pub(super) struct Plan {
 
 impl Plan {
     pub fn recompute(&mut self) {
-        self.ready_deadline = self.branches.values().try_fold(self.expires, |min, b| {
-            b.ready_until.map(|until| min.min(until))
-        });
+        self.ready_deadline = self
+            .branches
+            .values()
+            .try_fold(self.expires, |min, b| b.ready_until.map(|until| min.min(until)));
     }
 
     pub fn forwardable(&self, now: u64) -> bool {

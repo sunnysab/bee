@@ -44,24 +44,14 @@ fn grant_to(subject: &Identity, mask: u16, scope: Scope) -> Action {
 }
 
 /// Root-sealed bytes that skipped `prepare`, to prove `accept` re-checks authority.
-fn forge(
-    state: &State,
-    author: &Identity,
-    claims: OperationClaims,
-    action: Action,
-    at: u64,
-) -> Commit {
+fn forge(state: &State, author: &Identity, claims: OperationClaims, action: Action, at: u64) -> Commit {
     let op = Op::signed(author, claims, action).unwrap();
     Commit::signed(&root(), op, state.head().0 + 1, state.head().1, at).unwrap()
 }
 
 #[test]
 fn connectivity_policy_body_is_strictly_34_bytes_after_tag_11() {
-    for (mode, wire) in [
-        (DhtMode::Off, 0u8),
-        (DhtMode::Lookup, 1),
-        (DhtMode::Announce, 2),
-    ] {
+    for (mode, wire) in [(DhtMode::Off, 0u8), (DhtMode::Lookup, 1), (DhtMode::Announce, 2)] {
         let action = policy_for(NODE, false, mode);
         let bytes = action.encode().unwrap();
         assert_eq!(bytes.len(), 35);
@@ -104,9 +94,7 @@ fn connectivity_policy_body_is_strictly_34_bytes_after_tag_11() {
     zero[1..33].fill(0);
     assert!(matches!(
         Action::decode(&zero),
-        Err(Error::Decode(crate::DecodeError::ZeroField {
-            field: "node"
-        }))
+        Err(Error::Decode(crate::DecodeError::ZeroField { field: "node" }))
     ));
     let mut flag = bytes.clone();
     flag[33] = 2;
@@ -138,9 +126,7 @@ fn connectivity_policy_body_is_strictly_34_bytes_after_tag_11() {
     // A Rust value is checked by the same decoder, so the local signer cannot seal it.
     assert!(matches!(
         policy_for([0; 32], true, DhtMode::Off).encode(),
-        Err(Error::Decode(crate::DecodeError::ZeroField {
-            field: "node"
-        }))
+        Err(Error::Decode(crate::DecodeError::ZeroField { field: "node" }))
     ));
 }
 
@@ -350,10 +336,7 @@ fn connectivity_policy_updates_in_place_and_is_independent_of_member_slots() {
         )
         .unwrap();
     }
-    assert_eq!(
-        state.configured_connectivity_policies().count(),
-        MAX_MEMBERS + 1
-    );
+    assert_eq!(state.configured_connectivity_policies().count(), MAX_MEMBERS + 1);
     seq += 1;
     seal(
         &mut state,
@@ -374,10 +357,7 @@ fn connectivity_policy_updates_in_place_and_is_independent_of_member_slots() {
     );
     state.accept(commit).unwrap();
     assert!(!state.is_unavailable());
-    assert_eq!(
-        state.configured_connectivity_policies().count(),
-        MAX_MEMBERS + 2
-    );
+    assert_eq!(state.configured_connectivity_policies().count(), MAX_MEMBERS + 2);
     assert!(state.connectivity_policy(&candidate, NOW + seq).is_none());
     let snapshot = state.compact(&root()).unwrap();
     let mut restored = fresh();

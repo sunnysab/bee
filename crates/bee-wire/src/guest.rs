@@ -83,11 +83,7 @@ pub fn encode_signal_with_limit(
     admission: &Admission,
     frame_max: usize,
 ) -> Result<Vec<u8>, ControlError> {
-    encode_signal_payload(
-        payload,
-        admission,
-        frame_max.saturating_sub(CONTROL_OVERHEAD),
-    )
+    encode_signal_payload(payload, admission, frame_max.saturating_sub(CONTROL_OVERHEAD))
 }
 
 fn encode_signal_payload(
@@ -103,9 +99,7 @@ fn encode_signal_payload(
             ..
         } if noise.len() == NOISE_LEN && noise.iter().any(|byte| *byte != 0) => {}
         _ => {
-            return Err(ControlError::Invalid(
-                "guest signal context or initial noise",
-            ));
+            return Err(ControlError::Invalid("guest signal context or initial noise"));
         }
     }
     grant_check(&admission.grant)?;
@@ -119,8 +113,7 @@ fn encode_signal_payload(
     }
     let consent = admission.consent.as_deref().unwrap_or_default();
     let extension_len = 5 + 4 + admission.grant.len() + 4 + 35 + consent.len();
-    if extension_len > control::MAX_EXTENSION_BYTES || EXT_OFFSET + 2 + extension_len > payload_max
-    {
+    if extension_len > control::MAX_EXTENSION_BYTES || EXT_OFFSET + 2 + extension_len > payload_max {
         return Err(ControlError::TooLong);
     }
     let mut bytes = payload.encode()?;
@@ -148,17 +141,11 @@ pub fn decode_signal(bytes: &[u8]) -> Result<(Payload, Admission), ControlError>
 }
 
 /// Decodes only when the whole signed CONTROL frame, including envelope overhead, fits `frame_max`.
-pub fn decode_signal_with_limit(
-    bytes: &[u8],
-    frame_max: usize,
-) -> Result<(Payload, Admission), ControlError> {
+pub fn decode_signal_with_limit(bytes: &[u8], frame_max: usize) -> Result<(Payload, Admission), ControlError> {
     decode_signal_payload(bytes, frame_max.saturating_sub(CONTROL_OVERHEAD))
 }
 
-fn decode_signal_payload(
-    bytes: &[u8],
-    payload_max: usize,
-) -> Result<(Payload, Admission), ControlError> {
+fn decode_signal_payload(bytes: &[u8], payload_max: usize) -> Result<(Payload, Admission), ControlError> {
     let signal = scan_signal(bytes, payload_max)?;
     let binding = signal.binding;
     Ok((
@@ -200,9 +187,7 @@ fn scan_signal(bytes: &[u8], payload_max: usize) -> Result<Initial<'_>, ControlE
         return Err(ControlError::Truncated);
     }
     if bytes[16] != 1 || u16::from_be_bytes([bytes[33], bytes[34]]) as usize != NOISE_LEN {
-        return Err(ControlError::Invalid(
-            "guest signal context or initial noise",
-        ));
+        return Err(ControlError::Invalid("guest signal context or initial noise"));
     }
     if bytes.len() < EXT_OFFSET + 2 {
         return Err(ControlError::Truncated);
@@ -366,10 +351,7 @@ mod tests {
         for len in [control::SERVICE_OBJECT_MIN, control::SERVICE_OBJECT_MAX] {
             admission.grant = record(len);
             let bytes = encode_reliable(&payload, &admission).unwrap();
-            assert_eq!(
-                decode_reliable(&bytes).unwrap(),
-                (payload.clone(), admission.clone())
-            );
+            assert_eq!(decode_reliable(&bytes).unwrap(), (payload.clone(), admission.clone()));
         }
     }
 
@@ -453,10 +435,7 @@ mod tests {
             *ticket = Some(vec![0; control::MEMBERSHIP_TICKET_LEN]);
         }
         assert!(encode_reliable(&bad, &good).is_err());
-        let other = Payload::Ack {
-            id: [1; 16],
-            stage: 1,
-        };
+        let other = Payload::Ack { id: [1; 16], stage: 1 };
         assert!(encode_reliable(&other, &good).is_err());
         assert!(decode_reliable(&other.encode().unwrap()).is_err());
     }
@@ -499,8 +478,7 @@ mod tests {
 
     #[test]
     fn whole_extension_order_count_pair_mode_and_critical_rules() {
-        let bytes =
-            encode_reliable(&signal(SessionMode::NeighborAuth, [0; 16]), &admission()).unwrap();
+        let bytes = encode_reliable(&signal(SessionMode::NeighborAuth, [0; 16]), &admission()).unwrap();
         let mode = &bytes[69..74];
         let grant = &bytes[74..721];
         let binding = &bytes[721..];
@@ -514,10 +492,7 @@ mod tests {
             [mode, grant, binding, &tlv(0x800a, &[])].concat(),
             [
                 mode,
-                &tlv(
-                    control::MEMBERSHIP_TICKET_TLV,
-                    &[0; control::MEMBERSHIP_TICKET_LEN],
-                ),
+                &tlv(control::MEMBERSHIP_TICKET_TLV, &[0; control::MEMBERSHIP_TICKET_LEN]),
                 grant,
                 binding,
             ]
@@ -561,10 +536,7 @@ mod tests {
 
         let full = encode_reliable(&payload, &admission()).unwrap();
         assert!(full.len() + CONTROL_OVERHEAD > crate::envelope::UDP_MAX);
-        assert_eq!(
-            encode_signal(&payload, &admission()),
-            Err(ControlError::TooLong)
-        );
+        assert_eq!(encode_signal(&payload, &admission()), Err(ControlError::TooLong));
         assert_eq!(decode_signal(&full), Err(ControlError::TooLong));
     }
 

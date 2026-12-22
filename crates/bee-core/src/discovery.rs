@@ -66,9 +66,7 @@ impl EndpointHint {
     /// Rejects anything that is not a unicast, family-consistent probe target.
     fn validate(&self) -> Result<()> {
         if self.address.port() == 0 {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "hint port",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "hint port" }));
         }
         if self.address.ip().is_unspecified() || self.address.ip().is_multicast() {
             return Err(Error::Decode(crate::DecodeError::InvalidValue {
@@ -286,13 +284,7 @@ impl Directory {
     /// `members` must hold `update.peer` as a *currently* valid member; a hint never
     /// creates membership, and an expired or revoked member cannot add hints.
     /// Returns `true` only when the stored version actually changed.
-    pub fn update(
-        &mut self,
-        update: HintUpdate,
-        members: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<bool> {
+    pub fn update(&mut self, update: HintUpdate, members: &Members, wall: u64, now: u64) -> Result<bool> {
         self.check_native()?;
         let claims = members.get(&update.peer, wall, now)?;
         if let Some(permit) = &self.native
@@ -301,9 +293,7 @@ impl Directory {
             return Err(Error::Hint(HintError::NetworkMismatch));
         }
         if update.sequence == 0 {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "sequence",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "sequence" }));
         }
         if update.expires <= wall {
             return Err(Error::Hint(HintError::Expired));
@@ -382,11 +372,7 @@ impl Directory {
     }
 
     /// Ready/pending peers consume no dial credit and cannot starve undiscovered peers.
-    pub fn next_attempt_excluding(
-        &mut self,
-        now: u64,
-        excluded: &BTreeSet<NodeId>,
-    ) -> Option<(NodeId, SocketAddr)> {
+    pub fn next_attempt_excluding(&mut self, now: u64, excluded: &BTreeSet<NodeId>) -> Option<(NodeId, SocketAddr)> {
         self.next_family_attempt(now, excluded, &BTreeSet::new())
     }
 
@@ -429,9 +415,7 @@ impl Directory {
                 continue;
             }
             if let Some(start) = peer.round_start {
-                let ready = start
-                    .saturating_add(ROUND_MS)
-                    .saturating_add(peer.backoff());
+                let ready = start.saturating_add(ROUND_MS).saturating_add(peer.backoff());
                 if now >= ready {
                     peer.history.clear();
                     peer.used = 0;
@@ -453,9 +437,7 @@ impl Directory {
                 let count = peer
                     .history
                     .iter()
-                    .find(|(address, transport, _)| {
-                        *address == hint.address && *transport == hint.transport
-                    })
+                    .find(|(address, transport, _)| *address == hint.address && *transport == hint.transport)
                     .map_or(0, |(_, _, count)| *count);
                 if validated.contains(&(*id, hint.address))
                     || !matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
@@ -477,21 +459,15 @@ impl Directory {
                 let alternate = count == 1 && alternate;
                 let better = match &best {
                     Some(probe) => {
-                        (
-                            peer.last_attempt,
-                            !alternate,
-                            count,
-                            hint.priority,
-                            hint.address,
-                            *id,
-                        ) < (
-                            probe.last_attempt,
-                            !probe.alternate,
-                            probe.count,
-                            probe.priority,
-                            probe.address,
-                            probe.peer,
-                        )
+                        (peer.last_attempt, !alternate, count, hint.priority, hint.address, *id)
+                            < (
+                                probe.last_attempt,
+                                !probe.alternate,
+                                probe.count,
+                                probe.priority,
+                                probe.address,
+                                probe.peer,
+                            )
                     }
                     None => true,
                 };
@@ -510,17 +486,16 @@ impl Directory {
         }
         self.check_native().ok()?;
         let probe = best?;
-        let peer = self
-            .peers
-            .get_mut(&probe.peer)
-            .expect("peer iterated above");
+        let peer = self.peers.get_mut(&probe.peer).expect("peer iterated above");
         peer.last_attempt = Some(now);
         peer.round_start.get_or_insert(now);
         peer.used += 1;
         let hint = &peer.hints[probe.hint];
-        if let Some((_, _, count)) = peer.history.iter_mut().find(|(address, transport, _)| {
-            *address == hint.address && *transport == hint.transport
-        }) {
+        if let Some((_, _, count)) = peer
+            .history
+            .iter_mut()
+            .find(|(address, transport, _)| *address == hint.address && *transport == hint.transport)
+        {
             *count += 1;
         } else {
             peer.history.push((hint.address, hint.transport, 1));
@@ -531,11 +506,7 @@ impl Directory {
 
     /// Effective signed hints only; callers must still check identity and IO budgets.
     pub fn current(&self, peer: &NodeId, now: u64) -> Option<(u64, &[EndpointHint])> {
-        if self
-            .native
-            .as_ref()
-            .is_some_and(|permit| permit.check().is_err())
-        {
+        if self.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
             return None;
         }
         self.peers
@@ -582,11 +553,9 @@ impl Directory {
             let peer = &self.peers[id];
             // Retain a bounded tombstone until local credit could legitimately renew.
             // Expiring or withdrawing a signed announcement cannot restart a round.
-            let retain = peer.round_start.is_some_and(|start| {
-                now < start
-                    .saturating_add(ROUND_MS)
-                    .saturating_add(peer.backoff())
-            });
+            let retain = peer
+                .round_start
+                .is_some_and(|start| now < start.saturating_add(ROUND_MS).saturating_add(peer.backoff()));
             if !retain {
                 self.peers.remove(id);
             }
@@ -596,17 +565,10 @@ impl Directory {
 
     /// Occupied slots as `(peers, hints)`.
     pub fn resources(&self) -> (usize, usize) {
-        if self
-            .native
-            .as_ref()
-            .is_some_and(|permit| permit.check().is_err())
-        {
+        if self.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
             return (0, 0);
         }
-        (
-            self.peers.len(),
-            self.peers.values().map(|peer| peer.hints.len()).sum(),
-        )
+        (self.peers.len(), self.peers.values().map(|peer| peer.hints.len()).sum())
     }
 }
 
@@ -679,11 +641,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            directory.next_family_attempt(
-                0,
-                &BTreeSet::new(),
-                &BTreeSet::from([(peer, established.address)])
-            ),
+            directory.next_family_attempt(0, &BTreeSet::new(), &BTreeSet::from([(peer, established.address)])),
             Some((peer, alternate.address))
         );
     }
@@ -695,37 +653,18 @@ mod tests {
         let other = hint("[::1]:9000", TransportKind::Udp6, 1);
         let mut directory = Directory::new();
         directory
-            .update(
-                update(peer, 1, vec![target.clone(), other.clone()]),
-                &members,
-                1000,
-                0,
-            )
+            .update(update(peer, 1, vec![target.clone(), other.clone()]), &members, 1000, 0)
             .unwrap();
         let excluded = BTreeSet::new();
         let mut validated = BTreeSet::new();
         let has_alternate = |_, address, _| address == target.address;
-        for (now, expected) in [
-            (0, target.address),
-            (2000, target.address),
-            (4000, other.address),
-        ] {
+        for (now, expected) in [(0, target.address), (2000, target.address), (4000, other.address)] {
             assert_eq!(
-                directory.next_family_attempt_with_alternate(
-                    now,
-                    &excluded,
-                    &validated,
-                    has_alternate
-                ),
+                directory.next_family_attempt_with_alternate(now, &excluded, &validated, has_alternate),
                 Some((peer, expected))
             );
             assert_eq!(
-                directory.next_family_attempt_with_alternate(
-                    now + 1999,
-                    &excluded,
-                    &validated,
-                    has_alternate
-                ),
+                directory.next_family_attempt_with_alternate(now + 1999, &excluded, &validated, has_alternate),
                 None
             );
         }
@@ -734,37 +673,19 @@ mod tests {
             directory.next_family_attempt(6000, &excluded, &validated),
             Some((peer, target.address))
         );
+        assert_eq!(directory.next_family_attempt(8000, &excluded, &validated), None);
         assert_eq!(
-            directory.next_family_attempt(8000, &excluded, &validated),
-            None
-        );
-        assert_eq!(
-            directory.next_family_attempt_with_alternate(
-                8000,
-                &excluded,
-                &validated,
-                has_alternate
-            ),
+            directory.next_family_attempt_with_alternate(8000, &excluded, &validated, has_alternate),
             Some((peer, target.address))
         );
         assert_eq!(
-            directory.next_family_attempt_with_alternate(
-                10_000,
-                &excluded,
-                &validated,
-                has_alternate
-            ),
+            directory.next_family_attempt_with_alternate(10_000, &excluded, &validated, has_alternate),
             None
         );
         validated.clear();
         for (now, expected) in [(26_000, target.address), (28_000, other.address)] {
             assert_eq!(
-                directory.next_family_attempt_with_alternate(
-                    now,
-                    &excluded,
-                    &validated,
-                    has_alternate
-                ),
+                directory.next_family_attempt_with_alternate(now, &excluded, &validated, has_alternate),
                 Some((peer, expected)),
                 "after backoff a different remote is tried before another local binding"
             );
@@ -779,10 +700,7 @@ mod tests {
         use crate::native::{Endpoint, Group, Host, HostBinding, Interface, Limits, Pins, Spec};
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let wall = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let subject = Identity::fixture([9; 32], [1; 32], [2; 32]).public();
         let peer = node_id(&subject);
         let spec = Spec {
@@ -856,9 +774,7 @@ mod tests {
         let mut claims = ticket(subject).claims;
         claims.not_before = wall;
         claims.expires = wall + 60;
-        members
-            .apply(Ticket::sign(claims, &root()).unwrap(), wall, 0)
-            .unwrap();
+        members.apply(Ticket::sign(claims, &root()).unwrap(), wall, 0).unwrap();
         (permit, members, peer, wall)
     }
 
@@ -878,12 +794,7 @@ mod tests {
         let dynamic = hint("8.8.4.4:9000", TransportKind::Udp4, 0);
         assert!(
             directory
-                .update(
-                    native_update(peer, wall, vec![dynamic.clone()]),
-                    &members,
-                    wall,
-                    0
-                )
+                .update(native_update(peer, wall, vec![dynamic.clone()]), &members, wall, 0)
                 .unwrap()
         );
         assert_eq!(directory.next_attempt(0), Some((peer, dynamic.address)));
@@ -914,9 +825,7 @@ mod tests {
         let mut claims = ticket([8; 32]).claims;
         claims.not_before = wall;
         claims.expires = wall + 60;
-        members
-            .apply(Ticket::sign(claims, &root()).unwrap(), wall, 0)
-            .unwrap();
+        members.apply(Ticket::sign(claims, &root()).unwrap(), wall, 0).unwrap();
         for (id, address, transport, hidden_peer) in [
             (unknown, "100.64.1.3:9000", TransportKind::Udp4, true),
             (peer, "100.64.1.3:9000", TransportKind::Tcp4, false),
@@ -931,16 +840,11 @@ mod tests {
                 0,
             );
             if hidden_peer {
-                assert!(matches!(
-                    result,
-                    Err(Error::Rpc(RpcFailure::PermissionDenied))
-                ));
+                assert!(matches!(result, Err(Error::Rpc(RpcFailure::PermissionDenied))));
             } else {
                 assert!(matches!(
                     result,
-                    Err(Error::Transport(
-                        crate::TransportError::PolicyDatagramDenied
-                    ))
+                    Err(Error::Transport(crate::TransportError::PolicyDatagramDenied))
                 ));
             }
             assert_eq!(directory.resources(), (0, 0));
@@ -948,11 +852,7 @@ mod tests {
         }
         assert!(matches!(
             directory.update(
-                native_update(
-                    [7; 32],
-                    wall,
-                    vec![hint("100.64.1.3:9000", TransportKind::Udp4, 0)]
-                ),
+                native_update([7; 32], wall, vec![hint("100.64.1.3:9000", TransportKind::Udp4, 0)]),
                 &members,
                 wall,
                 0
@@ -980,9 +880,7 @@ mod tests {
         let mut other = Members::new([4; 6], vec![root().public()]).unwrap();
         let mut claims = members.get(&peer, wall, 0).unwrap().clone();
         claims.network = [4; 6];
-        other
-            .apply(Ticket::sign(claims, &root()).unwrap(), wall, 0)
-            .unwrap();
+        other.apply(Ticket::sign(claims, &root()).unwrap(), wall, 0).unwrap();
         assert!(matches!(
             directory.update(native_update(peer, wall, vec![]), &other, wall, 0),
             Err(Error::Hint(HintError::NetworkMismatch))
@@ -1006,12 +904,7 @@ mod tests {
             directory.remove(&peer);
             assert!(
                 directory
-                    .update(
-                        native_update(peer, wall, vec![target.clone()]),
-                        &members,
-                        wall,
-                        0
-                    )
+                    .update(native_update(peer, wall, vec![target.clone()]), &members, wall, 0)
                     .unwrap()
             );
             assert_eq!(directory.resources(), (1, 1));
@@ -1029,11 +922,7 @@ mod tests {
         for entry in 0..6 {
             let (permit, members, peer, wall) = native_fixture();
             let mut directory = Directory::new_native(permit.clone()).unwrap();
-            let update = native_update(
-                peer,
-                wall,
-                vec![hint("100.64.1.3:9000", TransportKind::Udp4, 0)],
-            );
+            let update = native_update(peer, wall, vec![hint("100.64.1.3:9000", TransportKind::Udp4, 0)]);
             directory.update(update.clone(), &members, wall, 0).unwrap();
             assert!(directory.next_attempt(0).is_some());
             assert_eq!(directory.attempts.len(), 1);
@@ -1041,22 +930,14 @@ mod tests {
             assert_eq!(directory.resources(), (0, 0));
             match entry {
                 0 => assert!(directory.next_attempt(2000).is_none()),
-                1 => assert!(
-                    directory
-                        .next_attempt_excluding(2000, &BTreeSet::new())
-                        .is_none()
-                ),
+                1 => assert!(directory.next_attempt_excluding(2000, &BTreeSet::new()).is_none()),
                 2 => assert!(
                     directory
                         .next_family_attempt(2000, &BTreeSet::new(), &BTreeSet::new())
                         .is_none()
                 ),
                 3 => assert_eq!(directory.expire(2000), vec![peer]),
-                4 => assert!(
-                    directory
-                        .update(update.clone(), &members, wall, 2000)
-                        .is_err()
-                ),
+                4 => assert!(directory.update(update.clone(), &members, wall, 2000).is_err()),
                 _ => directory.remove(&peer),
             }
             assert!(directory.peers.is_empty());
@@ -1092,9 +973,7 @@ mod tests {
 
     #[test]
     fn hint_rejects_bad_length_family_transport_and_addresses() {
-        let good = hint("127.0.0.1:9000", TransportKind::Udp4, 1)
-            .encode()
-            .unwrap();
+        let good = hint("127.0.0.1:9000", TransportKind::Udp4, 1).encode().unwrap();
         assert!(matches!(
             EndpointHint::decode(&good[..21]),
             Err(Error::Decode(crate::DecodeError::InvalidLength {
@@ -1142,9 +1021,7 @@ mod tests {
         port[2..4].copy_from_slice(&0u16.to_be_bytes());
         assert!(matches!(
             EndpointHint::decode(&port),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "hint port"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "hint port" }))
         ));
 
         for (address, transport) in [
@@ -1154,10 +1031,7 @@ mod tests {
             ("[::]:1", TransportKind::Udp6),
             ("[ff02::1]:1", TransportKind::Udp6),
         ] {
-            assert!(
-                hint(address, transport, 1).encode().is_err(),
-                "{address} accepted"
-            );
+            assert!(hint(address, transport, 1).encode().is_err(), "{address} accepted");
         }
         // A mapped alias must not smuggle a v4 address in as v6.
         assert!(matches!(
@@ -1187,11 +1061,7 @@ mod tests {
     fn directory_requires_current_membership_and_bounded_updates() {
         let (members, peer) = join([9; 32]);
         let mut directory = Directory::new();
-        let ok = update(
-            peer,
-            1,
-            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
-        );
+        let ok = update(peer, 1, vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)]);
         assert!(directory.update(ok, &members, 1000, 0).unwrap());
         assert_eq!(directory.resources(), (1, 1));
 
@@ -1211,9 +1081,7 @@ mod tests {
         zero.sequence = 0;
         assert!(matches!(
             directory.update(zero, &members, 1000, 0),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "sequence"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "sequence" }))
         ));
         let mut expired = update(peer, 2, vec![]);
         expired.expires = 1000;
@@ -1286,9 +1154,7 @@ mod tests {
                 1000,
                 0
             ),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "hint port"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "hint port" }))
         ));
         // Duplicates are collapsed, keeping the first occurrence.
         assert!(
@@ -1316,11 +1182,7 @@ mod tests {
     fn duplicate_sequence_neither_extends_nor_resets_credit() {
         let (members, peer) = join([9; 32]);
         let mut directory = Directory::new();
-        let first = update(
-            peer,
-            5,
-            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
-        );
+        let first = update(peer, 5, vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)]);
         assert!(directory.update(first.clone(), &members, 1000, 0).unwrap());
 
         // An already expired version and a stale version are refused before storing.
@@ -1331,11 +1193,7 @@ mod tests {
             directory.update(expired, &members, 1000, 0),
             Err(Error::Hint(HintError::Expired))
         ));
-        let stale = update(
-            peer,
-            4,
-            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
-        );
+        let stale = update(peer, 4, vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)]);
         assert!(matches!(
             directory.update(stale, &members, 1000, 0),
             Err(Error::Sequence(SequenceError::StaleSequence))
@@ -1378,32 +1236,21 @@ mod tests {
         directory
             .update(update(peer, 2, hints.clone()), &members, 1010, 10_000)
             .unwrap();
-        assert_eq!(
-            directory.next_attempt(10_000),
-            Some((peer, hints[1].address))
-        );
+        assert_eq!(directory.next_attempt(10_000), Some((peer, hints[1].address)));
     }
 
     #[test]
     fn a_new_version_preserves_credit_and_local_round_backoff() {
         let (members, peer) = join([9; 32]);
         let mut directory = Directory::new();
-        let v1 = update(
-            peer,
-            1,
-            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
-        );
+        let v1 = update(peer, 1, vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)]);
         assert!(directory.update(v1, &members, 1000, 0).unwrap());
         for at in [0, 2_000, 4_000] {
             assert!(directory.next_attempt(at).is_some());
         }
         // Exhausted for v1 and still inside the peer cooldown.
         assert!(directory.next_attempt(5_000).is_none());
-        let v2 = update(
-            peer,
-            2,
-            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)],
-        );
+        let v2 = update(peer, 2, vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)]);
         assert!(directory.update(v2, &members, 1000, 5_000).unwrap());
         // Neither a new sequence nor expiry renewal resets local credit.
         assert!(directory.next_attempt(5_999).is_none());
@@ -1467,11 +1314,7 @@ mod tests {
             assert!(
                 directory
                     .update(
-                        update(
-                            extra,
-                            1,
-                            vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)]
-                        ),
+                        update(extra, 1, vec![hint("127.0.0.1:9000", TransportKind::Udp4, 1)]),
                         &members,
                         1000,
                         20_000
@@ -1480,10 +1323,7 @@ mod tests {
             );
         }
         for expected in 0..RATE_BURST {
-            assert!(
-                directory.next_attempt(20_000).is_some(),
-                "attempt {expected}"
-            );
+            assert!(directory.next_attempt(20_000).is_some(), "attempt {expected}");
         }
         assert!(directory.next_attempt(20_000).is_none());
         assert!(directory.next_attempt(20_001).is_none());

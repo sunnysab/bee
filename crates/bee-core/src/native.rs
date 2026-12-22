@@ -14,9 +14,7 @@
 //! The isolated kernel fixture lives behind the `isolated-kernel-fixture` feature: fixtures can
 //! still declare loopback-only topologies there, while no production build can reach them.
 pub use crate::policy::Limits;
-use crate::policy::{
-    UNIT, capacity_bytes, capacity_control, refill, require, spend, spend_datagram,
-};
+use crate::policy::{UNIT, capacity_bytes, capacity_control, refill, require, spend, spend_datagram};
 use crate::{Error, NetworkId, NodeId, Result, identity::node_id, prefix::Prefix};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
@@ -56,9 +54,7 @@ impl Label {
     fn parse(value: &str, field: &'static str) -> Result<Self> {
         let bytes = value.as_bytes();
         require(
-            !bytes.is_empty()
-                && bytes.len() <= LABEL_MAX
-                && bytes.iter().all(|byte| label_byte(*byte)),
+            !bytes.is_empty() && bytes.len() <= LABEL_MAX && bytes.iter().all(|byte| label_byte(*byte)),
             Error::Decode(crate::DecodeError::InvalidValue {
                 field,
                 reason: "expected 1 to 32 ASCII letters, digits, dots, underscores, or hyphens",
@@ -147,10 +143,7 @@ impl Group {
 }
 impl std::fmt::Debug for Group {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_tuple("Group")
-            .field(&self.as_str())
-            .finish()
+        formatter.debug_tuple("Group").field(&self.as_str()).finish()
     }
 }
 impl std::fmt::Display for Group {
@@ -329,9 +322,7 @@ impl Topology {
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated => fixture::isolated_socket(address),
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
-                fixture::discovery_socket(address)
-            }
+            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => fixture::discovery_socket(address),
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::IsolatedMapping { discovery: false } => fixture::mapping_socket(address),
         }
@@ -366,9 +357,7 @@ impl Topology {
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated | Self::IsolatedMapping { discovery: false } => false,
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
-                fixture::dht_target(address)
-            }
+            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => fixture::dht_target(address),
         }
     }
     /// Whether a dynamic discovery peer target is reachable from this topology.
@@ -381,9 +370,7 @@ impl Topology {
             #[cfg(feature = "isolated-kernel-fixture")]
             Self::Isolated | Self::IsolatedMapping { discovery: false } => false,
             #[cfg(feature = "isolated-kernel-fixture")]
-            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => {
-                fixture::peer_target(address)
-            }
+            Self::IsolatedDiscovery | Self::IsolatedMapping { discovery: true } => fixture::peer_target(address),
         }
     }
     /// Whether a target named without an allowlist entry is admissible. The production
@@ -524,12 +511,11 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
     require(
         spec.network_id != [0; 6]
             && spec.local_node_id != [0; 32]
-            && spec.pins.as_ref().is_none_or(|pins| {
-                pins.source != [0; 32] && pins.review != [0; 32] && pins.authorization != [0; 32]
-            })
             && spec
-                .cleanup_id
-                .is_none_or(|cleanup_id| cleanup_id != [0; 16]),
+                .pins
+                .as_ref()
+                .is_none_or(|pins| pins.source != [0; 32] && pins.review != [0; 32] && pins.authorization != [0; 32])
+            && spec.cleanup_id.is_none_or(|cleanup_id| cleanup_id != [0; 16]),
         Error::Decode(crate::DecodeError::InvalidValue {
             field: "native identifiers",
             reason: "a required identifier is zero",
@@ -555,9 +541,7 @@ fn validate(spec: &Spec, topology: Topology) -> Result<()> {
     let mut keys = BTreeSet::new();
     for host in &spec.hosts {
         require(
-            host.public_key != [0; 32]
-                && host_names.insert(host.host)
-                && keys.insert(host.public_key),
+            host.public_key != [0; 32] && host_names.insert(host.host) && keys.insert(host.public_key),
             Error::Decode(crate::DecodeError::InvalidValue {
                 field: "native host binding",
                 reason: "invalid, duplicate, or not authorized",
@@ -708,29 +692,22 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
     )?;
     require(
         spec.interfaces.iter().all(|i| {
-            authority.interfaces.iter().any(|a| {
-                i.name == a.name
-                    && i.index == a.index
-                    && i.addresses.iter().all(|v| a.addresses.contains(v))
-            })
+            authority
+                .interfaces
+                .iter()
+                .any(|a| i.name == a.name && i.index == a.index && i.addresses.iter().all(|v| a.addresses.contains(v)))
         }) && spec.listeners.iter().all(|l| {
             authority.listeners.iter().any(|a| {
                 l.protocol == a.protocol
                     && l.address == a.address
-                    && l.sources
-                        .iter()
-                        .all(|s| a.sources.iter().any(|p| s.subset_of(p)))
+                    && l.sources.iter().all(|s| a.sources.iter().any(|p| s.subset_of(p)))
             })
         }) && (!spec.public_dht || authority.public_dht)
             && (!spec.discovery_peers || authority.discovery_peers)
-            && mapping::subset(
-                spec.gateway_mapping.as_ref(),
-                authority.gateway_mapping.as_ref(),
-            )
+            && mapping::subset(spec.gateway_mapping.as_ref(), authority.gateway_mapping.as_ref())
             && spec.limits.max_connections <= authority.limits.max_connections
             && spec.limits.max_bytes_per_second <= authority.limits.max_bytes_per_second
-            && spec.limits.control_objects_per_second
-                <= authority.limits.control_objects_per_second,
+            && spec.limits.control_objects_per_second <= authority.limits.control_objects_per_second,
         Error::Rpc(crate::RpcFailure::PermissionDenied),
     )?;
     // Endpoint authority is one of two rules, never a set that silently becomes the wider one.
@@ -747,8 +724,7 @@ fn subset(spec: &Spec, authority: &Spec) -> Result<()> {
             .iter()
             .all(|e| authority.allowed_endpoints.contains(e));
     require(
-        endpoints_contained
-            && (!spec.allowed_endpoints.is_empty() || authority.allowed_endpoints.is_empty()),
+        endpoints_contained && (!spec.allowed_endpoints.is_empty() || authority.allowed_endpoints.is_empty()),
         Error::Rpc(crate::RpcFailure::PermissionDenied),
     )
 }
@@ -809,11 +785,7 @@ impl NativePermit {
     }
     /// Isolated fixture without the isolated DHT role; the common case.
     #[cfg(any(test, feature = "isolated-kernel-fixture"))]
-    pub fn authorize_isolated_fixture(
-        spec: Spec,
-        authority: &Spec,
-        fixture: Fixture,
-    ) -> Result<Self> {
+    pub fn authorize_isolated_fixture(spec: Spec, authority: &Spec, fixture: Fixture) -> Result<Self> {
         Self::authorize_isolated_dht_fixture(spec, authority, fixture, Vec::new())
     }
     /// Isolated fixture whose build authorization enabled the isolated DHT role.
@@ -900,10 +872,7 @@ impl NativePermit {
                     && declared.iter().all(|address| build.contains(address)),
                 Error::Rpc(crate::RpcFailure::PermissionDenied),
             )?;
-            require(
-                !declared.is_empty(),
-                Error::Rpc(crate::RpcFailure::PermissionDenied),
-            )?;
+            require(!declared.is_empty(), Error::Rpc(crate::RpcFailure::PermissionDenied))?;
         }
         if let Some(created_at) = spec.created_at {
             require(
@@ -972,11 +941,7 @@ impl NativePermit {
     /// A monotonic clock that stepped backwards (a VM suspend/resume, for example) rebases the
     /// baseline and keeps running: only an explicit [`NativePermit::close`] or a declared
     /// deadline retires a live permit.
-    fn advance<'a>(
-        &self,
-        mut state: MutexGuard<'a, State>,
-        tick: Instant,
-    ) -> Result<MutexGuard<'a, State>> {
+    fn advance<'a>(&self, mut state: MutexGuard<'a, State>, tick: Instant) -> Result<MutexGuard<'a, State>> {
         self.check_at(tick)?;
         if tick >= state.last_tick {
             let elapsed = tick.duration_since(state.last_tick).as_nanos();
@@ -1116,8 +1081,7 @@ impl NativePermit {
                 endpoint.protocol == protocol
                     && endpoint.address == local
                     && self.inner.spec.hosts.iter().any(|host| {
-                        host.host == endpoint.host
-                            && node_id(&host.public_key) == self.inner.spec.local_node_id
+                        host.host == endpoint.host && node_id(&host.public_key) == self.inner.spec.local_node_id
                     })
             }),
             Error::Rpc(crate::RpcFailure::PermissionDenied),
@@ -1133,10 +1097,7 @@ impl NativePermit {
             self.inner.spec.public_dht || !self.inner.isolated_dht.is_empty(),
             Error::Rpc(crate::RpcFailure::PermissionDenied),
         )?;
-        require(
-            mesh.port() != 0,
-            Error::Path(crate::PathError::UnknownEndpoint),
-        )?;
+        require(mesh.port() != 0, Error::Path(crate::PathError::UnknownEndpoint))?;
         let spec = &self.inner.spec;
         let local_host = spec
             .hosts
@@ -1152,18 +1113,16 @@ impl NativePermit {
                 && address.ip() == mesh.ip()
                 && address != mesh
                 && endpoint.host == local_host
-                && spec.listeners.iter().any(|listener| {
-                    listener.protocol == Protocol::Udp && listener.address == endpoint.address
-                }))
+                && spec
+                    .listeners
+                    .iter()
+                    .any(|listener| listener.protocol == Protocol::Udp && listener.address == endpoint.address))
             .then_some(address)
         });
         let source = candidates
             .next()
             .ok_or(Error::Path(crate::PathError::UnknownEndpoint))?;
-        require(
-            candidates.next().is_none(),
-            Error::Rpc(crate::RpcFailure::Conflict),
-        )?;
+        require(candidates.next().is_none(), Error::Rpc(crate::RpcFailure::Conflict))?;
         self.check_outbound_source(Protocol::Udp, SocketAddr::V4(source))?;
         self.check_bind(Protocol::Udp, SocketAddr::V4(source))?;
         Ok(source)
@@ -1202,10 +1161,7 @@ impl NativePermit {
     pub fn check_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
         self.check()?;
         if self.inner.spec.allowed_endpoints.is_empty() {
-            require(
-                self.inner.topology.wildcard_target(remote),
-                Self::datagram_denied(),
-            )?;
+            require(self.inner.topology.wildcard_target(remote), Self::datagram_denied())?;
             return Ok(());
         }
         require(
@@ -1242,10 +1198,7 @@ impl NativePermit {
     }
     /// Unlisted-peer authority: a declared identity plus a unicast target this topology allows.
     fn check_peer_any(&self, peer: NodeId, remote: SocketAddr) -> Result<()> {
-        require(
-            self.inner.topology.wildcard_target(remote),
-            Self::datagram_denied(),
-        )?;
+        require(self.inner.topology.wildcard_target(remote), Self::datagram_denied())?;
         require(
             self.inner
                 .spec
@@ -1273,12 +1226,7 @@ impl NativePermit {
         )
     }
     /// Discovery metadata precheck for an already allowlisted identity; not membership or I/O.
-    pub fn check_discovery_peer(
-        &self,
-        protocol: Protocol,
-        peer: NodeId,
-        remote: SocketAddr,
-    ) -> Result<()> {
+    pub fn check_discovery_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
         self.check()?;
         require(
             self.inner.topology.discovery_static_target(remote),
@@ -1316,19 +1264,12 @@ impl NativePermit {
                 .any(|endpoint| endpoint.protocol == protocol && endpoint.address == remote)
     }
     /// Source policy only; callers must still perform Cookie/Noise and peer authorization.
-    pub fn check_accept(
-        &self,
-        protocol: Protocol,
-        local: SocketAddr,
-        remote: SocketAddr,
-    ) -> Result<u32> {
+    pub fn check_accept(&self, protocol: Protocol, local: SocketAddr, remote: SocketAddr) -> Result<u32> {
         self.check()?;
         require(
             self.inner.topology.socket(remote)
                 && self.inner.spec.listeners.iter().any(|l| {
-                    l.protocol == protocol
-                        && l.address == local
-                        && l.sources.iter().any(|s| s.contains(remote.ip()))
+                    l.protocol == protocol && l.address == local && l.sources.iter().any(|s| s.contains(remote.ip()))
                 }),
             Self::datagram_denied(),
         )?;
@@ -1344,9 +1285,7 @@ impl NativePermit {
     }
     fn reserve_connection(&self, mut state: MutexGuard<'_, State>) -> Result<ConnectionLease> {
         if state.connections >= self.inner.spec.limits.max_connections {
-            return Err(Error::Transport(
-                crate::TransportError::NativeConnectionLimited,
-            ));
+            return Err(Error::Transport(crate::TransportError::NativeConnectionLimited));
         }
         state.connections += 1;
         Ok(ConnectionLease {
@@ -1355,19 +1294,11 @@ impl NativePermit {
     }
     pub fn charge_bytes(&self, amount: usize) -> Result<()> {
         let mut state = self.state()?;
-        spend(
-            &mut state.bytes,
-            amount,
-            crate::TransportError::NativeRateLimited,
-        )
+        spend(&mut state.bytes, amount, crate::TransportError::NativeRateLimited)
     }
     pub fn charge_control(&self, amount: usize) -> Result<()> {
         let mut state = self.state()?;
-        spend(
-            &mut state.control,
-            amount,
-            crate::TransportError::NativeRateLimited,
-        )
+        spend(&mut state.control, amount, crate::TransportError::NativeRateLimited)
     }
     /// Atomically charge bytes and one control unit for a datagram attempt.
     pub fn charge_datagram(&self, amount: usize) -> Result<()> {
@@ -1381,21 +1312,12 @@ impl NativePermit {
     }
     fn deduct_datagram(state: &mut State, amount: usize) -> Result<()> {
         let State { bytes, control, .. } = state;
-        spend_datagram(
-            bytes,
-            control,
-            amount,
-            crate::TransportError::NativeRateLimited,
-        )
+        spend_datagram(bytes, control, amount, crate::TransportError::NativeRateLimited)
     }
     #[cfg(test)]
     fn charge_at(&self, amount: usize, control: bool, tick: Instant) -> Result<()> {
         let mut state = self.state_at(tick)?;
-        let balance = if control {
-            &mut state.control
-        } else {
-            &mut state.bytes
-        };
+        let balance = if control { &mut state.control } else { &mut state.bytes };
         spend(balance, amount, crate::TransportError::NativeRateLimited)
     }
     /// Runs one send against the shared byte budget: reserve `amount`, call `write`, refund
@@ -1429,11 +1351,7 @@ impl NativePermit {
         write: &mut dyn FnMut() -> std::io::Result<usize>,
     ) -> Result<std::io::Result<usize>> {
         // Reserve the complete attempt before the syscall: a hard bound needs no later charge.
-        spend(
-            &mut state.bytes,
-            amount,
-            crate::TransportError::NativeRateLimited,
-        )?;
+        spend(&mut state.bytes, amount, crate::TransportError::NativeRateLimited)?;
         let result = write();
         let sent = match &result {
             Ok(sent) if *sent > amount => {
@@ -1528,10 +1446,7 @@ mod tests {
     /// A declaration whose timestamps are relative to the real clock, for `check*` calls.
     #[cfg(feature = "isolated-kernel-fixture")]
     fn live(spec: &Spec) -> Spec {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         Spec {
             created_at: Some(now),
             expires_at: Some(now + 80),
@@ -1539,10 +1454,7 @@ mod tests {
         }
     }
     fn now_secs() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
     }
 
     #[test]
@@ -1594,14 +1506,7 @@ mod tests {
         assert_eq!(LOCAL_GROUP.as_str(), "local");
         assert_eq!(Host::new("lan-peer").unwrap().as_str(), "lan-peer");
         assert_eq!(Group::new("remote_lan").unwrap().as_str(), "remote_lan");
-        for bad in [
-            "",
-            " ",
-            "host name",
-            "host/name",
-            "h\u{00e9}st",
-            "caf\u{00e9}",
-        ] {
+        for bad in ["", " ", "host name", "host/name", "h\u{00e9}st", "caf\u{00e9}"] {
             assert!(Host::new(bad).is_err(), "{bad:?}");
             assert!(Group::new(bad).is_err(), "{bad:?}");
         }
@@ -1666,10 +1571,7 @@ mod tests {
             |s| s.limits.max_bytes_per_second = 0,
             |s| s.limits.max_bytes_per_second = crate::policy::MAX_BYTES_PER_SECOND + 1,
             |s| s.limits.control_objects_per_second = 0,
-            |s| {
-                s.limits.control_objects_per_second =
-                    crate::policy::MAX_CONTROL_OBJECTS_PER_SECOND + 1
-            },
+            |s| s.limits.control_objects_per_second = crate::policy::MAX_CONTROL_OBJECTS_PER_SECOND + 1,
             |s| s.expires_at = s.created_at,
         ];
         for (i, change) in changes.iter().enumerate() {
@@ -1688,9 +1590,7 @@ mod tests {
                     field: "native validity window",
                     ..
                 })) | Err(Error::ManagementState(crate::ManagementStateError::Expired))
-                    | Err(Error::ManagementState(
-                        crate::ManagementStateError::IssuedInFuture
-                    ))
+                    | Err(Error::ManagementState(crate::ManagementStateError::IssuedInFuture))
             ));
         }
         let mut future = fixture();
@@ -1698,9 +1598,7 @@ mod tests {
         future.expires_at = Some(1200);
         assert!(matches!(
             mint(future.clone(), &future),
-            Err(Error::ManagementState(
-                crate::ManagementStateError::IssuedInFuture
-            ))
+            Err(Error::ManagementState(crate::ManagementStateError::IssuedInFuture))
         ));
         // A window is optional, but when both ends are declared they must be strictly ordered:
         // an inverted or empty window is a malformed declaration, never "unbounded".
@@ -1721,10 +1619,7 @@ mod tests {
         let mut no_start = fixture();
         no_start.created_at = None;
         assert!(mint(no_start.clone(), &no_start).is_ok());
-        assert_eq!(
-            mint(no_start.clone(), &no_start).unwrap().expires_at(),
-            Some(1100)
-        );
+        assert_eq!(mint(no_start.clone(), &no_start).unwrap().expires_at(), Some(1100));
         assert!(!mint(no_start.clone(), &no_start).unwrap().is_unbounded());
         let mut no_end = fixture();
         no_end.expires_at = None;
@@ -1844,11 +1739,7 @@ mod tests {
             },
             |s| s.interfaces[0].name = "eth1".into(),
             |s| s.interfaces[0].index = 3,
-            |s| {
-                s.interfaces[0]
-                    .addresses
-                    .push("100.64.1.5".parse().unwrap())
-            },
+            |s| s.interfaces[0].addresses.push("100.64.1.5".parse().unwrap()),
             |s| s.allowed_endpoints[0].protocol = Protocol::Tcp,
             |s| s.allowed_endpoints[0].address.set_port(4001),
             |s| s.allowed_endpoints[0].host = LAN_B,
@@ -1912,35 +1803,20 @@ mod tests {
             "[2001:db8::9]:443",
         ] {
             let address: SocketAddr = address.parse().unwrap();
+            assert!(permit.check_endpoint(Protocol::Udp, address).is_ok(), "{address}");
+            assert!(permit.check_peer(Protocol::Udp, peer, address).is_ok(), "{address}");
             assert!(
-                permit.check_endpoint(Protocol::Udp, address).is_ok(),
+                permit.check_discovery_endpoint(Protocol::Udp, address).is_ok(),
                 "{address}"
             );
             assert!(
-                permit.check_peer(Protocol::Udp, peer, address).is_ok(),
-                "{address}"
-            );
-            assert!(
-                permit
-                    .check_discovery_endpoint(Protocol::Udp, address)
-                    .is_ok(),
-                "{address}"
-            );
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, peer, address)
-                    .is_ok(),
+                permit.check_discovery_peer(Protocol::Udp, peer, address).is_ok(),
                 "{address}"
             );
             // An undeclared identity is still refused, and a wildcard target too.
+            assert!(permit.check_peer(Protocol::Udp, unknown, address).is_err(), "{address}");
             assert!(
-                permit.check_peer(Protocol::Udp, unknown, address).is_err(),
-                "{address}"
-            );
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, unknown, address)
-                    .is_err(),
+                permit.check_discovery_peer(Protocol::Udp, unknown, address).is_err(),
                 "{address}"
             );
         }
@@ -1956,18 +1832,14 @@ mod tests {
             assert!(
                 matches!(
                     permit.check_endpoint(Protocol::Udp, address),
-                    Err(Error::Transport(
-                        crate::TransportError::PolicyDatagramDenied
-                    ))
+                    Err(Error::Transport(crate::TransportError::PolicyDatagramDenied))
                 ),
                 "{address}"
             );
             assert!(
                 matches!(
                     permit.check_peer(Protocol::Udp, peer, address),
-                    Err(Error::Transport(
-                        crate::TransportError::PolicyDatagramDenied
-                    ))
+                    Err(Error::Transport(crate::TransportError::PolicyDatagramDenied))
                 ),
                 "{address}"
             );
@@ -2048,11 +1920,7 @@ mod tests {
         let tick = Instant::now();
         let permit = NativePermit::authorize_at(spec.clone(), &spec, wall, tick).unwrap();
         // Port 0 stays refused, while any real service port is an ordinary DHT port.
-        assert!(
-            permit
-                .check_public_dht_endpoint("8.8.8.8:0".parse().unwrap())
-                .is_err()
-        );
+        assert!(permit.check_public_dht_endpoint("8.8.8.8:0".parse().unwrap()).is_err());
         assert!(
             permit
                 .check_public_dht_endpoint("8.8.8.8:47818".parse().unwrap())
@@ -2067,9 +1935,7 @@ mod tests {
         let budget = NativePermit::authorize_at(spec.clone(), &spec, wall, tick).unwrap();
         budget.charge_at(10, false, tick).unwrap();
         assert!(budget.charge_at(1, false, tick).is_err());
-        budget
-            .charge_at(1, false, tick + Duration::from_millis(100))
-            .unwrap();
+        budget.charge_at(1, false, tick + Duration::from_millis(100)).unwrap();
     }
 
     #[test]
@@ -2111,10 +1977,7 @@ mod tests {
         relabeled.hosts[0].public_key = [6; 32];
         relabeled.hosts[1].public_key = [2; 32];
         relabeled.allowed_endpoints.last_mut().unwrap().host = LAN_A;
-        assert_eq!(
-            permit(&relabeled).dht_source_for_mesh(mesh).unwrap(),
-            source
-        );
+        assert_eq!(permit(&relabeled).dht_source_for_mesh(mesh).unwrap(), source);
         let mut no_role = spec.clone();
         no_role.public_dht = false;
         assert!(permit(&no_role).dht_source_for_mesh(mesh).is_err());
@@ -2178,12 +2041,7 @@ mod tests {
             for (mesh, index) in [(first, 2), (second, if second_interface { 3 } else { 2 })] {
                 let source = permit.dht_source_for_mesh(mesh).unwrap();
                 assert_eq!(source, SocketAddrV4::new(*mesh.ip(), 4001));
-                assert_eq!(
-                    permit
-                        .check_bind(Protocol::Udp, SocketAddr::V4(source))
-                        .unwrap(),
-                    index
-                );
+                assert_eq!(permit.check_bind(Protocol::Udp, SocketAddr::V4(source)).unwrap(), index);
             }
         }
     }
@@ -2197,11 +2055,7 @@ mod tests {
         let original = spec.clone();
         spec.listeners.clear();
         let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
-        assert!(
-            permit
-                .check_bind(Protocol::Udp, original.listeners[0].address)
-                .is_err()
-        );
+        assert!(permit.check_bind(Protocol::Udp, original.listeners[0].address).is_err());
         assert!(
             permit
                 .check_accept(
@@ -2213,11 +2067,7 @@ mod tests {
         );
         assert!(
             permit
-                .check_peer(
-                    Protocol::Udp,
-                    node_id(&[6; 32]),
-                    original.allowed_endpoints[0].address
-                )
+                .check_peer(Protocol::Udp, node_id(&[6; 32]), original.allowed_endpoints[0].address)
                 .is_ok()
         );
         assert!(NativePermit::authorize(original, &spec).is_err());
@@ -2238,19 +2088,11 @@ mod tests {
             address: local,
         });
         let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
-        assert_eq!(
-            permit.check_outbound_source(Protocol::Tcp, local).unwrap(),
-            2
-        );
+        assert_eq!(permit.check_outbound_source(Protocol::Tcp, local).unwrap(), 2);
         assert!(permit.check_bind(Protocol::Tcp, local).is_err());
         assert!(permit.check_accept(Protocol::Tcp, local, remote).is_err());
         assert!(permit.check_outbound_source(Protocol::Udp, local).is_err());
-        for address in [
-            "100.64.1.2:4001",
-            "100.64.1.4:4000",
-            "0.0.0.0:4000",
-            "100.64.1.2:0",
-        ] {
+        for address in ["100.64.1.2:4001", "100.64.1.4:4000", "0.0.0.0:4000", "100.64.1.2:0"] {
             assert!(
                 permit
                     .check_outbound_source(Protocol::Tcp, address.parse().unwrap())
@@ -2262,11 +2104,7 @@ mod tests {
             |s| s.allowed_endpoints[1].host = LAN_A,
             |s| s.allowed_endpoints[1].protocol = Protocol::Udp,
             |s| s.allowed_endpoints[1].address.set_port(4001),
-            |s| {
-                s.allowed_endpoints[1]
-                    .address
-                    .set_ip("100.64.1.4".parse().unwrap())
-            },
+            |s| s.allowed_endpoints[1].address.set_ip("100.64.1.4".parse().unwrap()),
             |s| s.interfaces[0].addresses[0] = "100.64.1.4".parse().unwrap(),
             |s| {
                 s.allowed_endpoints.pop();
@@ -2285,10 +2123,7 @@ mod tests {
         spec.local_node_id = node_id(&[6; 32]);
         spec.allowed_endpoints[1].host = LAN_A;
         let permit = NativePermit::authorize(spec.clone(), &spec).unwrap();
-        assert_eq!(
-            permit.check_outbound_source(Protocol::Tcp, local).unwrap(),
-            2
-        );
+        assert_eq!(permit.check_outbound_source(Protocol::Tcp, local).unwrap(), 2);
 
         // A listener alone must not implicitly authorize an outbound source.
         spec.listeners = fixture().listeners;
@@ -2305,9 +2140,7 @@ mod tests {
         // The window is half-open: minting is admissible from `created_at` until, but not
         // including, `expires_at`.
         for wall in [999, 1100, 1101] {
-            assert!(
-                NativePermit::authorize_at(s.clone(), &s, Duration::from_secs(wall), t).is_err()
-            );
+            assert!(NativePermit::authorize_at(s.clone(), &s, Duration::from_secs(wall), t).is_err());
         }
         assert!(NativePermit::authorize_at(s.clone(), &s, Duration::from_secs(1000), t).is_ok());
         assert!(NativePermit::authorize_at(s.clone(), &s, Duration::from_secs(1099), t).is_ok());
@@ -2457,16 +2290,12 @@ mod tests {
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         for _ in 0..64 {
             let error = p
-                .with_write_budget_at(10, t, || {
-                    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
-                })
+                .with_write_budget_at(10, t, || Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)))
                 .unwrap()
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
             let error = p
-                .with_write_budget_at(10, t, || {
-                    Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
-                })
+                .with_write_budget_at(10, t, || Err(std::io::Error::from(std::io::ErrorKind::Interrupted)))
                 .unwrap()
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
@@ -2476,9 +2305,7 @@ mod tests {
         // Hard syscall errors refund too; they stay syscall errors, not budget errors.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         let error = p
-            .with_write_budget_at(10, t, || {
-                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
-            })
+            .with_write_budget_at(10, t, || Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
             .unwrap()
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
@@ -2501,9 +2328,7 @@ mod tests {
         // The refund is capped at capacity, so a full bucket can never be over-issued.
         let p = NativePermit::authorize_at(s.clone(), &s, w, t).unwrap();
         let later = t + Duration::from_secs(1);
-        p.with_write_budget_at(10, later, || Ok(0))
-            .unwrap()
-            .unwrap();
+        p.with_write_budget_at(10, later, || Ok(0)).unwrap().unwrap();
         p.charge_at(10, false, later).unwrap();
         assert!(p.charge_at(1, false, later).is_err());
 
@@ -2604,10 +2429,7 @@ mod tests {
         assert!(off.check_peer(Protocol::Udp, peer, static_remote).is_ok());
         assert!(off.check_peer(Protocol::Udp, peer, public).is_err());
         assert!(off.check_endpoint(Protocol::Udp, public).is_err());
-        assert!(
-            off.check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
-                .is_err()
-        );
+        assert!(off.check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap()).is_err());
         for (dht, peers) in [(true, false), (false, true), (true, true)] {
             let mut granted = base.clone();
             granted.public_dht = dht;
@@ -2615,10 +2437,7 @@ mod tests {
             assert!(NativePermit::authorize(granted.clone(), &base).is_err());
             assert!(NativePermit::authorize(base.clone(), &granted).is_ok());
             let permit = NativePermit::authorize(granted.clone(), &granted).unwrap();
-            assert_eq!(
-                (permit.public_dht(), permit.discovery_peers()),
-                (dht, peers)
-            );
+            assert_eq!((permit.public_dht(), permit.discovery_peers()), (dht, peers));
             assert_eq!(
                 permit
                     .check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
@@ -2627,54 +2446,24 @@ mod tests {
             );
             assert!(matches!(
                 permit.check_endpoint(Protocol::Udp, public),
-                Err(Error::Transport(
-                    crate::TransportError::PolicyDatagramDenied
-                ))
+                Err(Error::Transport(crate::TransportError::PolicyDatagramDenied))
             ));
             assert!(matches!(
                 permit.check_peer(Protocol::Udp, peer, public),
-                Err(Error::Transport(
-                    crate::TransportError::PolicyDatagramDenied
-                ))
+                Err(Error::Transport(crate::TransportError::PolicyDatagramDenied))
             ));
-            assert_eq!(
-                permit
-                    .check_discovery_endpoint(Protocol::Udp, public)
-                    .is_ok(),
-                peers
-            );
-            assert_eq!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, peer, public)
-                    .is_ok(),
-                peers
-            );
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, [99; 32], public)
-                    .is_err()
-            );
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, peer, assigned)
-                    .is_ok()
-            );
+            assert_eq!(permit.check_discovery_endpoint(Protocol::Udp, public).is_ok(), peers);
+            assert_eq!(permit.check_discovery_peer(Protocol::Udp, peer, public).is_ok(), peers);
+            assert!(permit.check_discovery_peer(Protocol::Udp, [99; 32], public).is_err());
+            assert!(permit.check_discovery_peer(Protocol::Udp, peer, assigned).is_ok());
             assert!(
                 permit
                     .check_discovery_peer(Protocol::Udp, node_id(&[7; 32]), assigned)
                     .is_err()
             );
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Tcp, peer, public)
-                    .is_err()
-            );
+            assert!(permit.check_discovery_peer(Protocol::Tcp, peer, public).is_err());
             assert!(permit.check_accept(Protocol::Udp, local, public).is_err());
-            assert!(
-                permit
-                    .check_peer(Protocol::Udp, peer, static_remote)
-                    .is_ok()
-            );
+            assert!(permit.check_peer(Protocol::Udp, peer, static_remote).is_ok());
             for text in [
                 "10.1.2.3:6881",
                 "127.0.0.1:6881",
@@ -2685,16 +2474,8 @@ mod tests {
                 let address: SocketAddr = text.parse().unwrap();
                 assert!(permit.check_endpoint(Protocol::Udp, address).is_err());
                 assert!(permit.check_peer(Protocol::Udp, peer, address).is_err());
-                assert!(
-                    permit
-                        .check_discovery_endpoint(Protocol::Udp, address)
-                        .is_err()
-                );
-                assert!(
-                    permit
-                        .check_discovery_peer(Protocol::Udp, peer, address)
-                        .is_err()
-                );
+                assert!(permit.check_discovery_endpoint(Protocol::Udp, address).is_err());
+                assert!(permit.check_discovery_peer(Protocol::Udp, peer, address).is_err());
                 if let SocketAddr::V4(address) = address {
                     assert!(permit.check_public_dht_endpoint(address).is_err());
                 }
@@ -2709,16 +2490,8 @@ mod tests {
             permit.close();
             assert!(clone.check_peer(Protocol::Udp, peer, public).is_err());
             assert!(clone.check_endpoint(Protocol::Udp, public).is_err());
-            assert!(
-                clone
-                    .check_discovery_endpoint(Protocol::Udp, public)
-                    .is_err()
-            );
-            assert!(
-                clone
-                    .check_discovery_peer(Protocol::Udp, peer, public)
-                    .is_err()
-            );
+            assert!(clone.check_discovery_endpoint(Protocol::Udp, public).is_err());
+            assert!(clone.check_discovery_peer(Protocol::Udp, peer, public).is_err());
             assert!(
                 clone
                     .check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
@@ -2729,9 +2502,7 @@ mod tests {
         both.public_dht = true;
         both.discovery_peers = true;
         let tick = Instant::now();
-        let expired =
-            NativePermit::authorize_at(both.clone(), &both, Duration::from_secs(now), tick)
-                .unwrap();
+        let expired = NativePermit::authorize_at(both.clone(), &both, Duration::from_secs(now), tick).unwrap();
         assert!(expired.state_at(tick + Duration::from_secs(100)).is_err());
         assert!(
             expired
@@ -2758,37 +2529,15 @@ mod tests {
         let a = node_id(&[6; 32]);
         let b = node_id(&[7; 32]);
         let kept = NativePermit::authorize(authority.clone(), &authority).unwrap();
-        assert!(
-            kept.check_discovery_peer(Protocol::Udp, a, assigned)
-                .is_ok()
-        );
-        assert!(
-            kept.check_discovery_peer(Protocol::Udp, b, assigned)
-                .is_err()
-        );
+        assert!(kept.check_discovery_peer(Protocol::Udp, a, assigned).is_ok());
+        assert!(kept.check_discovery_peer(Protocol::Udp, b, assigned).is_err());
         let mut narrowed = authority.clone();
         narrowed.allowed_endpoints.pop();
         let permit = NativePermit::authorize(narrowed, &authority).unwrap();
-        assert!(
-            permit
-                .check_discovery_endpoint(Protocol::Udp, assigned)
-                .is_err()
-        );
-        assert!(
-            permit
-                .check_discovery_peer(Protocol::Udp, a, assigned)
-                .is_err()
-        );
-        assert!(
-            permit
-                .check_discovery_peer(Protocol::Udp, b, assigned)
-                .is_err()
-        );
-        assert!(
-            permit
-                .check_discovery_endpoint(Protocol::Udp, fresh)
-                .is_ok()
-        );
+        assert!(permit.check_discovery_endpoint(Protocol::Udp, assigned).is_err());
+        assert!(permit.check_discovery_peer(Protocol::Udp, a, assigned).is_err());
+        assert!(permit.check_discovery_peer(Protocol::Udp, b, assigned).is_err());
+        assert!(permit.check_discovery_endpoint(Protocol::Udp, fresh).is_ok());
         assert!(permit.check_discovery_peer(Protocol::Udp, b, fresh).is_ok());
         assert!(permit.check_endpoint(Protocol::Udp, fresh).is_err());
         assert!(permit.check_peer(Protocol::Udp, b, fresh).is_err());
@@ -2818,18 +2567,9 @@ mod tests {
             p.check_endpoint(Protocol::Udp, "203.0.113.1:4000".parse().unwrap())
                 .is_err()
         );
-        assert!(
-            p.check_peer(Protocol::Udp, node_id(&[6; 32]), remote)
-                .is_ok()
-        );
-        assert!(
-            p.check_peer(Protocol::Udp, node_id(&[7; 32]), remote)
-                .is_err()
-        );
-        assert!(
-            p.check_peer(Protocol::Tcp, node_id(&[6; 32]), remote)
-                .is_err()
-        );
+        assert!(p.check_peer(Protocol::Udp, node_id(&[6; 32]), remote).is_ok());
+        assert!(p.check_peer(Protocol::Udp, node_id(&[7; 32]), remote).is_err());
+        assert!(p.check_peer(Protocol::Tcp, node_id(&[6; 32]), remote).is_err());
         assert!(p.interface_index("100.64.1.4".parse().unwrap()).is_err());
         assert_eq!(p.network_id(), s.network_id);
         assert_eq!(p.local_node_id(), s.local_node_id);
@@ -2840,9 +2580,7 @@ mod tests {
         let lease = p.acquire_connection().unwrap();
         drop(lease);
         // The shared address space stays distinguishable from an ordinary private address.
-        assert!(crate::transport::is_shared_address_space(
-            "100.64.1.3".parse().unwrap()
-        ));
+        assert!(crate::transport::is_shared_address_space("100.64.1.3".parse().unwrap()));
         assert!(!crate::transport::is_shared_address_space(
             "192.168.1.1".parse().unwrap()
         ));
@@ -2988,12 +2726,7 @@ mod tests {
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     fn mint_live_with(spec: Spec, isolated_dht: Vec<SocketAddrV4>) -> Result<NativePermit> {
-        NativePermit::authorize_isolated_dht_fixture(
-            spec.clone(),
-            &spec,
-            fixture_facts(),
-            isolated_dht,
-        )
+        NativePermit::authorize_isolated_dht_fixture(spec.clone(), &spec, fixture_facts(), isolated_dht)
     }
     #[cfg(feature = "isolated-kernel-fixture")]
     fn mint_live(spec: Spec) -> Result<NativePermit> {
@@ -3036,9 +2769,7 @@ mod tests {
             let mut authority = base.clone();
             authority.public_dht = dht_role;
             authority.discovery_peers = peer_role;
-            authority.interfaces[0]
-                .addresses
-                .push("11.0.0.1".parse().unwrap());
+            authority.interfaces[0].addresses.push("11.0.0.1".parse().unwrap());
             authority.allowed_endpoints.push(Endpoint {
                 host: WORK,
                 protocol: Protocol::Udp,
@@ -3046,38 +2777,19 @@ mod tests {
             });
             let mut child = authority.clone();
             child.allowed_endpoints.pop();
-            let permit = NativePermit::authorize_isolated_fixture(
-                child.clone(),
-                &authority,
-                fixture_facts(),
-            )
-            .unwrap();
+            let permit = NativePermit::authorize_isolated_fixture(child.clone(), &authority, fixture_facts()).unwrap();
             assert_eq!(permit.check_public_dht_endpoint(dht).is_ok(), dht_role);
             assert_eq!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, peer, dynamic)
-                    .is_ok(),
+                permit.check_discovery_peer(Protocol::Udp, peer, dynamic).is_ok(),
                 peer_role
             );
             assert!(permit.check_endpoint(Protocol::Udp, dynamic).is_err());
             // A dynamic target is never an ordinary peer target: only the discovery precheck
             // admits it, so `check_peer` stays closed for the same tuple.
             assert!(permit.check_peer(Protocol::Udp, peer, dynamic).is_err());
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, [99; 32], dynamic)
-                    .is_err()
-            );
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Tcp, peer, dynamic)
-                    .is_err()
-            );
-            assert!(
-                permit
-                    .check_discovery_endpoint(Protocol::Udp, reserved)
-                    .is_err()
-            );
+            assert!(permit.check_discovery_peer(Protocol::Udp, [99; 32], dynamic).is_err());
+            assert!(permit.check_discovery_peer(Protocol::Tcp, peer, dynamic).is_err());
+            assert!(permit.check_discovery_endpoint(Protocol::Udp, reserved).is_err());
             for target in [
                 "11.0.0.1:6880",
                 "11.0.0.1:6884",
@@ -3087,9 +2799,7 @@ mod tests {
                 "8.8.8.8:6881",
             ] {
                 assert!(
-                    permit
-                        .check_public_dht_endpoint(target.parse().unwrap())
-                        .is_err(),
+                    permit.check_public_dht_endpoint(target.parse().unwrap()).is_err(),
                     "{target}"
                 );
             }
@@ -3109,38 +2819,24 @@ mod tests {
                 );
             }
             for invalid in [
-                |s: &mut Spec| {
-                    s.interfaces[0]
-                        .addresses
-                        .push("10.231.0.2".parse().unwrap())
-                },
+                |s: &mut Spec| s.interfaces[0].addresses.push("10.231.0.2".parse().unwrap()),
                 |s: &mut Spec| s.allowed_endpoints[0].address = "10.231.0.2:47900".parse().unwrap(),
                 |s: &mut Spec| s.listeners[0].sources[0].prefix = 8,
             ] {
                 let mut invalid_spec = child.clone();
                 invalid(&mut invalid_spec);
                 assert!(
-                    NativePermit::authorize_isolated_fixture(
-                        invalid_spec.clone(),
-                        &invalid_spec,
-                        fixture_facts()
-                    )
-                    .is_err()
+                    NativePermit::authorize_isolated_fixture(invalid_spec.clone(), &invalid_spec, fixture_facts())
+                        .is_err()
                 );
             }
             let mut denied = authority.clone();
             denied.public_dht = false;
             denied.discovery_peers = false;
-            assert!(
-                NativePermit::authorize_isolated_fixture(child, &denied, fixture_facts()).is_err()
-            );
+            assert!(NativePermit::authorize_isolated_fixture(child, &denied, fixture_facts()).is_err());
             permit.close();
             assert!(permit.check_public_dht_endpoint(dht).is_err());
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, peer, dynamic)
-                    .is_err()
-            );
+            assert!(permit.check_discovery_peer(Protocol::Udp, peer, dynamic).is_err());
         }
     }
 
@@ -3165,34 +2861,14 @@ mod tests {
         assert!(permit.check_endpoint(Protocol::Udp, dht).is_ok());
         assert!(permit.check_peer(Protocol::Udp, peer, dht).is_ok());
         assert!(permit.check_discovery_endpoint(Protocol::Udp, dht).is_err());
-        assert!(
-            permit
-                .check_discovery_peer(Protocol::Udp, peer, dht)
-                .is_err()
-        );
+        assert!(permit.check_discovery_peer(Protocol::Udp, peer, dht).is_err());
         for address in [mesh, loopback] {
-            assert!(
-                permit
-                    .check_discovery_endpoint(Protocol::Udp, address)
-                    .is_ok()
-            );
-            assert!(
-                permit
-                    .check_discovery_peer(Protocol::Udp, peer, address)
-                    .is_ok()
-            );
+            assert!(permit.check_discovery_endpoint(Protocol::Udp, address).is_ok());
+            assert!(permit.check_discovery_peer(Protocol::Udp, peer, address).is_ok());
         }
         permit.close();
-        assert!(
-            permit
-                .check_discovery_endpoint(Protocol::Udp, mesh)
-                .is_err()
-        );
-        assert!(
-            permit
-                .check_discovery_peer(Protocol::Udp, peer, mesh)
-                .is_err()
-        );
+        assert!(permit.check_discovery_endpoint(Protocol::Udp, mesh).is_err());
+        assert!(permit.check_discovery_peer(Protocol::Udp, peer, mesh).is_err());
     }
 
     #[cfg(feature = "isolated-kernel-fixture")]
@@ -3224,10 +2900,7 @@ mod tests {
 
         let enabled = mint_live_with(spec, vec!["11.0.0.2:6881".parse().unwrap()]).unwrap();
         assert!(enabled.isolated_dht_role());
-        assert_eq!(
-            enabled.isolated_dht_targets(),
-            ["11.0.0.2:6881".parse().unwrap()]
-        );
+        assert_eq!(enabled.isolated_dht_targets(), ["11.0.0.2:6881".parse().unwrap()]);
         assert!(
             enabled
                 .check_isolated_dht_endpoint("11.0.0.2:6881".parse().unwrap())
@@ -3249,16 +2922,8 @@ mod tests {
                 .check_public_dht_endpoint("8.8.8.8:6881".parse().unwrap())
                 .is_err()
         );
-        assert!(
-            enabled
-                .check_dht_endpoint("8.8.8.8:6881".parse().unwrap())
-                .is_err()
-        );
-        assert!(
-            enabled
-                .check_dht_endpoint("11.0.0.2:6881".parse().unwrap())
-                .is_ok()
-        );
+        assert!(enabled.check_dht_endpoint("8.8.8.8:6881".parse().unwrap()).is_err());
+        assert!(enabled.check_dht_endpoint("11.0.0.2:6881".parse().unwrap()).is_ok());
     }
 
     #[cfg(feature = "isolated-kernel-fixture")]

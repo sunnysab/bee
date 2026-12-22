@@ -48,10 +48,7 @@ impl Identity {
             id: node_id(signing.verifying_key().as_bytes()),
             signing,
             private: Zeroizing::new(pair.private),
-            public_dh: pair
-                .public
-                .try_into()
-                .map_err(|_| Error::Invalid("DH_KEY_SIZE"))?,
+            public_dh: pair.public.try_into().map_err(|_| Error::Invalid("DH_KEY_SIZE"))?,
         })
     }
     #[cfg(test)]
@@ -171,37 +168,19 @@ impl Trust {
         }
     }
     pub fn add(&mut self, public: [u8; 32], relay: bool, data: bool) {
-        self.members.insert(
-            node_id(&public),
-            Member {
-                public,
-                relay,
-                data,
-            },
-        );
+        self.members.insert(node_id(&public), Member { public, relay, data });
     }
     pub fn add_external(&mut self, public: [u8; 32], relay: bool, data: bool) {
-        self.external.insert(
-            node_id(&public),
-            Member {
-                public,
-                relay,
-                data,
-            },
-        );
+        self.external.insert(node_id(&public), Member { public, relay, data });
     }
     pub fn is_external(&self, id: &NodeId) -> bool {
         self.external.contains_key(id)
     }
     pub fn member(&self, id: &NodeId) -> Result<&Member> {
-        self.members
-            .get(id)
-            .ok_or(Error::Rpc(RpcFailure::NotAuthorized))
+        self.members.get(id).ok_or(Error::Rpc(RpcFailure::NotAuthorized))
     }
     pub fn external(&self, id: &NodeId) -> Result<&Member> {
-        self.external
-            .get(id)
-            .ok_or(Error::Rpc(RpcFailure::NotAuthorized))
+        self.external.get(id).ok_or(Error::Rpc(RpcFailure::NotAuthorized))
     }
     pub fn known(&self, id: &NodeId) -> Option<&Member> {
         self.members.get(id).or_else(|| self.external.get(id))
@@ -214,25 +193,13 @@ impl Trust {
         verify_signature(&public, input, signature)?;
         Ok(id)
     }
-    pub fn verify_certificate(
-        &self,
-        cert: &[u8],
-        expected: NodeId,
-        remote_static: &[u8],
-        now: u64,
-    ) -> Result<()> {
-        verify_certificate(
-            cert,
-            self.network,
-            remote_static,
-            now,
-            |public, input, signature| {
-                if self.verify(*public, input, signature)? != expected {
-                    return Err(Error::Invalid("IDENTITY_MISMATCH"));
-                }
-                Ok(())
-            },
-        )?;
+    pub fn verify_certificate(&self, cert: &[u8], expected: NodeId, remote_static: &[u8], now: u64) -> Result<()> {
+        verify_certificate(cert, self.network, remote_static, now, |public, input, signature| {
+            if self.verify(*public, input, signature)? != expected {
+                return Err(Error::Invalid("IDENTITY_MISMATCH"));
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 }
@@ -245,9 +212,7 @@ pub(crate) fn verify_certificate(
     verify: impl FnOnce(&[u8; 32], &[u8], &[u8]) -> Result<()>,
 ) -> Result<u64> {
     if cert.len() != CERT_LEN {
-        return Err(
-            crate::DecodeError::length("identity certificate", CERT_LEN, cert.len()).into(),
-        );
+        return Err(crate::DecodeError::length("identity certificate", CERT_LEN, cert.len()).into());
     }
     if cert[..6] != network {
         return Err(Error::Invalid("BAD_CERT_NETWORK_OR_LENGTH"));
@@ -277,9 +242,7 @@ mod tests {
         let message = b"identity isolation";
 
         assert_eq!(
-            trust
-                .verify(local.public(), message, &local.sign(message))
-                .unwrap(),
+            trust.verify(local.public(), message, &local.sign(message)).unwrap(),
             local.id()
         );
         assert!(matches!(
@@ -290,19 +253,13 @@ mod tests {
             trust.member(&external.id()),
             Err(Error::Rpc(RpcFailure::NotAuthorized))
         ));
-        assert_eq!(
-            trust.external(&external.id()).unwrap().public,
-            external.public()
-        );
+        assert_eq!(trust.external(&external.id()).unwrap().public, external.public());
         assert!(trust.is_external(&external.id()));
         assert!(!trust.is_external(&local.id()));
         assert!(trust.external(&local.id()).is_err());
         assert!(trust.known(&[0; 32]).is_none());
         assert!(trust.external(&[0; 32]).is_err());
-        assert_eq!(
-            trust.known(&external.id()).unwrap().public,
-            external.public()
-        );
+        assert_eq!(trust.known(&external.id()).unwrap().public, external.public());
     }
     #[test]
     fn peering_known_prefers_local_member() {
@@ -325,42 +282,16 @@ mod tests {
         trust.add(a.public(), false, true);
         let cert = a.certificate(trust.network, 10, 100);
         assert_eq!(cert.len(), 150);
-        assert!(
-            trust
-                .verify_certificate(&cert, a.id(), &a.public_dh, 9)
-                .is_err()
-        );
-        assert!(
-            trust
-                .verify_certificate(&cert, [9; 32], &a.public_dh, 10)
-                .is_err()
-        );
-        trust
-            .verify_certificate(&cert, a.id(), &a.public_dh, 10)
-            .unwrap();
-        assert!(
-            trust
-                .verify_certificate(&cert, a.id(), &a.public_dh, 100)
-                .is_err()
-        );
-        assert!(
-            trust
-                .verify_certificate(&cert, a.id(), &[0; 32], 10)
-                .is_err()
-        );
+        assert!(trust.verify_certificate(&cert, a.id(), &a.public_dh, 9).is_err());
+        assert!(trust.verify_certificate(&cert, [9; 32], &a.public_dh, 10).is_err());
+        trust.verify_certificate(&cert, a.id(), &a.public_dh, 10).unwrap();
+        assert!(trust.verify_certificate(&cert, a.id(), &a.public_dh, 100).is_err());
+        assert!(trust.verify_certificate(&cert, a.id(), &[0; 32], 10).is_err());
         let mut bad = cert.clone();
         bad[54] ^= 1;
-        assert!(
-            trust
-                .verify_certificate(&bad, a.id(), &bad[38..70], 10)
-                .is_err()
-        );
+        assert!(trust.verify_certificate(&bad, a.id(), &bad[38..70], 10).is_err());
         trust.members.clear();
-        assert!(
-            trust
-                .verify_certificate(&cert, a.id(), &a.public_dh, 10)
-                .is_err()
-        );
+        assert!(trust.verify_certificate(&cert, a.id(), &a.public_dh, 10).is_err());
         assert_ne!(node_id(&a.public())[..6], network_id(&a.public()));
     }
     #[test]

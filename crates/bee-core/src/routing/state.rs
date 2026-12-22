@@ -4,8 +4,8 @@
 //! This module makes no OS routing changes and does not perform masquerading.
 use super::{
     AcceptPolicy, AdvertiseGroup, AdvertiseMode, CidrPrefix, ForwardingDecision, ForwardingTable,
-    MAX_ADVERTISEMENT_TTL_SECS, PeerHealth, RouteAdvertisement, RouteConflict, RouteRecord,
-    RouteResolution, RouteStatus, SubnetRoute, resolve_routes,
+    MAX_ADVERTISEMENT_TTL_SECS, PeerHealth, RouteAdvertisement, RouteConflict, RouteRecord, RouteResolution,
+    RouteStatus, SubnetRoute, resolve_routes,
 };
 use crate::{
     DecodeError, Error, ManagementStateError, NetworkId, NodeId, Result, RpcFailure, SequenceError,
@@ -67,9 +67,10 @@ impl Config {
         if self.grants.len() > MAX_GRANTS
             || self.publish.len() > MAX_PUBLISHED
             || !(1_000..=600_000).contains(&self.interval_ms)
-            || self.publish.iter().any(|published| {
-                published.ttl_secs == 0 || published.ttl_secs > MAX_ADVERTISEMENT_TTL_SECS
-            })
+            || self
+                .publish
+                .iter()
+                .any(|published| published.ttl_secs == 0 || published.ttl_secs > MAX_ADVERTISEMENT_TTL_SECS)
             || self.grants.iter().any(|grant| grant.advertiser == [0; 32])
         {
             return Err(Error::Decode(DecodeError::InvalidValue {
@@ -88,10 +89,7 @@ impl Config {
                     .iter()
                     .any(|candidate| candidate.overlaps(prefix))
         };
-        if self
-            .publish
-            .iter()
-            .any(|published| blocked(&published.prefix))
+        if self.publish.iter().any(|published| blocked(&published.prefix))
             || self.grants.iter().any(|grant| blocked(&grant.prefix))
         {
             return Err(Error::Path(crate::PathError::PolicyConflict));
@@ -275,14 +273,10 @@ impl Routes {
             ));
         }
         if record.expires <= wall {
-            return Err(self.refuse(
-                Error::ManagementState(ManagementStateError::Expired),
-                Refusal::Expired,
-            ));
+            return Err(self.refuse(Error::ManagementState(ManagementStateError::Expired), Refusal::Expired));
         }
         if let Err(error) = record.verify_origin(self.network, wall) {
-            let refusal = if matches!(error, Error::ManagementState(ManagementStateError::Expired))
-            {
+            let refusal = if matches!(error, Error::ManagementState(ManagementStateError::Expired)) {
                 Refusal::Expired
             } else {
                 Refusal::Signature
@@ -300,35 +294,27 @@ impl Routes {
         let prior = self.floors.get(&key).copied();
         if let Some(floor) = prior {
             if advertisement.sequence < floor.sequence {
-                return Err(self.refuse(
-                    Error::Sequence(SequenceError::StaleSequence),
-                    Refusal::Stale,
-                ));
+                return Err(self.refuse(Error::Sequence(SequenceError::StaleSequence), Refusal::Stale));
             }
             if advertisement.sequence == floor.sequence {
                 // A same-sequence record is either a byte-identical replay of what this process
                 // already holds, or an equivocation. Neither may change state.
                 let idempotent = !floor.withdrawn
                     && !record.withdraw
-                    && self.accepted.get(&key).is_some_and(|known| {
-                        known.advertisement == advertisement && known.expires == record.expires
-                    });
+                    && self
+                        .accepted
+                        .get(&key)
+                        .is_some_and(|known| known.advertisement == advertisement && known.expires == record.expires);
                 if idempotent {
                     return Ok(());
                 }
-                return Err(self.refuse(
-                    Error::Sequence(SequenceError::SequenceConflict),
-                    Refusal::Versioned,
-                ));
+                return Err(self.refuse(Error::Sequence(SequenceError::SequenceConflict), Refusal::Versioned));
             }
         }
         if record.withdraw {
             if prior.is_none_or(|floor| advertisement.sequence <= floor.sequence) {
                 // A withdrawal must be a strictly newer version than what it withdraws.
-                return Err(self.refuse(
-                    Error::Sequence(SequenceError::StaleSequence),
-                    Refusal::Stale,
-                ));
+                return Err(self.refuse(Error::Sequence(SequenceError::StaleSequence), Refusal::Stale));
             }
             self.accepted.remove(&key);
             self.withdrawn.insert(key.clone());
@@ -404,9 +390,7 @@ impl Routes {
             let (sequence, issued, expires) = match self.local.get(&key).copied() {
                 // A still-valid advertisement is republished byte-identically; only an expired
                 // or newly declared one obtains the next signed version.
-                Some(version) if version.expires > wall => {
-                    (version.sequence, version.issued, version.expires)
-                }
+                Some(version) if version.expires > wall => (version.sequence, version.issued, version.expires),
                 Some(version) => (
                     version.sequence.saturating_add(1),
                     wall,
@@ -425,14 +409,7 @@ impl Routes {
                 // The canonical advertisement carries the local monotonic deadline.
                 expires_at_ms: now.saturating_add((expires - wall).saturating_mul(1000)),
             };
-            let record = RouteRecord::sign(
-                advertisement,
-                identity,
-                self.network,
-                self.boot,
-                issued,
-                expires,
-            )?;
+            let record = RouteRecord::sign(advertisement, identity, self.network, self.boot, issued, expires)?;
             self.local.insert(
                 key,
                 LocalVersion {
@@ -486,12 +463,7 @@ impl Routes {
     ///
     /// The data plane calls this on every pump, so an unchanged snapshot must stay free:
     /// expiry and policy changes have their own triggers.
-    pub fn observe(
-        &mut self,
-        members: BTreeMap<IpAddr, NodeId>,
-        health: Vec<PeerHealth>,
-        now: u64,
-    ) {
+    pub fn observe(&mut self, members: BTreeMap<IpAddr, NodeId>, health: Vec<PeerHealth>, now: u64) {
         if self.members == members && self.health == health {
             return;
         }
@@ -534,21 +506,14 @@ impl Routes {
     fn derive_plan(&self) -> RoutingPlan {
         // 本机自己发布的前缀是本机已有的网络，不是通往别处的路由；默认路由更不能装进下发
         // 链路的 TUN，否则出口节点会把自己所有公网流量再绕回 mesh。
-        let published: Vec<CidrPrefix> = self
-            .config
-            .publish
-            .iter()
-            .map(|published| published.prefix)
-            .collect();
+        let published: Vec<CidrPrefix> = self.config.publish.iter().map(|published| published.prefix).collect();
         let routes = self
             .resolution
             .routes()
             .iter()
             .filter(|route| route.status == RouteStatus::Active)
             .map(|route| route.advertisement.prefix)
-            .filter(|prefix| {
-                !prefix.is_default() && !published.iter().any(|own| own.overlaps(prefix))
-            })
+            .filter(|prefix| !prefix.is_default() && !published.iter().any(|own| own.overlaps(prefix)))
             .collect();
         // 只有本机发布前缀时才是网关：此时才转发，并只伪装本机自己的发布前缀。
         let gateway = !self.config.publish.is_empty();
@@ -578,10 +543,8 @@ impl Routes {
                 return;
             }
         }
-        self.returns.insert(
-            (destination, source),
-            (now.saturating_add(RETURN_WINDOW_MS), next),
-        );
+        self.returns
+            .insert((destination, source), (now.saturating_add(RETURN_WINDOW_MS), next));
     }
 
     /// Whether this receiver is waiting for that return, and from that exact peer.
@@ -648,16 +611,10 @@ impl Routes {
                 .entry(key)
                 .and_modify(|floor| {
                     if sequence > floor.sequence {
-                        *floor = Floor {
-                            sequence,
-                            withdrawn,
-                        };
+                        *floor = Floor { sequence, withdrawn };
                     }
                 })
-                .or_insert(Floor {
-                    sequence,
-                    withdrawn,
-                });
+                .or_insert(Floor { sequence, withdrawn });
         }
     }
 }
@@ -877,13 +834,7 @@ impl Routes {
     }
 
     /// Whether a packet from `ingress` may carry this source as a subnet or exit return.
-    pub fn authorizes_return(
-        &self,
-        ingress: NodeId,
-        source: IpAddr,
-        destination: IpAddr,
-        now: u64,
-    ) -> bool {
+    pub fn authorizes_return(&self, ingress: NodeId, source: IpAddr, destination: IpAddr, now: u64) -> bool {
         let advertiser = match self.lookup(source) {
             ForwardingDecision::Subnet(ad) | ForwardingDecision::ExitNode(ad) => ad.advertiser,
             ForwardingDecision::Member(_)
@@ -957,11 +908,7 @@ impl Routes {
     }
 }
 
-fn fingerprint(
-    advertisements: &[RouteAdvertisement],
-    health: &[PeerHealth],
-    accept: &AcceptPolicy,
-) -> [u8; 32] {
+fn fingerprint(advertisements: &[RouteAdvertisement], health: &[PeerHealth], accept: &AcceptPolicy) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"bee-route-resolution-v1\0");
     let mut ads: Vec<_> = advertisements.iter().collect();
@@ -974,10 +921,7 @@ fn fingerprint(
         hash.update([u8::from(peer.reachable)]);
         hash.update(peer.rtt_us.unwrap_or(u64::MAX).to_be_bytes());
     }
-    hash.update([
-        u8::from(accept.accept_subnets),
-        u8::from(accept.exit_allow_lan),
-    ]);
+    hash.update([u8::from(accept.accept_subnets), u8::from(accept.exit_allow_lan)]);
     for group in &accept.accepted_groups {
         hash.update(group.as_str().as_bytes());
         hash.update([0]);

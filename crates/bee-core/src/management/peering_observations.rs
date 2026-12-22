@@ -140,9 +140,7 @@ impl PeeringObservationStore {
             .entries
             .get_mut(&key)
             .ok_or(Error::Invalid("PEERING_UNKNOWN_SCOPE"))?;
-        let op = governance
-            .peering_approval(&key)
-            .map_or(OpId::NONE, |a| a.op);
+        let op = governance.peering_approval(&key).map_or(OpId::NONE, |a| a.op);
         // 后续拒绝提高水位，旧批准不能解除较新的拒绝。
         entry.denied = Some((entry.version, op));
         Ok(())
@@ -192,10 +190,7 @@ impl PeeringObservationStore {
             && (a.generation, a.version) == (entry.version.generation, entry.version.version)
     }
 
-    pub fn highest_seen(
-        &self,
-        key: PeeringObservationKey,
-    ) -> Option<(PeeringVersion, [u8; 32], bool)> {
+    pub fn highest_seen(&self, key: PeeringObservationKey) -> Option<(PeeringVersion, [u8; 32], bool)> {
         self.entries
             .get(&key.digest().ok()?)
             .map(|e| (e.version, e.digest, e.paused))
@@ -264,10 +259,7 @@ impl PeeringObservationStore {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 38
-            || bytes.len() > MAX_PEERING_OBSERVATIONS_BYTES
-            || &bytes[..4] != b"PEO1"
-        {
+        if bytes.len() < 38 || bytes.len() > MAX_PEERING_OBSERVATIONS_BYTES || &bytes[..4] != b"PEO1" {
             return Err(BAD);
         }
         let count = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;

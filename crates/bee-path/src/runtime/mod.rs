@@ -13,8 +13,7 @@ pub use reservations::{ReservationError, Reservations};
 pub use scheduler::{Scheduler, SchedulerError};
 
 use crate::multicast::{
-    AdjacencyKey, MulticastFlow, MulticastInput, MulticastPlan, PlanViolation,
-    validate_multicast_plan,
+    AdjacencyKey, MulticastFlow, MulticastInput, MulticastPlan, PlanViolation, validate_multicast_plan,
 };
 use bee_core::{NetworkId, NodeId};
 use budget::Charge;
@@ -149,12 +148,7 @@ impl MulticastRuntime {
     }
 
     /// 容量调整不能让有效预留超额；若实际容量已下降，调用方须先阻断并释放相关计划。
-    pub fn set_capacity(
-        &mut self,
-        egress_bps: u64,
-        relay_bps: u64,
-        now_ms: u64,
-    ) -> Result<(), InstallError> {
+    pub fn set_capacity(&mut self, egress_bps: u64, relay_bps: u64, now_ms: u64) -> Result<(), InstallError> {
         let (egress, relay) = self.reserved(now_ms);
         if egress_bps < egress || relay_bps < relay {
             return Err(InstallError::Capacity);
@@ -204,12 +198,7 @@ impl MulticastRuntime {
         let mut entries = Vec::with_capacity(candidate.trees.len());
         let mut deadline = expires.min(input.authorization.expires_at_ms);
         let previous = self.sessions.get(&key);
-        let generation_of = |a: &AdjacencyKey| {
-            previous
-                .and_then(|s| s.generations.get(a))
-                .copied()
-                .unwrap_or(0)
-        };
+        let generation_of = |a: &AdjacencyKey| previous.and_then(|s| s.generations.get(a)).copied().unwrap_or(0);
         for (index, tree) in candidate.trees.iter().enumerate() {
             let tree_index = u8::try_from(index).map_err(|_| InstallError::Limit)?;
             let mut parent = None;
@@ -246,8 +235,7 @@ impl MulticastRuntime {
                         .iter()
                         .find(|e| {
                             e.transport == child.transport
-                                && ((e.a == from && e.b == child.node)
-                                    || (e.b == from && e.a == child.node))
+                                && ((e.a == from && e.b == child.node) || (e.b == from && e.a == child.node))
                         })
                         .ok_or(InstallError::NotParticipant)?;
                     deadline = deadline.min(edge.expires_at_ms);
@@ -288,8 +276,7 @@ impl MulticastRuntime {
             .sessions
             .values()
             .map(|s| {
-                s.active.as_ref().map_or(0, |p| p.branches.len())
-                    + s.pending.as_ref().map_or(0, |p| p.branches.len())
+                s.active.as_ref().map_or(0, |p| p.branches.len()) + s.pending.as_ref().map_or(0, |p| p.branches.len())
             })
             .sum();
         let replaced = self
@@ -320,14 +307,8 @@ impl MulticastRuntime {
         for (other_key, session) in &self.sessions {
             if *other_key != key {
                 let c = session.charge(now_ms);
-                total.egress = total
-                    .egress
-                    .checked_add(c.egress)
-                    .ok_or(InstallError::Capacity)?;
-                total.relay = total
-                    .relay
-                    .checked_add(c.relay)
-                    .ok_or(InstallError::Capacity)?;
+                total.egress = total.egress.checked_add(c.egress).ok_or(InstallError::Capacity)?;
+                total.relay = total.relay.checked_add(c.relay).ok_or(InstallError::Capacity)?;
             }
         }
         if total.egress > self.egress_bps || total.relay > self.relay_bps {
@@ -341,8 +322,7 @@ impl MulticastRuntime {
             ready_deadline: None,
             entries,
             charge,
-            deliver: input.receivers.contains(&self.local)
-                && input.authorization.receivers.contains(&self.local),
+            deliver: input.receivers.contains(&self.local) && input.authorization.receivers.contains(&self.local),
             publish: input.authorization.publish,
             relay: input.authorization.relays.contains(&self.local),
         };
@@ -365,12 +345,7 @@ impl MulticastRuntime {
     }
 
     /// 返回该邻接当前确认代次，换代后旧确认不能复活分支。
-    pub fn branch_generation(
-        &self,
-        flow: &MulticastFlow,
-        version: u64,
-        branch: &BranchKey,
-    ) -> Option<u64> {
+    pub fn branch_generation(&self, flow: &MulticastFlow, version: u64, branch: &BranchKey) -> Option<u64> {
         let s = self.sessions.get(&SessionKey::of(flow))?;
         let p = s
             .pending
@@ -408,10 +383,7 @@ impl MulticastRuntime {
             p.expires = p.expires.min(now_ms);
             return Err(RuntimeError::StaleReady);
         }
-        let b = p
-            .branches
-            .get_mut(branch)
-            .ok_or(RuntimeError::UnknownBranch)?;
+        let b = p.branches.get_mut(branch).ok_or(RuntimeError::UnknownBranch)?;
         if b.generation != generation || ready_until_ms <= now_ms {
             return Err(RuntimeError::StaleReady);
         }
@@ -455,11 +427,7 @@ impl MulticastRuntime {
     /// 换代只影响实际涉及该节点的分支；调用方须取得新 generation 后重新确认。
     pub fn invalidate_node(&mut self, flow: &MulticastFlow, node: NodeId, now_ms: u64) {
         if let Some(s) = self.sessions.get_mut(&SessionKey::of(flow)) {
-            if s.active
-                .iter()
-                .chain(s.pending.iter())
-                .any(|p| now_ms < p.last_event)
-            {
+            if s.active.iter().chain(s.pending.iter()).any(|p| now_ms < p.last_event) {
                 return;
             }
             for (adjacency, generation) in &mut s.generations {
@@ -543,9 +511,7 @@ impl MulticastRuntime {
                     transport,
                     generation,
                 },
-            ) if parent.node == node
-                && parent.transport == transport
-                && parent.generation == generation => {}
+            ) if parent.node == node && parent.transport == transport && parent.generation == generation => {}
             _ => return Err(RuntimeError::BadIngress),
         }
         if !p.publish {
@@ -566,15 +532,10 @@ impl MulticastRuntime {
     }
 
     pub fn reserved(&self, now_ms: u64) -> (u64, u64) {
-        self.sessions
-            .values()
-            .fold((0u64, 0u64), |(egress, relay), s| {
-                let c = s.charge(now_ms);
-                (
-                    egress.saturating_add(c.egress),
-                    relay.saturating_add(c.relay),
-                )
-            })
+        self.sessions.values().fold((0u64, 0u64), |(egress, relay), s| {
+            let c = s.charge(now_ms);
+            (egress.saturating_add(c.egress), relay.saturating_add(c.relay))
+        })
     }
 
     /// 释放指定版本，但保留会话的版本高水位，防止旧计划重放。
@@ -593,9 +554,8 @@ impl MulticastRuntime {
     /// The caller must first permanently reject further messages from that instance;
     /// otherwise discarding its version and authorization high-water marks is unsafe.
     pub fn retire_instance(&mut self, network: NetworkId, publisher: NodeId, instance: [u8; 16]) {
-        self.sessions.retain(|key, _| {
-            key.network != network || key.publisher != publisher || key.instance != instance
-        });
+        self.sessions
+            .retain(|key, _| key.network != network || key.publisher != publisher || key.instance != instance);
     }
 
     pub fn tick(&mut self, now_ms: u64) {

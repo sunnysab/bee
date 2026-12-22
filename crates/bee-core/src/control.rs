@@ -42,10 +42,7 @@ pub struct ControlSender {
 }
 impl Default for ControlSender {
     fn default() -> Self {
-        Self {
-            next: 1,
-            end: u64::MAX,
-        }
+        Self { next: 1, end: u64::MAX }
     }
 }
 impl ControlSender {
@@ -81,15 +78,7 @@ impl ControlSender {
             .next
             .checked_add(1)
             .ok_or(Error::Store(crate::StoreError::SequenceExhausted))?;
-        crate::service::guest_control::encode(
-            identity,
-            network,
-            recipient,
-            payload,
-            admission,
-            now,
-            (id, sequence),
-        )
+        crate::service::guest_control::encode(identity, network, recipient, payload, admission, now, (id, sequence))
     }
 
     pub fn remaining(&self) -> u64 {
@@ -104,14 +93,7 @@ impl ControlSender {
         payload: &Payload,
         now: u64,
     ) -> Result<Vec<u8>> {
-        self.encode_scoped(
-            identity,
-            network_scope(network),
-            recipient,
-            payload,
-            now,
-            UDP_MAX,
-        )
+        self.encode_scoped(identity, network_scope(network), recipient, payload, now, UDP_MAX)
     }
 
     pub fn encode_peering(
@@ -161,15 +143,7 @@ impl ControlSender {
     ) -> Result<Vec<u8>> {
         let slot = self.next_id()?;
         let p = payload.encode()?;
-        encode_body(
-            identity,
-            context,
-            recipient,
-            (payload.code(), &p),
-            now,
-            slot,
-            UDP_MAX,
-        )
+        encode_body(identity, context, recipient, (payload.code(), &p), now, slot, UDP_MAX)
     }
 
     /// 在签名控制信封中发送绑定到动态 peering 会话的跨网拓扑记录。
@@ -205,14 +179,7 @@ impl ControlSender {
         now: u64,
         limit: usize,
     ) -> Result<Vec<u8>> {
-        self.encode_scoped(
-            identity,
-            network_scope(network),
-            recipient,
-            payload,
-            now,
-            limit,
-        )
+        self.encode_scoped(identity, network_scope(network), recipient, payload, now, limit)
     }
 
     /// 跨网对等会话用自己的 32 字节作用域代替短网络编号。
@@ -227,15 +194,7 @@ impl ControlSender {
     ) -> Result<Vec<u8>> {
         let slot = self.next_id()?;
         let p = payload.encode()?;
-        encode_body(
-            identity,
-            scope,
-            recipient,
-            (payload.code(), &p),
-            now,
-            slot,
-            limit,
-        )
+        encode_body(identity, scope, recipient, (payload.code(), &p), now, slot, limit)
     }
 
     /// `SESSION_READY` whose signature also covers the Bench capability TLV.
@@ -248,9 +207,7 @@ impl ControlSender {
         payload: &Payload,
         now: u64,
     ) -> Result<Vec<u8>> {
-        self.encode_session_ready_with_bench_with_limit(
-            identity, network, recipient, payload, now, UDP_MAX,
-        )
+        self.encode_session_ready_with_bench_with_limit(identity, network, recipient, payload, now, UDP_MAX)
     }
 
     pub fn encode_session_ready_with_bench_with_limit(
@@ -263,9 +220,7 @@ impl ControlSender {
         limit: usize,
     ) -> Result<Vec<u8>> {
         if !matches!(payload, Payload::SessionReady { .. }) {
-            return Err(Error::ControlState(
-                crate::ControlStateError::BenchReadyMismatch,
-            ));
+            return Err(Error::ControlState(crate::ControlStateError::BenchReadyMismatch));
         }
         let p = payload.encode_session_ready_with_bench()?;
         let slot = self.next_id()?;
@@ -314,11 +269,8 @@ impl ControlSender {
         capabilities: MulticastReady,
     ) -> Result<Vec<u8>> {
         let limit = UDP_MAX;
-        let p = payload.encode_session_ready_with_multicast(
-            capabilities.boot,
-            capabilities.bench,
-            capabilities.pmtu,
-        )?;
+        let p =
+            payload.encode_session_ready_with_multicast(capabilities.boot, capabilities.bench, capabilities.pmtu)?;
         let slot = self.next_id()?;
         encode_body(
             identity,
@@ -405,10 +357,7 @@ fn encode_body(
     out.extend(sequence.to_be_bytes());
     out.extend(now.to_be_bytes());
     // 组播是单跳周期声明，旧反馈不能长时间占用单播共享的重放记录。
-    out.extend(
-        now.saturating_add(if multicast { 5 } else { 60 })
-            .to_be_bytes(),
-    );
+    out.extend(now.saturating_add(if multicast { 5 } else { 60 }).to_be_bytes());
     out.extend((p.len() as u16).to_be_bytes());
     out.extend(p);
     let input = signature_input(&out)?;
@@ -470,11 +419,7 @@ impl Envelope {
             return Err(Error::Path(PathError::NetworkDenied));
         }
         check_freshness(&parsed, now)?;
-        let origin = trust.verify(
-            *parsed.origin_public,
-            &parsed.signature_input(),
-            parsed.signature,
-        )?;
+        let origin = trust.verify(*parsed.origin_public, &parsed.signature_input(), parsed.signature)?;
         let payload = Payload::decode(parsed.header.message_type, parsed.payload)?;
         if matches!(
             payload,
@@ -565,9 +510,7 @@ impl ControlReplay {
     }
     pub fn check(&mut self, e: &Envelope, frame: &[u8], now: u64) -> Result<bool> {
         if frame.len() < HEADER {
-            return Err(
-                crate::DecodeError::length("control frame header", HEADER, frame.len()).into(),
-            );
+            return Err(crate::DecodeError::length("control frame header", HEADER, frame.len()).into());
         }
         self.wall_floor = self.wall_floor.max(now);
         while let Some(&(expires, key)) = self.expiry.first() {
@@ -594,9 +537,7 @@ impl ControlReplay {
         }
         let count = self.origins.get(&e.origin).copied().unwrap_or(0);
         let uses_shared = count >= RESERVED_PER_ORIGIN;
-        if (count == 0 && self.origins.len() >= MAX_MEMBERS)
-            || (uses_shared && self.shared >= SHARED_REPLAY_SLOTS)
-        {
+        if (count == 0 && self.origins.len() >= MAX_MEMBERS) || (uses_shared && self.shared >= SHARED_REPLAY_SLOTS) {
             return Err(Error::Path(PathError::ResourceLimited));
         }
         self.cache.insert(key, (digest, e.expires));
@@ -688,17 +629,11 @@ mod tests {
         frame[HEADER + 120..HEADER + 122].copy_from_slice(&payload_len.to_be_bytes());
         frame[7..9].copy_from_slice(&(BODY_MIN as u16 + payload_len).to_be_bytes());
         frame.extend(signer.sign(&signature_input(&frame).unwrap()));
-        assert_eq!(
-            Envelope::decode(&frame, &trust, 100).unwrap().payload,
-            payload
-        );
+        assert_eq!(Envelope::decode(&frame, &trust, 100).unwrap().payload, payload);
         let forwarded = Envelope::forward(&frame).unwrap();
         assert_eq!(&frame[7..], &forwarded[7..]);
         assert_eq!(forwarded[6], 7);
-        assert_eq!(
-            Envelope::decode(&forwarded, &trust, 100).unwrap().payload,
-            payload
-        );
+        assert_eq!(Envelope::decode(&forwarded, &trust, 100).unwrap().payload, payload);
     }
     #[test]
     fn carriers_enforce_whole_frame_budgets_in_both_directions() {
@@ -724,10 +659,7 @@ mod tests {
                 .encode_with_limit(&identity, trust.network, [2; 32], &payload, 100, size)
                 .unwrap();
             assert_eq!(frame.len(), size);
-            assert_eq!(
-                Envelope::decode(&frame, &trust, 100).is_ok(),
-                size == UDP_MAX
-            );
+            assert_eq!(Envelope::decode(&frame, &trust, 100).is_ok(), size == UDP_MAX);
             assert!(Envelope::decode_with_limit(&frame, &trust, 100, size - 1).is_err());
             let forwarded = Envelope::forward(&frame).unwrap();
             assert_eq!(
@@ -767,14 +699,7 @@ mod tests {
         };
         let mut sender = ControlSender::default();
         let frame = sender
-            .encode_session_ready_with_bench_with_limit(
-                &identity,
-                trust.network,
-                [2; 32],
-                &payload,
-                100,
-                STREAM_MAX,
-            )
+            .encode_session_ready_with_bench_with_limit(&identity, trust.network, [2; 32], &payload, 100, STREAM_MAX)
             .unwrap();
         let mut p = payload.encode_session_ready_with_bench().unwrap();
         let ext_len = u16::from_be_bytes([p[66], p[67]]) as usize;
@@ -814,14 +739,7 @@ mod tests {
         };
         let mut sender = ControlSender::default();
         let frame = sender
-            .encode_session_ready_with_pmtu_with_limit(
-                &identity,
-                trust.network,
-                [2; 32],
-                &payload,
-                100,
-                UDP_MAX,
-            )
+            .encode_session_ready_with_pmtu_with_limit(&identity, trust.network, [2; 32], &payload, 100, UDP_MAX)
             .unwrap();
         let envelope = Envelope::decode(&frame, &trust, 100).unwrap();
         assert_eq!(envelope.payload, payload);
@@ -847,10 +765,7 @@ mod tests {
             issued: 100,
             expires: 160,
             hop_limit: 8,
-            payload: Payload::Ack {
-                id: [4; 16],
-                stage: 0,
-            },
+            payload: Payload::Ack { id: [4; 16], stage: 0 },
         };
         let frame = [0; HEADER];
         for n in 0..RESERVED_PER_ORIGIN + SHARED_REPLAY_SLOTS {
@@ -953,11 +868,7 @@ mod envelope_vectors {
         let mut trust = Trust::new([0x11; 6]);
         trust.add(signer.public(), true, true);
         trust
-            .verify(
-                *frame.origin_public,
-                &frame.signature_input(),
-                frame.signature,
-            )
+            .verify(*frame.origin_public, &frame.signature_input(), frame.signature)
             .unwrap();
         let mut forwarded = bytes.clone();
         forwarded[6] -= 1;
@@ -1044,13 +955,8 @@ mod sequence_range_tests {
         };
         let mut sender = ControlSender::with_sequence_range(10..12).unwrap();
         for sequence in [10, 11] {
-            let frame = sender
-                .encode(&identity, trust.network, [2; 32], &payload, 100)
-                .unwrap();
-            assert_eq!(
-                Envelope::decode(&frame, &trust, 100).unwrap().sequence,
-                sequence
-            );
+            let frame = sender.encode(&identity, trust.network, [2; 32], &payload, 100).unwrap();
+            assert_eq!(Envelope::decode(&frame, &trust, 100).unwrap().sequence, sequence);
         }
         assert_eq!(sender.remaining(), 0);
         assert!(matches!(
@@ -1105,10 +1011,7 @@ mod punch_contract_tests {
         let envelope = Envelope::decode(&frame, &trust, 100).unwrap();
         assert_eq!(envelope.payload, payload);
         let forwarded = Envelope::forward(&frame).unwrap();
-        assert_eq!(
-            Envelope::decode(&forwarded, &trust, 100).unwrap().origin,
-            signer.id()
-        );
+        assert_eq!(Envelope::decode(&forwarded, &trust, 100).unwrap().origin, signer.id());
         let mut replay = ControlReplay::default();
         assert!(replay.check(&envelope, &frame, 100).unwrap());
         assert!(!replay.check(&envelope, &frame, 100).unwrap());
@@ -1123,10 +1026,7 @@ mod punch_contract_tests {
         for offset in [25, 89, 146, 162, 170, 178, 186, 194, 214, frame.len() - 1] {
             let mut bad = frame.clone();
             bad[offset] ^= 1;
-            assert!(
-                Envelope::decode(&bad, &trust, 100).is_err(),
-                "offset {offset}"
-            );
+            assert!(Envelope::decode(&bad, &trust, 100).is_err(), "offset {offset}");
         }
     }
 }
@@ -1139,25 +1039,14 @@ mod autonomy_carrier_tests {
         let identity = Identity::generate().unwrap();
         let mut trust = Trust::new([1; 6]);
         trust.add(identity.public(), false, false);
-        let payload = Payload::Autonomy {
-            record: vec![7; 800],
-        };
+        let payload = Payload::Autonomy { record: vec![7; 800] };
         let mut sender = ControlSender::default();
-        let frame = sender
-            .encode(&identity, trust.network, [2; 32], &payload, 100)
-            .unwrap();
+        let frame = sender.encode(&identity, trust.network, [2; 32], &payload, 100).unwrap();
         assert_eq!(frame.len(), 1015);
         assert_eq!(frame[5], 0x12);
         assert_eq!(HEADER, 25);
-        assert_eq!(
-            Envelope::decode(&frame, &trust, 100).unwrap().payload,
-            payload
-        );
-        assert!(
-            sender
-                .encode(&identity, trust.network, [0; 32], &payload, 100)
-                .is_err()
-        );
+        assert_eq!(Envelope::decode(&frame, &trust, 100).unwrap().payload, payload);
+        assert!(sender.encode(&identity, trust.network, [0; 32], &payload, 100).is_err());
         let mut tampered = frame;
         tampered[HEADER + 123] ^= 1;
         assert!(Envelope::decode(&tampered, &trust, 100).is_err());
@@ -1181,14 +1070,9 @@ mod membership_carrier_tests {
             noise: vec![2; 780],
             ticket: Some(vec![3; crate::membership::TICKET_LEN]),
         };
-        let frame = sender
-            .encode(&identity, trust.network, [2; 32], &payload, 100)
-            .unwrap();
+        let frame = sender.encode(&identity, trust.network, [2; 32], &payload, 100).unwrap();
         assert_eq!(frame.len(), 1200);
-        assert_eq!(
-            Envelope::decode(&frame, &trust, 100).unwrap().payload,
-            payload
-        );
+        assert_eq!(Envelope::decode(&frame, &trust, 100).unwrap().payload, payload);
         let mut tampered = frame;
         let last_ticket_byte = tampered.len() - 65;
         tampered[last_ticket_byte] ^= 1;

@@ -12,8 +12,8 @@ use crate::{
 };
 mod state;
 pub use state::{
-    Config, FloorRow, MAX_FLOORS, Observation, PrefixGrant, Published, RouteKey, Routes,
-    RoutingNextHop, RoutingPlan, network_or_broadcast,
+    Config, FloorRow, MAX_FLOORS, Observation, PrefixGrant, Published, RouteKey, Routes, RoutingNextHop, RoutingPlan,
+    network_or_broadcast,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -108,9 +108,7 @@ pub struct AdvertiseGroup(String);
 impl AdvertiseGroup {
     pub fn new(name: &str) -> Result<Self> {
         if !(1..=MAX_GROUP_BYTES).contains(&name.len())
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         {
             return Err(Error::Decode(DecodeError::InvalidValue {
                 field: "route group",
@@ -150,15 +148,11 @@ impl RouteAdvertisement {
     pub fn encode(&self) -> Vec<u8> {
         let group = self.group.as_str().as_bytes();
         let addr = self.prefix.addr();
-        let mut out = Vec::with_capacity(
-            ADV_HEADER_BYTES + usize::from(address_bits(addr) / 8) + group.len(),
-        );
+        let mut out = Vec::with_capacity(ADV_HEADER_BYTES + usize::from(address_bits(addr) / 8) + group.len());
         out.extend(ADV_MAGIC);
         out.push(if addr.is_ipv4() { 4 } else { 6 });
         out.push(self.prefix.prefix_len());
-        out.push(
-            u8::from(self.mode == AdvertiseMode::Exclusive) | (u8::from(self.masquerade) << 1),
-        );
+        out.push(u8::from(self.mode == AdvertiseMode::Exclusive) | (u8::from(self.masquerade) << 1));
         out.push(group.len() as u8);
         out.extend(self.metric.to_be_bytes());
         out.extend(self.sequence.to_be_bytes());
@@ -213,12 +207,7 @@ impl RouteAdvertisement {
             .into());
         }
         if bytes.len() != group_offset + group_len {
-            return Err(DecodeError::length(
-                "route advertisement",
-                group_offset + group_len,
-                bytes.len(),
-            )
-            .into());
+            return Err(DecodeError::length("route advertisement", group_offset + group_len, bytes.len()).into());
         }
         let addr = &bytes[ADV_HEADER_BYTES..group_offset];
         let addr = if addr_bytes == 4 {
@@ -244,9 +233,7 @@ impl RouteAdvertisement {
             metric: u16::from_be_bytes(bytes[8..10].try_into().expect("fixed metric field")),
             masquerade: flags & 2 != 0,
             sequence: u64::from_be_bytes(bytes[10..18].try_into().expect("fixed sequence field")),
-            expires_at_ms: u64::from_be_bytes(
-                bytes[18..26].try_into().expect("fixed expiration field"),
-            ),
+            expires_at_ms: u64::from_be_bytes(bytes[18..26].try_into().expect("fixed expiration field")),
         })
     }
 }
@@ -291,15 +278,7 @@ impl RouteRecord {
         issued: u64,
         expires: u64,
     ) -> Result<Self> {
-        Self::sign_with(
-            advertisement,
-            identity,
-            network,
-            boot,
-            issued,
-            expires,
-            false,
-        )
+        Self::sign_with(advertisement, identity, network, boot, issued, expires, false)
     }
 
     pub fn withdraw(
@@ -310,15 +289,7 @@ impl RouteRecord {
         issued: u64,
         expires: u64,
     ) -> Result<Self> {
-        Self::sign_with(
-            advertisement,
-            identity,
-            network,
-            boot,
-            issued,
-            expires,
-            true,
-        )
+        Self::sign_with(advertisement, identity, network, boot, issued, expires, true)
     }
 
     fn sign_with(
@@ -408,10 +379,7 @@ impl RouteRecord {
             .into());
         }
         if bytes[..4] != ROUTE_RECORD_MAGIC {
-            return Err(DecodeError::InvalidMagic {
-                field: "route record",
-            }
-            .into());
+            return Err(DecodeError::InvalidMagic { field: "route record" }.into());
         }
         if bytes[4] != ROUTE_RECORD_VERSION {
             return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
@@ -431,9 +399,7 @@ impl RouteRecord {
             .into());
         }
         if signature_offset + 64 != bytes.len() {
-            return Err(
-                DecodeError::length("route record", signature_offset + 64, bytes.len()).into(),
-            );
+            return Err(DecodeError::length("route record", signature_offset + 64, bytes.len()).into());
         }
         Ok(Self {
             network: bytes[5..11].try_into().expect("fixed network field"),
@@ -442,12 +408,8 @@ impl RouteRecord {
             issued: u64::from_be_bytes(bytes[59..67].try_into().expect("fixed issued field")),
             expires: u64::from_be_bytes(bytes[67..75].try_into().expect("fixed expiry field")),
             withdraw: flags & 1 != 0,
-            advertisement: RouteAdvertisement::decode(
-                &bytes[ROUTE_RECORD_HEADER..signature_offset],
-            )?,
-            signature: bytes[signature_offset..]
-                .try_into()
-                .expect("checked signature width"),
+            advertisement: RouteAdvertisement::decode(&bytes[ROUTE_RECORD_HEADER..signature_offset])?,
+            signature: bytes[signature_offset..].try_into().expect("checked signature width"),
         })
     }
 
@@ -455,9 +417,7 @@ impl RouteRecord {
     /// remain the caller's decision: a valid signature never grants either.
     pub fn verify_origin(&self, network: NetworkId, wall: u64) -> Result<()> {
         if self.network != network {
-            return Err(Error::ManagementState(
-                ManagementStateError::NetworkMismatch,
-            ));
+            return Err(Error::ManagementState(ManagementStateError::NetworkMismatch));
         }
         if self.advertisement.advertiser != node_id(&self.publisher) {
             return Err(Error::Rpc(RpcFailure::PermissionDenied));
@@ -623,14 +583,9 @@ pub fn resolve_routes(
         if !peer.reachable {
             continue;
         }
-        let candidate = Candidate {
-            ad,
-            rtt: peer.rtt_us,
-        };
+        let candidate = Candidate { ad, rtt: peer.rtt_us };
         if ad.prefix.is_default() {
-            if policy.exit_node == Some(ad.advertiser)
-                && !policy.blocked_prefixes.contains(&ad.prefix)
-            {
+            if policy.exit_node == Some(ad.advertiser) && !policy.blocked_prefixes.contains(&ad.prefix) {
                 exits
                     .entry(ad.prefix)
                     .and_modify(|current| {
@@ -647,23 +602,15 @@ pub fn resolve_routes(
                 .iter()
                 .any(|blocked| blocked.overlaps(&ad.prefix))
         {
-            subnets
-                .entry((ad.prefix, &ad.group))
-                .or_default()
-                .push(candidate);
+            subnets.entry((ad.prefix, &ad.group)).or_default().push(candidate);
         }
     }
 
     let mut routes = Vec::new();
     for mut candidates in subnets.into_values() {
         candidates.sort_unstable_by_key(Candidate::rank);
-        if candidates
-            .iter()
-            .all(|c| c.ad.mode == AdvertiseMode::Failover)
-        {
-            routes.push(
-                candidates[0].into_route(candidates[1..].iter().map(|c| c.ad.advertiser).collect()),
-            );
+        if candidates.iter().all(|c| c.ad.mode == AdvertiseMode::Failover) {
+            routes.push(candidates[0].into_route(candidates[1..].iter().map(|c| c.ad.advertiser).collect()));
         } else {
             routes.extend(candidates.into_iter().map(|c| c.into_route(Vec::new())));
         }
@@ -690,11 +637,9 @@ fn suppress_conflicts(routes: &mut [SubnetRoute]) -> Vec<RouteConflict> {
             .take_while(|r| a.prefix.contains(r.advertisement.prefix.addr()))
         {
             let b = &right.advertisement;
-            let exclusive =
-                a.mode == AdvertiseMode::Exclusive || b.mode == AdvertiseMode::Exclusive;
-            let distinct_peers = a.advertiser != b.advertiser
-                || !left.standbys.is_empty()
-                || !right.standbys.is_empty();
+            let exclusive = a.mode == AdvertiseMode::Exclusive || b.mode == AdvertiseMode::Exclusive;
+            let distinct_peers =
+                a.advertiser != b.advertiser || !left.standbys.is_empty() || !right.standbys.is_empty();
             if a.group != b.group || (exclusive && distinct_peers) {
                 left.status = RouteStatus::ConflictSuppressed;
                 right.status = RouteStatus::ConflictSuppressed;
@@ -754,12 +699,7 @@ impl ForwardingTable {
     /// Conflict intersections cannot fall through to a covering route or an exit default.
     pub fn lookup(&self, ip: IpAddr) -> ForwardingDecision<'_> {
         use ForwardingDecision::*;
-        if reserved_destination(ip)
-            || self
-                .blocked_prefixes
-                .iter()
-                .any(|prefix| prefix.contains(ip))
-        {
+        if reserved_destination(ip) || self.blocked_prefixes.iter().any(|prefix| prefix.contains(ip)) {
             return Rejected;
         }
         if let Some(node) = self.members.get(&ip) {
@@ -824,14 +764,9 @@ fn is_cgnat(ip: Ipv4Addr) -> bool {
 /// member's packet to the underlay, instead of re-deriving the forbidden ranges.
 pub fn reserved_destination(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => {
-            ip.is_loopback() || ip.is_link_local() || matches!(ip.octets()[0], 0 | 224..=255)
-        }
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local() || matches!(ip.octets()[0], 0 | 224..=255),
         IpAddr::V6(ip) => {
-            ip.is_multicast()
-                || ip.is_unicast_link_local()
-                || ip.to_bits() >> 32 == 0
-                || ip.to_ipv4_mapped().is_some()
+            ip.is_multicast() || ip.is_unicast_link_local() || ip.to_bits() >> 32 == 0 || ip.to_ipv4_mapped().is_some()
         }
     }
 }

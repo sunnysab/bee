@@ -4,8 +4,8 @@ use super::*;
 use crate::RpcFailure;
 use crate::management::{
     self, Action, AddMember, Effect as AclEffect, GrantCapability, MANAGE_ACL, Op, OpId,
-    OperationClaims as GovernanceClaims, PERMANENT, PrincipalId, PutAclRule, RevokeCapability,
-    Scope, SetGuestPolicy, principal_id,
+    OperationClaims as GovernanceClaims, PERMANENT, PrincipalId, PutAclRule, RevokeCapability, Scope, SetGuestPolicy,
+    principal_id,
 };
 use crate::service::channel::{GuestVerifier, VerifiedGuestContext};
 use crate::{NodeId, identity::Identity, membership::TicketClaims};
@@ -182,20 +182,11 @@ impl Ceiling {
     }
 }
 
-fn authorize(
-    lab: &mut Lab,
-    governance: &mut Governance,
-    cap_expires: u64,
-    max_lease_secs: u32,
-) -> Ceiling {
+fn authorize(lab: &mut Lab, governance: &mut Governance, cap_expires: u64, max_lease_secs: u32) -> Ceiling {
     let issuer = principal_id(&lab.record.origin);
     for cap in &lab.grant.capabilities {
         governance.member(cap.member);
-        governance.allow(
-            issuer,
-            Scope::Resource(cap.resource.try_into().unwrap()),
-            cap_expires,
-        );
+        governance.allow(issuer, Scope::Resource(cap.resource.try_into().unwrap()), cap_expires);
         governance.guest(cap.resource, true, max_lease_secs);
     }
     let ceiling = Ceiling::bind(&governance.state);
@@ -223,8 +214,7 @@ fn a_managed_address_context_rejects_an_older_head_under_the_same_root() {
     governance.guest(lab.grant.capabilities[0].resource, true, LONG_LEASE);
     ceiling.publish(&governance, &mut lab.state);
     let mut ctx = context(&mut lab);
-    let addresses =
-        crate::ipam::State::new(NET, ctx.member_id(), [1; 16].try_into().unwrap()).unwrap();
+    let addresses = crate::ipam::State::new(NET, ctx.member_id(), [1; 16].try_into().unwrap()).unwrap();
     assert!(matches!(
         ctx.bind_ipam(&addresses, &old, WALL, 0),
         Err(Error::Guest(crate::GuestError::AddressContext))
@@ -265,11 +255,7 @@ fn a_resource_scope_cannot_cover_another_service() {
     let first = lab.grant.capabilities[0];
     let issuer = principal_id(&lab.record.origin);
     governance.member(first.member);
-    governance.allow(
-        issuer,
-        Scope::Resource(first.resource.try_into().unwrap()),
-        PERMANENT,
-    );
+    governance.allow(issuer, Scope::Resource(first.resource.try_into().unwrap()), PERMANENT);
     governance.guest(first.resource, true, LONG_LEASE);
     let ceiling = Ceiling::bind(&governance.state);
     ceiling.apply(&mut lab.state);
@@ -299,14 +285,7 @@ fn a_limited_root_authorization_admits_the_guest_without_a_member_role() {
     let host = lab.members.get(&cap.member, WALL, 0).unwrap();
     assert_eq!(principal, principal_id(&host.subject));
     assert!(expires <= lab.record.claims.expires);
-    assert!(
-        expires
-            <= lab
-                .record
-                .claims
-                .issued
-                .saturating_add(u64::from(LONG_LEASE))
-    );
+    assert!(expires <= lab.record.claims.issued.saturating_add(u64::from(LONG_LEASE)));
 }
 
 #[test]
@@ -379,19 +358,13 @@ fn a_revoked_delegation_or_explicit_guest_deny_withdraws_the_capability() {
     let mut grants = Vec::new();
     for cap in &lab.grant.capabilities {
         governance.member(cap.member);
-        grants.push(governance.allow(
-            issuer,
-            Scope::Resource(cap.resource.try_into().unwrap()),
-            PERMANENT,
-        ));
+        grants.push(governance.allow(issuer, Scope::Resource(cap.resource.try_into().unwrap()), PERMANENT));
         governance.guest(cap.resource, true, LONG_LEASE);
     }
     let mut ceiling = Ceiling::bind(&governance.state);
     ceiling.apply(&mut lab.state);
     assert!(capability(&mut lab, 0).is_ok());
-    governance.seal(Action::RevokeCapability(RevokeCapability {
-        grant: grants[0],
-    }));
+    governance.seal(Action::RevokeCapability(RevokeCapability { grant: grants[0] }));
     ceiling.publish(&governance, &mut lab.state);
     assert!(matches!(
         capability(&mut lab, 0),
@@ -439,10 +412,7 @@ fn only_a_managed_member_binds_ipam_addresses_and_a_hint_never_does() {
     let mut governance = Governance::new();
     authorize(&mut lab, &mut governance, PERMANENT, LONG_LEASE);
     let mut ctx = context(&mut lab);
-    let (ipv4, ipv6) = (
-        Ipv4Addr::new(10, 7, 0, 7),
-        Ipv6Addr::from((0xfd00u128 << 112) | 7),
-    );
+    let (ipv4, ipv6) = (Ipv4Addr::new(10, 7, 0, 7), Ipv6Addr::from((0xfd00u128 << 112) | 7));
     assert!(matches!(
         ctx.set_remote_guest_addresses(ipv4, ipv6),
         Err(Error::Guest(crate::GuestError::ManagedAddressHint))
@@ -450,20 +420,13 @@ fn only_a_managed_member_binds_ipam_addresses_and_a_hint_never_does() {
     assert!(ctx.guest_addresses().is_none());
     // No ACTIVE verified pair for this cap yet: binding fails closed instead of guessing.
     let addresses = ipam::State::new(NET, ctx.member_id(), [5; 16].try_into().unwrap()).unwrap();
-    assert!(
-        ctx.bind_ipam(&addresses, &governance.state, WALL, 0)
-            .is_err()
-    );
+    assert!(ctx.bind_ipam(&addresses, &governance.state, WALL, 0).is_err());
     assert!(ctx.guest_addresses().is_none());
 
     let mut unmanaged = self::lab();
-    let mut ctx = GuestVerifier::new(
-        &mut unmanaged.state,
-        &unmanaged.members,
-        &mut unmanaged.policy,
-    )
-    .authorize(unmanaged.id, 0, None, WALL, 0)
-    .unwrap();
+    let mut ctx = GuestVerifier::new(&mut unmanaged.state, &unmanaged.members, &mut unmanaged.policy)
+        .authorize(unmanaged.id, 0, None, WALL, 0)
+        .unwrap();
     assert!(matches!(
         ctx.allocation_lease(WALL, 0),
         Err(Error::Guest(crate::GuestError::ManagementRequired))
@@ -503,11 +466,7 @@ fn guest_lease_expiry_and_delegation_expiry_never_exceed_their_bounds() {
     let issuer = principal_id(&lab.record.origin);
     for cap in &lab.grant.capabilities {
         governance.member(cap.member);
-        governance.allow(
-            issuer,
-            Scope::Resource(cap.resource.try_into().unwrap()),
-            PERMANENT,
-        );
+        governance.allow(issuer, Scope::Resource(cap.resource.try_into().unwrap()), PERMANENT);
         governance.guest(cap.resource, false, 0);
     }
     Ceiling::bind(&governance.state).apply(&mut lab.state);

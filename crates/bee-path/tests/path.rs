@@ -38,10 +38,7 @@ impl Sim {
             ids.push(id.id());
             publics.push(id.public());
         }
-        let inst = ids
-            .iter()
-            .map(|n| Installer::new(*n, trust.network))
-            .collect();
+        let inst = ids.iter().map(|n| Installer::new(*n, trust.network)).collect();
         Sim {
             trust,
             ids,
@@ -112,13 +109,7 @@ impl Sim {
         self.inst[at].handle(&env, ingress, now, &access).unwrap()
     }
 
-    fn try_handle(
-        &mut self,
-        at: usize,
-        env: &Envelope,
-        ingress: NodeId,
-        now: u64,
-    ) -> Result<Vec<Effect>> {
+    fn try_handle(&mut self, at: usize, env: &Envelope, ingress: NodeId, now: u64) -> Result<Vec<Effect>> {
         let access = Access {
             trust: &self.trust,
             neighbors: &self.neighbors[at],
@@ -315,10 +306,7 @@ fn retiring_one_path_revokes_immediately_at_every_role_without_retiring_other_pa
         for (_, binding) in sim.inst[at].labels.bindings() {
             if binding.path == retired {
                 assert_eq!(binding.state, State::Draining);
-                assert_eq!(
-                    binding.lease_until, 1,
-                    "revocation must not preserve the old lease"
-                );
+                assert_eq!(binding.lease_until, 1, "revocation must not preserve the old lease");
             } else {
                 assert_eq!(binding.path, kept);
                 assert_eq!(binding.state, State::Active);
@@ -463,10 +451,7 @@ fn stale_generation_never_replaces_a_live_transaction() {
     };
     let ingress = sim.ids[0];
     let err = sim.try_handle(1, &env, ingress, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Path(bee_core::PathError::ImmutablePath)
-    ));
+    assert!(matches!(err, bee_core::Error::Path(bee_core::PathError::ImmutablePath)));
     let commit = Envelope {
         issued: 0,
         id: pid(0xbc),
@@ -504,10 +489,7 @@ fn relay_acl_and_endpoint_data_permission_are_enforced() {
     sim.set_member(2, true, false);
     let r = sim.request(&[0, 1, 2], pid(9), 1, 60);
     let err = sim.try_start(0, r, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Rpc(bee_core::RpcFailure::DataDenied)
-    ));
+    assert!(matches!(err, bee_core::Error::Rpc(bee_core::RpcFailure::DataDenied)));
 }
 
 #[test]
@@ -571,10 +553,7 @@ fn foreign_network_access_is_rejected() {
         family: 0,
     };
     let err = inst.start(r, 0, &access).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Path(bee_core::PathError::NetworkDenied)
-    ));
+    assert!(matches!(err, bee_core::Error::Path(bee_core::PathError::NetworkDenied)));
 }
 
 #[test]
@@ -611,12 +590,7 @@ fn pending_labels_do_not_accept_data() {
         peer,
         require_hop_auth: false,
     };
-    assert!(
-        sim.inst[2]
-            .labels
-            .receive(ingress, &mut frame, 0, &policy)
-            .is_err()
-    );
+    assert!(sim.inst[2].labels.receive(ingress, &mut frame, 0, &policy).is_err());
 }
 
 #[test]
@@ -715,16 +689,10 @@ fn graceful_release_drains_then_quarantines_then_frees() {
     sim.deliver(0, effects, None, 0);
     assert_eq!(sim.inst[0].active_count(), 0);
     assert!(sim.inst[0].route(pid(18), 0).is_err());
-    assert_eq!(
-        sim.inst[1].labels.get(label).unwrap().state,
-        State::Draining
-    );
+    assert_eq!(sim.inst[1].labels.get(label).unwrap().state, State::Draining);
     assert_eq!(sim.inst[1].labels.get(label).unwrap().lease_until, 60);
     sim.inst[1].labels.reap(121);
-    assert_eq!(
-        sim.inst[1].labels.get(label).unwrap().state,
-        State::Quarantine
-    );
+    assert_eq!(sim.inst[1].labels.get(label).unwrap().state, State::Quarantine);
     sim.inst[1].labels.reap(241);
     assert!(sim.inst[1].labels.get(label).is_err());
 }
@@ -751,10 +719,7 @@ fn late_commit_after_release_does_not_resurrect() {
     };
     let ingress = sim.ids[0];
     let err = sim.try_handle(1, &commit, ingress, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Path(bee_core::PathError::PathDead)
-    ));
+    assert!(matches!(err, bee_core::Error::Path(bee_core::PathError::PathDead)));
 }
 
 #[test]
@@ -768,10 +733,7 @@ fn neighbor_loss_tick_revokes_and_stops_the_route() {
     sim.tick(0, 0);
     assert_eq!(sim.inst[0].active_count(), 0);
     assert!(sim.inst[0].route(pid(20), 0).is_err());
-    assert_ne!(
-        sim.inst[1].labels.get(out.label).unwrap().state,
-        State::Active
-    );
+    assert_ne!(sim.inst[1].labels.get(out.label).unwrap().state, State::Active);
 }
 
 #[test]
@@ -840,19 +802,13 @@ fn same_path_id_is_immutable_across_epoch_and_lease() {
     let mut other_lease = base.clone();
     other_lease.lease = 30;
     let err = sim.try_start(0, other_lease, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Path(bee_core::PathError::ImmutablePath)
-    ));
+    assert!(matches!(err, bee_core::Error::Path(bee_core::PathError::ImmutablePath)));
 
     sim.epochs[0].insert((sim.ids[2], [8; 16]));
     let mut other_epoch = base.clone();
     other_epoch.epoch = [8; 16];
     let err = sim.try_start(0, other_epoch, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Path(bee_core::PathError::ImmutablePath)
-    ));
+    assert!(matches!(err, bee_core::Error::Path(bee_core::PathError::ImmutablePath)));
 
     let mut changed = base.clone();
     changed.lease = 30;
@@ -868,10 +824,7 @@ fn same_path_id_is_immutable_across_epoch_and_lease() {
     };
     let ingress = sim.ids[1];
     let err = sim.try_handle(2, &env, ingress, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Path(bee_core::PathError::ImmutablePath)
-    ));
+    assert!(matches!(err, bee_core::Error::Path(bee_core::PathError::ImmutablePath)));
 }
 
 #[test]
@@ -897,10 +850,7 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
     };
     let ingress = sim.ids[0];
     let err = sim.try_handle(1, &commit, ingress, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)
-    ));
+    assert!(matches!(err, bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)));
 
     let offer = Envelope {
         issued: 0,
@@ -924,10 +874,7 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
         },
     };
     let err = sim.try_handle(1, &offer, sim.ids[2], 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)
-    ));
+    assert!(matches!(err, bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)));
 
     // Teardown still works: a source RELEASE drains despite the revoked ACL.
     let release = Envelope {
@@ -945,10 +892,7 @@ fn revoked_acl_between_ticks_blocks_commit_and_offer() {
     };
     let ingress = sim.ids[0];
     assert!(sim.try_handle(1, &release, ingress, 0).is_ok());
-    assert_eq!(
-        sim.inst[1].labels.get(label).unwrap().state,
-        State::Draining
-    );
+    assert_eq!(sim.inst[1].labels.get(label).unwrap().state, State::Draining);
 }
 
 #[test]
@@ -972,10 +916,7 @@ fn revoked_session_epoch_between_ticks_blocks_commit() {
     };
     let ingress = sim.ids[0];
     let err = sim.try_handle(1, &commit, ingress, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)
-    ));
+    assert!(matches!(err, bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)));
 }
 
 #[test]
@@ -1001,10 +942,7 @@ fn neighbor_loss_between_ticks_blocks_refresh() {
     };
     let ingress = sim.ids[0];
     let err = sim.try_handle(1, &refresh, ingress, 0).unwrap_err();
-    assert!(matches!(
-        err,
-        bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)
-    ));
+    assert!(matches!(err, bee_core::Error::Rpc(bee_core::RpcFailure::NotAuthorized)));
 }
 
 #[test]
@@ -1033,9 +971,7 @@ fn unrelated_actor_cannot_abort_a_path() {
 
     let mut wrong_ingress = foreign.clone();
     wrong_ingress.origin = sim.ids[0];
-    let err = sim
-        .try_handle(2, &wrong_ingress, sim.ids[0], 0)
-        .unwrap_err();
+    let err = sim.try_handle(2, &wrong_ingress, sim.ids[0], 0).unwrap_err();
     assert!(matches!(err, bee_core::Error::Invalid("BAD_INGRESS")));
     assert_eq!(sim.inst[2].active_count(), 1);
 
@@ -1115,11 +1051,7 @@ fn duplicate_offer_with_outstanding_commit_keeps_the_original_window() {
         },
     };
     let ingress = sim.ids[1];
-    assert!(
-        sim.try_handle(0, &duplicate, ingress, 5)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(sim.try_handle(0, &duplicate, ingress, 5).unwrap().is_empty());
 
     // Re-signing the same id keeps its original sent instant, so the deadline is
     // 0 + 60 rather than 5 + 60.
@@ -1414,8 +1346,7 @@ fn retired_sources_do_not_consume_the_live_source_quota() {
     sim.tick_at(0, bee_path::INSTALL_TIMEOUT);
     for id in [64, 65] {
         let request = sim.request(&[0, 1], pid(id), 1, 60);
-        sim.try_start(0, request, bee_path::INSTALL_TIMEOUT)
-            .unwrap();
+        sim.try_start(0, request, bee_path::INSTALL_TIMEOUT).unwrap();
     }
     let over = sim.request(&[0, 1], pid(66), 1, 60);
     assert!(matches!(
@@ -1423,16 +1354,11 @@ fn retired_sources_do_not_consume_the_live_source_quota() {
         Err(bee_core::Error::Path(bee_core::PathError::SourcePathLimit))
     ));
     // Releasing a pending path retires it for admission purposes too.
-    sim.inst[0]
-        .release(pid(64), bee_path::INSTALL_TIMEOUT)
-        .unwrap();
-    sim.inst[0]
-        .release(pid(65), bee_path::INSTALL_TIMEOUT)
-        .unwrap();
+    sim.inst[0].release(pid(64), bee_path::INSTALL_TIMEOUT).unwrap();
+    sim.inst[0].release(pid(65), bee_path::INSTALL_TIMEOUT).unwrap();
     for id in [67, 68] {
         let request = sim.request(&[0, 1], pid(id), 1, 60);
-        sim.try_start(0, request, bee_path::INSTALL_TIMEOUT)
-            .unwrap();
+        sim.try_start(0, request, bee_path::INSTALL_TIMEOUT).unwrap();
     }
     assert_eq!(sim.inst[0].path_count(), 6);
 }
@@ -1445,10 +1371,7 @@ fn a_repeated_release_cannot_free_a_reused_numeric_label() {
     let effects = sim.inst[0].release(pid(69), 0).unwrap();
     sim.deliver(0, effects, None, 0);
     let label = sim.inst[1].labels.bindings().next().unwrap().0;
-    assert_eq!(
-        sim.inst[1].labels.get(label).unwrap().state,
-        State::Draining
-    );
+    assert_eq!(sim.inst[1].labels.get(label).unwrap().state, State::Draining);
     // Let the old binding drain and quarantine out, then reuse its exact label.
     sim.inst[1].labels.reap(1000);
     sim.inst[1].labels.reap(1000);
@@ -1516,13 +1439,9 @@ fn offer_action_and_granted_lease_cannot_change_an_installed_path() {
         let error = sim.try_handle(at, &bad, ingress, 0).unwrap_err();
         assert!(matches!(
             error,
-            bee_core::Error::Path(bee_core::PathError::LeaseMismatch)
-                | bee_core::Error::Invalid("BAD_OFFER_ACTION")
+            bee_core::Error::Path(bee_core::PathError::LeaseMismatch) | bee_core::Error::Invalid("BAD_OFFER_ACTION")
         ));
-        assert_eq!(
-            sim.inst[0].route(pid(29), 0).unwrap().label,
-            original_route.label
-        );
+        assert_eq!(sim.inst[0].route(pid(29), 0).unwrap().label, original_route.label);
     }
 }
 

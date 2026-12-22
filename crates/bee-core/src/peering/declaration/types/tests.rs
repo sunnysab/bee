@@ -14,10 +14,7 @@ fn fixture() -> (Identity, GatewayEntry, ExportDeclaration) {
         gateway_id: gateway.id(),
         subject_public: gateway.public(),
         own_member_addresses: vec!["10.1.0.1".parse().unwrap(), "fd00::1".parse().unwrap()],
-        endpoints: vec![
-            "192.0.2.1:1234".parse().unwrap(),
-            "[2001:db8::1]:1234".parse().unwrap(),
-        ],
+        endpoints: vec!["192.0.2.1:1234".parse().unwrap(), "[2001:db8::1]:1234".parse().unwrap()],
         ranges: vec![prefix("10.1.0.0", 16)],
     };
     let declaration = ExportDeclaration {
@@ -131,16 +128,7 @@ fn peering_declaration_signature_network_version_and_time() {
 fn peering_withdrawal_shrinks_only_and_checks_authority() {
     let (issuer, _, declaration) = fixture();
     let mut w = withdrawal(&issuer);
-    let verify = |w: &Withdrawal| {
-        w.verify_restriction(
-            w.pair,
-            w.target,
-            1,
-            1,
-            &[issuer.public()],
-            &declaration.scope,
-        )
-    };
+    let verify = |w: &Withdrawal| w.verify_restriction(w.pair, w.target, 1, 1, &[issuer.public()], &declaration.scope);
     verify(&w).unwrap();
     w.scope.sources = vec![prefix("10.0.0.0", 8)];
     w = w.sign(&issuer).unwrap();
@@ -152,15 +140,8 @@ fn peering_withdrawal_shrinks_only_and_checks_authority() {
     assert!(verify(&w).is_err());
     w = withdrawal(&issuer);
     assert!(
-        w.verify_restriction(
-            w.pair,
-            w.target,
-            1,
-            2,
-            &[issuer.public()],
-            &declaration.scope
-        )
-        .is_err()
+        w.verify_restriction(w.pair, w.target, 1, 2, &[issuer.public()], &declaration.scope)
+            .is_err()
     );
     assert!(
         w.verify_restriction(w.pair, w.target, 1, 1, &[], &declaration.scope)
@@ -171,13 +152,9 @@ fn peering_withdrawal_shrinks_only_and_checks_authority() {
 #[test]
 fn peering_declaration_maximum_encoded_sizes() {
     let (issuer, mut entry, mut declaration) = fixture();
-    let ranges: Vec<_> = (0..32)
-        .map(|i| prefix(&format!("10.0.{i}.0"), 24))
-        .collect();
+    let ranges: Vec<_> = (0..32).map(|i| prefix(&format!("10.0.{i}.0"), 24)).collect();
     entry.ranges = ranges.clone();
-    entry.endpoints = (1..=8)
-        .map(|i| format!("192.0.2.{i}:1234").parse().unwrap())
-        .collect();
+    entry.endpoints = (1..=8).map(|i| format!("192.0.2.{i}:1234").parse().unwrap()).collect();
     assert_eq!(entry.encode().unwrap().len(), 834);
     declaration.gateways = (0..16)
         .map(|_| {
@@ -193,9 +170,7 @@ fn peering_declaration_maximum_encoded_sizes() {
         sources: ranges.clone(),
         destinations: ranges.clone(),
     };
-    declaration.credential_issuers = (0..32)
-        .map(|_| Identity::generate().unwrap().public())
-        .collect();
+    declaration.credential_issuers = (0..32).map(|_| Identity::generate().unwrap().public()).collect();
     declaration.credential_issuers.sort();
     declaration = declaration.sign(&issuer).unwrap();
     let bytes = declaration.encode().unwrap();

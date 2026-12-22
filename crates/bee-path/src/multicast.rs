@@ -103,11 +103,7 @@ impl AdjacencyKey {
         if a <= b {
             Self { a, b, transport }
         } else {
-            Self {
-                a: b,
-                b: a,
-                transport,
-            }
+            Self { a: b, b: a, transport }
         }
     }
 
@@ -368,24 +364,16 @@ impl fmt::Display for PlanError {
             Self::TopologyDisconnected { unreachable } => {
                 write!(f, ": {} receivers", unreachable.len())
             }
-            Self::DepthLimitExceeded {
-                receiver,
-                depth,
-                limit,
-            } => write!(f, ": {receiver:?} depth {depth} > {limit}"),
+            Self::DepthLimitExceeded { receiver, depth, limit } => write!(f, ": {receiver:?} depth {depth} > {limit}"),
             Self::AdjacencyLimitExceeded { used, limit } => {
                 write!(f, ": {used} > {limit}")
             }
             Self::ReceiverCapacityInsufficient { node } => write!(f, ": {node:?}"),
             Self::DeadlineExceeded {
-                actual_ns,
-                limit_ns,
-                ..
+                actual_ns, limit_ns, ..
             }
             | Self::SpreadExceeded {
-                actual_ns,
-                limit_ns,
-                ..
+                actual_ns, limit_ns, ..
             } => write!(f, ": {actual_ns}ns > {limit_ns}ns"),
             _ => Ok(()),
         }
@@ -764,10 +752,7 @@ fn node_service_ns(node: &MulticastNode, traffic: &MulticastTraffic) -> Option<u
     u64::try_from(service).ok()
 }
 
-fn prepare_input(
-    input: &MulticastInput,
-    udp_overlay: bool,
-) -> Result<PreparedInput<'_>, PlanError> {
+fn prepare_input(input: &MulticastInput, udp_overlay: bool) -> Result<PreparedInput<'_>, PlanError> {
     let family = validate_shape(input).map_err(PlanError::InvalidInput)?;
     if input.now_ms >= input.authorization.expires_at_ms {
         return Err(PlanError::AuthorizationExpired);
@@ -810,12 +795,7 @@ fn prepare_input(
     if min_wire == 0 {
         return Err(PlanError::CapacityOverflow);
     }
-    let node_index: BTreeMap<NodeId, usize> = input
-        .nodes
-        .keys()
-        .enumerate()
-        .map(|(index, id)| (*id, index))
-        .collect();
+    let node_index: BTreeMap<NodeId, usize> = input.nodes.keys().enumerate().map(|(index, id)| (*id, index)).collect();
     let root = node_index[&input.flow.publisher];
     let mut receiver_bits = BTreeMap::new();
     for (bit, node) in remote_receivers.iter().enumerate() {
@@ -929,8 +909,7 @@ fn check_reachability(prepared: &PreparedInput<'_>) -> Result<(), PlanError> {
             }
             let allowed = next == prepared.root
                 || receiver_set.contains(&prepared.nodes[next].input.id)
-                || (relay_set.contains(&prepared.nodes[next].input.id)
-                    && prepared.nodes[next].live);
+                || (relay_set.contains(&prepared.nodes[next].input.id) && prepared.nodes[next].live);
             if !allowed || !can_forward[next] {
                 continue;
             }
@@ -986,10 +965,7 @@ fn check_reachability(prepared: &PreparedInput<'_>) -> Result<(), PlanError> {
     Ok(())
 }
 
-fn check_capacity_prerequisites(
-    input: &MulticastInput,
-    prepared: &PreparedInput<'_>,
-) -> Result<(), PlanError> {
+fn check_capacity_prerequisites(input: &MulticastInput, prepared: &PreparedInput<'_>) -> Result<(), PlanError> {
     if input.limits.max_distinct_adjacencies < prepared.remote_count {
         return Err(PlanError::AdjacencyLimitExceeded {
             used: prepared.remote_count,
@@ -1060,10 +1036,7 @@ impl ResourceState {
     }
 
     fn remaining_relay(&self, prepared: &PreparedInput<'_>, idx: usize) -> u64 {
-        prepared.nodes[idx]
-            .input
-            .relay_bps
-            .saturating_sub(self.relay_used[idx])
+        prepared.nodes[idx].input.relay_bps.saturating_sub(self.relay_used[idx])
     }
 
     fn remaining_ingress(&self, prepared: &PreparedInput<'_>, idx: usize) -> u64 {
@@ -1116,16 +1089,10 @@ fn node_is_forwardable(
 }
 
 fn node_can_receive(state: &ResourceState, prepared: &PreparedInput<'_>, idx: usize) -> bool {
-    idx != prepared.root
-        && prepared.nodes[idx].live
-        && state.remaining_ingress(prepared, idx) >= state.minimum_wire
+    idx != prepared.root && prepared.nodes[idx].live && state.remaining_ingress(prepared, idx) >= state.minimum_wire
 }
 
-fn compute_coverage(
-    input: &MulticastInput,
-    prepared: &PreparedInput<'_>,
-    state: &ResourceState,
-) -> Coverage {
+fn compute_coverage(input: &MulticastInput, prepared: &PreparedInput<'_>, state: &ResourceState) -> Coverage {
     let count = prepared.nodes.len();
     let depth = usize::from(input.limits.max_depth);
     let base_bit: Vec<u128> = prepared
@@ -1145,8 +1112,7 @@ fn compute_coverage(
             if !state.node_live(prepared, idx) || !node_can_receive(state, prepared, idx) {
                 return false;
             }
-            node.is_remote_receiver
-                || (input.authorization.relays.contains(&node.input.id) && node.live)
+            node.is_remote_receiver || (input.authorization.relays.contains(&node.input.id) && node.live)
         })
         .collect();
     let mut masks = vec![vec![0u128; depth + 1]; count];
@@ -1175,11 +1141,7 @@ fn compute_coverage(
     Coverage { masks, base_bit }
 }
 
-fn candidate_usable_edge(
-    prepared: &PreparedInput<'_>,
-    state: &ResourceState,
-    edge_index: usize,
-) -> bool {
+fn candidate_usable_edge(prepared: &PreparedInput<'_>, state: &ResourceState, edge_index: usize) -> bool {
     let edge = &prepared.edges[edge_index];
     edge.base_usable && state.edge_remaining(edge) >= state.minimum_wire
 }
@@ -1202,12 +1164,7 @@ fn can_parent(
     used_children < state.remaining_children(prepared, idx)
 }
 
-fn child_allowed(
-    input: &MulticastInput,
-    prepared: &PreparedInput<'_>,
-    state: &ResourceState,
-    idx: usize,
-) -> bool {
+fn child_allowed(input: &MulticastInput, prepared: &PreparedInput<'_>, state: &ResourceState, idx: usize) -> bool {
     if idx == prepared.root || !state.node_live(prepared, idx) {
         return false;
     }
@@ -1375,11 +1332,7 @@ fn compare_scores(strategy: &Strategy, a: &FrontierScore, b: &FrontierScore) -> 
         .cmp(&b.parent_id)
         .then_with(|| a.child_id.cmp(&b.child_id))
         .then_with(|| transport_order(a.transport).cmp(&transport_order(b.transport)));
-    if strategy.reverse_ties {
-        tie.reverse()
-    } else {
-        tie
-    }
+    if strategy.reverse_ties { tie.reverse() } else { tie }
 }
 
 type TreeShape = BTreeMap<usize, Vec<(usize, TransportKind)>>;
@@ -1446,14 +1399,7 @@ fn build_tree(
         return None;
     }
     if !child_allowed(input, prepared, state, first_child)
-        || !can_parent(
-            input,
-            prepared,
-            state,
-            &BTreeMap::new(),
-            prepared.root,
-            fanout_limit,
-        )
+        || !can_parent(input, prepared, state, &BTreeMap::new(), prepared.root, fanout_limit)
     {
         return None;
     }
@@ -1469,14 +1415,7 @@ fn build_tree(
     let mut connected_mask = coverage.base_bit[first_child];
     let mut claimed_by_depth = vec![0u128; max_depth + 1];
     let first_remaining = max_depth - 1;
-    let first_mask = child_effective_mask(
-        input,
-        prepared,
-        state,
-        coverage,
-        first_child,
-        first_remaining,
-    );
+    let first_mask = child_effective_mask(input, prepared, state, coverage, first_child, first_remaining);
     claimed_by_depth[1] |= first_mask;
     while connected_mask != prepared.remote_mask {
         let mut best: Option<(FrontierScore, usize, usize, TransportKind, usize, u128)> = None;
@@ -1503,8 +1442,7 @@ fn build_tree(
                     continue;
                 }
                 let remaining_depth = max_depth - child_depth;
-                let mask =
-                    child_effective_mask(input, prepared, state, coverage, child, remaining_depth);
+                let mask = child_effective_mask(input, prepared, state, coverage, child, remaining_depth);
                 if mask == 0 {
                     continue;
                 }
@@ -1522,12 +1460,9 @@ fn build_tree(
                     depth: child_depth,
                     gain,
                     receiver: child_node.is_remote_receiver,
-                    remaining: state
-                        .remaining_effective_egress(prepared, parent)
-                        .saturating_sub(
-                            (children.get(&parent).map_or(0, Vec::len) as u64)
-                                .saturating_mul(state.minimum_wire),
-                        ),
+                    remaining: state.remaining_effective_egress(prepared, parent).saturating_sub(
+                        (children.get(&parent).map_or(0, Vec::len) as u64).saturating_mul(state.minimum_wire),
+                    ),
                     cost: edge.cost,
                     latency: edge.latency_ms,
                     reuse: state.used_keys.contains(&edge.key),
@@ -1564,9 +1499,7 @@ fn prune_relay_leaves(prepared: &PreparedInput<'_>, children: &mut TreeShape) {
         for parent in parents {
             if let Some(list) = children.get_mut(&parent) {
                 let before = list.len();
-                list.retain(|(child, _)| {
-                    prepared.nodes[*child].is_remote_receiver || active_parents.contains(child)
-                });
+                list.retain(|(child, _)| prepared.nodes[*child].is_remote_receiver || active_parents.contains(child));
                 if list.len() != before {
                     changed = true;
                 }
@@ -1587,11 +1520,7 @@ fn prune_relay_leaves(prepared: &PreparedInput<'_>, children: &mut TreeShape) {
     }
 }
 
-fn order_children(
-    input: &MulticastInput,
-    prepared: &PreparedInput<'_>,
-    children: &mut TreeShape,
-) -> Option<()> {
+fn order_children(input: &MulticastInput, prepared: &PreparedInput<'_>, children: &mut TreeShape) -> Option<()> {
     let mut cache = BTreeMap::new();
     let root = prepared.root;
     order_subtree(input, prepared, root, children, &mut cache)?;
@@ -1670,10 +1599,7 @@ fn allocate_tree_rate(
             keys.insert(prepared.edges[edge_index].key);
         }
     }
-    let new_keys = keys
-        .iter()
-        .filter(|key| !state.used_keys.contains(*key))
-        .count();
+    let new_keys = keys.iter().filter(|key| !state.used_keys.contains(*key)).count();
     if state.used_keys.len() + new_keys > input.limits.max_distinct_adjacencies {
         return None;
     }
@@ -1729,8 +1655,7 @@ fn allocate_tree_rate(
         return None;
     }
     let wire = u64::try_from(
-        (u128::from(rate) * u128::from(input.traffic.wire_bytes))
-            .div_ceil(u128::from(input.traffic.payload_bytes)),
+        (u128::from(rate) * u128::from(input.traffic.wire_bytes)).div_ceil(u128::from(input.traffic.payload_bytes)),
     )
     .ok()?;
     let wire128 = u128::from(wire);
@@ -1740,9 +1665,7 @@ fn allocate_tree_rate(
         if egress_cost > u128::from(state.remaining_egress(prepared, parent)) {
             return None;
         }
-        if parent != prepared.root
-            && egress_cost > u128::from(state.remaining_relay(prepared, parent))
-        {
+        if parent != prepared.root && egress_cost > u128::from(state.remaining_relay(prepared, parent)) {
             return None;
         }
     }
@@ -1840,21 +1763,14 @@ fn build_candidate_plan(
     let mut state = ResourceState::new(input, prepared);
     let mut first_hop_uses: BTreeMap<usize, usize> = BTreeMap::new();
     let mut trees = Vec::new();
-    while state.remaining_demand > 0
-        && state.trees_used < max_trees
-        && *attempts < MAX_CANDIDATE_TREES
-    {
-        let target_rate = balanced_trees.map(|_| {
-            state
-                .remaining_demand
-                .div_ceil((max_trees - state.trees_used) as u64)
-        });
+    while state.remaining_demand > 0 && state.trees_used < max_trees && *attempts < MAX_CANDIDATE_TREES {
+        let target_rate =
+            balanced_trees.map(|_| state.remaining_demand.div_ceil((max_trees - state.trees_used) as u64));
         state.minimum_wire = match target_rate {
             Some(rate) => wire_rate(rate, &input.traffic)?,
             None => prepared.min_wire_per_payload,
         };
-        let first_hops =
-            first_hop_candidates(input, prepared, &state, &first_hop_uses, fanout_limit);
+        let first_hops = first_hop_candidates(input, prepared, &state, &first_hop_uses, fanout_limit);
         if first_hops.is_empty() {
             return Err(PlanError::SearchExhausted);
         }
@@ -1865,21 +1781,14 @@ fn build_candidate_plan(
                 break;
             }
             *attempts += 1;
-            let Some(mut shape) = build_tree(
-                input,
-                prepared,
-                &state,
-                &coverage,
-                (first_child, first_edge),
-                strategy,
-            ) else {
+            let Some(mut shape) = build_tree(input, prepared, &state, &coverage, (first_child, first_edge), strategy)
+            else {
                 continue;
             };
             if order_children(input, prepared, &mut shape).is_none() {
                 continue;
             }
-            let Some(rate) = allocate_tree_rate(input, prepared, &mut state, &shape, target_rate)
-            else {
+            let Some(rate) = allocate_tree_rate(input, prepared, &mut state, &shape, target_rate) else {
                 continue;
             };
             let Some(tree) = build_plan_tree(input, prepared, &shape, rate) else {
@@ -1941,13 +1850,7 @@ fn search(input: &MulticastInput, prepared: PreparedInput<'_>) -> Result<Multica
             break;
         }
         let strategy = strategy_for_round(round);
-        let plan = match build_candidate_plan(
-            input,
-            &prepared,
-            &strategy,
-            &mut attempts,
-            balanced_trees,
-        ) {
+        let plan = match build_candidate_plan(input, &prepared, &strategy, &mut attempts, balanced_trees) {
             Ok(plan) => plan,
             Err(_) => continue,
         };
@@ -1965,10 +1868,7 @@ fn search(input: &MulticastInput, prepared: PreparedInput<'_>) -> Result<Multica
                 limit_ns,
             }) => {
                 let entry = (actual_ns, receiver, actual_ns, limit_ns);
-                if deadline_failure
-                    .as_ref()
-                    .is_none_or(|current| entry.0 < current.0)
-                {
+                if deadline_failure.as_ref().is_none_or(|current| entry.0 < current.0) {
                     deadline_failure = Some(entry);
                 }
             }
@@ -1978,10 +1878,7 @@ fn search(input: &MulticastInput, prepared: PreparedInput<'_>) -> Result<Multica
                 limit_ns,
             }) => {
                 let entry = (actual_ns, receiver, actual_ns, limit_ns);
-                if spread_failure
-                    .as_ref()
-                    .is_none_or(|current| entry.0 < current.0)
-                {
+                if spread_failure.as_ref().is_none_or(|current| entry.0 < current.0) {
                     spread_failure = Some(entry);
                 }
             }
@@ -2009,10 +1906,7 @@ fn search(input: &MulticastInput, prepared: PreparedInput<'_>) -> Result<Multica
 }
 
 /// 独立检查一份候选计划；不依赖规划算法产生的任何中间状态。
-pub fn validate_multicast_plan(
-    input: &MulticastInput,
-    plan: &MulticastPlan,
-) -> Result<PlanMetrics, PlanViolation> {
+pub fn validate_multicast_plan(input: &MulticastInput, plan: &MulticastPlan) -> Result<PlanMetrics, PlanViolation> {
     let prepared = match prepare_input(input, false) {
         Ok(prepared) => prepared,
         Err(PlanError::InvalidInput(violation)) => {
@@ -2134,19 +2028,11 @@ fn parse_tree(
             frame_limit = frame_limit.min(edge.max_frame_bytes);
             parents.insert(child.node, parent);
             participants.insert(child.node);
-            children
-                .entry(parent)
-                .or_default()
-                .push((child.node, child.transport));
+            children.entry(parent).or_default().push((child.node, child.transport));
         }
     }
     if children.is_empty() {
-        let missing = prepared
-            .remote_receivers
-            .iter()
-            .next()
-            .copied()
-            .unwrap_or(root);
+        let missing = prepared.remote_receivers.iter().next().copied().unwrap_or(root);
         return Err(PlanViolation::MissingReceiver {
             tree: tree_index,
             node: missing,
@@ -2219,32 +2105,20 @@ fn parse_tree(
         let index = prepared.node_index[&node];
         let prepared_node = &prepared.nodes[index];
         if !prepared_node.live {
-            return Err(PlanViolation::NodeUnavailable {
-                tree: tree_index,
-                node,
-            });
+            return Err(PlanViolation::NodeUnavailable { tree: tree_index, node });
         }
         let has_children = children.get(&node).is_some_and(|list| !list.is_empty());
         if node != root {
             let is_receiver = prepared_node.is_remote_receiver;
             let is_relay = input.authorization.relays.contains(&node);
             if !is_receiver && !is_relay {
-                return Err(PlanViolation::ParticipantUnauthorized {
-                    tree: tree_index,
-                    node,
-                });
+                return Err(PlanViolation::ParticipantUnauthorized { tree: tree_index, node });
             }
             if has_children && !is_relay {
-                return Err(PlanViolation::RelayUnauthorized {
-                    tree: tree_index,
-                    node,
-                });
+                return Err(PlanViolation::RelayUnauthorized { tree: tree_index, node });
             }
             if !has_children && !is_receiver {
-                return Err(PlanViolation::NonReceiverLeaf {
-                    tree: tree_index,
-                    node,
-                });
+                return Err(PlanViolation::NonReceiverLeaf { tree: tree_index, node });
             }
         }
     }
@@ -2256,28 +2130,23 @@ fn parse_tree(
         };
         let parent_arrival = *arrivals.get(&parent).unwrap_or(&0);
         let parent_node = prepared.nodes[prepared.node_index[&parent]].input;
-        let service = node_service_ns(parent_node, &input.traffic).ok_or(
-            PlanViolation::NodeEgressExceeded {
-                node: parent,
-                used: u128::from(tree.rate_bps),
-                capacity: 0,
-            },
-        )?;
+        let service = node_service_ns(parent_node, &input.traffic).ok_or(PlanViolation::NodeEgressExceeded {
+            node: parent,
+            used: u128::from(tree.rate_bps),
+            capacity: 0,
+        })?;
         let mut next_free = parent_arrival;
         for &(child, transport) in list {
             next_free = next_free
                 .checked_add(service)
                 .ok_or(PlanViolation::ArithmeticOverflow)?;
             let key = AdjacencyKey::new(parent, child, transport);
-            let edge_index = *prepared
-                .edge_lookup
-                .get(&key)
-                .ok_or(PlanViolation::MissingEdge {
-                    tree: tree_index,
-                    parent,
-                    child,
-                    transport,
-                })?;
+            let edge_index = *prepared.edge_lookup.get(&key).ok_or(PlanViolation::MissingEdge {
+                tree: tree_index,
+                parent,
+                child,
+                transport,
+            })?;
             let arrival = next_free
                 .checked_add(prepared.edges[edge_index].latency_ns)
                 .ok_or(PlanViolation::ArithmeticOverflow)?;
@@ -2293,10 +2162,7 @@ fn parse_tree(
     })
 }
 
-fn validate_prepared_plan(
-    prepared: &PreparedInput<'_>,
-    plan: &MulticastPlan,
-) -> Result<PlanMetrics, PlanViolation> {
+fn validate_prepared_plan(prepared: &PreparedInput<'_>, plan: &MulticastPlan) -> Result<PlanMetrics, PlanViolation> {
     let input = prepared.input;
     if plan.flow != input.flow {
         return Err(PlanViolation::FlowMismatch);
@@ -2322,8 +2188,7 @@ fn validate_prepared_plan(
     let mut tree_wire = Vec::with_capacity(parsed.len());
     for tree in &parsed {
         rate_sum += u128::from(tree.rate_bps);
-        let wire = wire_rate(tree.rate_bps, &input.traffic)
-            .map_err(|_| PlanViolation::ArithmeticOverflow)?;
+        let wire = wire_rate(tree.rate_bps, &input.traffic).map_err(|_| PlanViolation::ArithmeticOverflow)?;
         tree_wire.push(u128::from(wire));
     }
     if rate_sum != u128::from(input.demand_bps) {
@@ -2371,9 +2236,7 @@ fn validate_prepared_plan(
         }
         for &key in &tree.keys {
             let entry = edge_used.entry(key).or_insert(0);
-            *entry = entry
-                .checked_add(wire)
-                .ok_or(PlanViolation::ArithmeticOverflow)?;
+            *entry = entry.checked_add(wire).ok_or(PlanViolation::ArithmeticOverflow)?;
             used_keys.insert(key);
         }
     }
@@ -2384,21 +2247,20 @@ fn validate_prepared_plan(
         });
     }
     let mut max_utilization_ppm = 0u128;
-    let consider_utilization =
-        |used: u128, capacity: u64, out: &mut u128| -> Result<(), PlanViolation> {
-            if used == 0 {
-                return Ok(());
-            }
-            if capacity == 0 {
-                return Err(PlanViolation::ArithmeticOverflow);
-            }
-            let ppm = used
-                .checked_mul(1_000_000)
-                .ok_or(PlanViolation::ArithmeticOverflow)?
-                .div_ceil(u128::from(capacity));
-            *out = (*out).max(ppm);
-            Ok(())
-        };
+    let consider_utilization = |used: u128, capacity: u64, out: &mut u128| -> Result<(), PlanViolation> {
+        if used == 0 {
+            return Ok(());
+        }
+        if capacity == 0 {
+            return Err(PlanViolation::ArithmeticOverflow);
+        }
+        let ppm = used
+            .checked_mul(1_000_000)
+            .ok_or(PlanViolation::ArithmeticOverflow)?
+            .div_ceil(u128::from(capacity));
+        *out = (*out).max(ppm);
+        Ok(())
+    };
     for (index, node) in prepared.nodes.iter().enumerate() {
         let id = node.input.id;
         if egress_used[index] > u128::from(node.input.egress_bps) {
@@ -2422,22 +2284,10 @@ fn validate_prepared_plan(
                 capacity: node.input.ingress_bps,
             });
         }
-        consider_utilization(
-            egress_used[index],
-            node.input.egress_bps,
-            &mut max_utilization_ppm,
-        )?;
+        consider_utilization(egress_used[index], node.input.egress_bps, &mut max_utilization_ppm)?;
         if index != root {
-            consider_utilization(
-                relay_used[index],
-                node.input.relay_bps,
-                &mut max_utilization_ppm,
-            )?;
-            consider_utilization(
-                ingress_used[index],
-                node.input.ingress_bps,
-                &mut max_utilization_ppm,
-            )?;
+            consider_utilization(relay_used[index], node.input.relay_bps, &mut max_utilization_ppm)?;
+            consider_utilization(ingress_used[index], node.input.ingress_bps, &mut max_utilization_ppm)?;
         }
         if egress_used[index] > 0 && index != root && node.input.relay_bps == 0 {
             return Err(PlanViolation::NodeRelayExceeded {
@@ -2448,15 +2298,12 @@ fn validate_prepared_plan(
         }
     }
     for (&key, &used) in &edge_used {
-        let edge_index = *prepared
-            .edge_lookup
-            .get(&key)
-            .ok_or(PlanViolation::MissingEdge {
-                tree: 0,
-                parent: key.a,
-                child: key.b,
-                transport: key.transport,
-            })?;
+        let edge_index = *prepared.edge_lookup.get(&key).ok_or(PlanViolation::MissingEdge {
+            tree: 0,
+            parent: key.a,
+            child: key.b,
+            transport: key.transport,
+        })?;
         let edge = &prepared.edges[edge_index];
         if used > u128::from(edge.capacity_bps) {
             return Err(PlanViolation::EdgeCapacityExceeded {
@@ -2479,13 +2326,10 @@ fn validate_prepared_plan(
         let mut earliest = u64::MAX;
         let mut latest = 0u64;
         for tree in &parsed {
-            let arrival = *tree
-                .arrivals
-                .get(receiver)
-                .ok_or(PlanViolation::MissingReceiver {
-                    tree: 0,
-                    node: *receiver,
-                })?;
+            let arrival = *tree.arrivals.get(receiver).ok_or(PlanViolation::MissingReceiver {
+                tree: 0,
+                node: *receiver,
+            })?;
             earliest = earliest.min(arrival);
             latest = latest.max(arrival);
         }

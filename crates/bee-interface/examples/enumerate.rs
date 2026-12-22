@@ -12,10 +12,7 @@ fn main() -> io::Result<()> {
     for address in bee_interface::addresses(deadline())? {
         println!("address: {address:?}");
     }
-    for family in [
-        bee_interface::AddressFamily::Ipv4,
-        bee_interface::AddressFamily::Ipv6,
-    ] {
+    for family in [bee_interface::AddressFamily::Ipv4, bee_interface::AddressFamily::Ipv6] {
         for route in bee_interface::routes(family, deadline())? {
             println!("route: {route:?}");
         }

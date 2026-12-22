@@ -52,10 +52,7 @@ fn punch_carries_the_drift_challenge() {
             if challenge.is_none() {
                 assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
             } else {
-                assert_eq!(
-                    &bytes[bytes.len() - 22..bytes.len() - 16],
-                    &[0, 20, 0, 3, 0, 16]
-                );
+                assert_eq!(&bytes[bytes.len() - 22..bytes.len() - 16], &[0, 20, 0, 3, 0, 16]);
             }
             assert_eq!(Payload::decode(0x15, &bytes), Ok(payload));
         }
@@ -81,12 +78,7 @@ fn punch_carries_the_drift_challenge() {
         Err(ControlError::Extensions("tlv type not ascending"))
     );
 
-    let mut ack = Payload::Ack {
-        id: [1; 16],
-        stage: 0,
-    }
-    .encode()
-    .unwrap();
+    let mut ack = Payload::Ack { id: [1; 16], stage: 0 }.encode().unwrap();
     ack[17..19].copy_from_slice(&20u16.to_be_bytes());
     ack.extend(PUNCH_DRIFT_CHALLENGE_TLV.to_be_bytes());
     ack.extend(16u16.to_be_bytes());
@@ -240,8 +232,7 @@ fn samples() -> Vec<Payload> {
 fn management_is_bounded_unicast_without_automatic_ack_or_extensions() {
     use bee_wire::control::{MANAGEMENT_MESSAGE_MAX, MANAGEMENT_PAYLOAD_MAX};
     use bee_wire::envelope::{
-        BODY_MIN, CONTROL_OVERHEAD, HEADER_LEN, Header, STREAM_PAYLOAD_MAX, SignedFrame, UDP_MAX,
-        UDP_PAYLOAD_MAX,
+        BODY_MIN, CONTROL_OVERHEAD, HEADER_LEN, Header, STREAM_PAYLOAD_MAX, SignedFrame, UDP_MAX, UDP_PAYLOAD_MAX,
     };
 
     assert_eq!(CONTROL_OVERHEAD, HEADER_LEN + BODY_MIN);
@@ -270,18 +261,11 @@ fn management_is_bounded_unicast_without_automatic_ack_or_extensions() {
     .to_vec();
     frame.resize(HEADER_LEN + BODY_MIN + encoded.len(), 0);
     frame[HEADER_LEN + 64..HEADER_LEN + 96].fill(3);
-    frame[HEADER_LEN + 120..HEADER_LEN + 122]
-        .copy_from_slice(&(encoded.len() as u16).to_be_bytes());
+    frame[HEADER_LEN + 120..HEADER_LEN + 122].copy_from_slice(&(encoded.len() as u16).to_be_bytes());
     frame[HEADER_LEN + 122..HEADER_LEN + 122 + encoded.len()].copy_from_slice(&encoded);
     assert_eq!(frame.len(), UDP_MAX);
     assert!(SignedFrame::decode(&frame, UDP_MAX).is_ok());
-    assert!(
-        Payload::Management {
-            message: Vec::new()
-        }
-        .encode()
-        .is_err()
-    );
+    assert!(Payload::Management { message: Vec::new() }.encode().is_err());
     assert!(
         Payload::Management {
             message: vec![1; MANAGEMENT_MESSAGE_MAX + 1]
@@ -305,8 +289,8 @@ fn management_is_bounded_unicast_without_automatic_ack_or_extensions() {
 #[test]
 fn all_registered_codes_keep_their_numbers() {
     let expected = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-        0x10, 0x11, 0x12, 0x13, 0x16,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12,
+        0x13, 0x16,
     ];
     let mut codes: Vec<u8> = samples().iter().map(Payload::code).collect();
     codes.sort_unstable();
@@ -351,13 +335,7 @@ fn path_mtu_report_round_trips() {
 
 #[test]
 fn path_mtu_report_rejects_out_of_range_capacity() {
-    for (capacity, valid) in [
-        (1199u16, false),
-        (1473, false),
-        (0, true),
-        (1200, true),
-        (1472, true),
-    ] {
+    for (capacity, valid) in [(1199u16, false), (1473, false), (0, true), (1200, true), (1472, true)] {
         let payload = Payload::PathMtuReport {
             path: [1; 16],
             generation: 1,
@@ -374,21 +352,14 @@ fn path_mtu_report_rejects_out_of_range_capacity() {
         .encode()
         .unwrap();
         bytes[20..22].copy_from_slice(&capacity.to_be_bytes());
-        assert_eq!(
-            Payload::decode(0x17, &bytes).is_ok(),
-            valid,
-            "capacity {capacity}"
-        );
+        assert_eq!(Payload::decode(0x17, &bytes).is_ok(), valid, "capacity {capacity}");
     }
 }
 
 #[test]
 fn request_carries_mtu_profile() {
     for family in [0, 4, 6] {
-        let payload = Payload::Request(Request {
-            family,
-            ..request()
-        });
+        let payload = Payload::Request(Request { family, ..request() });
         let bytes = payload.encode().unwrap();
         if family == 0 {
             assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
@@ -398,19 +369,10 @@ fn request_carries_mtu_profile() {
         assert_eq!(Payload::decode(payload.code(), &bytes).unwrap(), payload);
     }
     assert_eq!(
-        Payload::Request(Request {
-            family: 5,
-            ..request()
-        })
-        .encode(),
+        Payload::Request(Request { family: 5, ..request() }).encode(),
         Err(ControlError::Invalid("family"))
     );
-    let mut invalid = Payload::Request(Request {
-        family: 4,
-        ..request()
-    })
-    .encode()
-    .unwrap();
+    let mut invalid = Payload::Request(Request { family: 4, ..request() }).encode().unwrap();
     *invalid.last_mut().unwrap() = 5;
     assert_eq!(
         Payload::decode(6, &invalid),
@@ -439,10 +401,7 @@ fn offer_carries_path_mtu() {
             expected.extend(capacity.to_be_bytes());
             assert!(bytes.ends_with(&expected));
         } else {
-            assert_eq!(
-                &bytes[bytes.len() - 23..bytes.len() - 17],
-                &[0, 21, 0x80, 3, 0, 17]
-            );
+            assert_eq!(&bytes[bytes.len() - 23..bytes.len() - 17], &[0, 21, 0x80, 3, 0, 17]);
         }
         assert_eq!(Payload::decode(payload.code(), &bytes).unwrap(), payload);
     }
@@ -507,10 +466,7 @@ fn roundtrip_and_extensions_len() {
         }
         let mut long = b.clone();
         long.push(0);
-        assert_eq!(
-            Payload::decode(p.code(), &long),
-            Err(ControlError::TrailingBytes)
-        );
+        assert_eq!(Payload::decode(p.code(), &long), Err(ControlError::TrailingBytes));
     }
 }
 
@@ -565,9 +521,7 @@ fn exact_layouts() {
     bytes[57] = 1;
     assert_eq!(
         Payload::decode(0x07, &bytes),
-        Err(ControlError::Invalid(
-            "deliver offer must not name a next hop"
-        ))
+        Err(ControlError::Invalid("deliver offer must not name a next hop"))
     );
 
     assert_eq!(
@@ -753,11 +707,7 @@ fn request_generation_is_last_fixed_field() {
     assert_eq!(b.len(), 107 + 32 * r.hops.len());
     assert_eq!(&b[b.len() - 2..], &[0u8, 0], "empty extension block");
     assert_eq!(&b[b.len() - 6..b.len() - 2], &7u32.to_be_bytes());
-    assert_eq!(
-        &b[b.len() - 8..b.len() - 6],
-        &[0u8, 0],
-        "policy hint stays zero"
-    );
+    assert_eq!(&b[b.len() - 8..b.len() - 6], &[0u8, 0], "policy hint stays zero");
     assert_eq!(&b[b.len() - 10..b.len() - 8], &60u16.to_be_bytes());
     // Field order: path, epoch, source, target, count, hops, lease, policy, generation.
     assert_eq!(&b[..16], &[1u8; 16]);
@@ -819,28 +769,18 @@ fn ready_requires_nonzero_request_id_tlv() {
         Err(ControlError::Extensions("tlv type not ascending"))
     );
     // The critical request-id TLV is exclusive to PATH_READY.
-    let mut ack = Payload::Ack {
-        id: [1; 16],
-        stage: 1,
-    }
-    .encode()
-    .unwrap();
+    let mut ack = Payload::Ack { id: [1; 16], stage: 1 }.encode().unwrap();
     ack[17..19].copy_from_slice(&20u16.to_be_bytes());
     ack.extend(&b[24..]);
     assert_eq!(
         Payload::decode(0x0f, &ack),
-        Err(ControlError::Extensions(
-            "request id tlv only allowed on path ready"
-        ))
+        Err(ControlError::Extensions("request id tlv only allowed on path ready"))
     );
 }
 
 #[test]
 fn unknown_tlv_handling() {
-    let ack = Payload::Ack {
-        id: [1; 16],
-        stage: 1,
-    };
+    let ack = Payload::Ack { id: [1; 16], stage: 1 };
     let mut bytes = ack.encode().unwrap();
     // Unknown non-critical TLVs are skipped and dropped on re-encode.
     bytes[17..19].copy_from_slice(&10u16.to_be_bytes());
@@ -861,10 +801,7 @@ fn unknown_tlv_handling() {
 
 #[test]
 fn extension_bounds() {
-    let ack = Payload::Ack {
-        id: [1; 16],
-        stage: 1,
-    };
+    let ack = Payload::Ack { id: [1; 16], stage: 1 };
     let base = ack.encode().unwrap();
     let with = |ext: &[u8]| {
         let mut bytes = base.clone();
@@ -946,10 +883,7 @@ fn candidate_bounds() {
         },
         Payload::Candidate {
             batch: 1,
-            entries: vec![Candidate {
-                id: 0,
-                ..candidate(1)
-            }],
+            entries: vec![Candidate { id: 0, ..candidate(1) }],
         },
         Payload::Candidate {
             batch: 1,
@@ -1058,16 +992,10 @@ fn request_semantics() {
         assert!(Payload::Request(bad).encode().is_err());
     }
     let mut max = request();
-    max.hops = vec![
-        [3; 32], [5; 32], [6; 32], [7; 32], [8; 32], [9; 32], [10; 32], [4; 32],
-    ];
+    max.hops = vec![[3; 32], [5; 32], [6; 32], [7; 32], [8; 32], [9; 32], [10; 32], [4; 32]];
     assert!(max.validate().is_ok());
     for lease in [4, 601] {
-        assert!(
-            Payload::Request(Request { lease, ..request() })
-                .encode()
-                .is_err()
-        );
+        assert!(Payload::Request(Request { lease, ..request() }).encode().is_err());
     }
     for lease in [5, 600] {
         let p = Payload::Request(Request { lease, ..request() });
@@ -1158,10 +1086,7 @@ fn field_semantics() {
             assert_eq!(Payload::decode(p.code(), &bytes), Ok(p));
         }
         let nil_ok = path == [0; 16];
-        let commit = Payload::Commit {
-            path,
-            generation: 1,
-        };
+        let commit = Payload::Commit { path, generation: 1 };
         assert_eq!(commit.encode().is_ok(), !nil_ok);
     }
     // Endpoint fields follow the same family rules as candidates.
@@ -1414,10 +1339,7 @@ fn oversized_payload_rejected() {
         Err(ControlError::TooLong)
     );
     assert!(std::error::Error::source(&ControlError::Truncated).is_none());
-    assert_eq!(
-        ControlError::Truncated.to_string(),
-        "control payload truncated"
-    );
+    assert_eq!(ControlError::Truncated.to_string(), "control payload truncated");
     assert_eq!(
         ControlError::UnknownCode(0x42).to_string(),
         "unknown control message code 0x42"
@@ -1460,10 +1382,7 @@ fn authenticated_context_extensions_are_required_and_strict() {
         }
         assert_eq!(Payload::decode(1, &bytes).unwrap(), payload);
     }
-    for ingress in [
-        IngressMode::TrustedLab,
-        IngressMode::HopAuth { epoch: [9; 16] },
-    ] {
+    for ingress in [IngressMode::TrustedLab, IngressMode::HopAuth { epoch: [9; 16] }] {
         let payload = Payload::Offer {
             ingress,
             path: [1; 16],
@@ -1587,23 +1506,10 @@ fn record_carrier_is_bounded_unicast_and_never_requests_an_ack_storm() {
     assert_eq!(p.encode().unwrap(), b"\0\x04TOPO\0\0");
     assert_eq!(Payload::decode(0x12, &p.encode().unwrap()).unwrap(), p);
     assert!(Payload::Autonomy { record: Vec::new() }.encode().is_err());
-    assert!(
-        Payload::Autonomy {
-            record: vec![0; 801]
-        }
-        .encode()
-        .is_err()
-    );
-    let max = Payload::Autonomy {
-        record: vec![0; 800],
-    };
+    assert!(Payload::Autonomy { record: vec![0; 801] }.encode().is_err());
+    let max = Payload::Autonomy { record: vec![0; 800] };
     assert_eq!(max.encode().unwrap().len(), 804);
-    for bytes in [
-        vec![0, 0, 0, 0],
-        vec![3, 33],
-        vec![0, 1, 0],
-        vec![0, 1, 0, 0, 0, 9],
-    ] {
+    for bytes in [vec![0, 0, 0, 0], vec![3, 33], vec![0, 1, 0], vec![0, 1, 0, 0, 0, 9]] {
         assert!(Payload::decode(0x12, &bytes).is_err());
     }
 }
@@ -1635,10 +1541,7 @@ fn membership_ticket_tlv_is_optional_bounded_and_neighbor_initial_only() {
         (SessionMode::NeighborAuth, 3),
     ] {
         let mut bad = payload.clone();
-        if let Payload::Signal {
-            mode: m, step: s, ..
-        } = &mut bad
-        {
+        if let Payload::Signal { mode: m, step: s, .. } = &mut bad {
             *m = mode;
             *s = step;
         }
@@ -1768,12 +1671,7 @@ fn historical_proof_is_policy_only_and_never_a_signal_ticket() {
             .is_err()
         );
     }
-    let mut ack = Payload::Ack {
-        id: [1; 16],
-        stage: 0,
-    }
-    .encode()
-    .unwrap();
+    let mut ack = Payload::Ack { id: [1; 16], stage: 0 }.encode().unwrap();
     ack[17..19].copy_from_slice(&167u16.to_be_bytes());
     ack.extend(HISTORICAL_MEMBERSHIP_TLV.to_be_bytes());
     ack.extend(163u16.to_be_bytes());
@@ -1788,32 +1686,12 @@ fn route_records_are_unicast_bounded_and_carry_no_ack() {
     };
     assert_eq!(payload.code(), 0x16);
     assert_eq!(payload.encode().unwrap(), b"\0\x0aROUTadvert\0\0");
-    assert_eq!(
-        Payload::decode(0x16, &payload.encode().unwrap()),
-        Ok(payload.clone())
-    );
-    assert!(
-        !Payload::Route {
-            record: vec![0xa5; 16],
-        }
-        .needs_ack()
-    );
-    assert_eq!(
-        Payload::Route {
-            record: vec![0xa5; 16],
-        }
-        .path(),
-        None
-    );
+    assert_eq!(Payload::decode(0x16, &payload.encode().unwrap()), Ok(payload.clone()));
+    assert!(!Payload::Route { record: vec![0xa5; 16] }.needs_ack());
+    assert_eq!(Payload::Route { record: vec![0xa5; 16] }.path(), None);
 
     // 0 and 1601 bytes are outside the record budget; 1 and 1600 are the edges.
-    for (len, ok) in [
-        (0, false),
-        (1, true),
-        (1599, true),
-        (1600, true),
-        (1601, false),
-    ] {
+    for (len, ok) in [(0, false), (1, true), (1599, true), (1600, true), (1601, false)] {
         let payload = Payload::Route {
             record: vec![0xa5; len],
         };
@@ -1822,11 +1700,7 @@ fn route_records_are_unicast_bounded_and_carry_no_ack() {
         let mut wire = (len as u16).to_be_bytes().to_vec();
         wire.extend(vec![0xa5; len]);
         wire.extend([0, 0]);
-        assert_eq!(
-            Payload::decode(0x16, &wire).is_ok(),
-            ok,
-            "wire length {len}"
-        );
+        assert_eq!(Payload::decode(0x16, &wire).is_ok(), ok, "wire length {len}");
         if let Ok(bytes) = encoded {
             assert_eq!(bytes.len(), 4 + len);
             assert_eq!(Payload::decode(0x16, &bytes).unwrap(), payload);
@@ -1848,10 +1722,7 @@ fn route_records_are_unicast_bounded_and_carry_no_ack() {
     }
     let mut long = base.clone();
     long.push(0);
-    assert_eq!(
-        Payload::decode(0x16, &long),
-        Err(ControlError::TrailingBytes)
-    );
+    assert_eq!(Payload::decode(0x16, &long), Err(ControlError::TrailingBytes));
     let mut extended = base.clone();
     let end = extended.len();
     extended[end - 2..].copy_from_slice(&5u16.to_be_bytes());
@@ -1890,10 +1761,7 @@ fn peering_signal_and_admit_roundtrip() {
         for payload in peering_payloads(noise, grant) {
             let bytes = payload.encode().unwrap();
             assert_eq!(Payload::decode(payload.code(), &bytes), Ok(payload.clone()));
-            assert_eq!(
-                Payload::decode_peering(payload.code(), &bytes),
-                Ok(payload.clone())
-            );
+            assert_eq!(Payload::decode_peering(payload.code(), &bytes), Ok(payload.clone()));
             for n in 0..bytes.len() {
                 assert!(Payload::decode(payload.code(), &bytes[..n]).is_err());
             }
@@ -1903,10 +1771,7 @@ fn peering_signal_and_admit_roundtrip() {
     if let Payload::PeeringSignal { step, .. } = &mut signal {
         *step = 0;
     }
-    assert_eq!(
-        Payload::decode(signal.code(), &signal.encode().unwrap()),
-        Ok(signal)
-    );
+    assert_eq!(Payload::decode(signal.code(), &signal.encode().unwrap()), Ok(signal));
 }
 
 #[test]
@@ -1939,11 +1804,7 @@ fn peering_rejects_oversized_noise_and_grant() {
             } else {
                 PEERING_INSTANCE_LEN + 2
             };
-            let offset = if noise > 1 {
-                noise_offset
-            } else {
-                noise_offset + 3
-            };
+            let offset = if noise > 1 { noise_offset } else { noise_offset + 3 };
             let length = if noise > 1 { noise } else { grant };
             bytes[offset..offset + 2].copy_from_slice(&(length as u16).to_be_bytes());
             assert_eq!(

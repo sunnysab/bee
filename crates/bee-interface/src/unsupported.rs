@@ -11,10 +11,7 @@ pub(crate) fn addresses(_deadline: Instant) -> io::Result<Vec<AddressInfo>> {
     ))
 }
 
-pub(crate) fn routes(
-    _family: crate::AddressFamily,
-    _deadline: Instant,
-) -> io::Result<Vec<crate::RouteInfo>> {
+pub(crate) fn routes(_family: crate::AddressFamily, _deadline: Instant) -> io::Result<Vec<crate::RouteInfo>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "route enumeration has no backend for this platform",

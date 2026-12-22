@@ -79,11 +79,9 @@ pub struct State {
 impl State {
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Guest(crate::GuestError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "network id",
-                },
-            )));
+            return Err(Error::Guest(crate::GuestError::Decode(crate::DecodeError::ZeroField {
+                field: "network id",
+            })));
         }
         Ok(Self {
             network,
@@ -101,11 +99,7 @@ impl State {
         ready: Arc<AtomicBool>,
         version: Arc<AtomicU64>,
     ) {
-        self.management = Some(Management {
-            state,
-            ready,
-            version,
-        });
+        self.management = Some(Management { state, ready, version });
     }
     pub(crate) fn management(&self) -> Option<Management> {
         self.management.clone()
@@ -198,8 +192,7 @@ impl State {
             .values()
             .filter(|e| e.fact.record.claims.kind == Kind::Revocation)
             .any(|e| {
-                Revocation::decode_body(&e.fact.record.body)
-                    .is_ok_and(|r| r.target_kind == kind && r.target == target)
+                Revocation::decode_body(&e.fact.record.body).is_ok_and(|r| r.target_kind == kind && r.target == target)
             })
     }
     pub fn exposure_retired(&self, id: [u8; 16]) -> bool {
@@ -208,10 +201,7 @@ impl State {
         self.unavailable || self.revoked(3, target)
     }
     fn grant(&self, id: Id) -> Result<(&Entry, Grant)> {
-        let e = self
-            .facts
-            .get(&id)
-            .ok_or(Error::Rpc(RpcFailure::GrantUnknown))?;
+        let e = self.facts.get(&id).ok_or(Error::Rpc(RpcFailure::GrantUnknown))?;
         if e.fact.record.claims.kind != Kind::GuestGrant {
             return Err(Error::Rpc(RpcFailure::NotGuestGrant));
         }
@@ -242,23 +232,13 @@ impl State {
         let (anchor, grant) = self
             .grant(id)
             .map_err(|_| Error::Guest(crate::GuestError::CredentialScope))?;
-        if grant.guest_public != public
-            || grant
-                .capabilities
-                .get(index)
-                .is_none_or(|cap| cap.member != member)
-        {
+        if grant.guest_public != public || grant.capabilities.get(index).is_none_or(|cap| cap.member != member) {
             return Err(Error::Guest(crate::GuestError::CredentialScope));
         }
         self.lineage_head(id, &anchor.fact.record, &grant)
     }
 
-    fn lineage_head(
-        &self,
-        id: Id,
-        anchor: &Record,
-        grant: &Grant,
-    ) -> Result<(Id, Option<CredentialRevocation>)> {
+    fn lineage_head(&self, id: Id, anchor: &Record, grant: &Grant) -> Result<(Id, Option<CredentialRevocation>)> {
         let key = grant.lineage(self.network, &anchor.origin);
         let mut found = (id, credential_version(anchor));
         let mut conflict = false;
@@ -311,9 +291,7 @@ impl State {
                 return None;
             }
             match Grant::decode_body(&record.body, self.network) {
-                Ok(grant) if grant.lineage(self.network, &record.origin) == key => {
-                    Some(Ok((id, record)))
-                }
+                Ok(grant) if grant.lineage(self.network, &record.origin) == key => Some(Ok((id, record))),
                 Ok(_) => None,
                 Err(error) => Some(Err(error.into())),
             }
@@ -325,21 +303,13 @@ impl State {
             .find(|entry| {
                 entry.fact.record.claims.kind == Kind::GuestConsent
                     && !entry.fact.expired
-                    && Consent::decode_body(&entry.fact.record.body)
-                        .is_ok_and(|body| body == *consent)
+                    && Consent::decode_body(&entry.fact.record.body).is_ok_and(|body| body == *consent)
             })
             .map(|entry| (entry.fact.record.clone(), entry.deadline))
             .ok_or(Error::Guest(crate::GuestError::LocalConsentRequired))
     }
 
-    fn member_base(
-        &self,
-        id: Id,
-        e: &Entry,
-        g: &Grant,
-        m: &Members,
-        (wall, now): (u64, u64),
-    ) -> Result<()> {
+    fn member_base(&self, id: Id, e: &Entry, g: &Grant, m: &Members, (wall, now): (u64, u64)) -> Result<()> {
         if self.unavailable {
             return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
         }
@@ -413,13 +383,7 @@ impl State {
             expired: false,
         })
     }
-    fn consent_scope(
-        r: &Record,
-        c: &Consent,
-        grant: &Entry,
-        g: &Grant,
-        network: NetworkId,
-    ) -> Result<()> {
+    fn consent_scope(r: &Record, c: &Consent, grant: &Entry, g: &Grant, network: NetworkId) -> Result<()> {
         if r.origin != g.guest_public
             || r.claims.expires > grant.fact.record.claims.expires
             || r.claims.not_before < grant.fact.record.claims.not_before
@@ -427,20 +391,17 @@ impl State {
             return Err(Error::Guest(crate::GuestError::ConsentBindingMismatch));
         }
         let resource = guest_service_id(network, &g.guest_id, &c.local_service);
-        if !g.capabilities.iter().any(|cap| {
-            cap.direction == 3
-                && cap.resource == resource
-                && cap.member == c.member
-                && cap.port == c.port
-        }) {
+        if !g
+            .capabilities
+            .iter()
+            .any(|cap| cap.direction == 3 && cap.resource == resource && cap.member == c.member && cap.port == c.port)
+        {
             return Err(Error::Guest(crate::GuestError::ConsentScopeMismatch));
         }
         Ok(())
     }
     fn same_consent(left: &Consent, right: &Consent) -> bool {
-        left.grant == right.grant
-            && left.local_service == right.local_service
-            && left.member == right.member
+        left.grant == right.grant && left.local_service == right.local_service && left.member == right.member
     }
     fn insert(&mut self, mut fact: Snapshot) -> Result<Apply> {
         if self.unavailable {
@@ -454,17 +415,11 @@ impl State {
         let mut replaced = None;
         if kind == Kind::GuestConsent {
             let c = Consent::decode_body(&fact.record.body)?;
-            for (old_id, entry) in self
-                .facts
-                .iter()
-                .filter(|(_, e)| e.fact.record.claims.kind == kind)
-            {
+            for (old_id, entry) in self.facts.iter().filter(|(_, e)| e.fact.record.claims.kind == kind) {
                 let old = Consent::decode_body(&entry.fact.record.body)?;
                 if Self::same_consent(&c, &old) {
                     if c.revision <= old.revision {
-                        return Err(Error::Guest(
-                            crate::GuestError::ConsentRevisionConflictOrStale,
-                        ));
+                        return Err(Error::Guest(crate::GuestError::ConsentRevisionConflictOrStale));
                     }
                     if fact.record.claims.sequence <= entry.fact.record.claims.sequence {
                         return Err(Error::Guest(crate::GuestError::ConsentSequenceRegression));
@@ -516,9 +471,7 @@ impl State {
     ) -> Result<Capability> {
         self.tick(wall, now);
         let (wall, now) = (self.wall, self.clock);
-        self.capability_at(id, index, m, (wall, now), |key| {
-            p.authorize(key, m, wall, now)
-        })
+        self.capability_at(id, index, m, (wall, now), |key| p.authorize(key, m, wall, now))
     }
 
     /// Evaluates the same capability against supplied clocks without advancing either store.
@@ -532,9 +485,7 @@ impl State {
         now: u64,
     ) -> Result<Capability> {
         let clocks = (wall.max(self.wall), now.max(self.clock));
-        self.capability_at(id, index, m, clocks, |key| {
-            p.authorize_at(key, m, clocks.0, clocks.1)
-        })
+        self.capability_at(id, index, m, clocks, |key| p.authorize_at(key, m, clocks.0, clocks.1))
     }
 
     fn capability_at(
@@ -566,9 +517,7 @@ impl State {
             }
             let other = Grant::decode_body(&entry.fact.record.body, self.network)?;
             if *other_id != id
-                && lineage.is_some_and(|lineage| {
-                    other.lineage(self.network, &entry.fact.record.origin) == lineage
-                })
+                && lineage.is_some_and(|lineage| other.lineage(self.network, &entry.fact.record.origin) == lineage)
             {
                 if credential_version(&entry.fact.record) >= credential_version(&e.fact.record) {
                     return Err(Error::Rpc(RpcFailure::GuestGrantSuperseded));
@@ -576,14 +525,11 @@ impl State {
                 continue;
             }
             if other.guest_id == g.guest_id
-                && self
-                    .member_base(*other_id, entry, &other, m, clocks)
-                    .is_ok()
+                && self.member_base(*other_id, entry, &other, m, clocks).is_ok()
                 && epoch == Decision::Allow(other.guest_epoch)
             {
                 if lineage.is_some() && *other_id != id {
-                    let (head, revoked) =
-                        self.lineage_head(*other_id, &entry.fact.record, &other)?;
+                    let (head, revoked) = self.lineage_head(*other_id, &entry.fact.record, &other)?;
                     if revoked.is_some() || head != *other_id {
                         continue;
                     }
@@ -594,10 +540,7 @@ impl State {
         if live != 1 {
             return Err(Error::Rpc(RpcFailure::GuestGrantConflict));
         }
-        let cap = *g
-            .capabilities
-            .get(index)
-            .ok_or(crate::GrantError::CapabilityIndex)?;
+        let cap = *g.capabilities.get(index).ok_or(crate::GrantError::CapabilityIndex)?;
         if !m.get(&cap.member, clocks.0, clocks.1).is_ok_and(|c| c.data) {
             return Err(Error::Rpc(RpcFailure::GuestCapMemberNotData));
         }
@@ -605,11 +548,7 @@ impl State {
             resource_kind: cap.resource_kind,
             resource: cap.resource,
             subject_kind: if cap.direction == 2 { 2 } else { 1 },
-            subject: if cap.direction == 2 {
-                g.guest_id
-            } else {
-                cap.member
-            },
+            subject: if cap.direction == 2 { g.guest_id } else { cap.member },
             action: cap.action,
             direction: cap.direction,
         };
@@ -639,11 +578,7 @@ impl State {
         let (record, descriptor, _) = self.channel_descriptor(id)?;
         let member = m.get(&cap.member, self.wall, self.clock)?;
         let issuer = m.get(&node_id(&record.origin), self.wall, self.clock)?;
-        let mut expires = record
-            .claims
-            .expires
-            .min(member.expires)
-            .min(issuer.expires);
+        let mut expires = record.claims.expires.min(member.expires).min(issuer.expires);
         for head in [descriptor.guest_epoch, cap.policy_head] {
             let policy = p
                 .channel_record(head)
@@ -681,17 +616,11 @@ impl State {
             .guest_policy(&resource)
             .filter(|policy| policy.enabled)
             .ok_or(Error::Rpc(RpcFailure::GuestManagementPolicyDisabled))?;
-        let ceiling = record
-            .claims
-            .issued
-            .saturating_add(u64::from(policy.max_lease_secs));
+        let ceiling = record.claims.issued.saturating_add(u64::from(policy.max_lease_secs));
         if record.claims.expires > expiry || record.claims.expires > ceiling {
             return Err(Error::Rpc(RpcFailure::GuestManagementLeaseExceeded));
         }
-        if !state
-            .member(&cap.member, wall)
-            .is_some_and(|member| member.data)
-        {
+        if !state.member(&cap.member, wall).is_some_and(|member| member.data) {
             return Err(Error::Rpc(RpcFailure::GuestManagementMemberNotData));
         }
         if state.acl(&node_id(&grant.guest_public), &resource, wall) == Access::Deny {
@@ -786,10 +715,7 @@ impl State {
                         _ => return Err(Error::Guest(crate::GuestError::NotGuestObject)),
                     }
                 }
-                if matches!(
-                    s.insert(row.clone())?,
-                    Apply::Duplicate | Apply::CapacityDenied
-                ) {
+                if matches!(s.insert(row.clone())?, Apply::Duplicate | Apply::CapacityDenied) {
                     return Err(Error::Guest(crate::GuestError::RestoreMalformed));
                 }
             }
@@ -945,8 +871,7 @@ mod tests {
         assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_err());
         let (owner, _, m, mut p, mut s, id) = lab();
         let (_, g) = s.grant(id).unwrap();
-        s.accept(revoke(&owner, 33, 2, g.guest_id), &m, WALL, 0)
-            .unwrap();
+        s.accept(revoke(&owner, 33, 2, g.guest_id), &m, WALL, 0).unwrap();
         assert!(s.capability(id, 0, &m, &mut p, WALL, 0).is_err());
     }
     #[test]
@@ -1067,17 +992,13 @@ mod tests {
         s.accept(r, &m, WALL, 0).unwrap();
         assert!(s.consent((id, 1), [0x21; 16], &m, &mut p, WALL, 0).is_ok());
         s.tick(WALL + 100, 100_000);
-        assert!(
-            s.consent((id, 1), [0x21; 16], &m, &mut p, WALL + 100, 100_000)
-                .is_err()
-        );
+        assert!(s.consent((id, 1), [0x21; 16], &m, &mut p, WALL + 100, 100_000).is_err());
         assert!(s.capability(id, 0, &m, &mut p, WALL + 100, 100_000).is_ok());
     }
     #[test]
     fn consent_cannot_mix_an_allowed_cap_with_another_local_resource() {
         let (owner, guest, m, mut p, mut s, old_id) = lab();
-        s.accept(revoke(&owner, 50, 1, old_id), &m, WALL, 0)
-            .unwrap();
+        s.accept(revoke(&owner, 50, 1, old_id), &m, WALL, 0).unwrap();
         let mut g = Grant::decode_body(&fixture("grant").body, NET).unwrap();
         let first = g.capabilities[1];
         let local2 = [0x22; 16];
@@ -1143,11 +1064,7 @@ mod tests {
             0,
         )
         .unwrap();
-        let index = g
-            .capabilities
-            .iter()
-            .position(|cap| cap.resource == resource2)
-            .unwrap();
+        let index = g.capabilities.iter().position(|cap| cap.resource == resource2).unwrap();
         assert!(s.capability(id, index, &m, &mut p, WALL, 0).is_ok());
         assert!(matches!(
             s.consent((id, index), [0x21; 16], &m, &mut p, WALL, 0),
@@ -1207,10 +1124,7 @@ mod tests {
         .unwrap();
         m.apply(revoked, WALL, 0).unwrap();
         assert_eq!(m.expire(WALL, 0), vec![guest_id]);
-        assert_eq!(
-            m.reap_retired(WALL + 3600, 3600 * 1000, |_| true),
-            vec![guest_id]
-        );
+        assert_eq!(m.reap_retired(WALL + 3600, 3600 * 1000, |_| true), vec![guest_id]);
         assert!(m.ticket(&guest_id).is_none());
         assert!(m.has_history(&guest_id));
 
@@ -1234,8 +1148,7 @@ mod tests {
         let mut target = [0; 32];
         target[..16].copy_from_slice(&exposure);
         assert_eq!(
-            s.accept(revoke(&owner, 2000, 3, target), &m, WALL, 0)
-                .unwrap(),
+            s.accept(revoke(&owner, 2000, 3, target), &m, WALL, 0).unwrap(),
             Apply::CapacityDenied
         );
         assert!(s.exposure_retired({

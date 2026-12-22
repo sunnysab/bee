@@ -22,8 +22,7 @@ fn allowed(payload: &Payload) -> bool {
         } => false,
         Payload::Signal { ticket: None, .. }
         | Payload::SessionReady {
-            fragmentation: false,
-            ..
+            fragmentation: false, ..
         }
         | Payload::Commit { .. }
         | Payload::Ready { .. }
@@ -33,9 +32,7 @@ fn allowed(payload: &Payload) -> bool {
         | Payload::Error { .. } => true,
         Payload::Refresh { lease: 5, .. } => true,
         Payload::Request(request) => {
-            request.hops.len() == 2
-                && request.policy_hint == 0
-                && request.frame_budget == DATA_FRAME_MAX as u16
+            request.hops.len() == 2 && request.policy_hint == 0 && request.frame_budget == DATA_FRAME_MAX as u16
         }
         Payload::Offer {
             ingress: bee_wire::control::IngressMode::HopAuth { .. },
@@ -131,14 +128,7 @@ pub fn verify_initial(
     wall: u64,
     before_verify: impl FnOnce() -> Result<()>,
 ) -> Result<VerifiedInitial> {
-    let (envelope, admission) = decode_if(
-        frame,
-        network,
-        expected_public,
-        recipient,
-        wall,
-        before_verify,
-    )?;
+    let (envelope, admission) = decode_if(frame, network, expected_public, recipient, wall, before_verify)?;
     Ok(VerifiedInitial {
         network,
         envelope,
@@ -184,29 +174,18 @@ pub fn decode_if(
         || parsed.expires <= parsed.issued
         || parsed.expires - parsed.issued > 300
     {
-        return Err(Error::ControlState(
-            crate::ControlStateError::ExpiredOrBadSequence,
-        ));
+        return Err(Error::ControlState(crate::ControlStateError::ExpiredOrBadSequence));
     }
-    let key = VerifyingKey::from_bytes(&expected_public)
-        .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+    let key = VerifyingKey::from_bytes(&expected_public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
     before_verify()?;
-    key.verify_strict(
-        &parsed.signature_input(),
-        &Signature::from_bytes(parsed.signature),
-    )
-    .map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
-    let (payload, admission) =
-        if parsed.header.message_type == 1 && parsed.payload.get(16) == Some(&1) {
-            let (payload, admission) =
-                bee_wire::guest::decode_signal_with_limit(parsed.payload, FRAME_MAX)?;
-            (payload, Some(admission))
-        } else {
-            (
-                Payload::decode(parsed.header.message_type, parsed.payload)?,
-                None,
-            )
-        };
+    key.verify_strict(&parsed.signature_input(), &Signature::from_bytes(parsed.signature))
+        .map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
+    let (payload, admission) = if parsed.header.message_type == 1 && parsed.payload.get(16) == Some(&1) {
+        let (payload, admission) = bee_wire::guest::decode_signal_with_limit(parsed.payload, FRAME_MAX)?;
+        (payload, Some(admission))
+    } else {
+        (Payload::decode(parsed.header.message_type, parsed.payload)?, None)
+    };
     if !allowed(&payload) {
         return Err(Error::Guest(crate::GuestError::ControlNotAllowed));
     }
@@ -238,12 +217,10 @@ pub mod refresh {
     const NOISE_TAG: usize = 16;
 
     fn bad() -> Error {
-        Error::Guest(crate::GuestError::Decode(
-            crate::DecodeError::InvalidValue {
-                field: "protocol",
-                reason: "unknown credential protocol",
-            },
-        ))
+        Error::Guest(crate::GuestError::Decode(crate::DecodeError::InvalidValue {
+            field: "protocol",
+            reason: "unknown credential protocol",
+        }))
     }
 
     #[derive(Clone, Copy)]
@@ -308,9 +285,7 @@ pub mod refresh {
                 || match self.status {
                     Status::Current => self.len == 0 || self.digest == [0; 32],
                     Status::Unchanged => self.len != 0 || self.digest == [0; 32],
-                    Status::Revoked | Status::GuestRevoked => {
-                        self.len != 0 || self.digest != [0; 32]
-                    }
+                    Status::Revoked | Status::GuestRevoked => self.len != 0 || self.digest != [0; 32],
                 }
             {
                 return Err(bad());
@@ -386,12 +361,7 @@ pub mod refresh {
             Ok((handshake, hello))
         }
 
-        pub fn respond(
-            identity: &Identity,
-            network: NetworkId,
-            hello: &[u8],
-            wall: u64,
-        ) -> Result<(Self, Vec<u8>)> {
+        pub fn respond(identity: &Identity, network: NetworkId, hello: &[u8], wall: u64) -> Result<(Self, Vec<u8>)> {
             let hello = wire::body(hello, wire::HELLO)?;
             if hello.len() != 32 {
                 return Err(bad());
@@ -400,8 +370,7 @@ pub mod refresh {
             if handshake.0.read_message(hello, &mut [])? != 0 {
                 return Err(bad());
             }
-            let challenge =
-                handshake.write(wire::CHALLENGE, &certificate(identity, network, wall))?;
+            let challenge = handshake.write(wire::CHALLENGE, &certificate(identity, network, wall))?;
             Ok((handshake, challenge))
         }
 
@@ -429,18 +398,9 @@ pub mod refresh {
             Ok((self.channel(query)?, request))
         }
 
-        pub fn accept(
-            mut self,
-            network: NetworkId,
-            frame: &[u8],
-            wall: u64,
-        ) -> Result<(Channel, [u8; 32], Query)> {
+        pub fn accept(mut self, network: NetworkId, frame: &[u8], wall: u64) -> Result<(Channel, [u8; 32], Query)> {
             let mut payload = [0; CERT_LEN + QUERY_BYTES];
-            if self
-                .0
-                .read_message(wire::body(frame, wire::QUERY)?, &mut payload)?
-                != payload.len()
-            {
+            if self.0.read_message(wire::body(frame, wire::QUERY)?, &mut payload)? != payload.len() {
                 return Err(bad());
             }
             let guest = payload[6..38].try_into().expect("fixed certificate");
@@ -449,23 +409,12 @@ pub mod refresh {
             Ok((self.channel(query)?, guest, query))
         }
 
-        fn verify_peer(
-            &self,
-            network: NetworkId,
-            cert: &[u8],
-            key: [u8; 32],
-            wall: u64,
-        ) -> Result<()> {
+        fn verify_peer(&self, network: NetworkId, cert: &[u8], key: [u8; 32], wall: u64) -> Result<()> {
             // This temporary trust set checks a key/Noise-static binding only. A Guest key
             // learned here is authenticated, not authorized until the exact Grant lookup.
             let mut trust = Trust::new(network);
             trust.add(key, false, false);
-            trust.verify_certificate(
-                cert,
-                node_id(&key),
-                self.0.get_remote_static().ok_or_else(bad)?,
-                wall,
-            )
+            trust.verify_certificate(cert, node_id(&key), self.0.get_remote_static().ok_or_else(bad)?, wall)
         }
 
         fn channel(self, query: Query) -> Result<Channel> {
@@ -480,11 +429,7 @@ pub mod refresh {
     }
 
     fn certificate(identity: &Identity, network: NetworkId, wall: u64) -> Vec<u8> {
-        identity.certificate(
-            network,
-            wall.saturating_sub(5),
-            wall.saturating_add(LIFETIME),
-        )
+        identity.certificate(network, wall.saturating_sub(5), wall.saturating_add(LIFETIME))
     }
 
     pub struct Channel {
@@ -530,19 +475,12 @@ pub mod refresh {
             }
         }
 
-        pub fn read_chunk(
-            &mut self,
-            frame: &[u8],
-            remaining: usize,
-            out: &mut Vec<u8>,
-        ) -> Result<()> {
+        pub fn read_chunk(&mut self, frame: &[u8], remaining: usize, out: &mut Vec<u8>) -> Result<()> {
             let mut data = [0; wire::CHUNK_BYTES];
             let expected = remaining.min(wire::CHUNK_BYTES);
             if expected == 0
                 || self.read(wire::CHUNK, frame, &mut data)? != expected.max(32)
-                || data[expected..32.max(expected)]
-                    .iter()
-                    .any(|&byte| byte != 0)
+                || data[expected..32.max(expected)].iter().any(|&byte| byte != 0)
             {
                 return Err(bad());
             }
@@ -636,18 +574,7 @@ mod tests {
             record: vec![0; 176],
             historical_ticket: None,
         };
-        assert!(
-            encode(
-                &guest,
-                network,
-                member.id(),
-                &gossip,
-                None,
-                100,
-                ([5; 16], 2)
-            )
-            .is_err()
-        );
+        assert!(encode(&guest, network, member.id(), &gossip, None, 100, ([5; 16], 2)).is_err());
     }
 }
 
@@ -698,15 +625,10 @@ mod credential_tests {
             len: proof.len(),
         };
         let frame = server.reply(&member, reply).unwrap();
-        assert_eq!(
-            client.read_reply(member.public(), &frame, wall).unwrap(),
-            reply
-        );
+        assert_eq!(client.read_reply(member.public(), &frame, wall).unwrap(), reply);
         let mut output = Vec::new();
         let encrypted = server.chunk(proof).unwrap();
-        client
-            .read_chunk(&encrypted, reply.len, &mut output)
-            .unwrap();
+        client.read_chunk(&encrypted, reply.len, &mut output).unwrap();
         assert_eq!(output, proof);
         let (mut another, _) = exchange();
         assert!(another.read_reply(member.public(), &frame, wall).is_err());

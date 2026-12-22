@@ -6,8 +6,7 @@ pub const COUNTER_BITS: u32 = 60;
 pub const COUNTER_MAX: u64 = (1 << COUNTER_BITS) - 1;
 
 pub fn sequence(tree: u8, counter: u64) -> Option<u64> {
-    (tree < 16 && (1..=COUNTER_MAX).contains(&counter))
-        .then_some((u64::from(tree) << COUNTER_BITS) | counter)
+    (tree < 16 && (1..=COUNTER_MAX).contains(&counter)).then_some((u64::from(tree) << COUNTER_BITS) | counter)
 }
 pub const HEADER_LEN: usize = 16;
 pub const SIGNATURE_LEN: usize = 64;
@@ -52,12 +51,7 @@ impl<'a> Frame<'a> {
         out[4..8].copy_from_slice(&self.content_epoch.to_be_bytes());
         out[8..HEADER_LEN].copy_from_slice(&self.sequence.to_be_bytes());
         let mut pos = HEADER_LEN;
-        for bytes in [
-            self.ciphertext,
-            self.content_tag,
-            self.signature,
-            self.hop_tag,
-        ] {
+        for bytes in [self.ciphertext, self.content_tag, self.signature, self.hop_tag] {
             out[pos..pos + bytes.len()].copy_from_slice(bytes);
             pos += bytes.len();
         }
@@ -65,9 +59,7 @@ impl<'a> Frame<'a> {
     }
 
     pub fn decode(bytes: &'a [u8], budget: usize) -> Result<Self, WireError> {
-        let (header, body) = bytes
-            .split_first_chunk::<HEADER_LEN>()
-            .ok_or(WireError::Short)?;
+        let (header, body) = bytes.split_first_chunk::<HEADER_LEN>().ok_or(WireError::Short)?;
         if header[0] != DATA_PREFIX {
             return Err(WireError::Type);
         }

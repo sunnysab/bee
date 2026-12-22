@@ -48,11 +48,7 @@ impl FirewallRule {
             && ipv4 == self.dst.addr().is_ipv4()
             && self.icmp_code == 0
             && match self.protocol {
-                6 | 17 => {
-                    self.icmp_type == 0
-                        && valid_ports(self.src_ports)
-                        && valid_ports(self.dst_ports)
-                }
+                6 | 17 => self.icmp_type == 0 && valid_ports(self.src_ports) && valid_ports(self.dst_ports),
                 // Echo 规则按发起方匹配；对应的回复由连接跟踪处理。
                 1 => ipv4 && no_ports && self.icmp_type == 8,
                 58 => !ipv4 && no_ports && self.icmp_type == 128,
@@ -67,9 +63,7 @@ impl FirewallRule {
             && self.dst.contains(flow.destination)
             && self.protocol == flow.protocol
             && match flow.ports() {
-                Some((src, dst)) => {
-                    port_matches(self.src_ports, src) && port_matches(self.dst_ports, dst)
-                }
+                Some((src, dst)) => port_matches(self.src_ports, src) && port_matches(self.dst_ports, dst),
                 None => flow.echo_request_type() == Some(self.icmp_type),
             }
     }
@@ -116,10 +110,7 @@ pub use related::allows_related;
 
 #[must_use]
 pub enum Verdict<'a> {
-    Allow {
-        reason: AllowReason,
-        change: Pending<'a>,
-    },
+    Allow { reason: AllowReason, change: Pending<'a> },
     Deny(DenyReason),
 }
 
@@ -231,9 +222,7 @@ fn evaluate_impl<'a>(
     } else {
         rule.valid_until.min(authorization.valid_until)
     };
-    let wall_deadline = entry.map_or(wall_deadline, |entry| {
-        wall_deadline.min(entry.wall_deadline)
-    });
+    let wall_deadline = entry.map_or(wall_deadline, |entry| wall_deadline.min(entry.wall_deadline));
     let cutoff = [
         auth_cutoff,
         rule_cutoff,
@@ -301,13 +290,7 @@ mod tests {
         tcp_with_payload(direction, flags, seq, ack, &[])
     }
 
-    fn tcp_with_payload(
-        direction: Direction,
-        flags: u8,
-        seq: u32,
-        ack: u32,
-        payload: &[u8],
-    ) -> Vec<u8> {
+    fn tcp_with_payload(direction: Direction, flags: u8, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
         let mut body = vec![0; 20];
         let (src, dst): (u16, u16) = if direction == FORWARD {
             (30000, 8443)
@@ -405,14 +388,8 @@ mod tests {
             packet(&mut table, &syn_ack, REVERSE, &rules, now),
             DenyReason::NoMatchingRule,
         );
-        allowed(
-            packet(&mut table, &syn, FORWARD, &rules, now),
-            AllowReason::NewFlow,
-        );
-        allowed(
-            packet(&mut table, &syn, FORWARD, &rules, now),
-            AllowReason::Initiator,
-        );
+        allowed(packet(&mut table, &syn, FORWARD, &rules, now), AllowReason::NewFlow);
+        allowed(packet(&mut table, &syn, FORWARD, &rules, now), AllowReason::Initiator);
         denied(
             packet(&mut table, &tcp(REVERSE, 2, 50, 0), REVERSE, &rules, now),
             DenyReason::UnexpectedPacket,
@@ -425,35 +402,17 @@ mod tests {
             packet(&mut table, &ack, FORWARD, &rules, now),
             DenyReason::UnexpectedPacket,
         );
-        allowed(
-            packet(&mut table, &syn_ack, REVERSE, &rules, now),
-            AllowReason::Reply,
-        );
-        allowed(
-            packet(&mut table, &syn_ack, REVERSE, &rules, now),
-            AllowReason::Reply,
-        );
-        allowed(
-            packet(&mut table, &ack, FORWARD, &rules, now),
-            AllowReason::Initiator,
-        );
-        allowed(
-            packet(&mut table, &syn_ack, REVERSE, &rules, now),
-            AllowReason::Reply,
-        );
+        allowed(packet(&mut table, &syn_ack, REVERSE, &rules, now), AllowReason::Reply);
+        allowed(packet(&mut table, &syn_ack, REVERSE, &rules, now), AllowReason::Reply);
+        allowed(packet(&mut table, &ack, FORWARD, &rules, now), AllowReason::Initiator);
+        allowed(packet(&mut table, &syn_ack, REVERSE, &rules, now), AllowReason::Reply);
         denied(
             packet(&mut table, &tcp(REVERSE, 4, 60, 0), REVERSE, &rules, now),
             DenyReason::UnexpectedPacket,
         );
         let fin = tcp(REVERSE, 0x11, 51, 0);
-        allowed(
-            packet(&mut table, &fin, REVERSE, &rules, now),
-            AllowReason::Reply,
-        );
-        allowed(
-            packet(&mut table, &fin, REVERSE, &rules, now),
-            AllowReason::Reply,
-        );
+        allowed(packet(&mut table, &fin, REVERSE, &rules, now), AllowReason::Reply);
+        allowed(packet(&mut table, &fin, REVERSE, &rules, now), AllowReason::Reply);
         allowed(
             packet(&mut table, &tcp(FORWARD, 0x11, 0, 52), FORWARD, &rules, now),
             AllowReason::Initiator,
@@ -482,13 +441,7 @@ mod tests {
             (FORWARD, 0x11, 11, 51, AllowReason::Initiator),
         ] {
             allowed(
-                packet(
-                    &mut table,
-                    &tcp(direction, flags, seq, ack),
-                    direction,
-                    &rules,
-                    start,
-                ),
+                packet(&mut table, &tcp(direction, flags, seq, ack), direction, &rules, start),
                 reason,
             );
         }
@@ -507,24 +460,12 @@ mod tests {
         let fin = tcp(REVERSE, 0x11, 53, 12);
         for seconds in [325, 354] {
             allowed(
-                packet(
-                    &mut table,
-                    &fin,
-                    REVERSE,
-                    &rules,
-                    start + Duration::from_secs(seconds),
-                ),
+                packet(&mut table, &fin, REVERSE, &rules, start + Duration::from_secs(seconds)),
                 AllowReason::Reply,
             );
         }
         denied(
-            packet(
-                &mut table,
-                &fin,
-                REVERSE,
-                &rules,
-                start + Duration::from_secs(355),
-            ),
+            packet(&mut table, &fin, REVERSE, &rules, start + Duration::from_secs(355)),
             DenyReason::NoMatchingRule,
         );
     }
@@ -537,39 +478,18 @@ mod tests {
         let syn = tcp(FORWARD, 2, 10, 0);
         let syn_ack = tcp(REVERSE, 0x12, 40, 11);
         let reset = tcp(REVERSE, 0x14, 0, 11);
+        allowed(packet(&mut table, &syn, FORWARD, &rules, now), AllowReason::NewFlow);
         allowed(
-            packet(&mut table, &syn, FORWARD, &rules, now),
-            AllowReason::NewFlow,
-        );
-        allowed(
-            packet(
-                &mut table,
-                &syn,
-                FORWARD,
-                &rules,
-                now + Duration::from_secs(29),
-            ),
+            packet(&mut table, &syn, FORWARD, &rules, now + Duration::from_secs(29)),
             AllowReason::Initiator,
         );
         denied(
-            packet(
-                &mut table,
-                &syn_ack,
-                REVERSE,
-                &rules,
-                now + Duration::from_secs(30),
-            ),
+            packet(&mut table, &syn_ack, REVERSE, &rules, now + Duration::from_secs(30)),
             DenyReason::NoMatchingRule,
         );
         let now = now + Duration::from_secs(30);
-        allowed(
-            packet(&mut table, &syn, FORWARD, &rules, now),
-            AllowReason::NewFlow,
-        );
-        allowed(
-            packet(&mut table, &reset, REVERSE, &rules, now),
-            AllowReason::Reply,
-        );
+        allowed(packet(&mut table, &syn, FORWARD, &rules, now), AllowReason::NewFlow);
+        allowed(packet(&mut table, &reset, REVERSE, &rules, now), AllowReason::Reply);
         denied(
             packet(&mut table, &syn_ack, REVERSE, &rules, now),
             DenyReason::NoMatchingRule,
@@ -583,10 +503,7 @@ mod tests {
         let rules = [rule(17)];
         let request = udp(FORWARD, 30000);
         let reply = udp(REVERSE, 30000);
-        allowed(
-            packet(&mut table, &request, FORWARD, &rules, now),
-            AllowReason::NewFlow,
-        );
+        allowed(packet(&mut table, &request, FORWARD, &rules, now), AllowReason::NewFlow);
         denied(
             packet(&mut table, &udp(FORWARD, 30001), FORWARD, &rules, now),
             DenyReason::Capacity,
@@ -603,13 +520,7 @@ mod tests {
         let mut deny = rule(17);
         deny.effect = Effect::Deny;
         denied(
-            packet(
-                &mut table,
-                &reply,
-                REVERSE,
-                &[rules[0].clone(), deny.clone()],
-                now,
-            ),
+            packet(&mut table, &reply, REVERSE, &[rules[0].clone(), deny.clone()], now),
             DenyReason::RuleDenied,
         );
         deny.priority += 1;
@@ -632,23 +543,11 @@ mod tests {
             DenyReason::NoMatchingRule,
         );
         allowed(
-            packet(
-                &mut table,
-                &reply,
-                REVERSE,
-                &rules,
-                now + Duration::from_secs(29),
-            ),
+            packet(&mut table, &reply, REVERSE, &rules, now + Duration::from_secs(29)),
             AllowReason::Reply,
         );
         denied(
-            packet(
-                &mut table,
-                &reply,
-                REVERSE,
-                &rules,
-                now + Duration::from_secs(30),
-            ),
+            packet(&mut table, &reply, REVERSE, &rules, now + Duration::from_secs(30)),
             DenyReason::NoMatchingRule,
         );
         allowed(
@@ -809,11 +708,7 @@ mod tests {
         rules[0].valid_until = AUTH.wall_now + 4;
         let rules = RuleSet::from_iter(rules);
         let mut table = Conntrack::new(4);
-        for request in [
-            echo(FORWARD, 20, 1),
-            echo(FORWARD, 20, 2),
-            udp(FORWARD, 30000),
-        ] {
+        for request in [echo(FORWARD, 20, 1), echo(FORWARD, 20, 2), udp(FORWARD, 30000)] {
             allowed(
                 evaluate(
                     &mut table,
@@ -947,10 +842,7 @@ mod tests {
             DenyReason::NoMatchingRule,
         );
         let reply = echo(REVERSE, 20, 54);
-        allowed(
-            packet(&mut table, &reply, REVERSE, &rules, now),
-            AllowReason::Reply,
-        );
+        allowed(packet(&mut table, &reply, REVERSE, &rules, now), AllowReason::Reply);
         denied(
             packet(&mut table, &reply, REVERSE, &rules, now),
             DenyReason::UnexpectedPacket,

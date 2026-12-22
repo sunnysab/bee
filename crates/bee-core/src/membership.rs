@@ -44,19 +44,13 @@ impl TicketClaims {
     /// Structural checks shared by sign, encode, decode and verify.
     fn validate(&self) -> Result<()> {
         if self.network == [0; 6] {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "network",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "network" }));
         }
         if self.subject == [0; 32] {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "subject",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "subject" }));
         }
         if self.revision == 0 {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "revision",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "revision" }));
         }
         if self.expires <= self.not_before {
             return Err(Error::Decode(crate::DecodeError::InvalidValue {
@@ -179,10 +173,8 @@ impl Ticket {
         if wall < self.claims.not_before || wall >= self.claims.expires {
             return Err(Error::Rpc(RpcFailure::TicketNotValidNow));
         }
-        let key = VerifyingKey::from_bytes(&self.issuer)
-            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
-        let signature = Signature::from_slice(&self.signature)
-            .map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
+        let key = VerifyingKey::from_bytes(&self.issuer).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+        let signature = Signature::from_slice(&self.signature).map_err(|_| Error::Rpc(RpcFailure::BadSignature))?;
         key.verify_strict(&self.input(), &signature)
             .map_err(|_| Error::Rpc(RpcFailure::BadSignature))
     }
@@ -262,9 +254,7 @@ pub struct Members {
 impl Members {
     pub fn new(network: NetworkId, authorities: Vec<[u8; 32]>) -> Result<Self> {
         if network == [0; 6] {
-            return Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "network",
-            }));
+            return Err(Error::Decode(crate::DecodeError::ZeroField { field: "network" }));
         }
         if authorities.is_empty() || authorities.len() > MAX_AUTHORITIES {
             return Err(Error::Decode(crate::DecodeError::InvalidValue {
@@ -316,13 +306,11 @@ impl Members {
                     if !identical {
                         return Err(Error::Rpc(RpcFailure::RevisionConflict));
                     }
-                    let activate = self.entries.get(&id).is_some_and(|entry| {
-                        entry.pending && !entry.reported && entry.within_lease(wall, now)
-                    });
-                    if activate
-                        && self.entries.values().filter(|e| e.live(wall, now)).count()
-                            >= MAX_MEMBERS
-                    {
+                    let activate = self
+                        .entries
+                        .get(&id)
+                        .is_some_and(|entry| entry.pending && !entry.reported && entry.within_lease(wall, now));
+                    if activate && self.entries.values().filter(|e| e.live(wall, now)).count() >= MAX_MEMBERS {
                         return Err(Error::Membership(crate::MembershipError::Full));
                     }
                     if activate {
@@ -335,16 +323,14 @@ impl Members {
                 Ordering::Greater => {
                     if !ticket.claims.revoked
                         && !self.entries[&id].live(wall, now)
-                        && self.entries.values().filter(|e| e.live(wall, now)).count()
-                            >= MAX_MEMBERS
+                        && self.entries.values().filter(|e| e.live(wall, now)).count() >= MAX_MEMBERS
                     {
                         return Err(Error::Membership(crate::MembershipError::Full));
                     }
                     // Only a strictly newer Authority-signed state may supersede revocation.
                     self.clock = now;
                     self.retired.remove(&id);
-                    self.entries
-                        .insert(id, Entry::new(ticket, deadline, false, wall, now));
+                    self.entries.insert(id, Entry::new(ticket, deadline, false, wall, now));
                     Ok(true)
                 }
             };
@@ -364,8 +350,7 @@ impl Members {
                 }
                 Ordering::Greater => {
                     if !ticket.claims.revoked
-                        && self.entries.values().filter(|e| e.live(wall, now)).count()
-                            >= MAX_MEMBERS
+                        && self.entries.values().filter(|e| e.live(wall, now)).count() >= MAX_MEMBERS
                     {
                         return Err(Error::Membership(crate::MembershipError::Full));
                     }
@@ -374,8 +359,7 @@ impl Members {
                     }
                     self.clock = now;
                     self.retired.remove(&id);
-                    self.entries
-                        .insert(id, Entry::new(ticket, deadline, false, wall, now));
+                    self.entries.insert(id, Entry::new(ticket, deadline, false, wall, now));
                     Ok(true)
                 }
             };
@@ -385,32 +369,18 @@ impl Members {
         if self.entries.len() >= MAX_MEMBER_SLOTS {
             return Err(Error::Membership(crate::MembershipError::Full));
         }
-        if !ticket.claims.revoked
-            && self
-                .entries
-                .values()
-                .filter(|entry| entry.live(wall, now))
-                .count()
-                >= MAX_MEMBERS
+        if !ticket.claims.revoked && self.entries.values().filter(|entry| entry.live(wall, now)).count() >= MAX_MEMBERS
         {
             return Err(Error::Membership(crate::MembershipError::Full));
         }
         self.clock = now;
-        self.entries
-            .insert(id, Entry::new(ticket, deadline, false, wall, now));
+        self.entries.insert(id, Entry::new(ticket, deadline, false, wall, now));
         Ok(true)
     }
 
     /// Restore trusted durable facts, never from network input. Pending rows require a later
     /// `apply` after subject proof; denied/observed-expired rows need a strictly newer grant.
-    pub fn restore_floor(
-        &mut self,
-        ticket: Ticket,
-        proven: bool,
-        denied: bool,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub fn restore_floor(&mut self, ticket: Ticket, proven: bool, denied: bool, wall: u64, now: u64) -> Result<()> {
         ticket.verify(self.network, &self.authorities, ticket.claims.not_before)?;
         let id = node_id(&ticket.claims.subject);
         // Clamp the monotonic clock before every count and the restored deadline anchor.
@@ -421,14 +391,9 @@ impl Members {
         if self.entries.len() >= MAX_MEMBER_SLOTS {
             return Err(Error::Membership(crate::MembershipError::Full));
         }
-        let blocked = denied
-            || ticket.claims.revoked
-            || wall < ticket.claims.not_before
-            || wall >= ticket.claims.expires;
-        if proven
-            && !blocked
-            && self.entries.values().filter(|e| e.live(wall, now)).count() >= MAX_MEMBERS
-        {
+        let blocked =
+            denied || ticket.claims.revoked || wall < ticket.claims.not_before || wall >= ticket.claims.expires;
+        if proven && !blocked && self.entries.values().filter(|e| e.live(wall, now)).count() >= MAX_MEMBERS {
             return Err(Error::Membership(crate::MembershipError::Full));
         }
         self.clock = now;
@@ -455,10 +420,7 @@ impl Members {
     /// `now` is local monotonic milliseconds.
     pub fn get(&self, id: &NodeId, wall: u64, now: u64) -> Result<&TicketClaims> {
         let now = now.max(self.clock);
-        let entry = self
-            .entries
-            .get(id)
-            .ok_or(Error::Rpc(RpcFailure::NotAuthorized))?;
+        let entry = self.entries.get(id).ok_or(Error::Rpc(RpcFailure::NotAuthorized))?;
         if !entry.live(wall, now) {
             return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
@@ -517,10 +479,7 @@ impl Members {
             }
             entry.reported = true;
             if entry.observed.is_none() {
-                entry.observed = Some((
-                    entry.ticket.claims.expires.min(wall),
-                    entry.deadline.min(now),
-                ));
+                entry.observed = Some((entry.ticket.claims.expires.min(wall), entry.deadline.min(now)));
             }
             lost.push(*id);
         }
@@ -532,23 +491,16 @@ impl Members {
     /// history already represents this ticket's stale revision, equal-revision conflict,
     /// denial/revocation and member history; returning false leaves the full ticket retained.
     /// The compact local proof keeps direct `apply` and Guest lookups fail-closed after GC.
-    pub fn reap_retired(
-        &mut self,
-        wall: u64,
-        now: u64,
-        mut committed: impl FnMut(&Ticket) -> bool,
-    ) -> Vec<NodeId> {
+    pub fn reap_retired(&mut self, wall: u64, now: u64, mut committed: impl FnMut(&Ticket) -> bool) -> Vec<NodeId> {
         let now = now.max(self.clock);
         self.clock = now;
         let mut reaped = Vec::new();
-        let mut spare = MAX_MEMBER_SLOTS
-            .saturating_sub(self.retired.len())
-            .saturating_add(
-                self.retired
-                    .values()
-                    .filter(|retired| retired.expires != u64::MAX)
-                    .count(),
-            );
+        let mut spare = MAX_MEMBER_SLOTS.saturating_sub(self.retired.len()).saturating_add(
+            self.retired
+                .values()
+                .filter(|retired| retired.expires != u64::MAX)
+                .count(),
+        );
         for (id, entry) in &self.entries {
             // Pending/restored floors are never collected while still inside their lease.
             if entry.within_lease(wall, now) {
@@ -653,12 +605,8 @@ mod tests {
         t.data = false;
         m.apply(Ticket::sign(t, &root).unwrap(), 1000, 0).unwrap();
         for index in 0..MAX_MEMBERS {
-            m.apply(
-                Ticket::sign(claims(subject(index, 1), 1), &root).unwrap(),
-                1000,
-                0,
-            )
-            .unwrap();
+            m.apply(Ticket::sign(claims(subject(index, 1), 1), &root).unwrap(), 1000, 0)
+                .unwrap();
         }
         assert!(matches!(
             m.apply(Ticket::sign(claims(retained, 2), &root).unwrap(), 1000, 0),
@@ -679,9 +627,7 @@ mod tests {
         assert!(m.get(&id, 1000, 59_999).is_ok());
         assert!(m.get(&id, 1000, 60_000).is_err());
         let mut denied = table();
-        denied
-            .restore_floor(t.clone(), true, true, 1000, 0)
-            .unwrap();
+        denied.restore_floor(t.clone(), true, true, 1000, 0).unwrap();
         assert!(!denied.apply(t, 1000, 1).unwrap());
         assert!(denied.get(&id, 1000, 1).is_err());
     }
@@ -721,15 +667,10 @@ mod tests {
     #[test]
     fn ticket_rejects_every_tampered_region_length_and_flag_set() {
         let root = authority(1);
-        let good = Ticket::sign(claims([9; 32], 7), &root)
-            .unwrap()
-            .encode()
-            .unwrap();
+        let good = Ticket::sign(claims([9; 32], 7), &root).unwrap().encode().unwrap();
         let authorities = [root.public()];
         // Every signed prefix byte, the magic, and both signature ends are covered.
-        let offsets = [
-            0, 4, 9, 10, 34, 42, 64, 74, 81, 82, 89, 90, 97, 98, 99, 124, 162,
-        ];
+        let offsets = [0, 4, 9, 10, 34, 42, 64, 74, 81, 82, 89, 90, 97, 98, 99, 124, 162];
         for offset in offsets {
             let mut bad = good.clone();
             bad[offset] ^= 1;
@@ -772,9 +713,7 @@ mod tests {
         zero_subject[42..74].fill(0);
         assert!(matches!(
             Ticket::decode(&zero_subject),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "subject"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "subject" }))
         ));
         assert!(matches!(
             Ticket::decode(&good[..TICKET_LEN - 1]),
@@ -805,9 +744,7 @@ mod tests {
         assert!(members.get(&id, later, monotonic).is_ok());
 
         let mut restored = table();
-        restored
-            .restore_floor(decoded, true, false, later, monotonic)
-            .unwrap();
+        restored.restore_floor(decoded, true, false, later, monotonic).unwrap();
         assert!(restored.get(&id, later, monotonic).is_ok());
         assert_eq!(restored.channel_deadline(&id), Some(u64::MAX));
 
@@ -824,9 +761,7 @@ mod tests {
             Err(Error::Rpc(RpcFailure::StaleRevision))
         ));
         let mut after_restart = table();
-        after_restart
-            .restore_floor(revoked, true, true, later, 0)
-            .unwrap();
+        after_restart.restore_floor(revoked, true, true, later, 0).unwrap();
         assert!(after_restart.get(&id, later, 0).is_err());
         assert!(after_restart.apply(ticket, later, 0).is_err());
     }
@@ -863,9 +798,7 @@ mod tests {
         let zero_revision = claims([9; 32], 0);
         assert!(matches!(
             Ticket::sign(zero_revision, &root),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "revision"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "revision" }))
         ));
         let mut empty_window = claims([9; 32], 1);
         empty_window.expires = empty_window.not_before;
@@ -897,17 +830,13 @@ mod tests {
         // A zero subject cannot be claimed, encoded, or decoded.
         assert!(matches!(
             Ticket::sign(claims([0; 32], 1), &root),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "subject"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "subject" }))
         ));
         let mut zero_network = claims([9; 32], 1);
         zero_network.network = [0; 6];
         assert!(matches!(
             Ticket::sign(zero_network, &root),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "network"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "network" }))
         ));
     }
 
@@ -944,9 +873,7 @@ mod tests {
         ));
         assert!(matches!(
             Members::new([0; 6], vec![authority(1).public()]),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "network"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "network" }))
         ));
     }
 
@@ -1075,11 +1002,7 @@ mod tests {
         let mut window = claims([9; 32], 1);
         window.expires = window.not_before + 20;
         let id = node_id(&[9; 32]);
-        assert!(
-            members
-                .apply(Ticket::sign(window, &root).unwrap(), 1000, 0)
-                .unwrap()
-        );
+        assert!(members.apply(Ticket::sign(window, &root).unwrap(), 1000, 0).unwrap());
         // 20 s of remaining wall clock is 20_000 ms of monotonic deadline.
         assert!(members.get(&id, 1000, 19_999).is_ok());
         assert!(matches!(
@@ -1201,11 +1124,7 @@ mod tests {
         assert!(members.reap_retired(wall, now, |_| true).is_empty());
         assert!(
             members
-                .reap_retired(
-                    u64::MAX - TICKET_TTL_MAX,
-                    now + TICKET_TTL_MAX * 1000,
-                    |_| true,
-                )
+                .reap_retired(u64::MAX - TICKET_TTL_MAX, now + TICKET_TTL_MAX * 1000, |_| true,)
                 .is_empty()
         );
         assert!(members.has_history(&permanent_id));
@@ -1223,9 +1142,7 @@ mod tests {
         // The raw now is behind the table clock; the clamped clock has already expired
         // every old member, so the restored proven floor fits.
         let fresh = Ticket::sign(claims(subject(MAX_MEMBERS, 3), 1), &root).unwrap();
-        members
-            .restore_floor(fresh.clone(), true, false, 1000, 0)
-            .unwrap();
+        members.restore_floor(fresh.clone(), true, false, 1000, 0).unwrap();
         let id = node_id(&subject(MAX_MEMBERS, 3));
         assert!(members.get(&id, 1000, 60_000).is_ok());
         assert!(matches!(
@@ -1240,9 +1157,7 @@ mod tests {
         let ticket = Ticket::sign(claims([9; 32], 3), &root).unwrap();
         let id = node_id(&[9; 32]);
         let mut expired = table();
-        expired
-            .restore_floor(ticket.clone(), false, false, 1000, 0)
-            .unwrap();
+        expired.restore_floor(ticket.clone(), false, false, 1000, 0).unwrap();
         // Wall time is still valid, but the monotonic lease is over.
         assert!(!expired.apply(ticket.clone(), 1000, 60_000).unwrap());
         assert!(expired.get(&id, 1000, 60_000).is_err());
@@ -1261,8 +1176,7 @@ mod tests {
         assert!(expired.has_history(&id));
 
         let mut live = table();
-        live.restore_floor(ticket.clone(), false, false, 1000, 0)
-            .unwrap();
+        live.restore_floor(ticket.clone(), false, false, 1000, 0).unwrap();
         assert!(live.apply(ticket, 1000, 59_999).unwrap());
         assert!(live.get(&id, 1000, 59_999).is_ok());
     }

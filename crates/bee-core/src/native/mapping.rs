@@ -56,10 +56,7 @@ impl GatewayMapping {
         self.gateway == parent.gateway
             && self.mesh == parent.mesh
             && self.protocols.iter().all(|p| parent.protocols.contains(p))
-            && self
-                .upnp_http_ports
-                .iter()
-                .all(|p| parent.upnp_http_ports.contains(p))
+            && self.upnp_http_ports.iter().all(|p| parent.upnp_http_ports.contains(p))
     }
 }
 
@@ -81,9 +78,10 @@ fn mesh_owned(spec: &Spec, mesh: SocketAddrV4) -> bool {
         && spec.allowed_endpoints.iter().any(|endpoint| {
             endpoint.protocol == Protocol::Udp
                 && endpoint.address == address
-                && spec.hosts.iter().any(|host| {
-                    host.host == endpoint.host && node_id(&host.public_key) == spec.local_node_id
-                })
+                && spec
+                    .hosts
+                    .iter()
+                    .any(|host| host.host == endpoint.host && node_id(&host.public_key) == spec.local_node_id)
         })
         && spec
             .listeners
@@ -150,19 +148,15 @@ impl NativePermit {
             .as_ref()
             .ok_or(Error::Rpc(crate::RpcFailure::PortMappingPolicyDenied))?;
         let allowed = match (mapping_protocol, transport, target) {
-            (
-                MappingProtocol::Pcp | MappingProtocol::NatPmp,
-                Protocol::Udp,
-                SocketAddr::V4(address),
-            ) => *address.ip() == mapping.gateway && address.port() == 5351,
+            (MappingProtocol::Pcp | MappingProtocol::NatPmp, Protocol::Udp, SocketAddr::V4(address)) => {
+                *address.ip() == mapping.gateway && address.port() == 5351
+            }
             (MappingProtocol::Upnp, Protocol::Udp, SocketAddr::V4(address)) => {
-                (*address.ip() == mapping.gateway
-                    || *address.ip() == Ipv4Addr::new(239, 255, 255, 250))
+                (*address.ip() == mapping.gateway || *address.ip() == Ipv4Addr::new(239, 255, 255, 250))
                     && address.port() == 1900
             }
             (MappingProtocol::Upnp, Protocol::Tcp, SocketAddr::V4(address)) => {
-                *address.ip() == mapping.gateway
-                    && mapping.upnp_http_ports.contains(&address.port())
+                *address.ip() == mapping.gateway && mapping.upnp_http_ports.contains(&address.port())
             }
             _ => false,
         };
@@ -184,10 +178,7 @@ mod tests {
     const WORK_GROUP: Group = Group::from_static("work");
 
     fn spec() -> Spec {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let mesh: SocketAddr = "100.64.1.2:4000".parse().unwrap();
         Spec {
             network_id: [1; 6],
@@ -240,11 +231,7 @@ mod tests {
             gateway_mapping: Some(GatewayMapping {
                 gateway: "100.64.1.1".parse().unwrap(),
                 mesh: "100.64.1.2:4000".parse().unwrap(),
-                protocols: vec![
-                    MappingProtocol::Pcp,
-                    MappingProtocol::NatPmp,
-                    MappingProtocol::Upnp,
-                ],
+                protocols: vec![MappingProtocol::Pcp, MappingProtocol::NatPmp, MappingProtocol::Upnp],
                 upnp_http_ports: vec![49000, 49001],
             }),
         }
@@ -270,13 +257,7 @@ mod tests {
             |s| s.gateway_mapping.as_mut().unwrap().gateway = "127.0.0.1".parse().unwrap(),
             |s| s.gateway_mapping.as_mut().unwrap().gateway = "224.0.0.1".parse().unwrap(),
             |s| s.gateway_mapping.as_mut().unwrap().protocols.clear(),
-            |s| {
-                s.gateway_mapping
-                    .as_mut()
-                    .unwrap()
-                    .protocols
-                    .push(MappingProtocol::Pcp)
-            },
+            |s| s.gateway_mapping.as_mut().unwrap().protocols.push(MappingProtocol::Pcp),
             |s| s.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![],
             |s| s.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![0],
             |s| s.gateway_mapping.as_mut().unwrap().upnp_http_ports = vec![1, 1],
@@ -311,12 +292,7 @@ mod tests {
             .unwrap()
             .protocols
             .retain(|p| *p != MappingProtocol::NatPmp);
-        child
-            .gateway_mapping
-            .as_mut()
-            .unwrap()
-            .upnp_http_ports
-            .pop();
+        child.gateway_mapping.as_mut().unwrap().upnp_http_ports.pop();
         assert!(mint(&child, &parent).is_ok());
         child.gateway_mapping = None;
         assert!(mint(&child, &parent).is_ok());
@@ -335,11 +311,7 @@ mod tests {
             assert!(mint(&bad, &parent).is_err());
         }
         let mut bad = parent.clone();
-        bad.gateway_mapping
-            .as_mut()
-            .unwrap()
-            .upnp_http_ports
-            .push(49002);
+        bad.gateway_mapping.as_mut().unwrap().upnp_http_ports.push(49002);
         assert!(mint(&bad, &parent).is_err());
         let mut bad_parent = parent.clone();
         bad_parent
@@ -368,10 +340,7 @@ mod tests {
         let p = mint(&s, &s).unwrap();
         let mapping = s.gateway_mapping.as_ref().unwrap();
         assert_eq!(p.mapping_for_mesh(mapping.mesh).unwrap(), mapping);
-        assert!(
-            p.mapping_for_mesh("100.64.1.2:4001".parse().unwrap())
-                .is_err()
-        );
+        assert!(p.mapping_for_mesh("100.64.1.2:4001".parse().unwrap()).is_err());
         let check = |m, t, a: &str| p.check_mapping_target(m, t, a.parse().unwrap()).is_ok();
         for m in [MappingProtocol::Pcp, MappingProtocol::NatPmp] {
             assert!(check(m, Protocol::Udp, "100.64.1.1:5351"));
@@ -381,20 +350,13 @@ mod tests {
         }
         for address in ["100.64.1.1:1900", "239.255.255.250:1900"] {
             assert!(check(MappingProtocol::Upnp, Protocol::Udp, address));
-            assert!(
-                p.check_endpoint(Protocol::Udp, address.parse().unwrap())
-                    .is_err()
-            );
+            assert!(p.check_endpoint(Protocol::Udp, address.parse().unwrap()).is_err());
             assert!(
                 p.check_peer(Protocol::Udp, node_id(&[2; 32]), address.parse().unwrap())
                     .is_err()
             );
         }
-        assert!(check(
-            MappingProtocol::Upnp,
-            Protocol::Tcp,
-            "100.64.1.1:49000"
-        ));
+        assert!(check(MappingProtocol::Upnp, Protocol::Tcp, "100.64.1.1:49000"));
         for address in [
             "100.64.1.1:47818",
             "100.64.1.1:49002",
@@ -403,10 +365,7 @@ mod tests {
         ] {
             assert!(!check(MappingProtocol::Upnp, Protocol::Tcp, address));
         }
-        assert!(
-            p.check_bind(Protocol::Udp, "100.64.1.2:0".parse().unwrap())
-                .is_err()
-        );
+        assert!(p.check_bind(Protocol::Udp, "100.64.1.2:0".parse().unwrap()).is_err());
         assert!(
             p.check_outbound_source(Protocol::Udp, "100.64.1.2:49000".parse().unwrap())
                 .is_err()
@@ -415,11 +374,7 @@ mod tests {
         p.charge_at(10, false, tick).unwrap();
         p.charge_at(2, true, tick).unwrap();
         assert!(p.mapping_for_mesh(mapping.mesh).is_ok());
-        assert!(check(
-            MappingProtocol::Pcp,
-            Protocol::Udp,
-            "100.64.1.1:5351"
-        ));
+        assert!(check(MappingProtocol::Pcp, Protocol::Udp, "100.64.1.1:5351"));
         {
             let state = p.inner.state.lock().unwrap();
             let elapsed = state.last_tick.duration_since(tick).as_nanos();
@@ -428,11 +383,7 @@ mod tests {
         }
         p.close();
         assert!(p.mapping_for_mesh(mapping.mesh).is_err());
-        assert!(!check(
-            MappingProtocol::Pcp,
-            Protocol::Udp,
-            "100.64.1.1:5351"
-        ));
+        assert!(!check(MappingProtocol::Pcp, Protocol::Udp, "100.64.1.1:5351"));
         let mut without = s.clone();
         without
             .gateway_mapping
@@ -442,12 +393,8 @@ mod tests {
             .retain(|p| *p != MappingProtocol::Pcp);
         let p = mint(&without, &s).unwrap();
         assert!(
-            p.check_mapping_target(
-                MappingProtocol::Pcp,
-                Protocol::Udp,
-                "100.64.1.1:5351".parse().unwrap()
-            )
-            .is_err()
+            p.check_mapping_target(MappingProtocol::Pcp, Protocol::Udp, "100.64.1.1:5351".parse().unwrap())
+                .is_err()
         );
     }
 
@@ -462,12 +409,8 @@ mod tests {
         let p = NativePermit::authorize_at(s.clone(), &s, wall, tick).unwrap();
         assert!(p.mapping_for_mesh(s.gateway_mapping.unwrap().mesh).is_err());
         assert!(
-            p.check_mapping_target(
-                MappingProtocol::Pcp,
-                Protocol::Udp,
-                "100.64.1.1:5351".parse().unwrap()
-            )
-            .is_err()
+            p.check_mapping_target(MappingProtocol::Pcp, Protocol::Udp, "100.64.1.1:5351".parse().unwrap())
+                .is_err()
         );
     }
 
@@ -503,41 +446,23 @@ mod tests {
             host_userns: 13,
             host_netns: 14,
         };
-        let mint = |child: &Spec, parent: &Spec| {
-            NativePermit::authorize_isolated_fixture(child.clone(), parent, facts)
-        };
+        let mint = |child: &Spec, parent: &Spec| NativePermit::authorize_isolated_fixture(child.clone(), parent, facts);
         assert!(matches!(
             super::fixture::isolated_for(&s, false),
             Topology::IsolatedMapping { discovery: false }
         ));
         // The same bindings are legal under the normal topology as well; only the isolated
         // constructor selects the fixture mapping targets and reserved ports.
-        assert!(
-            NativePermit::authorize(s.clone(), &s)
-                .unwrap()
-                .fixture()
-                .is_none()
-        );
+        assert!(NativePermit::authorize(s.clone(), &s).unwrap().fixture().is_none());
         let p = mint(&s, &s).unwrap();
         assert!(
-            p.check_mapping_target(
-                MappingProtocol::Pcp,
-                Protocol::Udp,
-                "11.0.0.3:5351".parse().unwrap()
-            )
-            .is_ok()
+            p.check_mapping_target(MappingProtocol::Pcp, Protocol::Udp, "11.0.0.3:5351".parse().unwrap())
+                .is_ok()
         );
+        assert!(p.check_public_dht_endpoint("11.0.0.3:6883".parse().unwrap()).is_err());
         assert!(
-            p.check_public_dht_endpoint("11.0.0.3:6883".parse().unwrap())
+            p.check_discovery_peer(Protocol::Udp, node_id(&[6; 32]), "11.0.0.3:47819".parse().unwrap())
                 .is_err()
-        );
-        assert!(
-            p.check_discovery_peer(
-                Protocol::Udp,
-                node_id(&[6; 32]),
-                "11.0.0.3:47819".parse().unwrap()
-            )
-            .is_err()
         );
         let mut both = s.clone();
         both.public_dht = true;
@@ -547,29 +472,15 @@ mod tests {
             Topology::IsolatedMapping { discovery: true }
         ));
         let p = mint(&both, &both).unwrap();
+        assert!(p.check_public_dht_endpoint("11.0.0.3:6883".parse().unwrap()).is_ok());
+        assert!(p.check_public_dht_endpoint("11.0.0.3:5351".parse().unwrap()).is_err());
         assert!(
-            p.check_public_dht_endpoint("11.0.0.3:6883".parse().unwrap())
+            p.check_discovery_peer(Protocol::Udp, node_id(&[6; 32]), "11.0.0.3:47819".parse().unwrap())
                 .is_ok()
         );
         assert!(
-            p.check_public_dht_endpoint("11.0.0.3:5351".parse().unwrap())
+            p.check_discovery_peer(Protocol::Udp, node_id(&[6; 32]), "11.0.0.3:5351".parse().unwrap())
                 .is_err()
-        );
-        assert!(
-            p.check_discovery_peer(
-                Protocol::Udp,
-                node_id(&[6; 32]),
-                "11.0.0.3:47819".parse().unwrap()
-            )
-            .is_ok()
-        );
-        assert!(
-            p.check_discovery_peer(
-                Protocol::Udp,
-                node_id(&[6; 32]),
-                "11.0.0.3:5351".parse().unwrap()
-            )
-            .is_err()
         );
         let mut no_mapping = both.clone();
         no_mapping.gateway_mapping = None;

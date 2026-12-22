@@ -88,18 +88,20 @@ impl Definition {
     /// Exact structure only: length/count, non-zero ports, strict tuple order.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < DEFINITION_PREFIX {
-            return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::length("definition body", DEFINITION_PREFIX, bytes.len()),
-            )));
+            return Err(Error::Service(crate::ServiceError::Decode(crate::DecodeError::length(
+                "definition body",
+                DEFINITION_PREFIX,
+                bytes.len(),
+            ))));
         }
         let count = usize::from(bytes[34]);
-        if !(1..=MAX_DELEGATES).contains(&count)
-            || bytes.len() != DEFINITION_PREFIX + DELEGATE_LEN * count
-        {
+        if !(1..=MAX_DELEGATES).contains(&count) || bytes.len() != DEFINITION_PREFIX + DELEGATE_LEN * count {
             let expected = DEFINITION_PREFIX + DELEGATE_LEN * count;
-            return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::length("definition body", expected, bytes.len()),
-            )));
+            return Err(Error::Service(crate::ServiceError::Decode(crate::DecodeError::length(
+                "definition body",
+                expected,
+                bytes.len(),
+            ))));
         }
         let definition = Self {
             service: array(bytes, 0),
@@ -122,17 +124,13 @@ impl Definition {
     fn validate(&self) -> Result<()> {
         if self.service == [0; 16] {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "service id",
-                },
+                crate::DecodeError::ZeroField { field: "service id" },
             )));
         }
         for delegate in &self.delegates {
             if delegate.node == [0; 32] {
                 return Err(Error::Service(crate::ServiceError::Decode(
-                    crate::DecodeError::ZeroField {
-                        field: "delegate node",
-                    },
+                    crate::DecodeError::ZeroField { field: "delegate node" },
                 )));
             }
         }
@@ -146,16 +144,12 @@ impl Definition {
         }
         if self.virtual_port == 0 {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "virtual port",
-                },
+                crate::DecodeError::ZeroField { field: "virtual port" },
             )));
         }
         if self.delegates.iter().any(|delegate| delegate.port == 0) {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "delegate port",
-                },
+                crate::DecodeError::ZeroField { field: "delegate port" },
             )));
         }
         if self.delegates.windows(2).any(|pair| pair[0] >= pair[1]) {
@@ -195,9 +189,11 @@ impl Instance {
     /// Exact 100-byte structure only. No signature, definition, delegate or member check.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != INSTANCE_LEN {
-            return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::length("instance body", INSTANCE_LEN, bytes.len()),
-            )));
+            return Err(Error::Service(crate::ServiceError::Decode(crate::DecodeError::length(
+                "instance body",
+                INSTANCE_LEN,
+                bytes.len(),
+            ))));
         }
         let instance = Self {
             service: array(bytes, 0),
@@ -214,37 +210,27 @@ impl Instance {
     fn validate(&self) -> Result<()> {
         if self.service == [0; 16] {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "service id",
-                },
+                crate::DecodeError::ZeroField { field: "service id" },
             )));
         }
         if self.id == [0; 16] {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "instance id",
-                },
+                crate::DecodeError::ZeroField { field: "instance id" },
             )));
         }
         if self.definition == [0; 32] {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "definition id",
-                },
+                crate::DecodeError::ZeroField { field: "definition id" },
             )));
         }
         if self.target == [0; 32] {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "target node",
-                },
+                crate::DecodeError::ZeroField { field: "target node" },
             )));
         }
         if self.target_port == 0 {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "target port",
-                },
+                crate::DecodeError::ZeroField { field: "target port" },
             )));
         }
         // v1 has no weighted balancing; claiming another weight is rejected, not ignored.
@@ -282,13 +268,7 @@ fn deadline(record: &Record, wall: u64, now: u64) -> u64 {
     if wall >= record.claims.expires {
         now
     } else {
-        now.saturating_add(
-            record
-                .claims
-                .expires
-                .saturating_sub(wall)
-                .saturating_mul(1000),
-        )
+        now.saturating_add(record.claims.expires.saturating_sub(wall).saturating_mul(1000))
     }
 }
 
@@ -366,12 +346,7 @@ impl<B: Clone> Slot<B> {
     }
 
     fn tick(&mut self, wall: u64, now: u64) {
-        if now >= self.deadline
-            || self
-                .facts
-                .iter()
-                .any(|fact| wall >= fact.record.claims.expires)
-        {
+        if now >= self.deadline || self.facts.iter().any(|fact| wall >= fact.record.claims.expires) {
             self.expired = true;
         }
     }
@@ -469,9 +444,7 @@ impl Registry {
     pub fn new(network: NetworkId) -> Result<Self> {
         if network == [0; 6] {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "network id",
-                },
+                crate::DecodeError::ZeroField { field: "network id" },
             )));
         }
         Ok(Self {
@@ -510,27 +483,19 @@ impl Registry {
     /// an unacknowledged definition alone cannot restrict another member's ports.
     pub fn endpoint_restrictions(&self, target: NodeId, port: u16) -> Vec<[u8; 16]> {
         let mut services: BTreeSet<_> = self.endpoint_services(target, port).into_iter().collect();
-        services.extend(
-            self.instances
-                .values()
-                .flat_map(|slot| &slot.facts)
-                .filter_map(|fact| {
-                    let instance = &fact.body;
-                    if instance.target != target {
-                        return None;
-                    }
-                    let delegated = self.definitions.get(&instance.service).is_some_and(|slot| {
-                        slot.facts.iter().any(|definition| {
-                            definition.id == instance.definition
-                                && definition
-                                    .body
-                                    .delegates
-                                    .contains(&Delegate { node: target, port })
-                        })
-                    });
-                    (instance.target_port == port || delegated).then_some(instance.service)
-                }),
-        );
+        services.extend(self.instances.values().flat_map(|slot| &slot.facts).filter_map(|fact| {
+            let instance = &fact.body;
+            if instance.target != target {
+                return None;
+            }
+            let delegated = self.definitions.get(&instance.service).is_some_and(|slot| {
+                slot.facts.iter().any(|definition| {
+                    definition.id == instance.definition
+                        && definition.body.delegates.contains(&Delegate { node: target, port })
+                })
+            });
+            (instance.target_port == port || delegated).then_some(instance.service)
+        }));
         services.into_iter().collect()
     }
 
@@ -594,14 +559,12 @@ impl Registry {
         require_data: bool,
     ) -> bool {
         record.check_time(wall).is_ok()
-            && members
-                .get(&node_id(&record.origin), wall, now)
-                .is_ok_and(|claim| {
-                    claim.network == network
-                        && claim.subject == record.origin
-                        && claim.revision == record.claims.issuer_revision
-                        && (!require_data || claim.data)
-                })
+            && members.get(&node_id(&record.origin), wall, now).is_ok_and(|claim| {
+                claim.network == network
+                    && claim.subject == record.origin
+                    && claim.revision == record.claims.issuer_revision
+                    && (!require_data || claim.data)
+            })
     }
 
     fn proof_current(
@@ -628,13 +591,9 @@ impl Registry {
         }
         let ticket = members
             .ticket(&node_id(&record.origin))
-            .ok_or(Error::Service(
-                crate::ServiceError::RegistryMemberProofRequired,
-            ))?
+            .ok_or(Error::Service(crate::ServiceError::RegistryMemberProofRequired))?
             .clone();
-        if record.claims.issued < ticket.claims.not_before
-            || record.claims.issued >= ticket.claims.expires
-        {
+        if record.claims.issued < ticket.claims.not_before || record.claims.issued >= ticket.claims.expires {
             return Err(Error::Service(crate::ServiceError::IssuedOutsideMembership));
         }
         Ok(ticket)
@@ -648,13 +607,7 @@ impl Registry {
     /// tombstone table returns `CapacityDenied` for that object only. An update that
     /// would strand too many anchored revocations returns `REVOCATION_ANCHOR_CAPACITY`.
     /// None of them closes the Registry.
-    pub fn accept(
-        &mut self,
-        record: Record,
-        members: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<Apply> {
+    pub fn accept(&mut self, record: Record, members: &Members, wall: u64, now: u64) -> Result<Apply> {
         if self.unavailable {
             return Err(Error::Rpc(RpcFailure::RegistryUnavailable));
         }
@@ -669,19 +622,11 @@ impl Registry {
         }
     }
 
-    fn accept_definition(
-        &mut self,
-        record: Record,
-        members: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<Apply> {
+    fn accept_definition(&mut self, record: Record, members: &Members, wall: u64, now: u64) -> Result<Apply> {
         let body = Definition::decode_body(&record.body)?;
         if service_id(self.network, &record.origin, &body.namespace) != body.service {
             return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::ZeroField {
-                    field: "service id",
-                },
+                crate::DecodeError::ZeroField { field: "service id" },
             )));
         }
         let ticket = Self::proof_current(self.network, &record, members, wall, now, false)?;
@@ -702,32 +647,23 @@ impl Registry {
         )
     }
 
-    fn accept_instance(
-        &mut self,
-        record: Record,
-        members: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<Apply> {
+    fn accept_instance(&mut self, record: Record, members: &Members, wall: u64, now: u64) -> Result<Apply> {
         let body = Instance::decode_body(&record.body)?;
         if body.target != node_id(&record.origin) {
             return Err(Error::Service(crate::ServiceError::InstanceTargetMismatch));
         }
         let ticket = Self::proof_current(self.network, &record, members, wall, now, true)?;
         let (definition_id, delegated) = {
-            let slot = self.definitions.get(&body.service).ok_or(Error::Service(
-                crate::ServiceError::InstanceDefinitionUnknown,
-            ))?;
+            let slot = self
+                .definitions
+                .get(&body.service)
+                .ok_or(Error::Service(crate::ServiceError::InstanceDefinitionUnknown))?;
             if slot.conflict() || slot.expired || now >= slot.deadline {
-                return Err(Error::Service(
-                    crate::ServiceError::InstanceDefinitionInvalid,
-                ));
+                return Err(Error::Service(crate::ServiceError::InstanceDefinitionInvalid));
             }
             let definition = &slot.facts[0];
             if !Self::current(&definition.record, members, self.network, wall, now, false) {
-                return Err(Error::Service(
-                    crate::ServiceError::InstanceDefinitionInvalid,
-                ));
+                return Err(Error::Service(crate::ServiceError::InstanceDefinitionInvalid));
             }
             if definition.id != body.definition {
                 return Err(Error::Rpc(RpcFailure::InstanceDefinitionStale));
@@ -760,13 +696,7 @@ impl Registry {
         )
     }
 
-    fn accept_revocation(
-        &mut self,
-        record: Record,
-        members: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<Apply> {
+    fn accept_revocation(&mut self, record: Record, members: &Members, wall: u64, now: u64) -> Result<Apply> {
         let revocation = super::grant::Revocation::decode_body(&record.body)?;
         // Kinds 1..=3 belong to the Guest/Exposure registry; kind 4 is reserved.
         if !matches!(revocation.target_kind, 5 | 6) {
@@ -805,11 +735,7 @@ impl Registry {
 
     /// `None` means this target has no frontier proof. A historical endpoint witness
     /// does not anchor a revocation because the witness is pruned at expiry.
-    fn revocation_authorized(
-        &self,
-        (kind, target): TombstoneKey,
-        origin: &[u8; 32],
-    ) -> Option<bool> {
+    fn revocation_authorized(&self, (kind, target): TombstoneKey, origin: &[u8; 32]) -> Option<bool> {
         match kind {
             5 => {
                 let fact = self
@@ -818,10 +744,7 @@ impl Registry {
                     .flat_map(|slot| &slot.facts)
                     .find(|fact| fact.id == target)?;
                 let owner = self.definitions.get(&fact.body.service);
-                Some(
-                    origin == &fact.record.origin
-                        || owner.is_some_and(|slot| origin == &slot.facts[0].record.origin),
-                )
+                Some(origin == &fact.record.origin || owner.is_some_and(|slot| origin == &slot.facts[0].record.origin))
             }
             6 => self
                 .definitions
@@ -833,12 +756,7 @@ impl Registry {
         }
     }
 
-    fn displaced_anchors<B: Clone>(
-        &self,
-        kind: u8,
-        slot: &Slot<B>,
-        fact: &Stored<B>,
-    ) -> Result<Vec<TombstoneKey>> {
+    fn displaced_anchors<B: Clone>(&self, kind: u8, slot: &Slot<B>, fact: &Stored<B>) -> Result<Vec<TombstoneKey>> {
         let displaced: Vec<_> = slot
             .displaced_by(fact)
             .iter()
@@ -861,10 +779,7 @@ impl Registry {
             if let Some(fact) = self.denied_targets.remove(&key) {
                 // Give the now-historical denial a regular slot and move a still-anchored
                 // tombstone into overflow. Neither signed row changes or leaves the Store.
-                let spare = self
-                    .anchored_tombstones
-                    .pop_first()
-                    .expect("checked budget");
+                let spare = self.anchored_tombstones.pop_first().expect("checked budget");
                 let anchored = self.revoked.remove(&spare).expect("regular anchor");
                 self.denied_targets.insert(spare, anchored);
                 self.revoked.insert(key, fact);
@@ -872,13 +787,7 @@ impl Registry {
         }
     }
 
-    fn put_definition(
-        &mut self,
-        fact: Stored<Definition>,
-        wall: u64,
-        now: u64,
-        expired: bool,
-    ) -> Result<Apply> {
+    fn put_definition(&mut self, fact: Stored<Definition>, wall: u64, now: u64, expired: bool) -> Result<Apply> {
         let service = fact.body.service;
         if let Some(slot) = self.definitions.get(&service) {
             let displaced = self.displaced_anchors(6, slot, &fact)?;
@@ -911,9 +820,7 @@ impl Registry {
             if fact.record.claims.sequence < slot.floor {
                 return Err(Error::Service(crate::ServiceError::StaleSequence));
             }
-            if fact.record.claims.sequence == slot.floor
-                && slot.facts.iter().any(|known| known.id == fact.id)
-            {
+            if fact.record.claims.sequence == slot.floor && slot.facts.iter().any(|known| known.id == fact.id) {
                 // Idempotent replay: never extend a deadline and never recreate a witness
                 // that expiry or pruning already removed.
                 return Ok(Apply::Duplicate);
@@ -923,13 +830,7 @@ impl Registry {
             if self.instances.len() >= MAX_INSTANCES {
                 return Err(Error::Rpc(RpcFailure::InstanceCapacity));
             }
-            if self
-                .instances
-                .keys()
-                .filter(|existing| existing.0 == key.0)
-                .count()
-                >= MAX_SERVICE_INSTANCES
-            {
+            if self.instances.keys().filter(|existing| existing.0 == key.0).count() >= MAX_SERVICE_INSTANCES {
                 return Err(Error::Rpc(RpcFailure::ServiceInstanceCapacity));
             }
             Vec::new()
@@ -939,8 +840,7 @@ impl Registry {
         // already expired: restore must never rebuild a dead witness. Revoked but
         // unexpired witnesses are retained as restrictions.
         if !expired && wall < fact.record.claims.expires {
-            if !self.bindings.contains_key(&binding) && self.bindings.len() >= MAX_ENDPOINT_BINDINGS
-            {
+            if !self.bindings.contains_key(&binding) && self.bindings.len() >= MAX_ENDPOINT_BINDINGS {
                 // Scoped denial: a new endpoint witness does not fit, so this Instance is
                 // denied while every retained binding, floor and tombstone stays usable.
                 return Ok(Apply::CapacityDenied);
@@ -954,14 +854,8 @@ impl Registry {
                 .and_modify(|known| {
                     // Keep the longest-lived fact for this tuple so a shorter-lived older
                     // fact cannot be pruned while a live claim for the tuple remains.
-                    let candidate = (
-                        witness.fact.record.claims.expires,
-                        std::cmp::Reverse(witness.fact.id),
-                    );
-                    let current = (
-                        known.fact.record.claims.expires,
-                        std::cmp::Reverse(known.fact.id),
-                    );
+                    let candidate = (witness.fact.record.claims.expires, std::cmp::Reverse(witness.fact.id));
+                    let current = (known.fact.record.claims.expires, std::cmp::Reverse(known.fact.id));
                     if candidate > current {
                         *known = witness.clone();
                     }
@@ -995,14 +889,7 @@ impl Registry {
         }
         let fact = &slot.facts[0];
         if self.is_revoked(6, &fact.id)
-            || !Self::current(
-                &fact.record,
-                members,
-                self.network,
-                wall,
-                now.max(self.clock),
-                false,
-            )
+            || !Self::current(&fact.record, members, self.network, wall, now.max(self.clock), false)
         {
             return None;
         }
@@ -1013,13 +900,7 @@ impl Registry {
     /// Definition hashes, revoked targets, expired deadlines and signers that are no
     /// longer current (or are no longer DATA publishers). It does not probe health,
     /// balance load, bind a VIP or authorize business traffic.
-    pub fn candidates(
-        &mut self,
-        service: &[u8; 16],
-        members: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Vec<Candidate> {
+    pub fn candidates(&mut self, service: &[u8; 16], members: &Members, wall: u64, now: u64) -> Vec<Candidate> {
         let now = now.max(self.clock);
         self.clock = now;
         self.tick(wall, now);
@@ -1120,12 +1001,7 @@ impl Registry {
         snapshot
     }
 
-    fn restore_proof(
-        network: NetworkId,
-        members: &Members,
-        record: &Record,
-        ticket: &Ticket,
-    ) -> Result<()> {
+    fn restore_proof(network: NetworkId, members: &Members, record: &Record, ticket: &Ticket) -> Result<()> {
         record.verify_signature(network)?;
         members.verify_historical_ticket(ticket, record.claims.issued)?;
         if ticket.claims.network != network
@@ -1152,13 +1028,7 @@ impl Registry {
     /// live witnesses than the index can hold is a corruption and is rejected whole. The
     /// only whole-Registry `unavailable` latch is the persistence flag carried in the
     /// snapshot, and it stays closed.
-    pub fn restore(
-        network: NetworkId,
-        members: &Members,
-        snapshot: Snapshot,
-        wall: u64,
-        now: u64,
-    ) -> Result<Self> {
+    pub fn restore(network: NetworkId, members: &Members, snapshot: Snapshot, wall: u64, now: u64) -> Result<Self> {
         let mut registry = Self::new(network)?;
         registry.clock = now;
         registry.unavailable = snapshot.unavailable;
@@ -1182,9 +1052,7 @@ impl Registry {
             let body = Definition::decode_body(&record.body)?;
             if service_id(network, &record.origin, &body.namespace) != body.service {
                 return Err(Error::Service(crate::ServiceError::Decode(
-                    crate::DecodeError::ZeroField {
-                        field: "service id",
-                    },
+                    crate::DecodeError::ZeroField { field: "service id" },
                 )));
             }
             let id = record.id()?;

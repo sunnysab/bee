@@ -29,11 +29,7 @@ pub struct RuleSet {
 impl FromIterator<FirewallRule> for RuleSet {
     fn from_iter<T: IntoIterator<Item = FirewallRule>>(iter: T) -> Self {
         let mut entries: Vec<_> = iter.into_iter().collect();
-        let invalid = entries
-            .iter()
-            .filter(|r| !r.is_valid())
-            .map(|r| r.context)
-            .collect();
+        let invalid = entries.iter().filter(|r| !r.is_valid()).map(|r| r.context).collect();
         entries.sort_by_key(|r| (group(r), order(r)));
         Self {
             entries: entries.into(),
@@ -61,9 +57,9 @@ impl RuleSet {
         // 构造时按 (context, direction, …) 排序，只需检查该上下文的最后一个方向。
         let end = self.entries.partition_point(|rule| rule.context <= scope);
         self.valid(scope)
-            && self.entries[..end].last().is_none_or(|rule| {
-                rule.context != scope || rule.init_direction == Direction::LocalToRemote
-            })
+            && self.entries[..end]
+                .last()
+                .is_none_or(|rule| rule.context != scope || rule.init_direction == Direction::LocalToRemote)
     }
 
     pub(super) fn select(
@@ -73,13 +69,7 @@ impl RuleSet {
         now: Instant,
     ) -> Option<(&FirewallRule, Option<Instant>)> {
         let first = |port| {
-            let key = (
-                flow.context,
-                flow.direction,
-                flow.source.is_ipv4(),
-                flow.protocol,
-                port,
-            );
+            let key = (flow.context, flow.direction, flow.source.is_ipv4(), flow.protocol, port);
             let start = self.entries.partition_point(|r| group(r) < key);
             self.entries[start..]
                 .iter()
@@ -92,9 +82,6 @@ impl RuleSet {
         };
         // 端口范围和任意端口同组。精确端口与范围之间仍按优先级和拒绝优先判定。
         let exact = flow.ports().and_then(|(_, dst)| first(Some(dst)));
-        exact
-            .into_iter()
-            .chain(first(None))
-            .min_by_key(|(r, _)| order(r))
+        exact.into_iter().chain(first(None)).min_by_key(|(r, _)| order(r))
     }
 }

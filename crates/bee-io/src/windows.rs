@@ -48,11 +48,7 @@ macro_rules! socket {
         }
     )*};
 }
-socket!(
-    std::net::UdpSocket,
-    std::net::TcpStream,
-    std::net::TcpListener
-);
+socket!(std::net::UdpSocket, std::net::TcpStream, std::net::TcpListener);
 
 #[derive(Default)]
 struct Direction {
@@ -143,8 +139,8 @@ impl<T: Socket> Io<T> {
                         if state.stop {
                             break;
                         }
-                        let events = (if state.read.armed { READ } else { 0 })
-                            | (if state.write.armed { WRITE } else { 0 });
+                        let events =
+                            (if state.read.armed { READ } else { 0 }) | (if state.write.armed { WRITE } else { 0 });
                         drop(state);
                         let mut fd = PollFd {
                             socket: socket.as_raw_socket() as usize,
@@ -198,11 +194,7 @@ impl<T: Socket> Io<T> {
         if let Some(error) = state.error {
             return Poll::Ready(Err(io::Error::from_raw_os_error(error)));
         }
-        let direction = if read {
-            &mut state.read
-        } else {
-            &mut state.write
-        };
+        let direction = if read { &mut state.read } else { &mut state.write };
         direction.waker = Some(cx.waker().clone());
         if direction.ready {
             return Poll::Ready(Ok(()));
@@ -217,24 +209,15 @@ impl<T: Socket> Io<T> {
     pub fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.poll(cx, false)
     }
-    pub fn try_io<R>(
-        &self,
-        interest: Interest,
-        operation: impl FnOnce(&T) -> io::Result<R>,
-    ) -> io::Result<R> {
+    pub fn try_io<R>(&self, interest: Interest, operation: impl FnOnce(&T) -> io::Result<R>) -> io::Result<R> {
         let result = operation(&self.inner);
-        if result
-            .as_ref()
-            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+        if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
             && let Some(registration) = &self.registration
         {
             let (lock, changed) = &*registration.shared;
             let mut state = lock.lock().unwrap();
             let State { read, write, .. } = &mut *state;
-            for (selected, direction) in [
-                (interest.is_readable(), read),
-                (interest.is_writable(), write),
-            ] {
+            for (selected, direction) in [(interest.is_readable(), read), (interest.is_writable(), write)] {
                 if selected {
                     direction.ready = false;
                     direction.armed = direction.waker.is_some();
@@ -334,28 +317,19 @@ mod tests {
         stream.set_nonblocking(true).unwrap();
         let mut stream = Io::new(stream);
         let mut buffer = [0; 2];
-        assert_eq!(
-            stream.read(&mut buffer).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        assert_eq!(stream.read(&mut buffer).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         client.write_all(b"bee").unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            poll_fn(|cx| stream.poll_read_ready(cx)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| stream.poll_read_ready(cx)))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stream.read(&mut buffer).unwrap(), 2);
         assert_eq!(&buffer, b"be");
         assert_eq!(stream.read(&mut buffer).unwrap(), 1);
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            poll_fn(|cx| stream.poll_write_ready(cx)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| stream.poll_write_ready(cx)))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stream.write(b"ok").unwrap(), 2);
         client.read_exact(&mut buffer).unwrap();
         assert_eq!(&buffer, b"ok");

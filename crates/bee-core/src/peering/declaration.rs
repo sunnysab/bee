@@ -9,12 +9,7 @@ pub struct NetworkPairId([u8; 32]);
 
 impl NetworkPairId {
     /// 短编号用于寻址，配对身份只取决于无序的两个完整根公钥。
-    pub fn derive(
-        first: NetworkId,
-        first_root: &[u8; 32],
-        second: NetworkId,
-        second_root: &[u8; 32],
-    ) -> Result<Self> {
+    pub fn derive(first: NetworkId, first_root: &[u8; 32], second: NetworkId, second_root: &[u8; 32]) -> Result<Self> {
         if [first, second].contains(&[0; 6])
             || first_root == second_root
             || [first_root, second_root].contains(&&[0; 32])
@@ -58,10 +53,7 @@ mod tests {
         let a = [1; 6];
         let b = [2; 6];
         let pair = NetworkPairId::derive(a, &[4; 32], b, &[3; 32]).unwrap();
-        assert_eq!(
-            pair,
-            NetworkPairId::derive(b, &[3; 32], a, &[4; 32]).unwrap()
-        );
+        assert_eq!(pair, NetworkPairId::derive(b, &[3; 32], a, &[4; 32]).unwrap());
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"bee-peering-network-pair-v2\0");
         hasher.update(&[3; 32]);
@@ -73,14 +65,8 @@ mod tests {
     fn different_roots_distinguish_identical_short_ids() {
         let id = [1; 6];
         let pair = NetworkPairId::derive(id, &[1; 32], id, &[2; 32]).unwrap();
-        assert_ne!(
-            pair,
-            NetworkPairId::derive(id, &[1; 32], id, &[3; 32]).unwrap()
-        );
-        assert_ne!(
-            pair,
-            NetworkPairId::derive(id, &[3; 32], id, &[2; 32]).unwrap()
-        );
+        assert_ne!(pair, NetworkPairId::derive(id, &[1; 32], id, &[3; 32]).unwrap());
+        assert_ne!(pair, NetworkPairId::derive(id, &[3; 32], id, &[2; 32]).unwrap());
     }
 
     #[test]

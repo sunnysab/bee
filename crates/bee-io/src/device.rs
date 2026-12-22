@@ -13,10 +13,7 @@ impl FrameDevice {
     pub fn adopt(fd: OwnedFd) -> io::Result<Self> {
         use rustix::fs::{OFlags, fcntl_getfl};
         if !fcntl_getfl(&fd)?.contains(OFlags::NONBLOCK) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "must be nonblocking",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "must be nonblocking"));
         }
         Ok(Self(fd.into()))
     }

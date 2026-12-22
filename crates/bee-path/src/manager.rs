@@ -187,9 +187,7 @@ impl Manager {
     /// `hops` counts links, not nodes; preferences never reject a usable fallback.
     pub fn admits(&self, constraints: PlanConstraints, hops: usize, family: Family) -> bool {
         (1..MAX_ROUTE_NODES).contains(&hops)
-            && constraints
-                .route
-                .is_none_or(|route| allows_hop_count(route, hops))
+            && constraints.route.is_none_or(|route| allows_hop_count(route, hops))
             && allows_family(constraints.family, family)
     }
 
@@ -287,11 +285,9 @@ impl Manager {
                 return Err(Error::Path(bee_core::PathError::ImmutablePath));
             }
             // 只有更新的验证结果才能迁移到期限更短的出口。新出口不能继承旧出口的租期。
-            let migrated = view.validated_at > old.validated_at
-                && (view.transport != old.transport || view.kind != old.kind);
-            if view.validated_at < old.validated_at
-                || (view.expires_at < old.expires_at && !migrated)
-            {
+            let migrated =
+                view.validated_at > old.validated_at && (view.transport != old.transport || view.kind != old.kind);
+            if view.validated_at < old.validated_at || (view.expires_at < old.expires_at && !migrated) {
                 return Err(Error::Path(bee_core::PathError::StaleReadyView));
             }
         }
@@ -360,8 +356,7 @@ impl Manager {
         }
         // Capacity is unclamped, so replay safety is the binding constraint: the
         // conservative estimate over the whole shared Session must stay inside budget.
-        let sum_bps =
-            u128::from(config.capacity_bps[0]).saturating_add(u128::from(config.capacity_bps[1]));
+        let sum_bps = u128::from(config.capacity_bps[0]).saturating_add(u128::from(config.capacity_bps[1]));
         let frame_bits = 84u128 * 8;
         let pps = sum_bps.div_ceil(frame_bits);
         let skew = u128::from(config.latency_us[0].abs_diff(config.latency_us[1]));
@@ -385,17 +380,12 @@ impl Manager {
 
     /// Local exact-match eligibility only; this never grants I/O permission.
     pub fn is_aggregate_flow(&self, flow: FlowKey) -> bool {
-        self.mode == ScheduleMode::Aggregate
-            && self.aggregate.is_some_and(|config| config.flow == flow)
+        self.mode == ScheduleMode::Aggregate && self.aggregate.is_some_and(|config| config.flow == flow)
     }
 
     /// Virtual remaining service estimate per Path in microseconds. Not a real queue.
     pub fn aggregate_queue(&self, now_ms: u64) -> Vec<(PathId, u64)> {
-        if self
-            .native
-            .as_ref()
-            .is_some_and(|permit| permit.check().is_err())
-        {
+        if self.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
             return Vec::new();
         }
         let now_us = u128::from(now_ms).saturating_mul(1_000);
@@ -424,17 +414,10 @@ impl Manager {
 
     /// Bounded read-only view of current sticky bindings; expiry still happens in `tick`.
     pub fn flow_bindings(&self) -> Vec<(FlowKey, PathId)> {
-        if self
-            .native
-            .as_ref()
-            .is_some_and(|permit| permit.check().is_err())
-        {
+        if self.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
             return Vec::new();
         }
-        self.flows
-            .iter()
-            .map(|(flow, binding)| (*flow, binding.path))
-            .collect()
+        self.flows.iter().map(|(flow, binding)| (*flow, binding.path)).collect()
     }
 
     /// 只记录本机当前已知路径的近期实际发送字节；未知 PathID 不创建条目。
@@ -522,19 +505,11 @@ impl Manager {
     }
 
     /// Pick (or keep) one validated path for this inner flow.
-    pub fn select(
-        &mut self,
-        peer: NodeId,
-        flow: FlowKey,
-        epoch: EpochId,
-        now: u64,
-    ) -> Result<Selected> {
+    pub fn select(&mut self, peer: NodeId, flow: FlowKey, epoch: EpochId, now: u64) -> Result<Selected> {
         self.check_native()?;
         // A controlled aggregate flow has no known packet size here; never guess one.
         if self.is_aggregate_flow(flow) {
-            return Err(Error::Path(
-                bee_core::PathError::AggregatePacketSizeRequired,
-            ));
+            return Err(Error::Path(bee_core::PathError::AggregatePacketSizeRequired));
         }
         self.reap(now);
         if self.aggregate_session == Some((peer, epoch)) {
@@ -589,9 +564,7 @@ impl Manager {
             return self.select(peer, flow, epoch, now);
         }
         if ip_bytes == 0 {
-            return Err(Error::Transport(
-                bee_core::TransportError::AggregateMtuUnsupported,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::AggregateMtuUnsupported));
         }
         let config = self
             .aggregate
@@ -599,9 +572,7 @@ impl Manager {
         self.reap(now);
         // Exclusivity is checked before any pacing advance or binding is written, so a
         // rejected aggregate packet leaves the live Session and virtual time alone.
-        if self
-            .aggregate_session
-            .is_some_and(|session| session != (peer, epoch))
+        if self.aggregate_session.is_some_and(|session| session != (peer, epoch))
             || self.flows.iter().any(|(key, binding)| {
                 binding.peer == peer
                     && binding.epoch == epoch
@@ -626,11 +597,7 @@ impl Manager {
                 continue;
             };
             any_candidate = true;
-            let service = aggregate_service_us(
-                ip_bytes,
-                outer_bytes,
-                u128::from(config.capacity_bps[family]),
-            );
+            let service = aggregate_service_us(ip_bytes, outer_bytes, u128::from(config.capacity_bps[family]));
             let previous = self.aggregate_finish.get(&view.path).copied().unwrap_or(0);
             // A backwards clock may not release virtual timing early.
             let start = now_us.max(previous);
@@ -691,9 +658,7 @@ impl Manager {
         if !self.flows.contains_key(&flow) && self.flows.len() >= MAX_FLOWS {
             // Bounded table: evict the least recently used ordinary flow deterministically;
             // the aggregate owner is pinned so a live latch never loses its binding.
-            let owner = self
-                .aggregate_session
-                .and(self.aggregate.map(|config| config.flow));
+            let owner = self.aggregate_session.and(self.aggregate.map(|config| config.flow));
             let victim = self
                 .flows
                 .iter()
@@ -740,11 +705,7 @@ impl Manager {
     }
 
     pub fn path_count(&self) -> usize {
-        if self
-            .native
-            .as_ref()
-            .is_some_and(|permit| permit.check().is_err())
-        {
+        if self.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
             0
         } else {
             self.paths.len()
@@ -753,9 +714,7 @@ impl Manager {
 
     /// 按调度器当前会话与冷却状态判断，不产生流绑定。
     pub fn path_usable(&self, path: PathId, peer: NodeId, epoch: EpochId, now: u64) -> bool {
-        self.native
-            .as_ref()
-            .is_none_or(|permit| permit.check().is_ok())
+        self.native.as_ref().is_none_or(|permit| permit.check().is_ok())
             && self
                 .paths
                 .get(&path)
@@ -768,11 +727,7 @@ impl Manager {
     }
 
     pub fn flow_count(&self) -> usize {
-        if self
-            .native
-            .as_ref()
-            .is_some_and(|permit| permit.check().is_err())
-        {
+        if self.native.as_ref().is_some_and(|permit| permit.check().is_err()) {
             0
         } else {
             self.flows.len()
@@ -819,17 +774,11 @@ impl Manager {
         candidates.retain(|view| self.priority(view.path) == priority);
         // Inside that class, costs within the hysteresis margin are treated as equal, so a
         // noisy sample cannot outrank load; weighted load decides, then (cost, path).
-        let cheapest = candidates
-            .iter()
-            .map(|view| cost(view))
-            .min()
-            .expect("non-empty class");
+        let cheapest = candidates.iter().map(|view| cost(view)).min().expect("non-empty class");
         let margin = u64::from(HYSTERESIS_US);
-        let capacities_known = candidates.iter().all(|view| {
-            self.path_capacity_bps
-                .get(&view.path)
-                .is_some_and(|bps| *bps > 0)
-        });
+        let capacities_known = candidates
+            .iter()
+            .all(|view| self.path_capacity_bps.get(&view.path).is_some_and(|bps| *bps > 0));
         candidates
             .into_iter()
             .filter(|view| cost(view) <= cheapest.saturating_add(margin))
@@ -839,18 +788,10 @@ impl Manager {
                 let load_cmp = if capacities_known {
                     // All candidates have an explicitly known capacity: compare weighted
                     // recent byte rate / effective capacity, never treating unknown as infinite.
-                    let a_capacity =
-                        u128::from(self.path_capacity_bps[&a.path]).saturating_mul(a_weight);
-                    let b_capacity =
-                        u128::from(self.path_capacity_bps[&b.path]).saturating_mul(b_weight);
-                    let a_bytes = self
-                        .path_load
-                        .get(&a.path)
-                        .map_or(0, |window| window.current(now));
-                    let b_bytes = self
-                        .path_load
-                        .get(&b.path)
-                        .map_or(0, |window| window.current(now));
+                    let a_capacity = u128::from(self.path_capacity_bps[&a.path]).saturating_mul(a_weight);
+                    let b_capacity = u128::from(self.path_capacity_bps[&b.path]).saturating_mul(b_weight);
+                    let a_bytes = self.path_load.get(&a.path).map_or(0, |window| window.current(now));
+                    let b_bytes = self.path_load.get(&b.path).map_or(0, |window| window.current(now));
                     (a_bytes.saturating_mul(b_capacity)).cmp(&(b_bytes.saturating_mul(a_capacity)))
                 } else {
                     let a_load = u128::from(loads.get(&a.path).copied().unwrap_or(0));
@@ -858,10 +799,7 @@ impl Manager {
                     // Compare load/weight by integer cross multiplication; no float rounding.
                     (a_load * b_weight).cmp(&(b_load * a_weight))
                 };
-                let pending_cmp = match (
-                    self.path_pending_ms.get(&a.path),
-                    self.path_pending_ms.get(&b.path),
-                ) {
+                let pending_cmp = match (self.path_pending_ms.get(&a.path), self.path_pending_ms.get(&b.path)) {
                     (Some(a_ms), Some(b_ms)) => a_ms.cmp(b_ms),
                     _ => std::cmp::Ordering::Equal,
                 };
@@ -925,24 +863,17 @@ impl Manager {
 
     fn reap(&mut self, now: u64) {
         self.paths.retain(|_, view| view.expires_at > now);
-        self.priorities
-            .retain(|path, _| self.paths.contains_key(path));
+        self.priorities.retain(|path, _| self.paths.contains_key(path));
         self.weights.retain(|path, _| self.paths.contains_key(path));
         self.cooling.retain(|_, until| *until > now);
-        self.aggregate_finish
-            .retain(|path, _| self.paths.contains_key(path));
-        self.path_load
-            .retain(|path, _| self.paths.contains_key(path));
-        self.path_capacity_bps
-            .retain(|path, _| self.paths.contains_key(path));
-        self.path_pending_ms
-            .retain(|path, _| self.paths.contains_key(path));
+        self.aggregate_finish.retain(|path, _| self.paths.contains_key(path));
+        self.path_load.retain(|path, _| self.paths.contains_key(path));
+        self.path_capacity_bps.retain(|path, _| self.paths.contains_key(path));
+        self.path_pending_ms.retain(|path, _| self.paths.contains_key(path));
         self.reconcile_aggregate(Some(now));
         let (paths, cooling) = (&self.paths, &self.cooling);
         self.flows.retain(|_, binding| {
-            binding.until > now
-                && !cooling.contains_key(&binding.path)
-                && paths.contains_key(&binding.path)
+            binding.until > now && !cooling.contains_key(&binding.path) && paths.contains_key(&binding.path)
         });
     }
 }
@@ -1000,14 +931,8 @@ mod tests {
                 family: PathFamily::Ipv6Only,
                 ..PlanConstraints::default()
             };
-            assert_eq!(
-                m.admits(constraints, 1, Family::Ipv6),
-                route != RoutePolicy::RelayOnly
-            );
-            assert_eq!(
-                m.admits(constraints, 2, Family::Ipv6),
-                route != RoutePolicy::DirectOnly
-            );
+            assert_eq!(m.admits(constraints, 1, Family::Ipv6), route != RoutePolicy::RelayOnly);
+            assert_eq!(m.admits(constraints, 2, Family::Ipv6), route != RoutePolicy::DirectOnly);
             assert!(!m.admits(constraints, 1, Family::Ipv4));
             assert!(!m.admits(constraints, 2, Family::Ipv4));
             assert!(!m.admits(constraints, 0, Family::Ipv6));
@@ -1093,8 +1018,7 @@ mod tests {
 
     fn native_permit() -> NativePermit {
         use bee_core::native::{
-            Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Pins, Protocol,
-            Source, Spec,
+            Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Pins, Protocol, Source, Spec,
         };
         let wall = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1164,11 +1088,7 @@ mod tests {
             next_hop: peer,
             ..view(0, TransportKind::Udp4, 1000)
         };
-        assert!(
-            manager
-                .ready(view(0, TransportKind::Udp4, 1000), 0)
-                .is_err()
-        );
+        assert!(manager.ready(view(0, TransportKind::Udp4, 1000), 0).is_err());
         assert!(
             manager
                 .ready(
@@ -1183,29 +1103,20 @@ mod tests {
         manager.ready(authorized_view, 0).unwrap();
         manager.prioritize(path_id(0), 0).unwrap();
         manager.set_weight(path_id(0), 1).unwrap();
-        assert_eq!(
-            manager.select(peer, flow(1), EPOCH, 0).unwrap().path,
-            path_id(0)
-        );
+        assert_eq!(manager.select(peer, flow(1), EPOCH, 0).unwrap().path, path_id(0));
         assert_eq!(manager.path_count(), 1);
         assert_eq!(manager.flow_count(), 1);
         permit.close();
         assert_eq!(manager.path_count(), 0);
         assert_eq!(manager.flow_count(), 0);
         assert!(manager.select(peer, flow(1), EPOCH, 1).is_err());
-        assert!(
-            manager
-                .ready(view(1, TransportKind::Udp4, 1000), 1)
-                .is_err()
-        );
+        assert!(manager.ready(view(1, TransportKind::Udp4, 1000), 1).is_err());
         assert!(manager.prioritize(path_id(0), 0).is_err());
         assert!(!manager.invalidate(path_id(0), 1));
         assert!(!manager.withdraw(path_id(0)));
         manager.tick(1);
         assert_eq!(manager.occupied(), 0);
-        assert!(
-            manager.flows.is_empty() && manager.priorities.is_empty() && manager.weights.is_empty()
-        );
+        assert!(manager.flows.is_empty() && manager.priorities.is_empty() && manager.weights.is_empty());
         assert!(manager.flow_bindings().is_empty());
     }
 
@@ -1285,15 +1196,9 @@ mod tests {
         )
         .unwrap();
         let second = m.select(PEER, flow6(2), EPOCH, 0).unwrap();
-        assert_eq!(
-            (second.path, second.kind),
-            (path_id(1), TransportKind::Udp4)
-        );
+        assert_eq!((second.path, second.kind), (path_id(1), TransportKind::Udp4));
         // One degraded sample does not move the first flow: hysteresis holds it.
-        assert_eq!(
-            m.select(PEER, flow(1), EPOCH, 0).unwrap().reason,
-            REASON_STICKY
-        );
+        assert_eq!(m.select(PEER, flow(1), EPOCH, 0).unwrap().reason, REASON_STICKY);
     }
 
     #[test]
@@ -1303,10 +1208,7 @@ mod tests {
         m.ready(view(2, TransportKind::Udp6, 11_000), 0).unwrap();
         let first = m.select(PEER, flow(1), EPOCH, 0).unwrap();
         assert_eq!((first.path, first.reason), (path_id(1), REASON_QUALITY));
-        assert_eq!(
-            m.select(PEER, flow(1), EPOCH, 0).unwrap().reason,
-            REASON_STICKY
-        );
+        assert_eq!(m.select(PEER, flow(1), EPOCH, 0).unwrap().reason, REASON_STICKY);
         // A failed path leaves immediately; the surviving path takes over.
         assert!(m.invalidate(path_id(1), 100));
         let moved = m.select(PEER, flow(1), EPOCH, 100).unwrap();
@@ -1314,16 +1216,12 @@ mod tests {
         // Reporting READY again does not bypass the cooldown.
         m.ready(view(1, TransportKind::Udp4, 1_000), 100).unwrap();
         assert_eq!(
-            m.select(PEER, flow(2), EPOCH, 100 + COOLDOWN_MS - 1)
-                .unwrap()
-                .path,
+            m.select(PEER, flow(2), EPOCH, 100 + COOLDOWN_MS - 1).unwrap().path,
             path_id(2)
         );
         // After the cooldown a new flow may use the restored path.
         assert_eq!(
-            m.select(PEER, flow(3), EPOCH, 100 + COOLDOWN_MS)
-                .unwrap()
-                .path,
+            m.select(PEER, flow(3), EPOCH, 100 + COOLDOWN_MS).unwrap().path,
             path_id(1)
         );
     }
@@ -1342,10 +1240,7 @@ mod tests {
         assert!(!m.withdraw(path_id(2)));
         assert!(nothing_selected(&mut m, PEER, EPOCH, 10));
         assert_eq!((m.path_count(), m.flow_count()), (0, 0));
-        assert!(
-            !m.withdraw(path_id(1)),
-            "an invalidated path is already gone"
-        );
+        assert!(!m.withdraw(path_id(1)), "an invalidated path is already gone");
     }
 
     #[test]
@@ -1371,10 +1266,7 @@ mod tests {
         assert_eq!((m.path_count(), m.occupied()), (1, MAX_READY_PATHS));
         // Without the refresh this ID would be free at 200; the refresh holds it to 300.
         assert!(nothing_selected(&mut m, PEER, EPOCH, 250));
-        assert_eq!(
-            m.select(PEER, flow(1), EPOCH, 300).unwrap().path,
-            path_id(0)
-        );
+        assert_eq!(m.select(PEER, flow(1), EPOCH, 300).unwrap().path, path_id(0));
     }
 
     #[test]
@@ -1401,10 +1293,7 @@ mod tests {
             }
         }
         // At most one move per cooldown window instead of one per sample.
-        assert!(
-            switches.len() >= 2,
-            "quality changes must still be acted on"
-        );
+        assert!(switches.len() >= 2, "quality changes must still be acted on");
         let windows = 1 + 2_000usize / COOLDOWN_MS as usize;
         assert!(
             switches.len() <= windows,
@@ -1444,10 +1333,7 @@ mod tests {
                 ..view(5, TransportKind::Udp4, 1_000)
             },
         ] {
-            assert!(matches!(
-                m.ready(bad, 0),
-                Err(Error::Invalid("BAD_READY_VIEW"))
-            ));
+            assert!(matches!(m.ready(bad, 0), Err(Error::Invalid("BAD_READY_VIEW"))));
         }
         assert_eq!(m.path_count(), 0);
         // A known PathID still cannot be re-pointed at another peer, epoch or next hop.
@@ -1542,10 +1428,7 @@ mod tests {
         )
         .unwrap();
         let selected = m.select(PEER, flow(1), EPOCH, 200).unwrap();
-        assert_eq!(
-            (selected.transport, selected.kind),
-            (9, TransportKind::Udp6)
-        );
+        assert_eq!((selected.transport, selected.kind), (9, TransportKind::Udp6));
         m.ready(
             ReadyPath {
                 validated_at: 200,
@@ -1555,10 +1438,7 @@ mod tests {
             200,
         )
         .unwrap();
-        assert_eq!(
-            m.select(PEER, flow(1), EPOCH, 200).unwrap().kind,
-            TransportKind::Udp4
-        );
+        assert_eq!(m.select(PEER, flow(1), EPOCH, 200).unwrap().kind, TransportKind::Udp4);
         assert!(!m.path_usable(path_id(1), PEER, EPOCH, 4_000));
     }
 
@@ -1580,16 +1460,9 @@ mod tests {
             1_000,
         )
         .unwrap();
-        assert!(nothing_selected(
-            &mut m,
-            PEER,
-            EPOCH,
-            1_000 + COOLDOWN_MS - 1
-        ));
+        assert!(nothing_selected(&mut m, PEER, EPOCH, 1_000 + COOLDOWN_MS - 1));
         assert_eq!(
-            m.select(PEER, flow(1), EPOCH, 1_000 + COOLDOWN_MS)
-                .unwrap()
-                .path,
+            m.select(PEER, flow(1), EPOCH, 1_000 + COOLDOWN_MS).unwrap().path,
             path_id(1)
         );
     }
@@ -1631,10 +1504,7 @@ mod tests {
             2_000_000,
         )
         .unwrap();
-        assert_eq!(
-            m.select(PEER, flow(0), EPOCH, 2_000_000).unwrap().path,
-            path_id(1)
-        );
+        assert_eq!(m.select(PEER, flow(0), EPOCH, 2_000_000).unwrap().path, path_id(1));
     }
 
     #[test]
@@ -1672,14 +1542,8 @@ mod tests {
         assert_eq!(m.select(PEER, flow(42), EPOCH, 0).unwrap().path, path_id(0));
         m.ready(view(1, TransportKind::Udp4, 0), 0).unwrap();
         m.prioritize(path_id(1), 1).unwrap();
-        assert_eq!(
-            m.select(PEER, flow(42), EPOCH, 199).unwrap().path,
-            path_id(0)
-        );
-        assert_eq!(
-            m.select(PEER, flow(42), EPOCH, 200).unwrap().path,
-            path_id(1)
-        );
+        assert_eq!(m.select(PEER, flow(42), EPOCH, 199).unwrap().path, path_id(0));
+        assert_eq!(m.select(PEER, flow(42), EPOCH, 200).unwrap().path, path_id(1));
     }
 
     #[test]
@@ -1691,14 +1555,8 @@ mod tests {
             let key = flow6(port);
             chosen.push((key, m.select(PEER, key, EPOCH, 0).unwrap().path));
         }
-        let v4 = chosen
-            .iter()
-            .filter(|(_, path)| *path == path_id(1))
-            .count();
-        let v6 = chosen
-            .iter()
-            .filter(|(_, path)| *path == path_id(2))
-            .count();
+        let v4 = chosen.iter().filter(|(_, path)| *path == path_id(1)).count();
+        let v6 = chosen.iter().filter(|(_, path)| *path == path_id(2)).count();
         assert_eq!((v4, v6), (16, 16));
         for (key, path) in chosen {
             assert_eq!(m.select(PEER, key, EPOCH, 1).unwrap().path, path);
@@ -1742,12 +1600,8 @@ mod tests {
         // Same priority, costs inside the hysteresis margin: they are one cost class, so
         // the weighted load splits instead of every flow piling onto the sample winner.
         let mut close = balanced();
-        close
-            .ready(view(1, TransportKind::Udp4, 10_000), 0)
-            .unwrap();
-        close
-            .ready(view(2, TransportKind::Udp6, 12_000), 0)
-            .unwrap();
+        close.ready(view(1, TransportKind::Udp4, 10_000), 0).unwrap();
+        close.ready(view(2, TransportKind::Udp6, 12_000), 0).unwrap();
         let mut v4 = 0;
         let mut v6 = 0;
         for port in 0..10u16 {
@@ -1764,10 +1618,7 @@ mod tests {
         far.ready(view(2, TransportKind::Udp6, 20_000), 0).unwrap();
         far.set_weight(path_id(2), 64).unwrap();
         for port in 0..8u16 {
-            assert_eq!(
-                far.select(PEER, flow6(port), EPOCH, 0).unwrap().path,
-                path_id(1)
-            );
+            assert_eq!(far.select(PEER, flow6(port), EPOCH, 0).unwrap().path, path_id(1));
         }
     }
 
@@ -1783,9 +1634,7 @@ mod tests {
         assert!(!m.priorities.contains_key(&path_id(1)));
         m.ready(view(1, TransportKind::Udp4, 1_000), 10).unwrap();
         assert_eq!(
-            m.select(PEER, flow6(2), EPOCH, 10 + COOLDOWN_MS)
-                .unwrap()
-                .path,
+            m.select(PEER, flow6(2), EPOCH, 10 + COOLDOWN_MS).unwrap().path,
             path_id(1),
             "the stale rank must not outlive its path"
         );
@@ -1803,8 +1652,7 @@ mod tests {
         }
         // Refresh the highest key last: its lease is the newest, so it must survive even
         // though the deterministic tie-break would otherwise pick it by key.
-        m.select(PEER, flow(MAX_FLOWS as u16 - 1), EPOCH, 1)
-            .unwrap();
+        m.select(PEER, flow(MAX_FLOWS as u16 - 1), EPOCH, 1).unwrap();
         m.select(PEER, flow(MAX_FLOWS as u16), EPOCH, 1).unwrap();
         assert_eq!(m.flow_count(), MAX_FLOWS);
         assert_eq!(m.bound_path(flow(MAX_FLOWS as u16 - 1)), Some(path_id(1)));
@@ -1825,16 +1673,14 @@ mod tests {
             0,
         )
         .unwrap();
-        agg.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0)
-            .unwrap();
+        agg.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap();
         for n in 0..(MAX_FLOWS as u16 - 1) {
             agg.select(other, flow(n), EPOCH, 0).unwrap();
         }
         // 1023 ordinary flows plus the pinned owner fill the table exactly, and one more
         // ordinary flow evicts the oldest ordinary binding rather than the owner.
         assert_eq!(agg.flow_count(), MAX_FLOWS);
-        agg.select(other, flow(MAX_FLOWS as u16 - 1), EPOCH, 0)
-            .unwrap();
+        agg.select(other, flow(MAX_FLOWS as u16 - 1), EPOCH, 0).unwrap();
         assert_eq!(agg.flow_count(), MAX_FLOWS);
         assert_eq!(agg.bound_path(flow(0)), None);
         assert_eq!(agg.bound_path(flow(1)), Some(path_id(3)));
@@ -1850,11 +1696,7 @@ mod tests {
         ready_pair(&mut m, 10_000);
         let key = flow6(1);
         let chosen = m.select(PEER, key, EPOCH, 0).unwrap().path;
-        let other = if chosen == path_id(1) {
-            path_id(2)
-        } else {
-            path_id(1)
-        };
+        let other = if chosen == path_id(1) { path_id(2) } else { path_id(1) };
         m.set_weight(chosen, 1).unwrap();
         m.set_weight(other, 64).unwrap();
         m.prioritize(chosen, 10).unwrap();
@@ -1893,15 +1735,11 @@ mod tests {
         assert_eq!(m.select(PEER, key, EPOCH, 10).unwrap().path, path_id(2));
         m.ready(view(1, TransportKind::Udp4, 1_000), 10).unwrap();
         assert_eq!(
-            m.select(PEER, flow6(2), EPOCH, 10 + COOLDOWN_MS - 1)
-                .unwrap()
-                .path,
+            m.select(PEER, flow6(2), EPOCH, 10 + COOLDOWN_MS - 1).unwrap().path,
             path_id(2)
         );
         assert_eq!(
-            m.select(PEER, flow6(3), EPOCH, 10 + COOLDOWN_MS)
-                .unwrap()
-                .path,
+            m.select(PEER, flow6(3), EPOCH, 10 + COOLDOWN_MS).unwrap().path,
             path_id(1)
         );
     }
@@ -2008,10 +1846,7 @@ mod tests {
         assert!(m.is_aggregate_flow(flow6(20_001)));
         assert!(!m.is_aggregate_flow(agg_flow()));
         // The replacement flow latches the same Session only after a fresh selection.
-        assert!(
-            m.select_packet(PEER, flow6(20_001), EPOCH, 1_000, 0)
-                .is_ok()
-        );
+        assert!(m.select_packet(PEER, flow6(20_001), EPOCH, 1_000, 0).is_ok());
         assert_eq!(m.aggregate_session, Some((PEER, EPOCH)));
         assert_eq!(m.flow_count(), 2);
     }
@@ -2174,20 +2009,14 @@ mod tests {
         let mut slow_v4 = aggregate_manager(aggregate_config([4_000_000, 1_000_000], [30_000, 0]));
         ready_unknown_rtt(&mut slow_v4);
         assert_eq!(
-            slow_v4
-                .select_packet(PEER, agg_flow(), EPOCH, 1_000, 0)
-                .unwrap()
-                .path,
+            slow_v4.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap().path,
             path_id(2)
         );
         // ...while the same capacity pair without that penalty prefers IPv4.
         let mut fast_v4 = aggregate_manager(aggregate_config([4_000_000, 1_000_000], [0, 30_000]));
         ready_unknown_rtt(&mut fast_v4);
         assert_eq!(
-            fast_v4
-                .select_packet(PEER, agg_flow(), EPOCH, 1_000, 0)
-                .unwrap()
-                .path,
+            fast_v4.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap().path,
             path_id(1)
         );
     }
@@ -2200,9 +2029,7 @@ mod tests {
         let queue = m.aggregate_queue(0);
         assert_eq!(queue.len(), 1);
         let flows = m.flow_count();
-        let error = m
-            .select_packet(PEER, agg_flow(), EPOCH, 1_000, 0)
-            .unwrap_err();
+        let error = m.select_packet(PEER, agg_flow(), EPOCH, 1_000, 0).unwrap_err();
         assert!(matches!(
             error,
             Error::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock
@@ -2247,16 +2074,10 @@ mod tests {
                 0,
             )
             .unwrap();
-        native
-            .select_packet(peer, agg_flow(), EPOCH, 1_000, 0)
-            .unwrap();
+        native.select_packet(peer, agg_flow(), EPOCH, 1_000, 0).unwrap();
         assert_eq!(native.aggregate_queue(0).len(), 1);
         permit.close();
-        assert!(
-            native
-                .select_packet(peer, agg_flow(), EPOCH, 1_000, 0)
-                .is_err()
-        );
+        assert!(native.select_packet(peer, agg_flow(), EPOCH, 1_000, 0).is_err());
         assert!(native.aggregate_queue(0).is_empty());
     }
 
@@ -2269,11 +2090,7 @@ mod tests {
             Expire,
         }
 
-        for retirement in [
-            Retirement::Invalidate,
-            Retirement::Withdraw,
-            Retirement::Expire,
-        ] {
+        for retirement in [Retirement::Invalidate, Retirement::Withdraw, Retirement::Expire] {
             let mut m = aggregate_manager(aggregate_config([64_000, 64_000], [0, 0]));
             let v4 = path_id(1);
             let v6 = path_id(2);
@@ -2300,11 +2117,7 @@ mod tests {
                 assert_eq!(selected.path, expected);
             }
             assert_eq!(m.bound_path(agg_flow()), Some(v4));
-            let v6_timing = m
-                .aggregate_queue(1)
-                .into_iter()
-                .find(|(id, _)| *id == v6)
-                .unwrap();
+            let v6_timing = m.aggregate_queue(1).into_iter().find(|(id, _)| *id == v6).unwrap();
             match retirement {
                 Retirement::Invalidate => assert!(m.invalidate(v4, 1)),
                 Retirement::Withdraw => assert!(m.withdraw(v4)),
@@ -2332,10 +2145,7 @@ mod tests {
             assert_eq!(m.bound_path(agg_flow()), None);
             assert!(m.aggregate_queue(1).is_empty());
             assert_eq!(m.select(PEER, flow(3000), EPOCH, 1).unwrap().path, tcp);
-            assert!(
-                m.select_packet(PEER, agg_flow(), other_epoch, 40, 1)
-                    .is_ok()
-            );
+            assert!(m.select_packet(PEER, agg_flow(), other_epoch, 40, 1).is_ok());
         }
     }
 
@@ -2403,20 +2213,14 @@ mod tests {
         )
         .unwrap();
         // The Session is free again once the aggregate binding is gone.
-        assert_eq!(
-            m.select(PEER, flow(3001), EPOCH, 200).unwrap().path,
-            path_id(1)
-        );
+        assert_eq!(m.select(PEER, flow(3001), EPOCH, 200).unwrap().path, path_id(1));
     }
 
     #[test]
     fn aggregate_is_refused_while_ordinary_flows_hold_the_session() {
         let mut m = aggregate_manager(aggregate_config([1_000_000, 1_000_000], [0, 0]));
         ready_pair(&mut m, 0);
-        assert_eq!(
-            m.select(PEER, flow(4000), EPOCH, 0).unwrap().path,
-            path_id(1)
-        );
+        assert_eq!(m.select(PEER, flow(4000), EPOCH, 0).unwrap().path, path_id(1));
         // Symmetric exclusivity: an existing live non-aggregate binding for this Session
         // blocks aggregation before any pacing state is written.
         assert!(matches!(
@@ -2437,9 +2241,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            m.select_packet(other_peer, agg_flow(), EPOCH, 1_000, 0)
-                .unwrap()
-                .peer,
+            m.select_packet(other_peer, agg_flow(), EPOCH, 1_000, 0).unwrap().peer,
             other_peer
         );
         assert_eq!(m.aggregate_session, Some((other_peer, EPOCH)));
@@ -2462,9 +2264,7 @@ mod tests {
         // The size-free selector must not guess a packet length for a controlled flow.
         assert!(matches!(
             m.select(PEER, agg_flow(), EPOCH, 0),
-            Err(Error::Path(
-                bee_core::PathError::AggregatePacketSizeRequired
-            ))
+            Err(Error::Path(bee_core::PathError::AggregatePacketSizeRequired))
         ));
         // An uncontrolled flow keeps the original failover semantics and adds no timing.
         let other = flow(1234);
@@ -2492,9 +2292,7 @@ mod tests {
         for bytes in [0, 0] {
             assert!(matches!(
                 sized.select_packet(PEER, agg_flow(), EPOCH, bytes, 0),
-                Err(Error::Transport(
-                    bee_core::TransportError::AggregateMtuUnsupported
-                ))
+                Err(Error::Transport(bee_core::TransportError::AggregateMtuUnsupported))
             ));
         }
         assert!(sized.aggregate_queue(0).is_empty());

@@ -167,11 +167,7 @@ mod tests {
     fn mapped_ipv4_aliases_keep_their_ipv4_shape() {
         // A mapped alias is the IPv4 address it names, so a mapped wildcard, broadcast or group
         // is refused exactly like its native form.
-        for refused in [
-            "::ffff:0.0.0.0",
-            "::ffff:255.255.255.255",
-            "::ffff:224.0.0.1",
-        ] {
+        for refused in ["::ffff:0.0.0.0", "::ffff:255.255.255.255", "::ffff:224.0.0.1"] {
             let ip: IpAddr = refused.parse().unwrap();
             assert!(!is_unicast_ip(ip), "{ip}");
             assert!(!is_unicast_target(SocketAddr::new(ip, 4000)), "{ip}");
@@ -186,27 +182,12 @@ mod tests {
 
     #[test]
     fn unicast_target_refuses_port_zero_but_accepts_loopback() {
-        assert!(is_unicast_target(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            47817
-        ))));
+        assert!(is_unicast_target(SocketAddr::from((Ipv4Addr::LOCALHOST, 47817))));
         assert!(is_unicast_target("8.8.8.8:6881".parse().unwrap()));
-        assert!(!is_unicast_target(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            0
-        ))));
-        assert!(!is_unicast_target(SocketAddr::from((
-            Ipv4Addr::UNSPECIFIED,
-            1
-        ))));
-        assert!(!is_unicast_target(SocketAddr::from((
-            Ipv4Addr::BROADCAST,
-            1
-        ))));
-        assert!(!is_unicast_target(SocketAddr::from((
-            Ipv6Addr::UNSPECIFIED,
-            1
-        ))));
+        assert!(!is_unicast_target(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))));
+        assert!(!is_unicast_target(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 1))));
+        assert!(!is_unicast_target(SocketAddr::from((Ipv4Addr::BROADCAST, 1))));
+        assert!(!is_unicast_target(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 1))));
     }
 
     #[test]
@@ -225,11 +206,7 @@ mod tests {
         ] {
             // The mapped form is canonicalized to IPv4 and stays inside the block.
             let expected = ip == "::ffff:100.64.1.2";
-            assert_eq!(
-                is_shared_address_space(ip.parse().unwrap()),
-                expected,
-                "{ip}"
-            );
+            assert_eq!(is_shared_address_space(ip.parse().unwrap()), expected, "{ip}");
         }
     }
 }

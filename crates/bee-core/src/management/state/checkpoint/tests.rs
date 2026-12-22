@@ -66,8 +66,7 @@ fn compaction_keeps_connectivity_policy_and_a_missing_row_stays_denied() {
         .windows(action.len())
         .position(|window| window == action)
         .expect("policy fact in snapshot");
-    let restored =
-        State::decode_store(&state.encode_store().unwrap(), NET, root().public(), 1).unwrap();
+    let restored = State::decode_store(&state.encode_store().unwrap(), NET, root().public(), 1).unwrap();
     assert_eq!(restored.digest().unwrap(), digest);
     let view = restored.connectivity_policy(&[5; 32], NOW + 500).unwrap();
     assert!(view.mapping_allow);
@@ -85,10 +84,7 @@ fn compaction_keeps_connectivity_policy_and_a_missing_row_stays_denied() {
     // The same facts restore through the signed snapshot path.
     let mut peer = fresh();
     peer.install_snapshot(&snapshot).unwrap();
-    assert_eq!(
-        peer.connectivity_policy(&[5; 32], NOW + 500).unwrap().op,
-        op
-    );
+    assert_eq!(peer.connectivity_policy(&[5; 32], NOW + 500).unwrap().op, op);
 
     // An edited policy fact breaks the root signature instead of restoring a wider policy.
     let mut tampered = snapshot.clone();
@@ -108,10 +104,7 @@ fn compaction_is_signed_smaller_and_keeps_facts_fingerprints_and_continuity() {
     let head = state.head();
     let digest = state.digest().unwrap();
     let checkpoint = state.signed_checkpoint(&root()).unwrap();
-    assert_eq!(
-        state.verify_checkpoint(&checkpoint).unwrap(),
-        (head.0, head.1, digest)
-    );
+    assert_eq!(state.verify_checkpoint(&checkpoint).unwrap(), (head.0, head.1, digest));
     let before = state.encode_store().unwrap().len();
     let snapshot = state.compact(&root()).unwrap();
     assert!(state.commits().is_empty());
@@ -151,10 +144,7 @@ fn old_or_tampered_signed_snapshots_cannot_restore_revoked_capabilities() {
     );
     let proof = grant.op.id().unwrap();
     let old = state.compact(&root()).unwrap();
-    append(
-        &mut state,
-        Action::RevokeCapability(RevokeCapability { grant: proof }),
-    );
+    append(&mut state, Action::RevokeCapability(RevokeCapability { grant: proof }));
     let current = state.compact(&root()).unwrap();
     assert!(matches!(
         state.install_snapshot(&old),
@@ -248,10 +238,7 @@ fn local_recovery_keeps_fail_closed_flags_and_compacted_root_fork_detection() {
     let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
     assert!(restored.is_unavailable());
     assert!(restored.member(&[5; 32], NOW + 100).is_none());
-    assert_eq!(
-        restored.diagnostics()[0].kind,
-        super::DiagnosticKind::RootEquivocation
-    );
+    assert_eq!(restored.diagnostics()[0].kind, super::DiagnosticKind::RootEquivocation);
 }
 
 /// Encoded commit payload length, measured from a real signed commit.
@@ -315,17 +302,11 @@ fn preload(state: &mut State, rows: usize, action_len: usize) {
         id[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
         id
     };
-    state.ops = (0..rows)
-        .map(|i| (OpId::from_bytes(id(i)), i as u64 + 1))
-        .collect();
-    state.commit_ids = (0..rows)
-        .map(|i| (i as u64 + 1, CommitId::from_bytes(id(i))))
-        .collect();
+    state.ops = (0..rows).map(|i| (OpId::from_bytes(id(i)), i as u64 + 1)).collect();
+    state.commit_ids = (0..rows).map(|i| (i as u64 + 1, CommitId::from_bytes(id(i)))).collect();
     state.authors.insert(
         super::PrincipalId([9; 32]),
-        (0..rows)
-            .map(|i| (i as u64 + 1, OpId::from_bytes(id(i))))
-            .collect(),
+        (0..rows).map(|i| (i as u64 + 1, OpId::from_bytes(id(i)))).collect(),
     );
 }
 
@@ -373,10 +354,7 @@ fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         preload(&mut state, mid, action_len);
-        if state
-            .exhausted(super::PrincipalId([9; 32]), 0, action_len)
-            .is_none()
-        {
+        if state.exhausted(super::PrincipalId([9; 32]), 0, action_len).is_none() {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -385,16 +363,12 @@ fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
     let fits = lo;
     preload(&mut state, fits, action_len);
     assert!(
-        state
-            .exhausted(super::PrincipalId([9; 32]), 0, action_len)
-            .is_none(),
+        state.exhausted(super::PrincipalId([9; 32]), 0, action_len).is_none(),
         "the recovering row is admitted"
     );
     preload(&mut state, fits + 1, action_len);
     assert!(
-        state
-            .exhausted(super::PrincipalId([9; 32]), 0, action_len)
-            .is_some(),
+        state.exhausted(super::PrincipalId([9; 32]), 0, action_len).is_some(),
         "one more row is refused"
     );
     eprintln!("size gate admits {fits} rows of a {action_len}-byte action");
@@ -406,14 +380,9 @@ fn size_gate_admits_exactly_what_fits_and_then_fails_closed() {
     let commit = Commit::signed(&root(), op, head.0 + 1, head.1, NOW).unwrap();
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Capacity(crate::CapacityError::Governance(
-            CapacityKind::Image
-        )))
+        Err(Error::Capacity(crate::CapacityError::Governance(CapacityKind::Image)))
     ));
-    assert!(
-        state.is_unavailable(),
-        "an unretainable record is fail-closed"
-    );
+    assert!(state.is_unavailable(), "an unretainable record is fail-closed");
     assert_eq!(state.head(), head, "nothing was published");
 }
 
@@ -475,11 +444,7 @@ fn retained_from_reports_the_compacted_floor() {
     assert_eq!(state.retained_from(), 1);
     state.compact(&root()).unwrap();
     assert_eq!(state.retained_commit_count(), 0);
-    assert_eq!(
-        state.retained_from(),
-        4,
-        "window restarts above the checkpoint"
-    );
+    assert_eq!(state.retained_from(), 4, "window restarts above the checkpoint");
     append(&mut state, policy(9));
     assert_eq!(state.retained_from(), 4, "the next commit resumes at seq 4");
 }
@@ -629,19 +594,14 @@ fn real_chain_grows_past_the_old_count_and_closes_on_bytes() {
     assert!(ops > 4096 * 2, "the byte budget must exceed the old count");
     // And it must stop because a byte budget is spent, not an unrelated table limit.
     let over_image = state.image_size() + 2 + COMMIT_FIXED + action_len > MAX_IMAGE;
-    let over_material =
-        state.material_size() + 3 * OPS_ROW + FACT_FIXED + action_len > MAX_MATERIAL;
+    let over_material = state.material_size() + 3 * OPS_ROW + FACT_FIXED + action_len > MAX_MATERIAL;
     assert!(over_image || over_material, "a byte budget closed the gate");
     // A proposal is refused at `prepare`, before any seal exists, so the committed state is
     // untouched and still readable. `unavailable` only latches once a *sealed* commit is
     // refused, which this loop cannot reach.
     assert!(!state.is_unavailable(), "no sealed commit was refused");
     let image = state.encode_store().unwrap();
-    assert_eq!(
-        image.len(),
-        state.image_size(),
-        "the image still round-trips"
-    );
+    assert_eq!(image.len(), state.image_size(), "the image still round-trips");
     let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
     assert_eq!(restored.commit_bytes, state.commit_bytes);
 }
@@ -660,9 +620,7 @@ fn size_gate_counts_every_parent_of_a_sealed_commit() {
     let plain = 2 + COMMIT_FIXED + action_len + DIAGNOSTIC_ROW;
     state.commit_bytes = MAX_IMAGE - state.image_size() - plain - 1;
     assert!(
-        state
-            .exhausted(super::PrincipalId([9; 32]), 0, action_len)
-            .is_none(),
+        state.exhausted(super::PrincipalId([9; 32]), 0, action_len).is_none(),
         "without parents the commit still fits"
     );
     assert!(
@@ -685,17 +643,12 @@ fn a_latch_at_the_image_boundary_still_encodes_its_reason() {
     let plain = 2 + COMMIT_FIXED + action_len + DIAGNOSTIC_ROW;
     state.commit_bytes = MAX_IMAGE - state.image_size() - plain + 1;
     assert!(
-        state
-            .exhausted(super::PrincipalId([9; 32]), 0, action_len)
-            .is_some(),
+        state.exhausted(super::PrincipalId([9; 32]), 0, action_len).is_some(),
         "no further commit fits beside the reserve"
     );
     state.disable_fork([7; 32]);
     let image = state.encode_store().unwrap();
-    assert!(
-        image.len() <= MAX_IMAGE,
-        "the latch row kept the image encodable"
-    );
+    assert!(image.len() <= MAX_IMAGE, "the latch row kept the image encodable");
     let restored = State::decode_store(&image, NET, root().public(), 1).unwrap();
     assert_eq!(restored.termination(), Some(super::Termination::Fork));
     assert_eq!(
@@ -783,9 +736,7 @@ fn parent_bearing_op_at_the_boundary_fails_closed_in_accept() {
     state.commit_bytes += MAX_IMAGE - state.image_size() - plain - 1;
     assert!(matches!(
         state.prepare(op, &root(), at),
-        Err(Error::Capacity(crate::CapacityError::Governance(
-            CapacityKind::Image
-        )))
+        Err(Error::Capacity(crate::CapacityError::Governance(CapacityKind::Image)))
     ));
 }
 
@@ -858,9 +809,7 @@ fn capacity_latch_leaves_a_reason_and_a_diagnostic_across_restart() {
     state.commit_bytes += MAX_IMAGE - state.image_size() - 2 - COMMIT_FIXED - action_len + 1;
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Capacity(crate::CapacityError::Governance(
-            CapacityKind::Image
-        )))
+        Err(Error::Capacity(crate::CapacityError::Governance(CapacityKind::Image)))
     ));
     assert!(state.is_unavailable());
     assert_eq!(
@@ -895,15 +844,13 @@ fn disable_reports_disabled_and_fork_reports_fork() {
     let mut withdrawn = fresh();
     withdrawn.disable();
     assert_eq!(withdrawn.termination(), Some(super::Termination::Disabled));
-    let restored =
-        State::decode_store(&withdrawn.encode_store().unwrap(), NET, root().public(), 1).unwrap();
+    let restored = State::decode_store(&withdrawn.encode_store().unwrap(), NET, root().public(), 1).unwrap();
     assert_eq!(restored.termination(), Some(super::Termination::Disabled));
 
     let mut forked = fresh();
     append(&mut forked, rule(1));
     forked.disable_fork([4; 32]);
     assert_eq!(forked.termination(), Some(super::Termination::Fork));
-    let restored =
-        State::decode_store(&forked.encode_store().unwrap(), NET, root().public(), 1).unwrap();
+    let restored = State::decode_store(&forked.encode_store().unwrap(), NET, root().public(), 1).unwrap();
     assert_eq!(restored.termination(), Some(super::Termination::Fork));
 }

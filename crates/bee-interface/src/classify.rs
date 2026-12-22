@@ -21,15 +21,11 @@ enum Group {
 fn group(class: &RawClass) -> Option<Group> {
     match class {
         RawClass::KernelKind(kind) => Some(match kind.as_str() {
-            "tun" | "tap" | "wireguard" | "ipip" | "ip6tnl" | "gre" | "gretap" | "ip6gre"
-            | "ip6gretap" | "sit" | "vxlan" | "geneve" | "vti" | "vti6" | "xfrm" | "nlmon" => {
-                Group::Tunnel
-            }
+            "tun" | "tap" | "wireguard" | "ipip" | "ip6tnl" | "gre" | "gretap" | "ip6gre" | "ip6gretap" | "sit"
+            | "vxlan" | "geneve" | "vti" | "vti6" | "xfrm" | "nlmon" => Group::Tunnel,
             "veth" | "ifb" | "dummy" => Group::Container,
             "bridge" => Group::Bridge,
-            "vlan" | "macvlan" | "ipvlan" | "bond" | "vrf" | "bond_slave" | "team" => {
-                Group::Stacked
-            }
+            "vlan" | "macvlan" | "ipvlan" | "bond" | "vrf" | "bond_slave" | "team" => Group::Stacked,
             _ => return None,
         }),
         // IF_TYPE_TUNNEL / IF_TYPE_PPP
@@ -87,9 +83,7 @@ fn bridge(links: &[LinkFacts], link: &LinkFacts) -> InterfaceKind {
         .filter(|candidate| candidate.master == Some(link.index))
         .peekable();
     let has_uplink = match ports.peek() {
-        Some(_) => {
-            ports.any(|port| !matches!(group(&port.class), Some(Group::Container | Group::Tunnel)))
-        }
+        Some(_) => ports.any(|port| !matches!(group(&port.class), Some(Group::Container | Group::Tunnel))),
         None => link.default_route,
     };
     InterfaceKind::Bridge { has_uplink }
@@ -112,9 +106,7 @@ pub(crate) fn interfaces(links: Vec<LinkFacts>) -> Vec<InterfaceInfo> {
                 medium: link.medium,
                 addresses: link.addresses.clone(),
             };
-            interface
-                .addresses
-                .sort_unstable_by_key(|address| address.ip);
+            interface.addresses.sort_unstable_by_key(|address| address.ip);
             interface
         })
         .collect();
@@ -180,10 +172,7 @@ mod tests {
                 ("lo".to_owned(), InterfaceKind::Loopback),
                 ("bee".to_owned(), InterfaceKind::Tunnel),
                 ("wg0".to_owned(), InterfaceKind::Tunnel),
-                (
-                    "vmbr0".to_owned(),
-                    InterfaceKind::Bridge { has_uplink: true }
-                ),
+                ("vmbr0".to_owned(), InterfaceKind::Bridge { has_uplink: true }),
                 ("vlan10".to_owned(), InterfaceKind::Stacked),
                 ("veth1".to_owned(), InterfaceKind::Container),
                 ("tap0".to_owned(), InterfaceKind::Tunnel),
@@ -213,18 +202,9 @@ mod tests {
         assert_eq!(
             kinds(&links),
             vec![
-                (
-                    "docker0".to_owned(),
-                    InterfaceKind::Bridge { has_uplink: false }
-                ),
-                (
-                    "vmbr0".to_owned(),
-                    InterfaceKind::Bridge { has_uplink: true }
-                ),
-                (
-                    "vmbr1".to_owned(),
-                    InterfaceKind::Bridge { has_uplink: true }
-                ),
+                ("docker0".to_owned(), InterfaceKind::Bridge { has_uplink: false }),
+                ("vmbr0".to_owned(), InterfaceKind::Bridge { has_uplink: true }),
+                ("vmbr1".to_owned(), InterfaceKind::Bridge { has_uplink: true }),
                 ("veth0".to_owned(), InterfaceKind::Container),
                 ("eno1".to_owned(), InterfaceKind::Wired),
                 ("veth1".to_owned(), InterfaceKind::Container),
@@ -248,10 +228,7 @@ mod tests {
                     "br-ec2b1f0ebc32".to_owned(),
                     InterfaceKind::Bridge { has_uplink: false }
                 ),
-                (
-                    "vmbr0".to_owned(),
-                    InterfaceKind::Bridge { has_uplink: true }
-                ),
+                ("vmbr0".to_owned(), InterfaceKind::Bridge { has_uplink: true }),
             ]
         );
         // 默认路由与从端口无关：挂着物理端口的网桥不看路由事实。
@@ -261,10 +238,7 @@ mod tests {
         wired.parent_bus = Some("pci".into());
         wired.master = Some(33);
         let links = vec![ported, wired];
-        assert_eq!(
-            kinds(&links)[0].1,
-            InterfaceKind::Bridge { has_uplink: true }
-        );
+        assert_eq!(kinds(&links)[0].1, InterfaceKind::Bridge { has_uplink: true });
     }
 
     #[test]
@@ -282,9 +256,7 @@ mod tests {
         loopback.medium = Medium::Loopback;
         let mut protocol = link(7, "ppp0");
         protocol.medium = Medium::Other(512);
-        let links = vec![
-            physical, virtio, unknown, headerless, wireless, loopback, protocol,
-        ];
+        let links = vec![physical, virtio, unknown, headerless, wireless, loopback, protocol];
         assert_eq!(
             kinds(&links),
             vec![
@@ -351,10 +323,7 @@ mod tests {
         let alpha = link(1, "alpha");
         let assembled = interfaces(vec![beta, alpha]);
         assert_eq!(
-            assembled
-                .iter()
-                .map(|i| i.name.as_str())
-                .collect::<Vec<_>>(),
+            assembled.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
             vec!["alpha", "beta"]
         );
         assert_eq!(assembled[1].index, 2);

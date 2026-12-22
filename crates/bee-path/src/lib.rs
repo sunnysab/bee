@@ -18,9 +18,7 @@ pub const INSTALL_TIMEOUT: u64 = 10;
 pub mod multicast;
 pub mod routing;
 pub mod runtime;
-pub use routing::{
-    CrossGraph, CrossPlannedRoute, PlanConstraints, PlannedLink, PlannedRoute, Planner,
-};
+pub use routing::{CrossGraph, CrossPlannedRoute, PlanConstraints, PlannedLink, PlannedRoute, Planner};
 /// Refresh interval cap; short leases refresh every `lease / 3`.
 pub const REFRESH_CAP: u16 = 20;
 /// Bound on live-plus-tombstone path entries per node.
@@ -133,10 +131,7 @@ impl PathMtu {
         let (reference, _) = self.sample_round?;
         let previous_reference = self.previous_round?;
         let previous = self.previous?;
-        if previous_reference == [0; 16]
-            || previous_reference == reference
-            || previous.expires_at_ms <= now_ms
-        {
+        if previous_reference == [0; 16] || previous_reference == reference || previous.expires_at_ms <= now_ms {
             return None;
         }
         let capacity = match previous.capacity {
@@ -308,10 +303,7 @@ impl Installer {
 
     /// Opt-in extended retirement policy; existing tombstones and wire/state transitions remain unchanged.
     pub fn enable_churn_policy(&mut self, source_limit: usize) -> Result<()> {
-        if !self.paths.is_empty()
-            || self.churn.is_some()
-            || !(1..=MAX_PATHS / 2).contains(&source_limit)
-        {
+        if !self.paths.is_empty() || self.churn.is_some() || !(1..=MAX_PATHS / 2).contains(&source_limit) {
             return Err(Error::Invalid("BAD_PATH_CHURN_POLICY"));
         }
         self.churn = Some(ChurnPolicy {
@@ -360,31 +352,22 @@ impl Installer {
         {
             path.signature_until = path.signature_until.max(expires);
             if matches!(payload, Payload::Request(_)) {
-                path.request_issued =
-                    Some(path.request_issued.map_or(issued, |old| old.max(issued)));
+                path.request_issued = Some(path.request_issued.map_or(issued, |old| old.max(issued)));
             }
         }
     }
 
     fn retirement(&self, now: u64) -> Option<(u64, u64)> {
-        self.churn
-            .as_ref()
-            .filter(|policy| policy.clock_ready)
-            .map(|policy| {
-                (
-                    now.max(policy.mono).saturating_add(RETENTION_SECS),
-                    policy.wall.saturating_add(RETENTION_SECS),
-                )
-            })
+        self.churn.as_ref().filter(|policy| policy.clock_ready).map(|policy| {
+            (
+                now.max(policy.mono).saturating_add(RETENTION_SECS),
+                policy.wall.saturating_add(RETENTION_SECS),
+            )
+        })
     }
 
     /// Reclaims metadata only after clocks, signed windows, Labels and host I/O references retire.
-    pub fn reap_retired(
-        &mut self,
-        wall: u64,
-        now_secs: u64,
-        retained_paths: &BTreeSet<PathId>,
-    ) -> Vec<PathId> {
+    pub fn reap_retired(&mut self, wall: u64, now_secs: u64, retained_paths: &BTreeSet<PathId>) -> Vec<PathId> {
         self.observe_time(wall, now_secs);
         let Some(policy) = &mut self.churn else {
             return Vec::new();
@@ -415,11 +398,9 @@ impl Installer {
                 continue;
             }
             if path.index > 0
-                && path.label.is_some_and(|label| {
-                    self.labels
-                        .get(label)
-                        .is_ok_and(|binding| binding.path == *id)
-                })
+                && path
+                    .label
+                    .is_some_and(|label| self.labels.get(label).is_ok_and(|binding| binding.path == *id))
             {
                 continue;
             }
@@ -522,24 +503,12 @@ impl Installer {
     }
 
     /// Process one already-verified CONTROL envelope received from `ingress`.
-    pub fn handle(
-        &mut self,
-        e: &Envelope,
-        ingress: NodeId,
-        now: u64,
-        access: &Access,
-    ) -> Result<Vec<Effect>> {
+    pub fn handle(&mut self, e: &Envelope, ingress: NodeId, now: u64, access: &Access) -> Result<Vec<Effect>> {
         self.handle_at(e, ingress, now, now.saturating_mul(1000), access)
     }
 
     /// 使用单调毫秒精度处理 CONTROL；其他路径状态沿用秒时钟。
-    pub fn handle_ms(
-        &mut self,
-        e: &Envelope,
-        ingress: NodeId,
-        now_ms: u64,
-        access: &Access,
-    ) -> Result<Vec<Effect>> {
+    pub fn handle_ms(&mut self, e: &Envelope, ingress: NodeId, now_ms: u64, access: &Access) -> Result<Vec<Effect>> {
         self.handle_at(e, ingress, now_ms / 1000, now_ms, access)
     }
 
@@ -600,10 +569,7 @@ impl Installer {
             .paths
             .get_mut(&path)
             .ok_or(Error::Path(bee_core::PathError::NoPath))?;
-        if p.index != 0
-            || p.generation != generation
-            || matches!(p.phase, Phase::Dead | Phase::Draining)
-        {
+        if p.index != 0 || p.generation != generation || matches!(p.phase, Phase::Dead | Phase::Draining) {
             return Err(Error::Path(bee_core::PathError::NotSourceRequest));
         }
         let lease = lease.unwrap_or(p.lease);
@@ -631,10 +597,7 @@ impl Installer {
 
     /// Outbound binding for DATA. Only an active, unexpired source path is usable.
     pub fn route(&self, path: PathId, now: u64) -> Result<Outbound> {
-        let p = self
-            .paths
-            .get(&path)
-            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+        let p = self.paths.get(&path).ok_or(Error::Path(bee_core::PathError::NoPath))?;
         if p.index != 0 {
             return Err(Error::Path(bee_core::PathError::NotSource));
         }
@@ -647,9 +610,7 @@ impl Installer {
             label,
             peer: p.hops[p.hops.len() - 1],
             epoch: p.epoch,
-            mode: p
-                .next_mode
-                .ok_or(Error::Path(bee_core::PathError::NoEgressMode))?,
+            mode: p.next_mode.ok_or(Error::Path(bee_core::PathError::NoEgressMode))?,
             generation: p.generation,
             lease_deadline_secs: p.deadline,
             frame_budget: p.frame_budget,
@@ -659,10 +620,7 @@ impl Installer {
     /// Source-initiated graceful teardown; downstream labels drain, never revoke.
     /// `_now` is part of the runtime contract but a source owns no inbound label.
     pub fn release(&mut self, path: PathId, now: u64) -> Result<Vec<Effect>> {
-        let p = self
-            .paths
-            .get(&path)
-            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+        let p = self.paths.get(&path).ok_or(Error::Path(bee_core::PathError::NoPath))?;
         if p.index != 0 {
             return Err(Error::Path(bee_core::PathError::NotSource));
         }
@@ -705,8 +663,7 @@ impl Installer {
             if p.phase == Phase::Dead {
                 continue;
             }
-            let (index, generation, phase, label, lease) =
-                (p.index, p.generation, p.phase, p.label, p.lease);
+            let (index, generation, phase, label, lease) = (p.index, p.generation, p.phase, p.label, p.lease);
             // 待安装路径已绑定的逐跳代次过期后，后续 COMMIT 或 READY 无法再通过校验。
             if !self.authorized(&p.hops, index, p.epoch, access)
                 || (phase == Phase::Pending && !self.current_modes(id, access))
@@ -723,11 +680,7 @@ impl Installer {
                 }
                 Phase::Active if index > 0 => {
                     let expired = match label {
-                        Some(l) => self
-                            .labels
-                            .get(l)
-                            .map(|b| b.lease_until <= now)
-                            .unwrap_or(true),
+                        Some(l) => self.labels.get(l).map(|b| b.lease_until <= now).unwrap_or(true),
                         None => true,
                     };
                     if expired {
@@ -739,9 +692,8 @@ impl Installer {
                         let p = self.paths.get_mut(&id).expect("checked");
                         // Pruning an uncorrelated pending entry must never abort a path
                         // whose active deadline is still in the future.
-                        p.pending.retain(|_, (sent_at, _)| {
-                            now < sent_at.saturating_add(INSTALL_TIMEOUT)
-                        });
+                        p.pending
+                            .retain(|_, (sent_at, _)| now < sent_at.saturating_add(INSTALL_TIMEOUT));
                         (p.deadline, p.refresh_at)
                     };
                     if deadline <= now {
@@ -816,10 +768,7 @@ impl Installer {
 
     /// Paths in the ACTIVE phase; pending and draining paths do not count.
     pub fn active_count(&self) -> usize {
-        self.paths
-            .values()
-            .filter(|p| p.phase == Phase::Active)
-            .count()
+        self.paths.values().filter(|p| p.phase == Phase::Active).count()
     }
 
     fn on_request(
@@ -927,13 +876,7 @@ impl Installer {
         }
     }
 
-    fn on_offer(
-        &mut self,
-        e: &Envelope,
-        ingress: NodeId,
-        now: u64,
-        access: &Access,
-    ) -> Result<Vec<Effect>> {
+    fn on_offer(&mut self, e: &Envelope, ingress: NodeId, now: u64, access: &Access) -> Result<Vec<Effect>> {
         let Payload::Offer {
             path,
             index,
@@ -950,10 +893,7 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, epoch, phase, stored, stored_down, lease, stored_gen) = {
-            let p = self
-                .paths
-                .get(path)
-                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+            let p = self.paths.get(path).ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (
                 p.index,
                 p.hops.len(),
@@ -1007,9 +947,7 @@ impl Installer {
         if stored.is_some() && p.next_mode != Some(*offered_ingress) {
             return Err(Error::Path(bee_core::PathError::OfferModeChanged));
         }
-        if phase == Phase::Pending
-            && (p.next_mode != Some(*offered_ingress) || !self.current_modes(*path, access))
-        {
+        if phase == Phase::Pending && (p.next_mode != Some(*offered_ingress) || !self.current_modes(*path, access)) {
             return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
         }
         if phase == Phase::Pending && now >= p.install_at.saturating_add(INSTALL_TIMEOUT) {
@@ -1077,21 +1015,12 @@ impl Installer {
         }
     }
 
-    fn on_commit(
-        &mut self,
-        e: &Envelope,
-        ingress: NodeId,
-        now: u64,
-        access: &Access,
-    ) -> Result<Vec<Effect>> {
+    fn on_commit(&mut self, e: &Envelope, ingress: NodeId, now: u64, access: &Access) -> Result<Vec<Effect>> {
         let Payload::Commit { path, generation } = &e.payload else {
             return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, epoch, phase, label, lease, stored_gen) = {
-            let p = self
-                .paths
-                .get(path)
-                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+            let p = self.paths.get(path).ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (
                 p.index,
                 p.hops.len(),
@@ -1128,9 +1057,7 @@ impl Installer {
             }
             _ => {}
         }
-        if phase == Phase::Pending
-            && now >= self.paths[path].install_at.saturating_add(INSTALL_TIMEOUT)
-        {
+        if phase == Phase::Pending && now >= self.paths[path].install_at.saturating_add(INSTALL_TIMEOUT) {
             return Err(Error::Path(bee_core::PathError::Expired));
         }
         let label = label.ok_or(Error::Path(bee_core::PathError::NoLabel))?;
@@ -1142,8 +1069,7 @@ impl Installer {
                 return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
             }
             self.labels.activate(label, *path, stored_gen, now)?;
-            self.labels
-                .refresh(label, now.saturating_add(u64::from(lease)), now)?;
+            self.labels.refresh(label, now.saturating_add(u64::from(lease)), now)?;
             self.paths.get_mut(path).expect("checked").phase = Phase::Active;
         }
         if pindex + 1 == n {
@@ -1158,19 +1084,11 @@ impl Installer {
                 },
             }])
         } else {
-            Ok(vec![Effect::Forward {
-                next: hops[pindex + 1],
-            }])
+            Ok(vec![Effect::Forward { next: hops[pindex + 1] }])
         }
     }
 
-    fn on_ready(
-        &mut self,
-        e: &Envelope,
-        ingress: NodeId,
-        now: u64,
-        access: &Access,
-    ) -> Result<Vec<Effect>> {
+    fn on_ready(&mut self, e: &Envelope, ingress: NodeId, now: u64, access: &Access) -> Result<Vec<Effect>> {
         let Payload::Ready {
             path,
             generation,
@@ -1181,18 +1099,8 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, epoch, phase, stored_gen) = {
-            let p = self
-                .paths
-                .get(path)
-                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
-            (
-                p.index,
-                p.hops.len(),
-                p.hops.clone(),
-                p.epoch,
-                p.phase,
-                p.generation,
-            )
+            let p = self.paths.get(path).ok_or(Error::Path(bee_core::PathError::NoPath))?;
+            (p.index, p.hops.len(), p.hops.clone(), p.epoch, p.phase, p.generation)
         };
         if *generation != stored_gen {
             return Err(Error::Path(bee_core::PathError::StaleGeneration));
@@ -1222,9 +1130,7 @@ impl Installer {
             if phase != Phase::Active {
                 return Err(Error::Path(bee_core::PathError::PathNotActive));
             }
-            return Ok(vec![Effect::Forward {
-                next: hops[pindex - 1],
-            }]);
+            return Ok(vec![Effect::Forward { next: hops[pindex - 1] }]);
         }
         if phase == Phase::Pending {
             if now >= self.paths[path].install_at.saturating_add(INSTALL_TIMEOUT) {
@@ -1234,8 +1140,7 @@ impl Installer {
                 return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
             }
         }
-        let Some((sent_at, expected_lease)) = self.paths[path].pending.get(request_id).copied()
-        else {
+        let Some((sent_at, expected_lease)) = self.paths[path].pending.get(request_id).copied() else {
             // Stale or duplicate READY: it must never extend a newer refresh.
             return Ok(Vec::new());
         };
@@ -1279,10 +1184,7 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, epoch, phase, label, stored_gen, requested) = {
-            let p = self
-                .paths
-                .get(path)
-                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+            let p = self.paths.get(path).ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (
                 p.index,
                 p.hops.len(),
@@ -1323,13 +1225,9 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
         }
         let label = label.ok_or(Error::Path(bee_core::PathError::NoLabel))?;
-        self.labels
-            .refresh(label, now.saturating_add(u64::from(*lease)), now)?;
+        self.labels.refresh(label, now.saturating_add(u64::from(*lease)), now)?;
         let mtu = &mut self.paths.get_mut(path).expect("checked").mtu;
-        if mtu
-            .last_refresh_seq
-            .is_none_or(|sequence| e.sequence > sequence)
-        {
+        if mtu.last_refresh_seq.is_none_or(|sequence| e.sequence > sequence) {
             mtu.last_refresh_seq = Some(e.sequence);
             mtu.expect_refresh_at(e.id, now_ms);
         }
@@ -1345,9 +1243,7 @@ impl Installer {
                 },
             }])
         } else {
-            Ok(vec![Effect::Forward {
-                next: hops[pindex + 1],
-            }])
+            Ok(vec![Effect::Forward { next: hops[pindex + 1] }])
         }
     }
 
@@ -1356,10 +1252,7 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, phase, label) = {
-            let p = self
-                .paths
-                .get(path)
-                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+            let p = self.paths.get(path).ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (p.index, p.hops.len(), p.hops.clone(), p.phase, p.label)
         };
         if *generation != self.paths[path].generation {
@@ -1396,9 +1289,7 @@ impl Installer {
         if pindex + 1 == n {
             Ok(Vec::new())
         } else {
-            Ok(vec![Effect::Forward {
-                next: hops[pindex + 1],
-            }])
+            Ok(vec![Effect::Forward { next: hops[pindex + 1] }])
         }
     }
 
@@ -1412,10 +1303,7 @@ impl Installer {
             return Err(Error::Path(bee_core::PathError::UnsupportedPathMessage));
         };
         let (pindex, n, hops, phase) = {
-            let p = self
-                .paths
-                .get(path)
-                .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+            let p = self.paths.get(path).ok_or(Error::Path(bee_core::PathError::NoPath))?;
             (p.index, p.hops.len(), p.hops.clone(), p.phase)
         };
         if *generation != self.paths[path].generation {
@@ -1424,16 +1312,8 @@ impl Installer {
         if !hops.contains(&e.origin) || e.recipient != self.local {
             return Err(Error::Invalid("BAD_ABORT_ORIGIN"));
         }
-        let prev = if pindex > 0 {
-            Some(hops[pindex - 1])
-        } else {
-            None
-        };
-        let next = if pindex + 1 < n {
-            Some(hops[pindex + 1])
-        } else {
-            None
-        };
+        let prev = if pindex > 0 { Some(hops[pindex - 1]) } else { None };
+        let next = if pindex + 1 < n { Some(hops[pindex + 1]) } else { None };
         if Some(ingress) != prev && Some(ingress) != next {
             return Err(Error::Invalid("BAD_INGRESS"));
         }
@@ -1520,10 +1400,7 @@ impl Installer {
     }
 
     fn offer(&self, path: PathId) -> Result<Effect> {
-        let p = self
-            .paths
-            .get(&path)
-            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+        let p = self.paths.get(&path).ok_or(Error::Path(bee_core::PathError::NoPath))?;
         let label = p.label.ok_or(Error::Path(bee_core::PathError::NoLabel))?;
         let binding = self.labels.get(label)?;
         let prev = p.hops[p.index - 1];
@@ -1536,11 +1413,7 @@ impl Installer {
                 path,
                 index: p.index as u8,
                 label,
-                downstream: if terminal {
-                    [0; 32]
-                } else {
-                    p.hops[p.index + 1]
-                },
+                downstream: if terminal { [0; 32] } else { p.hops[p.index + 1] },
                 downstream_label: p.next_label,
                 generation: p.generation,
                 action: if terminal { 1 } else { 2 },
@@ -1630,11 +1503,7 @@ impl Installer {
         now_ms: u64,
     ) -> Option<TerminalReport> {
         let p = self.paths.get(&path)?;
-        if p.generation != generation
-            || p.phase != Phase::Active
-            || p.index == 0
-            || p.index + 1 == p.hops.len()
-        {
+        if p.generation != generation || p.phase != Phase::Active || p.index == 0 || p.index + 1 == p.hops.len() {
             return None;
         }
         if reference != [0; 16]
@@ -1666,10 +1535,7 @@ impl Installer {
         let Some(p) = self.paths.get(&report.path) else {
             return false;
         };
-        if p.generation != report.generation
-            || p.phase != Phase::Active
-            || p.index == 0
-            || p.index + 1 == p.hops.len()
+        if p.generation != report.generation || p.phase != Phase::Active || p.index == 0 || p.index + 1 == p.hops.len()
         {
             return false;
         }
@@ -1684,10 +1550,7 @@ impl Installer {
         let Some(p) = self.paths.get_mut(&report.path) else {
             return;
         };
-        if p.generation != report.generation
-            || p.phase != Phase::Active
-            || p.index == 0
-            || p.index + 1 == p.hops.len()
+        if p.generation != report.generation || p.phase != Phase::Active || p.index == 0 || p.index + 1 == p.hops.len()
         {
             return;
         }
@@ -1785,12 +1648,7 @@ impl Installer {
     }
 
     /// 源端有效路径上最近一轮的新鲜确认容量。
-    pub fn confirmed_capacity(
-        &self,
-        path: PathId,
-        generation: u32,
-        now_ms: u64,
-    ) -> Option<Capacity> {
+    pub fn confirmed_capacity(&self, path: PathId, generation: u32, now_ms: u64) -> Option<Capacity> {
         let route = self.route(path, now_ms / 1000).ok()?;
         if route.generation != generation {
             return None;
@@ -1808,32 +1666,20 @@ impl Installer {
     }
 
     /// 本跳应向入口通告的容量：本地与下游取较小值。
-    pub fn advertised_capacity(
-        &self,
-        path: PathId,
-        generation: u32,
-        local: Capacity,
-        now_ms: u64,
-    ) -> Capacity {
+    pub fn advertised_capacity(&self, path: PathId, generation: u32, local: Capacity, now_ms: u64) -> Capacity {
         let Some(p) = self.paths.get(&path) else {
             return local;
         };
         if p.generation != generation {
             return local;
         }
-        let downstream = p
-            .mtu
-            .effective_downstream(now_ms)
-            .unwrap_or(Capacity::Unusable);
+        let downstream = p.mtu.effective_downstream(now_ms).unwrap_or(Capacity::Unusable);
         fold_capacity(local, downstream)
     }
 
     /// Signed DATA frame budget for the exact path generation, including draining paths.
     pub fn signed_frame_budget(&self, path: PathId, generation: u32) -> Result<u16> {
-        let entry = self
-            .paths
-            .get(&path)
-            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
+        let entry = self.paths.get(&path).ok_or(Error::Path(bee_core::PathError::NoPath))?;
         if entry.generation != generation {
             return Err(Error::Path(bee_core::PathError::StaleGeneration));
         }
@@ -1856,16 +1702,13 @@ impl Installer {
 
     /// Used by runtime revocation to discard queued controls for affected paths.
     pub fn contains_hop(&self, path: PathId, peer: NodeId) -> bool {
-        self.paths
-            .get(&path)
-            .is_some_and(|p| p.hops.contains(&peer))
+        self.paths.get(&path).is_some_and(|p| p.hops.contains(&peer))
     }
 
     /// True only for a prepared outgoing leg of a locally usable directed overlay path.
     pub fn sends_to(&self, path: PathId, peer: NodeId) -> bool {
         self.paths.get(&path).is_some_and(|p| {
-            matches!(p.phase, Phase::Active | Phase::Draining)
-                && p.hops.get(p.index + 1) == Some(&peer)
+            matches!(p.phase, Phase::Active | Phase::Draining) && p.hops.get(p.index + 1) == Some(&peer)
         })
     }
 
@@ -1876,8 +1719,7 @@ impl Installer {
                 .paths
                 .values()
                 .filter(|path| {
-                    matches!(path.phase, Phase::Pending | Phase::Active)
-                        && path.hops.first() == Some(&source)
+                    matches!(path.phase, Phase::Pending | Phase::Active) && path.hops.first() == Some(&source)
                 })
                 .count()
                 >= policy.source_limit
@@ -2080,10 +1922,7 @@ mod retention_tests {
                 source: a.id(),
                 target: b.id(),
                 trust,
-                neighbors: BTreeMap::from([
-                    (a.id(), IngressMode::TrustedLab),
-                    (b.id(), IngressMode::TrustedLab),
-                ]),
+                neighbors: BTreeMap::from([(a.id(), IngressMode::TrustedLab), (b.id(), IngressMode::TrustedLab)]),
                 epochs: BTreeSet::from([(a.id(), [7; 16]), (b.id(), [7; 16])]),
             }
         }
@@ -2140,9 +1979,7 @@ mod retention_tests {
         source.start(request.clone(), 0, &f.access()).unwrap();
         let envelope = f.envelope(request, 100);
         middle.handle(&envelope, f.source, 0, &f.access()).unwrap();
-        target
-            .handle(&envelope, relay.id(), 0, &f.access())
-            .unwrap();
+        target.handle(&envelope, relay.id(), 0, &f.access()).unwrap();
         for installer in [&mut source, &mut middle, &mut target] {
             installer.paths.get_mut(&[1; 16]).unwrap().phase = Phase::Active;
         }
@@ -2160,19 +1997,11 @@ mod retention_tests {
             capacity: 1400,
             reference,
         };
-        assert_eq!(
-            terminal.terminal_report(path, 1, 1400, reference),
-            Some(report)
-        );
+        assert_eq!(terminal.terminal_report(path, 1, 1400, reference), Some(report));
         assert_eq!(terminal.terminal_report(path, 2, 1400, reference), None);
         assert_eq!(relay.terminal_report(path, 1, 1400, reference), None);
         assert_eq!(source.terminal_report(path, 1, 1400, reference), None);
-        relay
-            .paths
-            .get_mut(&path)
-            .unwrap()
-            .mtu
-            .expect_refresh(reference);
+        relay.paths.get_mut(&path).unwrap().mtu.expect_refresh(reference);
         relay
             .record_remote_capacity(report, terminal.local, 1000, 1, 0)
             .unwrap();
@@ -2204,15 +2033,9 @@ mod retention_tests {
         );
         assert_eq!(
             relay.relay_report(path, 1, Capacity::Unusable, reference, 999),
-            Some(TerminalReport {
-                capacity: 0,
-                ..report
-            })
+            Some(TerminalReport { capacity: 0, ..report })
         );
-        assert_eq!(
-            relay.relay_report(path, 2, Capacity::Bytes(1500), reference, 999),
-            None
-        );
+        assert_eq!(relay.relay_report(path, 2, Capacity::Bytes(1500), reference, 999), None);
         assert_eq!(
             source.relay_report(path, 1, Capacity::Bytes(1500), reference, 999),
             None
@@ -2224,10 +2047,7 @@ mod retention_tests {
         terminal.paths.get_mut(&path).unwrap().phase = Phase::Dead;
         assert_eq!(terminal.terminal_report(path, 1, 1400, reference), None);
         relay.paths.get_mut(&path).unwrap().phase = Phase::Draining;
-        assert_eq!(
-            relay.relay_report(path, 1, Capacity::Bytes(1500), reference, 999),
-            None
-        );
+        assert_eq!(relay.relay_report(path, 1, Capacity::Bytes(1500), reference, 999), None);
     }
 
     #[test]
@@ -2241,12 +2061,7 @@ mod retention_tests {
             capacity: 1472,
             reference,
         };
-        relay
-            .paths
-            .get_mut(&path)
-            .unwrap()
-            .mtu
-            .expect_refresh(reference);
+        relay.paths.get_mut(&path).unwrap().mtu.expect_refresh(reference);
         assert!(
             relay
                 .record_remote_capacity(downstream, terminal.local, 1000, 1, 0)
@@ -2290,14 +2105,10 @@ mod retention_tests {
                 )
                 .unwrap()
         );
-        let unchanged = relay
-            .relay_report(path, 1, Capacity::Bytes(1200), [0; 16], 0)
-            .unwrap();
+        let unchanged = relay.relay_report(path, 1, Capacity::Bytes(1200), [0; 16], 0).unwrap();
         assert_eq!(unchanged.capacity, 1200);
         assert!(!relay.needs_async_relay_report(unchanged));
-        let higher = relay
-            .relay_report(path, 1, Capacity::Bytes(1472), [0; 16], 0)
-            .unwrap();
+        let higher = relay.relay_report(path, 1, Capacity::Bytes(1472), [0; 16], 0).unwrap();
         relay.note_relay_report(higher);
         assert_eq!(relay.paths[&path].mtu.advertised, Some(1200));
 
@@ -2350,9 +2161,7 @@ mod retention_tests {
                 .record_remote_capacity(lowered, terminal.local, 1000, 2, 0)
                 .unwrap()
         );
-        let lowered = relay
-            .relay_report(path, 1, Capacity::Bytes(1472), [0; 16], 0)
-            .unwrap();
+        let lowered = relay.relay_report(path, 1, Capacity::Bytes(1472), [0; 16], 0).unwrap();
         assert!(!relay.needs_async_relay_report(lowered));
         relay.note_relay_report(lowered);
         assert_eq!(relay.paths[&path].mtu.advertised, None);
@@ -2367,9 +2176,7 @@ mod retention_tests {
                 .record_remote_capacity(report, terminal.local, 1000, 3, 0)
                 .unwrap()
         );
-        let report = relay
-            .relay_report(path, 1, Capacity::Bytes(1472), [0; 16], 0)
-            .unwrap();
+        let report = relay.relay_report(path, 1, Capacity::Bytes(1472), [0; 16], 0).unwrap();
         assert!(relay.needs_async_relay_report(report));
         relay.note_relay_report(report);
         assert!(!relay.needs_async_relay_report(report));
@@ -2380,10 +2187,7 @@ mod retention_tests {
         let (_, mut relay, terminal) = report_paths();
         let path = [1; 16];
         let reference = [0; 16];
-        assert_eq!(
-            relay.relay_report(path, 1, Capacity::Bytes(1500), reference, 0),
-            None
-        );
+        assert_eq!(relay.relay_report(path, 1, Capacity::Bytes(1500), reference, 0), None);
         relay
             .record_remote_capacity(
                 TerminalReport {
@@ -2463,13 +2267,7 @@ mod retention_tests {
         };
         let record = |relay: &mut Installer, capacity, reference, expires, sequence, now| {
             relay
-                .record_remote_capacity(
-                    report(capacity, reference),
-                    f.target,
-                    expires,
-                    sequence,
-                    now,
-                )
+                .record_remote_capacity(report(capacity, reference), f.target, expires, sequence, now)
                 .unwrap()
         };
         assert!(!record(&mut relay, 1400, [3; 16], 1000, 100, 0));
@@ -2480,20 +2278,12 @@ mod retention_tests {
         );
         // 同 ID 的重复 REFRESH 不清除确认。
         relay.handle(&envelope, f.source, 0, &f.access()).unwrap();
-        assert!(
-            relay
-                .relay_report(path, 1, Capacity::Bytes(1472), [2; 16], 0)
-                .is_some()
-        );
+        assert!(relay.relay_report(path, 1, Capacity::Bytes(1472), [2; 16], 0).is_some());
         assert!(record(&mut relay, 1450, [2; 16], 2000, 2, 0));
         assert_eq!(relay.paths[&path].mtu.sample_round, Some(([2; 16], 1000)));
         assert!(record(&mut relay, 1200, [0; 16], 3000, 3, 0));
         assert_eq!(relay.paths[&path].mtu.sample_round, None);
-        assert!(
-            relay
-                .relay_report(path, 1, Capacity::Bytes(1472), [2; 16], 0)
-                .is_none()
-        );
+        assert!(relay.relay_report(path, 1, Capacity::Bytes(1472), [2; 16], 0).is_none());
         assert_eq!(
             relay.relay_report(path, 1, Capacity::Bytes(1472), [0; 16], 0),
             Some(report(1200, [0; 16]))
@@ -2544,13 +2334,8 @@ mod retention_tests {
         let mut r2 = Installer::new(r2_id.id(), f.trust.network);
         source.start(request.clone(), 0, &f.access()).unwrap();
         let mut envelope = f.envelope(request, 100);
-        for (relay, previous, next) in [
-            (&mut r1, f.source, r2_id.id()),
-            (&mut r2, r1_id.id(), f.target),
-        ] {
-            relay
-                .handle_ms(&envelope, previous, 0, &f.access())
-                .unwrap();
+        for (relay, previous, next) in [(&mut r1, f.source, r2_id.id()), (&mut r2, r1_id.id(), f.target)] {
+            relay.handle_ms(&envelope, previous, 0, &f.access()).unwrap();
             let label = relay
                 .allocate(
                     path,
@@ -2578,10 +2363,8 @@ mod retention_tests {
         envelope.id = [2; 16];
         envelope.sequence = 10;
         source.sent_ms(&refresh, envelope.id, 1000).unwrap();
-        r1.handle_ms(&envelope, f.source, 1234, &f.access())
-            .unwrap();
-        r2.handle_ms(&envelope, r1_id.id(), 2345, &f.access())
-            .unwrap();
+        r1.handle_ms(&envelope, f.source, 1234, &f.access()).unwrap();
+        r2.handle_ms(&envelope, r1_id.id(), 2345, &f.access()).unwrap();
         let report = TerminalReport {
             path,
             generation: 1,
@@ -2599,17 +2382,12 @@ mod retention_tests {
                     .record_remote_capacity(report, downstream, 73_000, 1, 33_000)
                     .unwrap()
             );
-            assert_eq!(
-                installer.paths[&path].mtu.sample_round,
-                Some((envelope.id, deadline))
-            );
+            assert_eq!(installer.paths[&path].mtu.sample_round, Some((envelope.id, deadline)));
         }
         source.sent_ms(&refresh, envelope.id, 34_000).unwrap();
         envelope.sequence = 11;
-        r1.handle_ms(&envelope, f.source, 34_000, &f.access())
-            .unwrap();
-        r2.handle_ms(&envelope, r1_id.id(), 34_000, &f.access())
-            .unwrap();
+        r1.handle_ms(&envelope, f.source, 34_000, &f.access()).unwrap();
+        r2.handle_ms(&envelope, r1_id.id(), 34_000, &f.access()).unwrap();
         for (installer, downstream, deadline) in [
             (&mut source, r1_id.id(), 41_000),
             (&mut r1, r2_id.id(), 41_234),
@@ -2634,10 +2412,8 @@ mod retention_tests {
         envelope.id = [3; 16];
         envelope.sequence = 12;
         source.sent_ms(&refresh, envelope.id, 50_000).unwrap();
-        r1.handle_ms(&envelope, f.source, 51_234, &f.access())
-            .unwrap();
-        r2.handle_ms(&envelope, r1_id.id(), 52_345, &f.access())
-            .unwrap();
+        r1.handle_ms(&envelope, f.source, 51_234, &f.access()).unwrap();
+        r2.handle_ms(&envelope, r1_id.id(), 52_345, &f.access()).unwrap();
         let late = TerminalReport {
             reference: envelope.id,
             ..report
@@ -2680,31 +2456,15 @@ mod retention_tests {
             capacity,
             reference,
         };
-        relay
-            .paths
-            .get_mut(&path)
-            .unwrap()
-            .mtu
-            .expect_refresh([2; 16]);
+        relay.paths.get_mut(&path).unwrap().mtu.expect_refresh([2; 16]);
         assert!(
             relay
                 .record_remote_capacity(report(1400, [2; 16]), terminal.local, 1000, 1, 0)
                 .unwrap()
         );
-        relay
-            .paths
-            .get_mut(&path)
-            .unwrap()
-            .mtu
-            .expect_refresh([3; 16]);
-        assert_eq!(
-            relay.remote_capacity(path, 1, 0),
-            Some(Capacity::Bytes(1400))
-        );
-        assert_eq!(
-            relay.relay_report(path, 1, Capacity::Bytes(1472), [3; 16], 0),
-            None
-        );
+        relay.paths.get_mut(&path).unwrap().mtu.expect_refresh([3; 16]);
+        assert_eq!(relay.remote_capacity(path, 1, 0), Some(Capacity::Bytes(1400)));
+        assert_eq!(relay.relay_report(path, 1, Capacity::Bytes(1472), [3; 16], 0), None);
         assert!(
             !relay
                 .record_remote_capacity(report(1400, [3; 16]), terminal.local, 0, 2, 0)
@@ -2798,10 +2558,7 @@ mod retention_tests {
                 )
                 .unwrap()
         );
-        assert_eq!(
-            installer.remote_capacity(path, 1, 0),
-            Some(Capacity::Bytes(1400))
-        );
+        assert_eq!(installer.remote_capacity(path, 1, 0), Some(Capacity::Bytes(1400)));
         assert!(
             installer
                 .record_remote_capacity(
@@ -2836,10 +2593,7 @@ mod retention_tests {
                     .unwrap()
             );
         }
-        assert_eq!(
-            installer.remote_capacity(path, 1, 0),
-            Some(Capacity::Bytes(1200))
-        );
+        assert_eq!(installer.remote_capacity(path, 1, 0), Some(Capacity::Bytes(1200)));
         assert_eq!(
             installer.advertised_capacity(path, 1, Capacity::Bytes(1500), 0),
             Capacity::Bytes(1200)
@@ -2885,10 +2639,7 @@ mod retention_tests {
                 )
                 .unwrap()
         };
-        let commit = Payload::Commit {
-            path,
-            generation: 1,
-        };
+        let commit = Payload::Commit { path, generation: 1 };
         source.sent(&commit, [1; 16], 0).unwrap();
         assert!(!record(&mut source, 1400, [1; 16], 1000, 1));
         let refresh = Payload::Refresh {
@@ -2913,10 +2664,7 @@ mod retention_tests {
             })
         );
         assert!(record(&mut source, 1400, [3; 16], 3000, 6));
-        assert_eq!(
-            source.remote_capacity(path, 1, 0),
-            Some(Capacity::Bytes(1400))
-        );
+        assert_eq!(source.remote_capacity(path, 1, 0), Some(Capacity::Bytes(1400)));
         // 无效的 sent 调用不能改变最近签出的 REFRESH。
         let wrong_generation = Payload::Refresh {
             path,
@@ -2959,28 +2707,16 @@ mod retention_tests {
         };
         source.sent(&refresh, [1; 16], 0).unwrap();
         assert!(record(&mut source, [1; 16], 1400, 7000, 1));
-        assert_eq!(
-            source.confirmed_capacity(path, 1, 0),
-            Some(Capacity::Bytes(1400))
-        );
+        assert_eq!(source.confirmed_capacity(path, 1, 0), Some(Capacity::Bytes(1400)));
         assert_eq!(source.stable_capacity(path, 1, 0), None);
         source.sent(&refresh, [2; 16], 0).unwrap();
         assert!(record(&mut source, [2; 16], 1300, 8000, 2));
-        assert_eq!(
-            source.stable_capacity(path, 1, 0),
-            Some(Capacity::Bytes(1300))
-        );
+        assert_eq!(source.stable_capacity(path, 1, 0), Some(Capacity::Bytes(1300)));
         source.sent(&refresh, [2; 16], 0).unwrap();
         assert!(record(&mut source, [2; 16], 1450, 10000, 3));
-        assert_eq!(
-            source.stable_capacity(path, 1, 0),
-            Some(Capacity::Bytes(1400))
-        );
+        assert_eq!(source.stable_capacity(path, 1, 0), Some(Capacity::Bytes(1400)));
         assert_eq!(source.stable_capacity(path, 1, 7000), None);
-        assert_eq!(
-            source.confirmed_capacity(path, 1, 7000),
-            Some(Capacity::Bytes(1450))
-        );
+        assert_eq!(source.confirmed_capacity(path, 1, 7000), Some(Capacity::Bytes(1450)));
         assert_eq!(source.confirmed_capacity(path, 1, 8000), None);
         source.sent(&refresh, [3; 16], 0).unwrap();
         assert!(record(&mut source, [3; 16], 0, 10000, 4));
@@ -3028,10 +2764,7 @@ mod retention_tests {
         assert!(record(&mut source, [1; 16], 1400, 1));
         source.sent(&refresh, [2; 16], 0).unwrap();
         assert!(record(&mut source, [2; 16], 1400, 2));
-        assert_eq!(
-            source.stable_capacity(path, 1, 0),
-            Some(Capacity::Bytes(1400))
-        );
+        assert_eq!(source.stable_capacity(path, 1, 0), Some(Capacity::Bytes(1400)));
         assert_eq!(source.stable_capacity(path, 2, 0), None);
         assert_eq!(source.stable_capacity(path, 1, 5000), None);
         assert_eq!(source.confirmed_capacity(path, 1, 5000), None);
@@ -3040,17 +2773,11 @@ mod retention_tests {
         assert_eq!(source.confirmed_capacity(path, 1, 0), None);
         assert_eq!(source.stable_capacity(path, 1, 0), None);
         assert!(record(&mut source, [2; 16], 1300, 4));
-        assert_eq!(
-            source.confirmed_capacity(path, 1, 0),
-            Some(Capacity::Bytes(1300))
-        );
+        assert_eq!(source.confirmed_capacity(path, 1, 0), Some(Capacity::Bytes(1300)));
         assert_eq!(source.stable_capacity(path, 1, 0), None);
         source.sent(&refresh, [3; 16], 0).unwrap();
         assert!(record(&mut source, [3; 16], 1400, 5));
-        assert_eq!(
-            source.stable_capacity(path, 1, 0),
-            Some(Capacity::Bytes(1300))
-        );
+        assert_eq!(source.stable_capacity(path, 1, 0), Some(Capacity::Bytes(1300)));
         source.paths.get_mut(&path).unwrap().phase = Phase::Draining;
         assert_eq!(source.stable_capacity(path, 1, 0), None);
         assert_eq!(source.confirmed_capacity(path, 1, 0), None);
@@ -3095,10 +2822,7 @@ mod retention_tests {
         assert!(!record(&mut source, 1400, 3000, 3, 1000));
         assert!(!record(&mut source, 1200, 1000, 3, 1000));
         assert!(record(&mut source, 1200, 3000, 3, 1000));
-        assert_eq!(
-            source.remote_capacity(path, 1, 1000),
-            Some(Capacity::Bytes(1200))
-        );
+        assert_eq!(source.remote_capacity(path, 1, 1000), Some(Capacity::Bytes(1200)));
     }
 
     fn retired(f: &Fixture) -> Installer {
@@ -3123,13 +2847,7 @@ mod retention_tests {
         installer.check_start(&request, &f.access()).unwrap();
         assert_eq!(installer.path_count(), 0);
         assert_eq!(installer.labels.occupied(), 0);
-        assert_eq!(
-            installer
-                .start(request.clone(), 0, &f.access())
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(installer.start(request.clone(), 0, &f.access()).unwrap().len(), 1);
         // An existing identical request remains idempotent even with its source quota full.
         installer.check_start(&request, &f.access()).unwrap();
         assert!(installer.start(request, 0, &f.access()).unwrap().is_empty());
@@ -3326,10 +3044,7 @@ mod retention_tests {
         i.labels.reap(RETENTION_SECS);
         i.labels.reap(RETENTION_SECS);
         let retained = BTreeSet::new();
-        assert_eq!(
-            i.reap_retired(1540, RETENTION_SECS, &retained),
-            vec![[1; 16]]
-        );
+        assert_eq!(i.reap_retired(1540, RETENTION_SECS, &retained), vec![[1; 16]]);
         let floor = i.churn.as_ref().unwrap().floors[&f.source];
         // Neither clock alone is enough to reclaim the replay source slot.
         i.reap_retired(floor.valid_until(), floor.retain_until - 1, &retained);
@@ -3346,10 +3061,7 @@ mod retention_tests {
         ));
         assert_eq!(i.path_count(), 0);
         let fresh = f.envelope(f.request(2), floor.issued_until + 1);
-        assert!(
-            i.handle(&fresh, f.source, floor.retain_until + 1, &f.access())
-                .is_ok()
-        );
+        assert!(i.handle(&fresh, f.source, floor.retain_until + 1, &f.access()).is_ok());
     }
     #[test]
     fn source_draining_metadata_is_collectable_and_legacy_mode_is_unchanged() {
@@ -3360,18 +3072,12 @@ mod retention_tests {
         source.start(f.request(1), 0, &f.access()).unwrap();
         source.observe_sent(&Payload::Request(f.request(1)), 100, 160);
         source.release([1; 16], 0).unwrap();
-        assert_eq!(
-            source.reap_retired(1540, 1440, &BTreeSet::new()),
-            vec![[1; 16]]
-        );
+        assert_eq!(source.reap_retired(1540, 1440, &BTreeSet::new()), vec![[1; 16]]);
         // A failed unsigned source attempt must not leak an uncollectable quota slot.
         source.observe_time(1600, 1500);
         source.start(f.request(2), 1500, &f.access()).unwrap();
         source.release([2; 16], 1500).unwrap();
-        assert_eq!(
-            source.reap_retired(3040, 2940, &BTreeSet::new()),
-            vec![[2; 16]]
-        );
+        assert_eq!(source.reap_retired(3040, 2940, &BTreeSet::new()), vec![[2; 16]]);
         let mut legacy = Installer::new(f.target, f.trust.network);
         legacy
             .handle(&f.envelope(f.request(1), 100), f.source, 0, &f.access())
@@ -3379,11 +3085,7 @@ mod retention_tests {
         legacy.invalidate(f.source, 0);
         legacy.labels.reap(100_000);
         legacy.labels.reap(100_000);
-        assert!(
-            legacy
-                .reap_retired(100_000, 100_000, &BTreeSet::new())
-                .is_empty()
-        );
+        assert!(legacy.reap_retired(100_000, 100_000, &BTreeSet::new()).is_empty());
         assert_eq!(legacy.path_count(), 1);
     }
     #[test]
@@ -3545,10 +3247,7 @@ mod retention_tests {
         assert_eq!(i.path_count(), 1);
         assert_eq!(i.churn.as_ref().unwrap().floors.len(), MAX_REPLAY_SOURCES);
         // Once those floors reach their validity horizon, GC can proceed again.
-        assert_eq!(
-            i.reap_retired(20_000, 20_000, &BTreeSet::new()),
-            vec![[1; 16]]
-        );
+        assert_eq!(i.reap_retired(20_000, 20_000, &BTreeSet::new()), vec![[1; 16]]);
         assert_eq!(i.path_count(), 0);
     }
 
@@ -3596,9 +3295,6 @@ mod retention_tests {
         };
         i.handle(&abort, f.source, 1440, &f.access()).unwrap();
         assert_eq!(i.labels.get(reused).unwrap().path, [9; 16]);
-        assert_eq!(
-            i.labels.get(reused).unwrap().state,
-            bee_core::label::State::Active
-        );
+        assert_eq!(i.labels.get(reused).unwrap().state, bee_core::label::State::Active);
     }
 }

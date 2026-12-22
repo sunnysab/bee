@@ -9,9 +9,7 @@ pub mod multicast;
 pub mod pmtu;
 pub mod stun;
 
-pub use bee_dataplane::{
-    DATA_PREFIX, DataHeader, HEADER_LEN, MIN_LEN, TAG_LEN, WireError, hop_fields,
-};
+pub use bee_dataplane::{DATA_PREFIX, DataHeader, HEADER_LEN, MIN_LEN, TAG_LEN, WireError, hop_fields};
 /// Per-hop HopAuth tag appended after the end-to-end DATA frame and its AEAD tag.
 pub const HOP_TAG_LEN: usize = 16;
 /// 最小可接受的 DATA 帧预算。
@@ -62,10 +60,7 @@ pub fn classify_with_stun(frame: &[u8], expected_transaction: Option<&[u8; 12]>)
     }
     if frame.first() == Some(&multicast::DATA_PREFIX) {
         FrameKind::Multicast
-    } else if matches!(
-        frame.first(),
-        Some(&DATA_PREFIX) | Some(&fragment::DATA_PREFIX)
-    ) {
+    } else if matches!(frame.first(), Some(&DATA_PREFIX) | Some(&fragment::DATA_PREFIX)) {
         FrameKind::Data
     } else {
         FrameKind::Unknown
@@ -143,10 +138,7 @@ mod demux_tests {
         assert_eq!(classify_with_stun(&frame, Some(&[7; 12])), FrameKind::Data);
         let frame = stun(0x1301);
         assert_eq!(classify(&frame), FrameKind::Multicast);
-        assert_eq!(
-            classify_with_stun(&frame, Some(&[8; 12])),
-            FrameKind::Multicast
-        );
+        assert_eq!(classify_with_stun(&frame, Some(&[8; 12])), FrameKind::Multicast);
         assert_eq!(classify_with_stun(&frame, Some(&[7; 12])), FrameKind::Stun);
     }
 

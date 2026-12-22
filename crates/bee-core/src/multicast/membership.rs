@@ -245,9 +245,7 @@ pub fn is_business_multicast_group(group: IpAddr) -> bool {
 
 fn is_unicast_source(source: IpAddr) -> bool {
     match source {
-        IpAddr::V4(source) => {
-            !source.is_unspecified() && !source.is_multicast() && !source.is_broadcast()
-        }
+        IpAddr::V4(source) => !source.is_unspecified() && !source.is_multicast() && !source.is_broadcast(),
         IpAddr::V6(source) => !source.is_unspecified() && !source.is_multicast(),
     }
 }
@@ -258,12 +256,7 @@ fn checksum_valid(bytes: &[u8]) -> bool {
     sum.checksum() == [0, 0]
 }
 
-fn ipv6_checksum_valid(
-    source: Ipv6Addr,
-    destination: Ipv6Addr,
-    payload: &[u8],
-    next_header: u8,
-) -> bool {
+fn ipv6_checksum_valid(source: Ipv6Addr, destination: Ipv6Addr, payload: &[u8], next_header: u8) -> bool {
     let length = match u32::try_from(payload.len()) {
         Ok(length) => length,
         Err(_) => return false,
@@ -291,9 +284,7 @@ fn parse_ipv4_options(options: &[u8]) -> Result<bool, MembershipError> {
             }
             1 => index += 1,
             IPV4_ROUTER_ALERT => {
-                let length = *options
-                    .get(index + 1)
-                    .ok_or(MembershipError::MalformedIpv4Option)?;
+                let length = *options.get(index + 1).ok_or(MembershipError::MalformedIpv4Option)?;
                 if length != 4 {
                     return Err(MembershipError::MalformedIpv4Option);
                 }
@@ -312,10 +303,7 @@ fn parse_ipv4_options(options: &[u8]) -> Result<bool, MembershipError> {
     Ok(router_alert)
 }
 
-fn parse_ipv4(
-    packet: &[u8],
-    context: &MembershipContext<'_>,
-) -> Result<MembershipReport, MembershipError> {
+fn parse_ipv4(packet: &[u8], context: &MembershipContext<'_>) -> Result<MembershipReport, MembershipError> {
     if packet.len() < 20 {
         return Err(MembershipError::Truncated);
     }
@@ -369,11 +357,7 @@ fn parse_ipv4(
     parse_igmp_v3(payload, source.into(), destination.into())
 }
 
-fn parse_igmp_v3(
-    payload: &[u8],
-    source: IpAddr,
-    destination: IpAddr,
-) -> Result<MembershipReport, MembershipError> {
+fn parse_igmp_v3(payload: &[u8], source: IpAddr, destination: IpAddr) -> Result<MembershipReport, MembershipError> {
     if payload.len() < 8 {
         return Err(MembershipError::Truncated);
     }
@@ -408,10 +392,7 @@ fn parse_igmp_v3(
     })
 }
 
-fn parse_ipv6(
-    packet: &[u8],
-    _context: &MembershipContext<'_>,
-) -> Result<MembershipReport, MembershipError> {
+fn parse_ipv6(packet: &[u8], _context: &MembershipContext<'_>) -> Result<MembershipReport, MembershipError> {
     if packet.len() < 40 {
         return Err(MembershipError::Truncated);
     }
@@ -444,9 +425,7 @@ fn parse_ipv6(
     if !(8..=MAX_IPV6_EXT_BYTES).contains(&extension_len) {
         return Err(MembershipError::UnsupportedIpv6Extension);
     }
-    let extension_end = 40usize
-        .checked_add(extension_len)
-        .ok_or(MembershipError::Truncated)?;
+    let extension_end = 40usize.checked_add(extension_len).ok_or(MembershipError::Truncated)?;
     if extension_end > packet.len() {
         return Err(MembershipError::Truncated);
     }
@@ -613,9 +592,7 @@ fn parse_records(
         let sources_bytes = source_count
             .checked_mul(address_len)
             .ok_or(MembershipError::MalformedRecord)?;
-        let aux_bytes = aux_words
-            .checked_mul(4)
-            .ok_or(MembershipError::MalformedRecord)?;
+        let aux_bytes = aux_words.checked_mul(4).ok_or(MembershipError::MalformedRecord)?;
         let end = offset
             .checked_add(sources_bytes)
             .and_then(|value| value.checked_add(aux_bytes))
@@ -644,11 +621,7 @@ fn parse_records(
         validate_group(group, family)?;
         validate_sources(&sources, family)?;
         bytes = &bytes[end..];
-        records.push(MembershipRecord {
-            kind,
-            group,
-            sources,
-        });
+        records.push(MembershipRecord { kind, group, sources });
     }
     if !bytes.is_empty() {
         return Err(MembershipError::MalformedRecord);
@@ -841,11 +814,7 @@ impl MembershipTable {
                 group: record.group,
             };
             touched.insert(key);
-            let previous = working
-                .entries
-                .get(&key)
-                .cloned()
-                .unwrap_or(FilterState::None);
+            let previous = working.entries.get(&key).cloned().unwrap_or(FilterState::None);
             let next = Self::transition_state(previous.clone(), record);
             if next.source_count() > working.limits.max_sources_per_group {
                 return Err(MembershipError::SourceLimitReached {
@@ -866,9 +835,7 @@ impl MembershipTable {
             if matches!(next, FilterState::None) {
                 working.entries.remove(&key);
             } else {
-                if !working.entries.contains_key(&key)
-                    && working.entries.len() >= working.limits.max_groups
-                {
+                if !working.entries.contains_key(&key) && working.entries.len() >= working.limits.max_groups {
                     return Err(MembershipError::GroupLimitReached {
                         limit: working.limits.max_groups,
                     });
@@ -880,17 +847,9 @@ impl MembershipTable {
         let mut transitions = Vec::new();
         for key in touched {
             let previous = self.entries.get(&key).cloned().unwrap_or(FilterState::None);
-            let current = working
-                .entries
-                .get(&key)
-                .cloned()
-                .unwrap_or(FilterState::None);
+            let current = working.entries.get(&key).cloned().unwrap_or(FilterState::None);
             if previous != current {
-                transitions.push(MembershipTransition {
-                    key,
-                    previous,
-                    current,
-                });
+                transitions.push(MembershipTransition { key, previous, current });
             }
         }
         *self = working;

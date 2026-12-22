@@ -73,13 +73,7 @@ fn grant_to(subject: &Identity, mask: u16, scope: Scope, expires: u64) -> Action
 }
 
 /// Root-sealed bytes that skipped `prepare`, to prove `accept` re-checks permissions.
-fn forge(
-    state: &State,
-    author: &Identity,
-    claims: OperationClaims,
-    action: Action,
-    at: u64,
-) -> Commit {
+fn forge(state: &State, author: &Identity, claims: OperationClaims, action: Action, at: u64) -> Commit {
     let op = Op::signed(author, claims, action).unwrap();
     Commit::signed(&root(), op, state.head().0 + 1, state.head().1, at).unwrap()
 }
@@ -181,10 +175,7 @@ fn regression_scope_cannot_be_laundered_by_overwriting_an_existing_rule_id() {
         Err(Error::Governance(GovernanceError::ScopeForbidden))
     ));
     assert_eq!(state.head(), head);
-    assert_eq!(
-        state.acl(&[3; 32], &[10; 16].try_into().unwrap(), NOW),
-        Access::Deny
-    );
+    assert_eq!(state.acl(&[3; 32], &[10; 16].try_into().unwrap(), NOW), Access::Deny);
     assert!(!state.is_unavailable());
 }
 
@@ -282,10 +273,7 @@ fn regression_unavailable_state_has_no_positive_authorization_views() {
     assert!(state.accept(fork).is_err());
     assert!(state.is_unavailable());
     assert!(state.member(&[3; 32], NOW).is_none());
-    assert_eq!(
-        state.acl(&[3; 32], &[10; 16].try_into().unwrap(), NOW),
-        Access::Deny
-    );
+    assert_eq!(state.acl(&[3; 32], &[10; 16].try_into().unwrap(), NOW), Access::Deny);
     assert!(state.capability(&proof, NOW).is_none());
     assert!(state.rule(&[20; 16].try_into().unwrap()).is_none());
     assert!(state.pool(&[10; 16].try_into().unwrap()).is_none());
@@ -344,18 +332,18 @@ fn regression_capacity_rejects_signing_and_fail_closes_valid_received_overflow()
     let op = Op::signed(&root(), claims(next, NOW, OpId::NONE, vec![]), member(next)).unwrap();
     assert!(matches!(
         state.prepare(op.clone(), &root(), NOW),
-        Err(Error::Capacity(crate::CapacityError::Governance(
-            CapacityKind::Table(CapacityTable::Members)
-        )))
+        Err(Error::Capacity(crate::CapacityError::Governance(CapacityKind::Table(
+            CapacityTable::Members
+        ))))
     ));
     assert!(!state.is_unavailable());
     let head = state.head();
     let commit = Commit::signed(&root(), op, head.0 + 1, head.1, NOW).unwrap();
     assert!(matches!(
         state.accept(commit),
-        Err(Error::Capacity(crate::CapacityError::Governance(
-            CapacityKind::Table(CapacityTable::Members)
-        )))
+        Err(Error::Capacity(crate::CapacityError::Governance(CapacityKind::Table(
+            CapacityTable::Members
+        ))))
     ));
     assert!(state.is_unavailable());
     assert_eq!(state.head(), head);
@@ -546,10 +534,7 @@ fn codec_round_trips_every_action_and_freezes_the_layout() {
     assert_eq!(seal_bytes.len(), 118 + commit.op.encode().unwrap().len());
     assert_eq!(&seal_bytes[..4], b"CMIT");
     assert_eq!(Commit::decode(&seal_bytes).unwrap(), commit);
-    assert_eq!(
-        commit.id().unwrap(),
-        Commit::decode(&seal_bytes).unwrap().id().unwrap()
-    );
+    assert_eq!(commit.id().unwrap(), Commit::decode(&seal_bytes).unwrap().id().unwrap());
     // The first seal has no predecessor; later ones must reference exactly one.
     let op = Op::signed(
         &root(),
@@ -613,10 +598,7 @@ fn signature_domains_are_separated_and_ids_cover_the_signature() {
 #[test]
 fn principal_identity_is_domain_separated_from_node_identity() {
     let identity = admin();
-    assert_ne!(
-        principal_id(&identity.public()).0,
-        node_id(&identity.public())
-    );
+    assert_ne!(principal_id(&identity.public()).0, node_id(&identity.public()));
     let op = Op::signed(
         &identity,
         claims(1, NOW, OpId::NONE, vec![]),
@@ -677,11 +659,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
         ),
         (109, &[2; 32], None),
         (109, &[0; 32], None),
-        (
-            12,
-            &[0; 8],
-            Some(crate::DecodeError::ZeroField { field: "epoch" }),
-        ),
+        (12, &[0; 8], Some(crate::DecodeError::ZeroField { field: "epoch" })),
         // Author sequences start at one.
         (
             52,
@@ -782,11 +760,7 @@ fn codec_rejects_hostile_lengths_tags_and_values() {
             }))
         ));
     }
-    assert!(
-        Action::RemoveMember(RemoveMember { node: [0; 32] })
-            .encode()
-            .is_err()
-    );
+    assert!(Action::RemoveMember(RemoveMember { node: [0; 32] }).encode().is_err());
     assert!(matches!(
         Action::SetGuestPolicy(SetGuestPolicy {
             resource: [1; 16].try_into().unwrap(),
@@ -828,24 +802,18 @@ fn wrong_network_epoch_and_signature_never_commit() {
     let op = Op::signed(&author, crossed, add_member([0x21; 32], PERMANENT)).unwrap();
     assert!(matches!(
         op.verify(NET, EPOCH, NOW),
-        Err(Error::ManagementState(
-            crate::ManagementStateError::NetworkMismatch
-        ))
+        Err(Error::ManagementState(crate::ManagementStateError::NetworkMismatch))
     ));
     assert!(matches!(
         state.prepare(op, &root(), NOW),
-        Err(Error::ManagementState(
-            crate::ManagementStateError::NetworkMismatch
-        ))
+        Err(Error::ManagementState(crate::ManagementStateError::NetworkMismatch))
     ));
     let mut crossed = claims(1, NOW, OpId::NONE, vec![]);
     crossed.epoch = 2;
     let op = Op::signed(&author, crossed, add_member([0x21; 32], PERMANENT)).unwrap();
     assert!(matches!(
         state.prepare(op, &root(), NOW),
-        Err(Error::ManagementState(
-            crate::ManagementStateError::EpochMismatch
-        ))
+        Err(Error::ManagementState(crate::ManagementStateError::EpochMismatch))
     ));
 
     let mut tampered = Op::signed(
@@ -908,9 +876,7 @@ fn prepare_validates_without_publishing() {
     .unwrap();
     assert!(matches!(
         state.prepare(late, &root(), NOW - 10),
-        Err(Error::ManagementState(
-            crate::ManagementStateError::TimeRegression
-        ))
+        Err(Error::ManagementState(crate::ManagementStateError::TimeRegression))
     ));
     // Only the configured root may append.
     let next = Op::signed(
@@ -921,9 +887,7 @@ fn prepare_validates_without_publishing() {
     .unwrap();
     assert!(matches!(
         state.prepare(next, &admin(), NOW + 1),
-        Err(Error::ManagementState(
-            crate::ManagementStateError::NotRootWriter
-        ))
+        Err(Error::ManagementState(crate::ManagementStateError::NotRootWriter))
     ));
 }
 
@@ -936,12 +900,7 @@ fn an_administrator_commits_without_being_a_mesh_member() {
         &mut state,
         &root(),
         claims(1, NOW, OpId::NONE, vec![]),
-        grant_to(
-            &admin,
-            MANAGE_MEMBERS | DELEGATE_ADMIN,
-            Scope::Network,
-            PERMANENT,
-        ),
+        grant_to(&admin, MANAGE_MEMBERS | DELEGATE_ADMIN, Scope::Network, PERMANENT),
         NOW,
     )
     .unwrap();
@@ -993,12 +952,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
         &mut state,
         &root(),
         claims(1, NOW, OpId::NONE, vec![]),
-        grant_to(
-            &a,
-            MANAGE_ACL | DELEGATE_ADMIN,
-            Scope::Resource(mine),
-            PERMANENT,
-        ),
+        grant_to(&a, MANAGE_ACL | DELEGATE_ADMIN, Scope::Resource(mine), PERMANENT),
         NOW,
     )
     .unwrap();
@@ -1007,12 +961,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
         &state,
         &a,
         claims(1, NOW + 1, proof, vec![proof]),
-        grant_to(
-            &b,
-            MANAGE_ACL | MANAGE_MEMBERS,
-            Scope::Resource(mine),
-            PERMANENT,
-        ),
+        grant_to(&b, MANAGE_ACL | MANAGE_MEMBERS, Scope::Resource(mine), PERMANENT),
         NOW + 1,
     );
     assert!(matches!(
@@ -1044,12 +993,7 @@ fn grants_cannot_widen_mask_scope_or_term() {
         &state,
         &a,
         claims(3, NOW + 4, limited_proof, vec![limited_proof]),
-        grant_principal(
-            principal_id(&b.public()),
-            DELEGATE_ADMIN,
-            Scope::Network,
-            NOW + 7200,
-        ),
+        grant_principal(principal_id(&b.public()), DELEGATE_ADMIN, Scope::Network, NOW + 7200),
         NOW + 4,
     );
     assert!(matches!(
@@ -1107,12 +1051,7 @@ fn proof_chain_depth_is_bounded() {
         &state,
         &d,
         claims(1, NOW + 4, p4, vec![p4]),
-        grant_principal(
-            PrincipalId([0xee; 32]),
-            DELEGATE_ADMIN,
-            Scope::Network,
-            PERMANENT,
-        ),
+        grant_principal(PrincipalId([0xee; 32]), DELEGATE_ADMIN, Scope::Network, PERMANENT),
         NOW + 4,
     );
     assert!(matches!(
@@ -1132,12 +1071,7 @@ fn revocation_tombstones_the_chain_but_keeps_committed_configuration() {
         &mut state,
         &root(),
         claims(1, NOW, OpId::NONE, vec![]),
-        grant_to(
-            &a,
-            MANAGE_MEMBERS | DELEGATE_ADMIN,
-            Scope::Network,
-            PERMANENT,
-        ),
+        grant_to(&a, MANAGE_MEMBERS | DELEGATE_ADMIN, Scope::Network, PERMANENT),
         NOW,
     )
     .unwrap();
@@ -1297,8 +1231,7 @@ fn one_hundred_replays_apply_once() {
     assert_eq!(state.commits().len(), 1);
     assert_eq!(state.head().0, 1);
     // The same op may never be applied at a second sequence.
-    let resubmitted =
-        Commit::signed(&root(), commit.op.clone(), 2, commit.id().unwrap(), NOW + 1).unwrap();
+    let resubmitted = Commit::signed(&root(), commit.op.clone(), 2, commit.id().unwrap(), NOW + 1).unwrap();
     assert!(matches!(
         state.accept(resubmitted),
         Err(Error::Governance(GovernanceError::AlreadySubmitted))
@@ -1340,10 +1273,7 @@ fn author_equivocation_isolates_only_that_author() {
         Err(Error::Governance(GovernanceError::AuthorEquivocation))
     ));
     assert_eq!(state.diagnostics().len(), 1);
-    assert_eq!(
-        state.diagnostics()[0].kind,
-        DiagnosticKind::AuthorEquivocation
-    );
+    assert_eq!(state.diagnostics()[0].kind, DiagnosticKind::AuthorEquivocation);
     assert_eq!(state.head().0, 2);
     let later = forge(
         &state,
@@ -1415,10 +1345,7 @@ fn root_equivocation_fails_closed() {
         Err(Error::Governance(GovernanceError::RootEquivocation))
     ));
     assert!(state.is_unavailable());
-    assert_eq!(
-        state.diagnostics()[0].kind,
-        DiagnosticKind::RootEquivocation
-    );
+    assert_eq!(state.diagnostics()[0].kind, DiagnosticKind::RootEquivocation);
     assert_eq!(state.head().0, 2);
     // Once unavailable, not even the genuine next commit is applied.
     assert!(state.accept(second).is_err());
@@ -1621,12 +1548,7 @@ fn long_lived_configuration_outlives_the_signer_and_only_explicit_terms_expire()
         &mut state,
         &root(),
         claims(1, NOW, OpId::NONE, vec![]),
-        grant_to(
-            &a,
-            MANAGE_MEMBERS | DELEGATE_ADMIN,
-            Scope::Network,
-            PERMANENT,
-        ),
+        grant_to(&a, MANAGE_MEMBERS | DELEGATE_ADMIN, Scope::Network, PERMANENT),
         NOW,
     )
     .unwrap();
@@ -1777,9 +1699,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     );
     assert!(matches!(
         state.accept(stranger),
-        Err(Error::ManagementState(
-            crate::ManagementStateError::NotAMember
-        ))
+        Err(Error::ManagementState(crate::ManagementStateError::NotAMember))
     ));
     // Releasing an unknown claim cannot borrow any pool scope.
     let unknown = forge(
@@ -1793,9 +1713,7 @@ fn two_static_claims_for_one_address_are_both_kept_for_ipam() {
     );
     assert!(matches!(
         state.accept(unknown),
-        Err(Error::ManagementState(
-            crate::ManagementStateError::UnknownClaim
-        ))
+        Err(Error::ManagementState(crate::ManagementStateError::UnknownClaim))
     ));
     let released = seal(
         &mut state,

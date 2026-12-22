@@ -26,13 +26,7 @@ impl CookieKeys {
     }
 
     /// `scope` 是 32 字节会话作用域：成员流量是补零的短网络编号，跨网对等是配对上下文。
-    pub fn retry(
-        &self,
-        scope: [u8; 32],
-        source: SocketAddr,
-        handshake: PathId,
-        now: u64,
-    ) -> Result<Retry> {
+    pub fn retry(&self, scope: [u8; 32], source: SocketAddr, handshake: PathId, now: u64) -> Result<Retry> {
         let bucket = time_bucket(now).ok_or(Error::Invalid("COOKIE_TIME_OVERFLOW"))?;
         if source.port() == 0 {
             return Err(crate::DecodeError::ZeroField {
@@ -57,14 +51,7 @@ impl CookieKeys {
     }
 
     /// SIGNAL carries only the tag; test both permitted time buckets and key generations.
-    pub fn verify(
-        &self,
-        scope: [u8; 32],
-        source: SocketAddr,
-        handshake: PathId,
-        cookie: &[u8; 16],
-        now: u64,
-    ) -> bool {
+    pub fn verify(&self, scope: [u8; 32], source: SocketAddr, handshake: PathId, cookie: &[u8; 16], now: u64) -> bool {
         let Some(bucket) = time_bucket(now) else {
             return false;
         };
@@ -133,11 +120,8 @@ mod tests {
     fn cookie_retry_matches_published_vector() {
         let keys = keys();
         let source = "203.0.113.9:40000".parse().unwrap();
-        let retry = keys
-            .retry(scope([0x11; 6]), source, [1; 16], 1_700_000_000)
-            .unwrap();
-        let expected =
-            "434f4f4b0101010101010101010101010101010101010a21fe80d0be16196566a070821e064e8c533a23";
+        let retry = keys.retry(scope([0x11; 6]), source, [1; 16], 1_700_000_000).unwrap();
+        let expected = "434f4f4b0101010101010101010101010101010101010a21fe80d0be16196566a070821e064e8c533a23";
         let frame = retry.encode().unwrap();
         for (index, byte) in frame.iter().enumerate() {
             assert_eq!(
@@ -145,39 +129,11 @@ mod tests {
                 u8::from_str_radix(&expected[index * 2..index * 2 + 2], 16).unwrap()
             );
         }
-        assert!(keys.verify(
-            scope([0x11; 6]),
-            source,
-            [1; 16],
-            &retry.cookie,
-            1_700_000_000
-        ));
-        assert!(keys.verify(
-            scope([0x11; 6]),
-            source,
-            [1; 16],
-            &retry.cookie,
-            1_700_000_010
-        ));
-        assert!(!keys.verify(
-            scope([0x11; 6]),
-            source,
-            [1; 16],
-            &retry.cookie,
-            1_700_000_020
-        ));
-        assert!(!keys.verify(
-            scope([0x11; 6]),
-            source,
-            [1; 16],
-            &retry.cookie,
-            1_699_999_990
-        ));
-        for other in [
-            "203.0.113.9:40001",
-            "203.0.113.10:40000",
-            "[2001:db8::9]:40000",
-        ] {
+        assert!(keys.verify(scope([0x11; 6]), source, [1; 16], &retry.cookie, 1_700_000_000));
+        assert!(keys.verify(scope([0x11; 6]), source, [1; 16], &retry.cookie, 1_700_000_010));
+        assert!(!keys.verify(scope([0x11; 6]), source, [1; 16], &retry.cookie, 1_700_000_020));
+        assert!(!keys.verify(scope([0x11; 6]), source, [1; 16], &retry.cookie, 1_699_999_990));
+        for other in ["203.0.113.9:40001", "203.0.113.10:40000", "[2001:db8::9]:40000"] {
             assert!(!keys.verify(
                 scope([0x11; 6]),
                 other.parse().unwrap(),
@@ -186,20 +142,8 @@ mod tests {
                 1_700_000_000
             ));
         }
-        assert!(!keys.verify(
-            scope([0x12; 6]),
-            source,
-            [1; 16],
-            &retry.cookie,
-            1_700_000_000
-        ));
-        assert!(!keys.verify(
-            scope([0x11; 6]),
-            source,
-            [2; 16],
-            &retry.cookie,
-            1_700_000_000
-        ));
+        assert!(!keys.verify(scope([0x12; 6]), source, [1; 16], &retry.cookie, 1_700_000_000));
+        assert!(!keys.verify(scope([0x11; 6]), source, [2; 16], &retry.cookie, 1_700_000_000));
     }
 
     #[test]
@@ -212,9 +156,6 @@ mod tests {
         keys.rotate().unwrap();
         assert!(!keys.verify(scope([1; 6]), source, [1; 16], &retry.cookie, 100));
         assert!(!keys.verify(scope([1; 6]), source, [1; 16], &[0; 16], 100));
-        assert!(
-            keys.retry(scope([1; 6]), source, [1; 16], u64::MAX)
-                .is_err()
-        );
+        assert!(keys.retry(scope([1; 6]), source, [1; 16], u64::MAX).is_err());
     }
 }

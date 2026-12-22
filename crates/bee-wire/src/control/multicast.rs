@@ -208,9 +208,7 @@ impl LocalPlan {
             && self.children.iter().enumerate().all(|(i, link)| {
                 link.valid()
                     && link.peer != self.parent.peer
-                    && !self.children[..i]
-                        .iter()
-                        .any(|other| other.peer == link.peer)
+                    && !self.children[..i].iter().any(|other| other.peer == link.peer)
             })
     }
 }
@@ -222,8 +220,7 @@ impl Control {
         if self.publisher == [0; 32]
             || self.publisher_boot == [0; 16]
             || !valid_source(self.source)
-            || !(self.group.is_multicast()
-                || matches!(self.group, IpAddr::V4(v) if !v.is_unspecified()))
+            || !(self.group.is_multicast() || matches!(self.group, IpAddr::V4(v) if !v.is_unspecified()))
             || self.protocol != 17
             || self.source.is_ipv4() != self.group.is_ipv4()
         {
@@ -254,10 +251,7 @@ impl Control {
                 }
                 (2, SUBSCRIPTION_LEN + 6 + sources.len() * width)
             }
-            Refresh {
-                subscription,
-                lease_ms,
-            } if subscription.valid() && *lease_ms != 0 => (3, SUBSCRIPTION_LEN + 4),
+            Refresh { subscription, lease_ms } if subscription.valid() && *lease_ms != 0 => (3, SUBSCRIPTION_LEN + 4),
             Withdraw(s) if s.valid() => (4, SUBSCRIPTION_LEN),
             Capacity {
                 subscriber_boot,
@@ -272,10 +266,7 @@ impl Control {
                 lease_ms,
             } if *version != 0 && *tree < 16 && *label != 0 && *lease_ms != 0 => (7, 15),
             Reject { request_id, reason } if *request_id != [0; 16] && *reason != 0 => (8, 18),
-            Activate {
-                version,
-                content_epoch,
-            } if *version != 0 && *content_epoch != 0 => (9, 12),
+            Activate { version, content_epoch } if *version != 0 && *content_epoch != 0 => (9, 12),
             Retire { version, reason } if *version != 0 && *reason != 0 => (10, 10),
             Feedback { version, tree, .. } if *version != 0 && *tree < 16 => (11, 33),
             Key {
@@ -349,10 +340,7 @@ impl Control {
                     put_ip(&mut out, source);
                 }
             }
-            Refresh {
-                subscription,
-                lease_ms,
-            } => {
+            Refresh { subscription, lease_ms } => {
                 subscription.put(&mut out);
                 out.extend(lease_ms.to_be_bytes());
             }
@@ -400,10 +388,7 @@ impl Control {
                 out.extend(request_id);
                 out.extend(reason.to_be_bytes());
             }
-            Activate {
-                version,
-                content_epoch,
-            } => {
+            Activate { version, content_epoch } => {
                 out.extend(version.to_be_bytes());
                 out.extend(content_epoch.to_be_bytes());
             }
@@ -491,9 +476,7 @@ impl Control {
                 if n > MAX_SOURCES {
                     return Err(invalid("multicast source count"));
                 }
-                let sources = (0..n)
-                    .map(|_| ip(&mut c, family))
-                    .collect::<Result<_, _>>()?;
+                let sources = (0..n).map(|_| ip(&mut c, family)).collect::<Result<_, _>>()?;
                 Subscribe {
                     subscription,
                     lease_ms,
@@ -527,9 +510,7 @@ impl Control {
                 if n > MAX_CHILDREN {
                     return Err(invalid("multicast fanout"));
                 }
-                let children = (0..n)
-                    .map(|_| self::Link::read(&mut c))
-                    .collect::<Result<_, _>>()?;
+                let children = (0..n).map(|_| self::Link::read(&mut c)).collect::<Result<_, _>>()?;
                 Install(LocalPlan {
                     version,
                     tree,
@@ -596,9 +577,7 @@ impl Control {
             _ => return Err(ControlError::UnknownCode(code)),
         };
         if c.u16()? != 0 {
-            return Err(ControlError::Extensions(
-                "multicast extensions not supported",
-            ));
+            return Err(ControlError::Extensions("multicast extensions not supported"));
         }
         if !c.0.is_empty() {
             return Err(ControlError::TrailingBytes);

@@ -65,12 +65,7 @@ fn advertisement(
     }
 }
 
-fn record(
-    advertiser: &Identity,
-    advertisement: RouteAdvertisement,
-    issued: u64,
-    expires: u64,
-) -> Vec<u8> {
+fn record(advertiser: &Identity, advertisement: RouteAdvertisement, issued: u64, expires: u64) -> Vec<u8> {
     RouteRecord::sign(advertisement, advertiser, NET, [3; 16], issued, expires)
         .unwrap()
         .encode()
@@ -103,10 +98,7 @@ fn signature_membership_prefix_and_network_are_all_required() {
             .encode()
             .unwrap()
     };
-    let good = signed(
-        advertisement(&peer, "site", prefix("10.0.0.0", 24), 1, 0, 60),
-        WALL,
-    );
+    let good = signed(advertisement(&peer, "site", prefix("10.0.0.0", 24), 1, 0, 60), WALL);
 
     // 一份签名正确但未获成员资格的记录不得被接受。
     assert!(matches!(
@@ -117,10 +109,7 @@ fn signature_membership_prefix_and_network_are_all_required() {
     let members = trust(&[&local, &peer, &stranger]);
     assert!(matches!(
         routes.receive(
-            &signed(
-                advertisement(&peer, "site", prefix("10.9.0.0", 24), 1, 0, 60),
-                WALL
-            ),
+            &signed(advertisement(&peer, "site", prefix("10.9.0.0", 24), 1, 0, 60), WALL),
             &members,
             WALL,
             0
@@ -130,10 +119,7 @@ fn signature_membership_prefix_and_network_are_all_required() {
     // 同一前缀但另一 group 同样是另一项授权。
     assert!(matches!(
         routes.receive(
-            &signed(
-                advertisement(&peer, "other", prefix("10.0.0.0", 24), 1, 0, 60),
-                WALL
-            ),
+            &signed(advertisement(&peer, "other", prefix("10.0.0.0", 24), 1, 0, 60), WALL),
             &members,
             WALL,
             0
@@ -154,9 +140,7 @@ fn signature_membership_prefix_and_network_are_all_required() {
     .unwrap();
     assert!(matches!(
         routes.receive(&foreign, &members, WALL, 0),
-        Err(Error::ManagementState(
-            ManagementStateError::NetworkMismatch
-        ))
+        Err(Error::ManagementState(ManagementStateError::NetworkMismatch))
     ));
     // 被篡改的签名字节必须被拒，且不能留下任何已接受状态。
     let mut corrupted = good.clone();
@@ -175,10 +159,7 @@ fn signature_membership_prefix_and_network_are_all_required() {
         WALL,
         WALL + 60,
     );
-    assert!(matches!(
-        forged,
-        Err(Error::Rpc(RpcFailure::PermissionDenied))
-    ));
+    assert!(matches!(forged, Err(Error::Rpc(RpcFailure::PermissionDenied))));
     routes.receive(&good, &members, WALL, 0).unwrap();
     assert_eq!(routes.observation().candidates.len(), 1);
 }
@@ -190,8 +171,7 @@ fn versions_order_expiry_withdrawal_and_restart_replay() {
     let key = (prefix("10.1.0.0", 24), group("site"), peer.id());
     let mut routes = router(vec![grant_for(&peer, "site", prefix("10.1.0.0", 24))], 0);
     let at = |sequence: u64, ttl: u64, metric: u16, now: u64| {
-        let mut advertisement =
-            advertisement(&peer, "site", prefix("10.1.0.0", 24), sequence, now, ttl);
+        let mut advertisement = advertisement(&peer, "site", prefix("10.1.0.0", 24), sequence, now, ttl);
         advertisement.metric = metric;
         advertisement
     };
@@ -278,22 +258,12 @@ fn longest_prefix_members_and_conflicts_decide_together() {
     let mut wide = advertisement(&a, "site", prefix("10.0.0.0", 8), 1, 0, 60);
     wide.metric = 20;
     routes
-        .receive(
-            &record(&a, wide.clone(), WALL, WALL + 60),
-            &members,
-            WALL,
-            0,
-        )
+        .receive(&record(&a, wide.clone(), WALL, WALL + 60), &members, WALL, 0)
         .unwrap();
     let mut narrow = advertisement(&a, "site", prefix("10.1.0.0", 24), 1, 0, 60);
     narrow.metric = 30;
     routes
-        .receive(
-            &record(&a, narrow.clone(), WALL, WALL + 60),
-            &members,
-            WALL,
-            0,
-        )
+        .receive(&record(&a, narrow.clone(), WALL, WALL + 60), &members, WALL, 0)
         .unwrap();
     let mut default = advertisement(&exit, "wan", prefix("0.0.0.0", 0), 1, 0, 60);
     default.metric = 1;
@@ -389,22 +359,11 @@ fn subnet_and_exit_returns_need_the_advertising_deliverer() {
     .unwrap();
     let members = trust(&[&exit, &origin]);
     for (advertiser, advertisement) in [
-        (
-            &origin,
-            advertisement(&origin, "lan", prefix("10.7.0.0", 24), 1, 0, 60),
-        ),
-        (
-            &exit,
-            advertisement(&exit, "wan", prefix("0.0.0.0", 0), 1, 0, 60),
-        ),
+        (&origin, advertisement(&origin, "lan", prefix("10.7.0.0", 24), 1, 0, 60)),
+        (&exit, advertisement(&exit, "wan", prefix("0.0.0.0", 0), 1, 0, 60)),
     ] {
         routes
-            .receive(
-                &record(advertiser, advertisement, WALL, WALL + 60),
-                &members,
-                WALL,
-                0,
-            )
+            .receive(&record(advertiser, advertisement, WALL, WALL + 60), &members, WALL, 0)
             .unwrap();
     }
     routes.observe(BTreeMap::new(), health(&[&origin, &exit]), 0);
@@ -434,12 +393,7 @@ fn every_resolution_input_moves_the_version_queues_recheck() {
     let members = trust(&[&peer]);
     let advertisement = advertisement(&peer, "site", prefix("10.2.0.0", 24), 1, 0, 60);
     routes
-        .receive(
-            &record(&peer, advertisement, WALL, WALL + 60),
-            &members,
-            WALL,
-            0,
-        )
+        .receive(&record(&peer, advertisement, WALL, WALL + 60), &members, WALL, 0)
         .unwrap();
     routes.observe(BTreeMap::new(), health(&[&peer]), 0);
     let installed = routes.version();
@@ -464,12 +418,7 @@ fn every_resolution_input_moves_the_version_queues_recheck() {
     routes.prune(&trust(&[]), 0);
     assert_ne!(routes.version(), unreachable);
     // 新版本的已安装结果可能变化；旧版本号不再匹配，排队包据此重验。
-    assert!(!routes.returns(
-        peer.id(),
-        "10.2.0.5".parse().unwrap(),
-        "10.2.0.1".parse().unwrap(),
-        0
-    ));
+    assert!(!routes.returns(peer.id(), "10.2.0.5".parse().unwrap(), "10.2.0.1".parse().unwrap(), 0));
 }
 
 /// The gateway rows are the security boundary: a member may only have its *own* source address
@@ -483,12 +432,9 @@ fn every_resolution_input_moves_the_version_queues_recheck() {
 fn gateway_transit_and_return_are_narrow_and_fail_closed() {
     let published = BTreeSet::from([prefix("10.7.0.0", 24)]);
     let local_set: BTreeSet<IpAddr> = ["172.29.0.2".parse().unwrap()].into_iter().collect();
-    let peer_set: BTreeSet<IpAddr> = [
-        "172.29.0.1".parse::<IpAddr>().unwrap(),
-        "172.29.0.3".parse().unwrap(),
-    ]
-    .into_iter()
-    .collect();
+    let peer_set: BTreeSet<IpAddr> = ["172.29.0.1".parse::<IpAddr>().unwrap(), "172.29.0.3".parse().unwrap()]
+        .into_iter()
+        .collect();
     let local = |ip: IpAddr| local_set.contains(&ip);
     let peer_owns = |ip: IpAddr| peer_set.contains(&ip);
     // The real lookup, not a copy of it: a test fixture with its own `find` would keep the
@@ -506,9 +452,7 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
     let my_address: IpAddr = "172.29.0.2".parse().unwrap();
 
     // Transit: member address -> a host inside a prefix we publish.
-    assert!(gateway_transit(
-        own_member, inside, &local, &peer_owns, &publishes
-    ));
+    assert!(gateway_transit(own_member, inside, &local, &peer_owns, &publishes));
     // A source the peer does not own (a spoofed member address) is refused.
     assert!(!gateway_transit(
         "172.29.0.9".parse().unwrap(),
@@ -518,21 +462,13 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
         &publishes
     ));
     // A source outside any published prefix and any peer address is refused.
-    assert!(!gateway_transit(
-        wan, inside, &local, &peer_owns, &publishes
-    ));
+    assert!(!gateway_transit(wan, inside, &local, &peer_owns, &publishes));
     // Our own address as a source is never forwarded.
-    assert!(!gateway_transit(
-        my_address, inside, &local, &peer_owns, &publishes
-    ));
+    assert!(!gateway_transit(my_address, inside, &local, &peer_owns, &publishes));
     // A destination outside the published set is not transit.
-    assert!(!gateway_transit(
-        own_member, outside, &local, &peer_owns, &publishes
-    ));
+    assert!(!gateway_transit(own_member, outside, &local, &peer_owns, &publishes));
     // A destination that is our own address is local delivery, never transit.
-    assert!(!gateway_transit(
-        own_member, my_address, &local, &peer_owns, &publishes
-    ));
+    assert!(!gateway_transit(own_member, my_address, &local, &peer_owns, &publishes));
     // The peer that must own `other`'s address cannot speak for it through `peer_owns`.
     assert!(!gateway_transit(
         "172.29.0.3".parse().unwrap(),
@@ -569,11 +505,7 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
     ));
     // A reserved (class E) destination inside a prefix that covers it is not unicast either, so a
     // wide publish cannot become a hole into non-unicast space.
-    let class_e = |ip: IpAddr| {
-        prefix("240.0.0.0", 4)
-            .contains(ip)
-            .then(|| prefix("240.0.0.0", 4))
-    };
+    let class_e = |ip: IpAddr| prefix("240.0.0.0", 4).contains(ip).then(|| prefix("240.0.0.0", 4));
     assert!(!gateway_transit(
         own_member,
         "240.0.0.1".parse().unwrap(),
@@ -584,14 +516,8 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
 
     // Exit default: publishing `0.0.0.0/0` reaches the public Internet only. A private or ULA
     // destination must be refused even though the default prefix contains it.
-    let default = |ip: IpAddr| {
-        prefix("0.0.0.0", 0)
-            .contains(ip)
-            .then(|| prefix("0.0.0.0", 0))
-    };
-    assert!(!gateway_transit(
-        own_member, inside, &local, &peer_owns, &default
-    ));
+    let default = |ip: IpAddr| prefix("0.0.0.0", 0).contains(ip).then(|| prefix("0.0.0.0", 0));
+    assert!(!gateway_transit(own_member, inside, &local, &peer_owns, &default));
     // The same rule for IPv6: a ULA destination behind a v6 default is refused, while publishing
     // `fd42:6::/64` itself is this gateway's own LAN and stays reachable.
     let default_v6 = |ip: IpAddr| prefix("::", 0).contains(ip).then(|| prefix("::", 0));
@@ -607,23 +533,15 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
         "fd42:6::5".parse().unwrap(),
         &local,
         &peer_owns,
-        &|ip: IpAddr| prefix("fd42:6::", 64)
-            .contains(ip)
-            .then(|| prefix("fd42:6::", 64))
+        &|ip: IpAddr| prefix("fd42:6::", 64).contains(ip).then(|| prefix("fd42:6::", 64))
     ));
     // A public destination through the same default is the exit's whole purpose.
-    assert!(gateway_transit(
-        own_member, wan, &local, &peer_owns, &default
-    ));
+    assert!(gateway_transit(own_member, wan, &local, &peer_owns, &default));
 
     // Return: a host inside a prefix we publish -> the member address that asked.
-    assert!(gateway_return(
-        inside, own_member, &local, &peer_owns, &publishes
-    ));
+    assert!(gateway_return(inside, own_member, &local, &peer_owns, &publishes));
     // A source outside the published set is not a return we authorized.
-    assert!(!gateway_return(
-        outside, own_member, &local, &peer_owns, &publishes
-    ));
+    assert!(!gateway_return(outside, own_member, &local, &peer_owns, &publishes));
     // A destination the peer does not own is refused.
     assert!(!gateway_return(
         inside,
@@ -633,9 +551,7 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
         &publishes
     ));
     // A destination that is our own address is local delivery, not a mesh return.
-    assert!(!gateway_return(
-        inside, my_address, &local, &peer_owns, &publishes
-    ));
+    assert!(!gateway_return(inside, my_address, &local, &peer_owns, &publishes));
     // The network address and the broadcast address of our own prefix never come back as a
     // source: replies carry a host.
     assert!(!gateway_return(
@@ -646,9 +562,7 @@ fn gateway_transit_and_return_are_narrow_and_fail_closed() {
         &publishes
     ));
     // An exit default never returns a LAN source to anyone.
-    assert!(!gateway_return(
-        inside, own_member, &local, &peer_owns, &default
-    ));
+    assert!(!gateway_return(inside, own_member, &local, &peer_owns, &default));
 }
 
 /// One gateway may publish an exit default *and* its own LAN. `CidrPrefix` orders by address
@@ -673,10 +587,7 @@ fn the_most_specific_published_prefix_wins() {
         plan.publishes("10.20.0.5".parse().unwrap()),
         Some(prefix("10.20.0.0", 24))
     );
-    assert_eq!(
-        plan.publishes("8.8.8.8".parse().unwrap()),
-        Some(prefix("0.0.0.0", 0))
-    );
+    assert_eq!(plan.publishes("8.8.8.8".parse().unwrap()), Some(prefix("0.0.0.0", 0)));
     // Both prefixes match `10.20.0.5`, and the narrower one must win.
     assert!(
         published
@@ -722,23 +633,13 @@ fn the_most_specific_published_prefix_wins() {
     // carry them. Refused on its own, without any published prefix naming them.
     for special in ["192.0.0.5", "192.88.99.1"] {
         assert!(
-            !gateway_transit(
-                own_member,
-                special.parse().unwrap(),
-                &local,
-                &peer_owns,
-                &publishes
-            ),
+            !gateway_transit(own_member, special.parse().unwrap(), &local, &peer_owns, &publishes),
             "{special} is special-use"
         );
     }
     // The Service VIP space is *not* blocked as a range: a VIP published explicitly stays
     // reachable, because the rule is about the exit default, not the address block.
-    let behind_vip = |ip: IpAddr| {
-        prefix("198.18.0.0", 16)
-            .contains(ip)
-            .then(|| prefix("198.18.0.0", 16))
-    };
+    let behind_vip = |ip: IpAddr| prefix("198.18.0.0", 16).contains(ip).then(|| prefix("198.18.0.0", 16));
     assert!(gateway_transit(
         own_member,
         "198.18.1.5".parse().unwrap(),
@@ -831,12 +732,8 @@ fn a_publish_without_masquerade_opens_nothing() {
     let publishes = |ip: IpAddr| plan.publishes(ip);
     let own_member: IpAddr = "172.29.0.1".parse().unwrap();
     let inside: IpAddr = "10.7.0.5".parse().unwrap();
-    assert!(!gateway_transit(
-        own_member, inside, &local, &peer_owns, &publishes
-    ));
-    assert!(!gateway_return(
-        inside, own_member, &local, &peer_owns, &publishes
-    ));
+    assert!(!gateway_transit(own_member, inside, &local, &peer_owns, &publishes));
+    assert!(!gateway_return(inside, own_member, &local, &peer_owns, &publishes));
 }
 
 /// A node with routing enabled but no published prefix must still get a plan, so it can install
@@ -864,11 +761,7 @@ fn a_client_gets_a_steering_plan_and_a_publisher_also_masquerades() {
     assert_eq!(plan.routes, BTreeSet::from([prefix("10.7.0.0", 24)]));
     assert!(plan.masquerade.is_empty());
     assert!(!plan.forward, "a client never forwards");
-    assert!(
-        client
-            .routing_publishes("10.7.0.5".parse().unwrap())
-            .is_none()
-    );
+    assert!(client.routing_publishes("10.7.0.5".parse().unwrap()).is_none());
 
     let publisher = identity();
     let mut gateway = Routes::new(
@@ -912,21 +805,9 @@ fn a_client_gets_a_steering_plan_and_a_publisher_also_masquerades() {
     assert_eq!(plan.masquerade, BTreeSet::from([prefix("10.20.0.0", 24)]));
     assert!(plan.forward);
     // Only local config decides what is published: a remote advertisement's bit never widens it.
-    assert!(
-        gateway
-            .routing_publishes("10.20.0.9".parse().unwrap())
-            .is_some()
-    );
-    assert!(
-        gateway
-            .routing_publishes("10.7.0.5".parse().unwrap())
-            .is_none()
-    );
-    assert!(
-        gateway
-            .routing_publishes("8.8.8.8".parse().unwrap())
-            .is_none()
-    );
+    assert!(gateway.routing_publishes("10.20.0.9".parse().unwrap()).is_some());
+    assert!(gateway.routing_publishes("10.7.0.5".parse().unwrap()).is_none());
+    assert!(gateway.routing_publishes("8.8.8.8".parse().unwrap()).is_none());
     let _ = publisher;
 
     // Routing disabled: no plan at all.
@@ -942,10 +823,7 @@ fn a_client_gets_a_steering_plan_and_a_publisher_also_masquerades() {
         0,
     )
     .unwrap();
-    assert!(
-        node.routing_publishes("10.20.0.9".parse().unwrap())
-            .is_none()
-    );
+    assert!(node.routing_publishes("10.20.0.9".parse().unwrap()).is_none());
 }
 
 /// The plan is a cache, so every path that can change the resolution must refresh it. Each case
@@ -983,15 +861,8 @@ fn the_cached_plan_follows_every_resolution_change() {
         )
         .unwrap();
     consistent(&routes);
-    assert!(
-        routes
-            .routing_publishes("10.7.0.5".parse().unwrap())
-            .is_none()
-    );
-    assert_eq!(
-        routes.routing_plan().routes,
-        BTreeSet::from([prefix("10.7.0.0", 24)])
-    );
+    assert!(routes.routing_publishes("10.7.0.5".parse().unwrap()).is_none());
+    assert_eq!(routes.routing_plan().routes, BTreeSet::from([prefix("10.7.0.0", 24)]));
 
     // withdraw: a strictly newer withdrawal drops the record out of the plan.
     let withdrawal = RouteRecord::withdraw(
@@ -1067,10 +938,7 @@ fn the_cached_plan_follows_every_resolution_change() {
     // Health arrives after the record: this is the observe path refreshing the cache.
     routes.observe(BTreeMap::new(), health(&[&origin]), 0);
     consistent(&routes);
-    assert_eq!(
-        routes.routing_plan().routes,
-        BTreeSet::from([prefix("10.7.0.0", 24)])
-    );
+    assert_eq!(routes.routing_plan().routes, BTreeSet::from([prefix("10.7.0.0", 24)]));
     routes.observe(BTreeMap::new(), Vec::new(), 0);
     consistent(&routes);
     assert!(routes.routing_plan().routes.is_empty());

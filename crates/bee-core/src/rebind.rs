@@ -15,8 +15,7 @@
 //! Node by 3x its cumulative authenticated input, so no second global ledger can drift.
 use crate::native::{NativePermit, Protocol};
 use crate::transport::{
-    Candidate, NeighborId, PathChallenge, PathState, TransportKind, TransportPathId,
-    is_unicast_target,
+    Candidate, NeighborId, PathChallenge, PathState, TransportKind, TransportPathId, is_unicast_target,
 };
 use crate::{EpochId, Error, NetworkId, RebindError, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -225,9 +224,7 @@ impl Rebindings {
 
     /// Hard bound on the ancillary selection table: four local sockets per peer.
     fn max_seats(&self) -> usize {
-        self.config
-            .max_peers
-            .saturating_mul(Self::MAX_SEATS_PER_PEER)
+        self.config.max_peers.saturating_mul(Self::MAX_SEATS_PER_PEER)
     }
 
     /// Match the largest bind list a Node supports, regardless of address family.
@@ -240,16 +237,8 @@ impl Rebindings {
     /// Distinct peers across pending candidates and committed selections.
     pub fn peer_count(&self) -> usize {
         let mut peers = BTreeSet::new();
-        peers.extend(
-            self.candidates
-                .values()
-                .map(|entry| peer_key(&entry.candidate)),
-        );
-        peers.extend(
-            self.seats
-                .keys()
-                .map(|(network, peer, _)| (*network, *peer)),
-        );
+        peers.extend(self.candidates.values().map(|entry| peer_key(&entry.candidate)));
+        peers.extend(self.seats.keys().map(|(network, peer, _)| (*network, *peer)));
         peers.len()
     }
 
@@ -481,11 +470,7 @@ impl Rebindings {
     }
 
     /// Validated selections of one peer, with at most four local sockets.
-    pub fn selections(
-        &self,
-        network: NetworkId,
-        peer: NeighborId,
-    ) -> impl Iterator<Item = (u32, Current)> + '_ {
+    pub fn selections(&self, network: NetworkId, peer: NeighborId) -> impl Iterator<Item = (u32, Current)> + '_ {
         self.seats
             .range((network, peer, u32::MIN)..=(network, peer, u32::MAX))
             .filter(|(_, seat)| check_permission(self.native.as_ref(), &seat.candidate).is_ok())
@@ -511,18 +496,10 @@ impl Rebindings {
     /// is what stops oscillation: a flap needs a fresh observable tuple plus a fresh charged probe
     /// after the cooldown, while the peer keeps using the old Active transport until then. Sockets
     /// are independent, so switching the IPv4 socket does not block the IPv6 socket.
-    pub fn reserve_probe(
-        &mut self,
-        transport: TransportPathId,
-        probe_len: u16,
-        now: u64,
-    ) -> Result<Attempt> {
+    pub fn reserve_probe(&mut self, transport: TransportPathId, probe_len: u16, now: u64) -> Result<Attempt> {
         self.reap_unpermitted();
         if probe_len == 0 {
-            return Err(crate::DecodeError::ZeroField {
-                field: "probe length",
-            }
-            .into());
+            return Err(crate::DecodeError::ZeroField { field: "probe length" }.into());
         }
         let key = self
             .candidates
@@ -618,16 +595,14 @@ impl Rebindings {
     pub fn expire(&mut self, now: u64) -> usize {
         let before = self.candidates.len();
         self.reap_unpermitted();
-        self.candidates
-            .retain(|_, entry| now < entry.usable_until());
+        self.candidates.retain(|_, entry| now < entry.usable_until());
         before - self.candidates.len()
     }
 
     /// 本地监听被替换后撤回旧候选和选路，保留代次下限及冷却期限。
     pub fn invalidate_socket(&mut self, network: NetworkId, socket: u32) {
-        self.candidates.retain(|_, entry| {
-            entry.candidate.network != network || entry.candidate.socket != socket
-        });
+        self.candidates
+            .retain(|_, entry| entry.candidate.network != network || entry.candidate.socket != socket);
         for ((owner, _, index), seat) in &mut self.seats {
             if *owner == network && *index == socket {
                 seat.active = false;
@@ -640,8 +615,7 @@ impl Rebindings {
     pub fn invalidate_peer(&mut self, network: NetworkId, peer: NeighborId) -> usize {
         let key = (network, peer);
         let before = self.candidates.len();
-        self.candidates
-            .retain(|_, entry| peer_key(&entry.candidate) != key);
+        self.candidates.retain(|_, entry| peer_key(&entry.candidate) != key);
         for ((network, seat_peer, _), seat) in self.seats.iter_mut() {
             if (*network, *seat_peer) == key {
                 seat.active = false;
@@ -679,10 +653,7 @@ impl Rebindings {
             .filter(|(seat_network, seat_peer, _)| (*seat_network, *seat_peer) == key)
             .copied()
             .collect();
-        if self
-            .candidates
-            .values()
-            .any(|entry| peer_key(&entry.candidate) == key)
+        if self.candidates.values().any(|entry| peer_key(&entry.candidate) == key)
             || seats
                 .iter()
                 .any(|seat| self.seats.get(seat).is_some_and(|seat| seat.active))
@@ -728,13 +699,8 @@ impl Rebindings {
     }
 
     fn peer_known(&self, key: PeerKey) -> bool {
-        self.candidates
-            .values()
-            .any(|entry| peer_key(&entry.candidate) == key)
-            || self
-                .seats
-                .keys()
-                .any(|(network, peer, _)| (*network, *peer) == key)
+        self.candidates.values().any(|entry| peer_key(&entry.candidate) == key)
+            || self.seats.keys().any(|(network, peer, _)| (*network, *peer) == key)
     }
 }
 
@@ -899,9 +865,7 @@ mod tests {
 
     fn native_fixture_with_role(role: bool) -> (NativePermit, Observation, Observation) {
         use crate::identity::node_id;
-        use crate::native::{
-            Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Pins, Source, Spec,
-        };
+        use crate::native::{Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Pins, Source, Spec};
         let wall = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1024,11 +988,7 @@ mod tests {
             r.commit(&c, 1).unwrap();
             assert!(r.current(c.network, c.peer, c.socket).unwrap().active);
         }
-        assert_eq!(
-            r.selections(v4.challenge.network, v4.challenge.peer)
-                .count(),
-            2
-        );
+        assert_eq!(r.selections(v4.challenge.network, v4.challenge.peer).count(), 2);
         assert_eq!(
             r.pending(v4.challenge.transport)
                 .unwrap()
@@ -1041,11 +1001,7 @@ mod tests {
         widened.challenge.transport += 10;
         widened.challenge.remote_addr = external;
         assert!(r.observe(widened, 2).is_err());
-        assert!(
-            permit
-                .check_peer(Protocol::Udp, v4.challenge.peer, external)
-                .is_err()
-        );
+        assert!(permit.check_peer(Protocol::Udp, v4.challenge.peer, external).is_err());
         // Rebinding does not spend the shared wire/control budget.
         permit.charge_bytes(1).unwrap();
         permit.charge_control(1).unwrap();
@@ -1061,11 +1017,7 @@ mod tests {
             |o| o.challenge.local_addr.set_port(4001),
             |o| o.challenge.remote_addr.set_port(4001),
             |o| o.challenge.local_addr.set_ip("100.64.1.9".parse().unwrap()),
-            |o| {
-                o.challenge
-                    .remote_addr
-                    .set_ip("100.64.1.9".parse().unwrap())
-            },
+            |o| o.challenge.remote_addr.set_ip("100.64.1.9".parse().unwrap()),
             |o| o.kind = TransportKind::Tcp4,
             |o| o.kind = TransportKind::Tcp6,
         ];
@@ -1167,9 +1119,7 @@ mod tests {
         r.reserve_probe(tiny.transport, 3, 0).unwrap();
         assert!(matches!(
             r.reserve_probe(tiny.transport, 0, 0),
-            Err(Error::Decode(crate::DecodeError::ZeroField {
-                field: "probe length"
-            }))
+            Err(Error::Decode(crate::DecodeError::ZeroField { field: "probe length" }))
         ));
     }
 
@@ -1191,10 +1141,7 @@ mod tests {
         ));
         let pending = r.pending(id).unwrap();
         assert_eq!((pending.attempts, pending.sent_bytes), (2, 20));
-        assert_eq!(
-            pending.candidate.expires_at,
-            Config::default().candidate_ttl_ms
-        );
+        assert_eq!(pending.candidate.expires_at, Config::default().candidate_ttl_ms);
         assert_eq!(pending.state, PathState::Challenged);
         // A repeat before the earlier deadline does not move either deadline or reset credit.
         r.observe(obs(c, 100), 4_999).unwrap();
@@ -1230,10 +1177,7 @@ mod tests {
         let pending = r.pending(c.transport).unwrap();
         assert_eq!(pending.candidate.remote_addr, c.remote_addr);
         // The caller's deadline is honoured but clamped to the local challenge bound.
-        assert_eq!(
-            pending.challenge.expires_at,
-            Config::default().challenge_ttl_ms
-        );
+        assert_eq!(pending.challenge.expires_at, Config::default().challenge_ttl_ms);
         assert_eq!(r.candidate_count(), 1);
     }
 
@@ -1330,10 +1274,7 @@ mod tests {
         let pending = r.pending(c.transport).unwrap();
         assert_eq!(pending.usable_until(), 1_234);
         assert_eq!(pending.challenge.expires_at, 1_234);
-        assert_eq!(
-            pending.candidate.expires_at,
-            Config::default().candidate_ttl_ms
-        );
+        assert_eq!(pending.candidate.expires_at, Config::default().candidate_ttl_ms);
         // Every time-aware entry point agrees before the reaper runs.
         assert!(matches!(
             r.reserve_probe(c.transport, 10, 1_234),
@@ -1348,15 +1289,8 @@ mod tests {
             Err(Error::Rebind(RebindError::ChallengeExpired))
         ));
         assert!(
-            r.by_tuple_at(
-                c.network,
-                c.peer,
-                c.socket,
-                c.local_addr,
-                c.remote_addr,
-                1_234,
-            )
-            .is_none()
+            r.by_tuple_at(c.network, c.peer, c.socket, c.local_addr, c.remote_addr, 1_234,)
+                .is_none()
         );
         // The compatibility lookup has no clock and still returns the stored record.
         assert!(
@@ -1422,10 +1356,7 @@ mod tests {
             r.validate(&a, 0),
             Err(Error::Rebind(RebindError::NoChallenge))
         ));
-        assert!(matches!(
-            r.commit(&a, 0),
-            Err(Error::Rebind(RebindError::NoChallenge))
-        ));
+        assert!(matches!(r.commit(&a, 0), Err(Error::Rebind(RebindError::NoChallenge))));
         r.reserve_probe(a.transport, 10, 0).unwrap();
         r.reserve_probe(b.transport, 10, 0).unwrap();
         r.validate(&a, 0).unwrap();
@@ -1468,10 +1399,7 @@ mod tests {
             Err(Error::Rebind(RebindError::Cooldown))
         ));
         assert_eq!(r.pending(b.transport).unwrap().attempts, 0);
-        assert_eq!(
-            r.current([0x11; 6], [0x22; 32], 2).unwrap().transport,
-            a.transport
-        );
+        assert_eq!(r.current([0x11; 6], [0x22; 32], 2).unwrap().transport, a.transport);
         r.reserve_probe(b.transport, 10, 1_000).unwrap();
         let switched = r.commit(&b, 1_000).unwrap();
         assert_eq!(switched.previous, Some(a.transport));
@@ -1516,11 +1444,7 @@ mod tests {
         assert!(!retired.active);
         assert_eq!(retired.generation, other.generation);
         assert!(r.pending(other.transport).is_err());
-        assert!(
-            r.current(newer.network, newer.peer, newer.socket)
-                .unwrap()
-                .active
-        );
+        assert!(r.current(newer.network, newer.peer, newer.socket).unwrap().active);
         // A retired Hop epoch removes every candidate bound to it.
         r.observe(obs(challenge(4, 0x25), 1_000), 3).unwrap();
         assert_eq!(r.invalidate_epoch([0x44; 16]), 3);
@@ -1859,8 +1783,7 @@ mod tests {
             // target as a bad address; both are local shape refusals.
             match r.observe(obs(candidate, 100), 0) {
                 Err(Error::Decode(crate::DecodeError::InvalidValue {
-                    field: "rebind tuple",
-                    ..
+                    field: "rebind tuple", ..
                 }))
                 | Err(Error::Decode(crate::DecodeError::InvalidValue {
                     field: "rebind tuple address",
@@ -1957,9 +1880,7 @@ mod tests {
         let observation = obs(c, 100);
         let stored = {
             r.observe(observation, 0).unwrap();
-            r.pending(observation.challenge.transport)
-                .unwrap()
-                .candidate
+            r.pending(observation.challenge.transport).unwrap().candidate
         };
         for kind in [TransportKind::Tcp4, TransportKind::Tcp6] {
             let mut tcp = stored;

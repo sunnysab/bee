@@ -13,8 +13,7 @@ pub struct Prefix {
 impl Prefix {
     /// 长度超出地址位数或主机位非零时返回 `None`。
     pub fn new(addr: IpAddr, len: u8) -> Option<Self> {
-        (len <= address_bits(addr) && Self::covering(addr, len).addr == addr)
-            .then_some(Self { addr, len })
+        (len <= address_bits(addr) && Self::covering(addr, len).addr == addr).then_some(Self { addr, len })
     }
 
     pub fn addr(&self) -> IpAddr {
@@ -48,12 +47,8 @@ impl Prefix {
         let addr = match (addr, len) {
             (IpAddr::V4(_), 0) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             (IpAddr::V6(_), 0) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            (IpAddr::V4(ip), _) => {
-                IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits() & (u32::MAX << (32 - len))))
-            }
-            (IpAddr::V6(ip), _) => IpAddr::V6(Ipv6Addr::from_bits(
-                ip.to_bits() & (u128::MAX << (128 - len)),
-            )),
+            (IpAddr::V4(ip), _) => IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits() & (u32::MAX << (32 - len)))),
+            (IpAddr::V6(ip), _) => IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << (128 - len)))),
         };
         Self { addr, len }
     }

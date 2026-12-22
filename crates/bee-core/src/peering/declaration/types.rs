@@ -19,8 +19,7 @@ fn ordered<T: Ord>(items: &[T]) -> bool {
     items.windows(2).all(|v| v[0] < v[1])
 }
 fn key(public: &[u8; 32]) -> Result<()> {
-    let key = ed25519_dalek::VerifyingKey::from_bytes(public)
-        .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+    let key = ed25519_dalek::VerifyingKey::from_bytes(public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
     if key.is_weak() {
         return Err(Error::Rpc(RpcFailure::BadPublicKey));
     }
@@ -122,12 +121,10 @@ impl<'a> Reader<'a> {
         let family = self.byte()?;
         let raw = Ipv6Addr::from(self.take::<16>()?);
         match family {
-            4 => Ok(IpAddr::V4(raw.to_ipv4_mapped().ok_or(
-                DecodeError::InvalidValue {
-                    field: "declaration address",
-                    reason: "IPv4 address must use IPv4-mapped encoding",
-                },
-            )?)),
+            4 => Ok(IpAddr::V4(raw.to_ipv4_mapped().ok_or(DecodeError::InvalidValue {
+                field: "declaration address",
+                reason: "IPv4 address must use IPv4-mapped encoding",
+            })?)),
             6 if raw.to_ipv4_mapped().is_none() => Ok(IpAddr::V6(raw)),
             _ => Err(DecodeError::InvalidValue {
                 field: "declaration address",
@@ -174,10 +171,7 @@ fn check_length(bytes: &[u8], magic: &[u8; 4]) -> Result<()> {
         .into());
     }
     if &bytes[..4] != magic {
-        return Err(DecodeError::InvalidMagic {
-            field: "declaration",
-        }
-        .into());
+        return Err(DecodeError::InvalidMagic { field: "declaration" }.into());
     }
     if bytes[4] != 1 {
         return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
@@ -209,18 +203,8 @@ impl GatewayEntry {
             }
             .into());
         }
-        if self
-            .own_member_addresses
-            .iter()
-            .filter(|a| a.is_ipv4())
-            .count()
-            > 1
-            || self
-                .own_member_addresses
-                .iter()
-                .filter(|a| a.is_ipv6())
-                .count()
-                > 1
+        if self.own_member_addresses.iter().filter(|a| a.is_ipv4()).count() > 1
+            || self.own_member_addresses.iter().filter(|a| a.is_ipv6()).count() > 1
         {
             return Err(DecodeError::InvalidValue {
                 field: "gateway member addresses",
@@ -233,9 +217,7 @@ impl GatewayEntry {
         }
         for endpoint in &self.endpoints {
             valid_ip(endpoint.ip())?;
-            if endpoint.port() == 0
-                || matches!(endpoint, SocketAddr::V6(v) if v.scope_id() != 0 || v.flowinfo() != 0)
-            {
+            if endpoint.port() == 0 || matches!(endpoint, SocketAddr::V6(v) if v.scope_id() != 0 || v.flowinfo() != 0) {
                 return Err(DecodeError::InvalidValue {
                     field: "gateway endpoint",
                     reason: "port must be nonzero and IPv6 scope and flow must be zero",
@@ -340,10 +322,7 @@ impl ExportDeclaration {
             || self.not_before == 0
             || self.expires <= self.not_before
             || self.gateways.len() > MAX_GATEWAYS
-            || !self
-                .gateways
-                .windows(2)
-                .all(|v| v[0].gateway_id < v[1].gateway_id)
+            || !self.gateways.windows(2).all(|v| v[0].gateway_id < v[1].gateway_id)
             || self.credential_issuers.len() > MAX_ISSUERS
             || !ordered(&self.credential_issuers)
         {
@@ -627,11 +606,7 @@ impl Withdrawal {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             }
         }
-        identity::verify_signature(
-            &self.issuer,
-            &input(WITHDRAW_DOMAIN, &self.body()),
-            &self.signature,
-        )
+        identity::verify_signature(&self.issuer, &input(WITHDRAW_DOMAIN, &self.body()), &self.signature)
     }
 }
 

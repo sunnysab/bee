@@ -1,7 +1,6 @@
 //! Windows IP Helper 数据采集。
 use crate::{
-    Address, AddressFamily, AddressFlags, AddressInfo, InterfaceSource, LinkFacts, Medium,
-    RawClass, RouteInfo,
+    Address, AddressFamily, AddressFlags, AddressInfo, InterfaceSource, LinkFacts, Medium, RawClass, RouteInfo,
 };
 use std::{
     collections::HashMap,
@@ -48,9 +47,10 @@ pub fn windows_adapters(deadline: Instant) -> io::Result<Vec<WindowsAdapter>> {
             .into_iter()
             .map(|adapter| {
                 Ok(WindowsAdapter {
-                    stable_id: adapter.link.stable_id.ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "adapter has no identifier")
-                    })?,
+                    stable_id: adapter
+                        .link
+                        .stable_id
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "adapter has no identifier"))?,
                     ipv4_index: adapter.ipv4_index,
                     ipv6_index: adapter.ipv6_index,
                     up: adapter.link.up,
@@ -80,10 +80,7 @@ impl Drop for QuerySlot {
     }
 }
 
-fn timed<T: Send + 'static>(
-    deadline: Instant,
-    work: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
+fn timed<T: Send + 'static>(deadline: Instant, work: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
@@ -134,10 +131,7 @@ impl InterfaceSource for Platform {
 
 pub(crate) fn addresses(deadline: Instant) -> io::Result<Vec<AddressInfo>> {
     timed(deadline, move || {
-        Ok(adapters(deadline)?
-            .into_iter()
-            .flat_map(|a| a.addresses)
-            .collect())
+        Ok(adapters(deadline)?.into_iter().flat_map(|a| a.addresses).collect())
     })
 }
 
@@ -183,11 +177,7 @@ fn adapters(deadline: Instant) -> io::Result<Vec<Adapter>> {
             let adapter = unsafe { &*current };
             let ipv4_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
             let ipv6_index = adapter.Ipv6IfIndex;
-            let index = if ipv4_index == 0 {
-                ipv6_index
-            } else {
-                ipv4_index
-            };
+            let index = if ipv4_index == 0 { ipv6_index } else { ipv4_index };
             if index == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -201,14 +191,10 @@ fn adapters(deadline: Instant) -> io::Result<Vec<Adapter>> {
                 ));
             }
             let name = unsafe { wide_name(adapter.FriendlyName) }?;
-            let stable_id = unsafe { adapter.AdapterName.to_string() }.map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid adapter identifier")
-            })?;
+            let stable_id = unsafe { adapter.AdapterName.to_string() }
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid adapter identifier"))?;
             if stable_id.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "empty adapter identifier",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "empty adapter identifier"));
             }
             let if_type = adapter.IfType;
             let medium = match if_type {
@@ -222,18 +208,10 @@ fn adapters(deadline: Instant) -> io::Result<Vec<Adapter>> {
             while !addr.is_null() {
                 // SAFETY: 由 IP Helper 填充的链表指针在 buffer 存续期间有效。
                 let a = unsafe { &*addr };
-                let ip = unsafe {
-                    socket_address(a.Address.lpSockaddr, a.Address.iSockaddrLength as usize)
-                }?;
-                let flags = address_flags(
-                    a.DadState.0,
-                    ip.is_ipv6() && a.SuffixOrigin == IpSuffixOriginRandom,
-                );
+                let ip = unsafe { socket_address(a.Address.lpSockaddr, a.Address.iSockaddrLength as usize) }?;
+                let flags = address_flags(a.DadState.0, ip.is_ipv6() && a.SuffixOrigin == IpSuffixOriginRandom);
                 if a.OnLinkPrefixLength > if ip.is_ipv4() { 32 } else { 128 } {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid address prefix",
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid address prefix"));
                 }
                 infos.push(AddressInfo {
                     index,
@@ -294,35 +272,23 @@ fn address_flags(dad_state: i32, temporary: bool) -> AddressFlags {
 
 unsafe fn wide_name(name: windows::core::PWSTR) -> io::Result<String> {
     // SAFETY: 调用方保证 name 指向有效的以零结尾的 UTF-16 字符串。
-    unsafe { name.to_string() }
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid adapter alias"))
+    unsafe { name.to_string() }.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid adapter alias"))
 }
 
 unsafe fn socket_address(ptr: *const SOCKADDR, len: usize) -> io::Result<IpAddr> {
     if ptr.is_null() || len < size_of::<ADDRESS_FAMILY>() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid socket address",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid socket address"));
     }
     // SAFETY: 调用方保证指针在 len 范围内有效，分别检查地址结构长度。
     unsafe {
         match (*ptr).sa_family {
-            AF_INET if len >= size_of::<SOCKADDR_IN>() => Ok(Ipv4Addr::from(
-                (*(ptr.cast::<SOCKADDR_IN>()))
-                    .sin_addr
-                    .S_un
-                    .S_addr
-                    .to_ne_bytes(),
-            )
-            .into()),
+            AF_INET if len >= size_of::<SOCKADDR_IN>() => {
+                Ok(Ipv4Addr::from((*(ptr.cast::<SOCKADDR_IN>())).sin_addr.S_un.S_addr.to_ne_bytes()).into())
+            }
             AF_INET6 if len >= size_of::<SOCKADDR_IN6>() => {
                 Ok(Ipv6Addr::from((*(ptr.cast::<SOCKADDR_IN6>())).sin6_addr.u.Byte).into())
             }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported socket address",
-            )),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported socket address")),
         }
     }
 }
@@ -353,10 +319,7 @@ fn collect_routes(family: AddressFamily, deadline: Instant) -> io::Result<Vec<Ro
         return Err(io::Error::from_raw_os_error(status.0 as i32));
     }
     if ptr.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "missing route table",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "missing route table"));
     }
     let table = RouteTable(ptr);
     // SAFETY: IP Helper 返回带 NumEntries 行的变长表，table 保持分配存活。
@@ -386,19 +349,11 @@ fn parse_routes(
                 size_of::<SOCKADDR_INET>(),
             )
         }?;
-        let next_hop = unsafe {
-            socket_address(
-                ptr::addr_of!(row.NextHop).cast(),
-                size_of::<SOCKADDR_INET>(),
-            )
-        }?;
+        let next_hop = unsafe { socket_address(ptr::addr_of!(row.NextHop).cast(), size_of::<SOCKADDR_INET>()) }?;
         if destination.is_ipv4() != matches!(family, AddressFamily::Ipv4)
             || row.DestinationPrefix.PrefixLength > if destination.is_ipv4() { 32 } else { 128 }
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid route prefix",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid route prefix"));
         }
         let luid = unsafe { row.InterfaceLuid.Value };
         let interface = adapters.get(&luid).copied();
@@ -477,10 +432,7 @@ mod tests {
                 })
             });
             started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(
-                caller.join().unwrap().unwrap_err().kind(),
-                io::ErrorKind::TimedOut
-            );
+            assert_eq!(caller.join().unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
         }
         assert_eq!(
             timed(Instant::now() + Duration::from_secs(1), || Ok(()))
@@ -541,10 +493,7 @@ mod tests {
             let table = RouteTable(ptr);
             let count = unsafe { (*table.0).NumEntries as usize };
             let rows = unsafe {
-                std::slice::from_raw_parts(
-                    ptr::addr_of!((*table.0).Table).cast::<MIB_IPFORWARD_ROW2>(),
-                    count,
-                )
+                std::slice::from_raw_parts(ptr::addr_of!((*table.0).Table).cast::<MIB_IPFORWARD_ROW2>(), count)
             };
             let routes = parse_routes(rows, family, &map).unwrap();
             assert_eq!(rows.len(), routes.len());

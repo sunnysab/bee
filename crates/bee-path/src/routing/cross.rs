@@ -37,27 +37,20 @@ impl Planner {
         if matches!(constraints.route, Some(RoutePolicy::DirectOnly)) {
             return Err(Error::Path(bee_core::PathError::PolicyNoDirectPath));
         }
-        let source_graph = graph
-            .networks
-            .get(&source_network)
-            .ok_or(Error::Invalid("BAD_GRAPH"))?;
-        let target_graph = graph
-            .networks
-            .get(&target_network)
-            .ok_or(Error::Invalid("BAD_GRAPH"))?;
+        let source_graph = graph.networks.get(&source_network).ok_or(Error::Invalid("BAD_GRAPH"))?;
+        let target_graph = graph.networks.get(&target_network).ok_or(Error::Invalid("BAD_GRAPH"))?;
         let source_planner = Planner::new(source_network)?;
         let target_planner = Planner::new(target_network)?;
         let mut best: Option<CrossPlannedRoute> = None;
         for ((a, b), edge) in &graph.cross.edges {
             // `CrossEdge` orders its endpoints by NodeID; the network tags follow that order.
-            let (near, far) =
-                if edge.a_network == source_network && edge.b_network == target_network {
-                    (*a, *b)
-                } else if edge.b_network == source_network && edge.a_network == target_network {
-                    (*b, *a)
-                } else {
-                    continue;
-                };
+            let (near, far) = if edge.a_network == source_network && edge.b_network == target_network {
+                (*a, *b)
+            } else if edge.b_network == source_network && edge.a_network == target_network {
+                (*b, *a)
+            } else {
+                continue;
+            };
             if near == far || edge.cost == 0 || edge.cost > MAX_LINK_COST {
                 continue;
             }
@@ -70,23 +63,18 @@ impl Planner {
             if far != target && !relay_allowed(target_graph, far) {
                 continue;
             }
-            let Some(first) =
-                self.cross_segment(&source_planner, source_graph, source, near, constraints)?
-            else {
+            let Some(first) = self.cross_segment(&source_planner, source_graph, source, near, constraints)? else {
                 continue;
             };
-            let Some(second) =
-                self.cross_segment(&target_planner, target_graph, far, target, constraints)?
-            else {
+            let Some(second) = self.cross_segment(&target_planner, target_graph, far, target, constraints)? else {
                 continue;
             };
-            let Some(route) = self.join_segments(&first, &second, near, far, edge, constraints)
-            else {
+            let Some(route) = self.join_segments(&first, &second, near, far, edge, constraints) else {
                 continue;
             };
-            let better = best.as_ref().is_none_or(|kept| {
-                (route.route.cost, &route.route.hops) < (kept.route.cost, &kept.route.hops)
-            });
+            let better = best
+                .as_ref()
+                .is_none_or(|kept| (route.route.cost, &route.route.hops) < (kept.route.cost, &kept.route.hops));
             if better {
                 best = Some(route);
             }
@@ -112,20 +100,13 @@ impl Planner {
         target: NodeId,
         constraints: PlanConstraints,
     ) -> Result<Vec<CrossPlannedRoute>> {
-        let snapshot = graph
-            .networks
-            .get(&network)
-            .ok_or(Error::Invalid("BAD_GRAPH"))?;
+        let snapshot = graph.networks.get(&network).ok_or(Error::Invalid("BAD_GRAPH"))?;
         let planner = Planner::new(network)?;
         let routes = planner.plan(snapshot, source, target, constraints)?;
         Ok(routes
             .into_iter()
             .map(|route| CrossPlannedRoute {
-                links: route
-                    .hops
-                    .windows(2)
-                    .map(|_| PlannedLink::Member { network })
-                    .collect(),
+                links: route.hops.windows(2).map(|_| PlannedLink::Member { network }).collect(),
                 route,
             })
             .collect())

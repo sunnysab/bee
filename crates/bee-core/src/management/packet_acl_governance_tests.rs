@@ -34,13 +34,7 @@ fn claims(seq: u64, proof: OpId, parents: Vec<OpId>) -> OperationClaims {
         parents,
     }
 }
-fn apply(
-    state: &mut State,
-    root: &Identity,
-    author: &Identity,
-    c: OperationClaims,
-    action: Action,
-) -> Result<OpId> {
+fn apply(state: &mut State, root: &Identity, author: &Identity, c: OperationClaims, action: Action) -> Result<OpId> {
     let op = Op::signed(author, c, action)?;
     let id = op.id()?;
     let commit = state.prepare(op, root, NOW)?;
@@ -88,15 +82,7 @@ fn packet_action_exact_layout_and_rejects_noncanonical_values() {
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(Action::decode(&trailing).is_err());
-    for (offset, value) in [
-        (19, 9),
-        (52, 1),
-        (54, 4),
-        (72, 1),
-        (87, 6),
-        (88, 1),
-        (97, 3),
-    ] {
+    for (offset, value) in [(19, 9), (52, 1), (54, 4), (72, 1), (87, 6), (88, 1), (97, 3)] {
         let mut bad = bytes.clone();
         bad[offset] = value;
         assert!(Action::decode(&bad).is_err(), "offset {offset}");
@@ -145,39 +131,22 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
         Action::PutPacketAclRule(rule()),
     )
     .unwrap();
-    assert_eq!(
-        state.packet_rule(&[1; 16].try_into().unwrap()).unwrap().1,
-        id
-    );
+    assert_eq!(state.packet_rule(&[1; 16].try_into().unwrap()).unwrap().1, id);
     let mut packet = vec![0; 60];
     packet[0] = 0x60;
     packet[4..6].copy_from_slice(&20u16.to_be_bytes());
     packet[6] = 6;
-    packet[24..40].copy_from_slice(
-        &"2001:db8::1"
-            .parse::<std::net::Ipv6Addr>()
-            .unwrap()
-            .octets(),
-    );
+    packet[24..40].copy_from_slice(&"2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
     packet[40..42].copy_from_slice(&150u16.to_be_bytes());
     packet[42..44].copy_from_slice(&443u16.to_be_bytes());
     packet[52] = 0x50;
-    assert_eq!(
-        state.packet_acl([2; 32], [3; 32], &packet, NOW),
-        Access::Deny
-    );
-    assert_eq!(
-        state.packet_acl([2; 32], [3; 32], &packet, NOW + 10),
-        Access::Absent
-    );
+    assert_eq!(state.packet_acl([2; 32], [3; 32], &packet, NOW), Access::Deny);
+    assert_eq!(state.packet_acl([2; 32], [3; 32], &packet, NOW + 10), Access::Absent);
     let snapshot = state.compact(&root).unwrap();
     let mut restored = State::new(NET, root.public(), 1).unwrap();
     restored.install_snapshot(&snapshot).unwrap();
     assert_eq!(state.digest().unwrap(), restored.digest().unwrap());
-    assert_eq!(
-        restored.packet_acl([2; 32], [3; 32], &packet, NOW),
-        Access::Deny
-    );
+    assert_eq!(restored.packet_acl([2; 32], [3; 32], &packet, NOW), Access::Deny);
     let remove = Action::RemovePacketAclRule(RemovePacketAclRule {
         rule: [1; 16].try_into().unwrap(),
         expected: id,
@@ -202,13 +171,7 @@ fn authorization_cas_expiry_and_snapshot_preserve_packet_rules() {
     .unwrap();
     assert!(restored.packet_rule(&[1; 16].try_into().unwrap()).is_none());
     assert!(matches!(
-        apply(
-            &mut restored,
-            &root,
-            &root,
-            claims(3, OpId::NONE, vec![id]),
-            remove
-        ),
+        apply(&mut restored, &root, &root, claims(3, OpId::NONE, vec![id]), remove),
         Err(Error::Governance(GovernanceError::RuleRemoved))
     ));
     let snapshot = restored.compact(&root).unwrap();
@@ -244,27 +207,14 @@ fn packet_rule_removal_requires_latest_version() {
         expected: first,
     });
     assert!(matches!(
-        apply(
-            &mut state,
-            &root,
-            &root,
-            claims(3, OpId::NONE, vec![first]),
-            stale
-        ),
+        apply(&mut state, &root, &root, claims(3, OpId::NONE, vec![first]), stale),
         Err(Error::Governance(GovernanceError::StaleRule))
     ));
     let removal = Action::RemovePacketAclRule(RemovePacketAclRule {
         rule: [1; 16].try_into().unwrap(),
         expected: current,
     });
-    apply(
-        &mut state,
-        &root,
-        &root,
-        claims(3, OpId::NONE, vec![current]),
-        removal,
-    )
-    .unwrap();
+    apply(&mut state, &root, &root, claims(3, OpId::NONE, vec![current]), removal).unwrap();
     assert!(state.packet_rule(&[1; 16].try_into().unwrap()).is_none());
 }
 

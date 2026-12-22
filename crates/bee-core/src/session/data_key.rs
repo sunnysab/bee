@@ -19,8 +19,7 @@ pub(super) fn nonce(counter: u64) -> [u8; 12] {
 impl DataKey {
     pub(super) fn new(raw: Zeroizing<[u8; 32]>) -> Result<Self> {
         use aws_lc_rs::aead::{CHACHA20_POLY1305, LessSafeKey, UnboundKey};
-        let key = UnboundKey::new(&CHACHA20_POLY1305, &raw[..])
-            .map_err(|_| Error::Invalid("AEAD_KEY_INIT"))?;
+        let key = UnboundKey::new(&CHACHA20_POLY1305, &raw[..]).map_err(|_| Error::Invalid("AEAD_KEY_INIT"))?;
         Ok(Self {
             raw,
             cipher: LessSafeKey::new(key),
@@ -31,11 +30,7 @@ impl DataKey {
         use aws_lc_rs::aead::{Aad, Nonce};
         let tag = self
             .cipher
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce(counter)),
-                Aad::from(aad),
-                payload,
-            )
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce(counter)), Aad::from(aad), payload)
             .map_err(|_| Error::Invalid("AEAD_ENCRYPT"))?;
         Ok(tag.as_ref().try_into().expect("ChaCha20-Poly1305 tag"))
     }

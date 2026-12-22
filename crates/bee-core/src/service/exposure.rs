@@ -119,9 +119,11 @@ impl Lease {
     /// No signature, lifetime, policy freshness, local permit or authorization check.
     pub fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < PREFIX_LEN + SUFFIX_LEN {
-            return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::length("exposure body", PREFIX_LEN + SUFFIX_LEN, bytes.len()),
-            )));
+            return Err(Error::Service(crate::ServiceError::Decode(crate::DecodeError::length(
+                "exposure body",
+                PREFIX_LEN + SUFFIX_LEN,
+                bytes.len(),
+            ))));
         }
         let count = usize::from(bytes[51]);
         if count > MAX_SOURCES {
@@ -134,9 +136,11 @@ impl Lease {
         }
         let suffix = PREFIX_LEN + SOURCE_LEN * count;
         if bytes.len() != suffix + SUFFIX_LEN {
-            return Err(Error::Service(crate::ServiceError::Decode(
-                crate::DecodeError::length("exposure body", suffix + SUFFIX_LEN, bytes.len()),
-            )));
+            return Err(Error::Service(crate::ServiceError::Decode(crate::DecodeError::length(
+                "exposure body",
+                suffix + SUFFIX_LEN,
+                bytes.len(),
+            ))));
         }
         let flags = bytes[suffix + 38];
         if !matches!(flags, 2 | 3) {
@@ -230,11 +234,7 @@ impl Lease {
         for source in &self.sources {
             source.validate()?;
         }
-        if self
-            .sources
-            .windows(2)
-            .any(|pair| pair[0].tuple() >= pair[1].tuple())
-        {
+        if self.sources.windows(2).any(|pair| pair[0].tuple() >= pair[1].tuple()) {
             return Err(Error::Service(crate::ServiceError::Decode(
                 crate::DecodeError::Unordered { field: "sources" },
             )));
@@ -370,13 +370,7 @@ mod tests {
 
     #[test]
     fn listener_metadata_is_not_permission() {
-        for ip in [
-            "0.0.0.0",
-            "192.0.2.1",
-            "::",
-            "2001:db8::1",
-            "::ffff:127.0.0.1",
-        ] {
+        for ip in ["0.0.0.0", "192.0.2.1", "::", "2001:db8::1", "::ffff:127.0.0.1"] {
             let mut value = lease();
             value.listen = SocketAddr::new(ip.parse().unwrap(), 8443);
             assert!(value.encode_body().is_err());
@@ -401,10 +395,7 @@ mod tests {
         }
         let mut value = lease();
         value.listen = "[::1]:8443".parse().unwrap();
-        assert_eq!(
-            Lease::decode_body(&value.encode_body().unwrap()).unwrap(),
-            value
-        );
+        assert_eq!(Lease::decode_body(&value.encode_body().unwrap()).unwrap(), value);
         value.listen = SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8443, 1, 0));
         assert!(value.encode_body().is_err());
         value.listen = SocketAddr::V6(std::net::SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8443, 0, 1));

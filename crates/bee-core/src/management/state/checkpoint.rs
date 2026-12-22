@@ -28,8 +28,7 @@ const MATERIAL_FIXED: usize = 8 + 2 + 2 + 2 + 2;
 /// One `ops` fingerprint (`op_id` and `seq`) or one per-author sequence row, both `32 + 8`.
 const OPS_ROW: usize = 40;
 const HISTORY_BYTES: usize = 3 * OPS_ROW;
-pub(in crate::management) const MAX_HISTORY_ROWS: usize =
-    (MAX_MATERIAL - MATERIAL_FIXED) / HISTORY_BYTES;
+pub(in crate::management) const MAX_HISTORY_ROWS: usize = (MAX_MATERIAL - MATERIAL_FIXED) / HISTORY_BYTES;
 const _: () = assert!(MAX_HISTORY_ROWS <= u16::MAX as usize);
 /// One materialized fact before its action body: `op_id`, author, proof and `u16` length.
 pub(super) const FACT_FIXED: usize = 32 + 32 + 32 + 2;
@@ -75,18 +74,14 @@ impl<'a> Reader<'a> {
     fn count(&mut self, max: usize) -> Result<usize> {
         let n = usize::from(u16::from_be_bytes(self.array()?));
         if n > max {
-            return Err(Error::Capacity(crate::CapacityError::Governance(
-                CapacityKind::Unknown,
-            )));
+            return Err(Error::Capacity(crate::CapacityError::Governance(CapacityKind::Unknown)));
         }
         Ok(n)
     }
     fn blob(&mut self, max: usize) -> Result<&'a [u8]> {
         let n = u32::from_be_bytes(self.array()?) as usize;
         if n > max {
-            return Err(Error::Capacity(crate::CapacityError::Governance(
-                CapacityKind::Unknown,
-            )));
+            return Err(Error::Capacity(crate::CapacityError::Governance(CapacityKind::Unknown)));
         }
         self.take(n)
     }
@@ -100,8 +95,7 @@ fn verify_signature(root: &[u8; 32], domain: &[u8], bytes: &[u8]) -> Result<()> 
     let mut input = domain.to_vec();
     input.extend(&bytes[..end]);
     let key = VerifyingKey::from_bytes(root).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
-    let signature = Signature::from_slice(&bytes[end..])
-        .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))?;
+    let signature = Signature::from_slice(&bytes[end..]).map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))?;
     key.verify_strict(&input, &signature)
         .map_err(|_| Error::Rpc(RpcFailure::ManagementBadSignature))
 }
@@ -120,14 +114,12 @@ impl State {
         Ok(*hash.finalize().as_bytes())
     }
     pub fn base(&self) -> (u64, CommitId) {
-        self.checkpoint
-            .as_ref()
-            .map_or((0, CommitId::EMPTY), |bytes| {
-                (
-                    u64::from_be_bytes(bytes[20..28].try_into().expect("validated checkpoint")),
-                    CommitId::from_bytes(bytes[28..60].try_into().expect("validated checkpoint")),
-                )
-            })
+        self.checkpoint.as_ref().map_or((0, CommitId::EMPTY), |bytes| {
+            (
+                u64::from_be_bytes(bytes[20..28].try_into().expect("validated checkpoint")),
+                CommitId::from_bytes(bytes[28..60].try_into().expect("validated checkpoint")),
+            )
+        })
     }
     /// First seq whose raw commit record is still retained locally.
     ///
@@ -211,12 +203,7 @@ impl State {
         *self = incoming;
         Ok(())
     }
-    fn decode_snapshot(
-        bytes: &[u8],
-        network: NetworkId,
-        root: [u8; 32],
-        epoch: u64,
-    ) -> Result<Self> {
+    fn decode_snapshot(bytes: &[u8], network: NetworkId, root: [u8; 32], epoch: u64) -> Result<Self> {
         ensure((128..=MAX_SNAPSHOT).contains(&bytes.len()) && &bytes[..4] == b"SNAP")?;
         if bytes[4..6] != SNAPSHOT_SCHEMA.to_be_bytes() {
             return Err(Error::Decode(crate::DecodeError::InvalidValue {
@@ -239,11 +226,7 @@ impl State {
 
     /// A host can persist only a successor: no old checkpoint may erase known facts.
     pub fn ensure_successor(&self, previous: &Self) -> Result<()> {
-        ensure(
-            self.network == previous.network
-                && self.root == previous.root
-                && self.epoch == previous.epoch,
-        )?;
+        ensure(self.network == previous.network && self.root == previous.root && self.epoch == previous.epoch)?;
         if self.head.0 < previous.head.0 {
             return Err(Error::Governance(GovernanceError::StaleSnapshot));
         }
@@ -282,36 +265,22 @@ impl State {
             return Err(GovernanceError::SnapshotConflict.into());
         }
         if let Some((old_effect, old_id)) = previous.node_default {
-            let (new_effect, new_id) =
-                self.node_default.ok_or(GovernanceError::SnapshotConflict)?;
+            let (new_effect, new_id) = self.node_default.ok_or(GovernanceError::SnapshotConflict)?;
             self.latest(old_id, None, new_id, None, old_effect == new_effect)?;
         }
         if let Some((name, old)) = &previous.dns.domain {
-            let (current, new) = self
-                .dns
-                .domain
-                .as_ref()
-                .ok_or(GovernanceError::SnapshotConflict)?;
+            let (current, new) = self.dns.domain.as_ref().ok_or(GovernanceError::SnapshotConflict)?;
             self.latest(*old, None, *new, None, current == name)?;
         }
         for (&owner, &old) in &previous.dns.versions {
             if let Some(&new) = self.dns.versions.get(&owner) {
-                self.latest(
-                    old,
-                    None,
-                    new,
-                    None,
-                    self.dns.name(owner) == previous.dns.name(owner),
-                )?;
+                self.latest(old, None, new, None, self.dns.name(owner) == previous.dns.name(owner))?;
             } else {
                 // 移除成员会同时撤回其名称。重新加入时不能继承先前的名称。
                 let NameOwner::Node(node) = owner else {
                     return Err(GovernanceError::SnapshotConflict.into());
                 };
-                let entry = self
-                    .members
-                    .get(&node)
-                    .ok_or(GovernanceError::SnapshotConflict)?;
+                let entry = self.members.get(&node).ok_or(GovernanceError::SnapshotConflict)?;
                 ensure(
                     self.ops
                         .get(&entry.removed.unwrap_or(entry.op))
@@ -338,39 +307,21 @@ impl State {
                 .members
                 .get(id)
                 .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
-            self.latest(
-                old.op,
-                old.removed,
-                new.op,
-                new.removed,
-                old.member == new.member,
-            )?;
+            self.latest(old.op, old.removed, new.op, new.removed, old.member == new.member)?;
         }
         for (id, old) in &previous.rules {
             let new = self
                 .rules
                 .get(id)
                 .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
-            self.latest(
-                old.op,
-                old.deleted,
-                new.op,
-                new.deleted,
-                old.rule == new.rule,
-            )?;
+            self.latest(old.op, old.deleted, new.op, new.deleted, old.rule == new.rule)?;
         }
         for (id, old) in &previous.packet_rules {
             let new = self
                 .packet_rules
                 .get(id)
                 .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
-            self.latest(
-                old.op,
-                old.deleted,
-                new.op,
-                new.deleted,
-                old.rule == new.rule,
-            )?;
+            self.latest(old.op, old.deleted, new.op, new.deleted, old.rule == new.rule)?;
         }
         for (key, old) in &previous.firewall_rules {
             let new = self
@@ -384,13 +335,7 @@ impl State {
                 .claims
                 .get(id)
                 .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
-            self.latest(
-                old.op,
-                old.released,
-                new.op,
-                new.released,
-                old.claim == new.claim,
-            )?;
+            self.latest(old.op, old.released, new.op, new.released, old.claim == new.claim)?;
         }
         for (id, old) in &previous.pools {
             let new = self
@@ -443,14 +388,7 @@ impl State {
         }
         Ok(())
     }
-    fn latest(
-        &self,
-        old: OpId,
-        removed: Option<OpId>,
-        new: OpId,
-        new_removed: Option<OpId>,
-        same: bool,
-    ) -> Result<()> {
+    fn latest(&self, old: OpId, removed: Option<OpId>, new: OpId, new_removed: Option<OpId>, same: bool) -> Result<()> {
         if old == new {
             ensure(same && (removed.is_none() || removed == new_removed))
         } else {
@@ -479,19 +417,12 @@ impl State {
     }
 
     /// 先检查镜像，再检查材料。调用前已验证操作和父项长度。
-    pub(super) fn exhausted(
-        &self,
-        author: PrincipalId,
-        parents: usize,
-        action_len: usize,
-    ) -> Option<CapacityKind> {
+    pub(super) fn exhausted(&self, author: PrincipalId, parents: usize, action_len: usize) -> Option<CapacityKind> {
         // One diagnostic row is always kept in reserve: a fork or an overflow latches the
         // plane and writes its reason, and that row must fit the image the encoder then
         // writes. Without the reserve a latch at the boundary would leave an image that
         // `encode_store` refuses, taking the reason (and recovery) with it.
-        if self.image_size() + 2 + COMMIT_FIXED + 32 * parents + action_len + DIAGNOSTIC_ROW
-            > MAX_IMAGE
-        {
+        if self.image_size() + 2 + COMMIT_FIXED + 32 * parents + action_len + DIAGNOSTIC_ROW > MAX_IMAGE {
             return Some(CapacityKind::Image);
         }
         let author_row = if self.authors.contains_key(&author) {
@@ -538,18 +469,11 @@ impl State {
             out.extend(diagnostic.subject);
         }
         if out.len() > MAX_IMAGE {
-            return Err(Error::Capacity(crate::CapacityError::Governance(
-                CapacityKind::Image,
-            )));
+            return Err(Error::Capacity(crate::CapacityError::Governance(CapacityKind::Image)));
         }
         Ok(out)
     }
-    pub fn decode_store(
-        bytes: &[u8],
-        network: NetworkId,
-        root: [u8; 32],
-        epoch: u64,
-    ) -> Result<Self> {
+    pub fn decode_store(bytes: &[u8], network: NetworkId, root: [u8; 32], epoch: u64) -> Result<Self> {
         ensure(bytes.len() <= MAX_IMAGE)?;
         let mut r = Reader(bytes);
         ensure(r.take(4)? == b"GOVL")?;
@@ -616,20 +540,12 @@ impl State {
         }
         let mut facts = BTreeMap::new();
         let mut add = |id: OpId, action: Action, author: PrincipalId, proof: OpId| -> Result<()> {
-            let seq = *self
-                .ops
-                .get(&id)
-                .ok_or(Error::Invalid("MANAGEMENT_BAD_STATE"))?;
+            let seq = *self.ops.get(&id).ok_or(Error::Invalid("MANAGEMENT_BAD_STATE"))?;
             ensure(facts.insert(seq, (id, action, author, proof)).is_none())
         };
         let zero = PrincipalId([0; 32]);
         for (id, cap) in &self.capabilities {
-            add(
-                *id,
-                Action::GrantCapability(cap.grant.clone()),
-                cap.author,
-                cap.proof,
-            )?;
+            add(*id, Action::GrantCapability(cap.grant.clone()), cap.author, cap.proof)?;
         }
         for (id, revoke) in &self.revocations {
             add(
@@ -651,12 +567,7 @@ impl State {
             add(id, Action::SetNodeDefault(effect), zero, OpId::NONE)?;
         }
         for entry in self.members.values() {
-            add(
-                entry.op,
-                Action::AddMember(entry.member.clone()),
-                zero,
-                OpId::NONE,
-            )?;
+            add(entry.op, Action::AddMember(entry.member.clone()), zero, OpId::NONE)?;
             if let Some(id) = entry.removed {
                 add(
                     id,
@@ -669,12 +580,7 @@ impl State {
             }
         }
         for entry in self.rules.values() {
-            add(
-                entry.op,
-                Action::PutAclRule(entry.rule.clone()),
-                zero,
-                OpId::NONE,
-            )?;
+            add(entry.op, Action::PutAclRule(entry.rule.clone()), zero, OpId::NONE)?;
             if let Some(id) = entry.deleted {
                 add(
                     id,
@@ -688,12 +594,7 @@ impl State {
             }
         }
         for entry in self.packet_rules.values() {
-            add(
-                entry.op,
-                Action::PutPacketAclRule(entry.rule.clone()),
-                zero,
-                OpId::NONE,
-            )?;
+            add(entry.op, Action::PutPacketAclRule(entry.rule.clone()), zero, OpId::NONE)?;
             if let Some(id) = entry.deleted {
                 add(
                     id,
@@ -707,12 +608,7 @@ impl State {
             }
         }
         for entry in self.firewall_rules.values() {
-            add(
-                entry.op,
-                Action::PutFirewallRule(entry.put.clone()),
-                zero,
-                OpId::NONE,
-            )?;
+            add(entry.op, Action::PutFirewallRule(entry.put.clone()), zero, OpId::NONE)?;
             if let Some(id) = entry.deleted {
                 add(
                     id,
@@ -727,20 +623,10 @@ impl State {
             }
         }
         for entry in self.pools.values() {
-            add(
-                entry.op,
-                Action::SetIpPool(entry.pool.clone()),
-                zero,
-                OpId::NONE,
-            )?;
+            add(entry.op, Action::SetIpPool(entry.pool.clone()), zero, OpId::NONE)?;
         }
         for entry in self.claims.values() {
-            add(
-                entry.op,
-                Action::ReserveAddress(entry.claim.clone()),
-                zero,
-                OpId::NONE,
-            )?;
+            add(entry.op, Action::ReserveAddress(entry.claim.clone()), zero, OpId::NONE)?;
             if let Some(id) = entry.released {
                 add(
                     id,
@@ -753,12 +639,7 @@ impl State {
             }
         }
         for entry in self.guests.values() {
-            add(
-                entry.op,
-                Action::SetGuestPolicy(entry.policy.clone()),
-                zero,
-                OpId::NONE,
-            )?;
+            add(entry.op, Action::SetGuestPolicy(entry.policy.clone()), zero, OpId::NONE)?;
         }
         for entry in self.connectivity.values() {
             add(
@@ -777,12 +658,7 @@ impl State {
             )?;
         }
         for entry in self.peering_relays.values() {
-            add(
-                entry.op,
-                Action::PeeringRelay(entry.relay.clone()),
-                zero,
-                OpId::NONE,
-            )?;
+            add(entry.op, Action::PeeringRelay(entry.relay.clone()), zero, OpId::NONE)?;
         }
         for entry in self.path_policies.values() {
             add(
@@ -873,10 +749,7 @@ impl State {
             let proof = OpId::from_bytes(r.array()?);
             let length = r.count(MAX_ACTION)?;
             let action = Action::decode(r.take(length)?)?;
-            let seq = *state
-                .ops
-                .get(&id)
-                .ok_or(Error::Invalid("MANAGEMENT_BAD_STATE"))?;
+            let seq = *state.ops.get(&id).ok_or(Error::Invalid("MANAGEMENT_BAD_STATE"))?;
             ensure(seq > last)?;
             last = seq;
             if matches!(&action, Action::GrantCapability(_)) {
@@ -900,10 +773,7 @@ impl State {
         Ok(state)
     }
     fn validate_material(&self) -> Result<()> {
-        ensure(
-            self.head.0 as usize == self.commit_ids.len()
-                && self.ops.len() == self.commit_ids.len(),
-        )?;
+        ensure(self.head.0 as usize == self.commit_ids.len() && self.ops.len() == self.commit_ids.len())?;
         ensure(
             self.commit_ids
                 .iter()
@@ -940,15 +810,8 @@ impl State {
                 ),
         )?;
         if let Some((_, first)) = self.node_default_first {
-            let first_seq = self
-                .ops
-                .get(&first)
-                .ok_or(GovernanceError::SnapshotConflict)?;
-            for member in self
-                .members
-                .values()
-                .filter(|entry| entry.member.group.is_some())
-            {
+            let first_seq = self.ops.get(&first).ok_or(GovernanceError::SnapshotConflict)?;
+            for member in self.members.values().filter(|entry| entry.member.group.is_some()) {
                 ensure(self.ops.get(&member.op).is_some_and(|seq| seq < first_seq))?;
             }
         }
@@ -993,10 +856,7 @@ impl State {
             }
         }
         for (grant, revoked) in &self.revocations {
-            ensure(
-                self.capabilities.contains_key(grant)
-                    && self.ops.get(revoked) > self.ops.get(grant),
-            )?;
+            ensure(self.capabilities.contains_key(grant) && self.ops.get(revoked) > self.ops.get(grant))?;
         }
         for entry in self.firewall_rules.values() {
             if entry.put.expected_op != OpId::NONE {

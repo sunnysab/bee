@@ -57,9 +57,7 @@ impl<'a> PacketView<'a> {
         match bytes.first().map(|byte| byte >> 4) {
             Some(4) if bytes.len() >= 20 => {
                 let header_len = usize::from(bytes[0] & 15) * 4;
-                if !(20..=bytes.len()).contains(&header_len)
-                    || usize::from(word(bytes, 2)) != bytes.len()
-                {
+                if !(20..=bytes.len()).contains(&header_len) || usize::from(word(bytes, 2)) != bytes.len() {
                     return Err(bad);
                 }
                 Ok(Self {
@@ -111,10 +109,7 @@ impl<'a> PacketView<'a> {
 
     pub fn has_ipv6_extensions(self) -> bool {
         self.family == AddressFamily::V6
-            && matches!(
-                self.protocol,
-                0 | 43 | 44 | 50 | 51 | 60 | 135 | 139 | 140 | 253 | 254
-            )
+            && matches!(self.protocol, 0 | 43 | 44 | 50 | 51 | 60 | 135 | 139 | 140 | 253 | 254)
     }
 
     /// IPv6 识别可遍历扩展链声明的分片头，包括原子分片。
@@ -309,8 +304,7 @@ impl<'a> TransportView<'a> {
             return None;
         }
         let header = usize::from(self.payload[12] >> 4) * 4;
-        let number =
-            |offset| u32::from_be_bytes(self.payload[offset..offset + 4].try_into().unwrap());
+        let number = |offset| u32::from_be_bytes(self.payload[offset..offset + 4].try_into().unwrap());
         Some(TcpHeader {
             flags: self.payload[13],
             sequence: number(4),
@@ -364,12 +358,8 @@ impl<'a> TransportView<'a> {
         }
         let payload = self.payload;
         let valid = match (self.family, kind) {
-            (AddressFamily::V4, 3) => {
-                code <= 15 && payload[4..6] == [0, 0] && (code == 4 || payload[6..8] == [0, 0])
-            }
-            (AddressFamily::V4, 11) | (AddressFamily::V6, 3) => {
-                code <= 1 && payload[4..8] == [0, 0, 0, 0]
-            }
+            (AddressFamily::V4, 3) => code <= 15 && payload[4..6] == [0, 0] && (code == 4 || payload[6..8] == [0, 0]),
+            (AddressFamily::V4, 11) | (AddressFamily::V6, 3) => code <= 1 && payload[4..8] == [0, 0, 0, 0],
             (AddressFamily::V4, 12) => code <= 2 && payload[5..8] == [0, 0, 0],
             (AddressFamily::V6, 1) => code <= 6 && payload[4..8] == [0, 0, 0, 0],
             (AddressFamily::V6, 2) => code == 0,

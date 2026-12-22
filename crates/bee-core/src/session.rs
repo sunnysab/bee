@@ -10,8 +10,8 @@ use crate::{
     hop::{self, HopKey},
     membership::Ticket,
     peering::{
-        GrantExpectation, GrantPurpose, MemberGrant, PeerContextId, PeerLinkId, PeeringTrust,
-        SessionInstance, VerifiedGateway, VerifiedPeeringControl,
+        GrantExpectation, GrantPurpose, MemberGrant, PeerContextId, PeerLinkId, PeeringTrust, SessionInstance,
+        VerifiedGateway, VerifiedPeeringControl,
     },
     random,
 };
@@ -34,20 +34,8 @@ pub const WINDOW: u64 = 4096;
 
 pub use bee_wire::control::SessionMode as Mode;
 
-pub fn prologue(
-    network: NetworkId,
-    initiator: NodeId,
-    responder: NodeId,
-    handshake: PathId,
-    mode: Mode,
-) -> Vec<u8> {
-    scoped_prologue(
-        SessionScope::Member(network),
-        initiator,
-        responder,
-        handshake,
-        mode,
-    )
+pub fn prologue(network: NetworkId, initiator: NodeId, responder: NodeId, handshake: PathId, mode: Mode) -> Vec<u8> {
+    scoped_prologue(SessionScope::Member(network), initiator, responder, handshake, mode)
 }
 
 pub fn scoped_prologue(
@@ -69,9 +57,7 @@ pub fn epoch_context(hash: &[u8]) -> EpochId {
     let mut h = blake3::Hasher::new();
     h.update(b"mesh-epoch-ctx-v1\0");
     h.update(hash);
-    h.finalize().as_bytes()[..16]
-        .try_into()
-        .expect("fixed size")
+    h.finalize().as_bytes()[..16].try_into().expect("fixed size")
 }
 
 #[derive(Clone, Copy)]
@@ -123,15 +109,7 @@ impl Handshake {
         handshake: PathId,
         now: u64,
     ) -> Result<Self> {
-        Self::build(
-            local,
-            trust,
-            peer,
-            is_initiator,
-            handshake,
-            Mode::EndToEnd,
-            now,
-        )
+        Self::build(local, trust, peer, is_initiator, handshake, Mode::EndToEnd, now)
     }
 
     pub fn new_neighbor(
@@ -142,15 +120,7 @@ impl Handshake {
         handshake: PathId,
         now: u64,
     ) -> Result<Self> {
-        Self::build(
-            local,
-            trust,
-            peer,
-            is_initiator,
-            handshake,
-            Mode::NeighborAuth,
-            now,
-        )
+        Self::build(local, trust, peer, is_initiator, handshake, Mode::NeighborAuth, now)
     }
 
     fn build(
@@ -241,16 +211,9 @@ impl Handshake {
             now.saturating_sub(FUTURE_ISSUE_SKEW_SECS),
             now.saturating_add(7200),
         );
-        let certificate_not_before = u64::from_be_bytes(
-            certificate[70..78]
-                .try_into()
-                .expect("fixed certificate length"),
-        );
-        let certificate_expires = u64::from_be_bytes(
-            certificate[78..86]
-                .try_into()
-                .expect("fixed certificate length"),
-        );
+        let certificate_not_before =
+            u64::from_be_bytes(certificate[70..78].try_into().expect("fixed certificate length"));
+        let certificate_expires = u64::from_be_bytes(certificate[78..86].try_into().expect("fixed certificate length"));
         Ok(Self {
             noise,
             certificate,
@@ -312,11 +275,7 @@ impl Handshake {
         })
     }
 
-    fn read_payload(
-        &mut self,
-        message: &[u8],
-        verify: impl FnOnce(&[u8], NodeId, &[u8]) -> Result<u64>,
-    ) -> Result<()> {
+    fn read_payload(&mut self, message: &[u8], verify: impl FnOnce(&[u8], NodeId, &[u8]) -> Result<u64>) -> Result<()> {
         if message.len() > 512 {
             return Err(DecodeError::OutOfRange {
                 field: "signal length",
@@ -344,15 +303,14 @@ impl Handshake {
                 return Err(DecodeError::InvalidValue {
                     field: "Noise handshake payload",
                     reason: "length, version, mode, or contribution length does not match the handshake",
-                }.into());
+                }
+                .into());
             }
             let certificate = &payload[4..4 + certificate_len];
             let verified_until = verify(certificate, expected, remote)?;
             // 时间下界来自已验签的 identity certificate。
             self.peer_certificate_not_before = Some(u64::from_be_bytes(
-                certificate[70..78]
-                    .try_into()
-                    .expect("checked certificate length"),
+                certificate[70..78].try_into().expect("checked certificate length"),
             ));
             if contribution_len != 0 {
                 self.peer_contribution = Some(Zeroizing::new(
@@ -363,9 +321,7 @@ impl Handshake {
             }
             if self.dynamic_boot {
                 let offset = 5 + certificate_len + contribution_len;
-                let boot: [u8; 16] = payload[offset + 1..n]
-                    .try_into()
-                    .expect("checked boot length");
+                let boot: [u8; 16] = payload[offset + 1..n].try_into().expect("checked boot length");
                 self.peer_boot = match payload[offset] {
                     0 if boot == [0; 16] => None,
                     1 if boot != [0; 16] => Some(boot),
@@ -390,10 +346,7 @@ impl Handshake {
     }
 
     fn authenticated(&self, mode: Mode) -> Result<[u8; 32]> {
-        if !self.noise.is_handshake_finished()
-            || self.peer_verified_until.is_none()
-            || self.mode != mode
-        {
+        if !self.noise.is_handshake_finished() || self.peer_verified_until.is_none() || self.mode != mode {
             return Err(Error::Invalid("HANDSHAKE_NOT_AUTHENTICATED"));
         }
         let hash = self.noise.get_handshake_hash();
@@ -417,8 +370,7 @@ impl Handshake {
             .ok_or(Error::Invalid("HOP_CONTRIBUTION_MISSING"))?;
         let initiator = self.noise.is_initiator();
         let (ci, cr) = if initiator { (own, peer) } else { (peer, own) };
-        let (forward, reverse) =
-            hop::derive_scoped(self.scope, self.initiator, self.responder, &hash, ci, cr)?;
+        let (forward, reverse) = hop::derive_scoped(self.scope, self.initiator, self.responder, &hash, ci, cr)?;
         let (send, receive) = if initiator {
             (forward, reverse)
         } else {
@@ -451,11 +403,7 @@ impl Handshake {
         let i_key = Zeroizing::new(i_key);
         let r_key = Zeroizing::new(r_key);
         let direction = u8::from(!self.noise.is_initiator());
-        let (send, recv) = if direction == 0 {
-            (i_key, r_key)
-        } else {
-            (r_key, i_key)
-        };
+        let (send, recv) = if direction == 0 { (i_key, r_key) } else { (r_key, i_key) };
         let multicast_send = multicast_key(&send, &hash)?;
         let multicast_recv = multicast_key(&recv, &hash)?;
         Ok(Session {
@@ -493,13 +441,7 @@ pub struct PeeringHandshake {
 }
 
 impl PeeringHandshake {
-    pub fn new(
-        local: &Identity,
-        trust: &PeeringTrust,
-        is_initiator: bool,
-        id: PathId,
-        wall: u64,
-    ) -> Result<Self> {
+    pub fn new(local: &Identity, trust: &PeeringTrust, is_initiator: bool, id: PathId, wall: u64) -> Result<Self> {
         if local.id() != trust.local().1 {
             return Err(Error::Invalid("BAD_PEERING_ROLE"));
         }
@@ -521,17 +463,9 @@ impl PeeringHandshake {
         self.state.write()
     }
 
-    pub fn read(
-        &mut self,
-        control: VerifiedPeeringControl,
-        trust: &PeeringTrust,
-        wall: u64,
-    ) -> Result<()> {
+    pub fn read(&mut self, control: VerifiedPeeringControl, trust: &PeeringTrust, wall: u64) -> Result<()> {
         let (payload, ticket) = control.into_parts(trust, wall)?;
-        let crate::control::Payload::Signal {
-            id, step, noise, ..
-        } = payload
-        else {
+        let crate::control::Payload::Signal { id, step, noise, .. } = payload else {
             return Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL"));
         };
         let expected_step = if self.state.noise.is_initiator() {
@@ -546,10 +480,7 @@ impl PeeringHandshake {
         }
         let (network, expected) = trust.remote();
         if self.state.scope != SessionScope::Peering(trust.context())
-            || self
-                .remote_ticket
-                .as_ref()
-                .is_some_and(|known| known != &ticket)
+            || self.remote_ticket.as_ref().is_some_and(|known| known != &ticket)
         {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
@@ -558,18 +489,12 @@ impl PeeringHandshake {
             if peer != expected {
                 return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
             }
-            crate::identity::verify_certificate(
-                cert,
-                network,
-                remote,
-                wall,
-                |public, input, sig| {
-                    if public != &ticket.claims.subject {
-                        return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
-                    }
-                    crate::identity::verify_signature(public, input, sig)
-                },
-            )
+            crate::identity::verify_certificate(cert, network, remote, wall, |public, input, sig| {
+                if public != &ticket.claims.subject {
+                    return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
+                }
+                crate::identity::verify_signature(public, input, sig)
+            })
         })?;
         self.remote_ticket = Some(ticket);
         Ok(())
@@ -583,9 +508,7 @@ impl PeeringHandshake {
         let hop = self.state.hop_keys(hash)?;
         let gateway = trust.verified(
             self.remote_ticket.expect("authenticated ticket"),
-            self.state
-                .peer_verified_until
-                .expect("authenticated certificate"),
+            self.state.peer_verified_until.expect("authenticated certificate"),
             wall,
             now,
         )?;
@@ -618,10 +541,7 @@ impl DynamicPeeringHandshake {
             return Err(DecodeError::UnsupportedVersion(version).into());
         }
         if local_boot == Some([0; 16]) {
-            return Err(DecodeError::ZeroField {
-                field: "peering boot",
-            }
-            .into());
+            return Err(DecodeError::ZeroField { field: "peering boot" }.into());
         }
         let link = instance.link;
         if local.id() != link.local_node {
@@ -676,11 +596,7 @@ impl DynamicPeeringHandshake {
                 }
                 (instance, noise, grant)
             }
-            Payload::PeeringAdmit {
-                instance,
-                noise,
-                grant,
-            } => {
+            Payload::PeeringAdmit { instance, noise, grant } => {
                 if self.state.noise.is_initiator() || self.remote_grant.is_none() {
                     return Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL"));
                 }
@@ -721,18 +637,12 @@ impl DynamicPeeringHandshake {
             if peer != link.remote_node {
                 return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
             }
-            crate::identity::verify_certificate(
-                cert,
-                link.remote_network,
-                remote,
-                wall,
-                |public, input, sig| {
-                    if public != &grant.subject || crate::identity::node_id(public) != peer {
-                        return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
-                    }
-                    crate::identity::verify_signature(public, input, sig)
-                },
-            )
+            crate::identity::verify_certificate(cert, link.remote_network, remote, wall, |public, input, sig| {
+                if public != &grant.subject || crate::identity::node_id(public) != peer {
+                    return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
+                }
+                crate::identity::verify_signature(public, input, sig)
+            })
         })?;
         self.remote_grant = Some(grant.clone());
         Ok(())
@@ -740,9 +650,7 @@ impl DynamicPeeringHandshake {
 
     pub fn finish(self, wall: u64, now: u64) -> Result<DynamicPeeringSession> {
         let hash = self.state.authenticated(Mode::Peering)?;
-        let grant = self
-            .remote_grant
-            .ok_or(Error::Invalid("PEERING_GRANT_REQUIRED"))?;
+        let grant = self.remote_grant.ok_or(Error::Invalid("PEERING_GRANT_REQUIRED"))?;
         let certificate_expires = self
             .state
             .peer_verified_until
@@ -873,14 +781,9 @@ impl SealPacket {
                     label: self.label,
                     counter: self.first,
                 };
-                frame[..HEADER_LEN]
-                    .copy_from_slice(&header.encode_with_prefix(bee_wire::DATA_PREFIX)?);
-                self.aad.seal_buffer(
-                    &self.send,
-                    &mut frame,
-                    bee_wire::DATA_PREFIX,
-                    header.counter,
-                )?;
+                frame[..HEADER_LEN].copy_from_slice(&header.encode_with_prefix(bee_wire::DATA_PREFIX)?);
+                self.aad
+                    .seal_buffer(&self.send, &mut frame, bee_wire::DATA_PREFIX, header.counter)?;
                 Ok(vec![frame])
             }
             SealPlan::Fragments(plan) => plan
@@ -895,8 +798,7 @@ impl SealPacket {
                         label: self.label,
                         counter: self.first + i as u64,
                     };
-                    self.aad
-                        .seal(&self.send, &payload, prefix, header, self.hop_auth)
+                    self.aad.seal(&self.send, &payload, prefix, header, self.hop_auth)
                 })
                 .collect(),
         }
@@ -904,14 +806,7 @@ impl SealPacket {
 }
 
 impl DataAad {
-    fn seal(
-        &self,
-        key: &DataKey,
-        payload: &[u8],
-        prefix: u8,
-        header: DataHeader,
-        hop_auth: bool,
-    ) -> Result<Vec<u8>> {
+    fn seal(&self, key: &DataKey, payload: &[u8], prefix: u8, header: DataHeader, hop_auth: bool) -> Result<Vec<u8>> {
         let encoded = header.encode_with_prefix(prefix)?;
         let len = encoded.len() + payload.len() + bee_wire::TAG_LEN;
         if len > u16::MAX as usize {
@@ -924,13 +819,7 @@ impl DataAad {
         Ok(out)
     }
 
-    fn seal_buffer(
-        &self,
-        key: &DataKey,
-        out: &mut Vec<u8>,
-        prefix: u8,
-        counter: u64,
-    ) -> Result<()> {
+    fn seal_buffer(&self, key: &DataKey, out: &mut Vec<u8>, prefix: u8, counter: u64) -> Result<()> {
         let tag = key.seal(
             counter,
             &self.encode(prefix, self.send_direction),
@@ -965,10 +854,7 @@ impl OpenFrame {
             .hop
             .verify(self.path, self.generation, data, tag)
             .map(|()| self.recv.open(self.counter, &self.aad, &data[HEADER_LEN..]));
-        CheckedFrame {
-            frame: self,
-            opened,
-        }
+        CheckedFrame { frame: self, opened }
     }
 }
 
@@ -981,11 +867,7 @@ impl CheckedFrame {
         wire: &[u8],
     ) -> Option<Result<()>> {
         let frame = &self.frame;
-        if !Arc::ptr_eq(&frame.hop, key)
-            || frame.path != path
-            || frame.generation != generation
-            || frame.wire != wire
-        {
+        if !Arc::ptr_eq(&frame.hop, key) || frame.path != path || frame.generation != generation || frame.wire != wire {
             return None;
         }
         match &self.opened {
@@ -1083,9 +965,7 @@ impl Session {
             })
             .map_err(|_| Error::Session(SessionError::RekeyRequired))?;
         let mut encrypted = Zeroizing::new(*key.bytes());
-        let tag = self
-            .multicast_send
-            .seal(counter, &aad, &mut encrypted[..])?;
+        let tag = self.multicast_send.seal(counter, &aad, &mut encrypted[..])?;
         let mut out = Vec::with_capacity(56);
         out.extend_from_slice(&counter.to_be_bytes());
         out.extend_from_slice(&encrypted[..]);
@@ -1133,9 +1013,7 @@ impl Session {
                 }
             }
         }
-        if self.fragmentation.is_some_and(|old| old != fragmentation)
-            || self.bench.is_some_and(|old| old != bench)
-        {
+        if self.fragmentation.is_some_and(|old| old != fragmentation) || self.bench.is_some_and(|old| old != bench) {
             return Err(Error::Session(SessionError::ImmutableCapability));
         }
         Ok(())
@@ -1161,8 +1039,7 @@ impl Session {
 
     /// Read-only scheduling hint; `reserve` remains the authoritative nonce/age boundary.
     pub fn needs_rekey(&self, now: u64) -> bool {
-        now.saturating_sub(self.born) >= REKEY_SECS
-            || self.counter.load(Ordering::Relaxed) >= REKEY_PACKETS
+        now.saturating_sub(self.born) >= REKEY_SECS || self.counter.load(Ordering::Relaxed) >= REKEY_PACKETS
     }
 
     fn reserve(&self, count: u64, now: u64) -> Result<u64> {
@@ -1176,24 +1053,12 @@ impl Session {
             .map_err(|_| Error::Session(SessionError::RekeyRequired))
     }
 
-    fn seal(
-        &self,
-        payload: &[u8],
-        prefix: u8,
-        counter: u64,
-        label: u16,
-        ttl: u8,
-        hop_auth: bool,
-    ) -> Result<Vec<u8>> {
+    fn seal(&self, payload: &[u8], prefix: u8, counter: u64, label: u16, ttl: u8, hop_auth: bool) -> Result<Vec<u8>> {
         self.aad.seal(
             &self.send,
             payload,
             prefix,
-            DataHeader {
-                ttl,
-                label,
-                counter,
-            },
+            DataHeader { ttl, label, counter },
             hop_auth,
         )
     }
@@ -1201,19 +1066,11 @@ impl Session {
     /// All paths borrow the same Session; there are no per-Path nonce counters.
     pub fn encrypt(&self, packet: &[u8], label: u16, ttl: u8, now: u64) -> Result<Vec<u8>> {
         validate_ip(packet)?;
-        self.seal(
-            packet,
-            bee_wire::DATA_PREFIX,
-            self.reserve(1, now)?,
-            label,
-            ttl,
-            false,
-        )
+        self.seal(packet, bee_wire::DATA_PREFIX, self.reserve(1, now)?, label, ttl, false)
     }
 
     fn whole_packet_fits(packet: &[u8], frame_budget: usize, hop_auth: bool) -> bool {
-        let overhead =
-            HEADER_LEN + bee_wire::TAG_LEN + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
+        let overhead = HEADER_LEN + bee_wire::TAG_LEN + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
         (bee_wire::DATA_FRAME_MIN..=bee_wire::DATA_FRAME_MAX).contains(&frame_budget)
             && packet.len() <= frame_budget - overhead
     }
@@ -1254,10 +1111,8 @@ impl Session {
     ) -> Result<SealPacket> {
         let (plan, count) = if Self::whole_packet_fits(packet, frame_budget, hop_auth) {
             validate_ip(packet)?;
-            let capacity = HEADER_LEN
-                + packet.len()
-                + bee_wire::TAG_LEN
-                + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
+            let capacity =
+                HEADER_LEN + packet.len() + bee_wire::TAG_LEN + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
             let mut frame = Vec::with_capacity(capacity);
             frame.resize(HEADER_LEN, 0);
             frame.extend_from_slice(packet);
@@ -1287,21 +1142,11 @@ impl Session {
         self.seal_transit(&grant.encode()?, label, now)
     }
 
-    pub fn encrypt_transit_query(
-        &self,
-        query: TransitQuery,
-        label: u16,
-        now: u64,
-    ) -> Result<Vec<u8>> {
+    pub fn encrypt_transit_query(&self, query: TransitQuery, label: u16, now: u64) -> Result<Vec<u8>> {
         self.seal_transit(&query.encode(), label, now)
     }
 
-    pub fn encrypt_transit_withdrawal(
-        &self,
-        withdrawal: &TransitWithdrawal,
-        label: u16,
-        now: u64,
-    ) -> Result<Vec<u8>> {
+    pub fn encrypt_transit_withdrawal(&self, withdrawal: &TransitWithdrawal, label: u16, now: u64) -> Result<Vec<u8>> {
         self.seal_transit(&withdrawal.encode(), label, now)
     }
 
@@ -1309,14 +1154,7 @@ impl Session {
         if !matches!(self.scope, SessionScope::Dynamic(_)) {
             return Err(Error::Rpc(RpcFailure::TransitWrongSession));
         }
-        self.seal(
-            plaintext,
-            bee_wire::DATA_PREFIX,
-            self.reserve(1, now)?,
-            label,
-            1,
-            true,
-        )
+        self.seal(plaintext, bee_wire::DATA_PREFIX, self.reserve(1, now)?, label, 1, true)
     }
 
     /// 动态跨网会话携带一条密文中继帧；允许按该会话的帧预算分片。
@@ -1332,8 +1170,7 @@ impl Session {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         }
         crate::peering::relay::RelayFrame::decode(frame)?;
-        let overhead =
-            HEADER_LEN + bee_wire::TAG_LEN + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
+        let overhead = HEADER_LEN + bee_wire::TAG_LEN + if hop_auth { bee_wire::HOP_TAG_LEN } else { 0 };
         if !(bee_wire::DATA_FRAME_MIN..=bee_wire::DATA_FRAME_MAX).contains(&frame_budget) {
             return Err(DecodeError::OutOfRange {
                 field: "relay frame budget",
@@ -1413,13 +1250,7 @@ impl Session {
 
     /// Bench frames reuse the same `0x11` frame, Counter range and AEAD as IP.
     /// Never fragmented: one message, one frame, so TTL/Label/HopTag behaviour is unchanged.
-    pub fn encrypt_bench(
-        &self,
-        message: &BenchMessage,
-        label: u16,
-        ttl: u8,
-        now: u64,
-    ) -> Result<Vec<u8>> {
+    pub fn encrypt_bench(&self, message: &BenchMessage, label: u16, ttl: u8, now: u64) -> Result<Vec<u8>> {
         if !self.bench_enabled() {
             return Err(Error::Session(SessionError::BenchNotNegotiated));
         }
@@ -1441,21 +1272,15 @@ impl Session {
             E2ePayload::Packet(packet) => Ok(Decrypted::Packet(packet)),
             E2ePayload::Fragment(fragment) => Ok(Decrypted::Fragment(fragment)),
             E2ePayload::Bench(_) => Err(Error::Invalid("BENCH_NOT_A_PACKET")),
-            E2ePayload::Transit(_)
-            | E2ePayload::TransitWithdrawal(_)
-            | E2ePayload::TransitQuery(_) => Err(Error::Invalid("TRANSIT_NOT_A_PACKET")),
+            E2ePayload::Transit(_) | E2ePayload::TransitWithdrawal(_) | E2ePayload::TransitQuery(_) => {
+                Err(Error::Invalid("TRANSIT_NOT_A_PACKET"))
+            }
             E2ePayload::RelayFrame(_) => Err(Error::Invalid("RELAY_NOT_A_PACKET")),
         }
     }
 
     /// 预检只用于减少无效计算；正式提交仍会核对同一密钥、完整密文和当前窗口。
-    pub fn prepare_open(
-        &self,
-        wire: &[u8],
-        path: PathId,
-        generation: u32,
-        hop: &Arc<HopKey>,
-    ) -> Option<OpenFrame> {
+    pub fn prepare_open(&self, wire: &[u8], path: PathId, generation: u32, hop: &Arc<HopKey>) -> Option<OpenFrame> {
         let n = wire.len().checked_sub(bee_wire::HOP_TAG_LEN)?;
         let header = DataHeader::decode(&wire[..n]).ok()?;
         if !self.replay.allows(header.counter)
@@ -1483,11 +1308,7 @@ impl Session {
         self.decrypt_checked(frame, None)
     }
 
-    pub fn decrypt_checked(
-        &mut self,
-        frame: &[u8],
-        checked: Option<CheckedFrame>,
-    ) -> Result<E2ePayload> {
+    pub fn decrypt_checked(&mut self, frame: &[u8], checked: Option<CheckedFrame>) -> Result<E2ePayload> {
         let header = DataHeader::decode(frame)?;
         let fragment = frame[0] == bee_wire::fragment::DATA_PREFIX;
         if fragment && self.fragmentation != Some(true) {
@@ -1514,9 +1335,7 @@ impl Session {
             return Err(Error::Session(SessionError::ReplayOrTooOld));
         }
         if fragment {
-            return Ok(E2ePayload::Fragment(AuthenticatedFragment::decode(
-                &plaintext,
-            )?));
+            return Ok(E2ePayload::Fragment(AuthenticatedFragment::decode(&plaintext)?));
         }
         // A Bench first byte cannot be a legal inner packet, so this test has no
         // false positive; refusing it here names the missing capability.
@@ -1529,21 +1348,13 @@ impl Session {
         if matches!(self.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTQ1") {
             return Ok(E2ePayload::TransitQuery(TransitQuery::decode(&plaintext)?));
         }
-        if matches!(self.scope, SessionScope::Dynamic(_))
-            && TransitWithdrawal::is_notice(&plaintext)
-        {
-            return Ok(E2ePayload::TransitWithdrawal(TransitWithdrawal::decode(
-                &plaintext,
-            )?));
+        if matches!(self.scope, SessionScope::Dynamic(_)) && TransitWithdrawal::is_notice(&plaintext) {
+            return Ok(E2ePayload::TransitWithdrawal(TransitWithdrawal::decode(&plaintext)?));
         }
         if matches!(self.scope, SessionScope::Dynamic(_)) && plaintext.starts_with(b"PTG1") {
-            return Ok(E2ePayload::Transit(Box::new(TransitGrant::decode(
-                &plaintext,
-            )?)));
+            return Ok(E2ePayload::Transit(Box::new(TransitGrant::decode(&plaintext)?)));
         }
-        if matches!(self.scope, SessionScope::Dynamic(_))
-            && crate::peering::relay::RelayFrame::is_frame(&plaintext)
-        {
+        if matches!(self.scope, SessionScope::Dynamic(_)) && crate::peering::relay::RelayFrame::is_frame(&plaintext) {
             return Ok(E2ePayload::RelayFrame(plaintext));
         }
         validate_ip(&plaintext)?;
@@ -1563,17 +1374,11 @@ pub fn validate_ip(packet: &[u8]) -> Result<()> {
     match packet.first().map(|b| b >> 4) {
         Some(4) if packet.len() >= 20 => {
             let ihl = (packet[0] & 15) as usize * 4;
-            if ihl >= 20
-                && ihl <= packet.len()
-                && u16::from_be_bytes([packet[2], packet[3]]) as usize == packet.len()
-            {
+            if ihl >= 20 && ihl <= packet.len() && u16::from_be_bytes([packet[2], packet[3]]) as usize == packet.len() {
                 return Ok(());
             }
         }
-        Some(6)
-            if packet.len() >= 40
-                && 40 + u16::from_be_bytes([packet[4], packet[5]]) as usize == packet.len() =>
-        {
+        Some(6) if packet.len() >= 40 && 40 + u16::from_be_bytes([packet[4], packet[5]]) as usize == packet.len() => {
             return Ok(());
         }
         _ => {}
@@ -1613,9 +1418,7 @@ pub(crate) mod tests {
         let (tx, mut rx) = pair();
         let first = tx.prepare_packet(&ip(), 5, 8, 1452, true, 0).unwrap();
         let second = tx.encrypt(&ip(), 5, 8, 0).unwrap();
-        let sealed = std::thread::spawn(move || first.seal().unwrap())
-            .join()
-            .unwrap();
+        let sealed = std::thread::spawn(move || first.seal().unwrap()).join().unwrap();
         assert_eq!(sealed.len(), 1);
         let frame = &sealed[0];
         assert_eq!(DataHeader::decode(frame).unwrap().counter, 0);
@@ -1627,13 +1430,7 @@ pub(crate) mod tests {
         };
         let reference = ChaCha20Poly1305::new_from_slice(&tx.send.raw[..])
             .unwrap()
-            .encrypt(
-                &data_key::nonce(0).into(),
-                Payload {
-                    msg: &ip(),
-                    aad: &aad,
-                },
-            )
+            .encrypt(&data_key::nonce(0).into(), Payload { msg: &ip(), aad: &aad })
             .unwrap();
         assert_eq!(frame[HEADER_LEN..], reference);
         assert_eq!(rx.decrypt(frame).unwrap(), ip());
@@ -1670,9 +1467,7 @@ pub(crate) mod tests {
             auth.verify_checked(&wire, Some(&duplicate)),
             Err(Error::Session(SessionError::ReplayOrTooOld))
         ));
-        assert!(
-            matches!(rx.decrypt_checked(&data, Some(first)), Ok(E2ePayload::Packet(p)) if p == ip())
-        );
+        assert!(matches!(rx.decrypt_checked(&data, Some(first)), Ok(E2ePayload::Packet(p)) if p == ip()));
         assert!(matches!(
             rx.decrypt_checked(&data, Some(duplicate)),
             Err(Error::Session(SessionError::ReplayOrTooOld))
@@ -1703,10 +1498,7 @@ pub(crate) mod tests {
                 session.check_capabilities(proposed_fragmentation, proposed_bench),
                 Err(Error::Session(SessionError::ImmutableCapability))
             ));
-            assert_eq!(
-                (session.fragmentation, session.bench),
-                (fragmentation, bench)
-            );
+            assert_eq!((session.fragmentation, session.bench), (fragmentation, bench));
         }
     }
 
@@ -1720,10 +1512,7 @@ pub(crate) mod tests {
                         session.fragmentation = old_fragmentation;
                         session.bench = old_bench;
                         session.check_capabilities(fragmentation, bench).unwrap();
-                        assert_eq!(
-                            (session.fragmentation, session.bench),
-                            (old_fragmentation, old_bench)
-                        );
+                        assert_eq!((session.fragmentation, session.bench), (old_fragmentation, old_bench));
                     }
                 }
             }
@@ -1802,15 +1591,10 @@ pub(crate) mod tests {
                     scope.spawn(move || session.encrypt(&ip(), label, 8, 0).unwrap())
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<Vec<_>>()
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
         });
-        let counters: std::collections::BTreeSet<_> = packets
-            .iter()
-            .map(|p| DataHeader::decode(p).unwrap().counter)
-            .collect();
+        let counters: std::collections::BTreeSet<_> =
+            packets.iter().map(|p| DataHeader::decode(p).unwrap().counter).collect();
         assert_eq!(counters, (0..32).collect());
     }
     #[test]
@@ -1870,10 +1654,7 @@ pub(crate) mod tests {
             let mut r = Handshake::new(&b, &trust, a.id(), false, [7; 16], now + offset).unwrap();
             r.read(&i.write().unwrap(), &trust, now + offset).unwrap();
             let step = r.write().unwrap();
-            assert_eq!(
-                i.read(&step, &trust, now).is_ok(),
-                offset == FUTURE_ISSUE_SKEW_SECS
-            );
+            assert_eq!(i.read(&step, &trust, now).is_ok(), offset == FUTURE_ISSUE_SKEW_SECS);
             if offset == FUTURE_ISSUE_SKEW_SECS {
                 r.read(&i.write().unwrap(), &trust, now + offset).unwrap();
                 assert_eq!(i.finish(0).unwrap().epoch, r.finish(0).unwrap().epoch);
@@ -1941,9 +1722,7 @@ pub(crate) mod tests {
             "6d6573682d646174612d76310011010101010101000000000000000000000000000000000000000000000000000099cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b00a2f43ebee91fcacf72c5e7fc6c39737e"
         );
         assert_eq!(
-            hex(&i
-                .aad
-                .encode(bee_wire::fragment::DATA_PREFIX, i.aad.send_direction)),
+            hex(&i.aad.encode(bee_wire::fragment::DATA_PREFIX, i.aad.send_direction)),
             "6d6573682d646174612d76310012010101010101000000000000000000000000000000000000000000000000000099cc009d1c776e7d6a3bd27e9592cd8bd965d40c75ab9575d6dc76d5fe5e3bbef31e5c830b7b9d03186881febf40acbca2d4b48468046ec937defc4730cea74b00a2f43ebee91fcacf72c5e7fc6c39737e"
         );
         let encrypted = i.encrypt(&ip(), 100, 8, 0).unwrap();
@@ -2051,18 +1830,10 @@ mod handshake_tests {
         let (trust, mut i, mut r) = pair(Mode::NeighborAuth);
         r.read(&i.write().unwrap(), &trust, 1000).unwrap();
         let second = r.write().unwrap();
-        assert!(
-            !second
-                .windows(32)
-                .any(|w| w == &r.contribution.as_ref().unwrap()[..])
-        );
+        assert!(!second.windows(32).any(|w| w == &r.contribution.as_ref().unwrap()[..]));
         i.read(&second, &trust, 1000).unwrap();
         let third = i.write().unwrap();
-        assert!(
-            !third
-                .windows(32)
-                .any(|w| w == &i.contribution.as_ref().unwrap()[..])
-        );
+        assert!(!third.windows(32).any(|w| w == &i.contribution.as_ref().unwrap()[..]));
         r.read(&third, &trust, 1000).unwrap();
         let a = i.finish_neighbor().unwrap();
         let b = r.finish_neighbor().unwrap();
@@ -2105,12 +1876,8 @@ mod handshake_tests {
             Some(&peering_ticket(&root, left.0, &local)),
             10,
         );
-        r.read(
-            reverse.decode_control(&first, None, 10).unwrap(),
-            &reverse,
-            10,
-        )
-        .unwrap();
+        r.read(reverse.decode_control(&first, None, 10).unwrap(), &reverse, 10)
+            .unwrap();
         let second = signed_signal(
             (&peer, &reverse),
             id,
@@ -2146,12 +1913,8 @@ mod handshake_tests {
             Some(&peering_ticket(&root, left.0, &local)),
             10,
         );
-        r.read(
-            reverse.decode_control(&first, None, 10).unwrap(),
-            &reverse,
-            10,
-        )
-        .unwrap();
+        r.read(reverse.decode_control(&first, None, 10).unwrap(), &reverse, 10)
+            .unwrap();
         let second = r.write().unwrap();
         assert!(pin.decode_control(&second, None, 10).is_err());
         let mut invalid = signed_signal(
@@ -2185,28 +1948,10 @@ mod handshake_tests {
         let exchange = |pin: &mut PeeringTrust, ticket: &Ticket, id, wall, now| {
             let mut i = PeeringHandshake::new(&local, pin, true, id, wall).unwrap();
             let mut r = PeeringHandshake::new(&peer, &reverse, false, id, wall).unwrap();
-            let first = signed_signal(
-                (&local, pin),
-                id,
-                1,
-                i.write().unwrap(),
-                Some(&local_ticket),
-                wall,
-            );
-            r.read(
-                reverse.decode_control(&first, None, wall).unwrap(),
-                &reverse,
-                wall,
-            )
-            .unwrap();
-            let second = signed_signal(
-                (&peer, &reverse),
-                id,
-                2,
-                r.write().unwrap(),
-                Some(ticket),
-                wall,
-            );
+            let first = signed_signal((&local, pin), id, 1, i.write().unwrap(), Some(&local_ticket), wall);
+            r.read(reverse.decode_control(&first, None, wall).unwrap(), &reverse, wall)
+                .unwrap();
+            let second = signed_signal((&peer, &reverse), id, 2, r.write().unwrap(), Some(ticket), wall);
             i.read(pin.decode_control(&second, None, wall).unwrap(), pin, wall)
                 .unwrap();
             i.write().unwrap();
@@ -2302,15 +2047,9 @@ mod handshake_tests {
         expected.extend([1, 1, 1]);
         assert_eq!(context, expected);
         assert_ne!(context, prologue(network, a, b, [5; 16], Mode::EndToEnd));
-        assert_ne!(
-            context,
-            prologue(network, a, b, [4; 16], Mode::NeighborAuth)
-        );
+        assert_ne!(context, prologue(network, a, b, [4; 16], Mode::NeighborAuth));
         *expected.last_mut().unwrap() = 2;
-        assert_eq!(
-            prologue(network, a, b, [4; 16], Mode::NeighborAuth),
-            expected
-        );
+        assert_eq!(prologue(network, a, b, [4; 16], Mode::NeighborAuth), expected);
         let peering = crate::PeerContextId::derive((network, a), ([5; 6], b)).unwrap();
         let mut peering_expected = b"mesh-noise-v1\0".to_vec();
         peering_expected.extend(peering.bytes());
@@ -2348,10 +2087,7 @@ mod fragmentation_tests {
         let packet = ipv6(1280);
         let frames = a.encrypt_packet(&packet, 100, 8, 1200, true, 0).unwrap();
         assert_eq!(frames.len(), 2);
-        assert_eq!(
-            frames.iter().map(|f| f.len() + 16).collect::<Vec<_>>(),
-            [1200, 192]
-        );
+        assert_eq!(frames.iter().map(|f| f.len() + 16).collect::<Vec<_>>(), [1200, 192]);
         assert_eq!(&frames[0][..12], &[0x12, 8, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(DataHeader::decode(&frames[1]).unwrap().counter, 1);
         let mut assembler = Reassembler::default();
@@ -2362,22 +2098,12 @@ mod fragmentation_tests {
             forged = frames[index].clone();
             *forged.last_mut().unwrap() ^= 1;
             assert!(b.decrypt_data(&forged).is_err());
-            assert_eq!(
-                assembler.resources(),
-                if index == 1 { (0, 0) } else { (1, 1280) }
-            );
+            assert_eq!(assembler.resources(), if index == 1 { (0, 0) } else { (1, 1280) });
             let Decrypted::Fragment(fragment) = b.decrypt_data(&frames[index]).unwrap() else {
                 panic!("expected fragment")
             };
             let result = assembler.insert([1; 32], b.epoch, fragment, 0).unwrap();
-            assert_eq!(
-                result,
-                if index == 0 {
-                    Some(packet.clone())
-                } else {
-                    None
-                }
-            );
+            assert_eq!(result, if index == 0 { Some(packet.clone()) } else { None });
             assert!(b.decrypt_data(&frames[index]).is_err());
         }
         assert_eq!(assembler.resources(), (0, 0));
@@ -2398,15 +2124,9 @@ mod fragmentation_tests {
         assert!(a.encrypt_packet(&ipv6(1280), 1, 8, 1200, true, 0).is_err());
         assert_eq!(a.counter.load(Ordering::Relaxed), REKEY_PACKETS - 1);
         let last = a.encrypt(&tests::ip(), 1, 8, 0).unwrap();
-        assert_eq!(
-            DataHeader::decode(&last).unwrap().counter,
-            REKEY_PACKETS - 1
-        );
+        assert_eq!(DataHeader::decode(&last).unwrap().counter, REKEY_PACKETS - 1);
         assert!(a.encrypt(&tests::ip(), 1, 8, 0).is_err());
-        assert!(
-            a.encrypt_packet(&ipv6(1280), 1, 8, 1200, true, REKEY_SECS)
-                .is_err()
-        );
+        assert!(a.encrypt_packet(&ipv6(1280), 1, 8, 1200, true, REKEY_SECS).is_err());
     }
     #[test]
     fn simultaneous_paths_reserve_disjoint_whole_packet_counter_ranges() {
@@ -2415,10 +2135,7 @@ mod fragmentation_tests {
             let handles: Vec<_> = (1..=16)
                 .map(|label| {
                     let a = &a;
-                    scope.spawn(move || {
-                        a.encrypt_packet(&ipv6(1280), label, 8, 1200, true, 0)
-                            .unwrap()
-                    })
+                    scope.spawn(move || a.encrypt_packet(&ipv6(1280), label, 8, 1200, true, 0).unwrap())
                 })
                 .collect();
             handles
@@ -2486,13 +2203,7 @@ mod dynamic_peering_tests {
             std::mem::swap(&mut bi.link.local_root, &mut bi.link.remote_root);
             std::mem::swap(&mut bi.link.local_node, &mut bi.link.remote_node);
             std::mem::swap(&mut bi.link.local_role, &mut bi.link.remote_role);
-            Self {
-                a,
-                b,
-                issuer,
-                ai,
-                bi,
-            }
+            Self { a, b, issuer, ai, bi }
         }
         fn grant(
             &self,
@@ -2527,26 +2238,8 @@ mod dynamic_peering_tests {
         }
         fn handshakes(&self) -> (DynamicPeeringHandshake, DynamicPeeringHandshake) {
             (
-                DynamicPeeringHandshake::new(
-                    &self.a,
-                    self.ai,
-                    2,
-                    &[[7; 32]],
-                    true,
-                    200,
-                    Some([11; 16]),
-                )
-                .unwrap(),
-                DynamicPeeringHandshake::new(
-                    &self.b,
-                    self.bi,
-                    2,
-                    &[[7; 32]],
-                    false,
-                    200,
-                    Some([12; 16]),
-                )
-                .unwrap(),
+                DynamicPeeringHandshake::new(&self.a, self.ai, 2, &[[7; 32]], true, 200, Some([11; 16])).unwrap(),
+                DynamicPeeringHandshake::new(&self.b, self.bi, 2, &[[7; 32]], false, 200, Some([12; 16])).unwrap(),
             )
         }
         fn a_grant(&self) -> MemberGrant {
@@ -2591,27 +2284,12 @@ mod dynamic_peering_tests {
         let f = Fixture::new();
         let (mut a, mut b) = f.handshakes();
         let (ag, bg) = (f.a_grant(), f.b_grant());
-        b.read(
-            &signal(f.ai, 0, a.write().unwrap(), &ag),
-            &ag,
-            &expected(&ag),
-            200,
-        )
-        .unwrap();
-        a.read(
-            &signal(f.bi, 1, b.write().unwrap(), &bg),
-            &bg,
-            &expected(&bg),
-            200,
-        )
-        .unwrap();
-        b.read(
-            &admit(f.ai, a.write().unwrap(), &ag),
-            &ag,
-            &expected(&ag),
-            200,
-        )
-        .unwrap();
+        b.read(&signal(f.ai, 0, a.write().unwrap(), &ag), &ag, &expected(&ag), 200)
+            .unwrap();
+        a.read(&signal(f.bi, 1, b.write().unwrap(), &bg), &bg, &expected(&bg), 200)
+            .unwrap();
+        b.read(&admit(f.ai, a.write().unwrap(), &ag), &ag, &expected(&ag), 200)
+            .unwrap();
         let a = a.finish(200, 1000).unwrap();
         let b = b.finish(200, 1000).unwrap();
         assert_eq!(a.grant, bg);
@@ -2630,22 +2308,14 @@ mod dynamic_peering_tests {
         assert_eq!(a.link.remote_role, b.link.local_role);
         assert_eq!(a.data.hash, b.data.hash);
         assert_eq!(a.hop.hash, b.hop.hash);
-        assert_eq!(
-            (a.local_boot, a.peer_boot),
-            (Some([11; 16]), Some([12; 16]))
-        );
-        assert_eq!(
-            (b.local_boot, b.peer_boot),
-            (Some([12; 16]), Some([11; 16]))
-        );
+        assert_eq!((a.local_boot, a.peer_boot), (Some([11; 16]), Some([12; 16])));
+        assert_eq!((b.local_boot, b.peer_boot), (Some([12; 16]), Some([11; 16])));
         assert_eq!(a.certificate_expires, 7400);
         assert_eq!(b.certificate_expires, 7400);
         let mut b_data = b.data;
         let packet = tests::ip();
         assert_eq!(
-            b_data
-                .decrypt(&a.data.encrypt(&packet, 1, 8, 1).unwrap())
-                .unwrap(),
+            b_data.decrypt(&a.data.encrypt(&packet, 1, 8, 1).unwrap()).unwrap(),
             packet
         );
         let mut frame = vec![0; 28];
@@ -2671,35 +2341,17 @@ mod dynamic_peering_tests {
         ));
         assert!(matches!(
             DynamicPeeringHandshake::new(&f.a, f.ai, 2, &[], true, 200, Some([0; 16])),
-            Err(Error::Decode(DecodeError::ZeroField {
-                field: "peering boot"
-            }))
+            Err(Error::Decode(DecodeError::ZeroField { field: "peering boot" }))
         ));
         let mut a = DynamicPeeringHandshake::new(&f.a, f.ai, 2, &[], true, 200, None).unwrap();
-        let mut b =
-            DynamicPeeringHandshake::new(&f.b, f.bi, 2, &[], false, 200, Some([12; 16])).unwrap();
+        let mut b = DynamicPeeringHandshake::new(&f.b, f.bi, 2, &[], false, 200, Some([12; 16])).unwrap();
         let (ag, bg) = (f.a_grant(), f.b_grant());
-        b.read(
-            &signal(f.ai, 0, a.write().unwrap(), &ag),
-            &ag,
-            &expected(&ag),
-            200,
-        )
-        .unwrap();
-        a.read(
-            &signal(f.bi, 1, b.write().unwrap(), &bg),
-            &bg,
-            &expected(&bg),
-            200,
-        )
-        .unwrap();
-        b.read(
-            &admit(f.ai, a.write().unwrap(), &ag),
-            &ag,
-            &expected(&ag),
-            200,
-        )
-        .unwrap();
+        b.read(&signal(f.ai, 0, a.write().unwrap(), &ag), &ag, &expected(&ag), 200)
+            .unwrap();
+        a.read(&signal(f.bi, 1, b.write().unwrap(), &bg), &bg, &expected(&bg), 200)
+            .unwrap();
+        b.read(&admit(f.ai, a.write().unwrap(), &ag), &ag, &expected(&ag), 200)
+            .unwrap();
         let a = a.finish(200, 1000).unwrap();
         let b = b.finish(200, 1000).unwrap();
         assert_eq!((a.local_boot(), a.peer_boot()), (None, Some([12; 16])));
@@ -2707,21 +2359,11 @@ mod dynamic_peering_tests {
         assert_eq!(a.proof(), b.proof());
 
         let (mut a, mut b) = f.handshakes();
-        b.read(
-            &signal(f.ai, 0, a.write().unwrap(), &ag),
-            &ag,
-            &expected(&ag),
-            200,
-        )
-        .unwrap();
+        b.read(&signal(f.ai, 0, a.write().unwrap(), &ag), &ag, &expected(&ag), 200)
+            .unwrap();
         b.state.local_boot = Some([0; 16]);
         assert!(matches!(
-            a.read(
-                &signal(f.bi, 1, b.write().unwrap(), &bg),
-                &bg,
-                &expected(&bg),
-                200
-            ),
+            a.read(&signal(f.bi, 1, b.write().unwrap(), &bg), &bg, &expected(&bg), 200),
             Err(Error::Decode(DecodeError::InvalidValue {
                 field: "peering boot",
                 ..
@@ -2759,13 +2401,8 @@ mod dynamic_peering_tests {
         let f = Fixture::new();
         let (mut a, mut b) = f.handshakes();
         let ag = f.a_grant();
-        b.read(
-            &signal(f.ai, 0, a.write().unwrap(), &ag),
-            &ag,
-            &expected(&ag),
-            200,
-        )
-        .unwrap();
+        b.read(&signal(f.ai, 0, a.write().unwrap(), &ag), &ag, &expected(&ag), 200)
+            .unwrap();
         let other = Identity::generate().unwrap();
         let g = f.grant(&other, [2; 6], [1; 6], GrantPurpose::RecipientToPublisher);
         let msg = signal(f.bi, 1, b.write().unwrap(), &g);
@@ -2780,42 +2417,23 @@ mod dynamic_peering_tests {
         let mut wrong = f.ai;
         wrong.link.local_role = Role::Gateway;
         assert!(
-            b.read(
-                &signal(wrong, 0, a.write().unwrap(), &g),
-                &g,
-                &expected(&g),
-                200
-            )
-            .is_err()
+            b.read(&signal(wrong, 0, a.write().unwrap(), &g), &g, &expected(&g), 200)
+                .is_err()
         );
     }
 
     #[test]
     fn peering_dynamic_rejects_different_prologue() {
         let f = Fixture::new();
-        let mut a =
-            DynamicPeeringHandshake::new(&f.a, f.ai, 2, &[[7; 32]], true, 200, Some([11; 16]))
-                .unwrap();
-        let mut b =
-            DynamicPeeringHandshake::new(&f.b, f.bi, 2, &[[8; 32]], false, 200, Some([12; 16]))
-                .unwrap();
+        let mut a = DynamicPeeringHandshake::new(&f.a, f.ai, 2, &[[7; 32]], true, 200, Some([11; 16])).unwrap();
+        let mut b = DynamicPeeringHandshake::new(&f.b, f.bi, 2, &[[8; 32]], false, 200, Some([12; 16])).unwrap();
         let ag = f.a_grant();
         let bg = f.b_grant();
-        b.read(
-            &signal(f.ai, 0, a.write().unwrap(), &ag),
-            &ag,
-            &expected(&ag),
-            200,
-        )
-        .unwrap();
+        b.read(&signal(f.ai, 0, a.write().unwrap(), &ag), &ag, &expected(&ag), 200)
+            .unwrap();
         assert!(
-            a.read(
-                &signal(f.bi, 1, b.write().unwrap(), &bg),
-                &bg,
-                &expected(&bg),
-                200
-            )
-            .is_err()
+            a.read(&signal(f.bi, 1, b.write().unwrap(), &bg), &bg, &expected(&bg), 200)
+                .is_err()
         );
     }
 }

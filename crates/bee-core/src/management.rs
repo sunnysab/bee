@@ -11,18 +11,14 @@ mod codec;
 mod error;
 pub use error::GovernanceError;
 mod id;
-pub use id::{
-    AddressClaimId, CommitId, IdentifierError, OpId, PoolId, RealmId, ResourceId, RuleId,
-};
+pub use id::{AddressClaimId, CommitId, IdentifierError, OpId, PoolId, RealmId, ResourceId, RuleId};
 mod packet_acl;
 mod peering;
 mod peering_observations;
-pub use peering::{
-    MAX_PEERING_CONTENT, MAX_PEERING_CONTENT_BYTES, PeeringContentStore, peering_content_digest,
-};
+pub use peering::{MAX_PEERING_CONTENT, MAX_PEERING_CONTENT_BYTES, PeeringContentStore, peering_content_digest};
 pub use peering_observations::{
-    MAX_PEERING_OBSERVATIONS, MAX_PEERING_OBSERVATIONS_BYTES, PeeringObservationKey,
-    PeeringObservationStore, PeeringVersion,
+    MAX_PEERING_OBSERVATIONS, MAX_PEERING_OBSERVATIONS_BYTES, PeeringObservationKey, PeeringObservationStore,
+    PeeringVersion,
 };
 #[cfg(test)]
 mod packet_acl_governance_tests;
@@ -80,18 +76,13 @@ pub const PERMISSIONS: u16 = 0xff;
 pub struct Identifier<T>(pub T);
 
 impl<T: fmt::Display> Serialize for Identifier<T> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         serializer.collect_str(&self.0)
     }
 }
 
 impl<'de, T: std::str::FromStr<Err = Error>> Deserialize<'de> for Identifier<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         String::deserialize(deserializer)?
             .parse()
             .map(Self)

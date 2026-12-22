@@ -1,7 +1,5 @@
 //! 按 peering 上下文和发起方向跟踪已投送的包，所有时间均由调用方提供。
-use crate::firewall::{
-    self, AllowReason, Authorization, DenyReason, Direction, FirewallRule, RuleSet, Verdict,
-};
+use crate::firewall::{self, AllowReason, Authorization, DenyReason, Direction, FirewallRule, RuleSet, Verdict};
 use crate::management::RuleId;
 use crate::packet::{AddressFamily, Echo, PacketView, TcpHeader, TransportView};
 use crate::peering::{NetworkPairId, PeerLinkId, Role};
@@ -69,9 +67,7 @@ impl Flow {
                 transport.tcp().map_or(Segment::Udp, Segment::Tcp),
             )
         } else {
-            let echo = transport
-                .echo()
-                .expect("firewall_transport 只接收支持的协议");
+            let echo = transport.echo().expect("firewall_transport 只接收支持的协议");
             let request_type = match echo.kind {
                 0 => 8,
                 129 => 128,
@@ -138,9 +134,7 @@ pub(crate) enum Segment {
 impl Segment {
     pub(crate) fn start(self, now: Instant) -> Option<Update> {
         match self {
-            Self::Tcp(tcp) if syn(tcp, false) => {
-                keep(FlowState::SynSent(tcp.sequence), now, TCP_SYN)
-            }
+            Self::Tcp(tcp) if syn(tcp, false) => keep(FlowState::SynSent(tcp.sequence), now, TCP_SYN),
             Self::Udp => keep(FlowState::Udp, now, UDP),
             Self::Echo(echo) if echo.request => keep(FlowState::Echo, now, ECHO),
             _ => None,
@@ -233,17 +227,8 @@ impl Entry {
                     None
                 } else if reset(tcp) {
                     Some(Update::Remove)
-                } else if tcp.flags & (SYN | RST | ACK) == ACK && tcp.acknowledgement == reply_next
-                {
-                    tcp_stream(
-                        [reply_next, init_next],
-                        [init, reply],
-                        [None; 2],
-                        tcp,
-                        false,
-                        None,
-                        now,
-                    )
+                } else if tcp.flags & (SYN | RST | ACK) == ACK && tcp.acknowledgement == reply_next {
+                    tcp_stream([reply_next, init_next], [init, reply], [None; 2], tcp, false, None, now)
                 } else {
                     None
                 }
@@ -256,20 +241,15 @@ impl Entry {
                 Segment::Tcp(tcp),
             ) => {
                 // 最后一个 ACK 已投送后，响应端仍可能重发之前的 SYN-ACK。
-                if reverse
-                    && syn(tcp, true)
-                    && tcp.sequence == reply
-                    && tcp.acknowledgement == init.wrapping_add(1)
-                {
+                if reverse && syn(tcp, true) && tcp.sequence == reply && tcp.acknowledgement == init.wrapping_add(1) {
                     retain(self.state)
                 } else {
                     tcp_stream(ack, [init, reply], [None; 2], tcp, reverse, None, now)
                 }
             }
-            (
-                FlowState::HalfClosed { ack, syn, fin } | FlowState::Closing { ack, syn, fin },
-                Segment::Tcp(tcp),
-            ) => tcp_stream(ack, syn, fin, tcp, reverse, Some(deadline), now),
+            (FlowState::HalfClosed { ack, syn, fin } | FlowState::Closing { ack, syn, fin }, Segment::Tcp(tcp)) => {
+                tcp_stream(ack, syn, fin, tcp, reverse, Some(deadline), now)
+            }
             (FlowState::Udp, Segment::Udp) if reverse => retain(self.state),
             (FlowState::Udp, Segment::Udp) => keep(FlowState::Udp, now, UDP),
             (FlowState::Echo, Segment::Echo(echo)) if echo.request => retain(self.state),
@@ -384,9 +364,7 @@ struct ScopePolicy {
 }
 
 fn shorten_cutoff(cutoff: &mut Option<Instant>, wall_deadline: u64, wall: u64, now: Instant) {
-    if let Some(candidate) =
-        now.checked_add(Duration::from_secs(wall_deadline.saturating_sub(wall)))
-    {
+    if let Some(candidate) = now.checked_add(Duration::from_secs(wall_deadline.saturating_sub(wall))) {
         *cutoff = Some(cutoff.map_or(candidate, |old| old.min(candidate)));
     }
 }
@@ -437,17 +415,15 @@ impl Conntrack {
             _ => None,
         };
         if let Some(link) = link
-            && (direction != Direction::RemoteToLocal
-                || !link.context().is_ok_and(|id| id.bytes() == context))
+            && (direction != Direction::RemoteToLocal || !link.context().is_ok_and(|id| id.bytes() == context))
         {
             return Verdict::Deny(DenyReason::InvalidScope);
         }
         self.dynamic_ingress = link.is_some();
-        let result =
-            match firewall::evaluate(self, context, packet, direction, rules, authorization, now) {
-                Verdict::Allow { reason, change } => Ok((reason, change.key, change.entry)),
-                Verdict::Deny(reason) => Err(reason),
-            };
+        let result = match firewall::evaluate(self, context, packet, direction, rules, authorization, now) {
+            Verdict::Allow { reason, change } => Ok((reason, change.key, change.entry)),
+            Verdict::Deny(reason) => Err(reason),
+        };
         self.dynamic_ingress = false;
         match result {
             Ok((reason, key, entry)) => Verdict::Allow {
@@ -480,8 +456,7 @@ impl Conntrack {
         if self.dynamic_ingress {
             !owned && self.owners.len() >= MAX_DYNAMIC_ENTRIES
         } else {
-            (owned || !self.entries.contains_key(&key))
-                && self.entries.len() - self.owners.len() >= self.capacity
+            (owned || !self.entries.contains_key(&key)) && self.entries.len() - self.owners.len() >= self.capacity
         }
     }
 
@@ -489,11 +464,7 @@ impl Conntrack {
     pub fn reap(&mut self, now: Instant) -> usize {
         let mut count = 0;
         for _ in 0..REAP_BATCH {
-            let Some(&(expires, key)) = self
-                .expirations
-                .first()
-                .filter(|(expires, _)| *expires <= now)
-            else {
+            let Some(&(expires, key)) = self.expirations.first().filter(|(expires, _)| *expires <= now) else {
                 break;
             };
             self.expirations.remove(&(expires, key));
@@ -590,10 +561,7 @@ impl Conntrack {
         if !observed {
             for rule in rules.entries.iter().filter(|rule| rule.context == scope) {
                 shorten_cutoff(
-                    policy
-                        .rule_cutoffs
-                        .entry((rule.rule, rule.valid_until))
-                        .or_default(),
+                    policy.rule_cutoffs.entry((rule.rule, rule.valid_until)).or_default(),
                     rule.valid_until,
                     auth.wall_now,
                     now,
@@ -624,12 +592,7 @@ impl Conntrack {
         if policy.dynamic_lease.is_some() {
             return Err(DenyReason::AuthorizationExpired);
         }
-        shorten_cutoff(
-            &mut policy.static_cutoff,
-            auth.valid_until,
-            auth.wall_now,
-            now,
-        );
+        shorten_cutoff(&mut policy.static_cutoff, auth.valid_until, auth.wall_now, now);
         if policy.static_cutoff.is_some_and(|cutoff| cutoff <= now) {
             return Err(DenyReason::AuthorizationExpired);
         }
@@ -649,9 +612,7 @@ impl Conntrack {
     ) -> (Flow, Option<Entry>, AllowReason) {
         let live = |key| {
             self.entries.get(&key).copied().filter(|entry| {
-                entry.version == auth.version
-                    && auth.wall_now < entry.wall_deadline
-                    && now < entry.expiry()
+                entry.version == auth.version && auth.wall_now < entry.wall_deadline && now < entry.expiry()
             })
         };
         let reverse = flow.reverse();
@@ -873,10 +834,7 @@ mod tests {
         )
         .commit();
         for _ in 0..2 {
-            let change = allowed(
-                evaluate(&mut table, &scope, true, 30000, AUTH, now),
-                AllowReason::Reply,
-            );
+            let change = allowed(evaluate(&mut table, &scope, true, 30000, AUTH, now), AllowReason::Reply);
             assert_eq!(change.flow_owner(), Some(owner));
             change.commit();
         }
@@ -897,10 +855,7 @@ mod tests {
                 AllowReason::NewFlow,
             )
             .commit();
-            let change = allowed(
-                evaluate(&mut table, &scope, true, 30000, AUTH, now),
-                AllowReason::Reply,
-            );
+            let change = allowed(evaluate(&mut table, &scope, true, 30000, AUTH, now), AllowReason::Reply);
             assert_eq!(change.flow_owner(), None);
             change.commit();
             assert_eq!(table.owners.capacity(), 0);
@@ -931,14 +886,8 @@ mod tests {
             evaluate(&mut table, &a, true, 30000, updated, now),
             Verdict::Deny(_)
         ));
-        let change = allowed(
-            evaluate(&mut table, &b, true, 30000, AUTH, now),
-            AllowReason::Reply,
-        );
-        assert_eq!(
-            change.flow_owner().map(|owner| owner.ingress_gateway),
-            Some([5; 32])
-        );
+        let change = allowed(evaluate(&mut table, &b, true, 30000, AUTH, now), AllowReason::Reply);
+        assert_eq!(change.flow_owner().map(|owner| owner.ingress_gateway), Some([5; 32]));
         change.commit();
         assert_eq!(table.owners.len(), 1);
     }
@@ -974,11 +923,7 @@ mod tests {
             evaluate(&mut table, &ordinary, false, 30002, AUTH, now),
             Verdict::Deny(DenyReason::Capacity)
         ));
-        allowed(
-            evaluate(&mut table, &dynamic, true, 1, AUTH, now),
-            AllowReason::Reply,
-        )
-        .commit();
+        allowed(evaluate(&mut table, &dynamic, true, 1, AUTH, now), AllowReason::Reply).commit();
         assert_eq!(table.reap(now + UDP), REAP_BATCH);
         allowed(
             evaluate(&mut table, &dynamic, false, 5000, AUTH, now + UDP),

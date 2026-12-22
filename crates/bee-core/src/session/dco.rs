@@ -24,11 +24,7 @@ pub const PATHS_HEADER_BYTES: usize = 16;
 pub const WINDOW_RECORD_BYTES: usize = 2 + 8 + bee_dataplane::replay::HOP_WINDOW_BITS / 8;
 
 pub const fn hop_record_len(ipv6: bool) -> usize {
-    if ipv6 {
-        HOP_RECORD_IPV6
-    } else {
-        HOP_RECORD_IPV4
-    }
+    if ipv6 { HOP_RECORD_IPV6 } else { HOP_RECORD_IPV4 }
 }
 
 pub const fn endpoint_record_len(ipv6: bool) -> usize {
@@ -59,9 +55,7 @@ impl Handshake {
             start: self
                 .certificate_not_before
                 .max(self.peer_certificate_not_before.unwrap_or(u64::MAX)),
-            end: self
-                .certificate_expires
-                .min(self.peer_verified_until.unwrap_or(0)),
+            end: self.certificate_expires.min(self.peer_verified_until.unwrap_or(0)),
         }
     }
 }
@@ -122,19 +116,8 @@ impl Drop for KernelKey {
 }
 
 impl DirectEndpoint {
-    pub fn authorize(
-        self,
-        trust: &Trust,
-        data: Handshake,
-        neighbor: Handshake,
-    ) -> Result<KernelKey> {
-        self.authorize_session(
-            trust,
-            data.finish(0)?,
-            self.peer,
-            &neighbor.finish_neighbor()?,
-            0,
-        )
+    pub fn authorize(self, trust: &Trust, data: Handshake, neighbor: Handshake) -> Result<KernelKey> {
+        self.authorize_session(trust, data.finish(0)?, self.peer, &neighbor.finish_neighbor()?, 0)
     }
 
     /// 消耗已确认但从未用于 DATA 的会话。挂起的加解密任务也会阻止移交。
@@ -156,10 +139,7 @@ impl DirectEndpoint {
         {
             return Err(Error::Invalid("DCO_SESSION_IN_USE"));
         }
-        if data.scope != scope
-            || data.aad.scope_bytes != scope.bytes()
-            || data.epoch != data.aad.epoch
-        {
+        if data.scope != scope || data.aad.scope_bytes != scope.bytes() || data.epoch != data.aad.epoch {
             return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
         }
         let age = monotonic_secs
@@ -173,9 +153,7 @@ impl DirectEndpoint {
         let size = endpoint_record_len(ipv6);
         let mut record = Zeroizing::new(Vec::with_capacity(size));
         self.append_hop(&mut record, scope, neighbor);
-        let (local, peer) = self
-            .ipv4
-            .unwrap_or((Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED));
+        let (local, peer) = self.ipv4.unwrap_or((Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED));
         record.extend(local.octets());
         record.extend(peer.octets());
         record.extend(data.aad.initiator);
@@ -187,9 +165,7 @@ impl DirectEndpoint {
         record.extend(self.outbound.id);
         record.extend(self.outbound.generation.to_be_bytes());
         record.push(u8::from(data.fragmentation == Some(true)));
-        let (local, peer) = self
-            .ipv6
-            .unwrap_or((Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED));
+        let (local, peer) = self.ipv6.unwrap_or((Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED));
         record.extend(local.octets());
         record.extend(peer.octets());
         debug_assert_eq!(record.len(), size);
@@ -199,21 +175,17 @@ impl DirectEndpoint {
     fn validate_endpoint(&self, trust: &Trust, next: NodeId) -> Result<()> {
         if !valid_outer(self.remote)
             || (self.ipv4.is_none() && self.ipv6.is_none())
-            || self.ipv4.is_some_and(|(a, b)| {
+            || self
+                .ipv4
+                .is_some_and(|(a, b)| a == b || [a, b].iter().any(|ip| !crate::transport::is_unicast_ip((*ip).into())))
+            || self.ipv6.is_some_and(|(a, b)| {
                 a == b
                     || [a, b]
                         .iter()
-                        .any(|ip| !crate::transport::is_unicast_ip((*ip).into()))
-            })
-            || self.ipv6.is_some_and(|(a, b)| {
-                a == b
-                    || [a, b].iter().any(|ip| {
-                        ip.is_unspecified() || ip.is_multicast() || ip.to_ipv4_mapped().is_some()
-                    })
+                        .any(|ip| ip.is_unspecified() || ip.is_multicast() || ip.to_ipv4_mapped().is_some())
             })
             || self.ttl == 0
-            || !(bee_wire::DATA_FRAME_MIN..=bee_wire::DATA_FRAME_MAX)
-                .contains(&usize::from(self.budget))
+            || !(bee_wire::DATA_FRAME_MIN..=bee_wire::DATA_FRAME_MAX).contains(&usize::from(self.budget))
             || [&self.inbound, &self.outbound]
                 .iter()
                 .any(|path| path.label == 0 || path.generation == 0 || path.id == [0; 16])
@@ -233,13 +205,7 @@ impl DirectEndpoint {
         Ok(())
     }
 
-    fn neighbor_expires(
-        &self,
-        scope: SessionScope,
-        next: NodeId,
-        neighbor: &NeighborSession,
-        now: u64,
-    ) -> Result<u64> {
+    fn neighbor_expires(&self, scope: SessionScope, next: NodeId, neighbor: &NeighborSession, now: u64) -> Result<u64> {
         if neighbor.send.scope() != scope
             || neighbor.receive.scope() != scope
             || neighbor.send.epoch() != neighbor.receive.epoch()
@@ -260,12 +226,7 @@ impl DirectEndpoint {
         Ok(expires)
     }
 
-    fn append_hop(
-        &self,
-        record: &mut Zeroizing<Vec<u8>>,
-        scope: SessionScope,
-        neighbor: &NeighborSession,
-    ) {
+    fn append_hop(&self, record: &mut Zeroizing<Vec<u8>>, scope: SessionScope, neighbor: &NeighborSession) {
         append_outer(record, self.remote);
         append_outer(record, self.remote);
         record.extend(self.remote.port().to_be_bytes());
@@ -348,8 +309,7 @@ pub fn authorize_paths(
             || endpoint.ipv6 != base.ipv6
             || endpoint.remote.is_ipv6() != ipv6
             || paths[..index].iter().any(|(other, _, _)| {
-                other.inbound.label == endpoint.inbound.label
-                    || other.outbound.id == endpoint.outbound.id
+                other.inbound.label == endpoint.inbound.label || other.outbound.id == endpoint.outbound.id
             })
         {
             return Err(Error::Invalid("DCO_CONTEXT_MISMATCH"));
@@ -368,11 +328,8 @@ pub fn authorize_paths(
 impl KernelKey {
     pub(crate) fn install(role: &str, ipv6: bool, record: &[u8], lifetime: u64) -> Result<Self> {
         let suffix = if ipv6 { "6" } else { "" };
-        let name = CString::new(format!(
-            "bee:{role}{suffix}:{:032x}",
-            u128::from_ne_bytes(random()?)
-        ))
-        .map_err(|_| Error::Invalid("DCO_KEY_NAME"))?;
+        let name = CString::new(format!("bee:{role}{suffix}:{:032x}", u128::from_ne_bytes(random()?)))
+            .map_err(|_| Error::Invalid("DCO_KEY_NAME"))?;
         let serial = unsafe {
             libc::syscall(
                 libc::SYS_add_key,

@@ -4,9 +4,7 @@
 //! namespace pair. That is the only place a loopback-only or fixed-testnet topology exists, and
 //! nothing outside this feature can name one: the variants, the reserved ports, the recorded
 //! namespace facts and every constructor live here.
-use super::{
-    Fixture, Host, HostBinding, Protocol, Source, Spec, Topology, ip_bits, require, usable_socket,
-};
+use super::{Fixture, Host, HostBinding, Protocol, Source, Spec, Topology, ip_bits, require, usable_socket};
 use crate::{Error, Result, identity::node_id};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
@@ -53,9 +51,7 @@ fn dht_port(port: u16) -> bool {
 /// Tuple shape for a discovery or mapping fixture that also declares the DHT ports.
 pub(super) fn discovery_socket(address: SocketAddr) -> bool {
     match address {
-        SocketAddr::V4(v) => {
-            sandbox_ip(IpAddr::V4(*v.ip())) && (mesh_port(v.port()) || dht_port(v.port()))
-        }
+        SocketAddr::V4(v) => sandbox_ip(IpAddr::V4(*v.ip())) && (mesh_port(v.port()) || dht_port(v.port())),
         SocketAddr::V6(_) => loopback_socket(address) && mesh_port(address.port()),
     }
 }
@@ -72,16 +68,12 @@ pub(super) fn source(source: &Source) -> bool {
 
 /// A fixture DHT target is one reserved discovery address on a reserved DHT port.
 pub(super) fn dht_target(address: SocketAddrV4) -> bool {
-    discovery_ip(IpAddr::V4(*address.ip()))
-        && dht_port(address.port())
-        && usable_socket(SocketAddr::V4(address))
+    discovery_ip(IpAddr::V4(*address.ip())) && dht_port(address.port()) && usable_socket(SocketAddr::V4(address))
 }
 
 /// A fixture dynamic peer target is one reserved discovery address on a Mesh port.
 pub(super) fn peer_target(address: SocketAddrV4) -> bool {
-    discovery_ip(IpAddr::V4(*address.ip()))
-        && mesh_port(address.port())
-        && usable_socket(SocketAddr::V4(address))
+    discovery_ip(IpAddr::V4(*address.ip())) && mesh_port(address.port()) && usable_socket(SocketAddr::V4(address))
 }
 
 /// A discovery precheck may only name a reserved discovery tuple on a Mesh port.
@@ -101,10 +93,7 @@ pub(super) fn check_host_groups(spec: &Spec, local: &HostBinding) -> Result<()> 
 
 /// A fixture may only declare the loopback device it actually owns.
 pub(super) fn check_interface_name(name: &str) -> Result<()> {
-    require(
-        name == "lo",
-        Error::Rpc(crate::RpcFailure::PermissionDenied),
-    )
+    require(name == "lo", Error::Rpc(crate::RpcFailure::PermissionDenied))
 }
 
 /// The isolated DHT role is an explicit build-authorized capability, never inferred from the
@@ -139,10 +128,7 @@ impl Fixture {
 /// `Endpoint` de-duplicates on the host label too, so the same address may be declared twice
 /// under different hosts. That ambiguity is rejected rather than resolved, because otherwise a
 /// local source could be re-labelled into a remote target.
-pub(super) fn isolated_remote_candidates(
-    spec: &Spec,
-    topology: Topology,
-) -> Result<Vec<SocketAddrV4>> {
+pub(super) fn isolated_remote_candidates(spec: &Spec, topology: Topology) -> Result<Vec<SocketAddrV4>> {
     let mut by_address: BTreeMap<SocketAddrV4, Host> = BTreeMap::new();
     let mut candidates = BTreeSet::new();
     for endpoint in &spec.allowed_endpoints {
@@ -155,9 +141,10 @@ pub(super) fn isolated_remote_candidates(
         if by_address.insert(address, endpoint.host).is_some() {
             return Err(Error::Rpc(crate::RpcFailure::Conflict));
         }
-        let local = spec.hosts.iter().any(|host| {
-            host.host == endpoint.host && node_id(&host.public_key) == spec.local_node_id
-        });
+        let local = spec
+            .hosts
+            .iter()
+            .any(|host| host.host == endpoint.host && node_id(&host.public_key) == spec.local_node_id);
         if !local {
             candidates.insert(address);
         }

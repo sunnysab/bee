@@ -106,13 +106,8 @@ pub(crate) fn derive_scoped(
     epoch.update(b"mesh-hop-key-epoch-v1\0");
     epoch.update(&network);
     epoch.update(hash);
-    let epoch = epoch.finalize().as_bytes()[..16]
-        .try_into()
-        .expect("fixed size");
-    Ok((
-        HopKey::new(i_to_r, scope, epoch),
-        HopKey::new(r_to_i, scope, epoch),
-    ))
+    let epoch = epoch.finalize().as_bytes()[..16].try_into().expect("fixed size");
+    Ok((HopKey::new(i_to_r, scope, epoch), HopKey::new(r_to_i, scope, epoch)))
 }
 
 impl HopKey {
@@ -152,12 +147,7 @@ impl HopKey {
             }
             .into());
         }
-        let parts = [
-            path.as_slice(),
-            &generation.to_be_bytes(),
-            &self.epoch,
-            frame,
-        ];
+        let parts = [path.as_slice(), &generation.to_be_bytes(), &self.epoch, frame];
         let tag = match &self.frame_key {
             FrameMacKey::RustCrypto(prefix) => {
                 let mut mac = prefix.clone();
@@ -184,12 +174,7 @@ impl HopKey {
     fn pmtu_mac(&self, authenticated: &[u8]) -> HmacSha256 {
         mac(
             &self.key,
-            &[
-                b"mesh-hop-pmtu-v1\0",
-                &self.scope.bytes(),
-                &self.epoch,
-                authenticated,
-            ],
+            &[b"mesh-hop-pmtu-v1\0", &self.scope.bytes(), &self.epoch, authenticated],
         )
     }
 
@@ -210,16 +195,8 @@ impl HopKey {
     /// Authenticates a multicast frame with a separate domain from unicast.
     /// The installed label supplies the plan/tree and its generation; callers
     /// must enforce the expected ingress and a separate replay window.
-    pub fn tag_multicast(
-        &self,
-        frame_without_hop_tag: &[u8],
-        plan: u64,
-        tree: u8,
-    ) -> Result<[u8; HOP_TAG_LEN]> {
-        if plan == 0
-            || tree >= 16
-            || frame_without_hop_tag.len() + HOP_TAG_LEN > bee_wire::DATA_FRAME_MAX
-        {
+    pub fn tag_multicast(&self, frame_without_hop_tag: &[u8], plan: u64, tree: u8) -> Result<[u8; HOP_TAG_LEN]> {
+        if plan == 0 || tree >= 16 || frame_without_hop_tag.len() + HOP_TAG_LEN > bee_wire::DATA_FRAME_MAX {
             return Err(Error::Multicast(crate::MulticastError::Decode(
                 crate::DecodeError::InvalidValue {
                     field: "multicast hop context",
@@ -263,12 +240,10 @@ impl HopKey {
         let (frame, tag) = whole_frame
             .split_at_checked(whole_frame.len().saturating_sub(HOP_TAG_LEN))
             .ok_or_else(|| {
-                Error::Multicast(crate::MulticastError::Decode(
-                    crate::DecodeError::InvalidValue {
-                        field: "multicast hop tag",
-                        reason: "frame is shorter than the hop tag",
-                    },
-                ))
+                Error::Multicast(crate::MulticastError::Decode(crate::DecodeError::InvalidValue {
+                    field: "multicast hop tag",
+                    reason: "frame is shorter than the hop tag",
+                }))
             })?;
         let expected = self.tag_multicast(frame, plan, tree)?;
         if expected.as_slice().ct_eq(tag).into() {
@@ -327,13 +302,7 @@ impl IngressAuth {
     }
 
     /// Context and window are local signed-control configuration, never packet input.
-    pub fn new(
-        label: u16,
-        path: PathId,
-        generation: u32,
-        key: Arc<HopKey>,
-        window_bits: usize,
-    ) -> Result<Self> {
+    pub fn new(label: u16, path: PathId, generation: u32, key: Arc<HopKey>, window_bits: usize) -> Result<Self> {
         if label == 0 || path == [0; 16] || generation == 0 {
             return Err(crate::DecodeError::InvalidValue {
                 field: "ingress context",
@@ -379,11 +348,7 @@ impl IngressAuth {
         Ok(len)
     }
 
-    fn authenticate(
-        &self,
-        wire: &[u8],
-        checked: Option<&crate::session::CheckedFrame>,
-    ) -> Result<(usize, u64)> {
+    fn authenticate(&self, wire: &[u8], checked: Option<&crate::session::CheckedFrame>) -> Result<(usize, u64)> {
         // 12B header + 16B E2E tag + 16B HopTag is the smallest HOP_AUTH frame.
         if !((MIN_LEN + HOP_TAG_LEN)..=u16::MAX as usize).contains(&wire.len()) {
             return Err(crate::DecodeError::OutOfRange {
@@ -418,30 +383,15 @@ mod tests {
 
     #[test]
     fn pmtu_mac_binds_bytes_direction_and_epoch() {
-        let (forward, reverse) = derive(
-            [0x11; 6],
-            [0x22; 32],
-            [0x33; 32],
-            &[0xaa; 32],
-            &[0x44; 32],
-            &[0x55; 32],
-        )
-        .unwrap();
+        let (forward, reverse) =
+            derive([0x11; 6], [0x22; 32], [0x33; 32], &[0xaa; 32], &[0x44; 32], &[0x55; 32]).unwrap();
         let message = b"PMTU probe";
         let tag = forward.pmtu_tag(message);
         assert!(forward.verify_pmtu(message, &tag).is_ok());
         assert!(reverse.verify_pmtu(message, &tag).is_err());
         assert!(forward.verify_pmtu(b"PMTU altered", &tag).is_err());
         assert!(forward.verify_pmtu(message, &tag[..15]).is_err());
-        let (new_epoch, _) = derive(
-            [0x11; 6],
-            [0x22; 32],
-            [0x33; 32],
-            &[0xab; 32],
-            &[0x44; 32],
-            &[0x55; 32],
-        )
-        .unwrap();
+        let (new_epoch, _) = derive([0x11; 6], [0x22; 32], [0x33; 32], &[0xab; 32], &[0x44; 32], &[0x55; 32]).unwrap();
         assert!(new_epoch.verify_pmtu(message, &tag).is_err());
     }
 
@@ -449,8 +399,7 @@ mod tests {
     fn hkdf_matches_published_vector_and_separates_context() {
         let ci = std::array::from_fn(|i| i as u8);
         let cr = std::array::from_fn(|i| i as u8 + 32);
-        let (forward, reverse) =
-            derive([0x11; 6], [0x22; 32], [0x33; 32], &[0xaa; 32], &ci, &cr).unwrap();
+        let (forward, reverse) = derive([0x11; 6], [0x22; 32], [0x33; 32], &[0xaa; 32], &ci, &cr).unwrap();
         assert_eq!(
             *forward.key,
             unhex::<32>("42431081a94354a208211e34e26d279b0c455e4f233f91968bfe37718eaa0ec0")
@@ -479,15 +428,7 @@ mod tests {
 
     fn data_frame(label: u16, counter: u64) -> Vec<u8> {
         let mut frame = vec![0x55; 32];
-        frame[..12].copy_from_slice(
-            &bee_wire::DataHeader {
-                ttl: 8,
-                label,
-                counter,
-            }
-            .encode_prefix()
-            .unwrap(),
-        );
+        frame[..12].copy_from_slice(&bee_wire::DataHeader { ttl: 8, label, counter }.encode_prefix().unwrap());
         frame[12..16].copy_from_slice(&[0xab, 0xcd, 0xef, 0x01]);
         frame
     }
@@ -510,18 +451,12 @@ mod tests {
         for extra in [1, 16, 256] {
             let mut padded = wire.clone();
             padded.extend(vec![0x77; extra]);
-            assert!(matches!(
-                auth.preview(&padded),
-                Err(Error::Invalid("BAD_HOP_MAC"))
-            ));
+            assert!(matches!(auth.preview(&padded), Err(Error::Invalid("BAD_HOP_MAC"))));
         }
         let mut reused_tag = wire.clone();
         reused_tag.extend([0u8; 16]);
         reused_tag.extend_from_slice(&wire[wire.len() - 16..]);
-        assert!(matches!(
-            auth.preview(&reused_tag),
-            Err(Error::Invalid("BAD_HOP_MAC"))
-        ));
+        assert!(matches!(auth.preview(&reused_tag), Err(Error::Invalid("BAD_HOP_MAC"))));
         assert!(
             auth.verify(&wire).is_ok(),
             "invalid tails must not poison the replay window"
@@ -563,22 +498,12 @@ mod tests {
         assert_eq!(auth.verify(&first).unwrap(), 32);
         assert!(auth.verify(&first).is_err());
         for counter in [2, 3, 100_000] {
-            assert_eq!(
-                auth.verify(&data_wire(&key, 100, path, 1, counter))
-                    .unwrap(),
-                32
-            );
+            assert_eq!(auth.verify(&data_wire(&key, 100, path, 1, counter)).unwrap(), 32);
         }
         assert!(auth.verify(&data_wire(&key, 100, path, 1, 1)).is_err());
         // Window is local: 2048 bits, so anything older than the highest - 2048 is gone.
-        assert!(
-            auth.verify(&data_wire(&key, 100, path, 1, 100_000 - 2048))
-                .is_err()
-        );
-        assert!(
-            auth.verify(&data_wire(&key, 100, path, 1, 100_000 - 2047))
-                .is_ok()
-        );
+        assert!(auth.verify(&data_wire(&key, 100, path, 1, 100_000 - 2048)).is_err());
+        assert!(auth.verify(&data_wire(&key, 100, path, 1, 100_000 - 2047)).is_ok());
     }
 
     #[test]
@@ -667,11 +592,7 @@ mod tests {
                     scope.spawn(move || auth.lock().unwrap().verify(wire).is_ok())
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .filter(|ok| *ok)
-                .count()
+            handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count()
         });
         assert_eq!(accepted, 1);
     }
@@ -679,24 +600,9 @@ mod tests {
     #[test]
     fn relay_swaps_hop_context_without_touching_end_to_end_bytes() {
         let network = [1; 6];
-        let (ar_forward, ar_reverse) = derive(
-            network,
-            [0x22; 32],
-            [0x33; 32],
-            &[0xa1; 32],
-            &[1; 32],
-            &[2; 32],
-        )
-        .unwrap();
-        let (rb_forward, _) = derive(
-            network,
-            [0x33; 32],
-            [0x44; 32],
-            &[0xb2; 32],
-            &[3; 32],
-            &[4; 32],
-        )
-        .unwrap();
+        let (ar_forward, ar_reverse) =
+            derive(network, [0x22; 32], [0x33; 32], &[0xa1; 32], &[1; 32], &[2; 32]).unwrap();
+        let (rb_forward, _) = derive(network, [0x33; 32], [0x44; 32], &[0xb2; 32], &[3; 32], &[4; 32]).unwrap();
         let ar_key = Arc::new(ar_forward);
         let rb_key = Arc::new(rb_forward);
         let path = [0x51; 16];

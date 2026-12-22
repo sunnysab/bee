@@ -169,15 +169,17 @@ pub fn effective(
         });
     };
     let merged_route = match (local.route, route) {
-        (RoutePolicy::DirectOnly, RoutePolicy::RelayOnly)
-        | (RoutePolicy::RelayOnly, RoutePolicy::DirectOnly) => return Some(Effective::Conflict),
+        (RoutePolicy::DirectOnly, RoutePolicy::RelayOnly) | (RoutePolicy::RelayOnly, RoutePolicy::DirectOnly) => {
+            return Some(Effective::Conflict);
+        }
         (RoutePolicy::DirectOnly | RoutePolicy::RelayOnly, _) => local.route,
         (_, RoutePolicy::DirectOnly | RoutePolicy::RelayOnly) => route,
         _ => local.route,
     };
     let merged_family = match (local.family, family) {
-        (PathFamily::Ipv4Only, PathFamily::Ipv6Only)
-        | (PathFamily::Ipv6Only, PathFamily::Ipv4Only) => return Some(Effective::Conflict),
+        (PathFamily::Ipv4Only, PathFamily::Ipv6Only) | (PathFamily::Ipv6Only, PathFamily::Ipv4Only) => {
+            return Some(Effective::Conflict);
+        }
         (PathFamily::Any, _) => family,
         _ => local.family,
     };
@@ -212,9 +214,7 @@ pub const fn allows_hop_count(route: RoutePolicy, hops: usize) -> bool {
 pub const fn allows_family(family: PathFamily, outer: Family) -> bool {
     matches!(
         (family, outer),
-        (PathFamily::Any, _)
-            | (PathFamily::Ipv4Only, Family::Ipv4)
-            | (PathFamily::Ipv6Only, Family::Ipv6)
+        (PathFamily::Any, _) | (PathFamily::Ipv4Only, Family::Ipv4) | (PathFamily::Ipv6Only, Family::Ipv6)
     )
 }
 
@@ -239,12 +239,7 @@ mod tests {
             .is_empty()
         );
         rule.peers.push([1; 32]);
-        assert!(
-            !PathPolicy { rules: vec![rule] }
-                .compile()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(!PathPolicy { rules: vec![rule] }.compile().unwrap().is_empty());
     }
 
     const ROUTES: [RoutePolicy; 4] = [
@@ -269,11 +264,7 @@ mod tests {
     }
 
     fn result(route: RoutePolicy, family: PathFamily, origin: Origin) -> Option<Effective> {
-        Some(Effective::Rule {
-            route,
-            family,
-            origin,
-        })
+        Some(Effective::Rule { route, family, origin })
     }
 
     #[test]
@@ -303,10 +294,7 @@ mod tests {
         assert_eq!(route, RoutePolicy::PreferDirect);
         assert_eq!(family, PathFamily::Ipv4Only);
         assert_eq!(policy.rule_for(&[4; 32]), None);
-        assert_eq!(
-            PathPolicy::default().compile().unwrap().rule_for(&[1; 32]),
-            None
-        );
+        assert_eq!(PathPolicy::default().compile().unwrap().rule_for(&[1; 32]), None);
     }
 
     #[test]
@@ -345,11 +333,7 @@ mod tests {
                 family: PathFamily::Any,
             })
             .collect();
-        let compiled = PathPolicy {
-            rules: rules.clone(),
-        }
-        .compile()
-        .unwrap();
+        let compiled = PathPolicy { rules: rules.clone() }.compile().unwrap();
         for (id, rule) in rules.iter().enumerate() {
             assert_eq!(compiled.rule_for(&[id as u8; 32]).unwrap().0, rule);
         }
@@ -389,11 +373,7 @@ mod tests {
                     for local_route in ROUTES {
                         for local_family in FAMILIES {
                             assert_eq!(
-                                effective(
-                                    Some(&rule(local_route, local_family)),
-                                    governance,
-                                    PolicyAuthority::Off,
-                                ),
+                                effective(Some(&rule(local_route, local_family)), governance, PolicyAuthority::Off,),
                                 result(local_route, local_family, Origin::Local)
                             );
                         }
@@ -406,16 +386,8 @@ mod tests {
     #[test]
     fn advisory_governance_is_soft_and_loses_to_explicit_local_rules() {
         let cases = [
-            (
-                PolicyAuthority::Advisory,
-                Enforcement::Advisory,
-                Origin::Governance,
-            ),
-            (
-                PolicyAuthority::Guarded,
-                Enforcement::Advisory,
-                Origin::Governance,
-            ),
+            (PolicyAuthority::Advisory, Enforcement::Advisory, Origin::Governance),
+            (PolicyAuthority::Guarded, Enforcement::Advisory, Origin::Governance),
             (
                 PolicyAuthority::Advisory,
                 Enforcement::Guarded,
@@ -439,11 +411,7 @@ mod tests {
                     for local_route in ROUTES {
                         for local_family in FAMILIES {
                             assert_eq!(
-                                effective(
-                                    Some(&rule(local_route, local_family)),
-                                    governance,
-                                    authority,
-                                ),
+                                effective(Some(&rule(local_route, local_family)), governance, authority,),
                                 result(local_route, local_family, Origin::Local)
                             );
                         }
@@ -482,12 +450,7 @@ mod tests {
                 Some(DirectOnly),
                 Some(RelayOnly),
             ],
-            [
-                Some(PreferRelay),
-                Some(PreferRelay),
-                Some(DirectOnly),
-                Some(RelayOnly),
-            ],
+            [Some(PreferRelay), Some(PreferRelay), Some(DirectOnly), Some(RelayOnly)],
             [Some(DirectOnly), Some(DirectOnly), Some(DirectOnly), None],
             [Some(RelayOnly), Some(RelayOnly), None, Some(RelayOnly)],
         ];
@@ -499,9 +462,7 @@ mod tests {
         for (local_index, local_route) in ROUTES.into_iter().enumerate() {
             for (governance_index, governance_route) in ROUTES.into_iter().enumerate() {
                 for (local_family_index, local_family) in FAMILIES.into_iter().enumerate() {
-                    for (governance_family_index, governance_family) in
-                        FAMILIES.into_iter().enumerate()
-                    {
+                    for (governance_family_index, governance_family) in FAMILIES.into_iter().enumerate() {
                         let expected = match (
                             route_intersections[local_index][governance_index],
                             family_intersections[local_family_index][governance_family_index],

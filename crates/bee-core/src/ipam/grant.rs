@@ -75,22 +75,18 @@ impl Occupancy {
                 reason: "invalid identifier or validity window",
             }));
         }
-        if governance.is_unavailable()
-            || governance.network() != self.network
-            || ipam.network() != self.network
-        {
+        if governance.is_unavailable() || governance.network() != self.network || ipam.network() != self.network {
             return Err(Error::Rpc(RpcFailure::PeeringBadView));
         }
         let slot = ipam
             .owner_slot_at(address, governance, wall)
             .filter(|slot| slot.source == super::Source::Static && slot.claim.node == member)
             .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-        let mut reservations = governance.claims().into_iter().filter(|claim| {
-            claim.realm == ipam.realm() && claim.address == address && claim.valid_until > wall
-        });
-        let reservation = reservations
-            .next()
-            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+        let mut reservations = governance
+            .claims()
+            .into_iter()
+            .filter(|claim| claim.realm == ipam.realm() && claim.address == address && claim.valid_until > wall);
+        let reservation = reservations.next().ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
         if reservations.next().is_some()
             || !reservation.kind.is_static()
             || reservation.node != member
@@ -128,13 +124,7 @@ impl Occupancy {
 
     /// 治理释放及任何普通 IPAM 分配在同一权威锁内调用。释放用原主体，
     /// 换人用新主体；释放不会清除占用，重分配仍受旧凭据截止时间约束。
-    pub fn check_assignment(
-        &self,
-        realm: RealmId,
-        address: IpAddr,
-        member: NodeId,
-        wall: u64,
-    ) -> Result<()> {
+    pub fn check_assignment(&self, realm: RealmId, address: IpAddr, member: NodeId, wall: u64) -> Result<()> {
         if wall < self.wall {
             return Err(Error::Rpc(RpcFailure::PeeringClockRollback));
         }
@@ -143,12 +133,11 @@ impl Occupancy {
                 field: "peering member",
             }));
         }
-        if self.issuances.values().any(|item| {
-            item.realm == realm
-                && item.address == address
-                && item.member != member
-                && item.expires > wall
-        }) {
+        if self
+            .issuances
+            .values()
+            .any(|item| item.realm == realm && item.address == address && item.member != member && item.expires > wall)
+        {
             return Err(Error::Ipam(crate::IpamError::ClaimConflict));
         }
         Ok(())
@@ -171,12 +160,7 @@ impl Occupancy {
     }
 
     /// 发布候选状态前统一检查，包括同步导入的治理状态及普通、Guest 地址分配。
-    pub fn check_view(
-        &self,
-        governance: &management::State,
-        ipam: &State,
-        wall: u64,
-    ) -> Result<()> {
+    pub fn check_view(&self, governance: &management::State, ipam: &State, wall: u64) -> Result<()> {
         if governance.network() != self.network || ipam.network() != self.network {
             return Err(Error::Rpc(RpcFailure::PeeringBadView));
         }
@@ -197,11 +181,7 @@ impl Occupancy {
         if occupied.is_empty() {
             return Ok(());
         }
-        for entry in ipam
-            .entries()
-            .into_iter()
-            .filter(|entry| entry.phase.live())
-        {
+        for entry in ipam.entries().into_iter().filter(|entry| entry.phase.live()) {
             if occupied
                 .get(&(ipam.realm(), entry.address))
                 .is_some_and(|(owner, _, _)| *owner != entry.node)
@@ -209,18 +189,10 @@ impl Occupancy {
                 return Err(Error::Ipam(crate::IpamError::ClaimConflict));
             }
         }
-        for claim in governance
-            .claims()
-            .into_iter()
-            .filter(|claim| claim.valid_until > wall)
-        {
+        for claim in governance.claims().into_iter().filter(|claim| claim.valid_until > wall) {
             let key = (claim.realm, claim.address);
             if let Some((owner, until, reserved)) = occupied.get_mut(&key) {
-                if *reserved
-                    || claim.node != *owner
-                    || !claim.kind.is_static()
-                    || claim.valid_until < *until
-                {
+                if *reserved || claim.node != *owner || !claim.kind.is_static() || claim.valid_until < *until {
                     return Err(Error::Ipam(crate::IpamError::ClaimConflict));
                 }
                 *reserved = true;
@@ -259,8 +231,7 @@ impl Occupancy {
 
     /// 镜像缺失或损坏时调用方必须停止签发和受影响地址的释放。
     pub fn decode(bytes: &[u8], network: NetworkId) -> Result<Self> {
-        if bytes.len() < 22 || &bytes[..4] != MAGIC || bytes[4..10] != network || network == [0; 6]
-        {
+        if bytes.len() < 22 || &bytes[..4] != MAGIC || bytes[4..10] != network || network == [0; 6] {
             return Err(Error::Decode(crate::DecodeError::InvalidValue {
                 field: "peering occupancy store",
                 reason: "malformed or inconsistent record",
@@ -278,12 +249,11 @@ impl Occupancy {
         let mut owners = BTreeMap::new();
         let mut ids = BTreeSet::new();
         for row in bytes[22..].as_chunks::<RECORD_LEN>().0 {
-            let realm = RealmId::new(row[..16].try_into().unwrap()).ok_or(Error::Decode(
-                crate::DecodeError::InvalidValue {
+            let realm =
+                RealmId::new(row[..16].try_into().unwrap()).ok_or(Error::Decode(crate::DecodeError::InvalidValue {
                     field: "peering occupancy store",
                     reason: "malformed or inconsistent record",
-                },
-            ))?;
+                }))?;
             let raw: [u8; 16] = row[17..33].try_into().unwrap();
             let address = match row[16] {
                 4 if raw[..12] == Ipv4Addr::UNSPECIFIED.to_ipv6_mapped().octets()[..12] => {

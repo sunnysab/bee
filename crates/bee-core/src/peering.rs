@@ -6,10 +6,7 @@ pub mod relay;
 mod scope;
 pub mod transit;
 
-pub use link::{
-    PEER_LINK_ID_BYTES, PEERING_PROLOGUE_BYTES, PeerLinkId, Role, SESSION_INSTANCE_BYTES,
-    SessionInstance,
-};
+pub use link::{PEER_LINK_ID_BYTES, PEERING_PROLOGUE_BYTES, PeerLinkId, Role, SESSION_INSTANCE_BYTES, SessionInstance};
 
 pub use scope::{AddressScope, PEERING_MAX_CIDRS, PeeringScope, effective_scope};
 
@@ -19,8 +16,7 @@ pub use grant::{
 };
 
 pub use declaration::{
-    EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration, GatewayEntry, NetworkPairId, Withdrawal,
-    WithdrawalTarget,
+    EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration, GatewayEntry, NetworkPairId, Withdrawal, WithdrawalTarget,
 };
 
 use crate::{
@@ -139,13 +135,9 @@ impl VerifiedPeeringControl {
 }
 
 impl PeeringTrust {
-    pub fn new(
-        local: (NetworkId, NodeId),
-        remote: (NetworkId, NodeId),
-        authority: [u8; 32],
-    ) -> Result<Self> {
-        let key = ed25519_dalek::VerifyingKey::from_bytes(&authority)
-            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+    pub fn new(local: (NetworkId, NodeId), remote: (NetworkId, NodeId), authority: [u8; 32]) -> Result<Self> {
+        let key =
+            ed25519_dalek::VerifyingKey::from_bytes(&authority).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         if key.is_weak() {
             return Err(Error::Rpc(RpcFailure::BadPublicKey));
         }
@@ -200,9 +192,7 @@ impl PeeringTrust {
         crate::control::check_freshness(&parsed, wall)?;
         let payload = Payload::decode_peering(parsed.header.message_type, parsed.payload)?;
         let ticket = match &payload {
-            Payload::Signal {
-                ticket: Some(raw), ..
-            } => Ticket::decode(raw)?,
+            Payload::Signal { ticket: Some(raw), .. } => Ticket::decode(raw)?,
             _ => pending_ticket
                 .cloned()
                 .ok_or(Error::Rpc(RpcFailure::PeeringTicketDenied))?,
@@ -211,11 +201,7 @@ impl PeeringTrust {
         if parsed.origin_public != &ticket.claims.subject {
             return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
         }
-        identity::verify_signature(
-            parsed.origin_public,
-            &parsed.signature_input(),
-            parsed.signature,
-        )?;
+        identity::verify_signature(parsed.origin_public, &parsed.signature_input(), parsed.signature)?;
         Ok(VerifiedPeeringControl {
             context: self.context,
             envelope: Envelope::from_signed(&parsed, self.remote.1, payload),
@@ -227,10 +213,7 @@ impl PeeringTrust {
     pub fn observe_ticket(&mut self, ticket: Ticket) -> Result<()> {
         self.check_ticket(&ticket, ticket.claims.not_before)?;
         if self.known_ticket() != Some(&ticket) {
-            self.known = Some(KnownTicket {
-                ticket,
-                deadline: None,
-            });
+            self.known = Some(KnownTicket { ticket, deadline: None });
         }
         Ok(())
     }
@@ -278,9 +261,7 @@ impl PeeringTrust {
             && (gateway.not_before..gateway.expires).contains(&wall)
             && now < gateway.deadline
             && self.known_ticket().is_some_and(|known| {
-                known.claims.revision == gateway.revision
-                    && !known.claims.revoked
-                    && known.claims.data
+                known.claims.revision == gateway.revision && !known.claims.revoked && known.claims.data
             })
     }
 
@@ -382,17 +363,10 @@ mod tests {
         changed.1[31] = 5;
         let changed_context = PeerContextId::derive(low, changed).unwrap();
         assert_eq!(
-            blake3::Hash::from_bytes(changed_context.bytes())
-                .to_hex()
-                .as_str(),
+            blake3::Hash::from_bytes(changed_context.bytes()).to_hex().as_str(),
             "6fa2977285e12210dcda718c1906c546b9645356a6f192d2af576a2ad94a997d"
         );
-        for bad in [
-            (low.0, high.1),
-            (high.0, low.1),
-            ([0; 6], high.1),
-            (high.0, [0; 32]),
-        ] {
+        for bad in [(low.0, high.1), (high.0, low.1), ([0; 6], high.1), (high.0, [0; 32])] {
             assert!(PeerContextId::derive(low, bad).is_err());
         }
     }

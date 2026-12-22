@@ -113,10 +113,7 @@ fn failover_ranks_metric_rtt_and_node_and_promotes_healthy_standbys() {
             table.lookup(ip("192.168.100.50")),
             ForwardingDecision::Subnet(&route.advertisement)
         );
-        assert_eq!(
-            route.standbys,
-            standbys.iter().map(|n| [*n; 32]).collect::<Vec<_>>()
-        );
+        assert_eq!(route.standbys, standbys.iter().map(|n| [*n; 32]).collect::<Vec<_>>());
     };
     assert_winner(49, &health, 2, &[3, 4, 1, 5]);
     assert_winner(50, &health, 3, &[4, 1, 5]);
@@ -129,11 +126,7 @@ fn failover_ranks_metric_rtt_and_node_and_promotes_healthy_standbys() {
     ads.reverse();
     health.reverse();
     assert_eq!(resolve_routes(&ads, &health, &subnet_policy(), 49), initial);
-    assert!(
-        resolve_routes(&ads, &health, &subnet_policy(), 100)
-            .routes()
-            .is_empty()
-    );
+    assert!(resolve_routes(&ads, &health, &subnet_policy(), 100).routes().is_empty());
 }
 
 #[test]
@@ -145,9 +138,8 @@ fn duplicates_do_not_inflate_standbys_or_revive_old_advertisements() {
     let backup = ad("10.0.0.0", 24, 2, "site");
     let mut ads = [old, new.clone(), new, backup];
     let mut peers = vec![healthy(1, Some(1)), healthy(2, None)];
-    let resolve = |ads: &[RouteAdvertisement], peers: &[PeerHealth], now| {
-        resolve_routes(ads, peers, &subnet_policy(), now)
-    };
+    let resolve =
+        |ads: &[RouteAdvertisement], peers: &[PeerHealth], now| resolve_routes(ads, peers, &subnet_policy(), now);
     let result = resolve(&ads, &peers, 19);
     assert_eq!(result.routes()[0].advertisement.sequence, 2);
     assert_eq!(result.routes()[0].standbys, vec![[2; 32]]);
@@ -183,12 +175,7 @@ fn overlaps_fail_closed_for_unset_and_multiple_groups_until_locally_selected() {
     };
     for accepted_groups in [
         BTreeSet::new(),
-        BTreeSet::from([
-            group("campus"),
-            group("home"),
-            group("work"),
-            group("other"),
-        ]),
+        BTreeSet::from([group("campus"), group("home"), group("work"), group("other")]),
     ] {
         policy.accepted_groups = accepted_groups;
         let result = resolve_routes(&ads, &health, &policy, 0);
@@ -206,40 +193,19 @@ fn overlaps_fail_closed_for_unset_and_multiple_groups_until_locally_selected() {
         );
         assert_eq!(result.routes()[3].status, RouteStatus::Active);
         let table = ForwardingTable::new(BTreeMap::from([(ip("192.168.1.2"), [9; 32])]), &result);
-        assert_eq!(
-            table.lookup(ip("192.168.1.2")),
-            ForwardingDecision::Member([9; 32])
-        );
-        assert_eq!(
-            table.lookup(ip("192.168.1.3")),
-            ForwardingDecision::Rejected
-        );
-        assert_eq!(
-            table.lookup(ip("192.169.0.1")),
-            ForwardingDecision::Subnet(&ads[3])
-        );
-        assert_eq!(
-            table.lookup(ip("8.8.8.8")),
-            ForwardingDecision::ExitNode(&ads[4])
-        );
+        assert_eq!(table.lookup(ip("192.168.1.2")), ForwardingDecision::Member([9; 32]));
+        assert_eq!(table.lookup(ip("192.168.1.3")), ForwardingDecision::Rejected);
+        assert_eq!(table.lookup(ip("192.169.0.1")), ForwardingDecision::Subnet(&ads[3]));
+        assert_eq!(table.lookup(ip("8.8.8.8")), ForwardingDecision::ExitNode(&ads[4]));
     }
     policy.accepted_groups = BTreeSet::from([group("work")]);
     let result = resolve_routes(&ads, &health, &policy, 0);
     assert!(result.conflicts().is_empty());
     assert_eq!(result.routes().len(), 2);
     let table = ForwardingTable::new(BTreeMap::new(), &result);
-    assert_eq!(
-        table.lookup(ip("192.168.1.3")),
-        ForwardingDecision::Subnet(&ads[1])
-    );
-    assert_eq!(
-        table.lookup(ip("192.168.2.3")),
-        ForwardingDecision::LanBypass
-    );
-    assert_eq!(
-        table.lookup(ip("192.169.0.1")),
-        ForwardingDecision::ExitNode(&ads[4])
-    );
+    assert_eq!(table.lookup(ip("192.168.1.3")), ForwardingDecision::Subnet(&ads[1]));
+    assert_eq!(table.lookup(ip("192.168.2.3")), ForwardingDecision::LanBypass);
+    assert_eq!(table.lookup(ip("192.169.0.1")), ForwardingDecision::ExitNode(&ads[4]));
 }
 
 #[test]
@@ -296,14 +262,8 @@ fn conflict_cannot_fall_through_to_a_compatible_covering_subnet() {
         0,
     );
     let table = ForwardingTable::new(BTreeMap::new(), &result);
-    assert_eq!(
-        table.lookup(ip("192.168.1.200")),
-        ForwardingDecision::Rejected
-    );
-    assert_eq!(
-        table.lookup(ip("192.168.1.199")),
-        ForwardingDecision::Subnet(&covering)
-    );
+    assert_eq!(table.lookup(ip("192.168.1.200")), ForwardingDecision::Rejected);
+    assert_eq!(table.lookup(ip("192.168.1.199")), ForwardingDecision::Subnet(&covering));
 }
 
 #[test]
@@ -350,34 +310,19 @@ fn exit_selection_is_explicit_per_family_and_independent_of_subnets() {
     ];
     let mut health = [healthy(1, None), healthy(2, None)];
     let mut policy = AcceptPolicy::default();
-    assert!(
-        resolve_routes(&ads, &health, &policy, 0)
-            .routes()
-            .is_empty()
-    );
+    assert!(resolve_routes(&ads, &health, &policy, 0).routes().is_empty());
     policy.exit_node = Some([1; 32]);
     policy.accepted_groups.insert(group("not-exit"));
     let result = resolve_routes(&ads, &health, &policy, 0);
     assert_eq!(result.routes().len(), 1);
     assert_eq!(result.routes()[0].advertisement, ads[0]);
     let table = ForwardingTable::new(BTreeMap::new(), &result);
-    assert_eq!(
-        table.lookup(ip("2606:4700::1111")),
-        ForwardingDecision::NoRoute
-    );
+    assert_eq!(table.lookup(ip("2606:4700::1111")), ForwardingDecision::NoRoute);
     health[0].reachable = false;
-    assert!(
-        resolve_routes(&ads, &health, &policy, 0)
-            .routes()
-            .is_empty()
-    );
+    assert!(resolve_routes(&ads, &health, &policy, 0).routes().is_empty());
     policy.exit_node = Some([2; 32]);
     assert_eq!(resolve_routes(&ads, &health, &policy, 0).routes().len(), 2);
-    assert!(
-        resolve_routes(&ads, &health, &policy, 100)
-            .routes()
-            .is_empty()
-    );
+    assert!(resolve_routes(&ads, &health, &policy, 100).routes().is_empty());
     policy.blocked_prefixes.push(prefix("::", 0));
     let result = resolve_routes(&ads, &health, &policy, 0);
     assert_eq!(result.routes().len(), 1);
@@ -418,12 +363,7 @@ fn exit_lan_bypass_is_family_specific_and_cannot_override_denials() {
     for allowed in [false, true] {
         policy.exit_allow_lan = allowed;
         let result = resolve_routes(&ads, &health, &policy, 0);
-        assert!(
-            !result
-                .routes()
-                .iter()
-                .any(|route| route.advertisement == ads[1])
-        );
+        assert!(!result.routes().iter().any(|route| route.advertisement == ads[1]));
         let table = ForwardingTable::new(BTreeMap::from([(ip("10.2.0.1"), [7; 32])]), &result);
         let lan = if allowed {
             ForwardingDecision::LanBypass
@@ -441,28 +381,15 @@ fn exit_lan_bypass_is_family_specific_and_cannot_override_denials() {
             assert_eq!(table.lookup(ip(dest)), lan, "{dest}");
         }
         for dest in never_tunnel {
-            assert_eq!(
-                table.lookup(ip(dest)),
-                ForwardingDecision::Rejected,
-                "{dest}"
-            );
+            assert_eq!(table.lookup(ip(dest)), ForwardingDecision::Rejected, "{dest}");
         }
-        assert_eq!(
-            table.lookup(ip("192.168.1.20")),
-            ForwardingDecision::Subnet(&ads[0])
-        );
-        assert_eq!(
-            table.lookup(ip("172.32.1.1")),
-            ForwardingDecision::ExitNode(&ads[2])
-        );
+        assert_eq!(table.lookup(ip("192.168.1.20")), ForwardingDecision::Subnet(&ads[0]));
+        assert_eq!(table.lookup(ip("172.32.1.1")), ForwardingDecision::ExitNode(&ads[2]));
     }
     let result = resolve_routes(&ads[..3], &health, &policy, 0);
     let table = ForwardingTable::new(BTreeMap::new(), &result);
     assert_eq!(table.lookup(ip("fd00::a")), ForwardingDecision::NoRoute);
-    assert_eq!(
-        table.lookup(ip("172.16.1.1")),
-        ForwardingDecision::LanBypass
-    );
+    assert_eq!(table.lookup(ip("172.16.1.1")), ForwardingDecision::LanBypass);
 }
 
 #[test]
@@ -473,18 +400,15 @@ fn route_advertisement_wire_bytes_and_size_are_canonical() {
     v4.metric = 0x1234;
     v4.sequence = 0x0102030405060708;
     v4.expires_at_ms = 0x1112131415161718;
-    let mut golden = b"ROUT\x04\x00\x03\x01\x12\x34\x01\x02\x03\x04\x05\x06\x07\x08\x11\x12\x13\x14\x15\x16\x17\x18".to_vec();
+    let mut golden =
+        b"ROUT\x04\x00\x03\x01\x12\x34\x01\x02\x03\x04\x05\x06\x07\x08\x11\x12\x13\x14\x15\x16\x17\x18".to_vec();
     golden.extend([7; 32]);
     golden.extend(b"\x00\x00\x00\x00A");
     assert_eq!(v4.encode(), golden);
     assert_eq!(RouteAdvertisement::decode(&golden).unwrap(), v4);
     let v6 = ad("::", 0, 1, &"a".repeat(32));
     assert_eq!(v6.encode().len(), MAX_ADV_BYTES);
-    for a in [
-        v6,
-        ad("fd00::", 64, 1, "my.group"),
-        ad("10.9.8.7", 32, 1, "site"),
-    ] {
+    for a in [v6, ad("fd00::", 64, 1, "my.group"), ad("10.9.8.7", 32, 1, "site")] {
         let bytes = a.encode();
         let decoded = RouteAdvertisement::decode(&bytes).unwrap();
         assert_eq!(decoded, a);
@@ -547,9 +471,7 @@ fn signed_record_binds_advertiser_network_window_and_bytes() {
     // 跨网络、窗口外、未来签发与篡改都必须失败。
     assert!(matches!(
         record.verify_origin([8; 6], 100),
-        Err(Error::ManagementState(
-            ManagementStateError::NetworkMismatch
-        ))
+        Err(Error::ManagementState(ManagementStateError::NetworkMismatch))
     ));
     assert!(matches!(
         record.verify_origin([7; 6], 160),
@@ -562,9 +484,7 @@ fn signed_record_binds_advertiser_network_window_and_bytes() {
     let mut corrupted = bytes.clone();
     *corrupted.last_mut().unwrap() ^= 1;
     assert!(matches!(
-        RouteRecord::decode(&corrupted)
-            .unwrap()
-            .verify_origin([7; 6], 100),
+        RouteRecord::decode(&corrupted).unwrap().verify_origin([7; 6], 100),
         Err(Error::Rpc(RpcFailure::BadSignature))
     ));
     // 一个广告者不能签下另一个广告者的前缀。
@@ -601,10 +521,7 @@ fn signed_record_binds_advertiser_network_window_and_bytes() {
     let withdrawal = RouteRecord::withdraw(claim.clone(), &identity, [7; 6], [3; 16], 100, 160);
     let withdrawal = withdrawal.unwrap();
     assert!(withdrawal.withdraw);
-    assert_eq!(
-        RouteRecord::decode(&withdrawal.encode().unwrap()).unwrap(),
-        withdrawal
-    );
+    assert_eq!(RouteRecord::decode(&withdrawal.encode().unwrap()).unwrap(), withdrawal);
 }
 
 #[test]

@@ -38,17 +38,11 @@ fn proposal(state: &State, author: &Identity, proof: OpId, action: Action) -> Op
         OperationClaims {
             network: NET,
             epoch: 1,
-            author_seq: state
-                .next_author_sequence(principal_id(&author.public()))
-                .unwrap(),
+            author_seq: state.next_author_sequence(principal_id(&author.public())).unwrap(),
             issued: NOW,
             expires: PERMANENT,
             capability_proof: proof,
-            parents: if proof == OpId::NONE {
-                vec![]
-            } else {
-                vec![proof]
-            },
+            parents: if proof == OpId::NONE { vec![] } else { vec![proof] },
         },
         action,
     )
@@ -69,9 +63,7 @@ fn append(state: &mut State, action: Action) -> OpId {
 
 fn rejected(state: &State, action: Action, code: GovernanceError) {
     let op = proposal(state, &root(), OpId::NONE, action);
-    assert!(
-        matches!(state.prepare(op, &root(), NOW), Err(Error::Governance(actual)) if actual == code)
-    );
+    assert!(matches!(state.prepare(op, &root(), NOW), Err(Error::Governance(actual)) if actual == code));
 }
 
 #[test]
@@ -173,42 +165,22 @@ fn path_policy_cas_is_directed_and_preserves_removal_versions() {
         put(OpId::from_bytes([1; 32])),
         GovernanceError::PathVersionConflict,
     );
-    rejected(
-        &state,
-        remove(OpId::NONE),
-        GovernanceError::PathVersionConflict,
-    );
+    rejected(&state, remove(OpId::NONE), GovernanceError::PathVersionConflict);
     // No membership or topology is required for a static governance policy.
     let first = append(&mut state, put(OpId::NONE));
     assert_eq!(state.path_policy(&NODE, &PEER).unwrap().op, first);
     assert!(state.path_policy(&PEER, &NODE).is_none());
-    rejected(
-        &state,
-        put(OpId::NONE),
-        GovernanceError::PathVersionConflict,
-    );
-    rejected(
-        &state,
-        remove(OpId::NONE),
-        GovernanceError::PathVersionConflict,
-    );
+    rejected(&state, put(OpId::NONE), GovernanceError::PathVersionConflict);
+    rejected(&state, remove(OpId::NONE), GovernanceError::PathVersionConflict);
     let updated = append(&mut state, put(first));
     rejected(&state, put(first), GovernanceError::PathVersionConflict);
     rejected(&state, remove(first), GovernanceError::PathVersionConflict);
     let deleted = append(&mut state, remove(updated));
     assert!(state.path_policy(&NODE, &PEER).is_none());
-    rejected(
-        &state,
-        put(OpId::NONE),
-        GovernanceError::PathVersionConflict,
-    );
+    rejected(&state, put(OpId::NONE), GovernanceError::PathVersionConflict);
     rejected(&state, put(first), GovernanceError::PathVersionConflict);
     rejected(&state, put(updated), GovernanceError::PathVersionConflict);
-    rejected(
-        &state,
-        remove(deleted),
-        GovernanceError::PathVersionConflict,
-    );
+    rejected(&state, remove(deleted), GovernanceError::PathVersionConflict);
     let recreated = append(&mut state, put(deleted));
     rejected(&state, put(deleted), GovernanceError::PathVersionConflict);
     let latest_delete = append(&mut state, remove(recreated));
@@ -233,11 +205,7 @@ fn path_policy_requires_network_scoped_manage_peering_on_prepare_and_accept() {
             Scope::Resource(node_resource(&NODE)),
             Some(GovernanceError::ScopeForbidden),
         ),
-        (
-            MANAGE_ACL,
-            Scope::Network,
-            Some(GovernanceError::MissingPermission),
-        ),
+        (MANAGE_ACL, Scope::Network, Some(GovernanceError::MissingPermission)),
         (MANAGE_PEERING, Scope::Network, None),
     ] {
         let mut state = fresh();
@@ -259,11 +227,8 @@ fn path_policy_requires_network_scoped_manage_peering_on_prepare_and_accept() {
                     state.prepare(op.clone(), &root(), NOW),
                     Err(Error::Governance(actual)) if actual == code
                 ));
-                let forged =
-                    Commit::signed(&root(), op, state.head().0 + 1, state.head().1, NOW).unwrap();
-                assert!(
-                    matches!(state.clone().accept(forged), Err(Error::Governance(actual)) if actual == code)
-                );
+                let forged = Commit::signed(&root(), op, state.head().0 + 1, state.head().1, NOW).unwrap();
+                assert!(matches!(state.clone().accept(forged), Err(Error::Governance(actual)) if actual == code));
             } else {
                 let mut candidate = state.clone();
                 let commit = candidate.prepare(op, &root(), NOW).unwrap();
@@ -308,10 +273,7 @@ fn path_policy_tombstones_preserve_versions_and_writes_obey_material_budget() {
         )))
     ));
     assert!(state.is_unavailable());
-    assert_eq!(
-        state.termination(),
-        Some(Termination::Capacity(CapacityKind::Material))
-    );
+    assert_eq!(state.termination(), Some(Termination::Capacity(CapacityKind::Material)));
 }
 
 #[test]
@@ -338,20 +300,9 @@ fn path_policy_snapshots_and_store_images_preserve_live_and_deleted_versions() {
     restored.ensure_successor(&before_delete).unwrap();
     assert_eq!(restored.digest().unwrap(), state.digest().unwrap());
     assert!(restored.path_policy(&NODE, &PEER).is_none());
-    assert_eq!(
-        restored.path_policy(&PEER, &NODE),
-        state.path_policy(&PEER, &NODE)
-    );
-    rejected(
-        &restored,
-        put(OpId::NONE),
-        GovernanceError::PathVersionConflict,
-    );
-    rejected(
-        &restored,
-        put(updated),
-        GovernanceError::PathVersionConflict,
-    );
+    assert_eq!(restored.path_policy(&PEER, &NODE), state.path_policy(&PEER, &NODE));
+    rejected(&restored, put(OpId::NONE), GovernanceError::PathVersionConflict);
+    rejected(&restored, put(updated), GovernanceError::PathVersionConflict);
     let recreated = append(&mut restored, put(deleted));
     let image = restored.encode_store().unwrap();
     let recovered = State::decode_store(&image, NET, root().public(), 1).unwrap();
@@ -360,10 +311,7 @@ fn path_policy_snapshots_and_store_images_preserve_live_and_deleted_versions() {
     state.install_snapshot(&snapshot).unwrap();
     assert_eq!(state.digest().unwrap(), recovered.digest().unwrap());
     let checkpoint = state.signed_checkpoint(&root()).unwrap();
-    assert_eq!(
-        state.verify_checkpoint(&checkpoint).unwrap().2,
-        state.digest().unwrap()
-    );
+    assert_eq!(state.verify_checkpoint(&checkpoint).unwrap().2, state.digest().unwrap());
 }
 
 #[test]
@@ -474,11 +422,5 @@ fn peering_directions_and_versions_survive_restart() {
         GovernanceError::PeeringVersionConflict,
     );
     append(&mut restored, peering_action(2, 2, 4, b, true));
-    assert!(
-        !restored
-            .peering_approval(&[1; 32])
-            .unwrap()
-            .approval
-            .enabled
-    );
+    assert!(!restored.peering_approval(&[1; 32]).unwrap().approval.enabled);
 }

@@ -7,8 +7,7 @@ use crate::transport::TransportKind;
 use crate::{DecodeError, Error, PathError, Result};
 use bee_wire::fragment::{self, FragmentHeader};
 use bee_wire::{
-    DATA_FRAME_MAX, DATA_FRAME_MIN, DATA_PREFIX as WHOLE_PREFIX, HEADER_LEN as DATA_HEADER_LEN,
-    HOP_TAG_LEN, TAG_LEN,
+    DATA_FRAME_MAX, DATA_FRAME_MIN, DATA_PREFIX as WHOLE_PREFIX, HEADER_LEN as DATA_HEADER_LEN, HOP_TAG_LEN, TAG_LEN,
 };
 use std::net::SocketAddr;
 
@@ -20,11 +19,7 @@ const IPV6_UDP_OVERHEAD: usize = 48;
 
 /// Maximum Mesh UDP payload implied by an outer IP MTU, even below the DATA floor.
 pub fn udp_payload_limit(mtu: usize, ipv6: bool) -> usize {
-    let overhead = if ipv6 {
-        IPV6_UDP_OVERHEAD
-    } else {
-        IPV4_UDP_OVERHEAD
-    };
+    let overhead = if ipv6 { IPV6_UDP_OVERHEAD } else { IPV4_UDP_OVERHEAD };
     mtu.saturating_sub(overhead).min(DATA_FRAME_MAX)
 }
 
@@ -61,15 +56,9 @@ pub fn udp_budget(mtu: usize, ipv6: bool) -> Result<usize> {
 /// span segments: the kernel owns TCP PMTU and TCP record splitting, so no fixed header is
 /// subtracted and the existing 1472B Frame ceiling stays; only a declared link below the 1200B
 /// floor is refused. A declared MTU is never needed to reach 1472 on a stream, and never lowers it.
-pub fn frame_budget(
-    mtu: Option<usize>,
-    local: SocketAddr,
-    remote: SocketAddr,
-    kind: TransportKind,
-) -> Result<usize> {
+pub fn frame_budget(mtu: Option<usize>, local: SocketAddr, remote: SocketAddr, kind: TransportKind) -> Result<usize> {
     let ipv6 = local.is_ipv6();
-    if ipv6 != remote.is_ipv6() || ipv6 != matches!(kind, TransportKind::Udp6 | TransportKind::Tcp6)
-    {
+    if ipv6 != remote.is_ipv6() || ipv6 != matches!(kind, TransportKind::Udp6 | TransportKind::Tcp6) {
         return Err(Error::Path(PathError::SocketFamilyMismatch));
     }
     match (kind, mtu) {
@@ -88,12 +77,7 @@ pub fn frame_budget(
 /// A packet that fits stays a whole Type=1 (`0x11`) packet; otherwise every
 /// entry is a Type=2 (`0x12`) pre-encryption fragment payload. The returned
 /// byte is the complete DATA prefix, not a low type nibble.
-pub fn packetize(
-    packet: &[u8],
-    frame_budget: usize,
-    hop_auth: bool,
-    fragment_id: u64,
-) -> Result<Vec<(u8, Vec<u8>)>> {
+pub fn packetize(packet: &[u8], frame_budget: usize, hop_auth: bool, fragment_id: u64) -> Result<Vec<(u8, Vec<u8>)>> {
     validate_ip(packet)?;
     if packet.len() > fragment::MAX_PACKET_LEN {
         return Err(DecodeError::OutOfRange {
@@ -204,10 +188,7 @@ mod tests {
         use TransportKind::{Tcp4, Tcp6, Udp4, Udp6};
         assert_eq!(frame_budget(Some(1500), v4, v4, Udp4).unwrap(), 1472);
         assert_eq!(frame_budget(Some(1500), v6, v6, Udp6).unwrap(), 1452);
-        assert_eq!(
-            frame_budget(Some(1500), mapped, mapped, Udp6).unwrap(),
-            1452
-        );
+        assert_eq!(frame_budget(Some(1500), mapped, mapped, Udp6).unwrap(), 1452);
         assert_eq!(frame_budget(None, v4, v4, Udp4).unwrap(), 1200);
         assert_eq!(frame_budget(None, v6, v6, Udp6).unwrap(), 1200);
         // A stream keeps the Frame ceiling; a declaration below the floor is the only refusal.
@@ -253,10 +234,7 @@ mod tests {
             assert_eq!(header.total, 1280);
             assert_eq!(header.offset, if index == 0 { 0 } else { 1144 });
             assert_eq!(chunk.len(), if index == 0 { 1144 } else { 136 });
-            assert_eq!(
-                12 + payload.len() + 16 + 16,
-                if index == 0 { 1200 } else { 192 }
-            );
+            assert_eq!(12 + payload.len() + 16 + 16, if index == 0 { 1200 } else { 192 });
             assert_eq!(&packet[header.offset as usize..][..chunk.len()], chunk);
         }
     }
@@ -328,9 +306,6 @@ mod tests {
     #[test]
     fn smallest_ipv4_packet_stays_whole() {
         let packet = ip4(20);
-        assert_eq!(
-            packetize(&packet, 1200, true, 3).unwrap(),
-            vec![(0x11, packet)]
-        );
+        assert_eq!(packetize(&packet, 1200, true, 3).unwrap(), vec![(0x11, packet)]);
     }
 }

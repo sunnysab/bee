@@ -79,8 +79,8 @@ impl MemberGrant {
             }
             .into());
         }
-        let subject = ed25519_dalek::VerifyingKey::from_bytes(&self.subject)
-            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+        let subject =
+            ed25519_dalek::VerifyingKey::from_bytes(&self.subject).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         if subject.is_weak() {
             return Err(Error::Rpc(RpcFailure::BadPublicKey));
         }
@@ -96,7 +96,8 @@ impl MemberGrant {
                 return Err(crate::DecodeError::InvalidValue {
                     field: "member grant address",
                     reason: "addresses must be ordered and routable with valid lease generation and expiry",
-                }.into());
+                }
+                .into());
             }
             last = family;
         }
@@ -117,8 +118,8 @@ impl MemberGrant {
         if !(self.not_before..self.expires).contains(&wall) {
             return Err(Error::Rpc(RpcFailure::PeeringGrantExpired));
         }
-        let key = ed25519_dalek::VerifyingKey::from_bytes(&self.issuer)
-            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+        let key =
+            ed25519_dalek::VerifyingKey::from_bytes(&self.issuer).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         if key.is_weak() {
             return Err(Error::Rpc(RpcFailure::BadPublicKey));
         }
@@ -190,10 +191,7 @@ impl MemberGrant {
             .into());
         }
         if &bytes[..4] != MAGIC {
-            return Err(crate::DecodeError::InvalidMagic {
-                field: "member grant",
-            }
-            .into());
+            return Err(crate::DecodeError::InvalidMagic { field: "member grant" }.into());
         }
         if bytes[4] != 1 {
             return Err(crate::DecodeError::UnsupportedVersion(bytes[4]).into());
@@ -256,12 +254,14 @@ impl MemberGrant {
             let family = take::<1>(bytes, &mut i)?[0];
             let raw = take::<16>(bytes, &mut i)?;
             let address = match family {
-                4 => IpAddr::V4(Ipv6Addr::from(raw).to_ipv4_mapped().ok_or(
-                    crate::DecodeError::InvalidValue {
-                        field: "grant address",
-                        reason: "IPv4 address must use IPv4-mapped encoding",
-                    },
-                )?),
+                4 => IpAddr::V4(
+                    Ipv6Addr::from(raw)
+                        .to_ipv4_mapped()
+                        .ok_or(crate::DecodeError::InvalidValue {
+                            field: "grant address",
+                            reason: "IPv4 address must use IPv4-mapped encoding",
+                        })?,
+                ),
                 6 => IpAddr::V6(Ipv6Addr::from(raw)),
                 _ => {
                     return Err(crate::DecodeError::InvalidValue {
@@ -338,12 +338,7 @@ impl GrantExpectation {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != GRANT_EXPECTATION_BYTES {
-            return Err(crate::DecodeError::length(
-                "grant expectation",
-                GRANT_EXPECTATION_BYTES,
-                bytes.len(),
-            )
-            .into());
+            return Err(crate::DecodeError::length("grant expectation", GRANT_EXPECTATION_BYTES, bytes.len()).into());
         }
         if &bytes[..4] != EXPECTATION_MAGIC {
             return Err(crate::DecodeError::InvalidMagic {
@@ -403,11 +398,7 @@ impl GrantExpectation {
 }
 
 /// 核验签名和精确预期。调用方还需核对 Ticket 水位、撤销状态和上级期限。
-pub fn verify_for_network(
-    grant: &MemberGrant,
-    expected: &GrantExpectation,
-    wall: u64,
-) -> Result<()> {
+pub fn verify_for_network(grant: &MemberGrant, expected: &GrantExpectation, wall: u64) -> Result<()> {
     if grant.publisher != expected.publisher
         || grant.recipient != expected.recipient
         || grant.audience != expected.audience

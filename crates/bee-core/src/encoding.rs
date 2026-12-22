@@ -9,9 +9,7 @@ pub fn hex(bytes: &[u8]) -> String {
 pub fn push_hex(out: &mut String, bytes: &[u8]) {
     let mut buffer = [0; 128];
     for chunk in bytes.chunks(64) {
-        out.push_str(
-            base16ct::lower::encode_str(chunk, &mut buffer).expect("sufficient output buffer"),
-        );
+        out.push_str(base16ct::lower::encode_str(chunk, &mut buffer).expect("sufficient output buffer"));
     }
 }
 

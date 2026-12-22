@@ -24,15 +24,10 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 线程从调用方继承 namespace；每次新建 socket，避免复用其他 namespace 的连接。
 pub(crate) fn addresses(deadline: Instant) -> io::Result<Vec<AddressInfo>> {
-    request_in_namespace(deadline, |handle| async move {
-        enumerate::addresses(&handle).await
-    })
+    request_in_namespace(deadline, |handle| async move { enumerate::addresses(&handle).await })
 }
 
-pub(crate) fn routes(
-    family: crate::AddressFamily,
-    deadline: Instant,
-) -> io::Result<Vec<crate::RouteInfo>> {
+pub(crate) fn routes(family: crate::AddressFamily, deadline: Instant) -> io::Result<Vec<crate::RouteInfo>> {
     request_in_namespace(deadline, move |handle| async move {
         enumerate::routes(&handle, family).await
     })
@@ -52,28 +47,18 @@ where
         .name("bee-netlink".to_owned())
         .spawn(move || {
             let result = (|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
                 runtime.block_on(async {
-                    let remaining =
-                        deadline
-                            .checked_duration_since(Instant::now())
-                            .ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::TimedOut,
-                                    "netlink dump deadline expired",
-                                )
-                            })?;
+                    let remaining = deadline
+                        .checked_duration_since(Instant::now())
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "netlink dump deadline expired"))?;
                     tokio::time::timeout(remaining, async {
                         let (connection, handle, _) = rtnetlink::new_connection()?;
                         tokio::spawn(connection);
                         operation(handle).await
                     })
                     .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "netlink dump timed out")
-                    })?
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "netlink dump timed out"))?
                 })
             })();
             let _ = reply.send(result);
@@ -85,10 +70,7 @@ where
         .recv_timeout(remaining)
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "netlink dump timed out"))?;
     if Instant::now() >= deadline {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "netlink dump timed out",
-        ));
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "netlink dump timed out"));
     }
     result
 }

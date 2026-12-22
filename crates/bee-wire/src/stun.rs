@@ -125,10 +125,7 @@ pub fn binding_response(frame: &[u8]) -> Result<BindingSuccess, WireError> {
         offset = value + padded;
     }
     match address {
-        Some(address) => Ok(BindingSuccess {
-            transaction,
-            address,
-        }),
+        Some(address) => Ok(BindingSuccess { transaction, address }),
         None => Err(WireError::Invalid),
     }
 }
@@ -201,14 +198,14 @@ mod tests {
         assert_eq!(
             binding_success(&[7; 12], v4()),
             vec![
-                0x01, 0x01, 0x00, 0x0c, 0x21, 0x12, 0xa4, 0x42, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-                0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0xbd, 0x52, 0x5e, 0x12, 0xa4, 0x43
+                0x01, 0x01, 0x00, 0x0c, 0x21, 0x12, 0xa4, 0x42, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 0x00, 0x20, 0x00,
+                0x08, 0x00, 0x01, 0xbd, 0x52, 0x5e, 0x12, 0xa4, 0x43
             ]
         );
         let v6: SocketAddr = "[::1]:4660".parse().unwrap();
         let mut expected = vec![
-            0x01, 0x01, 0x00, 0x18, 0x21, 0x12, 0xa4, 0x42, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-            0x00, 0x20, 0x00, 0x14, 0x00, 0x02, 0x33, 0x26,
+            0x01, 0x01, 0x00, 0x18, 0x21, 0x12, 0xa4, 0x42, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 0x00, 0x20, 0x00, 0x14,
+            0x00, 0x02, 0x33, 0x26,
         ];
         // IPv6 XORs with the cookie followed by this message's own transaction ID.
         expected.extend([0x21, 0x12, 0xa4, 0x42]);
@@ -266,11 +263,7 @@ mod tests {
         for message_type in [0x1101u16, 0x0001, 0x0102, 0x0111] {
             let mut wrong = frame.clone();
             wrong[..2].copy_from_slice(&message_type.to_be_bytes());
-            assert_eq!(
-                binding_response(&wrong),
-                Err(WireError::Type),
-                "{message_type}"
-            );
+            assert_eq!(binding_response(&wrong), Err(WireError::Type), "{message_type}");
         }
         let mut magic = frame.clone();
         magic[4] ^= 1;
@@ -292,10 +285,7 @@ mod tests {
         assert_eq!(binding_response(&missing), Err(WireError::Invalid));
         let mut oversized_attribute = frame.clone();
         oversized_attribute[23] = 0x0c;
-        assert_eq!(
-            binding_response(&oversized_attribute),
-            Err(WireError::Short)
-        );
+        assert_eq!(binding_response(&oversized_attribute), Err(WireError::Short));
         // A comprehension-required attribute this codec does not implement must be refused
         // instead of skipped, even though its declared length is well formed.
         let mut required = vec![0; 20];
@@ -355,14 +345,11 @@ mod interoperability_tests {
     fn rfc5769_ipv6_xor_mapped_address_uses_cookie_and_transaction() {
         // RFC 5769 section 2.3 XOR-MAPPED-ADDRESS, without the unrelated optional attributes.
         let frame = [
-            0x01, 0x01, 0x00, 0x18, 0x21, 0x12, 0xa4, 0x42, 0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34,
-            0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae, 0x00, 0x20, 0x00, 0x14, 0x00, 0x02, 0xa1, 0x47,
-            0x01, 0x13, 0xa9, 0xfa, 0xa5, 0xd3, 0xf1, 0x79, 0xbc, 0x25, 0xf4, 0xb5, 0xbe, 0xd2,
-            0xb9, 0xd9,
+            0x01, 0x01, 0x00, 0x18, 0x21, 0x12, 0xa4, 0x42, 0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87,
+            0xdf, 0xae, 0x00, 0x20, 0x00, 0x14, 0x00, 0x02, 0xa1, 0x47, 0x01, 0x13, 0xa9, 0xfa, 0xa5, 0xd3, 0xf1, 0x79,
+            0xbc, 0x25, 0xf4, 0xb5, 0xbe, 0xd2, 0xb9, 0xd9,
         ];
-        let expected: SocketAddr = "[2001:db8:1234:5678:11:2233:4455:6677]:32853"
-            .parse()
-            .unwrap();
+        let expected: SocketAddr = "[2001:db8:1234:5678:11:2233:4455:6677]:32853".parse().unwrap();
         let transaction = frame[8..20].try_into().unwrap();
         assert_eq!(
             binding_response(&frame).unwrap(),

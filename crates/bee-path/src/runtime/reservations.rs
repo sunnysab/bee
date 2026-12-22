@@ -108,11 +108,7 @@ impl Reservations {
                     Err(ReservationError::Stale)
                 };
             }
-            if version <= session.highest
-                && !session
-                    .pending
-                    .is_some_and(|p| p.version == version && p.expires > now)
-            {
+            if version <= session.highest && !session.pending.is_some_and(|p| p.version == version && p.expires > now) {
                 return Err(ReservationError::Stale);
             }
         } else if self.sessions.len() >= MAX_SESSIONS {
@@ -153,31 +149,17 @@ impl Reservations {
     }
 
     /// Atomically replace the active version by its still-live pending version.
-    pub fn activate(
-        &mut self,
-        key: SessionKey,
-        version: u64,
-        now: u64,
-    ) -> Result<(), ReservationError> {
+    pub fn activate(&mut self, key: SessionKey, version: u64, now: u64) -> Result<(), ReservationError> {
         if now < self.last_time.get() {
             return Err(ReservationError::Stale);
         }
         self.last_time.set(now);
         self.prune(now);
-        let session = self
-            .sessions
-            .get_mut(&key)
-            .ok_or(ReservationError::UnknownPlan)?;
-        if session
-            .active
-            .is_some_and(|p| p.version == version && p.expires > now)
-        {
+        let session = self.sessions.get_mut(&key).ok_or(ReservationError::UnknownPlan)?;
+        if session.active.is_some_and(|p| p.version == version && p.expires > now) {
             return Ok(());
         }
-        if !session
-            .pending
-            .is_some_and(|p| p.version == version && p.expires > now)
-        {
+        if !session.pending.is_some_and(|p| p.version == version && p.expires > now) {
             return Err(ReservationError::UnknownPlan);
         }
         session.active = session.pending.take();
@@ -199,21 +181,15 @@ impl Reservations {
     pub fn reserved(&self, now: u64) -> (u64, u64) {
         let now = now.max(self.last_time.get());
         self.last_time.set(now);
-        self.sessions
-            .values()
-            .fold((0u64, 0u64), |(egress, relay), session| {
-                let charge = session.charge(now);
-                (
-                    egress.saturating_add(charge.egress),
-                    relay.saturating_add(charge.relay),
-                )
-            })
+        self.sessions.values().fold((0u64, 0u64), |(egress, relay), session| {
+            let charge = session.charge(now);
+            (egress.saturating_add(charge.egress), relay.saturating_add(charge.relay))
+        })
     }
 
     /// Only call after authenticating instance retirement and rejecting its future messages.
     pub fn retire_instance(&mut self, network: NetworkId, publisher: NodeId, instance: [u8; 16]) {
-        self.sessions.retain(|key, _| {
-            key.network != network || key.publisher != publisher || key.instance != instance
-        });
+        self.sessions
+            .retain(|key, _| key.network != network || key.publisher != publisher || key.instance != instance);
     }
 }

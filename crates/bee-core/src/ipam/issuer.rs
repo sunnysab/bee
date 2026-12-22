@@ -106,10 +106,7 @@ impl GrantIssuer {
                 };
                 // create_new 防止初始化覆盖现有状态。
                 let image = issuer.image(&issuer.occupancy.encode());
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)?;
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
                 file.write_all(&image)?;
                 file.sync_all()?;
                 crate::sync_directory(parent(path))?;
@@ -229,12 +226,9 @@ impl GrantIssuer {
         }
         let slot = ipam
             .owner_slot_at(address.address, governance, wall)
-            .filter(|slot| {
-                slot.claim.node == member && slot.claim.kind != super::AddressClaimKind::Guest
-            })
+            .filter(|slot| slot.claim.node == member && slot.claim.kind != super::AddressClaimKind::Guest)
             .ok_or(Error::Ipam(crate::IpamError::ClaimConflict))?;
-        if slot.claim.generation != address.generation || slot.claim.valid_until != address.expires
-        {
+        if slot.claim.generation != address.generation || slot.claim.valid_until != address.expires {
             return Err(Error::Ipam(crate::IpamError::StaleGeneration));
         }
         if pair.bytes() == [0; 32]
@@ -326,8 +320,7 @@ impl GrantIssuer {
         } else if self.revocations.len() >= self.limits.max_revocations {
             return Err(Error::Rpc(RpcFailure::PeeringRevocationCapacity));
         }
-        self.revocations
-            .insert(k, (withdrawal.generation, withdrawal.sequence));
+        self.revocations.insert(k, (withdrawal.generation, withdrawal.sequence));
         if let Err(e) = save(&self.path, &self.image(&self.occupancy.encode())) {
             self.failed = true;
             return Err(e);
@@ -385,10 +378,7 @@ fn save(path: &Path, image: &[u8]) -> Result<()> {
         ".peering-{:032x}.tmp",
         u128::from_be_bytes(crate::random::<16>()?)
     ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
     let result = (|| -> Result<()> {
         file.write_all(image)?;
         file.sync_all()?;

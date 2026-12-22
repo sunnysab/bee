@@ -17,10 +17,7 @@ use std::{
 /// 每轮返回的事实数据保持有界。
 const DUMP_LIMIT: usize = 1 << 20;
 
-pub(super) async fn routes(
-    handle: &Handle,
-    family: crate::AddressFamily,
-) -> io::Result<Vec<crate::RouteInfo>> {
+pub(super) async fn routes(handle: &Handle, family: crate::AddressFamily) -> io::Result<Vec<crate::RouteInfo>> {
     let mut request = RouteMessage::default();
     request.header.address_family = match family {
         crate::AddressFamily::Ipv4 => AddressFamily::Inet,
@@ -87,16 +84,10 @@ pub(super) async fn routes(
             || (route.prefix_len != 0 && !has_destination)
             || route.destination.is_ipv4() != matches!(family, crate::AddressFamily::Ipv4)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid route destination",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid route destination"));
         }
         if result.len() >= DUMP_LIMIT / std::mem::size_of::<crate::RouteInfo>() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "route dump too large",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "route dump too large"));
         }
         result.push(route);
     }
@@ -120,16 +111,10 @@ pub(super) async fn addresses(handle: &Handle) -> io::Result<Vec<crate::AddressI
                 || (family == AddressFamily::Inet && !address.ip.is_ipv4())
                 || (family == AddressFamily::Inet6 && !address.ip.is_ipv6())
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid address",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid address"));
             }
             if result.len() >= DUMP_LIMIT / std::mem::size_of::<crate::AddressInfo>() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "address dump too large",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "address dump too large"));
             }
             result.push(crate::AddressInfo {
                 index,
@@ -138,10 +123,7 @@ pub(super) async fn addresses(handle: &Handle) -> io::Result<Vec<crate::AddressI
                 flags: address.flags,
             });
         } else if matches!(family, AddressFamily::Inet | AddressFamily::Inet6) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing address",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "missing address"));
         }
     }
     Ok(result)
@@ -211,19 +193,13 @@ async fn default_route_holders(handle: &Handle) -> io::Result<HashSet<u32>> {
             .await
             .map_err(|error| io::Error::other(format!("route dump: {error}")))?
         {
-            if route.header.destination_prefix_length != 0
-                || route.header.kind != RouteType::Unicast
-            {
+            if route.header.destination_prefix_length != 0 || route.header.kind != RouteType::Unicast {
                 continue;
             }
-            if let Some(index) = route
-                .attributes
-                .iter()
-                .find_map(|attribute| match attribute {
-                    RouteAttribute::Oif(index) => Some(*index),
-                    _ => None,
-                })
-            {
+            if let Some(index) = route.attributes.iter().find_map(|attribute| match attribute {
+                RouteAttribute::Oif(index) => Some(*index),
+                _ => None,
+            }) {
                 holders.insert(index);
             }
         }

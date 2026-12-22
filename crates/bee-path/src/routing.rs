@@ -62,9 +62,7 @@ impl PlanConstraints {
             .route
             .filter(|route| matches!(route, RoutePolicy::PreferDirect | RoutePolicy::PreferRelay));
         match self.rule_origin {
-            Origin::Local | Origin::LocalAndGovernance => {
-                (self.local_preference.or(soft), self.governance_preference)
-            }
+            Origin::Local | Origin::LocalAndGovernance => (self.local_preference.or(soft), self.governance_preference),
             Origin::Governance | Origin::GovernanceDowngraded => {
                 (self.local_preference, self.governance_preference.or(soft))
             }
@@ -73,12 +71,8 @@ impl PlanConstraints {
 
     fn no_path<T>(self) -> Result<Vec<T>> {
         match self.route {
-            Some(RoutePolicy::DirectOnly) => {
-                Err(Error::Path(bee_core::PathError::PolicyNoDirectPath))
-            }
-            Some(RoutePolicy::RelayOnly) => {
-                Err(Error::Path(bee_core::PathError::PolicyNoRelayPath))
-            }
+            Some(RoutePolicy::DirectOnly) => Err(Error::Path(bee_core::PathError::PolicyNoDirectPath)),
+            Some(RoutePolicy::RelayOnly) => Err(Error::Path(bee_core::PathError::PolicyNoRelayPath)),
             _ => Ok(Vec::new()),
         }
     }
@@ -199,8 +193,7 @@ impl Planner {
         }
         let source = hops[0];
         let target = hops[hops.len() - 1];
-        let Some(adjacency) = self.checked_adjacency(graph, source, target, constraints.family)?
-        else {
+        let Some(adjacency) = self.checked_adjacency(graph, source, target, constraints.family)? else {
             return Ok(None);
         };
         let direct = hops.len() == 2;
@@ -215,11 +208,7 @@ impl Planner {
         }
         let mut cost = 0u64;
         for pair in hops.windows(2) {
-            let Some(edge) = adjacency
-                .edges
-                .get(&pair[0])
-                .and_then(|next| next.get(&pair[1]))
-            else {
+            let Some(edge) = adjacency.edges.get(&pair[0]).and_then(|next| next.get(&pair[1])) else {
                 return Ok(None);
             };
             cost += u64::from(edge.cost);
@@ -238,8 +227,7 @@ impl Planner {
         target: NodeId,
         constraints: PlanConstraints,
     ) -> Result<Vec<PlannedRoute>> {
-        let Some(adjacency) = self.checked_adjacency(graph, source, target, constraints.family)?
-        else {
+        let Some(adjacency) = self.checked_adjacency(graph, source, target, constraints.family)? else {
             return constraints.no_path();
         };
         let search = Search {
@@ -300,34 +288,17 @@ struct Adjacency {
 }
 
 impl Adjacency {
-    fn build(
-        graph: &GraphSnapshot,
-        source: NodeId,
-        target: NodeId,
-        family: PathFamily,
-    ) -> Result<Self> {
+    fn build(graph: &GraphSnapshot, source: NodeId, target: NodeId, family: PathFamily) -> Result<Self> {
         let mut edges = Edges::new();
         for link in &graph.links {
-            if link.a == [0; 32]
-                || link.b == [0; 32]
-                || link.a == link.b
-                || link.cost == 0
-                || link.cost > MAX_LINK_COST
+            if link.a == [0; 32] || link.b == [0; 32] || link.a == link.b || link.cost == 0 || link.cost > MAX_LINK_COST
             {
                 return Err(Error::Invalid("BAD_GRAPH"));
             }
             // A dangling endpoint means the snapshot is not the verified graph it claims.
-            let a = graph
-                .nodes
-                .get(&link.a)
-                .ok_or(Error::Invalid("BAD_GRAPH"))?;
-            let b = graph
-                .nodes
-                .get(&link.b)
-                .ok_or(Error::Invalid("BAD_GRAPH"))?;
-            if !(a.relay || a.id == source || a.id == target)
-                || !(b.relay || b.id == source || b.id == target)
-            {
+            let a = graph.nodes.get(&link.a).ok_or(Error::Invalid("BAD_GRAPH"))?;
+            let b = graph.nodes.get(&link.b).ok_or(Error::Invalid("BAD_GRAPH"))?;
+            if !(a.relay || a.id == source || a.id == target) || !(b.relay || b.id == source || b.id == target) {
                 continue;
             }
             if (a.id == source || b.id == source || a.id == target || b.id == target)
@@ -457,18 +428,13 @@ impl Search<'_> {
                     family,
                     rank: (
                         route_penalty(local, direct),
-                        u8::from(
-                            !preferred && self.constraints.interface_preference != PathFamily::Any,
-                        ),
+                        u8::from(!preferred && self.constraints.interface_preference != PathFamily::Any),
                         route_penalty(governance, direct),
                     ),
                 };
                 if best.as_ref().is_none_or(|kept| {
-                    (
-                        candidate.rank,
-                        candidate.prefix.cost,
-                        &candidate.prefix.hops,
-                    ) < (kept.rank, kept.prefix.cost, &kept.prefix.hops)
+                    (candidate.rank, candidate.prefix.cost, &candidate.prefix.hops)
+                        < (kept.rank, kept.prefix.cost, &kept.prefix.hops)
                 }) {
                     best = Some(candidate);
                 }
@@ -489,12 +455,7 @@ impl Search<'_> {
 /// Keep the cheapest walk per (layer, node). Every edge has positive cost, so the best
 /// walk across all allowed layers cannot contain a cycle: removing it would yield a
 /// strictly cheaper allowed walk. No path-dependent visited-set pruning is needed.
-fn shortest(
-    search: &Search<'_>,
-    banned: &BTreeSet<NodeId>,
-    direct: bool,
-    family: PathFamily,
-) -> Option<Prefix> {
+fn shortest(search: &Search<'_>, banned: &BTreeSet<NodeId>, direct: bool, family: PathFamily) -> Option<Prefix> {
     let Search {
         adjacency,
         source,
@@ -536,10 +497,7 @@ fn shortest(
                     || banned.contains(neighbor)
                     || (!direct && *node == source && *neighbor == target)
                     || ((*node == source || *neighbor == target)
-                        && !edge
-                            .transports
-                            .iter()
-                            .any(|kind| family_allows(family, *kind)))
+                        && !edge.transports.iter().any(|kind| family_allows(family, *kind)))
                 {
                     continue;
                 }
@@ -549,10 +507,7 @@ fn shortest(
                     cost: prefix.cost + u64::from(edge.cost),
                     hops,
                 };
-                if next
-                    .get(neighbor)
-                    .is_none_or(|kept| candidate.better_than(kept))
-                {
+                if next.get(neighbor).is_none_or(|kept| candidate.better_than(kept)) {
                     next.insert(*neighbor, candidate);
                 }
             }
@@ -739,10 +694,7 @@ mod tests {
         let mut g = GraphSnapshot {
             network: NET,
             nodes: map,
-            links: vec![
-                link(1, 3, TransportKind::Udp4, 1),
-                link(3, 2, TransportKind::Udp4, 1),
-            ],
+            links: vec![link(1, 3, TransportKind::Udp4, 1), link(3, 2, TransportKind::Udp4, 1)],
         };
         assert!(plan(&g, 1, 2).is_empty());
         // With a direct edge the unprivileged node simply never appears.
@@ -780,10 +732,7 @@ mod tests {
     }
     #[test]
     fn foreign_networks_and_malformed_endpoints_are_refused() {
-        assert!(matches!(
-            Planner::new([0; 6]),
-            Err(Error::Invalid("BAD_NETWORK"))
-        ));
+        assert!(matches!(Planner::new([0; 6]), Err(Error::Invalid("BAD_NETWORK"))));
         let mut g = graph(&[1, 2], 1, 2, vec![link(1, 2, TransportKind::Udp4, 1)]);
         g.network = [8; 6];
         assert!(matches!(
@@ -1046,8 +995,7 @@ mod tests {
         assert!(
             routes
                 .iter()
-                .all(|r| r.hops.len() >= 3
-                    && r.fallback_reason == Some("DIRECT_PREFERENCE_FALLBACK"))
+                .all(|r| r.hops.len() >= 3 && r.fallback_reason == Some("DIRECT_PREFERENCE_FALLBACK"))
         );
         assert!(matches!(
             constrained(&relay_only, RoutePolicy::DirectOnly),
@@ -1123,9 +1071,7 @@ mod tests {
                 ));
                 g.links.insert(endpoint, removed);
             }
-            let any = planner()
-                .plan(&g, id(1), id(2), PlanConstraints::default())
-                .unwrap();
+            let any = planner().plan(&g, id(1), id(2), PlanConstraints::default()).unwrap();
             assert_eq!(any[0].cost, 3);
         }
     }
@@ -1149,10 +1095,7 @@ mod tests {
         };
         let routes = planner().plan(&g, id(1), id(2), constraints).unwrap();
         assert_eq!(routes[0].hops, hops(&[1, 3, 2]));
-        assert_eq!(
-            routes[0].fallback_reason,
-            Some("DIRECT_PREFERENCE_FALLBACK")
-        );
+        assert_eq!(routes[0].fallback_reason, Some("DIRECT_PREFERENCE_FALLBACK"));
         assert_eq!(routes[0].selected_family, Family::Ipv4);
         assert!(matches!(
             planner().plan(
@@ -1297,10 +1240,7 @@ mod tests {
             &[1, 2, 3],
             1,
             2,
-            vec![
-                link(1, 2, TransportKind::Udp4, 1),
-                link(1, 3, TransportKind::Udp4, 1),
-            ],
+            vec![link(1, 2, TransportKind::Udp4, 1), link(1, 3, TransportKind::Udp4, 1)],
         );
         assert!(matches!(
             constrained(&g, RoutePolicy::RelayOnly),
@@ -1356,11 +1296,7 @@ mod model_tests {
     fn id(n: u8) -> NodeId {
         [n; 32]
     }
-    fn exhaustive(
-        graph: &GraphSnapshot,
-        source: NodeId,
-        target: NodeId,
-    ) -> Option<(u64, Vec<NodeId>)> {
+    fn exhaustive(graph: &GraphSnapshot, source: NodeId, target: NodeId) -> Option<(u64, Vec<NodeId>)> {
         fn walk(
             graph: &GraphSnapshot,
             target: NodeId,
@@ -1435,11 +1371,7 @@ mod model_tests {
                     }
                 }
             }
-            let graph = GraphSnapshot {
-                network,
-                nodes,
-                links,
-            };
+            let graph = GraphSnapshot { network, nodes, links };
             let expected = exhaustive(&graph, id(1), id(10));
             let actual = planner
                 .plan(&graph, id(1), id(10), PlanConstraints::default())

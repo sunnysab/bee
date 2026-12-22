@@ -45,12 +45,7 @@ impl Replay {
     #[cfg(target_os = "linux")]
     pub(crate) fn read_window(&mut self, input: &[u8]) -> crate::Result<()> {
         if input.len() != (1 + self.bits.len()) * 8 {
-            return Err(crate::DecodeError::length(
-                "replay window",
-                (1 + self.bits.len()) * 8,
-                input.len(),
-            )
-            .into());
+            return Err(crate::DecodeError::length("replay window", (1 + self.bits.len()) * 8, input.len()).into());
         }
         self.highest = u64::from_be_bytes(input[..8].try_into().expect("窗口上界"));
         for (word, bytes) in self.bits.iter_mut().zip(input[8..].as_chunks::<8>().0) {
@@ -138,30 +133,14 @@ mod tests {
 
         let network = [1; 6];
         let (fast_path, slow_path) = ([0x51; 16], [0x52; 16]);
-        let (fast_key, _) = crate::hop::derive(
-            network,
-            [0x22; 32],
-            [0x33; 32],
-            &[0xa1; 32],
-            &[1; 32],
-            &[2; 32],
-        )
-        .unwrap();
-        let (slow_key, _) = crate::hop::derive(
-            network,
-            [0x22; 32],
-            [0x33; 32],
-            &[0xb2; 32],
-            &[3; 32],
-            &[4; 32],
-        )
-        .unwrap();
+        let (fast_key, _) =
+            crate::hop::derive(network, [0x22; 32], [0x33; 32], &[0xa1; 32], &[1; 32], &[2; 32]).unwrap();
+        let (slow_key, _) =
+            crate::hop::derive(network, [0x22; 32], [0x33; 32], &[0xb2; 32], &[3; 32], &[4; 32]).unwrap();
         let (fast_key, slow_key) = (Arc::new(fast_key), Arc::new(slow_key));
         // Ingress state is per Label; end-to-end state is one Session for both Paths.
-        let mut fast =
-            IngressAuth::new(100, fast_path, 1, Arc::clone(&fast_key), HOP_WINDOW).unwrap();
-        let mut slow =
-            IngressAuth::new(101, slow_path, 1, Arc::clone(&slow_key), HOP_WINDOW).unwrap();
+        let mut fast = IngressAuth::new(100, fast_path, 1, Arc::clone(&fast_key), HOP_WINDOW).unwrap();
+        let mut slow = IngressAuth::new(101, slow_path, 1, Arc::clone(&slow_key), HOP_WINDOW).unwrap();
 
         let (sender, mut receiver) = pair();
         let packet = ip();
@@ -197,13 +176,8 @@ mod tests {
         let produced = frames.len() as u64;
         assert!(produced <= 16_000);
         let unique_counters = {
-            let counters: std::collections::BTreeSet<_> =
-                frames.iter().map(|frame| frame.counter).collect();
-            assert_eq!(
-                counters.len() as u64,
-                produced,
-                "expected counters must be unique"
-            );
+            let counters: std::collections::BTreeSet<_> = frames.iter().map(|frame| frame.counter).collect();
+            assert_eq!(counters.len() as u64, produced, "expected counters must be unique");
             counters.len() as u64
         };
         frames.sort_by_key(|frame| (frame.due_us, frame.counter));
@@ -231,11 +205,7 @@ mod tests {
         let max_retained = max_retained as u64;
 
         for frame in &frames {
-            let auth = if frame.label == 100 {
-                &mut fast
-            } else {
-                &mut slow
-            };
+            let auth = if frame.label == 100 { &mut fast } else { &mut slow };
             let len = auth
                 .verify(&frame.wire)
                 .expect("every frame must pass its own Label Hop window");
@@ -282,10 +252,7 @@ mod tests {
             "per-Label Hop windows never reject ordered arrivals"
         );
         assert_eq!(skew.unique_counters, skew.produced);
-        assert_eq!(
-            skew.late_drops, 0,
-            "80ms path skew stays inside the E2E window"
-        );
+        assert_eq!(skew.late_drops, 0, "80ms path skew stays inside the E2E window");
         assert_eq!(skew.e2e_accepted, skew.produced);
         assert!(skew.max_retained_frames <= 16_000);
     }
