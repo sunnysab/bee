@@ -953,7 +953,7 @@ impl Bridge {
         node: &mut Node,
         local: &[IpAddr],
         addresses: &BTreeMap<IpAddr, NodeId>,
-        clock @ (_, now): (u64, u64),
+        clock: (u64, u64),
     ) -> Result<()> {
         self.host.as_mut().expect("host mode").send_cpu.enter();
         let result = self.read_tun_batch(node, local, addresses, clock);
