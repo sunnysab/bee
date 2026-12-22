@@ -4,21 +4,14 @@ use crate::reader::error::SyntaxError;
 use crate::reader::events::XmlEvent;
 use crate::reader::lexer::Token;
 
-use super::{
-    DeclarationSubstate, Encountered, ProcessingInstructionSubstate, PullParser, Result, State,
-};
+use super::{DeclarationSubstate, Encountered, ProcessingInstructionSubstate, PullParser, Result, State};
 
 impl PullParser {
-    pub fn inside_processing_instruction(
-        &mut self,
-        t: Token,
-        s: ProcessingInstructionSubstate,
-    ) -> Option<Result> {
+    pub fn inside_processing_instruction(&mut self, t: Token, s: ProcessingInstructionSubstate) -> Option<Result> {
         match s {
             ProcessingInstructionSubstate::PIInsideName => match t {
                 Token::Character(c)
-                    if self.buf.is_empty() && is_name_start_char(c)
-                        || self.buf_has_data() && is_name_char(c) =>
+                    if self.buf.is_empty() && is_name_start_char(c) || self.buf_has_data() && is_name_char(c) =>
                 {
                     if self.buf.len() > self.config.max_name_length {
                         return Some(self.error(SyntaxError::ExceededConfiguredLimit));
@@ -39,17 +32,16 @@ impl PullParser {
 
                         // Found <?xml-like PI not at the beginning of a document,
                         // it is an error - see section 2.6 of XML 1.1 spec
-                        n if "xml".eq_ignore_ascii_case(n) => Some(
-                            self.error(SyntaxError::InvalidXmlProcessingInstruction(name.into())),
-                        ),
+                        n if "xml".eq_ignore_ascii_case(n) => {
+                            Some(self.error(SyntaxError::InvalidXmlProcessingInstruction(name.into())))
+                        }
 
                         // All is ok, emitting event
                         _ => {
                             debug_assert!(self.next_event.is_none(), "{:?}", self.next_event);
                             // can't have a PI before `<?xml`
                             let event1 = self.set_encountered(Encountered::Declaration);
-                            let event2 =
-                                Some(Ok(XmlEvent::ProcessingInstruction { name, data: None }));
+                            let event2 = Some(Ok(XmlEvent::ProcessingInstruction { name, data: None }));
                             // emitting two events at once is cumbersome
                             let event1 = if event1.is_some() {
                                 self.next_event = event2;
@@ -68,15 +60,15 @@ impl PullParser {
 
                     match &*name {
                         // We have not ever encountered an element and have not parsed XML declaration
-                        "xml" if self.encountered == Encountered::None => self.into_state_continue(
-                            State::InsideDeclaration(DeclarationSubstate::BeforeVersion),
-                        ),
+                        "xml" if self.encountered == Encountered::None => {
+                            self.into_state_continue(State::InsideDeclaration(DeclarationSubstate::BeforeVersion))
+                        }
 
                         // Found <?xml-like PI after the beginning of a document,
                         // it is an error - see section 2.6 of XML 1.1 spec
-                        n if "xml".eq_ignore_ascii_case(n) => Some(
-                            self.error(SyntaxError::InvalidXmlProcessingInstruction(name.into())),
-                        ),
+                        n if "xml".eq_ignore_ascii_case(n) => {
+                            Some(self.error(SyntaxError::InvalidXmlProcessingInstruction(name.into())))
+                        }
 
                         // All is ok, starting parsing PI data
                         _ => {
@@ -84,9 +76,7 @@ impl PullParser {
                             // can't have a PI before `<?xml`
                             let next_event = self.set_encountered(Encountered::Declaration);
                             self.into_state(
-                                State::InsideProcessingInstruction(
-                                    ProcessingInstructionSubstate::PIInsideData,
-                                ),
+                                State::InsideProcessingInstruction(ProcessingInstructionSubstate::PIInsideData),
                                 next_event,
                             )
                         }
@@ -105,10 +95,7 @@ impl PullParser {
                     let data = self.take_buf();
                     self.into_state_emit(
                         State::OutsideTag,
-                        Ok(XmlEvent::ProcessingInstruction {
-                            name,
-                            data: Some(data),
-                        }),
+                        Ok(XmlEvent::ProcessingInstruction { name, data: Some(data) }),
                     )
                 }
 

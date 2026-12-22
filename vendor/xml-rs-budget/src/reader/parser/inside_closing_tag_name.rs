@@ -11,20 +11,16 @@ impl PullParser {
                 t,
                 QualifiedNameTarget::ClosingTagNameTarget,
                 |this, token, name| match name.prefix_ref() {
-                    Some(prefix)
-                        if prefix == namespace::NS_XML_PREFIX
-                            || prefix == namespace::NS_XMLNS_PREFIX =>
-                    {
+                    Some(prefix) if prefix == namespace::NS_XML_PREFIX || prefix == namespace::NS_XMLNS_PREFIX => {
                         Some(this.error(SyntaxError::InvalidNamePrefix(prefix.into())))
                     }
                     _ => {
                         this.data.element_name = Some(name.clone());
                         match token {
                             Token::TagEnd => this.emit_end_element(),
-                            Token::Character(c) if is_whitespace_char(c) => this
-                                .into_state_continue(State::InsideClosingTag(
-                                    ClosingTagSubstate::CTAfterName,
-                                )),
+                            Token::Character(c) if is_whitespace_char(c) => {
+                                this.into_state_continue(State::InsideClosingTag(ClosingTagSubstate::CTAfterName))
+                            }
                             _ => Some(this.error(SyntaxError::UnexpectedTokenInClosingTag(token))),
                         }
                     }

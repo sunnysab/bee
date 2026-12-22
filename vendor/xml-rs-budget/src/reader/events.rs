@@ -120,11 +120,7 @@ impl fmt::Debug for XmlEvent {
                 version,
                 encoding,
                 standalone,
-            } => write!(
-                f,
-                "StartDocument({}, {}, {:?})",
-                version, *encoding, standalone
-            ),
+            } => write!(f, "StartDocument({}, {}, {:?})", version, *encoding, standalone),
             Self::EndDocument => write!(f, "EndDocument"),
             Self::ProcessingInstruction { name, data } => write!(
                 f,
@@ -234,9 +230,7 @@ impl XmlEvent {
             }),
             Self::Comment(data) => Some(crate::writer::events::XmlEvent::Comment(data)),
             Self::CData(data) => Some(crate::writer::events::XmlEvent::CData(data)),
-            Self::Characters(data) | Self::Whitespace(data) => {
-                Some(crate::writer::events::XmlEvent::Characters(data))
-            }
+            Self::Characters(data) | Self::Whitespace(data) => Some(crate::writer::events::XmlEvent::Characters(data)),
             Self::EndDocument => None,
         }
     }

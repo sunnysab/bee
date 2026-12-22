@@ -102,17 +102,12 @@ impl ClosestNodes {
     ///
     /// If one or more of these conditions are not met, then we just take all responding nodes
     /// and store data at them.
-    pub fn take_until_secure(
-        &self,
-        previous_dht_size_estimate: usize,
-        average_subnets: usize,
-    ) -> &[Node] {
+    pub fn take_until_secure(&self, previous_dht_size_estimate: usize, average_subnets: usize) -> &[Node] {
         let mut until_secure = 0;
 
         // 20 / dht_size_estimate == expected_dk / ID space
         // so expected_dk = 20 * ID space / dht_size_estimate
-        let expected_dk =
-            (20.0 * u128::MAX as f64 / (previous_dht_size_estimate as f64 + 1.0)) as u128;
+        let expected_dk = (20.0 * u128::MAX as f64 / (previous_dht_size_estimate as f64 + 1.0)) as u128;
 
         let mut subnets = HashSet::new();
 

@@ -99,8 +99,8 @@ impl<M: Mapping> CurrentMapping<M> {
             let (ip, port) = mapping.external();
             SocketAddrV4::new(ip, port.into())
         });
-        let old_mapping = std::mem::replace(&mut self.mapping, mapping.map(ActiveMapping::new))
-            .map(|mapping| mapping.mapping);
+        let old_mapping =
+            std::mem::replace(&mut self.mapping, mapping.map(ActiveMapping::new)).map(|mapping| mapping.mapping);
         // mapping changed
         // TODO(@divma): maybe only wake if mapping is some
         if let Some(waker) = &self.waker {
@@ -161,9 +161,7 @@ impl<M: Mapping> CurrentMapping<M> {
     }
 
     pub(crate) fn external(&self) -> Option<(Ipv4Addr, NonZeroU16)> {
-        self.mapping
-            .as_ref()
-            .map(|mapping| mapping.mapping.external())
+        self.mapping.as_ref().map(|mapping| mapping.mapping.external())
     }
 
     /// Makes one lifetime event ready without a wall-clock sleep in service regression tests.
@@ -183,10 +181,7 @@ impl<M: Mapping> CurrentMapping<M> {
 impl<M: Mapping> n0_future::Stream for CurrentMapping<M> {
     type Item = Event;
 
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Option<Self::Item>> {
         (*self.as_mut()).poll(cx).map(Some)
     }
 }

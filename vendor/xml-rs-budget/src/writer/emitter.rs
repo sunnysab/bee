@@ -7,9 +7,7 @@ use crate::common;
 use crate::common::XmlVersion;
 use crate::escape::{AttributeEscapes, Escaped, PcDataEscapes};
 use crate::name::{Name, OwnedName};
-use crate::namespace::{
-    NamespaceStack, NS_EMPTY_URI, NS_NO_PREFIX, NS_XMLNS_PREFIX, NS_XML_PREFIX,
-};
+use crate::namespace::{NamespaceStack, NS_EMPTY_URI, NS_NO_PREFIX, NS_XMLNS_PREFIX, NS_XML_PREFIX};
 
 use crate::writer::config::EmitterConfig;
 
@@ -47,9 +45,7 @@ impl fmt::Display for EmitterError {
         f.write_str("emitter error: ")?;
         match self {
             Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::DocumentStartAlreadyEmitted => {
-                f.write_str("document start event has already been emitted")
-            }
+            Self::DocumentStartAlreadyEmitted => f.write_str("document start event has already been emitted"),
             Self::LastElementNameNotAvailable => f.write_str("last element name is not available"),
             Self::EndElementNameIsNotEqualToLastStartElementName => {
                 f.write_str("end element name is not equal to last start element name")
@@ -119,9 +115,7 @@ impl Emitter {
 
     #[inline]
     fn wrote_text(&self) -> bool {
-        self.indent_stack
-            .last()
-            .map_or(false, |&e| e == IndentFlags::WroteText)
+        self.indent_stack.last().map_or(false, |&e| e == IndentFlags::WroteText)
     }
 
     #[inline]
@@ -154,10 +148,7 @@ impl Emitter {
     }
 
     fn before_markup<W: Write>(&mut self, target: &mut W) -> Result<()> {
-        if self.config.perform_indent
-            && !self.wrote_text()
-            && (self.indent_level > 0 || self.wrote_markup())
-        {
+        if self.config.perform_indent && !self.wrote_text() && (self.indent_level > 0 || self.wrote_markup()) {
             let indent_level = self.indent_level;
             self.write_newline(target, indent_level)?;
             if self.indent_level > 0 && self.config.indent_string.len() > 0 {
@@ -183,11 +174,7 @@ impl Emitter {
     }
 
     fn before_end_element<W: Write>(&mut self, target: &mut W) -> Result<()> {
-        if self.config.perform_indent
-            && self.indent_level > 0
-            && self.wrote_markup()
-            && !self.wrote_text()
-        {
+        if self.config.perform_indent && self.indent_level > 0 && self.wrote_markup() && !self.wrote_text() {
             let indent_level = self.indent_level;
             self.write_newline(target, indent_level - 1)
         } else {
@@ -222,17 +209,10 @@ impl Emitter {
         self.before_markup(target)?;
         let result = {
             let mut write = move || {
-                write!(
-                    target,
-                    "<?xml version=\"{version}\" encoding=\"{encoding}\""
-                )?;
+                write!(target, "<?xml version=\"{version}\" encoding=\"{encoding}\"")?;
 
                 if let Some(standalone) = standalone {
-                    write!(
-                        target,
-                        " standalone=\"{}\"",
-                        if standalone { "yes" } else { "no" }
-                    )?;
+                    write!(target, " standalone=\"{}\"", if standalone { "yes" } else { "no" })?;
                 }
 
                 write!(target, "?>")?;
@@ -315,12 +295,7 @@ impl Emitter {
     }
 
     #[track_caller]
-    pub fn emit_start_element<W>(
-        &mut self,
-        target: &mut W,
-        name: Name<'_>,
-        attributes: &[Attribute<'_>],
-    ) -> Result<()>
+    pub fn emit_start_element<W>(&mut self, target: &mut W, name: Name<'_>, attributes: &[Attribute<'_>]) -> Result<()>
     where
         W: Write,
     {
@@ -352,31 +327,19 @@ impl Emitter {
                 // emit xmlns only if it is overridden
                 NS_NO_PREFIX => {
                     if uri != NS_EMPTY_URI {
-                        write!(
-                            target,
-                            " xmlns=\"{}\"",
-                            Escaped::<AttributeEscapes>::new(uri)
-                        )
+                        write!(target, " xmlns=\"{}\"", Escaped::<AttributeEscapes>::new(uri))
                     } else {
                         Ok(())
                     }
                 }
                 // everything else
-                prefix => write!(
-                    target,
-                    " xmlns:{prefix}=\"{}\"",
-                    Escaped::<AttributeEscapes>::new(uri)
-                ),
+                prefix => write!(target, " xmlns:{prefix}=\"{}\"", Escaped::<AttributeEscapes>::new(uri)),
             }?;
         }
         Ok(())
     }
 
-    pub fn emit_attributes<W: Write>(
-        &self,
-        target: &mut W,
-        attributes: &[Attribute<'_>],
-    ) -> Result<()> {
+    pub fn emit_attributes<W: Write>(&self, target: &mut W, attributes: &[Attribute<'_>]) -> Result<()> {
         for attr in attributes {
             write!(target, " {}=\"", attr.name.repr_display())?;
             if self.config.perform_escaping {
@@ -389,11 +352,7 @@ impl Emitter {
         Ok(())
     }
 
-    pub fn emit_end_element<W: Write>(
-        &mut self,
-        target: &mut W,
-        name: Option<Name<'_>>,
-    ) -> Result<()> {
+    pub fn emit_end_element<W: Write>(&mut self, target: &mut W, name: Option<Name<'_>>) -> Result<()> {
         let owned_name = if self.config.keep_element_names_stack {
             Some(
                 self.element_names
@@ -416,11 +375,7 @@ impl Emitter {
         if let Some(name) = owned_name.as_ref().map(|n| n.borrow()).or(name) {
             if self.config.normalize_empty_elements && self.just_wrote_start_element {
                 self.just_wrote_start_element = false;
-                let termination = if self.config.pad_self_closing {
-                    " />"
-                } else {
-                    "/>"
-                };
+                let termination = if self.config.pad_self_closing { " />" } else { "/>" };
                 let result = target.write_all(termination.as_bytes()).map_err(From::from);
                 self.after_end_element();
                 result

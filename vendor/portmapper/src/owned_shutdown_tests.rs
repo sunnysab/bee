@@ -288,10 +288,7 @@ fn main_panic_does_not_return_sticky_error_before_child_drop_finishes() {
         assert!(!gate.finished.load(Ordering::Acquire));
         gate.release();
         assert!(child.await.unwrap_err().is_cancelled());
-        assert!(matches!(
-            wait.await,
-            Err(BindingError::ShutdownTimeout { .. })
-        ));
+        assert!(matches!(wait.await, Err(BindingError::ShutdownTimeout { .. })));
         assert!(gate.finished.load(Ordering::Acquire));
         assert!(matches!(
             client.shutdown_and_wait().await,
@@ -331,10 +328,7 @@ fn old_bounded_abort_is_sticky_but_owned_wait_finishes_child_destruction() {
         let mut bounded = Box::pin(client.shutdown());
         assert_pending(bounded.as_mut()).await;
         tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-        assert!(matches!(
-            bounded.await,
-            Err(BindingError::ShutdownTimeout { .. })
-        ));
+        assert!(matches!(bounded.await, Err(BindingError::ShutdownTimeout { .. })));
         assert!(client.service.join.lock().await.is_some());
         assert_eq!(client.service.active.load(Ordering::Acquire), STOPPED);
         client.update_local_port(NonZeroU16::new(45000).unwrap());
@@ -346,10 +340,7 @@ fn old_bounded_abort_is_sticky_but_owned_wait_finishes_child_destruction() {
         assert!(!gate.finished.load(Ordering::Acquire));
         gate.release();
         assert!(child.await.unwrap_err().is_cancelled());
-        assert!(matches!(
-            wait.await,
-            Err(BindingError::ShutdownTimeout { .. })
-        ));
+        assert!(matches!(wait.await, Err(BindingError::ShutdownTimeout { .. })));
         assert!(gate.finished.load(Ordering::Acquire));
         assert!(matches!(
             client.shutdown().await,
@@ -369,10 +360,7 @@ async fn old_lock_wait_timeout_does_not_become_a_sticky_main_failure() {
     let mut bounded = Box::pin(client.shutdown());
     assert_pending(bounded.as_mut()).await;
     tokio::time::advance(SHUTDOWN_TIMEOUT).await;
-    assert!(matches!(
-        bounded.await,
-        Err(BindingError::ShutdownTimeout { .. })
-    ));
+    assert!(matches!(bounded.await, Err(BindingError::ShutdownTimeout { .. })));
     assert!(!client.service.shutdown_failed.load(Ordering::Relaxed));
     let clone = client.clone();
     let mut owned = Box::pin(clone.shutdown_and_wait());
@@ -403,12 +391,7 @@ fn child_registration_precedes_its_first_poll_and_survives_abort_drop() {
         let (resource, entered, gate) = blocking_drop();
         let child = {
             let _runtime = unpolled_runtime.enter();
-            crate::task::spawn(
-                NeverPolled {
-                    _resource: resource,
-                },
-                client.service.tasks.as_ref(),
-            )
+            crate::task::spawn(NeverPolled { _resource: resource }, client.service.tasks.as_ref())
         };
         let _release = ReleaseOnDrop(gate.clone());
         assert!(!client.service.tasks.as_ref().unwrap().is_empty());
@@ -457,11 +440,7 @@ fn completed_unclaimed_output_is_dropped_before_its_tracking_token() {
         entered.await.unwrap();
         let mut wait = Box::pin(client.shutdown_and_wait());
         assert_pending(wait.as_mut()).await;
-        assert_eq!(
-            tasks.len(),
-            1,
-            "value destruction must still retain the token"
-        );
+        assert_eq!(tasks.len(), 1, "value destruction must still retain the token");
         gate.release();
         dropper.await.unwrap();
         wait.await.unwrap();
@@ -514,12 +493,7 @@ struct MemoryDatagram {
 struct MemoryTransport(Arc<MemoryFactory>);
 
 impl Factory for MemoryTransport {
-    fn datagram(
-        &self,
-        binding: &GatewayBinding,
-        protocol: IoProtocol,
-        _: Purpose,
-    ) -> io::Result<Box<dyn Datagram>> {
+    fn datagram(&self, binding: &GatewayBinding, protocol: IoProtocol, _: Purpose) -> io::Result<Box<dyn Datagram>> {
         assert_eq!(binding, &self.0.binding);
         assert_eq!(protocol, IoProtocol::NatPmp);
         self.0.opened.fetch_add(1, Ordering::AcqRel);
@@ -546,10 +520,7 @@ impl Datagram for MemoryDatagram {
     }
     fn send<'a>(&'a self, bytes: &'a [u8]) -> IoFuture<'a, usize> {
         Box::pin(async move {
-            if self.factory.fail_cleanup.load(Ordering::Acquire)
-                && bytes.len() == 12
-                && bytes[8..12] == [0; 4]
-            {
+            if self.factory.fail_cleanup.load(Ordering::Acquire) && bytes.len() == 12 && bytes[8..12] == [0; 4] {
                 assert_eq!(bytes, &[0, 1, 0, 0, 0xaf, 0xc8, 0, 0, 0, 0, 0, 0]);
                 self.factory.cleanup_attempts.fetch_add(1, Ordering::AcqRel);
                 self.factory.cleanup_attempted.notify_one();
@@ -630,31 +601,18 @@ async fn real_create_renew_and_probe_spawns_register_before_pending_memory_io() 
         } else {
             service.get_mapping(None);
         }
-        assert_eq!(
-            tasks.len(),
-            2,
-            "future and unclaimed-output lifetimes registered"
-        );
+        assert_eq!(tasks.len(), 2, "future and unclaimed-output lifetimes registered");
         let request = sent.recv().await.unwrap();
         assert_eq!(request.len(), 12);
         assert!(service.mapping_task.is_some());
-        assert_eq!(
-            factory.dropped.load(Ordering::Acquire),
-            usize::from(renewal)
-        );
+        assert_eq!(factory.dropped.load(Ordering::Acquire), usize::from(renewal));
         factory.permits.add_permits(2);
         let task = service.mapping_task.take().unwrap();
         service.on_mapping_result(task.await).await;
         assert_eq!(sent.recv().await.unwrap(), [0, 0]);
-        assert!(
-            tasks.is_empty(),
-            "consumed output transfers ownership to Service"
-        );
+        assert!(tasks.is_empty(), "consumed output transfers ownership to Service");
         assert!(service.current_mapping.current().is_some());
-        assert_eq!(
-            factory.dropped.load(Ordering::Acquire),
-            1 + usize::from(renewal)
-        );
+        assert_eq!(factory.dropped.load(Ordering::Acquire), 1 + usize::from(renewal));
     }
     service.full_probe.last_nat_pmp = None;
     let (result, result_rx) = oneshot::channel();
@@ -702,10 +660,7 @@ async fn deactivate_cleanup_send_failure_must_make_bounded_shutdown_fail() {
     let clone = client.clone();
     let result = client.shutdown().await;
     assert_eq!(factory.cleanup_attempts.load(Ordering::Acquire), 1);
-    assert!(
-        sent.try_recv().is_err(),
-        "no deletion was accepted by the transport"
-    );
+    assert!(sent.try_recv().is_err(), "no deletion was accepted by the transport");
     assert_eq!(factory.opened.load(Ordering::Acquire), 2);
     assert_eq!(factory.dropped.load(Ordering::Acquire), 2);
     assert!(client.service.tasks.as_ref().unwrap().is_empty());
@@ -720,17 +675,11 @@ async fn deactivate_cleanup_send_failure_must_make_bounded_shutdown_fail() {
     );
     // The definite release failure is sticky: the join is gone, so both waits only report it.
     assert!(
-        matches!(
-            clone.shutdown_and_wait().await,
-            Err(BindingError::ReleaseFailed { .. })
-        ),
+        matches!(clone.shutdown_and_wait().await, Err(BindingError::ReleaseFailed { .. })),
         "the owned wait reports the same release failure"
     );
     assert!(
-        matches!(
-            client.shutdown().await,
-            Err(BindingError::ReleaseFailed { .. })
-        ),
+        matches!(client.shutdown().await, Err(BindingError::ReleaseFailed { .. })),
         "a later bounded stop cannot hide the release failure"
     );
     assert_eq!(

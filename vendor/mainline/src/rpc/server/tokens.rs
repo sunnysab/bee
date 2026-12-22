@@ -71,11 +71,7 @@ impl Tokens {
 
     // === Private Methods ===
 
-    fn internal_generate_token(
-        &mut self,
-        address: SocketAddrV4,
-        secret: [u8; SECRET_SIZE],
-    ) -> [u8; TOKEN_SIZE] {
+    fn internal_generate_token(&mut self, address: SocketAddrV4, secret: [u8; SECRET_SIZE]) -> [u8; TOKEN_SIZE] {
         let mut digest = CASTAGNOLI.digest();
 
         let octets: Box<[u8]> = address.ip().octets().into();

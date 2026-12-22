@@ -38,10 +38,7 @@ impl RequestSocket {
             Self::Controlled(socket) => socket.send(bytes).await?,
         };
         if sent != bytes.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "partial datagram send",
-            ));
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "partial datagram send"));
         }
         Ok(sent)
     }
@@ -52,10 +49,7 @@ impl RequestSocket {
             Self::Controlled(socket) => socket.recv(bytes).await?,
         };
         if read > bytes.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid datagram length",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid datagram length"));
         }
         Ok(read)
     }
@@ -82,10 +76,7 @@ pub(crate) fn request_udp_scoped(
     match factory {
         Some(factory) => {
             let binding = binding.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "controlled socket requires a binding",
-                )
+                io::Error::new(io::ErrorKind::PermissionDenied, "controlled socket requires a binding")
             })?;
             if binding.local_addr != local_ip {
                 return Err(io::Error::new(
@@ -144,11 +135,7 @@ pub(crate) fn udp(binding: Option<&GatewayBinding>, local_ip: Ipv4Addr) -> io::R
 /// Rejects a request that would leave through anything but the bound egress.
 ///
 /// Runs before any socket is created, so a mismatch cannot even reach the network.
-pub(crate) fn check(
-    binding: Option<&GatewayBinding>,
-    local_ip: Ipv4Addr,
-    gateway: Ipv4Addr,
-) -> io::Result<()> {
+pub(crate) fn check(binding: Option<&GatewayBinding>, local_ip: Ipv4Addr, gateway: Ipv4Addr) -> io::Result<()> {
     let Some(binding) = binding else {
         return Ok(());
     };

@@ -36,10 +36,7 @@ impl Request {
     /// Encode this [`Request`].
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Request::ExternalAddress => vec![
-                Version::NatPmp.into(),
-                Opcode::DetermineExternalAddress.into(),
-            ],
+            Request::ExternalAddress => vec![Version::NatPmp.into(), Opcode::DetermineExternalAddress.into()],
             Request::Mapping {
                 proto,
                 local_port,

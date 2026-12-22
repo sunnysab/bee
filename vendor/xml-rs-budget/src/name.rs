@@ -122,11 +122,7 @@ impl<'a> Name<'a> {
     /// with a namespace URI.
     #[inline]
     #[must_use]
-    pub const fn qualified(
-        local_name: &'a str,
-        namespace: &'a str,
-        prefix: Option<&'a str>,
-    ) -> Self {
+    pub const fn qualified(local_name: &'a str, namespace: &'a str, prefix: Option<&'a str>) -> Self {
         Name {
             local_name,
             namespace: Some(namespace),
@@ -278,14 +274,10 @@ impl FromStr for OwnedName {
         let mut it = s.split(':');
 
         let r = match (it.next(), it.next(), it.next()) {
-            (Some(prefix), Some(local_name), None)
-                if !prefix.is_empty() && !local_name.is_empty() =>
-            {
+            (Some(prefix), Some(local_name), None) if !prefix.is_empty() && !local_name.is_empty() => {
                 Some((local_name.into(), Some(prefix.into())))
             }
-            (Some(local_name), None, None) if !local_name.is_empty() => {
-                Some((local_name.into(), None))
-            }
+            (Some(local_name), None, None) if !local_name.is_empty() => Some((local_name.into(), None)),
             (_, _, _) => None,
         };
         r.map(|(local_name, prefix)| Self {

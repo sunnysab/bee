@@ -172,11 +172,9 @@ impl Mapping {
                     .and_then(|g| g.io())
                     .is_some_and(|io| std::sync::Arc::ptr_eq(io, factory)))
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "renewal lost controlled I/O",
-            )
-            .into());
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "renewal lost controlled I/O").into(),
+            );
         }
         Self::map(
             self.protocol,
@@ -227,9 +225,7 @@ impl Mapping {
         let mut buffer = vec![0; Response::MAX_SIZE];
         let read = tokio::time::timeout(RECV_TIMEOUT, socket.recv(&mut buffer))
             .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string())
-            })??;
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string()))??;
         let response = Response::decode(&buffer[..read])?;
 
         let (external_port, lifetime_seconds) = match response {
@@ -250,9 +246,7 @@ impl Mapping {
             return Err(e!(Error::ZeroLifetime));
         }
 
-        let external_port = external_port
-            .try_into()
-            .map_err(|_| e!(Error::ZeroExternalPort))?;
+        let external_port = external_port.try_into().map_err(|_| e!(Error::ZeroExternalPort))?;
 
         // Keep the confirmed lease available for cleanup throughout the address lookup.
         let mut owned = Self {
@@ -308,8 +302,7 @@ impl Mapping {
             Err(error) => {
                 if pending.is_none() {
                     // Direct calls have no Service publication or handoff slot.
-                    let _ =
-                        tokio::time::timeout(crate::RELEASE_TIMEOUT, owned.release(binding)).await;
+                    let _ = tokio::time::timeout(crate::RELEASE_TIMEOUT, owned.release(binding)).await;
                 }
                 Err(e!(Error::LeaseUncertain {
                     source: Box::new(error)
@@ -441,9 +434,7 @@ async fn probe_available_fallible(
     let mut buffer = vec![0; Response::MAX_SIZE];
     let read = tokio::time::timeout(RECV_TIMEOUT, socket.recv(&mut buffer))
         .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string())
-        })??;
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string()))??;
     let response = Response::decode(&buffer[..read])?;
 
     Ok(response)

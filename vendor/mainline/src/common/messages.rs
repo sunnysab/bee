@@ -78,9 +78,7 @@ pub enum PutRequestSpecific {
 impl PutRequestSpecific {
     pub fn target(&self) -> &Id {
         match self {
-            PutRequestSpecific::AnnouncePeer(AnnouncePeerRequestArguments {
-                info_hash, ..
-            }) => info_hash,
+            PutRequestSpecific::AnnouncePeer(AnnouncePeerRequestArguments { info_hash, .. }) => info_hash,
             PutRequestSpecific::PutMutable(PutMutableRequestArguments { target, .. }) => target,
             PutRequestSpecific::PutImmutable(PutImmutableRequestArguments { target, .. }) => target,
         }
@@ -216,9 +214,7 @@ impl Message {
         internal::DHTMessage {
             transaction_id: self.transaction_id.to_be_bytes(),
             version: self.version,
-            ip: self
-                .requester_ip
-                .map(|sockaddr| sockaddr_to_bytes(&sockaddr)),
+            ip: self.requester_ip.map(|sockaddr| sockaddr_to_bytes(&sockaddr)),
             read_only: if self.read_only { Some(1) } else { Some(0) },
             variant: match self.message_type {
                 MessageType::Request(RequestSpecific {
@@ -230,31 +226,25 @@ impl Message {
                             id: requester_id.into(),
                         },
                     },
-                    RequestTypeSpecific::FindNode(find_node_args) => {
-                        internal::DHTRequestSpecific::FindNode {
-                            arguments: internal::DHTFindNodeRequestArguments {
-                                id: requester_id.into(),
-                                target: find_node_args.target.into(),
-                            },
-                        }
-                    }
-                    RequestTypeSpecific::GetPeers(get_peers_args) => {
-                        internal::DHTRequestSpecific::GetPeers {
-                            arguments: internal::DHTGetPeersRequestArguments {
-                                id: requester_id.into(),
-                                info_hash: get_peers_args.info_hash.into(),
-                            },
-                        }
-                    }
-                    RequestTypeSpecific::GetValue(get_mutable_args) => {
-                        internal::DHTRequestSpecific::GetValue {
-                            arguments: internal::DHTGetValueRequestArguments {
-                                id: requester_id.into(),
-                                target: get_mutable_args.target.into(),
-                                seq: get_mutable_args.seq,
-                            },
-                        }
-                    }
+                    RequestTypeSpecific::FindNode(find_node_args) => internal::DHTRequestSpecific::FindNode {
+                        arguments: internal::DHTFindNodeRequestArguments {
+                            id: requester_id.into(),
+                            target: find_node_args.target.into(),
+                        },
+                    },
+                    RequestTypeSpecific::GetPeers(get_peers_args) => internal::DHTRequestSpecific::GetPeers {
+                        arguments: internal::DHTGetPeersRequestArguments {
+                            id: requester_id.into(),
+                            info_hash: get_peers_args.info_hash.into(),
+                        },
+                    },
+                    RequestTypeSpecific::GetValue(get_mutable_args) => internal::DHTRequestSpecific::GetValue {
+                        arguments: internal::DHTGetValueRequestArguments {
+                            id: requester_id.into(),
+                            target: get_mutable_args.target.into(),
+                            seq: get_mutable_args.seq,
+                        },
+                    },
                     RequestTypeSpecific::Put(PutRequest {
                         token,
                         put_request_type,
@@ -316,85 +306,59 @@ impl Message {
                             id: ping_args.responder_id.into(),
                         },
                     },
-                    ResponseSpecific::FindNode(find_node_args) => {
-                        internal::DHTResponseSpecific::FindNode {
-                            arguments: internal::DHTFindNodeResponseArguments {
-                                id: find_node_args.responder_id.into(),
-                                nodes: nodes4_to_bytes(&find_node_args.nodes),
-                            },
-                        }
-                    }
-                    ResponseSpecific::GetPeers(get_peers_args) => {
-                        internal::DHTResponseSpecific::GetPeers {
-                            arguments: internal::DHTGetPeersResponseArguments {
-                                id: get_peers_args.responder_id.into(),
-                                token: get_peers_args.token,
-                                nodes: get_peers_args
-                                    .nodes
-                                    .as_ref()
-                                    .map(|nodes| nodes4_to_bytes(nodes)),
-                                values: peers_to_bytes(&get_peers_args.values),
-                            },
-                        }
-                    }
-                    ResponseSpecific::NoValues(no_values_arguments) => {
-                        internal::DHTResponseSpecific::NoValues {
-                            arguments: internal::DHTNoValuesResponseArguments {
-                                id: no_values_arguments.responder_id.into(),
-                                token: no_values_arguments.token,
-                                nodes: no_values_arguments
-                                    .nodes
-                                    .as_ref()
-                                    .map(|nodes| nodes4_to_bytes(nodes)),
-                            },
-                        }
-                    }
-                    ResponseSpecific::GetImmutable(get_immutable_args) => {
-                        internal::DHTResponseSpecific::GetImmutable {
-                            arguments: internal::DHTGetImmutableResponseArguments {
-                                id: get_immutable_args.responder_id.into(),
-                                token: get_immutable_args.token,
-                                nodes: get_immutable_args
-                                    .nodes
-                                    .as_ref()
-                                    .map(|nodes| nodes4_to_bytes(nodes)),
-                                v: get_immutable_args.v,
-                            },
-                        }
-                    }
-                    ResponseSpecific::GetMutable(get_mutable_args) => {
-                        internal::DHTResponseSpecific::GetMutable {
-                            arguments: internal::DHTGetMutableResponseArguments {
-                                id: get_mutable_args.responder_id.into(),
-                                token: get_mutable_args.token,
-                                nodes: get_mutable_args
-                                    .nodes
-                                    .as_ref()
-                                    .map(|nodes| nodes4_to_bytes(nodes)),
-                                v: get_mutable_args.v,
-                                k: get_mutable_args.k,
-                                seq: get_mutable_args.seq,
-                                sig: get_mutable_args.sig,
-                            },
-                        }
-                    }
-                    ResponseSpecific::NoMoreRecentValue(args) => {
-                        internal::DHTResponseSpecific::NoMoreRecentValue {
-                            arguments: internal::DHTNoMoreRecentValueResponseArguments {
-                                id: args.responder_id.into(),
-                                token: args.token,
-                                nodes: args.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
-                                seq: args.seq,
-                            },
-                        }
-                    }
+                    ResponseSpecific::FindNode(find_node_args) => internal::DHTResponseSpecific::FindNode {
+                        arguments: internal::DHTFindNodeResponseArguments {
+                            id: find_node_args.responder_id.into(),
+                            nodes: nodes4_to_bytes(&find_node_args.nodes),
+                        },
+                    },
+                    ResponseSpecific::GetPeers(get_peers_args) => internal::DHTResponseSpecific::GetPeers {
+                        arguments: internal::DHTGetPeersResponseArguments {
+                            id: get_peers_args.responder_id.into(),
+                            token: get_peers_args.token,
+                            nodes: get_peers_args.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
+                            values: peers_to_bytes(&get_peers_args.values),
+                        },
+                    },
+                    ResponseSpecific::NoValues(no_values_arguments) => internal::DHTResponseSpecific::NoValues {
+                        arguments: internal::DHTNoValuesResponseArguments {
+                            id: no_values_arguments.responder_id.into(),
+                            token: no_values_arguments.token,
+                            nodes: no_values_arguments.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
+                        },
+                    },
+                    ResponseSpecific::GetImmutable(get_immutable_args) => internal::DHTResponseSpecific::GetImmutable {
+                        arguments: internal::DHTGetImmutableResponseArguments {
+                            id: get_immutable_args.responder_id.into(),
+                            token: get_immutable_args.token,
+                            nodes: get_immutable_args.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
+                            v: get_immutable_args.v,
+                        },
+                    },
+                    ResponseSpecific::GetMutable(get_mutable_args) => internal::DHTResponseSpecific::GetMutable {
+                        arguments: internal::DHTGetMutableResponseArguments {
+                            id: get_mutable_args.responder_id.into(),
+                            token: get_mutable_args.token,
+                            nodes: get_mutable_args.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
+                            v: get_mutable_args.v,
+                            k: get_mutable_args.k,
+                            seq: get_mutable_args.seq,
+                            sig: get_mutable_args.sig,
+                        },
+                    },
+                    ResponseSpecific::NoMoreRecentValue(args) => internal::DHTResponseSpecific::NoMoreRecentValue {
+                        arguments: internal::DHTNoMoreRecentValueResponseArguments {
+                            id: args.responder_id.into(),
+                            token: args.token,
+                            nodes: args.nodes.as_ref().map(|nodes| nodes4_to_bytes(nodes)),
+                            seq: args.seq,
+                        },
+                    },
                 }),
 
-                MessageType::Error(err) => {
-                    internal::DHTMessageVariant::Error(internal::DHTErrorSpecific {
-                        error_info: (err.code, err.description),
-                    })
-                }
+                MessageType::Error(err) => internal::DHTMessageVariant::Error(internal::DHTErrorSpecific {
+                    error_info: (err.code, err.description),
+                }),
             },
         }
     }
@@ -413,175 +377,153 @@ impl Message {
                 false
             },
             message_type: match msg.variant {
-                internal::DHTMessageVariant::Request(req_variant) => {
-                    MessageType::Request(match req_variant {
-                        internal::DHTRequestSpecific::Ping { arguments } => RequestSpecific {
-                            requester_id: Id::from_bytes(arguments.id)?,
-                            request_type: RequestTypeSpecific::Ping,
-                        },
-                        internal::DHTRequestSpecific::FindNode { arguments } => RequestSpecific {
-                            requester_id: Id::from_bytes(arguments.id)?,
-                            request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments {
-                                target: Id::from_bytes(arguments.target)?,
-                            }),
-                        },
-                        internal::DHTRequestSpecific::GetPeers { arguments } => RequestSpecific {
-                            requester_id: Id::from_bytes(arguments.id)?,
-                            request_type: RequestTypeSpecific::GetPeers(GetPeersRequestArguments {
-                                info_hash: Id::from_bytes(arguments.info_hash)?,
-                            }),
-                        },
-                        internal::DHTRequestSpecific::GetValue { arguments } => RequestSpecific {
-                            requester_id: Id::from_bytes(arguments.id)?,
+                internal::DHTMessageVariant::Request(req_variant) => MessageType::Request(match req_variant {
+                    internal::DHTRequestSpecific::Ping { arguments } => RequestSpecific {
+                        requester_id: Id::from_bytes(arguments.id)?,
+                        request_type: RequestTypeSpecific::Ping,
+                    },
+                    internal::DHTRequestSpecific::FindNode { arguments } => RequestSpecific {
+                        requester_id: Id::from_bytes(arguments.id)?,
+                        request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments {
+                            target: Id::from_bytes(arguments.target)?,
+                        }),
+                    },
+                    internal::DHTRequestSpecific::GetPeers { arguments } => RequestSpecific {
+                        requester_id: Id::from_bytes(arguments.id)?,
+                        request_type: RequestTypeSpecific::GetPeers(GetPeersRequestArguments {
+                            info_hash: Id::from_bytes(arguments.info_hash)?,
+                        }),
+                    },
+                    internal::DHTRequestSpecific::GetValue { arguments } => RequestSpecific {
+                        requester_id: Id::from_bytes(arguments.id)?,
 
-                            request_type: RequestTypeSpecific::GetValue(GetValueRequestArguments {
-                                target: Id::from_bytes(arguments.target)?,
-                                seq: arguments.seq,
-                                salt: None,
+                        request_type: RequestTypeSpecific::GetValue(GetValueRequestArguments {
+                            target: Id::from_bytes(arguments.target)?,
+                            seq: arguments.seq,
+                            salt: None,
+                        }),
+                    },
+                    internal::DHTRequestSpecific::AnnouncePeer { arguments } => RequestSpecific {
+                        requester_id: Id::from_bytes(arguments.id)?,
+                        request_type: RequestTypeSpecific::Put(PutRequest {
+                            token: arguments.token,
+                            put_request_type: PutRequestSpecific::AnnouncePeer(AnnouncePeerRequestArguments {
+                                implied_port: arguments.implied_port.map(|implied_port| implied_port != 0),
+                                info_hash: arguments.info_hash.into(),
+                                port: arguments.port,
                             }),
-                        },
-                        internal::DHTRequestSpecific::AnnouncePeer { arguments } => {
+                        }),
+                    },
+                    internal::DHTRequestSpecific::PutValue { arguments } => {
+                        if let Some(k) = arguments.k {
                             RequestSpecific {
                                 requester_id: Id::from_bytes(arguments.id)?,
+
                                 request_type: RequestTypeSpecific::Put(PutRequest {
                                     token: arguments.token,
-                                    put_request_type: PutRequestSpecific::AnnouncePeer(
-                                        AnnouncePeerRequestArguments {
-                                            implied_port: arguments
-                                                .implied_port
-                                                .map(|implied_port| implied_port != 0),
-                                            info_hash: arguments.info_hash.into(),
-                                            port: arguments.port,
-                                        },
-                                    ),
+                                    put_request_type: PutRequestSpecific::PutMutable(PutMutableRequestArguments {
+                                        target: Id::from_bytes(arguments.target)?,
+                                        v: arguments.v,
+                                        k,
+                                        seq: arguments.seq.ok_or(DecodeMessageError::MissingMutableSequence)?,
+                                        sig: arguments.sig.ok_or(DecodeMessageError::MissingMutableSignature)?,
+                                        salt: arguments.salt,
+                                        cas: arguments.cas,
+                                    }),
+                                }),
+                            }
+                        } else if arguments.seq.is_some()
+                            || arguments.sig.is_some()
+                            || arguments.salt.is_some()
+                            || arguments.cas.is_some()
+                        {
+                            return Err(DecodeMessageError::UnexpectedMutableFieldsInImmutablePut);
+                        } else {
+                            RequestSpecific {
+                                requester_id: Id::from_bytes(arguments.id)?,
+
+                                request_type: RequestTypeSpecific::Put(PutRequest {
+                                    token: arguments.token,
+                                    put_request_type: PutRequestSpecific::PutImmutable(PutImmutableRequestArguments {
+                                        target: Id::from_bytes(arguments.target)?,
+                                        v: arguments.v,
+                                    }),
                                 }),
                             }
                         }
-                        internal::DHTRequestSpecific::PutValue { arguments } => {
-                            if let Some(k) = arguments.k {
-                                RequestSpecific {
-                                    requester_id: Id::from_bytes(arguments.id)?,
+                    }
+                }),
 
-                                    request_type: RequestTypeSpecific::Put(PutRequest {
-                                        token: arguments.token,
-                                        put_request_type: PutRequestSpecific::PutMutable(
-                                            PutMutableRequestArguments {
-                                                target: Id::from_bytes(arguments.target)?,
-                                                v: arguments.v,
-                                                k,
-                                                seq: arguments.seq.ok_or(
-                                                    DecodeMessageError::MissingMutableSequence,
-                                                )?,
-                                                sig: arguments.sig.ok_or(
-                                                    DecodeMessageError::MissingMutableSignature,
-                                                )?,
-                                                salt: arguments.salt,
-                                                cas: arguments.cas,
-                                            },
-                                        ),
-                                    }),
-                                }
-                            } else if arguments.seq.is_some()
-                                || arguments.sig.is_some()
-                                || arguments.salt.is_some()
-                                || arguments.cas.is_some()
-                            {
-                                return Err(
-                                    DecodeMessageError::UnexpectedMutableFieldsInImmutablePut,
-                                );
-                            } else {
-                                RequestSpecific {
-                                    requester_id: Id::from_bytes(arguments.id)?,
-
-                                    request_type: RequestTypeSpecific::Put(PutRequest {
-                                        token: arguments.token,
-                                        put_request_type: PutRequestSpecific::PutImmutable(
-                                            PutImmutableRequestArguments {
-                                                target: Id::from_bytes(arguments.target)?,
-                                                v: arguments.v,
-                                            },
-                                        ),
-                                    }),
-                                }
-                            }
-                        }
-                    })
-                }
-
-                internal::DHTMessageVariant::Response(res_variant) => {
-                    MessageType::Response(match res_variant {
-                        internal::DHTResponseSpecific::Ping { arguments } => {
-                            ResponseSpecific::Ping(PingResponseArguments {
-                                responder_id: Id::from_bytes(arguments.id)?,
-                            })
-                        }
-                        internal::DHTResponseSpecific::FindNode { arguments } => {
-                            ResponseSpecific::FindNode(FindNodeResponseArguments {
-                                responder_id: Id::from_bytes(arguments.id)?,
-                                nodes: bytes_to_nodes4(&arguments.nodes)?,
-                            })
-                        }
-                        internal::DHTResponseSpecific::GetPeers { arguments } => {
-                            ResponseSpecific::GetPeers(GetPeersResponseArguments {
-                                responder_id: Id::from_bytes(arguments.id)?,
-                                token: arguments.token,
-                                nodes: match arguments.nodes {
-                                    Some(nodes) => Some(bytes_to_nodes4(nodes)?),
-                                    None => None,
-                                },
-                                values: bytes_to_peers(arguments.values)?,
-                            })
-                        }
-                        internal::DHTResponseSpecific::NoValues { arguments } => {
-                            ResponseSpecific::NoValues(NoValuesResponseArguments {
-                                responder_id: Id::from_bytes(arguments.id)?,
-                                token: arguments.token,
-                                nodes: match arguments.nodes {
-                                    Some(nodes) => Some(bytes_to_nodes4(nodes)?),
-                                    None => None,
-                                },
-                            })
-                        }
-                        internal::DHTResponseSpecific::GetImmutable { arguments } => {
-                            ResponseSpecific::GetImmutable(GetImmutableResponseArguments {
-                                responder_id: Id::from_bytes(arguments.id)?,
-                                token: arguments.token,
-                                nodes: match arguments.nodes {
-                                    Some(nodes) => Some(bytes_to_nodes4(nodes)?),
-                                    None => None,
-                                },
-                                v: arguments.v,
-                            })
-                        }
-                        internal::DHTResponseSpecific::GetMutable { arguments } => {
-                            ResponseSpecific::GetMutable(GetMutableResponseArguments {
-                                responder_id: Id::from_bytes(arguments.id)?,
-                                token: arguments.token,
-                                nodes: match arguments.nodes {
-                                    Some(nodes) => Some(bytes_to_nodes4(nodes)?),
-                                    None => None,
-                                },
-                                v: arguments.v,
-                                k: arguments.k,
-                                seq: arguments.seq,
-                                sig: arguments.sig,
-                            })
-                        }
-                        internal::DHTResponseSpecific::NoMoreRecentValue { arguments } => {
-                            ResponseSpecific::NoMoreRecentValue(
-                                NoMoreRecentValueResponseArguments {
-                                    responder_id: Id::from_bytes(arguments.id)?,
-                                    token: arguments.token,
-                                    nodes: match arguments.nodes {
-                                        Some(nodes) => Some(bytes_to_nodes4(nodes)?),
-                                        None => None,
-                                    },
-                                    seq: arguments.seq,
-                                },
-                            )
-                        }
-                    })
-                }
+                internal::DHTMessageVariant::Response(res_variant) => MessageType::Response(match res_variant {
+                    internal::DHTResponseSpecific::Ping { arguments } => {
+                        ResponseSpecific::Ping(PingResponseArguments {
+                            responder_id: Id::from_bytes(arguments.id)?,
+                        })
+                    }
+                    internal::DHTResponseSpecific::FindNode { arguments } => {
+                        ResponseSpecific::FindNode(FindNodeResponseArguments {
+                            responder_id: Id::from_bytes(arguments.id)?,
+                            nodes: bytes_to_nodes4(&arguments.nodes)?,
+                        })
+                    }
+                    internal::DHTResponseSpecific::GetPeers { arguments } => {
+                        ResponseSpecific::GetPeers(GetPeersResponseArguments {
+                            responder_id: Id::from_bytes(arguments.id)?,
+                            token: arguments.token,
+                            nodes: match arguments.nodes {
+                                Some(nodes) => Some(bytes_to_nodes4(nodes)?),
+                                None => None,
+                            },
+                            values: bytes_to_peers(arguments.values)?,
+                        })
+                    }
+                    internal::DHTResponseSpecific::NoValues { arguments } => {
+                        ResponseSpecific::NoValues(NoValuesResponseArguments {
+                            responder_id: Id::from_bytes(arguments.id)?,
+                            token: arguments.token,
+                            nodes: match arguments.nodes {
+                                Some(nodes) => Some(bytes_to_nodes4(nodes)?),
+                                None => None,
+                            },
+                        })
+                    }
+                    internal::DHTResponseSpecific::GetImmutable { arguments } => {
+                        ResponseSpecific::GetImmutable(GetImmutableResponseArguments {
+                            responder_id: Id::from_bytes(arguments.id)?,
+                            token: arguments.token,
+                            nodes: match arguments.nodes {
+                                Some(nodes) => Some(bytes_to_nodes4(nodes)?),
+                                None => None,
+                            },
+                            v: arguments.v,
+                        })
+                    }
+                    internal::DHTResponseSpecific::GetMutable { arguments } => {
+                        ResponseSpecific::GetMutable(GetMutableResponseArguments {
+                            responder_id: Id::from_bytes(arguments.id)?,
+                            token: arguments.token,
+                            nodes: match arguments.nodes {
+                                Some(nodes) => Some(bytes_to_nodes4(nodes)?),
+                                None => None,
+                            },
+                            v: arguments.v,
+                            k: arguments.k,
+                            seq: arguments.seq,
+                            sig: arguments.sig,
+                        })
+                    }
+                    internal::DHTResponseSpecific::NoMoreRecentValue { arguments } => {
+                        ResponseSpecific::NoMoreRecentValue(NoMoreRecentValueResponseArguments {
+                            responder_id: Id::from_bytes(arguments.id)?,
+                            token: arguments.token,
+                            nodes: match arguments.nodes {
+                                Some(nodes) => Some(bytes_to_nodes4(nodes)?),
+                                None => None,
+                            },
+                            seq: arguments.seq,
+                        })
+                    }
+                }),
 
                 internal::DHTMessageVariant::Error(err) => MessageType::Error(ErrorSpecific {
                     code: err.error_info.0,
@@ -653,21 +595,11 @@ impl Message {
             MessageType::Response(response_variant) => match response_variant {
                 ResponseSpecific::Ping(_) => None,
                 ResponseSpecific::FindNode(_) => None,
-                ResponseSpecific::GetPeers(arguments) => {
-                    Some((arguments.responder_id, &arguments.token))
-                }
-                ResponseSpecific::GetImmutable(arguments) => {
-                    Some((arguments.responder_id, &arguments.token))
-                }
-                ResponseSpecific::GetMutable(arguments) => {
-                    Some((arguments.responder_id, &arguments.token))
-                }
-                ResponseSpecific::NoValues(arguments) => {
-                    Some((arguments.responder_id, &arguments.token))
-                }
-                ResponseSpecific::NoMoreRecentValue(arguments) => {
-                    Some((arguments.responder_id, &arguments.token))
-                }
+                ResponseSpecific::GetPeers(arguments) => Some((arguments.responder_id, &arguments.token)),
+                ResponseSpecific::GetImmutable(arguments) => Some((arguments.responder_id, &arguments.token)),
+                ResponseSpecific::GetMutable(arguments) => Some((arguments.responder_id, &arguments.token)),
+                ResponseSpecific::NoValues(arguments) => Some((arguments.responder_id, &arguments.token)),
+                ResponseSpecific::NoMoreRecentValue(arguments) => Some((arguments.responder_id, &arguments.token)),
             },
             _ => None,
         }
@@ -743,9 +675,7 @@ fn peers_to_bytes(peers: &[SocketAddrV4]) -> Vec<serde_bytes::ByteBuf> {
         .collect()
 }
 
-fn bytes_to_peers<T: AsRef<[serde_bytes::ByteBuf]>>(
-    bytes: T,
-) -> Result<Vec<SocketAddrV4>, DecodeMessageError> {
+fn bytes_to_peers<T: AsRef<[serde_bytes::ByteBuf]>>(bytes: T) -> Result<Vec<SocketAddrV4>, DecodeMessageError> {
     let bytes = bytes.as_ref();
     bytes.iter().map(bytes_to_sockaddr).collect()
 }
@@ -839,9 +769,7 @@ mod tests {
             read_only: false,
             message_type: MessageType::Request(RequestSpecific {
                 requester_id: Id::random(),
-                request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments {
-                    target: Id::random(),
-                }),
+                request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments { target: Id::random() }),
             }),
         };
 
@@ -861,9 +789,7 @@ mod tests {
             read_only: true,
             message_type: MessageType::Request(RequestSpecific {
                 requester_id: Id::random(),
-                request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments {
-                    target: Id::random(),
-                }),
+                request_type: RequestTypeSpecific::FindNode(FindNodeRequestArguments { target: Id::random() }),
             }),
         };
 
@@ -881,12 +807,10 @@ mod tests {
             version: Some([1, 2, 3, 4]),
             requester_ip: Some("50.51.52.53:5455".parse().unwrap()),
             read_only: false,
-            message_type: MessageType::Response(ResponseSpecific::FindNode(
-                FindNodeResponseArguments {
-                    responder_id: Id::random(),
-                    nodes: [Node::new(Id::random(), "49.50.52.52:5354".parse().unwrap())].into(),
-                },
-            )),
+            message_type: MessageType::Response(ResponseSpecific::FindNode(FindNodeResponseArguments {
+                responder_id: Id::random(),
+                nodes: [Node::new(Id::random(), "49.50.52.52:5354".parse().unwrap())].into(),
+            })),
         };
 
         let serde_msg = original_msg.clone().into_serde_message();
@@ -895,14 +819,12 @@ mod tests {
         let parsed_msg = Message::from_serde_message(parsed_serde_msg).unwrap();
         assert_eq!(parsed_msg.get_author_id(), original_msg.get_author_id());
         assert_eq!(
-            parsed_msg.get_closer_nodes().map(|nodes| nodes
-                .iter()
-                .map(|n| (n.id(), n.address()))
-                .collect::<Vec<_>>()),
-            original_msg.get_closer_nodes().map(|nodes| nodes
-                .iter()
-                .map(|n| (n.id(), n.address()))
-                .collect::<Vec<_>>())
+            parsed_msg
+                .get_closer_nodes()
+                .map(|nodes| nodes.iter().map(|n| (n.id(), n.address())).collect::<Vec<_>>()),
+            original_msg
+                .get_closer_nodes()
+                .map(|nodes| nodes.iter().map(|n| (n.id(), n.address())).collect::<Vec<_>>())
         );
     }
 
@@ -935,15 +857,11 @@ mod tests {
             version: Some([1, 2, 3, 4]),
             requester_ip: Some("50.51.52.53:5455".parse().unwrap()),
             read_only: true,
-            message_type: MessageType::Response(ResponseSpecific::NoValues(
-                NoValuesResponseArguments {
-                    responder_id: Id::random(),
-                    token: [99, 100, 101, 102].into(),
-                    nodes: Some(
-                        [Node::new(Id::random(), "49.50.52.52:5354".parse().unwrap())].into(),
-                    ),
-                },
-            )),
+            message_type: MessageType::Response(ResponseSpecific::NoValues(NoValuesResponseArguments {
+                responder_id: Id::random(),
+                token: [99, 100, 101, 102].into(),
+                nodes: Some([Node::new(Id::random(), "49.50.52.52:5354".parse().unwrap())].into()),
+            })),
         };
 
         let serde_msg = original_msg.clone().into_serde_message();
@@ -956,14 +874,12 @@ mod tests {
         assert_eq!(parsed_msg.requester_ip, original_msg.requester_ip);
         assert_eq!(parsed_msg.get_author_id(), original_msg.get_author_id());
         assert_eq!(
-            parsed_msg.get_closer_nodes().map(|nodes| nodes
-                .iter()
-                .map(|n| (n.id(), n.address()))
-                .collect::<Vec<_>>()),
-            original_msg.get_closer_nodes().map(|nodes| nodes
-                .iter()
-                .map(|n| (n.id(), n.address()))
-                .collect::<Vec<_>>())
+            parsed_msg
+                .get_closer_nodes()
+                .map(|nodes| nodes.iter().map(|n| (n.id(), n.address())).collect::<Vec<_>>()),
+            original_msg
+                .get_closer_nodes()
+                .map(|nodes| nodes.iter().map(|n| (n.id(), n.address())).collect::<Vec<_>>())
         );
     }
 
@@ -974,14 +890,12 @@ mod tests {
             version: Some([1, 2, 3, 4]),
             requester_ip: Some("50.51.52.53:5455".parse().unwrap()),
             read_only: false,
-            message_type: MessageType::Response(ResponseSpecific::GetPeers(
-                GetPeersResponseArguments {
-                    responder_id: Id::random(),
-                    token: vec![99, 100, 101, 102].into(),
-                    nodes: None,
-                    values: ["123.123.123.123:123".parse().unwrap()].into(),
-                },
-            )),
+            message_type: MessageType::Response(ResponseSpecific::GetPeers(GetPeersResponseArguments {
+                responder_id: Id::random(),
+                token: vec![99, 100, 101, 102].into(),
+                nodes: None,
+                values: ["123.123.123.123:123".parse().unwrap()].into(),
+            })),
         };
 
         let serde_msg = original_msg.clone().into_serde_message();
@@ -998,15 +912,13 @@ mod tests {
             read_only: None,
             transaction_id: [1, 2, 3, 4],
             version: None,
-            variant: internal::DHTMessageVariant::Response(
-                internal::DHTResponseSpecific::NoValues {
-                    arguments: internal::DHTNoValuesResponseArguments {
-                        id: Id::random().into(),
-                        token: vec![0, 1].into(),
-                        nodes: None,
-                    },
+            variant: internal::DHTMessageVariant::Response(internal::DHTResponseSpecific::NoValues {
+                arguments: internal::DHTNoValuesResponseArguments {
+                    id: Id::random().into(),
+                    token: vec![0, 1].into(),
+                    nodes: None,
                 },
-            ),
+            }),
         };
         let parsed_msg = Message::from_serde_message(serde_message).unwrap();
         assert!(matches!(
@@ -1046,14 +958,12 @@ mod tests {
             version: Some([1, 2, 3, 4]),
             requester_ip: Some("50.51.52.53:5455".parse().unwrap()),
             read_only: false,
-            message_type: MessageType::Response(ResponseSpecific::GetImmutable(
-                GetImmutableResponseArguments {
-                    responder_id: Id::random(),
-                    token: [99, 100, 101, 102].into(),
-                    nodes: None,
-                    v: [99, 100, 101, 102].into(),
-                },
-            )),
+            message_type: MessageType::Response(ResponseSpecific::GetImmutable(GetImmutableResponseArguments {
+                responder_id: Id::random(),
+                token: [99, 100, 101, 102].into(),
+                nodes: None,
+                v: [99, 100, 101, 102].into(),
+            })),
         };
 
         let serde_msg = original_msg.clone().into_serde_message();
@@ -1074,12 +984,10 @@ mod tests {
                 requester_id: Id::random(),
                 request_type: RequestTypeSpecific::Put(PutRequest {
                     token: [99, 100, 101, 102].into(),
-                    put_request_type: PutRequestSpecific::PutImmutable(
-                        PutImmutableRequestArguments {
-                            target: Id::random(),
-                            v: [99, 100, 101, 102].into(),
-                        },
-                    ),
+                    put_request_type: PutRequestSpecific::PutImmutable(PutImmutableRequestArguments {
+                        target: Id::random(),
+                        v: [99, 100, 101, 102].into(),
+                    }),
                 }),
             }),
         };
@@ -1201,9 +1109,8 @@ mod tests {
         };
 
         let mut message = immutable_put();
-        let internal::DHTMessageVariant::Request(internal::DHTRequestSpecific::PutValue {
-            arguments,
-        }) = &mut message.variant
+        let internal::DHTMessageVariant::Request(internal::DHTRequestSpecific::PutValue { arguments }) =
+            &mut message.variant
         else {
             unreachable!("constructed a put value request");
         };
@@ -1214,9 +1121,8 @@ mod tests {
         ));
 
         let mut message = immutable_put();
-        let internal::DHTMessageVariant::Request(internal::DHTRequestSpecific::PutValue {
-            arguments,
-        }) = &mut message.variant
+        let internal::DHTMessageVariant::Request(internal::DHTRequestSpecific::PutValue { arguments }) =
+            &mut message.variant
         else {
             unreachable!("constructed a put value request");
         };
@@ -1227,9 +1133,8 @@ mod tests {
         ));
 
         let mut message = immutable_put();
-        let internal::DHTMessageVariant::Request(internal::DHTRequestSpecific::PutValue {
-            arguments,
-        }) = &mut message.variant
+        let internal::DHTMessageVariant::Request(internal::DHTRequestSpecific::PutValue { arguments }) =
+            &mut message.variant
         else {
             unreachable!("constructed a put value request");
         };
@@ -1240,9 +1145,8 @@ mod tests {
         ));
 
         let mut message = immutable_put();
-        let internal::DHTMessageVariant::Request(internal::DHTRequestSpecific::PutValue {
-            arguments,
-        }) = &mut message.variant
+        let internal::DHTMessageVariant::Request(internal::DHTRequestSpecific::PutValue { arguments }) =
+            &mut message.variant
         else {
             unreachable!("constructed a put value request");
         };

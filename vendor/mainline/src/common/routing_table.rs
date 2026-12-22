@@ -45,11 +45,7 @@ impl RoutingTable {
             return false;
         }
 
-        if self
-            .buckets()
-            .values()
-            .any(|bucket| node.already_exists(&bucket.nodes))
-        {
+        if self.buckets().values().any(|bucket| node.already_exists(&bucket.nodes)) {
             return false;
         };
 
@@ -82,21 +78,14 @@ impl RoutingTable {
     }
 
     /// Secure version of [Self::closest] that tries to circumvent sybil attacks.
-    pub fn closest_secure(
-        &self,
-        target: Id,
-        dht_size_estimate: usize,
-        subnets: usize,
-    ) -> Vec<Node> {
+    pub fn closest_secure(&self, target: Id, dht_size_estimate: usize, subnets: usize) -> Vec<Node> {
         let mut closest = ClosestNodes::new(target);
 
         for node in self.nodes() {
             closest.add(node);
         }
 
-        closest
-            .take_until_secure(dht_size_estimate, subnets)
-            .to_vec()
+        closest.take_until_secure(dht_size_estimate, subnets).to_vec()
     }
 
     /// Returns `true` if this routing table is empty.
@@ -106,9 +95,7 @@ impl RoutingTable {
 
     /// Return the number of nodes in this routing table.
     pub fn size(&self) -> usize {
-        self.buckets
-            .values()
-            .fold(0, |acc, bucket| acc + bucket.nodes.len())
+        self.buckets.values().fold(0, |acc, bucket| acc + bucket.nodes.len())
     }
 
     /// Returns an iterator over the nodes in this routing table.

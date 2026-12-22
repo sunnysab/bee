@@ -27,8 +27,7 @@ impl PullParser {
                     "amp" => Some('&'),
                     "apos" => Some('\''),
                     "quot" => Some('"'),
-                    _ if name.starts_with('#') => match self.numeric_reference_from_str(&name[1..])
-                    {
+                    _ if name.starts_with('#') => match self.numeric_reference_from_str(&name[1..]) {
                         Ok(c) => Some(c),
                         Err(e) => return Some(self.error(e)),
                     },
@@ -37,15 +36,13 @@ impl PullParser {
                 if let Some(c) = c {
                     self.buf.push(c);
                 } else if let Some(v) = self.config.c.extra_entities.get(&name) {
-                    let Some(remaining) = self.entity_expansion_remaining.checked_sub(v.len())
-                    else {
+                    let Some(remaining) = self.entity_expansion_remaining.checked_sub(v.len()) else {
                         return Some(self.error(SyntaxError::EntityTooBig));
                     };
                     self.entity_expansion_remaining = remaining;
                     self.buf.push_str(v);
                 } else if let Some(v) = self.entities.get(&name) {
-                    let Some(remaining) = self.entity_expansion_remaining.checked_sub(v.len())
-                    else {
+                    let Some(remaining) = self.entity_expansion_remaining.checked_sub(v.len()) else {
                         return Some(self.error(SyntaxError::EntityTooBig));
                     };
                     self.entity_expansion_remaining = remaining;
@@ -63,9 +60,7 @@ impl PullParser {
                     return Some(self.error(SyntaxError::UnexpectedEntity(name.into())));
                 }
                 let prev_st = self.state_after_reference;
-                if prev_st == State::OutsideTag
-                    && !is_whitespace_char(self.buf.chars().last().unwrap_or('\0'))
-                {
+                if prev_st == State::OutsideTag && !is_whitespace_char(self.buf.chars().last().unwrap_or('\0')) {
                     self.inside_whitespace = false;
                 }
                 self.into_state_continue(prev_st)
@@ -75,13 +70,9 @@ impl PullParser {
         }
     }
 
-    pub(crate) fn numeric_reference_from_str(
-        &self,
-        num_str: &str,
-    ) -> std::result::Result<char, SyntaxError> {
+    pub(crate) fn numeric_reference_from_str(&self, num_str: &str) -> std::result::Result<char, SyntaxError> {
         let val = if let Some(hex) = num_str.strip_prefix('x') {
-            u32::from_str_radix(hex, 16)
-                .map_err(move |_| SyntaxError::InvalidNumericEntity(num_str.into()))?
+            u32::from_str_radix(hex, 16).map_err(move |_| SyntaxError::InvalidNumericEntity(num_str.into()))?
         } else {
             num_str
                 .parse::<u32>()
@@ -103,8 +94,7 @@ mod budget_tests {
 
     #[test]
     fn cumulative_replacements_are_charged_before_namespace_events() {
-        let input =
-            r#"<!DOCTYPE r [<!ENTITY x "abcd">]><r xmlns:a="&x;" xmlns:b="&x;" xmlns:c="&x;"/>"#;
+        let input = r#"<!DOCTYPE r [<!ENTITY x "abcd">]><r xmlns:a="&x;" xmlns:b="&x;" xmlns:c="&x;"/>"#;
         let mut starts = 0;
         let mut errors = 0;
         for event in ParserConfig2::default()
@@ -156,17 +146,9 @@ mod budget_tests {
 
     #[test]
     fn decoded_attribute_limits_include_references_and_namespace_declarations() {
-        let expected: std::borrow::Cow<'static, str> =
-            SyntaxError::ExceededConfiguredLimit.to_cow();
+        let expected: std::borrow::Cow<'static, str> = SyntaxError::ExceededConfiguredLimit.to_cow();
         for name in ["a", "xmlns:p", "xmlns"] {
-            for value in [
-                "aaa",
-                "&#65;&#65;&#65;",
-                "&amp;&amp;&amp;",
-                "界",
-                "&x;",
-                "&y;",
-            ] {
+            for value in ["aaa", "&#65;&#65;&#65;", "&amp;&amp;&amp;", "界", "&x;", "&y;"] {
                 let input = format!(r#"<!DOCTYPE r [<!ENTITY x "aaa">]><r {name}="{value}"/>"#);
                 let config = ParserConfig::default()
                     .add_entity("y", "aaa")
@@ -230,10 +212,7 @@ mod budget_tests {
                 .create_reader(input.as_bytes())
                 .into_iter()
                 .collect::<std::result::Result<Vec<_>, _>>();
-            assert!(
-                events.is_ok(),
-                "budget {budget} should accept {input}: {events:?}"
-            );
+            assert!(events.is_ok(), "budget {budget} should accept {input}: {events:?}");
 
             let error = config
                 .max_entity_expansion_length(budget - 1)

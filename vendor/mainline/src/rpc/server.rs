@@ -11,11 +11,10 @@ use tracing::debug;
 
 use crate::common::{
     validate_immutable, AnnouncePeerRequestArguments, ErrorSpecific, FindNodeRequestArguments,
-    FindNodeResponseArguments, GetImmutableResponseArguments, GetMutableResponseArguments,
-    GetPeersRequestArguments, GetPeersResponseArguments, GetValueRequestArguments, Id, MutableItem,
-    NoMoreRecentValueResponseArguments, NoValuesResponseArguments, PingResponseArguments,
-    PutImmutableRequestArguments, PutMutableRequestArguments, PutRequest, PutRequestSpecific,
-    RequestTypeSpecific, ResponseSpecific, RoutingTable,
+    FindNodeResponseArguments, GetImmutableResponseArguments, GetMutableResponseArguments, GetPeersRequestArguments,
+    GetPeersResponseArguments, GetValueRequestArguments, Id, MutableItem, NoMoreRecentValueResponseArguments,
+    NoValuesResponseArguments, PingResponseArguments, PutImmutableRequestArguments, PutMutableRequestArguments,
+    PutRequest, PutRequestSpecific, RequestTypeSpecific, ResponseSpecific, RoutingTable,
 };
 
 use peers::PeersStore;
@@ -120,9 +119,8 @@ impl Server {
         Self {
             tokens,
             peers: PeersStore::new(
-                NonZeroUsize::new(settings.max_info_hashes).unwrap_or(
-                    NonZeroUsize::new(MAX_INFO_HASHES).expect("MAX_PEERS is NonZeroUsize"),
-                ),
+                NonZeroUsize::new(settings.max_info_hashes)
+                    .unwrap_or(NonZeroUsize::new(MAX_INFO_HASHES).expect("MAX_PEERS is NonZeroUsize")),
                 NonZeroUsize::new(settings.max_peers_per_info_hash)
                     .unwrap_or(NonZeroUsize::new(MAX_PEERS).expect("MAX_PEERS is NonZeroUsize")),
             ),
@@ -160,11 +158,9 @@ impl Server {
         let requester_id = request.requester_id;
 
         Some(match request.request_type {
-            RequestTypeSpecific::Ping => {
-                MessageType::Response(ResponseSpecific::Ping(PingResponseArguments {
-                    responder_id: *routing_table.id(),
-                }))
-            }
+            RequestTypeSpecific::Ping => MessageType::Response(ResponseSpecific::Ping(PingResponseArguments {
+                responder_id: *routing_table.id(),
+            })),
             RequestTypeSpecific::FindNode(FindNodeRequestArguments { target, .. }) => {
                 MessageType::Response(ResponseSpecific::FindNode(FindNodeResponseArguments {
                     responder_id: *routing_table.id(),
@@ -190,14 +186,12 @@ impl Server {
                 if seq.is_some() {
                     MessageType::Response(self.handle_get_mutable(routing_table, from, target, seq))
                 } else if let Some(v) = self.immutable_values.get(&target) {
-                    MessageType::Response(ResponseSpecific::GetImmutable(
-                        GetImmutableResponseArguments {
-                            responder_id: *routing_table.id(),
-                            token: self.tokens.generate_token(from).into(),
-                            nodes: Some(routing_table.closest(target)),
-                            v: v.clone(),
-                        },
-                    ))
+                    MessageType::Response(ResponseSpecific::GetImmutable(GetImmutableResponseArguments {
+                        responder_id: *routing_table.id(),
+                        token: self.tokens.generate_token(from).into(),
+                        nodes: Some(routing_table.closest(target)),
+                        v: v.clone(),
+                    }))
                 } else {
                     MessageType::Response(self.handle_get_mutable(routing_table, from, target, seq))
                 }
@@ -232,20 +226,13 @@ impl Server {
                         _ => SocketAddrV4::new(*from.ip(), port),
                     };
 
-                    self.peers
-                        .add_peer(info_hash, (&request.requester_id, peer));
+                    self.peers.add_peer(info_hash, (&request.requester_id, peer));
 
-                    return Some(MessageType::Response(ResponseSpecific::Ping(
-                        PingResponseArguments {
-                            responder_id: *routing_table.id(),
-                        },
-                    )));
+                    return Some(MessageType::Response(ResponseSpecific::Ping(PingResponseArguments {
+                        responder_id: *routing_table.id(),
+                    })));
                 }
-                PutRequestSpecific::PutImmutable(PutImmutableRequestArguments {
-                    v,
-                    target,
-                    ..
-                }) => {
+                PutRequestSpecific::PutImmutable(PutImmutableRequestArguments { v, target, .. }) => {
                     if !self.tokens.validate(from, &token) {
                         debug!(
                             ?target,
@@ -274,18 +261,15 @@ impl Server {
 
                         return Some(MessageType::Error(ErrorSpecific {
                             code: 203,
-                            description: "Target doesn't match the sha1 hash of v field"
-                                .to_string(),
+                            description: "Target doesn't match the sha1 hash of v field".to_string(),
                         }));
                     }
 
                     self.immutable_values.put(target, v);
 
-                    return Some(MessageType::Response(ResponseSpecific::Ping(
-                        PingResponseArguments {
-                            responder_id: *routing_table.id(),
-                        },
-                    )));
+                    return Some(MessageType::Response(ResponseSpecific::Ping(PingResponseArguments {
+                        responder_id: *routing_table.id(),
+                    })));
                 }
                 PutRequestSpecific::PutMutable(PutMutableRequestArguments {
                     target,
@@ -336,19 +320,13 @@ impl Server {
 
                                 return Some(MessageType::Error(ErrorSpecific {
                                     code: 301,
-                                    description: "CAS mismatched, re-read value and try again."
-                                        .to_string(),
+                                    description: "CAS mismatched, re-read value and try again.".to_string(),
                                 }));
                             }
                         };
 
                         if seq < previous.seq() {
-                            debug!(
-                                ?target,
-                                ?requester_id,
-                                ?from,
-                                "Sequence number less than current."
-                            );
+                            debug!(?target, ?requester_id, ?from, "Sequence number less than current.");
 
                             return Some(MessageType::Error(ErrorSpecific {
                                 code: 302,
@@ -392,14 +370,12 @@ impl Server {
                 let no_more_recent_values = seq.map(|request_seq| item.seq() <= request_seq);
 
                 match no_more_recent_values {
-                    Some(true) => {
-                        ResponseSpecific::NoMoreRecentValue(NoMoreRecentValueResponseArguments {
-                            responder_id: *routing_table.id(),
-                            token: self.tokens.generate_token(from).into(),
-                            nodes: Some(routing_table.closest(target)),
-                            seq: item.seq(),
-                        })
-                    }
+                    Some(true) => ResponseSpecific::NoMoreRecentValue(NoMoreRecentValueResponseArguments {
+                        responder_id: *routing_table.id(),
+                        token: self.tokens.generate_token(from).into(),
+                        nodes: Some(routing_table.closest(target)),
+                        seq: item.seq(),
+                    }),
                     _ => ResponseSpecific::GetMutable(GetMutableResponseArguments {
                         responder_id: *routing_table.id(),
                         token: self.tokens.generate_token(from).into(),

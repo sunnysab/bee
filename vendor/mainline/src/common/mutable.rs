@@ -33,13 +33,7 @@ impl MutableItem {
         let signable = encode_signable(seq, value, salt);
         let signature = signer.sign(&signable);
 
-        Self::new_signed_unchecked(
-            signer.verifying_key().to_bytes(),
-            signature.into(),
-            value,
-            seq,
-            salt,
-        )
+        Self::new_signed_unchecked(signer.verifying_key().to_bytes(), signature.into(), value, seq, salt)
     }
 
     /// Return the target of a [MutableItem] by hashing its `public_key` and an optional `salt`
@@ -87,8 +81,7 @@ impl MutableItem {
     ) -> Result<Self, MutableError> {
         let key = VerifyingKey::try_from(key).map_err(|_| MutableError::InvalidMutablePublicKey)?;
 
-        let signature =
-            Signature::from_slice(signature).map_err(|_| MutableError::InvalidMutableSignature)?;
+        let signature = Signature::from_slice(signature).map_err(|_| MutableError::InvalidMutableSignature)?;
 
         key.verify(&encode_signable(seq, &v, salt.as_deref()), &signature)
             .map_err(|_| MutableError::InvalidMutableSignature)?;
@@ -155,16 +148,9 @@ pub fn encode_signable(seq: i64, value: &[u8], salt: Option<&[u8]>) -> Box<[u8]>
     signable.into()
 }
 
-pub(crate) fn most_recent_mutable_item(
-    most_recent: Option<MutableItem>,
-    item: MutableItem,
-) -> Option<MutableItem> {
+pub(crate) fn most_recent_mutable_item(most_recent: Option<MutableItem>, item: MutableItem) -> Option<MutableItem> {
     match most_recent {
-        Some(mr)
-            if mr.seq() > item.seq() || (mr.seq() == item.seq() && mr.value() >= item.value()) =>
-        {
-            Some(mr)
-        }
+        Some(mr) if mr.seq() > item.seq() || (mr.seq() == item.seq() && mr.value() >= item.value()) => Some(mr),
         _ => Some(item),
     }
 }
@@ -224,8 +210,8 @@ mod tests {
     #[test]
     fn most_recent_mutable_item_selects_by_seq_then_value() {
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         let lower_seq = MutableItem::new(signer.clone(), b"lower-seq", 999, None);
@@ -234,10 +220,7 @@ mod tests {
         let same_seq_lower_value = MutableItem::new(signer.clone(), b"current0", 1000, None);
         let same_seq_higher_value = MutableItem::new(signer, b"current2", 1000, None);
 
-        assert_eq!(
-            most_recent_mutable_item(None, current.clone()),
-            Some(current.clone())
-        );
+        assert_eq!(most_recent_mutable_item(None, current.clone()), Some(current.clone()));
 
         assert_eq!(
             most_recent_mutable_item(Some(current.clone()), higher_seq.clone()),

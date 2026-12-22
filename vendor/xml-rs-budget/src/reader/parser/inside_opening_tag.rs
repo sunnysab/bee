@@ -15,10 +15,7 @@ impl PullParser {
                 t,
                 QualifiedNameTarget::OpeningTagNameTarget,
                 |this, token, name| match name.prefix_ref() {
-                    Some(prefix)
-                        if prefix == namespace::NS_XML_PREFIX
-                            || prefix == namespace::NS_XMLNS_PREFIX =>
-                    {
+                    Some(prefix) if prefix == namespace::NS_XML_PREFIX || prefix == namespace::NS_XMLNS_PREFIX => {
                         Some(this.error(SyntaxError::InvalidNamePrefix(prefix.into())))
                     }
                     _ => {
@@ -26,10 +23,9 @@ impl PullParser {
                         match token {
                             Token::TagEnd => this.emit_start_element(false),
                             Token::EmptyTagEnd => this.emit_start_element(true),
-                            Token::Character(c) if is_whitespace_char(c) => this
-                                .into_state_continue(State::InsideOpeningTag(
-                                    OpeningTagSubstate::InsideTag,
-                                )),
+                            Token::Character(c) if is_whitespace_char(c) => {
+                                this.into_state_continue(State::InsideOpeningTag(OpeningTagSubstate::InsideTag))
+                            }
                             _ => {
                                 debug_assert!(false, "unreachable");
                                 None
@@ -48,42 +44,36 @@ impl PullParser {
                         return Some(self.error(SyntaxError::ExceededConfiguredLimit));
                     }
                     self.buf.push(c);
-                    self.into_state_continue(State::InsideOpeningTag(
-                        OpeningTagSubstate::InsideAttributeName,
-                    ))
+                    self.into_state_continue(State::InsideOpeningTag(OpeningTagSubstate::InsideAttributeName))
                 }
                 _ => Some(self.error(SyntaxError::UnexpectedTokenInOpeningTag(t))),
             },
 
-            OpeningTagSubstate::InsideAttributeName => self.read_qualified_name(
-                t,
-                QualifiedNameTarget::AttributeNameTarget,
-                |this, token, name| {
+            OpeningTagSubstate::InsideAttributeName => {
+                self.read_qualified_name(t, QualifiedNameTarget::AttributeNameTarget, |this, token, name| {
                     // check that no attribute with such name is already present
                     // if there is one, XML is not well-formed
                     if this.data.attributes.contains(&name) {
-                        return Some(
-                            this.error(SyntaxError::RedefinedAttribute(name.to_string().into())),
-                        );
+                        return Some(this.error(SyntaxError::RedefinedAttribute(name.to_string().into())));
                     }
 
                     this.data.attr_name = Some(name);
                     match token {
-                        Token::EqualsSign => this.into_state_continue(State::InsideOpeningTag(
-                            OpeningTagSubstate::InsideAttributeValue,
-                        )),
-                        Token::Character(c) if is_whitespace_char(c) => this.into_state_continue(
-                            State::InsideOpeningTag(OpeningTagSubstate::AfterAttributeName),
-                        ),
+                        Token::EqualsSign => {
+                            this.into_state_continue(State::InsideOpeningTag(OpeningTagSubstate::InsideAttributeValue))
+                        }
+                        Token::Character(c) if is_whitespace_char(c) => {
+                            this.into_state_continue(State::InsideOpeningTag(OpeningTagSubstate::AfterAttributeName))
+                        }
                         _ => Some(this.error(SyntaxError::UnexpectedTokenInOpeningTag(t))), // likely unreachable
                     }
-                },
-            ),
+                })
+            }
 
             OpeningTagSubstate::AfterAttributeName => match t {
-                Token::EqualsSign => self.into_state_continue(State::InsideOpeningTag(
-                    OpeningTagSubstate::InsideAttributeValue,
-                )),
+                Token::EqualsSign => {
+                    self.into_state_continue(State::InsideOpeningTag(OpeningTagSubstate::InsideAttributeValue))
+                }
                 Token::Character(c) if is_whitespace_char(c) => None,
                 _ => Some(self.error(SyntaxError::UnexpectedTokenInOpeningTag(t))),
             },
@@ -98,9 +88,7 @@ impl PullParser {
                             let ln = &*name.local_name;
                             if ln == namespace::NS_XMLNS_PREFIX {
                                 Some(this.error(SyntaxError::CannotRedefineXmlnsPrefix))
-                            } else if ln == namespace::NS_XML_PREFIX
-                                && &*value != namespace::NS_XML_URI
-                            {
+                            } else if ln == namespace::NS_XML_PREFIX && &*value != namespace::NS_XML_URI {
                                 Some(this.error(SyntaxError::CannotRedefineXmlPrefix))
                             } else if value.is_empty() {
                                 Some(this.error(SyntaxError::CannotUndefinePrefix(ln.into())))
@@ -134,9 +122,7 @@ impl PullParser {
                                 return Some(this.error(SyntaxError::ExceededConfiguredLimit));
                             }
                             this.data.attributes.push(OwnedAttribute { name, value });
-                            this.into_state_continue(State::InsideOpeningTag(
-                                OpeningTagSubstate::AfterAttributeValue,
-                            ))
+                            this.into_state_continue(State::InsideOpeningTag(OpeningTagSubstate::AfterAttributeValue))
                         }
                     }
                 })

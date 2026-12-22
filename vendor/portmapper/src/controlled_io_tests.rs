@@ -39,14 +39,9 @@ impl Datagram for LoopbackSocket {
                         return Ok(n);
                     }
                     Ok(_) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "oversized datagram",
-                        ));
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized datagram"));
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        tokio::task::yield_now().await
-                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::task::yield_now().await,
                     Err(e) => return Err(e),
                 }
             }
@@ -89,10 +84,7 @@ async fn controlled_nat_pmp_map_and_owned_cleanup_use_factory() {
         let mut buf = [0; 32];
         let (n, peer) = next_request(&server, &mut buf).await;
         assert_eq!(n, 12);
-        server
-            .send_to(&pmp_map_response(45000, 42424, 60), peer)
-            .await
-            .unwrap();
+        server.send_to(&pmp_map_response(45000, 42424, 60), peer).await.unwrap();
         let (n, peer) = next_request(&server, &mut buf).await;
         assert_eq!(&buf[..n], &[0, 0]);
         server
@@ -154,17 +146,9 @@ async fn controlled_binding_mismatch_never_calls_factory() {
 #[derive(Debug)]
 struct RejectFactory;
 impl Factory for RejectFactory {
-    fn datagram(
-        &self,
-        _: &GatewayBinding,
-        protocol: IoProtocol,
-        _: Purpose,
-    ) -> io::Result<Box<dyn Datagram>> {
+    fn datagram(&self, _: &GatewayBinding, protocol: IoProtocol, _: Purpose) -> io::Result<Box<dyn Datagram>> {
         if protocol == IoProtocol::UpnpSsdp {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "SSDP not implemented",
-            ));
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "SSDP not implemented"));
         }
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -178,24 +162,14 @@ async fn factory_rejection_does_not_fall_back_and_upnp_requires_ssdp() {
     let bound = bound_lo(Ipv4Addr::new(127, 0, 2, 6), Ipv4Addr::new(127, 0, 2, 7));
     let guard = RequestGuard::new(|| Ok(())).with_io(Arc::new(RejectFactory));
     assert!(
-        nat_pmp::probe_available(
-            bound.local_addr,
-            bound.gateway_addr,
-            Some(&bound),
-            Some(&guard)
-        )
-        .await
-        .is_err()
+        nat_pmp::probe_available(bound.local_addr, bound.gateway_addr, Some(&bound), Some(&guard))
+            .await
+            .is_err()
     );
     assert!(
-        pcp::probe_available(
-            bound.local_addr,
-            bound.gateway_addr,
-            Some(&bound),
-            Some(&guard)
-        )
-        .await
-        .is_err()
+        pcp::probe_available(bound.local_addr, bound.gateway_addr, Some(&bound), Some(&guard))
+            .await
+            .is_err()
     );
     let probe = Probe::from_output(
         Config {
@@ -266,8 +240,7 @@ async fn pcp_map_renew_and_cleanup_keep_owned_nonce_on_both_transports() {
                 response[4..8].copy_from_slice(&60u32.to_be_bytes());
                 response[24..60].copy_from_slice(&buf[24..60]);
                 response[42..44].copy_from_slice(&42434u16.to_be_bytes());
-                response[44..60]
-                    .copy_from_slice(&Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped().octets());
+                response[44..60].copy_from_slice(&Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped().octets());
                 server.send_to(&response, peer).await.unwrap();
             }
             original_nonce
@@ -347,10 +320,7 @@ async fn nat_pmp_address_failures_release_only_owned_mapping_and_keep_error() {
             assert_eq!(&buf[..2], &[0, 1]);
             assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 45011);
             assert_ne!(u32::from_be_bytes(buf[8..12].try_into().unwrap()), 0);
-            server
-                .send_to(&pmp_map_response(45011, 42435, 60), peer)
-                .await
-                .unwrap();
+            server.send_to(&pmp_map_response(45011, 42435, 60), peer).await.unwrap();
             let (n, address_peer) = next_request(&server, &mut buf).await;
             assert_eq!(peer, address_peer);
             assert_eq!(&buf[..n], &[0, 0]);
@@ -384,9 +354,9 @@ async fn nat_pmp_address_failures_release_only_owned_mapping_and_keep_error() {
         .unwrap_err();
         match failure {
             AddressFailure::Decode => assert!(matches!(error, nat_pmp::Error::Protocol { .. })),
-            AddressFailure::Timeout => assert!(
-                matches!(error, nat_pmp::Error::Io { source, .. } if source.kind() == io::ErrorKind::TimedOut)
-            ),
+            AddressFailure::Timeout => {
+                assert!(matches!(error, nat_pmp::Error::Io { source, .. } if source.kind() == io::ErrorKind::TimedOut))
+            }
             AddressFailure::Oversized => assert!(
                 matches!(error, nat_pmp::Error::Io { source, .. } if source.kind() == io::ErrorKind::InvalidData)
             ),
@@ -422,10 +392,7 @@ impl Factory for DenyCleanup {
     ) -> io::Result<Box<dyn Datagram>> {
         if matches!(purpose, Purpose::Cleanup { .. }) {
             self.0.purposes.lock().unwrap().push(purpose);
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "cleanup denied",
-            ));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cleanup denied"));
         }
         self.0.datagram(binding, protocol, purpose)
     }
@@ -447,10 +414,7 @@ async fn nat_pmp_cleanup_denial_preserves_address_error() {
         let mut buf = [0u8; 32];
         let (_, peer) = next_request(&server, &mut buf).await;
         assert_eq!(peer.ip(), local);
-        server
-            .send_to(&pmp_map_response(45012, 42436, 60), peer)
-            .await
-            .unwrap();
+        server.send_to(&pmp_map_response(45012, 42436, 60), peer).await.unwrap();
         let (n, peer) = next_request(&server, &mut buf).await;
         assert_eq!(&buf[..n], &[0, 0]);
         server.send_to(&[0], peer).await.unwrap();
@@ -525,10 +489,7 @@ async fn service_withdraws_nat_pmp_renewal_after_address_failure_even_if_cleanup
             let (n, peer) = next_request(&server, &mut buf).await;
             assert_eq!(n, 12);
             assert_eq!(peer.ip(), local);
-            server
-                .send_to(&pmp_map_response(45101, 42501, 60), peer)
-                .await
-                .unwrap();
+            server.send_to(&pmp_map_response(45101, 42501, 60), peer).await.unwrap();
             let (n, peer) = next_request(&server, &mut buf).await;
             assert_eq!(&buf[..n], &[0, 0]);
             server
@@ -553,10 +514,7 @@ async fn service_withdraws_nat_pmp_renewal_after_address_failure_even_if_cleanup
             assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 45101);
             assert_eq!(u16::from_be_bytes([buf[6], buf[7]]), 42501);
             assert_ne!(u32::from_be_bytes(buf[8..12].try_into().unwrap()), 0);
-            server
-                .send_to(&pmp_map_response(45101, 42501, 60), peer)
-                .await
-                .unwrap();
+            server.send_to(&pmp_map_response(45101, 42501, 60), peer).await.unwrap();
             let (n, address_peer) = next_request(&server, &mut buf).await;
             assert_eq!(address_peer, peer);
             assert_eq!(&buf[..n], &[0, 0]);
@@ -703,11 +661,10 @@ async fn coalesced_deactivate_and_same_port_update_get_a_fresh_mapping() {
     ) -> Result<SocketAddr, String> {
         let mut buf = [0u8; 32];
         for _ in 0..12 {
-            let (n, peer) =
-                tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
-                    .await
-                    .map_err(|_| "timed out waiting for a PMP request".to_string())?
-                    .map_err(|e| e.to_string())?;
+            let (n, peer) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+                .await
+                .map_err(|_| "timed out waiting for a PMP request".to_string())?
+                .map_err(|e| e.to_string())?;
             if peer.ip() != local || peer.port() == 0 {
                 return Err(format!("unexpected request source: {peer}"));
             }
@@ -716,8 +673,7 @@ async fn coalesced_deactivate_and_same_port_update_get_a_fresh_mapping() {
                     .send_to(&pmp_address_response(Ipv4Addr::LOCALHOST), peer)
                     .await
                     .map_err(|e| e.to_string())?;
-            } else if n == 12 && buf[..2] == [0, 1] && u16::from_be_bytes([buf[4], buf[5]]) == 4000
-            {
+            } else if n == 12 && buf[..2] == [0, 1] && u16::from_be_bytes([buf[4], buf[5]]) == 4000 {
                 if buf[8..12] == [0; 4] {
                     if buf[6..8] != [0; 2] {
                         return Err("unexpected cleanup port".into());
@@ -739,11 +695,10 @@ async fn coalesced_deactivate_and_same_port_update_get_a_fresh_mapping() {
             .await
             .map_err(|e| e.to_string())?;
         let mut buf = [0u8; 32];
-        let (n, query_peer) =
-            tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
-                .await
-                .map_err(|_| "timed out waiting for MAP address query".to_string())?
-                .map_err(|e| e.to_string())?;
+        let (n, query_peer) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+            .await
+            .map_err(|_| "timed out waiting for MAP address query".to_string())?
+            .map_err(|e| e.to_string())?;
         if query_peer != peer || buf[..n] != [0, 0] {
             return Err(format!(
                 "unexpected MAP address query from {query_peer}: {:?}",
@@ -757,10 +712,7 @@ async fn coalesced_deactivate_and_same_port_update_get_a_fresh_mapping() {
         Ok(())
     }
 
-    async fn success(
-        watch: &mut watch::Receiver<MappingSnapshot>,
-        after: u64,
-    ) -> Result<MappingSnapshot, String> {
+    async fn success(watch: &mut watch::Receiver<MappingSnapshot>, after: u64) -> Result<MappingSnapshot, String> {
         loop {
             let snapshot = watch.borrow_and_update().clone();
             if snapshot.info.is_some() && snapshot.info_sequence > after {
@@ -832,28 +784,14 @@ async fn coalesced_deactivate_and_same_port_update_get_a_fresh_mapping() {
         let stopped_address = *address.borrow();
         let stopped_info = info.borrow().clone();
         let mut buf = [0u8; 32];
-        let final_cleanup =
-            tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut buf)).await;
+        let final_cleanup = tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut buf)).await;
         let requests = factory.requests.lock().unwrap().clone();
 
-        assert!(
-            shutdown.is_ok(),
-            "client and listener must be joined: {shutdown:?}"
-        );
-        let (
-            first,
-            first_address,
-            inactive,
-            control,
-            during,
-            during_address,
-            during_info,
-            before,
-            count,
-            second,
-        ) = scenario
-            .expect("reactivation scenario timed out")
-            .expect("PMP fixture failed");
+        assert!(shutdown.is_ok(), "client and listener must be joined: {shutdown:?}");
+        let (first, first_address, inactive, control, during, during_address, during_info, before, count, second) =
+            scenario
+                .expect("reactivation scenario timed out")
+                .expect("PMP fixture failed");
         let scope_a = first.mapping_scope.expect("first MAP scope");
         let scope_b = second.mapping_scope.expect("second MAP scope");
         assert!(
@@ -863,10 +801,7 @@ async fn coalesced_deactivate_and_same_port_update_get_a_fresh_mapping() {
         assert_ne!(scope_a, scope_b);
         assert!(second.info_sequence > first.info_sequence);
         assert_eq!(first.info, second.info);
-        assert_eq!(
-            first_address,
-            Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42501))
-        );
+        assert_eq!(first_address, Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 42501)));
         assert!(
             during.info.is_none()
                 && during.mapping_scope.is_none()
@@ -883,10 +818,7 @@ async fn coalesced_deactivate_and_same_port_update_get_a_fresh_mapping() {
             .position(|entry| *entry == (cleanup, Some(scope_a)))
             .expect("old cleanup must precede replacement MAP");
         assert!(before[old_cleanup + 1..].contains(&(Purpose::Live, None)));
-        assert_eq!(
-            count, 1,
-            "old cleanup must reach the gateway before replacement MAP"
-        );
+        assert_eq!(count, 1, "old cleanup must reach the gateway before replacement MAP");
         assert_eq!(
             requests
                 .iter()
@@ -923,10 +855,7 @@ async fn coalesced_deactivate_and_same_port_update_get_a_fresh_mapping() {
 
 #[tokio::test]
 async fn mapping_scopes_follow_request_sockets_and_owned_cleanup() {
-    for (index, protocol) in [IoProtocol::Pcp, IoProtocol::NatPmp]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, protocol) in [IoProtocol::Pcp, IoProtocol::NatPmp].into_iter().enumerate() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let gateway = Ipv4Addr::new(127, 0, 6, 1 + index as u8 * 2);
             let local = Ipv4Addr::new(127, 0, 6, 2 + index as u8 * 2);
@@ -955,8 +884,7 @@ async fn mapping_scopes_follow_request_sockets_and_owned_cleanup() {
                         response[4..8].copy_from_slice(&7200u32.to_be_bytes());
                         response[24..60].copy_from_slice(&buf[24..60]);
                         response[42..44].copy_from_slice(&42501u16.to_be_bytes());
-                        response[44..60]
-                            .copy_from_slice(&Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
+                        response[44..60].copy_from_slice(&Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
                         server.send_to(&response, peer).await.unwrap();
                     } else {
                         assert_eq!(n, 12);
@@ -1192,14 +1120,7 @@ async fn provisional_renewal_fixture(
     assert_eq!(address.borrow().unwrap().port(), 42501);
     assert_eq!(info.borrow().as_ref().unwrap().external.port(), 42501);
     assert_eq!(
-        service
-            .snapshot_tx
-            .borrow()
-            .info
-            .as_ref()
-            .unwrap()
-            .external
-            .port(),
+        service.snapshot_tx.borrow().info.as_ref().unwrap().external.port(),
         42501
     );
 
@@ -1241,8 +1162,7 @@ async fn managed_deactivate_withdraws_before_listener_join() {
     tokio::time::timeout(Duration::from_secs(6), async {
         let gateway = Ipv4Addr::new(127, 0, 11, 1);
         let local = Ipv4Addr::new(127, 0, 11, 2);
-        let (mut service, server, factory, address, info) =
-            provisional_renewal_fixture(gateway, local, 42502).await;
+        let (mut service, server, factory, address, info) = provisional_renewal_fixture(gateway, local, 42502).await;
         let snapshot = service.snapshot_tx.subscribe();
         let ready = Arc::new(tokio::sync::Notify::new());
         let stopping = Arc::new(tokio::sync::Notify::new());
@@ -1319,11 +1239,7 @@ async fn managed_deactivate_withdraws_before_listener_join() {
             assert_eq!(&buf[6..12], &[0; 6]);
         }
         assert!(server.try_recv_from(&mut buf).is_err());
-        assert!(
-            address.borrow().is_none()
-                && info.borrow().is_none()
-                && snapshot.borrow().info.is_none()
-        );
+        assert!(address.borrow().is_none() && info.borrow().is_none() && snapshot.borrow().info.is_none());
         assert!(
             address_withdrawn,
             "the external address must be withdrawn before joining the listener"
@@ -1403,17 +1319,15 @@ async fn cancelled_renewal_join_withdraws_old_publication_and_cleans_provisional
     tokio::time::timeout(Duration::from_secs(5), async {
         let gateway = Ipv4Addr::new(127, 0, 7, 5);
         let local = Ipv4Addr::new(127, 0, 7, 6);
-        let (mut service, server, factory, address, info) =
-            provisional_renewal_fixture(gateway, local, 42502).await;
+        let (mut service, server, factory, address, info) = provisional_renewal_fixture(gateway, local, 42502).await;
         let task = service.mapping_task.take().unwrap();
         task.abort_handle().abort();
         let result = task.await;
         assert!(result.as_ref().unwrap_err().is_cancelled());
         service.on_mapping_result(result).await;
         let snapshot = service.snapshot_tx.borrow().clone();
-        let withdrawn = address.borrow().is_none()
-            && info.borrow().is_none()
-            && service.current_mapping.current().is_none();
+        let withdrawn =
+            address.borrow().is_none() && info.borrow().is_none() && service.current_mapping.current().is_none();
         let retry_scheduled = service.retry_at.is_some();
         let requests = { factory.requests.lock().unwrap().clone() };
         service.shutdown().await;
@@ -1457,8 +1371,7 @@ async fn provisional_cleanup_precedes_current_on_binding_change_and_shutdown() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let gateway = Ipv4Addr::new(127, 0, 7, if shutdown { 9 } else { 7 });
             let local = Ipv4Addr::new(127, 0, 7, if shutdown { 10 } else { 8 });
-            let (mut service, server, factory, _, _) =
-                provisional_renewal_fixture(gateway, local, 42502).await;
+            let (mut service, server, factory, _, _) = provisional_renewal_fixture(gateway, local, 42502).await;
             if shutdown {
                 service.shutdown().await;
             } else {
@@ -1546,9 +1459,7 @@ impl Factory for HoldFactory {
         scope: Option<u64>,
     ) -> io::Result<Box<dyn Datagram>> {
         Ok(Box::new(HoldDatagram {
-            inner: self
-                .inner
-                .datagram_scoped(binding, protocol, purpose, scope)?,
+            inner: self.inner.datagram_scoped(binding, protocol, purpose, scope)?,
             mode: self.mode,
             purpose,
             cleanup_scope: scope,
@@ -1576,18 +1487,13 @@ impl Datagram for HoldDatagram {
             let n = self.inner.send(bytes).await?;
             let target = match self.mode {
                 HoldSend::RenewQuery => {
-                    self.purpose == Purpose::Live
-                        && self.mapping_scope() == Some(2)
-                        && bytes == [0, 0]
+                    self.purpose == Purpose::Live && self.mapping_scope() == Some(2) && bytes == [0, 0]
                 }
                 HoldSend::FirstCleanup => {
                     matches!(self.purpose, Purpose::Cleanup { .. }) && self.cleanup_scope == Some(2)
                 }
             };
-            if n == bytes.len()
-                && target
-                && !self.held.swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
+            if n == bytes.len() && target && !self.held.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 self.sent.notify_one();
                 std::future::pending::<()>().await;
             }
@@ -1724,11 +1630,7 @@ async fn mapping_snapshot_keeps_the_published_map_scope_until_next_success() {
         assert_eq!(after.info_sequence, first.info_sequence + 1);
         assert_eq!(after.info, first.info);
         assert_eq!(
-            (
-                first.mapping_scope,
-                before.mapping_scope,
-                after.mapping_scope
-            ),
+            (first.mapping_scope, before.mapping_scope, after.mapping_scope),
             (Some(1), Some(1), Some(2)),
             "published success must carry its own MAP socket scope"
         );
@@ -1845,11 +1747,7 @@ async fn pcp_snapshot_tracks_the_published_map_socket_scope() {
         assert_eq!(after.info_sequence, first.info_sequence + 1);
         assert_eq!(after.info, first.info);
         assert_eq!(
-            (
-                first.mapping_scope,
-                before.mapping_scope,
-                after.mapping_scope
-            ),
+            (first.mapping_scope, before.mapping_scope, after.mapping_scope),
             (Some(1), Some(1), Some(2)),
             "published success must carry its own MAP socket scope"
         );
@@ -1931,8 +1829,8 @@ async fn provisional_and_old_cleanup_share_one_deadline() {
                     let during = { factory.requests.lock().unwrap().clone() };
                     let mut packet = [0u8; 32];
                     let (n, peer) = next_request(&server, &mut packet).await;
-                    let withdrawn = address.borrow().is_none()
-                        && info.borrow().is_none() && snapshot.borrow().info.is_none();
+                    let withdrawn =
+                        address.borrow().is_none() && info.borrow().is_none() && snapshot.borrow().info.is_none();
                     (during, packet[..n].to_vec(), peer, withdrawn)
                 }
             );
@@ -1953,10 +1851,7 @@ async fn provisional_and_old_cleanup_share_one_deadline() {
                 ),
             ];
             assert_eq!(during, expected, "no replacement may start during cleanup");
-            assert_eq!(
-                after, expected,
-                "expired shared budget must not start old cleanup"
-            );
+            assert_eq!(after, expected, "expired shared budget must not start old cleanup");
             assert_eq!(cleanup_peer.ip(), local);
             assert_eq!(packet.len(), 12);
             assert_eq!(&packet[..2], &[0, 1]);
@@ -1966,18 +1861,16 @@ async fn provisional_and_old_cleanup_share_one_deadline() {
             assert!(address.borrow().is_none());
             assert!(info.borrow().is_none());
             assert!(snapshot.borrow().info.is_none());
-            let budget = if case == 2 {
-                TEARDOWN_BUDGET
-            } else {
-                RELEASE_TIMEOUT
-            };
+            let budget = if case == 2 { TEARDOWN_BUDGET } else { RELEASE_TIMEOUT };
             assert!(
                 elapsed < budget + Duration::from_secs(2),
                 "teardown exceeded its shared budget"
             );
         }
-        assert!(published_during_cleanup.is_empty(),
-            "all publications must be withdrawn before pending cleanup: {published_during_cleanup:?}");
+        assert!(
+            published_during_cleanup.is_empty(),
+            "all publications must be withdrawn before pending cleanup: {published_during_cleanup:?}"
+        );
     })
     .await
     .expect("the shared deadline scenarios finish in time");
@@ -1988,8 +1881,7 @@ async fn expired_cleanup_deadline_does_not_construct_or_send() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let bound = bound_lo(Ipv4Addr::new(127, 0, 8, 2), Ipv4Addr::new(127, 0, 8, 1));
         let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
-        let (mut service, server, address, info) =
-            initial_pmp_fixture(bound, factory.clone()).await;
+        let (mut service, server, address, info) = initial_pmp_fixture(bound, factory.clone()).await;
         let before = { factory.requests.lock().unwrap().clone() };
         let old_mapping = service.withdraw_mapping().unwrap();
         service
@@ -2016,8 +1908,7 @@ async fn no_ack_cancelled_join_keeps_old_publication() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let bound = bound_lo(Ipv4Addr::new(127, 0, 8, 4), Ipv4Addr::new(127, 0, 8, 3));
         let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
-        let (mut service, server, address, info) =
-            initial_pmp_fixture(bound, factory.clone()).await;
+        let (mut service, server, address, info) = initial_pmp_fixture(bound, factory.clone()).await;
         let (ip, port) = service.current_mapping.external().unwrap();
         service.renew_mapping(ip, port);
         let mut buf = [0u8; 32];
@@ -2032,28 +1923,15 @@ async fn no_ack_cancelled_join_keeps_old_publication() {
         service.on_mapping_result(result).await;
         let retained = address.borrow().as_ref().map(|v| v.port()) == Some(42501)
             && info.borrow().as_ref().map(|v| v.external.port()) == Some(42501)
-            && service
-                .snapshot_tx
-                .borrow()
-                .info
-                .as_ref()
-                .map(|v| v.external.port())
-                == Some(42501)
-            && service
-                .current_mapping
-                .external()
-                .map(|(_, port)| port.get())
-                == Some(42501);
+            && service.snapshot_tx.borrow().info.as_ref().map(|v| v.external.port()) == Some(42501)
+            && service.current_mapping.external().map(|(_, port)| port.get()) == Some(42501);
         let retry = service.retry_at.is_some();
         let pending_empty = service.mapping_pending.is_none();
         let before_shutdown = { factory.requests.lock().unwrap().clone() };
         service.shutdown().await;
         let after_shutdown = { factory.requests.lock().unwrap().clone() };
         assert!(retained && retry && pending_empty);
-        assert_eq!(
-            before_shutdown,
-            vec![(Purpose::Live, None), (Purpose::Live, None)]
-        );
+        assert_eq!(before_shutdown, vec![(Purpose::Live, None), (Purpose::Live, None)]);
         assert!(matches!(
             after_shutdown.as_slice(),
             [
@@ -2117,8 +1995,7 @@ async fn failed_query_retains_provisional_until_service_takeover() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let bound = bound_lo(Ipv4Addr::new(127, 0, 8, 8), Ipv4Addr::new(127, 0, 8, 7));
         let factory = scope_factory(bound.clone(), IoProtocol::NatPmp);
-        let (mut service, server, address, info) =
-            initial_pmp_fixture(bound, factory.clone()).await;
+        let (mut service, server, address, info) = initial_pmp_fixture(bound, factory.clone()).await;
         let (ip, port) = service.current_mapping.external().unwrap();
         service.renew_mapping(ip, port);
         let mut buf = [0u8; 32];
@@ -2135,13 +2012,7 @@ async fn failed_query_retains_provisional_until_service_takeover() {
         let task = service.mapping_task.take().unwrap();
         let result = task.await;
         assert!(result.as_ref().unwrap().is_err());
-        let retained = service
-            .mapping_pending
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .is_some();
+        let retained = service.mapping_pending.as_ref().unwrap().lock().unwrap().is_some();
         let no_early_cleanup = factory
             .requests
             .lock()
@@ -2216,10 +2087,7 @@ async fn query_failure_withdraws_publication_before_cleanup_wait() {
         assert_eq!(&buf[..n], &[0, 0]);
         assert_eq!(address.borrow().unwrap().port(), 42501);
         assert_eq!(info.borrow().as_ref().unwrap().external.port(), 42501);
-        assert_eq!(
-            snapshot.borrow().info.as_ref().unwrap().external.port(),
-            42501
-        );
+        assert_eq!(snapshot.borrow().info.as_ref().unwrap().external.port(), 42501);
 
         let task = service.mapping_task.take().unwrap();
         let abort = task.abort_handle();
@@ -2235,9 +2103,8 @@ async fn query_failure_withdraws_publication_before_cleanup_wait() {
             .await
             .is_ok();
         let requests = { factory.requests.lock().unwrap().clone() };
-        let withdrawn_before_abort = address.borrow().is_none()
-            && info.borrow().is_none()
-            && snapshot.borrow().info.is_none();
+        let withdrawn_before_abort =
+            address.borrow().is_none() && info.borrow().is_none() && snapshot.borrow().info.is_none();
         abort.abort();
         let joined = driver.await;
 
@@ -2261,11 +2128,10 @@ async fn query_failure_withdraws_publication_before_cleanup_wait() {
                 ),
             ]
         );
-        let (n, cleanup_peer) =
-            tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut buf))
-                .await
-                .expect("the held cleanup reaches the loopback gateway in time")
-                .expect("the loopback gateway receives the cleanup");
+        let (n, cleanup_peer) = tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut buf))
+            .await
+            .expect("the held cleanup reaches the loopback gateway in time")
+            .expect("the loopback gateway receives the cleanup");
         let packet = &buf[..n];
         assert_eq!(cleanup_peer.ip(), local);
         assert_eq!(packet.len(), 12);
@@ -2338,14 +2204,7 @@ async fn outer_timeout_after_confirmed_renewal_withdraws_and_cleans() {
 
 #[tokio::test]
 async fn default_socket_and_legacy_factory_have_no_scope() {
-    let default = binding::request_udp(
-        None,
-        Ipv4Addr::LOCALHOST,
-        None,
-        IoProtocol::NatPmp,
-        Purpose::Live,
-    )
-    .unwrap();
+    let default = binding::request_udp(None, Ipv4Addr::LOCALHOST, None, IoProtocol::NatPmp, Purpose::Live).unwrap();
     assert_eq!(default.mapping_scope(), None);
     let bound = bound_lo(Ipv4Addr::new(127, 0, 6, 8), Ipv4Addr::new(127, 0, 6, 7));
     let factory = LoopbackFactory {
@@ -2420,11 +2279,10 @@ impl Datagram for TraceDatagram {
         Box::pin(async move {
             let n = self.inner.send(bytes).await?;
             if n == bytes.len() {
-                self.events.lock().unwrap().push(TraceEvent::Send(
-                    self.protocol,
-                    self.purpose,
-                    bytes.to_vec(),
-                ));
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(TraceEvent::Send(self.protocol, self.purpose, bytes.to_vec()));
             }
             Ok(n)
         })
@@ -2433,11 +2291,10 @@ impl Datagram for TraceDatagram {
     fn recv<'a>(&'a self, bytes: &'a mut [u8]) -> IoFuture<'a, usize> {
         Box::pin(async move {
             let n = self.inner.recv(bytes).await?;
-            self.events.lock().unwrap().push(TraceEvent::Recv(
-                self.protocol,
-                self.purpose,
-                bytes[..n].to_vec(),
-            ));
+            self.events
+                .lock()
+                .unwrap()
+                .push(TraceEvent::Recv(self.protocol, self.purpose, bytes[..n].to_vec()));
             Ok(n)
         })
     }
@@ -2543,10 +2400,7 @@ async fn cancelling_pmp_renewal_releases_provisional_and_old_after_confirmed_map
                     trace[4],
                     TraceEvent::Send(IoProtocol::NatPmp, Purpose::Live, renewal_request)
                 );
-                assert_eq!(
-                    trace[5],
-                    TraceEvent::Recv(IoProtocol::NatPmp, Purpose::Live, ack)
-                );
+                assert_eq!(trace[5], TraceEvent::Recv(IoProtocol::NatPmp, Purpose::Live, ack));
                 assert_eq!(
                     trace[6],
                     TraceEvent::Send(IoProtocol::NatPmp, Purpose::Live, vec![0, 0])
@@ -2596,13 +2450,7 @@ impl Datagram for BadSocket {
         Ok(())
     }
     fn send<'a>(&'a self, bytes: &'a [u8]) -> IoFuture<'a, usize> {
-        Box::pin(async move {
-            Ok(if self.oversized {
-                bytes.len()
-            } else {
-                bytes.len() - 1
-            })
-        })
+        Box::pin(async move { Ok(if self.oversized { bytes.len() } else { bytes.len() - 1 }) })
     }
     fn recv<'a>(&'a self, bytes: &'a mut [u8]) -> IoFuture<'a, usize> {
         Box::pin(async move { Ok(bytes.len() + 1) })
@@ -2612,10 +2460,7 @@ impl Datagram for BadSocket {
 #[tokio::test]
 async fn controlled_partial_send_and_invalid_receive_length_fail_closed() {
     let socket = binding::RequestSocket::Controlled(Box::new(BadSocket { oversized: false }));
-    assert_eq!(
-        socket.send(b"ab").await.unwrap_err().kind(),
-        io::ErrorKind::WriteZero
-    );
+    assert_eq!(socket.send(b"ab").await.unwrap_err().kind(), io::ErrorKind::WriteZero);
     let socket = binding::RequestSocket::Controlled(Box::new(BadSocket { oversized: true }));
     assert_eq!(
         socket.recv(&mut [0; 4]).await.unwrap_err().kind(),

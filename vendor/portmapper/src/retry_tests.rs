@@ -109,10 +109,7 @@ async fn the_live_service_timer_recovers_after_gateway_refusal() {
     })
     .await
     .expect("the service's real retry timer recovers without another update");
-    assert_eq!(
-        info.borrow().as_ref().unwrap().external.port(),
-        EXTERNAL_PORT
-    );
+    assert_eq!(info.borrow().as_ref().unwrap().external.port(), EXTERNAL_PORT);
     client.shutdown().await.expect("owned teardown");
     assert!(info.borrow().is_none());
     router.await.expect("one serial retry followed by release");
@@ -143,19 +140,14 @@ async fn first_failure_recovers_without_another_port_update() {
     tokio::join!(probe_done(&mut service), address(&server));
     tokio::join!(mapping_done(&mut service), map(&server, 0));
     assert!(service.info_tx.borrow().is_none());
-    let deadline = service
-        .retry_at
-        .expect("failed first request schedules recovery");
+    let deadline = service.retry_at.expect("failed first request schedules recovery");
     service.schedule_retry();
     assert_eq!(service.retry_at, Some(deadline), "only one pending retry");
     for _ in 0..20 {
         service.get_mapping(None);
     }
     let mut buf = [0; 32];
-    assert!(
-        server.try_recv_from(&mut buf).is_err(),
-        "procure cannot bypass backoff"
-    );
+    assert!(server.try_recv_from(&mut buf).is_err(), "procure cannot bypass backoff");
 
     // Fire the service's existing deadline without a long sleep or another client request.
     service.retry_mapping();
@@ -191,10 +183,7 @@ async fn failed_renewal_and_failed_expiry_rebuild_both_recover() {
     );
     service.retry_mapping();
     tokio::join!(mapping_done(&mut service), map(&server, 6));
-    assert!(
-        service.retry_at.is_none(),
-        "renewal recovery clears backoff"
-    );
+    assert!(service.retry_at.is_none(), "renewal recovery clears backoff");
 
     service.current_mapping.ready_deadline(true);
     assert!(matches!(
@@ -204,10 +193,7 @@ async fn failed_renewal_and_failed_expiry_rebuild_both_recover() {
     service.info_tx.send_replace(None);
     service.get_mapping(Some((ip, port)));
     tokio::join!(mapping_done(&mut service), map(&server, 0));
-    assert!(
-        service.retry_at.is_some(),
-        "expiry rebuild failure is not terminal"
-    );
+    assert!(service.retry_at.is_some(), "expiry rebuild failure is not terminal");
     service.retry_mapping();
     tokio::join!(probe_done(&mut service), address(&server));
     tokio::join!(mapping_done(&mut service), map(&server, 6));
@@ -227,10 +213,7 @@ async fn deactivate_cancels_pending_and_inflight_work_without_a_second_mapping()
     for _ in 0..20 {
         service.get_mapping(None);
     }
-    assert!(
-        server.try_recv_from(&mut buf).is_err(),
-        "one map attempt in flight"
-    );
+    assert!(server.try_recv_from(&mut buf).is_err(), "one map attempt in flight");
     service.update_local_port(None).await;
     assert!(service.mapping_task.is_none());
     assert!(service.probing_task.is_none());
@@ -260,16 +243,10 @@ async fn retry_shutdown_and_wrong_binding_never_use_another_wan() {
     let mut service = service(Some(bound.clone()));
     service.retry_mapping();
     probe_done(&mut service).await;
-    assert!(
-        service.retry_at.is_some(),
-        "missing bound gateway remains retryable"
-    );
+    assert!(service.retry_at.is_some(), "missing bound gateway remains retryable");
     assert!(service.mapping_task.is_none());
     let mut buf = [0; 32];
-    assert!(
-        other_wan.try_recv_from(&mut buf).is_err(),
-        "no cross-WAN fallback"
-    );
+    assert!(other_wan.try_recv_from(&mut buf).is_err(), "no cross-WAN fallback");
     let (stop, stop_rx) = watch::channel(false);
     service.stop = Some(stop_rx);
     // An already due retry must lose to the monotonic stop, even with queued work.
@@ -399,24 +376,16 @@ async fn stale_or_cancelled_results_do_not_publish_failures() {
         Ipv4Addr::new(127, 0, 0, 121),
     )));
     service.mapping_task_port = NonZeroU16::new(PORT + 1);
-    service
-        .on_mapping_result(Ok(Err(e!(mapping::Error::Timeout))))
-        .await;
+    service.on_mapping_result(Ok(Err(e!(mapping::Error::Timeout)))).await;
     service.mapping_task_port = service.local_port;
     service.mapping_task_revision = 1;
-    service
-        .on_mapping_result(Ok(Err(e!(mapping::Error::Timeout))))
-        .await;
+    service.on_mapping_result(Ok(Err(e!(mapping::Error::Timeout)))).await;
     service.mapping_task_revision = 0;
     service.mapping_task_port = service.local_port;
     service.active.store(INACTIVE, Ordering::Release);
-    service
-        .on_mapping_result(Ok(Err(e!(mapping::Error::Timeout))))
-        .await;
+    service.on_mapping_result(Ok(Err(e!(mapping::Error::Timeout)))).await;
     service.active.store(ACTIVE, Ordering::Release);
-    let task = tokio::spawn(std::future::pending::<
-        Result<mapping::Mapping, mapping::Error>,
-    >());
+    let task = tokio::spawn(std::future::pending::<Result<mapping::Mapping, mapping::Error>>());
     task.abort();
     service.mapping_task_port = service.local_port;
     service.on_mapping_result(task.await).await;
@@ -479,10 +448,7 @@ async fn probe_join_failures_publish_once_only_for_current_authority() {
     service.probe_task_port = service.local_port;
     let panic = probe_join_error(false).await;
     service.on_probe_result(Err(panic.clone()), Vec::new());
-    assert_eq!(
-        service.snapshot_tx.borrow().failure,
-        Some(MappingFailureKind::Other)
-    );
+    assert_eq!(service.snapshot_tx.borrow().failure, Some(MappingFailureKind::Other));
     assert_eq!(service.snapshot_tx.borrow().failure_counts.other, 1);
     assert!(!legacy.has_changed().unwrap());
     service.on_probe_result(Err(panic), Vec::new());
@@ -575,16 +541,12 @@ async fn unbound_uncertain_renewal_withdraws_and_recovers_on_retry_timer() {
         let pcp_enabled = config.enable_pcp;
         let server = stub(gateway).await;
         let (tx, rx) = mpsc::channel(1);
-        let (mut service, mut external, mut info) =
-            Service::new(config, None, rx, None, None, Default::default());
+        let (mut service, mut external, mut info) = Service::new(config, None, rx, None, None, Default::default());
         service.local_port = NonZeroU16::new(PORT);
         assert!(service.bound.is_none() && service.io_factory.is_none());
         let (probe_tx, _probe_rx) = oneshot::channel();
         service.probe_request(probe_tx);
-        tokio::join!(
-            probe_done(&mut service),
-            answer_recovery_probe(&server, pcp_enabled)
-        );
+        tokio::join!(probe_done(&mut service), answer_recovery_probe(&server, pcp_enabled));
         assert!(service.full_probe.output().nat_pmp);
         assert!(!service.full_probe.output().pcp);
         service.get_mapping(None);
@@ -645,10 +607,7 @@ async fn unbound_uncertain_renewal_withdraws_and_recovers_on_retry_timer() {
         })
         .await
         .expect("the retry timer rebuilds the mapping after the gateway recovers");
-        assert_eq!(
-            info.borrow().as_ref().unwrap().external.port(),
-            EXTERNAL_PORT
-        );
+        assert_eq!(info.borrow().as_ref().unwrap().external.port(), EXTERNAL_PORT);
         assert_eq!(external.borrow().unwrap().port(), EXTERNAL_PORT);
         drop(tx);
         tokio::time::timeout(Duration::from_secs(3), running)
@@ -665,10 +624,7 @@ async fn unbound_uncertain_renewal_withdraws_and_recovers_on_retry_timer() {
 #[tokio::test]
 async fn unbound_recovery_backoff_stays_bounded_and_stops_on_deactivation() {
     let mut service = service(None);
-    service.retry_external = Some((
-        Ipv4Addr::new(203, 0, 113, 7),
-        NonZeroU16::new(EXTERNAL_PORT).unwrap(),
-    ));
+    service.retry_external = Some((Ipv4Addr::new(203, 0, 113, 7), NonZeroU16::new(EXTERNAL_PORT).unwrap()));
     for _ in 0..20 {
         service.retry_at = None;
         service.schedule_retry();
@@ -690,10 +646,7 @@ async fn unbound_recovery_backoff_stays_bounded_and_stops_on_deactivation() {
 #[tokio::test]
 async fn unbound_recovery_empty_probe_schedules_backoff_and_port_change_cancels_probe() {
     let mut service = service(None);
-    service.retry_external = Some((
-        Ipv4Addr::new(203, 0, 113, 7),
-        NonZeroU16::new(EXTERNAL_PORT).unwrap(),
-    ));
+    service.retry_external = Some((Ipv4Addr::new(203, 0, 113, 7), NonZeroU16::new(EXTERNAL_PORT).unwrap()));
     service.probe_task_port = service.local_port;
     service.on_probe_result(Ok(Probe::empty()), Vec::new());
     assert!(service.retry_at.is_some());
@@ -712,10 +665,7 @@ async fn unbound_recovery_empty_probe_schedules_backoff_and_port_change_cancels_
     assert!(service.probing_task.is_none());
     assert!(service.retry_at.is_none());
     assert!(service.retry_external.is_none());
-    assert!(matches!(
-        rx.await.unwrap(),
-        Err(ProbeError::ChannelClosed { .. })
-    ));
+    assert!(matches!(rx.await.unwrap(), Err(ProbeError::ChannelClosed { .. })));
     service.shutdown().await;
 }
 
@@ -723,18 +673,13 @@ async fn unbound_recovery_empty_probe_schedules_backoff_and_port_change_cancels_
 async fn ordinary_client_keeps_its_existing_retry_semantics() {
     let mut service = service(None);
     service.mapping_task_port = service.local_port;
-    service
-        .on_mapping_result(Ok(Err(e!(mapping::Error::Timeout))))
-        .await;
+    service.on_mapping_result(Ok(Err(e!(mapping::Error::Timeout)))).await;
     assert!(
         service.retry_at.is_none(),
         "automatic retries are opt-in through new_bound"
     );
     assert!(service.mapping_task.is_none());
-    assert_eq!(
-        service.snapshot_tx.borrow().failure,
-        Some(MappingFailureKind::Timeout)
-    );
+    assert_eq!(service.snapshot_tx.borrow().failure, Some(MappingFailureKind::Timeout));
     assert_eq!(service.snapshot_tx.borrow().failure_counts.timeout, 1);
     service.shutdown().await;
 }
@@ -790,10 +735,7 @@ async fn a_lost_upnp_anchor_without_a_current_mapping_clears_the_preferred_port(
         Ipv4Addr::new(127, 0, 0, 132),
         Ipv4Addr::new(127, 0, 0, 133),
     )));
-    service.retry_external = Some((
-        Ipv4Addr::new(203, 0, 113, 7),
-        NonZeroU16::new(EXTERNAL_PORT).unwrap(),
-    ));
+    service.retry_external = Some((Ipv4Addr::new(203, 0, 113, 7), NonZeroU16::new(EXTERNAL_PORT).unwrap()));
     service.mapping_task_port = service.local_port;
     service.mapping_task_kind = Some(MappingTaskKind::Create);
     service.on_mapping_result(Ok(Err(anchor_lost()))).await;

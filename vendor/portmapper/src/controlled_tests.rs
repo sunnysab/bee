@@ -23,26 +23,12 @@ fn request_views_and_strict_boundaries() {
     let ip = Ipv4Addr::new(192, 0, 2, 1);
     let announce = pcp::Request::announce(ip.to_ipv6_mapped()).encode();
     let pmp_addr = pmp::Request::ExternalAddress.encode();
-    assert_eq!(
-        pcp_request(&announce),
-        Ok(PcpRequestView::Announce { client_ip: ip })
-    );
-    assert_eq!(
-        nat_pmp_request(&pmp_addr),
-        Ok(NatPmpRequestView::ExternalAddress)
-    );
+    assert_eq!(pcp_request(&announce), Ok(PcpRequestView::Announce { client_ip: ip }));
+    assert_eq!(nat_pmp_request(&pmp_addr), Ok(NatPmpRequestView::ExternalAddress));
     let mut requests = vec![(announce, true), (pmp_addr, false)];
     for (lifetime, external) in [(7200, 0), (3600, 2345), (0, 0)] {
-        let packet = pcp::Request::mapping(
-            [7; 12],
-            pcp::MapProtocol::Udp,
-            1234,
-            ip,
-            Some(external),
-            None,
-            lifetime,
-        )
-        .encode();
+        let packet =
+            pcp::Request::mapping([7; 12], pcp::MapProtocol::Udp, 1234, ip, Some(external), None, lifetime).encode();
         assert_eq!(
             pcp_request(&packet),
             Ok(PcpRequestView::Map {
@@ -141,10 +127,7 @@ fn response_views_and_strict_boundaries() {
     map[56..60].copy_from_slice(&[192, 0, 2, 1]);
     let addr = vec![0, 128, 0, 0, 0, 0, 0, 9, 192, 0, 2, 1];
     let pmp_map = vec![0, 129, 0, 0, 0, 0, 0, 9, 4, 210, 9, 41, 0, 0, 0, 10];
-    assert_eq!(
-        pcp_response(&announce),
-        Ok(PcpResponseView::Announce { epoch: 9 })
-    );
+    assert_eq!(pcp_response(&announce), Ok(PcpResponseView::Announce { epoch: 9 }));
     assert_eq!(
         pcp_response(&map),
         Ok(PcpResponseView::Map {
@@ -172,12 +155,7 @@ fn response_views_and_strict_boundaries() {
             epoch: 9
         })
     );
-    for (packet, pcp) in [
-        (&announce, true),
-        (&map, true),
-        (&addr, false),
-        (&pmp_map, false),
-    ] {
+    for (packet, pcp) in [(&announce, true), (&map, true), (&addr, false), (&pmp_map, false)] {
         let inspect = |b: &[u8]| {
             if pcp {
                 pcp_response(b).is_ok()

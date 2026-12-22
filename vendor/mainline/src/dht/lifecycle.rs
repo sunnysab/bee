@@ -17,8 +17,8 @@ use super::{ActorMessage, RequestError, ResponseSender};
 use crate::{
     common::{Id, PutRequestSpecific},
     rpc::{
-        client_limits, config::Config, DatagramIo, GetAdmission, GetMutableOutcome,
-        GetRequestSpecific, Info, PutError, PutOutcome, PutQueryError, Response, Rpc,
+        client_limits, config::Config, DatagramIo, GetAdmission, GetMutableOutcome, GetRequestSpecific, Info, PutError,
+        PutOutcome, PutQueryError, Response, Rpc,
     },
     Node,
 };
@@ -161,11 +161,7 @@ struct JoinState {
 }
 
 impl Shutdown {
-    pub(crate) fn new(
-        join: JoinHandle<()>,
-        stop: Arc<AtomicBool>,
-        finished: Arc<AtomicBool>,
-    ) -> Self {
+    pub(crate) fn new(join: JoinHandle<()>, stop: Arc<AtomicBool>, finished: Arc<AtomicBool>) -> Self {
         Self {
             stop,
             finished,
@@ -225,10 +221,7 @@ impl Shutdown {
             return false;
         }
 
-        let mut state = self
-            .join
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.join.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(handle) = state.handle.take() {
             state.clean = Some(handle.join().is_ok());
         }
@@ -359,10 +352,7 @@ fn run_actor(
 struct SilentSubscriber;
 
 impl tracing::Subscriber for SilentSubscriber {
-    fn register_callsite(
-        &self,
-        _: &'static tracing::Metadata<'static>,
-    ) -> tracing::subscriber::Interest {
+    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
         tracing::subscriber::Interest::sometimes()
     }
 
@@ -439,15 +429,13 @@ impl Actor {
             self.counters.add_rejected(internal);
         }
 
-        self.counters
-            .set_gauges(self.rpc.active_queries(), self.waiters());
+        self.counters.set_gauges(self.rpc.active_queries(), self.waiters());
 
         work.is_disconnected() && control.is_disconnected() && work.is_empty() && control.is_empty()
     }
 
     fn waiters(&self) -> usize {
-        self.get_senders.values().map(Vec::len).sum::<usize>()
-            + self.put_senders.values().map(Vec::len).sum::<usize>()
+        self.get_senders.values().map(Vec::len).sum::<usize>() + self.put_senders.values().map(Vec::len).sum::<usize>()
     }
 
     fn handle_control(&mut self, message: ControlMessage) {
@@ -477,9 +465,7 @@ impl Actor {
     fn handle_work(&mut self, message: ActorMessage) {
         match message {
             ActorMessage::Get(request, sender) => self.handle_get(request, sender),
-            ActorMessage::Put(request, sender, extra_nodes) => {
-                self.handle_put(request, sender, extra_nodes, None)
-            }
+            ActorMessage::Put(request, sender, extra_nodes) => self.handle_put(request, sender, extra_nodes, None),
             ActorMessage::GuardedPut(request, sender, guard) => {
                 self.handle_put(request, sender, None, guard.map(|guard| guard.0))
             }
@@ -496,9 +482,7 @@ impl Actor {
     fn handle_get(&mut self, request: GetRequestSpecific, sender: ResponseSender) {
         let target = *request.target();
 
-        if self.strict
-            && self.get_senders.get(&target).map_or(0, Vec::len) >= client_limits::MAX_WAITERS
-        {
+        if self.strict && self.get_senders.get(&target).map_or(0, Vec::len) >= client_limits::MAX_WAITERS {
             self.counters.reject();
             return finish_with(sender, Err(RequestError::Busy));
         }
@@ -528,9 +512,7 @@ impl Actor {
     ) {
         let target = *request.target();
 
-        if self.strict
-            && self.put_senders.get(&target).map_or(0, Vec::len) >= client_limits::MAX_WAITERS
-        {
+        if self.strict && self.put_senders.get(&target).map_or(0, Vec::len) >= client_limits::MAX_WAITERS {
             self.counters.reject();
             let _ = sender.try_send(Err(PutError::Query(PutQueryError::Busy)));
             return;
@@ -621,16 +603,13 @@ impl Actor {
                             let _ = sender.try_send(done.closest_nodes.clone());
                         }
                         ResponseSender::MutableDetailed { outcome, .. } => {
-                            let _ =
-                                outcome.try_send(done.mutable_outcome.clone().unwrap_or_default());
+                            let _ = outcome.try_send(done.mutable_outcome.clone().unwrap_or_default());
                         }
                         ResponseSender::PeersWithStatus { status, .. } => {
                             // The query ran to completion on its own, possibly without peers.
                             let _ = status.try_send(Ok(()));
                         }
-                        ResponseSender::Peers(_)
-                        | ResponseSender::Mutable(_)
-                        | ResponseSender::Immutable(_) => {}
+                        ResponseSender::Peers(_) | ResponseSender::Mutable(_) | ResponseSender::Immutable(_) => {}
                     }
                 }
             }
@@ -782,11 +761,7 @@ fn finish_with(sender: ResponseSender, end: Result<(), RequestError>) {
 /// End a work message that never reached the actor.
 pub(crate) fn reject(message: ActorMessage, busy: bool) {
     // Busy when the queue is full, Closed when the actor is already gone.
-    let end = if busy {
-        RequestError::Busy
-    } else {
-        RequestError::Closed
-    };
+    let end = if busy { RequestError::Busy } else { RequestError::Closed };
 
     match message {
         ActorMessage::Get(_, sender) => finish_with(sender, Err(end)),

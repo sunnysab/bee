@@ -41,11 +41,7 @@ fn address_interface_and_gateway_must_all_match_and_recovery_is_exact() {
         &state,
         &format!("{ROUTES}wifi0 00000000 010000C0 0003 0 0 1 00000000 0 0 0\n")
     ));
-    assert!(!matches_default(
-        &binding,
-        &state,
-        "unreadable route snapshot"
-    ));
+    assert!(!matches_default(&binding, &state, "unreadable route snapshot"));
     assert!(
         matches_default(&binding, &state, ROUTES),
         "only the same binding recovers"
@@ -88,28 +84,16 @@ fn loopback_addresses_require_exact_aliases_but_preserve_127_prefix() {
         &binding,
         addresses(&["11.0.0.1/32", "11.0.0.3/32"]).into_iter()
     ));
-    assert!(!loopback_addresses(
-        &binding,
-        addresses(&["11.0.0.1/8"]).into_iter()
-    ));
-    assert!(!loopback_addresses(
-        &binding,
-        addresses(&["11.0.0.3/32"]).into_iter()
-    ));
+    assert!(!loopback_addresses(&binding, addresses(&["11.0.0.1/8"]).into_iter()));
+    assert!(!loopback_addresses(&binding, addresses(&["11.0.0.3/32"]).into_iter()));
     binding.local_addr = Ipv4Addr::new(127, 0, 0, 1);
     assert!(!loopback_addresses(
         &binding,
         addresses(&["127.0.0.1/8", "11.0.0.3/32"]).into_iter()
     ));
     binding.gateway_addr = Ipv4Addr::new(127, 0, 0, 2);
-    assert!(loopback_addresses(
-        &binding,
-        addresses(&["127.0.0.1/8"]).into_iter()
-    ));
-    assert!(!loopback_addresses(
-        &binding,
-        addresses(&["127.0.0.1/32"]).into_iter()
-    ));
+    assert!(loopback_addresses(&binding, addresses(&["127.0.0.1/8"]).into_iter()));
+    assert!(!loopback_addresses(&binding, addresses(&["127.0.0.1/32"]).into_iter()));
 }
 
 #[test]
@@ -226,10 +210,7 @@ fn a_cloned_live_fence_revokes_background_approval_without_a_node_tick() {
         state.valid && state.revision == approved_revision && state.revision != u64::MAX
     };
     assert!(permits_put());
-    assert!(
-        record_event(&tx, Ok(1)),
-        "use the production callback fence"
-    );
+    assert!(record_event(&tx, Ok(1)), "use the production callback fence");
     assert!(
         !permits_put(),
         "a background PUT must stop even while Node polling is frozen"
@@ -237,19 +218,14 @@ fn a_cloned_live_fence_revokes_background_approval_without_a_node_tick() {
     tx.send_modify(|state| state.valid = true);
     assert!(!permits_put(), "restoration cannot revive an old approval");
     drop(tx);
-    assert!(
-        !permits_put(),
-        "a closed live fence must also refuse publication"
-    );
+    assert!(!permits_put(), "a closed live fence must also refuse publication");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn raw_link_address_and_route_events_are_counted_before_any_snapshot_debounce() {
     use netlink_packet_core::NetlinkMessage;
-    use netlink_packet_route::{
-        RouteNetlinkMessage, address::AddressMessage, link::LinkMessage, route::RouteMessage,
-    };
+    use netlink_packet_route::{RouteNetlinkMessage, address::AddressMessage, link::LinkMessage, route::RouteMessage};
     let mut bytes = Vec::new();
     for event in [
         RouteNetlinkMessage::NewLink(LinkMessage::default()),
@@ -267,10 +243,7 @@ fn raw_link_address_and_route_events_are_counted_before_any_snapshot_debounce() 
         }
     }
     assert_eq!(linux::event_count(&bytes, 0).unwrap(), 3);
-    assert!(
-        linux::event_count(&bytes, 42).is_err(),
-        "userspace is not the kernel"
-    );
+    assert!(linux::event_count(&bytes, 42).is_err(), "userspace is not the kernel");
     assert!(linux::event_count(&bytes[..15], 0).is_err());
     let mut broken = bytes.clone();
     broken[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
@@ -296,13 +269,11 @@ fn non_default_policy_rules_are_detected_not_guessed_from_the_main_table() {
             RuleAttribute::Priority(priority),
         ];
         assert_eq!(linux::default_rule(&rule).unwrap(), bit);
-        rule.attributes
-            .push(RuleAttribute::SuppressPrefixLen(u32::MAX));
+        rule.attributes.push(RuleAttribute::SuppressPrefixLen(u32::MAX));
         assert_eq!(linux::default_rule(&rule).unwrap(), bit);
         rule.attributes.pop();
         for prefix in [0, 32, u32::MAX - 1] {
-            rule.attributes
-                .push(RuleAttribute::SuppressPrefixLen(prefix));
+            rule.attributes.push(RuleAttribute::SuppressPrefixLen(prefix));
             assert!(
                 linux::default_rule(&rule).is_err(),
                 "actual prefix suppression remains unsupported"
@@ -346,13 +317,7 @@ async fn queued_probe_and_a_second_pmp_rpc_are_fenced_without_service_polling() 
     let queued_bound = bound.clone();
     let queued = tokio::spawn(async move {
         waiting.await.unwrap();
-        crate::nat_pmp::probe_available(
-            queued_bound.local_addr,
-            gateway,
-            Some(&queued_bound),
-            Some(&guard),
-        )
-        .await
+        crate::nat_pmp::probe_available(queued_bound.local_addr, gateway, Some(&queued_bound), Some(&guard)).await
     });
     service.binding_tx.send_modify(BindingState::invalidate);
     resume.send(()).unwrap();
@@ -379,10 +344,7 @@ async fn queued_probe_and_a_second_pmp_rpc_are_fenced_without_service_polling() 
             .await
             .unwrap();
         let (length, _) = next_request(&server, &mut bytes).await;
-        assert_eq!(
-            length, 12,
-            "only owned cleanup, never the two-byte address RPC"
-        );
+        assert_eq!(length, 12, "only owned cleanup, never the two-byte address RPC");
         assert_eq!(&bytes[8..12], &[0; 4]);
         assert!(server.try_recv_from(&mut bytes).is_err());
     });
@@ -408,10 +370,7 @@ async fn an_invalid_binding_pauses_probe_mapping_and_retry_until_the_same_epoch_
     let (_tx, rx) = mpsc::channel(1);
     let (mut service, _, _) = Service::new(
         Config::default(),
-        Some(Arc::new(bound_lo(
-            Ipv4Addr::new(127, 0, 0, 124),
-            Ipv4Addr::LOCALHOST,
-        ))),
+        Some(Arc::new(bound_lo(Ipv4Addr::new(127, 0, 0, 124), Ipv4Addr::LOCALHOST))),
         rx,
         None,
         None,
@@ -428,11 +387,7 @@ async fn an_invalid_binding_pauses_probe_mapping_and_retry_until_the_same_epoch_
     let (reply, result) = tokio::sync::oneshot::channel();
     service.probe_request(reply);
     assert!(result.await.unwrap().is_err());
-    assert!(
-        service.mapping_task.is_none()
-            && service.probing_task.is_none()
-            && service.retry_at.is_none()
-    );
+    assert!(service.mapping_task.is_none() && service.probing_task.is_none() && service.retry_at.is_none());
     service.binding_tx.send_modify(|state| state.valid = true);
     service.binding_changed().await;
     assert!(
@@ -461,11 +416,7 @@ async fn an_old_rpc_success_cannot_publish_in_a_restored_epoch() {
             .await
             .unwrap();
         let (_, _) = next_request(&server, &mut bytes).await;
-        assert_eq!(
-            &bytes[8..12],
-            &[0; 4],
-            "old success is released, not published"
-        );
+        assert_eq!(&bytes[8..12], &[0; 4], "old success is released, not published");
     });
     let mapping = crate::nat_pmp::Mapping::new(
         Protocol::Udp,
@@ -522,10 +473,7 @@ async fn owned_loopback_alias_binding_validates_without_default_route() {
             _purpose: Purpose,
         ) -> io::Result<Box<dyn Datagram>> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "unexpected datagram",
-            ))
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "unexpected datagram"))
         }
     }
 
@@ -537,10 +485,7 @@ async fn owned_loopback_alias_binding_validates_without_default_route() {
     let state = tokio::time::timeout(Duration::from_secs(3), State::new())
         .await
         .expect("fixture precondition: interface snapshot timed out");
-    let lo = state
-        .interfaces
-        .get("lo")
-        .expect("fixture precondition: missing lo");
+    let lo = state.interfaces.get("lo").expect("fixture precondition: missing lo");
     assert!(lo.is_up(), "fixture precondition: lo is down");
     for ip in [binding.local_addr, binding.gateway_addr] {
         assert!(
@@ -553,27 +498,22 @@ async fn owned_loopback_alias_binding_validates_without_default_route() {
             "fixture precondition: lo must own exact /32 alias {ip}"
         );
     }
-    let flags = std::fs::read_to_string("/sys/class/net/lo/flags")
-        .expect("fixture precondition: cannot read lo flags");
-    let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
-        .expect("fixture precondition: invalid lo flags");
+    let flags = std::fs::read_to_string("/sys/class/net/lo/flags").expect("fixture precondition: cannot read lo flags");
+    let flags =
+        u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).expect("fixture precondition: invalid lo flags");
     assert_ne!(
         flags & libc::IFF_LOOPBACK as u32,
         0,
         "fixture precondition: lo is not loopback"
     );
-    let routes = std::fs::read_to_string("/proc/net/route")
-        .expect("fixture precondition: cannot read routes");
+    let routes = std::fs::read_to_string("/proc/net/route").expect("fixture precondition: cannot read routes");
     assert!(
         routes.lines().next().is_some(),
         "fixture precondition: missing route header"
     );
     for line in routes.lines().skip(1) {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        assert!(
-            fields.len() >= 11,
-            "fixture precondition: malformed route table"
-        );
+        assert!(fields.len() >= 11, "fixture precondition: malformed route table");
         assert!(
             fields[1] != "00000000" || fields[7] != "00000000",
             "fixture precondition: unexpected default route"
@@ -610,15 +550,9 @@ async fn owned_loopback_alias_binding_validates_without_default_route() {
     shutdown
         .expect("fixture precondition: client shutdown timed out")
         .expect("fixture precondition: client shutdown failed");
-    assert_eq!(
-        factory.0.load(Ordering::SeqCst),
-        0,
-        "no mapping datagram is expected"
-    );
+    assert_eq!(factory.0.load(Ordering::SeqCst), 0, "no mapping datagram is expected");
     if let Ok(result) = &observed {
-        result
-            .as_ref()
-            .expect("fixture precondition: binding watch closed");
+        result.as_ref().expect("fixture precondition: binding watch closed");
     }
     assert!(
         observed.is_ok(),

@@ -2,9 +2,7 @@
 //!
 //! This module is for internal use. Use `xml::pull` module to do parsing.
 
-use crate::common::{
-    is_name_char, is_whitespace_char, is_xml10_char, is_xml11_char, Position, TextPosition,
-};
+use crate::common::{is_name_char, is_whitespace_char, is_xml10_char, is_xml11_char, Position, TextPosition};
 use crate::reader::error::SyntaxError;
 use crate::reader::{Error, ErrorKind};
 use crate::util::{CharReader, Encoding};
@@ -354,9 +352,7 @@ impl Lexer {
         self.eof_handled = true;
         self.pos = self.head_pos;
         match self.st {
-            State::InsideCdata | State::CDataClosing(_) => {
-                Err(self.error(SyntaxError::UnclosedCdata))
-            }
+            State::InsideCdata | State::CDataClosing(_) => Err(self.error(SyntaxError::UnclosedCdata)),
             State::TagStarted
             | State::CommentOrCDataOrDoctypeStarted
             | State::CommentStarted
@@ -368,9 +364,7 @@ impl Lexer {
             | State::InsideProcessingInstruction
             | State::ProcessingInstructionClosing
             | State::InsideDoctype
-            | State::InsideMarkupDeclarationQuotedString(_) => {
-                Err(self.error(SyntaxError::UnexpectedEof))
-            }
+            | State::InsideMarkupDeclarationQuotedString(_) => Err(self.error(SyntaxError::UnexpectedEof)),
             State::EmptyTagClosing => Ok(Token::Character('/')),
             State::CommentClosing(ClosingSubstate::First) => Ok(Token::Character('-')),
             State::InvalidCDataClosing(ClosingSubstate::First) => Ok(Token::Character(']')),
@@ -410,9 +404,7 @@ impl Lexer {
             State::DoctypeStarted(s) => self.doctype_started(c, s),
             State::InvalidCDataClosing(s) => Ok(self.invalid_cdata_closing(c, s)),
             State::InsideMarkupDeclaration => self.markup_declaration(c),
-            State::InsideMarkupDeclarationQuotedString(q) => {
-                Ok(Some(self.markup_declaration_string(c, q)))
-            }
+            State::InsideMarkupDeclarationQuotedString(q) => Ok(Some(self.markup_declaration_string(c, q))),
         }
     }
 
@@ -472,9 +464,7 @@ impl Lexer {
             let first = chars.next().unwrap_or('\0');
             self.char_queue.extend(chars);
             self.char_queue.push_back(c);
-            return Ok(Some(
-                self.move_to_with(State::Normal, Token::Character(first)),
-            ));
+            return Ok(Some(self.move_to_with(State::Normal, Token::Character(first))));
         }
         Err(self.error(SyntaxError::UnexpectedTokenBefore(chunk, c)))
     }
@@ -531,9 +521,7 @@ impl Lexer {
                 State::InsideProcessingInstruction,
                 Token::ProcessingInstructionStart,
             ))),
-            '/' => Ok(Some(
-                self.move_to_with(self.normal_state, Token::ClosingTagStart),
-            )),
+            '/' => Ok(Some(self.move_to_with(self.normal_state, Token::ClosingTagStart))),
             '!' => Ok(self.move_to(State::CommentOrCDataOrDoctypeStarted)),
             _ if is_whitespace_char(c) => Ok(Some(self.move_to_with_unread(
                 self.normal_state,
@@ -555,13 +543,11 @@ impl Lexer {
             '-' => Ok(self.move_to(State::CommentStarted)),
             '[' => Ok(self.move_to(State::CDataStarted(CDataStartedSubstate::E))),
             'D' => Ok(self.move_to(State::DoctypeStarted(DoctypeStartedSubstate::D))),
-            'E' | 'A' | 'N' if matches!(self.normal_state, State::InsideDoctype) => {
-                Ok(Some(self.move_to_with_unread(
-                    State::InsideMarkupDeclaration,
-                    &[c],
-                    Token::MarkupDeclarationStart,
-                )))
-            }
+            'E' | 'A' | 'N' if matches!(self.normal_state, State::InsideDoctype) => Ok(Some(self.move_to_with_unread(
+                State::InsideMarkupDeclaration,
+                &[c],
+                Token::MarkupDeclarationStart,
+            ))),
             _ => self.handle_error("<!", c),
         }
     }
@@ -569,9 +555,7 @@ impl Lexer {
     /// Encountered '<!-'
     fn comment_started(&mut self, c: char) -> Result {
         match c {
-            '-' => Ok(Some(
-                self.move_to_with(State::InsideComment, Token::CommentStart),
-            )),
+            '-' => Ok(Some(self.move_to_with(State::InsideComment, Token::CommentStart))),
             _ => self.handle_error("<!-", c),
         }
     }
@@ -610,12 +594,8 @@ impl Lexer {
 
     fn markup_declaration_string(&mut self, c: char, q: QuoteStyle) -> Token {
         match c {
-            '"' if q == QuoteStyle::Double => {
-                self.move_to_with(State::InsideMarkupDeclaration, Token::DoubleQuote)
-            }
-            '\'' if q == QuoteStyle::Single => {
-                self.move_to_with(State::InsideMarkupDeclaration, Token::SingleQuote)
-            }
+            '"' if q == QuoteStyle::Double => self.move_to_with(State::InsideMarkupDeclaration, Token::DoubleQuote),
+            '\'' if q == QuoteStyle::Single => self.move_to_with(State::InsideMarkupDeclaration, Token::SingleQuote),
             _ => Token::Character(c),
         }
     }
@@ -650,11 +630,7 @@ impl Lexer {
     fn processing_instruction_closing(&mut self, c: char) -> Token {
         match c {
             '>' => self.move_to_with(self.normal_state, Token::ProcessingInstructionEnd),
-            _ => self.move_to_with_unread(
-                State::InsideProcessingInstruction,
-                &[c],
-                Token::Character('?'),
-            ),
+            _ => self.move_to_with_unread(State::InsideProcessingInstruction, &[c], Token::Character('?')),
         }
     }
 
@@ -678,9 +654,7 @@ impl Lexer {
                 ))),
             },
             ClosingSubstate::Second => match c {
-                '>' => Ok(Some(
-                    self.move_to_with(self.normal_state, Token::CommentEnd),
-                )),
+                '>' => Ok(Some(self.move_to_with(self.normal_state, Token::CommentEnd))),
                 // double dash not followed by a greater-than is a hard error inside comment
                 _ => self.handle_error("--", c),
             },
@@ -692,17 +666,11 @@ impl Lexer {
         match s {
             ClosingSubstate::First => match c {
                 ']' => self.move_to(State::CDataClosing(ClosingSubstate::Second)),
-                _ => {
-                    Some(self.move_to_with_unread(State::InsideCdata, &[c], Token::Character(']')))
-                }
+                _ => Some(self.move_to_with_unread(State::InsideCdata, &[c], Token::Character(']'))),
             },
             ClosingSubstate::Second => match c {
                 '>' => Some(self.move_to_with(State::Normal, Token::CDataEnd)),
-                _ => Some(self.move_to_with_unread(
-                    State::InsideCdata,
-                    &[']', c],
-                    Token::Character(']'),
-                )),
+                _ => Some(self.move_to_with_unread(State::InsideCdata, &[']', c], Token::Character(']'))),
             },
         }
     }
@@ -716,9 +684,7 @@ impl Lexer {
             },
             ClosingSubstate::Second => match c {
                 '>' => Some(self.move_to_with(self.normal_state, Token::CDataEnd)),
-                _ => {
-                    Some(self.move_to_with_unread(State::Normal, &[']', c], Token::Character(']')))
-                }
+                _ => Some(self.move_to_with_unread(State::Normal, &[']', c], Token::Character(']'))),
             },
         }
     }
@@ -805,8 +771,7 @@ mod tests {
 
     #[test]
     fn simple_lexer_test() {
-        let (mut lex, mut buf) =
-            make_lex_and_buf(r#"<a p='q'> x<b z="y">d	</b></a><p/> <?nm ?> <!-- a c --> &nbsp;"#);
+        let (mut lex, mut buf) = make_lex_and_buf(r#"<a p='q'> x<b z="y">d	</b></a><p/> <?nm ?> <!-- a c --> &nbsp;"#);
 
         assert_oks!(for lex and buf ;
             Token::OpeningTagStart
@@ -1020,8 +985,7 @@ mod tests {
 
     #[test]
     fn doctype_internal_pi_comment() {
-        let (mut lex, mut buf) =
-            make_lex_and_buf("<!DOCTYPE a [\n<!ELEMENT l ANY> <!-- <?non?>--> <?pi > ?> \n]>");
+        let (mut lex, mut buf) = make_lex_and_buf("<!DOCTYPE a [\n<!ELEMENT l ANY> <!-- <?non?>--> <?pi > ?> \n]>");
         assert_oks!(for lex and buf ;
             Token::DoctypeStart
             Token::Character(' ')

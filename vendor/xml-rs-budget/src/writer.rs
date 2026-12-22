@@ -57,15 +57,12 @@ impl<W: Write> EventWriter<W> {
                 version,
                 encoding,
                 standalone,
-            } => self.emitter.emit_start_document(
-                &mut self.sink,
-                version,
-                encoding.unwrap_or("UTF-8"),
-                standalone,
-            ),
-            XmlEvent::ProcessingInstruction { name, data } => self
+            } => self
                 .emitter
-                .emit_processing_instruction(&mut self.sink, name, data),
+                .emit_start_document(&mut self.sink, version, encoding.unwrap_or("UTF-8"), standalone),
+            XmlEvent::ProcessingInstruction { name, data } => {
+                self.emitter.emit_processing_instruction(&mut self.sink, name, data)
+            }
             XmlEvent::StartElement {
                 name,
                 attributes,
@@ -76,8 +73,7 @@ impl<W: Write> EventWriter<W> {
                     .push_empty()
                     .checked_target()
                     .extend(namespace.as_ref());
-                self.emitter
-                    .emit_start_element(&mut self.sink, name, &attributes)
+                self.emitter.emit_start_element(&mut self.sink, name, &attributes)
             }
             XmlEvent::EndElement { name } => {
                 let r = self.emitter.emit_end_element(&mut self.sink, name);

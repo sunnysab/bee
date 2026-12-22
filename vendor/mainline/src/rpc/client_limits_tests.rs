@@ -4,9 +4,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::common::{FindNodeRequestArguments, Id, Node};
 
-use super::{
-    client_limits, config, GetRequestSpecific, IterativeQuery, Rpc, MAX_CACHED_ITERATIVE_QUERIES,
-};
+use super::{client_limits, config, GetRequestSpecific, IterativeQuery, Rpc, MAX_CACHED_ITERATIVE_QUERIES};
 
 fn rpc(client_only: bool) -> Rpc {
     Rpc::new(config::Config {
@@ -29,10 +27,7 @@ fn query(strict: bool) -> IterativeQuery {
         strict,
     );
 
-    query.add_candidate(Node::new(
-        Id::random(),
-        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1),
-    ));
+    query.add_candidate(Node::new(Id::random(), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1)));
 
     query
 }

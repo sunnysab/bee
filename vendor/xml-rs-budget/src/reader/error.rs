@@ -245,9 +245,7 @@ impl PartialEq for ErrorKind {
         match (self, other) {
             (UnexpectedEof, UnexpectedEof) => true,
             (Utf8(left), Utf8(right)) => left == right,
-            (Io(left), Io(right)) => {
-                left.kind() == right.kind() && left.description() == right.description()
-            }
+            (Io(left), Io(right)) => left.kind() == right.kind() && left.description() == right.description(),
             (Syntax(left), Syntax(right)) => left == right,
 
             (_, _) => false,

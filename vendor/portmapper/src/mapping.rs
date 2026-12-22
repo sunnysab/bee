@@ -208,18 +208,10 @@ impl Mapping {
         bound: Option<&GatewayBinding>,
         guard: Option<&crate::RequestGuard>,
     ) -> Result<Self, Error> {
-        pcp::Mapping::new(
-            protocol,
-            local_ip,
-            local_port,
-            gateway,
-            external_addr,
-            bound,
-            guard,
-        )
-        .await
-        .map(Self::Pcp)
-        .map_err(Error::from)
+        pcp::Mapping::new(protocol, local_ip, local_port, gateway, external_addr, bound, guard)
+            .await
+            .map(Self::Pcp)
+            .map_err(Error::from)
     }
 
     /// Create a new NAT-PMP mapping.
@@ -279,24 +271,10 @@ impl Mapping {
         pending: &nat_pmp::Pending,
     ) -> Result<Self, Error> {
         match self {
-            Mapping::Upnp(m) => m
-                .renew(bound, guard)
-                .await
-                .map(Self::Upnp)
-                .map_err(Error::from),
-            Mapping::Pcp(m) => m
-                .renew(bound, guard)
-                .await
-                .map(Self::Pcp)
-                .map_err(Error::from),
+            Mapping::Upnp(m) => m.renew(bound, guard).await.map(Self::Upnp).map_err(Error::from),
+            Mapping::Pcp(m) => m.renew(bound, guard).await.map(Self::Pcp).map_err(Error::from),
             Mapping::NatPmp(m) => m
-                .renew_with_pending(
-                    crate::RequestContext {
-                        binding: bound,
-                        guard,
-                    },
-                    Some(pending),
-                )
+                .renew_with_pending(crate::RequestContext { binding: bound, guard }, Some(pending))
                 .await
                 .map(Self::NatPmp)
                 .map_err(Error::from),

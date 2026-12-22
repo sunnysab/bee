@@ -2,8 +2,7 @@
 
 use super::{Error, ErrorKind};
 use crate::common::{
-    is_name_char, is_name_start_char, is_whitespace_char, is_xml10_char, is_xml11_char,
-    is_xml11_char_not_restricted,
+    is_name_char, is_name_start_char, is_whitespace_char, is_xml10_char, is_xml11_char, is_xml11_char_not_restricted,
 };
 use crate::common::{Position, TextPosition, XmlVersion};
 use crate::name::OwnedName;
@@ -322,9 +321,9 @@ struct MarkupData {
 
     element_name: Option<OwnedName>, // used for element name
 
-    quote: Option<QuoteToken>, // used to hold opening quote for attribute value
+    quote: Option<QuoteToken>,    // used to hold opening quote for attribute value
     attr_name: Option<OwnedName>, // used to hold attribute name
-    attributes: AttributesSet, // used to hold all accumulated attributes
+    attributes: AttributesSet,    // used to hold all accumulated attributes
 }
 
 impl PullParser {
@@ -432,9 +431,12 @@ impl PullParser {
     #[inline]
     #[track_caller]
     fn push_pos(&mut self) {
-        debug_assert!(self.pos.len() != self.pos.capacity(), "You've found a bug in xml-rs, caused by calls to push_pos() in states that don't end up emitting events.
+        debug_assert!(
+            self.pos.len() != self.pos.capacity(),
+            "You've found a bug in xml-rs, caused by calls to push_pos() in states that don't end up emitting events.
             This case is ignored in release mode, and merely causes document positions to be out of sync.
-            Please file a bug and include the XML document that triggers this assert.");
+            Please file a bug and include the XML document that triggers this assert."
+        );
 
         // it has capacity preallocated for more than it ever needs, so this reduces code size
         if self.pos.len() != self.pos.capacity() {
@@ -497,12 +499,7 @@ impl PullParser {
     /// # Parameters
     /// * `t`       --- next token;
     /// * `on_name` --- a callback which is executed when whitespace is encountered.
-    fn read_qualified_name<F>(
-        &mut self,
-        t: Token,
-        target: QualifiedNameTarget,
-        on_name: F,
-    ) -> Option<Result>
+    fn read_qualified_name<F>(&mut self, t: Token, target: QualifiedNameTarget, on_name: F) -> Option<Result>
     where
         F: Fn(&mut Self, Token, OwnedName) -> Option<Result>,
     {
@@ -525,8 +522,7 @@ impl PullParser {
 
             Token::Character(c)
                 if c != ':'
-                    && (self.buf.is_empty() && is_name_start_char(c)
-                        || self.buf_has_data() && is_name_char(c)) =>
+                    && (self.buf.is_empty() && is_name_start_char(c) || self.buf_has_data() && is_name_char(c)) =>
             {
                 if self.buf.len() > self.config.max_name_length {
                     return Some(self.error(SyntaxError::ExceededConfiguredLimit));
@@ -535,13 +531,9 @@ impl PullParser {
                 None
             }
 
-            Token::EqualsSign if target == QualifiedNameTarget::AttributeNameTarget => {
-                invoke_callback(self, t)
-            }
+            Token::EqualsSign if target == QualifiedNameTarget::AttributeNameTarget => invoke_callback(self, t),
 
-            Token::EmptyTagEnd if target == QualifiedNameTarget::OpeningTagNameTarget => {
-                invoke_callback(self, t)
-            }
+            Token::EmptyTagEnd if target == QualifiedNameTarget::OpeningTagNameTarget => invoke_callback(self, t),
 
             Token::TagEnd
                 if target == QualifiedNameTarget::OpeningTagNameTarget
@@ -630,9 +622,7 @@ impl PullParser {
         match self.nst.get(name.borrow().prefix_repr()) {
             Some("") => name.namespace = None, // default namespace
             Some(ns) => name.namespace = Some(ns.into()),
-            None => {
-                return Some(self.error(SyntaxError::UnboundElementPrefix(name.to_string().into())))
-            }
+            None => return Some(self.error(SyntaxError::UnboundElementPrefix(name.to_string().into()))),
         }
 
         // check and fix accumulated attributes prefixes
@@ -641,11 +631,7 @@ impl PullParser {
                 let new_ns = match self.nst.get(pfx) {
                     Some("") => None, // default namespace
                     Some(ns) => Some(ns.into()),
-                    None => {
-                        return Some(
-                            self.error(SyntaxError::UnboundAttribute(attr.name.to_string().into())),
-                        )
-                    }
+                    None => return Some(self.error(SyntaxError::UnboundAttribute(attr.name.to_string().into()))),
                 };
                 attr.name.namespace = new_ns;
             }
@@ -675,9 +661,7 @@ impl PullParser {
         match self.nst.get(name.borrow().prefix_repr()) {
             Some("") => name.namespace = None, // default namespace
             Some(ns) => name.namespace = Some(ns.into()),
-            None => {
-                return Some(self.error(SyntaxError::UnboundElementPrefix(name.to_string().into())))
-            }
+            None => return Some(self.error(SyntaxError::UnboundElementPrefix(name.to_string().into()))),
         }
 
         let op_name = self.est.pop()?;
@@ -686,9 +670,7 @@ impl PullParser {
             self.pop_namespace = true;
             self.into_state_emit(State::OutsideTag, Ok(XmlEvent::EndElement { name }))
         } else {
-            Some(self.error(SyntaxError::UnexpectedClosingTag(
-                format!("{name} != {op_name}").into(),
-            )))
+            Some(self.error(SyntaxError::UnexpectedClosingTag(format!("{name} != {op_name}").into())))
         }
     }
 
@@ -819,8 +801,7 @@ mod tests {
         let (mut r, mut p) = test_data!(r#"<?xml version="1.0"standalone="yes"?>"#);
         expect_event!(r, p, Err(_));
 
-        let (mut r, mut p) =
-            test_data!(r#"<?xml version="1.0" encoding="utf-8"standalone="yes"?>"#);
+        let (mut r, mut p) = test_data!(r#"<?xml version="1.0" encoding="utf-8"standalone="yes"?>"#);
         expect_event!(r, p, Err(_));
     }
 

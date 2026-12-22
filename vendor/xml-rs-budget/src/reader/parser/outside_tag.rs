@@ -4,8 +4,8 @@ use crate::reader::events::XmlEvent;
 use crate::reader::lexer::Token;
 
 use super::{
-    ClosingTagSubstate, DoctypeSubstate, Encountered, OpeningTagSubstate,
-    ProcessingInstructionSubstate, PullParser, Result, State,
+    ClosingTagSubstate, DoctypeSubstate, Encountered, OpeningTagSubstate, ProcessingInstructionSubstate, PullParser,
+    Result, State,
 };
 
 impl PullParser {
@@ -78,18 +78,14 @@ impl PullParser {
                 None
             }
 
-            Token::CommentStart
-                if self.config.c.coalesce_characters && self.config.c.ignore_comments =>
-            {
+            Token::CommentStart if self.config.c.coalesce_characters && self.config.c.ignore_comments => {
                 let next_event = self.set_encountered(Encountered::Comment);
                 // We need to switch the lexer into a comment mode inside comments
                 self.into_state(State::InsideComment, next_event)
             }
 
             Token::CDataStart
-                if self.depth() > 0
-                    && self.config.c.coalesce_characters
-                    && self.config.c.cdata_to_characters =>
+                if self.depth() > 0 && self.config.c.coalesce_characters && self.config.c.cdata_to_characters =>
             {
                 if self.buf.is_empty() {
                     self.push_pos(); // CDataEnd will pop pos if the buffer remains empty
@@ -111,9 +107,7 @@ impl PullParser {
                         debug_assert!(buf.chars().all(|ch| ch.is_whitespace()), "ws={buf:?}");
                         Some(Ok(XmlEvent::Whitespace(buf)))
                     } else if self.config.c.trim_whitespace {
-                        Some(Ok(XmlEvent::Characters(
-                            buf.trim_matches(is_whitespace_char).into(),
-                        )))
+                        Some(Ok(XmlEvent::Characters(buf.trim_matches(is_whitespace_char).into())))
                     } else {
                         Some(Ok(XmlEvent::Characters(buf)))
                     }
@@ -137,16 +131,12 @@ impl PullParser {
                             next_event = Some(e);
                         }
                         self.nst.push_empty();
-                        self.into_state(
-                            State::InsideOpeningTag(OpeningTagSubstate::InsideName),
-                            next_event,
-                        )
+                        self.into_state(State::InsideOpeningTag(OpeningTagSubstate::InsideName), next_event)
                     }
 
-                    Token::ClosingTagStart if self.depth() > 0 => self.into_state(
-                        State::InsideClosingTag(ClosingTagSubstate::CTInsideName),
-                        next_event,
-                    ),
+                    Token::ClosingTagStart if self.depth() > 0 => {
+                        self.into_state(State::InsideClosingTag(ClosingTagSubstate::CTInsideName), next_event)
+                    }
 
                     Token::CommentStart => {
                         if let Some(e) = self.set_encountered(Encountered::Comment) {
@@ -169,15 +159,11 @@ impl PullParser {
                     }
 
                     Token::ProcessingInstructionStart => self.into_state(
-                        State::InsideProcessingInstruction(
-                            ProcessingInstructionSubstate::PIInsideName,
-                        ),
+                        State::InsideProcessingInstruction(ProcessingInstructionSubstate::PIInsideName),
                         next_event,
                     ),
 
-                    Token::CDataStart if self.depth() > 0 => {
-                        self.into_state(State::InsideCData, next_event)
-                    }
+                    Token::CDataStart if self.depth() > 0 => self.into_state(State::InsideCData, next_event),
 
                     _ => Some(self.error(SyntaxError::UnexpectedToken(t))),
                 }
@@ -217,10 +203,7 @@ impl PullParser {
             Token::OpeningTagStart => {
                 let next_event = self.set_encountered(Encountered::Element);
                 self.nst.push_empty();
-                self.into_state(
-                    State::InsideOpeningTag(OpeningTagSubstate::InsideName),
-                    next_event,
-                )
+                self.into_state(State::InsideOpeningTag(OpeningTagSubstate::InsideName), next_event)
             }
 
             Token::DoctypeStart => {

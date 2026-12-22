@@ -14,13 +14,13 @@ use flume::{Receiver, Sender};
 
 use crate::{
     common::{
-        hash_immutable, most_recent_mutable_item, AnnouncePeerRequestArguments,
-        FindNodeRequestArguments, GetPeersRequestArguments, GetValueRequestArguments, Id,
-        MutableItem, PutImmutableRequestArguments, PutMutableRequestArguments, PutRequestSpecific,
+        hash_immutable, most_recent_mutable_item, AnnouncePeerRequestArguments, FindNodeRequestArguments,
+        GetPeersRequestArguments, GetValueRequestArguments, Id, MutableItem, PutImmutableRequestArguments,
+        PutMutableRequestArguments, PutRequestSpecific,
     },
     rpc::{
-        client_limits, config::Config, to_socket_address, ConcurrencyError, GetMutableOutcome,
-        GetRequestSpecific, Info, PutError, PutOutcome, PutQueryError,
+        client_limits, config::Config, to_socket_address, ConcurrencyError, GetMutableOutcome, GetRequestSpecific,
+        Info, PutError, PutOutcome, PutQueryError,
     },
     DatagramIo, Node, ServerSettings,
 };
@@ -280,14 +280,7 @@ impl Dht {
                         counters: Arc::clone(&counters),
                         finished,
                     };
-                    lifecycle::run(
-                        config,
-                        io,
-                        work_receiver,
-                        control_receiver,
-                        &stop,
-                        &counters,
-                    );
+                    lifecycle::run(config, io, work_receiver, control_receiver, &stop, &counters);
                 }
             })?;
 
@@ -301,19 +294,12 @@ impl Dht {
 
         let (sender, receiver) = flume::bounded(1);
 
-        dht.send_control(ControlMessage::Check(sender))
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "dht actor thread unexpectedly shutdown",
-                )
-            })?;
+        dht.send_control(ControlMessage::Check(sender)).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "dht actor thread unexpectedly shutdown")
+        })?;
 
         receiver.recv().map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "dht actor thread unexpectedly shutdown",
-            )
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "dht actor thread unexpectedly shutdown")
         })??;
 
         Ok(dht)
@@ -389,10 +375,7 @@ impl Dht {
     /// blocked by a slow actor. Unlike the legacy stream, the returned [PeersStatus] also reports
     /// a refusal for the query budget or a cancellation, so an empty stream is never ambiguous.
     #[allow(deprecated)]
-    pub fn try_get_peers(
-        &self,
-        info_hash: Id,
-    ) -> Result<(GetIterator<Vec<SocketAddrV4>>, PeersStatus), RequestError> {
+    pub fn try_get_peers(&self, info_hash: Id) -> Result<(GetIterator<Vec<SocketAddrV4>>, PeersStatus), RequestError> {
         let (peers, receiver) = self.result_channel::<Vec<SocketAddrV4>>();
         let (status, status_receiver) = flume::bounded(1);
 
@@ -401,10 +384,7 @@ impl Dht {
             ResponseSender::PeersWithStatus { peers, status },
         ))?;
 
-        Ok((
-            GetIterator(receiver.into_iter()),
-            PeersStatus(status_receiver),
-        ))
+        Ok((GetIterator(receiver.into_iter()), PeersStatus(status_receiver)))
     }
 
     /// Fallible [Self::announce_peer].
@@ -447,9 +427,7 @@ impl Dht {
 
         match receiver.recv().map_err(|_| RequestError::Closed)? {
             Ok(outcome) => Ok(outcome.target),
-            Err(PutError::Query(PutQueryError::Cancelled)) if guarded => {
-                Err(RequestError::Cancelled)
-            }
+            Err(PutError::Query(PutQueryError::Cancelled)) if guarded => Err(RequestError::Cancelled),
             Err(error) => Err(put_error(error)),
         }
     }
@@ -676,11 +654,7 @@ impl Dht {
     /// Get the most recent [MutableItem] from the network.
     #[allow(deprecated)]
     #[deprecated(note = "use the async API via Dht::as_async() instead")]
-    pub fn get_mutable_most_recent(
-        &self,
-        public_key: &[u8; 32],
-        salt: Option<&[u8]>,
-    ) -> Option<MutableItem> {
+    pub fn get_mutable_most_recent(&self, public_key: &[u8; 32], salt: Option<&[u8]>) -> Option<MutableItem> {
         self.get_mutable(public_key, salt, None)
             .fold(None::<MutableItem>, most_recent_mutable_item)
     }
@@ -783,11 +757,7 @@ impl Dht {
     ///
     /// Note: extra nodes need to have [Node::valid_token].
     #[deprecated(note = "use the async API via Dht::as_async() instead")]
-    pub fn put(
-        &self,
-        request: PutRequestSpecific,
-        extra_nodes: Option<Box<[Node]>>,
-    ) -> Result<Id, PutError> {
+    pub fn put(&self, request: PutRequestSpecific, extra_nodes: Option<Box<[Node]>>) -> Result<Id, PutError> {
         self.put_inner(request, extra_nodes)
             .recv()
             .expect("Query was dropped before sending a response, please open an issue.")
@@ -871,10 +841,7 @@ impl Dht {
     /// Seed the routing table from a fixed peer list, bounded before it is queued.
     pub(crate) fn seed_routing(&self, nodes: Vec<Node>) -> flume::Receiver<()> {
         let nodes = if self.strict {
-            nodes
-                .into_iter()
-                .take(client_limits::MAX_SEED_NODES)
-                .collect()
+            nodes.into_iter().take(client_limits::MAX_SEED_NODES).collect()
         } else {
             nodes
         };
@@ -965,10 +932,7 @@ pub enum ResponseSender {
     Mutable(Sender<MutableItem>),
     #[cfg_attr(
         not(feature = "async"),
-        allow(
-            dead_code,
-            reason = "Only the async API constructs detailed response channels"
-        )
+        allow(dead_code, reason = "Only the async API constructs detailed response channels")
     )]
     MutableDetailed {
         values: Sender<MutableItem>,
@@ -983,9 +947,7 @@ impl ResponseSender {
         match self {
             ResponseSender::ClosestNodes(sender) => sender.is_disconnected(),
             ResponseSender::Peers(sender) => sender.is_disconnected(),
-            ResponseSender::PeersWithStatus { peers, status } => {
-                peers.is_disconnected() && status.is_disconnected()
-            }
+            ResponseSender::PeersWithStatus { peers, status } => peers.is_disconnected() && status.is_disconnected(),
             ResponseSender::Mutable(sender) => sender.is_disconnected(),
             ResponseSender::MutableDetailed { values, outcome } => {
                 values.is_disconnected() && outcome.is_disconnected()
@@ -1019,10 +981,7 @@ impl PeersStatus {
     /// Async variant of [Self::recv].
     #[cfg(feature = "async")]
     pub async fn recv_async(self) -> Result<(), RequestError> {
-        self.0
-            .recv_async()
-            .await
-            .map_err(|_| RequestError::Closed)?
+        self.0.recv_async().await.map_err(|_| RequestError::Closed)?
     }
 }
 
@@ -1298,10 +1257,7 @@ mod test {
     #[test]
     fn bind_twice() {
         let a = Dht::client().unwrap();
-        let result = Dht::builder()
-            .port(a.info().local_addr().port())
-            .server_mode()
-            .build();
+        let result = Dht::builder().port(a.info().local_addr().port()).server_mode().build();
 
         assert!(result.is_err());
     }
@@ -1323,8 +1279,7 @@ mod test {
 
         let info_hash = Id::random();
 
-        a.announce_peer(info_hash, Some(45555))
-            .expect("failed to announce");
+        a.announce_peer(info_hash, Some(45555)).expect("failed to announce");
 
         let peers = b.get_peers(info_hash).next().expect("No peers");
 
@@ -1387,8 +1342,8 @@ mod test {
             .unwrap();
 
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         let seq = 1000;
@@ -1422,8 +1377,8 @@ mod test {
             .unwrap();
 
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         let seq = 1000;
@@ -1433,9 +1388,7 @@ mod test {
 
         a.put_mutable(item.clone(), None).unwrap();
 
-        let response = b
-            .get_mutable(signer.verifying_key().as_bytes(), None, Some(seq))
-            .next();
+        let response = b.get_mutable(signer.verifying_key().as_bytes(), None, Some(seq)).next();
 
         assert!(&response.is_none());
     }
@@ -1451,8 +1404,8 @@ mod test {
             .unwrap();
 
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         let newer = MutableItem::new(signer.clone(), b"newer", 1001, None);
@@ -1502,8 +1455,8 @@ mod test {
             .unwrap();
 
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         let key = signer.verifying_key().to_bytes();
@@ -1514,15 +1467,9 @@ mod test {
 
         a.put_mutable(item.clone(), None).unwrap();
 
-        let _response_first = b
-            .get_mutable(&key, None, None)
-            .next()
-            .expect("No mutable values");
+        let _response_first = b.get_mutable(&key, None, None).next().expect("No mutable values");
 
-        let response_second = b
-            .get_mutable(&key, None, None)
-            .next()
-            .expect("No mutable values");
+        let response_second = b.get_mutable(&key, None, None).next().expect("No mutable values");
 
         assert_eq!(&response_second, &item);
     }
@@ -1538,8 +1485,8 @@ mod test {
             .unwrap();
 
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         let seq = 1000;
@@ -1579,8 +1526,8 @@ mod test {
             let client = client.clone();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
 
             let seq = 1000;
@@ -1621,8 +1568,8 @@ mod test {
             .unwrap();
 
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         // First
@@ -1630,8 +1577,7 @@ mod test {
             let item = MutableItem::new(signer.clone(), &[], 1000, None);
 
             let (sender, _) = flume::bounded::<Result<PutOutcome, PutError>>(1);
-            let request =
-                PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(item, None));
+            let request = PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(item, None));
             client.send(ActorMessage::Put(request, sender, None));
         }
 
@@ -1656,8 +1602,8 @@ mod test {
             .unwrap();
 
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         client
@@ -1666,9 +1612,7 @@ mod test {
 
         assert!(matches!(
             client.put_mutable(MutableItem::new(signer, &[], 1000, None), None),
-            Err(PutMutableError::Concurrency(
-                ConcurrencyError::NotMostRecent
-            ))
+            Err(PutMutableError::Concurrency(ConcurrencyError::NotMostRecent))
         ));
     }
 
@@ -1683,8 +1627,8 @@ mod test {
             .unwrap();
 
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         client
@@ -1743,9 +1687,6 @@ mod test {
 
         let testnet = Testnet::builder(size).build().unwrap();
 
-        assert!(testnet
-            .nodes
-            .iter()
-            .all(|n| n.to_bootstrap().len() == size - 1));
+        assert!(testnet.nodes.iter().all(|n| n.to_bootstrap().len() == size - 1));
     }
 }

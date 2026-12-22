@@ -26,10 +26,9 @@ use put_query::PutQuery;
 
 use crate::common::{
     validate_immutable, ErrorSpecific, FindNodeRequestArguments, GetImmutableResponseArguments,
-    GetMutableResponseArguments, GetPeersResponseArguments, GetValueRequestArguments, Id, Message,
-    MessageType, MutableItem, NoMoreRecentValueResponseArguments, NoValuesResponseArguments, Node,
-    PutRequestSpecific, RequestSpecific, RequestTypeSpecific, ResponseSpecific, RoutingTable,
-    MAX_BUCKET_SIZE_K,
+    GetMutableResponseArguments, GetPeersResponseArguments, GetValueRequestArguments, Id, Message, MessageType,
+    MutableItem, NoMoreRecentValueResponseArguments, NoValuesResponseArguments, Node, PutRequestSpecific,
+    RequestSpecific, RequestTypeSpecific, ResponseSpecific, RoutingTable, MAX_BUCKET_SIZE_K,
 };
 use server::Server;
 
@@ -139,10 +138,7 @@ impl Rpc {
         Self::new_inner(config, None)
     }
 
-    pub(crate) fn new_inner(
-        config: config::Config,
-        io: Option<Box<dyn DatagramIo>>,
-    ) -> Result<Self, std::io::Error> {
+    pub(crate) fn new_inner(config: config::Config, io: Option<Box<dyn DatagramIo>>) -> Result<Self, std::io::Error> {
         let id = if let Some(ip) = config.public_ip {
             Id::from_ip(ip.into())
         } else {
@@ -253,8 +249,7 @@ impl Rpc {
     ///
     /// [Read more](https://github.com/pubky/mainline/blob/main/docs/dht_size_estimate.md)
     pub fn dht_size_estimate(&self) -> (usize, f64) {
-        let normal =
-            self.dht_size_estimates_sum as usize / self.cached_iterative_queries.len().max(1);
+        let normal = self.dht_size_estimates_sum as usize / self.cached_iterative_queries.len().max(1);
 
         // See https://github.com/pubky/mainline/blob/main/docs/standard-deviation-vs-lookups.png
         let std_dev = 0.281 * (self.cached_iterative_queries.len() as f64).powf(-0.529);
@@ -309,12 +304,7 @@ impl Rpc {
     }
 
     /// Send a response to the given address.
-    pub fn response(
-        &mut self,
-        address: SocketAddrV4,
-        transaction_id: u32,
-        response: ResponseSpecific,
-    ) {
+    pub fn response(&mut self, address: SocketAddrV4, transaction_id: u32, response: ResponseSpecific) {
         self.socket.response(address, transaction_id, response)
     }
 
@@ -327,11 +317,7 @@ impl Rpc {
     /// the cached closest_nodes aren't fresh enough.
     ///
     /// - `request`: the put request.
-    pub fn put(
-        &mut self,
-        request: PutRequestSpecific,
-        extra_nodes: Option<Box<[Node]>>,
-    ) -> Result<(), PutError> {
+    pub fn put(&mut self, request: PutRequestSpecific, extra_nodes: Option<Box<[Node]>>) -> Result<(), PutError> {
         self.put_guarded(request, extra_nodes, None)
     }
 
@@ -356,14 +342,9 @@ impl Rpc {
             return Err(PutQueryError::Busy.into());
         }
 
-        if let PutRequestSpecific::PutMutable(PutMutableRequestArguments {
-            sig, cas, seq, ..
-        }) = &request
-        {
-            if let Some(PutRequestSpecific::PutMutable(inflight_request)) = self
-                .put_queries
-                .get(&target)
-                .map(|existing| &existing.request)
+        if let PutRequestSpecific::PutMutable(PutMutableRequestArguments { sig, cas, seq, .. }) = &request {
+            if let Some(PutRequestSpecific::PutMutable(inflight_request)) =
+                self.put_queries.get(&target).map(|existing| &existing.request)
             {
                 debug!(?inflight_request, ?request, "Possible conflict risk");
 
@@ -409,16 +390,13 @@ impl Rpc {
             .cached_iterative_queries
             .get(&target)
             .map(|cached| cached.closest_responding_nodes.clone())
-            .filter(|closest_nodes| {
-                !closest_nodes.is_empty() && closest_nodes.iter().any(Node::valid_token)
-            });
+            .filter(|closest_nodes| !closest_nodes.is_empty() && closest_nodes.iter().any(Node::valid_token));
 
         // Admission happens before anything is registered, so a PUT can never be left waiting
         // for a token query that was itself refused. A lookup that already runs for this target
         // is reused, so it must not reserve a second slot.
         if self.client_only {
-            let creates_get =
-                cached_closest.is_none() && !self.iterative_queries.contains_key(&target);
+            let creates_get = cached_closest.is_none() && !self.iterative_queries.contains_key(&target);
             let needed = 1 + usize::from(creates_get);
 
             if self.active_queries() + needed > client_limits::MAX_ACTIVE_QUERIES {
@@ -473,11 +451,7 @@ impl Rpc {
     /// A client-only node refuses a new query when its fixed query budget is full; the refusal is
     /// visible as `None` too, so actor integrations must use the crate-private admission entry
     /// point to tell "created" from "refused".
-    pub fn get(
-        &mut self,
-        request: GetRequestSpecific,
-        extra_nodes: Option<&[SocketAddrV4]>,
-    ) -> Option<Vec<Response>> {
+    pub fn get(&mut self, request: GetRequestSpecific, extra_nodes: Option<&[SocketAddrV4]>) -> Option<Vec<Response>> {
         match self.admit_get(request, extra_nodes) {
             GetAdmission::Existing(responses) => Some(responses),
             GetAdmission::Started => None,
@@ -612,9 +586,7 @@ impl Rpc {
 
     /// Whether a registered PUT still waits for its token lookup to finish.
     pub(crate) fn put_awaits_get(&self, target: Id) -> bool {
-        self.put_queries
-            .get(&target)
-            .is_some_and(|query| !query.started())
+        self.put_queries.get(&target).is_some_and(|query| !query.started())
     }
 
     /// Whether `target` is this node's own internal bootstrap lookup.
@@ -655,12 +627,7 @@ impl Rpc {
     ///   rebootstrap query.
     ///
     /// Returns: Nothing.
-    fn handle_request(
-        &mut self,
-        from: SocketAddrV4,
-        transaction_id: u32,
-        request_specific: RequestSpecific,
-    ) {
+    fn handle_request(&mut self, from: SocketAddrV4, transaction_id: u32, request_specific: RequestSpecific) {
         // By default we only add nodes that responds to our requests.
         //
         // This is the only exception; the first node creating the DHT,
@@ -783,11 +750,8 @@ impl Rpc {
             .find(|query| query.is_inflight(message.transaction_id))
         {
             let is_query_response = query.is_inflight_query_request(message.transaction_id);
-            let is_mutable_get_query_response = is_query_response
-                && matches!(
-                    &query.request.request_type,
-                    RequestTypeSpecific::GetValue(_)
-                );
+            let is_mutable_get_query_response =
+                is_query_response && matches!(&query.request.request_type, RequestTypeSpecific::GetValue(_));
 
             // KrpcSocket would not give us a response from the wrong address for the transaction_id
             should_add_node = true;
@@ -809,10 +773,7 @@ impl Rpc {
             let target = query.target();
 
             match message.message_type {
-                MessageType::Response(ResponseSpecific::GetPeers(GetPeersResponseArguments {
-                    values,
-                    ..
-                })) => {
+                MessageType::Response(ResponseSpecific::GetPeers(GetPeersResponseArguments { values, .. })) => {
                     if is_mutable_get_query_response {
                         query.record_invalid_response();
                     }
@@ -822,11 +783,11 @@ impl Rpc {
 
                     return Some((target, response));
                 }
-                MessageType::Response(ResponseSpecific::GetImmutable(
-                    GetImmutableResponseArguments {
-                        v, responder_id, ..
-                    },
-                )) => {
+                MessageType::Response(ResponseSpecific::GetImmutable(GetImmutableResponseArguments {
+                    v,
+                    responder_id,
+                    ..
+                })) => {
                     if is_mutable_get_query_response {
                         query.record_invalid_response();
                     }
@@ -848,16 +809,14 @@ impl Rpc {
                         "Invalid immutable value"
                     );
                 }
-                MessageType::Response(ResponseSpecific::GetMutable(
-                    GetMutableResponseArguments {
-                        v,
-                        seq,
-                        sig,
-                        k,
-                        responder_id,
-                        ..
-                    },
-                )) => {
+                MessageType::Response(ResponseSpecific::GetMutable(GetMutableResponseArguments {
+                    v,
+                    seq,
+                    sig,
+                    k,
+                    responder_id,
+                    ..
+                })) => {
                     let salt = match query.request.request_type.clone() {
                         RequestTypeSpecific::GetValue(args) => args.salt,
                         _ => None,
@@ -880,21 +839,15 @@ impl Rpc {
                                 query.record_invalid_mutable_value();
                             }
 
-                            debug!(
-                                ?error,
-                                ?from,
-                                ?responder_id,
-                                ?from_version,
-                                "Invalid mutable record"
-                            );
+                            debug!(?error, ?from, ?responder_id, ?from_version, "Invalid mutable record");
                         }
                     }
                 }
-                MessageType::Response(ResponseSpecific::NoMoreRecentValue(
-                    NoMoreRecentValueResponseArguments {
-                        seq, responder_id, ..
-                    },
-                )) => {
+                MessageType::Response(ResponseSpecific::NoMoreRecentValue(NoMoreRecentValueResponseArguments {
+                    seq,
+                    responder_id,
+                    ..
+                })) => {
                     if is_mutable_get_query_response {
                         query.record_no_more_recent();
                     }
@@ -913,8 +866,7 @@ impl Rpc {
                     );
                 }
                 MessageType::Response(ResponseSpecific::NoValues(NoValuesResponseArguments {
-                    responder_id,
-                    ..
+                    responder_id, ..
                 })) => {
                     if is_mutable_get_query_response {
                         query.record_no_values();
@@ -1143,10 +1095,7 @@ impl Rpc {
                 responders_dht_size_estimate,
                 subnets: subnets_count,
 
-                is_find_node: matches!(
-                    query.request.request_type,
-                    RequestTypeSpecific::FindNode(_)
-                ),
+                is_find_node: matches!(query.request.request_type, RequestTypeSpecific::FindNode(_)),
             },
         );
 
@@ -1159,8 +1108,7 @@ impl Rpc {
     }
 
     fn responders_based_dht_size_estimate(&self) -> usize {
-        self.responders_based_dht_size_estimates_sum as usize
-            / self.responders_based_dht_size_estimates_count.max(1)
+        self.responders_based_dht_size_estimates_sum as usize / self.responders_based_dht_size_estimates_count.max(1)
     }
 
     fn average_subnets(&self) -> usize {
@@ -1223,8 +1171,7 @@ impl Rpc {
                 continue;
             }
 
-            let closest_nodes = if let RequestTypeSpecific::FindNode(_) = query.request.request_type
-            {
+            let closest_nodes = if let RequestTypeSpecific::FindNode(_) = query.request.request_type {
                 finished_self_findnode = *id == self_id;
 
                 query
@@ -1245,11 +1192,8 @@ impl Rpc {
             done_get_queries.push(GetQueryOutcome {
                 id: *id,
                 closest_nodes,
-                mutable_outcome: matches!(
-                    query.request.request_type,
-                    RequestTypeSpecific::GetValue(_)
-                )
-                .then(|| query.mutable_outcome()),
+                mutable_outcome: matches!(query.request.request_type, RequestTypeSpecific::GetValue(_))
+                    .then(|| query.mutable_outcome()),
             });
         }
 
@@ -1410,8 +1354,8 @@ mod tests {
         .unwrap();
 
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         let item = MutableItem::new(signer, b"value", 1000, None);
@@ -1459,12 +1403,10 @@ mod tests {
             responder,
             Message {
                 transaction_id: 0,
-                message_type: MessageType::Response(ResponseSpecific::FindNode(
-                    FindNodeResponseArguments {
-                        responder_id: Id::random(),
-                        nodes: Vec::new().into_boxed_slice(),
-                    },
-                )),
+                message_type: MessageType::Response(ResponseSpecific::FindNode(FindNodeResponseArguments {
+                    responder_id: Id::random(),
+                    nodes: Vec::new().into_boxed_slice(),
+                })),
                 version: None,
                 read_only: false,
                 requester_ip: None,
@@ -1513,10 +1455,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(
-            !conflicting.server_mode(),
-            "client_only must override server_mode"
-        );
+        assert!(!conflicting.server_mode(), "client_only must override server_mode");
     }
 
     #[test]
@@ -1535,10 +1474,7 @@ mod tests {
 
             rpc.tick();
 
-            assert!(
-                !rpc.server_mode(),
-                "client_only must never switch to server mode"
-            );
+            assert!(!rpc.server_mode(), "client_only must never switch to server mode");
         }
     }
 
@@ -1580,10 +1516,7 @@ mod tests {
 
         let ping = ping_request(42);
         requester
-            .send_to(
-                &ping.to_bytes().unwrap(),
-                SocketAddr::from(strict.local_addr()),
-            )
+            .send_to(&ping.to_bytes().unwrap(), SocketAddr::from(strict.local_addr()))
             .unwrap();
 
         for _ in 0..3 {
@@ -1606,10 +1539,7 @@ mod tests {
 
         let ping = ping_request(43);
         requester
-            .send_to(
-                &ping.to_bytes().unwrap(),
-                SocketAddr::from(server.local_addr()),
-            )
+            .send_to(&ping.to_bytes().unwrap(), SocketAddr::from(server.local_addr()))
             .unwrap();
 
         let mut answered = false;
@@ -1670,21 +1600,16 @@ mod tests {
             version: None,
             requester_ip: None,
             read_only: false,
-            message_type: MessageType::Response(ResponseSpecific::GetPeers(
-                GetPeersResponseArguments {
-                    responder_id: Id::random(),
-                    token: b"token".as_ref().into(),
-                    values: vec![peer],
-                    nodes: None,
-                },
-            )),
+            message_type: MessageType::Response(ResponseSpecific::GetPeers(GetPeersResponseArguments {
+                responder_id: Id::random(),
+                token: b"token".as_ref().into(),
+                values: vec![peer],
+                nodes: None,
+            })),
         };
 
         responder
-            .send_to(
-                &response.to_bytes().unwrap(),
-                SocketAddr::from(rpc.local_addr()),
-            )
+            .send_to(&response.to_bytes().unwrap(), SocketAddr::from(rpc.local_addr()))
             .unwrap();
 
         let (target, response) = rpc
@@ -1710,9 +1635,7 @@ mod tests {
     /// UdpSocket bound to loopback with a bounded read timeout.
     fn loopback_socket() -> (UdpSocket, SocketAddrV4) {
         let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
 
         let address = match socket.local_addr().unwrap() {
             SocketAddr::V4(address) => address,

@@ -168,12 +168,7 @@ pub fn pcp_request(buf: &[u8]) -> Result<PcpRequestView, InspectError> {
 /// the raw reply to the SDK for its existing error and fallback handling; inspection is not an
 /// authorization decision or an instruction to drop the reply.
 pub fn pcp_response(buf: &[u8]) -> Result<PcpResponseView, InspectError> {
-    if buf.len() < 24
-        || buf[0] != 2
-        || !matches!(buf[1], 128 | 129)
-        || buf[2] != 0
-        || buf[12..24] != [0; 12]
-    {
+    if buf.len() < 24 || buf[0] != 2 || !matches!(buf[1], 128 | 129) || buf[2] != 0 || buf[12..24] != [0; 12] {
         return Err(InspectError::Invalid);
     }
     if buf[3] != 0 {
@@ -234,10 +229,7 @@ pub fn nat_pmp_response(buf: &[u8]) -> Result<NatPmpResponseView, InspectError> 
         return Err(InspectError::Invalid);
     }
     match pmp::Response::decode(buf).map_err(|_| InspectError::Invalid)? {
-        pmp::Response::PublicAddress {
-            epoch_time,
-            public_ip,
-        } => Ok(NatPmpResponseView::PublicAddress {
+        pmp::Response::PublicAddress { epoch_time, public_ip } => Ok(NatPmpResponseView::PublicAddress {
             ip: public_ip,
             epoch: epoch_time,
         }),

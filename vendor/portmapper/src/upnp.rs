@@ -6,9 +6,8 @@ use std::{
 };
 
 use igd_next::{
-    AddAnyPortError, AddPortError, GetExternalIpError, GetGenericPortMappingEntryError,
-    PortMappingEntry, PortMappingProtocol, RemovePortError, SearchError, SearchOptions,
-    aio as aigd,
+    AddAnyPortError, AddPortError, GetExternalIpError, GetGenericPortMappingEntryError, PortMappingEntry,
+    PortMappingProtocol, RemovePortError, SearchError, SearchOptions, aio as aigd,
 };
 use n0_error::{e, stack_error};
 use rand::Rng;
@@ -118,18 +117,11 @@ pub enum Error {
     Io { source: std::io::Error },
 }
 
-fn same_transport(
-    gateway: &Gateway,
-    binding: Option<&GatewayBinding>,
-    guard: Option<&crate::RequestGuard>,
-) -> bool {
+fn same_transport(gateway: &Gateway, binding: Option<&GatewayBinding>, guard: Option<&crate::RequestGuard>) -> bool {
     if gateway.gateway_binding.as_ref() != binding {
         return false;
     }
-    let old = gateway
-        .request_guard
-        .as_ref()
-        .and_then(crate::RequestGuard::io);
+    let old = gateway.request_guard.as_ref().and_then(crate::RequestGuard::io);
     let new = guard.and_then(crate::RequestGuard::io);
     match (old, new) {
         (None, None) => true,
@@ -216,10 +208,7 @@ impl Mapping {
         request: crate::RequestContext<'_>,
         description: &str,
     ) -> Result<Self, Error> {
-        let crate::RequestContext {
-            binding: bound,
-            guard,
-        } = request;
+        let crate::RequestContext { binding: bound, guard } = request;
         crate::check_request(bound, guard)?;
         // search for a gateway if there is not one already
         let gateway = match gateway {
@@ -239,9 +228,7 @@ impl Mapping {
                 let expected = preferred_port.map(NonZeroU16::get);
                 match factory.http_mapping_scope(bound, expected) {
                     Ok(Some(scope)) => {
-                        gateway.request_guard = guard
-                            .cloned()
-                            .map(|guard| guard.with_http_scope(Some(scope)));
+                        gateway.request_guard = guard.cloned().map(|guard| guard.with_http_scope(Some(scope)));
                         Some(scope)
                     }
                     // A missing anchor ends this generation; it never becomes an unanchored try.
@@ -267,28 +254,13 @@ impl Mapping {
         // attempt keeps that port or fails; an unbound one may still settle for a free port.
         if let Some(external_port) = preferred_port {
             let reusable = if controlled {
-                ownership(
-                    &gateway,
-                    protocol,
-                    external_port,
-                    local_addr,
-                    port,
-                    description,
-                )
-                .await
-                .confirmed()?;
+                ownership(&gateway, protocol, external_port, local_addr, port, description)
+                    .await
+                    .confirmed()?;
                 true
             } else {
                 bound.is_none()
-                    || ownership(
-                        &gateway,
-                        protocol,
-                        external_port,
-                        local_addr,
-                        port,
-                        description,
-                    )
-                    .await
+                    || ownership(&gateway, protocol, external_port, local_addr, port, description).await
                         == Ownership::Ours
             };
             if reusable {
@@ -305,16 +277,9 @@ impl Mapping {
                 if controlled {
                     // No migration: the prescan is not the grant, only a scan after the Add is.
                     added.map_err(|source| e!(Error::AddPort { source }))?;
-                    ownership(
-                        &gateway,
-                        protocol,
-                        external_port,
-                        local_addr,
-                        port,
-                        description,
-                    )
-                    .await
-                    .confirmed()?;
+                    ownership(&gateway, protocol, external_port, local_addr, port, description)
+                        .await
+                        .confirmed()?;
                     return Ok(Self::granted(
                         gateway,
                         protocol,
@@ -348,27 +313,14 @@ impl Mapping {
         };
         require_lease_duration(&gateway, action)?;
         let external_port = gateway
-            .add_any_port(
-                protocol,
-                local.into(),
-                PORT_MAPPING_LEASE_DURATION_SECONDS,
-                description,
-            )
+            .add_any_port(protocol, local.into(), PORT_MAPPING_LEASE_DURATION_SECONDS, description)
             .await?;
-        let external_port =
-            NonZeroU16::try_from(external_port).map_err(|_| e!(Error::ZeroExternalPort))?;
+        let external_port = NonZeroU16::try_from(external_port).map_err(|_| e!(Error::ZeroExternalPort))?;
         // A successful Add is not ownership: a controlled gateway must also show our entry.
         if controlled {
-            ownership(
-                &gateway,
-                protocol,
-                external_port,
-                local_addr,
-                port,
-                description,
-            )
-            .await
-            .confirmed()?;
+            ownership(&gateway, protocol, external_port, local_addr, port, description)
+                .await
+                .confirmed()?;
         }
 
         Ok(Self::granted(
@@ -444,10 +396,7 @@ impl Mapping {
                 self.local_port,
                 Some(*gateway),
                 Some(self.external_port),
-                crate::RequestContext {
-                    binding: bound,
-                    guard,
-                },
+                crate::RequestContext { binding: bound, guard },
                 &self.description,
             )
             .await;
@@ -461,9 +410,7 @@ impl Mapping {
             Ok(None) => return Err(e!(Error::NoConfirmedAnchor)),
             Err(source) => return Err(e!(Error::Io { source })),
         };
-        gateway.request_guard = guard
-            .cloned()
-            .map(|guard| guard.with_http_scope(Some(scope)));
+        gateway.request_guard = guard.cloned().map(|guard| guard.with_http_scope(Some(scope)));
         let std::net::IpAddr::V4(external_ip) = gateway.get_external_ip().await? else {
             return Err(e!(Error::NotIpv4));
         };
@@ -568,15 +515,7 @@ impl Mapping {
         });
         let release = async {
             if bound.is_some() {
-                let scan = ownership(
-                    &gateway,
-                    protocol,
-                    external_port,
-                    local_ip,
-                    local_port,
-                    &description,
-                )
-                .await;
+                let scan = ownership(&gateway, protocol, external_port, local_ip, local_port, &description).await;
                 // The scan and delete are not atomic; only a confirmed match may be deleted.
                 scan.allowed()?;
                 if scan == Ownership::Free {
@@ -591,16 +530,11 @@ impl Mapping {
             }
         };
         if controlled {
-            tokio::time::timeout_at(deadline, release)
-                .await
-                .map_err(|_| {
-                    e!(Error::Io {
-                        source: std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "cleanup deadline expired"
-                        )
-                    })
-                })?
+            tokio::time::timeout_at(deadline, release).await.map_err(|_| {
+                e!(Error::Io {
+                    source: std::io::Error::new(std::io::ErrorKind::TimedOut, "cleanup deadline expired")
+                })
+            })?
         } else {
             release.await
         }
@@ -635,10 +569,7 @@ impl Mapping {
 /// Searches for one UPnP gateway, pinned to the binding when there is one.
 // SearchOptions is non-exhaustive, so a struct literal or an update of the default is impossible
 #[allow(clippy::field_reassign_with_default)]
-async fn search(
-    bound: Option<&GatewayBinding>,
-    guard: Option<&crate::RequestGuard>,
-) -> Result<Gateway, Error> {
+async fn search(bound: Option<&GatewayBinding>, guard: Option<&crate::RequestGuard>) -> Result<Gateway, Error> {
     crate::check_request(bound, guard)?;
     let mut options = SearchOptions::default();
     options.timeout = Some(SEARCH_TIMEOUT);
@@ -648,9 +579,7 @@ async fn search(
     // Wrap in manual timeout, because igd_next doesn't respect the set timeout
     let gateway = tokio::time::timeout(SEARCH_TIMEOUT, aigd::tokio::search_gateway(options))
         .await
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string())
-        })??;
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string()))??;
     Ok(gateway)
 }
 

@@ -7,9 +7,7 @@ use std::{sync::Arc, time::Instant};
 use tracing::{debug, trace};
 
 use crate::{
-    common::{
-        ErrorSpecific, Id, PutRequest, PutRequestSpecific, RequestSpecific, RequestTypeSpecific,
-    },
+    common::{ErrorSpecific, Id, PutRequest, PutRequestSpecific, RequestSpecific, RequestTypeSpecific},
     Node,
 };
 
@@ -40,12 +38,7 @@ pub struct PutQuery {
 }
 
 impl PutQuery {
-    pub fn new(
-        target: Id,
-        request: PutRequestSpecific,
-        extra_nodes: Option<Box<[Node]>>,
-        strict: bool,
-    ) -> Self {
+    pub fn new(target: Id, request: PutRequestSpecific, extra_nodes: Option<Box<[Node]>>, strict: bool) -> Self {
         Self {
             target,
             stored_at: 0,
@@ -75,11 +68,7 @@ impl PutQuery {
         !self.cancelled && self.guard.as_ref().is_none_or(|guard| (guard.0)())
     }
 
-    pub fn start(
-        &mut self,
-        socket: &mut KrpcSocket,
-        closest_nodes: &[Node],
-    ) -> Result<(), PutError> {
+    pub fn start(&mut self, socket: &mut KrpcSocket, closest_nodes: &[Node]) -> Result<(), PutError> {
         if !self.permitted() {
             self.cancelled = true;
             return Err(PutQueryError::Cancelled.into());
@@ -116,11 +105,7 @@ impl PutQuery {
         self.started = true;
         self.dispatch(
             socket,
-            closest_nodes
-                .iter()
-                .chain(self.extra_nodes.iter())
-                .cloned()
-                .collect(),
+            closest_nodes.iter().chain(self.extra_nodes.iter()).cloned().collect(),
         );
 
         Ok(())
@@ -183,11 +168,7 @@ impl PutQuery {
     pub fn error(&mut self, error: ErrorSpecific) {
         debug!(target = ?self.target, ?error, "PutQuery got error");
 
-        if let Some(pos) = self
-            .errors
-            .iter()
-            .position(|(_, err)| error.code == err.code)
-        {
+        if let Some(pos) = self.errors.iter().position(|(_, err)| error.code == err.code) {
             // Increment the count of the existing error
             self.errors[pos].0 = self.errors[pos].0.saturating_add(1);
 
@@ -205,10 +186,7 @@ impl PutQuery {
     }
 
     /// Check if the query has completed, returning the PUT outcome when complete.
-    pub fn poll_completion(
-        &mut self,
-        socket: &mut KrpcSocket,
-    ) -> Result<Option<PutOutcome>, PutError> {
+    pub fn poll_completion(&mut self, socket: &mut KrpcSocket) -> Result<Option<PutOutcome>, PutError> {
         if !self.permitted() {
             self.cancelled = true;
             for transaction_id in self.take_inflight() {
@@ -266,8 +244,7 @@ impl PutQuery {
 
     /// Whether the whole-query deadline of the strict profile has passed.
     fn deadline_reached(&self) -> bool {
-        self.deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// Turn a finished query into its outcome, without inventing a success.
@@ -322,13 +299,11 @@ impl PutQuery {
     }
 
     fn most_common_error(&self) -> Option<(u8, PutError)> {
-        self.errors
-            .first()
-            .and_then(|(count, error)| match error.code {
-                301 => Some((*count, PutError::from(ConcurrencyError::CasFailed))),
-                302 => Some((*count, PutError::from(ConcurrencyError::NotMostRecent))),
-                _ => None,
-            })
+        self.errors.first().and_then(|(count, error)| match error.code {
+            301 => Some((*count, PutError::from(ConcurrencyError::CasFailed))),
+            302 => Some((*count, PutError::from(ConcurrencyError::NotMostRecent))),
+            _ => None,
+        })
     }
 }
 
@@ -415,9 +390,7 @@ mod tests {
     use std::time::Instant;
 
     use crate::{
-        common::{
-            AnnouncePeerRequestArguments, Id, PutMutableRequestArguments, PutRequestSpecific,
-        },
+        common::{AnnouncePeerRequestArguments, Id, PutMutableRequestArguments, PutRequestSpecific},
         MutableItem, Node, SigningKey,
     };
 
@@ -439,14 +412,11 @@ mod tests {
     #[test]
     fn mutable_majority_cas_failure_wins_over_completed_success() {
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
         let item = MutableItem::new(signer, b"value", 1002, None);
-        let request = PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(
-            item.clone(),
-            Some(1000),
-        ));
+        let request = PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(item.clone(), Some(1000)));
         let mut query = PutQuery::new(*item.target(), request, None, false);
 
         query.started = true;
@@ -486,19 +456,14 @@ mod tests {
         let mut socket = strict_socket();
 
         socket.drain_request_budget();
-        query
-            .start(&mut socket, std::slice::from_ref(&token_node()))
-            .unwrap();
+        query.start(&mut socket, std::slice::from_ref(&token_node())).unwrap();
 
         assert!(
             query.inflight_requests.is_empty(),
             "a refused send must not be counted as inflight"
         );
         assert_eq!(query.pending.len(), 1, "the refused candidate is kept");
-        assert!(
-            query.started(),
-            "start() ran, so it must not be started again"
-        );
+        assert!(query.started(), "start() ran, so it must not be started again");
 
         assert!(query.poll_completion(&mut socket).unwrap().is_none());
         assert_eq!(query.pending.len(), 1, "no budget means no send");
@@ -506,10 +471,7 @@ mod tests {
         socket.grant_request_credit(1);
 
         assert!(query.poll_completion(&mut socket).unwrap().is_none());
-        assert!(
-            query.pending.is_empty(),
-            "a retried candidate leaves the pending set"
-        );
+        assert!(query.pending.is_empty(), "a retried candidate leaves the pending set");
         assert_eq!(query.inflight_requests.len(), 1);
     }
 
@@ -535,9 +497,7 @@ mod tests {
         // A started query with a spent budget also ends at the deadline.
         let mut query = PutQuery::new(target, request, None, true);
         socket.drain_request_budget();
-        query
-            .start(&mut socket, std::slice::from_ref(&token_node()))
-            .unwrap();
+        query.start(&mut socket, std::slice::from_ref(&token_node())).unwrap();
         assert_eq!(query.pending.len(), 1);
 
         query.deadline = Some(
@@ -550,10 +510,7 @@ mod tests {
             query.poll_completion(&mut socket),
             Err(PutError::Query(PutQueryError::Timeout))
         ));
-        assert!(
-            query.pending.is_empty(),
-            "a finished query keeps no pending work"
-        );
+        assert!(query.pending.is_empty(), "a finished query keeps no pending work");
     }
 
     #[test]

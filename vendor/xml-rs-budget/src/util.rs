@@ -70,25 +70,13 @@ impl FromStr for Encoding {
     type Err = &'static str;
 
     fn from_str(val: &str) -> Result<Self, Self::Err> {
-        if ["utf-8", "utf8"]
-            .into_iter()
-            .any(move |label| icmp(label, val))
-        {
+        if ["utf-8", "utf8"].into_iter().any(move |label| icmp(label, val)) {
             Ok(Self::Utf8)
-        } else if ["iso-8859-1", "latin1"]
-            .into_iter()
-            .any(move |label| icmp(label, val))
-        {
+        } else if ["iso-8859-1", "latin1"].into_iter().any(move |label| icmp(label, val)) {
             Ok(Self::Latin1)
-        } else if ["utf-16", "utf16"]
-            .into_iter()
-            .any(move |label| icmp(label, val))
-        {
+        } else if ["utf-16", "utf16"].into_iter().any(move |label| icmp(label, val)) {
             Ok(Self::Utf16)
-        } else if ["ascii", "us-ascii"]
-            .into_iter()
-            .any(move |label| icmp(label, val))
-        {
+        } else if ["ascii", "us-ascii"].into_iter().any(move |label| icmp(label, val)) {
             Ok(Self::Ascii)
         } else {
             Err("unknown encoding name")
@@ -120,10 +108,7 @@ impl CharReader {
         }
     }
 
-    pub fn next_char_from<R: Read>(
-        &mut self,
-        source: &mut R,
-    ) -> Result<Option<char>, CharReadError> {
+    pub fn next_char_from<R: Read>(&mut self, source: &mut R) -> Result<Option<char>, CharReadError> {
         let mut bytes = source.bytes();
         const MAX_CODEPOINT_LEN: usize = 4;
 
@@ -178,8 +163,7 @@ impl CharReader {
                     pos += 1;
                     if pos == 2 {
                         if let Some(Ok(c)) =
-                            char::decode_utf16([u16::from_be_bytes(buf[..2].try_into().unwrap())])
-                                .next()
+                            char::decode_utf16([u16::from_be_bytes(buf[..2].try_into().unwrap())]).next()
                         {
                             return Ok(Some(c));
                         }
@@ -195,8 +179,7 @@ impl CharReader {
                     pos += 1;
                     if pos == 2 {
                         if let Some(Ok(c)) =
-                            char::decode_utf16([u16::from_le_bytes(buf[..2].try_into().unwrap())])
-                                .next()
+                            char::decode_utf16([u16::from_le_bytes(buf[..2].try_into().unwrap())]).next()
                         {
                             return Ok(Some(c));
                         }
@@ -213,11 +196,7 @@ impl CharReader {
     }
 
     #[cold]
-    fn sniff_bom(
-        &mut self,
-        buf: &[u8],
-        pos: &mut usize,
-    ) -> Option<Result<Option<char>, CharReadError>> {
+    fn sniff_bom(&mut self, buf: &[u8], pos: &mut usize) -> Option<Result<Option<char>, CharReadError>> {
         // sniff BOM
         if buf.len() <= 3 && [0xEF, 0xBB, 0xBF].starts_with(buf) {
             if buf.len() == 3 && self.encoding != Encoding::Utf16 {
@@ -268,22 +247,13 @@ mod tests {
         use std::io;
 
         let mut bytes: &[u8] = b"correct"; // correct ASCII
-        assert_eq!(
-            CharReader::new().next_char_from(&mut bytes).unwrap(),
-            Some('c')
-        );
+        assert_eq!(CharReader::new().next_char_from(&mut bytes).unwrap(), Some('c'));
 
         let mut bytes: &[u8] = b"\xEF\xBB\xBF\xE2\x80\xA2!"; // BOM
-        assert_eq!(
-            CharReader::new().next_char_from(&mut bytes).unwrap(),
-            Some('•')
-        );
+        assert_eq!(CharReader::new().next_char_from(&mut bytes).unwrap(), Some('•'));
 
         let mut bytes: &[u8] = b"\xEF\xBB\xBFx123"; // BOM
-        assert_eq!(
-            CharReader::new().next_char_from(&mut bytes).unwrap(),
-            Some('x')
-        );
+        assert_eq!(CharReader::new().next_char_from(&mut bytes).unwrap(), Some('x'));
 
         let mut bytes: &[u8] = b"\xEF\xBB\xBF"; // Nothing after BOM
         assert_eq!(CharReader::new().next_char_from(&mut bytes).unwrap(), None);
@@ -298,16 +268,10 @@ mod tests {
         assert!(CharReader::new().next_char_from(&mut bytes).is_err());
 
         let mut bytes: &[u8] = b"\xFE\xFF\x00\x42"; // UTF-16
-        assert_eq!(
-            CharReader::new().next_char_from(&mut bytes).unwrap(),
-            Some('B')
-        );
+        assert_eq!(CharReader::new().next_char_from(&mut bytes).unwrap(), Some('B'));
 
         let mut bytes: &[u8] = b"\xFF\xFE\x42\x00"; // UTF-16
-        assert_eq!(
-            CharReader::new().next_char_from(&mut bytes).unwrap(),
-            Some('B')
-        );
+        assert_eq!(CharReader::new().next_char_from(&mut bytes).unwrap(), Some('B'));
 
         let mut bytes: &[u8] = b"\xFF\xFE"; // UTF-16
         assert_eq!(CharReader::new().next_char_from(&mut bytes).unwrap(), None);
@@ -319,10 +283,7 @@ mod tests {
         ));
 
         let mut bytes: &[u8] = "правильно".as_bytes(); // correct BMP
-        assert_eq!(
-            CharReader::new().next_char_from(&mut bytes).unwrap(),
-            Some('п')
-        );
+        assert_eq!(CharReader::new().next_char_from(&mut bytes).unwrap(), Some('п'));
 
         let mut bytes: &[u8] = "правильно".as_bytes();
         assert_eq!(
@@ -386,10 +347,7 @@ mod tests {
         .is_err());
 
         let mut bytes: &[u8] = "😊".as_bytes(); // correct non-BMP
-        assert_eq!(
-            CharReader::new().next_char_from(&mut bytes).unwrap(),
-            Some('😊')
-        );
+        assert_eq!(CharReader::new().next_char_from(&mut bytes).unwrap(), Some('😊'));
 
         let mut bytes: &[u8] = b""; // empty
         assert_eq!(CharReader::new().next_char_from(&mut bytes).unwrap(), None);

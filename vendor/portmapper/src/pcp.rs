@@ -146,11 +146,9 @@ impl Mapping {
                     .and_then(|g| g.io())
                     .is_some_and(|io| std::sync::Arc::ptr_eq(io, factory)))
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "renewal lost controlled I/O",
-            )
-            .into());
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "renewal lost controlled I/O").into(),
+            );
         }
         Self::map(
             self.nonce,
@@ -209,9 +207,7 @@ impl Mapping {
         let mut buffer = vec![0; protocol::Response::MAX_SIZE];
         let read = tokio::time::timeout(RECV_TIMEOUT, socket.recv(&mut buffer))
             .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string())
-            })??;
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "read timeout".to_string()))??;
         let response = protocol::Response::decode(&buffer[..read])?;
 
         // verify that the response is correct and matches the request
@@ -248,13 +244,9 @@ impl Mapping {
                 if received_local_port != sent_port {
                     return Err(e!(Error::PortMissmatch));
                 }
-                let external_port = external_port
-                    .try_into()
-                    .map_err(|_| e!(Error::ZeroExternalPort))?;
+                let external_port = external_port.try_into().map_err(|_| e!(Error::ZeroExternalPort))?;
 
-                let external_address = external_address
-                    .to_ipv4_mapped()
-                    .ok_or(e!(Error::NotIpv4))?;
+                let external_address = external_address.to_ipv4_mapped().ok_or(e!(Error::NotIpv4))?;
 
                 Ok(Mapping {
                     protocol: received_protocol,
@@ -357,11 +349,7 @@ pub async fn probe_available(
                 protocol::OpcodeData::Announce => Ok(()),
                 _ => {
                     debug!("server returned an unexpected response type for probe");
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "unexpected PCP probe response",
-                    )
-                    .into())
+                    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unexpected PCP probe response").into())
                 }
             }
         }

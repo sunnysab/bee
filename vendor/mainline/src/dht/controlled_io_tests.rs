@@ -40,12 +40,8 @@ impl DatagramIo for CountingIo {
 fn owned_loopback_io_sends_receives_and_releases_port() {
     let testnet = Testnet::builder(3).build().unwrap();
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
-    socket
-        .set_write_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
+    socket.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    socket.set_write_timeout(Some(Duration::from_millis(50))).unwrap();
     let local = socket.local_addr().unwrap();
     let (send_tx, send_rx) = flume::bounded(1);
     let (recv_tx, recv_rx) = flume::bounded(1);
@@ -62,12 +58,8 @@ fn owned_loopback_io_sends_receives_and_releases_port() {
         .port(local.port());
     let dht = builder.build_with_io(Box::new(io)).unwrap();
     assert_eq!(SocketAddr::V4(dht.try_info().unwrap().local_addr()), local);
-    send_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("actual send");
-    recv_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("actual receive");
+    send_rx.recv_timeout(Duration::from_secs(5)).expect("actual send");
+    recv_rx.recv_timeout(Duration::from_secs(5)).expect("actual receive");
     dht.shutdown_timeout(Duration::from_secs(2)).unwrap();
     assert!(UdpSocket::bind(local).is_ok());
 }
@@ -93,9 +85,7 @@ fn owned_io_rejects_invalid_configuration_before_actor_start() {
     assert!(builder.build_with_io(Box::new(AddressIo(valid))).is_err());
     let mut non_client = Dht::builder();
     non_client.no_bootstrap();
-    assert!(non_client
-        .build_with_io(Box::new(AddressIo(valid)))
-        .is_err());
+    assert!(non_client.build_with_io(Box::new(AddressIo(valid))).is_err());
     builder.client_only();
     assert!(builder.build_with_io(Box::new(AddressIo(valid))).is_err());
     builder.no_bootstrap();
@@ -111,9 +101,7 @@ fn owned_io_rejects_invalid_configuration_before_actor_start() {
     assert!(wrong_ip.build_with_io(Box::new(AddressIo(valid))).is_err());
     let mut wrong_port = builder.clone();
     wrong_port.port(12346);
-    assert!(wrong_port
-        .build_with_io(Box::new(AddressIo(valid)))
-        .is_err());
+    assert!(wrong_port.build_with_io(Box::new(AddressIo(valid))).is_err());
 }
 
 #[derive(Debug)]
@@ -169,9 +157,7 @@ fn provider_panic_reports_sticky_unclean_join_and_releases_socket() {
         let dht = builder.build_with_io(Box::new(io)).unwrap();
         armed.store(true, Ordering::Release);
         if !panic_drop {
-            received
-                .recv_timeout(Duration::from_secs(2))
-                .expect("callback reached");
+            received.recv_timeout(Duration::from_secs(2)).expect("callback reached");
         }
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let callers: Vec<_> = (0..2)
@@ -197,9 +183,7 @@ fn provider_panic_reports_sticky_unclean_join_and_releases_socket() {
             Err(RequestError::Closed)
         ));
         if panic_drop {
-            received
-                .recv_timeout(Duration::from_secs(2))
-                .expect("provider dropped");
+            received.recv_timeout(Duration::from_secs(2)).expect("provider dropped");
         }
     }
 }
@@ -218,9 +202,7 @@ fn initial_local_address_panic_unwinds_before_spawn_and_releases_socket() {
     };
     let mut builder = Dht::builder();
     builder.client_only().no_bootstrap();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        builder.build_with_io(Box::new(io))
-    }));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| builder.build_with_io(Box::new(io))));
     assert!(result.is_err());
     assert!(UdpSocket::bind(local).is_ok());
 }

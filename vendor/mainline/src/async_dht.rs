@@ -10,15 +10,11 @@ use futures_lite::{Stream, StreamExt};
 
 use crate::{
     common::{
-        hash_immutable, most_recent_mutable_item, AnnouncePeerRequestArguments,
-        FindNodeRequestArguments, GetPeersRequestArguments, GetValueRequestArguments, Id,
-        MutableItem, Node, PutImmutableRequestArguments, PutMutableRequestArguments,
-        PutRequestSpecific,
+        hash_immutable, most_recent_mutable_item, AnnouncePeerRequestArguments, FindNodeRequestArguments,
+        GetPeersRequestArguments, GetValueRequestArguments, Id, MutableItem, Node, PutImmutableRequestArguments,
+        PutMutableRequestArguments, PutRequestSpecific,
     },
-    dht::{
-        ActorMessage, ControlMessage, Dht, PeersStatus, PutMutableError, RequestError,
-        ResponseSender,
-    },
+    dht::{ActorMessage, ControlMessage, Dht, PeersStatus, PutMutableError, RequestError, ResponseSender},
     rpc::{GetMutableOutcome, GetRequestSpecific, Info, PutError, PutOutcome, PutQueryError},
 };
 
@@ -41,9 +37,7 @@ impl AsyncDht {
         let (tx, rx) = flume::bounded::<Info>(1);
         let _ = self.0.send_control(ControlMessage::Info(tx));
 
-        rx.recv_async()
-            .await
-            .expect("actor thread unexpectedly shutdown")
+        rx.recv_async().await.expect("actor thread unexpectedly shutdown")
     }
 
     /// Fallible [Self::info].
@@ -61,9 +55,7 @@ impl AsyncDht {
         let (tx, rx) = flume::bounded::<Vec<String>>(1);
         let _ = self.0.send_control(ControlMessage::ToBootstrap(tx));
 
-        rx.recv_async()
-            .await
-            .expect("actor thread unexpectedly shutdown")
+        rx.recv_async().await.expect("actor thread unexpectedly shutdown")
     }
 
     /// Cancel every in-flight GET and PUT query for `target` and end their waiters.
@@ -71,13 +63,9 @@ impl AsyncDht {
     /// Uses the actor's priority control channel, so a full work queue cannot defer it.
     pub async fn cancel(&self, target: Id) -> Result<(), RequestError> {
         let (ack, receiver) = flume::bounded(1);
-        self.0
-            .send_control(ControlMessage::Cancel { target, ack })?;
+        self.0.send_control(ControlMessage::Cancel { target, ack })?;
 
-        receiver
-            .recv_async()
-            .await
-            .map_err(|_| RequestError::Closed)
+        receiver.recv_async().await.map_err(|_| RequestError::Closed)
     }
 
     // === Public Methods ===
@@ -145,10 +133,7 @@ impl AsyncDht {
     /// Returns [RequestError::Busy] when the bounded work queue is full, so a caller is never
     /// blocked by a slow actor. Unlike the legacy stream, the returned [PeersStatus] also reports
     /// a refusal for the query budget or a cancellation, so an empty stream is never ambiguous.
-    pub fn try_get_peers(
-        &self,
-        info_hash: Id,
-    ) -> Result<(GetStream<Vec<SocketAddrV4>>, PeersStatus), RequestError> {
+    pub fn try_get_peers(&self, info_hash: Id) -> Result<(GetStream<Vec<SocketAddrV4>>, PeersStatus), RequestError> {
         let (peers, receiver) = self.0.result_channel::<Vec<SocketAddrV4>>();
         let (status, status_receiver) = flume::bounded(1);
 
@@ -157,10 +142,7 @@ impl AsyncDht {
             ResponseSender::PeersWithStatus { peers, status },
         ))?;
 
-        Ok((
-            GetStream(receiver.into_stream()),
-            PeersStatus(status_receiver),
-        ))
+        Ok((GetStream(receiver.into_stream()), PeersStatus(status_receiver)))
     }
 
     /// Announce a peer for a given infohash.
@@ -168,11 +150,7 @@ impl AsyncDht {
     /// The peer will be announced on this process IP.
     /// If explicit port is passed, it will be used, otherwise the port will be implicitly
     /// assumed by remote nodes to be the same ase port they received the request from.
-    pub async fn announce_peer(
-        &self,
-        info_hash: Id,
-        port: Option<u16>,
-    ) -> Result<Id, PutQueryError> {
+    pub async fn announce_peer(&self, info_hash: Id, port: Option<u16>) -> Result<Id, PutQueryError> {
         let (port, implied_port) = match port {
             Some(port) => (port, None),
             None => (0, Some(true)),
@@ -200,11 +178,7 @@ impl AsyncDht {
     ///
     /// Returns [RequestError::Busy] for a full work queue or a full client query budget, and
     /// [RequestError::Closed] once the actor is gone, instead of panicking.
-    pub async fn try_announce_peer(
-        &self,
-        info_hash: Id,
-        port: Option<u16>,
-    ) -> Result<Id, RequestError> {
+    pub async fn try_announce_peer(&self, info_hash: Id, port: Option<u16>) -> Result<Id, RequestError> {
         let (port, implied_port) = match port {
             Some(port) => (port, None),
             None => (0, Some(true)),
@@ -222,11 +196,7 @@ impl AsyncDht {
             None,
         ))?;
 
-        match receiver
-            .recv_async()
-            .await
-            .map_err(|_| RequestError::Closed)?
-        {
+        match receiver.recv_async().await.map_err(|_| RequestError::Closed)? {
             Ok(outcome) => Ok(outcome.target),
             Err(error) => Err(match error {
                 PutError::Query(PutQueryError::Busy) => RequestError::Busy,
@@ -293,8 +263,7 @@ impl AsyncDht {
         salt: Option<&[u8]>,
         more_recent_than: Option<i64>,
     ) -> GetStream<MutableItem> {
-        self.get_mutable_detailed(public_key, salt, more_recent_than)
-            .items
+        self.get_mutable_detailed(public_key, salt, more_recent_than).items
     }
 
     /// Get mutable data and final aggregate diagnostics for the lookup.
@@ -331,11 +300,7 @@ impl AsyncDht {
     }
 
     /// Get the most recent [MutableItem] from the network.
-    pub async fn get_mutable_most_recent(
-        &self,
-        public_key: &[u8; 32],
-        salt: Option<&[u8]>,
-    ) -> Option<MutableItem> {
+    pub async fn get_mutable_most_recent(&self, public_key: &[u8; 32], salt: Option<&[u8]>) -> Option<MutableItem> {
         self.get_mutable(public_key, salt, None)
             .fold(None::<MutableItem>, most_recent_mutable_item)
             .await
@@ -403,11 +368,7 @@ impl AsyncDht {
     ///
     /// If you are lucky to get one of these errors (which is not guaranteed), then you should
     /// read the most recent item again, and repeat the steps in the previous example.
-    pub async fn put_mutable(
-        &self,
-        item: MutableItem,
-        cas: Option<i64>,
-    ) -> Result<PutOutcome, PutMutableError> {
+    pub async fn put_mutable(&self, item: MutableItem, cas: Option<i64>) -> Result<PutOutcome, PutMutableError> {
         let request = PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(item, cas));
 
         self.put(request, None).await.map_err(|error| match error {
@@ -646,8 +607,8 @@ mod test {
                 .as_async();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
 
             let seq = 1000;
@@ -686,8 +647,8 @@ mod test {
                 .as_async();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
 
             let detailed = dht.get_mutable_detailed(signer.verifying_key().as_bytes(), None, None);
@@ -700,10 +661,7 @@ mod test {
             assert!(outcome.queried > 0);
             assert_eq!(outcome.values, 0);
             assert!(outcome.no_values > 0);
-            assert_eq!(
-                outcome.valid_responses(),
-                counted_valid_mutable_responses(&outcome)
-            );
+            assert_eq!(outcome.valid_responses(), counted_valid_mutable_responses(&outcome));
             assert_eq!(outcome.responded(), counted_mutable_responses(&outcome));
         }
 
@@ -729,8 +687,8 @@ mod test {
                 .as_async();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
 
             let item = MutableItem::new(signer.clone(), b"Hello World!", 1000, None);
@@ -746,10 +704,7 @@ mod test {
             assert!(outcome.queried > 0);
             assert_eq!(outcome.values, items.len() as u32);
             assert!(outcome.values > 0);
-            assert_eq!(
-                outcome.valid_responses(),
-                counted_valid_mutable_responses(&outcome)
-            );
+            assert_eq!(outcome.valid_responses(), counted_valid_mutable_responses(&outcome));
             assert_eq!(outcome.responded(), counted_mutable_responses(&outcome));
         }
 
@@ -775,16 +730,15 @@ mod test {
                 .as_async();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
 
             let seq = 1000;
             let item = MutableItem::new(signer.clone(), b"Hello World!", seq, None);
             a.put_mutable(item, None).await.unwrap();
 
-            let detailed =
-                b.get_mutable_detailed(signer.verifying_key().as_bytes(), None, Some(seq));
+            let detailed = b.get_mutable_detailed(signer.verifying_key().as_bytes(), None, Some(seq));
             let GetMutableDetailed { items, outcome } = detailed;
 
             let items = items.collect::<Vec<_>>().await;
@@ -794,10 +748,7 @@ mod test {
             assert!(outcome.queried > 0);
             assert_eq!(outcome.values, 0);
             assert!(outcome.no_more_recent > 0);
-            assert_eq!(
-                outcome.valid_responses(),
-                counted_valid_mutable_responses(&outcome)
-            );
+            assert_eq!(outcome.valid_responses(), counted_valid_mutable_responses(&outcome));
             assert_eq!(outcome.responded(), counted_mutable_responses(&outcome));
         }
 
@@ -823,8 +774,8 @@ mod test {
                 .as_async();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
 
             let seq = 1000;
@@ -858,8 +809,8 @@ mod test {
                 .as_async();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
 
             let newer = MutableItem::new(signer.clone(), b"newer", 1001, None);
@@ -867,8 +818,7 @@ mod test {
 
             let older = MutableItem::new(signer, b"older", 1000, None);
             let (sender, _) = flume::bounded::<Result<PutOutcome, PutError>>(1);
-            let request =
-                PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(older, None));
+            let request = PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(older, None));
             dht.0.send(ActorMessage::Put(request, sender, None));
 
             let most_recent = dht
@@ -923,8 +873,8 @@ mod test {
                 .as_async();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
 
             let seq = 1000;
@@ -964,8 +914,8 @@ mod test {
             .as_async();
 
         let signer = SigningKey::from_bytes(&[
-            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-            228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+            56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4, 204,
+            182, 64, 77, 98, 92, 215, 27, 103,
         ]);
 
         let seq = 1000;
@@ -1008,8 +958,8 @@ mod test {
             let dht = dht.clone();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
 
             let seq = 1000;
@@ -1054,8 +1004,8 @@ mod test {
                 .as_async();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
             let value = b"Hello World!".to_vec();
 
@@ -1064,8 +1014,7 @@ mod test {
                 let item = MutableItem::new(signer.clone(), &value, 1000, None);
 
                 let (sender, _) = flume::bounded::<Result<PutOutcome, PutError>>(1);
-                let request =
-                    PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(item, None));
+                let request = PutRequestSpecific::PutMutable(PutMutableRequestArguments::from(item, None));
                 dht.0.send(ActorMessage::Put(request, sender, None));
             }
 
@@ -1095,8 +1044,8 @@ mod test {
                 .as_async();
 
             let signer = SigningKey::from_bytes(&[
-                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7,
-                228, 127, 70, 4, 204, 182, 64, 77, 98, 92, 215, 27, 103,
+                56, 171, 62, 85, 105, 58, 155, 209, 189, 8, 59, 109, 137, 84, 84, 201, 221, 115, 7, 228, 127, 70, 4,
+                204, 182, 64, 77, 98, 92, 215, 27, 103,
             ]);
             let value = b"Hello World!".to_vec();
 

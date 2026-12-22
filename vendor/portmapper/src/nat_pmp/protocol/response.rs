@@ -11,10 +11,7 @@ use super::{MapProtocol, Opcode, Version};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Response {
     /// Response to a [`Opcode::DetermineExternalAddress`] request.
-    PublicAddress {
-        epoch_time: u32,
-        public_ip: Ipv4Addr,
-    },
+    PublicAddress { epoch_time: u32, public_ip: Ipv4Addr },
     /// Response to a [`Opcode::MapUdp`] request.
     PortMap {
         /// Protocol for which the mapping was requested.
@@ -151,11 +148,8 @@ impl Response {
             .try_into()
             .map_err(|_| e!(Error::InvalidOpcode))?;
 
-        let result_bytes =
-            u16::from_be_bytes(buf[2..4].try_into().expect("slice has the right len"));
-        let result_code = result_bytes
-            .try_into()
-            .map_err(|_| e!(Error::InvalidResultCode))?;
+        let result_bytes = u16::from_be_bytes(buf[2..4].try_into().expect("slice has the right len"));
+        let result_code = result_bytes.try_into().map_err(|_| e!(Error::InvalidResultCode))?;
 
         match result_code {
             ResultCode::Success => Ok(()),
@@ -215,10 +209,7 @@ impl Response {
     #[cfg(test)]
     fn encode(&self) -> Vec<u8> {
         match self {
-            Response::PublicAddress {
-                epoch_time,
-                public_ip,
-            } => {
+            Response::PublicAddress { epoch_time, public_ip } => {
                 let mut buf = Vec::with_capacity(Self::MIN_SIZE);
                 // version
                 buf.push(Version::NatPmp.into());

@@ -25,21 +25,15 @@ impl PullParser {
                 Token::Character('%') => {
                     self.data.ref_data.clear();
                     self.data.ref_data.push('%');
-                    self.into_state_continue(State::InsideDoctype(
-                        DoctypeSubstate::PEReferenceInDtd,
-                    ))
+                    self.into_state_continue(State::InsideDoctype(DoctypeSubstate::PEReferenceInDtd))
                 }
-                Token::CommentStart => {
-                    self.into_state_continue(State::InsideDoctype(DoctypeSubstate::Comment))
-                }
+                Token::CommentStart => self.into_state_continue(State::InsideDoctype(DoctypeSubstate::Comment)),
                 Token::SingleQuote | Token::DoubleQuote => {
                     // just discard string literals
                     self.data.quote = super::QuoteToken::from_token(t);
                     self.into_state_continue(State::InsideDoctype(DoctypeSubstate::String))
                 }
-                Token::CDataEnd | Token::CDataStart => {
-                    Some(self.error(SyntaxError::UnexpectedToken(t)))
-                }
+                Token::CDataEnd | Token::CDataStart => Some(self.error(SyntaxError::UnexpectedToken(t))),
                 // TODO: parse SYSTEM, and [
                 _ => None,
             },
@@ -53,9 +47,7 @@ impl PullParser {
                 _ => None,
             },
             DoctypeSubstate::Comment => match t {
-                Token::CommentEnd => {
-                    self.into_state_continue(State::InsideDoctype(DoctypeSubstate::Outside))
-                }
+                Token::CommentEnd => self.into_state_continue(State::InsideDoctype(DoctypeSubstate::Outside)),
                 _ => None,
             },
             DoctypeSubstate::InsideName => match t {
@@ -66,12 +58,10 @@ impl PullParser {
                 Token::Character(c) if is_whitespace_char(c) => {
                     let buf = self.take_buf();
                     match buf.as_str() {
-                        "ENTITY" => self.into_state_continue(State::InsideDoctype(
-                            DoctypeSubstate::BeforeEntityName,
-                        )),
-                        "NOTATION" | "ELEMENT" | "ATTLIST" => self.into_state_continue(
-                            State::InsideDoctype(DoctypeSubstate::SkipDeclaration),
-                        ),
+                        "ENTITY" => self.into_state_continue(State::InsideDoctype(DoctypeSubstate::BeforeEntityName)),
+                        "NOTATION" | "ELEMENT" | "ATTLIST" => {
+                            self.into_state_continue(State::InsideDoctype(DoctypeSubstate::SkipDeclaration))
+                        }
                         _ => Some(self.error(SyntaxError::UnknownMarkupDeclaration(buf.into()))),
                     }
                 }
@@ -84,9 +74,7 @@ impl PullParser {
                     Token::Character('%') => {
                         // % is for PEDecl
                         self.data.name.push('%');
-                        self.into_state_continue(State::InsideDoctype(
-                            DoctypeSubstate::PEReferenceDefinitionStart,
-                        ))
+                        self.into_state_continue(State::InsideDoctype(DoctypeSubstate::PEReferenceDefinitionStart))
                     }
                     Token::Character(c) if is_name_start_char(c) => {
                         if self.data.name.len() > self.config.max_name_length {
@@ -99,8 +87,9 @@ impl PullParser {
                 }
             }
             DoctypeSubstate::EntityName => match t {
-                Token::Character(c) if is_whitespace_char(c) => self
-                    .into_state_continue(State::InsideDoctype(DoctypeSubstate::BeforeEntityValue)),
+                Token::Character(c) if is_whitespace_char(c) => {
+                    self.into_state_continue(State::InsideDoctype(DoctypeSubstate::BeforeEntityValue))
+                }
                 Token::Character(c) if is_name_char(c) => {
                     if self.data.name.len() > self.config.max_name_length {
                         return Some(self.error(SyntaxError::ExceededConfiguredLimit));
@@ -119,9 +108,7 @@ impl PullParser {
                         let name = self.data.take_name();
                         self.entities.entry(name).or_default(); // Dummy value, but at least the name is recognized
 
-                        self.into_state_continue(State::InsideDoctype(
-                            DoctypeSubstate::SkipDeclaration,
-                        ))
+                        self.into_state_continue(State::InsideDoctype(DoctypeSubstate::SkipDeclaration))
                     }
                     Token::SingleQuote | Token::DoubleQuote => {
                         self.data.quote = super::QuoteToken::from_token(t);
@@ -149,16 +136,12 @@ impl PullParser {
                 }
                 Token::ReferenceStart | Token::Character('&') => {
                     self.data.ref_data.clear();
-                    self.into_state_continue(State::InsideDoctype(
-                        DoctypeSubstate::NumericReferenceStart,
-                    ))
+                    self.into_state_continue(State::InsideDoctype(DoctypeSubstate::NumericReferenceStart))
                 }
                 Token::Character('%') => {
                     self.data.ref_data.clear();
                     self.data.ref_data.push('%'); // include literal % in the name to distinguish from regular entities
-                    self.into_state_continue(State::InsideDoctype(
-                        DoctypeSubstate::PEReferenceInValue,
-                    ))
+                    self.into_state_continue(State::InsideDoctype(DoctypeSubstate::PEReferenceInValue))
                 }
                 Token::Character(c) if !self.is_valid_xml_char(c) => {
                     Some(self.error(SyntaxError::InvalidCharacterEntity(c as u32)))
@@ -174,9 +157,7 @@ impl PullParser {
                 Token::Character(c) if is_name_start_char(c) => {
                     debug_assert_eq!(self.data.name, "%");
                     self.data.name.push(c);
-                    self.into_state_continue(State::InsideDoctype(
-                        DoctypeSubstate::PEReferenceDefinition,
-                    ))
+                    self.into_state_continue(State::InsideDoctype(DoctypeSubstate::PEReferenceDefinition))
                 }
                 _ => Some(self.error(SyntaxError::UnexpectedTokenInEntity(t))),
             },
@@ -188,8 +169,9 @@ impl PullParser {
                     self.data.name.push(c);
                     None
                 }
-                Token::Character(c) if is_whitespace_char(c) => self
-                    .into_state_continue(State::InsideDoctype(DoctypeSubstate::BeforeEntityValue)),
+                Token::Character(c) if is_whitespace_char(c) => {
+                    self.into_state_continue(State::InsideDoctype(DoctypeSubstate::BeforeEntityValue))
+                }
                 _ => Some(self.error(SyntaxError::UnexpectedTokenInEntity(t))),
             },
             DoctypeSubstate::PEReferenceInDtd => match t {
@@ -201,9 +183,7 @@ impl PullParser {
                     let name = self.data.take_ref_data();
                     match self.entities.get(&name) {
                         Some(ent) => {
-                            let Some(remaining) =
-                                self.entity_expansion_remaining.checked_sub(ent.len())
-                            else {
+                            let Some(remaining) = self.entity_expansion_remaining.checked_sub(ent.len()) else {
                                 return Some(self.error(SyntaxError::EntityTooBig));
                             };
                             self.entity_expansion_remaining = remaining;
@@ -226,16 +206,12 @@ impl PullParser {
                     let name = self.data.take_ref_data();
                     match self.entities.get(&name) {
                         Some(ent) => {
-                            let Some(remaining) =
-                                self.entity_expansion_remaining.checked_sub(ent.len())
-                            else {
+                            let Some(remaining) = self.entity_expansion_remaining.checked_sub(ent.len()) else {
                                 return Some(self.error(SyntaxError::EntityTooBig));
                             };
                             self.entity_expansion_remaining = remaining;
                             self.buf.push_str(ent);
-                            self.into_state_continue(State::InsideDoctype(
-                                DoctypeSubstate::EntityValue,
-                            ))
+                            self.into_state_continue(State::InsideDoctype(DoctypeSubstate::EntityValue))
                         }
                         None => Some(self.error(SyntaxError::UndefinedEntity(name.into()))),
                     }
@@ -243,8 +219,9 @@ impl PullParser {
                 _ => Some(self.error(SyntaxError::UnexpectedTokenInEntity(t))),
             },
             DoctypeSubstate::NumericReferenceStart => match t {
-                Token::Character('#') => self
-                    .into_state_continue(State::InsideDoctype(DoctypeSubstate::NumericReference)),
+                Token::Character('#') => {
+                    self.into_state_continue(State::InsideDoctype(DoctypeSubstate::NumericReference))
+                }
                 Token::Character(c) if !self.is_valid_xml_char(c) => {
                     Some(self.error(SyntaxError::InvalidCharacterEntity(c as u32)))
                 }
@@ -263,9 +240,7 @@ impl PullParser {
                     match self.numeric_reference_from_str(&r) {
                         Ok(c) => {
                             self.buf.push(c);
-                            self.into_state_continue(State::InsideDoctype(
-                                DoctypeSubstate::EntityValue,
-                            ))
+                            self.into_state_continue(State::InsideDoctype(DoctypeSubstate::EntityValue))
                         }
                         Err(e) => Some(self.error(e)),
                     }
@@ -280,9 +255,7 @@ impl PullParser {
                 _ => Some(self.error(SyntaxError::UnexpectedTokenInEntity(t))),
             },
             DoctypeSubstate::SkipDeclaration => match t {
-                Token::TagEnd => {
-                    self.into_state_continue(State::InsideDoctype(DoctypeSubstate::Outside))
-                }
+                Token::TagEnd => self.into_state_continue(State::InsideDoctype(DoctypeSubstate::Outside)),
                 _ => None,
             },
         }

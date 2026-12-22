@@ -64,9 +64,7 @@ fn packets(receiver: &UdpSocket) -> usize {
                 ));
                 count += 1;
             }
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return count
-            }
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return count,
             Err(error) => panic!("passive receive failed: {error}"),
         }
     }
@@ -81,9 +79,7 @@ fn none_and_live_guards_keep_the_normal_put_dispatch() {
         if guarded {
             query.set_guard(Some(Arc::new(|| true)));
         }
-        query
-            .start(&mut socket, &[node.clone(), node])
-            .expect("permitted PUT");
+        query.start(&mut socket, &[node.clone(), node]).expect("permitted PUT");
         assert_eq!(packets(&receiver), 2);
         assert_eq!(query.inflight_requests.len(), 2);
     }
@@ -107,9 +103,7 @@ fn a_revoked_guard_sends_nothing_before_start_or_after_budget_refill() {
             ));
         } else {
             socket.drain_request_budget();
-            query
-                .start(&mut socket, &[node])
-                .expect("registered pending PUT");
+            query.start(&mut socket, &[node]).expect("registered pending PUT");
             assert_eq!(query.pending.len(), 1);
             allowed.store(false, Ordering::Release);
             socket.grant_request_credit(8);

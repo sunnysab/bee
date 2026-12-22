@@ -36,10 +36,7 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
-    pub(crate) fn spawn(
-        future: impl Future<Output = ()> + Send + 'static,
-        tasks: Option<&TaskTracker>,
-    ) -> Self {
+    pub(crate) fn spawn(future: impl Future<Output = ()> + Send + 'static, tasks: Option<&TaskTracker>) -> Self {
         let task = match tasks {
             Some(tasks) => tokio::spawn(tasks.track_future(future)),
             None => tokio::spawn(future),
@@ -118,10 +115,7 @@ fn matches(binding: &GatewayBinding, state: &State, routes: &str, route: Gateway
         if fields[1] != "00000000" || fields[7] != "00000000" {
             continue;
         }
-        let (Ok(gateway), Ok(flags)) = (
-            u32::from_str_radix(fields[2], 16),
-            u32::from_str_radix(fields[3], 16),
-        ) else {
+        let (Ok(gateway), Ok(flags)) = (u32::from_str_radix(fields[2], 16), u32::from_str_radix(fields[3], 16)) else {
             return false;
         };
         if flags & 1 == 0 {
@@ -191,10 +185,7 @@ fn route_is_on_link(binding: &GatewayBinding, routes: &str) -> bool {
     on_link
 }
 
-fn loopback_addresses(
-    binding: &GatewayBinding,
-    addresses: impl Iterator<Item = netwatch::interfaces::IpNet>,
-) -> bool {
+fn loopback_addresses(binding: &GatewayBinding, addresses: impl Iterator<Item = netwatch::interfaces::IpNet>) -> bool {
     let both_loopback = binding.local_addr.is_loopback() && binding.gateway_addr.is_loopback();
     if binding.local_addr.is_loopback() != binding.gateway_addr.is_loopback() {
         return false;
@@ -203,10 +194,7 @@ fn loopback_addresses(
     let mut gateway = false;
     for address in addresses {
         if let netwatch::interfaces::IpNet::V4(net) = address {
-            if both_loopback
-                && net.contains(&binding.local_addr)
-                && net.contains(&binding.gateway_addr)
-            {
+            if both_loopback && net.contains(&binding.local_addr) && net.contains(&binding.gateway_addr) {
                 return true;
             }
             local |= net.addr() == binding.local_addr;
@@ -232,9 +220,7 @@ async fn validate(binding: &GatewayBinding, route: GatewayRoute) -> bool {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use netlink_packet_core::{
-        NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload,
-    };
+    use netlink_packet_core::{NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
     use netlink_packet_route::{
         AddressFamily, RouteNetlinkMessage,
         link::{LinkAttribute, LinkFlags, LinkLayerType, LinkMessage},
@@ -256,10 +242,7 @@ mod linux {
     const DUMP_TIMEOUT: Duration = Duration::from_secs(1);
 
     fn invalid() -> io::Error {
-        io::Error::new(
-            ErrorKind::InvalidData,
-            "unsupported or invalid kernel network state",
-        )
+        io::Error::new(ErrorKind::InvalidData, "unsupported or invalid kernel network state")
     }
 
     /// 识别三条无条件 IPv4 内核规则，不猜测规则选择条件。
@@ -311,12 +294,7 @@ mod linux {
         local_ok: bool,
     }
 
-    fn decode(
-        bytes: &[u8],
-        sender: u32,
-        multicast: bool,
-        mut dump: Option<&mut Dump>,
-    ) -> io::Result<u64> {
+    fn decode(bytes: &[u8], sender: u32, multicast: bool, mut dump: Option<&mut Dump>) -> io::Result<u64> {
         if sender != 0 || bytes.is_empty() {
             return Err(invalid());
         }
@@ -327,13 +305,12 @@ mod linux {
             if remaining.len() < 16 {
                 return Err(invalid());
             }
-            let length =
-                u32::from_ne_bytes(remaining[..4].try_into().expect("four bytes")) as usize;
+            let length = u32::from_ne_bytes(remaining[..4].try_into().expect("four bytes")) as usize;
             if length < 16 || length > remaining.len() {
                 return Err(invalid());
             }
-            let message = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&remaining[..length])
-                .map_err(|_| invalid())?;
+            let message =
+                NetlinkMessage::<RouteNetlinkMessage>::deserialize(&remaining[..length]).map_err(|_| invalid())?;
             if multicast {
                 match message.payload {
                     NetlinkPayload::InnerMessage(_) => count += 1,
@@ -354,9 +331,7 @@ mod linux {
                     return Err(invalid());
                 }
                 match message.payload {
-                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link))
-                        if dump.link.is_some() =>
-                    {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link)) if dump.link.is_some() => {
                         dump.local_ok = loopback_link(&link, dump.link.expect("link query"));
                         dump.done = true;
                     }
@@ -364,9 +339,7 @@ mod linux {
                         dump.local_ok = false;
                         dump.done = true;
                     }
-                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route))
-                        if dump.local.is_some() =>
-                    {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) if dump.local.is_some() => {
                         let (target, index, _) = dump.local.expect("local query");
                         dump.local_ok = local_route(&route, target, index);
                         dump.done = true;
@@ -401,9 +374,7 @@ mod linux {
                             }
                         }
                     }
-                    NetlinkPayload::Done(done) if done.code == 0 && dump.rules == 7 => {
-                        dump.done = true
-                    }
+                    NetlinkPayload::Done(done) if done.code == 0 && dump.rules == 7 => dump.done = true,
                     _ => return Err(invalid()),
                 }
             }
@@ -424,10 +395,7 @@ mod linux {
     async fn receive(fd: &AsyncFd<Socket>, buffer: &mut [u8]) -> io::Result<(usize, u32, bool)> {
         loop {
             let mut ready = fd.readable().await?;
-            match ready.try_io(|fd| {
-                fd.get_ref()
-                    .recv_from(&mut &mut buffer[..], libc::MSG_TRUNC)
-            }) {
+            match ready.try_io(|fd| fd.get_ref().recv_from(&mut &mut buffer[..], libc::MSG_TRUNC)) {
                 Ok(Ok((length, sender))) if length <= buffer.len() => {
                     return Ok((length, sender.port_number(), sender.multicast_groups() != 0));
                 }
@@ -465,30 +433,21 @@ mod linux {
     }
 
     fn loopback_link(link: &LinkMessage, index: u32) -> bool {
-        let mut names = link
-            .attributes
-            .iter()
-            .filter_map(|attribute| match attribute {
-                LinkAttribute::IfName(name) => Some(name.as_str()),
-                _ => None,
-            });
+        let mut names = link.attributes.iter().filter_map(|attribute| match attribute {
+            LinkAttribute::IfName(name) => Some(name.as_str()),
+            _ => None,
+        });
         index != 0
             && link.header.index == index
             && link.header.link_layer_type == LinkLayerType::Loopback
-            && link
-                .header
-                .flags
-                .contains(LinkFlags::Up | LinkFlags::Loopback)
+            && link.header.flags.contains(LinkFlags::Up | LinkFlags::Loopback)
             && names.next() == Some("lo")
             && names.next().is_none()
     }
 
     fn request_link(fd: &AsyncFd<Socket>, sequence: u32, previous: Dump) -> io::Result<Dump> {
         if Instant::now() >= previous.deadline {
-            return Err(io::Error::new(
-                ErrorKind::TimedOut,
-                "kernel link query timed out",
-            ));
+            return Err(io::Error::new(ErrorKind::TimedOut, "kernel link query timed out"));
         }
         let name = c"lo";
         // SAFETY: the C string is NUL-terminated and lives through the read-only call.
@@ -532,9 +491,7 @@ mod linux {
             && !route.attributes.iter().any(|attr| {
                 matches!(
                     attr,
-                    RouteAttribute::Gateway(_)
-                        | RouteAttribute::MultiPath(_)
-                        | RouteAttribute::Via(_)
+                    RouteAttribute::Gateway(_) | RouteAttribute::MultiPath(_) | RouteAttribute::Via(_)
                 )
             })
     }
@@ -622,19 +579,15 @@ mod linux {
         ]);
         assert!(direct_gateway_route(&route, gateway, 7));
         assert!(!direct_gateway_route(&route, gateway, 8));
-        assert!(!direct_gateway_route(
-            &route,
-            std::net::Ipv4Addr::LOCALHOST,
-            7
-        ));
+        assert!(!direct_gateway_route(&route, std::net::Ipv4Addr::LOCALHOST, 7));
         route.header.kind = RouteType::Unreachable;
         assert!(!direct_gateway_route(&route, gateway, 7));
         route.header.kind = RouteType::Unicast;
         route
             .attributes
-            .push(RouteAttribute::Gateway(RouteAddress::Inet(
-                std::net::Ipv4Addr::new(192, 168, 2, 254),
-            )));
+            .push(RouteAttribute::Gateway(RouteAddress::Inet(std::net::Ipv4Addr::new(
+                192, 168, 2, 254,
+            ))));
         assert!(!direct_gateway_route(&route, gateway, 7));
     }
 
@@ -674,8 +627,7 @@ mod linux {
         }
         let mut reply = [0; 4096];
         let (size, sender, multicast) = receive(&fd, &mut reply).await?;
-        let message = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply[..size])
-            .map_err(|_| invalid())?;
+        let message = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply[..size]).map_err(|_| invalid())?;
         Ok(sender == 0
             && !multicast
             && message.header.sequence_number == 1
@@ -701,12 +653,7 @@ mod linux {
         (revision, valid)
     }
 
-    fn complete_validation(
-        state: &watch::Sender<BindingState>,
-        active: &AtomicU8,
-        revision: u64,
-        valid: bool,
-    ) {
+    fn complete_validation(state: &watch::Sender<BindingState>, active: &AtomicU8, revision: u64, valid: bool) {
         state.send_modify(|state| {
             if state.revision == revision && active.load(Ordering::Acquire) == ACTIVE {
                 state.valid = valid && revision != u64::MAX;
@@ -755,16 +702,10 @@ mod linux {
                 if active.load(Ordering::Acquire) != ACTIVE {
                     break;
                 }
-                if dump
-                    .as_ref()
-                    .is_some_and(|dump| Instant::now() >= dump.deadline)
-                {
+                if dump.as_ref().is_some_and(|dump| Instant::now() >= dump.deadline) {
                     record_event(
                         &state,
-                        Err(io::Error::new(
-                            ErrorKind::TimedOut,
-                            "kernel rule dump timed out",
-                        )),
+                        Err(io::Error::new(ErrorKind::TimedOut, "kernel rule dump timed out")),
                     );
                     break;
                 }
@@ -955,14 +896,9 @@ mod linux {
         service.binding_revision = revision;
         let guard = service.request_guard().unwrap();
         assert!(
-            crate::nat_pmp::probe_available(
-                binding.local_addr,
-                binding.gateway_addr,
-                Some(&binding),
-                Some(&guard)
-            )
-            .await
-            .is_err()
+            crate::nat_pmp::probe_available(binding.local_addr, binding.gateway_addr, Some(&binding), Some(&guard))
+                .await
+                .is_err()
         );
         service.get_mapping(None);
         assert!(service.mapping_task.is_none() && service.probing_task.is_none());

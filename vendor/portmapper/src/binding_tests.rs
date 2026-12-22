@@ -45,10 +45,7 @@ pub(super) async fn stub(gateway: Ipv4Addr) -> UdpSocket {
         .expect("the stub server can bind the port mapping port")
 }
 
-pub(super) async fn next_request(
-    server: &UdpSocket,
-    buf: &mut [u8],
-) -> (usize, std::net::SocketAddr) {
+pub(super) async fn next_request(server: &UdpSocket, buf: &mut [u8]) -> (usize, std::net::SocketAddr) {
     tokio::time::timeout(Duration::from_secs(2), server.recv_from(buf))
         .await
         .expect("the stub receives a request in time")
@@ -56,11 +53,7 @@ pub(super) async fn next_request(
 }
 
 /// NAT-PMP map response, 16 bytes.
-pub(super) fn pmp_map_response(
-    private_port: u16,
-    external_port: u16,
-    lifetime_seconds: u32,
-) -> Vec<u8> {
+pub(super) fn pmp_map_response(private_port: u16, external_port: u16, lifetime_seconds: u32) -> Vec<u8> {
     let mut buf = vec![0u8, 0x80 | 1, 0, 0];
     buf.extend_from_slice(&0u32.to_be_bytes());
     buf.extend_from_slice(&private_port.to_be_bytes());
@@ -97,10 +90,7 @@ async fn closing_the_binding_state_reader_revokes_the_last_valid_value() {
         valid: true,
     });
     drop(sender);
-    assert!(
-        !client.binding_state().valid,
-        "closure revokes before any Node tick"
-    );
+    assert!(!client.binding_state().valid, "closure revokes before any Node tick");
     assert_eq!(client.binding_state().revision, 9);
     assert!(
         !read_binding(&live).valid,
@@ -173,11 +163,8 @@ async fn new_bound_rejects_unsupported_configuration() {
         protocol: Protocol::Tcp,
         ..Config::default()
     };
-    let err = Client::new_bound(
-        tcp,
-        bound_lo(Ipv4Addr::new(127, 0, 0, 10), Ipv4Addr::LOCALHOST),
-    )
-    .expect_err("bound clients are UDP only");
+    let err = Client::new_bound(tcp, bound_lo(Ipv4Addr::new(127, 0, 0, 10), Ipv4Addr::LOCALHOST))
+        .expect_err("bound clients are UDP only");
     assert!(matches!(err, BindingError::UnsupportedTransport { .. }));
 
     let invalid = GatewayBinding {
@@ -185,8 +172,7 @@ async fn new_bound_rejects_unsupported_configuration() {
         gateway_addr: Ipv4Addr::LOCALHOST,
         interface: "lo".to_string(),
     };
-    let err = Client::new_bound(Config::default(), invalid)
-        .expect_err("an unspecified local address is not a binding");
+    let err = Client::new_bound(Config::default(), invalid).expect_err("an unspecified local address is not a binding");
     assert!(matches!(err, BindingError::InvalidBinding { .. }));
 }
 
@@ -222,11 +208,7 @@ async fn pmp_maps_through_the_bound_egress() {
         let (read, from) = next_request(&server, &mut buf).await;
         assert_eq!(buf[1], 1, "a UDP map request");
         assert_eq!(u16::from_be_bytes([buf[4], buf[5]]), 45_000);
-        assert_eq!(
-            from.ip(),
-            stub_bound.local_addr,
-            "sent from the bound address"
-        );
+        assert_eq!(from.ip(), stub_bound.local_addr, "sent from the bound address");
         assert_eq!(read, 12, "a NAT-PMP map request has no extra payload");
         server
             .send_to(&pmp_map_response(45_000, 42_424, 7_200), from)
@@ -312,10 +294,7 @@ async fn pmp_release_keeps_the_transport_and_uses_the_bound_egress() {
         assert_eq!(from.ip(), stub_bound.local_addr);
         let mut response = pmp_map_response(45_002, 42_426, 7_200);
         response[1] = 0x80 | 2;
-        server
-            .send_to(&response, from)
-            .await
-            .expect("the stub answers");
+        server.send_to(&response, from).await.expect("the stub answers");
 
         let (_read, from) = next_request(&server, &mut buf).await;
         server
@@ -348,10 +327,7 @@ async fn pmp_release_keeps_the_transport_and_uses_the_bound_egress() {
     )
     .await
     .expect("the stub grants a mapping");
-    mapping
-        .release(Some(&bound))
-        .await
-        .expect("the release is sent");
+    mapping.release(Some(&bound)).await.expect("the release is sent");
     server_task.await.expect("the stub task ends");
 }
 
@@ -389,11 +365,7 @@ async fn pcp_renew_and_release_reuse_the_nonce() {
             "the renewal keeps the nonce, so it modifies the same mapping"
         );
         assert!(read > 36, "the map request carries its payload");
-        assert_eq!(
-            from.ip(),
-            stub_bound.local_addr,
-            "sent from the bound address"
-        );
+        assert_eq!(from.ip(), stub_bound.local_addr, "sent from the bound address");
         // an announce response is not a mapping, which is enough to end the renewal attempt
         server
             .send_to(
@@ -422,16 +394,10 @@ async fn pcp_renew_and_release_reuse_the_nonce() {
     });
 
     assert!(
-        mapping
-            .renew(Some(&bound), Some(&request_guard()))
-            .await
-            .is_err(),
+        mapping.renew(Some(&bound), Some(&request_guard())).await.is_err(),
         "an announce response is not a mapping"
     );
-    mapping
-        .release(Some(&bound))
-        .await
-        .expect("the release is sent");
+    mapping.release(Some(&bound)).await.expect("the release is sent");
     server_task.await.expect("the stub task ends");
 }
 
@@ -450,10 +416,7 @@ async fn a_coalesced_deactivate_and_run_revalidates_before_resuming() {
     let revision = client.binding_state().revision;
     client.deactivate();
     client.update_local_port(NonZeroU16::new(45_130).unwrap());
-    assert!(
-        !client.binding_state().valid,
-        "Run cannot reuse the old active epoch"
-    );
+    assert!(!client.binding_state().valid, "Run cannot reuse the old active epoch");
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let state = client.binding_state();
@@ -488,10 +451,7 @@ async fn cancelled_shutdown_keeps_the_join_handle() {
         "cancelling the waiter must not detach the service"
     );
     gate.notify_one();
-    client
-        .shutdown()
-        .await
-        .expect("a later caller still joins the task");
+    client.shutdown().await.expect("a later caller still joins the task");
 }
 
 #[tokio::test]
@@ -509,20 +469,14 @@ async fn concurrent_shutdowns_join_the_same_teardown() {
     let second = tokio::spawn(async move { clone.shutdown().await });
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    assert!(
-        !first.is_finished(),
-        "a shutdown waits for the teardown it started"
-    );
+    assert!(!first.is_finished(), "a shutdown waits for the teardown it started");
     assert!(
         !second.is_finished(),
         "a second shutdown cannot report a service that is still running as stopped"
     );
     drop(held);
 
-    first
-        .await
-        .expect("the task ends")
-        .expect("the service stops");
+    first.await.expect("the task ends").expect("the service stops");
     second
         .await
         .expect("the task ends")
@@ -530,14 +484,8 @@ async fn concurrent_shutdowns_join_the_same_teardown() {
 
     // both returned only once the service task had ended, which is when the info sender goes away
     let mut info = client.watch_mapping_info();
-    let ended = tokio::time::timeout(Duration::from_secs(1), async {
-        while info.changed().await.is_ok() {}
-    })
-    .await;
-    assert!(
-        ended.is_ok(),
-        "shutdown returns only after the service ended"
-    );
+    let ended = tokio::time::timeout(Duration::from_secs(1), async { while info.changed().await.is_ok() {} }).await;
+    assert!(ended.is_ok(), "shutdown returns only after the service ended");
 
     // a stopped service stays stopped
     client.deactivate();
@@ -636,10 +584,7 @@ async fn full_work_queue_preserves_deactivation_until_a_port_update_is_delivered
 
     client.update_local_port(new_port);
     let msg = service.rx.try_recv().unwrap();
-    assert_eq!(
-        *service.control.as_mut().unwrap().borrow_and_update(),
-        Control::Run
-    );
+    assert_eq!(*service.control.as_mut().unwrap().borrow_and_update(), Control::Run);
     assert_eq!(service.active.load(Ordering::Acquire), INACTIVE);
     service.handle_msg(msg).await;
     assert_eq!(service.local_port, Some(new_port));
@@ -669,10 +614,7 @@ async fn shutdown_survives_a_full_work_queue_and_is_shared() {
     );
 
     // the clone shares the service, which is already stopped
-    clone
-        .shutdown()
-        .await
-        .expect("a stopped service is not an error");
+    clone.shutdown().await.expect("a stopped service is not an error");
     // and it can still be used without panicking
     clone.deactivate();
     clone.procure_mapping();
@@ -708,11 +650,7 @@ async fn a_mapping_of_an_older_generation_is_released() {
             0,
             "a discarded mapping is released with a zero lifetime"
         );
-        assert_eq!(
-            from.ip(),
-            stub_bound.local_addr,
-            "sent from the bound address"
-        );
+        assert_eq!(from.ip(), stub_bound.local_addr, "sent from the bound address");
     });
 
     let mapping = nat_pmp::Mapping::new(
@@ -757,10 +695,7 @@ fn upnp_renew_takes_no_new_port_when_ownership_is_unknown() {
         "an entry the scan did not see may be reused"
     );
     assert!(
-        matches!(
-            upnp::Ownership::Foreign.allowed(),
-            Err(upnp::Error::NotOwned { .. })
-        ),
+        matches!(upnp::Ownership::Foreign.allowed(), Err(upnp::Error::NotOwned { .. })),
         "another client's entry is not ours to take"
     );
     assert!(
@@ -894,8 +829,5 @@ async fn shutdown_does_not_report_success_while_a_request_task_is_unjoined() {
 #[tokio::test]
 async fn shutdown_is_rejected_for_unbound_clients() {
     let client = Client::new(Config::default());
-    assert!(matches!(
-        client.shutdown().await,
-        Err(BindingError::NotBound { .. })
-    ));
+    assert!(matches!(client.shutdown().await, Err(BindingError::NotBound { .. })));
 }

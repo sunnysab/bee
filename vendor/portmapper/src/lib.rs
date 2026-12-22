@@ -50,10 +50,7 @@ pub(crate) struct RequestContext<'a> {
     guard: Option<&'a RequestGuard>,
 }
 
-fn check_request(
-    binding: Option<&GatewayBinding>,
-    guard: Option<&RequestGuard>,
-) -> std::io::Result<()> {
+fn check_request(binding: Option<&GatewayBinding>, guard: Option<&RequestGuard>) -> std::io::Result<()> {
     match (binding, guard) {
         (_, Some(guard)) => guard.check(),
         (None, None) => Ok(()),
@@ -399,8 +396,7 @@ impl Client {
     pub fn with_metrics(config: Config, metrics: Arc<Metrics>) -> Self {
         let (service_tx, service_rx) = mpsc::channel(SERVICE_CHANNEL_CAPACITY);
 
-        let (service, watcher, info) =
-            Service::new(config, None, service_rx, None, None, metrics.clone());
+        let (service, watcher, info) = Service::new(config, None, service_rx, None, None, metrics.clone());
 
         let binding_state = service.binding_tx.subscribe();
         let mapping_snapshot = service.snapshot_tx.subscribe();
@@ -526,9 +522,8 @@ impl Client {
         let active = service.active.clone();
         let tasks = service.tasks.clone();
         let release_failed = service.release_failed.clone();
-        let handle = tokio::spawn(
-            async move { service.run().await }.instrument(info_span!("portmapper.service.bound")),
-        );
+        let handle =
+            tokio::spawn(async move { service.run().await }.instrument(info_span!("portmapper.service.bound")));
 
         Ok(Client {
             port_mapping: watcher,
@@ -615,10 +610,7 @@ impl Client {
             return;
         }
         // requester can't really do anything with this error if returned, so we log it
-        if let Err(e) = self
-            .service_tx
-            .try_send(Message::UpdateLocalPort { local_port: None })
-        {
+        if let Err(e) = self.service_tx.try_send(Message::UpdateLocalPort { local_port: None }) {
             trace!("Failed to deactivate port mapping {e}")
         }
     }
@@ -887,10 +879,7 @@ impl Probe {
             }
         }
 
-        if probe.last_upnp_gateway_addr.is_none()
-            && probe.last_pcp.is_none()
-            && probe.last_nat_pmp.is_none()
-        {
+        if probe.last_upnp_gateway_addr.is_none() && probe.last_pcp.is_none() && probe.last_nat_pmp.is_none() {
             // Keep one observed failure until update rechecks cached availability.
             probe.failure = pcp_failure.or(nat_pmp_failure).or(upnp_failure);
         }
@@ -934,23 +923,14 @@ impl Probe {
         } = probe;
         if last_upnp_gateway_addr.is_some() {
             metrics.upnp_available.inc();
-            let new_gateway = last_upnp_gateway_addr
-                .as_ref()
-                .map(|(addr, _last_seen)| addr);
-            let old_gateway = self
-                .last_upnp_gateway_addr
-                .as_ref()
-                .map(|(addr, _last_seen)| addr);
+            let new_gateway = last_upnp_gateway_addr.as_ref().map(|(addr, _last_seen)| addr);
+            let old_gateway = self.last_upnp_gateway_addr.as_ref().map(|(addr, _last_seen)| addr);
             if new_gateway != old_gateway {
                 metrics.upnp_gateway_updated.inc();
                 debug!(
                     "upnp gateway changed {:?} -> {:?}",
-                    old_gateway
-                        .map(|gw| gw.to_string())
-                        .unwrap_or("None".into()),
-                    new_gateway
-                        .map(|gw| gw.to_string())
-                        .unwrap_or("None".into())
+                    old_gateway.map(|gw| gw.to_string()).unwrap_or("None".into()),
+                    new_gateway.map(|gw| gw.to_string()).unwrap_or("None".into())
                 )
             };
             self.last_upnp_gateway_addr = last_upnp_gateway_addr;
@@ -1100,10 +1080,7 @@ impl Service {
             valid: bound.is_none(),
         });
         let mut full_probe = Probe::empty();
-        if let Some(in_the_past) = full_probe
-            .last_probe
-            .checked_sub(AVAILABILITY_TRUST_DURATION)
-        {
+        if let Some(in_the_past) = full_probe.last_probe.checked_sub(AVAILABILITY_TRUST_DURATION) {
             // we want to do a first full probe, so set is as expired on start-up
             full_probe.last_probe = in_the_past;
         }
@@ -1445,11 +1422,7 @@ impl Service {
         }
     }
 
-    fn on_probe_result(
-        &mut self,
-        result: Result<Probe, ProbeError>,
-        receivers: Vec<oneshot::Sender<ProbeResult>>,
-    ) {
+    fn on_probe_result(&mut self, result: Result<Probe, ProbeError>, receivers: Vec<oneshot::Sender<ProbeResult>>) {
         let port = self.probe_task_port.take();
         let result = if !self.binding_valid() || self.probe_task_revision != self.binding_revision {
             Err(e!(ProbeError::NoGateway))
@@ -1506,8 +1479,7 @@ impl Service {
 
     /// Retry in this service, not a detached task or another queued message.
     fn schedule_retry(&mut self) {
-        if (self.bound.is_some()
-            || (self.retry_external.is_some() && self.current_mapping.current().is_none()))
+        if (self.bound.is_some() || (self.retry_external.is_some() && self.current_mapping.current().is_none()))
             && self.binding_valid()
             && self.local_port.is_some()
             && self.retry_at.is_none()
@@ -1559,10 +1531,7 @@ impl Service {
             && port.is_some()
             && port == self.local_port
             && self.mapping_task_revision == self.binding_revision
-            && matches!(
-                self.current_mapping.current(),
-                Some(mapping::Mapping::NatPmp(_))
-            )
+            && matches!(self.current_mapping.current(), Some(mapping::Mapping::NatPmp(_)))
         {
             self.publish_info(None);
             let _ = self.current_mapping.update(None);
@@ -1640,11 +1609,7 @@ impl Service {
                 debug!("failed to join a port mapping attempt {e}");
                 self.metrics.mapping_failures.inc();
                 if !e.is_cancelled() {
-                    self.publish_failure(
-                        MappingFailureKind::Other,
-                        port,
-                        self.mapping_task_revision,
-                    );
+                    self.publish_failure(MappingFailureKind::Other, port, self.mapping_task_revision);
                 }
                 self.schedule_retry();
             }
@@ -1692,13 +1657,11 @@ impl Service {
 
     async fn handle_msg(&mut self, msg: Message) {
         match msg {
-            Message::ProcureMapping
-            | Message::UpdateLocalPort {
-                local_port: Some(_),
-            } if self
-                .control
-                .as_ref()
-                .is_some_and(|control| *control.borrow() == Control::Deactivate) =>
+            Message::ProcureMapping | Message::UpdateLocalPort { local_port: Some(_) }
+                if self
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| *control.borrow() == Control::Deactivate) =>
             {
                 // Queued work predating deactivate cannot revive a bound client.
             }
@@ -1718,16 +1681,11 @@ impl Service {
         let replace_subscription = self.network_managed
             && local_port.is_some()
             && (self.listener.is_none() || self.active.load(Ordering::Acquire) != ACTIVE);
-        let withdrawing =
-            port_changed || replace_subscription || (self.network_managed && local_port.is_none());
+        let withdrawing = port_changed || replace_subscription || (self.network_managed && local_port.is_none());
         let external_addr = self.current_mapping.external();
-        let cancel_probe = self.bound.is_some()
-            || (self.retry_external.is_some() && self.current_mapping.current().is_none());
-        let old_mapping = if withdrawing {
-            self.withdraw_mapping()
-        } else {
-            None
-        };
+        let cancel_probe =
+            self.bound.is_some() || (self.retry_external.is_some() && self.current_mapping.current().is_none());
+        let old_mapping = if withdrawing { self.withdraw_mapping() } else { None };
         let mut activation_allowed = true;
         if self.network_managed {
             if local_port.is_none() {
@@ -1851,8 +1809,7 @@ impl Service {
         let ProbeOutput { upnp, pcp, nat_pmp } = self.full_probe.output();
 
         debug!("getting a port mapping for {local_ip}:{local_port} -> {external_addr:?}");
-        let recently_probed =
-            self.full_probe.last_probe + UNAVAILABILITY_TRUST_DURATION > Instant::now();
+        let recently_probed = self.full_probe.last_probe + UNAVAILABILITY_TRUST_DURATION > Instant::now();
         let protocol = self.config.protocol;
         if self.bound.is_some() && !upnp && !pcp && !nat_pmp {
             if recently_probed {
@@ -1936,10 +1893,7 @@ impl Service {
                             )
                             .await
                         }
-                        Strategy::Upnp {
-                            gateway,
-                            external_port,
-                        } => {
+                        Strategy::Upnp { gateway, external_port } => {
                             mapping::Mapping::new_upnp(
                                 protocol,
                                 local_ip,
@@ -2010,16 +1964,7 @@ impl Service {
                     self.probe_task_port = self.local_port;
                     let handle = task::spawn(
                         async move {
-                            Probe::from_output(
-                                config,
-                                probe_output,
-                                local_ip,
-                                gateway,
-                                bound,
-                                guard,
-                                metrics,
-                            )
-                            .await
+                            Probe::from_output(config, probe_output, local_ip, gateway, bound, guard, metrics).await
                         }
                         .instrument(info_span!("portmapper.probe")),
                         self.tasks.as_ref(),
@@ -2074,11 +2019,7 @@ fn home_router() -> Result<(Ipv4Addr, Ipv4Addr), ProbeError> {
     };
 
     let local_ip = match my_ip {
-        Some(std::net::IpAddr::V4(ip))
-            if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() =>
-        {
-            ip
-        }
+        Some(std::net::IpAddr::V4(ip)) if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() => ip,
         other => {
             debug!("no address suitable for port mapping found ({other:?}), using localhost");
             Ipv4Addr::LOCALHOST
@@ -2095,9 +2036,7 @@ fn home_router() -> Result<(Ipv4Addr, Ipv4Addr), ProbeError> {
 #[cfg(test)]
 mod accepted_mapping_metrics_tests {
     use super::*;
-    use crate::binding_tests::{
-        bound_lo, next_request, pmp_address_response, pmp_map_response, stub,
-    };
+    use crate::binding_tests::{bound_lo, next_request, pmp_address_response, pmp_map_response, stub};
     use tokio::net::UdpSocket;
 
     const PORT: u16 = 45_100;
@@ -2167,10 +2106,7 @@ mod accepted_mapping_metrics_tests {
         let mut service = fixture(gateway, Ipv4Addr::new(127, 0, 0, 132));
         let mut watch = service.snapshot_tx.subscribe();
         service.get_mapping(None);
-        assert!(matches!(
-            service.mapping_task_kind,
-            Some(MappingTaskKind::Create)
-        ));
+        assert!(matches!(service.mapping_task_kind, Some(MappingTaskKind::Create)));
         finish_map(&mut service, &server).await;
         let first = watch.borrow_and_update().clone();
         assert_eq!(service.metrics.map_successes.get(), 1);
@@ -2178,10 +2114,7 @@ mod accepted_mapping_metrics_tests {
         let (ip, port) = service.current_mapping.external().unwrap();
         for _ in 0..2 {
             service.renew_mapping(ip, port);
-            assert!(matches!(
-                service.mapping_task_kind,
-                Some(MappingTaskKind::Renew)
-            ));
+            assert!(matches!(service.mapping_task_kind, Some(MappingTaskKind::Renew)));
             finish_map(&mut service, &server).await;
         }
         let latest = watch.borrow_and_update().clone();
@@ -2196,10 +2129,7 @@ mod accepted_mapping_metrics_tests {
 
     #[tokio::test]
     async fn discarded_or_cancelled_results_never_increment_success() {
-        for (index, reason) in ["port", "revision", "revoked", "sequence"]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, reason) in ["port", "revision", "revoked", "sequence"].into_iter().enumerate() {
             let gateway = Ipv4Addr::new(127, 0, 1, 10 + index as u8 * 2);
             let local = Ipv4Addr::new(127, 0, 1, 11 + index as u8 * 2);
             let server = stub(gateway).await;
@@ -2243,14 +2173,8 @@ mod accepted_mapping_metrics_tests {
         let server = stub(gateway).await;
         let mut service = fixture(gateway, Ipv4Addr::new(127, 0, 1, 24));
         // With no current mapping, renewal delegates to a new create task.
-        service.renew_mapping(
-            Ipv4Addr::new(203, 0, 113, 7),
-            NonZeroU16::new(EXTERNAL_PORT).unwrap(),
-        );
-        assert!(matches!(
-            service.mapping_task_kind,
-            Some(MappingTaskKind::Create)
-        ));
+        service.renew_mapping(Ipv4Addr::new(203, 0, 113, 7), NonZeroU16::new(EXTERNAL_PORT).unwrap());
+        assert!(matches!(service.mapping_task_kind, Some(MappingTaskKind::Create)));
         // A binding change aborts the old owner; it may not lend its kind to a later task.
         service.binding_tx.send_modify(|state| {
             state.revision = 1;
@@ -2262,10 +2186,7 @@ mod accepted_mapping_metrics_tests {
         service.retry_at = None;
         service.full_probe.last_nat_pmp = Some(Instant::now());
         service.get_mapping(None);
-        assert!(matches!(
-            service.mapping_task_kind,
-            Some(MappingTaskKind::Create)
-        ));
+        assert!(matches!(service.mapping_task_kind, Some(MappingTaskKind::Create)));
         finish_map(&mut service, &server).await;
         assert_eq!(service.metrics.map_successes.get(), 1);
         assert_eq!(service.metrics.renew_successes.get(), 0);
@@ -2273,10 +2194,7 @@ mod accepted_mapping_metrics_tests {
 
         let mut cancelled = fixture(Ipv4Addr::new(127, 0, 1, 25), Ipv4Addr::new(127, 0, 1, 26));
         cancelled.get_mapping(None);
-        assert!(matches!(
-            cancelled.mapping_task_kind,
-            Some(MappingTaskKind::Create)
-        ));
+        assert!(matches!(cancelled.mapping_task_kind, Some(MappingTaskKind::Create)));
         cancelled.update_local_port(None).await;
         assert!(cancelled.mapping_task.is_none() && cancelled.mapping_task_kind.is_none());
         assert_eq!(cancelled.metrics.map_successes.get(), 0);

@@ -7,9 +7,7 @@ use super::{PullParser, Result, State};
 impl PullParser {
     pub fn inside_comment(&mut self, t: Token) -> Option<Result> {
         match t {
-            Token::CommentEnd if self.config.c.ignore_comments => {
-                self.into_state_continue(State::OutsideTag)
-            }
+            Token::CommentEnd if self.config.c.ignore_comments => self.into_state_continue(State::OutsideTag),
 
             Token::CommentEnd => {
                 let data = self.take_buf();

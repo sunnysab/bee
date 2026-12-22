@@ -58,10 +58,7 @@ impl Socket {
     fn write_timeout(&self) -> std::io::Result<Option<Duration>> {
         match self {
             Self::Default(socket) => socket.write_timeout(),
-            Self::Controlled(_) => Err(std::io::Error::new(
-                ErrorKind::Unsupported,
-                "controlled socket timeout",
-            )),
+            Self::Controlled(_) => Err(std::io::Error::new(ErrorKind::Unsupported, "controlled socket timeout")),
         }
     }
 }
@@ -92,14 +89,9 @@ impl KrpcSocket {
         Self::new_inner(config, None)
     }
 
-    pub(crate) fn validate_io(
-        config: &Config,
-        io: &dyn DatagramIo,
-    ) -> std::io::Result<SocketAddrV4> {
+    pub(crate) fn validate_io(config: &Config, io: &dyn DatagramIo) -> std::io::Result<SocketAddrV4> {
         let address = match io.local_addr()? {
-            SocketAddr::V4(address) if !address.ip().is_unspecified() && address.port() != 0 => {
-                address
-            }
+            SocketAddr::V4(address) if !address.ip().is_unspecified() && address.port() != 0 => address,
             _ => {
                 return Err(std::io::Error::new(
                     ErrorKind::InvalidInput,
@@ -120,10 +112,7 @@ impl KrpcSocket {
         Ok(address)
     }
 
-    pub(crate) fn new_inner(
-        config: &Config,
-        io: Option<Box<dyn DatagramIo>>,
-    ) -> Result<Self, std::io::Error> {
+    pub(crate) fn new_inner(config: &Config, io: Option<Box<dyn DatagramIo>>) -> Result<Self, std::io::Error> {
         let request_timeout = config.request_timeout;
         let (socket, local_addr) = if let Some(io) = io {
             let address = Self::validate_io(config, io.as_ref())?;
@@ -258,16 +247,8 @@ impl KrpcSocket {
     /// a partial send. No such request remains registered as inflight; a provider reporting a
     /// partial send may already have dispatched bytes. Default UDP send errors keep their legacy
     /// registered transaction and return its id.
-    pub(crate) fn try_request(
-        &mut self,
-        address: SocketAddrV4,
-        request: RequestSpecific,
-    ) -> Option<u32> {
-        if self
-            .request_guard
-            .as_ref()
-            .is_some_and(|guard| !(guard.0)())
-        {
+    pub(crate) fn try_request(&mut self, address: SocketAddrV4, request: RequestSpecific) -> Option<u32> {
+        if self.request_guard.as_ref().is_some_and(|guard| !(guard.0)()) {
             return None;
         }
         if self.request_filter.is_some_and(|filter| !filter(address)) {
@@ -306,14 +287,8 @@ impl KrpcSocket {
     }
 
     /// Send a response to the given address.
-    pub fn response(
-        &mut self,
-        address: SocketAddrV4,
-        transaction_id: u32,
-        response: ResponseSpecific,
-    ) {
-        let message =
-            self.response_message(MessageType::Response(response), address, transaction_id);
+    pub fn response(&mut self, address: SocketAddrV4, transaction_id: u32, response: ResponseSpecific) {
+        let message = self.response_message(MessageType::Response(response), address, transaction_id);
         trace!(context = "socket_message_sending", message = ?message);
         let _ = self.send(address, message).map_err(|e| {
             debug!(?e, "Error sending response message");
@@ -344,10 +319,7 @@ impl KrpcSocket {
                 let bytes = &buf[..amt];
 
                 if from.port() == 0 {
-                    trace!(
-                        context = "socket_validation",
-                        message = "Response from port 0"
-                    );
+                    trace!(context = "socket_validation", message = "Response from port 0");
                     return None;
                 }
 
@@ -402,10 +374,7 @@ impl KrpcSocket {
                 warn!("Datagram provider reported a length larger than the buffer");
             }
             Ok((_, SocketAddr::V6(_))) => {
-                trace!(
-                    context = "socket_validation",
-                    message = "Received IPv6 packet"
-                );
+                trace!(context = "socket_validation", message = "Received IPv6 packet");
             }
             Err(error) => match error.kind() {
                 ErrorKind::WouldBlock => {}
@@ -474,12 +443,7 @@ impl KrpcSocket {
     }
 
     /// Same as request_message but with request transaction_id and the requester_ip.
-    fn response_message(
-        &mut self,
-        message: MessageType,
-        requester_ip: SocketAddrV4,
-        request_tid: u32,
-    ) -> Message {
+    fn response_message(&mut self, message: MessageType, requester_ip: SocketAddrV4, request_tid: u32) -> Message {
         Message {
             transaction_id: request_tid,
             message_type: message,
@@ -524,8 +488,7 @@ impl RequestBudget {
 
         if now >= self.next_refill {
             let elapsed = now.duration_since(self.next_refill);
-            let intervals =
-                elapsed.as_nanos() / client_limits::REQUEST_REFILL_INTERVAL.as_nanos() + 1;
+            let intervals = elapsed.as_nanos() / client_limits::REQUEST_REFILL_INTERVAL.as_nanos() + 1;
             let intervals = u32::try_from(intervals).unwrap_or(u32::MAX);
 
             self.tokens = self.tokens.saturating_add(intervals);
@@ -567,8 +530,8 @@ mod test {
     use std::thread;
 
     use crate::common::{
-        AnnouncePeerRequestArguments, GetPeersRequestArguments, Id, PingResponseArguments,
-        PutRequest, PutRequestSpecific, RequestTypeSpecific,
+        AnnouncePeerRequestArguments, GetPeersRequestArguments, Id, PingResponseArguments, PutRequest,
+        PutRequestSpecific, RequestTypeSpecific,
     };
     use crate::rpc::client_limits;
 
@@ -645,9 +608,7 @@ mod test {
                     assert_eq!(message.version, Some(VERSION), "Version should be 'RS'");
                     assert_eq!(
                         message.message_type,
-                        MessageType::Response(ResponseSpecific::Ping(PingResponseArguments {
-                            responder_id,
-                        }))
+                        MessageType::Response(ResponseSpecific::Ping(PingResponseArguments { responder_id }))
                     );
                     break;
                 }
@@ -674,9 +635,7 @@ mod test {
         assert!(!socket.server_mode);
 
         let listener = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
+        listener.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         let listener_addr = match listener.local_addr().unwrap() {
             SocketAddr::V4(addr) => addr,
             SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
@@ -698,13 +657,11 @@ mod test {
                 requester_id: Id::random(),
                 request_type: RequestTypeSpecific::Put(PutRequest {
                     token: b"token".as_ref().into(),
-                    put_request_type: PutRequestSpecific::AnnouncePeer(
-                        AnnouncePeerRequestArguments {
-                            info_hash,
-                            port: peer_port,
-                            implied_port: None,
-                        },
-                    ),
+                    put_request_type: PutRequestSpecific::AnnouncePeer(AnnouncePeerRequestArguments {
+                        info_hash,
+                        port: peer_port,
+                        implied_port: None,
+                    }),
                 }),
             },
         );
@@ -738,11 +695,7 @@ mod test {
 
         assert_eq!(announce.info_hash, info_hash);
         assert_eq!(announce.port, peer_port);
-        assert_ne!(
-            announce.implied_port,
-            Some(true),
-            "peer port should be explicit"
-        );
+        assert_ne!(announce.implied_port, Some(true), "peer port should be explicit");
     }
 
     #[test]
@@ -774,10 +727,7 @@ mod test {
         };
 
         responder
-            .send_to(
-                &response.to_bytes().unwrap(),
-                SocketAddr::from(client_address),
-            )
+            .send_to(&response.to_bytes().unwrap(), SocketAddr::from(client_address))
             .unwrap();
 
         let mut received = None;
@@ -803,10 +753,9 @@ mod test {
 
         let client_address = client.local_addr();
 
-        server.inflight_requests.add(
-            8,
-            SocketAddrV4::new([127, 0, 0, 1].into(), client_address.port() + 1),
-        );
+        server
+            .inflight_requests
+            .add(8, SocketAddrV4::new([127, 0, 0, 1].into(), client_address.port() + 1));
 
         let response = ResponseSpecific::Ping(PingResponseArguments {
             responder_id: Id::random(),
@@ -928,10 +877,7 @@ mod test {
             client_limits::REQUEST_BURST - 1,
             "a long idle period must not bank more than the burst"
         );
-        assert!(
-            budget.next_refill > now,
-            "a full bucket restarts the refill schedule"
-        );
+        assert!(budget.next_refill > now, "a full bucket restarts the refill schedule");
     }
 
     #[test]
@@ -951,10 +897,7 @@ mod test {
             !socket.inflight(tid),
             "a request refused by the inflight cap must not be registered"
         );
-        assert_eq!(
-            socket.inflight_requests.len(),
-            client_limits::MAX_INFLIGHT_REQUESTS
-        );
+        assert_eq!(socket.inflight_requests.len(), client_limits::MAX_INFLIGHT_REQUESTS);
     }
 
     #[test]
@@ -989,9 +932,7 @@ mod test {
         };
 
         let (listener, address) = loopback_listener();
-        listener
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        listener.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         let allowed = Arc::new(AtomicBool::new(true));
         let generation = Arc::new(AtomicU64::new(1));
         let current = Arc::clone(&generation);
@@ -1034,9 +975,7 @@ mod test {
         }
 
         let (listener, listener_addr) = loopback_listener();
-        listener
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
+        listener.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
         let mut buffer = [0u8; MTU];
 
         let mut refused = KrpcSocket::new(&Config {
@@ -1067,9 +1006,7 @@ mod test {
         })
         .unwrap();
 
-        let tid = permitted
-            .try_request(listener_addr, ping())
-            .expect("permitted target");
+        let tid = permitted.try_request(listener_addr, ping()).expect("permitted target");
         assert!(permitted.inflight(tid));
         assert!(listener.recv_from(&mut buffer).is_ok());
 
@@ -1088,9 +1025,7 @@ mod test {
         } else {
             panic!("expected default socket");
         }
-        let tid = socket
-            .try_request(target, ping())
-            .expect("legacy default send result");
+        let tid = socket.try_request(target, ping()).expect("legacy default send result");
         assert!(socket.inflight(tid));
         assert_eq!(socket.inflight_requests.len(), 1);
     }
@@ -1139,11 +1074,7 @@ mod test {
             ..Default::default()
         };
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 12346);
-        for (reject_target, partial, fail) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-        ] {
+        for (reject_target, partial, fail) in [(true, false, false), (false, true, false), (false, false, true)] {
             let io = ControlledFake {
                 reject_target,
                 partial,
@@ -1151,8 +1082,7 @@ mod test {
                 oversized: true,
             };
             let mut socket = KrpcSocket::new_inner(&config, Some(Box::new(io))).unwrap();
-            socket.request_budget.as_mut().unwrap().next_refill =
-                Instant::now() + TEST_REFILL_FREEZE;
+            socket.request_budget.as_mut().unwrap().next_refill = Instant::now() + TEST_REFILL_FREEZE;
             let tokens = socket.request_budget.as_ref().unwrap().tokens;
             assert_eq!(socket.try_request(address, ping()), None);
             assert_eq!(socket.inflight_requests.len(), 0);
