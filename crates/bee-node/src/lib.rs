@@ -32,12 +32,7 @@ mod admission;
 mod admission_tests;
 // 运行时的平台门控是 android；配置解析与判定与平台无关，因此它的测试在宿主上也编译，
 // 让断言真的会执行，而不是挂在一个永远跑不到的目标后面。
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    test,
-    feature = "test-support"
-))]
+#[cfg(any(target_os = "linux", target_os = "android", test, feature = "test-support"))]
 pub(crate) mod android;
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 #[doc(hidden)]
@@ -57,11 +52,10 @@ mod bench;
 mod bind;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod bind_plan;
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "connectivity", feature = "connectivity-dht")
-))]
+#[cfg(all(target_os = "linux", any(feature = "connectivity", feature = "connectivity-dht")))]
 pub mod connectivity;
+#[cfg(any(target_os = "linux", windows))]
+pub mod control_types;
 #[cfg(any(target_os = "linux", windows))]
 pub mod controller;
 #[cfg(target_os = "linux")]
@@ -218,9 +212,7 @@ fn tuple_is_validated(
     address: SocketAddr,
     now: u64,
 ) -> bool {
-    validated
-        .get(&(socket, address))
-        .is_some_and(|until| *until > now)
+    validated.get(&(socket, address)).is_some_and(|until| *until > now)
 }
 
 #[cfg(target_os = "linux")]
@@ -267,36 +259,12 @@ mod native_direct_tuple_tests {
             tuple_is_validated(&tuples, 2, other, 100),
             tuple_is_validated(&tuples, 2, address, 101),
         ] {
-            assert!(!validated_native_direct(
-                true,
-                true,
-                Some(peer),
-                peer,
-                invalid
-            ));
+            assert!(!validated_native_direct(true, true, Some(peer), peer, invalid));
         }
         assert!(!validated_native_direct(true, true, None, peer, valid));
-        assert!(!validated_native_direct(
-            true,
-            true,
-            Some([2; 32]),
-            peer,
-            valid
-        ));
-        assert!(!validated_native_direct(
-            false,
-            true,
-            Some(peer),
-            peer,
-            valid
-        ));
-        assert!(!validated_native_direct(
-            true,
-            false,
-            Some(peer),
-            peer,
-            valid
-        ));
+        assert!(!validated_native_direct(true, true, Some([2; 32]), peer, valid));
+        assert!(!validated_native_direct(false, true, Some(peer), peer, valid));
+        assert!(!validated_native_direct(true, false, Some(peer), peer, valid));
     }
 }
 

@@ -1,0 +1,9 @@
+syntax = "proto3";
+package bee.control;
+
+message Challenge {
+  // @len 6
+  optional bytes network = 1;
+  // @len 32
+  optional bytes nonce = 2;
+}

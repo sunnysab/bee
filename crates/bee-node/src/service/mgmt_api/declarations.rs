@@ -1,147 +1,136 @@
-//! 根据已确认治理视图生成管理响应。游标与响应大小由分派器统一处理。
-use super::{BAD, encode, member_value};
+//! Generate declaration pages from the confirmed governance view.
+use super::{BAD, wire};
 use crate::management_rpc::{
-    AclRuleRecord, AddressClaimRecord, CommitDto, ConnectivityPolicyRecord, EXPORT_CHUNK_BYTES,
-    FirewallRuleRecord, Method, NetworkExportChunk, NodeAclRuleRecord, PacketAclRuleRecord,
-    PoolRecord,
+    AclRuleRecord, AddressClaimRecord, CommitDto, ConnectivityPolicyRecord, EXPORT_CHUNK_BYTES, FirewallRuleRecord,
+    MemberRecord, Method, NetworkExportChunk, NodeAclRuleRecord, PacketAclRuleRecord, PoolRecord,
 };
+use bee_control_protocol::proto as p;
 use bee_core::{
     Result,
     management::{OpId, PacketFilterRule, RealmId, RuleView, State},
 };
 use bee_local_config::network_config;
-use serde_json::Value;
+
+pub(super) enum Items {
+    Commits(Vec<p::CommitDto>),
+    Members(Vec<p::MemberRecord>),
+    Rules(Vec<p::AclRuleRecord>),
+    Pools(Vec<p::PoolRecord>),
+    Claims(Vec<p::AddressClaimRecord>),
+    ConnectivityPolicies(Vec<p::ConnectivityPolicyRecord>),
+    Dns(Vec<p::DnsRecord>),
+    FirewallRules(Vec<p::FirewallRuleRecord>),
+    NetworkExport(Vec<p::NetworkExportChunk>),
+}
 
 struct Window {
     start: usize,
     limit: usize,
 }
 impl Window {
-    fn encode<T>(
+    fn encode<T, U>(
         &self,
         rows: impl IntoIterator<Item = T>,
-        render: impl FnMut(T) -> Result<Value>,
-    ) -> Result<(Vec<Value>, bool)> {
+        render: impl FnMut(T) -> Result<U>,
+    ) -> Result<(Vec<U>, bool)> {
         let mut rows = rows.into_iter().skip(self.start);
-        let items = rows
-            .by_ref()
-            .take(self.limit)
-            .map(render)
-            .collect::<Result<Vec<_>>>()?;
+        let items = rows.by_ref().take(self.limit).map(render).collect::<Result<Vec<_>>>()?;
         Ok((items, rows.next().is_some()))
     }
-}
-#[derive(serde::Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum DnsRecord<'a> {
-    Domain {
-        name: &'a str,
-    },
-    Node {
-        node: crate::management_rpc::Hex<32>,
-        name: &'a str,
-    },
-    Service {
-        service: crate::management_rpc::Hex<16>,
-        name: &'a str,
-    },
-    Alias {
-        name: &'a str,
-        target: Option<&'a str>,
-    },
 }
 
 enum Rule<'a> {
     Node(RuleView),
     Packet(&'a PacketFilterRule, OpId),
 }
-
-fn rule_value(entry: Rule<'_>) -> Result<Value> {
-    match entry {
-        Rule::Node(rule) => encode(AclRuleRecord::Node(NodeAclRuleRecord {
+fn rule_value(entry: Rule<'_>) -> Result<p::AclRuleRecord> {
+    wire(match entry {
+        Rule::Node(rule) => AclRuleRecord::Node(NodeAclRuleRecord {
             rule: rule.rule,
             subject: rule.subject,
             resource: rule.resource,
             effect: rule.effect,
             valid_until: rule.valid_until,
             op: rule.op,
-        })),
-        Rule::Packet(rule, op) => encode(AclRuleRecord::Packet(PacketAclRuleRecord {
-            rule: rule.clone(),
-            op,
-        })),
-    }
+        }),
+        Rule::Packet(rule, op) => AclRuleRecord::Packet(PacketAclRuleRecord { rule: rule.clone(), op }),
+    })
 }
 
-/// 先跳过前页，再编码当前页。多读一行判断后续是否还有数据，不为它构造 JSON。
+/// Skip earlier rows before converting and read one extra row to detect continuation.
 pub(super) fn page(
     method: Method,
     state: &State,
     realm: Option<RealmId>,
     start: usize,
     limit: usize,
-) -> Result<(Vec<Value>, bool)> {
+) -> Result<(Items, bool)> {
     let page = Window { start, limit };
+    macro_rules! rows {
+        ($variant:ident, $rows:expr, $render:expr) => {{
+            let (items, more) = page.encode($rows, $render)?;
+            Ok((Items::$variant(items), more))
+        }};
+    }
     match method {
-        Method::ManagementCommits => page.encode(state.retained_commits(), |commit| {
-            encode(CommitDto::try_from(commit.clone())?)
-        }),
-        Method::MembersList => page.encode(state.configured_members(), member_value),
+        Method::ManagementCommits => rows!(Commits, state.retained_commits(), |commit| wire(CommitDto::try_from(
+            commit.clone()
+        )?)),
+        Method::MembersList => rows!(Members, state.configured_members(), |member| wire(MemberRecord::from(
+            member
+        ))),
         Method::AclRules => {
             let nodes = state.iter_rules().map(Rule::Node);
-            let packets = state
-                .configured_packet_acls()
-                .map(|(rule, op)| Rule::Packet(rule, op));
-            page.encode(nodes.chain(packets), rule_value)
+            let packets = state.configured_packet_acls().map(|(rule, op)| Rule::Packet(rule, op));
+            rows!(Rules, nodes.chain(packets), rule_value)
         }
-        Method::IpamPools => page.encode(state.iter_pools(), |pool| encode(PoolRecord::from(pool))),
-        Method::IpamClaims => page.encode(state.iter_claims(), |claim| {
-            encode(AddressClaimRecord::from(claim))
-        }),
-        Method::ManagementConnectivityPolicies => page
-            .encode(state.configured_connectivity_policies(), |policy| {
-                encode(ConnectivityPolicyRecord::from(policy))
-            }),
+        Method::IpamPools => rows!(Pools, state.iter_pools(), |pool| wire(PoolRecord::from(pool))),
+        Method::IpamClaims => rows!(Claims, state.iter_claims(), |claim| wire(AddressClaimRecord::from(
+            claim
+        ))),
+        Method::ManagementConnectivityPolicies => rows!(
+            ConnectivityPolicies,
+            state.configured_connectivity_policies(),
+            |policy| wire(ConnectivityPolicyRecord::from(policy))
+        ),
         Method::ManagementDns => {
-            let domain = state.dns_domain().map(|name| DnsRecord::Domain { name });
-            let nodes = state
-                .node_names()
-                .iter()
-                .map(|(&node, name)| DnsRecord::Node {
-                    node: node.into(),
-                    name,
-                });
-            let services =
-                state
-                    .service_names()
-                    .iter()
-                    .map(|(&service, name)| DnsRecord::Service {
-                        service: service.into(),
-                        name,
-                    });
-            let aliases = state
-                .dns_alias_records()
-                .map(|(name, target)| DnsRecord::Alias { name, target });
-            page.encode(
-                domain
-                    .into_iter()
-                    .chain(nodes)
-                    .chain(services)
-                    .chain(aliases),
-                encode,
+            use p::dns_record::Kind;
+            let domain = state.dns_domain().map(|name| {
+                Kind::Domain(p::DnsDomainRecord {
+                    name: Some(name.to_owned()),
+                })
+            });
+            let nodes = state.node_names().iter().map(|(&node, name)| {
+                Kind::Node(p::DnsNodeRecord {
+                    node: Some(node.to_vec()),
+                    name: Some(name.to_owned()),
+                })
+            });
+            let services = state.service_names().iter().map(|(&service, name)| {
+                Kind::Service(p::DnsServiceRecord {
+                    service: Some(service.to_vec()),
+                    name: Some(name.to_owned()),
+                })
+            });
+            let aliases = state.dns_alias_records().map(|(name, target)| {
+                Kind::Alias(p::DnsAliasRecord {
+                    name: Some(name.to_owned()),
+                    target: target.map(str::to_owned),
+                })
+            });
+            rows!(
+                Dns,
+                domain.into_iter().chain(nodes).chain(services).chain(aliases),
+                |kind| Ok(p::DnsRecord { kind: Some(kind) })
             )
         }
         Method::ManagementFirewallRules => {
-            page.encode(state.configured_all_firewall_rules(), |(rule, op)| {
-                encode(FirewallRuleRecord {
-                    rule: rule.clone(),
-                    op,
-                })
-            })
+            rows!(FirewallRules, state.configured_all_firewall_rules(), |(rule, op)| wire(
+                FirewallRuleRecord { rule: rule.clone(), op }
+            ))
         }
         Method::NetworkExport => {
-            let text =
-                network_config::export_network_toml(state, state.network(), state.epoch(), realm)?;
+            let text = network_config::export_network_toml(state, state.network(), state.epoch(), realm)?;
             let mut remaining = text.as_str();
             let chunks = std::iter::from_fn(|| {
                 if remaining.is_empty() {
@@ -152,11 +141,9 @@ pub(super) fn page(
                 remaining = rest;
                 Some(chunk)
             });
-            page.encode(chunks, |chunk| {
-                encode(NetworkExportChunk {
-                    toml: chunk.to_owned(),
-                })
-            })
+            rows!(NetworkExport, chunks, |chunk: &str| wire(NetworkExportChunk {
+                toml: chunk.to_owned()
+            }))
         }
         _ => Err(BAD),
     }

@@ -11,16 +11,15 @@ pub struct Rejoin<'a> {
 }
 
 impl Rejoin<'_> {
-    pub fn prepare(
-        &self,
-        checkpoint_id: Option<CommitId>,
-        key: Option<&str>,
-    ) -> Result<RejoinPrepared, ClientError> {
-        let mut params = json!({});
-        if let Some(checkpoint_id) = checkpoint_id {
-            params["checkpoint_id"] = json!(checkpoint_id.to_string());
-        }
-        self.client.write_as(Method::RejoinPrepare, params, key)
+    pub fn prepare(&self, checkpoint_id: Option<CommitId>, key: Option<&str>) -> Result<RejoinPrepared, ClientError> {
+        let params = p::RejoinPrepareRequest {
+            checkpoint_id: checkpoint_id.map(|id| id.as_bytes().to_vec()),
+        };
+        self.client
+            .typed_write(Operation::RejoinPrepare(params), key, |outcome| match outcome {
+                Outcome::RejoinPrepare(value) => Some(value),
+                _ => None,
+            })
     }
 
     pub fn import(
@@ -29,10 +28,14 @@ impl Rejoin<'_> {
         package: &str,
         key: Option<&str>,
     ) -> Result<RejoinImported, ClientError> {
-        self.client.write_as(
-            Method::RejoinImport,
-            json!({"rejoin_id": hex(rejoin_id), "package": package}),
-            key,
-        )
+        let params = p::RejoinImportRequest {
+            rejoin_id: Some(rejoin_id.to_vec()),
+            package: Some(Client::decode_base64(package)?),
+        };
+        self.client
+            .typed_write(Operation::RejoinImport(params), key, |outcome| match outcome {
+                Outcome::RejoinImport(value) => Some(value),
+                _ => None,
+            })
     }
 }

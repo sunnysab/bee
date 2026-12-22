@@ -2,7 +2,8 @@
 use super::host::{self, Host};
 use super::{NodeEvent, PublishedEvent};
 use crate::{Limits, Node, enrollment, local_control as control};
-use bee_apiary_core::rpc::Id;
+use bee_control_protocol::codec::DecodedRequest;
+use bee_control_protocol::proto::{self, response::Outcome};
 use bee_core::{
     DecodeError, Error, Result, RpcFailure,
     membership::{TICKET_LEN, Ticket},
@@ -11,7 +12,6 @@ use bee_core::{
 use bee_local_config::identity;
 use bee_local_config::toml_config::ConfigValue;
 use serde::Deserialize;
-use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     io,
@@ -115,10 +115,7 @@ impl WindowsBindings {
         }
     }
 
-    fn identity(
-        address: SocketAddr,
-        adapters: &[bee_interface::WindowsAdapter],
-    ) -> Option<Option<(String, u32)>> {
+    fn identity(address: SocketAddr, adapters: &[bee_interface::WindowsAdapter]) -> Option<Option<(String, u32)>> {
         if address.ip().is_loopback() {
             return Some(None);
         }
@@ -194,12 +191,7 @@ impl WindowsBindings {
         now.saturating_add(delay.saturating_mul(1000))
     }
 
-    fn refresh(
-        &mut self,
-        node: &mut Node,
-        adapters: &[bee_interface::WindowsAdapter],
-        now: u64,
-    ) -> Result<()> {
+    fn refresh(&mut self, node: &mut Node, adapters: &[bee_interface::WindowsAdapter], now: u64) -> Result<()> {
         for index in 0..self.declared.len() {
             let address = self.declared[index];
             let current = Self::identity(address, adapters);
@@ -212,11 +204,7 @@ impl WindowsBindings {
             } else if !self.active[index]
                 && let Some(identity) = current_identity
             {
-                if self
-                    .failures
-                    .get(&index)
-                    .is_some_and(|(_, next, _)| now < *next)
-                {
+                if self.failures.get(&index).is_some_and(|(_, next, _)| now < *next) {
                     continue;
                 }
                 let result = (|| -> Result<()> {
@@ -249,12 +237,8 @@ impl WindowsBindings {
 fn load_config(path: &Path) -> Result<Config> {
     let bytes = protected(path, 64 * 1024)?;
     let document = bee_local_config::toml_config::document(&bytes).map_err(|_| BAD_CONFIG)?;
-    let config: Config = toml_edit::de::from_document(document).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("BAD_MEMBER_CONFIG: {error}"),
-        )
-    })?;
+    let config: Config = toml_edit::de::from_document(document)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("BAD_MEMBER_CONFIG: {error}")))?;
     if config
         .dns
         .as_ref()
@@ -368,15 +352,9 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     };
     let config = load_config(config_path)?;
     let statistics = crate::telemetry::config::parse(config.statistics.as_ref())?;
-    let level = super::output::log_level(config.log_level.as_deref().unwrap_or("info"))
-        .ok_or(BAD_CONFIG)?;
+    let level = super::output::log_level(config.log_level.as_deref().unwrap_or("info")).ok_or(BAD_CONFIG)?;
     super::output::set_log_level(level);
-    if mode == Mode::Host
-        && config
-            .bind
-            .iter()
-            .any(|address| address.ip().is_unspecified())
-    {
+    if mode == Mode::Host && config.bind.iter().any(|address| address.ip().is_unspecified()) {
         return Err(Error::Invalid("WINDOWS_HOST_UNDERLAY_REQUIRED"));
     }
     let device = identity::load(&config.identity_file)?;
@@ -422,10 +400,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         network,
         public: public.into(),
     });
-    let mut server = control::Server::bind_pair(
-        &config.control_socket,
-        config.admin_socket.as_deref().zip(admin),
-    )?;
+    let mut server = control::Server::bind_pair(&config.control_socket, config.admin_socket.as_deref().zip(admin))?;
     let declared_binds = config.bind.clone();
     let mut bindings = WindowsBindings::new(declared_binds);
     let mut node = Node::bind_member_dynamic(
@@ -466,15 +441,14 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                 reason: "invalid, duplicate, or incompatible endpoint",
             }));
         }
-        let declared =
-            config
-                .bind
-                .get(socket)
-                .copied()
-                .ok_or(Error::Decode(DecodeError::InvalidValue {
-                    field: "STUN server",
-                    reason: "invalid, duplicate, or incompatible endpoint",
-                }))?;
+        let declared = config
+            .bind
+            .get(socket)
+            .copied()
+            .ok_or(Error::Decode(DecodeError::InvalidValue {
+                field: "STUN server",
+                reason: "invalid, duplicate, or incompatible endpoint",
+            }))?;
         if server.port() == 0
             || server.ip().is_unspecified()
             || server.ip().is_multicast()
@@ -512,24 +486,19 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     #[cfg(feature = "otel")]
     let _exporter = statistics
         .endpoint()
-        .map(|endpoint| {
-            crate::telemetry::otel::Exporter::start(node.statistics_registry(), endpoint)
-        })
+        .map(|endpoint| crate::telemetry::otel::Exporter::start(node.statistics_registry(), endpoint))
         .transpose()?;
     #[cfg(not(feature = "otel"))]
     let _ = statistics.endpoint();
     let mut dns_published = super::dns::DnsPublisher::default();
     let dns = if let Some(config) = config.dns {
-        let server =
-            super::dns::DnsServer::bind(config.listen, super::dns::DnsZone::default()).await?;
+        let server = super::dns::DnsServer::bind(config.listen, super::dns::DnsZone::default()).await?;
         dns_published.publish(&node, &server, []);
         Some(server)
     } else {
         None
     };
-    let mut host = tunnel
-        .map(|identity| Host::open(&mut node, identity))
-        .transpose()?;
+    let mut host = tunnel.map(|identity| Host::open(&mut node, identity)).transpose()?;
     match crate::permit::interface::snapshot() {
         Ok(adapters) => {
             bindings.refresh(&mut node, &adapters, 0)?;
@@ -552,8 +521,8 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     let start = Instant::now();
     enum WindowsStop {
         Local {
-            reply: oneshot::Sender<Value>,
-            id: Id,
+            reply: oneshot::Sender<proto::Response>,
+            id: String,
         },
     }
     let mut stop_reply: Option<WindowsStop> = None;
@@ -570,24 +539,36 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                 _ = wait_signal(&mut service_stop) => break,
                 _ = wait_signal(&mut console_stop) => break,
                 request = server.receiver.recv() => {
-                    let Some(Some(request)) = request else {
+                    let Some(Some(control::Request {
+                        decoded,
+                        reply,
+                        trusted,
+                        ..
+                    })) = request
+                    else {
                         return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped));
                     };
+                    let Some(decoded) = decoded else {
+                        continue;
+                    };
                     if let Some(local) =
-                        super::local_protocol::parse(&request.bytes, request.trusted)
+                        super::local_protocol::parse_decoded(&decoded, trusted)
                     {
                         match local {
                             Err(response) => {
-                                let _ = request.reply.send(response);
+                                let _ = reply.send(response);
                             }
                             Ok(local) => match local.command {
                                 super::local_protocol::Command::Status => {
                                     let result = status_view(&mut node, wall, now, mode, host.as_ref())
-                                        .and_then(|value| super::local_protocol::success(&local.id, value));
+                                        .and_then(|value| super::local_protocol::success(&local.id, Outcome::LocalStatus(crate::control_types::wire(value)?)));
                                     let response = result.unwrap_or_else(|error| {
-                                        super::local_protocol::failure(json!(local.id.as_str()), &error)
+                                        super::local_protocol::failure(
+                                            local.id.clone(),
+                                            &error,
+                                        )
                                     });
-                                    let _ = request.reply.send(response);
+                                    let _ = reply.send(response);
                                 }
                                 super::local_protocol::Command::Statistics => {
                                     let value = crate::member_status::MemberStatistics::capture(
@@ -596,15 +577,18 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                                         now,
                                         statistics.mode(),
                                     );
-                                    let response = super::local_protocol::success(&local.id, value)
+                                    let response = crate::control_types::wire(value).and_then(|value| super::local_protocol::success(&local.id, Outcome::LocalStatistics(value)))
                                         .unwrap_or_else(|error| {
-                                            super::local_protocol::failure(json!(local.id.as_str()), &error)
+                                            super::local_protocol::failure(
+                                                local.id.clone(),
+                                                &error,
+                                            )
                                         });
-                                    let _ = request.reply.send(response);
+                                    let _ = reply.send(response);
                                 }
                                 super::local_protocol::Command::Stop => {
                                     stop_reply = Some(WindowsStop::Local {
-                                        reply: request.reply,
+                                        reply,
                                         id: local.id,
                                     });
                                     break;
@@ -623,35 +607,35 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                                         )
                                     })
                                     .and_then(|value| {
-                                        super::local_protocol::success(&local.id, value)
+                                        super::local_protocol::success(&local.id, Outcome::LocalBenchStart(crate::control_types::wire(value)?))
                                     });
                                     let response = result.unwrap_or_else(|error| {
                                         super::local_protocol::failure(
-                                            json!(local.id.as_str()),
+                                            local.id.clone(),
                                             &error,
                                         )
                                     });
-                                    let _ = request.reply.send(response);
+                                    let _ = reply.send(response);
                                 }
                                 super::local_protocol::Command::BenchStatus(run_id) => {
                                     let result = super::local_protocol::bench_status(
                                         &node, run_id,
                                     )
                                     .and_then(|value| {
-                                        super::local_protocol::success(&local.id, value)
+                                        super::local_protocol::success(&local.id, Outcome::LocalBenchStatus(crate::control_types::wire(value)?))
                                     });
                                     let response = result.unwrap_or_else(|error| {
                                         super::local_protocol::failure(
-                                            json!(local.id.as_str()),
+                                            local.id.clone(),
                                             &error,
                                         )
                                     });
-                                    let _ = request.reply.send(response);
+                                    let _ = reply.send(response);
                                 }
                                 _ => {
                                     let error = Error::Rpc(RpcFailure::Unsupported);
-                                    let _ = request.reply.send(super::local_protocol::failure(
-                                        json!(local.id.as_str()),
+                                    let _ = reply.send(super::local_protocol::failure(
+                                        local.id.clone(),
                                         &error,
                                     ));
                                 }
@@ -661,14 +645,14 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                     }
                     let response = command(
                         &mut node,
-                        &request,
+                        &decoded,
                         wall,
                         now,
                         mode,
                         host.as_ref(),
                         statistics.mode(),
                     );
-                    let _ = request.reply.send(response);
+                    let _ = reply.send(response);
                 }
                 ready = async {
                     match host.as_ref() {
@@ -741,18 +725,13 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     if let Some(pending) = stop_reply {
         match pending {
             WindowsStop::Local { reply, id } => {
-                let id_value = json!(id.as_str());
                 let value = match &result {
                     Ok(()) => {
-                        super::local_protocol::success(&id, crate::member_control::LocalStopped {})
-                            .unwrap_or_else(|_| {
-                                super::local_protocol::failure(
-                                    id_value,
-                                    &Error::Rpc(RpcFailure::Internal),
-                                )
-                            })
+                        super::local_protocol::success(&id, Outcome::LocalStop(proto::Empty {})).unwrap_or_else(|_| {
+                            super::local_protocol::failure(id.clone(), &Error::Rpc(RpcFailure::Internal))
+                        })
                     }
-                    Err(error) => super::local_protocol::failure(id_value, error),
+                    Err(error) => super::local_protocol::failure(id, error),
                 };
                 let _ = reply.send(value);
             }
@@ -810,61 +789,65 @@ fn status_view(
 
 fn command(
     node: &mut Node,
-    request: &control::Request,
+    request: &DecodedRequest,
     wall: u64,
     now: u64,
     mode: Mode,
     host: Option<&Host>,
     statistics_mode: &'static str,
-) -> Value {
-    let Ok(value) = serde_json::from_slice::<Value>(&request.bytes) else {
-        return control::error(Value::Null, "INVALID_ARGUMENT", "Invalid request");
-    };
-    let mut status = || -> Result<Value> {
-        serde_json::to_value(status_view(node, wall, now, mode, host)?)
-            .map_err(|_| Error::Rpc(RpcFailure::Internal))
-    };
-    let Some(id) = value.get("id").filter(|v| {
-        v.as_str()
-            .is_some_and(|id| !id.is_empty() && id.len() <= 128)
-    }) else {
-        return control::error(Value::Null, "INVALID_ARGUMENT", "Invalid request");
-    };
-    let reply = |result: Result<Value>| match result {
-        Ok(result) => control::result(id.clone(), result),
-        Err(error) => {
-            control::error_with_reason(id.clone(), "INTERNAL", "INTERNAL", &error.to_string())
-        }
-    };
-    if value == json!({"v":1,"id":id,"method":"node.status","params":{}}) {
-        reply(status())
-    } else if value == json!({"v":1,"id":id,"method":"observability.statistics","params":{}}) {
-        reply(
-            crate::management_rpc::observability_statistics(
-                statistics_mode,
-                node.statistics_registry().snapshot(wall, now),
-            )
-            .and_then(|response| {
-                serde_json::to_value(response)
-                    .map_err(|_| Error::Rpc(bee_core::RpcFailure::Internal))
-            }),
-        )
-    } else if value["v"] == 1
-        && matches!(
-            value["method"].as_str(),
-            Some("events.subscribe" | "management.wait_commit")
-        )
+) -> bee_control_protocol::proto::Response {
+    use bee_control_protocol::proto::{self as p, request::Operation as Op, response::Outcome};
+    let id = request.id.clone();
+    let result: Result<Outcome> = if request.idempotency_key.is_none()
+        && matches!(request.operation(), Some(Op::NodeStatus(_)))
     {
-        control::error(
-            id.clone(),
+        status_view(node, wall, now, mode, host).and_then(|status| {
+            let v: p::MemberStatus = crate::control_types::wire(status)?;
+            Ok(Outcome::NodeStatus(p::NodeStatusResult {
+                node_id: v.node_id,
+                network_id: v.network_id,
+                management_ready: v.management_ready,
+                address_forwarding_ready: v.address_forwarding_ready,
+                node_ipv4: v.node_ipv4,
+                node_ipv6: v.node_ipv6,
+                resources: v.resources,
+                kernel_endpoint: v.kernel_endpoint,
+                kernel_relay: v.kernel_relay,
+                kernel_dataplane: v.kernel_dataplane,
+                kernel_route_version: None,
+                business_materialized: None,
+                alias: v.alias,
+                ready: None,
+                peers: Some(p::PeerStatusList { items: v.peers }),
+                management: v.management,
+                peering: v.peering,
+                head: v.head.map(|value| p::OptionalHead { value: Some(value) }),
+                bind: v.bind,
+                transport: v.transport,
+                connectivity_summary: v.connectivity_summary,
+                mode: v.mode,
+                tun: v.tun,
+                members: v.members,
+                neighbors: v.neighbors,
+            }))
+        })
+    } else if request.idempotency_key.is_none() && matches!(request.operation(), Some(Op::ObservabilityStatistics(_))) {
+        crate::management_rpc::observability_statistics(statistics_mode, node.statistics_registry().snapshot(wall, now))
+            .and_then(|v| Ok(Outcome::ObservabilityStatistics(crate::control_types::wire(v)?)))
+    } else if matches!(
+        request.operation(),
+        Some(Op::EventsSubscribe(_) | Op::ManagementWaitCommit(_))
+    ) {
+        return control::error(
+            id,
             "UNSUPPORTED",
             "Streaming and commit waits are unavailable on Windows",
-        )
+        );
     } else {
-        control::error(
-            id.clone(),
-            "INVALID_ARGUMENT",
-            "Unsupported member control request",
-        )
+        return control::error(id, "INVALID_ARGUMENT", "Unsupported member control request");
+    };
+    match result {
+        Ok(outcome) => control::result(id, outcome),
+        Err(error) => control::error_with_reason(id, "INTERNAL", "INTERNAL", &error.to_string()),
     }
 }

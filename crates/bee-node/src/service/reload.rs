@@ -1,8 +1,8 @@
 //! Owner-side compare-and-swap of the local TOML declaration.
 use super::{connectivity, member_config, runtime};
 use crate::management_rpc::{
-    ConfigChange, ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigPatch,
-    ConfigReloadState, ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
+    ConfigChange, ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigPatch, ConfigReloadState,
+    ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
 };
 use crate::{Node, fs::read_protected as protected};
 use bee_core::RpcFailure;
@@ -87,7 +87,7 @@ pub(super) struct PreparedReload {
 
 pub(super) enum Apply {
     Complete(ConfigReloadStatus),
-    Other(serde_json::Value),
+    Other(bee_control_protocol::proto::response::Outcome),
     Write {
         worker: tokio::task::JoinHandle<Result<bool>>,
         prepared: Box<PreparedReload>,
@@ -112,10 +112,7 @@ pub(super) struct Reload {
 }
 
 impl Reload {
-    pub fn new(
-        source: member_config::Source,
-        bind_interfaces: Vec<Option<String>>,
-    ) -> Result<Self> {
+    pub fn new(source: member_config::Source, bind_interfaces: Vec<Option<String>>) -> Result<Self> {
         Ok(Self {
             path: std::path::absolute(source.path)?,
             bind_interfaces,
@@ -139,10 +136,7 @@ impl Reload {
         for field in ["identity_file", "ticket_file"] {
             redact(&mut config, field);
         }
-        if let Some(bootstraps) = config
-            .get_mut("bootstraps")
-            .and_then(ConfigValue::as_array_mut)
-        {
+        if let Some(bootstraps) = config.get_mut("bootstraps").and_then(ConfigValue::as_array_mut) {
             for bootstrap in bootstraps {
                 redact(bootstrap, "ticket_file");
             }
@@ -156,10 +150,7 @@ impl Reload {
         if let Some(authority) = config.get_mut("admin_authority") {
             redact(authority, "signer_file");
         }
-        if let Some(dht) = config
-            .get_mut("connectivity")
-            .and_then(|v| v.get_mut("dht"))
-        {
+        if let Some(dht) = config.get_mut("connectivity").and_then(|v| v.get_mut("dht")) {
             redact(dht, "secret_file");
         }
         ConfigSnapshot {
@@ -241,17 +232,14 @@ impl Reload {
             match field.as_str() {
                 "kernel_relay" | "kernel_endpoint" => {
                     let (name, mode) = match field.as_str() {
-                        "kernel_relay" if node.dedicated_relay() => {
-                            ("kernel_relay", bee_platform::dco::Mode::Relay)
-                        }
+                        "kernel_relay" if node.dedicated_relay() => ("kernel_relay", bee_platform::dco::Mode::Relay),
                         "kernel_endpoint" if node.endpoint_configured() => {
                             ("kernel_endpoint", bee_platform::dco::Mode::Endpoint)
                         }
                         _ => return Err(Error::Rpc(RpcFailure::RestartRequired)),
                     };
                     let preference = crate::dco::Preference::parse(value).ok_or(BAD)?;
-                    dataplane =
-                        Some(preference.select(mode, node.transports.udp_local(0)?.is_ipv6())?);
+                    dataplane = Some(preference.select(mode, node.transports.udp_local(0)?.is_ipv6())?);
                     replace(document.as_table_mut(), name, value)?;
                     changes.push(name);
                 }
@@ -273,18 +261,13 @@ impl Reload {
                 }
                 "path_policy.governance" | "path_policy.rules" => {
                     let parent = table(document.as_table_mut(), "path_policy")?;
-                    let key = field
-                        .strip_prefix("path_policy.")
-                        .expect("matched policy field");
+                    let key = field.strip_prefix("path_policy.").expect("matched policy field");
                     replace(parent, key, value)?;
                     if !changes.contains(&"path_policy") {
                         changes.push("path_policy");
                     }
                 }
-                "connectivity.stun"
-                | "connectivity.mapping"
-                | "connectivity.dht"
-                | "connectivity.seeds" => {
+                "connectivity.stun" | "connectivity.mapping" | "connectivity.dht" | "connectivity.seeds" => {
                     let parent = table(document.as_table_mut(), "connectivity")?;
                     match field.as_str() {
                         "connectivity.stun" => {
@@ -301,14 +284,11 @@ impl Reload {
                             if !parent.contains_key("dht")
                                 && (value.is_null()
                                     || value.as_object().is_some_and(|fields| {
-                                        fields.get("mode").and_then(ConfigValue::as_str)
-                                            == Some("off")
+                                        fields.get("mode").and_then(ConfigValue::as_str) == Some("off")
                                             && fields.iter().all(|(key, value)| {
                                                 key == "mode"
                                                     || (key == "bootstrap"
-                                                        && value
-                                                            .as_array()
-                                                            .is_some_and(<[ConfigValue]>::is_empty))
+                                                        && value.as_array().is_some_and(<[ConfigValue]>::is_empty))
                                             })
                                     }))
                             {
@@ -325,9 +305,7 @@ impl Reload {
                             let updates = value.as_object().ok_or(BAD)?;
                             for (key, new) in updates {
                                 match key.as_str() {
-                                    "mode" | "bootstrap" if !new.is_null() => {
-                                        replace(dht, key, new)?
-                                    }
+                                    "mode" | "bootstrap" if !new.is_null() => replace(dht, key, new)?,
                                     "mode" | "bootstrap" => return Err(BAD),
                                     _ => return Err(Error::Rpc(RpcFailure::RestartRequired)),
                                 }
@@ -377,16 +355,10 @@ impl Reload {
             return Err(BAD);
         }
         let value = ConfigValue::from_document(&document).map_err(|_| BAD)?;
-        let (acl, connectivity, bootstraps) = member_config::hot_options(
-            &value,
-            node,
-            wall,
-            reload_bootstraps,
-            &self.bind_interfaces,
-        )?;
+        let (acl, connectivity, bootstraps) =
+            member_config::hot_options(&value, node, wall, reload_bootstraps, &self.bind_interfaces)?;
         if dataplane.is_some_and(|s| {
-            s.mode == bee_platform::dco::Mode::Endpoint
-                && s.requested != crate::dco::Preference::Userspace
+            s.mode == bee_platform::dco::Mode::Endpoint && s.requested != crate::dco::Preference::Userspace
         }) && !acl.is_empty()
         {
             return Err(Error::Rpc(RpcFailure::DcoIncompatibleConfig));
@@ -472,14 +444,7 @@ impl Reload {
         if durable {
             // 持久候选只应用本次 patch，运行时 overlay 继续保留在有效候选中。
             let disk = bee_local_config::toml_config::document(&self.disk).map_err(|_| BAD)?;
-            let persisted = self.prepare(
-                self.generation,
-                patch,
-                &disk,
-                context.node,
-                context.wall,
-                context.now,
-            )?;
+            let persisted = self.prepare(self.generation, patch, &disk, context.node, context.wall, context.now)?;
             let bytes = persisted.document.to_string().into_bytes();
             let path = self.path.clone();
             let expected = self.disk.clone();
@@ -500,8 +465,7 @@ impl Reload {
                     context,
                 )));
             }
-            let worker =
-                tokio::task::spawn_blocking(move || replace_config(&path, &expected, &output));
+            let worker = tokio::task::spawn_blocking(move || replace_config(&path, &expected, &output));
             self.writing = true;
             return Ok(Apply::Write {
                 worker,
@@ -513,9 +477,9 @@ impl Reload {
                 }),
             });
         }
-        Ok(Apply::Complete(self.activate(
-            candidate, generation, reload_id, false, None, context,
-        )))
+        Ok(Apply::Complete(
+            self.activate(candidate, generation, reload_id, false, None, context),
+        ))
     }
 
     pub fn finish_write(
@@ -528,10 +492,7 @@ impl Reload {
         let synced = match result {
             Ok(synced) => synced,
             Err(error) => {
-                log_rejected(
-                    changed_field(&prepared.candidate.changes),
-                    &error.to_string(),
-                );
+                log_rejected(changed_field(&prepared.candidate.changes), &error.to_string());
                 if matches!(error, Error::Rpc(RpcFailure::StaleVersion)) {
                     self.source_changed = true;
                 }
@@ -582,18 +543,10 @@ impl Reload {
         // 写盘期间策略可能变化；STUN 安装前重新检查当前节点的目标约束。
         if candidate
             .connectivity
-            .preflight_reload(
-                context.node,
-                false,
-                candidate.fields.stun,
-                (context.wall, context.now),
-            )
+            .preflight_reload(context.node, false, candidate.fields.stun, (context.wall, context.now))
             .is_err()
         {
-            log_rejected(
-                changed_field(&candidate.changes),
-                "CONNECTIVITY_ACTIVATION_FAILED",
-            );
+            log_rejected(changed_field(&candidate.changes), "CONNECTIVITY_ACTIVATION_FAILED");
             self.generation = generation;
             self.failed_connectivity.stun = candidate.fields.stun;
             let status = ConfigReloadStatus {
@@ -602,11 +555,7 @@ impl Reload {
                 changes,
                 durable,
                 state: ConfigReloadState::Degraded,
-                error: Some(
-                    reason
-                        .unwrap_or("CONNECTIVITY_ACTIVATION_FAILED")
-                        .to_owned(),
-                ),
+                error: Some(reason.unwrap_or("CONNECTIVITY_ACTIVATION_FAILED").to_owned()),
                 effective: self.effective(),
             };
             return self.record_status(status);
@@ -649,9 +598,7 @@ impl Reload {
                 bee_platform::dco::Mode::Relay => node
                     .set_relay_backend(selection.relay_backend(), context.wall, context.now)
                     .map_err(|_| "RELAY_ACTIVATION_FAILED"),
-                bee_platform::dco::Mode::Endpoint
-                    if self.failed_bootstraps && selection.kernel() =>
-                {
+                bee_platform::dco::Mode::Endpoint if self.failed_bootstraps && selection.kernel() => {
                     Err("BOOTSTRAP_ACTIVATION_FAILED")
                 }
                 bee_platform::dco::Mode::Endpoint => node
@@ -687,9 +634,7 @@ impl Reload {
         }
         if state == ConfigReloadState::Active {
             let fields: Vec<_> = changes.iter().map(|change| change.field.clone()).collect();
-            super::output::emit_level("info", || super::NodeEvent::ConfigReloaded {
-                changed_fields: fields,
-            });
+            super::output::emit_level("info", || super::NodeEvent::ConfigReloaded { changed_fields: fields });
         }
         self.generation = generation;
         self.document = candidate.document;
@@ -756,9 +701,7 @@ impl Reload {
             })
         };
         if let Some(fields) = reloaded_fields {
-            super::output::emit_level("info", || super::NodeEvent::ConfigReloaded {
-                changed_fields: fields,
-            });
+            super::output::emit_level("info", || super::NodeEvent::ConfigReloaded { changed_fields: fields });
         }
         let effective = self.effective();
         self.status.back_mut().expect("reload record").effective = effective;
@@ -799,10 +742,7 @@ pub(super) fn flatten(patch: &ConfigPatch) -> Result<BTreeMap<String, ConfigValu
     for (key, value) in patch.fields() {
         if (key == "connectivity" || key == "path_policy") && value.is_object() {
             for (field, value) in value.as_object().ok_or(BAD)? {
-                if fields
-                    .insert(format!("{key}.{field}"), value.clone())
-                    .is_some()
-                {
+                if fields.insert(format!("{key}.{field}"), value.clone()).is_some() {
                     return Err(BAD);
                 }
             }
@@ -833,9 +773,7 @@ pub(super) fn flatten(patch: &ConfigPatch) -> Result<BTreeMap<String, ConfigValu
 }
 
 fn table<'a>(parent: &'a mut Table, name: &str) -> Result<&'a mut Table> {
-    let entry = parent
-        .entry(name)
-        .or_insert_with(|| Item::Table(Table::new()));
+    let entry = parent.entry(name).or_insert_with(|| Item::Table(Table::new()));
     if let Some(inline) = entry.as_inline_table() {
         *entry = Item::Table(inline.clone().into_table());
     }
@@ -850,8 +788,7 @@ fn replace(parent: &mut Table, key: &str, value: &ConfigValue) -> Result<()> {
     if value.is_null() {
         parent.remove(key);
     } else {
-        let mut wrapped =
-            toml_edit::ser::to_document(&PatchField { field: value }).map_err(|_| BAD)?;
+        let mut wrapped = toml_edit::ser::to_document(&PatchField { field: value }).map_err(|_| BAD)?;
         let mut item = wrapped.remove("field").ok_or(BAD)?;
         if let Some(old) = parent.get_mut(key) {
             decorate(&mut item, old);
@@ -917,9 +854,7 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(&target)
         .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(libc::ELOOP)
-            {
+            if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ELOOP) {
                 Error::Rpc(RpcFailure::StaleVersion)
             } else {
                 error.into()
@@ -956,10 +891,7 @@ pub(super) fn replace_file(path: &Path, expected: &[u8], bytes: &[u8]) -> Result
     if !unchanged()? {
         return Err(Error::Rpc(RpcFailure::StaleVersion));
     }
-    let temporary = anchored.join(format!(
-        ".bee-config-{}",
-        runtime::hex(&bee_core::random::<16>()?)
-    ));
+    let temporary = anchored.join(format!(".bee-config-{}", runtime::hex(&bee_core::random::<16>()?)));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -996,10 +928,7 @@ mod tests {
 
     #[test]
     fn rejected_field_is_a_bounded_key_not_a_value() {
-        assert_eq!(
-            patch_field(&patch(json!({"typo": "secret"}))).as_deref(),
-            Some("typo")
-        );
+        assert_eq!(patch_field(&patch(json!({"typo": "secret"}))).as_deref(), Some("typo"));
         assert_eq!(
             patch_field(&patch(json!({"connectivity": {"wrong": "secret"}}))).as_deref(),
             Some("connectivity.wrong")

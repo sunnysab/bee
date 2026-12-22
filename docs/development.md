@@ -15,8 +15,9 @@
 | [bee](../crates/bee) | 应用入口、前台成员运行、本地管理客户端与节点状态 |
 | [bee-cli](../crates/bee-cli) | 命令行、部署入口和构建版本信息 |
 | [bee-lab](../crates/bee-lab) | 不发布的本地实验、场景与测试工具；不进入正式 CLI |
-| [bee-apiary-core](../crates/bee-apiary-core) | 管理 API 的协议基础：信封、认证帧、错误码与定长标识符 |
-| [bee-apiary-client](../crates/bee-apiary-client) | 本地控制 socket/命名管道客户端：认证帧、目录权限约束与请求结果交付 |
+| [bee-control-protocol](../crates/bee-control-protocol) | 本地控制协议：Protobuf 消息、v2 有界帧、严格解码、认证输入与错误类型 |
+| [bee-control-json](../crates/bee-control-json) | CLI 的 JSON 输入输出、旧请求日志与测试夹具的边界转换 |
+| [bee-control-client](../crates/bee-control-client) | 本地控制 socket/命名管道客户端：连接权限、挑战签名、帧收发与结果未知语义 |
 
 ## 依赖方向与维护边界
 
@@ -24,7 +25,7 @@
 
 第三方 Rust 应用从 `bee` 接入。`bee-cli` 负责参数、输出和进程退出码；离线签发与安装由 `bee-provision` 执行，运行中的请求由 `bee-node` 处理。不要在 CLI 中另写一套治理规则。`bee` 重新导出的领域类型和响应类型也是 SDK 接口，调整它们前须核对调用方。当前从同一份源码使用路径依赖，不要求用户从 crates.io 安装内部 crate。
 
-协议修改先区分帧格式（`bee-wire`）、会话和治理语义（`bee-core`）与运行时调度（`bee-node`）。`bee-path` 决定路径，不负责发送。设备、路由和系统权限由 `bee-platform` 处理。用户态与内核共用的帧定义在 `bee-dataplane`，不要单独改一端。管理请求以[管理 API](management-api.md)为准，SDK 与服务端共用幂等键校验；管理端已接受请求不等于状态已提交或规则已生效。管理 RPC 与成员本地控制共用 `bee-apiary-core` 的版本化信封和错误体；领域记录定义在 `bee-node` 的 `management_rpc` 与 `member_control`，运行时只在协议边界把这些类型编码为 JSON。
+协议修改先区分帧格式（`bee-wire`）、会话和治理语义（`bee-core`）与运行时调度（`bee-node`）。`bee-path` 决定路径，不负责发送。设备、路由和系统权限由 `bee-platform` 处理。用户态与内核共用的帧定义在 `bee-dataplane`，不要单独改一端。管理请求以[管理 API](management-api.md)为准，SDK 与服务端共用幂等键校验；管理端已接受请求不等于状态已提交或规则已生效。管理 RPC 与成员本地控制共用 `bee-control-protocol` 的 v2 Protobuf 请求、结果、错误与认证输入；领域记录定义在 `bee-node` 的 `management_rpc` 与 `member_control`，控制请求、响应和订阅事件直接使用生成类型。CLI 仍支持 JSON 输出，Apiary 的控制命令通过 Tauri 原始字节收发 Protobuf。协议 crate 的 `.proto` 是字段编号、类型、存在性和互斥关系的单一来源。
 
 ### 本地维护的依赖
 
@@ -36,6 +37,8 @@
 | [xml-rs 0.8.29](../vendor/xml-rs-budget/PATCHES.md) | 限制实体展开和命名空间复制的累计开销 |
 
 升级时从各 `PATCHES.md` 指定的上游版本比对差异，只保留上游尚未提供的行为。同步修改来源说明、许可和引用它的锁文件，运行受影响的依赖测试、连通性测试和 fuzz 构建。CLI 打包时核对[第三方声明](../packaging/README.md#第三方声明)，尤其注意新增的原生依赖和未随包提供许可文本的依赖。
+
+Apiary 前端和 Rust 后端必须使用同一份协议定义。安装 `protoc` 后，在 `apps/apiary` 运行 `pnpm install --frozen-lockfile` 和 `pnpm build`。开发、构建、类型检查和测试会先生成消息绑定；单独更新可运行 `pnpm generate:control`。`apiary_rpc` 使用 `DesktopRequest` 与 `DesktopResponse`，`apiary_info` 返回后者的网络列表分支。私钥、网络选择、授权检查和签名留在 Rust 后端。
 
 ## Rust 应用接入
 
@@ -60,11 +63,11 @@ fn status(socket: &std::path::Path) -> Result<bee::NodeStatusResponse, bee::Clie
 
 票据入网可用 `bee::network::profile::create` 生成可信配置，再通过 `bee::member::Profile::load` 加载。设备端用 `initialize` 创建身份，并通过 `join_with_ticket` 安装成员配置。需要生成发现材料时为 `bee` 启用 `connectivity`，接入私有 DHT 时启用 `connectivity-dht`。
 
-管理操作使用 `Client::with_admin` 读取身份。强类型子接口已经封装幂等键、游标、分页和常见请求结构；配置校验与热重载使用类型化的 `ConfigPatch`、`ConfigSnapshot`、`ConfigValidation` 和 `ConfigReloadStatus`，可通过 `ConfigPatch::new` 或 `ConfigPatch::from_toml` 构造补丁。列表查询返回 `Listing<T, GovernanceView>`，其中 `items` 和治理视图都已解析为类型化记录；分页中途视图变化或游标过期时返回 `ClientError::ViewChanged`，从第一页重新读取。`Client::call` 与 `Client::write` 仅作为未覆盖扩展方法的低层逃生接口，直接使用线上 JSON `Value`、不校验业务字段；普通业务应使用类型化子接口。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原始参数，用 `client.requests().get(...)` 查询写入结果，避免换键重复提交。
+管理操作使用 `Client::with_admin` 读取身份。强类型子接口已经封装幂等键、游标、分页和常见请求结构；配置校验与热重载使用类型化的 `ConfigPatch`、`ConfigSnapshot`、`ConfigValidation` 和 `ConfigReloadStatus`，可通过 `ConfigPatch::new` 或 `ConfigPatch::from_toml` 构造补丁。列表查询返回 `Listing<T, GovernanceView>`，其中 `items` 和治理视图都已解析为类型化记录；分页中途视图变化或游标过期时返回 `ClientError::ViewChanged`，从第一页重新读取。常规调用使用类型化子接口，直接提交生成的操作可用 `client.exchange_typed(operation, key)`。遇到 `ClientError::WriteUnknown` 时保留方法、幂等键和原始参数，将原写操作作为 `proto::request::Operation` 传给 `client.requests().get(original, key)` 查询写入结果，避免换键重复提交。
 
 ## 构建与检查
 
-仓库通过 `rust-toolchain.toml` 固定开发工具链为 Rust 1.100.0，最低支持 Rust 1.99，并需要 `rustfmt` 和 `clippy`。从仓库根目录执行：
+仓库通过 `rust-toolchain.toml` 固定开发工具链为 Rust 1.100.0，最低支持 Rust 1.99，并需要 `rustfmt` 和 `clippy`。`bee-control-protocol` 在构建时由 `prost-build` 调用 `protoc` 生成 Rust 类型，因此构建主机还需安装 `protoc`（例如 Arch 的 `protobuf` 或 Debian/Ubuntu 的 `protobuf-compiler`）；部署端不需要安装。从仓库根目录执行：
 
 ```bash
 bash scripts/check.sh
@@ -93,7 +96,7 @@ Bee 库和 CLI 以根 `Cargo.toml` 的 `[workspace.package].version` 为准。`s
 [ARM64 打包脚本](../scripts/package-arm64.sh)使用 Cargo、Clang、`llvm-ar` 和 Rust 工具链的 `rust-lld`。Clang 编译 C 依赖时需要 ARM64 musl 头文件。使用 rustup 的 Arch Linux 开发机可执行以下命令，另需系统的 `binutils`、`tar` 和 `gzip`。
 
 ```bash
-sudo pacman -S --needed clang llvm musl-aarch64
+sudo pacman -S --needed clang llvm musl-aarch64 protobuf
 rustup target add aarch64-unknown-linux-musl
 bash scripts/package-arm64.sh
 ```
@@ -118,7 +121,7 @@ Windows 支持成员库的 UDP/TCP、网卡枚举、peering 票据文件和本�
 
 保留同一目录和票据锁文件即可在进程退出后重开。读回的票据必须通过固定 Authority 的签名校验；遗留暂存文件不参与恢复。首次发布不会覆盖目标，后续更新持独占锁并进行同目录替换。文件内容在发布前刷新，目录项不承诺 POSIX `fsync` 的断电持久性。发布失败时，重新取得状态锁并核验现有状态后才能再次写入。
 
-`bee_apiary_client::control` 和 `bee_apiary_client::control_admin` 共用本地控制客户端协议；认证挑战帧和协议基础定义由 `bee-apiary-core` 共用。Windows 服务端为普通控制和管理控制使用不同的本地命名管道。每个管道名只允许一个服务端实例，DACL 在创建时限制账户并拒绝创建额外实例，服务端不接受远程客户端。客户端以数据读写所需的权限打开，检查服务端账户和实例属性；服务端在读取时查询实际客户端 SID，管理请求另须通过签名挑战。同一 Windows 账户内的进程属于同一个信任主体，不以进程名作为授权凭据。协议为字节流上的 LF 分帧，提交结果未知时不会自动重发。普通和管理管道各支持 8 个并发连接。Windows 暂不支持 `events.subscribe` 和 `management.wait_commit`，调用这两个方法会返回 `UNSUPPORTED`。
+`bee_control_client::exchange` 和 `bee_control_client::exchange_blocking` 共用本地控制客户端协议；v2 有界帧、Protobuf 消息和认证挑战输入由 `bee-control-protocol` 提供。Windows 服务端为普通控制和管理控制使用不同的本地命名管道。每个管道名只允许一个服务端实例，DACL 在创建时限制账户并拒绝创建额外实例，服务端不接受远程客户端。客户端以数据读写所需的权限打开，检查服务端账户和实例属性；服务端在读取时查询实际客户端 SID，管理请求另须通过签名挑战。同一 Windows 账户内的进程属于同一个信任主体，不以进程名作为授权凭据。协议使用版本 2 有界长度帧，提交结果未知时不会自动重发。普通和管理管道各支持 8 个并发连接。Windows 暂不支持 `events.subscribe` 和 `management.wait_commit`，调用这两个方法会返回 `UNSUPPORTED`。
 
 ### Android APK
 
@@ -137,7 +140,7 @@ Gradle 将现有的 `dist` 复制到 APK。修改页面后要重新运行 `pnpm 
 
 NDK 由 Gradle 解析：`-PbeeNode.ndk=<路径>` 优先，其次 `ANDROID_NDK_HOME` / `ANDROID_NDK_ROOT`，最后取 `$ANDROID_HOME/ndk` 下版本号最大的一个。构建类型决定 cargo profile：`assembleDebug` 用 debug 产物并保留符号表，`assembleRelease` 用 `--release` 产物并由 AGP 剥离。
 
-在 Linux 上单独检查 Android 原生代码时，安装 `aarch64-linux-android` Rust target，并将 `ANDROID_NDK_HOME` 指向已安装的 NDK 根目录。使用 NDK 自带的目标编译器，它会自动选择 Android sysroot；宿主的普通 clang 不具备 Android 头文件与库。以下命令从仓库根目录运行：
+在 Linux 上单独检查 Android 原生代码时，安装 `aarch64-linux-android` Rust target，确保构建主机有 `protoc`（例如 `protobuf` 包），并将 `ANDROID_NDK_HOME` 指向已安装的 NDK 根目录。使用 NDK 自带的目标编译器，它会自动选择 Android sysroot；宿主的普通 clang 不具备 Android 头文件与库。以下命令从仓库根目录运行：
 
 ```bash
 rustup target add aarch64-linux-android

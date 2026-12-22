@@ -7,7 +7,7 @@ use serde_json::json;
 use std::{
     ffi::OsStr,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -50,22 +50,20 @@ impl FakeControl {
         &self.socket
     }
 
-    /// 服务一次请求并返回收到的行；不回复就是提交后结果未知。
-    fn serve(&self, reply: Option<&'static str>) -> JoinHandle<String> {
+    /// 服务一次请求并返回收到的请求；不回复就是提交后结果未知。
+    fn serve(&self, reply: Option<&'static str>) -> JoinHandle<serde_json::Value> {
         let _ = fs::remove_file(&self.socket);
         let listener = std::os::unix::net::UnixListener::bind(&self.socket).unwrap();
         fs::set_permissions(&self.socket, fs::Permissions::from_mode(0o600)).unwrap();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let request = common::control::read_request(&mut stream).unwrap();
             if let Some(reply) = reply {
-                stream.write_all(reply.as_bytes()).unwrap();
+                let envelope: serde_json::Value = serde_json::from_str(reply).unwrap();
+                common::control::write_response(&mut stream, &request.method, &envelope).unwrap();
             }
-            line
+            common::control::request_value(&request)
         })
     }
 }
@@ -80,21 +78,22 @@ impl Drop for FakeControl {
 fn control_exit_codes_separate_acceptance_rejection_and_unknown_results() {
     let control = FakeControl::new();
 
-    let status_request = r#"{"v":1,"id":"local.status","method":"local.status","params":{}}"#;
-    let status_success = "{\"v\":1,\"id\":\"local.status\",\"result\":{}}\n";
+    let status_request = r#"{"v":1,"id":"local.stop","method":"local.stop","params":{}}"#;
+    let status_success = "{\"v\":1,\"id\":\"local.stop\",\"result\":{}}";
     let server = control.serve(Some(status_success));
     let accepted = run_control(control.socket(), status_request);
     assert_eq!(accepted.status.code(), Some(0), "{accepted:?}");
     let accepted_value: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
     assert_eq!(accepted_value["v"], 1);
-    assert_eq!(accepted_value["id"], "local.status");
+    assert_eq!(accepted_value["id"], "local.stop");
     assert_eq!(accepted_value["result"], serde_json::json!({}));
     assert!(accepted.stderr.is_empty(), "{accepted:?}");
-    // 协议行仍是调用方 JSON 加换行，未变。
-    assert_eq!(server.join().unwrap(), format!("{status_request}\n"));
+    let sent = server.join().unwrap();
+    assert_eq!(sent["id"], "local.stop");
+    assert_eq!(sent["method"], "local.stop");
+    assert_eq!(sent["params"], serde_json::json!({}));
 
-    let config_request =
-        r#"{"v":1,"id":"local.config_status","method":"local.config_status","params":{}}"#;
+    let config_request = r#"{"v":1,"id":"local.config_status","method":"local.config_status","params":{}}"#;
     let config_error = "{\"v\":1,\"id\":\"local.config_status\",\"error\":{\"code\":\"INTERNAL\",\"reason\":\"MANAGEMENT_NOT_ENABLED\",\"message\":\"management disabled\",\"retryable\":false}}\n";
     let server = control.serve(Some(config_error));
     let rejected = run_control(control.socket(), config_request);
@@ -106,19 +105,18 @@ fn control_exit_codes_separate_acceptance_rejection_and_unknown_results() {
     assert!(rejected.stderr.is_empty(), "{rejected:?}");
     server.join().unwrap();
 
-    let instance_request =
-        r#"{"v":1,"id":"local.instance","method":"local.instance","params":{"body":""}}"#;
+    let instance_request = r#"{"v":1,"id":"local.instance","method":"local.instance","params":{"body":""}}"#;
     let server = control.serve(None);
     let unknown = run_control(control.socket(), instance_request);
     assert_eq!(unknown.status.code(), Some(4), "{unknown:?}");
     assert!(unknown.stdout.is_empty(), "{unknown:?}");
     let stderr = String::from_utf8(unknown.stderr).unwrap();
     assert!(stderr.starts_with("CONTROL_FAILED: "), "{stderr}");
-    assert!(
-        stderr.contains("control request outcome is unknown"),
-        "{stderr}"
-    );
-    assert_eq!(server.join().unwrap(), format!("{instance_request}\n"));
+    assert!(stderr.contains("control request outcome is unknown"), "{stderr}");
+    let sent = server.join().unwrap();
+    assert_eq!(sent["id"], "local.instance");
+    assert_eq!(sent["method"], "local.instance");
+    assert_eq!(sent["params"], serde_json::json!({"body": ""}));
 }
 
 #[test]
@@ -152,7 +150,7 @@ fn a_result_that_stdout_cannot_take_is_reported_on_stderr() {
         .open("/dev/full")
         .expect("this test requires a writable /dev/full device");
     let control = FakeControl::new();
-    let server = control.serve(Some("{\"v\":1,\"id\":\"bee-cli\",\"result\":{}}\n"));
+    let server = control.serve(Some("{\"v\":1,\"id\":\"bee-cli\",\"result\":{}}"));
     let result = Command::new(env!("CARGO_BIN_EXE_bee"))
         .args(["member", "stop", "--socket"])
         .arg(control.socket())
@@ -162,17 +160,15 @@ fn a_result_that_stdout_cannot_take_is_reported_on_stderr() {
     // 结果已拿到但未交付：保持 4 防止重试；stderr 只有标识和 IO 原因，不含控制 JSON。
     assert_eq!(result.status.code(), Some(4), "{result:?}");
     let stderr = String::from_utf8(result.stderr).unwrap();
-    assert!(
-        stderr.starts_with("CONTROL_RESULT_UNDELIVERED: "),
-        "{stderr}"
-    );
+    assert!(stderr.starts_with("CONTROL_RESULT_UNDELIVERED: "), "{stderr}");
     // 状态输出可能含拓扑，不能借 stderr 另存一份。
     assert!(!stderr.contains("event"), "{stderr}");
     assert!(!stderr.contains('{'), "{stderr}");
-    assert_eq!(
-        server.join().unwrap(),
-        "{\"v\":1,\"id\":\"bee-cli\",\"method\":\"local.stop\",\"params\":{}}\n"
-    );
+    let sent = server.join().unwrap();
+    assert_eq!(sent["id"], "bee-cli");
+    assert_eq!(sent["method"], "local.stop");
+    assert_eq!(sent["params"], serde_json::json!({}));
+    assert!(sent.get("idempotency_key").is_none());
 }
 
 fn bounded_bee(path: &[&str]) -> Command {
@@ -278,27 +274,16 @@ fn every_run_entry_accepts_an_optional_policy_file() {
     ] {
         for args in [
             &[config.as_os_str()][..],
-            &[
-                OsStr::new("--policy"),
-                missing.as_os_str(),
-                config.as_os_str(),
-            ],
+            &[OsStr::new("--policy"), missing.as_os_str(), config.as_os_str()],
         ] {
             let output = bounded_bee(path).args(args).output().unwrap();
             // 参数本身被接受：失败只来自配置内容或策略文件，而不是形状检查。
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                !stderr.contains("BAD_ARGUMENTS"),
-                "{path:?} {args:?}: {stderr}"
-            );
+            assert!(!stderr.contains("BAD_ARGUMENTS"), "{path:?} {args:?}: {stderr}");
             // 形状错误会以此退出码收场；正常走到加载配置的入口不能报它。
             assert_ne!(output.status.code(), Some(2), "{path:?} {args:?}");
         }
-        let output = bounded_bee(path)
-            .arg(&config)
-            .arg(&policy)
-            .output()
-            .unwrap();
+        let output = bounded_bee(path).arg(&config).arg(&policy).output().unwrap();
         assert_eq!(output.status.code(), Some(bad_exit), "{path:?}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("BAD_ARGUMENTS"), "{path:?}: {stderr}");
@@ -320,11 +305,7 @@ fn an_invalid_policy_file_fails_while_loading_it() {
     drop(file);
     // 一个 0600 普通文件，内容不可能是任何有效的策略文档。
     fs::write(directory.join("policy.toml"), b"{}").unwrap();
-    fs::set_permissions(
-        directory.join("policy.toml"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    fs::set_permissions(directory.join("policy.toml"), fs::Permissions::from_mode(0o600)).unwrap();
     let config = directory.join("config.toml");
     let invalid = directory.join("policy.toml");
     let missing = directory.join("absent-policy.toml");
@@ -371,11 +352,7 @@ fn an_invalid_policy_file_fails_while_loading_it() {
             let output = bounded_bee(&["member", "run", "--mode", mode])
                 .arg("--policy")
                 .arg(policy)
-                .arg(if mode == "userspace" {
-                    &directory
-                } else {
-                    &member
-                })
+                .arg(if mode == "userspace" { &directory } else { &member })
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(1), "{mode}: {policy:?}");
@@ -398,10 +375,7 @@ fn an_invalid_policy_file_fails_while_loading_it() {
                 .unwrap();
             assert_ne!(output.status.code(), Some(2), "{path:?} {policy:?}");
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                !stderr.contains("BAD_ARGUMENTS"),
-                "{path:?} {policy:?}: {stderr}"
-            );
+            assert!(!stderr.contains("BAD_ARGUMENTS"), "{path:?} {policy:?}: {stderr}");
         }
     }
     fs::remove_dir_all(directory).unwrap();

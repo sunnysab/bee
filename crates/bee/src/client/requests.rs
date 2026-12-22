@@ -11,26 +11,15 @@ pub struct Requests<'a> {
 }
 
 impl Requests<'_> {
-    /// 回放并查询原写请求的结果。`params` 必须是原请求的完整线上 JSON 参数对象：
-    /// 服务端按原方法与参数重新授权和比对幂等键，因此这里保留异构 `Value` 形状。
-    pub fn get(
-        &self,
-        method: Method,
-        key: &str,
-        params: &Value,
-    ) -> Result<RequestResult, ClientError> {
-        self.get_named(method.as_str(), key, params)
-    }
-
-    pub fn get_named(
-        &self,
-        method: &str,
-        key: &str,
-        params: &Value,
-    ) -> Result<RequestResult, ClientError> {
-        self.client.call_as(
-            Method::RequestsGet,
-            json!({"method": method, "idempotency_key": key, "params": params}),
-        )
+    /// 按原始写操作与幂等键回查，节点会重新校验授权和参数摘要。
+    pub fn get(&self, original: Operation, key: &str) -> Result<p::RequestResult, ClientError> {
+        let request = p::RequestsGetRequest {
+            idempotency_key: Some(Client::request_key(key)?.to_owned()),
+            original: Some(original.try_into().map_err(|_| ClientError::InvalidResponse)?),
+        };
+        match self.client.exchange_typed(Operation::RequestsGet(request), None)? {
+            Outcome::RequestsGet(value) => Ok(value),
+            _ => Err(ClientError::InvalidResponse),
+        }
     }
 }

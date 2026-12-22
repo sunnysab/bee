@@ -19,7 +19,7 @@ Arch 将声明安装在 `/usr/share/licenses/bee-cli/`，Debian 将声明压缩�
 在 Arch Linux 上用 cargo-xwin 交叉编译 MSVC 目标，再用 [NSIS 3 脚本](windows/installer.nsi) 生成安装包。需要已安装 Rust、rustup 和 makensis。在仓库根目录执行：
 
 ```bash
-sudo pacman -S --needed clang llvm lld cmake ninja
+sudo pacman -S --needed clang llvm lld cmake ninja protobuf
 rustup target add x86_64-pc-windows-msvc
 cargo install --locked cargo-xwin
 XWIN_SDK_VERSION=10.0.22621 cargo xwin build --locked --release --target x86_64-pc-windows-msvc -p bee-cli

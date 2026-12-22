@@ -1,0 +1,1174 @@
+syntax = "proto3";
+package bee.control;
+
+import "bee/control/common.proto";
+
+message OptionalHead {
+  // @optional
+  optional HeadRef value = 1;
+}
+
+message OptionalNodeId {
+  // @optional
+  // @len 32
+  optional bytes value = 1;
+}
+
+message PeerStatusList {
+  repeated PeerStatus items = 1;
+}
+
+message TransportWaitResponse {
+  // @optional
+  optional uint64 declaration = 1;
+  optional string reason = 2;
+}
+
+message TransportStatusResponse {
+  optional string state = 1;
+  repeated TransportWaitResponse waiting = 2;
+}
+
+message PeerStatus {
+  // @len 32
+  optional bytes node = 1;
+  // @optional
+  // @json null
+  optional string name = 2;
+}
+
+message ResourceUsage {
+  optional uint64 handshakes = 1;
+  optional uint64 sessions = 2;
+  optional uint64 hop_epochs = 3;
+  optional uint64 paths = 4;
+  optional uint64 labels = 5;
+  optional uint64 pending = 6;
+  optional uint64 reassembly_groups = 7;
+  optional uint64 reassembly_reserved_bytes = 8;
+  optional uint64 retained_packet_bytes = 9;
+  optional uint64 path_metrics = 10;
+}
+
+message ManagementCapacity {
+  optional uint64 ops = 1;
+  optional uint64 material_used = 2;
+  optional uint64 material_limit = 3;
+  optional uint64 image_used = 4;
+  optional uint64 image_limit = 5;
+  // @optional
+  // @json null
+  optional ManagementExhaustion exhausted = 6;
+  // @optional
+  // @json null
+  optional string table = 7;
+}
+
+message ManagementStatus {
+  optional bool enabled = 1;
+  optional bool ready = 2;
+  optional ManagementCondition unavailable_reason = 3;
+  // @optional
+  // @json null
+  optional ManagementCapacity capacity = 4;
+}
+
+message WindowsTunApplied {
+  optional uint64 version = 1;
+  optional uint64 generation = 2;
+}
+
+message WindowsTunStatus {
+  optional string name = 1;
+  optional uint32 index = 2;
+  optional uint64 mtu = 3;
+  optional uint64 ring_full_drops = 4;
+  optional uint64 waiting_packets = 5;
+  optional uint64 waiting_bytes = 6;
+  // @optional
+  // @json null
+  optional WindowsTunApplied applied = 7;
+}
+
+message GatewayDnsReady {
+  optional uint64 candidates = 1;
+}
+
+message GatewayDnsStatus {
+  // @oneof tagged state
+  oneof state {
+    Empty pending = 1;
+    Empty unavailable = 2;
+    Empty filtered = 3;
+    GatewayDnsReady ready = 4;
+  }
+}
+
+message PeeringRelayPeerStatus {
+  // @len 32
+  optional bytes peer = 1;
+  // @len 32
+  optional bytes relay = 2;
+  // @len 6
+  optional bytes remote_network = 3;
+  optional string synthetic = 4;
+  optional uint64 valid_until = 5;
+}
+
+message PeeringRelayStatus {
+  optional uint64 configured = 1;
+  optional uint64 active = 2;
+  optional uint64 forwarded_frames = 3;
+  optional uint64 forwarded_bytes = 4;
+  optional uint64 rejected_frames = 5;
+  repeated PeeringRelayPeerStatus peers = 6;
+}
+
+message PeeringTrafficStatus {
+  optional uint64 tx_frames = 1;
+  optional uint64 tx_bytes = 2;
+  optional uint64 rx_frames = 3;
+  optional uint64 rx_bytes = 4;
+  optional uint64 tx_packets = 5;
+  optional uint64 tx_fragmented_packets = 6;
+  optional uint64 rx_packets = 7;
+  optional uint64 rx_reassembled_packets = 8;
+  optional uint64 relay_tx_frames = 9;
+  optional uint64 relay_tx_bytes = 10;
+  optional uint64 relay_rx_frames = 11;
+  optional uint64 relay_rx_bytes = 12;
+}
+
+message PeeringControlStatus {
+  optional uint64 sessions_established = 1;
+  optional uint64 continuous_rekeys = 2;
+  optional uint64 keepalive_sent = 3;
+  optional uint64 keepalive_acked = 4;
+}
+
+message PeerGatewayCandidate {
+  // @len 32
+  optional bytes gateway = 1;
+  // @len 32
+  optional bytes context = 2;
+  optional bool advertised = 3;
+  optional bool path_ready = 4;
+}
+
+message MtuStatus {
+  optional string direction = 1;
+  optional string family = 2;
+  optional uint64 socket = 3;
+  optional string state = 4;
+  // @optional
+  // @json null
+  optional uint32 confirmed_frame_bytes = 5;
+  // @optional
+  // @json null
+  optional uint64 observed_cap_bytes = 6;
+  // @optional
+  // @json null
+  optional uint32 probe_size_bytes = 7;
+  optional uint32 probe_count = 8;
+  optional string last_event = 9;
+  // @optional
+  // @json null
+  optional uint64 valid_for_ms = 10;
+}
+
+message PeeringPmtuStatus {
+  optional string direction = 1;
+  optional string family = 2;
+  optional uint64 socket = 3;
+  optional string state = 4;
+  // @optional
+  // @json null
+  optional uint32 confirmed_frame_bytes = 5;
+  // @optional
+  // @json null
+  optional uint64 observed_cap_bytes = 6;
+  // @optional
+  // @json null
+  optional uint32 probe_size_bytes = 7;
+  optional uint32 probe_count = 8;
+  optional string last_event = 9;
+  // @optional
+  // @json null
+  optional uint64 valid_for_ms = 10;
+  optional uint32 peer_max_bytes = 11;
+  optional uint64 local_max_bytes = 12;
+  // @optional
+  // @json null
+  optional uint64 frame_budget = 13;
+}
+
+message PeeringDeclarationStatus {
+  optional string phase = 1;
+  // @optional
+  // @json null
+  optional uint64 previous_until = 2;
+  optional uint64 remote_version = 3;
+  optional uint64 remote_expires = 4;
+  optional bool auto_renew = 5;
+  optional uint64 local_version = 6;
+  // @optional
+  // @json null
+  optional uint64 local_declaration_expires = 7;
+  optional uint64 local_sequence = 8;
+  optional uint64 local_expires = 9;
+  // @optional
+  // @json null
+  optional uint64 session_local_version = 10;
+  // @optional
+  // @json null
+  optional uint64 session_remote_version = 11;
+}
+
+message PeeringKeepaliveStatus {
+  optional uint64 interval_ms = 1;
+  optional uint64 pending = 2;
+  optional bool local_mtu_blocked = 3;
+  optional bool remote_mtu_blocked = 4;
+  optional bool deprioritized = 5;
+}
+
+message PeeringTransitStatus {
+  optional uint64 configured = 1;
+  optional uint64 earliest_expires = 2;
+  optional uint64 expired = 3;
+  optional uint64 withdrawn = 4;
+  optional uint64 root_revoked = 5;
+  optional uint64 pending_ack = 6;
+}
+
+message PeeringMapping {
+  // @len 32
+  optional bytes context = 1;
+  // @len 32
+  optional bytes local_gateway = 2;
+  optional PeeringRole role = 3;
+  optional PeeringHandshakeState handshake = 4;
+  // @optional
+  // @json null
+  optional string last_rejection = 5;
+  // @optional
+  // @json null
+  optional PeeringTrafficStatus traffic = 6;
+  // @optional
+  optional PeeringTargetRoute target_route = 7;
+  // @optional
+  optional GatewayDnsStatus dns = 8;
+  // @optional
+  optional PeeringControlStatus control = 9;
+  // @optional
+  optional PeeringPmtuStatus pmtu = 10;
+  // @optional
+  // @wrapper
+  optional OptionalNodeId selected_gateway = 11;
+  // @optional
+  // @wrapper
+  optional OptionalNodeId selected_context = 12;
+  // @optional
+  // @wrapper
+  optional OptionalNodeId recovering_gateway = 13;
+  // @optional
+  // @json list
+  optional PeerGatewayCandidateList gateway_candidates = 14;
+  // @optional
+  optional PeeringDeclarationStatus declaration = 15;
+  // @optional
+  optional PeeringKeepaliveStatus keepalive = 16;
+  // @optional
+  optional PeeringTransitStatus transit = 17;
+}
+
+message PeerGatewayCandidateList {
+  repeated PeerGatewayCandidate items = 1;
+}
+
+message PeeringStatus {
+  optional bool configured = 1;
+  repeated PeeringMapping mappings = 2;
+  // @optional
+  optional PeeringRelayStatus relay = 3;
+}
+
+message DhtUnsupported {
+  optional bool enabled = 1;
+  optional bool feature_available = 2;
+}
+
+message DhtAvailable {
+  optional bool enabled = 1;
+  // @optional
+  // @json null
+  optional bool read_only = 2;
+  optional bool cleanup_pending = 3;
+  // @optional
+  // @json null
+  optional string local = 4;
+  optional bool announce_enabled = 5;
+  // @optional
+  // @json null
+  optional uint64 sequence = 6;
+  // @optional
+  // @json null
+  optional uint64 generation = 7;
+  // @optional
+  // @json null
+  optional uint64 hints_count = 8;
+  // @optional
+  // @json null
+  optional string last_error = 9;
+  // @optional
+  // @json null
+  optional string last_announce_error = 10;
+}
+
+message DhtStatus {
+  // @oneof untagged
+  oneof kind {
+    DhtUnsupported unsupported = 1;
+    DhtAvailable available = 2;
+  }
+}
+
+message MappingObservationStatus {
+  optional uint64 socket = 1;
+  optional string local = 2;
+  optional string external = 3;
+  optional uint64 generation = 4;
+  optional uint64 observed_at = 5;
+  optional uint64 expires_at = 6;
+  optional bool public_reachability_proven = 7;
+}
+
+message MappingSampleStatus {
+  optional string source = 1;
+  // @optional
+  // @json null
+  // @len 32
+  optional bytes observer = 2;
+  optional string target = 3;
+  optional string external = 4;
+  optional uint64 observed_at = 5;
+  optional uint64 expires_at = 6;
+}
+
+message MappingSummaryStatus {
+  optional uint64 socket = 1;
+  optional uint64 generation = 2;
+  optional string local = 3;
+  optional string state = 4;
+  optional uint64 distinct_target_ips = 5;
+  optional uint64 distinct_target_endpoints = 6;
+  repeated MappingSampleStatus samples = 7;
+}
+
+message StunObservationStatus {
+  optional uint32 socket = 1;
+  optional uint64 generation = 2;
+  optional string local = 3;
+  optional string server = 4;
+  optional string external = 5;
+  optional uint64 observed_at = 6;
+  optional uint64 expires_at = 7;
+}
+
+message PunchAnnouncementRejectionStatus {
+  optional uint64 at_ms = 1;
+  // @json array
+  // @len 32
+  optional bytes peer = 2;
+  // @json array
+  // @len 32
+  optional bytes ingress = 3;
+  optional string source = 4;
+  // @json array
+  // @len 16
+  optional bytes message_id = 5;
+  optional uint32 phase = 6;
+  optional uint64 referenced_sequence = 7;
+  // @optional
+  // @json null
+  optional uint64 directory_sequence = 8;
+  // @optional
+  // @json null
+  optional uint64 directory_candidates = 9;
+  // @optional
+  // @json null
+  optional uint64 node_sequence = 10;
+  // @optional
+  // @json null
+  optional uint64 node_udp_candidates = 11;
+}
+
+message DirectProbeEventStatus {
+  // @json array
+  // @len 32
+  optional bytes peer = 1;
+  // @json array
+  // @len 16
+  optional bytes message_id = 2;
+  optional uint32 phase = 3;
+  optional uint64 socket = 4;
+  optional uint64 at_ms = 5;
+  optional string stage = 6;
+  optional bool verified = 7;
+  // @optional
+  // @json null
+  optional string error = 8;
+}
+
+message PunchCandidateStatus {
+  optional string address = 1;
+  optional uint64 socket = 2;
+  optional uint64 generation = 3;
+  optional bool proved = 4;
+}
+
+message PunchStatus {
+  // @json array
+  // @len 32
+  optional bytes peer = 1;
+  optional uint64 generation = 2;
+  // @json array
+  // @len 16
+  optional bytes transaction = 3;
+  // @optional
+  // @json null
+  optional uint64 announcement = 4;
+  repeated PunchCandidateStatus candidates = 5;
+  optional string state = 6;
+  optional string reason = 7;
+  optional uint32 sent = 8;
+  optional uint32 received = 9;
+  optional uint64 deadline_ms = 10;
+}
+
+message ConnectivitySummary {
+  optional DhtStatus dht = 1;
+  // @optional
+  // @json null
+  optional MappingObservationStatus mapping = 2;
+  repeated MappingSummaryStatus mapping_samples = 3;
+  repeated PunchStatus punch = 4;
+  repeated PunchAnnouncementRejectionStatus punch_announcement_rejections = 5;
+  repeated DirectProbeEventStatus direct_probe_events = 6;
+  repeated StunObservationStatus stun = 7;
+}
+
+message KernelPolicyStatus {
+  optional bool enabled = 1;
+  optional bool active = 2;
+  // @optional
+  // @json null
+  optional KernelPreference requested = 3;
+  // @optional
+  // @json null
+  optional string fallback_reason = 4;
+  // @optional
+  // @json null
+  optional uint64 active_paths = 5;
+}
+
+message KernelDataplaneAvailable {
+  optional KernelDataplaneMode mode = 1;
+  optional bool active = 2;
+  optional uint64 active_endpoints = 3;
+  // @json map
+  repeated StringU64Entry counters = 4;
+}
+
+message KernelDataplaneUnavailable {
+  optional string error = 1;
+}
+
+message KernelDataplaneStatus {
+  // @oneof untagged
+  oneof state {
+    KernelDataplaneAvailable available = 1;
+    KernelDataplaneUnavailable unavailable = 2;
+  }
+}
+
+message NodeStatusResult {
+  // @len 32
+  optional bytes node_id = 1;
+  // @len 6
+  optional bytes network_id = 2;
+  optional bool management_ready = 3;
+  optional bool address_forwarding_ready = 4;
+  // @optional
+  // @json null
+  optional string node_ipv4 = 5;
+  // @optional
+  // @json null
+  optional string node_ipv6 = 6;
+  optional ResourceUsage resources = 7;
+  // @optional
+  // @json null
+  optional KernelPolicyStatus kernel_endpoint = 8;
+  // @optional
+  // @json null
+  optional KernelPolicyStatus kernel_relay = 9;
+  // @optional
+  // @json null
+  optional KernelDataplaneStatus kernel_dataplane = 10;
+  // @optional
+  // @json null
+  optional uint64 kernel_route_version = 11;
+  // @optional
+  // @json null
+  optional bool business_materialized = 12;
+  // @optional
+  optional string alias = 13;
+  // @optional
+  optional bool ready = 14;
+  // @optional
+  // @json list
+  optional PeerStatusList peers = 15;
+  // @optional
+  optional ManagementStatus management = 16;
+  // @optional
+  optional PeeringStatus peering = 17;
+  // @optional
+  // @wrapper
+  optional OptionalHead head = 18;
+  // @optional
+  // @json list
+  optional StringList bind = 19;
+  // @optional
+  optional TransportStatusResponse transport = 20;
+  // @optional
+  optional ConnectivitySummary connectivity_summary = 21;
+  // @optional
+  optional string mode = 22;
+  // @optional
+  optional WindowsTunStatus tun = 23;
+  // @optional
+  optional uint64 members = 24;
+  // @optional
+  optional uint64 neighbors = 25;
+}
+
+message HistogramSnapshot {
+  repeated uint64 buckets = 1;
+  optional uint64 count = 2;
+  optional uint64 sum_us = 3;
+}
+
+message TransportSnapshot {
+  optional uint64 tx_packets = 1;
+  optional uint64 tx_bytes = 2;
+  optional uint64 rx_packets = 3;
+  optional uint64 rx_bytes = 4;
+}
+
+message Snapshot {
+  optional bool enabled = 1;
+  optional uint64 event_time = 2;
+  optional uint64 monotonic_ms = 3;
+  repeated uint64 counters = 4;
+  repeated uint64 gauges = 5;
+  repeated uint64 drops = 6;
+  repeated uint64 mapping_failures = 7;
+  repeated uint64 lookup_results = 8;
+  repeated uint64 claims = 9;
+  repeated HistogramSnapshot histograms = 10;
+  repeated TransportSnapshot transports = 11;
+}
+
+message TransportMetrics {
+  optional uint64 tx_frames = 1;
+  optional uint64 tx_bytes = 2;
+  optional uint64 rx_frames = 3;
+  optional uint64 rx_bytes = 4;
+}
+
+message ProbeMetrics {
+  optional uint64 probe_sent = 1;
+  optional uint64 probe_received = 2;
+  // @optional
+  // @json null
+  optional uint32 rtt_us = 3;
+  // @optional
+  // @json null
+  optional uint32 loss_ppm = 4;
+}
+
+message PathMetrics {
+  optional uint32 generation = 1;
+  optional uint64 udp_sent_frames = 2;
+  optional uint64 udp_sent_bytes = 3;
+  optional uint64 tcp_enqueued_frames = 4;
+  optional uint64 tcp_enqueued_bytes = 5;
+  optional uint64 tcp_written_bytes = 6;
+  optional uint64 tcp_sent_frames = 7;
+  optional uint64 rx_verified_frames = 8;
+  optional uint64 rx_verified_bytes = 9;
+  optional uint64 probe_sent = 10;
+  optional uint64 probe_received = 11;
+  optional uint64 queued_frames = 12;
+  optional uint64 queued_bytes = 13;
+  repeated TransportMetrics transports = 14;
+  // @optional
+  // @json null
+  optional uint32 rtt_us = 15;
+  // @optional
+  // @json null
+  optional uint32 loss_ppm = 16;
+  optional bool via_relay = 17;
+  // @optional
+  // @json null
+  optional uint64 first_tx_ms = 18;
+  // @optional
+  // @json null
+  optional uint64 last_tx_ms = 19;
+  // @optional
+  // @json null
+  optional uint64 last_rx_ms = 20;
+}
+
+message GovernanceDnsMember {
+  // @len 32
+  optional bytes node = 1;
+  optional string name = 2;
+}
+
+message GovernanceDnsStatus {
+  // @optional
+  // @json null
+  optional string domain = 1;
+  repeated GovernanceDnsMember members = 2;
+}
+
+message CapabilityStatus {
+  optional bool native = 1;
+  optional bool closed = 2;
+}
+
+message UdpSocketStatus {
+  optional uint64 socket = 1;
+  // @optional
+  // @json null
+  optional string local = 2;
+  // @optional
+  // @json null
+  optional string cookie = 3;
+  // @optional
+  // @json null
+  optional UdpReceiveStatus receive = 4;
+}
+
+message UdpReceiveStatus {
+  optional uint32 memory_bytes = 1;
+  optional uint32 buffer_bytes = 2;
+  optional uint32 drops = 3;
+}
+
+message MeshStatus {
+  optional uint64 sent_data = 1;
+  optional uint64 delivered = 2;
+  optional uint64 wire_sent_data = 3;
+  optional uint64 dropped = 4;
+  // @json map
+  repeated StringU64Entry drop_reasons = 5;
+  optional uint64 reassembly_expired = 6;
+  optional uint64 reassembly_evicted = 7;
+  optional uint64 udp_sent_frames = 8;
+  optional uint64 tcp_sent_frames = 9;
+  optional string tcp_sent_frames_semantics = 10;
+  optional uint64 tcp_received_frames = 11;
+  optional uint64 control_errors = 12;
+  optional uint64 stun_requests = 13;
+  optional uint64 stun_replies = 14;
+  optional uint64 stun_rejected = 15;
+  // @optional
+  repeated UdpSocketStatus udp_sockets = 16;
+}
+
+message PathMetricsRecord {
+  // @len 16
+  optional bytes path = 1;
+  optional PathMetrics metrics = 2;
+}
+
+message BootstrapObservationStatus {
+  // @len 32
+  optional bytes bootstrap = 1;
+  optional uint64 socket = 2;
+  optional string local = 3;
+  optional string server = 4;
+  optional string external = 5;
+  optional uint64 observed_at = 6;
+  optional uint64 expires_at = 7;
+}
+
+message ReachablePeerStatus {
+  // @len 32
+  optional bytes peer = 1;
+  optional uint64 active_paths = 2;
+}
+
+message NeighborProbeStatus {
+  optional string address = 1;
+  optional uint64 socket = 2;
+  optional string transport = 3;
+  optional ProbeMetrics metrics = 4;
+}
+
+message NeighborPmtuStatus {
+  optional string direction = 1;
+  optional string family = 2;
+  optional uint64 socket = 3;
+  optional string state = 4;
+  // @optional
+  // @json null
+  optional uint32 confirmed_frame_bytes = 5;
+  // @optional
+  // @json null
+  optional uint64 observed_cap_bytes = 6;
+  // @optional
+  // @json null
+  optional uint32 probe_size_bytes = 7;
+  optional uint32 probe_count = 8;
+  optional string last_event = 9;
+  // @optional
+  // @json null
+  optional uint64 valid_for_ms = 10;
+  optional string address = 11;
+}
+
+message NeighborStatus {
+  // @len 32
+  optional bytes peer = 1;
+  repeated string configured = 2;
+  repeated string live_endpoints = 3;
+  repeated NeighborProbeStatus probes = 4;
+  repeated NeighborPmtuStatus pmtu = 5;
+  optional bool hop_epoch_installed = 6;
+  optional uint64 live_validated_tuples = 7;
+}
+
+message DiagnosticsStatus {
+  repeated string bind = 1;
+  repeated BootstrapObservationStatus bootstrap_observations = 2;
+  optional uint64 tcp_carriers = 3;
+  repeated ReachablePeerStatus reachable = 4;
+  repeated NeighborStatus neighbors = 5;
+  optional ResourceUsage resources = 6;
+}
+
+message AggregateFlowStatus {
+  optional string source = 1;
+  optional string destination = 2;
+  optional uint32 source_port = 3;
+  optional uint32 destination_port = 4;
+  optional uint32 protocol = 5;
+}
+
+message AggregateStatus {
+  optional AggregateFlowStatus flow = 1;
+  repeated uint64 capacity_bps = 2;
+  repeated uint32 latency_us = 3;
+  optional string latency_source = 4;
+}
+
+message AggregateQueueStatus {
+  // @len 16
+  optional bytes path = 1;
+  optional uint64 estimated_wait_us = 2;
+}
+
+message SchedulerPathStatus {
+  // @len 16
+  optional bytes path = 1;
+  // @len 32
+  optional bytes peer = 2;
+  // @len 16
+  optional bytes epoch = 3;
+  // @len 32
+  optional bytes next_hop = 4;
+  optional string kind = 5;
+  optional uint32 label = 6;
+  optional uint32 generation = 7;
+  optional uint64 socket = 8;
+  optional string local = 9;
+  optional string remote = 10;
+  optional uint64 expires_at_ms = 11;
+  // @optional
+  // @json null
+  optional string dev = 12;
+  // @optional
+  // @json null
+  optional string rule_origin = 13;
+  // @optional
+  // @json null
+  optional string route_constraint = 14;
+  optional string family_constraint = 15;
+  optional string outer_family = 16;
+  // @optional
+  // @json null
+  optional string fallback_reason = 17;
+}
+
+message SchedulerFlowStatus {
+  optional string source = 1;
+  optional string destination = 2;
+  optional uint32 source_port = 3;
+  optional uint32 destination_port = 4;
+  optional uint32 protocol = 5;
+  // @len 16
+  optional bytes path = 6;
+}
+
+message SchedulerStatus {
+  // @optional
+  // @json null
+  optional string mode = 1;
+  optional uint64 policy_generation = 2;
+  optional string policy_state = 3;
+  // @len 32
+  repeated bytes blocked_peers = 4;
+  optional uint64 fallback_count = 5;
+  optional bool bind_stale = 6;
+  // @optional
+  // @json null
+  optional AggregateStatus aggregate = 7;
+  repeated AggregateQueueStatus aggregate_queue = 8;
+  optional uint64 paths_total = 9;
+  optional uint64 path_report_limit = 10;
+  optional uint64 flows_total = 11;
+  optional uint64 flow_report_limit = 12;
+  repeated SchedulerPathStatus paths = 13;
+  repeated SchedulerFlowStatus flows = 14;
+}
+
+message QueueStatus {
+  optional uint64 pending = 1;
+  optional uint64 sent = 2;
+  optional uint64 total_wait_ms = 3;
+  optional uint64 max_wait_ms = 4;
+  optional uint64 full = 5;
+  optional uint64 invalidated = 6;
+  optional uint64 send_failed = 7;
+}
+
+message BridgeStatus {
+  optional uint64 reads = 1;
+  optional uint64 writes = 2;
+  optional uint64 no_tun = 3;
+  optional uint64 dropped = 4;
+  optional uint64 membership_controls = 5;
+  optional uint64 membership_accepted = 6;
+  optional uint64 membership_rejected = 7;
+  optional uint64 membership_transitions = 8;
+  optional uint64 membership_authorized = 9;
+  optional uint64 membership_denied = 10;
+  // @optional
+  // @json null
+  optional string membership_last_rejection = 11;
+  // @optional
+  // @json null
+  optional string membership_last_denial = 12;
+  optional uint64 sent = 13;
+  optional uint64 queued = 14;
+  optional uint64 queued_packets = 15;
+  optional uint64 queued_retained_bytes = 16;
+  optional uint64 queue_peak_bytes = 17;
+  optional uint64 paced = 18;
+  optional QueueStatus path_wait = 19;
+  optional uint64 path_wait_expired = 20;
+  optional QueueStatus aggregate_queue = 21;
+}
+
+message EgressStatus {
+  optional bool enabled = 1;
+  optional uint64 configured_limit_bps = 2;
+  optional uint64 relay_limit_bps = 3;
+  optional uint64 safe_rate_bps = 4;
+  optional uint64 available_for_new_plan_bps = 5;
+  optional uint64 local_rate_bps = 6;
+  optional uint64 relay_rate_bps = 7;
+  optional uint64 queued_frames = 8;
+  optional uint64 queued_bytes = 9;
+  optional uint64 queue_peak_bytes = 10;
+  optional uint64 queue_full = 11;
+  optional uint64 queue_expired = 12;
+  optional uint64 queue_invalidated = 13;
+  optional uint64 would_block = 14;
+  optional uint64 queued = 15;
+  optional uint64 sent_frames = 16;
+  optional uint64 sent_bytes = 17;
+  optional uint64 sent_control_frames = 18;
+  optional uint64 sent_local_frames = 19;
+  optional uint64 sent_relay_frames = 20;
+  optional uint64 dropped = 21;
+}
+
+message MulticastPeerStatus {
+  // @len 32
+  optional bytes peer = 1;
+  optional bool ready = 2;
+  optional bool e2e = 3;
+  optional uint64 wire_bytes = 4;
+}
+
+message MulticastSourceTreeStatus {
+  optional uint64 tree = 1;
+  optional uint64 safe_bps = 2;
+  // @len 32
+  repeated bytes children = 3;
+  optional uint32 budget = 4;
+}
+
+message MulticastSourceStatus {
+  optional string source = 1;
+  optional string group = 2;
+  optional uint64 subscriptions = 3;
+  optional uint64 capacity_reports = 4;
+  optional uint64 mutual_links = 5;
+  optional uint64 relays = 6;
+  // @optional
+  // @json null
+  optional uint64 active = 7;
+  // @optional
+  // @json null
+  optional uint64 pending = 8;
+  optional uint64 receivers = 9;
+  repeated MulticastSourceTreeStatus trees = 10;
+}
+
+message MulticastParticipantTreeStatus {
+  optional uint32 tree = 1;
+  // @len 32
+  optional bytes parent = 2;
+  // @len 32
+  repeated bytes children = 3;
+  optional uint32 frame_budget = 4;
+  optional bool local_delivery = 5;
+}
+
+message MulticastParticipantStatus {
+  // @len 32
+  optional bytes publisher = 1;
+  optional string source = 2;
+  optional string group = 3;
+  optional bool subscribed = 4;
+  // @optional
+  // @json null
+  optional uint64 active = 5;
+  // @optional
+  // @json null
+  optional uint64 pending = 6;
+  // @optional
+  // @json null
+  optional uint64 lease_ms = 7;
+  repeated MulticastParticipantTreeStatus trees = 8;
+}
+
+message MulticastStatus {
+  optional bool enabled = 1;
+  repeated MulticastPeerStatus peers = 2;
+  repeated MulticastSourceStatus sources = 3;
+  repeated MulticastParticipantStatus plans = 4;
+  optional uint64 reserved_bps = 5;
+  optional uint64 reserved_relay_bps = 6;
+  optional uint64 published_bytes = 7;
+  optional uint64 received = 8;
+  optional uint64 forwarded = 9;
+  optional uint64 delivered = 10;
+  optional uint64 wire_bytes = 11;
+  optional uint64 retired = 12;
+  optional uint64 oversize = 13;
+  optional uint64 denied = 14;
+  optional uint64 control_failures = 15;
+  optional uint64 sequence_gaps = 16;
+  optional uint64 queue_drops = 17;
+  optional uint64 rate_drops = 18;
+  optional uint64 send_failed = 19;
+  // @optional
+  // @json null
+  optional string last_error = 20;
+  optional EgressStatus egress = 21;
+}
+
+message TopologyStatus {
+  // @oneof untagged
+  oneof state {
+    TopologyDisabled disabled = 1;
+    EnabledTopologyStatus enabled = 2;
+  }
+}
+
+message TopologyDisabled {
+  optional bool enabled = 1;
+}
+
+message AutonomyResourcesStatus {
+  optional uint64 dials = 1;
+  optional uint64 hints = 2;
+  optional uint64 candidate_peers = 3;
+  optional uint64 node_slots = 4;
+  optional uint64 link_slots = 5;
+  optional uint64 bootstrap_seeds = 6;
+  optional uint64 accepted = 7;
+  optional uint64 sent = 8;
+}
+
+message NodeGossipEventStatus {
+  // @optional
+  // @json null
+  // @len 16
+  optional bytes message_id = 1;
+  // @len 32
+  optional bytes origin = 2;
+  // @len 32
+  optional bytes neighbor = 3;
+  optional uint64 sequence = 4;
+  optional uint64 at_ms = 5;
+  optional string stage = 6;
+  // @optional
+  // @json null
+  optional string error = 7;
+}
+
+message LocalNodeGossipStatus {
+  // @optional
+  // @json null
+  optional uint64 sequence = 1;
+  // @len 32
+  repeated bytes pending = 2;
+  repeated NodeGossipEventStatus peers = 3;
+}
+
+message TopologyNodeStatus {
+  // @len 32
+  optional bytes node = 1;
+  optional bool relay = 2;
+}
+
+message TopologyLinkStatus {
+  // @len 32
+  optional bytes a = 1;
+  // @len 32
+  optional bytes b = 2;
+  optional string transport = 3;
+}
+
+message TopologyRouteStatus {
+  // @len 32
+  optional bytes peer = 1;
+  // @len 32
+  optional bytes next = 2;
+}
+
+message EnabledTopologyStatus {
+  // @optional
+  // @json null
+  optional AutonomyResourcesStatus autonomy = 1;
+  repeated NodeGossipEventStatus recent_node_gossip = 2;
+  optional LocalNodeGossipStatus local_node_gossip = 3;
+  repeated TopologyNodeStatus nodes = 4;
+  repeated TopologyLinkStatus links = 5;
+  repeated TopologyRouteStatus routes = 6;
+  // @optional
+  // @json null
+  optional RoutingObservation routing = 7;
+}
+
+message RelayPunchEventStatus {
+  // @len 16
+  optional bytes message_id = 1;
+  optional uint64 at_ms = 2;
+  optional string outcome = 3;
+}
+
+message MemberStatus {
+  // @optional
+  // @json null
+  optional GovernanceDnsStatus governance_dns = 1;
+  optional string alias = 2;
+  optional string policy = 3;
+  // @optional
+  // @json null
+  optional TransportStatusResponse transport = 4;
+  // @optional
+  optional KernelPolicyStatus kernel_relay = 5;
+  // @optional
+  optional KernelPolicyStatus kernel_endpoint = 6;
+  // @optional
+  // @json null
+  optional KernelDataplaneStatus kernel_dataplane = 7;
+  optional uint64 members = 8;
+  repeated PeerStatus peers = 9;
+  // @optional
+  optional BridgeStatus bridge = 10;
+  // @optional
+  optional EgressStatus egress = 11;
+  // @optional
+  // @json null
+  optional MulticastStatus multicast = 12;
+  optional MeshStatus mesh = 13;
+  optional CapabilityStatus capability = 14;
+  optional SchedulerStatus scheduler = 15;
+  // @optional
+  optional PeeringStatus peering = 16;
+  repeated PathMetricsRecord path_metrics = 17;
+  optional uint64 path_metrics_total = 18;
+  optional uint64 path_metrics_report_limit = 19;
+  repeated string path_metrics_transport_order = 20;
+  optional string path_quality_source = 21;
+  optional DiagnosticsStatus diagnostics = 22;
+  // @optional
+  optional ConnectivitySummary connectivity = 23;
+  // @optional
+  optional TopologyStatus topology = 24;
+  // @optional
+  // @len 32
+  optional bytes node_id = 25;
+  // @optional
+  // @len 6
+  optional bytes network_id = 26;
+  // @optional
+  optional bool management_ready = 27;
+  // @optional
+  optional bool address_forwarding_ready = 28;
+  // @optional
+  optional string node_ipv4 = 29;
+  // @optional
+  optional string node_ipv6 = 30;
+  // @optional
+  optional ResourceUsage resources = 31;
+  // @optional
+  optional string mode = 32;
+  // @optional
+  optional WindowsTunStatus tun = 33;
+  // @optional
+  // @json list
+  optional StringList bind = 34;
+  // @optional
+  optional ManagementStatus management = 35;
+  // @optional
+  optional ConnectivitySummary connectivity_summary = 36;
+  // @optional
+  optional HeadRef head = 37;
+  // @optional
+  optional uint64 neighbors = 38;
+}
+
+message MemberStatistics {
+  optional string mode = 1;
+  optional Snapshot snapshot = 2;
+  repeated string counter_names = 3;
+  repeated string gauge_names = 4;
+  repeated string drop_reasons = 5;
+  repeated string mapping_failure_reasons = 6;
+  repeated string lookup_size_buckets = 7;
+  repeated string claim_states = 8;
+  repeated string histogram_names = 9;
+  repeated uint64 histogram_bounds_us = 10;
+  repeated string transport_order = 11;
+  repeated RelayPunchEventStatus relay_punch_events = 12;
+}

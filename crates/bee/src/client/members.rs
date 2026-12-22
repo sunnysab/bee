@@ -19,32 +19,48 @@ impl Members<'_> {
     }
 
     pub fn get(&self, node: &NodeId) -> Result<MemberDetail, ClientError> {
-        serde_json::from_value(
-            self.client
-                .call(Method::MembersGet, json!({"node": hex(node)}))?,
+        self.client.typed_call(
+            Operation::MembersGet(p::MembersGetRequest {
+                node: Some(node.to_vec()),
+            }),
+            |outcome| match outcome {
+                Outcome::MembersGet(value) => Some(value),
+                _ => None,
+            },
         )
-        .map_err(|_| ClientError::InvalidResponse)
     }
 
     /// 提交已签名的新增成员操作；操作动作必须是 `AddMember`。
     pub fn add(&self, op: &Op, key: Option<&str>) -> Result<Submission, ClientError> {
         let expected = op.id().map_err(ClientError::Transport)?;
-        self.client.write_submission(
-            Method::MembersAdd,
-            json!({"signed_op": OpDto::from(op.clone())}),
+        let params = p::MembersAddRequest {
+            signed_op: Some(wire(OpDto::from(op.clone())).map_err(ClientError::Transport)?),
+        };
+        self.client.typed_write_checked(
+            Operation::MembersAdd(params),
             key,
-            expected,
+            |outcome| match outcome {
+                Outcome::MembersAdd(value) => Some(value),
+                _ => None,
+            },
+            |value: &Submission| value.op_id() == expected,
         )
     }
 
     /// 提交已签名的移除成员操作；操作动作必须是 `RemoveMember`。
     pub fn remove(&self, op: &Op, key: Option<&str>) -> Result<Submission, ClientError> {
         let expected = op.id().map_err(ClientError::Transport)?;
-        self.client.write_submission(
-            Method::MembersRemove,
-            json!({"signed_op": OpDto::from(op.clone())}),
+        let params = p::MembersRemoveRequest {
+            signed_op: Some(wire(OpDto::from(op.clone())).map_err(ClientError::Transport)?),
+        };
+        self.client.typed_write_checked(
+            Operation::MembersRemove(params),
             key,
-            expected,
+            |outcome| match outcome {
+                Outcome::MembersRemove(value) => Some(value),
+                _ => None,
+            },
+            |value: &Submission| value.op_id() == expected,
         )
     }
 }

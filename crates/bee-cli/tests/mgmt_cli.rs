@@ -5,7 +5,6 @@ mod common;
 use common::{OwnedDir, bee_command, mode, set_mode, write};
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::Path,
     process::Command,
@@ -26,8 +25,7 @@ fn status_and_admin_stop_use_versioned_requests_and_json_results() {
 
 fn typed_request(command: &[&str], method: &'static str) {
     let unique = u64::from_be_bytes(bee_core::random().unwrap());
-    let directory =
-        std::env::temp_dir().join(format!("bee-mgmt-cli-{}-{unique:x}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("bee-mgmt-cli-{}-{unique:x}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = directory.join("member.sock");
@@ -35,21 +33,14 @@ fn typed_request(command: &[&str], method: &'static str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        BufReader::new(stream.try_clone().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let mut request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let request = common::control::read_request(&mut stream).unwrap();
+        let mut value = common::control::request_value(&request);
         if method == "node.stop" {
-            let key = request
-                .as_object_mut()
-                .unwrap()
-                .remove("idempotency_key")
-                .unwrap();
+            let key = value.as_object_mut().unwrap().remove("idempotency_key").unwrap();
             assert_eq!(key.as_str().unwrap().len(), 32);
         }
         assert_eq!(
-            request,
+            value,
             serde_json::json!({"v":1,"id":"bee-cli","method":method,"params":{}})
         );
         let result = match method {
@@ -58,10 +49,10 @@ fn typed_request(command: &[&str], method: &'static str) {
             "connectivity.status" => connectivity_response(),
             _ => unreachable!(),
         };
-        writeln!(
-            stream,
-            "{}",
-            serde_json::json!({"v":1,"id":"bee-cli","result":result})
+        common::control::write_response(
+            &mut stream,
+            &request.method,
+            &serde_json::json!({"v":1,"id":"bee-cli","result":result}),
         )
         .unwrap();
     });
@@ -77,11 +68,7 @@ fn typed_request(command: &[&str], method: &'static str) {
     }
     .output()
     .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     server.join().unwrap();
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let expected = match method {
@@ -161,9 +148,9 @@ fn request_lookup_preserves_nested_params_and_rejects_duplicates() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
 
-    let original = json!({"base_generation":"1234","patch":{"packet_acl":[{"priority":12}]}});
+    let original = json!({"base_generation":"1234","durable":false,"patch":{"packet_acl":[{"priority":12}]}});
     common::rewrite(&params, original.to_string().as_bytes());
-    let recovered = json!({"state":"succeeded","result":{"generation":"1235"}});
+    let recovered = json!({"state":"succeeded","result":{"state":"stopped"}});
     let (output, request) = rpc(dir.path(), &args, recovered.clone());
     assert!(output.status.success());
     assert_eq!(
@@ -171,10 +158,7 @@ fn request_lookup_preserves_nested_params_and_rejects_duplicates() {
         json!({"v":1,"id":"bee-cli","method":"requests.get",
             "params":{"method":"config.reload","idempotency_key":key,"params":original}})
     );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-        recovered
-    );
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), recovered);
 }
 
 #[test]
@@ -211,10 +195,7 @@ fn rejoin_import_forwards_the_original_session_and_exact_package() {
         request["params"],
         json!({"rejoin_id":id,"package":bee_node::management_rpc::signing_input_base64(package)})
     );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-        result
-    );
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), result);
 }
 
 #[test]
@@ -257,7 +238,7 @@ fn guest_bundle_output_is_private_unwrapped_and_not_overwritten() {
         json!({"output":output_path})
     );
 
-    let (output, _) = rpc(dir.path(), &args, json!({"bundle":{"different":true}}));
+    let (output, _) = rpc(dir.path(), &args, json!({"bundle": bundle.clone()}));
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert_eq!(
@@ -281,10 +262,7 @@ fn completed_bench_with_missing_metrics_keeps_json_and_exits_incomplete() {
     }]});
     let (output, _) = rpc(dir.path(), &["bench", "status", run], result.clone());
     assert_eq!(output.status.code(), Some(5));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-        result
-    );
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), result);
 }
 
 #[test]
@@ -313,28 +291,21 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
                 "next_author_seq":"1",
             });
             let mut op_id = String::new();
-            for method in [
-                "management.head",
-                "members.remove",
-                "management.wait_commit",
-            ]
-            .into_iter()
-            .chain(commit.then_some("tickets.revoke"))
+            for method in ["management.head", "members.remove", "management.wait_commit"]
+                .into_iter()
+                .chain(commit.then_some("tickets.revoke"))
             {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut line = String::new();
-                BufReader::new(stream.try_clone().unwrap())
-                    .read_line(&mut line)
-                    .unwrap();
-                let request: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(request["method"], method);
+                let request = common::control::read_request(&mut stream).unwrap();
+                let value = common::control::request_value(&request);
+                assert_eq!(request.method, method);
                 let response = match method {
                     "management.head" => {
                         json!({"result":head.clone()})
                     }
                     "members.remove" => {
                         let dto: bee_node::management_rpc::OpDto =
-                            serde_json::from_value(request["params"]["signed_op"].clone()).unwrap();
+                            serde_json::from_value(value["params"]["signed_op"].clone()).unwrap();
                         let op: bee_core::management::Op = dto.into();
                         assert!(
                             matches!(&op.action, bee_core::management::Action::RemoveMember(remove) if remove.node == bee_core::identity::node_id(&subject_public))
@@ -354,30 +325,39 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
                         }})
                     }
                     "management.wait_commit" => {
-                        json!({"error":{"code":"WAIT_TIMEOUT","message":"timeout"}})
+                        json!({"error":{
+                            "code":"WAIT_TIMEOUT",
+                            "reason":"WAIT_TIMEOUT",
+                            "message":"timeout",
+                            "retryable":false,
+                        }})
                     }
                     "tickets.revoke" => {
-                        assert_eq!(
-                            request["params"]["claims"]["subject"],
-                            common::hex(&subject_public)
-                        );
+                        assert_eq!(value["params"]["claims"]["subject"], common::hex(&subject_public));
                         if ticket_ok {
                             json!({"result":{
-                                "ticket":"encoded",
+                                "ticket":"ZW5jb2RlZA==",
                                 "ticket_sha256":"00".repeat(32),
                                 "revision":"2",
                                 "state":"revoked",
                             }})
                         } else {
-                            json!({"error":{"code":"SIGNER_UNAVAILABLE","message":"missing"}})
+                            json!({"error":{
+                                "code":"SIGNER_UNAVAILABLE",
+                                "reason":"SIGNER_UNAVAILABLE",
+                                "message":"missing",
+                                "retryable":false,
+                            }})
                         }
                     }
                     _ => unreachable!(),
                 };
-                let mut response = response;
-                response["v"] = json!(1);
-                response["id"] = json!("bee-cli");
-                writeln!(stream, "{response}").unwrap();
+                let envelope = if let Some(error) = response.get("error") {
+                    json!({"v": 1, "id": "bee-cli", "error": error})
+                } else {
+                    json!({"v": 1, "id": "bee-cli", "result": response["result"]})
+                };
+                common::control::write_response(&mut stream, method, &envelope).unwrap();
             }
         });
         let output = bee_command()
@@ -411,10 +391,7 @@ fn ticket_revoke_waits_for_committed_removal_before_flood() {
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         if commit {
             assert_eq!(value["governance"]["committed"], true);
-            assert_eq!(
-                value["ticket"]["state"],
-                if ticket_ok { "revoked" } else { "failed" }
-            );
+            assert_eq!(value["ticket"]["state"], if ticket_ok { "revoked" } else { "failed" });
         } else {
             assert_eq!(value["governance"]["state"], "not_confirmed");
             assert_eq!(value["ticket"]["state"], "not_attempted");
@@ -429,13 +406,14 @@ fn rpc(dir: &Path, args: &[&str], result: Value) -> (std::process::Output, Value
     let (sent, received) = mpsc::sync_channel(1);
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        BufReader::new(stream.try_clone().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let request = serde_json::from_str(&line).unwrap();
-        writeln!(stream, "{}", json!({"v":1,"id":"bee-cli","result":result})).unwrap();
-        sent.send(request).unwrap();
+        let request = common::control::read_request(&mut stream).unwrap();
+        common::control::write_response(
+            &mut stream,
+            &request.method,
+            &json!({"v":1,"id":"bee-cli","result":result}),
+        )
+        .unwrap();
+        sent.send(common::control::request_value(&request)).unwrap();
     });
     let output = bee_command()
         .args(["admin", "--json", "--socket"])

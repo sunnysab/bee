@@ -20,25 +20,18 @@ impl Audit<'_> {
         cursor: Option<&str>,
         limit: Option<u8>,
     ) -> Result<Page<AuditRecord, AuditWindow>, ClientError> {
-        let mut params = json!({});
-        if let Some(seq) = after_seq {
-            params["after_seq"] = json!(seq.to_string());
-        }
-        if let Some(limit) = limit {
-            params["limit"] = json!(limit);
-        }
-        if let Some(cursor) = cursor {
-            params["cursor"] = json!(cursor);
-        }
-        self.client.call_as(Method::AuditList, params)
+        let params = p::AuditListRequest {
+            after_seq,
+            cursor: cursor.map(str::to_owned),
+            limit: limit.map(u32::from),
+        };
+        let outcome = self.client.exchange_typed(Operation::AuditList(params), None)?;
+        decode_page!(outcome, AuditList, required)
     }
 
-    pub fn list(
-        &self,
-        after_seq: Option<u64>,
-    ) -> Result<Listing<AuditRecord, AuditWindow>, ClientError> {
-        let base = after_seq.map_or_else(|| json!({}), |seq| json!({"after_seq": seq.to_string()}));
-        self.client
-            .paged_typed(Method::AuditList, base, AUDIT_WINDOW_LIMIT)
+    pub fn list(&self, after_seq: Option<u64>) -> Result<Listing<AuditRecord, AuditWindow>, ClientError> {
+        self.client.collect_typed(AUDIT_WINDOW_LIMIT, |cursor| {
+            self.page(after_seq, cursor, Some(PAGE_LIMIT as u8))
+        })
     }
 }

@@ -1,0 +1,20 @@
+[package]
+name = "bee-control-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bee 本地控制协议的 Protobuf 消息、有界帧、严格解码与认证输入"
+repository.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+prost = "=0.13.5"
+prost-types = "=0.13.5"
+sha2.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+prost = "=0.13.5"
+prost-build = "=0.13.5"
+prost-types = "=0.13.5"

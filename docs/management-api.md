@@ -1,6 +1,6 @@
 # 本地管理 API
 
-版本 1 为 Linux Unix socket 上的逐行 JSON RPC。成员配置见[成员本地控制](member-daemon.md#控制权限与结果)。此页只描述下列本机方法；不提供远程管理、多个配置公钥、强同 UID 隔离、事件历史重放或 Guest 私钥导出。
+本地控制协议为版本 2：Linux Unix socket 与 Windows 命名管道上使用有界长度帧承载 Protobuf RPC（不使用 gRPC）。成员配置见[成员本地控制](member-daemon.md#控制权限与结果)。此页描述各方法的逻辑参数与结果；传输与消息定义见 `crates/bee-control-protocol`，不提供远程管理、多个配置公钥、强同 UID 隔离、事件历史重放或 Guest 私钥导出。
 
 Linux 和 Windows 上，`member status`、`member show`、`member stats`、`member bench`、`member stop` 和在线管理命令可以用 `--socket PATH` 直接连接，也可以用 `--instance NAME` 选择已启用的实例。两个选项互斥。使用管理身份时，注册实例必须配置 `admin_socket`。显式指定路径会跳过注册表。Windows 的 `member connectivity` 尚不提供。
 
@@ -22,23 +22,23 @@ member_socket = "/run/bee/office/member.sock"
 
 ## 连接与消息
 
-- `member.sock`（实例路径 `/run/bee/<实例名>/member.sock`）在打包服务中为 `bee:bee`、权限 `0666`，父目录为 `0755`；任意本机用户可连接。版本化 API 支持 `node.status`、`connectivity.status`、无作者参数的 `management.head`、`management.op_status`、`members.get`、`acl.evaluate` 六项读取。非服务 UID 通过成员 socket 只允许这些公开读取以及本地 `local.status`、`local.statistics`；`local.stop` 等其他本地控制仍只允许服务 UID（`bee`）或 root。
-- `admin.sock`（由成员配置指定，权限 `0666`）可由任意本机用户连接，不比较调用者 UID，且需证明持有 `admin_public_key` 对应私钥。服务端发送一行 `{"v":1,"network":"…","nonce":"…"}`；网络标识为 6 字节，CSPRNG nonce 为 32 字节，均以小写十六进制表示。客户端用 Ed25519 签名 `"bee-admin-request-v1\0" || network[6] || nonce[32] || SHA-256(request_bytes)[32]`，摘要不含末尾换行。发送 64 字节签名的十六进制、ASCII 空格、原始 JSON 请求、一字节 LF。请求原文不能含 CR/LF。私钥不通过 socket。每项权限从当前治理状态重新检查；配置公钥签名不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
-- 请求如 `{"v":1,"id":"check-1","method":"node.status","params":{}}`；需要幂等的请求另加 `idempotency_key`。`id` 为 1–128 UTF-8 字节，`method` 最多 64 字节；拒绝未知信封字段、重复键和不符合方法结构的参数。成功 `{"v":1,"id":"check-1","result":…}`；失败用 `error:{code,reason,message,retryable,details?}`，超长 ID 的错误回帧使用 `null`。`code` 是稳定的失败类别，`reason` 是具体业务原因或短码，`message` 是固定的人类可读补充说明；`retryable` 表示此次请求能否按原参数重试，`WAIT_TIMEOUT` 的 `details` 是当前操作状态，无法获取时为 `null`。客户端优先按 `reason` 匹配恢复提示，再按 `code` 分类。
-- 普通连接一请求一响应，最多八个连接，普通期限 5 秒。输入 ≤64 KiB、输出 ≤256 KiB，不交付截断的 JSON。定长标识符用小写十六进制，秒与较大的序号按字段用规范十进制字符串（无前导零，零写 `"0"`）。
+- `member.sock`（实例路径 `/run/bee/<实例名>/member.sock`）在打包服务中为 `bee:bee`、权限 `0666`，父目录为 `0755`；任意本机用户可连接。版本 2 API 支持 `node.status`、`connectivity.status`、无作者参数的 `management.head`、`management.op_status`、`members.get`、`acl.evaluate` 六项公开读取。非服务 UID 通过成员 socket 只允许这些公开读取以及本地 `local.status`、`local.statistics`；`local.stop` 等其他本地控制仍只允许服务 UID（`bee`）或 root。
+- `admin.sock`（由成员配置指定，权限 `0666`）可由任意本机用户连接，不比较调用者 UID，且需证明持有 `admin_public_key` 对应私钥。服务端先发送挑战帧（`Challenge`：6 字节网络标识和 32 字节 CSPRNG nonce，正文上限 128 字节）。客户端核对网络并用 Ed25519 签名 `"bee-admin-request-v2\0" || network[6] || nonce[32] || SHA-256(raw Request bytes)[32]`，再发送 `signature[64] || raw Request bytes` 的签名请求帧。服务端只验证收到的原始字节，验证通过后解码同一段字节，再检查当前治理权限；私钥不通过 socket，配置公钥签名不替代治理能力。使用管理 CLI 时 `--admin-key FILE` 选本地签名文件，`--socket PATH` 可覆盖默认地址。
+- 线上的 `Request` / `Response` 是 `crates/bee-control-protocol/proto/bee/control/` 中按业务域定义的 Protobuf 消息；本页的 JSON 是方法参数和结果的逻辑表示，也是 CLI `--json` 的输出格式。Apiary 桌面控制 IPC 使用 Protobuf 二进制消息。请求 ID 为 1–128 UTF-8 字节，幂等键为 16–128 可打印 ASCII 字节；需要幂等的请求使用 `idempotency_key`。方法由 `Request.operation` 唯一分支标识，响应成功分支必须与方法和请求 ID 一致。解码在业务执行前拒绝未知字段、重复单值、冲突 `oneof`、错误线类型、非法长度、截断和超限输入。失败体保留 `code`、`reason`、`message`、`retryable` 和可选已知 `details`；超长响应替换为同 ID 的 `RESOURCE_EXHAUSTED` 错误，不截断消息。`code` 是稳定失败类别，`reason` 是具体业务原因或短码，`message` 是固定的人类可读补充说明，`retryable` 表示此次请求能否按原参数重试；`WAIT_TIMEOUT` 的 `details` 是当前操作状态，无法获取时为 `null`。客户端优先按 `reason` 匹配恢复提示，再按 `code` 分类。
+- 每帧为 `length:u32_be || version:u8(=2) || kind:u8 || payload`；`length` 包含版本与种类，不含四字节长度自身。种类区分挑战、普通请求、签名请求、响应和事件；普通请求正文上限 64 KiB，响应与单个事件上限 256 KiB，签名请求上限为请求加 64 字节。种类或版本不匹配、长度不足、截断或超限时停止处理且不回显输入。普通连接一请求一响应，最多八个连接，普通期限 5 秒，`management.wait_commit` 期限 35 秒；订阅连接独立配额并最多保留 60 秒。定长标识符在 Protobuf 中为固定长度 `bytes`，JSON 边界用小写十六进制（少数既有数组字段保持数字数组）；秒与较大的序号按字段用规范十进制字符串（无前导零，零写 `"0"`）。
 - 本页列出的 `bee admin` 命令可用 `--help` 查看完整参数，查询默认向 stdout 写入文本，脚本读取结构化结果时请显式指定 `--json`。退出码 `0` 表示结果已交付，`2` 为参数错误，`3` 为服务端明确拒绝，`4` 为结果未知或写结果无法交付，`5` 表示已输出结果但缺少票据、rejoin 请求或完整的终态 bench 测量。其他本机错误为 `1`。
 
 ## Rust 客户端
 
-`bee` 库的 `Client` 是同步管理客户端：`Client::new(socket)` 连接成员或管理 socket，`Client::with_admin(key_file)` 加载管理认证身份。节点状态、成员、治理、ACL、IPAM、服务、Guest、Exposure、Proxy、可观测性、测速和配置重载均通过强类型子接口访问；错误响应解析为 `ClientError::Rejected { code, reason, message }`，恢复逻辑应优先按 `reason` 判断，再按 `code` 分类。分页查询对同一治理视图合并记录，视图变化或游标过期返回 `ClientError::ViewChanged`；写入结果无法确认时返回 `ClientError::WriteUnknown` 或带 `UncertainOperation` 的错误，应保留原幂等键和参数并用 `client.requests().get(method, key, &params)` 查询，不能直接重放。
+`bee` 库的 `Client` 是同步管理客户端：`Client::new(socket)` 连接成员或管理 socket，`Client::with_admin(key_file)` 加载管理认证身份，`Client::with_network(network)` 要求管理挑战网络与预期一致。节点状态、成员、治理、ACL、IPAM、服务、Guest、Exposure、Proxy、可观测性、测速和配置重载均通过强类型子接口访问；传输层只处理连接、期限与 v2 帧，协议层解码并核对响应 ID 和方法分支。错误响应解析为 `ClientError::Rejected { code, reason, message, details }`，恢复逻辑应优先按 `reason` 判断，再按 `code` 分类。分页查询对同一治理视图合并记录，视图变化或游标过期返回 `ClientError::ViewChanged`；写入结果无法确认时返回 `ClientError::WriteUnknown` 或带 `UncertainOperation` 的错误，应保留原幂等键和参数并用 `client.requests().get(original, key)` 查询，不能直接重放。
 
-`Client::call`（只读）和 `Client::write`（写入，自动生成或保留幂等键）是明确的低层逃生接口：参数和 `result` 为线上 JSON `Value`，不校验业务字段，只用于尚未提供类型化封装的方法或精确协议测试；普通业务不要绕过类型化子接口。`requests().get*` 也必须保留原请求的完整 JSON 参数对象以执行幂等比对，因此该查询继续接受 `Value`。配置补丁使用类型化的 `ConfigPatch`，与 `config.get`、`config.validate`、`config.reload` 的返回记录共用同一组模型。
+直接调用协议时，`Client::exchange_typed(operation, key)` 从 `Operation` 分支确定方法并返回对应的 `Outcome`。`requests().get(original, key)` 接收原写操作 `bee_control_protocol::proto::request::Operation` 和幂等键，返回 `proto::RequestResult`。`requests.get` 的 Protobuf 请求通过 `original` 分支指定原方法及其参数，客户端与节点须同步更新。配置补丁使用类型化的 `ConfigPatch`，与 `config.get`、`config.validate`、`config.reload` 的返回记录共用同一组模型。
 
-成员本地控制通过 `client.local_control()` 提供 `status`、`statistics`、`stop`、`bench_start` 与 `bench_status` 类型化方法；`bee tools control` 保留为发送版本化 JSON 信封的原始调试入口。
+成员本地控制通过 `client.local_control()` 提供 `status`、`statistics`、`stop`、`bench_start` 与 `bench_status` 类型化方法；`bee tools control` 保留为接收 JSON 信封、转换为 v2 请求并把响应还原为 JSON 的调试入口。直接连接 socket 的工具必须使用 v2 二进制帧与 `bee-control-protocol` 定义，不能发送逐行 JSON。
 
 ## 方法与作用域
 
-记号 `page` 表示可选参数 `{cursor?,limit?}`，默认 50，范围 1–100；返回 `{items,next_cursor,view}`。每页重新授权，游标绑定网络、主体、方法、查询与视图（部分查询也绑定条目或窗口）。最多在同一进程内有效 60 秒；遇 `CURSOR_EXPIRED` 应重新查询，不拼接不同视图。全网列表不按资源授权逐行过滤。以下权限未注明资源时均为全网权限。
+记号 `page` 表示可选参数 `{cursor?,limit?}`，默认 50，范围 1–100；返回 `{items,next_cursor,view}`。每页重新授权，游标绑定网络、主体、方法、查询与视图（部分查询也绑定条目或窗口）。最多在同一进程内有效 60 秒；遇 `CURSOR_EXPIRED` 应重新查询，不拼接不同视图。分页按实际 Protobuf 编码长度计费（包含重复字段标签与长度、游标和视图），保留 224 KiB 条目预算，并在返回前按最长请求 ID 复核完整响应不超过 256 KiB；单项超限返回 `RESOURCE_EXHAUSTED`，不返回无法前进的空页。全网列表不按资源授权逐行过滤。以下权限未注明资源时均为全网权限。
 
 | 方法 | 参数 | 使用 admin socket 所需权限及结果 |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ member_socket = "/run/bee/office/member.sock"
 
 ### 按目标查询跨网映射
 
-在 Linux 成员的控制套接字上发送下面的请求。可选参数 `peering_target` 只接受 IPv4 或 IPv6 地址字符串。查询使用本机当前路由表，不向目标发包。
+通过类型化客户端或 `bee tools control` 发送下面的逻辑请求；入口会将其转换为 v2 Protobuf 请求。可选参数 `peering_target` 只接受 IPv4 或 IPv6 地址字符串。查询使用本机当前路由表，不向目标发包。
 
 ```json
 {"v":1,"id":"route","method":"node.status","params":{"peering_target":"10.42.0.8"}}
@@ -387,7 +387,7 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 
 ## 幂等写入与审计
 
-每个写操作供调用方生成 16–128 个可打印 ASCII 字符作为 key。同网络、主体和方法的同 key 相同参数只回读已确认结果，不再执行；参数差异返回 `IDEMPOTENCY_CONFLICT`。受保护的 `state_dir/management-requests/records.json` 先同步 intent，再执行，已知 outcome 同步后回执。断开不取消已受理操作；重启不会重放未终结 intent，返回 `RESULT_UNKNOWN`。回读重新认证授权。日志最多 4096 项、10 MiB，终态保留 24 小时，未终结不逐出；同时间只处理一项带 key 的写。容量、暂态与可否复用 key 按 `retryable` 和可观察结果判定。结果未知时先核实资源、声明或监听，不能换 key 盲重试。
+每个写操作供调用方生成 16–128 个可打印 ASCII 字符作为 key。同网络、主体和方法的同 key 相同参数只回读已确认结果，不再执行；参数差异返回 `IDEMPOTENCY_CONFLICT`。受保护的 `state_dir/management-requests/records.json` 先同步 intent，再执行，已知 outcome 同步后回执。节点能读取旧版记录；新记录使用规范化的 Protobuf 操作摘要和移除敏感字段的 Protobuf 回执，旧版节点不能读取新记录。断开不取消已受理操作；重启不会重放未终结 intent，返回 `RESULT_UNKNOWN`。回读重新认证授权。日志最多 4096 项、10 MiB，终态保留 24 小时，未终结不逐出；同时间只处理一项带 key 的写。容量、暂态与可否复用 key 按 `retryable` 和可观察结果判定。结果未知时先核实资源、声明或监听，不能换 key 盲重试。
 
 重新入网时，若身份文件已发布但目录同步未确认，服务返回 `REJOIN_PUBLISH_UNCERTAIN`。CLI 以退出码 `4` 结束。请按[重新入网说明](member-rejoin.md)在原绝对路径核对现有状态，不要重新初始化。
 

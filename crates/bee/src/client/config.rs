@@ -15,17 +15,24 @@ pub struct Config<'a> {
 
 impl Config<'_> {
     pub fn get(&self) -> Result<ConfigSnapshot, ClientError> {
-        self.client.call_as(Method::ConfigGet, json!({}))
+        self.client
+            .typed_call(Operation::ConfigGet(p::ConfigGetRequest {}), |outcome| match outcome {
+                Outcome::ConfigGet(value) => Some(value),
+                _ => None,
+            })
     }
 
-    pub fn validate(
-        &self,
-        base_generation: u64,
-        patch: ConfigPatch,
-    ) -> Result<ConfigValidation, ClientError> {
-        self.client.call_as(
-            Method::ConfigValidate,
-            json!({"base_generation": base_generation.to_string(), "patch": patch}),
+    pub fn validate(&self, base_generation: u64, patch: ConfigPatch) -> Result<ConfigValidation, ClientError> {
+        let patch = wire(patch).map_err(ClientError::Transport)?;
+        self.client.typed_call(
+            Operation::ConfigValidate(p::ConfigValidateRequest {
+                base_generation: Some(base_generation),
+                patch: Some(patch),
+            }),
+            |outcome| match outcome {
+                Outcome::ConfigValidate(value) => Some(value),
+                _ => None,
+            },
         )
     }
 
@@ -35,19 +42,30 @@ impl Config<'_> {
         patch: ConfigPatch,
         durable: bool,
     ) -> Result<ConfigReloadStatus, ClientError> {
-        self.client.write_as(
-            Method::ConfigReload,
-            json!({
-                "base_generation": base_generation.to_string(),
-                "patch": patch,
-                "durable": durable,
+        let patch = wire(patch).map_err(ClientError::Transport)?;
+        self.client.typed_write(
+            Operation::ConfigReload(p::ConfigReloadRequest {
+                base_generation: Some(base_generation),
+                patch: Some(patch),
+                durable: Some(durable),
             }),
             None,
+            |outcome| match outcome {
+                Outcome::ConfigReload(value) => Some(value),
+                _ => None,
+            },
         )
     }
 
     pub fn reload_status(&self, reload_id: &str) -> Result<ConfigReloadStatus, ClientError> {
-        self.client
-            .call_as(Method::ConfigReloadStatus, json!({"reload_id": reload_id}))
+        self.client.typed_call(
+            Operation::ConfigReloadStatus(p::ConfigReloadStatusRequest {
+                reload_id: Some(reload_id.to_owned()),
+            }),
+            |outcome| match outcome {
+                Outcome::ConfigReloadStatus(value) => Some(value),
+                _ => None,
+            },
+        )
     }
 }

@@ -27,7 +27,7 @@
 //! - `events.subscribe`（`network(DELEGATE_ADMIN)` 的流式方法）不在任何名单里。
 //!
 //! 名称一致之外还有一处行为差异：成员 socket 会拒绝 `management.head` 的两个参数，
-//! 见 [`MEMBER_FORBIDDEN_PARAMS`]。
+//! 见 [`member_param_error`]。
 
 /// 一个客户端方法在 Apiary 里的处置方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,21 +145,21 @@ const ADMIN_WRITES: &[&str] = &[
 /// `management.head` 的 `author_public`/`capability_proof` 只能用 admin 签名读取：
 /// 见 `crates/bee-node/src/service/mgmt_api.rs` 的匿名 `authorize()` 分支，它对这两个参数直接
 /// 返回 `BAD`。
-const MEMBER_FORBIDDEN_PARAMS: &[(&str, &[&str])] =
-    &[("management.head", &["author_public", "capability_proof"])];
-
-/// 检查成员 socket 是否接受该请求的参数。
-///
-/// 命中时返回面向人的说明；Apiary 据此本地回 `INVALID_ARGUMENT`，不产生任何转发。
-pub fn member_param_error(method: &str, params: &serde_json::Value) -> Option<String> {
-    let (_, forbidden) = MEMBER_FORBIDDEN_PARAMS
-        .iter()
-        .find(|(name, _)| *name == method)?;
-    let offending = forbidden
-        .iter()
-        .find(|param| params.get(**param).is_some())?;
+pub fn member_param_error(
+    operation: &bee_control_protocol::proto::request::Operation,
+) -> Option<String> {
+    let bee_control_protocol::proto::request::Operation::ManagementHead(params) = operation else {
+        return None;
+    };
+    let offending = if params.author_public.is_some() {
+        "author_public"
+    } else if params.capability_proof.is_some() {
+        "capability_proof"
+    } else {
+        return None;
+    };
     Some(format!(
-        "成员 socket 不接受 `{method}` 的 `{offending}` 参数，请改用需要签名的读取"
+        "成员 socket 不接受 `management.head` 的 `{offending}` 参数，请改用需要签名的读取"
     ))
 }
 
@@ -211,10 +211,23 @@ mod tests {
 
     #[test]
     fn member_socket_forbidden_params_are_rejected_locally() {
-        let params = serde_json::json!({"author_public": "ab", "capability_proof": null});
-        let error = member_param_error("management.head", &params).expect("forbidden parameter");
+        use bee_control_protocol::proto::{self, request::Operation};
+        let params = proto::ManagementHeadRequest {
+            author_public: Some(vec![0; 32]),
+            capability_proof: None,
+        };
+        let error =
+            member_param_error(&Operation::ManagementHead(params)).expect("forbidden parameter");
         assert!(error.contains("author_public"));
-        assert!(member_param_error("management.head", &serde_json::json!({})).is_none());
-        assert!(member_param_error("node.status", &params).is_none());
+        assert!(
+            member_param_error(&Operation::ManagementHead(
+                proto::ManagementHeadRequest::default()
+            ))
+            .is_none()
+        );
+        assert!(
+            member_param_error(&Operation::NodeStatus(proto::NodeStatusRequest::default()))
+                .is_none()
+        );
     }
 }

@@ -27,17 +27,18 @@ impl Peering<'_> {
         request: &TransitIssueRequest,
         key: Option<&str>,
     ) -> Result<TransitGrantIssued, ClientError> {
-        self.client.write_as(
-            Method::PeeringTransitIssue,
-            json!({
-                "holder": hex(&request.holder),
-                "audience": hex(&request.audience),
-                "declaration": hex(&request.declaration),
-                "source": request.source.to_string(),
-                "destination": request.destination.to_string(),
-                "revision": request.revision.to_string(),
-            }),
-            key,
-        )
+        let params = p::PeeringTransitIssueRequest {
+            holder: Some(request.holder.to_vec()),
+            audience: Some(request.audience.to_vec()),
+            declaration: Some(request.declaration.to_vec()),
+            source: Some(request.source.to_string()),
+            destination: Some(request.destination.to_string()),
+            revision: Some(request.revision),
+        };
+        self.client
+            .typed_write(Operation::PeeringTransitIssue(params), key, |outcome| match outcome {
+                Outcome::PeeringTransitIssue(value) => Some(value),
+                _ => None,
+            })
     }
 }

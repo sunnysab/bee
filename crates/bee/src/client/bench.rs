@@ -34,15 +34,26 @@ impl Bench<'_> {
         channel: Option<TransportKind>,
         key: Option<&str>,
     ) -> Result<BenchStarted, ClientError> {
-        let mut params = json!({"target": target.text()});
-        if let Some(channel) = channel {
-            params["channel"] = json!(channel.name());
-        }
-        self.client.write_as(Method::NodeBenchStart, params, key)
+        let params = p::NodeBenchStartRequest {
+            target: Some(target.text()),
+            channel: channel.map(|value| value.name().to_owned()),
+        };
+        self.client
+            .typed_write(Operation::NodeBenchStart(params), key, |outcome| match outcome {
+                Outcome::NodeBenchStart(value) => Some(value),
+                _ => None,
+            })
     }
 
     pub fn status(&self, run_id: [u8; 4]) -> Result<BenchStatus, ClientError> {
-        self.client
-            .call_as(Method::NodeBenchStatus, json!({"run_id": hex(&run_id)}))
+        self.client.typed_call(
+            Operation::NodeBenchStatus(p::NodeBenchStatusRequest {
+                run_id: Some(run_id.to_vec()),
+            }),
+            |outcome| match outcome {
+                Outcome::NodeBenchStatus(value) => Some(value),
+                _ => None,
+            },
+        )
     }
 }

@@ -1,6 +1,6 @@
 //! 将领域错误转换为稳定的管理 RPC 响应。
+use bee_control_protocol::proto::Response;
 use bee_core::{Error, RpcFailure, management::GovernanceError};
-use serde_json::Value;
 
 use super::error_with_reason;
 
@@ -9,9 +9,7 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
     match reason {
         NotEnabled | Unavailable | ViewUnavailable => RpcFailure::ManagementUnavailable,
         MissingDependency => RpcFailure::MissingDependency,
-        DnsInvalidDomain | DnsInvalidName | DnsNameReserved | DnsInvalidService => {
-            RpcFailure::InvalidArgument
-        }
+        DnsInvalidDomain | DnsInvalidName | DnsNameReserved | DnsInvalidService => RpcFailure::InvalidArgument,
         DnsServiceLimit | DnsAliasLimit => RpcFailure::ResourceExhausted,
         DnsRootRequired => RpcFailure::PermissionDenied,
         DnsNameConflict | DnsAliasCycle => RpcFailure::Conflict,
@@ -36,10 +34,9 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
         | PathVersionConflict
         | FirewallVersionConflict
         | PeeringVersionConflict => RpcFailure::Conflict,
-        InvalidProof | MemberDataDenied | AclDenied | ProofRequired | ProofSubjectMismatch
-        | ProofDepthExceeded | ExpiredCapability | RevokedCapability | ScopeForbidden
-        | ScopeEscalation | MaskEscalation | TermEscalation | Denied | AuthorIsolated
-        | MissingPermission => RpcFailure::PermissionDenied,
+        InvalidProof | MemberDataDenied | AclDenied | ProofRequired | ProofSubjectMismatch | ProofDepthExceeded
+        | ExpiredCapability | RevokedCapability | ScopeForbidden | ScopeEscalation | MaskEscalation
+        | TermEscalation | Denied | AuthorIsolated | MissingPermission => RpcFailure::PermissionDenied,
     }
 }
 
@@ -138,9 +135,7 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::MembershipError::DuplicateFloor => RpcFailure::Conflict,
         },
         Error::ManagementState(reason) => match reason {
-            bee_core::ManagementStateError::AuthorSequenceExhausted => {
-                RpcFailure::ResourceExhausted
-            }
+            bee_core::ManagementStateError::AuthorSequenceExhausted => RpcFailure::ResourceExhausted,
             bee_core::ManagementStateError::HistoryOrder => RpcFailure::Conflict,
             bee_core::ManagementStateError::NotRootWriter => RpcFailure::PermissionDenied,
             bee_core::ManagementStateError::UnknownCapability => RpcFailure::NotFound,
@@ -303,9 +298,7 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::StoreError::ServiceStateFactDropped => RpcFailure::Conflict,
             bee_core::StoreError::ServiceStateExpiredCleared => RpcFailure::Conflict,
             bee_core::StoreError::ServiceStateHistoricalCleared => RpcFailure::Conflict,
-            bee_core::StoreError::ServiceStateUnavailableSticky => {
-                RpcFailure::ManagementUnavailable
-            }
+            bee_core::StoreError::ServiceStateUnavailableSticky => RpcFailure::ManagementUnavailable,
             bee_core::StoreError::ServiceStateGenerationExhausted => RpcFailure::ResourceExhausted,
             bee_core::StoreError::SequenceJournalCorrupt => RpcFailure::ManagementUnavailable,
             bee_core::StoreError::SequenceJournalRequired => RpcFailure::MissingDependency,
@@ -598,9 +591,7 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::ServiceError::RegistryRestoreCapacity => RpcFailure::ResourceExhausted,
             bee_core::ServiceError::Revoked => RpcFailure::PermissionDenied,
             bee_core::ServiceError::ServiceCommandNotAllowed => RpcFailure::Conflict,
-            bee_core::ServiceError::ServiceExposureRealNetworkPermitRequired => {
-                RpcFailure::Conflict
-            }
+            bee_core::ServiceError::ServiceExposureRealNetworkPermitRequired => RpcFailure::Conflict,
             bee_core::ServiceError::ServiceGuestRealNetworkPermitRequired => RpcFailure::Conflict,
             bee_core::ServiceError::ServiceMemberProofRequired => RpcFailure::Conflict,
             // 服务对象的结构校验：请求体本身不合法。
@@ -676,9 +667,7 @@ fn domain_category(failure: &Error) -> RpcFailure {
             | bee_core::MulticastError::Unauthorized
             | bee_core::MulticastError::Revoked => RpcFailure::PermissionDenied,
             bee_core::MulticastError::Decode(_) => RpcFailure::InvalidArgument,
-            bee_core::MulticastError::Lease(_) | bee_core::MulticastError::Membership(_) => {
-                RpcFailure::Conflict
-            }
+            bee_core::MulticastError::Lease(_) | bee_core::MulticastError::Membership(_) => RpcFailure::Conflict,
             bee_core::MulticastError::Reservation(
                 bee_core::ReservationFailure::Stale | bee_core::ReservationFailure::UnknownPlan,
             )
@@ -692,8 +681,9 @@ fn domain_category(failure: &Error) -> RpcFailure {
             )
             | bee_core::MulticastError::Capacity
             | bee_core::MulticastError::Exhausted => RpcFailure::ResourceExhausted,
-            bee_core::MulticastError::UnsupportedBackend
-            | bee_core::MulticastError::UdpRequired => RpcFailure::Unsupported,
+            bee_core::MulticastError::UnsupportedBackend | bee_core::MulticastError::UdpRequired => {
+                RpcFailure::Unsupported
+            }
             bee_core::MulticastError::ProtectionContext
             | bee_core::MulticastError::KeyContext
             | bee_core::MulticastError::PublisherMismatch
@@ -714,7 +704,7 @@ fn domain_category(failure: &Error) -> RpcFailure {
     }
 }
 
-pub(super) fn failure(id: Value, failure: Error) -> Value {
+pub(super) fn failure(id: String, failure: Error) -> Response {
     let category = match &failure {
         Error::Rpc(failure) => {
             let message = failure.to_string();
@@ -725,11 +715,8 @@ pub(super) fn failure(id: Value, failure: Error) -> Value {
         Error::Identifier(_) | Error::Invalid(_) | Error::Decode(_) => RpcFailure::InvalidArgument,
         Error::Fragment(reason) => match reason {
             bee_core::FragmentError::Decode(_) => RpcFailure::InvalidArgument,
-            bee_core::FragmentError::Overlap | bee_core::FragmentError::Conflict => {
-                RpcFailure::Conflict
-            }
-            bee_core::FragmentError::TooManyFragments
-            | bee_core::FragmentError::ReassemblyLimitExceeded { .. } => {
+            bee_core::FragmentError::Overlap | bee_core::FragmentError::Conflict => RpcFailure::Conflict,
+            bee_core::FragmentError::TooManyFragments | bee_core::FragmentError::ReassemblyLimitExceeded { .. } => {
                 RpcFailure::ResourceExhausted
             }
         },

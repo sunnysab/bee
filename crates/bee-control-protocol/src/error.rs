@@ -1,22 +1,12 @@
-//! 管理 API 的线上错误码、`retryable` 判定与统一的错误类型。
+//! 控制协议的错误码、可重试判定与统一错误体。
 //!
-//! 调用方按 `code` 而不是消息文本判断结果；消息只供人读。未识别的码不猜测语义，
-//! 归为 [`ErrorCode::Unknown`] 并保留服务端原文，便于诊断与向前兼容。
+//! 调用方按 `code` 而不是消息文本判断结果；未知码保留原文，便于诊断与向前兼容。
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 macro_rules! codes {
     ($($variant:ident = $wire:literal, $retryable:literal;)+) => {
         /// 线上错误码。
-        ///
-        /// 覆盖 `crates/bee-node/src/service/mgmt_api.rs` 的 `failure` 归一化表
-        /// （194–322 行）产出的 19 个值，加上 `control.rs:510` 在 admin 挑战失败时
-        /// 直接发出的 `UNAUTHENTICATED`；`runtime.rs` 只复用 `RESULT_UNKNOWN`。
-        ///
-        /// `UPSTREAM_PROTOCOL_MISMATCH` 不来自 bee：它是桥自己的判定，表示上游应答帧
-        /// 不是本版本的 JSON-RPC v1 管理协议（例如上游是只认 `{"op":...}` 的旧构建）。
-        /// 客户端从 [`ErrorCode::KNOWN`] 取完整表，不要复制字符串字面量。
         #[derive(Debug, Clone, PartialEq, Eq, Hash)]
         pub enum ErrorCode {
             $($variant,)+
@@ -96,22 +86,7 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-impl Serialize for ErrorCode {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for ErrorCode {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Ok(Self::from_wire(&text))
-    }
-}
-
-/// 编解码错误。
-///
-/// 拒绝类错误携带线上错误码，可以直接变成错误回帧；序列化失败只可能是本进程的 bug。
+/// 协议编解码或拒绝错误。
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// 请求或帧被拒绝：按 `code` 回帧，消息只供人读。
@@ -122,9 +97,9 @@ pub enum Error {
         /// 面向人的说明，不含参数与凭证。
         message: String,
     },
-    /// JSON 编解码失败。
-    #[error("JSON: {0}")]
-    Json(#[from] serde_json::Error),
+    /// 内部编解码失败。
+    #[error("codec: {0}")]
+    Codec(String),
 }
 
 impl Error {
@@ -145,15 +120,75 @@ impl Error {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::Rejected { code, .. } => code.clone(),
-            Self::Json(_) => ErrorCode::Internal,
+            Self::Codec(_) => ErrorCode::Internal,
         }
     }
 
-    /// 面向人的消息。序列化失败不含调用方可读的细节，统一给固定说明。
+    /// 面向人的消息。
     pub fn message(&self) -> &str {
         match self {
             Self::Rejected { message, .. } => message,
-            Self::Json(_) => "Request could not be encoded",
+            Self::Codec(message) => message,
         }
+    }
+}
+
+/// 协议错误体：`code`、`reason`、`message`、`retryable` 与可选的结构化详情。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ErrorBody {
+    /// 线上错误码。
+    pub code: ErrorCode,
+    /// 具体业务原因或短码。
+    pub reason: String,
+    /// 面向人的说明。
+    pub message: String,
+    retryable: bool,
+    /// 具体错误附带的结构化信息，例如 `WAIT_TIMEOUT` 的操作状态或显式 `null`。
+    pub details: Option<crate::proto::RpcErrorDetails>,
+}
+
+impl ErrorBody {
+    /// 用码表默认构造错误体。
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        let reason = code.as_str().to_owned();
+        Self::with_reason(code, reason, message)
+    }
+
+    /// 指定 reason 构造错误体。
+    pub fn with_reason(code: ErrorCode, reason: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            retryable: code.is_retryable(),
+            reason: reason.into(),
+            code,
+            message: message.into(),
+            details: None,
+        }
+    }
+
+    /// 从线上字段构造，保留服务端给出的 `retryable`。
+    pub fn from_fields(
+        code: ErrorCode,
+        reason: String,
+        message: String,
+        retryable: bool,
+        details: Option<crate::proto::RpcErrorDetails>,
+    ) -> Self {
+        Self {
+            code,
+            reason,
+            message,
+            retryable,
+            details,
+        }
+    }
+
+    /// 具体业务原因或短码。
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    /// 是否可按原参数重试。
+    pub fn is_retryable(&self) -> bool {
+        self.retryable
     }
 }

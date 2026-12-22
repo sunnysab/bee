@@ -1,5 +1,10 @@
 //! 本地控制协议的字节分帧。连接由各平台负责认证与建立。
+use bee_control_protocol::{
+    Error as ProtocolError, ErrorCode,
+    frame::{self, Frame, HEADER_LEN},
+};
 use std::{future::Future, io};
+use tokio::time::{Instant, timeout_at};
 
 pub(super) trait Stream: Sync {
     fn readable(&self) -> impl Future<Output = io::Result<()>> + Send;
@@ -49,36 +54,59 @@ stream!(tokio::net::windows::named_pipe::NamedPipeServer);
 #[cfg(windows)]
 stream!(tokio::net::windows::named_pipe::NamedPipeClient);
 
-pub(super) async fn read_line(stream: &impl Stream, limit: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; 4096];
-    loop {
+async fn read_exact(stream: &impl Stream, buffer: &mut [u8]) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < buffer.len() {
         stream.readable().await?;
-        match stream.try_read(&mut buffer) {
+        match stream.try_read(&mut buffer[offset..]) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "CONTROL_EOF")),
-            Ok(length) => {
-                if bytes.len().saturating_add(length) > limit {
-                    return Err(io::Error::new(
-                        io::ErrorKind::FileTooLarge,
-                        "CONTROL_TOO_LARGE",
-                    ));
-                }
-                if let Some(end) = buffer[..length].iter().position(|byte| *byte == b'\n') {
-                    if end + 1 != length {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "CONTROL_PIPELINE",
-                        ));
-                    }
-                    bytes.extend_from_slice(&buffer[..length]);
-                    return Ok(bytes);
-                }
-                bytes.extend_from_slice(&buffer[..length]);
-            }
+            Ok(length) => offset += length,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),
         }
     }
+    Ok(())
+}
+
+fn protocol_error(error: ProtocolError) -> io::Error {
+    let kind = match error.code() {
+        ErrorCode::RequestTooLarge | ErrorCode::ResourceExhausted => io::ErrorKind::FileTooLarge,
+        _ => io::ErrorKind::InvalidData,
+    };
+    io::Error::new(kind, error.message().to_owned())
+}
+
+/// 读取一整帧：先校验长度与种类上限，再按对应上限分配正文。
+pub(super) async fn read_frame(stream: &impl Stream, deadline: Instant) -> io::Result<Frame> {
+    timeout_at(deadline, async {
+        let mut header = [0u8; HEADER_LEN];
+        read_exact(stream, &mut header[..4]).await?;
+        let length = u32::from_be_bytes(header[..4].try_into().expect("four bytes"));
+        if !frame::valid_length_field(length) {
+            return Err(io::Error::new(
+                if length as usize > frame::MAX_LENGTH {
+                    io::ErrorKind::FileTooLarge
+                } else {
+                    io::ErrorKind::InvalidData
+                },
+                "CONTROL_BAD_FRAME",
+            ));
+        }
+        read_exact(stream, &mut header[4..]).await?;
+        let version = header[4];
+        let kind = header[5];
+        let payload_len = frame::validate_header(length, version, kind).map_err(protocol_error)?;
+        let mut payload = vec![0u8; payload_len];
+        read_exact(stream, &mut payload).await?;
+        Ok(Frame { kind, payload })
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "CONTROL_READ_TIMEOUT"))?
+}
+
+pub(super) async fn write_frame(stream: &impl Stream, kind: u8, payload: &[u8]) -> io::Result<()> {
+    let encoded = frame::encode(kind, payload).map_err(protocol_error)?;
+    write_all(stream, &encoded).await
 }
 
 pub(super) async fn write_all(stream: &impl Stream, bytes: &[u8]) -> io::Result<()> {
@@ -87,10 +115,7 @@ pub(super) async fn write_all(stream: &impl Stream, bytes: &[u8]) -> io::Result<
         stream.writable().await?;
         match stream.try_write(&bytes[written..]) {
             Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "CONTROL_WRITE_ZERO",
-                ));
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "CONTROL_WRITE_ZERO"));
             }
             Ok(length) => written += length,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}

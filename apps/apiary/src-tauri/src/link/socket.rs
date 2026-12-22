@@ -7,10 +7,14 @@
 //! 传输层抽成 [`Bee`] trait，测试用假实现代替真实 socket；[`SocketBee`] 是生产实现。
 
 use super::key::Signer;
-use bee_apiary_core::{
+use bee_control_client::{exchange_admin_stream, exchange_member_stream};
+#[cfg(test)]
+use bee_control_json::request_from_json;
+use bee_control_protocol::{
     Error, ErrorCode,
-    auth::Challenge,
-    rpc::{self, MAX_INPUT, MAX_OUTPUT, Response},
+    codec::{DecodedOutcome, decode_response, encode_request},
+    method_meta,
+    proto::{self, request::Operation, response::Outcome},
 };
 use std::{
     collections::HashMap,
@@ -20,8 +24,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
+    time::{Instant, timeout},
 };
 
 /// 健康探测连接单个 socket 的期限。
@@ -63,14 +67,19 @@ pub struct Reachability {
 
 /// 上游 bee 的传输抽象。
 pub trait Bee: Send + Sync {
-    /// 在成员 socket 上发一行请求，返回响应原文（不含 LF）。
-    fn member(&self, request: &[u8]) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
+    /// 在成员 socket 上发送一帧协议请求，返回响应正文。
+    fn member(
+        &self,
+        request: &[u8],
+        deadline: Instant,
+    ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
 
-    /// 在 admin socket 上完成挑战签名，返回响应原文（不含 LF）。
+    /// 在 admin socket 上完成挑战签名并返回响应正文。
     fn admin(
         &self,
         request: &[u8],
         signer: &dyn Signer,
+        deadline: Instant,
     ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
 
     /// 探测两个 socket 是否可达。
@@ -123,6 +132,10 @@ fn peer_pid(stream: &UnixStream) -> Result<i32, Error> {
         })
 }
 
+fn network_bytes(text: &str) -> Option<[u8; 6]> {
+    bee_core::encoding::decode::<6>(text)
+}
+
 /// 真实的 Unix socket 传输；成员请求先核对运行进程的网络身份。
 pub struct SocketBee<'a> {
     member: Option<&'a Path>,
@@ -147,9 +160,7 @@ impl<'a> SocketBee<'a> {
         }
     }
 
-    async fn checked_member(&self) -> Result<UnixStream, Error> {
-        const STATUS: &[u8] =
-            br#"{"v":1,"id":"apiary-network-check","method":"node.status","params":{}}"#;
+    async fn checked_member(&self, deadline: Instant) -> Result<UnixStream, Error> {
         let member = self.member.ok_or_else(|| {
             Error::rejected(
                 ErrorCode::ManagementUnavailable,
@@ -180,31 +191,41 @@ impl<'a> SocketBee<'a> {
                 "Member process changed during network verification",
             ));
         }
-        send_line(&mut probe, STATUS).await?;
-        let reply = response_line(&mut probe).await?;
-        let response = Response::decode(&reply).map_err(|_| {
+        let request = proto::Request {
+            id: "apiary-network-check".into(),
+            idempotency_key: None,
+            operation: Some(Operation::NodeStatus(proto::NodeStatusRequest::default())),
+        };
+        let payload = encode_request(&request)?;
+        let reply = exchange_member_stream(&mut probe, &payload, deadline).await?;
+        let meta = method_meta("node.status").expect("node.status metadata");
+        let response = decode_response(&reply, Some(meta)).map_err(|_| {
             Error::rejected(
                 ErrorCode::UpstreamProtocolMismatch,
                 "Member network status response is invalid",
             )
         })?;
-        if response.id().map(|id| id.as_str()) != Some("apiary-network-check") {
+        if response.id.as_deref() != Some("apiary-network-check") {
             return Err(Error::rejected(
                 ErrorCode::UpstreamProtocolMismatch,
                 "Member network status response has a different id",
             ));
         }
-        let actual = response
-            .result_value()
-            .and_then(|value| value.get("network_id"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                Error::rejected(
-                    ErrorCode::UpstreamProtocolMismatch,
-                    "Member network status is missing network_id",
-                )
-            })?;
-        if actual != self.network {
+        let actual = match &response.outcome {
+            DecodedOutcome::Result(Outcome::NodeStatus(status)) => status.network_id.as_deref(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            Error::rejected(
+                ErrorCode::UpstreamProtocolMismatch,
+                "Member network status is missing network_id",
+            )
+        })?;
+        if Some(actual)
+            != network_bytes(self.network)
+                .as_ref()
+                .map(|bytes| bytes.as_slice())
+        {
             return Err(Error::rejected(
                 ErrorCode::Unauthenticated,
                 "Member network identity does not match the registry",
@@ -231,13 +252,17 @@ impl<'a> SocketBee<'a> {
 }
 
 impl Bee for SocketBee<'_> {
-    async fn member(&self, request: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut stream = self.checked_member().await?;
-        send_line(&mut stream, request).await?;
-        response_line(&mut stream).await
+    async fn member(&self, request: &[u8], deadline: Instant) -> Result<Vec<u8>, Error> {
+        let mut stream = self.checked_member(deadline).await?;
+        exchange_member_stream(&mut stream, request, deadline).await
     }
 
-    async fn admin(&self, request: &[u8], signer: &dyn Signer) -> Result<Vec<u8>, Error> {
+    async fn admin(
+        &self,
+        request: &[u8],
+        signer: &dyn Signer,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, Error> {
         let admin = self.admin.ok_or_else(|| {
             Error::rejected(
                 ErrorCode::ManagementUnavailable,
@@ -245,18 +270,14 @@ impl Bee for SocketBee<'_> {
             )
         })?;
         let mut stream = connect(admin).await?;
-        let line = read_line(&mut stream, MAX_INPUT + 1).await?;
-        let challenge = Challenge::decode_line(&line)?;
-        let frame = signer.sign(&challenge, request)?;
-        stream.write_all(&frame).await.map_err(|error| {
-            unreadable(format!("bee admin socket write failed: {:?}", error.kind()))
-        })?;
-        response_line(&mut stream).await
+        let expected = network_bytes(self.network);
+        exchange_admin_stream(&mut stream, request, signer, expected, deadline, deadline).await
     }
 
     async fn reachable(&self) -> Reachability {
+        let deadline = Instant::now() + PROBE_TIMEOUT;
         let (member, member_error) =
-            match tokio::time::timeout(PROBE_TIMEOUT, self.checked_member()).await {
+            match timeout(PROBE_TIMEOUT, self.checked_member(deadline)).await {
                 Ok(Ok(_)) => (ProbeState::Reachable, None),
                 Ok(Err(error)) => (ProbeState::Unreachable, Some(error.message().to_owned())),
                 Err(_) => (
@@ -299,74 +320,20 @@ async fn connect(path: &Path) -> Result<UnixStream, Error> {
         })
 }
 
-/// 写入请求原文与换行。
-async fn send_line(stream: &mut UnixStream, request: &[u8]) -> Result<(), Error> {
-    stream.write_all(request).await.map_err(|error| {
-        Error::rejected(
-            ErrorCode::ManagementUnavailable,
-            format!("bee socket write failed: {:?}", error.kind()),
-        )
-    })?;
-    stream.write_all(b"\n").await.map_err(|error| {
-        Error::rejected(
-            ErrorCode::ManagementUnavailable,
-            format!("bee socket write failed: {:?}", error.kind()),
-        )
-    })
-}
-
-/// 读一整行响应并去掉末尾 LF。
-async fn response_line(stream: &mut UnixStream) -> Result<Vec<u8>, Error> {
-    let mut line = read_line(stream, MAX_OUTPUT + 1).await?;
-    line.pop();
-    Ok(line)
-}
-
-/// 读取一行（含末尾 LF），超过 `limit` 字节视为对端异常。
-///
-/// 桥自己从不流水线发送；读到的这一行就是本次连接的唯一响应。EOF 说明 bee 在应答
-/// 前关闭了连接，按上游不可用处理。
-async fn read_line(stream: &mut UnixStream, limit: usize) -> Result<Vec<u8>, Error> {
-    let mut line = Vec::new();
-    let read = BufReader::new(stream)
-        .take(limit as u64)
-        .read_until(b'\n', &mut line)
-        .await
-        .map_err(|error| {
-            Error::rejected(
-                ErrorCode::ManagementUnavailable,
-                format!("bee socket read failed: {:?}", error.kind()),
-            )
-        })?;
-    if line.last() == Some(&b'\n') {
-        Ok(line)
-    } else if read == limit {
-        Err(unreadable("bee sent an oversized frame"))
-    } else {
-        Err(Error::rejected(
-            ErrorCode::ManagementUnavailable,
-            "bee closed the connection before replying",
-        ))
-    }
-}
-
 /// 探测单个 socket：在期限内能连上就算可达。
 async fn probe(path: &Path) -> ProbeState {
-    match rpc::with_timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
+    match timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await {
         Ok(Ok(_)) => ProbeState::Reachable,
         Ok(_) => ProbeState::Unreachable,
         Err(_) => ProbeState::Unknown,
     }
 }
 
-/// bee 回了无法解析或超限的内容。
-fn unreadable(message: impl Into<String>) -> Error {
-    Error::rejected(ErrorCode::ResultUnknown, message)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bee_control_json::response_from_value;
+    use bee_control_protocol::{frame, method_meta};
     use std::{
         sync::{
             Arc,
@@ -375,32 +342,18 @@ mod tests {
         time::SystemTime,
     };
     use tokio::{
-        io::{AsyncBufReadExt, BufReader},
+        io::{AsyncReadExt, AsyncWriteExt},
         net::UnixListener,
     };
 
-    #[tokio::test]
-    async fn read_line_keeps_lf_in_limit_and_distinguishes_eof() {
-        for (input, expected) in [
-            (&b"abc\n"[..], Ok(&b"abc\n"[..])),
-            (&b"abcd\n"[..], Err("bee sent an oversized frame")),
-            (
-                &b"abc"[..],
-                Err("bee closed the connection before replying"),
-            ),
-            (&b"abcd"[..], Err("bee sent an oversized frame")),
-        ] {
-            let (mut reader, mut writer) = UnixStream::pair().unwrap();
-            writer.write_all(input).await.unwrap();
-            drop(writer);
-            match expected {
-                Ok(line) => assert_eq!(read_line(&mut reader, 4).await.unwrap(), line),
-                Err(message) => assert_eq!(
-                    read_line(&mut reader, 4).await.unwrap_err().message(),
-                    message
-                ),
-            }
-        }
+    async fn read_client_frame(stream: &mut UnixStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 6];
+        stream.read_exact(&mut header).await.unwrap();
+        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        assert_eq!(header[4], 2);
+        let mut payload = vec![0u8; length - 2];
+        stream.read_exact(&mut payload).await.unwrap();
+        (header[5], payload)
     }
 
     #[tokio::test]
@@ -409,7 +362,7 @@ mod tests {
             "bee-peer-{}-{}",
             std::process::id(),
             SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -417,39 +370,54 @@ mod tests {
         let path = directory.join("member.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let probes = Arc::new(AtomicUsize::new(0));
-        let expected = "ab".repeat(32);
+        let expected = "ab".repeat(6);
         let count = Arc::clone(&probes);
         let network = expected.clone();
         let server = tokio::spawn(async move {
             loop {
-                let (stream, _) = listener.accept().await.unwrap();
+                let (mut stream, _) = listener.accept().await.unwrap();
                 let count = Arc::clone(&count);
                 let network = network.clone();
                 tokio::spawn(async move {
-                    let (read, mut write) = stream.into_split();
-                    let mut read = BufReader::new(read);
-                    let mut line = String::new();
-                    if read.read_line(&mut line).await.unwrap() == 0 {
-                        return;
-                    }
-                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-                    let id = request["id"].as_str().unwrap();
-                    if id == "apiary-network-check" {
+                    let (kind, payload) = read_client_frame(&mut stream).await;
+                    assert_eq!(kind, frame::KIND_REQUEST);
+                    let request = bee_control_protocol::decode_request(&payload).unwrap();
+                    if request.id == "apiary-network-check" {
                         count.fetch_add(1, Ordering::SeqCst);
                     }
-                    let response =
-                        serde_json::json!({"v":1,"id":id,"result":{"network_id":network}})
-                            .to_string();
-                    write.write_all(response.as_bytes()).await.unwrap();
-                    write.write_all(b"\n").await.unwrap();
+                    let meta = method_meta("node.status").unwrap();
+                    let response = response_from_value(
+                        Some(meta),
+                        &serde_json::json!({
+                            "id": request.id,
+                            "result": {
+                                "node_id": "00".repeat(32),
+                                "network_id": network,
+                                "management_ready": true,
+                                "address_forwarding_ready": false,
+                                "resources": {
+                                    "handshakes": 0, "sessions": 0, "hop_epochs": 0,
+                                    "paths": 0, "labels": 0, "pending": 0,
+                                    "reassembly_groups": 0, "reassembly_reserved_bytes": 0,
+                                    "retained_packet_bytes": 0, "path_metrics": 0
+                                }
+                            }
+                        }),
+                    )
+                    .unwrap();
+                    let response = bee_control_protocol::encode_response_frame(&response).unwrap();
+                    stream.write_all(&response).await.unwrap();
                 });
             }
         });
         let cache = MemberCache::default();
         let bee = SocketBee::new(Some(&path), None, &expected, &cache);
-        let request = br#"{"v":1,"id":"caller","method":"node.status","params":{}}"#;
-        bee.member(request).await.unwrap();
-        bee.member(request).await.unwrap();
+        let request =
+            request_from_json("caller", "node.status", &serde_json::json!({}), None).unwrap();
+        let payload = encode_request(&request).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        bee.member(&payload, deadline).await.unwrap();
+        bee.member(&payload, deadline).await.unwrap();
         if pidfd(std::process::id() as i32).is_some() {
             assert_eq!(
                 probes.load(Ordering::SeqCst),
@@ -457,11 +425,11 @@ mod tests {
                 "live peer is checked once"
             );
         }
-        let wrong = "cd".repeat(32);
+        let wrong = "cd".repeat(6);
         let wrong_bee = SocketBee::new(Some(&path), None, &wrong, &cache);
         assert!(
             wrong_bee
-                .member(request)
+                .member(&payload, deadline)
                 .await
                 .unwrap_err()
                 .message()

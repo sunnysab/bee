@@ -13,7 +13,8 @@
 //! `SIGNER_UNAVAILABLE`。文件存在但不安全或损坏时按不可用处理（fail closed），错误
 //! 原因通过 `apiary.health` 暴露。
 
-use bee_apiary_core::{
+pub use bee_control_client::AdminSigner as Signer;
+use bee_control_protocol::{
     Error, ErrorCode,
     auth::{self, Challenge},
 };
@@ -42,14 +43,6 @@ const SEED_RANGE: usize = 4;
 /// 摘要覆盖的前缀长度。
 const DIGESTED_LEN: usize = 100;
 
-/// 对 admin 帧签名。
-///
-/// 抽成 trait 是为了让测试能观察桥实际交给 bee 的帧，而不必监听真实 socket。
-pub trait Signer: Send + Sync {
-    /// 用挑战签一帧，返回 `hex(signature) + " " + request + "\n"`。
-    fn sign(&self, challenge: &Challenge, request: &[u8]) -> Result<Vec<u8>, Error>;
-}
-
 /// 已加载的 admin 私钥。
 pub struct AdminKey {
     signing: SigningKey,
@@ -63,7 +56,7 @@ impl AdminKey {
 
     /// 对一段已经拼好域的字节做裸 Ed25519 签名。
     ///
-    /// 与 [`Signer::sign`] 的区别：后者签的是 admin 帧（挑战 + 请求摘要），这里签的
+    /// 与 [`Signer::sign_request`] 的区别：后者签的是管理挑战认证输入，这里签的
     /// 是治理 op 的签名输入 `OP_SIGN_DOMAIN ‖ body`——域由 `management.prepare_op`
     /// 拼好，桥只负责用同一把密钥落签。`bee-core` 的 `Op::verify` 用
     /// `verify_strict(input, signature)` 验，不再加任何前缀。
@@ -74,8 +67,9 @@ impl AdminKey {
 }
 
 impl Signer for AdminKey {
-    fn sign(&self, challenge: &Challenge, request: &[u8]) -> Result<Vec<u8>, Error> {
-        auth::sign_frame(&self.signing, challenge, request)
+    fn sign_request(&self, challenge: &Challenge, request: &[u8]) -> Result<[u8; 64], Error> {
+        let _ = auth::DOMAIN;
+        Ok(auth::sign_request(&self.signing, challenge, request))
     }
 }
 

@@ -32,6 +32,14 @@ impl Endpoint {
             .map_err(|source| EndpointError::Selection { source })
     }
 
+    /// 按注册实例解析预期网络标识，供管理挑战核对；显式 socket 没有可核对的网络元数据。
+    #[cfg(any(target_os = "linux", windows))]
+    fn expected_network(&self) -> Option<[u8; 6]> {
+        let instance = self.instance.as_ref()?;
+        let network = bee::network_registry::resolve(Some(instance)).ok()?;
+        bee_core::encoding::decode::<6>(&network.network)
+    }
+
     pub(crate) fn with_member(self, run: impl FnOnce(PathBuf) -> ExitCode) -> ExitCode {
         match self.resolve(false) {
             Ok(socket) => run(socket),
@@ -54,26 +62,32 @@ pub(super) struct Connection {
 
 impl Connection {
     pub(super) fn connect(self) -> Result<bee::Client, CliError> {
+        #[cfg(any(target_os = "linux", windows))]
+        let expected_network = self.endpoint.expected_network();
         let socket = self
             .endpoint
             .resolve(self.admin_key.is_some())
             .map_err(CliError::from)?;
         let client = bee::Client::new(socket);
         match self.admin_key {
-            Some(file) => client.with_admin(&file).map_err(CliError::from),
+            Some(file) => {
+                let client = client.with_admin(&file).map_err(CliError::from)?;
+                #[cfg(any(target_os = "linux", windows))]
+                let client = match expected_network {
+                    Some(network) => client.with_network(network),
+                    None => client,
+                };
+                Ok(client)
+            }
             None => Ok(client),
         }
     }
 
-    fn query<T: serde::Serialize>(
-        self,
-        call: impl FnOnce(&bee::Client) -> Result<T, bee::ClientError>,
-    ) -> ExitCode {
+    fn query<T: serde::Serialize>(self, call: impl FnOnce(&bee::Client) -> Result<T, bee::ClientError>) -> ExitCode {
         let json = self.json;
         let result = self.connect().and_then(|client| {
             let value = call(&client).map_err(CliError::from)?;
-            serde_json::to_value(value)
-                .map_err(|_| CliError::from(bee::ClientError::InvalidResponse))
+            serde_json::to_value(value).map_err(|_| CliError::from(bee::ClientError::InvalidResponse))
         });
         match result {
             Ok(value) => match super::output::write(&value, json) {
@@ -99,7 +113,18 @@ impl Connection {
 
 pub(super) fn control(socket: &std::path::Path, command: &str, json: bool) -> ExitCode {
     // 区分明确拒绝和结果未知，避免调用方重放可能已生效的命令。
-    match bee_apiary_client::control(socket, command) {
+    let result = (|| {
+        let envelope = serde_json::from_str(command).map_err(|_| bee_core::Error::Invalid("BAD_CONTROL_COMMAND"))?;
+        let request = bee_control_json::request_from_envelope_json(&envelope).map_err(|error| match error.code() {
+            bee_control_protocol::ErrorCode::RequestTooLarge => {
+                bee_core::Error::Rpc(bee_core::RpcFailure::RequestTooLarge)
+            }
+            _ => bee_core::Error::Invalid("BAD_CONTROL_COMMAND"),
+        })?;
+        bee_control_client::exchange_blocking(socket, &request, None, None)
+            .map(|response| bee_control_json::decoded_response_to_value(&response))
+    })();
+    match result {
         Ok(value) => {
             let rejected = value.get("error").is_some();
             match super::output::write(&value, json) {
@@ -132,11 +157,9 @@ pub(super) fn stop(socket: &std::path::Path, json: bool) -> ExitCode {
     let client = bee::Client::new(socket);
     match client.local_control().stop() {
         Ok(_) => finish_local(json, serde_json::json!({"event":"stopped"}), false),
-        Err(bee::ClientError::Rejected { reason, .. }) => finish_local(
-            json,
-            serde_json::json!({"event":"command_error","reason":reason}),
-            true,
-        ),
+        Err(bee::ClientError::Rejected { reason, .. }) => {
+            finish_local(json, serde_json::json!({"event":"command_error","reason":reason}), true)
+        }
         Err(error) => {
             eprintln!("CONTROL_FAILED: {error}");
             if error.uncertain_operation().is_some() {

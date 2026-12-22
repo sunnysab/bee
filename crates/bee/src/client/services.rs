@@ -15,26 +15,42 @@ pub struct Services<'a> {
 
 impl Services<'_> {
     pub fn template(&self) -> Result<ServiceDefinitionTemplate, ClientError> {
-        self.client
-            .call_as(Method::ServicesDefinitionTemplate, json!({}))
+        self.client.typed_call(
+            Operation::ServicesDefinitionTemplate(p::Empty {}),
+            |outcome| match outcome {
+                Outcome::ServicesDefinitionTemplate(value) => Some(value),
+                _ => None,
+            },
+        )
     }
 
     pub fn list(&self) -> Result<Listing<ServiceDefinitionRecord, GovernanceView>, ClientError> {
-        self.client.paged_typed(
-            Method::ServicesList,
-            json!({}),
-            bee_core::service::registry::MAX_DEFINITIONS,
-        )
+        self.client
+            .collect_typed(bee_core::service::registry::MAX_DEFINITIONS, |cursor| {
+                let params = p::PageRequest {
+                    cursor: cursor.map(str::to_owned),
+                    limit: Some(PAGE_LIMIT as u32),
+                };
+                let outcome = self.client.exchange_typed(Operation::ServicesList(params), None)?;
+                decode_page!(outcome, ServicesList, required)
+            })
     }
 
     pub fn candidates(
         &self,
         service: &[u8; 16],
     ) -> Result<Listing<ServiceCandidateRecord, GovernanceView>, ClientError> {
-        self.client.paged_typed(
-            Method::ServicesCandidates,
-            json!({"service": hex(service)}),
-            bee_core::service::registry::MAX_ENDPOINT_BINDINGS,
-        )
+        self.client
+            .collect_typed(bee_core::service::registry::MAX_ENDPOINT_BINDINGS, |cursor| {
+                let params = p::ServicesCandidatesRequest {
+                    service: Some(service.to_vec()),
+                    cursor: cursor.map(str::to_owned),
+                    limit: Some(PAGE_LIMIT as u32),
+                };
+                let outcome = self
+                    .client
+                    .exchange_typed(Operation::ServicesCandidates(params), None)?;
+                decode_page!(outcome, ServicesCandidates, required)
+            })
     }
 }

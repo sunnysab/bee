@@ -8,7 +8,7 @@ license = "GPL-3.0-only"
 repository = "https://github.com/sunnysab/bee"
 
 # 本目录是独立工作区：仓库根的 Cargo.toml 不包含它，
-# 但错误码复用仓库内的 bee-apiary-core，不复制字符串字面量。
+# 但错误码与本地控制协议复用仓库内的 bee-control-protocol/client，不复制字符串字面量。
 [workspace]
 
 [build-dependencies]
@@ -16,8 +16,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 async-trait = "0.1"
-base64 = "0.23.1"
-bee-apiary-core = { path = "../../../crates/bee-apiary-core" }
+bee-control-protocol = { path = "../../../crates/bee-control-protocol" }
+bee-control-client = { path = "../../../crates/bee-control-client" }
 bee-local-config = { path = "../../../crates/bee-local-config" }
 bee-provision = { path = "../../../crates/bee-provision" }
 bee-core = { path = "../../../crates/bee-core" }
@@ -26,7 +26,6 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # 只用来读登录用户：getuid + getpwuid_r。系统里已有同版本，不引入新的传递依赖。
 libc = "0.2"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
 sha2 = { version = "0.11", default-features = false }
 tauri = { version = "2.13", features = [] }
 tauri-plugin-single-instance = "2"
@@ -37,4 +36,6 @@ tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt", "tim
 zeroize = "1.9.2"
 
 [dev-dependencies]
+serde_json = "1.0.157"
+bee-control-json = { path = "../../../crates/bee-control-json" }
 tauri = { version = "2.13", features = ["test"] }

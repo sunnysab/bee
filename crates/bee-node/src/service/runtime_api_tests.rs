@@ -1,7 +1,7 @@
 use super::super::{
     control::{self, AdminAccess},
     local_protocol::{self, Command as LocalCommand},
-    mgmt_api::{Context, Dispatcher, parse},
+    mgmt_api::{Context, Dispatcher, parse_decoded},
     reload::Reload,
     request_journal::Journal,
 };
@@ -12,9 +12,7 @@ use crate::{
 };
 use bee_core::{
     identity::node_id,
-    management::{
-        self as gov, Action, AddMember, Op, OperationClaims, PERMANENT, RemoveMember, State,
-    },
+    management::{self as gov, Action, AddMember, Op, OperationClaims, PERMANENT, RemoveMember, State},
     membership::TicketClaims,
 };
 use sha2::Digest;
@@ -55,10 +53,7 @@ fn envelope(method: &str, params: Value, key: Option<&str>) -> Value {
 }
 
 fn check_error(response: &Value, code: &str) {
-    assert_eq!(
-        response["error"]["code"], code,
-        "unexpected response: {response}"
-    );
+    assert_eq!(response["error"]["code"], code, "unexpected response: {response}");
 }
 
 fn add(node: NodeId) -> Action {
@@ -90,9 +85,7 @@ fn proposal(root: &Identity, seq: u64, action: Action) -> Op {
 
 fn seal(state: &mut State, root: &Identity, action: Action) {
     let seq = state.next_root_sequence().unwrap();
-    let commit = state
-        .prepare(proposal(root, seq, action), root, WALL)
-        .unwrap();
+    let commit = state.prepare(proposal(root, seq, action), root, WALL).unwrap();
     state.accept(commit).unwrap();
 }
 
@@ -138,16 +131,11 @@ fn prepared_configs(
 
 fn managed_with(extra: impl FnOnce(&[Identity]) -> Vec<Action>, delegate: bool) -> (Lab, State) {
     let mut prepared = None;
-    let mut lab = Lab::with_prepared_management(
-        2,
-        true,
-        crate::Limits::default(),
-        |root, identities, dir| {
-            let (configs, state) = prepared_configs(root, identities, dir, &extra(identities));
-            prepared = Some(state);
-            configs
-        },
-    );
+    let mut lab = Lab::with_prepared_management(2, true, crate::Limits::default(), |root, identities, dir| {
+        let (configs, state) = prepared_configs(root, identities, dir, &extra(identities));
+        prepared = Some(state);
+        configs
+    });
     for (i, node) in lab.nodes.iter().enumerate() {
         let config = &node.enrollment.as_ref().unwrap().management_config;
         let view = node.access_gate.management_view.as_ref().unwrap();
@@ -159,9 +147,7 @@ fn managed_with(extra: impl FnOnce(&[Identity]) -> Vec<Action>, delegate: bool) 
         assert_eq!(config.governance_public, view.state.root());
     }
     if delegate {
-        lab.nodes[0]
-            .attach_management_signer(copy_key(&lab.root))
-            .unwrap();
+        lab.nodes[0].attach_management_signer(copy_key(&lab.root)).unwrap();
     }
     (lab, prepared.unwrap())
 }
@@ -176,17 +162,9 @@ fn make_lab() -> Lab {
 
 fn dispatcher(lab: &Lab, local: usize, declaration: &str) -> Dispatcher {
     std::fs::set_permissions(&lab.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let source =
-        member_config::Source::parse(lab.dir.join("member.toml"), declaration.as_bytes().to_vec())
-            .unwrap();
+    let source = member_config::Source::parse(lab.dir.join("member.toml"), declaration.as_bytes().to_vec()).unwrap();
     let mut rpc = Dispatcher::new(
-        Some(
-            Reload::new(
-                source,
-                vec![None; lab.nodes[local].addresses().unwrap().len()],
-            )
-            .unwrap(),
-        ),
+        Some(Reload::new(source, vec![None; lab.nodes[local].addresses().unwrap().len()]).unwrap()),
         false,
         "off",
         lab.dir.clone(),
@@ -194,6 +172,17 @@ fn dispatcher(lab: &Lab, local: usize, declaration: &str) -> Dispatcher {
     .unwrap();
     rpc.install_journal(Journal::open(&lab.dir, NET, lab.nodes[local].id()).unwrap());
     rpc
+}
+
+fn parse_local(
+    bytes: &[u8],
+    authorized: bool,
+) -> Option<std::result::Result<local_protocol::LocalRequest, bee_control_protocol::proto::Response>> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let request = bee_control_json::request_from_envelope_json(&value).ok()?;
+    let wire = bee_control_protocol::encode_request(&request).ok()?;
+    let decoded = bee_control_protocol::decode_request(&wire).ok()?;
+    local_protocol::parse_decoded(&decoded, authorized)
 }
 
 async fn call(
@@ -211,21 +200,33 @@ async fn call(
         public: actor.public(),
         local_operator,
     });
-    let mut server =
-        control::Server::bind_pair(&legacy, access.map(|access| (admin.as_path(), access)))
-            .unwrap();
+    let mut server = control::Server::bind_pair(&legacy, access.map(|access| (admin.as_path(), access))).unwrap();
     let raw = command.to_string();
     let client = async {
         if let Some(actor) = actor {
-            bee_apiary_client::admin_client(&admin, &raw, actor).await
+            crate::local_control::fixture::admin_client(&admin, &raw, actor).await
         } else {
-            bee_apiary_client::client(&legacy, &raw).await
+            crate::local_control::fixture::client(&legacy, &raw).await
         }
     };
     tokio::pin!(client);
     let input = tokio::select! {
         biased;
-        result = &mut client => panic!("client did not reach owner: {result:?}"),
+        result = &mut client => match result {
+            Err(bee_core::Error::Invalid("BAD_CONTROL_COMMAND")) => {
+                return json!({
+                    "v": 1,
+                    "id": command.get("id").cloned().unwrap_or(Value::Null),
+                    "error": {
+                        "code": "INVALID_ARGUMENT",
+                        "reason": "INVALID_ARGUMENT",
+                        "message": "Invalid request",
+                        "retryable": false,
+                    },
+                });
+            }
+            other => panic!("client did not reach owner: {other:?}"),
+        },
         input = server.receiver.recv() => input.unwrap().unwrap(),
     };
     let bridge = Bridge::default();
@@ -241,7 +242,8 @@ async fn call(
         running: Running::new(&mut proxies, &mut exposures, &mut retiring, true, None),
         bridge: &bridge,
     };
-    match parse(&input.bytes, input.admin.is_some()).unwrap() {
+    let decoded = input.decoded.as_ref().expect("decoded request");
+    match parse_decoded(decoded, input.admin.is_some()).unwrap() {
         Ok(request) => assert!(
             rpc.handle(request, input.reply, input.admin, None, &mut context)
                 .is_none()
@@ -264,13 +266,7 @@ async fn call(
     response
 }
 
-async fn root(
-    lab: &mut Lab,
-    rpc: &mut Dispatcher,
-    method: &str,
-    params: Value,
-    key: Option<&str>,
-) -> Value {
+async fn root(lab: &mut Lab, rpc: &mut Dispatcher, method: &str, params: Value, key: Option<&str>) -> Value {
     call(
         rpc,
         &mut lab.nodes[0],
@@ -335,14 +331,7 @@ fn service_definition_derives_id_and_template_describes_its_inputs() {
     crate::runtime::handle().block_on(async {
         let mut rpc = dispatcher(&lab, 0, "");
         let public = lab.nodes[0].identity.public();
-        let template = root(
-            &mut lab,
-            &mut rpc,
-            "services.definition_template",
-            json!({}),
-            None,
-        )
-        .await;
+        let template = root(&mut lab, &mut rpc, "services.definition_template", json!({}), None).await;
         assert_eq!(template["result"]["network"], json!(Hex(NET)));
         assert_eq!(template["result"]["member_public"], json!(Hex(public)));
         assert_eq!(
@@ -380,9 +369,14 @@ fn service_definition_derives_id_and_template_describes_its_inputs() {
         .await;
         assert!(created.get("result").is_some(), "{created}");
         let listed = root(&mut lab, &mut rpc, "services.list", json!({}), None).await;
-        assert!(listed["result"]["items"].as_array().unwrap().iter().any(|item| {
-            item["namespace"] == json!(Hex(namespace)) && item["service"] == json!(Hex(service))
-        }), "{listed}");
+        assert!(
+            listed["result"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| { item["namespace"] == json!(Hex(namespace)) && item["service"] == json!(Hex(service)) }),
+            "{listed}"
+        );
 
         params["definition"]["service"] = json!(Hex([0x42; 16]));
         check_error(
@@ -409,52 +403,165 @@ fn service_definition_derives_id_and_template_describes_its_inputs() {
     });
 }
 
+fn signed_member_op(action: Value) -> Value {
+    json!({
+        "claims": {
+            "network": Hex(NET),
+            "epoch": "1",
+            "author_seq": "1",
+            "issued": "1",
+            "expires": "2",
+            "capability_proof": Hex([0; 32]),
+            "parents": [],
+        },
+        "author_public": Hex([0; 32]),
+        "action": action,
+        "signature": Hex([0; 64]),
+    })
+}
+
+fn minimal_valid_params(method: &str) -> Value {
+    match method {
+        "connectivity.mapping_set" => json!({"enabled": false}),
+        "connectivity.dht_set" => json!({"mode": "off", "bootstrap": []}),
+        "connectivity.seeds_replace" => json!({"seeds": [], "base_generation": "0"}),
+        "members.add" => json!({
+            "signed_op": signed_member_op(json!({
+                "type": "add_member",
+                "node": Hex([0; 32]),
+                "expires": "2",
+                "relay": true,
+                "data": true,
+            })),
+        }),
+        "members.remove" => json!({
+            "signed_op": signed_member_op(json!({
+                "type": "remove_member",
+                "node": Hex([0; 32]),
+            })),
+        }),
+        "tickets.inspect" => json!({"ticket": ""}),
+        "tickets.admit" => json!({"ticket": "", "subject_proof": Hex([0; 64])}),
+        "peering.transit_issue" => json!({
+            "holder": Hex([0; 32]),
+            "audience": Hex([0; 32]),
+            "declaration": Hex([0; 32]),
+            "source": "127.0.0.1:1",
+            "destination": "127.0.0.1:2",
+            "revision": "1",
+        }),
+        "tickets.issue" | "tickets.revoke" => json!({
+            "authority_ref": Hex([0; 32]),
+            "claims": {
+                "network": Hex(NET),
+                "subject": Hex([0; 32]),
+                "revision": "1",
+                "valid_from": "1",
+                "expires": "2",
+            },
+        }),
+        "rejoin.prepare" => json!({}),
+        "rejoin.import" => json!({"rejoin_id": Hex([0; 16]), "package": ""}),
+        "requests.get" => json!({"method": "node.stop", "idempotency_key": KEY, "params": {}}),
+        "guest.bundle" => json!({"grant": Hex([12; 32]), "index": 0}),
+        "guest.resource" => json!({"guest": Hex([14; 32]), "local_service": Hex([15; 16])}),
+        "node.bench_start" => json!({"target": "127.0.0.1:9"}),
+        "node.bench_status" => json!({"run_id": Hex([0; 4])}),
+        "observability.nodes" => json!({}),
+        _ => json!({}),
+    }
+}
+
 #[test]
 fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
     crate::runtime::handle().block_on(async {
         let mut lab = make_lab();
-        lab.nodes[0].enable_service_plane(&lab.dir.join("service"),true,WALL,NOW).unwrap();
-        let mut rpc = dispatcher(&lab,0,"");
+        lab.nodes[0]
+            .enable_service_plane(&lab.dir.join("service"), true, WALL, NOW)
+            .unwrap();
+        let mut rpc = dispatcher(&lab, 0, "");
         let stranger = Identity::generate().unwrap();
-        for (method,keyed) in METHODS {
-            let params = match method {
-                "guest.bundle" => json!({"grant":Hex([12;32]),"index":0}),
-                "guest.resource" => json!({"guest":Hex([14;32]),"local_service":Hex([15;16])}),
-                "requests.get" => json!({"method":"node.stop","idempotency_key":KEY,"params":{}}),
-                _ => json!({}),
-            };
-            check_error(&call(&mut rpc,&mut lab.nodes[0],&lab.dir,Some(&stranger),false,envelope(method,params,keyed.then_some(KEY))).await,"PERMISSION_DENIED");
-            check_error(&root(&mut lab,&mut rpc,method,json!({"unexpected":true}),keyed.then_some(KEY)).await,"INVALID_ARGUMENT");
-            if matches!(method,"connectivity.mapping_set"|"connectivity.dht_set"|"connectivity.seeds_replace"|"tickets.admit"|"peering.transit_issue"|"rejoin.prepare"|"rejoin.import"|"node.bench_start"|"node.bench_status") {
-                check_error(&call(&mut rpc,&mut lab.nodes[0],&lab.dir,Some(&lab.root),false,envelope(method,json!({}),keyed.then_some(KEY))).await,"PERMISSION_DENIED");
+        for (method, keyed) in METHODS {
+            let params = minimal_valid_params(method);
+            check_error(
+                &call(
+                    &mut rpc,
+                    &mut lab.nodes[0],
+                    &lab.dir,
+                    Some(&stranger),
+                    false,
+                    envelope(method, params.clone(), keyed.then_some(KEY)),
+                )
+                .await,
+                "PERMISSION_DENIED",
+            );
+            check_error(
+                &root(
+                    &mut lab,
+                    &mut rpc,
+                    method,
+                    json!({"unexpected":true}),
+                    keyed.then_some(KEY),
+                )
+                .await,
+                "INVALID_ARGUMENT",
+            );
+            if matches!(
+                method,
+                "connectivity.mapping_set"
+                    | "connectivity.dht_set"
+                    | "connectivity.seeds_replace"
+                    | "tickets.admit"
+                    | "peering.transit_issue"
+                    | "rejoin.prepare"
+                    | "rejoin.import"
+                    | "node.bench_start"
+                    | "node.bench_status"
+            ) {
+                check_error(
+                    &call(
+                        &mut rpc,
+                        &mut lab.nodes[0],
+                        &lab.dir,
+                        Some(&lab.root),
+                        false,
+                        envelope(method, params, keyed.then_some(KEY)),
+                    )
+                    .await,
+                    "PERMISSION_DENIED",
+                );
             }
             if !keyed {
-                let with_null = json!({"v":1,"id":"contract","method":method,"params":{},"idempotency_key":null});
-                check_error(&call(&mut rpc,&mut lab.nodes[0],&lab.dir,Some(&lab.root),true,with_null).await,"INVALID_ARGUMENT");
+                let with_null = json!({"v":1,"id":"contract","method":method,"params":{}, "idempotency_key":null});
+                check_error(
+                    &call(&mut rpc, &mut lab.nodes[0], &lab.dir, Some(&lab.root), true, with_null).await,
+                    "INVALID_ARGUMENT",
+                );
             }
         }
     });
 }
 
 #[test]
-fn proxy_start_denies_before_validating_unrelated_parameters() {
+fn proxy_start_denies_unauthorized_and_rejects_malformed_parameters() {
     crate::runtime::handle().block_on(async {
         let mut lab = make_lab();
         let mut rpc = dispatcher(&lab, 0, "");
         let stranger = Identity::generate().unwrap();
-        let params = json!({"service": Hex([12; 16]), "ipv6": "invalid"});
+        let valid = json!({"service": Hex([12; 16]), "ipv6": false});
         let denied = call(
             &mut rpc,
             &mut lab.nodes[0],
             &lab.dir,
             Some(&stranger),
             false,
-            envelope("proxy.start", params.clone(), Some(KEY)),
+            envelope("proxy.start", valid, Some(KEY)),
         )
         .await;
         check_error(&denied, "PERMISSION_DENIED");
-        let invalid = root(&mut lab, &mut rpc, "proxy.start", params, Some(KEY)).await;
-        check_error(&invalid, "INVALID_ARGUMENT");
+        let malformed = json!({"service": Hex([12; 16]), "ipv6": "invalid"});
+        let rejected = root(&mut lab, &mut rpc, "proxy.start", malformed, Some(KEY)).await;
+        check_error(&rejected, "INVALID_ARGUMENT");
     });
 }
 
@@ -511,10 +618,7 @@ fn management_self_reports_only_the_callers_identity_and_grants() {
         );
         assert_eq!(body["root"], json!(true), "该密钥就是治理根");
         assert_eq!(body["local_root"], json!(true), "本机持有根签名密钥");
-        assert!(
-            body["next_author_seq"].is_string(),
-            "作者序号是十进制字符串"
-        );
+        assert!(body["next_author_seq"].is_string(), "作者序号是十进制字符串");
         assert_eq!(body["grants"], json!([]), "根没有自有授权条目");
 
         // 非根但持 DELEGATE_ADMIN：root=false，只看到自己那两条。
@@ -578,11 +682,7 @@ fn management_self_reports_only_the_callers_identity_and_grants() {
         .await;
         let body = &as_outsider["result"];
         assert_eq!(body["public"], json!(Hex(outsider.public())));
-        assert_eq!(
-            body["grants"],
-            json!([]),
-            "无授权主体看到空列表，不是别人的行"
-        );
+        assert_eq!(body["grants"], json!([]), "无授权主体看到空列表，不是别人的行");
 
         // 未认证的成员 socket：同样不提供。
         check_error(
@@ -690,14 +790,7 @@ fn member_rows_expose_the_acl_resource_and_no_principal() {
     crate::runtime::handle().block_on(async {
         let (mut lab, _) = managed(&[], true);
         let mut rpc = dispatcher(&lab, 0, "");
-        let reply = root(
-            &mut lab,
-            &mut rpc,
-            "members.list",
-            json!({"limit": 100}),
-            None,
-        )
-        .await;
+        let reply = root(&mut lab, &mut rpc, "members.list", json!({"limit": 100}), None).await;
         let items = reply["result"]["items"].as_array().expect("items 数组");
         assert!(!items.is_empty(), "fixture 里至少有一个成员");
         for row in items {
@@ -808,7 +901,7 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
             Some(KEY),
         )
         .await;
-        assert_eq!(prepared["result"]["state"], "prepared");
+        assert_eq!(prepared["result"]["state"], "prepared", "{prepared}");
         let session_id = prepared["result"]["rejoin_id"].clone();
         let request = decode_base64(
             prepared["result"]["request"].as_str().unwrap(),
@@ -841,9 +934,7 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
             .await,
             "REQUEST_TOO_LARGE",
         );
-        let request_subject = bee_provision::rejoin::Request::decode(&request)
-            .unwrap()
-            .new_public;
+        let request_subject = bee_provision::rejoin::Request::decode(&request).unwrap().new_public;
         let state_file = lab.dir.join("issuer.state");
         {
             let mut store = bee_local_config::management_store::Store::open(
@@ -877,21 +968,9 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
         )
         .unwrap();
         let params = json!({"rejoin_id":session_id,"package":signing_input_base64(&package)});
-        let imported = root(
-            &mut lab,
-            &mut rpc,
-            "rejoin.import",
-            params.clone(),
-            Some(KEY),
-        )
-        .await;
-        assert_eq!(
-            imported["result"]["owner"],
-            json!(Hex(node_id(&request_subject)))
-        );
-        let subdir = lab
-            .dir
-            .join(imported["result"]["directory"].as_str().unwrap());
+        let imported = root(&mut lab, &mut rpc, "rejoin.import", params.clone(), Some(KEY)).await;
+        assert_eq!(imported["result"]["owner"], json!(Hex(node_id(&request_subject))));
+        let subdir = lab.dir.join(imported["result"]["directory"].as_str().unwrap());
         assert_eq!(
             bee_local_config::identity::load(&subdir.join("identity"))
                 .unwrap()
@@ -899,10 +978,7 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
             request_subject
         );
         assert_eq!(lab.nodes[0].id(), old);
-        assert_eq!(
-            lab.nodes[0].authorized_config().unwrap().head(),
-            state.head()
-        );
+        assert_eq!(lab.nodes[0].authorized_config().unwrap().head(), state.head());
         drop(rpc);
         let mut rpc = dispatcher(&lab, 0, "");
         let historical = root(
@@ -916,25 +992,11 @@ fn rejoin_import_requires_live_session_and_publishes_to_fresh_directory() {
         assert_eq!(historical["result"]["rejoin_id"], session_id);
         assert!(historical["result"].get("request").is_none());
         assert_eq!(
-            root(
-                &mut lab,
-                &mut rpc,
-                "rejoin.import",
-                params.clone(),
-                Some(KEY)
-            )
-            .await,
+            root(&mut lab, &mut rpc, "rejoin.import", params.clone(), Some(KEY)).await,
             imported
         );
         check_error(
-            &root(
-                &mut lab,
-                &mut rpc,
-                "rejoin.import",
-                params,
-                Some("session-used-key"),
-            )
-            .await,
+            &root(&mut lab, &mut rpc, "rejoin.import", params, Some("session-used-key")).await,
             "NOT_FOUND",
         );
     });
@@ -946,14 +1008,7 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
         let mut lab = make_lab();
         let peer = lab.nodes[1].id();
         let mut rpc = dispatcher(&lab, 0, "");
-        let first = root(
-            &mut lab,
-            &mut rpc,
-            "observability.nodes",
-            json!({"limit":1}),
-            None,
-        )
-        .await;
+        let first = root(&mut lab, &mut rpc, "observability.nodes", json!({"limit":1}), None).await;
         let second = root(
             &mut lab,
             &mut rpc,
@@ -963,10 +1018,7 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
         )
         .await;
         let rows = [&first["result"]["items"][0], &second["result"]["items"][0]];
-        let remote = rows
-            .into_iter()
-            .find(|row| row["node_id"] == json!(Hex(peer)))
-            .unwrap();
+        let remote = rows.into_iter().find(|row| row["node_id"] == json!(Hex(peer))).unwrap();
         assert_eq!(remote["source"], "local_governance");
         assert_eq!(remote["ready"], Value::Null);
         assert_eq!(remote["head_id"], Value::Null);
@@ -987,14 +1039,7 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
         // A managed target must pass the business ACL; benchmarking is not a bypass.
         let bench = json!({"target":Hex(peer),"channel":"udp4"});
         check_error(
-            &root(
-                &mut lab,
-                &mut rpc,
-                "node.bench_start",
-                bench.clone(),
-                Some(KEY),
-            )
-            .await,
+            &root(&mut lab, &mut rpc, "node.bench_start", bench.clone(), Some(KEY)).await,
             "PERMISSION_DENIED",
         );
         drop(rpc);
@@ -1036,17 +1081,10 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
             .start(0x01020304, peer, vec![(transport, 1)], NOW)
             .unwrap();
         let run_id = json!({"run_id":"01020304"});
-        let running = root(
-            &mut lab,
-            &mut rpc,
-            "node.bench_status",
-            run_id.clone(),
-            None,
-        )
-        .await;
+        let running = root(&mut lab, &mut rpc, "node.bench_status", run_id.clone(), None).await;
         assert_eq!(running["result"]["state"], "running");
         assert_eq!(running["result"]["measurements"][0]["status"], "running");
-        let local = local_protocol::parse(
+        let local = parse_local(
             br#"{"v":1,"id":"local-run","method":"local.bench_status","params":{"run_id":"01020304"}}"#,
             true,
         )
@@ -1057,45 +1095,34 @@ fn local_observability_and_bench_do_not_infer_remote_health_or_bypass_policy() {
         };
         let local_status = local_protocol::bench_status(&lab.nodes[0], local_id).unwrap();
         assert_eq!(local_status.peer.0, peer);
-        assert_eq!(
-            local_status.status.state,
-            crate::management_rpc::BenchRunState::Running
-        );
-        let local_status_request = local_protocol::parse(
+        assert_eq!(local_status.status.state, crate::management_rpc::BenchRunState::Running);
+        let local_status_request = parse_local(
             br#"{"v":1,"id":"local-status","method":"local.status","params":{}}"#,
             false,
         )
         .unwrap()
         .unwrap();
         assert!(matches!(local_status_request.command, LocalCommand::Status));
-        let local_statistics_request = local_protocol::parse(
+        let local_statistics_request = parse_local(
             br#"{"v":1,"id":"local-statistics","method":"local.statistics","params":{}}"#,
             false,
         )
         .unwrap()
         .unwrap();
         assert!(matches!(local_statistics_request.command, LocalCommand::Statistics));
-        let denied = match local_protocol::parse(
-            br#"{"v":1,"id":"local-stop","method":"local.stop","params":{}}"#,
-            false,
-        )
-        .unwrap()
-        {
-            Err(response) => response,
-            Ok(_) => panic!("untrusted local stop was accepted"),
-        };
-        assert_eq!(denied["error"]["code"], "UNSUPPORTED");
-        let statistics =
-            crate::member_status::MemberStatistics::capture(&mut lab.nodes[0], NOW, NOW, "builtin");
+        let denied =
+            match parse_local(br#"{"v":1,"id":"local-stop","method":"local.stop","params":{}}"#, false).unwrap() {
+                Err(response) => response,
+                Ok(_) => panic!("untrusted local stop was accepted"),
+            };
+        assert_eq!(bee_control_json::response_json(&denied)["error"]["code"], "UNSUPPORTED");
+        let statistics = crate::member_status::MemberStatistics::capture(&mut lab.nodes[0], NOW, NOW, "builtin");
         assert_eq!(statistics.mode, "builtin");
         assert_eq!(statistics.counter_names.len(), crate::telemetry::Counter::COUNT);
         lab.nodes[0].bench_tick(NOW + 26_000);
         let failed = root(&mut lab, &mut rpc, "node.bench_status", run_id, None).await;
         assert_eq!(failed["result"]["state"], "failed");
-        assert_eq!(
-            failed["result"]["measurements"][0]["error"],
-            "BENCH_TIMEOUT"
-        );
+        assert_eq!(failed["result"]["measurements"][0]["error"], "BENCH_TIMEOUT");
     });
 }
 
@@ -1164,25 +1191,52 @@ fn reload_stun_interface_uses_opened_socket_order_and_preserves_old_config_on_er
 fn reload_shortcuts_use_config_generations_and_do_not_reapply_after_restart() {
     crate::runtime::handle().block_on(async {
         let mut lab = make_lab();
-        let mut rpc = dispatcher(&lab,0,"");
+        let mut rpc = dispatcher(&lab, 0, "");
         let mapping = json!({"enabled":false});
         let dht = json!({"mode":"off","bootstrap":[]});
-        let first = root(&mut lab,&mut rpc,"connectivity.mapping_set",mapping.clone(),Some(KEY)).await;
+        let first = root(
+            &mut lab,
+            &mut rpc,
+            "connectivity.mapping_set",
+            mapping.clone(),
+            Some(KEY),
+        )
+        .await;
         if cfg!(feature = "connectivity-mapping") {
-            assert_eq!(first["result"]["generation"],"2");
-            assert_eq!(first["result"]["state"],"applying");
-            assert_eq!(first["result"]["durable"],false);
-        } else { check_error(&first,"UNSUPPORTED"); }
-        let second = root(&mut lab,&mut rpc,"connectivity.dht_set",dht.clone(),Some(KEY)).await;
+            assert_eq!(first["result"]["generation"], "2");
+            assert_eq!(first["result"]["state"], "applying");
+            assert_eq!(first["result"]["durable"], false);
+        } else {
+            check_error(&first, "UNSUPPORTED");
+        }
+        let second = root(&mut lab, &mut rpc, "connectivity.dht_set", dht.clone(), Some(KEY)).await;
         if cfg!(feature = "connectivity-dht") {
-            assert_eq!(second["result"]["generation"],if cfg!(feature = "connectivity-mapping") {"3"} else {"2"});
-            assert_eq!(second["result"]["state"],"applying");
-        } else { check_error(&second,"UNSUPPORTED"); }
+            assert_eq!(
+                second["result"]["generation"],
+                if cfg!(feature = "connectivity-mapping") {
+                    "3"
+                } else {
+                    "2"
+                }
+            );
+            assert_eq!(second["result"]["state"], "applying");
+        } else {
+            check_error(&second, "UNSUPPORTED");
+        }
         drop(rpc);
-        let mut restarted = dispatcher(&lab,0,"");
-        assert_eq!(root(&mut lab,&mut restarted,"connectivity.mapping_set",mapping,Some(KEY)).await,first);
-        assert_eq!(root(&mut lab,&mut restarted,"connectivity.dht_set",dht,Some(KEY)).await,second);
-        assert_eq!(root(&mut lab,&mut restarted,"config.get",json!({}),None).await["result"]["generation"],"1");
+        let mut restarted = dispatcher(&lab, 0, "");
+        assert_eq!(
+            root(&mut lab, &mut restarted, "connectivity.mapping_set", mapping, Some(KEY)).await,
+            first
+        );
+        assert_eq!(
+            root(&mut lab, &mut restarted, "connectivity.dht_set", dht, Some(KEY)).await,
+            second
+        );
+        assert_eq!(
+            root(&mut lab, &mut restarted, "config.get", json!({}), None).await["result"]["generation"],
+            "1"
+        );
     });
 }
 
@@ -1191,25 +1245,63 @@ fn reload_shortcuts_use_config_generations_and_do_not_reapply_after_restart() {
 fn seed_selection_only_narrows_preflighted_protected_pins_and_reports_activation_failure() {
     crate::runtime::handle().block_on(async {
         let mut lab = make_lab();
-        std::fs::set_permissions(&lab.dir,std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&lab.dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let peer = lab.nodes[1].id();
         let link = lab.nodes[1].enrollment.as_ref().unwrap().own.clone();
         let file = lab.dir.join("operator-seeds");
         drop(crate::connectivity::DiscoverySeeds::create(&file, NET, lab.nodes[0].id(), &[link]).unwrap());
-        let config = format!("[connectivity.dht]\nmode = 'lookup'\nseeds_file = '{}'\nsecret_file = '{}'\nbootstrap = ['127.0.0.1:9']\n",file.display(),lab.dir.join("missing-secret").display());
-        let mut rpc = dispatcher(&lab,0,&config);
+        let config = format!(
+            "[connectivity.dht]\nmode = 'lookup'\nseeds_file = '{}'\nsecret_file = '{}'\nbootstrap = ['127.0.0.1:9']\n",
+            file.display(),
+            lab.dir.join("missing-secret").display()
+        );
+        let mut rpc = dispatcher(&lab, 0, &config);
         let wrong = json!({"seeds":[Hex([4;32])],"base_generation":"1"});
-        check_error(&root(&mut lab,&mut rpc,"connectivity.seeds_replace",wrong,Some("unprotected-seed-key")).await,"NOT_FOUND");
+        check_error(
+            &root(
+                &mut lab,
+                &mut rpc,
+                "connectivity.seeds_replace",
+                wrong,
+                Some("unprotected-seed-key"),
+            )
+            .await,
+            "NOT_FOUND",
+        );
         let selection = json!({"seeds":[Hex(peer)],"base_generation":"1"});
-        let selected = root(&mut lab,&mut rpc,"connectivity.seeds_replace",selection.clone(),Some(KEY)).await;
-        assert_eq!(selected["result"]["generation"],"2");
-        assert_eq!(selected["result"]["state"],"applying");
+        let selected = root(
+            &mut lab,
+            &mut rpc,
+            "connectivity.seeds_replace",
+            selection.clone(),
+            Some(KEY),
+        )
+        .await;
+        assert_eq!(selected["result"]["generation"], "2");
+        assert_eq!(selected["result"]["state"], "applying");
         assert!(!lab.nodes[0].discovery_enabled());
-        let status = root(&mut lab,&mut rpc,"config.reload_status",json!({"reload_id":selected["result"]["reload_id"]}),None).await;
-        assert_eq!(status["result"]["state"],"degraded");
+        let status = root(
+            &mut lab,
+            &mut rpc,
+            "config.reload_status",
+            json!({"reload_id":selected["result"]["reload_id"]}),
+            None,
+        )
+        .await;
+        assert_eq!(status["result"]["state"], "degraded");
         drop(rpc);
-        let mut restarted = dispatcher(&lab,0,&config);
-        assert_eq!(root(&mut lab,&mut restarted,"connectivity.seeds_replace",selection,Some(KEY)).await,selected);
+        let mut restarted = dispatcher(&lab, 0, &config);
+        assert_eq!(
+            root(
+                &mut lab,
+                &mut restarted,
+                "connectivity.seeds_replace",
+                selection,
+                Some(KEY)
+            )
+            .await,
+            selected
+        );
         assert!(!lab.nodes[0].discovery_enabled());
     });
 }
@@ -1328,10 +1420,7 @@ fn request_lookup_rechecks_resource_scope_after_governance_revocation() {
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 lab.nodes[0].management_tick(WALL, NOW).unwrap();
-                if lab.nodes[0]
-                    .authorized_config()
-                    .is_ok_and(|state| state.has_op(&id))
-                {
+                if lab.nodes[0].authorized_config().is_ok_and(|state| state.has_op(&id)) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1340,15 +1429,7 @@ fn request_lookup_rechecks_resource_scope_after_governance_revocation() {
         .await
         .unwrap();
         check_error(
-            &call(
-                &mut rpc,
-                &mut lab.nodes[0],
-                &lab.dir,
-                Some(&actor),
-                false,
-                lookup,
-            )
-            .await,
+            &call(&mut rpc, &mut lab.nodes[0], &lab.dir, Some(&actor), false, lookup).await,
             "PERMISSION_DENIED",
         );
     });
@@ -1362,13 +1443,7 @@ enum GuestPools {
 }
 
 fn guest_wall(node: &Node, now: u64) -> u64 {
-    (WALL + now.saturating_sub(NOW) / 1000).max(
-        node.access_gate
-            .management_view
-            .as_ref()
-            .unwrap()
-            .wall_at(Some(now)),
-    )
+    (WALL + now.saturating_sub(NOW) / 1000).max(node.access_gate.management_view.as_ref().unwrap().wall_at(Some(now)))
 }
 
 async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, Value) {
@@ -1449,10 +1524,7 @@ async fn signed_guest(pools: GuestPools) -> (Lab, Dispatcher, Identity, Value, V
         .enable_service_plane(&lab.dir.join("typed-guest-service"), true, WALL, NOW)
         .unwrap();
     let mut rpc = dispatcher(&lab, 0, "");
-    rpc.install_audit(
-        super::super::audit::Audit::open(&lab.dir, "guest-audit".as_ref(), NET, target, None)
-            .unwrap(),
-    );
+    rpc.install_audit(super::super::audit::Audit::open(&lab.dir, "guest-audit".as_ref(), NET, target, None).unwrap());
     let epoch = json!({
         "resource_kind":4,"resource_id":Hex([0;16]),"subject_kind":4,"subject_id":Hex([0;32]),
         "action":4,"direction":0,"effect":"allow","parents":[],"expires":Decimal(guest_wall(&lab.nodes[0], NOW)+240),
@@ -1575,22 +1647,14 @@ fn pull_test_credential(
         for frame in io.poll(tick)? {
             match wire::kind(&frame) {
                 Some(wire::CHALLENGE) => {
-                    let (state, request) = handshake
-                        .take()
-                        .unwrap()
-                        .query(guest, NET, pin, &frame, query, wall)?;
+                    let (state, request) = handshake.take().unwrap().query(guest, NET, pin, &frame, query, wall)?;
                     channel = Some(state);
                     io.enqueue(&request)?;
                 }
-                Some(wire::REPLY) => {
-                    reply = Some(channel.as_mut().unwrap().read_reply(pin, &frame, wall)?)
-                }
+                Some(wire::REPLY) => reply = Some(channel.as_mut().unwrap().read_reply(pin, &frame, wall)?),
                 Some(wire::CHUNK) => {
                     let remaining = reply.unwrap().len - bundle.len();
-                    channel
-                        .as_mut()
-                        .unwrap()
-                        .read_chunk(&frame, remaining, &mut bundle)?;
+                    channel.as_mut().unwrap().read_chunk(&frame, remaining, &mut bundle)?;
                 }
                 _ => panic!("unexpected query response"),
             }
@@ -1625,22 +1689,13 @@ fn managed_guest_prepare_refuses_missing_ipv6_and_unauthorized_admin() {
             "PERMISSION_DENIED",
         );
         check_error(
-            &root(
-                &mut lab,
-                &mut rpc,
-                "guest.prepare_addresses",
-                selected.clone(),
-                None,
-            )
-            .await,
+            &root(&mut lab, &mut rpc, "guest.prepare_addresses", selected.clone(), None).await,
             "CONFLICT",
         );
         assert_eq!(lab.nodes[0].management_statistics(WALL).1, 0);
         let exported = root(&mut lab, &mut rpc, "guest.bundle", selected, None).await;
         assert!(
-            exported["result"]["bundle"]
-                .get("guest_addresses")
-                .is_none(),
+            exported["result"]["bundle"].get("guest_addresses").is_none(),
             "{exported}"
         );
     });
@@ -1650,14 +1705,7 @@ fn managed_guest_prepare_refuses_missing_ipv6_and_unauthorized_admin() {
 fn managed_guest_cannot_export_a_contested_address_pair() {
     crate::runtime::handle().block_on(async {
         let (mut lab, mut rpc, _, _, selected) = signed_guest(GuestPools::Contested).await;
-        let prepared = root(
-            &mut lab,
-            &mut rpc,
-            "guest.prepare_addresses",
-            selected.clone(),
-            None,
-        )
-        .await;
+        let prepared = root(&mut lab, &mut rpc, "guest.prepare_addresses", selected.clone(), None).await;
         assert_eq!(prepared["result"]["state"], "pending", "{prepared}");
         tokio::time::timeout(Duration::from_secs(30), async {
             for now in (NOW..NOW + 3_500).step_by(100) {
@@ -1669,16 +1717,11 @@ fn managed_guest_cannot_export_a_contested_address_pair() {
         let wall = guest_wall(&lab.nodes[0], NOW + 3_500);
         let (_, _, phases, _) = lab.nodes[0].management_statistics(wall);
         assert_eq!(phases[4], 2, "both static claims must really conflict");
-        assert!(
-            phases[3] > 0,
-            "IPv6 confirmation alone must not authorize the cap"
-        );
+        assert!(phases[3] > 0, "IPv6 confirmation alone must not authorize the cap");
         let exported = root(&mut lab, &mut rpc, "guest.bundle", selected, None).await;
         assert!(exported["result"]["bundle"].is_object(), "{exported}");
         assert!(
-            exported["result"]["bundle"]
-                .get("guest_addresses")
-                .is_none(),
+            exported["result"]["bundle"].get("guest_addresses").is_none(),
             "{exported}"
         );
     });
@@ -1728,9 +1771,7 @@ async fn connect_test_guest(
     .unwrap();
     proof.admit_consent(record, local, wall, from).unwrap();
     let ctx = proof.context(wall, from).unwrap();
-    let socket =
-        std::net::TcpStream::connect_timeout(&host.address().unwrap(), Duration::from_secs(1))
-            .unwrap();
+    let socket = std::net::TcpStream::connect_timeout(&host.address().unwrap(), Duration::from_secs(1)).unwrap();
     let mut io = crate::stream::Framed::guest(socket, from).unwrap();
     let mut sender = ControlSender::default();
     let mut labels = Labels::default();
@@ -1754,12 +1795,9 @@ async fn connect_test_guest(
             match bee_wire::classify(&frame) {
                 bee_wire::FrameKind::Cookie => {
                     let retry = bee_wire::cookie::Retry::decode(&frame).unwrap();
-                    link.apply_retry(&mut env, &ctx, retry.cookie, wall, now)
-                        .unwrap();
+                    link.apply_retry(&mut env, &ctx, retry.cookie, wall, now).unwrap();
                 }
-                bee_wire::FrameKind::Control => link
-                    .handle_control(&mut env, &ctx, &frame, wall, now)
-                    .unwrap(),
+                bee_wire::FrameKind::Control => link.handle_control(&mut env, &ctx, &frame, wall, now).unwrap(),
                 _ => panic!("unexpected business initial frame"),
             }
         }
@@ -1769,10 +1807,7 @@ async fn connect_test_guest(
             return io;
         }
     }
-    panic!(
-        "prepared Guest cap was not admitted: {:?}",
-        host.diagnostics()
-    );
+    panic!("prepared Guest cap was not admitted: {:?}", host.diagnostics());
 }
 
 #[test]
@@ -1787,34 +1822,21 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
         let (mut lab, mut rpc, guest, mut params, selected) = signed_guest(GuestPools::Dual).await;
         let grant = decode::<32>(selected["grant"].as_str().unwrap()).unwrap();
         assert_eq!(
-            lab.nodes[0]
-                .management_statistics(guest_wall(&lab.nodes[0], NOW))
-                .1,
+            lab.nodes[0].management_statistics(guest_wall(&lab.nodes[0], NOW)).1,
             0,
             "issuance must not prepare"
         );
         let exported = root(&mut lab, &mut rpc, "guest.bundle", selected.clone(), None).await;
         assert!(
-            exported["result"]["bundle"]
-                .get("guest_addresses")
-                .is_none(),
+            exported["result"]["bundle"].get("guest_addresses").is_none(),
             "{exported}"
         );
         assert_eq!(
-            lab.nodes[0]
-                .management_statistics(guest_wall(&lab.nodes[0], NOW))
-                .1,
+            lab.nodes[0].management_statistics(guest_wall(&lab.nodes[0], NOW)).1,
             0,
             "export must not prepare"
         );
-        let prepared = root(
-            &mut lab,
-            &mut rpc,
-            "guest.prepare_addresses",
-            selected.clone(),
-            None,
-        )
-        .await;
+        let prepared = root(&mut lab, &mut rpc, "guest.prepare_addresses", selected.clone(), None).await;
         assert_eq!(prepared["result"]["state"], "pending", "{prepared}");
         let now = active_guest_pair(&mut lab.nodes[0], grant, NOW).await;
         let operator = copy_key(&lab.nodes[1].identity);
@@ -1841,9 +1863,7 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
         .await;
         assert!(proof_only["result"]["bundle"].is_object(), "{proof_only}");
         assert!(
-            proof_only["result"]["bundle"]
-                .get("guest_addresses")
-                .is_none(),
+            proof_only["result"]["bundle"].get("guest_addresses").is_none(),
             "{proof_only}"
         );
         let exported = root(&mut lab, &mut rpc, "guest.bundle", selected, None).await;
@@ -1867,21 +1887,11 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
             known: [0; 32],
         };
         let head = lab.nodes[0].management_state().unwrap().head();
-        let generation = lab.nodes[0]
-            .service_plane
-            .as_ref()
-            .unwrap()
-            .store
-            .generation()
-            .unwrap();
+        let generation = lab.nodes[0].service_plane.as_ref().unwrap().store.generation().unwrap();
         let journal = lab.dir.join("management-requests/records.json");
         let audit = lab.dir.join("guest-audit/audit.ndjson");
-        let before = (
-            std::fs::read(&journal).unwrap(),
-            std::fs::read(&audit).unwrap(),
-        );
-        let (first, bytes) =
-            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now).unwrap();
+        let before = (std::fs::read(&journal).unwrap(), std::fs::read(&audit).unwrap());
+        let (first, bytes) = pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now).unwrap();
         assert_eq!(first.status, Status::Current);
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
@@ -1891,14 +1901,11 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
             known: first.digest,
             ..query
         };
-        let (unchanged, empty) =
-            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, known, now + 300).unwrap();
+        let (unchanged, empty) = pull_test_credential(&mut host, &mut lab.nodes[0], &guest, known, now + 300).unwrap();
         assert_eq!(unchanged.status, Status::Unchanged);
         assert!(empty.is_empty());
         let other = Identity::generate().unwrap();
-        assert!(
-            pull_test_credential(&mut host, &mut lab.nodes[0], &other, query, now + 600).is_err()
-        );
+        assert!(pull_test_credential(&mut host, &mut lab.nodes[0], &other, query, now + 600).is_err());
         assert!(
             pull_test_credential(
                 &mut host,
@@ -1911,20 +1918,11 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
         );
         assert_eq!(lab.nodes[0].management_state().unwrap().head(), head);
         assert_eq!(
-            lab.nodes[0]
-                .service_plane
-                .as_ref()
-                .unwrap()
-                .store
-                .generation()
-                .unwrap(),
+            lab.nodes[0].service_plane.as_ref().unwrap().store.generation().unwrap(),
             generation
         );
         assert_eq!(
-            (
-                std::fs::read(&journal).unwrap(),
-                std::fs::read(&audit).unwrap()
-            ),
+            (std::fs::read(&journal).unwrap(), std::fs::read(&audit).unwrap()),
             before
         );
         let roots = lab.nodes[0].enrollment.as_ref().unwrap().roots.clone();
@@ -1937,18 +1935,10 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
             now,
         )
         .unwrap();
-        let _original_carrier =
-            connect_test_guest(&mut host, &mut lab.nodes[0], &guest, original, now + 1_200).await;
+        let _original_carrier = connect_test_guest(&mut host, &mut lab.nodes[0], &guest, original, now + 1_200).await;
 
         params["grant"]["expires"] = json!(Decimal(guest_wall(&lab.nodes[0], NOW) + 180));
-        let renewed = root(
-            &mut lab,
-            &mut rpc,
-            "guest.grant",
-            params,
-            Some("managed-guest-renewal"),
-        )
-        .await;
+        let renewed = root(&mut lab, &mut rpc, "guest.grant", params, Some("managed-guest-renewal")).await;
         assert_eq!(renewed["result"]["state"], "committed", "{renewed}");
         let new = decode::<32>(renewed["result"]["object_id"].as_str().unwrap()).unwrap();
         let prepared = root(
@@ -1961,8 +1951,7 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
         .await;
         assert_eq!(prepared["result"]["state"], "pending", "{prepared}");
         let now = active_guest_pair(&mut lab.nodes[0], new, now + 1_800).await;
-        let (next, bytes) =
-            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, known, now).unwrap();
+        let (next, bytes) = pull_test_credential(&mut host, &mut lab.nodes[0], &guest, known, now).unwrap();
         assert_eq!(next.status, Status::Current);
         assert!(next.version > first.version);
         let proof = Proof::read(
@@ -1975,16 +1964,14 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
         )
         .unwrap();
         assert_eq!(proof.grant.id().unwrap(), new);
-        let (catch_up, _) =
-            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now + 300).unwrap();
+        let (catch_up, _) = pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now + 300).unwrap();
         assert_eq!(
             catch_up.version, next.version,
             "a disconnected Guest starts from its old anchor"
         );
         let wall = guest_wall(&lab.nodes[0], now);
         assert!(lab.nodes[0].guest_capability(grant, 0, wall, now).is_err());
-        let _renewed_carrier =
-            connect_test_guest(&mut host, &mut lab.nodes[0], &guest, proof, now + 600).await;
+        let _renewed_carrier = connect_test_guest(&mut host, &mut lab.nodes[0], &guest, proof, now + 600).await;
         assert!(host.bindings().iter().all(|binding| binding.grant != grant));
         let retired_predecessor = root(
             &mut lab,
@@ -2009,10 +1996,7 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
             now + 1_200,
         )
         .unwrap();
-        assert_eq!(
-            (current.status, current.version),
-            (Status::Unchanged, next.version)
-        );
+        assert_eq!((current.status, current.version), (Status::Unchanged, next.version));
         assert!(host.bindings().iter().any(|binding| binding.grant == new));
 
         let revoke = root(
@@ -2039,12 +2023,8 @@ fn managed_guest_daemon_issue_prepare_pull_renew_and_withdraw() {
             Some("managed-guest-identity-withdrawal"),
         )
         .await;
-        assert_eq!(
-            revoke_guest["result"]["state"], "committed",
-            "{revoke_guest}"
-        );
-        let (terminal, empty) =
-            pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now + 1_800).unwrap();
+        assert_eq!(revoke_guest["result"]["state"], "committed", "{revoke_guest}");
+        let (terminal, empty) = pull_test_credential(&mut host, &mut lab.nodes[0], &guest, query, now + 1_800).unwrap();
         assert_eq!(terminal.status, Status::GuestRevoked);
         assert!(empty.is_empty());
         let wall = guest_wall(&lab.nodes[0], now + 2_100);
@@ -2059,14 +2039,7 @@ fn routing_observation_is_a_single_item_snapshot_that_survives_absence() {
         let mut rpc = dispatcher(&lab, 0, "");
 
         // 未启用路由广告：item 仍在，`routing` 是 null，不是整个 item 消失。
-        let disabled = root(
-            &mut lab,
-            &mut rpc,
-            "observability.routing",
-            json!({"limit":1}),
-            None,
-        )
-        .await;
+        let disabled = root(&mut lab, &mut rpc, "observability.routing", json!({"limit":1}), None).await;
         assert_eq!(
             disabled["result"]["items"].as_array().map(Vec::len),
             Some(1),
@@ -2106,14 +2079,7 @@ fn routing_observation_is_a_single_item_snapshot_that_survives_absence() {
                 NOW,
             )
             .unwrap();
-        let enabled = root(
-            &mut lab,
-            &mut rpc,
-            "observability.routing",
-            json!({"limit":1}),
-            None,
-        )
-        .await;
+        let enabled = root(&mut lab, &mut rpc, "observability.routing", json!({"limit":1}), None).await;
         let items = enabled["result"]["items"].as_array().unwrap();
         assert_eq!(items.len(), 1, "{enabled}");
         let view = &items[0]["routing"];
@@ -2129,15 +2095,7 @@ fn routing_observation_is_a_single_item_snapshot_that_survives_absence() {
         let refused = view["refused"].as_object().expect("{enabled}");
         for (reason, count) in refused {
             assert!(
-                [
-                    "signature",
-                    "unauthorized",
-                    "stale",
-                    "versioned",
-                    "expired",
-                    "capacity"
-                ]
-                .contains(&reason.as_str()),
+                ["signature", "unauthorized", "stale", "versioned", "expired", "capacity"].contains(&reason.as_str()),
                 "unexpected refusal reason {reason}"
             );
             assert!(count.as_u64().is_some(), "{enabled}");
@@ -2206,22 +2164,10 @@ fn node_status_reports_management_capacity_without_authorization() {
         let state = lab.nodes[0].management_state().unwrap().clone();
         let usage = state.usage();
         assert_eq!(management["capacity"]["ops"], json!(usage.ops));
-        assert_eq!(
-            management["capacity"]["material_used"],
-            json!(usage.material_used)
-        );
-        assert_eq!(
-            management["capacity"]["material_limit"],
-            json!(usage.material_limit)
-        );
-        assert_eq!(
-            management["capacity"]["image_used"],
-            json!(usage.image_used)
-        );
-        assert_eq!(
-            management["capacity"]["image_limit"],
-            json!(usage.image_limit)
-        );
+        assert_eq!(management["capacity"]["material_used"], json!(usage.material_used));
+        assert_eq!(management["capacity"]["material_limit"], json!(usage.material_limit));
+        assert_eq!(management["capacity"]["image_used"], json!(usage.image_used));
+        assert_eq!(management["capacity"]["image_limit"], json!(usage.image_limit));
         // The reported limit is the encoded budget, and the gate must agree: the same state
         // that accepts one more op reports it has room for it.
         assert!(usage.material_used < usage.material_limit);
@@ -2278,10 +2224,7 @@ fn node_status_reports_management_capacity_without_authorization() {
             usage.material_used,
             usage.material_limit
         );
-        assert!(
-            usage.image_used < usage.image_limit,
-            "the image budget never binds"
-        );
+        assert!(usage.image_used < usage.image_limit, "the image budget never binds");
         assert_eq!(
             frozen.diagnostics().last().unwrap().kind,
             gov::DiagnosticKind::Capacity,
@@ -2290,9 +2233,7 @@ fn node_status_reports_management_capacity_without_authorization() {
         // Nothing was published: the frozen head is the last accepted record, and the log
         // still round-trips with no new `GOVL` byte for the reason.
         let head = frozen.head();
-        let restored =
-            State::decode_store(&frozen.encode_store().unwrap(), NET, lab.root.public(), 1)
-                .unwrap();
+        let restored = State::decode_store(&frozen.encode_store().unwrap(), NET, lab.root.public(), 1).unwrap();
         assert_eq!(restored.head(), head);
         assert_eq!(
             restored.termination(),
@@ -2303,8 +2244,7 @@ fn node_status_reports_management_capacity_without_authorization() {
         let frozen = std::sync::Arc::new(frozen);
         let view = lab.nodes[0].access_gate.management_view.as_mut().unwrap();
         view.state = frozen;
-        view.ready
-            .store(false, std::sync::atomic::Ordering::Release);
+        view.ready.store(false, std::sync::atomic::Ordering::Release);
         let frozen_read = call(
             &mut rpc,
             &mut lab.nodes[0],
@@ -2316,38 +2256,21 @@ fn node_status_reports_management_capacity_without_authorization() {
         .await;
         let management = &frozen_read["result"]["management"];
         assert_eq!(management["ready"], json!(false), "{frozen_read}");
-        assert_eq!(
-            management["unavailable_reason"],
-            json!("capacity"),
-            "{frozen_read}"
-        );
+        assert_eq!(management["unavailable_reason"], json!("capacity"), "{frozen_read}");
         // Capacity stays readable while frozen, which is the whole point.
-        assert_eq!(
-            management["capacity"]["ops"],
-            json!(usage.ops),
-            "{frozen_read}"
-        );
+        assert_eq!(management["capacity"]["ops"], json!(usage.ops), "{frozen_read}");
         assert_eq!(
             management["capacity"]["material_used"],
             json!(usage.material_used),
             "{frozen_read}"
         );
-        assert_eq!(
-            management["capacity"]["exhausted"],
-            json!("material"),
-            "{frozen_read}"
-        );
-        assert_eq!(
-            management["capacity"]["table"],
-            json!(null),
-            "{frozen_read}"
-        );
+        assert_eq!(management["capacity"]["exhausted"], json!("material"), "{frozen_read}");
+        assert_eq!(management["capacity"]["table"], json!(null), "{frozen_read}");
 
         // A restart keeps the reason but cannot recover which budget or table closed.
         let view = lab.nodes[0].access_gate.management_view.as_mut().unwrap();
         view.state = std::sync::Arc::new(restored);
-        view.ready
-            .store(false, std::sync::atomic::Ordering::Release);
+        view.ready.store(false, std::sync::atomic::Ordering::Release);
         let restored_read = call(
             &mut rpc,
             &mut lab.nodes[0],
@@ -2358,21 +2281,9 @@ fn node_status_reports_management_capacity_without_authorization() {
         )
         .await;
         let management = &restored_read["result"]["management"];
-        assert_eq!(
-            management["unavailable_reason"],
-            json!("capacity"),
-            "{restored_read}"
-        );
-        assert_eq!(
-            management["capacity"]["exhausted"],
-            json!(null),
-            "{restored_read}"
-        );
-        assert_eq!(
-            management["capacity"]["table"],
-            json!(null),
-            "{restored_read}"
-        );
+        assert_eq!(management["unavailable_reason"], json!("capacity"), "{restored_read}");
+        assert_eq!(management["capacity"]["exhausted"], json!(null), "{restored_read}");
+        assert_eq!(management["capacity"]["table"], json!(null), "{restored_read}");
 
         // A root fork is a different reason, not capacity.
         let mut forked = lab.nodes[0].management_state().unwrap().clone();

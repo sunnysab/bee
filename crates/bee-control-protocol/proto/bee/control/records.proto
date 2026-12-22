@@ -1,0 +1,1162 @@
+syntax = "proto3";
+package bee.control;
+
+import "bee/control/common.proto";
+import "bee/control/status.proto";
+
+enum NodeStopState {
+  NODE_STOP_STATE_UNSPECIFIED = 0;
+  NODE_STOP_STATE_STOPPED = 1;
+}
+
+enum NodeDisconnectState {
+  NODE_DISCONNECT_STATE_UNSPECIFIED = 0;
+  NODE_DISCONNECT_STATE_REQUESTED = 1;
+}
+
+// @json upper
+enum RejoinInputFormat {
+  REJOIN_INPUT_FORMAT_UNSPECIFIED = 0;
+  REJOIN_INPUT_FORMAT_RJNB = 1;
+}
+
+enum AclVerdict {
+  ACL_VERDICT_UNSPECIFIED = 0;
+  ACL_VERDICT_ALLOW = 1;
+  ACL_VERDICT_DENY = 2;
+  ACL_VERDICT_ABSENT = 3;
+}
+
+enum AddressPhase {
+  ADDRESS_PHASE_UNSPECIFIED = 0;
+  ADDRESS_PHASE_UNASSIGNED = 1;
+  ADDRESS_PHASE_PROPOSED = 2;
+  ADDRESS_PHASE_TENTATIVE = 3;
+  ADDRESS_PHASE_ACTIVE = 4;
+  ADDRESS_PHASE_CONFLICT = 5;
+  ADDRESS_PHASE_RENUMBERING = 6;
+  ADDRESS_PHASE_RELEASED = 7;
+  ADDRESS_PHASE_EXPIRED = 8;
+}
+
+message QueuedSubmission {
+  // @len 32
+  optional bytes op_id = 1;
+  optional OperationState state = 2;
+  optional bool committed = 3;
+}
+
+message Submission {
+  // @oneof untagged
+  oneof kind {
+    OperationStatus status = 1;
+    QueuedSubmission queued = 2;
+  }
+}
+
+message ObjectCommit {
+  // @len 32
+  optional bytes object_id = 1;
+  optional OperationState state = 2;
+}
+
+message SecretRotation {
+  optional OperationState state = 1;
+  optional uint64 overlap_ms = 2;
+}
+
+message PreparedOperation {
+  // @json base64
+  optional bytes signing_input_base64 = 1;
+  optional string prepare_token = 2;
+  // @json decimal
+  optional uint64 expires_at = 3;
+}
+
+message NodeStopped {
+  optional NodeStopState state = 1;
+}
+
+message NodeDisconnectResponse {
+  // @len 32
+  optional bytes peer = 1;
+  optional NodeDisconnectState state = 2;
+}
+
+message StunStarted {
+  optional StunStartState state = 1;
+  optional uint64 socket = 2;
+  optional string server = 3;
+}
+
+message NetworkExportChunk {
+  optional string toml = 1;
+}
+
+message ConnectivityPolicyRecord {
+  // @len 32
+  optional bytes node = 1;
+  optional bool mapping_allow = 2;
+  optional DhtMode dht_allow = 3;
+  // @len 32
+  optional bytes op = 4;
+}
+
+message CapabilityRecord {
+  // @len 32
+  optional bytes grant = 1;
+  // @len 32
+  optional bytes subject = 2;
+  optional uint32 mask = 3;
+  optional Scope scope = 4;
+  // @json decimal
+  optional uint64 not_before = 5;
+  // @json decimal
+  optional uint64 expires = 6;
+  // @optional
+  // @json null
+  // @len 32
+  optional bytes revoked_by = 7;
+  optional bool active = 8;
+}
+
+message ManagementSelf {
+  // @len 32
+  optional bytes public = 1;
+  // @len 32
+  optional bytes principal = 2;
+  optional bool root = 3;
+  optional bool local_root = 4;
+  // @json decimal
+  optional uint64 next_author_seq = 5;
+  repeated CapabilityGrant grants = 6;
+}
+
+message MemberRecord {
+  // @len 32
+  optional bytes node = 1;
+  // @len 16
+  optional bytes resource = 2;
+  // @optional
+  // @json null
+  // @len 32
+  optional bytes principal = 3;
+  // @json decimal
+  optional uint64 expires = 4;
+  optional bool relay = 5;
+  optional bool data = 6;
+  // @len 32
+  optional bytes op = 7;
+}
+
+message MemberDetail {
+  optional HeadRef head = 1;
+  optional MemberRecord member = 2;
+}
+
+message FirewallRuleDto {
+  // @len 32
+  optional bytes context = 1;
+  // @len 16
+  optional bytes rule = 2;
+  optional uint32 priority = 3;
+  optional Direction init_direction = 4;
+  optional string src = 5;
+  optional string dst = 6;
+  optional uint32 protocol = 7;
+  optional uint32 src_port_start = 8;
+  optional uint32 src_port_end = 9;
+  optional uint32 dst_port_start = 10;
+  optional uint32 dst_port_end = 11;
+  optional uint32 icmp_type = 12;
+  optional uint32 icmp_code = 13;
+  optional Effect effect = 14;
+  // @json decimal
+  optional uint64 valid_until = 15;
+}
+
+message FirewallRuleRecord {
+  optional FirewallRuleDto rule = 1;
+  // @len 32
+  optional bytes op = 2;
+}
+
+message NodeAclRuleRecord {
+  // @len 16
+  optional bytes rule = 1;
+  // @len 32
+  optional bytes subject = 2;
+  // @len 16
+  optional bytes resource = 3;
+  optional Effect effect = 4;
+  // @json decimal
+  optional uint64 valid_until = 5;
+  // @len 32
+  optional bytes op = 6;
+}
+
+message PacketAclRuleRecord {
+  // @len 16
+  optional bytes rule = 1;
+  optional uint32 priority = 2;
+  optional string src = 3;
+  optional string dst = 4;
+  optional PacketProtocol proto = 5;
+  optional uint32 src_port_start = 6;
+  optional uint32 src_port_end = 7;
+  optional uint32 dst_port_start = 8;
+  optional uint32 dst_port_end = 9;
+  optional Effect effect = 10;
+  // @json decimal
+  optional uint64 valid_until = 11;
+  // @len 32
+  optional bytes op = 12;
+}
+
+message AclRuleRecord {
+  // @oneof tagged kind
+  oneof kind {
+    NodeAclRuleRecord node = 1;
+    PacketAclRuleRecord packet = 2;
+  }
+}
+
+message AclEvaluation {
+  optional HeadRef head = 1;
+  optional AclVerdict verdict = 2;
+}
+
+message PoolRecord {
+  // @len 16
+  optional bytes pool = 1;
+  // @len 16
+  optional bytes realm = 2;
+  optional string address = 3;
+  optional uint32 prefix_len = 4;
+  optional PoolKind kind = 5;
+  optional uint32 lease_secs = 6;
+  // @len 32
+  optional bytes op = 7;
+}
+
+message AddressClaimRecord {
+  // @len 32
+  optional bytes claim = 1;
+  // @len 16
+  optional bytes realm = 2;
+  // @len 16
+  optional bytes pool = 3;
+  // @len 32
+  optional bytes node = 4;
+  optional string address = 5;
+  optional AddressClaimKind kind = 6;
+  // @json decimal
+  optional uint64 generation = 7;
+  // @json decimal
+  optional uint64 valid_until = 8;
+  // @len 32
+  optional bytes op = 9;
+}
+
+message AddressRecord {
+  // @len 32
+  optional bytes claim = 1;
+  // @len 32
+  optional bytes node = 2;
+  // @len 16
+  optional bytes pool = 3;
+  optional string address = 4;
+  optional AddressClaimKind kind = 5;
+  optional AddressPhase phase = 6;
+  // @json decimal
+  optional uint64 valid_until = 7;
+  // @len 32
+  optional bytes proof = 8;
+}
+
+message ServiceDefinitionTemplate {
+  // @len 6
+  optional bytes network = 1;
+  // @len 32
+  optional bytes member_public = 2;
+  optional string usage = 3;
+}
+
+message ServiceDelegateDto {
+  // @len 32
+  optional bytes node = 1;
+  optional uint32 port = 2;
+}
+
+message ServiceDelegateList {
+  repeated ServiceDelegateDto items = 1;
+}
+
+message ServiceDefinitionDto {
+  // @optional
+  // @json null
+  // @len 16
+  optional bytes service = 1;
+  // @len 16
+  optional bytes namespace = 2;
+  optional uint32 virtual_port = 3;
+  // @json list
+  optional ServiceDelegateList delegates = 4;
+  // @json decimal
+  optional uint64 expires = 5;
+}
+
+message ServiceInstanceDto {
+  // @len 16
+  optional bytes service = 1;
+  // @len 16
+  optional bytes id = 2;
+  // @len 32
+  optional bytes definition = 3;
+  // @len 32
+  optional bytes target = 4;
+  optional uint32 target_port = 5;
+  optional uint32 weight = 6;
+}
+
+message ServiceDelegateRecord {
+  // @len 32
+  optional bytes node = 1;
+  optional uint32 port = 2;
+}
+
+message ServiceDefinitionRecord {
+  // @len 32
+  optional bytes object_id = 1;
+  // @len 16
+  optional bytes service = 2;
+  // @len 16
+  optional bytes namespace = 3;
+  optional uint32 virtual_port = 4;
+  repeated ServiceDelegateRecord delegates = 5;
+}
+
+message ServiceCandidateRecord {
+  // @len 32
+  optional bytes node = 1;
+  optional uint32 port = 2;
+  // @len 32
+  optional bytes definition = 3;
+  // @len 32
+  optional bytes instance = 4;
+}
+
+message ServicePolicyDto {
+  optional uint32 resource_kind = 1;
+  // @len 16
+  optional bytes resource_id = 2;
+  optional uint32 subject_kind = 3;
+  // @len 32
+  optional bytes subject_id = 4;
+  optional uint32 action = 5;
+  optional uint32 direction = 6;
+  optional PolicyEffect effect = 7;
+  // @json list
+  optional Hex32List parents = 8;
+  // @json decimal
+  optional uint64 expires = 9;
+}
+
+message ProxyBackendStatus {
+  optional string addr = 1;
+  optional bool healthy = 2;
+  optional uint64 selected = 3;
+}
+
+message ProxyStatus {
+  // @len 16
+  optional bytes service = 1;
+  optional bool running = 2;
+  // @optional
+  optional string listen = 3;
+  // @optional
+  optional uint64 active = 4;
+  // @optional
+  optional uint64 accepted = 5;
+  // @optional
+  optional uint64 rejected = 6;
+  // @optional
+  optional uint64 bytes = 7;
+  // @optional
+  optional uint64 selections = 8;
+  // @optional
+  optional uint64 healthy = 9;
+  // @optional
+  // @json list
+  optional ProxyBackendStatusList backends = 10;
+}
+
+message ProxyBackendStatusList {
+  repeated ProxyBackendStatus items = 1;
+}
+
+message ProxyStateChange {
+  // @len 16
+  optional bytes service = 1;
+  optional ServiceLifecycle state = 2;
+  // @optional
+  optional string listen = 3;
+}
+
+message ExposureStatus {
+  // @len 16
+  optional bytes exposure = 1;
+  // @len 16
+  optional bytes service = 2;
+  optional bool running = 3;
+  optional bool listening = 4;
+  // @optional
+  optional string listen = 5;
+  // @optional
+  optional uint64 active = 6;
+  // @optional
+  optional uint64 accepted = 7;
+  // @optional
+  optional uint64 rejected = 8;
+  // @optional
+  optional uint64 bytes = 9;
+  // @optional
+  optional uint64 selections = 10;
+}
+
+message ExposureStateChange {
+  // @len 16
+  optional bytes exposure = 1;
+  optional ServiceLifecycle state = 2;
+}
+
+message GuestBindingStatus {
+  // @len 32
+  optional bytes object_id = 1;
+  optional uint64 index = 2;
+}
+
+message GuestStatus {
+  // @len 16
+  optional bytes resource = 1;
+  repeated GuestBindingStatus bindings = 2;
+}
+
+message GuestResourceStatus {
+  // @len 16
+  optional bytes resource_id = 1;
+}
+
+message GuestGrantStatusRecord {
+  // @len 32
+  optional bytes object_id = 1;
+  // @len 16
+  optional bytes resource = 2;
+  // @json decimal
+  optional uint64 expires = 3;
+  optional bool expired = 4;
+  // @optional
+  // @json null
+  optional GuestRevocationTarget revocation = 5;
+  // @optional
+  // @json null
+  // @len 32
+  optional bytes revoked_by = 6;
+}
+
+message GuestAddressPreparation {
+  optional PreparationState state = 1;
+}
+
+message GuestCapabilityList {
+  repeated GuestCapabilityDto items = 1;
+}
+
+message GuestCapabilityDto {
+  optional uint32 resource_kind = 1;
+  // @len 16
+  optional bytes resource_id = 2;
+  // @len 32
+  optional bytes member_id = 3;
+  optional uint32 target_port = 4;
+  optional uint32 action = 5;
+  optional uint32 direction = 6;
+  // @len 32
+  optional bytes policy_head = 7;
+}
+
+message GuestGrantDto {
+  // @len 32
+  optional bytes guest_public = 1;
+  // @len 32
+  optional bytes guest_id = 2;
+  // @len 16
+  optional bytes nonce = 3;
+  // @len 32
+  optional bytes guest_epoch = 4;
+  optional uint32 connection_limit = 5;
+  optional uint32 rate_bytes_per_second = 6;
+  // @json decimal
+  optional uint64 byte_budget = 7;
+  optional uint32 flags = 8;
+  // @json list
+  optional GuestCapabilityList capabilities = 9;
+  // @json decimal
+  optional uint64 expires = 10;
+}
+
+message GuestRevoke {
+  optional GuestRevocationKind kind = 1;
+  // @len 32
+  optional bytes target = 2;
+}
+
+message GuestBundlePolicy {
+  optional bytes record = 1;
+  optional bytes ticket = 2;
+  optional bool expired = 3;
+  optional bool historical = 4;
+}
+
+message GuestBundleAddresses {
+  optional string ipv4 = 1;
+  optional string ipv6 = 2;
+}
+
+message GuestBundle {
+  optional string format = 1;
+  // @len 6
+  optional bytes network = 2;
+  optional bytes grant = 3;
+  optional uint64 cap_index = 4;
+  repeated bytes tickets = 5;
+  repeated GuestBundlePolicy policies = 6;
+  // @optional
+  optional GuestBundleAddresses guest_addresses = 7;
+}
+
+message GuestBundleResult {
+  optional GuestBundle bundle = 1;
+}
+
+message TicketInspection {
+  // @len 32
+  optional bytes subject = 1;
+  // @len 6
+  optional bytes network = 2;
+  // @json decimal
+  optional uint64 revision = 3;
+  // @json decimal
+  optional uint64 valid_from = 4;
+  // @json decimal
+  optional uint64 expires = 5;
+  optional bool revoked = 6;
+  optional bool verified = 7;
+}
+
+message TicketAdmission {
+  // @len 32
+  optional bytes node = 1;
+  // @json decimal
+  optional uint64 revision = 2;
+  optional TicketAdmissionState state = 3;
+}
+
+message TicketIssuance {
+  // @optional
+  // @json base64
+  optional bytes ticket = 1;
+  // @len 32
+  optional bytes ticket_sha256 = 2;
+  // @json decimal
+  optional uint64 revision = 3;
+  optional TicketIssueState state = 4;
+}
+
+message RejoinRequirements {
+  optional RejoinInputFormat input_format = 1;
+  optional uint64 max_package_bytes = 2;
+  optional uint64 live_seconds = 3;
+  // @len 32
+  optional bytes checkpoint_id = 4;
+}
+
+message RejoinPrepared {
+  // @len 16
+  optional bytes rejoin_id = 1;
+  // @optional
+  // @json base64
+  optional bytes request = 2;
+  optional RejoinPrepareState state = 3;
+  optional RejoinRequirements requirements = 4;
+}
+
+message RejoinImported {
+  optional RejoinPublishState state = 1;
+  // @len 32
+  optional bytes owner = 2;
+  optional OperationCommit head = 3;
+  optional string directory = 4;
+}
+
+message TransitGrantIssued {
+  // @len 32
+  optional bytes holder = 1;
+  // @json decimal
+  optional uint64 revision = 2;
+  // @json decimal
+  optional uint64 ticket_revision = 3;
+  // @json decimal
+  optional uint64 not_before = 4;
+  // @json decimal
+  optional uint64 expires = 5;
+  // @optional
+  optional bytes grant = 6;
+}
+
+message OperationClaims {
+  // @len 6
+  optional bytes network = 1;
+  // @json decimal
+  optional uint64 epoch = 2;
+  // @json decimal
+  optional uint64 author_seq = 3;
+  // @json decimal
+  optional uint64 issued = 4;
+  // @json decimal
+  optional uint64 expires = 5;
+  // @len 32
+  optional bytes capability_proof = 6;
+  // @json list
+  optional Hex32List parents = 7;
+}
+
+message SetNodeDefaultAction {
+  optional Effect effect = 1;
+}
+
+message SetDnsDomainAction {
+  optional string domain = 1;
+}
+
+message SetNodeNameAction {
+  // @len 32
+  optional bytes node = 1;
+  // @optional
+  // @json null
+  optional string name = 2;
+}
+
+message SetServiceNameAction {
+  // @len 16
+  optional bytes service = 1;
+  // @optional
+  // @json null
+  optional string name = 2;
+}
+
+message SetDnsAliasAction {
+  optional string name = 1;
+  // @optional
+  // @json null
+  optional string target = 2;
+}
+
+message GrantCapabilityAction {
+  // @len 32
+  optional bytes subject = 1;
+  optional uint32 mask = 2;
+  optional Scope scope = 3;
+  // @json decimal
+  optional uint64 not_before = 4;
+  // @json decimal
+  optional uint64 expires = 5;
+}
+
+message RevokeCapabilityAction {
+  // @len 32
+  optional bytes grant = 1;
+}
+
+message AddMemberAction {
+  // @optional
+  // @json null
+  optional uint32 group = 1;
+  // @len 32
+  optional bytes node = 2;
+  // @json decimal
+  optional uint64 expires = 3;
+  optional bool relay = 4;
+  optional bool data = 5;
+}
+
+message RemoveMemberAction {
+  // @len 32
+  optional bytes node = 1;
+}
+
+message PutAclRuleAction {
+  // @len 16
+  optional bytes rule = 1;
+  // @len 32
+  optional bytes subject = 2;
+  // @len 16
+  optional bytes resource = 3;
+  optional Effect effect = 4;
+  // @json decimal
+  optional uint64 valid_until = 5;
+}
+
+message RemoveAclRuleAction {
+  // @len 16
+  optional bytes rule = 1;
+  // @len 32
+  optional bytes expected = 2;
+}
+
+message SetIpPoolAction {
+  // @len 16
+  optional bytes pool = 1;
+  // @len 16
+  optional bytes realm = 2;
+  optional string address = 3;
+  optional uint32 prefix_len = 4;
+  optional PoolKind kind = 5;
+  optional uint32 lease_secs = 6;
+}
+
+message ReserveAddressAction {
+  // @len 32
+  optional bytes claim = 1;
+  // @len 16
+  optional bytes realm = 2;
+  // @len 16
+  optional bytes pool = 3;
+  // @len 32
+  optional bytes node = 4;
+  optional string address = 5;
+  optional AddressClaimKind kind = 6;
+  // @json decimal
+  optional uint64 generation = 7;
+  // @json decimal
+  optional uint64 valid_until = 8;
+}
+
+message ReleaseAddressAction {
+  // @len 32
+  optional bytes claim = 1;
+}
+
+message SetGuestPolicyAction {
+  // @len 16
+  optional bytes resource = 1;
+  optional bool enabled = 2;
+  optional uint32 max_lease_secs = 3;
+}
+
+message SetConnectivityPolicyAction {
+  // @len 32
+  optional bytes node = 1;
+  optional bool mapping_allow = 2;
+  optional DhtMode dht_allow = 3;
+}
+
+message PutPacketAclRuleAction {
+  // @len 16
+  optional bytes rule = 1;
+  optional uint32 priority = 2;
+  optional string src = 3;
+  optional string dst = 4;
+  optional PacketProtocol proto = 5;
+  optional uint32 src_port_start = 6;
+  optional uint32 src_port_end = 7;
+  optional uint32 dst_port_start = 8;
+  optional uint32 dst_port_end = 9;
+  optional Effect effect = 10;
+  // @json decimal
+  optional uint64 valid_until = 11;
+}
+
+message RemovePacketAclRuleAction {
+  // @len 16
+  optional bytes rule = 1;
+  // @len 32
+  optional bytes expected = 2;
+}
+
+message PutPathPolicyAction {
+  // @len 32
+  optional bytes node = 1;
+  // @len 32
+  optional bytes peer = 2;
+  // @len 32
+  optional bytes expected_op = 3;
+  optional Enforcement enforcement = 4;
+  optional RoutePolicy route = 5;
+  optional PathFamily family = 6;
+}
+
+message RemovePathPolicyAction {
+  // @len 32
+  optional bytes node = 1;
+  // @len 32
+  optional bytes peer = 2;
+  // @len 32
+  optional bytes expected_op = 3;
+}
+
+message PutFirewallRuleAction {
+  optional FirewallRuleDto rule = 1;
+  // @len 32
+  optional bytes expected_op = 2;
+}
+
+message RemoveFirewallRuleAction {
+  // @len 32
+  optional bytes context = 1;
+  // @len 16
+  optional bytes rule = 2;
+  // @len 32
+  optional bytes expected_op = 3;
+}
+
+message PeeringApprovalAction {
+  // @len 32
+  optional bytes import_key = 1;
+  // @json decimal
+  optional uint64 generation = 2;
+  // @json decimal
+  optional uint64 version = 3;
+  // @len 32
+  optional bytes digest = 4;
+  // @len 32
+  optional bytes limits = 5;
+  // @len 32
+  optional bytes expected_op = 6;
+  optional bool enabled = 7;
+}
+
+message PeeringRelayAction {
+  // @len 6
+  optional bytes remote_network = 1;
+  // @len 32
+  optional bytes remote_root = 2;
+  // @len 32
+  optional bytes relay = 3;
+  // @json list
+  optional Hex32List nodes = 4;
+  // @json decimal
+  optional uint64 valid_until = 5;
+  // @len 32
+  optional bytes expected_op = 6;
+  optional bool enabled = 7;
+}
+
+message Action {
+  // @oneof tagged type
+  oneof kind {
+    SetNodeDefaultAction set_node_default = 1;
+    SetDnsDomainAction set_dns_domain = 2;
+    SetNodeNameAction set_node_name = 3;
+    SetServiceNameAction set_service_name = 4;
+    SetDnsAliasAction set_dns_alias = 5;
+    GrantCapabilityAction grant_capability = 6;
+    RevokeCapabilityAction revoke_capability = 7;
+    AddMemberAction add_member = 8;
+    RemoveMemberAction remove_member = 9;
+    PutAclRuleAction put_acl_rule = 10;
+    RemoveAclRuleAction remove_acl_rule = 11;
+    SetIpPoolAction set_ip_pool = 12;
+    ReserveAddressAction reserve_address = 13;
+    ReleaseAddressAction release_address = 14;
+    SetGuestPolicyAction set_guest_policy = 15;
+    SetConnectivityPolicyAction set_connectivity_policy = 16;
+    PutPacketAclRuleAction put_packet_acl_rule = 17;
+    RemovePacketAclRuleAction remove_packet_acl_rule = 18;
+    PutPathPolicyAction put_path_policy = 19;
+    RemovePathPolicyAction remove_path_policy = 20;
+    PutFirewallRuleAction put_firewall_rule = 21;
+    RemoveFirewallRuleAction remove_firewall_rule = 22;
+    PeeringApprovalAction peering_approval = 23;
+    PeeringRelayAction peering_relay = 24;
+  }
+}
+
+message PrepareOp {
+  optional OperationClaims claims = 1;
+  // @len 32
+  optional bytes author_public = 2;
+  optional Action action = 3;
+}
+
+message OpDto {
+  optional OperationClaims claims = 1;
+  // @len 32
+  optional bytes author_public = 2;
+  optional Action action = 3;
+  // @len 64
+  optional bytes signature = 4;
+}
+
+message CommitDto {
+  optional OpDto op = 1;
+  // @json decimal
+  optional uint64 seq = 2;
+  // @len 32
+  optional bytes previous = 3;
+  // @json decimal
+  optional uint64 committed_at = 4;
+  // @len 64
+  optional bytes signature = 5;
+  // @len 32
+  optional bytes commit_id = 6;
+}
+
+message ServiceWithdraw {
+  optional ServiceWithdrawKind kind = 1;
+  // @len 32
+  optional bytes target = 2;
+}
+
+message ExposureLeaseDto {
+  // @len 16
+  optional bytes exposure_id = 1;
+  // @len 16
+  optional bytes service_id = 2;
+  optional string listen = 3;
+  // @json list
+  optional StringList sources = 4;
+  optional uint32 connection_limit = 5;
+  optional uint32 rate_bytes_per_second = 6;
+  // @len 32
+  optional bytes policy_head = 7;
+  optional bool public_bind = 8;
+  // @json decimal
+  optional uint64 expires = 9;
+}
+
+message ObservabilityStatistics {
+  optional StatisticsMode mode = 1;
+  optional Snapshot snapshot = 2;
+  repeated string counter_names = 3;
+  repeated string gauge_names = 4;
+  repeated uint64 histogram_bounds_us = 5;
+  repeated TransportKind transport_order = 6;
+}
+
+message ObservabilityNodeRecord {
+  // @len 32
+  optional bytes node_id = 1;
+  // @len 6
+  optional bytes network = 2;
+  // @optional
+  // @json null
+  // @json decimal
+  optional uint64 epoch = 3;
+  // @optional
+  // @json null
+  // @json decimal
+  optional uint64 head_seq = 4;
+  // @optional
+  // @json null
+  // @len 32
+  optional bytes head_id = 5;
+  // @optional
+  // @json null
+  // @len 32
+  optional bytes digest = 6;
+  // @optional
+  // @json null
+  optional bool ready = 7;
+  // @optional
+  optional bool address_forwarding_ready = 8;
+  // @optional
+  // @json decimal
+  optional uint64 kernel_route_version = 9;
+  // @optional
+  // @json null
+  optional bool business_materialized = 10;
+  optional ObservabilityNodeSource source = 11;
+  // @optional
+  optional MemberRecord member = 12;
+}
+
+message ObservabilityPathRecord {
+  // @len 16
+  optional bytes path = 1;
+  // @len 32
+  optional bytes peer = 2;
+  // @len 32
+  optional bytes next_hop = 3;
+  optional PathKind kind = 4;
+  optional TransportKind transport = 5;
+  // @optional
+  // @json null
+  optional string scheduler_mode = 6;
+  optional string local = 7;
+  optional string remote = 8;
+  // @optional
+  // @json null
+  optional PathPolicyOrigin rule_origin = 9;
+  // @optional
+  // @json null
+  optional PathPolicyRoute route_constraint = 10;
+  optional PathPolicyFamily family_constraint = 11;
+  optional OuterFamily outer_family = 12;
+  // @optional
+  // @json null
+  optional string fallback_reason = 13;
+  optional uint32 generation = 14;
+  optional uint64 expires_at_ms = 15;
+  // @optional
+  // @json null
+  optional uint64 rtt_us = 16;
+}
+
+message ObservabilityNeighborRecord {
+  // @len 32
+  optional bytes node = 1;
+  // @optional
+  // @json null
+  optional string alias = 2;
+  // @optional
+  // @json null
+  optional string node_ipv4 = 3;
+  // @optional
+  // @json null
+  optional string node_ipv6 = 4;
+  repeated string endpoints = 5;
+  optional bool neighbor = 6;
+  repeated ObservabilityPathRecord active_paths = 7;
+}
+
+message TopologyNodeKind {
+  // @len 32
+  optional bytes node = 1;
+  optional bool relay = 2;
+}
+
+message TopologyLinkKind {
+  // @len 32
+  optional bytes a = 1;
+  // @len 32
+  optional bytes b = 2;
+  optional TransportKind transport = 3;
+}
+
+message TopologyRouteKind {
+  // @len 32
+  optional bytes peer = 1;
+  // @len 32
+  optional bytes next = 2;
+}
+
+message ObservabilityTopologyRecord {
+  // @oneof tagged kind
+  oneof kind {
+    TopologyNodeKind node = 1;
+    TopologyLinkKind link = 2;
+    TopologyRouteKind route = 3;
+  }
+}
+
+message ObservabilityRoutingRecord {
+  // @optional
+  // @json null
+  optional RoutingObservation routing = 1;
+}
+
+message BenchStarted {
+  // @len 4
+  optional bytes run_id = 1;
+  optional BenchStartState state = 2;
+}
+
+message BenchSent {
+  optional uint32 bytes = 1;
+  optional uint32 chunks = 2;
+  // @optional
+  optional uint64 window_ms = 3;
+}
+
+message BenchRtt {
+  optional double p50 = 1;
+  optional double p95 = 2;
+  optional uint32 sent = 3;
+  optional uint64 received = 4;
+}
+
+message BenchReceive {
+  optional uint32 bytes = 1;
+  optional uint32 packets = 2;
+  optional uint32 elapsed_ms = 3;
+  optional double mbps = 4;
+}
+
+message BenchReply {
+  optional TransportKind transport = 1;
+  // @len 32
+  optional bytes next_hop = 2;
+  optional bool varied = 3;
+}
+
+message BenchMeasurement {
+  // @len 16
+  optional bytes path = 1;
+  optional TransportKind transport = 2;
+  // @len 32
+  optional bytes next_hop = 3;
+  optional BenchRoute route = 4;
+  optional BenchMeasurementStatus status = 5;
+  // @optional
+  optional string error = 6;
+  // @optional
+  optional string completed = 7;
+  optional BenchSent sent = 8;
+  // @optional
+  optional BenchRtt rtt_ms = 9;
+  // @optional
+  optional uint32 lost_chunks = 10;
+  // @optional
+  optional BenchReceive receive = 11;
+  // @optional
+  optional double offered_mbps = 12;
+  // @optional
+  optional BenchReply reply = 13;
+}
+
+message BenchStatus {
+  // @len 4
+  optional bytes run_id = 1;
+  optional BenchRunState state = 2;
+  repeated BenchMeasurement measurements = 3;
+}
+
+message AuditRecord {
+  // @json decimal
+  optional uint64 seq = 1;
+  // @json decimal
+  optional uint64 wall = 2;
+  // @len 32
+  optional bytes principal = 3;
+  optional string method = 4;
+  optional AuditOutcome outcome = 5;
+  // @optional
+  // @json null
+  // @json decimal
+  optional uint64 attempt = 6;
+  // @optional
+  // @json null
+  optional AuditReason reason = 7;
+}
+
+message AuditWindow {
+  // @optional
+  // @json null
+  // @json decimal
+  optional uint64 oldest_seq = 1;
+  // @optional
+  // @json null
+  // @json decimal
+  optional uint64 latest_seq = 2;
+}

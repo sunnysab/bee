@@ -8,15 +8,15 @@ mod shutdown;
 mod transit;
 pub(crate) use self::lifecycle::startup_stage;
 use self::lifecycle::{
-    Signals, abandon_first_start, emit_startup, first_start, open_initialized_service,
-    require_service_state, stop_signal, trace as trace_startup,
+    Signals, abandon_first_start, emit_startup, first_start, open_initialized_service, require_service_state,
+    stop_signal, trace as trace_startup,
 };
 pub(super) use self::running::Running;
 #[cfg(test)]
 use self::running::exposure_proxy;
 use self::running::{
-    ManagedExposure, ManagedProxy, RetiringProxies, maintain_exposures, maintain_proxies,
-    pause_proxies, retire_exposure,
+    ManagedExposure, ManagedProxy, RetiringProxies, maintain_exposures, maintain_proxies, pause_proxies,
+    retire_exposure,
 };
 use super::local_protocol::{self as local, Command, LocalRequest};
 use super::{bridge::Bridge, member_config, *};
@@ -24,21 +24,20 @@ use super::{bridge::Bridge, member_config, *};
 use crate::Limits;
 use crate::management_rpc::{Hex, RoutingObservation};
 use crate::member_control::{
-    LocalExposed, LocalExposureStatus, LocalExposureStopped, LocalGuestStatus, LocalProxyBackend,
-    LocalProxyStarted, LocalProxyStatus, LocalProxyStopped,
+    LocalExposed, LocalExposureStatus, LocalExposureStopped, LocalGuestStatus, LocalProxyBackend, LocalProxyStarted,
+    LocalProxyStatus, LocalProxyStopped,
 };
 use crate::member_status::{
-    AutonomyResourcesStatus, BridgeStatus, EnabledTopologyStatus, LocalNodeGossipStatus,
-    MemberStatistics, MemberStatus, NodeGossipEventStatus, TopologyLinkStatus, TopologyNodeStatus,
-    TopologyRouteStatus, TopologyStatus,
+    AutonomyResourcesStatus, BridgeStatus, EnabledTopologyStatus, LocalNodeGossipStatus, MemberStatistics,
+    MemberStatus, NodeGossipEventStatus, TopologyLinkStatus, TopologyNodeStatus, TopologyRouteStatus, TopologyStatus,
 };
 use crate::status::{
-    PeerGatewayCandidate, PeeringHandshakeState, PeeringMapping, PeeringStatus, PeeringTargetRoute,
-    mesh_status, path_metrics, scheduler_status,
+    PeerGatewayCandidate, PeeringHandshakeState, PeeringMapping, PeeringStatus, PeeringTargetRoute, mesh_status,
+    path_metrics, scheduler_status,
 };
 #[cfg(test)]
 use crate::status::{PeerStatus, bound_device, diagnostics, peer_status};
-use bee_apiary_core::rpc::Id;
+pub(super) type Id = String;
 use bee_core::NodeId;
 use gateway::GatewayResolver;
 use serde_json::Value;
@@ -65,9 +64,7 @@ pub(super) fn number(v: &Value, k: &str) -> Result<u64> {
         .ok_or(Error::Rpc(RpcFailure::InvalidArgument))
 }
 pub(super) fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
-    let o = v
-        .as_object()
-        .ok_or(Error::Rpc(RpcFailure::InvalidArgument))?;
+    let o = v.as_object().ok_or(Error::Rpc(RpcFailure::InvalidArgument))?;
     if o.keys().any(|k| !allowed.contains(&k.as_str())) {
         return Err(Error::Rpc(RpcFailure::InvalidArgument));
     }
@@ -87,14 +84,24 @@ pub(super) fn emit(event: NodeEvent) -> Result<()> {
     super::output::emit(event)
 }
 
-fn local_success<T: serde::Serialize>(id: &Id, result: Result<T>) -> Result<Value> {
-    result.and_then(|value| local::success(id, value))
+fn local_success<T, P>(
+    id: &Id,
+    result: Result<T>,
+    outcome: fn(P) -> bee_control_protocol::proto::response::Outcome,
+) -> Result<bee_control_protocol::proto::Response>
+where
+    T: crate::control_types::Wire<P>,
+{
+    result.and_then(|value| local::success(id, outcome(crate::control_types::wire(value)?)))
 }
 
-fn local_response(id: &Id, result: Result<Value>) -> Value {
+fn local_response(
+    id: &Id,
+    result: Result<bee_control_protocol::proto::Response>,
+) -> bee_control_protocol::proto::Response {
     match result {
         Ok(response) => response,
-        Err(error) => local::failure(Value::String(id.as_str().to_owned()), &error),
+        Err(error) => local::failure(id.clone(), &error),
     }
 }
 
@@ -105,11 +112,7 @@ pub(super) fn commands() -> mpsc::Receiver<Option<Vec<u8>>> {
         let mut input = stdin.lock();
         loop {
             let mut b = Vec::new();
-            match input
-                .by_ref()
-                .take(MAX_JSON as u64 + 1)
-                .read_until(b'\n', &mut b)
-            {
+            match input.by_ref().take(MAX_JSON as u64 + 1).read_until(b'\n', &mut b) {
                 Ok(0) | Err(_) => {
                     let _ = tx.blocking_send(None);
                     break;
@@ -151,10 +154,7 @@ pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Topology
     let Some(enrollment) = node.enrollment.as_ref() else {
         return Ok(TopologyStatus::Disabled { enabled: false });
     };
-    let graph = enrollment
-        .autonomy
-        .topology
-        .snapshot(&enrollment.members, wall, now);
+    let graph = enrollment.autonomy.topology.snapshot(&enrollment.members, wall, now);
     let autonomy = node.autonomy_resources().map(|r| AutonomyResourcesStatus {
         dials: r.dials,
         hints: r.hints,
@@ -182,10 +182,7 @@ pub(super) fn topology_view(node: &Node, wall: u64, now: u64) -> Result<Topology
         .collect();
     Ok(TopologyStatus::Enabled(Box::new(EnabledTopologyStatus {
         autonomy,
-        recent_node_gossip: node
-            .node_gossip_events()
-            .map(node_event)
-            .collect::<Vec<_>>(),
+        recent_node_gossip: node.node_gossip_events().map(node_event).collect::<Vec<_>>(),
         local_node_gossip: LocalNodeGossipStatus {
             sequence: local_sequence,
             pending,
@@ -258,12 +255,9 @@ struct EstablishState {
 }
 
 fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -> Vec<NodeEvent> {
-    state.retry.retain(|peer, _| {
-        node.trust
-            .members
-            .get(peer)
-            .is_some_and(|member| member.data)
-    });
+    state
+        .retry
+        .retain(|peer, _| node.trust.members.get(peer).is_some_and(|member| member.data));
     // Every permitted DATA member is an intent; the controller decides direct or relayed hops
     // from the signed topology it has actually observed.
     // Skip already-registered peers BEFORE applying the cap: taking the first N and then
@@ -282,9 +276,7 @@ fn establish(node: &mut Node, wall: u64, now: u64, state: &mut EstablishState) -
         if now < state.retry.get(&peer).copied().unwrap_or(0) {
             continue;
         }
-        state
-            .retry
-            .insert(peer, now.saturating_add(ESTABLISH_RETRY_MS));
+        state.retry.insert(peer, now.saturating_add(ESTABLISH_RETRY_MS));
         events.push(match node.connect_mesh(peer) {
             Ok(()) => NodeEvent::TargetRegistered { peer: hex(&peer) },
             Err(error) => NodeEvent::TargetError {
@@ -317,12 +309,7 @@ pub fn run(options: RunOptions<'_>) -> Result<()> {
     })
 }
 
-async fn serve(
-    config_path: &Path,
-    permit_path: Option<&Path>,
-    signals: Signals,
-    mode: Mode,
-) -> Result<()> {
+async fn serve(config_path: &Path, permit_path: Option<&Path>, signals: Signals, mode: Mode) -> Result<()> {
     if matches!(mode, Mode::Host) {
         startup_stage("begin");
     }
@@ -337,19 +324,13 @@ async fn serve(
         Mode::Userspace => None,
     };
     let mut runtime_directory = super::control::prepare_runtime_directory(&cfg.control_socket)?;
-    let mut inputs = super::control::Server::bind_pair(
-        &cfg.control_socket,
-        cfg.admin_socket.as_deref().zip(cfg.admin_access),
-    )?;
+    let mut inputs =
+        super::control::Server::bind_pair(&cfg.control_socket, cfg.admin_socket.as_deref().zip(cfg.admin_access))?;
     if let Some(directory) = &mut runtime_directory {
         directory.mark_bound();
     }
     let directory = cfg.directory.clone();
-    let marker = if cfg.initialize {
-        first_start(&directory)?
-    } else {
-        None
-    };
+    let marker = if cfg.initialize { first_start(&directory)? } else { None };
     if cfg.initialize && marker.is_none() {
         cfg.initialize = false;
         cfg.management.initialize = false;
@@ -378,19 +359,19 @@ async fn serve(
 }
 
 pub(super) struct ManagementStop {
-    pub reply: oneshot::Sender<Value>,
-    pub id: Value,
+    pub reply: oneshot::Sender<bee_control_protocol::proto::Response>,
+    pub id: String,
     pub journal: Option<(super::request_journal::Journal, super::mgmt_api::Trail)>,
     pub key: String,
 }
 enum LocalOutcome {
-    Immediate(Value),
-    Deferred(Result<Value>),
+    Immediate(bee_control_protocol::proto::Response),
+    Deferred(Result<bee_control_protocol::proto::Response>),
 }
 
 pub(super) enum PendingStop {
     Local {
-        reply: oneshot::Sender<Value>,
+        reply: oneshot::Sender<bee_control_protocol::proto::Response>,
         id: Id,
     },
     Management(Box<ManagementStop>),
@@ -411,9 +392,7 @@ fn configure_member_peering(
     let mut routes = Vec::with_capacity(mappings.len());
     for mapping in mappings {
         if let Some(gateway) = mapping.gateway {
-            if gateway.trust.remote() != mapping.remote
-                || gateway.trust.context() != mapping.context
-            {
+            if gateway.trust.remote() != mapping.remote || gateway.trust.context() != mapping.context {
                 return Err(Error::Invalid("BAD_PEERING_CONFIGURATION"));
             }
             if let Some(endpoint) = mapping.dns_endpoint {
@@ -496,11 +475,7 @@ pub(crate) fn refresh_grant_file(
 }
 
 // 同一成员可能用一个启动凭据配置多条链路。每次轮换只发布首张已验证的新版凭据。
-fn publish_rotation_grant(
-    path: &Path,
-    previous: [u8; 32],
-    grant: &bee_core::peering::MemberGrant,
-) -> Result<()> {
+fn publish_rotation_grant(path: &Path, previous: [u8; 32], grant: &bee_core::peering::MemberGrant) -> Result<()> {
     use bee_core::peering::{MEMBER_GRANT_MAX_BYTES, MemberGrant};
     let bytes = crate::fs::read_protected(path, MEMBER_GRANT_MAX_BYTES)?;
     let old = MemberGrant::decode(&bytes)?;
@@ -516,17 +491,10 @@ fn publish_rotation_grant(
     }
     super::reload::replace_file(path, &bytes, &grant.encode()?)?
         .directory_sync
-        .map_err(|error| {
-            bee_core::UncertainOperation::PeeringGrantPublish.caused_by_path(path, error)
-        })
+        .map_err(|error| bee_core::UncertainOperation::PeeringGrantPublish.caused_by_path(path, error))
 }
 
-pub(crate) fn peering_status(
-    node: &Node,
-    wall: u64,
-    now: u64,
-    target: Option<IpAddr>,
-) -> PeeringStatus {
+pub(crate) fn peering_status(node: &Node, wall: u64, now: u64, target: Option<IpAddr>) -> PeeringStatus {
     let preferred = target.and_then(|ip| node.peering_import(ip));
     let mappings = node
         .peering_mappings()
@@ -540,9 +508,7 @@ pub(crate) fn peering_status(
                 control: status.control.map(|control| control.status()),
                 ..PeeringMapping::member(route)
             };
-            if let Some(ip) =
-                target.filter(|ip| route.import_prefixes.iter().any(|p| p.contains(*ip)))
-            {
+            if let Some(ip) = target.filter(|ip| route.import_prefixes.iter().any(|p| p.contains(*ip))) {
                 mapping.target_route = Some(if !route.imports(ip) {
                     PeeringTargetRoute::InvalidHost
                 } else if !installed {
@@ -562,8 +528,7 @@ pub(crate) fn peering_status(
             if let Some(group) = node.peering.gateway_groups.get(&route.context) {
                 mapping.selected_gateway = Some(group.selected.map(|(gateway, _)| gateway));
                 mapping.selected_context = Some(group.selected.map(|(_, context)| context.bytes()));
-                mapping.recovering_gateway =
-                    Some(group.recovering.as_ref().map(|pending| pending.gateway));
+                mapping.recovering_gateway = Some(group.recovering.as_ref().map(|pending| pending.gateway));
                 mapping.gateway_candidates = Some(
                     group
                         .candidates
@@ -669,8 +634,7 @@ async fn serve_config(
         ..
     } = cfg;
     let host_ipv6 = host.as_ref().is_some_and(|policy| {
-        policy
-            .supports_ipv6(routing.is_some() || !peering.is_empty() || !peering_dynamic.is_empty())
+        policy.supports_ipv6(routing.is_some() || !peering.is_empty() || !peering_dynamic.is_empty())
     });
     // Service 成对文件与成员状态一起必需：恢复时在成员日志与 floor 都已校验、但尚未重写或
     // 预留序号时先拒绝，避免“先预留成员序号、再发现 Service 状态缺失”。
@@ -721,8 +685,8 @@ async fn serve_config(
             })
             .collect()
     };
-    let mut dynamic_bindings = dynamic_binds
-        .then(|| network::DynamicBindings::new(bind_plan, &initial_candidates, bind_waits));
+    let mut dynamic_bindings =
+        dynamic_binds.then(|| network::DynamicBindings::new(bind_plan, &initial_candidates, bind_waits));
     if let Some(bindings) = &dynamic_bindings {
         bindings.publish_status(&mut node);
     }
@@ -732,9 +696,8 @@ async fn serve_config(
     // 路由广告只在显式声明时启用。只有会接收广告（从而记录版本下限）的声明才需要
     // 持久化文件，纯发布方缺省时不创建任何状态。
     if let Some(routing) = routing {
-        let receives = routing.accept.accept_subnets
-            || routing.accept.exit_node.is_some()
-            || !routing.grants.is_empty();
+        let receives =
+            routing.accept.accept_subnets || routing.accept.exit_node.is_some() || !routing.grants.is_empty();
         let store = receives
             .then(|| bee_platform::floors::FloorStore::open(directory.join("routing.floors")))
             .transpose()?;
@@ -969,7 +932,7 @@ async fn serve_config(
         }
     }
     let mut queued_command = None;
-    let mut deferred_response: Option<(Result<Value>, Id, oneshot::Sender<Value>)> = None;
+    let mut deferred_response: Option<(Result<bee_control_protocol::proto::Response>, Id, oneshot::Sender<bee_control_protocol::proto::Response>)> = None;
     let start = host_start;
     let mut proxies = std::collections::BTreeMap::<[u8; 16], ManagedProxy>::new();
     let mut exposures = std::collections::BTreeMap::<[u8; 16], ManagedExposure>::new();
@@ -1230,9 +1193,9 @@ async fn serve_config(
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     _ => return Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ListenerStopped)),
                 };
-                let super::control::Request { bytes, reply, admin, mut subscription, trusted } = input;
-                // 订阅连接的内部动作先于 envelope 解析：它只由本机已认证连接构造，
-                // 外部 JSON 没有对应分支。已登记的后续拉取在这里消费；首帧登记继续走
+                let super::control::Request { decoded, reply, admin, mut subscription, trusted } = input;
+                // 订阅连接的内部动作先于请求分派：它只由本机已认证连接构造，
+                // 外部请求没有对应分支。已登记的后续拉取在这里消费；首帧登记继续走
                 // 下面的 typed 分派，由 `handle` 建位置并用同一授权视图回帧。
                 if matches!(
                     &subscription,
@@ -1252,7 +1215,10 @@ async fn serve_config(
                     }
                     continue;
                 }
-                if let Some(parsed) = local::parse(&bytes, trusted || admin.is_some()) {
+                let Some(decoded) = decoded else {
+                    continue;
+                };
+                if let Some(parsed) = local::parse_decoded(&decoded, trusted || admin.is_some()) {
                     match parsed {
                         Err(response) => { let _ = reply.send(response); }
                         Ok(LocalRequest { id, command }) => {
@@ -1262,11 +1228,11 @@ async fn serve_config(
                                     local_success(
                                         &id,
                                         member_status(&mut node, &bridge, wall, now),
-                                    ),
+                                     bee_control_protocol::proto::response::Outcome::LocalStatus),
                                 )),
                                 Command::Statistics => {
                                     let value = MemberStatistics::capture(&mut node, wall, now, statistics_mode);
-                                    LocalOutcome::Immediate(local_response(&id, local_success(&id, Ok(value))))
+                                    LocalOutcome::Immediate(local_response(&id, local_success(&id, Ok(value), bee_control_protocol::proto::response::Outcome::LocalStatistics)))
                                 }
                                 Command::Stop => {
                                     *stop_reply = Some(PendingStop::Local { reply, id });
@@ -1288,62 +1254,62 @@ async fn serve_config(
                                     });
                                     LocalOutcome::Immediate(local_response(
                                         &id,
-                                        local_success(&id, result),
+                                        local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalBenchStart),
                                     ))
                                 }
                                 Command::BenchStatus(run_id) => {
                                     let result = local::bench_status(&node, run_id);
                                     LocalOutcome::Immediate(local_response(
                                         &id,
-                                        local_success(&id, result),
+                                        local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalBenchStatus),
                                     ))
                                 }
                                 Command::ConfigSubmit(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::config_submit(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalConfigSubmit)),
                                 Command::ConfigStatus => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::config_status(&node),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalConfigStatus)),
                                 Command::Stun(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::stun(&mut node, &params, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalStun)),
                                 Command::StunStatus => LocalOutcome::Deferred(local_success(
                                     &id,
                                     Ok(local::stun_status(&mut node, now)),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalStunStatus)),
                                 #[cfg(feature = "connectivity-dht")]
                                 Command::DhtSeedsRefresh => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::dht_seeds_refresh(&mut node),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalDhtSeedsRefresh)),
                                 #[cfg(feature = "connectivity-dht")]
                                 Command::DhtSecretRotate(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::dht_secret_rotate(&mut node, &params),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalDhtSecretRotate)),
                                 Command::Disconnect(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::disconnect(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalDisconnect)),
                                 Command::Definition(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::definition(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalDefinition)),
                                 Command::Instance(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::instance(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalInstance)),
                                 Command::Policy(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::policy(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalPolicy)),
                                 Command::Candidates(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::candidates(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalCandidates)),
                                 Command::Proxy(params) => {
                                     let mut running = Running::new(
                                         &mut proxies,
@@ -1358,7 +1324,7 @@ async fn serve_config(
                                             listen,
                                             service: params.service,
                                         });
-                                    LocalOutcome::Deferred(local_success(&id, result))
+                                    LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalProxy))
                                 }
                                 Command::StopProxy(params) => {
                                     let mut running = Running::new(
@@ -1375,7 +1341,7 @@ async fn serve_config(
                                     } else {
                                         Err(Error::Rpc(RpcFailure::NotFound))
                                     };
-                                    LocalOutcome::Deferred(local_success(&id, result))
+                                    LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalStopProxy))
                                 }
                                 Command::ProxyStatus(params) => {
                                     let result = proxies
@@ -1401,19 +1367,19 @@ async fn serve_config(
                                             }
                                         })
                                         .ok_or(Error::Rpc(RpcFailure::NotFound));
-                                    LocalOutcome::Deferred(local_success(&id, result))
+                                    LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalProxyStatus))
                                 }
                                 Command::GuestResource(params) => LocalOutcome::Deferred(
-                                    local_success(&id, Ok(local::guest_resource(&node, &params))),
+                                    local_success(&id, Ok(local::guest_resource(&node, &params)), bee_control_protocol::proto::response::Outcome::LocalGuestResource),
                                 ),
                                 Command::GuestGrant(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::guest_grant(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalGuestGrant)),
                                 Command::GuestBundle(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::guest_bundle(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalGuestBundle)),
                                 Command::GuestStatus => {
                                     let status = guest
                                         .as_ref()
@@ -1422,12 +1388,12 @@ async fn serve_config(
                                             enabled: false,
                                             bindings: Vec::new(),
                                         });
-                                    LocalOutcome::Deferred(local_success(&id, Ok(status)))
+                                    LocalOutcome::Deferred(local_success(&id, Ok(status), bee_control_protocol::proto::response::Outcome::LocalGuestStatus))
                                 }
                                 Command::ExposureLease(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::exposure_lease(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalExposureLease)),
                                 Command::Expose(params) => {
                                     let result = if !exposure_enabled {
                                         Err(Error::Service(bee_core::ServiceError::ExposureDisabled))
@@ -1446,7 +1412,7 @@ async fn serve_config(
                                                 listen,
                                             })
                                     };
-                                    LocalOutcome::Deferred(local_success(&id, result))
+                                    LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalExpose))
                                 }
                                 Command::ExposureStatus(params) => {
                                     let status = exposures.get(&params.exposure.0).map_or(
@@ -1466,7 +1432,7 @@ async fn serve_config(
                                             }
                                         },
                                     );
-                                    LocalOutcome::Deferred(local_success(&id, Ok(status)))
+                                    LocalOutcome::Deferred(local_success(&id, Ok(status), bee_control_protocol::proto::response::Outcome::LocalExposureStatus))
                                 }
                                 Command::StopExposure(params) => {
                                     let result = if retire_exposure(
@@ -1478,16 +1444,16 @@ async fn serve_config(
                                     } else {
                                         Err(Error::Rpc(RpcFailure::NotFound))
                                     };
-                                    LocalOutcome::Deferred(local_success(&id, result))
+                                    LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalStopExposure))
                                 }
                                 Command::Withdraw(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::withdraw(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalWithdraw)),
                                 Command::Revoke(params) => LocalOutcome::Deferred(local_success(
                                     &id,
                                     local::revoke(&mut node, &params, wall, now),
-                                )),
+                                 bee_control_protocol::proto::response::Outcome::LocalRevoke)),
                             };
                             match outcome {
                                 LocalOutcome::Immediate(response) => {
@@ -1499,9 +1465,9 @@ async fn serve_config(
                                         next_proxy_refresh = now;
                                     }
                                     if node.service_pending() {
-                                        if matches!(&result, Err(Error::Rpc(RpcFailure::ServiceCommitBusy))) {
+                                         if matches!(&result, Err(Error::Rpc(RpcFailure::ServiceCommitBusy))) {
                                             queued_command = Some(Some(super::control::Request {
-                                                bytes,
+                                                decoded: Some(decoded),
                                                 reply,
                                                 admin,
                                                 trusted,
@@ -1519,7 +1485,7 @@ async fn serve_config(
                     }
                     continue;
                 }
-                if let Some(request) = super::mgmt_api::parse(&bytes, admin.is_some()) {
+                if let Some(request) = super::mgmt_api::parse_decoded(&decoded, admin.is_some()) {
                     match request {
                         Err(response) => { let _ = reply.send(response); }
                         Ok(request) => {
@@ -1536,7 +1502,7 @@ async fn serve_config(
                     continue;
                 }
                 let _ = reply.send(super::control::error(
-                    Value::Null,
+                    None::<String>,
                     "INVALID_ARGUMENT",
                     "Invalid request",
                 ));
@@ -1741,14 +1707,8 @@ mod tests {
             )
         };
         if result == 0 {
-            assert_eq!(
-                bound_device(Some(&socket), Udp4, local).as_deref(),
-                Some("lo")
-            );
-            assert_eq!(
-                bound_device(Some(&socket), Udp4, "0.0.0.0:1".parse().unwrap()),
-                None
-            );
+            assert_eq!(bound_device(Some(&socket), Udp4, local).as_deref(), Some("lo"));
+            assert_eq!(bound_device(Some(&socket), Udp4, "0.0.0.0:1".parse().unwrap()), None);
             assert_eq!(bound_device(Some(&socket), Tcp4, local), None);
         }
     }
@@ -1767,11 +1727,7 @@ mod tests {
             ScheduleMode::Aggregate
         );
         assert!(parse_aggregate(None, ScheduleMode::Aggregate).is_err());
-        assert!(
-            parse_aggregate(None, ScheduleMode::Failover)
-                .unwrap()
-                .is_none()
-        );
+        assert!(parse_aggregate(None, ScheduleMode::Failover).unwrap().is_none());
         for invalid in [json!(true), json!(""), json!(null)] {
             assert!(parse_path_mode(Some(&config(invalid))).is_err());
         }
@@ -1838,18 +1794,8 @@ mod tests {
                     unreachable!("selected an up link");
                 };
                 *transport = kind;
-                let link = Record::sign(
-                    body,
-                    signer,
-                    record.network,
-                    record.sequence,
-                    wall,
-                    wall + 20,
-                )
-                .unwrap();
-                topology
-                    .insert(link, &enrollment.members, wall, now)
-                    .unwrap();
+                let link = Record::sign(body, signer, record.network, record.sequence, wall, wall + 20).unwrap();
+                topology.insert(link, &enrollment.members, wall, now).unwrap();
             }
         }
     }
@@ -1904,10 +1850,7 @@ mod tests {
             assert_eq!(hex(&link.b), peers[1]);
             assert_eq!(link.transport, transport);
         }
-        assert_eq!(
-            node.stats.udp_sent_frames, sent.0,
-            "a status read must not send"
-        );
+        assert_eq!(node.stats.udp_sent_frames, sent.0, "a status read must not send");
         assert_eq!(node.stats.tcp_sent_frames, sent.1);
         assert_eq!(node.stats.stun_requests, sent.2);
         assert_eq!(node.trust.members.len(), members);
@@ -1924,17 +1867,10 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         for (reported, (peer, neighbor)) in reported.iter().zip(&node.transports.neighbors) {
-            assert_eq!(
-                reported.hop_epoch_installed,
-                node.neighbor_epoch(*peer).is_some()
-            );
+            assert_eq!(reported.hop_epoch_installed, node.neighbor_epoch(*peer).is_some());
             assert_eq!(
                 reported.live_validated_tuples,
-                neighbor
-                    .validated
-                    .values()
-                    .filter(|until| **until > 5000)
-                    .count()
+                neighbor.validated.values().filter(|until| **until > 5000).count()
             );
         }
         assert!(reported.iter().any(|n| n.hop_epoch_installed));
@@ -1972,9 +1908,7 @@ mod tests {
         nodes[0].native_io.native = Some(unrelated);
         assert!(matches!(
             exposure_proxy(&nodes[0], &plan),
-            Err(Error::Service(
-                bee_core::ServiceError::ExposureNativeContextMismatch
-            ))
+            Err(Error::Service(bee_core::ServiceError::ExposureNativeContextMismatch))
         ));
         nodes[0].native_io.native = None;
         crate::permit::tests::with_synthetic_native(&mut nodes[0], &[], |node| {
@@ -1982,9 +1916,7 @@ mod tests {
             node.trust.network = [0; 6];
             assert!(matches!(
                 exposure_proxy(node, &plan),
-                Err(Error::Service(
-                    bee_core::ServiceError::ExposureNativeContextMismatch
-                ))
+                Err(Error::Service(bee_core::ServiceError::ExposureNativeContextMismatch))
             ));
             node.trust.network = network;
             node.native_io.native.as_ref().unwrap().close();
@@ -2000,10 +1932,7 @@ mod tests {
             let n = u64::from_be_bytes(bee_core::random().unwrap());
             let name = format!("m-{n:x}");
             let path = std::env::temp_dir().join(name);
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&path)
-                .unwrap();
+            std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             Self(path)
         }
     }
@@ -2022,10 +1951,7 @@ mod tests {
         std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
         let file = dir.0.join("ticket");
         write_protected(&file, b"protected test data");
-        assert_eq!(
-            protected(&file, TICKET_LEN).unwrap(),
-            b"protected test data"
-        );
+        assert_eq!(protected(&file, TICKET_LEN).unwrap(), b"protected test data");
         let fifo = dir.0.join("fifo");
         let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: name is a live NUL-terminated path inside the test-owned directory.
@@ -2040,10 +1966,7 @@ mod tests {
             }))
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(
-            protected(&file, TICKET_LEN).unwrap(),
-            b"protected test data"
-        );
+        assert_eq!(protected(&file, TICKET_LEN).unwrap(), b"protected test data");
     }
     fn member_peering_fixture(dir: &Dir) -> (Value, Value) {
         let local = identity::create(&dir.0.join("node.id")).unwrap();
@@ -2106,7 +2029,7 @@ mod tests {
                 while !socket.exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                let status = bee_apiary_client::client(
+                let status = crate::local_control::fixture::client(
                     &socket,
                     r#"{"v":1,"id":"offline","method":"node.status","params":{}}"#,
                 )
@@ -2114,12 +2037,9 @@ mod tests {
                 .unwrap();
                 let result = &status["result"];
                 assert_eq!(result["transport"]["state"], "offline");
-                assert_eq!(
-                    result["transport"]["waiting"][0]["reason"],
-                    "BIND_ADDRESS_UNAVAILABLE"
-                );
+                assert_eq!(result["transport"]["waiting"][0]["reason"], "BIND_ADDRESS_UNAVAILABLE");
                 assert_eq!(result["bind"], json!([]));
-                let stopped = bee_apiary_client::client(
+                let stopped = crate::local_control::fixture::client(
                     &socket,
                     r#"{"v":1,"id":"stop","method":"local.stop","params":{}}"#,
                 )
@@ -2150,14 +2070,14 @@ mod tests {
                 while !socket.exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                let status = bee_apiary_client::client(
+                let status = crate::local_control::fixture::client(
                     &socket,
                     r#"{"v":1,"id":"status","method":"local.status","params":{}}"#,
                 )
                 .await
                 .unwrap()["result"]
                     .clone();
-                let typed = bee_apiary_client::client(
+                let typed = crate::local_control::fixture::client(
                     &socket,
                     r#"{"v":1,"id":"peering","method":"node.status","params":{}}"#,
                 )
@@ -2167,14 +2087,10 @@ mod tests {
                 assert_eq!(typed["result"]["peers"], status["peers"]);
                 // 两次查询之间计数可变，检查公开字段和类型。
                 let resources = &typed["result"]["resources"];
-                for key in status["diagnostics"]["resources"]
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                {
+                for key in status["diagnostics"]["resources"].as_object().unwrap().keys() {
                     assert!(resources[key].is_u64(), "{key}");
                 }
-                bee_apiary_client::client(
+                crate::local_control::fixture::client(
                     &socket,
                     r#"{"v":1,"id":"stop","method":"local.stop","params":{}}"#,
                 )
@@ -2200,13 +2116,13 @@ mod tests {
         let status = userspace_peering_status(&dir, &config);
         assert_eq!(status["peering"], json!({"configured":false,"mappings":[]}));
         assert_eq!(status["members"], 1);
-        assert!(!dir.0.join("service").read_dir().unwrap().any(|entry| {
-            entry
+        assert!(
+            !dir.0
+                .join("service")
+                .read_dir()
                 .unwrap()
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(b"peering-")
-        }));
+                .any(|entry| { entry.unwrap().file_name().as_encoded_bytes().starts_with(b"peering-") })
+        );
     }
 
     #[test]
@@ -2214,19 +2130,14 @@ mod tests {
         let dir = Dir::new();
         let (mut config, mut mapping) = member_peering_fixture(&dir);
         let remote_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        remote_udp
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+        remote_udp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         mapping["endpoints"] = json!([remote_udp.local_addr().unwrap()]);
         let local_gateway = decode(mapping["local_gateway"].as_str().unwrap()).unwrap();
         let remote_gateway = decode(mapping["remote_gateway"].as_str().unwrap()).unwrap();
         let local_root = decode(config["roots"][0].as_str().unwrap()).unwrap();
-        let peer_trust = bee_core::peering::PeeringTrust::new(
-            ([8; 6], remote_gateway),
-            ([7; 6], local_gateway),
-            local_root,
-        )
-        .unwrap();
+        let peer_trust =
+            bee_core::peering::PeeringTrust::new(([8; 6], remote_gateway), ([7; 6], local_gateway), local_root)
+                .unwrap();
         let context = peer_trust.context();
         let remote_authority = mapping["remote_authority"].as_str().unwrap().to_owned();
         config["peering"] = json!([mapping]);
@@ -2280,10 +2191,7 @@ mod tests {
         let status = userspace_peering_status(&dir, &config);
         let entry = &status["peering"]["mappings"][0];
         assert_eq!(entry["role"], "member");
-        assert_eq!(
-            entry["local_gateway"],
-            config["peering"][0]["local_gateway"]
-        );
+        assert_eq!(entry["local_gateway"], config["peering"][0]["local_gateway"]);
         assert_eq!(entry["handshake"], "not_applicable");
         assert_eq!(entry.get("last_rejection"), Some(&Value::Null));
         assert_eq!(entry.get("traffic"), Some(&Value::Null));
@@ -2298,10 +2206,7 @@ mod tests {
         config["peering"] = json!([mapping]);
         let path = write_member_peering_fixture(&dir, &config);
         let error = run_userspace(&path, None).unwrap_err().to_string();
-        assert!(
-            error.contains("PEERING_PREFIX_INVALID_OR_OVERLAPPING"),
-            "{error}"
-        );
+        assert!(error.contains("PEERING_PREFIX_INVALID_OR_OVERLAPPING"), "{error}");
         config["peering"] = json!([valid]);
         config["guest_bind"] = json!("127.0.0.1:0");
         let path = write_member_peering_fixture(&dir, &config);
@@ -2364,11 +2269,8 @@ mod tests {
         );
         // A declared permit path always produces one verified permit or an error, so a missing
         // file is a refusal and never a silent fall back to the direct policy.
-        let error = run_userspace(
-            &dir.0.join("member.toml"),
-            Some(&dir.0.join("missing.permit")),
-        )
-        .expect_err("native entry without a usable permit must fail");
+        let error = run_userspace(&dir.0.join("member.toml"), Some(&dir.0.join("missing.permit")))
+            .expect_err("native entry without a usable permit must fail");
         assert!(
             matches!(&error, Error::Invalid("NATIVE_FILE_OPEN")),
             "unexpected permit error {error}"
@@ -2426,10 +2328,7 @@ mod tests {
                 "root": hex(&authority.public()), "epoch": 1, "realm": hex(&[1; 16])},
         });
         let path = dir.0.join("member.toml");
-        write_protected(
-            &path,
-            toml_edit::ser::to_string(&config).unwrap().as_bytes(),
-        );
+        write_protected(&path, toml_edit::ser::to_string(&config).unwrap().as_bytes());
         let sequence = state.join("member.sequence");
         let authorization = state.join("member.sequence.auth");
         let service = state.join("service");
@@ -2443,21 +2342,12 @@ mod tests {
 
         // 二、只有 pristine 序号日志：仍需拒绝，且不补造授权 floor、不预留序号。
         drop(
-            bee_local_config::journal::Journal::open_member(
-                &sequence,
-                [7; 6],
-                local.id(),
-                true,
-                &management,
-            )
-            .unwrap(),
+            bee_local_config::journal::Journal::open_member(&sequence, [7; 6], local.id(), true, &management).unwrap(),
         );
         let pristine = std::fs::read(&sequence).unwrap();
         assert!(matches!(
             run_userspace(&path, None),
-            Err(Error::Store(
-                bee_core::StoreError::AuthorizationStoreRequired
-            ))
+            Err(Error::Store(bee_core::StoreError::AuthorizationStoreRequired))
         ));
         assert!(!authorization.exists());
         assert_eq!(std::fs::read(&sequence).unwrap(), pristine);
@@ -2485,11 +2375,7 @@ mod tests {
         let floor = std::fs::read(&authorization).unwrap();
         // 拒绝必须发生在授权 floor 重写与成员序号预留之前：两份字节都不变。
         let assert_member_state_unchanged = |case: &str| {
-            assert_eq!(
-                std::fs::read(&sequence).unwrap(),
-                snapshot,
-                "{case} 时不得预留成员序号"
-            );
+            assert_eq!(std::fs::read(&sequence).unwrap(), snapshot, "{case} 时不得预留成员序号");
             assert_eq!(
                 std::fs::read(&authorization).unwrap(),
                 floor,
@@ -2660,13 +2546,7 @@ mod tests {
             (
                 // One more than the largest declared bind set, so the count rule is the refusal.
                 "bind",
-                json!([
-                    "127.0.0.1:0",
-                    "[::1]:0",
-                    "127.0.0.2:0",
-                    "127.0.0.3:0",
-                    "127.0.0.4:0",
-                ]),
+                json!(["127.0.0.1:0", "[::1]:0", "127.0.0.2:0", "127.0.0.3:0", "127.0.0.4:0",]),
                 "$.bind",
             ),
             #[cfg(feature = "otel")]
@@ -2712,18 +2592,11 @@ mod tests {
                 json!(["127.0.0.1:47817", "127.0.0.1:47817"]),
                 "BAD_BIND_ADDRESSES: $.bind[1]",
             ),
-            (
-                "guest_bind",
-                json!("private invalid address"),
-                "$.guest_bind",
-            ),
+            ("guest_bind", json!("private invalid address"), "$.guest_bind"),
         ] {
             let mut invalid = config.clone();
             invalid[key] = value;
-            write_protected(
-                &config_path,
-                toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
-            );
+            write_protected(&config_path, toml_edit::ser::to_string(&invalid).unwrap().as_bytes());
             let error = run_userspace(&config_path, None).unwrap_err().to_string();
             assert!(error.ends_with(field), "{key}: {error}");
             assert!(!error.contains("private invalid"));
@@ -2741,10 +2614,7 @@ mod tests {
         }
         let mut invalid = config;
         invalid["bind"] = json!(["0.0.0.0:0"]);
-        write_protected(
-            &config_path,
-            toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
-        );
+        write_protected(&config_path, toml_edit::ser::to_string(&invalid).unwrap().as_bytes());
         let error = run_userspace(&config_path, None).unwrap_err().to_string();
         // A wildcard is not a unicast bind, even without a loopback restriction.
         assert!(error.ends_with("BAD_BIND_ADDRESSES: $.bind[0]"), "{error}");
@@ -2756,10 +2626,7 @@ mod tests {
         for guest in ["0.0.0.0:40001", "192.0.2.10:40001"] {
             invalid["bind"] = json!(["127.0.0.1:0"]);
             invalid["guest_bind"] = json!(guest);
-            write_protected(
-                &config_path,
-                toml_edit::ser::to_string(&invalid).unwrap().as_bytes(),
-            );
+            write_protected(&config_path, toml_edit::ser::to_string(&invalid).unwrap().as_bytes());
             let error = run_userspace(&config_path, None).unwrap_err().to_string();
             assert!(
                 error.ends_with("GUEST_HOST_REQUIRES_HOST_MODE: $.guest_bind"),
@@ -2777,18 +2644,14 @@ mod tests {
         let target = backend.local_addr().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let proxy = super::super::tcp::Proxy::start(listener, super::super::tcp::Limits::default())
-            .unwrap();
+        let proxy = super::super::tcp::Proxy::start(listener, super::super::tcp::Limits::default()).unwrap();
         let plan = super::super::proxy::Plan {
             listen: address,
             backends: vec![target],
             policy_head: Some([1; 32]),
         };
         proxy
-            .authorize(
-                plan.backends.clone(),
-                Instant::now() + Duration::from_secs(3),
-            )
+            .authorize(plan.backends.clone(), Instant::now() + Duration::from_secs(3))
             .unwrap();
         let mut client = TcpStream::connect(address).unwrap();
         client.write_all(b"before").unwrap();
@@ -2820,8 +2683,7 @@ mod tests {
     #[test]
     fn rejected_reauthorization_cannot_renew_the_old_backend_table() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let proxy = super::super::tcp::Proxy::start(listener, super::super::tcp::Limits::default())
-            .unwrap();
+        let proxy = super::super::tcp::Proxy::start(listener, super::super::tcp::Limits::default()).unwrap();
         let backend = "127.0.0.1:23456".parse().unwrap();
         let plan = super::super::proxy::Plan {
             listen: "198.18.1.1:8443".parse().unwrap(),
@@ -2829,10 +2691,7 @@ mod tests {
             policy_head: None,
         };
         proxy
-            .authorize(
-                plan.backends.clone(),
-                Instant::now() + Duration::from_secs(2),
-            )
+            .authorize(plan.backends.clone(), Instant::now() + Duration::from_secs(2))
             .unwrap();
         let mut managed = ManagedProxy {
             family6: false,
@@ -2854,16 +2713,13 @@ mod tests {
     fn seeds_refresh_control_rejects_extra_fields_and_disabled_discovery() {
         let mut lab = crate::autonomy::tests::Lab::new(1);
         let node = &mut lab.nodes[0];
-        let extra = br#"{"v":1,"id":"x","method":"local.dht_seeds_refresh","params":{"seeds":[]}}"#;
-        assert!(matches!(
-            super::local_protocol::parse(extra, true),
-            Some(Err(_))
-        ));
+        let extra: Value =
+            serde_json::from_slice(br#"{"v":1,"id":"x","method":"local.dht_seeds_refresh","params":{"seeds":[]}}"#)
+                .unwrap();
+        assert!(bee_control_json::request_from_envelope_json(&extra).is_err());
         assert!(matches!(
             super::local_protocol::dht_seeds_refresh(node),
-            Err(bee_core::Error::Discovery(
-                bee_core::DiscoveryError::Disabled
-            ))
+            Err(bee_core::Error::Discovery(bee_core::DiscoveryError::Disabled))
         ));
     }
 
@@ -2875,11 +2731,7 @@ mod tests {
         let node = &mut lab.nodes[0];
         let local = node.addresses().unwrap()[0];
         // No observation exists, and asking does not create one or send anything.
-        assert!(
-            super::local_protocol::stun_status(node, 0)
-                .observations
-                .is_empty()
-        );
+        assert!(super::local_protocol::stun_status(node, 0).observations.is_empty());
         assert_eq!(node.stats.stun_requests, 0);
         let server = UdpSocket::bind("127.0.0.1:0").unwrap();
         server.set_nonblocking(true).unwrap();
@@ -3063,9 +2915,7 @@ mod tests {
         lab.pump(0, 4_000);
         let peer = lab.nodes[0].id();
         let address = lab.nodes[0].addresses().unwrap()[0];
-        lab.nodes[1]
-            .begin_neighbor_at(peer, address, 1000, 5_000)
-            .unwrap();
+        lab.nodes[1].begin_neighbor_at(peer, address, 1000, 5_000).unwrap();
         let opened = lab.nodes[1].resources().handshakes;
         assert!(opened >= 1);
         assert_eq!(
@@ -3124,10 +2974,7 @@ mod tests {
             std::process::id(),
             u64::from_be_bytes(bee_core::random().unwrap())
         ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&directory)
-            .unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         let service = directory.join("service");
         let marker = service.join(".first-start");
@@ -3135,10 +2982,7 @@ mod tests {
         assert!(!service.exists());
         let created = first_start_marker(&directory).unwrap().expect("marker");
         assert!(marker.is_file());
-        assert_eq!(
-            std::fs::metadata(&marker).unwrap().permissions().mode() & 0o077,
-            0
-        );
+        assert_eq!(std::fs::metadata(&marker).unwrap().permissions().mode() & 0o077, 0);
         // 返回的 dev/ino 就是刚建的那个文件，回滚只认这一份。
         let metadata = std::fs::metadata(&marker).unwrap();
         assert_eq!(created, (metadata.dev(), metadata.ino()));
@@ -3199,10 +3043,7 @@ mod tests {
             std::process::id(),
             u64::from_be_bytes(bee_core::random().unwrap())
         ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&directory)
-            .unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         let marker = directory.join("service").join(".first-start");
         let created = first_start_marker(&directory).unwrap().expect("marker");
@@ -3234,16 +3075,9 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(matches!(
-            failure,
-            Err(Error::Host(bee_core::HostError::RouteConflict))
-        ));
+        assert!(matches!(failure, Err(Error::Host(bee_core::HostError::RouteConflict))));
         assert!(events.is_empty());
-        for (host, result, event) in [
-            (true, false, "started"),
-            (true, true, "ready"),
-            (false, false, "ready"),
-        ] {
+        for (host, result, event) in [(true, false, "started"), (true, true, "ready"), (false, false, "ready")] {
             assert_eq!(
                 emit_startup(
                     host,
@@ -3269,32 +3103,17 @@ mod tests {
         let node = &mut lab.nodes[0];
         let mut initialized = false;
         let bind = Some("127.0.0.1:0".parse().unwrap());
-        let result = open_initialized_service(
-            node,
-            &directory.0,
-            true,
-            bind,
-            &mut initialized,
-            |_, guest| {
-                assert!(guest.is_some());
-                Err::<(), _>(Error::Invalid("GUEST_DEVICE_TEST_FAILURE"))
-            },
-        );
-        let error =
-            abandon_first_start(&directory.0, Some(marker), initialized, result.unwrap_err());
+        let result = open_initialized_service(node, &directory.0, true, bind, &mut initialized, |_, guest| {
+            assert!(guest.is_some());
+            Err::<(), _>(Error::Invalid("GUEST_DEVICE_TEST_FAILURE"))
+        });
+        let error = abandon_first_start(&directory.0, Some(marker), initialized, result.unwrap_err());
         assert!(matches!(error, Error::Invalid("GUEST_DEVICE_TEST_FAILURE")));
         assert!(first_start_marker(&directory.0).unwrap().is_none());
-        open_initialized_service(
-            node,
-            &directory.0,
-            false,
-            bind,
-            &mut initialized,
-            |_, guest| {
-                assert!(guest.is_some());
-                Ok(())
-            },
-        )
+        open_initialized_service(node, &directory.0, false, bind, &mut initialized, |_, guest| {
+            assert!(guest.is_some());
+            Ok(())
+        })
         .unwrap();
     }
 

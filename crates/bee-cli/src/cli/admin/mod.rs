@@ -42,9 +42,7 @@ impl<'a> Args<'a> {
         };
         for id in matches.ids() {
             let key = id.as_str();
-            if !key.starts_with("--")
-                || matches.value_source(key) != Some(clap::parser::ValueSource::CommandLine)
-            {
+            if !key.starts_with("--") || matches.value_source(key) != Some(clap::parser::ValueSource::CommandLine) {
                 continue;
             }
             if let Ok(Some(true)) = matches.try_get_one::<bool>(key) {
@@ -66,9 +64,7 @@ impl<'a> Args<'a> {
             .take("--instance")
             .map(str::parse)
             .transpose()
-            .map_err(
-                |source: bee::network_registry::SelectionError| CliError::InvalidValue { source },
-            )?;
+            .map_err(|source: bee::network_registry::SelectionError| CliError::InvalidValue { source })?;
         Ok(super::endpoint::Connection {
             admin_key: self.take("--admin-key").map(PathBuf::from),
             endpoint: super::Endpoint {
@@ -117,11 +113,7 @@ fn number<T: std::str::FromStr>(value: &str) -> Result<T> {
     value.parse().map_err(|_| bad())
 }
 fn timeout(args: &mut Args<'_>) -> Result<u32> {
-    let value = args
-        .take("--timeout")
-        .map(number)
-        .transpose()?
-        .unwrap_or(TIMEOUT);
+    let value = args.take("--timeout").map(number).transpose()?.unwrap_or(TIMEOUT);
     if value > TIMEOUT {
         return Err(bad());
     }
@@ -141,9 +133,7 @@ fn read_limited(mut file: std::fs::File, limit: usize) -> Result<Vec<u8>> {
         return Err(bad());
     }
     let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    Read::by_ref(&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(CliError::bad_arguments("MANAGEMENT_INPUT_TOO_LARGE"));
     }
@@ -162,16 +152,17 @@ fn run_command(client: &Client, mut args: Args<'_>) -> anyhow::Result<()> {
             return client.output(&Client::value(&client.rpc.governance().head()?)?);
         }
         ["dns", "list"] => {
+            use bee_control_protocol::proto::{PageRequest, response::Outcome};
+
             let (cursor, limit) = args.page_inputs()?;
             args.finish()?;
-            let mut params = json!({});
-            if let Some(cursor) = cursor {
-                params["cursor"] = json!(cursor);
-            }
-            if let Some(limit) = limit {
-                params["limit"] = json!(limit);
-            }
-            return client.output(&client.rpc.call(bee::Method::ManagementDns, params)?);
+            let result = client.rpc.dns_page(PageRequest {
+                cursor: cursor.map(str::to_owned),
+                limit: limit.map(u32::from),
+            })?;
+            let value = bee_control_json::outcome_json(&Outcome::ManagementDns(result))
+                .map_err(|_| CliError::bad_response())?;
+            return client.output(&value);
         }
         ["node", "stop"] => {
             args.finish()?;
@@ -217,13 +208,9 @@ fn run_command(client: &Client, mut args: Args<'_>) -> anyhow::Result<()> {
         }
         ["config", command @ ("validate" | "reload"), path] => {
             let durable = *command == "reload" && args.flag("--durable");
-            let generation = args
-                .take("--base-generation")
-                .map(number::<u64>)
-                .transpose()?;
+            let generation = args.take("--base-generation").map(number::<u64>).transpose()?;
             args.finish()?;
-            let patch = bee::ConfigPatch::from_toml(&read_bounded(Path::new(path), 64 * 1024)?)
-                .map_err(|_| bad())?;
+            let patch = bee::ConfigPatch::from_toml(&read_bounded(Path::new(path), 64 * 1024)?).map_err(|_| bad())?;
             let generation = match generation {
                 Some(generation) => generation,
                 None => client.rpc.config().get()?.generation,
@@ -294,22 +281,14 @@ fn run_command(client: &Client, mut args: Args<'_>) -> anyhow::Result<()> {
                 (resource.parse::<ResourceId>()?, None)
             };
             args.finish()?;
-            Client::value(
-                &client
-                    .rpc
-                    .acl()
-                    .evaluate(&subject, &resource, target_node.as_ref())?,
-            )?
+            Client::value(&client.rpc.acl().evaluate(&subject, &resource, target_node.as_ref())?)?
         }
         ["network", "export"] => {
             let output = args.take("--output");
             args.finish()?;
             let (text, view) = client.export()?;
             if let Some(path) = output {
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)?;
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -340,14 +319,10 @@ fn run_command(client: &Client, mut args: Args<'_>) -> anyhow::Result<()> {
         ["member", "add" | "remove"]
         | [
             "dns",
-            "set-domain" | "set-node" | "set-service" | "remove-node" | "remove-service"
-            | "set-alias" | "remove-alias",
+            "set-domain" | "set-node" | "set-service" | "remove-node" | "remove-service" | "set-alias" | "remove-alias",
         ]
         | ["firewall", "set" | "remove"]
-        | [
-            "acl",
-            "set-default" | "put" | "remove" | "put-packet" | "remove-packet",
-        ]
+        | ["acl", "set-default" | "put" | "remove" | "put-packet" | "remove-packet"]
         | ["ipam", "set-pool" | "reserve" | "release"]
         | ["connectivity", "set"] => {
             return governance::mutate(client, &mut args, &words);
@@ -374,8 +349,9 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
         args.client()
             .map_err(anyhow::Error::from)
             .and_then(|client| match command {
-                "approve" | "transit-approve" | "transit-revoke" | "relay-approve"
-                | "relay-revoke" => governance::mutate(&client, &mut args, &["peering", command]),
+                "approve" | "transit-approve" | "transit-revoke" | "relay-approve" | "relay-revoke" => {
+                    governance::mutate(&client, &mut args, &["peering", command])
+                }
                 _ => Err(bad().into()),
             }),
     )

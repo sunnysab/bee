@@ -1,10 +1,9 @@
 //! Windows 命名管道控制端点。
 use super::framing::{Stream, hangup};
-use super::{
-    AdminAccess, CONNECTIONS, DEADLINE, Request, invalid, read_request, reap_finished, submit,
-};
+use super::{AdminAccess, CONNECTIONS, DEADLINE, Request, invalid, read_request, reap_finished, submit};
 use crate::Result;
 use bee_platform::pipe;
+#[cfg(test)]
 use serde_json::json;
 use std::{
     io,
@@ -39,9 +38,7 @@ impl Server {
         // 全部名称先固定；任一失败时自动关闭已创建的句柄，不开始处理请求。
         let member_pipes = pipe::create_slots(member, CONNECTIONS)?;
         let admin_pipes = admin
-            .map(|(path, access)| {
-                pipe::create_admin_slots(path, CONNECTIONS).map(|pipes| (pipes, access))
-            })
+            .map(|(path, access)| pipe::create_admin_slots(path, CONNECTIONS).map(|pipes| (pipes, access)))
             .transpose()?;
         let (sender, receiver) = mpsc::channel(16);
         let mut server = Self {
@@ -80,10 +77,9 @@ impl Server {
                             pipe: &connection,
                             trusted: AtomicU8::new(0),
                         };
-                        if let Ok(bytes) = read_request(&peer, admin, deadline).await {
-                            let trusted =
-                                admin.is_none() && peer.trusted.load(Ordering::Acquire) == 2;
-                            let _ = submit(&peer, sender, admin, bytes, deadline, trusted).await;
+                        if let Ok(decoded) = read_request(&peer, admin, deadline).await {
+                            let trusted = admin.is_none() && peer.trusted.load(Ordering::Acquire) == 2;
+                            let _ = submit(&peer, sender, admin, decoded, deadline, trusted).await;
                         }
                         // DisconnectNamedPipe 会丢弃尚未读取的响应。给客户端一个有界窗口，
                         // 让它读完并关闭，然后才复用该实例。
@@ -91,9 +87,7 @@ impl Server {
                         let _ = done.send(connection.disconnect());
                     });
                     tasks.lock().expect("control task list poisoned").push(task);
-                    completed
-                        .await
-                        .map_err(|_| invalid("CONTROL_TASK_FAILED"))??;
+                    completed.await.map_err(|_| invalid("CONTROL_TASK_FAILED"))??;
                 }
             }));
         }
@@ -105,7 +99,7 @@ impl Server {
         }
         self.receiver.close();
         while let Ok(Some(request)) = self.receiver.try_recv() {
-            let _ = request.reply.send(super::stopping_response(&request.bytes));
+            let _ = request.reply.send(super::stopping_response(request.decoded.as_ref()));
         }
     }
 
@@ -157,12 +151,7 @@ impl Drop for Server {
         for task in &self.accept {
             task.abort();
         }
-        for task in self
-            .tasks
-            .lock()
-            .expect("control task list poisoned")
-            .iter()
-        {
+        for task in self.tasks.lock().expect("control task list poisoned").iter() {
             task.abort();
         }
     }
@@ -196,9 +185,8 @@ impl Stream for Peer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::framing::{read_line, write_all};
     use super::*;
-    use bee_apiary_client::{admin_client, client};
+    use crate::local_control::fixture::{admin_client, client};
     use bee_core::identity::Identity;
     use std::path::PathBuf;
     use tokio::time::timeout;
@@ -219,26 +207,13 @@ mod tests {
         };
         let mut server = Server::bind_pair(&member, Some((&admin, access))).unwrap();
 
-        let unsigned = connect_slots(&admin).unwrap();
-        let challenge = timeout(DEADLINE, read_line(&unsigned, 512))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(challenge.ends_with(b"\n"));
-        write_all(&unsigned, b"{\"op\":\"status\"}\n")
-            .await
-            .unwrap();
-        let denial = timeout(DEADLINE, read_line(&unsigned, 512))
-            .await
-            .unwrap()
-            .unwrap();
-        let denial: serde_json::Value = serde_json::from_slice(&denial).unwrap();
-        assert_eq!(denial["error"]["code"], "UNAUTHENTICATED");
+        let command = r#"{"v":1,"id":"bee-cli","method":"local.stop","params":{}}"#;
+        let denied = timeout(DEADLINE, client(&admin, command)).await.unwrap();
+        assert!(denied.is_err());
+        tokio::task::yield_now().await;
         assert!(server.receiver.try_recv().is_err());
-        drop(unsigned);
 
         for admin_request in [false, true] {
-            let command = r#"{"op":"status"}"#;
             let call = async {
                 if admin_request {
                     admin_client(&admin, command, &identity).await
@@ -249,13 +224,19 @@ mod tests {
             let respond = async {
                 let request = server.receiver.recv().await.unwrap().unwrap();
                 assert_eq!(request.admin.is_some(), admin_request);
-                assert!(request.bytes.starts_with(command.as_bytes()));
-                request.reply.send(json!({"event":"status"})).unwrap();
+                assert_eq!(request.decoded.as_ref().unwrap().id, "bee-cli");
+                request
+                    .reply
+                    .send(super::super::result(
+                        "bee-cli",
+                        bee_control_protocol::proto::response::Outcome::LocalStop(
+                            bee_control_protocol::proto::Empty {},
+                        ),
+                    ))
+                    .unwrap();
             };
-            let (response, ()) = timeout(DEADLINE, async { tokio::join!(call, respond) })
-                .await
-                .unwrap();
-            assert_eq!(response.unwrap()["event"], "status");
+            let (response, ()) = timeout(DEADLINE, async { tokio::join!(call, respond) }).await.unwrap();
+            assert_eq!(response.unwrap()["result"], json!({}));
         }
         server.close().await.unwrap();
         assert!(connect_slots(&member).is_err());

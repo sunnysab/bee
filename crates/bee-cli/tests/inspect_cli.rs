@@ -11,7 +11,6 @@ use common::{OwnedDir, bee_command, cli, set_mode};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
     process::Output,
@@ -30,10 +29,7 @@ fn path_id(byte: u8) -> String {
 }
 
 fn short_node(byte: u8) -> String {
-    format!(
-        "{0:02x}{0:02x}{0:02x}{0:02x}…{0:02x}{0:02x}{0:02x}{0:02x}",
-        byte
-    )
+    format!("{0:02x}{0:02x}{0:02x}{0:02x}…{0:02x}{0:02x}{0:02x}{0:02x}", byte)
 }
 
 /// 四个传输槽按 udp4/udp6/tcp4/tcp6 排列。
@@ -121,7 +117,6 @@ fn status(monotonic: u64, policy: &'static str) -> Value {
         })
     };
     json!({
-        "event": "status",
         "alias": "bee",
         "policy": policy,
         "governance_dns": null,
@@ -297,7 +292,7 @@ impl FakeControl {
         &self.socket
     }
 
-    /// 依次接受连接并各回一行；返回收到的请求行，便于确认协议没有变。
+    /// 依次接受连接并各回一个响应帧。
     fn serve(&self, replies: Vec<String>) -> JoinHandle<Vec<String>> {
         let _ = fs::remove_file(&self.socket);
         let listener = UnixListener::bind(&self.socket).unwrap();
@@ -313,13 +308,11 @@ impl FakeControl {
                     }
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            stream
-                                .set_read_timeout(Some(Duration::from_secs(10)))
-                                .unwrap();
-                            let mut request = String::new();
-                            BufReader::new(&stream).read_line(&mut request).unwrap();
-                            stream.write_all(reply.as_bytes()).unwrap();
-                            requests.push(request);
+                            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                            let request = common::control::read_request(&mut stream).unwrap();
+                            let envelope: Value = serde_json::from_str(&reply).unwrap();
+                            common::control::write_response(&mut stream, &request.method, &envelope).unwrap();
+                            requests.push(request.method);
                             break;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -384,10 +377,7 @@ fn stats_json_is_one_stable_document() {
         document["units"]["expires_in_ms"],
         "milliseconds_relative_to_monotonic_ms"
     );
-    assert!(
-        document["units"].get("expires_at_ms").is_none(),
-        "{units:?}"
-    );
+    assert!(document["units"].get("expires_at_ms").is_none(), "{units:?}");
     // 时间来自 daemon 的快照，不是本地时钟。
     assert_eq!(document["event_time"].as_u64(), Some(1_700_000_000));
     assert_eq!(document["monotonic_ms"].as_u64(), Some(5_000));
@@ -410,28 +400,20 @@ fn stats_json_is_one_stable_document() {
     assert_eq!(paths[0]["expires_in_ms"].as_i64(), Some(12_000));
     assert_eq!(paths[0]["rtt_us"].as_u64(), Some(1_500));
     assert_eq!(paths[0]["observed"], "direct");
-    assert_eq!(
-        paths[0]["transports"]["udp4"]["tx_frames"].as_u64(),
-        Some(1)
-    );
+    assert_eq!(paths[0]["transports"]["udp4"]["tx_frames"].as_u64(), Some(1));
     assert!(!paths[1]["direct"].as_bool().unwrap());
     assert_eq!(paths[1]["observed"], "relay");
     // 没有探针样本时是 null，不是 0。
     assert!(paths[1]["rtt_us"].is_null(), "{paths:?}");
     for transport in TRANSPORTS {
-        assert!(
-            paths[0]["transports"].get(transport).is_some(),
-            "{transport} missing"
-        );
+        assert!(paths[0]["transports"].get(transport).is_some(), "{transport} missing");
         assert!(
             document["transports"].get(transport).is_some(),
             "{transport} missing in totals"
         );
     }
     // 四个传输槽都在，键名与顺序来自固定的结构体声明。
-    let totals = document["transports"]
-        .as_object()
-        .expect("transports object");
+    let totals = document["transports"].as_object().expect("transports object");
     assert_eq!(totals.len(), TRANSPORTS.len());
     let members = document["members_detail"].as_array().expect("members");
     assert_eq!(members.len(), 2);
@@ -444,10 +426,7 @@ fn stats_json_is_one_stable_document() {
     assert_eq!(members[0]["validated_tuples"].as_u64(), Some(1));
     assert_eq!(members[1]["route"], "relay");
     // 第二个对端不是本端邻居：邻居事实整体省略，不补成 false/0。
-    assert!(
-        members[1].get("hop_epoch_installed").is_none(),
-        "{members:?}"
-    );
+    assert!(members[1].get("hop_epoch_installed").is_none(), "{members:?}");
     assert!(members[1].get("validated_tuples").is_none(), "{members:?}");
     assert_eq!(document["scheduler"]["direct_paths"].as_u64(), Some(1));
     assert_eq!(document["scheduler"]["relay_paths"].as_u64(), Some(1));
@@ -470,10 +449,7 @@ fn show_and_stats_name_the_policy_file_the_daemon_reports() {
     assert!(shown.stderr.is_empty(), "{shown:?}");
     server.join().unwrap();
     let text = String::from_utf8_lossy(&shown.stdout).into_owned();
-    assert!(
-        text.contains("  传输策略  file（按主机和端点白名单）\n"),
-        "{text}"
-    );
+    assert!(text.contains("  传输策略  file（按主机和端点白名单）\n"), "{text}");
     // 文本视图不把 `file` 退化成未知。
     assert!(!text.contains("传输策略  未知"), "{text}");
 
@@ -566,26 +542,11 @@ fn show_summarizes_observations_without_inventing_routes() {
         both.contains("  应用探测  往返时间(μs)=未知 丢包率(ppm)=未知\n"),
         "{text}"
     );
-    assert!(
-        peers
-            .next()
-            .unwrap()
-            .contains("  已安装路径  无已报告明细\n"),
-        "{text}"
-    );
-    assert!(
-        peers.next().unwrap().contains("  已安装路径  未报告明细\n"),
-        "{text}"
-    );
-    assert!(text.contains(
-        "DHT  已启用 候选=0 查询错误=DISCOVERY_LOOKUP_EMPTY 公告=已启用 公告错误=DHT_PUT_FAILED"
-    ));
+    assert!(peers.next().unwrap().contains("  已安装路径  无已报告明细\n"), "{text}");
+    assert!(peers.next().unwrap().contains("  已安装路径  未报告明细\n"), "{text}");
+    assert!(text.contains("DHT  已启用 候选=0 查询错误=DISCOVERY_LOOKUP_EMPTY 公告=已启用 公告错误=DHT_PUT_FAILED"));
     assert!(text.contains("端口映射  192.168.2.5:47818 -> 198.51.100.1:47818（网关报告）"));
-    assert_eq!(
-        text.matches("STUN  套接字=0 外部地址=198.51.100.1:47818")
-            .count(),
-        1
-    );
+    assert_eq!(text.matches("STUN  套接字=0 外部地址=198.51.100.1:47818").count(), 1);
     assert!(text.contains("STUN  套接字=1 外部地址=198.51.100.1:47819"));
     assert!(text.contains("打洞  轮数=2 已验证轮数=1"));
 }
@@ -606,7 +567,8 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
         "handshake":"handshaking","last_rejection":"PEERING_REVISION_CONFLICT",
         "control":{"sessions_established":4,"continuous_rekeys":2,"keepalive_sent":18,"keepalive_acked":17},
         "traffic":{"tx_frames":13,"tx_bytes":1300,"rx_frames":11,"rx_bytes":990,
-            "tx_packets":10,"tx_fragmented_packets":3,"rx_packets":9,"rx_reassembled_packets":1},
+            "tx_packets":10,"tx_fragmented_packets":3,"rx_packets":9,"rx_reassembled_packets":1,
+            "relay_tx_frames":0,"relay_tx_bytes":0,"relay_rx_frames":0,"relay_rx_bytes":0},
     }]});
     let server = control.serve(vec![
         line(&current),
@@ -621,7 +583,9 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
         node(0x22)
     )));
     assert!(text.contains("    跨网 DATA  发送帧=13 发送字节=1300 接收帧=11 接收字节=990"));
-    assert!(text.contains("路径等待  等待=1 已发送=2 平均等待(ms)=635 最长等待(ms)=900 队列满=4 失效=3 发送失败=1 过期=2"));
+    assert!(
+        text.contains("路径等待  等待=1 已发送=2 平均等待(ms)=635 最长等待(ms)=900 队列满=4 失效=3 发送失败=1 过期=2")
+    );
     assert!(text.contains("分片重组  过期=2 淘汰=3"));
     assert!(text.contains("跨网 IP  发送包=10 分片发送=3 接收包=9 重组接收=1"));
     assert!(text.contains("跨网控制  已建立会话=4 连续换钥=2 已发保活=18 已确认保活=17"));
@@ -634,10 +598,11 @@ fn show_prints_one_block_per_peer_without_secrets() {
     let control = FakeControl::new();
     let mut current = status(5_000, "direct");
     current["scheduler"]["paths"][0]["dev"] = json!("eth0");
-    current["kernel_endpoint"] = json!({"enabled":true,"requested":"auto","active":true,"fallback_reason":null,"active_paths":2});
-    current["kernel_relay"] = json!({"enabled":false,"active":false,"requested":null,"fallback_reason":null,"active_paths":null});
-    current["kernel_dataplane"] =
-        json!({"mode":"endpoint","active":false,"active_endpoints":0,"counters":{}});
+    current["kernel_endpoint"] =
+        json!({"enabled":true,"requested":"auto","active":true,"fallback_reason":null,"active_paths":2});
+    current["kernel_relay"] =
+        json!({"enabled":false,"active":false,"requested":null,"fallback_reason":null,"active_paths":null});
+    current["kernel_dataplane"] = json!({"mode":"endpoint","active":false,"active_endpoints":0,"counters":{}});
     current["path_metrics"][1]["metrics"]["rx_verified_frames"] = json!(0);
     current["path_metrics"][1]["metrics"]["rx_verified_bytes"] = json!(0);
     current["peers"] = json!([
@@ -663,10 +628,7 @@ fn show_prints_one_block_per_peer_without_secrets() {
         text.contains("数据面  角色=端点 偏好=自动 后端=内核 绑定=未确认"),
         "{text}"
     );
-    assert!(
-        text.contains("  组网转发  发送数据=7 已交付=8 丢弃=0"),
-        "{text}"
-    );
+    assert!(text.contains("  组网转发  发送数据=7 已交付=8 丢弃=0"), "{text}");
     assert!(text.contains("  分片重组  过期=0 淘汰=0"), "{text}");
     assert!(text.contains("  MTU  帧空间不足=2"), "{text}");
     // 每个对端一个块：假服务只给了两个 reachable 成员。
@@ -675,10 +637,7 @@ fn show_prints_one_block_per_peer_without_secrets() {
         "对端  governed ({})\n  名称来源  治理 DNS\n  本地配置名  work\n",
         short_node(0xa1)
     );
-    let relay_block = format!(
-        "对端  remote ({})\n  名称来源  治理 DNS\n",
-        short_node(0xb2)
-    );
+    let relay_block = format!("对端  remote ({})\n  名称来源  治理 DNS\n", short_node(0xb2));
     assert!(text.contains(&direct_block), "{text}");
     assert!(text.contains(&relay_block), "{text}");
     assert!(text.contains("  已安装路由  直连\n"), "{text}");
@@ -692,10 +651,7 @@ fn show_prints_one_block_per_peer_without_secrets() {
         "{text}"
     );
     assert!(text.contains("  配置地址  127.0.0.1:40001\n"), "{text}");
-    assert!(
-        text.contains("  已验证邻居端点  127.0.0.1:40001\n"),
-        "{text}"
-    );
+    assert!(text.contains("  已验证邻居端点  127.0.0.1:40001\n"), "{text}");
     assert!(text.contains("  已安装逐跳密钥  是\n"), "{text}");
     assert!(
         text.contains("本地=127.0.0.1:40000 网卡=eth0 下一跳端点=127.0.0.1:40001"),
@@ -732,7 +688,13 @@ fn show_prints_one_block_per_peer_without_secrets() {
         .arg(control.socket())
         .output()
         .unwrap();
-    assert_eq!(single_json(&output), current);
+    let shown = single_json(&output);
+    let mut expected = current;
+    expected
+        .as_object_mut()
+        .unwrap()
+        .insert("event".to_owned(), json!("status"));
+    assert_eq!(shown, expected);
     assert_eq!(server.join().unwrap().len(), 1);
     for dev in [Value::Null, json!("")] {
         let mut current = status(5_000, "direct");
@@ -748,10 +710,7 @@ fn show_prints_one_block_per_peer_without_secrets() {
 
 #[test]
 fn show_omits_mtu_when_counter_is_zero_or_missing() {
-    for drop_reasons in [
-        json!({"MTU_TOO_SMALL": 0, "IO_ERROR": 11}),
-        json!({"IO_ERROR": 11}),
-    ] {
+    for drop_reasons in [json!({"MTU_TOO_SMALL": 0, "IO_ERROR": 11}), json!({"IO_ERROR": 11})] {
         let control = FakeControl::new();
         let mut current = status(5_000, "direct");
         current["mesh"]["drop_reasons"] = drop_reasons;
@@ -787,18 +746,11 @@ fn both_commands_report_a_missing_socket_as_a_local_failure() {
 #[test]
 fn a_rejected_command_exits_three_with_a_single_delivered_result() {
     let control = FakeControl::new();
-    let server = control.serve(vec![error_line(
-        "MANAGEMENT_UNAVAILABLE",
-        "MANAGEMENT_NOT_ENABLED",
-    )]);
+    let server = control.serve(vec![error_line("MANAGEMENT_UNAVAILABLE", "MANAGEMENT_NOT_ENABLED")]);
     let shown = show(control.socket());
     assert_eq!(shown.status.code(), Some(3), "{shown:?}");
     // 稳定错误与控制的拒绝 JSON 只能出现在一边。
-    assert_ne!(
-        shown.stdout.is_empty(),
-        shown.stderr.is_empty(),
-        "{shown:?}"
-    );
+    assert_ne!(shown.stdout.is_empty(), shown.stderr.is_empty(), "{shown:?}");
     let text = String::from_utf8_lossy(&shown.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&shown.stderr).into_owned();
     assert!(
@@ -807,17 +759,10 @@ fn a_rejected_command_exits_three_with_a_single_delivered_result() {
     );
     assert_eq!(server.join().unwrap().len(), 1);
 
-    let server = control.serve(vec![error_line(
-        "MANAGEMENT_UNAVAILABLE",
-        "MANAGEMENT_NOT_ENABLED",
-    )]);
+    let server = control.serve(vec![error_line("MANAGEMENT_UNAVAILABLE", "MANAGEMENT_NOT_ENABLED")]);
     let counted = stats(control.socket(), true);
     assert_eq!(counted.status.code(), Some(3), "{counted:?}");
-    assert_ne!(
-        counted.stdout.is_empty(),
-        counted.stderr.is_empty(),
-        "{counted:?}"
-    );
+    assert_ne!(counted.stdout.is_empty(), counted.stderr.is_empty(), "{counted:?}");
     assert_eq!(server.join().unwrap().len(), 1);
 }
 
@@ -856,10 +801,7 @@ fn statistics_unavailable_still_delivers_the_status_part() {
     assert_eq!(document["schema"], "bee.stats.v1");
     assert_eq!(document["members"].as_u64(), Some(3));
     // 原因原样来自 owner 的拒绝回执，不换成我们的本地码。
-    assert_eq!(
-        document["statistics_error"]["reason"],
-        "MANAGEMENT_NOT_ENABLED"
-    );
+    assert_eq!(document["statistics_error"]["reason"], "MANAGEMENT_NOT_ENABLED");
     assert!(document.get("counters").is_none(), "{document}");
     server.join().unwrap();
 }
@@ -867,10 +809,7 @@ fn statistics_unavailable_still_delivers_the_status_part() {
 #[test]
 fn stats_options_are_order_independent() {
     let control = FakeControl::new();
-    let server = control.serve(vec![error_line(
-        "MANAGEMENT_UNAVAILABLE",
-        "MANAGEMENT_NOT_ENABLED",
-    )]);
+    let server = control.serve(vec![error_line("MANAGEMENT_UNAVAILABLE", "MANAGEMENT_NOT_ENABLED")]);
     let output = bee_command()
         .args(["member", "stats", "--socket"])
         .arg(control.socket())

@@ -24,13 +24,15 @@ impl Acl<'_> {
         resource: &ResourceId,
         target_node: Option<&NodeId>,
     ) -> Result<AclEvaluation, ClientError> {
-        let mut params = json!({
-            "subject": hex(subject),
-            "resource": resource.to_string(),
-        });
-        if let Some(node) = target_node {
-            params["target_node"] = json!(hex(node));
-        }
-        self.client.call_as(Method::AclEvaluate, params)
+        let params = p::AclEvaluateRequest {
+            subject: Some(subject.to_vec()),
+            resource: Some(resource.as_bytes().to_vec()),
+            target_node: target_node.map(|node| node.to_vec()),
+        };
+        self.client
+            .typed_call(Operation::AclEvaluate(params), |outcome| match outcome {
+                Outcome::AclEvaluate(value) => Some(value),
+                _ => None,
+            })
     }
 }

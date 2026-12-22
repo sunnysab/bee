@@ -15,20 +15,41 @@ pub struct Proxy<'a> {
 
 impl Proxy<'_> {
     pub fn status(&self, service: &[u8; 16]) -> Result<ProxyStatus, ClientError> {
-        self.client
-            .call_as(Method::ProxyStatus, json!({"service": hex(service)}))
+        self.client.typed_call(
+            Operation::ProxyStatus(p::ProxyStatusRequest {
+                service: Some(service.to_vec()),
+            }),
+            |outcome| match outcome {
+                Outcome::ProxyStatus(value) => Some(value),
+                _ => None,
+            },
+        )
     }
 
     pub fn start(&self, service: &[u8; 16], ipv6: bool) -> Result<ProxyStateChange, ClientError> {
-        self.client.write_as(
-            Method::ProxyStart,
-            json!({"service": hex(service), "ipv6": ipv6}),
+        self.client.typed_write(
+            Operation::ProxyStart(p::ProxyStartRequest {
+                service: Some(service.to_vec()),
+                ipv6: Some(ipv6),
+            }),
             None,
+            |outcome| match outcome {
+                Outcome::ProxyStart(value) => Some(value),
+                _ => None,
+            },
         )
     }
 
     pub fn stop(&self, service: &[u8; 16]) -> Result<ProxyStateChange, ClientError> {
-        self.client
-            .write_as(Method::ProxyStop, json!({"service": hex(service)}), None)
+        self.client.typed_write(
+            Operation::ProxyStop(p::ProxyStopRequest {
+                service: Some(service.to_vec()),
+            }),
+            None,
+            |outcome| match outcome {
+                Outcome::ProxyStop(value) => Some(value),
+                _ => None,
+            },
+        )
     }
 }

@@ -5,10 +5,8 @@ use super::{
     number, read_bounded,
 };
 use crate::cli::error::CliError;
-use bee::{
-    BenchMeasurementStatus, BenchRunState, BenchTarget, DhtMode, MappingConfig, TicketClaims,
-};
-use bee_apiary_client::MAX_REQUEST_BYTES as REQUEST_LIMIT;
+use bee::{BenchMeasurementStatus, BenchRunState, BenchTarget, DhtMode, MappingConfig, TicketClaims};
+use bee_control_client::MAX_REQUEST_BYTES as REQUEST_LIMIT;
 use bee_core::{
     membership::{TICKET_LEN, Ticket},
     transport::TransportKind,
@@ -45,15 +43,11 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyho
                 "announce" => DhtMode::Announce,
                 _ => unreachable!(),
             };
-            let bootstrap: Vec<String> =
-                bootstrap.iter().map(|entry| (*entry).to_owned()).collect();
+            let bootstrap: Vec<String> = bootstrap.iter().map(|entry| (*entry).to_owned()).collect();
             let base = generation(args)?;
             let key = args.take("--key");
             args.finish()?;
-            let result = client
-                .rpc
-                .connectivity()
-                .set_dht(mode, &bootstrap, base, key)?;
+            let result = client.rpc.connectivity().set_dht(mode, &bootstrap, base, key)?;
             return client.output_mutation(&Client::value(&result)?);
         }
         ["connectivity", "seeds-replace", seeds @ ..] => {
@@ -107,9 +101,7 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyho
             let checkpoint = args
                 .take("--checkpoint-id")
                 .map(|value| -> Result<bee::CommitId> {
-                    decode::<32>(value)
-                        .map(bee::CommitId::from_bytes)
-                        .map_err(|_| bad())
+                    decode::<32>(value).map(bee::CommitId::from_bytes).map_err(|_| bad())
                 })
                 .transpose()?;
             let key = args.take("--key");
@@ -133,11 +125,9 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyho
             let method = args.get("--method")?;
             if method.len() > 64
                 || !method.contains('.')
-                || !method.bytes().all(|byte| {
-                    byte.is_ascii_lowercase()
-                        || byte.is_ascii_digit()
-                        || matches!(byte, b'.' | b'_')
-                })
+                || !method
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_'))
             {
                 return Err(bad().into());
             }
@@ -145,8 +135,13 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyho
             let file = args.get("--params")?;
             args.finish()?;
             let params = request_params(file)?;
-            let result = client.rpc.requests().get_named(method, key, &params)?;
-            Client::value(&result)?
+            let original = bee_control_json::request_from_json("lookup", method, &params, None)
+                .map_err(|_| bad())?
+                .operation
+                .ok_or_else(bad)?;
+            let result = client.rpc.requests().get(original, key)?;
+            bee_control_json::outcome_json(&bee_control_protocol::proto::response::Outcome::RequestsGet(result))
+                .map_err(|_| CliError::bad_response())?
         }
         ["guest", "resource"] => {
             let guest = nonzero_bytes::<32>(args.get("--guest")?)?;
@@ -155,28 +150,23 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyho
             let status = client.rpc.guest().resource(&guest, &service)?;
             Client::value(&status)?
         }
-        [
-            "guest",
-            "policy-put",
-            scope @ ("epoch" | "local" | "service"),
-            file,
-        ] => {
+        ["guest", "policy-put", scope @ ("epoch" | "local" | "service"), file] => {
             let scope = match *scope {
                 "epoch" => bee::PolicyScope::GuestEpoch,
                 "local" => bee::PolicyScope::GuestLocalService,
                 "service" => bee::PolicyScope::Service,
                 _ => return Err(bad().into()),
             };
-            let policy: bee::ServicePolicyDto = serde_json::from_value(request_params(file)?)
-                .map_err(|error| CliError::invalid_input(BAD, error))?;
+            let policy: bee::ServicePolicyDto =
+                serde_json::from_value(request_params(file)?).map_err(|error| CliError::invalid_input(BAD, error))?;
             let key = args.take("--key");
             args.finish()?;
             let result = client.rpc.guest().policy_put(scope, policy, key)?;
             return client.output_mutation(&Client::value(&result)?);
         }
         ["guest", "grant", file] => {
-            let grant: bee::GuestGrantDto = serde_json::from_value(request_params(file)?)
-                .map_err(|error| CliError::invalid_input(BAD, error))?;
+            let grant: bee::GuestGrantDto =
+                serde_json::from_value(request_params(file)?).map_err(|error| CliError::invalid_input(BAD, error))?;
             let key = args.take("--key");
             args.finish()?;
             let result = client.rpc.guest().grant(grant, key)?;
@@ -237,9 +227,7 @@ fn nonzero_bytes<const N: usize>(value: &str) -> Result<[u8; N]> {
 }
 
 fn decimal(value: &str) -> Result<u64> {
-    if !value.bytes().all(|byte| byte.is_ascii_digit())
-        || (value.len() > 1 && value.starts_with('0'))
-    {
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) || (value.len() > 1 && value.starts_with('0')) {
         return Err(bad());
     }
     number(value)
@@ -268,9 +256,7 @@ fn dht_bootstrap(entry: &str) -> bool {
     }
     entry.rsplit_once(':').is_some_and(|(host, port)| {
         !host.is_empty()
-            && !host
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || matches!(b, b':' | 0))
+            && !host.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b':' | 0))
             && port.parse::<u16>().is_ok_and(|port| port != 0)
             && host.parse::<IpAddr>().is_err()
     })
@@ -292,8 +278,7 @@ fn authority_claims(args: &mut Args<'_>, revoke: bool) -> Result<([u8; 32], Tick
     let until = decimal(expires)?;
     let revision = decimal(revision)?;
     let valid_from = decimal(valid_from)?;
-    if revision == 0 || until == u64::MAX || !(1..=3600).contains(&until.saturating_sub(valid_from))
-    {
+    if revision == 0 || until == u64::MAX || !(1..=3600).contains(&until.saturating_sub(valid_from)) {
         return Err(bad());
     }
     Ok((
@@ -314,10 +299,7 @@ fn authority_claims(args: &mut Args<'_>, revoke: bool) -> Result<([u8; 32], Tick
 fn rejoin_package(file: &str) -> Result<String> {
     let bytes = read_bounded(Path::new(file), MAX_REJOIN_BYTES * 2 + 1)?;
     let text = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-    if text.len() > MAX_REJOIN_BYTES * 2
-        || !text.len().is_multiple_of(2)
-        || !text.starts_with(b"524a4e420001")
-    {
+    if text.len() > MAX_REJOIN_BYTES * 2 || !text.len().is_multiple_of(2) || !text.starts_with(b"524a4e420001") {
         return Err(bad());
     }
     let package = bee_core::encoding::decode_vec(text).ok_or_else(bad)?;
@@ -340,10 +322,7 @@ fn guest_bundle(client: &Client, args: &mut Args<'_>) -> anyhow::Result<()> {
     let bundle = client.rpc.guest().bundle(&grant, index)?;
     let bundle = Client::value(&bundle)?;
     if let Some(path) = output {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -384,8 +363,7 @@ fn bench_status(client: &Client, args: &mut Args<'_>, id: &str) -> anyhow::Resul
 
 fn request_params(path: &str) -> Result<Value> {
     let bytes = read_bounded(Path::new(path), REQUEST_LIMIT)?;
-    let Unique(params) =
-        serde_json::from_slice(&bytes).map_err(|error| CliError::invalid_input(BAD, error))?;
+    let Unique(params) = serde_json::from_slice(&bytes).map_err(|error| CliError::invalid_input(BAD, error))?;
     if !params.is_object() {
         return Err(bad());
     }

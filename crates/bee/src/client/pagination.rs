@@ -1,13 +1,13 @@
 use super::*;
 
-/// 同一治理视图内按服务端顺序合并的记录。未受管的本地查询可以没有治理视图。
+/// Records merged in server order from one consistent view.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Listing<T, V> {
     pub items: Vec<T>,
     pub view: V,
 }
 
-/// 服务端返回的一页记录，保留游标供调用方继续查询。
+/// A single server page and its continuation cursor.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Page<T, V> {
     pub items: Vec<T>,
@@ -15,136 +15,97 @@ pub struct Page<T, V> {
     pub next_cursor: Option<String>,
 }
 
-impl Client {
-    /// 读取完整集合。视图变化时丢弃部分结果，由调用方决定是否重新查询。
-    fn list_pages(&self, collection: Collection) -> Result<Listing<Value, Value>, ClientError> {
-        self.collect_pages(
-            collection.method(),
-            collection.max_items(),
-            matches!(collection, Collection::Neighbors | Collection::Paths),
-            |cursor, limit| json!({"cursor": cursor, "limit": limit}),
-        )
-    }
+pub(super) trait ListRecord: Sized {
+    fn request(page: p::PageRequest) -> Operation;
+    fn decode(outcome: Outcome) -> Result<Page<Self, GovernanceView>, ClientError>;
+}
 
-    fn collect_pages(
+macro_rules! list_record {
+    ($domain:ty, $variant:ident) => {
+        impl ListRecord for $domain {
+            fn request(page: p::PageRequest) -> Operation {
+                Operation::$variant(page)
+            }
+            fn decode(outcome: Outcome) -> Result<Page<Self, GovernanceView>, ClientError> {
+                let Outcome::$variant(page) = outcome else {
+                    return Err(ClientError::InvalidResponse);
+                };
+                Ok(Page {
+                    items: wire(page.items).map_err(|_| ClientError::InvalidResponse)?,
+                    view: wire(page.view.ok_or(ClientError::InvalidResponse)?)
+                        .map_err(|_| ClientError::InvalidResponse)?,
+                    next_cursor: page.next_cursor,
+                })
+            }
+        }
+    };
+}
+list_record!(CommitRecord, ManagementCommits);
+list_record!(FirewallRuleRecord, ManagementFirewallRules);
+list_record!(CapabilityRecord, ManagementCapabilities);
+list_record!(ConnectivityPolicyRecord, ManagementConnectivityPolicies);
+list_record!(MemberRecord, MembersList);
+list_record!(AclRuleRecord, AclRules);
+list_record!(PoolRecord, IpamPools);
+list_record!(AddressClaimRecord, IpamClaims);
+list_record!(AddressRecord, IpamAddresses);
+list_record!(NetworkExportChunk, NetworkExport);
+
+impl Client {
+    fn collect_pages<T, V: PartialEq>(
         &self,
-        method: Method,
         max_items: usize,
-        allow_null_view: bool,
-        mut params: impl FnMut(Option<&str>, usize) -> Value,
-    ) -> Result<Listing<Value, Value>, ClientError> {
+        mut fetch: impl FnMut(Option<&str>) -> Result<Page<T, V>, ClientError>,
+    ) -> Result<Listing<T, V>, ClientError> {
         let mut items = Vec::new();
         let mut view = None;
-        let mut cursor = None;
+        let mut cursor: Option<String> = None;
         let mut seen = std::collections::BTreeSet::new();
         loop {
-            let mut page = self
-                .call(method, params(cursor.as_deref(), PAGE_LIMIT))
-                .map_err(|error| match error {
-                    ClientError::Rejected { code, .. } if code == "CURSOR_EXPIRED" => {
-                        ClientError::ViewChanged
-                    }
-                    other => other,
-                })?;
-            let mut current = page
-                .get_mut("view")
-                .ok_or(ClientError::InvalidResponse)?
-                .take();
-            match &mut current {
-                Value::Object(fields) => {
-                    fields.remove("observed_at");
-                }
-                Value::Null if allow_null_view => {}
-                _ => return Err(ClientError::InvalidResponse),
-            }
-            if view.get_or_insert_with(|| current.clone()) != &current {
+            let mut page = fetch(cursor.as_deref()).map_err(|error| match error {
+                ClientError::Rejected { code, .. } if code == "CURSOR_EXPIRED" => ClientError::ViewChanged,
+                other => other,
+            })?;
+            if view.as_ref().is_some_and(|previous| previous != &page.view) {
                 return Err(ClientError::ViewChanged);
             }
-            let rows = page
-                .get_mut("items")
-                .and_then(Value::as_array_mut)
-                .ok_or(ClientError::InvalidResponse)?;
-            if rows.len() > PAGE_LIMIT || items.len() + rows.len() > max_items {
+            if page.items.len() > PAGE_LIMIT || items.len().saturating_add(page.items.len()) > max_items {
                 return Err(ClientError::InvalidResponse);
             }
-            let progressed = !rows.is_empty();
-            items.append(rows);
-            match page.get_mut("next_cursor").map(Value::take) {
-                Some(Value::Null) => {
+            let progressed = !page.items.is_empty();
+            items.append(&mut page.items);
+            view = Some(page.view);
+            match page.next_cursor {
+                None => {
                     return Ok(Listing {
                         items,
-                        view: current,
+                        view: view.ok_or(ClientError::InvalidResponse)?,
                     });
                 }
-                Some(Value::String(next))
-                    if progressed && !next.is_empty() && seen.insert(next.clone()) =>
-                {
-                    cursor = Some(next);
-                }
+                Some(next) if progressed && !next.is_empty() && seen.insert(next.clone()) => cursor = Some(next),
                 _ => return Err(ClientError::InvalidResponse),
             }
         }
     }
 
-    pub(super) fn list_typed<T, V>(
+    pub(super) fn list_typed<T: ListRecord>(
         &self,
         collection: Collection,
-    ) -> Result<Listing<T, V>, ClientError>
-    where
-        T: DeserializeOwned,
-        V: DeserializeOwned,
-    {
-        let listing = self.list_pages(collection)?;
-        Self::decode_listing(listing)
+    ) -> Result<Listing<T, GovernanceView>, ClientError> {
+        self.collect_pages(collection.max_items(), |cursor| {
+            let request = p::PageRequest {
+                cursor: cursor.map(str::to_owned),
+                limit: Some(PAGE_LIMIT as u32),
+            };
+            T::decode(self.exchange_typed(T::request(request), None)?)
+        })
     }
 
-    /// 对公开类型化查询的通用分页实现；`base` 仅组装游标与 limit 的协议参数对象，
-    /// 不构成公开接口契约。调用方的业务参数和返回值均保持类型化。
-    pub(super) fn paged_typed<T, V>(
+    pub(super) fn collect_typed<T, V: PartialEq>(
         &self,
-        method: Method,
-        base: Value,
         max_items: usize,
-    ) -> Result<Listing<T, V>, ClientError>
-    where
-        T: DeserializeOwned,
-        V: DeserializeOwned,
-    {
-        self.paged_typed_view(method, base, max_items, false)
-    }
-
-    pub(super) fn paged_typed_view<T, V>(
-        &self,
-        method: Method,
-        base: Value,
-        max_items: usize,
-        allow_null_view: bool,
-    ) -> Result<Listing<T, V>, ClientError>
-    where
-        T: DeserializeOwned,
-        V: DeserializeOwned,
-    {
-        let listing = self.collect_pages(method, max_items, allow_null_view, |cursor, limit| {
-            let mut params = base.clone();
-            params["cursor"] = json!(cursor);
-            params["limit"] = json!(limit);
-            params
-        })?;
-        Self::decode_listing(listing)
-    }
-
-    fn decode_listing<T, V>(listing: Listing<Value, Value>) -> Result<Listing<T, V>, ClientError>
-    where
-        T: DeserializeOwned,
-        V: DeserializeOwned,
-    {
-        let items = listing
-            .items
-            .into_iter()
-            .map(|item| serde_json::from_value(item).map_err(|_| ClientError::InvalidResponse))
-            .collect::<Result<Vec<_>, _>>()?;
-        let view =
-            serde_json::from_value(listing.view).map_err(|_| ClientError::InvalidResponse)?;
-        Ok(Listing { items, view })
+        fetch: impl FnMut(Option<&str>) -> Result<Page<T, V>, ClientError>,
+    ) -> Result<Listing<T, V>, ClientError> {
+        self.collect_pages(max_items, fetch)
     }
 }

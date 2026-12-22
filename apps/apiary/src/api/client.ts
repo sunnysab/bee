@@ -107,8 +107,8 @@ export const api = {
       base_generation: baseGeneration,
       patch,
       durable,
-    }),
-  disconnectPeer: (peer: string) => invoke<{ peer: string; state: string }>('node.disconnect', { peer }),
+    }, newIdempotencyKey()),
+  disconnectPeer: (peer: string) => invoke<{ peer: string; state: string }>('node.disconnect', { peer }, newIdempotencyKey()),
   prepareOp: (params: PrepareOpParams) =>
     invoke<PrepareOpResult>('management.prepare_op', params),
   /** 本机管理员身份与自身授权；不需要参数，服务端只回调用方自己的数据。 */
@@ -125,7 +125,7 @@ export const api = {
       prepareToken ? { op, prepare_token: prepareToken } : { op },
       idempotencyKey,
     ),
-  rotateDhtSecret: () => invoke<{ state: string; overlap_ms: number }>('connectivity.dht_secret_rotate', {}),
+  rotateDhtSecret: () => invoke<{ state: string; overlap_ms: number }>('connectivity.dht_secret_rotate', {}, newIdempotencyKey()),
   inspectTicket: (ticket: string) => invoke<TicketInspect>('tickets.inspect', { ticket }),
   /** 本机路由广告的运行时观察；一次快照，items 恒为 1 项。 */
   routingObservation: () =>

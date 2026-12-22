@@ -18,6 +18,8 @@ jobs:
           for fixture in "" dual failover hidden nat relay; do
             python3 -B "scripts/harness/mesh-${fixture:+$fixture-}fixture.py" --self-test
           done
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Test owned mapping shutdown without network I/O
         run: cargo test --manifest-path vendor/portmapper/Cargo.toml --lib --locked owned_shutdown_tests
       - run: bash scripts/check.sh
@@ -41,6 +43,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install protoc
+        run: choco install protoc -y --no-progress
       - run: cargo check --locked -p bee -p bee-cli
       - run: cargo test --locked -p bee-io --lib
   features:
@@ -71,6 +75,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       # Compile-only: no authorized network or ignored test is ever run here.
       - run: cargo check --workspace --all-targets --locked ${{ matrix.args }}
       - run: cargo clippy --workspace --all-targets --locked ${{ matrix.args }} -- -D warnings
@@ -82,12 +88,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.0
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: cargo check --workspace --all-targets --locked
   isolated-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: cargo fetch --locked
       - name: Test all features in an isolated loopback network
         run: |

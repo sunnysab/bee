@@ -21,37 +21,32 @@ use std::net::{IpAddr, SocketAddr};
 mod records;
 pub use records::HeadRef;
 pub use records::{
-    AUDIT_WINDOW_LIMIT, AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase,
-    AddressRecord, AuditMethod, AuditOutcome, AuditReason, AuditRecord, AuditWindow,
-    CapabilityGrant, CapabilityRecord, CommitRecord, ConfigChange, ConfigChangeClassification,
-    ConfigEffective, ConfigEffectiveState, ConfigPatch, ConfigReloadState, ConfigReloadStatus,
-    ConfigSnapshot, ConfigSourceFormat, ConfigValidation, ConnectivityPolicyRecord,
-    ExposureStateChange, ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView,
-    GuestAddressPreparation, GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus,
-    GuestRevocationTarget, GuestStatus, ManagementSelf, MemberDetail, MemberRecord,
-    NetworkExportChunk, NodeAclRuleRecord, NodeDisconnectResponse, NodeDisconnectState,
-    NodeStopState, NodeStopped, ObjectCommit, OperationCommit, OperationState, OperationStatus,
-    PacketAclRuleRecord, PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus,
-    ProxyStateChange, ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord,
-    ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle,
-    StunStartState, StunStarted, Submission, TicketAdmission, TicketAdmissionState,
-    TicketInspection, TicketIssuance, TicketIssueState,
+    AUDIT_WINDOW_LIMIT, AclEvaluation, AclRuleRecord, AclVerdict, AddressClaimRecord, AddressPhase, AddressRecord,
+    AuditMethod, AuditOutcome, AuditReason, AuditRecord, AuditWindow, CapabilityGrant, CapabilityRecord, CommitRecord,
+    ConfigChange, ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigPatch, ConfigReloadState,
+    ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation, ConnectivityPolicyRecord,
+    ExposureStateChange, ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView, GuestAddressPreparation,
+    GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget, GuestStatus,
+    ManagementSelf, MemberDetail, MemberRecord, NetworkExportChunk, NodeAclRuleRecord, NodeDisconnectResponse,
+    NodeDisconnectState, NodeStopState, NodeStopped, ObjectCommit, OperationCommit, OperationState, OperationStatus,
+    PacketAclRuleRecord, PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange,
+    ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord,
+    ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle, StunStartState, StunStarted, Submission,
+    TicketAdmission, TicketAdmissionState, TicketInspection, TicketIssuance, TicketIssueState,
 };
 pub use records::{
-    BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt,
-    BenchRunState, BenchSent, BenchStartState, BenchStarted, BenchStatus, GuestBundle,
-    GuestBundleAddresses, GuestBundlePolicy, GuestBundleResult,
+    BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt, BenchRunState, BenchSent,
+    BenchStartState, BenchStarted, BenchStatus, GuestBundle, GuestBundleAddresses, GuestBundlePolicy,
+    GuestBundleResult,
 };
 pub use records::{
-    ObservabilityNeighborRecord, ObservabilityNodeRecord, ObservabilityNodeSource,
-    ObservabilityPathRecord, ObservabilityRoutingRecord, ObservabilityStatistics,
-    ObservabilityTopologyRecord, OuterFamily, PathKind, PathPolicyFamily, PathPolicyOrigin,
-    PathPolicyRoute,
+    ObservabilityNeighborRecord, ObservabilityNodeRecord, ObservabilityNodeSource, ObservabilityPathRecord,
+    ObservabilityRoutingRecord, ObservabilityStatistics, ObservabilityTopologyRecord, OuterFamily, PathKind,
+    PathPolicyFamily, PathPolicyOrigin, PathPolicyRoute,
 };
 pub use records::{
-    RejoinImported, RejoinInputFormat, RejoinPrepareState, RejoinPrepared, RejoinPublishState,
-    RejoinRequirements, RequestError, RequestResult, RoutingAdvertiseMode,
-    RoutingAdvertisementRecord, RoutingConflictRecord, RoutingExpiryRecord, RoutingObservation,
+    RejoinImported, RejoinInputFormat, RejoinPrepareState, RejoinPrepared, RejoinPublishState, RejoinRequirements,
+    RoutingAdvertiseMode, RoutingAdvertisementRecord, RoutingConflictRecord, RoutingExpiryRecord, RoutingObservation,
     RoutingRefused, RoutingRouteRecord, RoutingRouteStatus, StatisticsMode, TransitGrantIssued,
 };
 
@@ -106,6 +101,117 @@ macro_rules! define_methods {
             }
         }
     };
+}
+
+impl Method {
+    /// 由协议生成的操作枚举分支取得领域方法；未知分支拒绝。
+    pub fn from_operation(operation: &bee_control_protocol::proto::request::Operation) -> Option<Self> {
+        use bee_control_protocol::proto::request::Operation;
+        match operation {
+            Operation::NodeStatus(_) => Some(Self::NodeStatus),
+            Operation::NodeStop(_) => Some(Self::NodeStop),
+            Operation::NodeDisconnect(_) => Some(Self::NodeDisconnect),
+            Operation::NodeBenchStart(_) => Some(Self::NodeBenchStart),
+            Operation::NodeBenchStatus(_) => Some(Self::NodeBenchStatus),
+            Operation::ConnectivityStatus(_) => Some(Self::ConnectivityStatus),
+            Operation::ConnectivityStun(_) => Some(Self::ConnectivityStun),
+            Operation::ConnectivityDhtSecretRotate(_) => Some(Self::ConnectivityDhtSecretRotate),
+            Operation::ConnectivityMappingSet(_) => Some(Self::ConnectivityMappingSet),
+            Operation::ConnectivityDhtSet(_) => Some(Self::ConnectivityDhtSet),
+            Operation::ConnectivitySeedsReplace(_) => Some(Self::ConnectivitySeedsReplace),
+            Operation::ConfigGet(_) => Some(Self::ConfigGet),
+            Operation::ConfigValidate(_) => Some(Self::ConfigValidate),
+            Operation::ConfigReload(_) => Some(Self::ConfigReload),
+            Operation::ConfigReloadStatus(_) => Some(Self::ConfigReloadStatus),
+            Operation::ManagementHead(_) => Some(Self::ManagementHead),
+            Operation::ManagementSelf(_) => Some(Self::ManagementSelf),
+            Operation::ManagementOpStatus(_) => Some(Self::ManagementOpStatus),
+            Operation::ManagementPrepareOp(_) => Some(Self::ManagementPrepareOp),
+            Operation::ManagementSubmitOp(_) => Some(Self::ManagementSubmitOp),
+            Operation::ManagementWaitCommit(_) => Some(Self::ManagementWaitCommit),
+            Operation::ManagementCommits(_) => Some(Self::ManagementCommits),
+            Operation::ManagementFirewallRules(_) => Some(Self::ManagementFirewallRules),
+            Operation::ManagementCapabilities(_) => Some(Self::ManagementCapabilities),
+            Operation::ManagementConnectivityPolicies(_) => Some(Self::ManagementConnectivityPolicies),
+            Operation::ManagementDns(_) => Some(Self::ManagementDns),
+            Operation::MembersGet(_) => Some(Self::MembersGet),
+            Operation::MembersList(_) => Some(Self::MembersList),
+            Operation::MembersAdd(_) => Some(Self::MembersAdd),
+            Operation::MembersRemove(_) => Some(Self::MembersRemove),
+            Operation::AclEvaluate(_) => Some(Self::AclEvaluate),
+            Operation::AclRules(_) => Some(Self::AclRules),
+            Operation::IpamPools(_) => Some(Self::IpamPools),
+            Operation::IpamClaims(_) => Some(Self::IpamClaims),
+            Operation::IpamAddresses(_) => Some(Self::IpamAddresses),
+            Operation::ObservabilityPaths(_) => Some(Self::ObservabilityPaths),
+            Operation::ObservabilityNeighbors(_) => Some(Self::ObservabilityNeighbors),
+            Operation::ObservabilityTopology(_) => Some(Self::ObservabilityTopology),
+            Operation::ObservabilityRouting(_) => Some(Self::ObservabilityRouting),
+            Operation::ObservabilityStatistics(_) => Some(Self::ObservabilityStatistics),
+            Operation::ObservabilityNodes(_) => Some(Self::ObservabilityNodes),
+            Operation::RequestsGet(_) => Some(Self::RequestsGet),
+            Operation::NetworkExport(_) => Some(Self::NetworkExport),
+            Operation::ServicesDefinitionTemplate(_) => Some(Self::ServicesDefinitionTemplate),
+            Operation::ServicesDefinitionPut(_) => Some(Self::ServicesDefinitionPut),
+            Operation::ServicesInstancePut(_) => Some(Self::ServicesInstancePut),
+            Operation::ServicesPolicyPut(_) => Some(Self::ServicesPolicyPut),
+            Operation::ServicesWithdraw(_) => Some(Self::ServicesWithdraw),
+            Operation::ServicesList(_) => Some(Self::ServicesList),
+            Operation::ServicesCandidates(_) => Some(Self::ServicesCandidates),
+            Operation::AuditList(_) => Some(Self::AuditList),
+            Operation::EventsSubscribe(_) => Some(Self::EventsSubscribe),
+            Operation::GuestGrantStatus(_) => Some(Self::GuestGrantStatus),
+            Operation::GuestGrant(_) => Some(Self::GuestGrant),
+            Operation::GuestRevoke(_) => Some(Self::GuestRevoke),
+            Operation::GuestStatus(_) => Some(Self::GuestStatus),
+            Operation::GuestResource(_) => Some(Self::GuestResource),
+            Operation::GuestBundle(_) => Some(Self::GuestBundle),
+            Operation::GuestPrepareAddresses(_) => Some(Self::GuestPrepareAddresses),
+            Operation::ProxyStatus(_) => Some(Self::ProxyStatus),
+            Operation::ProxyStart(_) => Some(Self::ProxyStart),
+            Operation::ProxyStop(_) => Some(Self::ProxyStop),
+            Operation::ExposureStatus(_) => Some(Self::ExposureStatus),
+            Operation::ExposureStart(_) => Some(Self::ExposureStart),
+            Operation::ExposureStop(_) => Some(Self::ExposureStop),
+            Operation::ExposureLease(_) => Some(Self::ExposureLease),
+            Operation::PeeringTransitIssue(_) => Some(Self::PeeringTransitIssue),
+            Operation::TicketsInspect(_) => Some(Self::TicketsInspect),
+            Operation::TicketsAdmit(_) => Some(Self::TicketsAdmit),
+            Operation::TicketsIssue(_) => Some(Self::TicketsIssue),
+            Operation::TicketsRevoke(_) => Some(Self::TicketsRevoke),
+            Operation::RejoinPrepare(_) => Some(Self::RejoinPrepare),
+            Operation::RejoinImport(_) => Some(Self::RejoinImport),
+            Operation::LocalStatus(_)
+            | Operation::LocalStatistics(_)
+            | Operation::LocalStop(_)
+            | Operation::LocalBenchStart(_)
+            | Operation::LocalBenchStatus(_)
+            | Operation::LocalConfigSubmit(_)
+            | Operation::LocalConfigStatus(_)
+            | Operation::LocalStun(_)
+            | Operation::LocalStunStatus(_)
+            | Operation::LocalDhtSeedsRefresh(_)
+            | Operation::LocalDhtSecretRotate(_)
+            | Operation::LocalDisconnect(_)
+            | Operation::LocalDefinition(_)
+            | Operation::LocalInstance(_)
+            | Operation::LocalPolicy(_)
+            | Operation::LocalCandidates(_)
+            | Operation::LocalProxy(_)
+            | Operation::LocalStopProxy(_)
+            | Operation::LocalProxyStatus(_)
+            | Operation::LocalGuestResource(_)
+            | Operation::LocalGuestGrant(_)
+            | Operation::LocalGuestBundle(_)
+            | Operation::LocalGuestStatus(_)
+            | Operation::LocalExposureLease(_)
+            | Operation::LocalExpose(_)
+            | Operation::LocalStopExposure(_)
+            | Operation::LocalExposureStatus(_)
+            | Operation::LocalWithdraw(_)
+            | Operation::LocalRevoke(_) => None,
+        }
+    }
 }
 
 define_methods! {
@@ -200,10 +306,7 @@ impl Method {
 
     /// 通过治理提交或成员签名的治理写方法。
     pub fn is_proposal(self) -> bool {
-        matches!(
-            self,
-            Self::ManagementSubmitOp | Self::MembersAdd | Self::MembersRemove
-        )
+        matches!(self, Self::ManagementSubmitOp | Self::MembersAdd | Self::MembersRemove)
     }
 
     /// 共用持久 intent、序号预留和存储确认路径的对象写方法。
@@ -224,9 +327,7 @@ impl Method {
     pub fn is_connectivity_reload(self) -> bool {
         matches!(
             self,
-            Self::ConnectivityMappingSet
-                | Self::ConnectivityDhtSet
-                | Self::ConnectivitySeedsReplace
+            Self::ConnectivityMappingSet | Self::ConnectivityDhtSet | Self::ConnectivitySeedsReplace
         )
     }
 
@@ -361,17 +462,12 @@ impl<const N: usize> From<Hex<N>> for [u8; N] {
     }
 }
 impl<const N: usize> Serialize for Hex<N> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_str(&hex(&self.0))
     }
 }
 impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         decode(&String::deserialize(deserializer)?)
             .map(Self)
             .map_err(de::Error::custom)
@@ -393,17 +489,12 @@ impl<const N: usize> From<HexList<N>> for Vec<[u8; N]> {
     }
 }
 impl<const N: usize> Serialize for HexList<N> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         self.0.serialize(serializer)
     }
 }
 impl<'de, const N: usize> Deserialize<'de> for HexList<N> {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         Vec::<Hex<N>>::deserialize(deserializer).map(Self)
     }
 }
@@ -432,17 +523,12 @@ impl From<Decimal> for u64 {
     }
 }
 impl Serialize for Decimal {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         serializer.collect_str(&self.0)
     }
 }
 impl<'de> Deserialize<'de> for Decimal {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         text.parse::<u64>()
             .ok()
@@ -488,10 +574,7 @@ impl From<PrefixName> for CidrPrefix {
         value.0
     }
 }
-fn serialize_prefix<S: serde::Serializer>(
-    prefix: &CidrPrefix,
-    s: S,
-) -> std::result::Result<S::Ok, S::Error> {
+fn serialize_prefix<S: serde::Serializer>(prefix: &CidrPrefix, s: S) -> std::result::Result<S::Ok, S::Error> {
     s.collect_str(prefix)
 }
 impl<'de> Deserialize<'de> for PrefixName {
@@ -500,15 +583,9 @@ impl<'de> Deserialize<'de> for PrefixName {
         let (address, len) = text
             .split_once('/')
             .ok_or_else(|| de::Error::custom("invalid prefix"))?;
-        let address: IpAddr = address
-            .parse()
-            .map_err(|_| de::Error::custom("invalid prefix"))?;
-        let len: u8 = len
-            .parse()
-            .map_err(|_| de::Error::custom("invalid prefix"))?;
-        CidrPrefix::new(address, len)
-            .map(Self)
-            .map_err(de::Error::custom)
+        let address: IpAddr = address.parse().map_err(|_| de::Error::custom("invalid prefix"))?;
+        let len: u8 = len.parse().map_err(|_| de::Error::custom("invalid prefix"))?;
+        CidrPrefix::new(address, len).map(Self).map_err(de::Error::custom)
     }
 }
 
@@ -572,14 +649,7 @@ impl From<FirewallRuleDto> for FirewallRule {
         }
     }
 }
-names!(
-    PolicyEffectName,
-    PolicyEffect {
-        Allow,
-        Deny,
-        Revoke
-    }
-);
+names!(PolicyEffectName, PolicyEffect { Allow, Deny, Revoke });
 names!(PoolKindName, PoolKind { Member, Guest });
 names!(
     AddressClaimKindName,
@@ -591,14 +661,7 @@ names!(
         Pinned
     }
 );
-names!(
-    DhtModeName,
-    DhtMode {
-        Off,
-        Lookup,
-        Announce
-    }
-);
+names!(DhtModeName, DhtMode { Off, Lookup, Announce });
 names!(EnforcementName, Enforcement { Advisory, Guarded });
 names!(
     RoutePolicyName,
@@ -994,17 +1057,12 @@ pub enum ServiceWithdrawKind {
     Instance,
 }
 impl<'de> Deserialize<'de> for ServiceWithdrawKind {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
             "definition" => Ok(Self::Definition),
             "instance" => Ok(Self::Instance),
-            _ => Err(de::Error::unknown_variant(
-                &value,
-                &["definition", "instance"],
-            )),
+            _ => Err(de::Error::unknown_variant(&value, &["definition", "instance"])),
         }
     }
 }
@@ -1199,8 +1257,8 @@ pub fn signing_input_base64(bytes: &[u8]) -> String {
 
 /// Bounded RFC 4648 standard decoding with canonical padding and tail bits.
 ///
-/// 解码结果只用于 Linux 的管理面输入（票据、rejoin 包与运行时 API 测试）。
-#[cfg(any(test, target_os = "linux"))]
+/// 仅用于验证调试接口输出的票据与重新入网包。
+#[cfg(test)]
 pub(crate) fn decode_base64(text: &str, max: usize) -> Result<Vec<u8>> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     if text.len() > max.div_ceil(3) * 4 || !text.len().is_multiple_of(4) {
@@ -1232,9 +1290,7 @@ mod tests {
                 assert!(decode_base64(text, bytes.len() - 1).is_err());
             }
         }
-        for text in [
-            "Zg", "Zg=", "Zg===", "Zh==", "Zm9=", "Zg==\n", "-_8=", "=AAA",
-        ] {
+        for text in ["Zg", "Zg=", "Zg===", "Zh==", "Zm9=", "Zg==\n", "-_8=", "=AAA"] {
             assert!(decode_base64(text, 100).is_err(), "{text:?}");
         }
     }

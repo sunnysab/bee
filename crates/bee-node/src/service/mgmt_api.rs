@@ -1,7 +1,15 @@
 //! 本地管理 RPC 的逐操作授权与请求分派。
 mod declarations;
+mod handlers;
+mod pages;
+use handlers::*;
 mod errors;
 
+use crate::control_types::wire;
+use bee_control_protocol::{
+    CommitPersistedEvent,
+    proto::{self, Response, request::Operation, response::Outcome as Reply},
+};
 use errors::failure;
 
 use super::{
@@ -18,11 +26,14 @@ use crate::{
     management_rpc::*,
     status::{HeadRef, NodeStatusResponse},
 };
-use bee_apiary_core::{ErrorCode, rpc::decode_request};
+use bee_control_protocol::{
+    codec::DecodedRequest,
+    schema::{FieldKind, MessageStyle, OneofStyle, Schema, schema},
+};
 use bee_core::{
     Error, NodeId, Result, RpcFailure,
     management::*,
-    membership::{TICKET_LEN, Ticket},
+    membership::Ticket,
     service::{
         exposure::Lease,
         grant::{Grant, Revocation},
@@ -56,17 +67,15 @@ use super::control::MAX_STREAMS;
 
 pub(super) struct Request {
     id: String,
-    method: String,
-    params: Unique,
+    method: Method,
+    params: Operation,
     idempotency_key: Option<String>,
 }
 
 /// Reject ambiguous nested parameters before hashing or decoding any DTO.
 pub(super) struct Unique(pub(super) Value);
 impl<'de> Deserialize<'de> for Unique {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         struct Visitor;
         impl<'de> de::Visitor<'de> for Visitor {
             type Value = Unique;
@@ -88,20 +97,14 @@ impl<'de> Deserialize<'de> for Unique {
             fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Unique, E> {
                 Ok(Unique(json!(value)))
             }
-            fn visit_seq<A: de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<Unique, A::Error> {
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Unique, A::Error> {
                 let mut items = Vec::new();
                 while let Some(Unique(value)) = seq.next_element()? {
                     items.push(value);
                 }
                 Ok(Unique(Value::Array(items)))
             }
-            fn visit_map<A: de::MapAccess<'de>>(
-                self,
-                mut entries: A,
-            ) -> std::result::Result<Unique, A::Error> {
+            fn visit_map<A: de::MapAccess<'de>>(self, mut entries: A) -> std::result::Result<Unique, A::Error> {
                 let mut object = serde_json::Map::new();
                 while let Some((key, Unique(value))) = entries.next_entry()? {
                     if object.insert(key, value).is_some() {
@@ -115,61 +118,21 @@ impl<'de> Deserialize<'de> for Unique {
     }
 }
 
-pub(super) fn parse(bytes: &[u8], typed_only: bool) -> Option<std::result::Result<Request, Value>> {
-    let envelope: Value = match serde_json::from_slice(bytes) {
-        Ok(value) => value,
-        Err(_) if typed_only => {
-            return Some(Err(error(
-                Value::Null,
-                "INVALID_ARGUMENT",
-                "Invalid request",
-            )));
-        }
-        Err(_) => return None,
-    };
-    if !typed_only && envelope.get("v").is_none() {
+pub(super) fn parse_decoded(decoded: &DecodedRequest, admin: bool) -> Option<std::result::Result<Request, Response>> {
+    let Some(method) = Method::from_operation(&decoded.operation) else {
+        // 本地方法由 local_protocol 按同一生成枚举分支处理。
         return None;
+    };
+    let id = decoded.id.clone();
+    if !admin && !method.is_public_read() {
+        return Some(Err(error(id, "UNSUPPORTED", "Method or feature unavailable")));
     }
-    Some(match decode_request(bytes) {
-        Ok(request) => {
-            let id = request.id().as_str().to_owned();
-            let method = request.method().to_owned();
-            let parsed = Method::parse(&method);
-            // An explicit null must not bypass the no-key contract on admin reads.
-            if typed_only
-                && parsed.is_some_and(|method| audit::Method::from_rpc(method).is_none())
-                && envelope.get("idempotency_key").is_some_and(Value::is_null)
-            {
-                Err(error(json!(id), "INVALID_ARGUMENT", "Invalid request"))
-            } else if !typed_only && !parsed.is_some_and(Method::is_public_read) {
-                Err(error(
-                    json!(id),
-                    "UNSUPPORTED",
-                    "Method or feature unavailable",
-                ))
-            } else {
-                Ok(Request {
-                    id,
-                    method,
-                    params: Unique(request.params().clone()),
-                    idempotency_key: request.idempotency_key().map(|key| key.as_str().to_owned()),
-                })
-            }
-        }
-        Err(rejected) => {
-            let (code, message) = match rejected.code() {
-                ErrorCode::RequestTooLarge => {
-                    ("REQUEST_TOO_LARGE", "The request exceeds the input limit")
-                }
-                _ => ("INVALID_ARGUMENT", "Invalid request"),
-            };
-            let id = rejected
-                .reply_id()
-                .map(|id| json!(id.as_str()))
-                .unwrap_or(Value::Null);
-            Err(error(id, code, message))
-        }
-    })
+    Some(Ok(Request {
+        id,
+        method,
+        params: decoded.operation.clone(),
+        idempotency_key: decoded.idempotency_key.clone(),
+    }))
 }
 
 pub(super) use super::control::{error, error_with_reason, result};
@@ -185,7 +148,7 @@ pub(super) struct Context<'a> {
     pub bridge: &'a super::bridge::Bridge,
 }
 
-type Outcome = std::result::Result<Value, Error>;
+type Outcome = Result<Reply>;
 
 /// 一次 keyed 写的审计关联：attempt 与 journal intent 同批持久化，终态与 journal 结果
 /// 在同一个阻塞 worker 中落盘。审计未启用时全部为空操作。
@@ -243,8 +206,7 @@ impl Trail {
     }
 
     fn append(&mut self, wall: u64, terminal: audit::Terminal) -> Result<()> {
-        let method =
-            audit::Method::from_rpc(self.method).expect("keyed method is in the fixed audit set");
+        let method = audit::Method::from_rpc(self.method).expect("keyed method is in the fixed audit set");
         let Some(audit) = self.audit.as_mut() else {
             return Ok(());
         };
@@ -331,31 +293,20 @@ pub(super) fn warn_observation(observed: Result<bool>) {
 
 use super::control::Subscription;
 
-/// `events.subscribe` 只接受固定事件名：未知字段与未知事件都在反序列化时拒绝。
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Subscribe {
-    event: SubscribeEvent,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SubscribeEvent {
-    CommitPersisted,
-}
-
 /// 一条订阅：只有位置、至多一个等待下一条提交的 oneshot，以及连接生命周期守卫。
 /// `alive` 是 owner 侧的发送端，连接持有对应的接收端到结束；连接离开即 `is_closed`，
 /// 两侧都不发送消息。没有缓冲、队列或快照。
 struct Stream {
     number: u64,
     admin: AdminAccess,
-    id: Value,
+    id: String,
     subscribed: bool,
     epoch: u64,
     seq: u64,
     deadline: u64,
     alive: tokio::sync::oneshot::Sender<()>,
-    reply: Option<Sender<Value>>,
+    reply: Option<Sender<Response>>,
+    event: Option<Sender<CommitPersistedEvent>>,
 }
 
 impl Stream {
@@ -371,26 +322,14 @@ enum Emit {
     Subscribed {
         epoch: u64,
         seq: u64,
-        value: Value,
+        value: Response,
     },
     Frame {
         next: u64,
-        value: Value,
+        value: CommitPersistedEvent,
     },
     Wait,
     Close(Error),
-}
-
-/// 订阅后续的持久化通知帧；沿用现有顶层 `event` 形状，不包在 `result` 里。
-#[derive(serde::Serialize)]
-struct CommitPersistedFrame<'a> {
-    v: u8,
-    id: &'a Value,
-    event: &'static str,
-    network: String,
-    epoch: String,
-    seq: String,
-    commit_id: String,
 }
 
 /// 首帧与后续帧都先在这条路径上对当前全网 `DELEGATE_ADMIN` 重新鉴权。
@@ -411,9 +350,7 @@ fn stream_authorize(stream: &Stream, node: &Node, wall: u64) -> std::result::Res
             (
                 true,
                 Error::Governance(
-                    GovernanceError::Unavailable
-                    | GovernanceError::ViewUnavailable
-                    | GovernanceError::NotEnabled,
+                    GovernanceError::Unavailable | GovernanceError::ViewUnavailable | GovernanceError::NotEnabled,
                 )
                 | Error::Rpc(RpcFailure::PolicyUnavailable),
             ) => Emit::Wait,
@@ -430,12 +367,12 @@ fn subscribed(stream: &Stream, state: &State) -> Emit {
         seq,
         value: result(
             stream.id.clone(),
-            json!({
-                "event": "subscribed",
-                "network": hex(&state.network()),
-                "epoch": state.epoch().to_string(),
-                "head_seq": seq.to_string(),
-                "head_id": head.to_string(),
+            Reply::EventsSubscribe(proto::EventsSubscribeResult {
+                event: Some(proto::SubscriptionEvent::Subscribed as i32),
+                network: Some(state.network().to_vec()),
+                epoch: Some(state.epoch()),
+                head_seq: Some(seq),
+                head_id: Some(head.as_bytes().to_vec()),
             }),
         ),
     }
@@ -481,30 +418,27 @@ fn stream_emit(stream: &Stream, node: &Node, wall: u64) -> Emit {
         (Some(persisted), Ok(computed)) if persisted == computed => persisted,
         _ => return Emit::Close(Error::Rpc(RpcFailure::CursorExpired)),
     };
-    let value = match encode(CommitPersistedFrame {
-        v: 1,
-        id: &stream.id,
-        event: "commit_persisted",
-        network: hex(&state.network()),
-        epoch: state.epoch().to_string(),
-        seq: next.to_string(),
-        commit_id: commit_id.to_string(),
-    }) {
-        Ok(value) => value,
-        Err(error) => return Emit::Close(error),
+    let value = CommitPersistedEvent {
+        id: Some(stream.id.clone()),
+        network: state.network(),
+        epoch: state.epoch(),
+        seq: next,
+        commit_id: *commit_id.as_bytes(),
     };
     Emit::Frame { next, value }
 }
 
 /// `events.subscribe` 的唯一可接受参数；逐帧重鉴权也用同一形状。
-fn subscribe_value() -> Value {
-    json!({"event":"commit_persisted"})
+fn subscribe_value() -> Operation {
+    Operation::EventsSubscribe(proto::EventsSubscribeRequest {
+        event: Some(proto::SubscribeEvent::CommitPersisted as i32),
+    })
 }
 struct Waiter {
     params: Wait,
     deadline: u64,
-    id: Value,
-    reply: Sender<Value>,
+    id: String,
+    reply: Sender<Response>,
     admin: AdminAccess,
 }
 
@@ -540,9 +474,12 @@ enum Authorized {
 }
 
 impl Authorized {
-    fn peer(&mut self, params: &Value) -> Result<[u8; 32]> {
+    fn peer(&mut self, params: &Operation) -> Result<[u8; 32]> {
         if matches!(self, Self::Unparsed) {
-            *self = Self::Peer(key(params, "peer")?);
+            *self = Self::Peer(match params {
+                Operation::NodeDisconnect(p) => wire(p.peer.clone().ok_or(BAD)?)?,
+                _ => return Err(BAD),
+            });
         }
         match self {
             Self::Peer(peer) => Ok(*peer),
@@ -550,9 +487,25 @@ impl Authorized {
         }
     }
 
-    fn resource(&mut self, params: &Value, field: &str) -> Result<[u8; 16]> {
+    fn resource(&mut self, params: &Operation, _field: &str) -> Result<[u8; 16]> {
         if matches!(self, Self::Unparsed) {
-            *self = Self::Resource(key(params, field)?);
+            *self = Self::Resource(
+                match params {
+                    Operation::AclEvaluate(p) => p.resource.as_deref(),
+                    Operation::GuestStatus(p) => p.resource.as_deref(),
+                    Operation::GuestGrantStatus(p) => p.resource.as_deref(),
+                    Operation::ProxyStart(p) => p.service.as_deref(),
+                    Operation::ProxyStop(p) => p.service.as_deref(),
+                    Operation::ProxyStatus(p) => p.service.as_deref(),
+                    Operation::ExposureStart(p) | Operation::ExposureStop(p) | Operation::ExposureStatus(p) => {
+                        p.exposure.as_deref()
+                    }
+                    _ => None,
+                }
+                .ok_or(BAD)?
+                .try_into()
+                .map_err(|_| BAD)?,
+            );
         }
         match self {
             Self::Resource(resource) => Ok(*resource),
@@ -560,9 +513,12 @@ impl Authorized {
         }
     }
 
-    fn author_public(&mut self, params: &Value) -> Result<[u8; 32]> {
+    fn author_public(&mut self, params: &Operation) -> Result<[u8; 32]> {
         if matches!(self, Self::Unparsed) {
-            *self = Self::AuthorPublic(key(params, "author_public")?);
+            *self = Self::AuthorPublic(match params {
+                Operation::ManagementHead(p) => wire(p.author_public.clone().ok_or(BAD)?)?,
+                _ => return Err(BAD),
+            });
         }
         match self {
             Self::AuthorPublic(public) => Ok(*public),
@@ -573,10 +529,10 @@ impl Authorized {
 
 struct PendingRequest {
     method: Method,
-    params: Value,
+    params: Operation,
     authorized: Authorized,
-    id: Value,
-    reply: Sender<Value>,
+    id: String,
+    reply: Sender<Response>,
     admin: Option<AdminAccess>,
     key: String,
 }
@@ -589,8 +545,8 @@ enum Pending {
     Reload {
         worker: JoinHandle<Result<bool>>,
         prepared: Box<reload::PreparedReload>,
-        reply: Sender<Value>,
-        id: Value,
+        reply: Sender<Response>,
+        id: String,
         key: String,
         principal: [u8; 32],
         attempt: Option<u64>,
@@ -600,8 +556,8 @@ enum Pending {
         method: Method,
         principal: [u8; 32],
         attempt: Option<u64>,
-        reply: Sender<Value>,
-        id: Value,
+        reply: Sender<Response>,
+        id: String,
         key: String,
     },
     Artifact {
@@ -609,414 +565,64 @@ enum Pending {
         method: Method,
         principal: [u8; 32],
         attempt: Option<u64>,
-        reply: Sender<Value>,
-        id: Value,
+        reply: Sender<Response>,
+        id: String,
         key: String,
     },
     Outcome {
         worker: JoinHandle<(Journal, Trail, Result<()>)>,
-        reply: Sender<Value>,
-        id: Value,
-        response: Value,
+        reply: Sender<Response>,
+        id: String,
+        response: Response,
     },
 }
 
-type Stop = (Sender<Value>, Value, Option<(Journal, Trail)>, String);
+type Stop = (Sender<Response>, String, Option<(Journal, Trail)>, String);
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Wait {
-    op_id: crate::management_rpc::Identifier<OpId>,
+    op_id: OpId,
     timeout_ms: u32,
-    #[serde(default)]
     require_materialized: bool,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Submit {
-    op: OpDto,
-    prepare_token: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MemberSubmit {
-    signed_op: OpDto,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TransitIssue {
-    holder: Hex<32>,
-    audience: Hex<32>,
-    declaration: Hex<32>,
-    source: PrefixName,
-    destination: PrefixName,
-    revision: Decimal,
-}
-
-impl TransitIssue {
-    fn issue(self, node: &Node, wall: u64, now: u64) -> Result<TransitGrantIssued> {
-        let delegation = node.transit_delegation(self.audience.0, self.declaration.0)?;
-        let scope = bee_core::peering::transit::TransitScope::for_declaration(
-            &delegation.declaration,
-            self.audience.0,
-            self.source.into(),
-            self.destination.into(),
-        )?;
-        if scope.approved_revision(authorized(node)?)? != self.revision.0 {
-            return Err(Error::Rpc(RpcFailure::StaleVersion));
-        }
-        let grant = node.issue_transit_grant(self.holder.0, scope, wall, now)?;
-        Ok(TransitGrantIssued {
-            holder: self.holder.0,
-            revision: grant.revision,
-            ticket_revision: grant.ticket_revision,
-            not_before: grant.not_before,
-            expires: grant.expires,
-            grant: Some(grant.encode()?.try_into().map_err(|_| INTERNAL)?),
+impl TryFrom<Operation> for Wait {
+    type Error = Error;
+    fn try_from(params: Operation) -> Result<Self> {
+        let Operation::ManagementWaitCommit(p) = params else {
+            return Err(BAD);
+        };
+        Ok(Self {
+            op_id: wire(p.op_id.ok_or(BAD)?)?,
+            timeout_ms: p.timeout_ms.ok_or(BAD)?,
+            require_materialized: p.require_materialized.unwrap_or(false),
         })
     }
 }
 
-fn parse_submit(method: Method, params: Value) -> Result<(Op, Option<String>)> {
-    if method == Method::ManagementSubmitOp {
-        let Submit { op, prepare_token } = typed(params)?;
-        return Ok((op.into(), prepare_token));
-    }
-    let MemberSubmit { signed_op } = typed(params)?;
-    let op: Op = signed_op.into();
-    match (method, &op.action) {
-        (Method::MembersAdd, Action::AddMember(_))
-        | (Method::MembersRemove, Action::RemoveMember(_)) => Ok((op, None)),
-        _ => Err(BAD),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RequestLookup {
-    method: String,
-    idempotency_key: String,
-    params: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MappingSet {
-    enabled: bool,
-    base_generation: Option<Decimal>,
-    local_addr: Option<std::net::IpAddr>,
-    gateway_addr: Option<std::net::IpAddr>,
-    interface: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DhtSet {
-    mode: DhtModeName,
-    bootstrap: Vec<String>,
-    base_generation: Option<Decimal>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SeedsReplace {
-    seeds: Vec<Hex<32>>,
-    base_generation: Decimal,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigValidateParams {
-    base_generation: Decimal,
-    patch: ConfigPatch,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigReloadParams {
-    base_generation: Decimal,
-    patch: ConfigPatch,
-    durable: bool,
-}
-
-fn config_table<const N: usize>(entries: [(&str, ConfigValue); N]) -> ConfigValue {
-    ConfigValue::Table(
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value))
-            .collect(),
-    )
-}
-
-fn config_patch(field: &str, value: ConfigValue) -> ConfigPatch {
-    let mut fields = BTreeMap::new();
-    fields.insert(field.to_owned(), value);
-    ConfigPatch::new(fields)
-}
-
-fn connectivity_patch(
-    method: Method,
-    params: Value,
-    reload: &Reload,
-) -> Result<(u64, ConfigPatch)> {
-    let (field, value, base) = match method {
-        Method::ConnectivityMappingSet => {
-            let p: MappingSet = typed(params)?;
-            let value = match (p.enabled, p.local_addr, p.gateway_addr, p.interface) {
-                (false, None, None, None) => ConfigValue::Null,
-                (true, Some(local), Some(gateway), Some(interface)) => {
-                    let mut entries = BTreeMap::new();
-                    entries.insert("local_addr".into(), ConfigValue::String(local.to_string()));
-                    entries.insert(
-                        "gateway_addr".into(),
-                        ConfigValue::String(gateway.to_string()),
-                    );
-                    entries.insert("interface".into(), ConfigValue::String(interface));
-                    if let Some(socket) = reload.mapping_source_socket() {
-                        entries.insert("source_socket".into(), ConfigValue::Integer(socket as i64));
-                    }
-                    ConfigValue::Table(entries)
-                }
-                _ => return Err(BAD),
-            };
-            if !cfg!(feature = "connectivity-mapping") {
-                return Err(Error::Rpc(RpcFailure::Unsupported));
-            }
-            ("connectivity.mapping", value, p.base_generation)
-        }
-        Method::ConnectivityDhtSet => {
-            let p: DhtSet = typed(params)?;
-            if !cfg!(feature = "connectivity-dht") {
-                return Err(Error::Rpc(RpcFailure::Unsupported));
-            }
-            let mode = match p.mode {
-                DhtModeName::Off => "off",
-                DhtModeName::Lookup => "lookup",
-                DhtModeName::Announce => "announce",
-            };
-            (
-                "connectivity.dht",
-                config_table([
-                    ("mode", ConfigValue::String(mode.into())),
-                    (
-                        "bootstrap",
-                        ConfigValue::Array(
-                            p.bootstrap.into_iter().map(ConfigValue::String).collect(),
-                        ),
-                    ),
-                ]),
-                p.base_generation,
-            )
-        }
-        Method::ConnectivitySeedsReplace => {
-            let p: SeedsReplace = typed(params)?;
-            if !cfg!(feature = "connectivity-dht") {
-                return Err(Error::Rpc(RpcFailure::Unsupported));
-            }
-            (
-                "connectivity.seeds",
-                config_table([(
-                    "seed_ids",
-                    ConfigValue::Array(
-                        p.seeds
-                            .into_iter()
-                            .map(|seed| ConfigValue::String(hex(&seed.0)))
-                            .collect(),
-                    ),
-                )]),
-                Some(p.base_generation),
-            )
-        }
-        _ => unreachable!("connectivity reload shortcut"),
-    };
-    Ok((
-        base.map_or_else(|| reload.generation(), |base| base.0),
-        config_patch(field, value),
-    ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BenchStart {
-    target: String,
-    channel: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BenchStatus {
-    run_id: Hex<4>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GuestResource {
-    guest: Hex<32>,
-    local_service: Hex<16>,
-}
-
-fn guest_resource(params: &Value, network: [u8; 6]) -> Result<[u8; 16]> {
-    let p: GuestResource = typed(params.clone())?;
-    if p.guest.0 == [0; 32] || p.local_service.0 == [0; 16] {
-        return Err(BAD);
-    }
-    Ok(bee_core::service::grant::guest_service_id(
-        network,
-        &p.guest.0,
-        &p.local_service.0,
-    ))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GuestBundle {
-    grant: Hex<32>,
-    index: u8,
-}
-
-fn guest_bundle(params: Value) -> Result<GuestBundle> {
-    let p: GuestBundle = typed(params)?;
-    if p.grant.0 == [0; 32] || p.index >= 4 {
-        return Err(BAD);
-    }
-    Ok(p)
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PageParams {
-    cursor: Option<String>,
-    limit: Option<u8>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CandidateParams {
-    service: Hex<16>,
-    cursor: Option<String>,
-    limit: Option<u8>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuditParams {
-    cursor: Option<String>,
-    limit: Option<u8>,
-    after_seq: Option<Decimal>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GrantStatusPage {
-    cursor: Option<String>,
-    limit: Option<u8>,
-}
-
-// Serde errors can include input values, unknown field names, and enum variants.
-// Only fixed schema names are safe to print; all other path segments are redacted.
-fn safe_field(field: &str) -> bool {
-    matches!(
-        field,
-        "v" | "id"
-            | "method"
-            | "params"
-            | "idempotency_key"
-            | "peer"
-            | "service"
-            | "resource"
-            | "subject"
-            | "ipv6"
-            | "cursor"
-            | "limit"
-            | "grant"
-            | "index"
-            | "claims"
-            | "author_public"
-            | "action"
-            | "signature"
-            | "op"
-            | "signed_op"
-            | "prepare_token"
-            | "network"
-            | "epoch"
-            | "author_seq"
-            | "issued"
-            | "expires"
-            | "capability_proof"
-            | "parents"
-            | "definition"
-            | "instance"
-            | "policy"
-            | "lease"
-            | "exposure"
-            | "guest"
-            | "local_service"
-            | "kind"
-            | "target"
-            | "patch"
-            | "base_generation"
-            | "durable"
-            | "timeout_ms"
-            | "op_id"
-            | "event"
-            | "after_seq"
-    )
-}
-
-fn parse_diagnostic(prefix: &str, error: &serde_path_to_error::Error<serde_json::Error>) -> String {
-    use std::fmt::Write;
-    let message = error.inner().to_string();
-    let kind = if message.starts_with("missing field `") {
-        "missing_field"
-    } else if message.starts_with("unknown field `") {
-        "unknown_field"
-    } else if message.starts_with("invalid type:") {
-        "invalid_type"
-    } else if message.starts_with("invalid value:") {
-        "invalid_value"
-    } else if message.starts_with("duplicate field `") || message.starts_with("duplicate key") {
-        "duplicate_field"
-    } else {
-        "invalid"
-    };
-    let mut path = prefix.to_owned();
-    for segment in error.path() {
-        match segment {
-            serde_path_to_error::Segment::Map { key } if safe_field(key) => {
-                let _ = write!(path, ".{key}");
-            }
-            serde_path_to_error::Segment::Seq { index } => {
-                let _ = write!(path, "[{index}]");
-            }
-            _ => path.push_str(".*"),
-        }
-    }
-    if kind == "missing_field"
-        && let Some(field) = message
-            .strip_prefix("missing field `")
-            .and_then(|s| s.split('`').next())
-        && safe_field(field)
-    {
-        let _ = write!(path, ".{field}");
-    }
-    format!("MANAGEMENT_INVALID_ARGUMENT path={path} error={kind}")
-}
-
-fn log_parse_error(prefix: &str, error: &serde_path_to_error::Error<serde_json::Error>) {
-    eprintln!("{}", parse_diagnostic(prefix, error));
-}
-
-pub(super) fn typed<T: de::DeserializeOwned>(value: Value) -> Result<T> {
-    serde_path_to_error::deserialize(value).map_err(|err| {
-        log_parse_error("params", &err);
-        BAD
+fn reload_reply(method: Method, status: ConfigReloadStatus) -> Outcome {
+    let status = wire(status)?;
+    Ok(match method {
+        Method::ConfigReload => Reply::ConfigReload(status),
+        Method::ConnectivityMappingSet => Reply::ConnectivityMappingSet(status),
+        Method::ConnectivityDhtSet => Reply::ConnectivityDhtSet(status),
+        Method::ConnectivitySeedsReplace => Reply::ConnectivitySeedsReplace(status),
+        _ => return Err(INTERNAL),
     })
 }
-fn encode(value: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(|_| INTERNAL)
-}
-fn key<const N: usize>(value: &Value, name: &str) -> Result<[u8; N]> {
-    decode(runtime::text(value, name)?)
-}
-fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
-    runtime::keys(value, allowed).map_err(|_| BAD)
+fn object_reply(method: Method, object_id: [u8; 32]) -> Outcome {
+    let value = wire(ObjectCommit {
+        object_id,
+        state: OperationState::Committed,
+    })?;
+    Ok(match method {
+        Method::ServicesDefinitionPut => Reply::ServicesDefinitionPut(value),
+        Method::ServicesInstancePut => Reply::ServicesInstancePut(value),
+        Method::ServicesPolicyPut => Reply::ServicesPolicyPut(value),
+        Method::ServicesWithdraw => Reply::ServicesWithdraw(value),
+        Method::GuestGrant => Reply::GuestGrant(value),
+        Method::GuestRevoke => Reply::GuestRevoke(value),
+        Method::ExposureLease => Reply::ExposureLease(value),
+        _ => return Err(INTERNAL),
+    })
 }
 
 impl Dispatcher {
@@ -1107,8 +713,8 @@ impl Dispatcher {
         &mut self,
         journal: Option<Journal>,
         trail: Trail,
-        reply: Sender<Value>,
-        id: Value,
+        reply: Sender<Response>,
+        id: String,
         message: &'static str,
     ) {
         let Some(journal) = journal else {
@@ -1125,9 +731,9 @@ impl Dispatcher {
         &mut self,
         journal: Journal,
         mut trail: Trail,
-        reply: Sender<Value>,
-        id: Value,
-        response: Value,
+        reply: Sender<Response>,
+        id: String,
+        response: Response,
         wall: u64,
     ) {
         self.pending = Some(Pending::Outcome {
@@ -1158,7 +764,7 @@ impl Dispatcher {
     pub fn handle(
         &mut self,
         request: Request,
-        reply: Sender<Value>,
+        reply: Sender<Response>,
         admin: Option<AdminAccess>,
         subscription: Option<Subscription>,
         context: &mut Context<'_>,
@@ -1169,15 +775,11 @@ impl Dispatcher {
         let Request {
             method,
             id,
-            params: Unique(params),
+            mut params,
             idempotency_key,
             ..
         } = request;
-        let id = json!(id);
-        let Some(method) = Method::parse(&method) else {
-            let _ = reply.send(failure(id, Error::Rpc(RpcFailure::Unsupported)));
-            return None;
-        };
+
         // 禁用发生在检查历史结果之前：已落盘的终态也不能越过本机开关。
         if let Err(err) = self.exposure_available(method) {
             let _ = reply.send(failure(id, err));
@@ -1188,16 +790,14 @@ impl Dispatcher {
             context.wall = management_wall(context.node, context.wall, context.now);
         }
         let identity = idempotency_key.as_ref().and_then(|key| {
-            admin.map(|admin| {
-                request_journal::identity(&admin.network, &admin.public, method.as_str(), key)
-            })
+            admin.map(|admin| request_journal::identity(&admin.network, &admin.public, method.as_str(), key))
         });
-        let digest = identity.as_ref().map(|_| digest(&params));
-        let recorded = (method.is_proposal() || method.is_object_write())
-            && identity.as_ref().zip(digest).is_some_and(|(key, digest)| {
-                self.recorded(key, journal_wall)
-                    .is_some_and(|record| record.digest == digest)
-            });
+        let digest = identity.as_ref().map(|_| operation_digest(&mut params));
+        let matches = identity.as_ref().zip(digest).and_then(|(key, digest)| {
+            self.recorded(key, journal_wall)
+                .map(|record| recorded_matches(record, method, &params, digest))
+        });
+        let recorded = (method.is_proposal() || method.is_object_write()) && matches == Some(true);
         let mut target = Authorized::default();
         if let Err(err) = authorize(
             method,
@@ -1250,45 +850,42 @@ impl Dispatcher {
             );
             return None;
         }
-        let recorded_entry = identity
-            .as_ref()
-            .and_then(|key| self.recorded(key, journal_wall));
+        let recorded_entry = identity.as_ref().and_then(|key| self.recorded(key, journal_wall));
         if let Some(cached) = recorded_entry {
-            let response = if Some(cached.digest) != digest {
+            let response = if matches != Some(true) {
                 failure(id, Error::Rpc(RpcFailure::IdempotencyConflict))
-            } else if let Some(mut response) = cached.outcome.clone() {
-                response["id"] = id;
-                if method == Method::RejoinPrepare
-                    && let Some(admin) = admin
-                    && let Some(rejoin_id) = response["result"]["rejoin_id"]
-                        .as_str()
-                        .and_then(|s| decode(s).ok())
-                    && let Some(encoded) = self
-                        .rejoin
-                        .request(rejoin_id, principal_id(&admin.public).0)
-                {
-                    response["result"]["request"] = json!(encoded);
+            } else if let Some(stored) = &cached.outcome {
+                match stored.reply(method) {
+                    Err(err) => failure(id, err),
+                    Ok(mut outcome) => {
+                        match &mut outcome {
+                            Reply::RejoinPrepare(value) => {
+                                if let Some(admin) = admin
+                                    && let Some(rejoin_id) =
+                                        value.rejoin_id.as_deref().and_then(|bytes| bytes.try_into().ok())
+                                {
+                                    value.request = self.rejoin.request(rejoin_id, principal_id(&admin.public).0);
+                                }
+                            }
+                            Reply::TicketsIssue(value) | Reply::TicketsRevoke(value) => {
+                                if let Some(authority) = &self.authority
+                                    && let Some(digest) = value.ticket_sha256.as_deref()
+                                    && let Ok((reference, claims)) = admin_artifacts::issuance(
+                                        params,
+                                        method == Method::TicketsRevoke,
+                                        context.node.trust.network,
+                                    )
+                                {
+                                    value.ticket = authority.recover(reference, &claims, digest, context.wall);
+                                }
+                            }
+                            _ => {}
+                        }
+                        result(id, outcome)
+                    }
                 }
-                if matches!(method, Method::TicketsIssue | Method::TicketsRevoke)
-                    && let Some(authority) = &self.authority
-                    && let Some(digest) = response["result"]["ticket_sha256"].as_str()
-                    && let Ok((reference, claims)) = admin_artifacts::issuance(
-                        params,
-                        method == Method::TicketsRevoke,
-                        context.node.trust.network,
-                    )
-                    && let Some(ticket) =
-                        authority.recover(reference, &claims, digest, context.wall)
-                {
-                    response["result"]["ticket"] = json!(ticket);
-                }
-                response
             } else {
-                error(
-                    id,
-                    "RESULT_UNKNOWN",
-                    "The previous request outcome is unknown",
-                )
+                error(id, "RESULT_UNKNOWN", "The previous request outcome is unknown")
             };
             let _ = reply.send(response);
             return None;
@@ -1300,10 +897,6 @@ impl Dispatcher {
             }
             let Some(mut journal) = self.journal.take() else {
                 if self.audit_enabled && method == Method::NodeStop {
-                    if fields(&params, &[]).is_err() {
-                        let _ = reply.send(failure(id, BAD));
-                        return None;
-                    }
                     if let Err(err) = authorize(
                         method,
                         (&params, &mut target),
@@ -1323,8 +916,7 @@ impl Dispatcher {
             };
             let worker_key = key.clone();
             let principal = principal_id(&admin.expect("keyed write requires an admin").public).0;
-            let audit_method =
-                audit::Method::from_rpc(method).expect("keyed method is in the fixed audit set");
+            let audit_method = audit::Method::from_rpc(method).expect("keyed method is in the fixed audit set");
             let mut audit = self.audit.take();
             let stopping = method == Method::NodeStop;
             let worker = tokio::task::spawn_blocking(move || {
@@ -1347,19 +939,10 @@ impl Dispatcher {
                     (Err(error), false) => Err(error),
                 };
                 let result = match attempt {
-                    Ok(attempt) => match journal
-                        .run_write(|journal| journal.begin(worker_key, digest, journal_wall))
-                    {
+                    Ok(attempt) => match journal.run_write(|journal| journal.begin(worker_key, digest, journal_wall)) {
                         Ok(()) => Ok(attempt),
                         Err(error) => {
-                            close_attempt(
-                                &mut audit,
-                                principal,
-                                audit_method,
-                                journal_wall,
-                                attempt,
-                                &error,
-                            );
+                            close_attempt(&mut audit, principal, audit_method, journal_wall, attempt, &error);
                             Err(error)
                         }
                     },
@@ -1382,12 +965,7 @@ impl Dispatcher {
             return None;
         }
         let executed = if method == Method::RequestsGet {
-            self.request_status(
-                params,
-                admin.expect("lookup requires admin"),
-                journal_wall,
-                context,
-            )
+            self.request_status(params, admin.expect("lookup requires admin"), journal_wall, context)
         } else {
             self.execute(method, params, &mut target, admin, context)
         };
@@ -1401,40 +979,34 @@ impl Dispatcher {
 
     fn request_status(
         &self,
-        params: Value,
+        params: Operation,
         admin: AdminAccess,
         journal_wall: u64,
         context: &Context<'_>,
     ) -> Outcome {
-        let RequestLookup {
-            method,
-            idempotency_key,
-            params,
-        } = typed(params)?;
-        let Some(method) =
-            Method::parse(&method).filter(|method| audit::Method::from_rpc(*method).is_some())
-        else {
+        let Operation::RequestsGet(lookup) = params else {
             return Err(BAD);
         };
-        if !valid_request_key(&idempotency_key) || !params.is_object() {
+        let mut operation: Operation = lookup.original.ok_or(BAD)?.into();
+        let method = Method::from_operation(&operation).ok_or(BAD)?;
+        let idempotency_key = lookup.idempotency_key.ok_or(BAD)?;
+        if !valid_request_key(&idempotency_key) {
             return Err(BAD);
         }
         self.exposure_available(method)?;
-        let key = request_journal::identity(
-            &admin.network,
-            &admin.public,
-            method.as_str(),
-            &idempotency_key,
-        );
-        let digest = digest(&params);
+        let key = request_journal::identity(&admin.network, &admin.public, method.as_str(), &idempotency_key);
         let entry = self.recorded(&key, journal_wall);
+        let matches = entry.is_some_and(|entry| {
+            let digest = operation_digest(&mut operation);
+            recorded_matches(entry, method, &operation, digest)
+        });
         authorize(
             method,
-            (&params, &mut Authorized::default()),
+            (&operation, &mut Authorized::default()),
             Some(admin),
             context.node,
             context.wall,
-            entry.is_some_and(|entry| entry.digest == digest),
+            matches,
             Some(&context.running),
         )?;
         let Some(entry) = entry else {
@@ -1449,21 +1021,16 @@ impl Dispatcher {
                 UNAVAILABLE
             });
         };
-        if entry.digest != digest {
+        if !matches {
             return Err(Error::Rpc(RpcFailure::IdempotencyConflict));
         }
-        if let Some(response) = &entry.outcome {
-            if let Some(result) = response.get("result") {
-                return encode(RequestResult::Succeeded {
-                    op_id: result.get("op_id").cloned(),
-                    result: result.clone(),
-                });
-            }
-            let error = serde_json::from_value::<RequestError>(response["error"].clone())
-                .map_err(|_| INTERNAL)?;
-            return encode(RequestResult::Failed { error });
-        }
-        encode(RequestResult::Unknown)
+        lookup_result(
+            entry
+                .outcome
+                .as_ref()
+                .map(|outcome| outcome.reply(method))
+                .transpose()?,
+        )
     }
 
     fn finish_intent(
@@ -1493,7 +1060,7 @@ impl Dispatcher {
             Some(&context.running),
         )
         .and_then(|()| self.exposure_available(method));
-        if authorization.is_ok() && method == Method::NodeStop && fields(&params, &[]).is_ok() {
+        if authorization.is_ok() && method == Method::NodeStop {
             let trail = self.trail(method, principal, attempt);
             return Some((
                 reply,
@@ -1549,20 +1116,10 @@ impl Dispatcher {
                 Err(_) if self.audit_enabled && self.audit.is_some() => {
                     let trail = self.trail(method, principal, attempt);
                     let journal = self.journal.take();
-                    self.observe_unknown(
-                        journal,
-                        trail,
-                        reply,
-                        id,
-                        "The request outcome is unknown",
-                    );
+                    self.observe_unknown(journal, trail, reply, id, "The request outcome is unknown");
                 }
                 Err(_) => {
-                    let _ = reply.send(error(
-                        id,
-                        "RESULT_UNKNOWN",
-                        "The request outcome is unknown",
-                    ));
+                    let _ = reply.send(error(id, "RESULT_UNKNOWN", "The request outcome is unknown"));
                 }
             }
             return None;
@@ -1580,17 +1137,22 @@ impl Dispatcher {
                     .map(|publish| tokio::task::spawn_blocking(move || (None, publish())))
             } else {
                 let network = context.node.trust.network;
-                admin_artifacts::issuance(params, method == Method::TicketsRevoke, network)
-                    .and_then(|(reference, claims)| {
-                        let mut authority = self
-                            .authority
-                            .take()
-                            .ok_or(Error::Rpc(RpcFailure::SignerUnavailable))?;
+                admin_artifacts::issuance(params, method == Method::TicketsRevoke, network).and_then(
+                    |(reference, claims)| {
+                        let mut authority = self.authority.take().ok_or(Error::Rpc(RpcFailure::SignerUnavailable))?;
                         Ok(tokio::task::spawn_blocking(move || {
-                            let result = authority.sign(reference, claims, wall);
+                            let result =
+                                authority
+                                    .sign(reference, claims, wall)
+                                    .map(if method == Method::TicketsRevoke {
+                                        Reply::TicketsRevoke
+                                    } else {
+                                        Reply::TicketsIssue
+                                    });
                             (Some(authority), result)
                         }))
-                    })
+                    },
+                )
             };
             match worker {
                 Ok(worker) => {
@@ -1613,11 +1175,13 @@ impl Dispatcher {
         }
         let executed = authorization.and_then(|()| {
             if method == Method::ConfigReload {
-                let request: ConfigReloadParams = typed(params)?;
+                let Operation::ConfigReload(request) = params else {
+                    return Err(BAD);
+                };
                 let applied = self.reload.as_mut().ok_or(INTERNAL)?.apply(
-                    request.base_generation.0,
-                    &request.patch,
-                    request.durable,
+                    request.base_generation.ok_or(BAD)?,
+                    &wire(request.patch.ok_or(BAD)?)?,
+                    request.durable.ok_or(BAD)?,
                     context,
                 )?;
                 Ok(applied)
@@ -1643,7 +1207,7 @@ impl Dispatcher {
                 });
                 return None;
             }
-            Ok(reload::Apply::Complete(status)) => encode(status),
+            Ok(reload::Apply::Complete(status)) => reload_reply(method, status),
             Ok(reload::Apply::Other(value)) => Ok(value),
             Err(err) => Err(err),
         };
@@ -1656,8 +1220,8 @@ impl Dispatcher {
         &mut self,
         mut trail: Trail,
         executed: Outcome,
-        reply: Sender<Value>,
-        id: Value,
+        reply: Sender<Response>,
+        id: String,
         key: String,
         wall: u64,
     ) {
@@ -1673,50 +1237,30 @@ impl Dispatcher {
                 // 服务与访客对象共用一个存储 worker；忙碌是可重试的暂时状态。
                 let retryable = matches!(
                     (trail.method, &err),
-                    (
-                        Method::ConnectivityStun,
-                        Error::Rpc(RpcFailure::StunRateLimited)
-                    ) | (Method::RejoinPrepare, Error::Rpc(RpcFailure::RejoinBusy))
-                ) || (trail.method.is_reload()
-                    && matches!(&err, Error::Rpc(RpcFailure::ReloadBusy)))
+                    (Method::ConnectivityStun, Error::Rpc(RpcFailure::StunRateLimited))
+                        | (Method::RejoinPrepare, Error::Rpc(RpcFailure::RejoinBusy))
+                ) || (trail.method.is_reload() && matches!(&err, Error::Rpc(RpcFailure::ReloadBusy)))
                     || (trail.method.is_proposal()
                         && matches!(&err, Error::Rpc(RpcFailure::ManagementProposalQueueFull)))
-                    || (trail.method.is_object_write()
-                        && matches!(&err, Error::Rpc(RpcFailure::ServiceCommitBusy)));
+                    || (trail.method.is_object_write() && matches!(&err, Error::Rpc(RpcFailure::ServiceCommitBusy)));
                 let err = if trail.method == Method::ProxyStart {
                     proxy_failure(err)
                 } else {
                     err
                 };
                 let mut response = failure(id.clone(), err);
-                if !retryable {
-                    response["error"]["retryable"] = json!(false);
+                if !retryable && let Some(Reply::Error(error)) = &mut response.outcome {
+                    error.retryable = Some(false);
                 }
                 (response, retryable)
             }
         };
-        let reason = response
-            .get("error")
-            .and_then(|error| error.get("code"))
-            .and_then(Value::as_str)
-            .map(audit_reason);
+        let reason = match &response.outcome {
+            Some(Reply::Error(error)) => error.code.as_deref().map(audit_reason),
+            _ => None,
+        };
         let mut journal = self.journal.take().expect("写请求需要日志");
-        let mut saved = response.clone();
-        saved["id"] = Value::Null;
-        if let Some(value) = saved.get_mut("result").and_then(Value::as_object_mut) {
-            match trail.method {
-                Method::PeeringTransitIssue => {
-                    value.remove("grant");
-                }
-                Method::TicketsIssue | Method::TicketsRevoke => {
-                    value.remove("ticket");
-                }
-                Method::RejoinPrepare => {
-                    value.remove("request");
-                }
-                _ => {}
-            }
-        }
+        let saved = request_journal::Stored::from_response(&response);
         let worker = tokio::task::spawn_blocking(move || {
             // 先持久审计终态；失败则不碰 journal intent，回读保持未知且 key 不被释放。
             // 未知与写失败只由 durable 记录、未终结 attempt 和 RPC 结果表达，不写日志。
@@ -1746,9 +1290,7 @@ impl Dispatcher {
 
     pub async fn poll_journal(&mut self, context: &mut Context<'_>) -> Option<Stop> {
         let finished = match self.pending.as_ref() {
-            Some(Pending::Intent { worker, .. }) => {
-                worker.is_finished() && !context.node.service_pending()
-            }
+            Some(Pending::Intent { worker, .. }) => worker.is_finished() && !context.node.service_pending(),
             Some(Pending::Reload { worker, .. }) => worker.is_finished(),
             Some(Pending::Artifact { worker, .. }) => worker.is_finished(),
             Some(Pending::Service { .. }) => !context.node.service_pending(),
@@ -1768,27 +1310,20 @@ impl Dispatcher {
                         Ok(attempt) => self.finish_intent(request, attempt, context),
                         Err(err) => {
                             self.records = self.journal.as_ref().map(Journal::view);
-                            let response =
-                                if matches!(err, Error::Rpc(RpcFailure::ResourceExhausted)) {
-                                    failure(request.id, err)
-                                } else {
-                                    error(
-                                        request.id,
-                                        "INTERNAL",
-                                        "Request was not sent to the owner",
-                                    )
-                                };
+                            let response = if matches!(err, Error::Rpc(RpcFailure::ResourceExhausted)) {
+                                failure(request.id, err)
+                            } else {
+                                error(request.id, "INTERNAL", "Request was not sent to the owner")
+                            };
                             let _ = request.reply.send(response);
                             None
                         }
                     }
                 }
                 Err(_) => {
-                    let _ = request.reply.send(error(
-                        request.id,
-                        "INTERNAL",
-                        "Request was not sent to the owner",
-                    ));
+                    let _ = request
+                        .reply
+                        .send(error(request.id, "INTERNAL", "Request was not sent to the owner"));
                     None
                 }
             },
@@ -1809,7 +1344,7 @@ impl Dispatcher {
                             .as_mut()
                             .expect("重载状态存在")
                             .finish_write(*prepared, written, context)
-                            .and_then(encode);
+                            .and_then(|status| reload_reply(Method::ConfigReload, status));
                         let trail = self.trail(Method::ConfigReload, principal, attempt);
                         self.finish_execution(trail, executed, reply, id, key, context.wall);
                     }
@@ -1818,19 +1353,9 @@ impl Dispatcher {
                         if self.audit_enabled && self.audit.is_some() {
                             let trail = self.trail(Method::ConfigReload, principal, attempt);
                             let journal = self.journal.take();
-                            self.observe_unknown(
-                                journal,
-                                trail,
-                                reply,
-                                id,
-                                "The request outcome is unknown",
-                            );
+                            self.observe_unknown(journal, trail, reply, id, "The request outcome is unknown");
                         } else {
-                            let _ = reply.send(error(
-                                id,
-                                "RESULT_UNKNOWN",
-                                "The request outcome is unknown",
-                            ));
+                            let _ = reply.send(error(id, "RESULT_UNKNOWN", "The request outcome is unknown"));
                         }
                     }
                 }
@@ -1852,16 +1377,12 @@ impl Dispatcher {
                         }
                         result.and_then(|value| {
                             if method == Method::TicketsRevoke {
-                                let encoded = value["ticket"].as_str().ok_or(INTERNAL)?;
-                                let bytes = decode_base64(encoded, TICKET_LEN)?;
-                                let ticket = Ticket::decode(&bytes)?;
-                                context.wall =
-                                    management_wall(context.node, context.wall, context.now);
-                                context.node.publish_member_ticket(
-                                    ticket,
-                                    context.wall,
-                                    context.now,
-                                )?;
+                                let Reply::TicketsRevoke(ticket) = &value else {
+                                    return Err(INTERNAL);
+                                };
+                                let ticket = Ticket::decode(ticket.ticket.as_deref().ok_or(INTERNAL)?)?;
+                                context.wall = management_wall(context.node, context.wall, context.now);
+                                context.node.publish_member_ticket(ticket, context.wall, context.now)?;
                             }
                             Ok(value)
                         })
@@ -1884,17 +1405,7 @@ impl Dispatcher {
                 match context.node.service_store_contains(object_id) {
                     Ok(true) => {
                         let trail = self.trail(method, principal, attempt);
-                        self.finish_execution(
-                            trail,
-                            encode(ObjectCommit {
-                                object_id,
-                                state: OperationState::Committed,
-                            }),
-                            reply,
-                            id,
-                            key,
-                            context.wall,
-                        );
+                        self.finish_execution(trail, object_reply(method, object_id), reply, id, key, context.wall);
                     }
                     _ => {
                         if self.audit_enabled && self.audit.is_some() {
@@ -1908,11 +1419,8 @@ impl Dispatcher {
                                 "The service commit could not be confirmed",
                             );
                         } else {
-                            let _ = reply.send(error(
-                                id,
-                                "RESULT_UNKNOWN",
-                                "The service commit could not be confirmed",
-                            ));
+                            let _ =
+                                reply.send(error(id, "RESULT_UNKNOWN", "The service commit could not be confirmed"));
                         }
                     }
                 }
@@ -1936,11 +1444,7 @@ impl Dispatcher {
                 let response = if persisted {
                     response
                 } else {
-                    error(
-                        id,
-                        "RESULT_UNKNOWN",
-                        "The request outcome could not be persisted",
-                    )
+                    error(id, "RESULT_UNKNOWN", "The request outcome could not be persisted")
                 };
                 let _ = reply.send(response);
                 None
@@ -1958,22 +1462,16 @@ impl Dispatcher {
                         self.audit = audit;
                         match result {
                             Ok(attempt) => {
-                                let principal = principal_id(
-                                    &request.admin.expect("keyed write requires an admin").public,
-                                )
-                                .0;
+                                let principal =
+                                    principal_id(&request.admin.expect("keyed write requires an admin").public).0;
                                 let trail = self.trail(request.method, principal, attempt);
                                 if self.observe(trail, true).await.is_err() {
                                     eprintln!("MANAGEMENT_AUDIT_TERMINAL_UNCONFIRMED");
                                 }
                                 error(request.id, "RESULT_UNKNOWN", "Daemon is stopping")
                             }
-                            Err(err @ Error::Rpc(RpcFailure::ResourceExhausted)) => {
-                                failure(request.id, err)
-                            }
-                            Err(_) => {
-                                error(request.id, "INTERNAL", "Request was not sent to the owner")
-                            }
+                            Err(err @ Error::Rpc(RpcFailure::ResourceExhausted)) => failure(request.id, err),
+                            Err(_) => error(request.id, "INTERNAL", "Request was not sent to the owner"),
                         }
                     }
                     Err(_) => error(request.id, "INTERNAL", "Request was not sent to the owner"),
@@ -2041,11 +1539,7 @@ impl Dispatcher {
                     if self.audit_enabled {
                         eprintln!("MANAGEMENT_RESULT_UNKNOWN");
                     }
-                    error(
-                        id,
-                        "RESULT_UNKNOWN",
-                        "The request outcome could not be persisted",
-                    )
+                    error(id, "RESULT_UNKNOWN", "The request outcome could not be persisted")
                 });
             }
             None => {}
@@ -2061,14 +1555,14 @@ impl Dispatcher {
 
     fn wait(
         &mut self,
-        params: Value,
-        id: Value,
-        reply: Sender<Value>,
+        params: Operation,
+        id: String,
+        reply: Sender<Response>,
         admin: AdminAccess,
         node: &Node,
         now: u64,
     ) {
-        let params = match typed::<Wait>(params) {
+        let params = match Wait::try_from(params) {
             Ok(params) if params.timeout_ms <= 30_000 => params,
             _ => {
                 let _ = reply.send(failure(id, BAD));
@@ -2091,16 +1585,13 @@ impl Dispatcher {
                 || self
                     .waiters
                     .iter()
-                    .filter(|waiter| {
-                        waiter.admin.public == admin.public && waiter.admin.network == admin.network
-                    })
+                    .filter(|waiter| waiter.admin.public == admin.public && waiter.admin.network == admin.network)
                     .count()
                     >= 4
             {
-                let _ = waiter.reply.send(failure(
-                    waiter.id,
-                    Error::Rpc(RpcFailure::ResourceExhausted),
-                ));
+                let _ = waiter
+                    .reply
+                    .send(failure(waiter.id, Error::Rpc(RpcFailure::ResourceExhausted)));
             } else {
                 self.waiters.push(waiter);
             }
@@ -2114,17 +1605,14 @@ impl Dispatcher {
     /// 首帧不适用“提交进行中暂不发”的规则：初始授权不可用立即失败。
     fn subscribe(
         &mut self,
-        params: Value,
-        id: Value,
-        reply: Sender<Value>,
+        params: Operation,
+        id: String,
+        reply: Sender<Response>,
         admin: AdminAccess,
         context: &mut Context<'_>,
         subscription: Subscription,
     ) {
-        let Ok(Subscribe {
-            event: SubscribeEvent::CommitPersisted,
-        }) = typed::<Subscribe>(params)
-        else {
+        if params != subscribe_value() {
             let _ = reply.send(failure(id, BAD));
             return;
         };
@@ -2135,9 +1623,7 @@ impl Dispatcher {
         let now = context.now;
         // 已离开、已完成或已到期的位置先清理，释放它们持有的 oneshot。
         self.streams.retain(|stream| {
-            stream.alive()
-                && now < stream.deadline
-                && !stream.reply.as_ref().is_some_and(Sender::is_closed)
+            stream.alive() && now < stream.deadline && !stream.reply.as_ref().is_some_and(Sender::is_closed)
         });
         if self.streams.len() >= MAX_STREAMS {
             let _ = reply.send(failure(id, Error::Rpc(RpcFailure::ResourceExhausted)));
@@ -2154,6 +1640,7 @@ impl Dispatcher {
             deadline: now.saturating_add(STREAM_MS),
             alive,
             reply: Some(reply),
+            event: None,
         });
         let wall = management_wall(context.node, context.wall, now);
         let _ = self.deliver(index, context.node, wall);
@@ -2165,14 +1652,10 @@ impl Dispatcher {
         &mut self,
         number: u64,
         subscription: Subscription,
-        reply: Sender<Value>,
+        reply: Sender<Response>,
         context: &mut Context<'_>,
     ) {
-        let Some(index) = self
-            .streams
-            .iter()
-            .position(|stream| stream.number == number)
-        else {
+        let Some(index) = self.streams.iter().position(|stream| stream.number == number) else {
             // 位置已清理（到期、停机或已终止）：让连接自行结束，不留等待。
             return;
         };
@@ -2180,7 +1663,13 @@ impl Dispatcher {
             self.streams.swap_remove(index);
             return;
         }
-        let Subscription::Next { epoch, seq, .. } = subscription else {
+        let Subscription::Next {
+            epoch,
+            seq,
+            reply: event,
+            ..
+        } = subscription
+        else {
             return;
         };
         // 位置与连接发来的上一次响应必须一致。
@@ -2199,6 +1688,7 @@ impl Dispatcher {
             return;
         }
         self.streams[index].reply = Some(reply);
+        self.streams[index].event = Some(event);
         let wall = management_wall(context.node, context.wall, context.now);
         let _ = self.deliver(index, context.node, wall);
     }
@@ -2226,9 +1716,10 @@ impl Dispatcher {
             Emit::Frame { next, value } => {
                 let stream = &mut self.streams[index];
                 stream.seq = next;
-                if let Some(reply) = stream.reply.take() {
+                if let Some(reply) = stream.event.take() {
                     let _ = reply.send(value);
                 }
+                stream.reply.take();
                 false
             }
             Emit::Close(err) => {
@@ -2264,7 +1755,14 @@ impl Dispatcher {
                 self.waiters.swap_remove(index);
             } else if let Err(err) = authorize(
                 Method::ManagementWaitCommit,
-                (&json!({}), &mut Authorized::default()),
+                (
+                    &Operation::ManagementWaitCommit(proto::ManagementWaitCommitRequest {
+                        op_id: Some(waiter.params.op_id.as_bytes().to_vec()),
+                        timeout_ms: Some(waiter.params.timeout_ms),
+                        require_materialized: Some(waiter.params.require_materialized),
+                    }),
+                    &mut Authorized::default(),
+                ),
                 Some(waiter.admin),
                 node,
                 wall,
@@ -2285,9 +1783,7 @@ impl Dispatcher {
         while index < self.streams.len() {
             let expired = {
                 let stream = &self.streams[index];
-                !stream.alive()
-                    || now >= stream.deadline
-                    || stream.reply.as_ref().is_some_and(Sender::is_closed)
+                !stream.alive() || now >= stream.deadline || stream.reply.as_ref().is_some_and(Sender::is_closed)
             };
             if expired {
                 self.streams.swap_remove(index);
@@ -2320,9 +1816,7 @@ impl Dispatcher {
     fn token_body(&self, purpose: &[u8], context: &[u8], token: &str, now: u64) -> Option<u32> {
         let bytes = decode::<44>(token).ok()?;
         let body = &bytes[..12];
-        self.mac(purpose, context, body)
-            .verify_slice(&bytes[12..])
-            .ok()?;
+        self.mac(purpose, context, body).verify_slice(&bytes[12..]).ok()?;
         let deadline = u64::from_be_bytes(body[..8].try_into().ok()?);
         (now < deadline).then(|| u32::from_be_bytes(body[8..].try_into().expect("four bytes")))
     }
@@ -2332,937 +1826,260 @@ impl Dispatcher {
         body[8..].copy_from_slice(&offset.to_be_bytes());
         self.token(purpose, context, &body)
     }
+}
 
-    fn execute(
-        &mut self,
-        method: Method,
-        params: Value,
-        target: &mut Authorized,
-        admin: Option<AdminAccess>,
-        context: &mut Context<'_>,
-    ) -> Outcome {
-        let (wall, now) = (context.wall, context.now);
-        let running = &context.running;
-        let node = &mut *context.node;
-        match method {
-            Method::NodeStatus => {
-                fields(&params, &["peering_target"])?;
-                let target = params
-                    .get("peering_target")
-                    .map(|value| value.as_str().ok_or(BAD)?.parse().map_err(|_| BAD))
-                    .transpose()?;
-                serde_json::to_value(NodeStatusResponse {
-                    node: node.status(wall),
-                    platform: node.platform_status(now),
-                    alias: Some(node.alias.clone()),
-                    ready: Some(true),
-                    peers: Some(crate::status::peer_status(node)),
-                    management: Some(management_status(node)),
-                    peering: Some(super::runtime::peering_status(node, wall, now, target)),
-                    head: Some(node.management_state().map(head_ref)),
-                    bind: Some(node.addresses()?),
-                    transport: node.transport_status.clone(),
-                    connectivity_summary: Some(connectivity::status(node, now)),
-                    mode: None,
-                    tun: None,
-                    members: None,
-                    neighbors: None,
-                })
-                .map_err(|_| INTERNAL)
-            }
-            Method::NodeStop => Err(BAD),
-            Method::NodeBenchStart => {
-                let p: BenchStart = typed(params)?;
-                let channel = p
-                    .channel
-                    .as_deref()
-                    .map(crate::bench::channel)
-                    .transpose()
-                    .map_err(|_| BAD)?;
-                let peer = match p.target.parse::<std::net::IpAddr>() {
-                    Ok(address) if address.to_string() == p.target => {
-                        context.bridge.bench_resolve(node, address, now)?
+fn lookup_result(reply: Option<Reply>) -> Outcome {
+    use proto::{operation_result::Kind, request_result::State};
+    let state = match reply {
+        None => State::Unknown(proto::Empty {}),
+        Some(Reply::Error(error)) => State::Failed(proto::RequestFailed { error: Some(error) }),
+        Some(reply) => {
+            let kind = match reply {
+                Reply::NodeDisconnect(value) => Kind::NodeDisconnect(value),
+                Reply::NodeStop(value) => Kind::NodeStopped(value),
+                Reply::ConnectivityStun(value) => Kind::StunStarted(value),
+                Reply::ConnectivityDhtSecretRotate(value) => Kind::SecretRotation(value),
+                Reply::ConnectivityMappingSet(value)
+                | Reply::ConnectivityDhtSet(value)
+                | Reply::ConnectivitySeedsReplace(value)
+                | Reply::ConfigReload(value) => Kind::ConfigReload(value),
+                Reply::NodeBenchStart(value) => Kind::BenchStarted(value),
+                Reply::TicketsAdmit(value) => Kind::TicketAdmission(value),
+                Reply::PeeringTransitIssue(value) => Kind::TransitGrant(value),
+                Reply::TicketsIssue(value) | Reply::TicketsRevoke(value) => Kind::TicketIssuance(value),
+                Reply::RejoinPrepare(value) => Kind::RejoinPrepared(value),
+                Reply::RejoinImport(value) => Kind::RejoinImported(value),
+                Reply::ManagementSubmitOp(value) | Reply::MembersAdd(value) | Reply::MembersRemove(value) => {
+                    match value.kind.ok_or(INTERNAL)? {
+                        proto::submission::Kind::Status(status) => Kind::Status(status),
+                        proto::submission::Kind::Queued(queued) => Kind::QueuedSubmission(queued),
                     }
-                    Ok(_) => return Err(BAD),
-                    Err(_) => decode::<32>(&p.target).map_err(|_| BAD)?,
-                };
-                if peer == [0; 32] || peer == node.id() {
-                    return Err(BAD);
                 }
-                let started = node.bench_start(peer, channel, now)?;
-                encode(BenchStarted {
-                    run_id: started.run_id,
-                    state: BenchStartState::Started,
-                })
-            }
-            Method::NodeBenchStatus => {
-                let p: BenchStatus = typed(params)?;
-                let id = u32::from_be_bytes(p.run_id.0);
-                if id == 0 {
-                    return Err(BAD);
-                }
-                let view = node.bench_status(id)?;
-                encode(view.status)
-            }
-            Method::GuestResource => encode(GuestResourceStatus {
-                resource_id: guest_resource(&params, node.trust.network)?,
-            }),
-            Method::GuestBundle => {
-                let p = guest_bundle(params)?;
-                let state = authorized(node)?;
-                let include_addresses = state.permits(
-                    principal_id(&admin.ok_or(DENIED)?.public),
-                    ALLOCATE_ADDRESSES,
-                    Scope::Network,
-                    wall,
-                );
-                encode(GuestBundleResult {
-                    bundle: node.guest_bundle_read(
-                        p.grant.0,
-                        usize::from(p.index),
-                        wall,
-                        now,
-                        include_addresses,
-                    )?,
-                })
-            }
-            Method::GuestPrepareAddresses => {
-                let p = guest_bundle(params)?;
-                let prepared =
-                    node.prepare_guest_addresses(p.grant.0, usize::from(p.index), wall, now)?;
-                encode(GuestAddressPreparation {
-                    state: if prepared {
-                        PreparationState::Active
-                    } else {
-                        PreparationState::Pending
-                    },
-                })
-            }
-            Method::PeeringTransitIssue => {
-                encode(typed::<TransitIssue>(params)?.issue(node, wall, now)?)
-            }
-            Method::TicketsInspect => admin_artifacts::inspect(params, node, wall),
-            Method::TicketsAdmit => admin_artifacts::admit(params, node, wall, now),
-            Method::RejoinPrepare => self.rejoin.prepare(
-                params,
-                node,
-                authorized(node)?,
-                principal_id(&admin.ok_or(DENIED)?.public).0,
-            ),
-            Method::NodeDisconnect => {
-                fields(&params, &["peer"])?;
-                let peer = target.peer(&params)?;
-                if peer == node.id() {
-                    return Err(BAD);
-                }
-                node.disconnect_mesh(peer, wall, now)?;
-                encode(NodeDisconnectResponse {
-                    peer,
-                    state: NodeDisconnectState::Requested,
-                })
-            }
-            Method::ConnectivityStatus => {
-                fields(&params, &[])?;
-                serde_json::to_value(connectivity::status(node, now)).map_err(|_| INTERNAL)
-            }
-            Method::ConnectivityStun => {
-                fields(&params, &["socket", "server"])?;
-                let socket =
-                    usize::try_from(runtime::number(&params, "socket")?).map_err(|_| BAD)?;
-                let server = runtime::text(&params, "server")?.parse().map_err(|_| BAD)?;
-                node.begin_stun(socket, server, now)?;
-                encode(StunStarted {
-                    state: StunStartState::Started,
-                    socket,
-                    server,
-                })
-            }
-            Method::ConnectivityDhtSecretRotate => {
-                fields(&params, &["overlap_ms"])?;
-                let overlap = params
-                    .get("overlap_ms")
-                    .map(|value| value.as_u64().ok_or(BAD))
-                    .transpose()?
-                    .unwrap_or(0);
-                if overlap > 600_000 {
-                    return Err(BAD);
-                }
-                #[cfg(feature = "connectivity-dht")]
-                {
-                    node.rotate_discovery_secret(overlap)?;
-                    encode(SecretRotation {
-                        state: OperationState::Queued,
-                        overlap_ms: overlap,
-                    })
-                }
-                #[cfg(not(feature = "connectivity-dht"))]
-                {
-                    Err(Error::Rpc(RpcFailure::Unsupported))
-                }
-            }
-            Method::ConfigGet => {
-                fields(&params, &[])?;
-                let mut snapshot = self.reload.as_ref().ok_or(INTERNAL)?.get();
-                snapshot.head = node.management_state().map(head_ref);
-                encode(snapshot)
-            }
-            Method::ConfigValidate => {
-                let request: ConfigValidateParams = typed(params)?;
-                self.reload
-                    .as_ref()
-                    .ok_or(INTERNAL)?
-                    .validate(request.base_generation.0, &request.patch, node, wall, now)
-                    .and_then(encode)
-            }
-            Method::ConfigReloadStatus => {
-                fields(&params, &["reload_id"])?;
-                self.reload
-                    .as_ref()
-                    .ok_or(INTERNAL)?
-                    .status(runtime::text(&params, "reload_id")?)
-                    .and_then(encode)
-            }
-            Method::ManagementHead => {
-                fields(&params, &["author_public", "capability_proof"])?;
-                let state = authorized(node)?;
-                let mut head = head(node, state)?;
-                if params.get("author_public").is_some() {
-                    let public = target.author_public(&params)?;
-                    if admin.is_none_or(|access| access.public != public) {
-                        return Err(DENIED);
-                    }
-                    head.next_author_seq = Some(state.next_author_sequence(principal_id(&public))?);
-                }
-                encode(head)
-            }
-            Method::ManagementSelf => {
-                fields(&params, &[])?;
-                let state = authorized(node)?;
-                let admin = admin.ok_or(DENIED)?;
-                let principal = principal_id(&admin.public);
-                // Only this subject's own grants; another admin's rows stay invisible, so
-                // the method cannot be used to enumerate the capability table.
-                let grants: Vec<CapabilityGrant> = state
-                    .configured_capabilities()
-                    .filter(|(_, grant, _)| grant.subject == principal)
-                    .map(|(id, grant, revoked)| CapabilityGrant {
-                        grant: id,
-                        mask: grant.mask,
-                        scope: grant.scope,
-                        not_before: grant.not_before,
-                        expires: grant.expires,
-                        revoked_by: revoked,
-                        active: state.capability(&id, wall).is_some(),
-                    })
-                    .collect();
-                encode(ManagementSelf {
-                    public: admin.public,
-                    principal,
-                    root: admin.public == state.root(),
-                    local_root: node.config_root_local(),
-                    next_author_seq: state.next_author_sequence(principal)?,
-                    grants,
-                })
-            }
-            Method::ManagementOpStatus => {
-                fields(&params, &["op_id"])?;
-                op_status(node, &OpId::from_bytes(key(&params, "op_id")?))
-            }
-            Method::ManagementPrepareOp => {
-                let op = typed::<PrepareOp>(params)?.into_unsigned();
-                let state = authorized(node)?;
-                if op.claims.network != state.network() || op.claims.epoch != state.epoch() {
-                    return Err(BAD);
-                }
-                let input = op.signing_input()?;
-                encode(PreparedOperation {
-                    signing_input_base64: signing_input_base64(&input),
-                    prepare_token: self.new_token(b"prepare", &Sha256::digest(&input), now, 0),
-                    expires_at: wall.saturating_add(TOKEN_MS / 1000),
-                })
-            }
-            Method::ManagementSubmitOp | Method::MembersAdd | Method::MembersRemove => {
-                let (op, prepare_token) = parse_submit(method, params)?;
-                let state = authorized(node)?;
-                let id = op.id()?;
-                if state.has_op(&id) {
-                    return op_status(node, &id);
-                }
-                let (network, epoch) = (state.network(), state.epoch());
-                let action = op.action.clone();
-                let submitted = (|| {
-                    if let Some(token) = prepare_token {
-                        let input = op.signing_input()?;
-                        if self
-                            .token_body(b"prepare", &Sha256::digest(&input), &token, now)
-                            .is_none()
-                        {
-                            return Err(BAD);
-                        }
-                    }
-                    op.verify(network, epoch, wall)?;
-                    node.submit_config(op, wall, now)
-                })();
-                if let Err(error) = &submitted {
-                    let reason = match error {
-                        Error::Governance(_)
-                        | Error::ManagementState(_)
-                        | Error::Capacity(_)
-                        | Error::Identifier(_)
-                        | Error::Invalid(_)
-                        | Error::Rpc(_) => "GOVERNANCE_SUBMISSION_REJECTED",
-                        _ => "GOVERNANCE_SUBMISSION_FAILED",
-                    };
-                    crate::management::log_governance_action(&action, "rejected", Some(reason));
-                }
-                submitted?;
-                encode(QueuedSubmission::new(id))
-            }
-            Method::MembersGet => {
-                fields(&params, &["node"])?;
-                let state = authorized(node)?;
-                let member = state
-                    .member(&key(&params, "node")?, wall)
-                    .ok_or(Error::Rpc(RpcFailure::NotFound))?;
-                encode(MemberDetail {
-                    head: head_ref(state),
-                    member: MemberRecord::from(member),
-                })
-            }
-            Method::AclEvaluate => {
-                fields(&params, &["subject", "resource", "target_node"])?;
-                let state = authorized(node)?;
-                let subject = key(&params, "subject")?;
-                let resource = target.resource(&params, "resource")?.try_into()?;
-                let access = if params.get("target_node").is_some() {
-                    let destination = key(&params, "target_node")?;
-                    if node_resource(&destination) != resource {
-                        return Err(BAD);
-                    }
-                    state
-                        .node_acl(&subject, &destination, wall)
-                        .unwrap_or(Access::Deny)
-                } else {
-                    state.acl(&subject, &resource, wall)
-                };
-                let verdict = match access {
-                    Access::Allow => "allow",
-                    Access::Deny => "deny",
-                    Access::Absent => "absent",
-                };
-                let verdict = match verdict {
-                    "allow" => AclVerdict::Allow,
-                    "deny" => AclVerdict::Deny,
-                    _ => AclVerdict::Absent,
-                };
-                encode(AclEvaluation {
-                    head: head_ref(state),
-                    verdict,
-                })
-            }
-            // 两个只读运行状态：只读本机当前运行表与既有租约索引。
-            Method::ProxyStatus => {
-                fields(&params, &["service"])?;
-                let service = target.resource(&params, "service")?;
-                if let Some(view) = running.proxy(&service) {
-                    return encode(view);
-                }
-                // 授权已确认；此处才检查该服务是否有可证明的已发布定义，未知与无权一致。
-                if !node.service_definition_published(service, wall)? {
-                    return Err(DENIED);
-                }
-                encode(ProxyStatus {
-                    service,
-                    running: false,
-                    listen: None,
-                    active: None,
-                    accepted: None,
-                    rejected: None,
-                    bytes: None,
-                    selections: None,
-                    healthy: None,
-                    backends: None,
-                })
-            }
-            Method::ExposureStatus => {
-                fields(&params, &["exposure"])?;
-                let id = target.resource(&params, "exposure")?;
-                let service = exposure_service(&id, node, running, wall)?;
-                encode(running.exposure(&id).unwrap_or(ExposureStatus {
-                    exposure: id,
-                    service,
-                    running: false,
-                    listening: false,
-                    listen: None,
-                    active: None,
-                    accepted: None,
-                    rejected: None,
-                    bytes: None,
-                    selections: None,
-                }))
-            }
-            // 只读当前本机已配置的转发绑定：按该精确服务资源（kind 1）过滤 Host 快照与已安装
-            // 网络的交集。不报告 host 全局状态、地址、访客身份或公钥、密钥、日志、同一 Grant
-            // 的其他能力项；配置已安装不保证可连通。
-            Method::GuestStatus => {
-                // 管理或服务写入在途时运行表可能尚未重建，不把过时快照当作当前配置态。
-                if node.management_pending() || node.service_pending() {
-                    return Err(UNAVAILABLE);
-                }
-                fields(&params, &["resource"])?;
-                let resource = target.resource(&params, "resource")?;
-                let bindings = running
-                    .guest_bindings(&resource)
-                    .into_iter()
-                    .map(|(object_id, index)| GuestBindingStatus { object_id, index })
-                    .collect::<Vec<_>>();
-                encode(GuestStatus { resource, bindings })
-            }
-            // Exposure 启停只改本机运行表。启动沿用授权时同一映射：plan、来源、期限和原生
-            // permit 都由既有 owner 路径给出，plan 解析出的服务与授权范围不同即拒绝。
-            Method::ExposureStart => {
-                fields(&params, &["exposure"])?;
-                let id = target.resource(&params, "exposure")?;
-                let service = exposure_service(&id, node, &context.running, wall)?;
-                context
-                    .running
-                    .bind_exposure(node, id, Some(service), wall, now)?;
-                encode(ExposureStateChange {
-                    exposure: id,
-                    state: ServiceLifecycle::Started,
-                })
-            }
-            // 已知但不在运行表时原位返回同一结果；未知仍由第一道授权按既有状态语义拒绝。
-            Method::ExposureStop => {
-                fields(&params, &["exposure"])?;
-                let id = target.resource(&params, "exposure")?;
-                context.running.stop_exposure(id);
-                encode(ExposureStateChange {
-                    exposure: id,
-                    state: ServiceLifecycle::Stopped,
-                })
-            }
-            // 本机代理启停只改运行表：监听地址与 backend 全由既有 plan 派生，不接受自报。
-            Method::ProxyStart => {
-                fields(&params, &["service", "ipv6"])?;
-                let service = target.resource(&params, "service")?;
-                let family6 = params.get("ipv6").and_then(Value::as_bool).ok_or(BAD)?;
-                let listen = context
-                    .running
-                    .bind_proxy(node, service, family6, wall, now)?;
-                encode(ProxyStateChange {
-                    service,
-                    state: ServiceLifecycle::Started,
-                    listen: Some(listen),
-                })
-            }
-            // 已授权但当前不在运行表时同样报告 `stopped`：不以未命中运行表拒绝。
-            Method::ProxyStop => {
-                fields(&params, &["service"])?;
-                let service = target.resource(&params, "service")?;
-                let _ = context.running.stop_proxy(service);
-                encode(ProxyStateChange {
-                    service,
-                    state: ServiceLifecycle::Stopped,
-                    listen: None,
-                })
-            }
-            Method::ServicesDefinitionTemplate => {
-                fields(&params, &[])?;
-                encode(ServiceDefinitionTemplate {
-                    network: node.trust.network,
-                    member_public: node.identity.public(),
-                    usage: "service = first 16 bytes of BLAKE3(\"mesh-service-id-v1\\0\" || network || member_public || namespace)".to_owned(),
-                })
-            }
-            Method::ServicesList | Method::ServicesCandidates => {
-                self.service_list(method, params, admin.ok_or(DENIED)?, context)
-            }
-            Method::AuditList => self.audit_list(params, admin.ok_or(DENIED)?, wall, now),
-            Method::GuestGrantStatus => {
-                self.grant_status(params, target, admin.ok_or(DENIED)?, context)
-            }
-            // 本机固定形状的统计快照：直接读固定原子表，不触发主动采样，也不报告
-            // endpoint、relay punch 事件或任何 peer、flow 个体内容。
-            Method::ObservabilityStatistics => {
-                fields(&params, &[])?;
-                let snapshot = node.statistics_registry().snapshot(wall, now);
-                encode(crate::management_rpc::observability_statistics(
-                    self.statistics_mode,
-                    snapshot,
-                )?)
-            }
-            Method::ManagementCommits
-            | Method::ManagementDns
-            | Method::ManagementFirewallRules
-            | Method::MembersList
-            | Method::AclRules
-            | Method::IpamPools
-            | Method::IpamClaims
-            | Method::IpamAddresses
-            | Method::ManagementCapabilities
-            | Method::ManagementConnectivityPolicies
-            | Method::ObservabilityPaths
-            | Method::ObservabilityNeighbors
-            | Method::ObservabilityTopology
-            | Method::ObservabilityRouting
-            | Method::ObservabilityNodes
-            | Method::NetworkExport => self.list(method, params, admin.ok_or(DENIED)?, context),
-            Method::RequestsGet
-            | Method::ManagementWaitCommit
-            | Method::EventsSubscribe
-            | Method::ConnectivityMappingSet
-            | Method::ConnectivityDhtSet
-            | Method::ConnectivitySeedsReplace
-            | Method::ConfigReload
-            | Method::ServicesDefinitionPut
-            | Method::ServicesInstancePut
-            | Method::ServicesPolicyPut
-            | Method::ServicesWithdraw
-            | Method::ExposureLease
-            | Method::GuestGrant
-            | Method::GuestRevoke
-            | Method::TicketsIssue
-            | Method::TicketsRevoke
-            | Method::RejoinImport => Err(Error::Rpc(RpcFailure::Unsupported)),
-        }
-    }
-
-    fn service_list(
-        &self,
-        method: Method,
-        params: Value,
-        admin: AdminAccess,
-        context: &mut Context<'_>,
-    ) -> Outcome {
-        let (wall, now) = (context.wall, context.now);
-        let state = authorized(context.node)?;
-        let (seq, id) = state.head();
-        let view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":id.to_string(),"digest":hex(&state.digest()?)});
-        let (cursor, limit, service) = if method == Method::ServicesList {
-            let p: PageParams = typed(params)?;
-            (p.cursor, p.limit, None)
-        } else {
-            let p: CandidateParams = typed(params)?;
-            (p.cursor, p.limit, Some(p.service.0))
-        };
-        let limit = usize::from(limit.unwrap_or(50));
-        if !(1..=100).contains(&limit) {
-            return Err(BAD);
-        }
-        let mut items: Vec<Value> = if let Some(service) = service {
-            context
-                .node
-                .service_candidates(service, wall, now)?
-                .into_iter()
-                .map(|candidate| {
-                    encode(ServiceCandidateRecord {
-                        node: candidate.target,
-                        port: candidate.port,
-                        definition: candidate.definition,
-                        instance: candidate.instance,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            context
-                .node
-                .current_service_definitions(wall, now)?
-                .into_iter()
-                .map(|(id, definition)| {
-                    encode(ServiceDefinitionRecord {
-                        object_id: id,
-                        service: definition.service,
-                        namespace: definition.namespace,
-                        virtual_port: definition.virtual_port,
-                        delegates: definition
-                            .delegates
-                            .into_iter()
-                            .map(|delegate| ServiceDelegateRecord {
-                                node: delegate.node,
-                                port: delegate.port,
-                            })
-                            .collect(),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-        items.sort_unstable_by_key(Value::to_string);
-        let mut binding = Sha256::new();
-        binding.update(admin.network);
-        binding.update(admin.public);
-        binding.update(digest(&view));
-        if let Some(service) = service {
-            binding.update(service);
-        }
-        for item in &items {
-            binding.update(digest(item));
-        }
-        let binding = binding.finalize();
-        let start = self.offset(method, cursor.as_deref(), &binding, now)?;
-        let more = start.saturating_add(limit) < items.len();
-        self.page(Page {
-            method,
-            binding: &binding,
-            items: items.into_iter().skip(start).take(limit).collect(),
-            start,
-            more,
-            view,
-            now,
-            wall,
-        })
-    }
-
-    /// 按精确服务资源查询健康的已发布存储中的访客授权声明。
-    ///
-    /// 每条只报告该资源上的声明期限和已存在的签名撤销记录；缺失记录不推断原因，也不报告会话、
-    /// 可用性、其他资源、凭证或地址事实。游标绑定管理员、资源、视图和条目内容。
-    fn grant_status(
-        &self,
-        params: Value,
-        target: &mut Authorized,
-        admin: AdminAccess,
-        context: &mut Context<'_>,
-    ) -> Outcome {
-        let (wall, now) = (context.wall, context.now);
-        let state = authorized(context.node)?;
-        let (seq, id) = state.head();
-        let view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":id.to_string(),"digest":hex(&state.digest()?)});
-        let resource = target.resource(&params, "resource")?;
-        let mut params = params;
-        params.as_object_mut().ok_or(BAD)?.remove("resource");
-        let GrantStatusPage { cursor, limit } = typed(params)?;
-        let limit = usize::from(limit.unwrap_or(50));
-        if !(1..=100).contains(&limit) {
-            return Err(BAD);
-        }
-        let rows = context.node.guest_grant_status(resource, wall)?;
-        // `State::snapshot()` 已按对象 ID 顺序遍历事实，条目沿用该稳定顺序，不再二次排序。
-        let items: Vec<Value> = rows
-            .into_iter()
-            .map(|row| {
-                encode(GuestGrantStatusRecord {
-                    object_id: row.object_id,
-                    resource,
-                    expires: row.expires,
-                    expired: row.expired,
-                    revocation: row.revocation,
-                    revoked_by: row.revoked_by,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut binding = Sha256::new();
-        binding.update(admin.network);
-        binding.update(admin.public);
-        binding.update(digest(&view));
-        binding.update(resource);
-        for item in &items {
-            binding.update(digest(item));
-        }
-        let binding = binding.finalize();
-        let method = Method::GuestGrantStatus;
-        let start = self.offset(method, cursor.as_deref(), &binding, now)?;
-        let more = start.saturating_add(limit) < items.len();
-        self.page(Page {
-            method,
-            binding: &binding,
-            items: items.into_iter().skip(start).take(limit).collect(),
-            start,
-            more,
-            view,
-            now,
-            wall,
-        })
-    }
-
-    /// 只读本机审计摘要窗口：不读磁盘，不写入，也不产生审计记录。
-    ///
-    /// 序号用规范十进制字符串，主体用定长小写 hex，方法、结果与固定原因码复用枚举序列化。
-    /// 游标绑定认证网络、管理员公钥、方法、当前窗口边界和 `after_seq`；窗口一变化就
-    /// `CURSOR_EXPIRED`，不另存快照。日志还没有任何记录时边界为 `null`/`null`。
-    fn audit_list(&self, params: Value, admin: AdminAccess, wall: u64, now: u64) -> Outcome {
-        let method = Method::AuditList;
-        let AuditParams {
-            cursor,
-            limit,
-            after_seq,
-        } = typed(params)?;
-        let limit = usize::from(limit.unwrap_or(50));
-        if !(1..=100).contains(&limit) {
-            return Err(BAD);
-        }
-        let Some(audit) = self.audit.as_ref().filter(|audit| !audit.degraded()) else {
-            return if self.audit_enabled {
-                // 审计曾启用但写入句柄已丢失：不把不可用解释为空日志。
-                Err(UNAVAILABLE)
-            } else {
-                Err(Error::Rpc(RpcFailure::Unsupported))
+                Reply::ServicesDefinitionPut(value)
+                | Reply::ServicesInstancePut(value)
+                | Reply::ServicesPolicyPut(value)
+                | Reply::ServicesWithdraw(value)
+                | Reply::GuestGrant(value)
+                | Reply::GuestRevoke(value)
+                | Reply::ExposureLease(value) => Kind::ObjectCommit(value),
+                Reply::ExposureStart(value) | Reply::ExposureStop(value) => Kind::ExposureStateChange(value),
+                Reply::ProxyStart(value) | Reply::ProxyStop(value) => Kind::ProxyStateChange(value),
+                _ => return Err(INTERNAL),
             };
-        };
-        // 窗口为空时边界为 null/null；内部用 0 表示没有可跟的序号。
-        let window = audit.window();
-        let (oldest, latest) = window.unwrap_or((0, 0));
-        let after = after_seq.map_or(0, |seq| seq.0);
-        if after_seq.is_some_and(|seq| seq.0 < oldest.saturating_sub(1)) {
-            // 0 允许作为起点；只有比 `oldest - 1` 更早才能确认那一段已不可见。
-            // 不带 `after_seq` 的查询始终从整个可见窗口开始；大于 `latest` 返回空页。
-            return Err(Error::Rpc(RpcFailure::CursorExpired));
-        }
-        let mut binding = Sha256::new();
-        binding.update(admin.network);
-        binding.update(admin.public);
-        binding.update(oldest.to_be_bytes());
-        binding.update(latest.to_be_bytes());
-        binding.update(after.to_be_bytes());
-        let binding = binding.finalize();
-        let matched = audit
-            .retained()
-            .iter()
-            .filter(|record| record.seq > after)
-            .count();
-        let start = self.offset(method, cursor.as_deref(), &binding, now)?;
-        if start > matched {
-            return Err(Error::Rpc(RpcFailure::CursorExpired));
-        }
-        let items = audit
-            .retained()
-            .iter()
-            .filter(|record| record.seq > after)
-            .skip(start)
-            .take(limit)
-            .map(audit_item)
-            .collect::<Result<Vec<_>>>()?;
-        let more = start.saturating_add(items.len()) < matched;
-        self.page(Page {
-            method,
-            binding: &binding,
-            items,
-            start,
-            more,
-            view: audit_view(window),
-            now,
-            wall,
-        })
-    }
-
-    fn list(
-        &self,
-        method: Method,
-        params: Value,
-        admin: AdminAccess,
-        context: &Context<'_>,
-    ) -> Outcome {
-        let node = &*context.node;
-        let (wall, now) = (context.wall, context.now);
-        let local = method.is_observability();
-        let state = if local {
-            node.management_state()
-                .filter(|state| !state.is_unavailable())
-        } else {
-            Some(authorized(node)?)
-        };
-        let view = state.map(|state| -> Result<Value> {
-            let (seq, id) = state.head();
-            let mut view = json!({"network":hex(&state.network()),"epoch":state.epoch().to_string(),"head_seq":seq.to_string(),"head_id":id.to_string(),"digest":hex(&state.digest()?)});
-            // 压缩清空原生日志但保留检查点：只报「保留窗口从哪开始」，让读取方能区分
-            // 「压缩到 seq N」与「从未提交」。它进入视图摘要，所以压缩后旧游标必然过期。
-            if method == Method::ManagementCommits {
-                view["retained_from"] = json!(state.retained_from().to_string());
-            }
-            Ok(view)
-        }).transpose()?.unwrap_or(Value::Null);
-        let mut binding = Sha256::new();
-        binding.update(admin.network);
-        binding.update(admin.public);
-        binding.update(digest(&view));
-        let PageParams { cursor, limit } = typed(params)?;
-        let limit = usize::from(limit.unwrap_or(50));
-        if !(1..=PAGE_LIMIT).contains(&limit) {
-            return Err(BAD);
-        }
-        let items = if local {
-            match method {
-                Method::ObservabilityPaths => path_values(node, now)
-                    .into_values()
-                    .map(|(_, value)| value)
-                    .collect(),
-                Method::ObservabilityNeighbors => neighbor_values(node, wall, now),
-                Method::ObservabilityNodes => {
-                    let state = state.ok_or(UNAVAILABLE)?;
-                    let mut nodes = BTreeMap::new();
-                    let (seq, head) = state.head();
-                    nodes.insert(
-                        node.id(),
-                        ObservabilityNodeRecord {
-                            node_id: node.id(),
-                            network: state.network(),
-                            epoch: Some(state.epoch()),
-                            head_seq: Some(seq),
-                            head_id: Some(head),
-                            digest: Some(state.digest()?),
-                            ready: Some(node.management_ready()),
-                            address_forwarding_ready: Some(node.managed_business_ready()),
-                            kernel_route_version: node.kernel_route_version(),
-                            business_materialized: Some(node.kernel_route_version().is_some()),
-                            source: ObservabilityNodeSource::Local,
-                            member: None,
-                        },
-                    );
-                    for member in state.configured_members() {
-                        if member.node != node.id() && state.member(&member.node, wall).is_some() {
-                            let node_id = member.node;
-                            nodes.insert(
-                                node_id,
-                                ObservabilityNodeRecord {
-                                    node_id,
-                                    network: state.network(),
-                                    epoch: None,
-                                    head_seq: None,
-                                    head_id: None,
-                                    digest: None,
-                                    ready: None,
-                                    address_forwarding_ready: None,
-                                    kernel_route_version: None,
-                                    business_materialized: None,
-                                    source: ObservabilityNodeSource::LocalGovernance,
-                                    member: Some(MemberRecord::from(member)),
-                                },
-                            );
-                        }
-                    }
-                    nodes
-                        .into_values()
-                        .map(encode)
-                        .collect::<Result<Vec<_>>>()?
-                }
-                // 一次性快照：item 恒为 1，`routing` 为 null 表示本机未启用路由广告。
-                Method::ObservabilityRouting => vec![encode(ObservabilityRoutingRecord {
-                    routing: node.routing_observation().map(RoutingObservation::from),
-                })?],
-                _ => topology_values(node, wall, now)?,
-            }
-        } else {
-            let state = state.ok_or(UNAVAILABLE)?;
-            // 只有地址和能力列表随时钟或本地状态变化，其他治理列表由链头绑定。
-            if method.is_declaration_page() {
-                let binding = binding.finalize();
-                let start = self.offset(method, cursor.as_deref(), &binding, now)?;
-                let (items, more) =
-                    declarations::page(method, state, node.config_realm(), start, limit)?;
-                return self.page(Page {
-                    method,
-                    binding: &binding,
-                    items,
-                    start,
-                    more,
-                    view,
-                    now,
-                    wall,
-                });
-            }
-            match method {
-                Method::IpamAddresses => {
-                    let mut address_view = node.address_view().ok_or(UNAVAILABLE)?;
-                    address_view.entries.sort_unstable_by_key(|entry| entry.id);
-                    address_view
-                        .entries
-                        .into_iter()
-                        .map(|entry| encode(AddressRecord::from(entry)))
-                        .collect::<Result<Vec<_>>>()?
-                }
-                Method::ManagementCapabilities => state
-                    .configured_capabilities()
-                    .map(|(id, grant, revoked)| {
-                        encode(CapabilityRecord {
-                            grant: id,
-                            subject: grant.subject,
-                            mask: grant.mask,
-                            scope: grant.scope,
-                            not_before: grant.not_before,
-                            expires: grant.expires,
-                            revoked_by: revoked,
-                            active: state.capability(&id, wall).is_some(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-                _ => unreachable!("list method checked"),
-            }
-        };
-        for item in &items {
-            binding.update(digest(item));
-        }
-        let binding = binding.finalize();
-        let start = self.offset(method, cursor.as_deref(), &binding, now)?;
-        let more = start.saturating_add(limit) < items.len();
-        self.page(Page {
-            method,
-            binding: &binding,
-            items: items.into_iter().skip(start).take(limit).collect(),
-            start,
-            more,
-            view,
-            now,
-            wall,
-        })
-    }
-
-    fn offset(
-        &self,
-        method: Method,
-        cursor: Option<&str>,
-        binding: &[u8],
-        now: u64,
-    ) -> Result<usize> {
-        cursor
-            .map(|cursor| {
-                self.token_body(method.as_str().as_bytes(), binding, cursor, now)
-                    .map(|offset| offset as usize)
-                    .ok_or(Error::Rpc(RpcFailure::CursorExpired))
+            let op_id = match &kind {
+                Kind::Status(status) => status.op_id.clone(),
+                Kind::QueuedSubmission(queued) => queued.op_id.clone(),
+                _ => None,
+            };
+            State::Succeeded(proto::RequestSucceeded {
+                result: Some(proto::OperationResult { kind: Some(kind) }),
+                op_id,
             })
-            .transpose()
-            .map(Option::unwrap_or_default)
+        }
+    };
+    Ok(Reply::RequestsGet(proto::RequestResult { state: Some(state) }))
+}
+
+// 表键顺序不影响幂等性，数组顺序必须保留。
+fn operation_digest(operation: &mut Operation) -> [u8; 32] {
+    fn normalize(value: &mut proto::ConfigValue) {
+        use proto::config_value::Value;
+        match &mut value.value {
+            Some(Value::TableValue(table)) => normalize_table(&mut table.entries),
+            Some(Value::ArrayValue(list)) => list.items.iter_mut().for_each(normalize),
+            _ => {}
+        }
     }
-    fn page(&self, mut page: Page<'_>) -> Outcome {
-        let mut bytes = 0;
-        let count = page
-            .items
-            .iter()
-            .take_while(|item| {
-                bytes += serde_json::to_vec(item).map_or(PAGE_BYTES, |encoded| encoded.len()) + 1;
-                bytes <= PAGE_BYTES
-            })
-            .count();
-        if count < page.items.len() {
-            if count == 0 {
-                return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+    fn normalize_table(entries: &mut [proto::ConfigEntry]) {
+        entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        for entry in entries {
+            if let Some(value) = &mut entry.value {
+                normalize(value)
             }
-            page.items.truncate(count);
-            page.more = true;
         }
-        if !page.view.is_null() {
-            page.view["observed_at"] = json!(page.wall.to_string());
-        }
-        let cursor = page.more.then(|| {
-            self.new_token(
-                page.method.as_str().as_bytes(),
-                page.binding,
-                page.now,
-                (page.start + count) as u32,
-            )
-        });
-        Ok(json!({"items":page.items,"next_cursor":cursor,"view":page.view}))
+    }
+    if let Operation::ConfigReload(request) = operation
+        && let Some(patch) = &mut request.patch
+    {
+        normalize_table(&mut patch.entries);
+    }
+    let mut bytes = Vec::with_capacity(operation.encoded_len());
+    operation.encode(&mut bytes);
+    Sha256::digest(bytes).into()
+}
+fn recorded_matches(record: &request_journal::Record, method: Method, operation: &Operation, digest: [u8; 32]) -> bool {
+    if record.protobuf {
+        record.digest == digest
+    } else {
+        digest_matches(&record.digest, method, &bee_control_json::params_json(operation))
     }
 }
 
-struct Page<'a> {
-    method: Method,
-    binding: &'a [u8],
-    items: Vec<Value>,
-    start: usize,
-    more: bool,
-    view: Value,
-    now: u64,
-    wall: u64,
+/// 旧版本客户端对省略字段和显式 `null` 使用了不同的摘要输入形状，而 v2 的
+/// Protobuf 存在性表示无法区分二者。幂等查找与 `requests.get` 比较时，把可选字段的
+/// 缺失/null 变体作为等价旧输入处理；新写入直接对规范化的操作消息计算摘要。
+fn digest_matches(recorded: &[u8; 32], method: Method, params: &Value) -> bool {
+    if digest(params) == *recorded {
+        return true;
+    }
+    let Some(meta) = bee_control_protocol::method_meta(method.as_str()) else {
+        return false;
+    };
+    let schema = schema();
+    legacy_param_variants(schema, meta.request_message, params)
+        .iter()
+        .any(|variant| digest(variant) == *recorded)
+}
+
+const MAX_LEGACY_DIGEST_VARIANTS: usize = 1024;
+
+fn legacy_param_variants(schema: &Schema, message_name: &str, value: &Value) -> Vec<Value> {
+    let Value::Object(object) = value else {
+        return Vec::new();
+    };
+    expand_legacy_map(schema, message_name, object.clone())
+        .into_iter()
+        .map(Value::Object)
+        .collect()
+}
+
+fn skip_legacy_expansion(message_name: &str) -> bool {
+    matches!(
+        message_name,
+        "bee.control.ConfigValue"
+            | "bee.control.ConfigPatch"
+            | "bee.control.PacketProtocol"
+            | "bee.control.RpcErrorDetails"
+    )
+}
+
+fn expand_legacy_map(
+    schema: &Schema,
+    message_name: &str,
+    object: serde_json::Map<String, Value>,
+) -> Vec<serde_json::Map<String, Value>> {
+    if skip_legacy_expansion(message_name) {
+        return vec![object];
+    }
+    let Some(message) = schema.messages.get(message_name) else {
+        return vec![object];
+    };
+    if message.style == MessageStyle::TransparentMap {
+        return vec![object];
+    }
+    let mut variants = vec![object];
+    for field in &message.fields {
+        if field.repeated || field.oneof.is_some() {
+            continue;
+        }
+        let mut next = Vec::new();
+        for mut item in variants {
+            let present = item.get(&field.name).cloned();
+            match present {
+                Some(Value::Null) if field.meta.optional => {
+                    next.push(item.clone());
+                    item.remove(&field.name);
+                    next.push(item);
+                }
+                None if field.meta.optional => {
+                    next.push(item.clone());
+                    item.insert(field.name.clone(), Value::Null);
+                    next.push(item);
+                }
+                Some(value) => {
+                    if let FieldKind::Message(nested) = &field.kind
+                        && !skip_legacy_expansion(nested)
+                        && let Some(nested_object) = value.as_object()
+                    {
+                        for expanded in expand_legacy_map(schema, nested, nested_object.clone()) {
+                            let mut candidate = item.clone();
+                            candidate.insert(field.name.clone(), Value::Object(expanded));
+                            next.push(candidate);
+                        }
+                    } else {
+                        next.push(item);
+                    }
+                }
+                None => next.push(item),
+            }
+            if next.len() >= MAX_LEGACY_DIGEST_VARIANTS {
+                next.truncate(MAX_LEGACY_DIGEST_VARIANTS);
+                break;
+            }
+        }
+        variants = next;
+    }
+    for oneof in &message.oneofs {
+        match oneof.style {
+            OneofStyle::Tagged(tag) => {
+                let mut next = Vec::new();
+                for item in variants {
+                    let selected = item.get(tag).and_then(Value::as_str).and_then(|variant| {
+                        oneof
+                            .fields
+                            .iter()
+                            .map(|&index| &message.fields[index])
+                            .find(|field| field.name == variant)
+                    });
+                    if let Some(field) = selected
+                        && let FieldKind::Message(nested) = &field.kind
+                        && !skip_legacy_expansion(nested)
+                    {
+                        next.extend(expand_legacy_map(schema, nested, item));
+                    } else {
+                        next.push(item);
+                    }
+                    if next.len() >= MAX_LEGACY_DIGEST_VARIANTS {
+                        next.truncate(MAX_LEGACY_DIGEST_VARIANTS);
+                        break;
+                    }
+                }
+                variants = next;
+            }
+            OneofStyle::Keyed => {
+                let mut next = Vec::new();
+                for item in variants {
+                    let mut expanded = false;
+                    for &index in &oneof.fields {
+                        let field = &message.fields[index];
+                        let Some(value) = item.get(&field.name).cloned() else {
+                            continue;
+                        };
+                        let FieldKind::Message(nested) = &field.kind else {
+                            continue;
+                        };
+                        if skip_legacy_expansion(nested) {
+                            continue;
+                        }
+                        let Some(nested_object) = value.as_object() else {
+                            continue;
+                        };
+                        for variant in expand_legacy_map(schema, nested, nested_object.clone()) {
+                            let mut candidate = item.clone();
+                            candidate.insert(field.name.clone(), Value::Object(variant));
+                            next.push(candidate);
+                            if next.len() >= MAX_LEGACY_DIGEST_VARIANTS {
+                                break;
+                            }
+                        }
+                        expanded = true;
+                        break;
+                    }
+                    if !expanded {
+                        next.push(item);
+                    }
+                    if next.len() >= MAX_LEGACY_DIGEST_VARIANTS {
+                        next.truncate(MAX_LEGACY_DIGEST_VARIANTS);
+                        break;
+                    }
+                }
+                variants = next;
+            }
+            OneofStyle::Untagged | OneofStyle::Special => {}
+        }
+    }
+    variants.truncate(MAX_LEGACY_DIGEST_VARIANTS);
+    variants
 }
 
 fn digest(value: &Value) -> [u8; 32] {
@@ -3293,542 +2110,6 @@ fn digest(value: &Value) -> [u8; 32] {
     let mut hash = Sha256::new();
     canonical(value, &mut hash);
     hash.finalize().into()
-}
-fn service_definition(
-    dto: ServiceDefinitionPut,
-    node: &Node,
-) -> Result<(registry::Definition, u64)> {
-    let service = registry::service_id(
-        node.trust.network,
-        &node.identity.public(),
-        &dto.definition.namespace.0,
-    );
-    if dto
-        .definition
-        .service
-        .is_some_and(|provided| provided.0 != service)
-    {
-        return Err(BAD);
-    }
-    Ok(dto.definition.into_parts(service))
-}
-
-fn service_scope(
-    method: Method,
-    params: &Value,
-    node: &Node,
-    wall: u64,
-    recorded: bool,
-) -> Result<Scope> {
-    // 服务存储必须可用；管理账号的授权不替代本机成员的签名权限。
-    node.service_store_healthy()?;
-    match method {
-        Method::ServicesDefinitionPut => {
-            let dto: ServiceDefinitionPut = typed(params.clone())?;
-            let (definition, expires) = service_definition(dto, node)?;
-            definition.encode_body().map_err(|_| BAD)?;
-            if !recorded && expires <= wall {
-                return Err(BAD);
-            }
-            Ok(Scope::Resource(definition.service.try_into()?))
-        }
-        Method::ServicesInstancePut => {
-            let dto: ServiceInstancePut = typed(params.clone())?;
-            let instance: registry::Instance = dto.instance.into();
-            instance.encode_body().map_err(|_| BAD)?;
-            if instance.target != node.id() {
-                return Err(BAD);
-            }
-            Ok(Scope::Resource(instance.service.try_into()?))
-        }
-        Method::ServicesWithdraw => {
-            let dto: ServiceWithdraw = typed(params.clone())?;
-            let revoke: bee_core::service::grant::Revocation = dto.into();
-            revoke.encode_body().map_err(|_| BAD)?;
-            node.service_revocation_scope(&revoke)
-                .map(|scope| scope.unwrap_or(Scope::Network))
-        }
-        _ => Err(BAD),
-    }
-}
-
-/// 访客授权声明：按 Core 的 wire 校验派生 GuestID、能力数量与顺序，并返回记录期限。
-fn guest_grant(params: &Value, node: &Node, wall: u64, recorded: bool) -> Result<(Grant, u64)> {
-    node.service_store_healthy()?;
-    let dto: GuestGrantPut = typed(params.clone())?;
-    let (grant, expires) = dto.grant.into_parts()?;
-    grant.encode_body(node.trust.network).map_err(|_| BAD)?;
-    // 已持久化的结果可以晚于声明期限回读，仍按当前权限重新授权。
-    if !recorded && expires <= wall {
-        return Err(BAD);
-    }
-    Ok((grant, expires))
-}
-
-/// Exposure 租约声明：存储健康与 Core 的结构校验先于授权；期限只在新请求验证。
-///
-/// 回读已持久结果时仍经过本函数与当前授权；晚期声明不因回读重新变成新请求，也不能因回读
-/// 获得超出当前授权的权限。
-fn exposure_lease(params: &Value, node: &Node, wall: u64, recorded: bool) -> Result<(Lease, u64)> {
-    node.service_store_healthy()?;
-    let dto: ExposureLeasePut = typed(params.clone())?;
-    let (lease, expires) = dto.lease.into_parts()?;
-    // 结构、严格 CIDR、顺序、重复和限额上限的唯一校验入口。
-    lease.encode_body().map_err(|_| BAD)?;
-    if !recorded && expires <= wall {
-        return Err(BAD);
-    }
-    Ok((lease, expires))
-}
-
-/// 本机代理启动时监听已被占用属于状态冲突；其余已知拒绝在产生点已是强类型错误。
-fn proxy_failure(err: Error) -> Error {
-    match err {
-        Error::Io(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            Error::Rpc(RpcFailure::Conflict)
-        }
-        other => other,
-    }
-}
-
-/// ExposureID 到服务资源的唯一映射：优先当前运行项，其次已验证的纯读租约索引。
-///
-/// 运行项来自已经通过 `exposure_plan` 校验的 plan；未运行时只读接收或恢复时已验签的索引，
-/// 不重新验签、不推进时钟。缺失、过期和歧义都与无权一致，绝不改写成别的服务；
-/// 只有事实存储本身的读取失败保留为不可用。
-fn exposure_service(
-    id: &[u8; 16],
-    node: &Node,
-    running: &runtime::Running<'_>,
-    wall: u64,
-) -> Result<[u8; 16]> {
-    match running.exposure_service(id) {
-        Some(service) => Ok(service),
-        None => node.exposure_lease_service(*id, wall),
-    }
-}
-
-fn submit_object(method: Method, params: Value, context: &mut Context<'_>) -> Result<[u8; 32]> {
-    let (wall, now) = (context.wall, context.now);
-    match method {
-        Method::ExposureLease => {
-            let dto: ExposureLeasePut = typed(params)?;
-            let (lease, expires) = dto.lease.into_parts()?;
-            context
-                .node
-                .submit_exposure_lease(lease, expires, wall, now)
-        }
-        Method::GuestGrant => {
-            let dto: GuestGrantPut = typed(params)?;
-            let (grant, expires) = dto.grant.into_parts()?;
-            context.node.submit_guest_grant(grant, expires, wall, now)
-        }
-        Method::GuestRevoke => {
-            let dto: GuestRevoke = typed(params)?;
-            context.node.submit_guest_revocation(dto.into(), wall, now)
-        }
-        Method::ServicesDefinitionPut => {
-            let dto: ServiceDefinitionPut = typed(params)?;
-            let (definition, expires) = service_definition(dto, context.node)?;
-            context
-                .node
-                .submit_service_definition(definition, expires, wall, now)
-        }
-        Method::ServicesInstancePut => {
-            let dto: ServiceInstancePut = typed(params)?;
-            context
-                .node
-                .submit_service_instance(dto.instance.into(), wall, now)
-        }
-        Method::ServicesPolicyPut => {
-            let (event, expires, _) =
-                typed::<crate::management_rpc::PolicyPut>(params)?.into_scoped_parts()?;
-            context.node.submit_policy(event, expires, wall, now)
-        }
-        Method::ServicesWithdraw => {
-            let dto: ServiceWithdraw = typed(params)?;
-            context
-                .node
-                .submit_service_withdrawal(dto.kind.into(), dto.target.0, wall, now)
-        }
-        _ => Err(BAD),
-    }
-}
-
-fn authorize(
-    method: Method,
-    input: (&Value, &mut Authorized),
-    admin: Option<AdminAccess>,
-    node: &Node,
-    wall: u64,
-    recorded: bool,
-    running: Option<&runtime::Running<'_>>,
-) -> Result<()> {
-    let (params, target) = input;
-    let Some(admin) = admin else {
-        if !method.is_public_read() {
-            return Err(Error::Rpc(RpcFailure::Unsupported));
-        }
-        if method == Method::ManagementHead
-            && (params.get("author_public").is_some() || params.get("capability_proof").is_some())
-        {
-            return Err(BAD);
-        }
-        return Ok(());
-    };
-    if admin.network != node.trust.network {
-        return Err(DENIED);
-    }
-    if method == Method::NodeStop && !admin.local_operator {
-        return Err(DENIED);
-    }
-    let state = match authorized(node) {
-        Ok(state) => state,
-        Err(_) if method == Method::NodeStop && admin.local_operator => return Ok(()),
-        // 写盘期间只用已提交的权限判断能否排队，返回状态前由 tick 按新视图重新鉴权。
-        Err(_)
-            if method == Method::ManagementWaitCommit
-                && node.management_pending()
-                && !node.management_materialization_failed() =>
-        {
-            node.check_management_available().map_err(|_| UNAVAILABLE)?;
-            committed(node)?
-        }
-        Err(err) => return Err(err),
-    };
-    if state.network() != admin.network {
-        return Err(DENIED);
-    }
-    let principal = principal_id(&admin.public);
-    let permits = |permission, scope| state.permits(principal, permission, scope, wall);
-    let network = |permission| permits(permission, Scope::Network);
-    let local = || {
-        if admin.local_operator {
-            Ok(())
-        } else {
-            Err(DENIED)
-        }
-    };
-    let permitted = match method {
-        Method::NodeDisconnect => permits(
-            MANAGE_PEERING,
-            Scope::Resource(node_resource(&target.peer(params)?)),
-        ),
-        Method::ConnectivityStatus
-        | Method::ManagementConnectivityPolicies
-        | Method::ManagementFirewallRules => network(MANAGE_PEERING),
-        Method::NodeStop
-        | Method::NodeBenchStart
-        | Method::NodeBenchStatus
-        | Method::ConnectivityStun
-        | Method::ConnectivityDhtSecretRotate
-        | Method::ConnectivityMappingSet
-        | Method::ConnectivityDhtSet
-        | Method::ConnectivitySeedsReplace
-        | Method::PeeringTransitIssue => {
-            local()?;
-            network(MANAGE_PEERING)
-        }
-        Method::ConfigGet | Method::ConfigReloadStatus => {
-            local()?;
-            network(MANAGE_PEERING) && network(MANAGE_ACL)
-        }
-        Method::ConfigValidate | Method::ConfigReload => {
-            local()?;
-            if !network(MANAGE_PEERING) {
-                return Err(DENIED);
-            }
-            let patch: ConfigPatch = typed(params.get("patch").cloned().ok_or(BAD)?)?;
-            let patch = reload::flatten(&patch)?;
-            !patch.contains_key("packet_acl") || network(MANAGE_ACL)
-        }
-        Method::MembersGet | Method::MembersList => network(MANAGE_MEMBERS),
-        Method::TicketsInspect | Method::TicketsIssue | Method::TicketsRevoke => {
-            network(MANAGE_MEMBERS)
-        }
-        Method::TicketsAdmit | Method::RejoinPrepare | Method::RejoinImport => {
-            local()?;
-            network(MANAGE_MEMBERS)
-        }
-        Method::AclEvaluate => permits(
-            MANAGE_ACL,
-            Scope::Resource(target.resource(params, "resource")?.try_into()?),
-        ),
-        Method::AclRules => network(MANAGE_ACL),
-        Method::IpamPools => network(MANAGE_IP_POOLS),
-        Method::IpamAddresses | Method::IpamClaims => network(ALLOCATE_ADDRESSES),
-        Method::ManagementHead => {
-            if params.get("author_public").is_some() {
-                let public = target.author_public(params)?;
-                if public != admin.public {
-                    return Err(DENIED);
-                }
-            }
-            if network(DELEGATE_ADMIN) {
-                true
-            } else if params.get("author_public").is_some()
-                && params.get("capability_proof").is_some()
-            {
-                let proof = OpId::from_bytes(key(params, "capability_proof")?);
-                state
-                    .capability(&proof, wall)
-                    .is_some_and(|grant| grant.subject == principal)
-            } else {
-                false
-            }
-        }
-        // Any authenticated admin may read its own identity: the response is filtered to the
-        // caller's own principal and takes no parameters, so it widens no exposure. Requiring
-        // a capability here would hide "what may I do" from exactly the admins who need it.
-        Method::ManagementSelf => true,
-        Method::ManagementPrepareOp
-        | Method::ManagementSubmitOp
-        | Method::MembersAdd
-        | Method::MembersRemove => {
-            if matches!(method, Method::MembersAdd | Method::MembersRemove)
-                && !network(MANAGE_MEMBERS)
-            {
-                return Err(DENIED);
-            }
-            let op = if method == Method::ManagementPrepareOp {
-                typed::<PrepareOp>(params.clone())?.into_unsigned()
-            } else {
-                parse_submit(method, params.clone())?.0
-            };
-            if matches!(
-                &op.action,
-                Action::SetDnsDomain(_)
-                    | Action::SetNodeName { .. }
-                    | Action::SetServiceName { .. }
-                    | Action::SetDnsAlias { .. }
-            ) {
-                op.action.encode()?;
-            }
-            if op.author_public != admin.public {
-                return Err(DENIED);
-            }
-            if method.is_proposal() && (recorded || state.has_op(&op.id()?)) {
-                state
-                    .recheck_recorded_proposal_authority(&op, wall)
-                    .map_err(|_| DENIED)?;
-            } else {
-                state
-                    .check_unsigned_authorization(&op, wall)
-                    .map_err(|err| match err {
-                        // 仅返回已通过对应权限和范围校验的对象冲突。
-                        Error::Governance(
-                            GovernanceError::Unavailable
-                            | GovernanceError::MissingDependency
-                            | GovernanceError::StaleRule
-                            | GovernanceError::MissingRuleParent
-                            | GovernanceError::RuleRemoved
-                            | GovernanceError::PathVersionConflict
-                            | GovernanceError::FirewallVersionConflict
-                            | GovernanceError::DnsNameConflict
-                            | GovernanceError::DnsNameAbsent
-                            | GovernanceError::DnsServiceLimit
-                            | GovernanceError::DnsAliasLimit
-                            | GovernanceError::DnsAliasCycle
-                            | GovernanceError::PeeringVersionConflict,
-                        )
-                        | Error::Capacity(_) => err,
-                        Error::Governance(
-                            GovernanceError::UnknownMember | GovernanceError::MemberRemoved,
-                        ) if method == Method::MembersRemove => err,
-                        Error::Invalid("MANAGEMENT_BAD_MEMBER_TERM")
-                            if method == Method::MembersAdd =>
-                        {
-                            BAD
-                        }
-                        _ => DENIED,
-                    })?;
-            }
-            true
-        }
-        Method::ServicesDefinitionPut | Method::ServicesInstancePut | Method::ServicesWithdraw => {
-            let scope = service_scope(method, params, node, wall, recorded)?;
-            let signer = principal_id(&node.identity.public());
-            permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
-        }
-        Method::ServicesPolicyPut => {
-            node.service_store_healthy()?;
-            let (event, expires, scope) =
-                typed::<crate::management_rpc::PolicyPut>(params.clone())?.into_scoped_parts()?;
-            if !recorded && expires <= wall {
-                return Err(BAD);
-            }
-            let signer = principal_id(&node.identity.public());
-            permits(PUBLISH_SERVICES, scope)
-                && permits(MANAGE_ACL, scope)
-                && ((event.key.resource_kind == 1 && event.effect != policy::Effect::Allow)
-                    || state.permits(signer, MANAGE_ACL, scope, wall))
-        }
-        // 两个只读运行状态：授权只看治理 `PUBLISH_SERVICES` 的精确服务范围，未知与无权一致。
-        // 运行项本身不解宽任何权限，也不代表服务可连通。
-        Method::ProxyStatus => permits(
-            PUBLISH_SERVICES,
-            Scope::Resource(target.resource(params, "service")?.try_into()?),
-        ),
-        // 本机代理启停：管理员在精确服务资源上持有 `PUBLISH_SERVICES` 即可。启动的本机成员
-        // 租约、治理 ACL、策略、监听地址和后端判定全留在既有 `service_proxy_plan` 路径，
-        // 授权不提前检查对象是否存在。
-        Method::ProxyStart | Method::ProxyStop => permits(
-            PUBLISH_SERVICES,
-            Scope::Resource(target.resource(params, "service")?.try_into()?),
-        ),
-        Method::ExposureStatus => {
-            let running = running.ok_or(DENIED)?;
-            let id = target.resource(params, "exposure")?;
-            let service = exposure_service(&id, node, running, wall)?;
-            permits(PUBLISH_SERVICES, Scope::Resource(service.try_into()?))
-        }
-        Method::ServicesList | Method::ServicesDefinitionTemplate => network(PUBLISH_SERVICES),
-        // 审计摘要窗口只读 admin socket 的本机日志：逐页按当前状态要求全网 DELEGATE_ADMIN。
-        Method::AuditList => network(DELEGATE_ADMIN),
-        // 本机单类提交事件订阅：首帧与每帧发放都按当前全网 `DELEGATE_ADMIN` 鉴权。
-        Method::EventsSubscribe => network(DELEGATE_ADMIN),
-        // The query performs the looked-up method's authorization before reading its outcome.
-        Method::RequestsGet => true,
-        // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
-        Method::GuestGrantStatus => permits(
-            MANAGE_ACL,
-            Scope::Resource(target.resource(params, "resource")?.try_into()?),
-        ),
-        // 访客运行绑定查询同范围：只看该精确服务资源（kind 1）当前下发的绑定。
-        Method::GuestStatus => permits(
-            MANAGE_ACL,
-            Scope::Resource(target.resource(params, "resource")?.try_into()?),
-        ),
-        Method::GuestResource => permits(
-            MANAGE_ACL,
-            Scope::Resource(guest_resource(params, state.network())?.try_into()?),
-        ),
-        Method::GuestBundle => {
-            let p = guest_bundle(params.clone())?;
-            let descriptor = node.guest_bundle_descriptor(p.grant.0)?;
-            if !descriptor.capabilities.iter().all(|cap| {
-                bee_core::management::ResourceId::new(cap.resource)
-                    .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
-            }) {
-                return Err(DENIED);
-            }
-            if usize::from(p.index) >= descriptor.capabilities.len() {
-                return Err(BAD);
-            }
-            true
-        }
-        Method::GuestPrepareAddresses => {
-            let p = guest_bundle(params.clone())?;
-            if !network(ALLOCATE_ADDRESSES) {
-                return Err(DENIED);
-            }
-            let descriptor = node.guest_bundle_descriptor(p.grant.0)?;
-            descriptor
-                .capabilities
-                .get(usize::from(p.index))
-                .is_some_and(|cap| {
-                    cap.member == node.id()
-                        && bee_core::management::ResourceId::new(cap.resource)
-                            .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
-                })
-        }
-        Method::ServicesCandidates => {
-            let p: CandidateParams = typed(params.clone())?;
-            permits(PUBLISH_SERVICES, Scope::Resource(p.service.0.try_into()?))
-        }
-        // 管理调用者对每个能力项的精确资源分别重新检查，不要求全网范围。
-        Method::GuestGrant => {
-            let (grant, _) = guest_grant(params, node, wall, recorded)?;
-            grant.capabilities.iter().all(|cap| {
-                bee_core::management::ResourceId::new(cap.resource)
-                    .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
-            })
-        }
-        // 访客撤销：已知 Grant 按现有能力项的精确资源，Guest 和本地未知目标要求全网范围。
-        // 管理员与本机成员签名者都在当前状态上分别重验，已存在的同一撤销记录也不例外。
-        Method::GuestRevoke => {
-            let revoke: Revocation = typed::<GuestRevoke>(params.clone())?.into();
-            revoke.encode_body().map_err(|_| BAD)?;
-            let scopes = node.guest_revocation_scopes(&revoke)?;
-            let signer = principal_id(&node.identity.public());
-            scopes.into_iter().all(|(mask, scope)| {
-                permits(mask, scope) && state.permits(signer, mask, scope, wall)
-            })
-        }
-        // 本机 Exposure 租约声明只保存声明：管理员与本机成员签名者分别需要该租约所声明服务
-        // 资源的 `PUBLISH_SERVICES`，与 ExposureID 无关。
-        Method::ExposureLease => {
-            let (lease, _) = exposure_lease(params, node, wall, recorded)?;
-            let scope = Scope::Resource(lease.service.try_into()?);
-            let signer = principal_id(&node.identity.public());
-            permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
-        }
-        // 启动要求管理员和实际本机成员签名者都在该 ExposureID 唯一可证明的服务资源上持有
-        // `PUBLISH_SERVICES`。映射与 `exposure.status` 相同：未知、过期和歧义与无权一致，
-        // 读取运行表和已验签租约索引都不推进时钟。
-        Method::ExposureStart => {
-            let running = running.ok_or(DENIED)?;
-            let service =
-                exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
-            let scope = Scope::Resource(service.try_into()?);
-            let signer = principal_id(&node.identity.public());
-            permits(PUBLISH_SERVICES, scope) && state.permits(signer, PUBLISH_SERVICES, scope, wall)
-        }
-        // 停止只要求管理员在同一映射上持有 `PUBLISH_SERVICES`：不要求本机签名者，也没有
-        // `local_operator` 例外；治理视图不可用时整条请求不可用。
-        Method::ExposureStop => {
-            let running = running.ok_or(DENIED)?;
-            let service =
-                exposure_service(&target.resource(params, "exposure")?, node, running, wall)?;
-            permits(PUBLISH_SERVICES, Scope::Resource(service.try_into()?))
-        }
-        Method::NetworkExport => [
-            DELEGATE_ADMIN,
-            MANAGE_MEMBERS,
-            MANAGE_ACL,
-            MANAGE_IP_POOLS,
-            ALLOCATE_ADDRESSES,
-            MANAGE_PEERING,
-        ]
-        .into_iter()
-        .all(network),
-        Method::NodeStatus
-        | Method::ManagementOpStatus
-        | Method::ManagementWaitCommit
-        | Method::ManagementCommits
-        | Method::ManagementDns
-        | Method::ManagementCapabilities
-        | Method::ObservabilityPaths
-        | Method::ObservabilityNeighbors
-        | Method::ObservabilityTopology
-        | Method::ObservabilityRouting
-        | Method::ObservabilityStatistics
-        | Method::ObservabilityNodes => network(DELEGATE_ADMIN),
-    };
-    if permitted { Ok(()) } else { Err(DENIED) }
-}
-
-/// 可见窗口边界：`seq` 从 1 开始连续递增，`oldest` 随保留数满后前移。
-fn audit_view(window: Option<(u64, u64)>) -> Value {
-    match window {
-        Some((oldest, latest)) => {
-            json!({"oldest_seq":oldest.to_string(),"latest_seq":latest.to_string()})
-        }
-        None => json!({"oldest_seq":Value::Null,"latest_seq":Value::Null}),
-    }
-}
-
-/// 一条记录即一条摘要：只含序号、墙钟、主体、固定方法、结果、attempt 和固定原因码。
-fn audit_item(record: &audit::Record) -> Result<Value> {
-    encode(AuditRecord {
-        seq: record.seq,
-        wall: record.wall,
-        principal: PrincipalId(record.principal),
-        method: record.method,
-        outcome: record.outcome,
-        attempt: record.attempt,
-        reason: record.reason,
-    })
 }
 
 fn management_wall(node: &Node, wall: u64, now: u64) -> u64 {
@@ -3866,14 +2147,10 @@ fn head(node: &Node, state: &State) -> Result<GovernanceHead> {
         next_author_seq: None,
     })
 }
-fn op_status(node: &Node, id: &OpId) -> Outcome {
+fn op_status(node: &Node, id: &OpId) -> Result<proto::OperationStatus> {
     let state = committed(node)?;
     let seq = state.op_sequence(id);
-    let commit = seq.and_then(|seq| {
-        state
-            .commit_id(seq)
-            .map(|commit_id| OperationCommit { seq, commit_id })
-    });
+    let commit = seq.and_then(|seq| state.commit_id(seq).map(|commit_id| OperationCommit { seq, commit_id }));
     let state_name = if seq.is_some() {
         OperationState::Committed
     } else if node.config_proposal_queued(id) {
@@ -3881,7 +2158,7 @@ fn op_status(node: &Node, id: &OpId) -> Outcome {
     } else {
         OperationState::Unknown
     };
-    encode(OperationStatus {
+    wire(OperationStatus {
         op_id: *id,
         state: state_name,
         committed: seq.is_some(),
@@ -3891,20 +2168,17 @@ fn op_status(node: &Node, id: &OpId) -> Outcome {
         head: head(node, state)?,
     })
 }
-fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
-    let id = &waiter.params.op_id.0;
+fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Response> {
+    let id = &waiter.params.op_id;
     let state = match committed(node) {
         Ok(state) => state,
         Err(err) => return Some(failure(waiter.id.clone(), err)),
     };
     // 待提交的操作可能撤销调用者权限，超时也不能从旧视图返回详情。
     let pending = node.management_pending() && !node.management_ready();
-    if !pending
-        && state.op_sequence(id).is_some()
-        && (!waiter.params.require_materialized || node.management_ready())
-    {
+    if !pending && state.op_sequence(id).is_some() && (!waiter.params.require_materialized || node.management_ready()) {
         return Some(match op_status(node, id) {
-            Ok(value) => result(waiter.id.clone(), value),
+            Ok(value) => result(waiter.id.clone(), Reply::ManagementWaitCommit(value)),
             Err(err) => failure(waiter.id.clone(), err),
         });
     }
@@ -3912,139 +2186,65 @@ fn wait_result(waiter: &Waiter, node: &Node, now: u64) -> Option<Value> {
         return None;
     }
     let mut response = failure(waiter.id.clone(), Error::Rpc(RpcFailure::WaitTimeout));
-    response["error"]["details"] = if pending {
-        Value::Null
-    } else {
-        op_status(node, id).unwrap_or(Value::Null)
-    };
-    Some(response)
-}
-/// 成员行。
-///
-/// `resource` 是 `node_resource(node)`，ACL 表单需要它。`principal` 恒为 `null`：成员声明
-/// 只存 NodeID，而 `NodeId = BLAKE3("mesh-node-id-v1\0" ‖ 公钥)` 是单向的，从 NodeID
-/// 推不出公钥，也就推不出 `principal_id(公钥)`。字段保留在响应里是为形状稳定，不是占位。
-fn member_value(member: MemberView) -> Result<Value> {
-    encode(MemberRecord::from(member))
-}
-fn path_values(node: &Node, now: u64) -> BTreeMap<bee_core::PathId, (NodeId, Value)> {
-    let metrics: BTreeMap<_, _> = node.path_metrics().into_iter().collect();
-    node.mesh_path_views(now).into_iter().map(|path| {
-        let (origin, route, family, fallback) = node.path_policy_status(&path, now);
-        (path.path, (path.peer, json!({"path":hex(&path.path),"peer":hex(&path.peer),"next_hop":hex(&path.next_hop),
-            "kind":if path.next_hop == path.peer {"direct"} else {"relay"},"transport":path.kind.name(),
-            "scheduler_mode":node.path_mode().map(|mode|mode.as_str()),"local":path.local_addr,"remote":path.remote_addr,
-            "rule_origin":origin,"route_constraint":route,"family_constraint":family,
-            "outer_family":if path.remote_addr.is_ipv6() { "ipv6" } else { "ipv4" },"fallback_reason":fallback,
-            "generation":path.generation,"expires_at_ms":path.expires_at,"rtt_us":metrics.get(&path.path).and_then(|m|m.rtt_us)})))
-    }).collect()
-}
-fn neighbor_values(node: &Node, wall: u64, now: u64) -> Vec<Value> {
-    let mut paths: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for (peer, value) in path_values(node, now).into_values() {
-        paths.entry(peer).or_default().push(value);
+    if let Some(Reply::Error(error)) = &mut response.outcome {
+        use proto::rpc_error_details::Detail;
+        let detail = if pending {
+            None
+        } else {
+            op_status(node, id).ok().map(Detail::OperationStatus)
+        };
+        error.details = Some(proto::RpcErrorDetails {
+            detail: Some(detail.unwrap_or(Detail::NullValue(proto::Empty {}))),
+        });
     }
-    node.trust.members.keys().filter(|peer| **peer != node.id()).map(|peer| {
-        let active = paths.remove(peer).unwrap_or_default();
-        let mut endpoints = BTreeSet::new();
-        if let Some(neighbor) = node.transports.neighbors.get(peer) {
-            endpoints.extend(neighbor.configured.iter().copied());
-            endpoints.extend(neighbor.live_endpoints(now));
-        }
-        json!({"node":hex(peer),"alias":Value::Null,"node_ipv4":node.business_ip(*peer,false,wall),"node_ipv6":node.business_ip(*peer,true,wall),
-            "endpoints":endpoints,"neighbor":node.neighbor_epoch(*peer).is_some(),"active_paths":active})
-    }).collect()
-}
-fn topology_values(node: &Node, wall: u64, now: u64) -> Result<Vec<Value>> {
-    let crate::member_status::TopologyStatus::Enabled(view) =
-        runtime::topology_view(node, wall, now)?
-    else {
-        return Ok(Vec::new());
-    };
-    let view = *view;
-    let mut result = Vec::new();
-    let mut nodes = view
-        .nodes
-        .into_iter()
-        .map(|item| json!({"node": hex(&item.node), "relay": item.relay, "kind": "node"}))
-        .collect::<Vec<_>>();
-    nodes.sort_unstable_by_key(Value::to_string);
-    result.extend(nodes);
-    let mut links = view
-        .links
-        .into_iter()
-        .map(|item| {
-            json!({"a": hex(&item.a), "b": hex(&item.b), "transport": item.transport, "kind": "link"})
-        })
-        .collect::<Vec<_>>();
-    links.sort_unstable_by_key(Value::to_string);
-    result.extend(links);
-    let mut routes = view
-        .routes
-        .into_iter()
-        .map(|item| json!({"peer": hex(&item.peer), "next": hex(&item.next), "kind": "route"}))
-        .collect::<Vec<_>>();
-    routes.sort_unstable_by_key(Value::to_string);
-    result.extend(routes);
-    Ok(result)
+    Some(response)
 }
 
 #[cfg(test)]
 mod error_mapping_tests {
     use super::*;
+    fn failure(id: Value, err: Error) -> Value {
+        bee_control_json::response_json(&super::failure(id.as_str().unwrap().to_owned(), err))
+    }
 
     #[test]
     fn authorization_target_is_reused_for_execution() {
         let mut target = Authorized::default();
-        let mut params = json!({"service": hex(&[1; 16]), "ipv6": false});
+        let params = Operation::ProxyStart(proto::ProxyStartRequest {
+            service: Some(vec![1; 16]),
+            ipv6: Some(false),
+        });
         assert_eq!(target.resource(&params, "service").unwrap(), [1; 16]);
-        params["service"] = json!(hex(&[2; 16]));
+        let params = Operation::ProxyStart(proto::ProxyStartRequest {
+            service: Some(vec![2; 16]),
+            ipv6: Some(false),
+        });
         assert_eq!(target.resource(&params, "service").unwrap(), [1; 16]);
     }
 
     #[test]
     fn empty_method_is_rejected_in_the_envelope() {
-        let bytes = br#"{"v":1,"id":"x","method":"","params":{}}"#;
-        let response = match parse(bytes, true) {
-            Some(Err(response)) => response,
-            _ => panic!("empty method was not rejected"),
-        };
-        assert_eq!(response["error"]["code"], "INVALID_ARGUMENT");
+        assert!(bee_control_json::request_from_json("x", "", &json!({}), None).is_err());
     }
 
     #[test]
-    fn parse_errors_report_only_safe_paths_and_categories() {
-        let cases = [
-            (json!({}), "params.service", "missing_field"),
+    fn invalid_parameters_do_not_echo_input() {
+        for (params, path) in [
+            (json!({}), "ServicesCandidatesRequest.service"),
             (
-                json!({"service": hex(&[1; 16]), "limit": "secret-value"}),
-                "params.limit",
-                "invalid_type",
+                json!({"service":hex(&[1;16]),"limit":"secret-value"}),
+                "ServicesCandidatesRequest.limit",
             ),
             (
-                json!({"service": hex(&[1; 16]), "secret-value": true}),
-                "params",
-                "unknown_field",
+                json!({"service":hex(&[1;16]),"secret-value":true}),
+                "Unknown field in bee.control.ServicesCandidatesRequest",
             ),
-        ];
-        for (params, path, kind) in cases {
-            let error = serde_path_to_error::deserialize::<_, CandidateParams>(params.clone())
-                .err()
-                .expect("invalid parameters");
-            let diagnostic = parse_diagnostic("params", &error);
-            assert!(diagnostic.contains(&format!("path={path}")), "{diagnostic}");
-            assert!(
-                diagnostic.contains(&format!("error={kind}")),
-                "{diagnostic}"
-            );
-            assert!(!diagnostic.contains("secret-value"), "{diagnostic}");
-            let error = typed::<CandidateParams>(params)
-                .err()
-                .expect("invalid parameters");
-            assert_eq!(
-                failure(json!("x"), error)["error"]["code"],
-                "INVALID_ARGUMENT"
-            );
+        ] {
+            let err = bee_control_json::request_from_json("x", Method::ServicesCandidates.as_str(), &params, None)
+                .unwrap_err();
+            assert_eq!(err.code(), bee_control_protocol::ErrorCode::InvalidArgument);
+            assert!(err.message().contains(path), "{err}");
+            assert!(!err.to_string().contains("secret-value"));
         }
     }
 
@@ -4085,17 +2285,11 @@ mod error_mapping_tests {
         }
         // 成员不存在。
         assert_eq!(
-            failure(
-                json!("t"),
-                Error::Governance(GovernanceError::UnknownMember)
-            )["error"]["code"],
+            failure(json!("t"), Error::Governance(GovernanceError::UnknownMember))["error"]["code"],
             json!("NOT_FOUND")
         );
         assert_eq!(
-            failure(
-                json!("t"),
-                Error::Governance(GovernanceError::MemberRemoved)
-            )["error"]["code"],
+            failure(json!("t"), Error::Governance(GovernanceError::MemberRemoved))["error"]["code"],
             json!("CONFLICT")
         );
         // 其它语法类短码仍按参数错处理。

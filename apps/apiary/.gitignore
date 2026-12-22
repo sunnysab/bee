@@ -1,4 +1,5 @@
 node_modules/
+src/api/generated/
 dist/
 *.local
 src-tauri/target/

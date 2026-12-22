@@ -12,28 +12,36 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use bee_apiary_core::{error::ErrorCode, rpc::IdempotencyKey};
+use bee_control_protocol::{ErrorCode, Message, proto, schema};
 use serde::Serialize;
-use serde_json::Value;
-use tauri::State;
+use tauri::{
+    State,
+    ipc::{InvokeBody, Request, Response},
+};
 
 use crate::link::{DirectLink, REGISTRY_DIRECTORY};
 
 /// 管理 API 的失败回帧。
 ///
-/// 字段与 `bee-apiary-core` 的线上约定一致：`code` 表示失败类别，
+/// 字段与 `bee-control-protocol` 的线上约定一致：`code` 表示失败类别，
 /// `retryable` 保留服务端对这次请求的判定。
 #[derive(Debug, Clone, Serialize)]
 pub struct ApiaryError {
     /// 线上错误码，序列化成 `MANAGEMENT_UNAVAILABLE` 这样的字符串。
+    #[serde(serialize_with = "serialize_code")]
     pub code: ErrorCode,
     /// 面向人的说明，不含参数与凭证。
     pub message: String,
     /// 同一请求在原条件下是否可能成功。
     pub retryable: bool,
-    /// 服务端附带的结构化错误信息。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<Value>,
+}
+
+// 系统命令的错误由 Tauri 序列化，控制 RPC 直接使用 RpcError。
+fn serialize_code<S: serde::Serializer>(
+    code: &ErrorCode,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(code.as_str())
 }
 
 impl ApiaryError {
@@ -44,7 +52,6 @@ impl ApiaryError {
             code,
             message: message.into(),
             retryable,
-            details: None,
         }
     }
 
@@ -53,13 +60,13 @@ impl ApiaryError {
         Self::new(ErrorCode::ManagementUnavailable, message)
     }
 
-    /// 保留桥回的线上错误体。
-    pub fn from_error_body(body: &bee_apiary_core::rpc::ErrorBody) -> Self {
-        Self {
-            code: body.code.clone(),
-            message: body.message.clone(),
-            retryable: body.is_retryable(),
-            details: body.details.clone(),
+    fn into_proto(self) -> proto::RpcError {
+        proto::RpcError {
+            code: Some(self.code.as_str().to_owned()),
+            reason: None,
+            message: Some(self.message),
+            retryable: Some(self.retryable),
+            details: None,
         }
     }
 }
@@ -72,41 +79,13 @@ impl std::fmt::Display for ApiaryError {
 
 impl std::error::Error for ApiaryError {}
 
-/// 本机 Apiary 探测结果，对应前端的 `BridgeInfo`。
-///
-/// `registry` 是实际读取的网络注册表目录。
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Info {
-    /// 管理端的版本号。
-    pub version: String,
-    /// 实际读取的网络注册表目录。
-    pub registry: String,
-    /// 与 `apiary.upstreams` 一致的已注册网络列表。
-    pub upstreams: Vec<Value>,
-    /// 注册表中无法加载的逐项错误，与上游探测错误分开。
-    pub errors: Vec<Value>,
-}
-
-/// 管理 RPC 的真实执行入口。
-///
-/// 命令层只依赖这个 trait，所以换成嵌入式 `bee-node` 时不需要改前端或命令签名。
 #[async_trait]
 pub trait NodeLink: Send + Sync + 'static {
-    /// 本机 Apiary 探测结果。
-    async fn info(&self) -> Result<Info, ApiaryError>;
-
-    /// 执行一次管理 RPC，返回未经包装的 `result`。
-    ///
-    /// `key` 是可选幂等键；服务端对管理写方法（`management.submit_op`、`members.add`、
-    /// `members.remove`）强制要求它。
+    async fn info(&self) -> Result<proto::DesktopInfo, ApiaryError>;
     async fn call(
         &self,
-        method: &str,
-        params: Value,
-        key: Option<IdempotencyKey>,
-        upstream_id: Option<&str>,
-    ) -> Result<Value, ApiaryError>;
+        request: proto::DesktopRequest,
+    ) -> Result<proto::desktop_response::Result, ApiaryError>;
 }
 
 /// 没有接入节点时的实现：任何调用都是 `MANAGEMENT_UNAVAILABLE`。
@@ -140,17 +119,14 @@ impl UnlinkedNode {
 
 #[async_trait]
 impl NodeLink for UnlinkedNode {
-    async fn info(&self) -> Result<Info, ApiaryError> {
+    async fn info(&self) -> Result<proto::DesktopInfo, ApiaryError> {
         Err(ApiaryError::management_unavailable(self.reason.clone()))
     }
 
     async fn call(
         &self,
-        _method: &str,
-        _params: Value,
-        _key: Option<IdempotencyKey>,
-        _upstream_id: Option<&str>,
-    ) -> Result<Value, ApiaryError> {
+        _request: proto::DesktopRequest,
+    ) -> Result<proto::desktop_response::Result, ApiaryError> {
         Err(ApiaryError::management_unavailable(self.reason.clone()))
     }
 }
@@ -204,7 +180,7 @@ impl AppState {
     }
 
     /// 探测本机管理面；失败时保留降级链路与原因。
-    pub async fn reconnect(&self) -> Result<Info, ApiaryError> {
+    pub async fn reconnect(&self) -> Result<proto::DesktopInfo, ApiaryError> {
         match self.direct.probe().await {
             Ok(info) => {
                 self.set_link(Arc::new(self.direct.clone()));
@@ -218,40 +194,60 @@ impl AppState {
     }
 }
 
-/// 转发一次管理 RPC。
+fn response(result: Result<proto::desktop_response::Result, ApiaryError>) -> Response {
+    let result =
+        result.unwrap_or_else(|error| proto::desktop_response::Result::Error(error.into_proto()));
+    Response::new(
+        proto::DesktopResponse {
+            result: Some(result),
+        }
+        .encode_to_vec(),
+    )
+}
+
+// 借用 IPC 请求的异步命令必须返回 Result；业务错误也走二进制响应分支。
 #[tauri::command]
 pub async fn apiary_rpc(
     state: State<'_, AppState>,
-    method: String,
-    params: Value,
-    idempotency_key: Option<String>,
-    upstream_id: Option<String>,
-) -> Result<Value, ApiaryError> {
-    // 与 bee 的 `valid_request_key` 同一规则：16–128 个可打印 ASCII 字节。本地拒绝，
-    // 不把必然失败的请求转发给桥。
-    let key = idempotency_key
-        .map(|key| {
-            IdempotencyKey::new(key)
-                .map_err(|error| ApiaryError::new(error.code(), error.message().to_owned()))
-        })
-        .transpose()?;
-    state
-        .link()
-        .call(&method, params, key, upstream_id.as_deref())
-        .await
+    request: Request<'_>,
+) -> Result<Response, tauri::ipc::InvokeError> {
+    let result = async {
+        let bytes = match request.body() {
+            InvokeBody::Raw(bytes) => bytes,
+            _ => {
+                return Err(ApiaryError::new(
+                    ErrorCode::InvalidArgument,
+                    "Expected a binary desktop request",
+                ));
+            }
+        };
+        // 外层只为网络选择和 Protobuf 标签预留空间，内层请求仍按协议上限校验。
+        if bytes.len() > bee_control_protocol::frame::MAX_REQUEST + 1024 {
+            return Err(ApiaryError::new(
+                ErrorCode::RequestTooLarge,
+                "Desktop request exceeds the limit",
+            ));
+        }
+        schema::parse_wire_message(schema::schema(), "bee.control.DesktopRequest", bytes)
+            .map_err(|error| ApiaryError::new(error.code(), error.message()))?;
+        let request = proto::DesktopRequest::decode(bytes.as_slice())
+            .map_err(|_| ApiaryError::new(ErrorCode::InvalidArgument, "Invalid desktop request"))?;
+        state.link().call(request).await
+    }
+    .await;
+    Ok(response(result))
 }
 
-/// 读取本机 Apiary 探测结果；链路不可用时先尝试重连一次。
-///
-/// 前端用这个命令做探测与手动「重新检测」：修复注册表或启动成员后不必重启应用，
-/// 下一次探测就会接上。探测失败时错误体里的 message 就是界面要展示的可读原因。
 #[tauri::command]
-pub async fn apiary_info(state: State<'_, AppState>) -> Result<Info, ApiaryError> {
-    match state.link().info().await {
+pub async fn apiary_info(state: State<'_, AppState>) -> Result<Response, tauri::ipc::InvokeError> {
+    let result = match state.link().info().await {
         Ok(info) => Ok(info),
         Err(error) if error.code == ErrorCode::ManagementUnavailable => state.reconnect().await,
         Err(error) => Err(error),
-    }
+    };
+    Ok(response(
+        result.map(proto::desktop_response::Result::Upstreams),
+    ))
 }
 
 /// 把登录用户加入 `apiary` 组的助手；由打包侧作为 root 程序安装。
@@ -280,7 +276,7 @@ pub struct JoinOutcome {
 }
 
 /// 加入组是本机的一次性动作，不是管理 RPC。这里的码只用于前端选择降级路径，
-/// 因此直接写成 `ErrorCode::Unknown` 的原文，不往 `bee-apiary-core` 的线上表里加。
+/// 因此直接写成 `ErrorCode::Unknown` 的原文，不往 `bee-control-protocol` 的线上表里加。
 fn join_group_code(wire: &str) -> ErrorCode {
     ErrorCode::from_wire(wire)
 }

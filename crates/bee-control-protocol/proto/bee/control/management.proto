@@ -1,0 +1,658 @@
+syntax = "proto3";
+package bee.control;
+
+import "bee/control/common.proto";
+import "bee/control/error.proto";
+import "bee/control/records.proto";
+
+message NodeStatusRequest {
+  // @optional
+  optional string peering_target = 1;
+}
+
+message NodeStopRequest {}
+
+message NodeDisconnectRequest {
+  // @len 32
+  optional bytes peer = 1;
+}
+
+message NodeBenchStartRequest {
+  optional string target = 1;
+  // @optional
+  optional string channel = 2;
+}
+
+message NodeBenchStatusRequest {
+  // @len 4
+  optional bytes run_id = 1;
+}
+
+message ConnectivityStatusRequest {}
+
+message ConnectivityStunRequest {
+  optional uint64 socket = 1;
+  optional string server = 2;
+}
+
+message ConnectivityDhtSecretRotateRequest {
+  // @optional
+  optional uint64 overlap_ms = 1;
+}
+
+message ConnectivityMappingSetRequest {
+  optional bool enabled = 1;
+  // @optional
+  // @json decimal
+  optional uint64 base_generation = 2;
+  // @optional
+  optional string local_addr = 3;
+  // @optional
+  optional string gateway_addr = 4;
+  // @optional
+  optional string interface = 5;
+}
+
+message ConnectivityDhtSetRequest {
+  optional DhtMode mode = 1;
+  // @json list
+  optional StringList bootstrap = 2;
+  // @optional
+  // @json decimal
+  optional uint64 base_generation = 3;
+}
+
+message ConnectivitySeedsReplaceRequest {
+  // @json list
+  optional Hex32List seeds = 1;
+  // @json decimal
+  optional uint64 base_generation = 2;
+}
+
+message ConfigGetRequest {}
+
+message ConfigValidateRequest {
+  // @json decimal
+  optional uint64 base_generation = 1;
+  optional ConfigPatch patch = 2;
+}
+
+message ConfigReloadRequest {
+  // @json decimal
+  optional uint64 base_generation = 1;
+  optional ConfigPatch patch = 2;
+  optional bool durable = 3;
+}
+
+message ConfigReloadStatusRequest {
+  optional string reload_id = 1;
+}
+
+message ManagementHeadRequest {
+  // @optional
+  // @len 32
+  optional bytes author_public = 1;
+  // @optional
+  // @len 32
+  optional bytes capability_proof = 2;
+}
+
+message ManagementSelfRequest {}
+
+message ManagementOpStatusRequest {
+  // @len 32
+  optional bytes op_id = 1;
+}
+
+message ManagementWaitCommitRequest {
+  // @len 32
+  optional bytes op_id = 1;
+  optional uint32 timeout_ms = 2;
+  // @optional
+  optional bool require_materialized = 3;
+}
+
+message ManagementSubmitOpRequest {
+  optional OpDto op = 1;
+  // @optional
+  // @json null
+  optional string prepare_token = 2;
+}
+
+message PageRequest {
+  // @optional
+  optional string cursor = 1;
+  // @optional
+  optional uint32 limit = 2;
+}
+
+message MembersGetRequest {
+  // @len 32
+  optional bytes node = 1;
+}
+
+message MembersAddRequest {
+  optional OpDto signed_op = 1;
+}
+
+message MembersRemoveRequest {
+  optional OpDto signed_op = 1;
+}
+
+message AclEvaluateRequest {
+  // @len 32
+  optional bytes subject = 1;
+  // @len 16
+  optional bytes resource = 2;
+  // @optional
+  // @len 32
+  optional bytes target_node = 3;
+}
+
+message ServicesCandidatesRequest {
+  // @len 16
+  optional bytes service = 1;
+  // @optional
+  optional string cursor = 2;
+  // @optional
+  optional uint32 limit = 3;
+}
+
+message AuditListRequest {
+  // @optional
+  optional string cursor = 1;
+  // @optional
+  optional uint32 limit = 2;
+  // @optional
+  // @json decimal
+  optional uint64 after_seq = 3;
+}
+
+// 回查只允许原始写操作；分支号与 Request.operation 一致。
+message RequestsGetRequest {
+  reserved 1, 3;
+  optional string idempotency_key = 2;
+  oneof original {
+    NodeDisconnectRequest node_disconnect = 12;
+    NodeStopRequest node_stop = 11;
+    ConnectivityStunRequest connectivity_stun = 16;
+    ConnectivityDhtSecretRotateRequest connectivity_dht_secret_rotate = 17;
+    ConnectivityMappingSetRequest connectivity_mapping_set = 18;
+    ConnectivityDhtSetRequest connectivity_dht_set = 19;
+    ConnectivitySeedsReplaceRequest connectivity_seeds_replace = 20;
+    NodeBenchStartRequest node_bench_start = 13;
+    TicketsAdmitRequest tickets_admit = 78;
+    PeeringTransitIssueRequest peering_transit_issue = 76;
+    TicketsIssueRequest tickets_issue = 79;
+    TicketsRevokeRequest tickets_revoke = 80;
+    RejoinPrepareRequest rejoin_prepare = 81;
+    RejoinImportRequest rejoin_import = 82;
+    ManagementSubmitOpRequest management_submit_op = 29;
+    MembersAddRequest members_add = 38;
+    MembersRemoveRequest members_remove = 39;
+    ConfigReloadRequest config_reload = 23;
+    ServicesDefinitionPutRequest services_definition_put = 54;
+    ServicesInstancePutRequest services_instance_put = 55;
+    ServicesPolicyPutRequest services_policy_put = 56;
+    ServiceWithdraw services_withdraw = 57;
+    GuestGrantRequest guest_grant = 63;
+    GuestRevoke guest_revoke = 64;
+    ExposureRequest exposure_start = 73;
+    ExposureRequest exposure_stop = 74;
+    ExposureLeaseRequest exposure_lease = 75;
+    ProxyStartRequest proxy_start = 70;
+    ProxyStopRequest proxy_stop = 71;
+  }
+}
+
+message ServicesDefinitionPutRequest {
+  optional ServiceDefinitionDto definition = 1;
+}
+
+message ServicesInstancePutRequest {
+  optional ServiceInstanceDto instance = 1;
+}
+
+message ServicesPolicyPutRequest {
+  // @oneof keyed
+  oneof kind {
+    ServicePolicyDto policy = 1;
+    ServicePolicyDto guest_epoch = 2;
+    ServicePolicyDto guest_local_service = 3;
+  }
+}
+
+message ExposureRequest {
+  // @len 16
+  optional bytes exposure = 1;
+}
+
+message ProxyStatusRequest {
+  // @len 16
+  optional bytes service = 1;
+}
+
+message ProxyStartRequest {
+  // @len 16
+  optional bytes service = 1;
+  optional bool ipv6 = 2;
+}
+
+message ProxyStopRequest {
+  // @len 16
+  optional bytes service = 1;
+}
+
+message GuestGrantRequest {
+  optional GuestGrantDto grant = 1;
+}
+
+message GuestResourceRequest {
+  // @len 32
+  optional bytes guest = 1;
+  // @len 16
+  optional bytes local_service = 2;
+}
+
+message GuestStatusRequest {
+  // @len 16
+  optional bytes resource = 1;
+}
+
+message GuestGrantStatusRequest {
+  // @len 16
+  optional bytes resource = 1;
+  // @optional
+  optional string cursor = 2;
+  // @optional
+  optional uint32 limit = 3;
+}
+
+message GuestBundleRequest {
+  // @len 32
+  optional bytes grant = 1;
+  optional uint32 index = 2;
+}
+
+message ExposureLeaseRequest {
+  optional ExposureLeaseDto lease = 1;
+}
+
+message PeeringTransitIssueRequest {
+  // @len 32
+  optional bytes holder = 1;
+  // @len 32
+  optional bytes audience = 2;
+  // @len 32
+  optional bytes declaration = 3;
+  optional string source = 4;
+  optional string destination = 5;
+  // @json decimal
+  optional uint64 revision = 6;
+}
+
+message TicketsInspectRequest {
+  // @json base64
+  optional bytes ticket = 1;
+}
+
+message TicketsAdmitRequest {
+  // @json base64
+  optional bytes ticket = 1;
+  // @len 64
+  optional bytes subject_proof = 2;
+}
+
+message TicketParameters {
+  // @len 6
+  optional bytes network = 1;
+  // @len 32
+  optional bytes subject = 2;
+  // @json decimal
+  optional uint64 revision = 3;
+  // @json decimal
+  optional uint64 valid_from = 4;
+  // @json decimal
+  optional uint64 expires = 5;
+  // @optional
+  optional bool relay = 6;
+  // @optional
+  optional bool data = 7;
+}
+
+message TicketsIssueRequest {
+  // @len 32
+  optional bytes authority_ref = 1;
+  optional TicketParameters claims = 2;
+}
+
+message TicketsRevokeRequest {
+  // @len 32
+  optional bytes authority_ref = 1;
+  optional TicketParameters claims = 2;
+}
+
+message RejoinPrepareRequest {
+  // @optional
+  // @len 32
+  optional bytes checkpoint_id = 1;
+}
+
+message RejoinImportRequest {
+  // @len 16
+  optional bytes rejoin_id = 1;
+  // @json base64
+  optional bytes package = 2;
+}
+
+enum SubscribeEvent {
+  SUBSCRIBE_EVENT_UNSPECIFIED = 0;
+  SUBSCRIBE_EVENT_COMMIT_PERSISTED = 1;
+}
+
+enum SubscriptionEvent {
+  SUBSCRIPTION_EVENT_UNSPECIFIED = 0;
+  SUBSCRIPTION_EVENT_SUBSCRIBED = 1;
+}
+
+message EventsSubscribeRequest {
+  optional SubscribeEvent event = 1;
+}
+
+message EventsSubscribeResult {
+  optional SubscriptionEvent event = 1;
+  // @len 6
+  optional bytes network = 2;
+  // @json decimal
+  optional uint64 epoch = 3;
+  // @json decimal
+  optional uint64 head_seq = 4;
+  // @len 32
+  optional bytes head_id = 5;
+}
+
+message DnsDomainRecord {
+  optional string name = 1;
+}
+
+message DnsNodeRecord {
+  // @len 32
+  optional bytes node = 1;
+  optional string name = 2;
+}
+
+message DnsServiceRecord {
+  // @len 16
+  optional bytes service = 1;
+  optional string name = 2;
+}
+
+message DnsAliasRecord {
+  optional string name = 1;
+  // @optional
+  // @json null
+  optional string target = 2;
+}
+
+message DnsRecord {
+  // @oneof tagged kind
+  oneof kind {
+    DnsDomainRecord domain = 1;
+    DnsNodeRecord node = 2;
+    DnsServiceRecord service = 3;
+    DnsAliasRecord alias = 4;
+  }
+}
+
+message ManagementCommitsResult {
+  repeated CommitDto items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ManagementDnsResult {
+  repeated DnsRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ManagementFirewallRulesResult {
+  repeated FirewallRuleRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ManagementCapabilitiesResult {
+  repeated CapabilityRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ManagementConnectivityPoliciesResult {
+  repeated ConnectivityPolicyRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message MembersListResult {
+  repeated MemberRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message AclRulesResult {
+  repeated AclRuleRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message IpamPoolsResult {
+  repeated PoolRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message IpamClaimsResult {
+  repeated AddressClaimRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message IpamAddressesResult {
+  repeated AddressRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ObservabilityPathsResult {
+  repeated ObservabilityPathRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ObservabilityNeighborsResult {
+  repeated ObservabilityNeighborRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ObservabilityTopologyResult {
+  repeated ObservabilityTopologyRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ObservabilityRoutingResult {
+  repeated ObservabilityRoutingRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ObservabilityNodesResult {
+  repeated ObservabilityNodeRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message NetworkExportResult {
+  repeated NetworkExportChunk items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ServicesListResult {
+  repeated ServiceDefinitionRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message ServicesCandidatesResult {
+  repeated ServiceCandidateRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message AuditListResult {
+  repeated AuditRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional AuditWindow view = 3;
+}
+
+message GuestGrantStatusResult {
+  repeated GuestGrantStatusRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message RequestSucceeded {
+  optional OperationResult result = 1;
+  // @optional
+  // @len 32
+  optional bytes op_id = 2;
+}
+
+message RequestFailed {
+  optional RpcError error = 1;
+}
+
+message RequestResult {
+  // @oneof tagged state
+  oneof state {
+    RequestSucceeded succeeded = 1;
+    RequestFailed failed = 2;
+    Empty unknown = 3;
+  }
+}
+
+message OperationResult {
+  // @oneof untagged
+  oneof kind {
+    OperationStatus status = 1;
+    ObjectCommit object_commit = 2;
+    ConfigReloadStatus config_reload = 3;
+    QueuedSubmission queued_submission = 4;
+    TicketIssuance ticket_issuance = 5;
+    RejoinPrepared rejoin_prepared = 6;
+    RejoinImported rejoin_imported = 7;
+    TransitGrantIssued transit_grant = 8;
+    NodeDisconnectResponse node_disconnect = 9;
+    NodeStopped node_stopped = 10;
+    StunStarted stun_started = 11;
+    SecretRotation secret_rotation = 12;
+    BenchStarted bench_started = 13;
+    TicketAdmission ticket_admission = 14;
+    ProxyStateChange proxy_state_change = 15;
+    ExposureStateChange exposure_state_change = 16;
+  }
+}
+
+message CommitPersistedEvent {
+  // @len 6
+  optional bytes network = 1;
+  // @json decimal
+  optional uint64 epoch = 2;
+  // @json decimal
+  optional uint64 seq = 3;
+  // @len 32
+  optional bytes commit_id = 4;
+}

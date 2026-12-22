@@ -1,12 +1,13 @@
 //! 受目录与 socket 权限约束的本地控制；协议状态由成员持有。
-use crate::{Error, Result, management_rpc};
-use bee_apiary_core::{
-    auth::{Challenge, admin_input},
-    error::ErrorCode,
-    rpc::{Id, Response},
+use crate::{Error, Result};
+use bee_control_protocol::{
+    Error as ProtocolError, ErrorCode,
+    auth::{self, Challenge},
+    codec::{self, DecodedRequest},
+    frame,
+    proto::{self, response::Outcome as Reply},
 };
 use bee_core::UncertainOperation::Control;
-use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 #[cfg(unix)]
@@ -30,7 +31,7 @@ mod framing;
 #[path = "control/windows.rs"]
 mod windows;
 
-use framing::{Stream, read_line, write_all};
+use framing::{Stream, read_frame, write_frame};
 #[cfg(unix)]
 #[path = "control/streaming.rs"]
 mod streaming;
@@ -51,76 +52,57 @@ use tokio::{
 #[cfg(windows)]
 pub use windows::Server;
 
-pub const MAX_INPUT: usize = 64 * 1024;
-const ADMIN_PREFIX: usize = 129;
+pub const MAX_INPUT: usize = frame::MAX_REQUEST;
 
-const MAX_OUTPUT: usize = 256 * 1024;
 const CONNECTIONS: usize = 8;
-const DEADLINE: Duration = Duration::from_secs(5);
-const WAIT_DEADLINE: Duration = Duration::from_secs(35);
-fn is_wait(value: &Value) -> bool {
-    value.get("v").and_then(Value::as_u64) == Some(1)
-        && value.get("method").and_then(Value::as_str) == Some("management.wait_commit")
-}
+const DEADLINE: Duration = bee_control_protocol::DEADLINE;
+const WAIT_DEADLINE: Duration = bee_control_protocol::WAIT_DEADLINE;
 
-/// 线上响应 id：合法请求回显原 id，无法确认时写 `null`。
+/// 内部响应 id：合法请求回显原 id，无法确认时省略（映射为 null）。
 #[derive(Clone, Debug, Default)]
-pub(super) struct RpcId(Option<Id>);
+pub(super) struct RpcId(Option<String>);
 
-impl From<Id> for RpcId {
-    fn from(id: Id) -> Self {
-        Self(Some(id))
+impl From<String> for RpcId {
+    fn from(id: String) -> Self {
+        Self(codec::valid_id(&id).then_some(id))
     }
 }
 
-impl From<&Id> for RpcId {
-    fn from(id: &Id) -> Self {
-        Self(Some(id.clone()))
+impl From<&String> for RpcId {
+    fn from(id: &String) -> Self {
+        Self::from(id.clone())
     }
 }
 
-impl From<Option<Id>> for RpcId {
-    fn from(id: Option<Id>) -> Self {
-        Self(id)
+impl From<&str> for RpcId {
+    fn from(id: &str) -> Self {
+        Self::from(id.to_owned())
     }
 }
 
-impl From<Value> for RpcId {
-    fn from(value: Value) -> Self {
-        Self::from(&value)
+impl From<Option<String>> for RpcId {
+    fn from(id: Option<String>) -> Self {
+        Self::from(id.unwrap_or_default())
     }
 }
 
-impl From<&Value> for RpcId {
-    fn from(value: &Value) -> Self {
-        Self(value.as_str().and_then(|id| Id::new(id).ok()))
+/// 构造内部响应信封的成功响应。
+pub(super) fn result(id: impl Into<RpcId>, result: Reply) -> proto::Response {
+    proto::Response {
+        id: id.into().0,
+        outcome: Some(result),
     }
 }
 
-fn encode_response(response: Response) -> Value {
-    serde_json::to_value(response).expect("JSON RPC response contains only JSON values")
-}
-
-/// 构造共享 RPC 信封的成功响应。
-pub(super) fn result(id: impl Into<RpcId>, result: Value) -> Value {
-    let id = id
-        .into()
-        .0
-        .expect("successful RPC response requires a valid request id");
-    encode_response(Response::result(id, result))
-}
-
-/// 构造共享 RPC 信封的错误响应。
-pub(super) fn error(id: impl Into<RpcId>, code: &'static str, message: &'static str) -> Value {
+/// 构造内部响应信封的错误响应。
+pub(super) fn error(id: impl Into<RpcId>, code: &'static str, message: &'static str) -> proto::Response {
     error_with_reason(id, code, code, message)
 }
 
 /// 停止期间拒绝已排队但未执行的请求，并回显原请求 id。
-fn stopping_response(bytes: &[u8]) -> Value {
-    let id = serde_json::from_slice::<Value>(bytes)
-        .ok()
-        .and_then(|value| value.get("id").cloned())
-        .map(RpcId::from)
+fn stopping_response(request: Option<&DecodedRequest>) -> proto::Response {
+    let id = request
+        .map(|request| RpcId::from(request.id.clone()))
         .unwrap_or_default();
     error_with_reason(
         id,
@@ -130,19 +112,15 @@ fn stopping_response(bytes: &[u8]) -> Value {
     )
 }
 
-/// 构造带具体业务 reason 的共享 RPC 错误响应。
+/// 构造带具体业务 reason 的内部错误响应。
 pub(super) fn error_with_reason(
     id: impl Into<RpcId>,
     code: &'static str,
     reason: &'static str,
     message: &str,
-) -> Value {
-    encode_response(Response::error_with_reason(
-        id.into().0,
-        ErrorCode::from_wire(code),
-        reason,
-        message,
-    ))
+) -> proto::Response {
+    let id = id.into().0;
+    codec::error_response(id.as_deref(), ErrorCode::from_wire(code), reason, message)
 }
 
 fn result_timeout(elapsed: tokio::time::error::Elapsed) -> Error {
@@ -172,8 +150,7 @@ pub(super) struct RuntimeDirectory {
 #[cfg(unix)]
 impl RuntimeDirectory {
     fn create(base: &Path, name: &str) -> Result<Self> {
-        if !bee_local_config::network_registry::valid_instance(name) || base.canonicalize()? != base
-        {
+        if !bee_local_config::network_registry::valid_instance(name) || base.canonicalize()? != base {
             return Err(invalid("UNSAFE_RUNTIME_DIRECTORY"));
         }
         let parent = OpenOptions::new()
@@ -182,10 +159,7 @@ impl RuntimeDirectory {
             .open(base)?;
         let metadata = parent.metadata()?;
         let (user, group) = (uid(), rustix::process::getegid().as_raw());
-        if !metadata.is_dir()
-            || metadata.uid() != user
-            || metadata.gid() != group
-            || metadata.mode() & 0o7777 != 0o755
+        if !metadata.is_dir() || metadata.uid() != user || metadata.gid() != group || metadata.mode() & 0o7777 != 0o755
         {
             return Err(invalid("UNSAFE_RUNTIME_DIRECTORY"));
         }
@@ -214,10 +188,7 @@ impl RuntimeDirectory {
             directory.set_permissions(std::fs::Permissions::from_mode(0o755))?;
         }
         let metadata = directory.metadata()?;
-        if !metadata.is_dir()
-            || metadata.uid() != user
-            || metadata.gid() != group
-            || metadata.mode() & 0o7777 != 0o755
+        if !metadata.is_dir() || metadata.uid() != user || metadata.gid() != group || metadata.mode() & 0o7777 != 0o755
         {
             return Err(invalid("UNSAFE_RUNTIME_DIRECTORY"));
         }
@@ -253,11 +224,7 @@ impl Drop for RuntimeDirectory {
         ) && stat.st_dev == self.device
             && stat.st_ino == self.inode
         {
-            let _ = rustix::fs::unlinkat(
-                &self.parent,
-                self.name.as_c_str(),
-                rustix::fs::AtFlags::REMOVEDIR,
-            );
+            let _ = rustix::fs::unlinkat(&self.parent, self.name.as_c_str(), rustix::fs::AtFlags::REMOVEDIR);
         }
     }
 }
@@ -268,9 +235,7 @@ pub(super) fn prepare_runtime_directory(path: &Path) -> Result<Option<RuntimeDir
     let Some(parent) = path.parent() else {
         return Ok(None);
     };
-    if path.file_name() != Some("member.sock".as_ref())
-        || parent.parent() != Some(Path::new("/run/bee"))
-    {
+    if path.file_name() != Some("member.sock".as_ref()) || parent.parent() != Some(Path::new("/run/bee")) {
         return Ok(None);
     }
     let name = parent
@@ -304,10 +269,7 @@ impl SocketPath {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(parent)?;
         let metadata = directory.metadata()?;
-        if !metadata.is_dir()
-            || (server && metadata.uid() != uid())
-            || metadata.mode() & 0o7022 != 0
-        {
+        if !metadata.is_dir() || (server && metadata.uid() != uid()) || metadata.mode() & 0o7022 != 0 {
             return Err(invalid("UNSAFE_CONTROL_DIRECTORY"));
         }
         // Compare the checked path with the pinned directory before using it. A later rename
@@ -339,11 +301,7 @@ impl SocketPath {
             .is_ok_and(|stat| stat.st_dev == device && stat.st_ino == inode)
         {
             // Same-uid replacement is outside the trusted-directory boundary.
-            let _ = rustix::fs::unlinkat(
-                &self.directory,
-                self.name.as_c_str(),
-                rustix::fs::AtFlags::empty(),
-            );
+            let _ = rustix::fs::unlinkat(&self.directory, self.name.as_c_str(), rustix::fs::AtFlags::empty());
         }
     }
 }
@@ -371,12 +329,13 @@ pub struct AdminAccess {
 }
 
 pub struct Request {
-    pub bytes: Vec<u8>,
-    pub reply: oneshot::Sender<Value>,
+    /// 已严格解码的请求；订阅内部后续拉取没有请求数据。
+    pub decoded: Option<DecodedRequest>,
+    pub reply: oneshot::Sender<proto::Response>,
     pub admin: Option<AdminAccess>,
     /// 同一 UID 或 root 的成员控制连接；与签名管理员身份分开。
     pub trusted: bool,
-    /// 本机订阅连接的内部动作：只由订阅连接构造，这个分支不从 JSON 反序列化，
+    /// 本机订阅连接的内部动作：只由订阅连接构造，这个分支不从协议请求映射，
     /// 外部请求无法选到它，也没有同名方法可以伪造。
     #[cfg(unix)]
     pub subscription: Option<Subscription>,
@@ -464,9 +423,7 @@ impl Server {
                 let limits = limits.clone();
                 let deadline = Instant::now() + DEADLINE;
                 let task = tokio::spawn(async move {
-                    let _ =
-                        serve_connection(&stream, sender, admin, slot, limits, deadline, trusted)
-                            .await;
+                    let _ = serve_connection(&stream, sender, admin, slot, limits, deadline, trusted).await;
                 });
                 let mut tasks = owned_tasks.lock().expect("control task list poisoned");
                 tasks.push(task);
@@ -483,7 +440,7 @@ impl Server {
         }
         self.receiver.close();
         while let Ok(Some(request)) = self.receiver.try_recv() {
-            let _ = request.reply.send(stopping_response(&request.bytes));
+            let _ = request.reply.send(stopping_response(request.decoded.as_ref()));
         }
     }
 
@@ -539,12 +496,7 @@ impl Drop for Server {
         for task in &self.accept {
             task.abort();
         }
-        for task in self
-            .tasks
-            .lock()
-            .expect("control task list poisoned")
-            .iter()
-        {
+        for task in self.tasks.lock().expect("control task list poisoned").iter() {
             task.abort();
         }
         // The guard removes only this invocation's socket, including failed startup.
@@ -582,92 +534,73 @@ fn trusted_peer(stream: &UnixStream) -> bool {
         .is_ok_and(|credential| credential.uid() == uid() || credential.uid() == 0)
 }
 
-struct ResponseBuffer(Vec<u8>);
-impl io::Write for ResponseBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.0.len().saturating_add(bytes.len()) >= MAX_OUTPUT {
-            return Err(io::Error::other("CONTROL_RESPONSE_TOO_LARGE"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+async fn write_protocol_frame(stream: &impl Stream, kind: u8, payload: &[u8]) -> Result<()> {
+    write_frame(stream, kind, payload).await.map_err(Error::from)
 }
 
-async fn authenticate_admin(
-    stream: &impl Stream,
-    access: AdminAccess,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
+async fn write_response_value(stream: &impl Stream, response: &proto::Response) -> Result<()> {
+    let payload = codec::encode_response_bounded(response);
+    write_protocol_frame(stream, frame::KIND_RESPONSE, &payload).await
+}
+
+async fn send_protocol_error(stream: &impl Stream, id: Option<&str>, error: &ProtocolError, deadline: Instant) {
+    let reason = error.code().as_str().to_owned();
+    let response = codec::error_response(id, error.code(), reason, error.message());
+    let payload = codec::encode_response_bounded(&response);
+    let _ = timeout_at(deadline, write_protocol_frame(stream, frame::KIND_RESPONSE, &payload)).await;
+}
+
+async fn authenticate_admin(stream: &impl Stream, access: AdminAccess, deadline: Instant) -> Result<Vec<u8>> {
     let nonce = bee_core::random::<32>()?;
     let challenge = Challenge::new(access.network, nonce);
-    let encoded = challenge
-        .encode_line()
-        .map_err(|_| invalid("CONTROL_AUTH_FAILED"))?;
-    timeout_at(deadline, write_all(stream, &encoded))
+    let payload = codec::encode_challenge(&challenge).map_err(|_| invalid("CONTROL_AUTH_FAILED"))?;
+    timeout_at(deadline, write_protocol_frame(stream, frame::KIND_CHALLENGE, &payload))
         .await
         .map_err(|_| invalid("CONTROL_AUTH_FAILED"))??;
 
-    let line = timeout_at(deadline, read_line(stream, MAX_INPUT + ADMIN_PREFIX)).await;
-    let oversized = matches!(&line, Ok(Err(err)) if err.kind() == io::ErrorKind::FileTooLarge);
-    let verified = (|| {
-        let bytes = line.ok()?.ok()?;
-        if bytes.len() <= ADMIN_PREFIX + 1
-            || bytes[128] != b' '
-            || bytes[ADMIN_PREFIX..].contains(&b'\r')
-        {
-            return None;
-        }
-        let signature = std::str::from_utf8(&bytes[..128])
-            .ok()
-            .and_then(|text| management_rpc::decode::<64>(text).ok())?;
-        let request = &bytes[ADMIN_PREFIX..bytes.len() - 1];
-        let input = admin_input(&access.network, &nonce, request);
-        bee_core::identity::verify_signature(&access.public, &input, &signature).ok()?;
-        Some(bytes[ADMIN_PREFIX..].to_vec())
-    })();
-    match verified {
-        Some(bytes) => Ok(bytes),
-        None => {
-            let _ = timeout_at(
-                deadline,
-                write_response(
-                    stream,
-                    error(
-                        Value::Null,
-                        if oversized {
-                            "REQUEST_TOO_LARGE"
-                        } else {
-                            "UNAUTHENTICATED"
-                        },
-                        if oversized {
-                            "The request exceeds the admin frame limit"
-                        } else {
-                            "Admin authentication failed"
-                        },
-                    ),
-                ),
-            )
-            .await;
-            Err(invalid("CONTROL_AUTH_FAILED"))
-        }
+    let frame = timeout_at(deadline, read_frame(stream, deadline))
+        .await
+        .map_err(|_| invalid("CONTROL_AUTH_FAILED"))?
+        .map_err(|_| invalid("CONTROL_AUTH_FAILED"))?;
+    if frame.kind != frame::KIND_SIGNED_REQUEST {
+        return Err(invalid("CONTROL_AUTH_FAILED"));
     }
+    let (signature, request) =
+        auth::parse_signed_payload(&frame.payload).map_err(|_| invalid("CONTROL_AUTH_FAILED"))?;
+    if auth::verify_request(&access.public, &challenge, request, signature).is_err() {
+        let error = ProtocolError::rejected(ErrorCode::Unauthenticated, "Admin authentication failed");
+        send_protocol_error(stream, None, &error, deadline).await;
+        return Err(invalid("CONTROL_AUTH_FAILED"));
+    }
+    Ok(request.to_vec())
 }
 
-async fn read_request(
-    stream: &impl Stream,
-    admin: Option<AdminAccess>,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    if let Some(access) = admin {
-        authenticate_admin(stream, access, deadline).await
+async fn read_request(stream: &impl Stream, admin: Option<AdminAccess>, deadline: Instant) -> Result<DecodedRequest> {
+    let raw = if let Some(access) = admin {
+        authenticate_admin(stream, access, deadline).await?
     } else {
-        timeout_at(deadline, read_line(stream, MAX_INPUT))
+        let frame = timeout_at(deadline, read_frame(stream, deadline))
             .await
             .map_err(|_| invalid("CONTROL_READ_TIMEOUT"))?
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        if frame.kind != frame::KIND_REQUEST {
+            return Err(invalid("CONTROL_BAD_FRAME"));
+        }
+        frame.payload
+    };
+    match codec::decode_request(&raw) {
+        Ok(decoded) => Ok(decoded),
+        Err(rejected) => {
+            let error = rejected.error();
+            let code = error.code();
+            if let Some(id) = rejected.reply_id() {
+                let reason = code.as_str().to_owned();
+                let response = codec::error_response(Some(id), code.clone(), reason, error.message());
+                let payload = codec::encode_response_bounded(&response);
+                let _ = timeout_at(deadline, write_protocol_frame(stream, frame::KIND_RESPONSE, &payload)).await;
+            }
+            Err(invalid("CONTROL_BAD_REQUEST"))
+        }
     }
 }
 
@@ -675,7 +608,7 @@ async fn submit(
     stream: &impl Stream,
     sender: mpsc::Sender<Option<Request>>,
     admin: Option<AdminAccess>,
-    bytes: Vec<u8>,
+    decoded: DecodedRequest,
     deadline: Instant,
     trusted: bool,
 ) -> Result<()> {
@@ -684,7 +617,7 @@ async fn submit(
         // 连接取消时终止排队，避免在失去回复通道后继续提交。
         sender
             .send(Some(Request {
-                bytes,
+                decoded: Some(decoded),
                 reply,
                 admin,
                 trusted,
@@ -694,25 +627,48 @@ async fn submit(
             .await
             .map_err(|_| invalid("CONTROL_STOPPING"))?;
         let value = response.await.map_err(|error| Control.caused_by(error))?;
-        write_response(stream, value).await
+        write_response_value(stream, &value).await
     })
     .await
     .map_err(result_timeout)?
 }
 
-async fn write_response(stream: &impl Stream, value: Value) -> Result<()> {
-    let mut bytes = ResponseBuffer(Vec::new());
-    serde_json::to_writer(&mut bytes, &value).map_err(|error| Control.caused_by(error))?;
-    bytes.0.push(b'\n');
-    write_all(stream, &bytes.0).await?;
-    Ok(())
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use bee_apiary_client::client;
+    use crate::local_control::fixture::client;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn command(id: &str, method: &str) -> String {
+        json!({"v": 1, "id": id, "method": method, "params": {}}).to_string()
+    }
+
+    fn ok_reply(id: &str) -> proto::Response {
+        result(id, Reply::LocalStop(proto::Empty {}))
+    }
+
+    struct RawFrame {
+        kind: u8,
+        payload: Vec<u8>,
+    }
+
+    async fn read_raw_frame(stream: &mut UnixStream) -> io::Result<RawFrame> {
+        let mut header = [0u8; 6];
+        stream.read_exact(&mut header).await?;
+        let length = u32::from_be_bytes(header[..4].try_into().expect("four bytes"));
+        if !frame::valid_length_field(length) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad test frame"));
+        }
+        let payload_len = frame::validate_header(length, header[4], header[5])
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.message().to_owned()))?;
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await?;
+        Ok(RawFrame {
+            kind: header[5],
+            payload,
+        })
+    }
 
     struct Directory(PathBuf);
     impl Directory {
@@ -758,21 +714,14 @@ mod tests {
                 .mode(0o755)
                 .create(path.parent().unwrap())
                 .unwrap();
-            std::fs::set_permissions(
-                path.parent().unwrap(),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
+            std::fs::set_permissions(path.parent().unwrap(), std::fs::Permissions::from_mode(0o755)).unwrap();
             let mut existing = RuntimeDirectory::create(&root.0, "home").unwrap();
             let mut server = Server::bind(&path).unwrap();
             existing.mark_bound();
             server.close().await.unwrap();
             drop(server);
             drop(existing);
-            assert!(
-                path.parent().unwrap().is_dir(),
-                "preexisting directory must survive"
-            );
+            assert!(path.parent().unwrap().is_dir(), "preexisting directory must survive");
             std::fs::remove_dir(path.parent().unwrap()).unwrap();
 
             let guard = RuntimeDirectory::create(&root.0, "home").unwrap();
@@ -782,10 +731,7 @@ mod tests {
                 Err(Error::Invalid("CONTROL_SOCKET_EXISTS"))
             ));
             drop(guard);
-            assert!(
-                path.exists(),
-                "a failed bind must not remove an existing socket"
-            );
+            assert!(path.exists(), "a failed bind must not remove an existing socket");
             drop(listener);
             std::fs::remove_file(&path).unwrap();
             std::fs::remove_dir(path.parent().unwrap()).unwrap();
@@ -816,28 +762,39 @@ mod tests {
                 local_operator: true,
             };
             let mut server = Server::bind_pair(&member, Some((&admin, access))).unwrap();
-            assert_eq!(
-                std::fs::symlink_metadata(&member).unwrap().mode() & 0o7777,
-                0o666
-            );
-            assert_eq!(
-                std::fs::symlink_metadata(&admin).unwrap().mode() & 0o7777,
-                0o666
-            );
+            assert_eq!(std::fs::symlink_metadata(&member).unwrap().mode() & 0o7777, 0o666);
+            assert_eq!(std::fs::symlink_metadata(&admin).unwrap().mode() & 0o7777, 0o666);
             let client_path = member.clone();
-            let waiting =
-                tokio::spawn(async move { client(&client_path, r#"{"op":"status"}"#).await });
+            let waiting = tokio::spawn(async move { client(&client_path, &command("status", "local.stop")).await });
             let request = server.receiver.recv().await.unwrap().unwrap();
-            request.reply.send(json!({"ok":true})).unwrap();
-            assert_eq!(waiting.await.unwrap().unwrap(), json!({"ok":true}));
+            assert_eq!(request.decoded.as_ref().unwrap().method.name, "local.stop");
+            request.reply.send(ok_reply("status")).unwrap();
+            let response = waiting.await.unwrap().unwrap();
+            assert_eq!(response["v"], 1);
+            assert_eq!(response["id"], "status");
+            assert_eq!(response["result"], json!({}));
             // 旧版私有 member socket 仍可由同 UID 客户端使用。
             std::fs::set_permissions(&member, std::fs::Permissions::from_mode(0o600)).unwrap();
             let client_path = member.clone();
-            let waiting =
-                tokio::spawn(async move { client(&client_path, r#"{"op":"status"}"#).await });
+            let waiting = tokio::spawn(async move { client(&client_path, &command("private", "local.stop")).await });
             let request = server.receiver.recv().await.unwrap().unwrap();
-            request.reply.send(json!({"ok":true})).unwrap();
-            assert_eq!(waiting.await.unwrap().unwrap(), json!({"ok":true}));
+            request.reply.send(ok_reply("private")).unwrap();
+            assert_eq!(waiting.await.unwrap().unwrap()["id"], "private");
+            // admin socket 使用挑战认证；客户端携带同一身份。
+            let admin_path = admin.clone();
+            let admin_identity = identity;
+            let waiting = tokio::spawn(async move {
+                crate::local_control::fixture::admin_client(
+                    &admin_path,
+                    &command("admin-stop", "local.stop"),
+                    &admin_identity,
+                )
+                .await
+            });
+            let request = server.receiver.recv().await.unwrap().unwrap();
+            assert!(request.admin.is_some());
+            request.reply.send(ok_reply("admin-stop")).unwrap();
+            assert_eq!(waiting.await.unwrap().unwrap()["id"], "admin-stop");
             server.close().await.unwrap();
         });
     }
@@ -855,9 +812,9 @@ mod tests {
                     let accept = server.accept.pop().unwrap();
                     accept.abort();
                     let _ = accept.await;
-                    server.accept.push(tokio::spawn(async {
-                        Err(Error::Invalid("TEST_LISTENER_FAILURE"))
-                    }));
+                    server
+                        .accept
+                        .push(tokio::spawn(async { Err(Error::Invalid("TEST_LISTENER_FAILURE")) }));
                     while !server.accept[0].is_finished() {
                         tokio::task::yield_now().await;
                     }
@@ -879,18 +836,17 @@ mod tests {
             let path = directory.0.join("control.sock");
             let mut server = Server::bind(&path).unwrap();
             let first_path = path.clone();
-            let first = tokio::spawn(async move { client(&first_path, r#"{"op":"first"}"#).await });
+            let first = tokio::spawn(async move { client(&first_path, &command("first", "local.stop")).await });
             let second_path = path.clone();
-            let second =
-                tokio::spawn(async move { client(&second_path, r#"{"op":"second"}"#).await });
+            let second = tokio::spawn(async move { client(&second_path, &command("second", "local.stop")).await });
             let a = server.receiver.recv().await.unwrap().unwrap();
             let b = server.receiver.recv().await.unwrap().unwrap();
-            let va: Value = serde_json::from_slice(&a.bytes).unwrap();
-            let vb: Value = serde_json::from_slice(&b.bytes).unwrap();
-            b.reply.send(vb).unwrap();
-            a.reply.send(va).unwrap();
-            assert_eq!(first.await.unwrap().unwrap(), json!({"op":"first"}));
-            assert_eq!(second.await.unwrap().unwrap(), json!({"op":"second"}));
+            assert_eq!(a.decoded.as_ref().unwrap().id, "first");
+            assert_eq!(b.decoded.as_ref().unwrap().id, "second");
+            b.reply.send(ok_reply("second")).unwrap();
+            a.reply.send(ok_reply("first")).unwrap();
+            assert_eq!(first.await.unwrap().unwrap()["id"], "first");
+            assert_eq!(second.await.unwrap().unwrap()["id"], "second");
             server.close().await.unwrap();
             assert!(!path.exists());
         });
@@ -919,12 +875,7 @@ mod tests {
                 Server::bind(&path),
                 Err(Error::Invalid("CONTROL_SOCKET_EXISTS"))
             ));
-            assert!(
-                std::fs::symlink_metadata(&path)
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
+            assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
         });
     }
 
@@ -935,16 +886,12 @@ mod tests {
             let path = directory.0.join("control.sock");
             let mut server = Server::bind(&path).unwrap();
             let client_path = path.clone();
-            let waiting =
-                tokio::spawn(async move { client(&client_path, r#"{"op":"mutation"}"#).await });
+            let waiting = tokio::spawn(async move { client(&client_path, &command("mutation", "local.stop")).await });
             let request = server.receiver.recv().await.unwrap().unwrap();
             drop(request.reply);
             assert!(matches!(
                 waiting.await.unwrap(),
-                Err(Error::OutcomeUnknown {
-                    operation: Control,
-                    ..
-                })
+                Err(Error::OutcomeUnknown { operation: Control, .. })
             ));
             std::fs::remove_file(&path).unwrap();
             std::fs::write(&path, b"replacement").unwrap();
@@ -960,38 +907,58 @@ mod tests {
             let path = directory.0.join("control.sock");
             let mut server = Server::bind(&path).unwrap();
             let client_path = path.clone();
-            let waiting =
-                tokio::spawn(async move { client(&client_path, r#"{"op":"stop"}"#).await });
+            let waiting = tokio::spawn(async move { client(&client_path, &command("stop", "local.stop")).await });
             let request = server.receiver.recv().await.unwrap().unwrap();
             server.stop_accepting();
-            request.reply.send(json!({"event":"stopped"})).unwrap();
+            request.reply.send(ok_reply("stop")).unwrap();
             server.close().await.unwrap();
-            assert_eq!(waiting.await.unwrap().unwrap(), json!({"event":"stopped"}));
+            let response = waiting.await.unwrap().unwrap();
+            assert_eq!(response["id"], "stop");
+            assert_eq!(response["result"], json!({}));
             assert!(!path.exists());
         });
     }
 
     #[test]
-    fn an_oversized_committed_response_is_unknown_and_never_truncated() {
+    fn an_oversized_result_is_replaced_by_a_structured_error() {
         run(async {
             let directory = Directory::new();
             let path = directory.0.join("control.sock");
             let mut server = Server::bind(&path).unwrap();
             let client_path = path.clone();
-            let waiting =
-                tokio::spawn(async move { client(&client_path, r#"{"op":"mutation"}"#).await });
+            let waiting = tokio::spawn(async move {
+                client(
+                    &client_path,
+                    &json!({
+                        "v": 1,
+                        "id": "candidates",
+                        "method": "local.candidates",
+                        "params": {"service": bee_core::encoding::hex(&[1; 16])},
+                    })
+                    .to_string(),
+                )
+                .await
+            });
             let request = server.receiver.recv().await.unwrap().unwrap();
+            let item = proto::LocalCandidate {
+                node: Some(vec![2; 32]),
+                port: Some(8080),
+                definition: Some(vec![3; 32]),
+                instance: Some(vec![4; 32]),
+            };
+            let items: Vec<_> = std::iter::repeat_n(item, 3000).collect();
             request
                 .reply
-                .send(json!({"committed":true,"body":"x".repeat(MAX_OUTPUT)}))
+                .send(result(
+                    "candidates",
+                    Reply::LocalCandidates(proto::LocalCandidates { items }),
+                ))
                 .unwrap();
-            assert!(matches!(
-                waiting.await.unwrap(),
-                Err(Error::OutcomeUnknown {
-                    operation: Control,
-                    ..
-                })
-            ));
+            let response = waiting.await.unwrap().unwrap();
+            assert_eq!(response["id"], "candidates");
+            assert_eq!(response["error"]["code"], "RESOURCE_EXHAUSTED");
+            assert_eq!(response["error"]["retryable"], true);
+            assert!(response.get("result").is_none());
             server.close().await.unwrap();
         });
     }
@@ -1014,27 +981,17 @@ mod tests {
                     }
                     tokio::task::yield_now().await;
                 }
-                let refused = UnixStream::connect(&path).await.unwrap();
-                assert_eq!(
-                    read_line(&refused, MAX_OUTPUT).await.unwrap_err().kind(),
-                    io::ErrorKind::UnexpectedEof
-                );
+                let mut refused = UnixStream::connect(&path).await.unwrap();
+                let mut byte = [0u8; 1];
+                assert_eq!(refused.read(&mut byte).await.unwrap(), 0);
                 assert!(server.receiver.try_recv().is_err());
                 // No request bytes are sent: the actual five-second admission deadline must
                 // release these peers. A test-only deadline would miss the resource contract.
-                for stream in slow {
-                    assert_eq!(
-                        read_line(&stream, MAX_OUTPUT).await.unwrap_err().kind(),
-                        io::ErrorKind::UnexpectedEof
-                    );
+                for mut stream in slow {
+                    assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
                 }
                 loop {
-                    let finished = server
-                        .tasks
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .all(JoinHandle::is_finished);
+                    let finished = server.tasks.lock().unwrap().iter().all(JoinHandle::is_finished);
                     if finished {
                         break;
                     }
@@ -1043,10 +1000,10 @@ mod tests {
                 assert!(server.receiver.try_recv().is_err());
                 let client_path = path.clone();
                 let healthy =
-                    tokio::spawn(async move { client(&client_path, r#"{"op":"status"}"#).await });
+                    tokio::spawn(async move { client(&client_path, &command("healthy", "local.stop")).await });
                 let request = server.receiver.recv().await.unwrap().unwrap();
-                request.reply.send(json!({"event":"status"})).unwrap();
-                assert_eq!(healthy.await.unwrap().unwrap(), json!({"event":"status"}));
+                request.reply.send(ok_reply("healthy")).unwrap();
+                assert_eq!(healthy.await.unwrap().unwrap()["id"], "healthy");
                 server.close().await.unwrap();
             })
             .await
@@ -1061,16 +1018,14 @@ mod tests {
                 let directory = Directory::new();
                 let path = directory.0.join("control.sock");
                 let mut server = Server::bind(&path).unwrap();
-                let stream = UnixStream::connect(&path).await.unwrap();
-                let mut bytes = vec![b' '; MAX_INPUT + 1];
-                *bytes.last_mut().unwrap() = b'\n';
-                // A peer can be closed during the final write when the size limit is reached.
-                let _ = write_all(&stream, &bytes).await;
-                let rejected = read_line(&stream, MAX_OUTPUT).await.unwrap_err().kind();
-                assert!(matches!(
-                    rejected,
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-                ));
+                let mut stream = UnixStream::connect(&path).await.unwrap();
+                let mut header = [0u8; 6];
+                header[..4].copy_from_slice(&((MAX_INPUT + 1) as u32).to_be_bytes());
+                header[4] = frame::VERSION;
+                header[5] = frame::KIND_REQUEST;
+                stream.write_all(&header).await.unwrap();
+                let mut byte = [0u8; 1];
+                assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
                 assert!(server.receiver.try_recv().is_err());
                 server.close().await.unwrap();
             })
@@ -1092,16 +1047,17 @@ mod tests {
                 local_operator: true,
             };
             let mut server = Server::bind_pair(&member, Some((&path, access))).unwrap();
-            let stream = UnixStream::connect(&path).await.unwrap();
-            let _: Challenge =
-                serde_json::from_slice(&read_line(&stream, 512).await.unwrap()).unwrap();
-            let mut bytes = vec![b' '; MAX_INPUT + ADMIN_PREFIX + 1];
-            *bytes.last_mut().unwrap() = b'\n';
-            write_all(&stream, &bytes).await.unwrap();
-            let response: Value =
-                serde_json::from_slice(&read_line(&stream, MAX_OUTPUT).await.unwrap()).unwrap();
-            assert_eq!(response["error"]["code"], "REQUEST_TOO_LARGE");
-            assert_eq!(response["id"], Value::Null);
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            let challenge = read_raw_frame(&mut stream).await.unwrap();
+            assert_eq!(challenge.kind, frame::KIND_CHALLENGE);
+            let _: Challenge = codec::decode_challenge(&challenge.payload).unwrap();
+            let mut header = [0u8; 6];
+            header[..4].copy_from_slice(&((frame::MAX_SIGNED_PAYLOAD + 1) as u32).to_be_bytes());
+            header[4] = frame::VERSION;
+            header[5] = frame::KIND_SIGNED_REQUEST;
+            stream.write_all(&header).await.unwrap();
+            let mut byte = [0u8; 1];
+            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
             assert!(server.receiver.try_recv().is_err());
             server.close().await.unwrap();
         });
@@ -1114,26 +1070,25 @@ mod tests {
                 let directory = Directory::new();
                 let path = directory.0.join("control.sock");
                 let mut server = Server::bind(&path).unwrap();
-                let stream = UnixStream::connect(&path).await.unwrap();
-                write_all(&stream, b"{\"op\":\"mutation\"}\n")
-                    .await
-                    .unwrap();
+                let mut stream = UnixStream::connect(&path).await.unwrap();
+                let payload = codec::encode_request(
+                    &bee_control_json::request_from_json("mutation", "local.stop", &json!({}), None).unwrap(),
+                )
+                .unwrap();
+                let encoded = frame::encode(frame::KIND_REQUEST, &payload).unwrap();
+                stream.write_all(&encoded).await.unwrap();
                 let mut request = server.receiver.recv().await.unwrap().unwrap();
                 drop(stream);
                 // Expiring the response waiter must not remove the request already handed
                 // to the member owner. It can finish independently and fail only delivery.
                 request.reply.closed().await;
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&request.bytes).unwrap(),
-                    json!({"op":"mutation"})
-                );
-                assert!(request.reply.send(json!({"event":"committed"})).is_err());
+                assert_eq!(request.decoded.as_ref().expect("decoded request").id, "mutation");
+                assert!(request.reply.send(ok_reply("mutation")).is_err());
                 let client_path = path.clone();
-                let healthy =
-                    tokio::spawn(async move { client(&client_path, r#"{"op":"status"}"#).await });
+                let healthy = tokio::spawn(async move { client(&client_path, &command("next", "local.stop")).await });
                 let next = server.receiver.recv().await.unwrap().unwrap();
-                next.reply.send(json!({"event":"status"})).unwrap();
-                assert_eq!(healthy.await.unwrap().unwrap(), json!({"event":"status"}));
+                next.reply.send(ok_reply("next")).unwrap();
+                assert_eq!(healthy.await.unwrap().unwrap()["id"], "next");
                 server.close().await.unwrap();
             })
             .await
@@ -1149,13 +1104,8 @@ mod tests {
                 let path = directory.0.join("control.sock");
                 let mut server = Server::bind(&path).unwrap();
                 let client_path = path.clone();
-                let waiting = tokio::spawn(async move {
-                    client(
-                        &client_path,
-                        r#"{"v":1,"id":"stop-test","method":"local.definition","params":{}}"#,
-                    )
-                    .await
-                });
+                let waiting =
+                    tokio::spawn(async move { client(&client_path, &command("stop-test", "local.stop")).await });
                 while server.receiver.is_empty() {
                     tokio::task::yield_now().await;
                 }
@@ -1181,18 +1131,38 @@ mod tests {
             let mut server = Server::bind(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
             let client_path = path.clone();
-            let waiting =
-                tokio::spawn(async move { client(&client_path, r#"{"op":"status"}"#).await });
+            let waiting = tokio::spawn(async move { client(&client_path, &command("shared", "local.stop")).await });
             let request = server.receiver.recv().await.unwrap().unwrap();
-            request.reply.send(json!({"event":"status"})).unwrap();
-            assert_eq!(waiting.await.unwrap().unwrap(), json!({"event":"status"}));
+            request.reply.send(ok_reply("shared")).unwrap();
+            assert_eq!(waiting.await.unwrap().unwrap()["id"], "shared");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(matches!(
-                client(&path, r#"{"op":"status"}"#).await,
+                client(&path, &command("denied", "local.stop")).await,
                 Err(Error::Invalid("UNSAFE_CONTROL_SOCKET"))
             ));
             assert!(server.receiver.try_recv().is_err());
             server.close().await.unwrap();
         });
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixture {
+    use bee_core::{Error, Result, identity::Identity};
+    use serde_json::Value;
+    use std::path::Path;
+
+    pub async fn client(path: &Path, command: &str) -> Result<Value> {
+        exchange(path, command, None).await
+    }
+    pub async fn admin_client(path: &Path, command: &str, identity: &Identity) -> Result<Value> {
+        exchange(path, command, Some(identity)).await
+    }
+    async fn exchange(path: &Path, command: &str, identity: Option<&Identity>) -> Result<Value> {
+        let invalid = Error::Invalid("BAD_CONTROL_COMMAND");
+        let envelope = serde_json::from_str(command).map_err(|_| Error::Invalid("BAD_CONTROL_COMMAND"))?;
+        let request = bee_control_json::request_from_envelope_json(&envelope).map_err(|_| invalid)?;
+        let response = bee_control_client::exchange(path, &request, identity, None).await?;
+        Ok(bee_control_json::decoded_response_to_value(&response))
     }
 }

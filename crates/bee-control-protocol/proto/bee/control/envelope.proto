@@ -1,0 +1,441 @@
+syntax = "proto3";
+package bee.control;
+
+import "bee/control/common.proto";
+import "bee/control/error.proto";
+import "bee/control/local.proto";
+import "bee/control/management.proto";
+import "bee/control/records.proto";
+import "bee/control/status.proto";
+
+message Request {
+  string id = 1;
+  // @optional
+  optional string idempotency_key = 2;
+  oneof operation {
+    // @method node.status
+    NodeStatusRequest node_status = 10;
+    // @method node.stop
+    NodeStopRequest node_stop = 11;
+    // @method node.disconnect
+    NodeDisconnectRequest node_disconnect = 12;
+    // @method node.bench_start
+    NodeBenchStartRequest node_bench_start = 13;
+    // @method node.bench_status
+    NodeBenchStatusRequest node_bench_status = 14;
+    // @method connectivity.status
+    ConnectivityStatusRequest connectivity_status = 15;
+    // @method connectivity.stun
+    ConnectivityStunRequest connectivity_stun = 16;
+    // @method connectivity.dht_secret_rotate
+    ConnectivityDhtSecretRotateRequest connectivity_dht_secret_rotate = 17;
+    // @method connectivity.mapping_set
+    ConnectivityMappingSetRequest connectivity_mapping_set = 18;
+    // @method connectivity.dht_set
+    ConnectivityDhtSetRequest connectivity_dht_set = 19;
+    // @method connectivity.seeds_replace
+    ConnectivitySeedsReplaceRequest connectivity_seeds_replace = 20;
+    // @method config.get
+    ConfigGetRequest config_get = 21;
+    // @method config.validate
+    ConfigValidateRequest config_validate = 22;
+    // @method config.reload
+    ConfigReloadRequest config_reload = 23;
+    // @method config.reload_status
+    ConfigReloadStatusRequest config_reload_status = 24;
+    // @method management.head
+    ManagementHeadRequest management_head = 25;
+    // @method management.self
+    ManagementSelfRequest management_self = 26;
+    // @method management.op_status
+    ManagementOpStatusRequest management_op_status = 27;
+    // @method management.prepare_op
+    PrepareOp management_prepare_op = 28;
+    // @method management.submit_op
+    ManagementSubmitOpRequest management_submit_op = 29;
+    // @method management.wait_commit
+    ManagementWaitCommitRequest management_wait_commit = 30;
+    // @method management.commits
+    PageRequest management_commits = 31;
+    // @method management.firewall_rules
+    PageRequest management_firewall_rules = 32;
+    // @method management.capabilities
+    PageRequest management_capabilities = 33;
+    // @method management.connectivity_policies
+    PageRequest management_connectivity_policies = 34;
+    // @method management.dns
+    PageRequest management_dns = 35;
+    // @method members.get
+    MembersGetRequest members_get = 36;
+    // @method members.list
+    PageRequest members_list = 37;
+    // @method members.add
+    MembersAddRequest members_add = 38;
+    // @method members.remove
+    MembersRemoveRequest members_remove = 39;
+    // @method acl.evaluate
+    AclEvaluateRequest acl_evaluate = 40;
+    // @method acl.rules
+    PageRequest acl_rules = 41;
+    // @method ipam.pools
+    PageRequest ipam_pools = 42;
+    // @method ipam.claims
+    PageRequest ipam_claims = 43;
+    // @method ipam.addresses
+    PageRequest ipam_addresses = 44;
+    // @method observability.paths
+    PageRequest observability_paths = 45;
+    // @method observability.neighbors
+    PageRequest observability_neighbors = 46;
+    // @method observability.topology
+    PageRequest observability_topology = 47;
+    // @method observability.routing
+    PageRequest observability_routing = 48;
+    // @method observability.statistics
+    Empty observability_statistics = 49;
+    // @method observability.nodes
+    PageRequest observability_nodes = 50;
+    // @method requests.get
+    RequestsGetRequest requests_get = 51;
+    // @method network.export
+    PageRequest network_export = 52;
+    // @method services.definition_template
+    Empty services_definition_template = 53;
+    // @method services.definition_put
+    ServicesDefinitionPutRequest services_definition_put = 54;
+    // @method services.instance_put
+    ServicesInstancePutRequest services_instance_put = 55;
+    // @method services.policy_put
+    ServicesPolicyPutRequest services_policy_put = 56;
+    // @method services.withdraw
+    ServiceWithdraw services_withdraw = 57;
+    // @method services.list
+    PageRequest services_list = 58;
+    // @method services.candidates
+    ServicesCandidatesRequest services_candidates = 59;
+    // @method audit.list
+    AuditListRequest audit_list = 60;
+    // @method events.subscribe
+    EventsSubscribeRequest events_subscribe = 61;
+    // @method guest.grant_status
+    GuestGrantStatusRequest guest_grant_status = 62;
+    // @method guest.grant
+    GuestGrantRequest guest_grant = 63;
+    // @method guest.revoke
+    GuestRevoke guest_revoke = 64;
+    // @method guest.status
+    GuestStatusRequest guest_status = 65;
+    // @method guest.resource
+    GuestResourceRequest guest_resource = 66;
+    // @method guest.bundle
+    GuestBundleRequest guest_bundle = 67;
+    // @method guest.prepare_addresses
+    GuestBundleRequest guest_prepare_addresses = 68;
+    // @method proxy.status
+    ProxyStatusRequest proxy_status = 69;
+    // @method proxy.start
+    ProxyStartRequest proxy_start = 70;
+    // @method proxy.stop
+    ProxyStopRequest proxy_stop = 71;
+    // @method exposure.status
+    ExposureRequest exposure_status = 72;
+    // @method exposure.start
+    ExposureRequest exposure_start = 73;
+    // @method exposure.stop
+    ExposureRequest exposure_stop = 74;
+    // @method exposure.lease
+    ExposureLeaseRequest exposure_lease = 75;
+    // @method peering.transit_issue
+    PeeringTransitIssueRequest peering_transit_issue = 76;
+    // @method tickets.inspect
+    TicketsInspectRequest tickets_inspect = 77;
+    // @method tickets.admit
+    TicketsAdmitRequest tickets_admit = 78;
+    // @method tickets.issue
+    TicketsIssueRequest tickets_issue = 79;
+    // @method tickets.revoke
+    TicketsRevokeRequest tickets_revoke = 80;
+    // @method rejoin.prepare
+    RejoinPrepareRequest rejoin_prepare = 81;
+    // @method rejoin.import
+    RejoinImportRequest rejoin_import = 82;
+    // @method local.status
+    LocalStatusRequest local_status = 100;
+    // @method local.statistics
+    LocalStatisticsRequest local_statistics = 101;
+    // @method local.stop
+    LocalStopRequest local_stop = 102;
+    // @method local.bench_start
+    LocalBenchStartRequest local_bench_start = 103;
+    // @method local.bench_status
+    LocalBenchStatusRequest local_bench_status = 104;
+    // @method local.config_submit
+    LocalConfigSubmitRequest local_config_submit = 105;
+    // @method local.config_status
+    LocalConfigStatusRequest local_config_status = 106;
+    // @method local.stun
+    LocalStunRequest local_stun = 107;
+    // @method local.stun_status
+    LocalStunStatusRequest local_stun_status = 108;
+    // @method local.dht_seeds_refresh
+    LocalDhtSeedsRefreshRequest local_dht_seeds_refresh = 109;
+    // @method local.dht_secret_rotate
+    LocalDhtSecretRotateRequest local_dht_secret_rotate = 110;
+    // @method local.disconnect
+    LocalDisconnectRequest local_disconnect = 111;
+    // @method local.definition
+    LocalDefinitionRequest local_definition = 112;
+    // @method local.instance
+    LocalInstanceRequest local_instance = 113;
+    // @method local.policy
+    LocalPolicyRequest local_policy = 114;
+    // @method local.candidates
+    LocalCandidatesRequest local_candidates = 115;
+    // @method local.proxy
+    LocalProxyRequest local_proxy = 116;
+    // @method local.stop_proxy
+    LocalServiceRequest local_stop_proxy = 117;
+    // @method local.proxy_status
+    LocalServiceRequest local_proxy_status = 118;
+    // @method local.guest_resource
+    LocalGuestResourceRequest local_guest_resource = 119;
+    // @method local.guest_grant
+    LocalGuestGrantRequest local_guest_grant = 120;
+    // @method local.guest_bundle
+    LocalGuestBundleRequest local_guest_bundle = 121;
+    // @method local.guest_status
+    LocalGuestStatusRequest local_guest_status = 122;
+    // @method local.exposure_lease
+    LocalExposureLeaseRequest local_exposure_lease = 123;
+    // @method local.expose
+    LocalExposureRequest local_expose = 124;
+    // @method local.stop_exposure
+    LocalExposureRequest local_stop_exposure = 125;
+    // @method local.exposure_status
+    LocalExposureStatusRequest local_exposure_status = 126;
+    // @method local.withdraw
+    LocalWithdrawRequest local_withdraw = 127;
+    // @method local.revoke
+    LocalRevokeRequest local_revoke = 128;
+  }
+}
+
+message Response {
+  // @optional
+  optional string id = 1;
+  oneof outcome {
+    RpcError error = 2;
+    // @method node.status
+    NodeStatusResult node_status = 10;
+    // @method node.stop
+    NodeStopped node_stop = 11;
+    // @method node.disconnect
+    NodeDisconnectResponse node_disconnect = 12;
+    // @method node.bench_start
+    BenchStarted node_bench_start = 13;
+    // @method node.bench_status
+    BenchStatus node_bench_status = 14;
+    // @method connectivity.status
+    ConnectivitySummary connectivity_status = 15;
+    // @method connectivity.stun
+    StunStarted connectivity_stun = 16;
+    // @method connectivity.dht_secret_rotate
+    SecretRotation connectivity_dht_secret_rotate = 17;
+    // @method connectivity.mapping_set
+    ConfigReloadStatus connectivity_mapping_set = 18;
+    // @method connectivity.dht_set
+    ConfigReloadStatus connectivity_dht_set = 19;
+    // @method connectivity.seeds_replace
+    ConfigReloadStatus connectivity_seeds_replace = 20;
+    // @method config.get
+    ConfigSnapshot config_get = 21;
+    // @method config.validate
+    ConfigValidation config_validate = 22;
+    // @method config.reload
+    ConfigReloadStatus config_reload = 23;
+    // @method config.reload_status
+    ConfigReloadStatus config_reload_status = 24;
+    // @method management.head
+    GovernanceHead management_head = 25;
+    // @method management.self
+    ManagementSelf management_self = 26;
+    // @method management.op_status
+    OperationStatus management_op_status = 27;
+    // @method management.prepare_op
+    PreparedOperation management_prepare_op = 28;
+    // @method management.submit_op
+    Submission management_submit_op = 29;
+    // @method management.wait_commit
+    OperationStatus management_wait_commit = 30;
+    // @method management.commits
+    ManagementCommitsResult management_commits = 31;
+    // @method management.firewall_rules
+    ManagementFirewallRulesResult management_firewall_rules = 32;
+    // @method management.capabilities
+    ManagementCapabilitiesResult management_capabilities = 33;
+    // @method management.connectivity_policies
+    ManagementConnectivityPoliciesResult management_connectivity_policies = 34;
+    // @method management.dns
+    ManagementDnsResult management_dns = 35;
+    // @method members.get
+    MemberDetail members_get = 36;
+    // @method members.list
+    MembersListResult members_list = 37;
+    // @method members.add
+    Submission members_add = 38;
+    // @method members.remove
+    Submission members_remove = 39;
+    // @method acl.evaluate
+    AclEvaluation acl_evaluate = 40;
+    // @method acl.rules
+    AclRulesResult acl_rules = 41;
+    // @method ipam.pools
+    IpamPoolsResult ipam_pools = 42;
+    // @method ipam.claims
+    IpamClaimsResult ipam_claims = 43;
+    // @method ipam.addresses
+    IpamAddressesResult ipam_addresses = 44;
+    // @method observability.paths
+    ObservabilityPathsResult observability_paths = 45;
+    // @method observability.neighbors
+    ObservabilityNeighborsResult observability_neighbors = 46;
+    // @method observability.topology
+    ObservabilityTopologyResult observability_topology = 47;
+    // @method observability.routing
+    ObservabilityRoutingResult observability_routing = 48;
+    // @method observability.statistics
+    ObservabilityStatistics observability_statistics = 49;
+    // @method observability.nodes
+    ObservabilityNodesResult observability_nodes = 50;
+    // @method requests.get
+    RequestResult requests_get = 51;
+    // @method network.export
+    NetworkExportResult network_export = 52;
+    // @method services.definition_template
+    ServiceDefinitionTemplate services_definition_template = 53;
+    // @method services.definition_put
+    ObjectCommit services_definition_put = 54;
+    // @method services.instance_put
+    ObjectCommit services_instance_put = 55;
+    // @method services.policy_put
+    ObjectCommit services_policy_put = 56;
+    // @method services.withdraw
+    ObjectCommit services_withdraw = 57;
+    // @method services.list
+    ServicesListResult services_list = 58;
+    // @method services.candidates
+    ServicesCandidatesResult services_candidates = 59;
+    // @method audit.list
+    AuditListResult audit_list = 60;
+    // @method events.subscribe
+    EventsSubscribeResult events_subscribe = 61;
+    // @method guest.grant_status
+    GuestGrantStatusResult guest_grant_status = 62;
+    // @method guest.grant
+    ObjectCommit guest_grant = 63;
+    // @method guest.revoke
+    ObjectCommit guest_revoke = 64;
+    // @method guest.status
+    GuestStatus guest_status = 65;
+    // @method guest.resource
+    GuestResourceStatus guest_resource = 66;
+    // @method guest.bundle
+    GuestBundleResult guest_bundle = 67;
+    // @method guest.prepare_addresses
+    GuestAddressPreparation guest_prepare_addresses = 68;
+    // @method proxy.status
+    ProxyStatus proxy_status = 69;
+    // @method proxy.start
+    ProxyStateChange proxy_start = 70;
+    // @method proxy.stop
+    ProxyStateChange proxy_stop = 71;
+    // @method exposure.status
+    ExposureStatus exposure_status = 72;
+    // @method exposure.start
+    ExposureStateChange exposure_start = 73;
+    // @method exposure.stop
+    ExposureStateChange exposure_stop = 74;
+    // @method exposure.lease
+    ObjectCommit exposure_lease = 75;
+    // @method peering.transit_issue
+    TransitGrantIssued peering_transit_issue = 76;
+    // @method tickets.inspect
+    TicketInspection tickets_inspect = 77;
+    // @method tickets.admit
+    TicketAdmission tickets_admit = 78;
+    // @method tickets.issue
+    TicketIssuance tickets_issue = 79;
+    // @method tickets.revoke
+    TicketIssuance tickets_revoke = 80;
+    // @method rejoin.prepare
+    RejoinPrepared rejoin_prepare = 81;
+    // @method rejoin.import
+    RejoinImported rejoin_import = 82;
+    // @method local.status
+    MemberStatus local_status = 100;
+    // @method local.statistics
+    MemberStatistics local_statistics = 101;
+    // @method local.stop
+    Empty local_stop = 102;
+    // @method local.bench_start
+    LocalBenchStarted local_bench_start = 103;
+    // @method local.bench_status
+    LocalBenchStatus local_bench_status = 104;
+    // @method local.config_submit
+    LocalConfigQueued local_config_submit = 105;
+    // @method local.config_status
+    LocalConfigStatus local_config_status = 106;
+    // @method local.stun
+    LocalStunStarted local_stun = 107;
+    // @method local.stun_status
+    LocalStunStatus local_stun_status = 108;
+    // @method local.dht_seeds_refresh
+    LocalDhtSeedsRefreshed local_dht_seeds_refresh = 109;
+    // @method local.dht_secret_rotate
+    LocalDhtSecretQueued local_dht_secret_rotate = 110;
+    // @method local.disconnect
+    LocalDisconnected local_disconnect = 111;
+    // @method local.definition
+    LocalObject local_definition = 112;
+    // @method local.instance
+    LocalObject local_instance = 113;
+    // @method local.policy
+    LocalObject local_policy = 114;
+    // @method local.candidates
+    LocalCandidates local_candidates = 115;
+    // @method local.proxy
+    LocalProxyStarted local_proxy = 116;
+    // @method local.stop_proxy
+    LocalProxyStopped local_stop_proxy = 117;
+    // @method local.proxy_status
+    LocalProxyStatus local_proxy_status = 118;
+    // @method local.guest_resource
+    LocalGuestResource local_guest_resource = 119;
+    // @method local.guest_grant
+    LocalObject local_guest_grant = 120;
+    // @method local.guest_bundle
+    LocalGuestBundle local_guest_bundle = 121;
+    // @method local.guest_status
+    LocalGuestStatus local_guest_status = 122;
+    // @method local.exposure_lease
+    LocalObject local_exposure_lease = 123;
+    // @method local.expose
+    LocalExposed local_expose = 124;
+    // @method local.stop_exposure
+    Empty local_stop_exposure = 125;
+    // @method local.exposure_status
+    LocalExposureStatus local_exposure_status = 126;
+    // @method local.withdraw
+    LocalObject local_withdraw = 127;
+    // @method local.revoke
+    LocalObject local_revoke = 128;
+  }
+}
+
+message Event {
+  // @optional
+  optional string id = 1;
+  oneof event {
+    CommitPersistedEvent commit_persisted = 2;
+  }
+}

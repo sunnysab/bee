@@ -2,6 +2,12 @@
 
 本文件记录面向用户的变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。更早的打包记录见 [packaging/debian/changelog](packaging/debian/changelog)。
 
+## 未发布
+
+### 变更
+
+- 本地管理 RPC 与成员控制切换为 v2 Protobuf 有界帧协议，CLI 的 JSON 输出保持不变；Apiary 控制 IPC 改用二进制 Protobuf，前端与桌面外壳须同步升级。直接读写本地 socket 或命名管道的工具须与守护进程同步升级，见[管理 API](docs/management-api.md#连接与消息)。构建主机需要安装 `protoc`。
+
 ## [0.4.1](https://github.com/sunnysab/bee/releases/tag/v0.4.1) - 2026-12-20
 
 ### 变更

@@ -46,12 +46,12 @@ opentelemetry-otlp = { version = "0.33.1", default-features = false, features = 
 rustix = { workspace = true, features = ["event", "fs", "net", "process", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bee-control-json = { path = "../bee-control-json" }
 bee-provision = { path = "../bee-provision" }
 socket2 = { version = "0.6.7", features = ["all"] }
 nix = { version = "0.32.0", features = ["net"], optional = true }
 mainline = { path = "../../vendor/mainline", default-features = false, features = ["async"], optional = true }
 portmapper = { path = "../../vendor/portmapper", optional = true }
-serde_path_to_error = "0.1"
 tun-rs.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -76,6 +76,7 @@ nix = { version = "0.32.0", features = ["net"] }
 rustix = { workspace = true, features = ["pipe"] }
 
 [dev-dependencies]
+bee-control-json = { path = "../bee-control-json" }
 bee-platform = { path = "../bee-platform", features = ["test-support"] }
 bee-local-config = { path = "../bee-local-config", features = ["test-support"] }
 bee-provision = { path = "../bee-provision", features = ["test-support"] }
@@ -83,7 +84,7 @@ bee-provision = { path = "../bee-provision", features = ["test-support"] }
 igd-next = { version = "=0.18.0", path = "../../vendor/igd-next", features = ["aio_tokio"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
-bee-apiary-core = { path = "../bee-apiary-core" }
+bee-control-protocol = { path = "../bee-control-protocol" }
 
 [target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
-bee-apiary-client = { path = "../bee-apiary-client" }
+bee-control-client = { path = "../bee-control-client" }

@@ -1,0 +1,90 @@
+syntax = "proto3";
+package bee.control;
+
+import "bee/control/common.proto";
+import "bee/control/error.proto";
+
+// 仅用于桌面进程间通信。控制请求和响应保留原始字节，由控制协议严格校验。
+message DesktopRequest {
+  // @optional
+  optional string upstream_id = 1;
+  oneof call {
+    bytes request = 2;
+    bytes sign_op = 3;
+    Empty health = 4;
+    Empty upstreams = 5;
+  }
+}
+
+message DesktopResponse {
+  oneof result {
+    bytes response = 1;
+    DesktopSignature signature = 2;
+    DesktopHealth health = 3;
+    DesktopInfo upstreams = 4;
+    RpcError error = 5;
+  }
+}
+
+message DesktopSignature {
+  // @len 64
+  optional bytes signature = 1;
+  // @len 32
+  optional bytes public = 2;
+}
+
+message DesktopHealth {
+  optional string version = 1;
+  optional string registry = 2;
+  optional string upstream_id = 3;
+  optional string network_id = 4;
+  optional DesktopSockets bee = 5;
+  optional bool signer_ready = 6;
+  optional string signer_state = 7;
+  // @optional
+  optional string signer_path = 8;
+}
+
+message DesktopSockets {
+  // @optional
+  optional string member_socket = 1;
+  optional bool member_reachable = 2;
+  // @optional
+  optional string member_error = 3;
+  // @optional
+  optional string admin_socket = 4;
+  optional bool admin_reachable = 5;
+}
+
+message DesktopInfo {
+  optional string version = 1;
+  optional string registry = 2;
+  repeated DesktopNetwork upstreams = 3;
+  repeated DesktopRegistryError errors = 4;
+}
+
+message DesktopNetwork {
+  optional string id = 1;
+  optional string label = 2;
+  optional string network_id = 3;
+  optional bool enabled = 4;
+  optional DesktopStatus status = 5;
+  // @optional
+  optional string member_error = 6;
+  // @optional
+  optional string signer_error = 7;
+}
+
+message DesktopStatus {
+  optional string member = 1;
+  optional string admin = 2;
+  optional string signer = 3;
+  optional string unit = 4;
+}
+
+message DesktopRegistryError {
+  // @optional
+  optional string instance = 1;
+  optional string path = 2;
+  optional string message = 3;
+}

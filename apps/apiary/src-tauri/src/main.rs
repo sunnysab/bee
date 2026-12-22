@@ -8,7 +8,6 @@ mod commands;
 mod link;
 mod network;
 
-use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, Wry};
 
 use commands::AppState;
@@ -57,26 +56,13 @@ fn main() {
 fn probe_bridge(app: AppHandle<Wry>) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
-        match state.reconnect().await {
-            Ok(info) => {
-                let _ = app.emit(
-                    CONNECTION_EVENT,
-                    json!({
-                        "type": "connected",
-                        "payload": info,
-                    }),
-                );
-            }
-            Err(error) => {
-                let _ = app.emit(
-                    CONNECTION_EVENT,
-                    json!({
-                        "type": "unavailable",
-                        "payload": { "code": error.code.as_str(), "message": error.message },
-                    }),
-                );
-            }
-        }
+        // 事件只通知状态变化，避免在 IPC 之外重复传输注册表和错误详情。
+        let status = if state.reconnect().await.is_ok() {
+            "connected"
+        } else {
+            "unavailable"
+        };
+        let _ = app.emit(CONNECTION_EVENT, status);
     });
 }
 

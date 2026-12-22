@@ -279,7 +279,7 @@ LocalSystem 服务创建的成员命名管道允许本机已认证用户连接�
 
 ## 控制权限与结果
 
-成员控制 socket 的父目录须为运行用户所有的安全目录。实例运行目录 `/run/bee/<实例名>` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0666`；任意本机用户可连接并查询状态与统计。本地控制使用 `bee-apiary-core` 的版本化 RPC 信封，非服务 UID 只允许 `local.status` 和 `local.statistics`；`local.stop` 等本地写操作及其他本地控制方法仍需服务 UID（`bee`）或 root。请求形如 `{"v":1,"id":"check-1","method":"local.status","params":{}}`，成功返回 `{"v":1,"id":"check-1","result":{…}}`，拒绝返回带 `code`、`reason`、`message` 和 `retryable` 的 `error` 对象。`bee member status/show/stats/stop/bench` 使用同一组类型化 `local.*` 方法；`bee tools control` 可发送原始版本化信封用于调试。停机期间已排队但尚未执行的请求以 `MANAGEMENT_UNAVAILABLE` / `CONTROL_STOPPING` 拒绝，且不声称请求已执行。以下假设 `SOCKET` 是配置的绝对路径：
+成员控制 socket 的父目录须为运行用户所有的安全目录。实例运行目录 `/run/bee/<实例名>` 为 `0755`，`member.sock` 为 `bee:bee`、权限 `0666`；任意本机用户可连接并查询状态与统计。本地控制使用 `bee-control-protocol` 的 v2 有界帧与 Protobuf RPC（不发送逐行 JSON），非服务 UID 只允许 `local.status` 和 `local.statistics`；`local.stop` 等本地写操作及其他本地控制方法仍需服务 UID（`bee`）或 root。请求 ID、幂等键、方法分支和结果分支由协议消息校验；失败返回结构化 `RpcError`，包含 `code`、`reason`、`message`、`retryable`。`bee member status/show/stats/stop/bench` 使用同一组类型化 `local.*` 方法，`--json` 输出保持既有的 JSON 结果形状；`bee tools control` 接受 JSON 信封并转换为 v2 请求，便于调试。停机期间已排队但尚未执行的请求以 `MANAGEMENT_UNAVAILABLE` / `CONTROL_STOPPING` 拒绝，且不声称请求已执行。以下假设 `SOCKET` 是配置的绝对路径：
 
 ```bash
 bee member status --socket "$SOCKET"

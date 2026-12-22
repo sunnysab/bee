@@ -1,6 +1,12 @@
 //! 本地管理请求的有界持久记录。
 use super::{mgmt_api::Unique, runtime};
 use crate::fs::read_protected as protected;
+use crate::management_rpc::Method;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use bee_control_protocol::{
+    Message,
+    proto::{Response, response::Outcome},
+};
 use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -29,8 +35,9 @@ const CORRUPT: Error = Error::Invalid("REQUEST_JOURNAL_CORRUPT");
 pub(super) struct Record {
     pub digest: [u8; 32],
     pub created: u64,
-    #[serde(deserialize_with = "deserialize_outcome")]
-    pub outcome: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protobuf: bool,
+    pub outcome: Option<Stored>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,17 +46,59 @@ struct Contents {
     version: u8,
     network: [u8; 6],
     owner: [u8; 32],
-    #[serde(
-        deserialize_with = "deserialize_records",
-        serialize_with = "serialize_records"
-    )]
+    #[serde(deserialize_with = "deserialize_records", serialize_with = "serialize_records")]
     records: Arc<BTreeMap<String, Record>>,
 }
 
-fn deserialize_outcome<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<Value>, D::Error> {
-    Option::<Unique>::deserialize(deserializer).map(|outcome| outcome.map(|value| value.0))
+// 旧日志是信封对象，新回执只保存去除敏感字段的 Protobuf 分支。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Stored {
+    Protobuf(String),
+    Legacy(#[serde(deserialize_with = "legacy_outcome")] Value),
+}
+fn legacy_outcome<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Value, D::Error> {
+    Unique::deserialize(d).map(|v| v.0)
+}
+impl Stored {
+    pub fn from_response(response: &Response) -> Self {
+        let mut reply = response.outcome.clone().expect("管理响应必须有结果分支");
+        match &mut reply {
+            Outcome::PeeringTransitIssue(value) => value.grant = None,
+            Outcome::TicketsIssue(value) | Outcome::TicketsRevoke(value) => value.ticket = None,
+            Outcome::RejoinPrepare(value) => value.request = None,
+            _ => {}
+        }
+        let mut bytes = Vec::with_capacity(reply.encoded_len());
+        reply.encode(&mut bytes);
+        Self::Protobuf(STANDARD.encode(bytes))
+    }
+    pub fn reply(&self, method: Method) -> Result<Outcome> {
+        let meta = bee_control_protocol::method_meta(method.as_str()).ok_or(CORRUPT)?;
+        let response = match self {
+            Self::Protobuf(text) => {
+                let bytes = STANDARD.decode(text).map_err(|_| CORRUPT)?;
+                let parsed = bee_control_protocol::schema::parse_wire_message(
+                    bee_control_protocol::schema::schema(),
+                    "bee.control.Response",
+                    &bytes,
+                )
+                .map_err(|_| CORRUPT)?;
+                if parsed.fields.len() != 1
+                    || !parsed.fields.contains_key(&2) && !parsed.fields.contains_key(&(meta.result_field as i32))
+                {
+                    return Err(CORRUPT);
+                }
+                Response::decode(bytes.as_slice()).map_err(|_| CORRUPT)?
+            }
+            Self::Legacy(value) => {
+                let mut value = value.clone();
+                value["id"] = Value::String("journal".into());
+                bee_control_json::response_from_value(Some(meta), &value).map_err(|_| CORRUPT)?
+            }
+        };
+        response.outcome.ok_or(CORRUPT)
+    }
 }
 
 fn serialize_records<S: serde::Serializer>(
@@ -68,10 +117,7 @@ fn deserialize_records<'de, D: serde::Deserializer<'de>>(
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("有界请求记录")
         }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
             let mut records = BTreeMap::new();
             while let Some((key, record)) = map.next_entry::<String, Record>()? {
                 if records.len() >= LIMIT || records.insert(key, record).is_some() {
@@ -84,26 +130,33 @@ fn deserialize_records<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_map(Records).map(Arc::new)
 }
 
-fn valid_outcome(outcome: &Value) -> bool {
+fn valid_outcome(outcome: &Stored) -> bool {
+    let outcome = match outcome {
+        Stored::Protobuf(text) => {
+            return STANDARD.decode(text).is_ok_and(|bytes| {
+                bee_control_protocol::schema::parse_wire_message(
+                    bee_control_protocol::schema::schema(),
+                    "bee.control.Response",
+                    &bytes,
+                )
+                .is_ok_and(|msg| msg.fields.len() == 1)
+            });
+        }
+        Stored::Legacy(value) => value,
+    };
     let Some(response) = outcome.as_object() else {
         return false;
     };
-    if response.len() != 3
-        || response.get("v") != Some(&Value::from(1))
-        || response.get("id") != Some(&Value::Null)
-    {
+    if response.len() != 3 || response.get("v") != Some(&Value::from(1)) || response.get("id") != Some(&Value::Null) {
         return false;
     }
     match (response.get("result"), response.get("error")) {
         (Some(result), None) => result.is_object(),
         (None, Some(error)) => error.as_object().is_some_and(|error| {
             (3..=5).contains(&error.len())
-                && error.keys().all(|key| {
-                    matches!(
-                        key.as_str(),
-                        "code" | "reason" | "message" | "retryable" | "details"
-                    )
-                })
+                && error
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "code" | "reason" | "message" | "retryable" | "details"))
                 && error.get("code").is_some_and(Value::is_string)
                 && error.get("reason").is_none_or(Value::is_string)
                 && error.get("message").is_some_and(Value::is_string)
@@ -147,10 +200,7 @@ impl Journal {
         if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
             return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
         }
-        let directory = PathBuf::from(format!(
-            "/proc/self/fd/{}/management-requests",
-            parent.as_raw_fd()
-        ));
+        let directory = PathBuf::from(format!("/proc/self/fd/{}/management-requests", parent.as_raw_fd()));
         match fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => parent.sync_all()?,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -173,14 +223,11 @@ impl Journal {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path.join("lock"))?;
         let metadata = lock.metadata()?;
-        if !metadata.is_file()
-            || metadata.uid() != rustix::process::geteuid().as_raw()
-            || metadata.mode() & 0o077 != 0
+        if !metadata.is_file() || metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0
         {
             return Err(Error::Invalid("UNSAFE_REQUEST_JOURNAL"));
         }
-        lock.try_lock()
-            .map_err(|_| Error::Invalid("REQUEST_JOURNAL_LOCKED"))?;
+        lock.try_lock().map_err(|_| Error::Invalid("REQUEST_JOURNAL_LOCKED"))?;
         let tmp = path.join("tmp");
         match fs::symlink_metadata(&tmp) {
             Ok(_) => {
@@ -204,13 +251,10 @@ impl Journal {
                 }
                 for (key, record) in contents.records.iter() {
                     if key.len() != 64
-                        || !key
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        || !key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                         || record.outcome.as_ref().is_some_and(|outcome| {
                             !valid_outcome(outcome)
-                                || serde_json::to_vec(outcome)
-                                    .map_or(true, |v| v.len() > MAX_OUTCOME)
+                                || serde_json::to_vec(outcome).map_or(true, |v| v.len() > MAX_OUTCOME)
                         })
                     {
                         return Err(CORRUPT);
@@ -267,23 +311,18 @@ impl Journal {
         Self::get_view(&self.contents.records, key, wall)
     }
 
-    pub fn get_view<'a>(
-        records: &'a BTreeMap<String, Record>,
-        key: &str,
-        wall: u64,
-    ) -> Option<&'a Record> {
-        records.get(key).filter(|record| {
-            record.outcome.is_none() || wall < record.created.saturating_add(WINDOW)
-        })
+    pub fn get_view<'a>(records: &'a BTreeMap<String, Record>, key: &str, wall: u64) -> Option<&'a Record> {
+        records
+            .get(key)
+            .filter(|record| record.outcome.is_none() || wall < record.created.saturating_add(WINDOW))
     }
 
     pub fn begin(&mut self, key: String, digest: [u8; 32], wall: u64) -> Result<()> {
         if self.poisoned {
             return Err(Error::Invalid("REQUEST_JOURNAL_UNAVAILABLE"));
         }
-        Arc::make_mut(&mut self.contents.records).retain(|_, record| {
-            record.outcome.is_none() || wall < record.created.saturating_add(WINDOW)
-        });
+        Arc::make_mut(&mut self.contents.records)
+            .retain(|_, record| record.outcome.is_none() || wall < record.created.saturating_add(WINDOW));
         if self.contents.records.len() >= LIMIT {
             return Err(Error::Rpc(RpcFailure::ResourceExhausted));
         }
@@ -295,6 +334,7 @@ impl Journal {
             Record {
                 digest,
                 created: wall,
+                protobuf: true,
                 outcome: None,
             },
         );
@@ -306,18 +346,14 @@ impl Journal {
         result
     }
 
-    pub fn complete(&mut self, key: &str, outcome: Value) -> Result<()> {
-        if !valid_outcome(&outcome)
-            || serde_json::to_vec(&outcome).map_err(|_| CORRUPT)?.len() > MAX_OUTCOME
-        {
+    pub fn complete(&mut self, key: &str, outcome: Stored) -> Result<()> {
+        if !valid_outcome(&outcome) || serde_json::to_vec(&outcome).map_err(|_| CORRUPT)?.len() > MAX_OUTCOME {
             return Err(CORRUPT);
         }
         if self.poisoned {
             return Err(Error::Invalid("REQUEST_JOURNAL_UNAVAILABLE"));
         }
-        let record = Arc::make_mut(&mut self.contents.records)
-            .get_mut(key)
-            .ok_or(CORRUPT)?;
+        let record = Arc::make_mut(&mut self.contents.records).get_mut(key).ok_or(CORRUPT)?;
         if record.outcome.is_some() {
             return Err(CORRUPT);
         }
@@ -336,9 +372,7 @@ impl Journal {
         if self.poisoned {
             return Err(Error::Invalid("REQUEST_JOURNAL_UNAVAILABLE"));
         }
-        let record = Arc::make_mut(&mut self.contents.records)
-            .remove(key)
-            .ok_or(CORRUPT)?;
+        let record = Arc::make_mut(&mut self.contents.records).remove(key).ok_or(CORRUPT)?;
         if record.outcome.is_some() {
             Arc::make_mut(&mut self.contents.records).insert(key.to_owned(), record);
             return Err(CORRUPT);

@@ -3,20 +3,18 @@ use super::super::{local_protocol, mgmt_api};
 use super::{PendingStop, StopReply, wall};
 use crate::management_rpc::{NodeStopState, NodeStopped};
 use crate::member_control::LocalStopped;
-use bee_apiary_core::rpc::Response;
-use bee_core::{Error, Result, RpcFailure};
-use serde_json::json;
+use bee_control_protocol::proto::response::Outcome;
+use bee_core::{Error, Result};
 
 pub(super) async fn reply(stop_reply: StopReply, result: &Result<()>) -> Result<()> {
     if let Some(pending) = stop_reply {
         let (reply, value) = match pending {
             PendingStop::Local { reply, id } => {
-                let id_value = json!(id.as_str());
                 let value = match result {
-                    Ok(()) => local_protocol::success(&id, LocalStopped {}).unwrap_or_else(|_| {
-                        local_protocol::failure(id_value, &Error::Rpc(RpcFailure::Internal))
-                    }),
-                    Err(error) => local_protocol::failure(id_value, error),
+                    Ok(()) => {
+                        local_protocol::success(&id, Outcome::LocalStop(crate::control_types::wire(LocalStopped {})?))?
+                    }
+                    Err(error) => local_protocol::failure(id, error),
                 };
                 (reply, value)
             }
@@ -29,47 +27,34 @@ pub(super) async fn reply(stop_reply: StopReply, result: &Result<()>) -> Result<
                 } = *stop;
                 let value = match (journal, result) {
                     (Some((mut journal, mut trail)), Ok(())) => {
-                        let stopped = serde_json::to_value(NodeStopped {
+                        let stopped = crate::control_types::wire(NodeStopped {
                             state: NodeStopState::Stopped,
-                        })
-                        .map_err(|_| Error::Invalid("MANAGEMENT_STOP_RESPONSE"))?;
-                        let outcome =
-                            serde_json::to_value(Response::unaddressed_result(stopped.clone()))
-                                .map_err(|_| Error::Invalid("MANAGEMENT_STOP_RESPONSE"))?;
+                        })?;
+                        let response = super::super::control::result(id.clone(), Outcome::NodeStop(stopped));
+                        let outcome = super::super::request_journal::Stored::from_response(&response);
                         let wall = wall().unwrap_or(0);
                         let audit_enabled = trail.enabled();
                         let persisted = tokio::task::spawn_blocking(move || {
                             // 审计终态先于 journal；审计不可确认时保留 intent，不释放 key。
                             let audited = trail.succeeded(wall);
                             match audited {
-                                Ok(()) => (
-                                    true,
-                                    journal.run_write(|journal| journal.complete(&key, outcome)),
-                                ),
+                                Ok(()) => (true, journal.run_write(|journal| journal.complete(&key, outcome))),
                                 Err(error) => (false, Err(error)),
                             }
                         })
                         .await;
                         match persisted {
-                            Ok((true, Ok(()))) => mgmt_api::result(id, stopped),
+                            Ok((true, Ok(()))) => response,
                             Ok((false, _)) => {
                                 // 固定文案，不含任何请求参数；安全停止已执行，审计缺口不伪装成成功。
                                 eprintln!("MANAGEMENT_AUDIT_STOP_UNCONFIRMED");
-                                mgmt_api::error(
-                                    id,
-                                    "RESULT_UNKNOWN",
-                                    "The request outcome could not be persisted",
-                                )
+                                mgmt_api::error(id, "RESULT_UNKNOWN", "The request outcome could not be persisted")
                             }
                             _ => {
                                 if audit_enabled {
                                     eprintln!("MANAGEMENT_RESULT_UNKNOWN");
                                 }
-                                mgmt_api::error(
-                                    id,
-                                    "RESULT_UNKNOWN",
-                                    "The request outcome could not be persisted",
-                                )
+                                mgmt_api::error(id, "RESULT_UNKNOWN", "The request outcome could not be persisted")
                             }
                         }
                     }

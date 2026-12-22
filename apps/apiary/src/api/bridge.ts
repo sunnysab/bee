@@ -18,6 +18,7 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { currentUpstream } from '../state/upstream.ts'
+import { decodeDesktop, encodeDesktop } from './control.ts'
 
 export type JsonObject = object
 
@@ -112,21 +113,24 @@ export class RpcError extends Error {
   readonly code: string
   readonly retryable: boolean
   readonly details?: unknown
+  readonly reason?: string
 
-  constructor(code: string, message: string, retryable = false, details?: unknown) {
+  constructor(code: string, message: string, retryable = false, details?: unknown, reason?: string) {
     super(message)
     this.name = 'RpcError'
     this.code = code
     this.retryable = retryable
     this.details = details
+    if (reason !== undefined) this.reason = reason
   }
 }
 
-/** 连接状态事件的线上名字；Rust 侧尚未实现广播，前端先按住名字对齐。 */
+/** 外壳只广播连接状态，注册表通过二进制 info 命令读取。 */
 const CONNECTION_EVENT = 'tauri://apiary/connection'
 
 /** 把事件负载归一成 BridgeEvent；负载不是对象时按未知类型上报。 */
 function toBridgeEvent(payload: unknown): BridgeEvent {
+  if (typeof payload === 'string') return { type: payload }
   if (typeof payload === 'object' && payload !== null && 'type' in payload) {
     const { type } = payload
     if (typeof type === 'string') return { ...payload, type }
@@ -137,21 +141,19 @@ function toBridgeEvent(payload: unknown): BridgeEvent {
 /** Tauri 外壳通过 Rust 命令访问本机管理面。 */
 function createTauriBridge(): ApiaryBridge {
   return {
-    invoke<T = unknown>(
-      method: string,
-      params: object = {},
-      idempotencyKey?: string,
-      upstreamId?: string,
-    ): Promise<T> {
-      return tauriInvoke<T>('apiary_rpc', {
-        method,
-        params,
-        idempotencyKey: idempotencyKey ?? null,
-        upstreamId: upstreamId ?? null,
-      })
+    async invoke<T = unknown>(method: string, params: object = {}, idempotencyKey?: string, upstreamId?: string): Promise<T> {
+      const id = crypto.randomUUID()
+      const request = encodeDesktop(method, params, id, idempotencyKey, upstreamId)
+      const raw = await tauriInvoke<ArrayBuffer>('apiary_rpc', request)
+      return decodeDesktop(raw, method, id) as T
     },
-    info(): Promise<BridgeInfo> {
-      return tauriInvoke<BridgeInfo>('apiary_info')
+    async info(): Promise<BridgeInfo> {
+      try {
+        const raw = await tauriInvoke<ArrayBuffer>('apiary_info')
+        return decodeDesktop(raw, 'apiary.upstreams', '') as BridgeInfo
+      } catch (error) {
+        throw normalizeError(error)
+      }
     },
     joinGroup(): Promise<JoinGroupOutcome> {
       return tauriInvoke<JoinGroupOutcome>('apiary_join_group')
@@ -216,7 +218,8 @@ function normalizeError(error: unknown): Error {
       : code
   const retryable = 'retryable' in error && error.retryable === true
   const details = 'details' in error ? error.details : undefined
-  return new RpcError(code, message, retryable, details)
+  const reason = 'reason' in error && typeof error.reason === 'string' ? error.reason : undefined
+  return new RpcError(code, message, retryable, details, reason)
 }
 
 /** 调用管理 RPC；外壳缺失时同步抛出 NotConnectedError。 */

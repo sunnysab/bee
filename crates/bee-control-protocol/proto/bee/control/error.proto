@@ -1,0 +1,21 @@
+syntax = "proto3";
+package bee.control;
+
+import "bee/control/common.proto";
+
+message RpcErrorDetails {
+  oneof detail {
+    Empty null_value = 1;
+    OperationStatus operation_status = 2;
+  }
+}
+
+message RpcError {
+  optional string code = 1;
+  // @optional
+  optional string reason = 2;
+  optional string message = 3;
+  optional bool retryable = 4;
+  // @optional
+  optional RpcErrorDetails details = 5;
+}

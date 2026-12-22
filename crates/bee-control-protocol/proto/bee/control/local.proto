@@ -1,0 +1,323 @@
+syntax = "proto3";
+package bee.control;
+
+import "bee/control/records.proto";
+
+message LocalStatusRequest {}
+
+message LocalStatisticsRequest {}
+
+message LocalStopRequest {}
+
+message LocalBenchStartRequest {
+  optional string target = 1;
+  // @optional
+  optional string channel = 2;
+}
+
+message LocalBenchStarted {
+  // @len 4
+  optional bytes run_id = 1;
+  // @len 32
+  optional bytes peer = 2;
+}
+
+message LocalBenchStatusRequest {
+  // @len 4
+  optional bytes run_id = 1;
+}
+
+message LocalBenchStatus {
+  // @len 32
+  optional bytes peer = 1;
+  optional BenchStatus status = 2;
+}
+
+message LocalConfigSubmitRequest {
+  optional bytes body = 1;
+}
+
+message LocalConfigQueued {
+  // @len 32
+  optional bytes id = 1;
+  optional bool committed = 2;
+}
+
+message LocalConfigStatusRequest {}
+
+message LocalConfigAddress {
+  optional string id = 1;
+  // @len 32
+  optional bytes node = 2;
+  optional string address = 3;
+  optional uint32 kind = 4;
+  optional uint64 valid_until = 5;
+}
+
+message LocalConfigStatus {
+  optional uint64 head = 1;
+  // @len 32
+  optional bytes head_id = 2;
+  // @len 32
+  optional bytes digest = 3;
+  optional bool acl_materialized = 4;
+  optional bool address_forwarding_ready = 5;
+  // @optional
+  // @json null
+  optional uint64 kernel_route_version = 6;
+  optional bool business_materialized = 7;
+  repeated LocalConfigAddress addresses = 8;
+}
+
+message LocalStunRequest {
+  optional uint64 socket = 1;
+  optional string server = 2;
+}
+
+message LocalStunStatusRequest {}
+
+message LocalStunObservation {
+  optional uint32 socket = 1;
+  optional string local_addr = 2;
+  optional string server = 3;
+  optional string external_addr = 4;
+  optional uint64 observed_at = 5;
+  optional uint64 expires_at = 6;
+}
+
+message LocalStunStatus {
+  repeated LocalStunObservation observations = 1;
+}
+
+message LocalStunStarted {
+  optional uint64 socket = 1;
+  optional string server = 2;
+}
+
+message LocalDhtSeedsRefreshRequest {}
+
+message LocalDhtSeedsRefreshed {
+  optional uint64 seeds_count = 1;
+}
+
+message LocalDhtSecretRotateRequest {
+  // @optional
+  optional uint64 overlap_ms = 1;
+}
+
+message LocalDhtSecretQueued {
+  optional uint64 overlap_ms = 1;
+}
+
+message LocalDisconnectRequest {
+  // @len 32
+  optional bytes peer = 1;
+}
+
+message LocalDisconnected {
+  // @len 32
+  optional bytes peer = 1;
+}
+
+message LocalDefinitionRequest {
+  optional bytes body = 1;
+  optional uint64 expires = 2;
+}
+
+message LocalInstanceRequest {
+  optional bytes body = 1;
+}
+
+message LocalPolicyRequest {
+  optional bytes body = 1;
+  optional uint64 expires = 2;
+}
+
+message LocalObject {
+  // @len 32
+  optional bytes id = 1;
+}
+
+message LocalCandidatesRequest {
+  // @len 16
+  optional bytes service = 1;
+}
+
+message LocalCandidate {
+  // @len 32
+  optional bytes node = 1;
+  optional uint32 port = 2;
+  // @len 32
+  optional bytes definition = 3;
+  // @len 32
+  optional bytes instance = 4;
+}
+
+message LocalCandidates {
+  repeated LocalCandidate items = 1;
+}
+
+message LocalProxyRequest {
+  // @len 16
+  optional bytes service = 1;
+  optional bool ipv6 = 2;
+}
+
+message LocalServiceRequest {
+  // @len 16
+  optional bytes service = 1;
+}
+
+message LocalProxyStarted {
+  optional string listen = 1;
+  // @len 16
+  optional bytes service = 2;
+}
+
+message LocalProxyStopped {
+  // @len 16
+  optional bytes service = 1;
+}
+
+message LocalProxyBackend {
+  optional string addr = 1;
+  optional bool healthy = 2;
+  optional uint64 selected = 3;
+}
+
+message LocalProxyStatus {
+  optional uint64 active = 1;
+  optional uint64 bytes = 2;
+  optional uint64 accepted = 3;
+  optional uint64 rejected = 4;
+  optional uint64 selections = 5;
+  optional uint64 healthy = 6;
+  repeated LocalProxyBackend backends = 7;
+}
+
+message LocalGuestResourceRequest {
+  // @len 32
+  optional bytes guest = 1;
+  // @len 16
+  optional bytes local_service = 2;
+}
+
+message LocalGuestResource {
+  // @len 16
+  optional bytes id = 1;
+}
+
+message LocalGuestGrantRequest {
+  optional bytes body = 1;
+  optional uint64 expires = 2;
+}
+
+message LocalGuestBundleRequest {
+  // @len 32
+  optional bytes grant = 1;
+  optional uint64 index = 2;
+}
+
+message LocalGuestBundle {
+  optional GuestBundle bundle = 1;
+}
+
+message LocalGuestBinding {
+  optional string grant = 1;
+  optional uint64 index = 2;
+  optional string guest = 3;
+  optional uint32 direction = 4;
+  optional uint32 port = 5;
+  optional string guest4 = 6;
+  optional string member4 = 7;
+  optional string guest6 = 8;
+  optional string member6 = 9;
+  optional uint64 proxies = 10;
+  optional uint64 healthy_backends = 11;
+}
+
+message LocalGuestStatusRequest {}
+
+message LocalGuestDisabled {
+  optional bool enabled = 1;
+  repeated LocalGuestBinding bindings = 2;
+}
+
+message LocalGuestEnabled {
+  optional bool enabled = 1;
+  // @optional
+  // @json null
+  optional string listen = 2;
+  optional uint64 clients = 3;
+  optional uint64 active_flows = 4;
+  optional uint64 backpressure_drops = 5;
+  optional uint64 rejected = 6;
+  // @optional
+  // @json null
+  optional string last_error = 7;
+  optional string tun = 8;
+  repeated LocalGuestBinding bindings = 9;
+}
+
+message LocalGuestStatus {
+  // @oneof untagged
+  oneof kind {
+    LocalGuestDisabled disabled = 1;
+    LocalGuestEnabled enabled = 2;
+  }
+}
+
+message LocalExposureLeaseRequest {
+  optional bytes body = 1;
+  optional uint64 expires = 2;
+}
+
+message LocalExposureRequest {
+  // @len 16
+  optional bytes exposure = 1;
+}
+
+message LocalExposed {
+  // @len 16
+  optional bytes exposure = 1;
+  optional string listen = 2;
+}
+
+message LocalExposureListening {
+  optional bool listening = 1;
+  optional uint64 active = 2;
+  optional uint64 accepted = 3;
+  optional uint64 rejected = 4;
+  optional uint64 bytes = 5;
+  optional uint64 selections = 6;
+}
+
+message LocalExposureStopped {
+  optional bool listening = 1;
+  optional uint64 active = 2;
+}
+
+message LocalExposureStatus {
+  // @oneof untagged
+  oneof kind {
+    LocalExposureListening listening = 1;
+    LocalExposureStopped stopped = 2;
+  }
+}
+
+message LocalExposureStatusRequest {
+  // @len 16
+  optional bytes exposure = 1;
+}
+
+message LocalWithdrawRequest {
+  optional uint32 kind = 1;
+  // @len 32
+  optional bytes target = 2;
+}
+
+message LocalRevokeRequest {
+  optional uint32 kind = 1;
+  // @len 32
+  optional bytes target = 2;
+}

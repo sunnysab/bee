@@ -1,8 +1,5 @@
 use super::*;
-use bee_apiary_core::{
-    error::ErrorCode,
-    rpc::{Id, IdempotencyKey, Method as RpcMethod, Request, Response, ResponseBody},
-};
+use bee_control_protocol::{DecodedOutcome, codec::valid_idempotency_key};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -21,6 +18,7 @@ pub enum ClientError {
         code: String,
         reason: String,
         message: String,
+        details: Option<p::RpcErrorDetails>,
     },
     #[error("{operation}")]
     Unknown {
@@ -42,210 +40,147 @@ impl ClientError {
     pub fn uncertain_operation(&self) -> Option<UncertainOperation> {
         match self {
             Self::Unknown { operation, .. } => Some(*operation),
-            Self::WriteUnknown { source, .. } => Some(
-                source
-                    .uncertain_operation()
-                    .unwrap_or(UncertainOperation::Management),
-            ),
+            Self::WriteUnknown { source, .. } => {
+                Some(source.uncertain_operation().unwrap_or(UncertainOperation::Management))
+            }
             _ => None,
         }
     }
 }
 
 impl Client {
-    /// 低层逃生接口：按线上 JSON 参数调用任意不需要幂等键的方法并返回原始 `result`。
-    ///
-    /// 普通业务查询应优先使用 `node`、`members`、`services`、`guest` 等类型化子接口；
-    /// 这里只用于尚无类型化包装的扩展方法或精确穿透测试。参数与返回值形状以
-    /// [`docs/management-api.md`](../../../../docs/management-api.md) 为准，客户端不再校验业务字段。
-    pub fn call(&self, method: Method, params: Value) -> Result<Value, ClientError> {
-        self.exchange(method, params, None)
-    }
-
-    pub(super) fn call_as<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        params: Value,
-    ) -> Result<T, ClientError> {
-        serde_json::from_value(self.call(method, params)?).map_err(|_| ClientError::InvalidResponse)
-    }
-    /// 低层写入门：按线上 JSON 参数提交写方法，省略 `key` 时生成幂等键并返回原始 `result`。
-    ///
-    /// 普通业务写入应优先使用类型化子接口；只有尚无类型化包装的写方法才直接调用这里。
-    /// 提交后结果无法确认时返回 [`ClientError::WriteUnknown`] 并保留方法名与实际使用的幂等键，
-    /// 调用方须先通过请求日志核对结果，不能换键重放。
-    pub fn write(
-        &self,
-        method: Method,
-        params: Value,
-        key: Option<&str>,
-    ) -> Result<Value, ClientError> {
-        self.write_value(method, params, key)
-            .map(|(value, _)| value)
-    }
-
-    fn write_value(
-        &self,
-        method: Method,
-        params: Value,
-        key: Option<&str>,
-    ) -> Result<(Value, String), ClientError> {
-        let generated;
-        let key = match key {
-            Some(key) => Self::request_key(key)?.to_owned(),
-            None => {
-                generated = hex(&bee_core::random::<16>().map_err(ClientError::Transport)?);
-                generated
-            }
-        };
-        let value = self
-            .exchange(method, params, Some(&key))
-            .map_err(|error| match error {
-                ClientError::Unknown { .. } | ClientError::InvalidResponse => {
-                    ClientError::WriteUnknown {
-                        method: method.as_str().to_owned(),
-                        key: key.clone(),
-                        source: Box::new(error),
-                    }
-                }
-                other => other,
-            })?;
-        Ok((value, key))
-    }
-
-    pub(super) fn write_as<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        params: Value,
-        key: Option<&str>,
-    ) -> Result<T, ClientError> {
-        let (value, key) = self.write_value(method, params, key)?;
-        serde_json::from_value(value).map_err(|_| ClientError::WriteUnknown {
-            method: method.as_str().to_owned(),
-            key,
-            source: Box::new(ClientError::InvalidResponse),
+    pub(super) fn decode_base64(value: &str) -> Result<Vec<u8>, ClientError> {
+        BASE64.decode(value).map_err(|_| ClientError::Rejected {
+            code: "INVALID_ARGUMENT".to_owned(),
+            reason: "INVALID_ARGUMENT".to_owned(),
+            message: "Invalid request".to_owned(),
+            details: None,
         })
     }
 
-    pub(super) fn write_submission(
-        &self,
-        method: Method,
-        params: Value,
-        key: Option<&str>,
-        expected: OpId,
-    ) -> Result<Submission, ClientError> {
-        let (value, key) = self.write_value(method, params, key)?;
-        let submission: Submission =
-            serde_json::from_value(value).map_err(|_| ClientError::WriteUnknown {
-                method: method.as_str().to_owned(),
-                key: key.clone(),
-                source: Box::new(ClientError::InvalidResponse),
-            })?;
-        if submission.op_id() != expected {
-            return Err(ClientError::WriteUnknown {
-                method: method.as_str().to_owned(),
-                key,
-                source: Box::new(ClientError::InvalidResponse),
-            });
+    /// 发送类型化操作并校验对应的响应分支。
+    pub fn exchange_typed(&self, operation: Operation, key: Option<&str>) -> Result<Outcome, ClientError> {
+        if key.is_some_and(|key| !valid_idempotency_key(key)) {
+            return Err(ClientError::InvalidKey);
         }
-        Ok(submission)
+        let request = p::Request {
+            id: "bee-cli".to_owned(),
+            idempotency_key: key.map(str::to_owned),
+            operation: Some(operation),
+        };
+        let response = bee_control_client::exchange_blocking(&self.socket, &request, self.admin.as_ref(), self.network)
+            .map_err(|error| match error {
+                Error::OutcomeUnknown { operation, .. } => ClientError::Unknown {
+                    operation,
+                    source: Some(error),
+                },
+                Error::Rpc(bee_core::RpcFailure::RequestTooLarge) => ClientError::TooLarge,
+                other => ClientError::Transport(other),
+            })?;
+        match response.outcome {
+            DecodedOutcome::Result(outcome) => Ok(outcome),
+            DecodedOutcome::Error(error) => {
+                let code = error.code.as_str().to_owned();
+                let operation = match code.as_str() {
+                    "RESULT_UNKNOWN" => Some(UncertainOperation::Management),
+                    "REJOIN_PUBLISH_UNCERTAIN" => Some(UncertainOperation::RejoinPublish),
+                    _ => None,
+                };
+                if let Some(operation) = operation {
+                    Err(ClientError::Unknown {
+                        operation,
+                        source: None,
+                    })
+                } else {
+                    Err(ClientError::Rejected {
+                        code,
+                        reason: error.reason,
+                        message: error.message,
+                        details: error.details,
+                    })
+                }
+            }
+        }
+    }
+
+    /// 读取一页 DNS 记录。
+    pub fn dns_page(&self, params: p::PageRequest) -> Result<p::ManagementDnsResult, ClientError> {
+        match self.exchange_typed(Operation::ManagementDns(params), None)? {
+            Outcome::ManagementDns(page) => Ok(page),
+            _ => Err(ClientError::InvalidResponse),
+        }
+    }
+
+    pub(super) fn typed_call<T, P>(
+        &self,
+        operation: Operation,
+        select: impl FnOnce(Outcome) -> Option<P>,
+    ) -> Result<T, ClientError>
+    where
+        P: bee_node::control_types::Wire<T>,
+    {
+        let value = select(self.exchange_typed(operation, None)?).ok_or(ClientError::InvalidResponse)?;
+        wire(value).map_err(|_| ClientError::InvalidResponse)
+    }
+
+    pub(super) fn typed_write<T, P>(
+        &self,
+        operation: Operation,
+        key: Option<&str>,
+        select: impl FnOnce(Outcome) -> Option<P>,
+    ) -> Result<T, ClientError>
+    where
+        P: bee_node::control_types::Wire<T>,
+    {
+        self.typed_write_checked(operation, key, select, |_| true)
+    }
+
+    pub(super) fn typed_write_checked<T, P>(
+        &self,
+        operation: Operation,
+        key: Option<&str>,
+        select: impl FnOnce(Outcome) -> Option<P>,
+        valid: impl FnOnce(&T) -> bool,
+    ) -> Result<T, ClientError>
+    where
+        P: bee_node::control_types::Wire<T>,
+    {
+        let method = operation.method().name;
+        let key = match key {
+            Some(key) => Self::request_key(key)?.to_owned(),
+            None => hex(&bee_core::random::<16>().map_err(ClientError::Transport)?),
+        };
+        let result = self
+            .exchange_typed(operation, Some(&key))
+            .and_then(|outcome| select(outcome).ok_or(ClientError::InvalidResponse))
+            .and_then(|value| wire(value).map_err(|_| ClientError::InvalidResponse))
+            .and_then(|value| {
+                if valid(&value) {
+                    Ok(value)
+                } else {
+                    Err(ClientError::InvalidResponse)
+                }
+            });
+        result.map_err(|error| Self::write_error(method, &key, error))
+    }
+
+    fn write_error(method: &str, key: &str, error: ClientError) -> ClientError {
+        match error {
+            ClientError::Unknown { .. } | ClientError::InvalidResponse => ClientError::WriteUnknown {
+                method: method.to_owned(),
+                key: key.to_owned(),
+                source: Box::new(error),
+            },
+            other => other,
+        }
     }
 
     /// 校验幂等请求键；无效时返回 `ClientError::InvalidKey`。
     pub fn request_key(key: &str) -> Result<&str, ClientError> {
-        if IdempotencyKey::new(key).is_ok() {
+        if valid_idempotency_key(key) {
             Ok(key)
         } else {
             Err(ClientError::InvalidKey)
-        }
-    }
-
-    fn exchange(
-        &self,
-        method: Method,
-        params: Value,
-        key: Option<&str>,
-    ) -> Result<Value, ClientError> {
-        self.exchange_named(method.as_str(), params, key)
-    }
-
-    pub(super) fn local_call<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<T, ClientError> {
-        let value = self.exchange_named(method, params, None)?;
-        serde_json::from_value(value).map_err(|_| ClientError::InvalidResponse)
-    }
-
-    fn exchange_named(
-        &self,
-        method: &str,
-        params: Value,
-        key: Option<&str>,
-    ) -> Result<Value, ClientError> {
-        // 每个连接只提交一次请求，响应必须回显同一 ID。
-        const ID: &str = "bee-cli";
-        let id = Id::new(ID).map_err(|_| ClientError::InvalidResponse)?;
-        let method = RpcMethod::new(method).map_err(|_| ClientError::InvalidResponse)?;
-        let mut request =
-            Request::new(id, method, params).map_err(|_| ClientError::InvalidResponse)?;
-        if let Some(key) = key {
-            request = request.with_idempotency_key(
-                IdempotencyKey::new(key).map_err(|_| ClientError::InvalidKey)?,
-            );
-        }
-        let frame = request.encode().map_err(|error| match error.code() {
-            ErrorCode::RequestTooLarge => ClientError::TooLarge,
-            _ => ClientError::InvalidResponse,
-        })?;
-        if frame.len() >= bee_apiary_client::MAX_REQUEST_BYTES {
-            return Err(ClientError::TooLarge);
-        }
-        let request = std::str::from_utf8(&frame).map_err(|_| ClientError::InvalidResponse)?;
-        let response = match &self.admin {
-            Some(admin) => bee_apiary_client::control_admin_frame(&self.socket, request, admin),
-            None => bee_apiary_client::control_frame(&self.socket, request),
-        }
-        .map_err(|error| match error {
-            Error::OutcomeUnknown { operation, .. } => ClientError::Unknown {
-                operation,
-                source: Some(error),
-            },
-            other => ClientError::Transport(other),
-        })?;
-        let response = Response::decode(&response).map_err(|_| ClientError::InvalidResponse)?;
-        // 管理认证在读取请求前完成，因此认证失败时尚无请求 ID。
-        let unauthenticated = response.id().is_none()
-            && response
-                .error_body()
-                .is_some_and(|error| error.code == ErrorCode::Unauthenticated);
-        if response.id().map(Id::as_str) != Some(ID) && !unauthenticated {
-            return Err(ClientError::InvalidResponse);
-        }
-        match response.body() {
-            ResponseBody::Result(result @ Value::Object(_)) => Ok(result.clone()),
-            ResponseBody::Error(error) => {
-                let code = error.code.as_str().to_owned();
-                let reason = error.reason().to_owned();
-                let message = error.message.clone();
-                let operation = match code.as_str() {
-                    "RESULT_UNKNOWN" => UncertainOperation::Management,
-                    "REJOIN_PUBLISH_UNCERTAIN" => UncertainOperation::RejoinPublish,
-                    _ => {
-                        return Err(ClientError::Rejected {
-                            code,
-                            reason,
-                            message,
-                        });
-                    }
-                };
-                Err(ClientError::Unknown {
-                    operation,
-                    source: None,
-                })
-            }
-            _ => Err(ClientError::InvalidResponse),
         }
     }
 }

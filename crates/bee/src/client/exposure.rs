@@ -15,23 +15,40 @@ pub struct Exposure<'a> {
 
 impl Exposure<'_> {
     pub fn status(&self, exposure: &[u8; 16]) -> Result<ExposureStatus, ClientError> {
-        self.client
-            .call_as(Method::ExposureStatus, json!({"exposure": hex(exposure)}))
+        self.client.typed_call(
+            Operation::ExposureStatus(p::ExposureRequest {
+                exposure: Some(exposure.to_vec()),
+            }),
+            |outcome| match outcome {
+                Outcome::ExposureStatus(value) => Some(value),
+                _ => None,
+            },
+        )
     }
 
     pub fn start(&self, exposure: &[u8; 16]) -> Result<ExposureStateChange, ClientError> {
-        self.client.write_as(
-            Method::ExposureStart,
-            json!({"exposure": hex(exposure)}),
+        self.client.typed_write(
+            Operation::ExposureStart(p::ExposureRequest {
+                exposure: Some(exposure.to_vec()),
+            }),
             None,
+            |outcome| match outcome {
+                Outcome::ExposureStart(value) => Some(value),
+                _ => None,
+            },
         )
     }
 
     pub fn stop(&self, exposure: &[u8; 16]) -> Result<ExposureStateChange, ClientError> {
-        self.client.write_as(
-            Method::ExposureStop,
-            json!({"exposure": hex(exposure)}),
+        self.client.typed_write(
+            Operation::ExposureStop(p::ExposureRequest {
+                exposure: Some(exposure.to_vec()),
+            }),
             None,
+            |outcome| match outcome {
+                Outcome::ExposureStop(value) => Some(value),
+                _ => None,
+            },
         )
     }
 }

@@ -1,23 +1,19 @@
 //! 成员本地控制的类型化分派与响应编码。
 //!
-//! 版本化信封、字段校验与错误体由 `bee-apiary-core` 和本地控制模块提供；这里只把
-//! `local.*` 方法映射到领域操作，并在协议边界编码响应。
+//! 协议层已经校验并解码请求；这里只把 `local.*` 方法映射到领域操作，并在内部边界
+//! 编码响应。
 
 use crate::Node;
+use crate::control_types::wire;
 use crate::local_control as control;
 use crate::management_rpc::{Hex, decode};
 use crate::member_control as mc;
-use crate::member_control::{
-    BenchStartParams, BenchStatusParams, LocalBenchStarted, LocalBenchStatus,
-};
-use bee_apiary_core::{
-    ErrorCode,
-    rpc::{Id, Request, decode_request},
-};
+use crate::member_control::{BenchStartParams, BenchStatusParams, LocalBenchStarted, LocalBenchStatus};
+use bee_control_protocol::{codec::DecodedRequest, proto};
 use bee_core::{Error, NodeId, Result, RpcFailure};
-use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
 use std::net::IpAddr;
+
+pub(super) type Id = String;
 
 pub(super) struct LocalRequest {
     pub id: Id,
@@ -58,230 +54,123 @@ pub(super) enum Command {
     Revoke(mc::RevokeParams),
 }
 
-fn decode_params<T: DeserializeOwned>(
-    request: &Request,
-    id: &Value,
-) -> std::result::Result<T, Value> {
-    serde_json::from_value(request.params().clone())
-        .map_err(|_| control::error(id.clone(), "INVALID_ARGUMENT", "Invalid request"))
-}
-
-pub(super) fn parse(
-    bytes: &[u8],
+pub(super) fn parse_decoded(
+    decoded: &DecodedRequest,
     authorized: bool,
-) -> Option<std::result::Result<LocalRequest, Value>> {
-    let envelope: Value = serde_json::from_slice(bytes).ok()?;
-    let method = envelope.get("method").and_then(Value::as_str)?;
-    if !method.starts_with("local.") {
+) -> Option<std::result::Result<LocalRequest, proto::Response>> {
+    use proto::request::Operation as Op;
+    let operation = decoded.operation()?;
+    if !matches!(
+        operation,
+        Op::LocalStatus(_)
+            | Op::LocalStatistics(_)
+            | Op::LocalStop(_)
+            | Op::LocalBenchStart(_)
+            | Op::LocalBenchStatus(_)
+            | Op::LocalConfigSubmit(_)
+            | Op::LocalConfigStatus(_)
+            | Op::LocalStun(_)
+            | Op::LocalStunStatus(_)
+            | Op::LocalDhtSeedsRefresh(_)
+            | Op::LocalDhtSecretRotate(_)
+            | Op::LocalDisconnect(_)
+            | Op::LocalDefinition(_)
+            | Op::LocalInstance(_)
+            | Op::LocalPolicy(_)
+            | Op::LocalCandidates(_)
+            | Op::LocalProxy(_)
+            | Op::LocalStopProxy(_)
+            | Op::LocalProxyStatus(_)
+            | Op::LocalGuestResource(_)
+            | Op::LocalGuestGrant(_)
+            | Op::LocalGuestBundle(_)
+            | Op::LocalGuestStatus(_)
+            | Op::LocalExposureLease(_)
+            | Op::LocalExpose(_)
+            | Op::LocalStopExposure(_)
+            | Op::LocalExposureStatus(_)
+            | Op::LocalWithdraw(_)
+            | Op::LocalRevoke(_)
+    ) {
         return None;
     }
-    Some(match decode_request(bytes) {
-        Err(rejected) => {
-            let (code, message) = match rejected.code() {
-                ErrorCode::RequestTooLarge => {
-                    ("REQUEST_TOO_LARGE", "The request exceeds the input limit")
-                }
-                _ => ("INVALID_ARGUMENT", "Invalid request"),
-            };
-            let id = rejected
-                .reply_id()
-                .map(|id| json!(id.as_str()))
-                .unwrap_or(Value::Null);
-            Err(control::error(id, code, message))
-        }
-        Ok(request) => {
-            let id = request.id().clone();
-            let id_value = json!(id.as_str());
-            if request.idempotency_key().is_some() {
-                return Some(Err(control::error(
-                    id_value,
-                    "INVALID_ARGUMENT",
-                    "Unexpected idempotency key",
-                )));
+    let id = decoded.id.clone();
+    let invalid = || control::error(id.clone(), "INVALID_ARGUMENT", "Invalid request");
+    let denied = || control::error(id.clone(), "UNSUPPORTED", "Method or feature unavailable");
+    if decoded.idempotency_key.is_some() {
+        return Some(Err(control::error(
+            id,
+            "INVALID_ARGUMENT",
+            "Unexpected idempotency key",
+        )));
+    }
+    if !authorized && !matches!(operation, Op::LocalStatus(_) | Op::LocalStatistics(_)) {
+        return Some(Err(denied()));
+    }
+    let parsed: Result<Command> = (|| {
+        Ok(match operation {
+            Op::LocalStatus(_) => Command::Status,
+            Op::LocalStatistics(_) => Command::Statistics,
+            Op::LocalStop(_) => Command::Stop,
+            Op::LocalBenchStart(v) => Command::BenchStart(wire(v.clone())?),
+            Op::LocalBenchStatus(v) => Command::BenchStatus(wire::<BenchStatusParams>(v.clone())?.run_id),
+            Op::LocalConfigSubmit(v) => Command::ConfigSubmit(wire(v.clone())?),
+            Op::LocalConfigStatus(_) => Command::ConfigStatus,
+            Op::LocalStun(v) => Command::Stun(wire(v.clone())?),
+            Op::LocalStunStatus(_) => Command::StunStatus,
+            #[cfg(feature = "connectivity-dht")]
+            Op::LocalDhtSeedsRefresh(_) => Command::DhtSeedsRefresh,
+            #[cfg(feature = "connectivity-dht")]
+            Op::LocalDhtSecretRotate(v) => Command::DhtSecretRotate(wire(v.clone())?),
+            #[cfg(not(feature = "connectivity-dht"))]
+            Op::LocalDhtSeedsRefresh(_) | Op::LocalDhtSecretRotate(_) => {
+                return Err(Error::Rpc(RpcFailure::Unsupported));
             }
-            let empty = request
-                .params()
-                .as_object()
-                .is_some_and(|params| params.is_empty());
-            let invalid =
-                || control::error(id_value.clone(), "INVALID_ARGUMENT", "Invalid request");
-            let denied = || {
-                control::error(
-                    id_value.clone(),
-                    "UNSUPPORTED",
-                    "Method or feature unavailable",
-                )
-            };
-            let command = |variant: Command| LocalRequest {
+            Op::LocalDisconnect(v) => Command::Disconnect(wire(v.clone())?),
+            Op::LocalDefinition(v) => Command::Definition(wire(v.clone())?),
+            Op::LocalInstance(v) => Command::Instance(wire(v.clone())?),
+            Op::LocalPolicy(v) => Command::Policy(wire(v.clone())?),
+            Op::LocalCandidates(v) => Command::Candidates(wire(v.clone())?),
+            Op::LocalProxy(v) => Command::Proxy(wire(v.clone())?),
+            Op::LocalStopProxy(v) => Command::StopProxy(wire(v.clone())?),
+            Op::LocalProxyStatus(v) => Command::ProxyStatus(wire(v.clone())?),
+            Op::LocalGuestResource(v) => Command::GuestResource(wire(v.clone())?),
+            Op::LocalGuestGrant(v) => Command::GuestGrant(wire(v.clone())?),
+            Op::LocalGuestBundle(v) => Command::GuestBundle(wire(v.clone())?),
+            Op::LocalGuestStatus(_) => Command::GuestStatus,
+            Op::LocalExposureLease(v) => Command::ExposureLease(wire(v.clone())?),
+            Op::LocalExpose(v) => Command::Expose(wire(v.clone())?),
+            Op::LocalStopExposure(v) => Command::StopExposure(wire(v.clone())?),
+            Op::LocalExposureStatus(v) => Command::ExposureStatus(wire(v.clone())?),
+            Op::LocalWithdraw(v) => Command::Withdraw(wire(v.clone())?),
+            Op::LocalRevoke(v) => Command::Revoke(wire(v.clone())?),
+            _ => unreachable!(),
+        })
+    })();
+    Some(
+        parsed
+            .map(|command| LocalRequest {
                 id: id.clone(),
-                command: variant,
-            };
-            let method = request.method();
-            if method == mc::STATUS_METHOD {
-                return Some(if empty {
-                    Ok(command(Command::Status))
+                command,
+            })
+            .map_err(|error| {
+                if matches!(error, Error::Rpc(RpcFailure::Unsupported)) {
+                    denied()
                 } else {
-                    Err(invalid())
-                });
-            }
-            if method == mc::STATISTICS_METHOD {
-                return Some(if empty {
-                    Ok(command(Command::Statistics))
-                } else {
-                    Err(invalid())
-                });
-            }
-            if !authorized {
-                return Some(Err(denied()));
-            }
-            let parsed = match method {
-                mc::STOP_METHOD => {
-                    if !empty {
-                        return Some(Err(invalid()));
-                    }
-                    Command::Stop
+                    invalid()
                 }
-                mc::BENCH_START_METHOD => {
-                    match decode_params::<BenchStartParams>(&request, &id_value) {
-                        Ok(params) => Command::BenchStart(params),
-                        Err(response) => return Some(Err(response)),
-                    }
-                }
-                mc::BENCH_STATUS_METHOD => {
-                    match decode_params::<BenchStatusParams>(&request, &id_value) {
-                        Ok(params) => Command::BenchStatus(params.run_id),
-                        Err(response) => return Some(Err(response)),
-                    }
-                }
-                mc::CONFIG_SUBMIT_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::ConfigSubmit(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::CONFIG_STATUS_METHOD => {
-                    if !empty {
-                        return Some(Err(invalid()));
-                    }
-                    Command::ConfigStatus
-                }
-                mc::STUN_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::Stun(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::STUN_STATUS_METHOD => {
-                    if !empty {
-                        return Some(Err(invalid()));
-                    }
-                    Command::StunStatus
-                }
-                #[cfg(feature = "connectivity-dht")]
-                mc::DHT_SEEDS_REFRESH_METHOD => {
-                    if !empty {
-                        return Some(Err(invalid()));
-                    }
-                    Command::DhtSeedsRefresh
-                }
-                #[cfg(feature = "connectivity-dht")]
-                mc::DHT_SECRET_ROTATE_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::DhtSecretRotate(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::DISCONNECT_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::Disconnect(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::DEFINITION_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::Definition(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::INSTANCE_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::Instance(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::POLICY_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::Policy(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::CANDIDATES_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::Candidates(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::PROXY_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::Proxy(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::STOP_PROXY_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::StopProxy(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::PROXY_STATUS_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::ProxyStatus(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::GUEST_RESOURCE_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::GuestResource(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::GUEST_GRANT_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::GuestGrant(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::GUEST_BUNDLE_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::GuestBundle(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::GUEST_STATUS_METHOD => {
-                    if !empty {
-                        return Some(Err(invalid()));
-                    }
-                    Command::GuestStatus
-                }
-                mc::EXPOSURE_LEASE_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::ExposureLease(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::EXPOSE_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::Expose(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::STOP_EXPOSURE_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::StopExposure(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::EXPOSURE_STATUS_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::ExposureStatus(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::WITHDRAW_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::Withdraw(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                mc::REVOKE_METHOD => match decode_params(&request, &id_value) {
-                    Ok(params) => Command::Revoke(params),
-                    Err(response) => return Some(Err(response)),
-                },
-                _ => return Some(Err(denied())),
-            };
-            Ok(command(parsed))
-        }
-    })
+            }),
+    )
 }
 
-pub(super) fn bench_peer(
-    target: &str,
-    resolve: impl FnOnce(IpAddr) -> Result<NodeId>,
-) -> Result<NodeId> {
+pub(super) fn bench_peer(target: &str, resolve: impl FnOnce(IpAddr) -> Result<NodeId>) -> Result<NodeId> {
     match target.parse::<IpAddr>() {
         Ok(address) => resolve(address),
         Err(_) => decode::<32>(target),
     }
 }
 
-pub(super) fn bench_start(
-    node: &mut Node,
-    peer: NodeId,
-    channel: Option<&str>,
-    now: u64,
-) -> Result<LocalBenchStarted> {
+pub(super) fn bench_start(node: &mut Node, peer: NodeId, channel: Option<&str>, now: u64) -> Result<LocalBenchStarted> {
     let channel = channel.map(crate::bench::channel).transpose()?;
     let started = node.bench_start(peer, channel, now)?;
     Ok(LocalBenchStarted {
@@ -315,9 +204,9 @@ pub(super) fn config_submit(
 }
 
 pub(super) fn config_status(node: &Node) -> Result<mc::LocalConfigStatus> {
-    let state = node.management_state().ok_or(Error::Governance(
-        bee_core::management::GovernanceError::NotEnabled,
-    ))?;
+    let state = node
+        .management_state()
+        .ok_or(Error::Governance(bee_core::management::GovernanceError::NotEnabled))?;
     let (head, head_id) = state.head();
     let addresses = node
         .address_view()
@@ -346,11 +235,7 @@ pub(super) fn config_status(node: &Node) -> Result<mc::LocalConfigStatus> {
     })
 }
 
-pub(super) fn stun(
-    node: &mut Node,
-    params: &mc::StunParams,
-    now: u64,
-) -> Result<mc::LocalStunStarted> {
+pub(super) fn stun(node: &mut Node, params: &mc::StunParams, now: u64) -> Result<mc::LocalStunStarted> {
     node.begin_stun(params.socket, params.server, now)?;
     Ok(mc::LocalStunStarted {
         socket: params.socket,
@@ -419,24 +304,14 @@ pub(super) fn definition(
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
-pub(super) fn instance(
-    node: &mut Node,
-    params: &mc::InstanceParams,
-    wall: u64,
-    now: u64,
-) -> Result<mc::LocalObject> {
+pub(super) fn instance(node: &mut Node, params: &mc::InstanceParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let body = params.body.decode(625)?;
     let instance = bee_core::service::registry::Instance::decode_body(&body)?;
     let id = node.submit_service_instance(instance, wall, now)?;
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
-pub(super) fn policy(
-    node: &mut Node,
-    params: &mc::PolicyParams,
-    wall: u64,
-    now: u64,
-) -> Result<mc::LocalObject> {
+pub(super) fn policy(node: &mut Node, params: &mc::PolicyParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let body = params.body.decode(625)?;
     let event = bee_core::service::policy::Event::decode_body(&body)?;
     let id = node.submit_policy(event, params.expires, wall, now)?;
@@ -462,10 +337,7 @@ pub(super) fn candidates(
     Ok(mc::LocalCandidates { items })
 }
 
-pub(super) fn guest_resource(
-    node: &Node,
-    params: &mc::GuestResourceParams,
-) -> mc::LocalGuestResource {
+pub(super) fn guest_resource(node: &Node, params: &mc::GuestResourceParams) -> mc::LocalGuestResource {
     mc::LocalGuestResource {
         id: Hex(bee_core::service::grant::guest_service_id(
             node.trust.network,
@@ -509,22 +381,12 @@ pub(super) fn exposure_lease(
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
-pub(super) fn withdraw(
-    node: &mut Node,
-    params: &mc::WithdrawParams,
-    wall: u64,
-    now: u64,
-) -> Result<mc::LocalObject> {
+pub(super) fn withdraw(node: &mut Node, params: &mc::WithdrawParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let id = node.submit_service_withdrawal(params.kind, params.target.0, wall, now)?;
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
-pub(super) fn revoke(
-    node: &mut Node,
-    params: &mc::RevokeParams,
-    wall: u64,
-    now: u64,
-) -> Result<mc::LocalObject> {
+pub(super) fn revoke(node: &mut Node, params: &mc::RevokeParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let id = node.submit_guest_revocation(
         bee_core::service::grant::Revocation {
             target_kind: params.kind,
@@ -536,19 +398,14 @@ pub(super) fn revoke(
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
-/// 编码版本化成功响应。
-pub(super) fn success(id: &Id, result: impl Serialize) -> Result<Value> {
-    let result = serde_json::to_value(result).map_err(|_| Error::Rpc(RpcFailure::Internal))?;
-    Ok(control::result(id, result))
+pub(super) fn success(id: &Id, outcome: proto::response::Outcome) -> Result<proto::Response> {
+    Ok(control::result(id.clone(), outcome))
 }
 
-/// 将本地控制操作错误编码为与管理 RPC 一致的错误体。
-pub(super) fn failure(id: Value, error: &Error) -> Value {
+pub(super) fn failure(id: Id, error: &Error) -> proto::Response {
     let (code, reason) = match error {
         Error::Rpc(failure) => (failure.code(), failure.reason()),
-        Error::Decode(_) | Error::Identifier(_) | Error::Invalid(_) => {
-            ("INVALID_ARGUMENT", "INVALID_ARGUMENT")
-        }
+        Error::Decode(_) | Error::Identifier(_) | Error::Invalid(_) => ("INVALID_ARGUMENT", "INVALID_ARGUMENT"),
         _ => ("INTERNAL", "INTERNAL"),
     };
     control::error_with_reason(id, code, reason, &error.to_string())

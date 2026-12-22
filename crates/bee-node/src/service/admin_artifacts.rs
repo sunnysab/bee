@@ -1,17 +1,17 @@
 //! Admin-only adapters for Authority tickets and the fresh-identity rejoin owner.
 use super::{
     control::MAX_INPUT,
-    mgmt_api::{BAD, DENIED, UNAVAILABLE, typed},
+    mgmt_api::{BAD, DENIED, UNAVAILABLE},
 };
+use crate::control_types::wire;
 use crate::{
     Node,
     management_rpc::{
-        Decimal, Hex, OperationCommit, RejoinImported, RejoinInputFormat, RejoinPrepareState,
-        RejoinPrepared, RejoinPublishState, RejoinRequirements, TicketAdmission,
-        TicketAdmissionState, TicketInspection, TicketIssuance, TicketIssueState, decode_base64,
-        hex, signing_input_base64,
+        OperationCommit, RejoinImported, RejoinInputFormat, RejoinPrepareState, RejoinPublishState, TicketAdmission,
+        TicketAdmissionState, TicketInspection, TicketIssueState, hex,
     },
 };
+use bee_control_protocol::proto::{self, request::Operation, response::Outcome as Reply};
 use bee_core::RpcFailure;
 use bee_core::{
     Error, Result,
@@ -21,8 +21,6 @@ use bee_core::{
 };
 use bee_local_config::authorization::Store;
 use bee_provision::rejoin;
-use serde::Deserialize;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -31,38 +29,22 @@ const TICKET_POP_DOMAIN: &[u8] = b"bee-admin-ticket-admit-v1\0";
 // Keep space for the largest request ID, replay key and fixed import envelope.
 const MAX_REJOIN_BYTES: usize = (MAX_INPUT - 768) / 4 * 3;
 
-fn encode(value: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(|_| Error::Rpc(RpcFailure::Internal))
+fn read_ticket(bytes: &[u8]) -> Result<Ticket> {
+    if bytes.len() != TICKET_LEN {
+        return Err(BAD);
+    }
+    Ticket::decode(bytes).map_err(|_| BAD)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Inspect {
-    ticket: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Admit {
-    ticket: String,
-    subject_proof: Hex<64>,
-}
-
-fn read_ticket(text: &str) -> Result<(Vec<u8>, Ticket)> {
-    let bytes = decode_base64(text, TICKET_LEN)?;
-    let ticket = Ticket::decode(&bytes).map_err(|_| BAD)?;
-    Ok((bytes, ticket))
-}
-
-pub(super) fn inspect(params: Value, node: &Node, wall: u64) -> Result<Value> {
-    let Inspect { ticket } = typed(params)?;
-    let (_, ticket) = read_ticket(&ticket)?;
+pub(super) fn inspect(params: Operation, node: &Node, wall: u64) -> Result<Reply> {
+    let Operation::TicketsInspect(params) = params else {
+        return Err(BAD);
+    };
+    let ticket = read_ticket(&params.ticket.ok_or(BAD)?)?;
     let enrollment = node.enrollment.as_ref().ok_or(UNAVAILABLE)?;
-    let verified = ticket
-        .verify(node.trust.network, &enrollment.roots, wall)
-        .is_ok();
+    let verified = ticket.verify(node.trust.network, &enrollment.roots, wall).is_ok();
     let c = ticket.claims;
-    encode(TicketInspection {
+    Ok(Reply::TicketsInspect(wire(TicketInspection {
         subject: c.subject,
         network: c.network,
         revision: c.revision,
@@ -70,7 +52,7 @@ pub(super) fn inspect(params: Value, node: &Node, wall: u64) -> Result<Value> {
         expires: c.expires,
         revoked: c.revoked,
         verified,
-    })
+    })?))
 }
 
 fn admit_input(owner: &[u8; 32], ticket: &[u8]) -> Vec<u8> {
@@ -81,12 +63,13 @@ fn admit_input(owner: &[u8; 32], ticket: &[u8]) -> Vec<u8> {
     input
 }
 
-pub(super) fn admit(params: Value, node: &mut Node, wall: u64, now: u64) -> Result<Value> {
-    let Admit {
-        ticket,
-        subject_proof,
-    } = typed(params)?;
-    let (encoded, ticket) = read_ticket(&ticket)?;
+pub(super) fn admit(params: Operation, node: &mut Node, wall: u64, now: u64) -> Result<Reply> {
+    let Operation::TicketsAdmit(params) = params else {
+        return Err(BAD);
+    };
+    let encoded = params.ticket.ok_or(BAD)?;
+    let subject_proof: [u8; 64] = wire(params.subject_proof.ok_or(BAD)?)?;
+    let ticket = read_ticket(&encoded)?;
     let enrollment = node.enrollment.as_ref().ok_or(UNAVAILABLE)?;
     enrollment.authorization.ensure_healthy()?;
     ticket.verify(node.trust.network, &enrollment.roots, wall)?;
@@ -96,7 +79,7 @@ pub(super) fn admit(params: Value, node: &mut Node, wall: u64, now: u64) -> Resu
     verify_signature(
         &ticket.claims.subject,
         &admit_input(&node.id(), &encoded),
-        &subject_proof.0,
+        &subject_proof,
     )
     .map_err(|_| DENIED)?;
     let id = node_id(&ticket.claims.subject);
@@ -114,64 +97,48 @@ pub(super) fn admit(params: Value, node: &mut Node, wall: u64, now: u64) -> Resu
         }
         return Err(err);
     }
-    encode(TicketAdmission {
+    Ok(Reply::TicketsAdmit(wire(TicketAdmission {
         node: id,
         revision,
         state: TicketAdmissionState::AdmittedLocal,
-    })
+    })?))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthorityInput {
-    authority_ref: Hex<32>,
-    claims: TicketParameters,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TicketParameters {
-    network: Hex<6>,
-    subject: Hex<32>,
-    revision: Decimal,
-    valid_from: Decimal,
-    expires: Decimal,
-    relay: Option<bool>,
-    data: Option<bool>,
-}
-
-pub(super) fn issuance(
-    params: Value,
-    revoke: bool,
-    network: [u8; 6],
-) -> Result<([u8; 32], TicketClaims)> {
-    if revoke && (params["claims"].get("relay").is_some() || params["claims"].get("data").is_some())
-    {
+pub(super) fn issuance(params: Operation, revoke: bool, network: [u8; 6]) -> Result<([u8; 32], TicketClaims)> {
+    let (authority_ref, c) = match params {
+        Operation::TicketsIssue(p) if !revoke => (p.authority_ref, p.claims),
+        Operation::TicketsRevoke(p) if revoke => (p.authority_ref, p.claims),
+        _ => return Err(BAD),
+    };
+    let authority_ref: [u8; 32] = wire(authority_ref.ok_or(BAD)?)?;
+    let c = c.ok_or(BAD)?;
+    if revoke && (c.relay.is_some() || c.data.is_some()) {
         return Err(BAD);
     }
-    let AuthorityInput {
-        authority_ref,
-        claims: c,
-    } = typed(params)?;
-    if authority_ref.0 == [0; 32]
-        || c.network.0 != network
-        || c.subject.0 == [0; 32]
-        || c.revision.0 == 0
+    let claim_network: [u8; 6] = wire(c.network.ok_or(BAD)?)?;
+    let subject: [u8; 32] = wire(c.subject.ok_or(BAD)?)?;
+    let revision = c.revision.ok_or(BAD)?;
+    let valid_from = c.valid_from.ok_or(BAD)?;
+    let expires = c.expires.ok_or(BAD)?;
+    if authority_ref == [0; 32]
+        || claim_network != network
+        || subject == [0; 32]
+        || revision == 0
         // Online issuance stays time-limited; permanent certificates are issued offline.
-        || c.expires.0 == u64::MAX
-        || c.expires.0 <= c.valid_from.0
-        || c.expires.0 - c.valid_from.0 > 3600
+        || expires == u64::MAX
+        || expires <= valid_from
+        || expires - valid_from > 3600
     {
         return Err(BAD);
     }
     Ok((
-        authority_ref.0,
+        authority_ref,
         TicketClaims {
             network,
-            subject: c.subject.0,
-            revision: c.revision.0,
-            not_before: c.valid_from.0,
-            expires: c.expires.0,
+            subject,
+            revision,
+            not_before: valid_from,
+            expires,
             relay: if revoke { false } else { c.relay.ok_or(BAD)? },
             data: if revoke { false } else { c.data.ok_or(BAD)? },
             revoked: revoke,
@@ -185,32 +152,13 @@ pub(super) struct Authority {
 }
 
 impl Authority {
-    pub fn open(
-        directory: &Path,
-        network: [u8; 6],
-        signer: Identity,
-        initialize: bool,
-    ) -> Result<Self> {
-        let ledger = Store::open_authority(
-            &directory.join("authority-issuance"),
-            network,
-            signer.id(),
-            initialize,
-        )?;
+    pub fn open(directory: &Path, network: [u8; 6], signer: Identity, initialize: bool) -> Result<Self> {
+        let ledger = Store::open_authority(&directory.join("authority-issuance"), network, signer.id(), initialize)?;
         Ok(Self { signer, ledger })
     }
 
-    pub fn recover(
-        &self,
-        authority_ref: [u8; 32],
-        claims: &TicketClaims,
-        digest: &str,
-        wall: u64,
-    ) -> Option<String> {
-        if self.signer.public() != authority_ref
-            || claims.not_before > wall
-            || wall >= claims.expires
-        {
+    pub fn recover(&self, authority_ref: [u8; 32], claims: &TicketClaims, digest: &[u8], wall: u64) -> Option<Vec<u8>> {
+        if self.signer.public() != authority_ref || claims.not_before > wall || wall >= claims.expires {
             return None;
         }
         let entry = self.ledger.entry(&node_id(&claims.subject)).ok()??;
@@ -218,21 +166,14 @@ impl Authority {
             return None;
         }
         let encoded = entry.ticket.encode().ok()?;
-        (hex(&Sha256::digest(&encoded)) == digest).then(|| signing_input_base64(&encoded))
+        (Sha256::digest(&encoded).as_slice() == digest).then(|| encoded.to_vec())
     }
 
-    pub fn sign(
-        &mut self,
-        authority_ref: [u8; 32],
-        claims: TicketClaims,
-        wall: u64,
-    ) -> Result<Value> {
+    pub fn sign(&mut self, authority_ref: [u8; 32], claims: TicketClaims, wall: u64) -> Result<proto::TicketIssuance> {
         if self.signer.public() != authority_ref {
             return Err(SIGNER_UNAVAILABLE);
         }
-        self.ledger
-            .ensure_healthy()
-            .map_err(|_| SIGNER_UNAVAILABLE)?;
+        self.ledger.ensure_healthy().map_err(|_| SIGNER_UNAVAILABLE)?;
         if claims.not_before > wall || wall >= claims.expires {
             return Err(BAD);
         }
@@ -246,30 +187,18 @@ impl Authority {
             }
             return Err(error);
         }
-        encode(TicketIssuance {
-            ticket: Some(signing_input_base64(&encoded)),
-            ticket_sha256: Sha256::digest(&encoded).into(),
-            revision,
-            state: if revoked {
+        let ticket_sha256 = Sha256::digest(&encoded).to_vec();
+        Ok(proto::TicketIssuance {
+            ticket: Some(encoded),
+            ticket_sha256: Some(ticket_sha256),
+            revision: Some(revision),
+            state: Some(wire(if revoked {
                 TicketIssueState::Revoked
             } else {
                 TicketIssueState::Issued
-            },
+            })?),
         })
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Prepare {
-    checkpoint_id: Option<crate::management_rpc::Identifier<CommitId>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Import {
-    rejoin_id: Hex<16>,
-    package: String,
 }
 
 pub(super) struct Rejoin {
@@ -294,10 +223,10 @@ impl Rejoin {
         }
     }
 
-    pub fn request(&self, id: [u8; 16], admin: [u8; 32]) -> Option<String> {
+    pub fn request(&self, id: [u8; 16], admin: [u8; 32]) -> Option<Vec<u8>> {
         let attempt = self.attempt.as_ref()?;
         (attempt.id == id && attempt.admin == admin && !attempt.session.expired())
-            .then(|| signing_input_base64(attempt.session.request()))
+            .then(|| attempt.session.request().to_vec())
     }
 
     pub fn expire(&mut self) {
@@ -306,16 +235,13 @@ impl Rejoin {
         }
     }
 
-    pub fn prepare(
-        &mut self,
-        params: Value,
-        node: &Node,
-        state: &State,
-        admin: [u8; 32],
-    ) -> Result<Value> {
-        let p: Prepare = typed(params)?;
+    pub fn prepare(&mut self, params: Operation, node: &Node, state: &State, admin: [u8; 32]) -> Result<Reply> {
+        let Operation::RejoinPrepare(p) = params else {
+            return Err(BAD);
+        };
+        let checkpoint_id: Option<CommitId> = wire(p.checkpoint_id)?;
         let checkpoint = state.head();
-        if p.checkpoint_id.is_some_and(|id| id.0 != checkpoint.1) {
+        if checkpoint_id.is_some_and(|id| id != checkpoint.1) {
             return Err(Error::Rpc(RpcFailure::StaleVersion));
         }
         self.expire();
@@ -333,7 +259,7 @@ impl Rejoin {
             old_node: node.id(),
             authorities: enrollment.roots.clone(),
         })?;
-        let request = signing_input_base64(session.request());
+        let request = session.request().to_vec();
         self.attempt = Some(Attempt {
             id,
             admin,
@@ -342,37 +268,39 @@ impl Rejoin {
             root: state.root(),
             epoch: state.epoch(),
         });
-        encode(RejoinPrepared {
-            rejoin_id: id,
+        Ok(Reply::RejoinPrepare(proto::RejoinPrepared {
+            rejoin_id: Some(id.to_vec()),
             request: Some(request),
-            state: RejoinPrepareState::Prepared,
-            requirements: RejoinRequirements {
-                input_format: RejoinInputFormat::Rjnb,
-                max_package_bytes: MAX_REJOIN_BYTES,
-                live_seconds: 60,
-                checkpoint_id: checkpoint.1,
-            },
-        })
+            state: Some(wire(RejoinPrepareState::Prepared)?),
+            requirements: Some(proto::RejoinRequirements {
+                input_format: Some(wire(RejoinInputFormat::Rjnb)?),
+                max_package_bytes: Some(MAX_REJOIN_BYTES as u64),
+                live_seconds: Some(60),
+                checkpoint_id: Some(wire(checkpoint.1)?),
+            }),
+        }))
     }
 
     pub fn import(
         &mut self,
-        params: Value,
+        params: Operation,
         state: &State,
         admin: [u8; 32],
         wall: u64,
-    ) -> Result<impl FnOnce() -> Result<Value> + use<>> {
-        let Import { rejoin_id, package } = typed(params)?;
-        if package.len() > MAX_REJOIN_BYTES.div_ceil(3) * 4 {
+    ) -> Result<impl FnOnce() -> Result<Reply> + use<>> {
+        let Operation::RejoinImport(params) = params else {
+            return Err(BAD);
+        };
+        let rejoin_id: [u8; 16] = wire(params.rejoin_id.ok_or(BAD)?)?;
+        let bytes = params.package.ok_or(BAD)?;
+        if bytes.len().div_ceil(3) > MAX_REJOIN_BYTES.div_ceil(3) {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
-        let bytes = decode_base64(&package, MAX_REJOIN_BYTES)?;
+        if bytes.len() > MAX_REJOIN_BYTES {
+            return Err(BAD);
+        }
         self.expire();
-        let Some(attempt) = self
-            .attempt
-            .as_ref()
-            .filter(|a| a.id == rejoin_id.0 && a.admin == admin)
-        else {
+        let Some(attempt) = self.attempt.as_ref().filter(|a| a.id == rejoin_id && a.admin == admin) else {
             return Err(Error::Rpc(RpcFailure::NotFound));
         };
         if attempt.root != state.root() || attempt.epoch != state.epoch() {
@@ -382,11 +310,10 @@ impl Rejoin {
         let directory = format!("rejoin-{}", hex(&attempt.id));
         let target = self.target_parent.join(&directory);
         Ok(move || {
-            let (published, head) =
-                attempt
-                    .session
-                    .complete_after(&bytes, wall, &target, attempt.checkpoint)?;
-            encode(RejoinImported {
+            let (published, head) = attempt
+                .session
+                .complete_after(&bytes, wall, &target, attempt.checkpoint)?;
+            Ok(Reply::RejoinImport(wire(RejoinImported {
                 state: RejoinPublishState::Published,
                 owner: published.owner,
                 head: OperationCommit {
@@ -394,7 +321,7 @@ impl Rejoin {
                     commit_id: head.1,
                 },
                 directory,
-            })
+            })?))
         })
     }
 }

@@ -19,10 +19,10 @@ bee-core = { path = "../bee-core" }
 bee-local-config = { path = "../bee-local-config" }
 bee-node = { path = "../bee-node", default-features = false }
 bee-provision = { path = "../bee-provision" }
+base64.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
-bee-apiary-client = { path = "../bee-apiary-client" }
-bee-apiary-core = { path = "../bee-apiary-core" }
+bee-control-client = { path = "../bee-control-client" }
+bee-control-protocol = { path = "../bee-control-protocol" }

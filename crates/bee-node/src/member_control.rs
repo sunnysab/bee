@@ -1,7 +1,7 @@
 //! 成员本地控制协议的类型化请求与响应记录。
 //!
-//! 信封、错误体与字段上限复用 `bee-apiary-core` 的版本化 RPC；这里只定义本地成员控制
-//! 自己的方法名、参数和结果，服务端与 CLI 共用这些记录。
+//! 信封、错误体与字段上限由 `bee-control-protocol` 的 v2 消息定义；这里只定义本地成员
+//! 控制自己的方法名、参数和结果，服务端与 CLI 共用这些记录。
 
 use crate::management_rpc::{BenchStatus, GuestBundle, Hex};
 use bee_core::{Error, Result, RpcFailure};
@@ -122,8 +122,7 @@ impl EncodedBody {
         {
             return Err(Error::Rpc(RpcFailure::InvalidArgument));
         }
-        bee_core::encoding::decode_vec(text.as_bytes())
-            .ok_or(Error::Rpc(RpcFailure::InvalidArgument))
+        bee_core::encoding::decode_vec(text.as_bytes()).ok_or(Error::Rpc(RpcFailure::InvalidArgument))
     }
 }
 

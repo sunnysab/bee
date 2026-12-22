@@ -1,0 +1,602 @@
+syntax = "proto3";
+package bee.control;
+
+message Empty {}
+
+message StringList {
+  repeated string items = 1;
+}
+
+message Hex32List {
+  // @len 32
+  repeated bytes items = 1;
+}
+
+enum Effect {
+  EFFECT_UNSPECIFIED = 0;
+  EFFECT_ALLOW = 1;
+  EFFECT_DENY = 2;
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_LOCAL_TO_REMOTE = 1;
+  DIRECTION_REMOTE_TO_LOCAL = 2;
+}
+
+enum PolicyEffect {
+  POLICY_EFFECT_UNSPECIFIED = 0;
+  POLICY_EFFECT_ALLOW = 1;
+  POLICY_EFFECT_DENY = 2;
+  POLICY_EFFECT_REVOKE = 3;
+}
+
+enum PoolKind {
+  POOL_KIND_UNSPECIFIED = 0;
+  POOL_KIND_MEMBER = 1;
+  POOL_KIND_GUEST = 2;
+}
+
+enum AddressClaimKind {
+  ADDRESS_CLAIM_KIND_UNSPECIFIED = 0;
+  ADDRESS_CLAIM_KIND_STATIC = 1;
+  ADDRESS_CLAIM_KIND_DYNAMIC = 2;
+  ADDRESS_CLAIM_KIND_GUEST = 3;
+  ADDRESS_CLAIM_KIND_VIP = 4;
+  ADDRESS_CLAIM_KIND_PINNED = 5;
+}
+
+enum DhtMode {
+  DHT_MODE_UNSPECIFIED = 0;
+  DHT_MODE_OFF = 1;
+  DHT_MODE_LOOKUP = 2;
+  DHT_MODE_ANNOUNCE = 3;
+}
+
+enum Enforcement {
+  ENFORCEMENT_UNSPECIFIED = 0;
+  ENFORCEMENT_ADVISORY = 1;
+  ENFORCEMENT_GUARDED = 2;
+}
+
+enum RoutePolicy {
+  ROUTE_POLICY_UNSPECIFIED = 0;
+  ROUTE_POLICY_PREFER_DIRECT = 1;
+  ROUTE_POLICY_PREFER_RELAY = 2;
+  ROUTE_POLICY_DIRECT_ONLY = 3;
+  ROUTE_POLICY_RELAY_ONLY = 4;
+}
+
+enum PathFamily {
+  PATH_FAMILY_UNSPECIFIED = 0;
+  PATH_FAMILY_ANY = 1;
+  PATH_FAMILY_IPV4_ONLY = 2;
+  PATH_FAMILY_IPV6_ONLY = 3;
+}
+
+enum OperationState {
+  OPERATION_STATE_UNSPECIFIED = 0;
+  OPERATION_STATE_COMMITTED = 1;
+  OPERATION_STATE_QUEUED = 2;
+  OPERATION_STATE_UNKNOWN = 3;
+}
+
+enum ServiceLifecycle {
+  SERVICE_LIFECYCLE_UNSPECIFIED = 0;
+  SERVICE_LIFECYCLE_STARTED = 1;
+  SERVICE_LIFECYCLE_STOPPED = 2;
+}
+
+enum KernelPreference {
+  KERNEL_PREFERENCE_UNSPECIFIED = 0;
+  KERNEL_PREFERENCE_USERSPACE = 1;
+  KERNEL_PREFERENCE_KERNEL = 2;
+  KERNEL_PREFERENCE_AUTO = 3;
+}
+
+// @json lower
+enum KernelDataplaneMode {
+  KERNEL_DATAPLANE_MODE_UNSPECIFIED = 0;
+  KERNEL_DATAPLANE_MODE_UNBOUND = 1;
+  KERNEL_DATAPLANE_MODE_RELAY = 2;
+  KERNEL_DATAPLANE_MODE_ENDPOINT = 3;
+}
+
+enum ManagementCondition {
+  MANAGEMENT_CONDITION_UNSPECIFIED = 0;
+  MANAGEMENT_CONDITION_OK = 1;
+  MANAGEMENT_CONDITION_BUSY = 2;
+  MANAGEMENT_CONDITION_CAPACITY = 3;
+  MANAGEMENT_CONDITION_FORK = 4;
+  MANAGEMENT_CONDITION_CORRUPT = 5;
+  MANAGEMENT_CONDITION_DISABLED = 6;
+}
+
+enum ManagementExhaustion {
+  MANAGEMENT_EXHAUSTION_UNSPECIFIED = 0;
+  MANAGEMENT_EXHAUSTION_MATERIAL = 1;
+  MANAGEMENT_EXHAUSTION_IMAGE = 2;
+  MANAGEMENT_EXHAUSTION_TABLE = 3;
+}
+
+enum PeeringRole {
+  PEERING_ROLE_UNSPECIFIED = 0;
+  PEERING_ROLE_MEMBER = 1;
+  PEERING_ROLE_GATEWAY = 2;
+}
+
+enum PeeringHandshakeState {
+  PEERING_HANDSHAKE_STATE_UNSPECIFIED = 0;
+  PEERING_HANDSHAKE_STATE_WAITING = 1;
+  PEERING_HANDSHAKE_STATE_HANDSHAKING = 2;
+  PEERING_HANDSHAKE_STATE_ESTABLISHED = 3;
+  PEERING_HANDSHAKE_STATE_NOT_APPLICABLE = 4;
+}
+
+enum PeeringTargetRoute {
+  PEERING_TARGET_ROUTE_UNSPECIFIED = 0;
+  PEERING_TARGET_ROUTE_INVALID_HOST = 1;
+  PEERING_TARGET_ROUTE_PENDING = 2;
+  PEERING_TARGET_ROUTE_PREFERRED = 3;
+  PEERING_TARGET_ROUTE_ALTERNATE = 4;
+}
+
+enum PathKind {
+  PATH_KIND_UNSPECIFIED = 0;
+  PATH_KIND_DIRECT = 1;
+  PATH_KIND_RELAY = 2;
+}
+
+enum PathPolicyOrigin {
+  PATH_POLICY_ORIGIN_UNSPECIFIED = 0;
+  PATH_POLICY_ORIGIN_LOCAL = 1;
+  PATH_POLICY_ORIGIN_GOVERNANCE = 2;
+  PATH_POLICY_ORIGIN_GOVERNANCE_DOWNGRADED = 3;
+  PATH_POLICY_ORIGIN_LOCAL_AND_GOVERNANCE = 4;
+}
+
+enum PathPolicyRoute {
+  PATH_POLICY_ROUTE_UNSPECIFIED = 0;
+  PATH_POLICY_ROUTE_PREFER_DIRECT = 1;
+  PATH_POLICY_ROUTE_PREFER_RELAY = 2;
+  PATH_POLICY_ROUTE_DIRECT_ONLY = 3;
+  PATH_POLICY_ROUTE_RELAY_ONLY = 4;
+}
+
+enum PathPolicyFamily {
+  PATH_POLICY_FAMILY_UNSPECIFIED = 0;
+  PATH_POLICY_FAMILY_ANY = 1;
+  PATH_POLICY_FAMILY_IPV4_ONLY = 2;
+  PATH_POLICY_FAMILY_IPV6_ONLY = 3;
+}
+
+// @json lower
+enum OuterFamily {
+  OUTER_FAMILY_UNSPECIFIED = 0;
+  OUTER_FAMILY_IPV4 = 1;
+  OUTER_FAMILY_IPV6 = 2;
+}
+
+enum StatisticsMode {
+  STATISTICS_MODE_UNSPECIFIED = 0;
+  STATISTICS_MODE_OFF = 1;
+  STATISTICS_MODE_BUILTIN = 2;
+  STATISTICS_MODE_OTEL = 3;
+}
+
+// @json lower
+enum TransportKind {
+  TRANSPORT_KIND_UNSPECIFIED = 0;
+  TRANSPORT_KIND_UDP4 = 1;
+  TRANSPORT_KIND_UDP6 = 2;
+  TRANSPORT_KIND_TCP4 = 3;
+  TRANSPORT_KIND_TCP6 = 4;
+}
+
+enum RoutingAdvertiseMode {
+  ROUTING_ADVERTISE_MODE_UNSPECIFIED = 0;
+  ROUTING_ADVERTISE_MODE_EXCLUSIVE = 1;
+  ROUTING_ADVERTISE_MODE_FAILOVER = 2;
+}
+
+enum RoutingRouteStatus {
+  ROUTING_ROUTE_STATUS_UNSPECIFIED = 0;
+  ROUTING_ROUTE_STATUS_ACTIVE = 1;
+  ROUTING_ROUTE_STATUS_CONFLICT_SUPPRESSED = 2;
+}
+
+enum ObservabilityNodeSource {
+  OBSERVABILITY_NODE_SOURCE_UNSPECIFIED = 0;
+  OBSERVABILITY_NODE_SOURCE_LOCAL = 1;
+  OBSERVABILITY_NODE_SOURCE_LOCAL_GOVERNANCE = 2;
+}
+
+enum BenchStartState {
+  BENCH_START_STATE_UNSPECIFIED = 0;
+  BENCH_START_STATE_STARTED = 1;
+}
+
+enum BenchRunState {
+  BENCH_RUN_STATE_UNSPECIFIED = 0;
+  BENCH_RUN_STATE_RUNNING = 1;
+  BENCH_RUN_STATE_COMPLETED = 2;
+  BENCH_RUN_STATE_FAILED = 3;
+}
+
+enum BenchMeasurementStatus {
+  BENCH_MEASUREMENT_STATUS_UNSPECIFIED = 0;
+  BENCH_MEASUREMENT_STATUS_OK = 1;
+  BENCH_MEASUREMENT_STATUS_FAILED = 2;
+  BENCH_MEASUREMENT_STATUS_RUNNING = 3;
+}
+
+enum BenchRoute {
+  BENCH_ROUTE_UNSPECIFIED = 0;
+  BENCH_ROUTE_DIRECT = 1;
+  BENCH_ROUTE_RELAY = 2;
+}
+
+enum ConfigSourceFormat {
+  CONFIG_SOURCE_FORMAT_UNSPECIFIED = 0;
+  CONFIG_SOURCE_FORMAT_TOML = 1;
+}
+
+enum ConfigEffectiveState {
+  CONFIG_EFFECTIVE_STATE_UNSPECIFIED = 0;
+  CONFIG_EFFECTIVE_STATE_ACTIVE = 1;
+  CONFIG_EFFECTIVE_STATE_DEGRADED = 2;
+  CONFIG_EFFECTIVE_STATE_APPLYING = 3;
+}
+
+enum ConfigChangeClassification {
+  CONFIG_CHANGE_CLASSIFICATION_UNSPECIFIED = 0;
+  CONFIG_CHANGE_CLASSIFICATION_LIVE = 1;
+}
+
+enum ConfigReloadState {
+  CONFIG_RELOAD_STATE_UNSPECIFIED = 0;
+  CONFIG_RELOAD_STATE_ACTIVE = 1;
+  CONFIG_RELOAD_STATE_APPLYING = 2;
+  CONFIG_RELOAD_STATE_DEGRADED = 3;
+  CONFIG_RELOAD_STATE_BLOCKED = 4;
+}
+
+enum StunStartState {
+  STUN_START_STATE_UNSPECIFIED = 0;
+  STUN_START_STATE_STARTED = 1;
+}
+
+enum PreparationState {
+  PREPARATION_STATE_UNSPECIFIED = 0;
+  PREPARATION_STATE_ACTIVE = 1;
+  PREPARATION_STATE_PENDING = 2;
+}
+
+enum GuestRevocationTarget {
+  GUEST_REVOCATION_TARGET_UNSPECIFIED = 0;
+  GUEST_REVOCATION_TARGET_GRANT = 1;
+  GUEST_REVOCATION_TARGET_GUEST = 2;
+}
+
+enum GuestRevocationKind {
+  GUEST_REVOCATION_KIND_UNSPECIFIED = 0;
+  GUEST_REVOCATION_KIND_GRANT = 1;
+  GUEST_REVOCATION_KIND_GUEST = 2;
+}
+
+enum ServiceWithdrawKind {
+  SERVICE_WITHDRAW_KIND_UNSPECIFIED = 0;
+  SERVICE_WITHDRAW_KIND_DEFINITION = 1;
+  SERVICE_WITHDRAW_KIND_INSTANCE = 2;
+}
+
+enum TicketAdmissionState {
+  TICKET_ADMISSION_STATE_UNSPECIFIED = 0;
+  TICKET_ADMISSION_STATE_ADMITTED_LOCAL = 1;
+}
+
+enum TicketIssueState {
+  TICKET_ISSUE_STATE_UNSPECIFIED = 0;
+  TICKET_ISSUE_STATE_ISSUED = 1;
+  TICKET_ISSUE_STATE_REVOKED = 2;
+}
+
+enum RejoinPrepareState {
+  REJOIN_PREPARE_STATE_UNSPECIFIED = 0;
+  REJOIN_PREPARE_STATE_PREPARED = 1;
+}
+
+enum RejoinPublishState {
+  REJOIN_PUBLISH_STATE_UNSPECIFIED = 0;
+  REJOIN_PUBLISH_STATE_PUBLISHED = 1;
+}
+
+enum AuditOutcome {
+  AUDIT_OUTCOME_UNSPECIFIED = 0;
+  AUDIT_OUTCOME_ATTEMPT = 1;
+  AUDIT_OUTCOME_SUCCEEDED = 2;
+  AUDIT_OUTCOME_FAILED = 3;
+  AUDIT_OUTCOME_CANCELLED = 4;
+  AUDIT_OUTCOME_UNKNOWN = 5;
+}
+
+// @json upper
+enum AuditReason {
+  AUDIT_REASON_UNSPECIFIED = 0;
+  AUDIT_REASON_INVALID_ARGUMENT = 1;
+  AUDIT_REASON_PERMISSION_DENIED = 2;
+  AUDIT_REASON_NOT_FOUND = 3;
+  AUDIT_REASON_CONFLICT = 4;
+  AUDIT_REASON_IDEMPOTENCY_CONFLICT = 5;
+  AUDIT_REASON_RATE_LIMITED = 6;
+  AUDIT_REASON_RESOURCE_EXHAUSTED = 7;
+  AUDIT_REASON_REQUEST_TOO_LARGE = 8;
+  AUDIT_REASON_RESTART_REQUIRED = 9;
+  AUDIT_REASON_SIGNER_UNAVAILABLE = 10;
+  AUDIT_REASON_MANAGEMENT_UNAVAILABLE = 11;
+  AUDIT_REASON_MISSING_DEPENDENCY = 12;
+  AUDIT_REASON_STALE_VERSION = 13;
+  AUDIT_REASON_RESULT_UNKNOWN = 14;
+  AUDIT_REASON_CANCELLED = 15;
+  AUDIT_REASON_UNSUPPORTED = 16;
+  AUDIT_REASON_INTERNAL = 17;
+}
+
+enum PacketProtocolName {
+  PACKET_PROTOCOL_NAME_UNSPECIFIED = 0;
+  PACKET_PROTOCOL_NAME_ANY = 1;
+  PACKET_PROTOCOL_NAME_TCP = 2;
+  PACKET_PROTOCOL_NAME_UDP = 3;
+  PACKET_PROTOCOL_NAME_ICMP = 4;
+  PACKET_PROTOCOL_NAME_ICMPV6 = 5;
+}
+
+message PacketProtocol {
+  oneof value {
+    PacketProtocolName named = 1;
+    uint32 other = 2;
+  }
+}
+
+message ConfigValue {
+  oneof value {
+    Empty null_value = 1;
+    bool bool_value = 2;
+    sint64 integer_value = 3;
+    uint64 unsigned_value = 4;
+    string string_value = 5;
+    ConfigValueList array_value = 6;
+    ConfigValueTable table_value = 7;
+  }
+}
+
+message ConfigValueList {
+  repeated ConfigValue items = 1;
+}
+
+message ConfigValueTable {
+  repeated ConfigEntry entries = 1;
+}
+
+message ConfigEntry {
+  optional string key = 1;
+  optional ConfigValue value = 2;
+}
+
+// @transparent_map
+message ConfigPatch {
+  repeated ConfigEntry entries = 1;
+}
+
+message ResourceScope {
+  // @len 16
+  optional bytes resource_id = 1;
+}
+
+message Scope {
+  // @oneof tagged kind
+  oneof kind {
+    Empty network = 1;
+    ResourceScope resource = 2;
+  }
+}
+
+message HeadRef {
+  // @json decimal
+  optional uint64 seq = 1;
+  // @len 32
+  optional bytes commit_id = 2;
+}
+
+message OperationCommit {
+  // @json decimal
+  optional uint64 seq = 1;
+  // @len 32
+  optional bytes commit_id = 2;
+}
+
+message GovernanceView {
+  // @len 6
+  optional bytes network = 1;
+  // @json decimal
+  optional uint64 epoch = 2;
+  // @json decimal
+  optional uint64 head_seq = 3;
+  // @len 32
+  optional bytes head_id = 4;
+  // @len 32
+  optional bytes digest = 5;
+  // @optional
+  // @json decimal
+  optional uint64 retained_from = 6;
+  // @optional
+  // @json decimal
+  optional uint64 observed_at = 7;
+}
+
+message GovernanceHead {
+  // @json decimal
+  optional uint64 seq = 1;
+  // @len 32
+  optional bytes commit_id = 2;
+  // @len 6
+  optional bytes network = 3;
+  // @json decimal
+  optional uint64 epoch = 4;
+  // @len 32
+  optional bytes governance_public = 5;
+  // @optional
+  // @json null
+  // @len 16
+  optional bytes realm = 6;
+  // @len 32
+  optional bytes digest = 7;
+  optional bool ready = 8;
+  optional bool local_root = 9;
+  // @optional
+  // @json null
+  optional Effect node_default = 10;
+  // @optional
+  // @json null
+  // @json decimal
+  optional uint64 next_author_seq = 11;
+}
+
+message CapabilityGrant {
+  // @len 32
+  optional bytes grant = 1;
+  optional uint32 mask = 2;
+  optional Scope scope = 3;
+  // @json decimal
+  optional uint64 not_before = 4;
+  // @json decimal
+  optional uint64 expires = 5;
+  // @optional
+  // @json null
+  // @len 32
+  optional bytes revoked_by = 6;
+  optional bool active = 7;
+}
+
+message OperationStatus {
+  // @len 32
+  optional bytes op_id = 1;
+  optional OperationState state = 2;
+  optional bool committed = 3;
+  // @optional
+  // @json null
+  optional OperationCommit commit = 4;
+  optional bool materialized = 5;
+  optional bool business_materialized = 6;
+  optional GovernanceHead head = 7;
+}
+
+message StringU64Entry {
+  optional string key = 1;
+  optional uint64 value = 2;
+}
+
+message ConfigChange {
+  optional string field = 1;
+  optional ConfigChangeClassification classification = 2;
+}
+
+message ConfigEffective {
+  optional bool durable = 1;
+  optional bool source_changed = 2;
+  optional ConfigEffectiveState state = 3;
+}
+
+message ConfigSnapshot {
+  // @json decimal
+  optional uint64 generation = 1;
+  optional ConfigSourceFormat source_format = 2;
+  optional ConfigValue config = 3;
+  optional ConfigEffective effective = 4;
+  // @optional
+  // @json null
+  optional HeadRef head = 5;
+}
+
+message ConfigValidation {
+  optional bool valid = 1;
+  repeated ConfigChange changes = 2;
+  repeated string warnings = 3;
+}
+
+message ConfigReloadStatus {
+  optional string reload_id = 1;
+  // @json decimal
+  optional uint64 generation = 2;
+  repeated ConfigChange changes = 3;
+  optional bool durable = 4;
+  optional ConfigReloadState state = 5;
+  // @optional
+  optional string error = 6;
+  optional ConfigEffective effective = 7;
+}
+
+message RoutingAdvertisementRecord {
+  optional string prefix = 1;
+  optional string group = 2;
+  // @len 32
+  optional bytes advertiser = 3;
+  optional RoutingAdvertiseMode mode = 4;
+  optional uint32 metric = 5;
+  optional bool masquerade = 6;
+  optional uint64 sequence = 7;
+}
+
+message RoutingRouteRecord {
+  optional string prefix = 1;
+  optional string group = 2;
+  // @len 32
+  optional bytes advertiser = 3;
+  optional RoutingAdvertiseMode mode = 4;
+  optional uint32 metric = 5;
+  optional bool masquerade = 6;
+  optional uint64 sequence = 7;
+  optional RoutingRouteStatus status = 8;
+  // @len 32
+  repeated bytes standbys = 9;
+}
+
+message RoutingConflictRecord {
+  optional string prefix = 1;
+  repeated string groups = 2;
+}
+
+message RoutingExpiryRecord {
+  optional string prefix = 1;
+  optional string group = 2;
+  // @len 32
+  optional bytes advertiser = 3;
+  optional uint64 expires = 4;
+}
+
+message RoutingRefused {
+  optional uint64 signature = 1;
+  optional uint64 unauthorized = 2;
+  optional uint64 stale = 3;
+  optional uint64 versioned = 4;
+  optional uint64 expired = 5;
+  optional uint64 capacity = 6;
+}
+
+message RoutingObservation {
+  optional uint64 version = 1;
+  optional uint64 materialized = 2;
+  optional uint64 now_ms = 3;
+  // @optional
+  // @json null
+  // @len 32
+  optional bytes exit_node = 4;
+  optional bool exit_allow_lan = 5;
+  repeated string blocked_prefixes = 6;
+  repeated RoutingAdvertisementRecord candidates = 7;
+  repeated RoutingRouteRecord routes = 8;
+  repeated RoutingConflictRecord conflicts = 9;
+  repeated RoutingExpiryRecord expiries = 10;
+  optional uint64 withdrawn = 11;
+  optional RoutingRefused refused = 12;
+}

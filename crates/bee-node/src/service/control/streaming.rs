@@ -1,9 +1,14 @@
 //! Linux 管理连接的提交等待与事件订阅，独立于普通请求的并发配额。
 use super::{
-    AdminAccess, DEADLINE, Request, Result, Stream, WAIT_DEADLINE, error, framing::hangup, is_wait,
-    management_rpc, read_request, result_timeout, submit, write_response,
+    AdminAccess, DEADLINE, Request, Result, Stream, WAIT_DEADLINE, framing::hangup, read_request, result_timeout,
+    submit, write_protocol_frame, write_response_value,
 };
-use serde_json::Value;
+use bee_control_protocol::{
+    CommitPersistedEvent, ErrorCode,
+    codec::DecodedRequest,
+    frame,
+    proto::{self, request::Operation as Op, response::Outcome as Reply},
+};
 use std::{
     sync::{
         Arc,
@@ -22,23 +27,21 @@ pub(crate) const MAX_WAITERS: usize = 32;
 /// 已认证流式订阅的连接配额，与 owner 保留的等待 oneshot 数一致；不占普通 8 槽。
 pub(crate) const MAX_STREAMS: usize = 2;
 
-fn is_subscribe(value: &Value) -> bool {
-    value.get("v").and_then(Value::as_u64) == Some(1)
-        && value.get("method").and_then(Value::as_str) == Some("events.subscribe")
-}
-
 /// 非服务 UID 可读取成员状态和统计；版本化请求继续交给管理 API 的公开读取授权。
-fn member_read_allowed(bytes: &[u8]) -> bool {
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return false;
-    };
-    if value.get("v").and_then(Value::as_u64) == Some(1) && value.get("method").is_some() {
-        return true;
+fn member_read_allowed(decoded: &DecodedRequest) -> bool {
+    match decoded.operation() {
+        Some(
+            Op::LocalStatus(_)
+            | Op::LocalStatistics(_)
+            | Op::NodeStatus(_)
+            | Op::ConnectivityStatus(_)
+            | Op::ManagementOpStatus(_)
+            | Op::MembersGet(_)
+            | Op::AclEvaluate(_),
+        ) => true,
+        Some(Op::ManagementHead(request)) => request.author_public.is_none() && request.capability_proof.is_none(),
+        _ => false,
     }
-    matches!(
-        value.get("op").and_then(Value::as_str),
-        Some("status" | "statistics")
-    )
 }
 
 /// 订阅连接的内部编号来源。与配额一样只在进程内使用，不写入任何响应。
@@ -51,12 +54,12 @@ pub(super) struct Limits {
     pub(super) streams: Arc<Semaphore>,
 }
 
-/// 一条已认证流式订阅的连接事实：配额、对端、首帧字节、管理员身份与内部编号。
-/// 只由本进程构造，不从任何请求反序列化。
+/// 一条已认证流式订阅的连接事实：配额、对端、首帧请求、管理员身份与内部编号。
+/// 只由本进程构造，不从任何外部请求选择。
 struct Subscribed<S> {
     stream: S,
     slot: tokio::sync::OwnedSemaphorePermit,
-    bytes: Vec<u8>,
+    request: DecodedRequest,
     admin: AdminAccess,
     number: u64,
 }
@@ -71,7 +74,12 @@ pub enum Subscription {
         alive: tokio::sync::oneshot::Sender<()>,
     },
     /// 上一帧已写完，等下一帧。`epoch`、`seq` 只取自该连接已收到的 owner 响应。
-    Next { number: u64, epoch: u64, seq: u64 },
+    Next {
+        number: u64,
+        epoch: u64,
+        seq: u64,
+        reply: oneshot::Sender<CommitPersistedEvent>,
+    },
 }
 
 pub(super) async fn serve_connection(
@@ -83,33 +91,33 @@ pub(super) async fn serve_connection(
     deadline: Instant,
     trusted: bool,
 ) -> Result<()> {
-    let bytes = read_request(stream, admin, deadline).await?;
-    if admin.is_none() && !trusted && !member_read_allowed(&bytes) {
-        let reply = serde_json::json!({
-            "event": "command_error",
-            "reason": "CONTROL_PERMISSION_DENIED"
-        });
-        return timeout_at(deadline, write_response(stream, reply))
+    let decoded = read_request(stream, admin, deadline).await?;
+    if admin.is_none() && !trusted && !member_read_allowed(&decoded) {
+        let response = bee_control_protocol::error_response(
+            Some(&decoded.id),
+            ErrorCode::Unsupported,
+            "UNSUPPORTED",
+            "Method or feature unavailable",
+        );
+        let payload = bee_control_protocol::encode_response_bounded(&response);
+        timeout_at(deadline, write_protocol_frame(stream, frame::KIND_RESPONSE, &payload))
             .await
-            .map_err(result_timeout)?;
+            .map_err(result_timeout)??;
+        return Ok(());
     }
-    let envelope = serde_json::from_slice::<Value>(&bytes).ok();
     // 订阅是已认证的流式连接：它换用独立的 2 个配额，不占普通 8 槽。
-    if let Some(admin) = admin.filter(|_| envelope.as_ref().is_some_and(is_subscribe)) {
-        let id = envelope
-            .as_ref()
-            .and_then(|value| value.get("id").cloned())
-            .unwrap_or(Value::Null);
+    if let Some(admin) = admin.filter(|_| matches!(decoded.operation(), Some(Op::EventsSubscribe(_)))) {
         let Ok(stream_slot) = limits.streams.try_acquire_owned() else {
-            return timeout_at(
-                deadline,
-                write_response(
-                    &stream,
-                    error(id, "RESOURCE_EXHAUSTED", "Too many event subscribers"),
-                ),
-            )
-            .await
-            .map_err(result_timeout)?;
+            let response = bee_control_protocol::error_response(
+                Some(&decoded.id),
+                ErrorCode::ResourceExhausted,
+                "RESOURCE_EXHAUSTED",
+                "Too many event subscribers",
+            );
+            let payload = bee_control_protocol::encode_response_bounded(&response);
+            return timeout_at(deadline, write_protocol_frame(stream, frame::KIND_RESPONSE, &payload))
+                .await
+                .map_err(result_timeout)?;
         };
         drop(slot);
         // 每次订阅分配一个新的内部编号：客户端自选的请求 `id` 可能重复，不能当作位置。
@@ -118,7 +126,7 @@ pub(super) async fn serve_connection(
             Subscribed {
                 stream,
                 slot: stream_slot,
-                bytes,
+                request: decoded,
                 admin,
                 number,
             },
@@ -126,7 +134,7 @@ pub(super) async fn serve_connection(
         )
         .await;
     }
-    let wait = admin.is_some() && envelope.as_ref().is_some_and(is_wait);
+    let wait = admin.is_some() && matches!(decoded.operation(), Some(Op::ManagementWaitCommit(_)));
     let _slot = if wait {
         match limits.waits.try_acquire_owned() {
             Ok(wait_slot) => {
@@ -134,35 +142,38 @@ pub(super) async fn serve_connection(
                 wait_slot
             }
             Err(_) => {
-                let id = envelope
-                    .and_then(|value| value.get("id").cloned())
-                    .unwrap_or(Value::Null);
-                return timeout_at(
-                    deadline,
-                    write_response(
-                        &stream,
-                        error(id, "RESOURCE_EXHAUSTED", "Too many commit waiters"),
-                    ),
-                )
-                .await
-                .map_err(result_timeout)?;
+                let response = bee_control_protocol::error_response(
+                    Some(&decoded.id),
+                    ErrorCode::ResourceExhausted,
+                    "RESOURCE_EXHAUSTED",
+                    "Too many commit waiters",
+                );
+                let payload = bee_control_protocol::encode_response_bounded(&response);
+                return timeout_at(deadline, write_protocol_frame(stream, frame::KIND_RESPONSE, &payload))
+                    .await
+                    .map_err(result_timeout)?;
             }
         }
     } else {
         slot
     };
-    let deadline = if wait {
-        Instant::now() + WAIT_DEADLINE
-    } else {
-        deadline
-    };
-    submit(stream, sender, admin, bytes, deadline, trusted).await
+    let deadline = if wait { Instant::now() + WAIT_DEADLINE } else { deadline };
+    submit(stream, sender, admin, decoded, deadline, trusted).await
 }
 
 /// 一帧最多等五秒的写窗口；订阅总期限在此同时生效。
-async fn write_frame(stream: &impl Stream, value: &Value, deadline: Instant) -> Result<()> {
+async fn write_frame_value(stream: &impl Stream, response: &proto::Response, deadline: Instant) -> Result<()> {
     let at = (Instant::now() + DEADLINE).min(deadline);
-    timeout_at(at, write_response(stream, value.clone()))
+    timeout_at(at, write_response_value(stream, response))
+        .await
+        .map_err(result_timeout)?
+}
+
+async fn write_event_value(stream: &impl Stream, event: &CommitPersistedEvent, deadline: Instant) -> Result<()> {
+    let at = (Instant::now() + DEADLINE).min(deadline);
+    let payload =
+        bee_control_protocol::encode_event(event).map_err(|_| crate::Error::Invalid("CONTROL_EVENT_ENCODE"))?;
+    timeout_at(at, write_protocol_frame(stream, frame::KIND_EVENT, &payload))
         .await
         .map_err(result_timeout)?
 }
@@ -174,12 +185,12 @@ async fn exchange(
     sender: &mpsc::Sender<Option<Request>>,
     admin: AdminAccess,
     subscription: Subscription,
-    bytes: Vec<u8>,
-) -> Option<Value> {
+    decoded: Option<DecodedRequest>,
+) -> Option<proto::Response> {
     let (reply, response) = oneshot::channel();
     sender
         .send(Some(Request {
-            bytes,
+            decoded,
             reply,
             admin: Some(admin),
             trusted: false,
@@ -193,20 +204,13 @@ async fn exchange(
 /// 订阅连接：首帧之后每写完一帧才提交一次内部拉取。上一次 seq 和 epoch 只取自同一连接
 /// 收到的已验 owner 响应，没有 token，也没有公开续订 ID。
 ///
-/// 连接约定：客户端在鉴权 JSON 行之后不再发送数据，并保持连接双向打开。读到 EOF 或额外
+/// 连接约定：客户端在首帧之后不再发送数据，并保持连接双向打开。读到 EOF 或额外
 /// 输入即终止并关闭连接。普通 RPC 不受该限制。
-///
-/// 关闭检测与总期限包住整个驱动：首帧请求、等 owner、每次 socket 写入和错误终态都在
-/// 同一个 select 内，收到关闭或额外输入即停止，不必等下一次交互。这里只说明已观察到
-/// 关闭；此前已经写进内核的字节不被撤回。守卫与专用配额在 select 返回后自然释放。
-async fn serve_subscription(
-    subscribed: Subscribed<impl Stream>,
-    sender: &mpsc::Sender<Option<Request>>,
-) -> Result<()> {
+async fn serve_subscription(subscribed: Subscribed<impl Stream>, sender: &mpsc::Sender<Option<Request>>) -> Result<()> {
     let Subscribed {
         stream,
         slot,
-        bytes,
+        request,
         admin,
         number,
     } = subscribed;
@@ -214,20 +218,28 @@ async fn serve_subscription(
     let deadline = Instant::now() + SUBSCRIPTION;
     // 生命周期守卫：owner 持有发送端，本连接持有接收端到结束。连接从任一出口离开时
     // 接收端随作用域丢弃，owner 的 `Sender::is_closed()` 变为真后清理这条位置。
-    // 两侧都不发送任何消息。
     let (alive, _guard) = oneshot::channel::<()>();
     let driver = async {
-        let Some(first) =
-            exchange(sender, admin, Subscription::Open { number, alive }, bytes).await
-        else {
+        let Some(first) = exchange(sender, admin, Subscription::Open { number, alive }, Some(request)).await else {
             return Ok(());
         };
         let Some((epoch, seq)) = frame_envelope(&first) else {
             // 首帧被拒（未知事件、撤权、治理视图不可用）：写回并关闭连接。
-            return write_frame(&stream, &first, deadline).await;
+            return write_frame_value(&stream, &first, deadline).await;
         };
-        write_frame(&stream, &first, deadline).await?;
-        frames(&stream, sender, admin, number, epoch, seq, deadline).await
+        write_frame_value(&stream, &first, deadline).await?;
+        frames(
+            &stream,
+            sender,
+            admin,
+            StreamCursor {
+                stream_id: number,
+                epoch,
+                seq,
+            },
+            deadline,
+        )
+        .await
     };
     tokio::select! {
         biased;
@@ -237,61 +249,76 @@ async fn serve_subscription(
     }
 }
 
+struct StreamCursor {
+    stream_id: u64,
+    epoch: u64,
+    seq: u64,
+}
+
 /// 逐帧推进：每写完一帧才提交下一次拉取。
 async fn frames(
     stream: &impl Stream,
     sender: &mpsc::Sender<Option<Request>>,
     admin: AdminAccess,
-    stream_id: u64,
-    epoch: u64,
-    mut seq: u64,
+    StreamCursor {
+        stream_id,
+        epoch,
+        mut seq,
+    }: StreamCursor,
     deadline: Instant,
 ) -> Result<()> {
     while Instant::now() < deadline {
-        // 等待下一条提交没有单独的空闲上限，只受订阅总期限约束。
-        let Some(frame) = exchange(
-            sender,
-            admin,
-            Subscription::Next {
-                number: stream_id,
-                epoch,
-                seq,
-            },
-            Vec::new(),
-        )
-        .await
-        else {
+        let (event_reply, mut event) = oneshot::channel();
+        let (reply, mut response) = oneshot::channel();
+        if sender
+            .send(Some(Request {
+                decoded: None,
+                reply,
+                admin: Some(admin),
+                trusted: false,
+                subscription: Some(Subscription::Next {
+                    number: stream_id,
+                    epoch,
+                    seq,
+                    reply: event_reply,
+                }),
+            }))
+            .await
+            .is_err()
+        {
             return Ok(());
-        };
-        // owner 是唯一权威：错误 envelope 直接写回后终止连接。
-        if frame.get("error").is_some() {
-            return write_frame(stream, &frame, deadline).await;
         }
-        // 后续帧是顶层 event/seq，不包在 result 里；其他形状都不再往后推序号。
-        let next = frame
-            .get("event")
-            .filter(|event| event.as_str() == Some("commit_persisted"))
-            .and(frame.get("seq"))
-            .and_then(Value::as_str)
-            .and_then(|next| next.parse::<u64>().ok())
-            .filter(|next| Some(*next) == seq.checked_add(1));
-        let Some(next) = next else {
-            return Ok(());
+        // Either channel may close first as the owner drops the unused sender.
+        let frame = tokio::select! {
+            value = &mut event => match value {
+                Ok(event) => Some(Ok(event)),
+                Err(_) => response.await.ok().map(Err),
+            },
+            value = &mut response => match value {
+                Ok(response) => Some(Err(response)),
+                Err(_) => event.await.ok().map(Ok),
+            },
         };
-        seq = next;
-        write_frame(stream, &frame, deadline).await?;
+        let event = match frame {
+            Some(Ok(event)) => event,
+            Some(Err(response)) => return write_frame_value(stream, &response, deadline).await,
+            None => return Ok(()),
+        };
+        if Some(event.seq) != seq.checked_add(1) {
+            return Ok(());
+        }
+        seq = event.seq;
+        write_event_value(stream, &event, deadline).await?;
     }
     Ok(())
 }
 
-fn frame_envelope(value: &Value) -> Option<(u64, u64)> {
-    let result = value.get("result")?;
-    if result.get("event").and_then(Value::as_str) != Some("subscribed") {
+fn frame_envelope(response: &proto::Response) -> Option<(u64, u64)> {
+    let Some(Reply::EventsSubscribe(result)) = response.outcome.as_ref() else {
+        return None;
+    };
+    if result.event != Some(1) || result.network.as_ref()?.len() != 6 || result.head_id.as_ref()?.len() != 32 {
         return None;
     }
-    management_rpc::decode::<6>(result.get("network")?.as_str()?).ok()?;
-    management_rpc::decode::<32>(result.get("head_id")?.as_str()?).ok()?;
-    let epoch = result.get("epoch")?.as_str()?.parse().ok()?;
-    let head = result.get("head_seq")?.as_str()?.parse().ok()?;
-    Some((epoch, head))
+    Some((result.epoch?, result.head_seq?))
 }

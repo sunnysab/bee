@@ -19,7 +19,16 @@ impl Governance<'_> {
     }
 
     pub fn head(&self) -> Result<GovernanceHead, ClientError> {
-        self.client.call_as(Method::ManagementHead, json!({}))
+        self.client.typed_call(
+            Operation::ManagementHead(p::ManagementHeadRequest {
+                author_public: None,
+                capability_proof: None,
+            }),
+            |outcome| match outcome {
+                Outcome::ManagementHead(value) => Some(value),
+                _ => None,
+            },
+        )
     }
 
     pub fn author_head(
@@ -27,15 +36,27 @@ impl Governance<'_> {
         author_public: &[u8; 32],
         capability_proof: Option<OpId>,
     ) -> Result<GovernanceHead, ClientError> {
-        let mut params = json!({"author_public": hex(author_public)});
-        if let Some(proof) = capability_proof.filter(|proof| *proof != OpId::NONE) {
-            params["capability_proof"] = json!(proof.to_string());
-        }
-        self.client.call_as(Method::ManagementHead, params)
+        let params = p::ManagementHeadRequest {
+            author_public: Some(author_public.to_vec()),
+            capability_proof: capability_proof
+                .filter(|proof| *proof != OpId::NONE)
+                .map(|proof| proof.as_bytes().to_vec()),
+        };
+        self.client
+            .typed_call(Operation::ManagementHead(params), |outcome| match outcome {
+                Outcome::ManagementHead(value) => Some(value),
+                _ => None,
+            })
     }
 
     pub fn self_status(&self) -> Result<ManagementSelf, ClientError> {
-        self.client.call_as(Method::ManagementSelf, json!({}))
+        self.client.typed_call(
+            Operation::ManagementSelf(p::ManagementSelfRequest {}),
+            |outcome| match outcome {
+                Outcome::ManagementSelf(value) => Some(value),
+                _ => None,
+            },
+        )
     }
 
     pub fn capabilities(&self) -> Result<Listing<CapabilityRecord, GovernanceView>, ClientError> {
@@ -43,9 +64,14 @@ impl Governance<'_> {
     }
 
     pub fn op_status(&self, op_id: &OpId) -> Result<OperationStatus, ClientError> {
-        let status: OperationStatus = self.client.call_as(
-            Method::ManagementOpStatus,
-            json!({"op_id": op_id.to_string()}),
+        let status: OperationStatus = self.client.typed_call(
+            Operation::ManagementOpStatus(p::ManagementOpStatusRequest {
+                op_id: Some(op_id.as_bytes().to_vec()),
+            }),
+            |outcome| match outcome {
+                Outcome::ManagementOpStatus(value) => Some(value),
+                _ => None,
+            },
         )?;
         if status.op_id != *op_id {
             return Err(ClientError::InvalidResponse);
@@ -59,14 +85,17 @@ impl Governance<'_> {
         timeout_ms: u32,
         require_materialized: bool,
     ) -> Result<OperationStatus, ClientError> {
-        let status: OperationStatus = self.client.call_as(
-            Method::ManagementWaitCommit,
-            json!({
-                "op_id": op_id.to_string(),
-                "timeout_ms": timeout_ms,
-                "require_materialized": require_materialized,
-            }),
-        )?;
+        let params = p::ManagementWaitCommitRequest {
+            op_id: Some(op_id.as_bytes().to_vec()),
+            timeout_ms: Some(timeout_ms),
+            require_materialized: Some(require_materialized),
+        };
+        let status: OperationStatus = self
+            .client
+            .typed_call(Operation::ManagementWaitCommit(params), |outcome| match outcome {
+                Outcome::ManagementWaitCommit(value) => Some(value),
+                _ => None,
+            })?;
         if status.op_id != *op_id
             || status.state != OperationState::Committed
             || !status.committed
@@ -85,23 +114,29 @@ impl Governance<'_> {
             author_public: dto.author_public,
             action: dto.action,
         };
+        let prepare = wire(prepare).map_err(ClientError::Transport)?;
         self.client
-            .call_as(Method::ManagementPrepareOp, json!(prepare))
+            .typed_call(Operation::ManagementPrepareOp(prepare), |outcome| match outcome {
+                Outcome::ManagementPrepareOp(value) => Some(value),
+                _ => None,
+            })
     }
 
     /// 提交已签名的治理操作。`prepare_token` 来自 `prepare`。
-    pub fn submit(
-        &self,
-        op: &Op,
-        prepare_token: Option<&str>,
-        key: Option<&str>,
-    ) -> Result<Submission, ClientError> {
+    pub fn submit(&self, op: &Op, prepare_token: Option<&str>, key: Option<&str>) -> Result<Submission, ClientError> {
         let expected = op.id().map_err(ClientError::Transport)?;
-        self.client.write_submission(
-            Method::ManagementSubmitOp,
-            json!({"op": OpDto::from(op.clone()), "prepare_token": prepare_token}),
+        let params = p::ManagementSubmitOpRequest {
+            op: Some(wire(OpDto::from(op.clone())).map_err(ClientError::Transport)?),
+            prepare_token: prepare_token.map(str::to_owned),
+        };
+        self.client.typed_write_checked(
+            Operation::ManagementSubmitOp(params),
             key,
-            expected,
+            |outcome| match outcome {
+                Outcome::ManagementSubmitOp(value) => Some(value),
+                _ => None,
+            },
+            |value: &Submission| value.op_id() == expected,
         )
     }
 }

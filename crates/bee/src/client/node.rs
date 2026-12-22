@@ -7,9 +7,13 @@ impl Client {
 
     /// 查询节点状态；显式目标只用于 Linux 的跨网目标路由投影。
     pub fn status_at(&self, target: Option<IpAddr>) -> Result<NodeStatusResponse, ClientError> {
-        let params = target.map_or_else(|| json!({}), |target| json!({"peering_target": target}));
-        serde_json::from_value(self.call(Method::NodeStatus, params)?)
-            .map_err(|_| ClientError::InvalidResponse)
+        let params = p::NodeStatusRequest {
+            peering_target: target.map(|value| value.to_string()),
+        };
+        self.typed_call(Operation::NodeStatus(params), |outcome| match outcome {
+            Outcome::NodeStatus(value) => Some(value),
+            _ => None,
+        })
     }
     pub fn node(&self) -> NodeControl<'_> {
         NodeControl { client: self }
@@ -22,11 +26,26 @@ pub struct NodeControl<'a> {
 
 impl NodeControl<'_> {
     pub fn stop(&self) -> Result<NodeStopped, ClientError> {
-        self.client.write_as(Method::NodeStop, json!({}), None)
+        self.client.typed_write(
+            Operation::NodeStop(p::NodeStopRequest {}),
+            None,
+            |outcome| match outcome {
+                Outcome::NodeStop(value) => Some(value),
+                _ => None,
+            },
+        )
     }
 
     pub fn disconnect(&self, peer: &NodeId) -> Result<NodeDisconnectResponse, ClientError> {
-        self.client
-            .write_as(Method::NodeDisconnect, json!({"peer": hex(peer)}), None)
+        self.client.typed_write(
+            Operation::NodeDisconnect(p::NodeDisconnectRequest {
+                peer: Some(peer.to_vec()),
+            }),
+            None,
+            |outcome| match outcome {
+                Outcome::NodeDisconnect(value) => Some(value),
+                _ => None,
+            },
+        )
     }
 }
