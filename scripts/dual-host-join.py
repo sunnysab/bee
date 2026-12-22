@@ -27,6 +27,7 @@ import tomllib
 from pathlib import Path
 from queue import Empty
 from control_protocol import decode, request
+from lab_namespace import isolated_command
 from toml_config import dumps as config_toml
 
 DEADLINE = 600
@@ -757,9 +758,7 @@ def main():
             maps.append(f'--map-groups={gid}:{gid}:1')
         with open('/proc/self/ns/net', 'rb') as outer:
             result = subprocess.run(
-                ['unshare', '--user', *maps, '--mount', '--net', '--', 'sh', '-ec',
-                 'if [ -d /etc/bee ]; then mount -t tmpfs -o size=64k tmpfs /etc/bee; fi; '
-                 'exec "$@"', 'bee-dual-host-join', sys.executable, '-B',
+                [*isolated_command(maps, 'bee-dual-host-join'), sys.executable, '-B',
                  str(Path(__file__).resolve()), '--binary', binary, '--lab-binary', lab_binary,
                  '--inner', '--outer-netns-fd', str(outer.fileno()),
                  '--output', str(args.output)],

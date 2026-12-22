@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 from control_protocol import decode, request
+from lab_namespace import isolated_command
 from toml_config import dumps as config_toml
 import queue
 import select
@@ -751,9 +752,7 @@ def main():
         outer = os.open('/proc/self/ns/net', os.O_RDONLY)
         try:
             result = subprocess.run(
-                ['unshare', '--user', *maps, '--mount', '--net', '--', 'sh', '-ec',
-                 'if [ -d /etc/bee ]; then mount -t tmpfs -o size=64k tmpfs /etc/bee; fi; '
-                 'exec "$@"', 'bee-relay-fallback', sys.executable, '-B',
+                [*isolated_command(maps, 'bee-relay-fallback'), sys.executable, '-B',
                  str(Path(__file__).resolve()),
                  '--binary', binary, '--lab-binary', lab_binary, '--deadline', str(args.deadline),
                  '--outer-netns-fd', str(outer)],
