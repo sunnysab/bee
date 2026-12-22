@@ -368,7 +368,7 @@ impl Wire<p::ManagementCapacity> for status::ManagementCapacity {
             material_limit: Some(u64::try_from(self.material_limit).map_err(|_| BAD)?),
             image_used: Some(u64::try_from(self.image_used).map_err(|_| BAD)?),
             image_limit: Some(u64::try_from(self.image_limit).map_err(|_| BAD)?),
-            exhausted: self.exhausted.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            exhausted: self.exhausted.map(|v| -> Result<_> { wire(v) }).transpose()?,
             table: self.table,
         })
     }
@@ -382,7 +382,7 @@ impl Wire<status::ManagementCapacity> for p::ManagementCapacity {
             material_limit: usize::try_from(self.material_limit.ok_or(BAD)?).map_err(|_| BAD)?,
             image_used: usize::try_from(self.image_used.ok_or(BAD)?).map_err(|_| BAD)?,
             image_limit: usize::try_from(self.image_limit.ok_or(BAD)?).map_err(|_| BAD)?,
-            exhausted: self.exhausted.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            exhausted: self.exhausted.map(|v| -> Result<_> { wire(v) }).transpose()?,
             table: self.table,
         })
     }
@@ -394,7 +394,7 @@ impl Wire<p::ManagementStatus> for status::ManagementStatus {
             enabled: Some(self.enabled),
             ready: Some(self.ready),
             unavailable_reason: Some(wire(self.condition)?),
-            capacity: self.capacity.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            capacity: self.capacity.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -405,7 +405,7 @@ impl Wire<status::ManagementStatus> for p::ManagementStatus {
             enabled: self.enabled.ok_or(BAD)?,
             ready: self.ready.ok_or(BAD)?,
             condition: wire(self.unavailable_reason.ok_or(BAD)?)?,
-            capacity: self.capacity.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            capacity: self.capacity.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -417,7 +417,7 @@ impl Wire<p::TransportStatusResponse> for status::TransportStatusResponse {
             waiting: self
                 .waiting
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -430,7 +430,7 @@ impl Wire<status::TransportStatusResponse> for p::TransportStatusResponse {
             waiting: self
                 .waiting
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -441,7 +441,7 @@ impl Wire<p::TransportWaitResponse> for status::TransportWaitResponse {
         Ok(p::TransportWaitResponse {
             declaration: self
                 .declaration
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             reason: Some(self.reason),
         })
@@ -453,7 +453,7 @@ impl Wire<status::TransportWaitResponse> for p::TransportWaitResponse {
         Ok(status::TransportWaitResponse {
             declaration: self
                 .declaration
-                .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             reason: self.reason.ok_or(BAD)?,
         })
@@ -469,7 +469,7 @@ impl Wire<p::WindowsTunStatus> for status::WindowsTunStatus {
             ring_full_drops: Some(self.ring_full_drops),
             waiting_packets: Some(u64::try_from(self.waiting_packets).map_err(|_| BAD)?),
             waiting_bytes: Some(u64::try_from(self.waiting_bytes).map_err(|_| BAD)?),
-            applied: self.applied.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            applied: self.applied.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -483,7 +483,7 @@ impl Wire<status::WindowsTunStatus> for p::WindowsTunStatus {
             ring_full_drops: self.ring_full_drops.ok_or(BAD)?,
             waiting_packets: usize::try_from(self.waiting_packets.ok_or(BAD)?).map_err(|_| BAD)?,
             waiting_bytes: usize::try_from(self.waiting_bytes.ok_or(BAD)?).map_err(|_| BAD)?,
-            applied: self.applied.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            applied: self.applied.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -513,7 +513,7 @@ impl Wire<p::PeeringStatus> for status::PeeringStatus {
             mappings: self
                 .mappings
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             relay: if self.relay.is_empty() {
                 None
@@ -531,7 +531,7 @@ impl Wire<status::PeeringStatus> for p::PeeringStatus {
             mappings: self
                 .mappings
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             relay: self.relay.map(wire).transpose()?.unwrap_or_default(),
         })
@@ -549,7 +549,7 @@ impl Wire<p::PeeringRelayStatus> for status::PeeringRelayStatus {
             peers: self
                 .peers
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -566,7 +566,7 @@ impl Wire<status::PeeringRelayStatus> for p::PeeringRelayStatus {
             peers: self
                 .peers
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -773,17 +773,17 @@ impl Wire<p::MtuStatus> for status::MtuStatus {
             state: Some(self.state),
             confirmed_frame_bytes: self
                 .confirmed_frame_bytes
-                .map(|v| -> Result<_> { Ok(u32::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { Ok(u32::from(v)) })
                 .transpose()?,
             observed_cap_bytes: self
                 .observed_cap_bytes
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             probe_size_bytes: self
                 .probe_size_bytes
-                .map(|v| -> Result<_> { Ok(u32::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { Ok(u32::from(v)) })
                 .transpose()?,
-            probe_count: Some(u32::try_from(self.probe_count).map_err(|_| BAD)?),
+            probe_count: Some(u32::from(self.probe_count)),
             last_event: Some(self.last_event),
             valid_for_ms: self.valid_for_ms,
         })
@@ -799,15 +799,15 @@ impl Wire<status::MtuStatus> for p::MtuStatus {
             state: self.state.ok_or(BAD)?,
             confirmed_frame_bytes: self
                 .confirmed_frame_bytes
-                .map(|v| -> Result<_> { Ok(u16::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u16::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             observed_cap_bytes: self
                 .observed_cap_bytes
-                .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             probe_size_bytes: self
                 .probe_size_bytes
-                .map(|v| -> Result<_> { Ok(u16::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u16::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             probe_count: u8::try_from(self.probe_count.ok_or(BAD)?).map_err(|_| BAD)?,
             last_event: self.last_event.ok_or(BAD)?,
@@ -820,31 +820,31 @@ impl Wire<p::ConnectivitySummary> for status::ConnectivitySummary {
     fn wire(self) -> Result<p::ConnectivitySummary> {
         Ok(p::ConnectivitySummary {
             dht: Some(wire(self.dht)?),
-            mapping: self.mapping.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            mapping: self.mapping.map(|v| -> Result<_> { wire(v) }).transpose()?,
             mapping_samples: self
                 .mapping_samples
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             punch: self
                 .punch
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             punch_announcement_rejections: self
                 .punch_announcement_rejections
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             direct_probe_events: self
                 .direct_probe_events
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             stun: self
                 .stun
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -854,31 +854,31 @@ impl Wire<status::ConnectivitySummary> for p::ConnectivitySummary {
     fn wire(self) -> Result<status::ConnectivitySummary> {
         Ok(status::ConnectivitySummary {
             dht: wire(self.dht.ok_or(BAD)?)?,
-            mapping: self.mapping.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            mapping: self.mapping.map(|v| -> Result<_> { wire(v) }).transpose()?,
             mapping_samples: self
                 .mapping_samples
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             punch: self
                 .punch
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             punch_announcement_rejections: self
                 .punch_announcement_rejections
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             direct_probe_events: self
                 .direct_probe_events
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             stun: self
                 .stun
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -914,7 +914,7 @@ impl Wire<p::DhtAvailable> for status::DhtAvailable {
             generation: self.generation,
             hints_count: self
                 .hints_count
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             last_error: self.last_error,
             last_announce_error: self.last_announce_error,
@@ -930,14 +930,14 @@ impl Wire<status::DhtAvailable> for p::DhtAvailable {
             cleanup_pending: self.cleanup_pending.ok_or(BAD)?,
             local: self
                 .local
-                .map(|v| -> Result<_> { Ok(v.parse().map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { v.parse().map_err(|_| BAD) })
                 .transpose()?,
             announce_enabled: self.announce_enabled.ok_or(BAD)?,
             sequence: self.sequence,
             generation: self.generation,
             hints_count: self
                 .hints_count
-                .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             last_error: self.last_error,
             last_announce_error: self.last_announce_error,
@@ -985,7 +985,7 @@ impl Wire<p::MappingSummaryStatus> for status::MappingSummaryStatus {
             samples: self
                 .samples
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -1003,7 +1003,7 @@ impl Wire<status::MappingSummaryStatus> for p::MappingSummaryStatus {
             samples: self
                 .samples
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -1013,7 +1013,7 @@ impl Wire<p::MappingSampleStatus> for status::MappingSampleStatus {
     fn wire(self) -> Result<p::MappingSampleStatus> {
         Ok(p::MappingSampleStatus {
             source: Some(self.source),
-            observer: self.observer.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            observer: self.observer.map(|v| -> Result<_> { wire(v) }).transpose()?,
             target: Some(wire(self.target)?),
             external: Some(wire(self.external)?),
             observed_at: Some(self.observed_at),
@@ -1026,7 +1026,7 @@ impl Wire<status::MappingSampleStatus> for p::MappingSampleStatus {
     fn wire(self) -> Result<status::MappingSampleStatus> {
         Ok(status::MappingSampleStatus {
             source: self.source.ok_or(BAD)?,
-            observer: self.observer.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            observer: self.observer.map(|v| -> Result<_> { wire(v) }).transpose()?,
             target: wire(self.target.ok_or(BAD)?)?,
             external: wire(self.external.ok_or(BAD)?)?,
             observed_at: self.observed_at.ok_or(BAD)?,
@@ -1071,17 +1071,17 @@ impl Wire<p::PunchAnnouncementRejectionStatus> for status::PunchAnnouncementReje
             ingress: Some(wire(self.ingress)?),
             source: Some(wire(self.source)?),
             message_id: Some(wire(self.message_id)?),
-            phase: Some(u32::try_from(self.phase).map_err(|_| BAD)?),
+            phase: Some(u32::from(self.phase)),
             referenced_sequence: Some(self.referenced_sequence),
             directory_sequence: self.directory_sequence,
             directory_candidates: self
                 .directory_candidates
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             node_sequence: self.node_sequence,
             node_udp_candidates: self
                 .node_udp_candidates
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
         })
     }
@@ -1100,12 +1100,12 @@ impl Wire<status::PunchAnnouncementRejectionStatus> for p::PunchAnnouncementReje
             directory_sequence: self.directory_sequence,
             directory_candidates: self
                 .directory_candidates
-                .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             node_sequence: self.node_sequence,
             node_udp_candidates: self
                 .node_udp_candidates
-                .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
         })
     }
@@ -1116,7 +1116,7 @@ impl Wire<p::DirectProbeEventStatus> for status::DirectProbeEventStatus {
         Ok(p::DirectProbeEventStatus {
             peer: Some(wire(self.peer)?),
             message_id: Some(wire(self.message_id)?),
-            phase: Some(u32::try_from(self.phase).map_err(|_| BAD)?),
+            phase: Some(u32::from(self.phase)),
             socket: Some(u64::try_from(self.socket).map_err(|_| BAD)?),
             at_ms: Some(self.at_ms),
             stage: Some(self.stage),
@@ -1180,7 +1180,7 @@ impl Wire<p::KernelPolicyStatus> for status::KernelPolicyStatus {
         Ok(p::KernelPolicyStatus {
             enabled: Some(self.enabled),
             active: Some(self.active),
-            requested: self.requested.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            requested: self.requested.map(|v| -> Result<_> { wire(v) }).transpose()?,
             fallback_reason: self.fallback_reason,
             active_paths: self.active_paths,
         })
@@ -1192,7 +1192,7 @@ impl Wire<status::KernelPolicyStatus> for p::KernelPolicyStatus {
         Ok(status::KernelPolicyStatus {
             enabled: self.enabled.ok_or(BAD)?,
             active: self.active.ok_or(BAD)?,
-            requested: self.requested.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            requested: self.requested.map(|v| -> Result<_> { wire(v) }).transpose()?,
             fallback_reason: self.fallback_reason,
             active_paths: self.active_paths,
         })
@@ -1206,7 +1206,7 @@ impl Wire<p::GovernanceDnsStatus> for member_status::GovernanceDnsStatus {
             members: self
                 .members
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -1219,7 +1219,7 @@ impl Wire<member_status::GovernanceDnsStatus> for p::GovernanceDnsStatus {
             members: self
                 .members
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -1265,9 +1265,9 @@ impl Wire<p::UdpSocketStatus> for member_status::UdpSocketStatus {
     fn wire(self) -> Result<p::UdpSocketStatus> {
         Ok(p::UdpSocketStatus {
             socket: Some(u64::try_from(self.socket).map_err(|_| BAD)?),
-            local: self.local.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            local: self.local.map(|v| -> Result<_> { wire(v) }).transpose()?,
             cookie: self.cookie,
-            receive: self.receive.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            receive: self.receive.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -1276,9 +1276,9 @@ impl Wire<member_status::UdpSocketStatus> for p::UdpSocketStatus {
     fn wire(self) -> Result<member_status::UdpSocketStatus> {
         Ok(member_status::UdpSocketStatus {
             socket: usize::try_from(self.socket.ok_or(BAD)?).map_err(|_| BAD)?,
-            local: self.local.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            local: self.local.map(|v| -> Result<_> { wire(v) }).transpose()?,
             cookie: self.cookie,
-            receive: self.receive.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            receive: self.receive.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -1327,23 +1327,23 @@ impl Wire<p::DiagnosticsStatus> for member_status::DiagnosticsStatus {
             bind: self
                 .bind
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             bootstrap_observations: self
                 .bootstrap_observations
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             tcp_carriers: Some(u64::try_from(self.tcp_carriers).map_err(|_| BAD)?),
             reachable: self
                 .reachable
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             neighbors: self
                 .neighbors
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             resources: Some(wire(self.resources)?),
         })
@@ -1356,23 +1356,23 @@ impl Wire<member_status::DiagnosticsStatus> for p::DiagnosticsStatus {
             bind: self
                 .bind
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             bootstrap_observations: self
                 .bootstrap_observations
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             tcp_carriers: usize::try_from(self.tcp_carriers.ok_or(BAD)?).map_err(|_| BAD)?,
             reachable: self
                 .reachable
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             neighbors: self
                 .neighbors
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             resources: wire(self.resources.ok_or(BAD)?)?,
         })
@@ -1432,22 +1432,22 @@ impl Wire<p::NeighborStatus> for member_status::NeighborStatus {
             configured: self
                 .configured
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             live_endpoints: self
                 .live_endpoints
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             probes: self
                 .probes
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             pmtu: self
                 .pmtu
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             hop_epoch_installed: Some(self.hop_epoch_installed),
             live_validated_tuples: Some(u64::try_from(self.live_validated_tuples).map_err(|_| BAD)?),
@@ -1462,22 +1462,22 @@ impl Wire<member_status::NeighborStatus> for p::NeighborStatus {
             configured: self
                 .configured
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             live_endpoints: self
                 .live_endpoints
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             probes: self
                 .probes
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             pmtu: self
                 .pmtu
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             hop_epoch_installed: self.hop_epoch_installed.ok_or(BAD)?,
             live_validated_tuples: usize::try_from(self.live_validated_tuples.ok_or(BAD)?).map_err(|_| BAD)?,
@@ -1516,15 +1516,15 @@ impl Wire<p::SchedulerStatus> for member_status::SchedulerStatus {
             blocked_peers: self
                 .blocked_peers
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             fallback_count: Some(self.fallback_count),
             bind_stale: Some(self.bind_stale),
-            aggregate: self.aggregate.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            aggregate: self.aggregate.map(|v| -> Result<_> { wire(v) }).transpose()?,
             aggregate_queue: self
                 .aggregate_queue
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             paths_total: Some(u64::try_from(self.paths_total).map_err(|_| BAD)?),
             path_report_limit: Some(u64::try_from(self.path_report_limit).map_err(|_| BAD)?),
@@ -1533,12 +1533,12 @@ impl Wire<p::SchedulerStatus> for member_status::SchedulerStatus {
             paths: self
                 .paths
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             flows: self
                 .flows
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -1553,15 +1553,15 @@ impl Wire<member_status::SchedulerStatus> for p::SchedulerStatus {
             blocked_peers: self
                 .blocked_peers
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             fallback_count: self.fallback_count.ok_or(BAD)?,
             bind_stale: self.bind_stale.ok_or(BAD)?,
-            aggregate: self.aggregate.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            aggregate: self.aggregate.map(|v| -> Result<_> { wire(v) }).transpose()?,
             aggregate_queue: self
                 .aggregate_queue
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             paths_total: usize::try_from(self.paths_total.ok_or(BAD)?).map_err(|_| BAD)?,
             path_report_limit: usize::try_from(self.path_report_limit.ok_or(BAD)?).map_err(|_| BAD)?,
@@ -1570,12 +1570,12 @@ impl Wire<member_status::SchedulerStatus> for p::SchedulerStatus {
             paths: self
                 .paths
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             flows: self
                 .flows
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -1628,9 +1628,9 @@ impl Wire<p::AggregateFlowStatus> for member_status::AggregateFlowStatus {
         Ok(p::AggregateFlowStatus {
             source: Some(wire(self.source)?),
             destination: Some(wire(self.destination)?),
-            source_port: Some(u32::try_from(self.source_port).map_err(|_| BAD)?),
-            destination_port: Some(u32::try_from(self.destination_port).map_err(|_| BAD)?),
-            protocol: Some(u32::try_from(self.protocol).map_err(|_| BAD)?),
+            source_port: Some(u32::from(self.source_port)),
+            destination_port: Some(u32::from(self.destination_port)),
+            protocol: Some(u32::from(self.protocol)),
         })
     }
 }
@@ -1673,7 +1673,7 @@ impl Wire<p::SchedulerPathStatus> for member_status::SchedulerPathStatus {
             epoch: Some(wire(self.epoch)?),
             next_hop: Some(wire(self.next_hop)?),
             kind: Some(self.kind),
-            label: Some(u32::try_from(self.label).map_err(|_| BAD)?),
+            label: Some(u32::from(self.label)),
             generation: Some(self.generation),
             socket: Some(u64::try_from(self.socket).map_err(|_| BAD)?),
             local: Some(wire(self.local)?),
@@ -1718,9 +1718,9 @@ impl Wire<p::SchedulerFlowStatus> for member_status::SchedulerFlowStatus {
         Ok(p::SchedulerFlowStatus {
             source: Some(wire(self.source)?),
             destination: Some(wire(self.destination)?),
-            source_port: Some(u32::try_from(self.source_port).map_err(|_| BAD)?),
-            destination_port: Some(u32::try_from(self.destination_port).map_err(|_| BAD)?),
-            protocol: Some(u32::try_from(self.protocol).map_err(|_| BAD)?),
+            source_port: Some(u32::from(self.source_port)),
+            destination_port: Some(u32::from(self.destination_port)),
+            protocol: Some(u32::from(self.protocol)),
             path: Some(wire(self.path)?),
         })
     }
@@ -1886,17 +1886,17 @@ impl Wire<p::MulticastStatus> for member_status::MulticastStatus {
             peers: self
                 .peers
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             sources: self
                 .sources
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             plans: self
                 .plans
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             reserved_bps: Some(self.reserved_bps),
             reserved_relay_bps: Some(self.reserved_relay_bps),
@@ -1926,17 +1926,17 @@ impl Wire<member_status::MulticastStatus> for p::MulticastStatus {
             peers: self
                 .peers
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             sources: self
                 .sources
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             plans: self
                 .plans
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             reserved_bps: self.reserved_bps.ok_or(BAD)?,
             reserved_relay_bps: self.reserved_relay_bps.ok_or(BAD)?,
@@ -1996,7 +1996,7 @@ impl Wire<p::MulticastSourceStatus> for member_status::MulticastSourceStatus {
             trees: self
                 .trees
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2017,7 +2017,7 @@ impl Wire<member_status::MulticastSourceStatus> for p::MulticastSourceStatus {
             trees: self
                 .trees
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2031,9 +2031,9 @@ impl Wire<p::MulticastSourceTreeStatus> for member_status::MulticastSourceTreeSt
             children: self
                 .children
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
-            budget: Some(u32::try_from(self.budget).map_err(|_| BAD)?),
+            budget: Some(u32::from(self.budget)),
         })
     }
 }
@@ -2046,7 +2046,7 @@ impl Wire<member_status::MulticastSourceTreeStatus> for p::MulticastSourceTreeSt
             children: self
                 .children
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             budget: u16::try_from(self.budget.ok_or(BAD)?).map_err(|_| BAD)?,
         })
@@ -2066,7 +2066,7 @@ impl Wire<p::MulticastParticipantStatus> for member_status::MulticastParticipant
             trees: self
                 .trees
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2085,7 +2085,7 @@ impl Wire<member_status::MulticastParticipantStatus> for p::MulticastParticipant
             trees: self
                 .trees
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2094,14 +2094,14 @@ impl Wire<member_status::MulticastParticipantStatus> for p::MulticastParticipant
 impl Wire<p::MulticastParticipantTreeStatus> for member_status::MulticastParticipantTreeStatus {
     fn wire(self) -> Result<p::MulticastParticipantTreeStatus> {
         Ok(p::MulticastParticipantTreeStatus {
-            tree: Some(u32::try_from(self.tree).map_err(|_| BAD)?),
+            tree: Some(u32::from(self.tree)),
             parent: Some(wire(self.parent)?),
             children: self
                 .children
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
-            frame_budget: Some(u32::try_from(self.frame_budget).map_err(|_| BAD)?),
+            frame_budget: Some(u32::from(self.frame_budget)),
             local_delivery: Some(self.local_delivery),
         })
     }
@@ -2115,7 +2115,7 @@ impl Wire<member_status::MulticastParticipantTreeStatus> for p::MulticastPartici
             children: self
                 .children
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             frame_budget: u16::try_from(self.frame_budget.ok_or(BAD)?).map_err(|_| BAD)?,
             local_delivery: self.local_delivery.ok_or(BAD)?,
@@ -2126,29 +2126,29 @@ impl Wire<member_status::MulticastParticipantTreeStatus> for p::MulticastPartici
 impl Wire<p::EnabledTopologyStatus> for member_status::EnabledTopologyStatus {
     fn wire(self) -> Result<p::EnabledTopologyStatus> {
         Ok(p::EnabledTopologyStatus {
-            autonomy: self.autonomy.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            autonomy: self.autonomy.map(|v| -> Result<_> { wire(v) }).transpose()?,
             recent_node_gossip: self
                 .recent_node_gossip
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             local_node_gossip: Some(wire(self.local_node_gossip)?),
             nodes: self
                 .nodes
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             links: self
                 .links
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             routes: self
                 .routes
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
-            routing: self.routing.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            routing: self.routing.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -2156,29 +2156,29 @@ impl Wire<p::EnabledTopologyStatus> for member_status::EnabledTopologyStatus {
 impl Wire<member_status::EnabledTopologyStatus> for p::EnabledTopologyStatus {
     fn wire(self) -> Result<member_status::EnabledTopologyStatus> {
         Ok(member_status::EnabledTopologyStatus {
-            autonomy: self.autonomy.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            autonomy: self.autonomy.map(|v| -> Result<_> { wire(v) }).transpose()?,
             recent_node_gossip: self
                 .recent_node_gossip
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             local_node_gossip: wire(self.local_node_gossip.ok_or(BAD)?)?,
             nodes: self
                 .nodes
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             links: self
                 .links
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             routes: self
                 .routes
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
-            routing: self.routing.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            routing: self.routing.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -2216,7 +2216,7 @@ impl Wire<member_status::AutonomyResourcesStatus> for p::AutonomyResourcesStatus
 impl Wire<p::NodeGossipEventStatus> for member_status::NodeGossipEventStatus {
     fn wire(self) -> Result<p::NodeGossipEventStatus> {
         Ok(p::NodeGossipEventStatus {
-            message_id: self.message_id.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            message_id: self.message_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
             origin: Some(wire(self.origin)?),
             neighbor: Some(wire(self.neighbor)?),
             sequence: Some(self.sequence),
@@ -2230,7 +2230,7 @@ impl Wire<p::NodeGossipEventStatus> for member_status::NodeGossipEventStatus {
 impl Wire<member_status::NodeGossipEventStatus> for p::NodeGossipEventStatus {
     fn wire(self) -> Result<member_status::NodeGossipEventStatus> {
         Ok(member_status::NodeGossipEventStatus {
-            message_id: self.message_id.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            message_id: self.message_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
             origin: wire(self.origin.ok_or(BAD)?)?,
             neighbor: wire(self.neighbor.ok_or(BAD)?)?,
             sequence: self.sequence.ok_or(BAD)?,
@@ -2248,12 +2248,12 @@ impl Wire<p::LocalNodeGossipStatus> for member_status::LocalNodeGossipStatus {
             pending: self
                 .pending
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             peers: self
                 .peers
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2266,12 +2266,12 @@ impl Wire<member_status::LocalNodeGossipStatus> for p::LocalNodeGossipStatus {
             pending: self
                 .pending
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             peers: self
                 .peers
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2350,7 +2350,7 @@ impl Wire<p::MemberStatistics> for member_status::MemberStatistics {
             relay_punch_events: self
                 .relay_punch_events
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2373,7 +2373,7 @@ impl Wire<member_status::MemberStatistics> for p::MemberStatistics {
             relay_punch_events: self
                 .relay_punch_events
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2410,7 +2410,7 @@ impl Wire<p::ObservabilityStatistics> for management_rpc::ObservabilityStatistic
             transport_order: self
                 .transport_order
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2427,7 +2427,7 @@ impl Wire<management_rpc::ObservabilityStatistics> for p::ObservabilityStatistic
             transport_order: self
                 .transport_order
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2440,14 +2440,14 @@ impl Wire<p::ObservabilityNodeRecord> for management_rpc::ObservabilityNodeRecor
             network: Some(wire(self.network)?),
             epoch: self.epoch,
             head_seq: self.head_seq,
-            head_id: self.head_id.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            digest: self.digest.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            head_id: self.head_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            digest: self.digest.map(|v| -> Result<_> { wire(v) }).transpose()?,
             ready: self.ready,
             address_forwarding_ready: self.address_forwarding_ready,
             kernel_route_version: self.kernel_route_version,
             business_materialized: self.business_materialized,
             source: Some(wire(self.source)?),
-            member: self.member.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            member: self.member.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -2459,14 +2459,14 @@ impl Wire<management_rpc::ObservabilityNodeRecord> for p::ObservabilityNodeRecor
             network: wire(self.network.ok_or(BAD)?)?,
             epoch: self.epoch,
             head_seq: self.head_seq,
-            head_id: self.head_id.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            digest: self.digest.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            head_id: self.head_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            digest: self.digest.map(|v| -> Result<_> { wire(v) }).transpose()?,
             ready: self.ready,
             address_forwarding_ready: self.address_forwarding_ready,
             kernel_route_version: self.kernel_route_version,
             business_materialized: self.business_materialized,
             source: wire(self.source.ok_or(BAD)?)?,
-            member: self.member.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            member: self.member.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -2482,11 +2482,8 @@ impl Wire<p::ObservabilityPathRecord> for management_rpc::ObservabilityPathRecor
             scheduler_mode: self.scheduler_mode,
             local: Some(wire(self.local)?),
             remote: Some(wire(self.remote)?),
-            rule_origin: self.rule_origin.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            route_constraint: self
-                .route_constraint
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
-                .transpose()?,
+            rule_origin: self.rule_origin.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            route_constraint: self.route_constraint.map(|v| -> Result<_> { wire(v) }).transpose()?,
             family_constraint: Some(wire(self.family_constraint)?),
             outer_family: Some(wire(self.outer_family)?),
             fallback_reason: self.fallback_reason,
@@ -2508,11 +2505,8 @@ impl Wire<management_rpc::ObservabilityPathRecord> for p::ObservabilityPathRecor
             scheduler_mode: self.scheduler_mode,
             local: wire(self.local.ok_or(BAD)?)?,
             remote: wire(self.remote.ok_or(BAD)?)?,
-            rule_origin: self.rule_origin.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            route_constraint: self
-                .route_constraint
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
-                .transpose()?,
+            rule_origin: self.rule_origin.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            route_constraint: self.route_constraint.map(|v| -> Result<_> { wire(v) }).transpose()?,
             family_constraint: wire(self.family_constraint.ok_or(BAD)?)?,
             outer_family: wire(self.outer_family.ok_or(BAD)?)?,
             fallback_reason: self.fallback_reason,
@@ -2533,13 +2527,13 @@ impl Wire<p::ObservabilityNeighborRecord> for management_rpc::ObservabilityNeigh
             endpoints: self
                 .endpoints
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             neighbor: Some(self.neighbor),
             active_paths: self
                 .active_paths
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2552,22 +2546,22 @@ impl Wire<management_rpc::ObservabilityNeighborRecord> for p::ObservabilityNeigh
             alias: self.alias,
             node_ipv4: self
                 .node_ipv4
-                .map(|v| -> Result<_> { Ok(v.parse().map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { v.parse().map_err(|_| BAD) })
                 .transpose()?,
             node_ipv6: self
                 .node_ipv6
-                .map(|v| -> Result<_> { Ok(v.parse().map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { v.parse().map_err(|_| BAD) })
                 .transpose()?,
             endpoints: self
                 .endpoints
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             neighbor: self.neighbor.ok_or(BAD)?,
             active_paths: self
                 .active_paths
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2580,7 +2574,7 @@ impl Wire<p::RoutingAdvertisementRecord> for management_rpc::RoutingAdvertisemen
             group: Some(self.group),
             advertiser: Some(wire(self.advertiser)?),
             mode: Some(wire(self.mode)?),
-            metric: Some(u32::try_from(self.metric).map_err(|_| BAD)?),
+            metric: Some(u32::from(self.metric)),
             masquerade: Some(self.masquerade),
             sequence: Some(self.sequence),
         })
@@ -2673,28 +2667,28 @@ impl Wire<p::RoutingObservation> for management_rpc::RoutingObservation {
             version: Some(self.version),
             materialized: Some(self.materialized),
             now_ms: Some(self.now_ms),
-            exit_node: self.exit_node.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            exit_node: self.exit_node.map(|v| -> Result<_> { wire(v) }).transpose()?,
             exit_allow_lan: Some(self.exit_allow_lan),
             blocked_prefixes: self.blocked_prefixes,
             candidates: self
                 .candidates
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             routes: self
                 .routes
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             conflicts: self
                 .conflicts
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             expiries: self
                 .expiries
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             withdrawn: Some(u64::try_from(self.withdrawn).map_err(|_| BAD)?),
             refused: Some(wire(self.refused)?),
@@ -2708,28 +2702,28 @@ impl Wire<management_rpc::RoutingObservation> for p::RoutingObservation {
             version: self.version.ok_or(BAD)?,
             materialized: self.materialized.ok_or(BAD)?,
             now_ms: self.now_ms.ok_or(BAD)?,
-            exit_node: self.exit_node.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            exit_node: self.exit_node.map(|v| -> Result<_> { wire(v) }).transpose()?,
             exit_allow_lan: self.exit_allow_lan.ok_or(BAD)?,
             blocked_prefixes: self.blocked_prefixes,
             candidates: self
                 .candidates
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             routes: self
                 .routes
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             conflicts: self
                 .conflicts
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             expiries: self
                 .expiries
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             withdrawn: usize::try_from(self.withdrawn.ok_or(BAD)?).map_err(|_| BAD)?,
             refused: wire(self.refused.ok_or(BAD)?)?,
@@ -2740,7 +2734,7 @@ impl Wire<management_rpc::RoutingObservation> for p::RoutingObservation {
 impl Wire<p::ObservabilityRoutingRecord> for management_rpc::ObservabilityRoutingRecord {
     fn wire(self) -> Result<p::ObservabilityRoutingRecord> {
         Ok(p::ObservabilityRoutingRecord {
-            routing: self.routing.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            routing: self.routing.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -2748,7 +2742,7 @@ impl Wire<p::ObservabilityRoutingRecord> for management_rpc::ObservabilityRoutin
 impl Wire<management_rpc::ObservabilityRoutingRecord> for p::ObservabilityRoutingRecord {
     fn wire(self) -> Result<management_rpc::ObservabilityRoutingRecord> {
         Ok(management_rpc::ObservabilityRoutingRecord {
-            routing: self.routing.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            routing: self.routing.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -2844,12 +2838,12 @@ impl Wire<p::Snapshot> for telemetry::Snapshot {
             histograms: self
                 .histograms
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             transports: self
                 .transports
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -2906,14 +2900,14 @@ impl Wire<telemetry::Snapshot> for p::Snapshot {
             histograms: self
                 .histograms
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?
                 .try_into()
                 .map_err(|_| BAD)?,
             transports: self
                 .transports
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?
                 .try_into()
                 .map_err(|_| BAD)?,
@@ -2984,7 +2978,7 @@ impl Wire<p::PathMetrics> for metrics::PathMetrics {
             transports: self
                 .transports
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             rtt_us: self.rtt_us,
             loss_ppm: self.loss_ppm,
@@ -3015,7 +3009,7 @@ impl Wire<metrics::PathMetrics> for p::PathMetrics {
             transports: self
                 .transports
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?
                 .try_into()
                 .map_err(|_| BAD)?,
@@ -3039,7 +3033,7 @@ impl Wire<p::PunchStatus> for autonomy::PunchStatus {
             candidates: self
                 .candidates
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             state: Some(self.state),
             reason: Some(self.reason),
@@ -3060,7 +3054,7 @@ impl Wire<autonomy::PunchStatus> for p::PunchStatus {
             candidates: self
                 .candidates
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             state: self.state.ok_or(BAD)?,
             reason: self.reason.ok_or(BAD)?,
@@ -3102,26 +3096,26 @@ impl Wire<p::PeeringPmtuStatus> for status::PeeringPmtuStatus {
             confirmed_frame_bytes: self
                 .base
                 .confirmed_frame_bytes
-                .map(|v| -> Result<_> { Ok(u32::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { Ok(u32::from(v)) })
                 .transpose()?,
             observed_cap_bytes: self
                 .base
                 .observed_cap_bytes
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             probe_size_bytes: self
                 .base
                 .probe_size_bytes
-                .map(|v| -> Result<_> { Ok(u32::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { Ok(u32::from(v)) })
                 .transpose()?,
-            probe_count: Some(u32::try_from(self.base.probe_count).map_err(|_| BAD)?),
+            probe_count: Some(u32::from(self.base.probe_count)),
             last_event: Some(self.base.last_event),
             valid_for_ms: self.base.valid_for_ms,
-            peer_max_bytes: Some(u32::try_from(self.peer_max_bytes).map_err(|_| BAD)?),
+            peer_max_bytes: Some(u32::from(self.peer_max_bytes)),
             local_max_bytes: Some(u64::try_from(self.local_max_bytes).map_err(|_| BAD)?),
             frame_budget: self
                 .frame_budget
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
         })
     }
@@ -3137,15 +3131,15 @@ impl Wire<status::PeeringPmtuStatus> for p::PeeringPmtuStatus {
                 state: self.state.ok_or(BAD)?,
                 confirmed_frame_bytes: self
                     .confirmed_frame_bytes
-                    .map(|v| -> Result<_> { Ok(u16::try_from(v).map_err(|_| BAD)?) })
+                    .map(|v| -> Result<_> { u16::try_from(v).map_err(|_| BAD) })
                     .transpose()?,
                 observed_cap_bytes: self
                     .observed_cap_bytes
-                    .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                    .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                     .transpose()?,
                 probe_size_bytes: self
                     .probe_size_bytes
-                    .map(|v| -> Result<_> { Ok(u16::try_from(v).map_err(|_| BAD)?) })
+                    .map(|v| -> Result<_> { u16::try_from(v).map_err(|_| BAD) })
                     .transpose()?,
                 probe_count: u8::try_from(self.probe_count.ok_or(BAD)?).map_err(|_| BAD)?,
                 last_event: self.last_event.ok_or(BAD)?,
@@ -3155,7 +3149,7 @@ impl Wire<status::PeeringPmtuStatus> for p::PeeringPmtuStatus {
             local_max_bytes: usize::try_from(self.local_max_bytes.ok_or(BAD)?).map_err(|_| BAD)?,
             frame_budget: self
                 .frame_budget
-                .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
         })
     }
@@ -3171,19 +3165,19 @@ impl Wire<p::NeighborPmtuStatus> for member_status::NeighborPmtuStatus {
             confirmed_frame_bytes: self
                 .base
                 .confirmed_frame_bytes
-                .map(|v| -> Result<_> { Ok(u32::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { Ok(u32::from(v)) })
                 .transpose()?,
             observed_cap_bytes: self
                 .base
                 .observed_cap_bytes
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             probe_size_bytes: self
                 .base
                 .probe_size_bytes
-                .map(|v| -> Result<_> { Ok(u32::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { Ok(u32::from(v)) })
                 .transpose()?,
-            probe_count: Some(u32::try_from(self.base.probe_count).map_err(|_| BAD)?),
+            probe_count: Some(u32::from(self.base.probe_count)),
             last_event: Some(self.base.last_event),
             valid_for_ms: self.base.valid_for_ms,
             address: Some(wire(self.address)?),
@@ -3201,15 +3195,15 @@ impl Wire<member_status::NeighborPmtuStatus> for p::NeighborPmtuStatus {
                 state: self.state.ok_or(BAD)?,
                 confirmed_frame_bytes: self
                     .confirmed_frame_bytes
-                    .map(|v| -> Result<_> { Ok(u16::try_from(v).map_err(|_| BAD)?) })
+                    .map(|v| -> Result<_> { u16::try_from(v).map_err(|_| BAD) })
                     .transpose()?,
                 observed_cap_bytes: self
                     .observed_cap_bytes
-                    .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                    .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                     .transpose()?,
                 probe_size_bytes: self
                     .probe_size_bytes
-                    .map(|v| -> Result<_> { Ok(u16::try_from(v).map_err(|_| BAD)?) })
+                    .map(|v| -> Result<_> { u16::try_from(v).map_err(|_| BAD) })
                     .transpose()?,
                 probe_count: u8::try_from(self.probe_count.ok_or(BAD)?).map_err(|_| BAD)?,
                 last_event: self.last_event.ok_or(BAD)?,
@@ -3227,14 +3221,14 @@ impl Wire<p::RoutingRouteRecord> for management_rpc::RoutingRouteRecord {
             group: Some(self.advertisement.group),
             advertiser: Some(wire(self.advertisement.advertiser)?),
             mode: Some(wire(self.advertisement.mode)?),
-            metric: Some(u32::try_from(self.advertisement.metric).map_err(|_| BAD)?),
+            metric: Some(u32::from(self.advertisement.metric)),
             masquerade: Some(self.advertisement.masquerade),
             sequence: Some(self.advertisement.sequence),
             status: Some(wire(self.status)?),
             standbys: self
                 .standbys
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -3256,7 +3250,7 @@ impl Wire<management_rpc::RoutingRouteRecord> for p::RoutingRouteRecord {
             standbys: self
                 .standbys
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -3270,11 +3264,11 @@ impl Wire<p::PeeringMapping> for status::PeeringMapping {
             role: Some(wire(self.role)?),
             handshake: Some(wire(self.handshake)?),
             last_rejection: self.last_rejection,
-            traffic: self.traffic.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            target_route: self.target_route.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            dns: self.dns.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            control: self.control.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            pmtu: self.pmtu.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            traffic: self.traffic.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            target_route: self.target_route.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            dns: self.dns.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            control: self.control.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            pmtu: self.pmtu.map(|v| -> Result<_> { wire(v) }).transpose()?,
             selected_gateway: self
                 .selected_gateway
                 .map(|v| -> Result<_> {
@@ -3303,9 +3297,9 @@ impl Wire<p::PeeringMapping> for status::PeeringMapping {
                 .gateway_candidates
                 .map(|v| -> Result<_> { Ok(p::PeerGatewayCandidateList { items: wire(v)? }) })
                 .transpose()?,
-            declaration: self.declaration.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            keepalive: self.keepalive.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            transit: self.transit.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            declaration: self.declaration.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            keepalive: self.keepalive.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            transit: self.transit.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -3318,27 +3312,27 @@ impl Wire<status::PeeringMapping> for p::PeeringMapping {
             role: wire(self.role.ok_or(BAD)?)?,
             handshake: wire(self.handshake.ok_or(BAD)?)?,
             last_rejection: self.last_rejection,
-            traffic: self.traffic.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            target_route: self.target_route.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            dns: self.dns.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            control: self.control.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            pmtu: self.pmtu.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            traffic: self.traffic.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            target_route: self.target_route.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            dns: self.dns.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            control: self.control.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            pmtu: self.pmtu.map(|v| -> Result<_> { wire(v) }).transpose()?,
             selected_gateway: self
                 .selected_gateway
-                .map(|v| -> Result<_> { Ok(v.value.map(wire).transpose()?) })
+                .map(|v| -> Result<_> { v.value.map(wire).transpose() })
                 .transpose()?,
             selected_context: self
                 .selected_context
-                .map(|v| -> Result<_> { Ok(v.value.map(wire).transpose()?) })
+                .map(|v| -> Result<_> { v.value.map(wire).transpose() })
                 .transpose()?,
             recovering_gateway: self
                 .recovering_gateway
-                .map(|v| -> Result<_> { Ok(v.value.map(wire).transpose()?) })
+                .map(|v| -> Result<_> { v.value.map(wire).transpose() })
                 .transpose()?,
             gateway_candidates: self.gateway_candidates.map(|v| wire(v.items)).transpose()?,
-            declaration: self.declaration.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            keepalive: self.keepalive.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            transit: self.transit.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            declaration: self.declaration.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            keepalive: self.keepalive.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            transit: self.transit.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -3364,7 +3358,7 @@ impl Wire<p::MeshStatus> for member_status::MeshStatus {
             udp_sockets: self
                 .udp_sockets
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -3391,7 +3385,7 @@ impl Wire<member_status::MeshStatus> for p::MeshStatus {
             udp_sockets: self
                 .udp_sockets
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
         })
     }
@@ -3400,66 +3394,60 @@ impl Wire<member_status::MeshStatus> for p::MeshStatus {
 impl Wire<p::MemberStatus> for member_status::MemberStatus {
     fn wire(self) -> Result<p::MemberStatus> {
         Ok(p::MemberStatus {
-            governance_dns: self.governance_dns.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            governance_dns: self.governance_dns.map(|v| -> Result<_> { wire(v) }).transpose()?,
             alias: Some(self.alias),
             policy: Some(self.policy),
-            transport: self.transport.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            kernel_relay: self.kernel_relay.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            kernel_endpoint: self
-                .kernel_endpoint
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
-                .transpose()?,
-            kernel_dataplane: self
-                .kernel_dataplane
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
-                .transpose()?,
+            transport: self.transport.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            kernel_relay: self.kernel_relay.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            kernel_endpoint: self.kernel_endpoint.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            kernel_dataplane: self.kernel_dataplane.map(|v| -> Result<_> { wire(v) }).transpose()?,
             members: Some(u64::try_from(self.members).map_err(|_| BAD)?),
             peers: self
                 .peers
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
-            bridge: self.bridge.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            egress: self.egress.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            multicast: self.multicast.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            bridge: self.bridge.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            egress: self.egress.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            multicast: self.multicast.map(|v| -> Result<_> { wire(v) }).transpose()?,
             mesh: Some(wire(self.mesh)?),
             capability: Some(wire(self.capability)?),
             scheduler: Some(wire(self.scheduler)?),
-            peering: self.peering.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            peering: self.peering.map(|v| -> Result<_> { wire(v) }).transpose()?,
             path_metrics: self
                 .path_metrics
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             path_metrics_total: Some(u64::try_from(self.path_metrics_total).map_err(|_| BAD)?),
             path_metrics_report_limit: Some(u64::try_from(self.path_metrics_report_limit).map_err(|_| BAD)?),
             path_metrics_transport_order: self.path_metrics_transport_order,
             path_quality_source: Some(self.path_quality_source),
             diagnostics: Some(wire(self.diagnostics)?),
-            connectivity: self.connectivity.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            topology: self.topology.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            node_id: self.node_id.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            network_id: self.network_id.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            connectivity: self.connectivity.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            topology: self.topology.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            node_id: self.node_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            network_id: self.network_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
             management_ready: self.management_ready,
             address_forwarding_ready: self.address_forwarding_ready,
             node_ipv4: self.ipv4.map(|v| -> Result<_> { Ok(v.to_string()) }).transpose()?,
             node_ipv6: self.ipv6.map(|v| -> Result<_> { Ok(v.to_string()) }).transpose()?,
-            resources: self.resources.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            resources: self.resources.map(|v| -> Result<_> { wire(v) }).transpose()?,
             mode: self.mode,
-            tun: self.tun.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            tun: self.tun.map(|v| -> Result<_> { wire(v) }).transpose()?,
             bind: self
                 .bind
                 .map(|v| -> Result<_> { Ok(p::StringList { items: wire(v)? }) })
                 .transpose()?,
-            management: self.management.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            management: self.management.map(|v| -> Result<_> { wire(v) }).transpose()?,
             connectivity_summary: self
                 .connectivity_summary
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .transpose()?,
-            head: self.head.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            head: self.head.map(|v| -> Result<_> { wire(v) }).transpose()?,
             neighbors: self
                 .neighbors
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
         })
     }
@@ -3468,69 +3456,63 @@ impl Wire<p::MemberStatus> for member_status::MemberStatus {
 impl Wire<member_status::MemberStatus> for p::MemberStatus {
     fn wire(self) -> Result<member_status::MemberStatus> {
         Ok(member_status::MemberStatus {
-            governance_dns: self.governance_dns.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            governance_dns: self.governance_dns.map(|v| -> Result<_> { wire(v) }).transpose()?,
             alias: self.alias.ok_or(BAD)?,
             policy: self.policy.ok_or(BAD)?,
-            transport: self.transport.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            kernel_relay: self.kernel_relay.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            kernel_endpoint: self
-                .kernel_endpoint
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
-                .transpose()?,
-            kernel_dataplane: self
-                .kernel_dataplane
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
-                .transpose()?,
+            transport: self.transport.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            kernel_relay: self.kernel_relay.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            kernel_endpoint: self.kernel_endpoint.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            kernel_dataplane: self.kernel_dataplane.map(|v| -> Result<_> { wire(v) }).transpose()?,
             members: usize::try_from(self.members.ok_or(BAD)?).map_err(|_| BAD)?,
             peers: self
                 .peers
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
-            bridge: self.bridge.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            egress: self.egress.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            multicast: self.multicast.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            bridge: self.bridge.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            egress: self.egress.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            multicast: self.multicast.map(|v| -> Result<_> { wire(v) }).transpose()?,
             mesh: wire(self.mesh.ok_or(BAD)?)?,
             capability: wire(self.capability.ok_or(BAD)?)?,
             scheduler: wire(self.scheduler.ok_or(BAD)?)?,
-            peering: self.peering.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            peering: self.peering.map(|v| -> Result<_> { wire(v) }).transpose()?,
             path_metrics: self
                 .path_metrics
                 .into_iter()
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
             path_metrics_total: usize::try_from(self.path_metrics_total.ok_or(BAD)?).map_err(|_| BAD)?,
             path_metrics_report_limit: usize::try_from(self.path_metrics_report_limit.ok_or(BAD)?).map_err(|_| BAD)?,
             path_metrics_transport_order: self.path_metrics_transport_order,
             path_quality_source: self.path_quality_source.ok_or(BAD)?,
             diagnostics: wire(self.diagnostics.ok_or(BAD)?)?,
-            connectivity: self.connectivity.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            topology: self.topology.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            node_id: self.node_id.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            network_id: self.network_id.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            connectivity: self.connectivity.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            topology: self.topology.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            node_id: self.node_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            network_id: self.network_id.map(|v| -> Result<_> { wire(v) }).transpose()?,
             management_ready: self.management_ready,
             address_forwarding_ready: self.address_forwarding_ready,
             ipv4: self
                 .node_ipv4
-                .map(|v| -> Result<_> { Ok(v.parse().map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { v.parse().map_err(|_| BAD) })
                 .transpose()?,
             ipv6: self
                 .node_ipv6
-                .map(|v| -> Result<_> { Ok(v.parse().map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { v.parse().map_err(|_| BAD) })
                 .transpose()?,
-            resources: self.resources.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            resources: self.resources.map(|v| -> Result<_> { wire(v) }).transpose()?,
             mode: self.mode,
-            tun: self.tun.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            tun: self.tun.map(|v| -> Result<_> { wire(v) }).transpose()?,
             bind: self.bind.map(|v| wire(v.items)).transpose()?,
-            management: self.management.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            management: self.management.map(|v| -> Result<_> { wire(v) }).transpose()?,
             connectivity_summary: self
                 .connectivity_summary
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .transpose()?,
-            head: self.head.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            head: self.head.map(|v| -> Result<_> { wire(v) }).transpose()?,
             neighbors: self
                 .neighbors
-                .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
         })
     }
@@ -3712,17 +3694,17 @@ impl Wire<p::NodeStatusResult> for status::NodeStatusResponse {
             kernel_endpoint: self
                 .platform
                 .kernel_endpoint
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .transpose()?,
             kernel_relay: self
                 .platform
                 .kernel_relay
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .transpose()?,
             kernel_dataplane: self
                 .platform
                 .kernel_dataplane
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .transpose()?,
             kernel_route_version: self.platform.kernel_route_version,
             business_materialized: self.platform.business_materialized,
@@ -3732,8 +3714,8 @@ impl Wire<p::NodeStatusResult> for status::NodeStatusResponse {
                 .peers
                 .map(|v| -> Result<_> { Ok(p::PeerStatusList { items: wire(v)? }) })
                 .transpose()?,
-            management: self.management.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            peering: self.peering.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            management: self.management.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            peering: self.peering.map(|v| -> Result<_> { wire(v) }).transpose()?,
             head: self
                 .head
                 .map(|v| -> Result<_> {
@@ -3746,20 +3728,20 @@ impl Wire<p::NodeStatusResult> for status::NodeStatusResponse {
                 .bind
                 .map(|v| -> Result<_> { Ok(p::StringList { items: wire(v)? }) })
                 .transpose()?,
-            transport: self.transport.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            transport: self.transport.map(|v| -> Result<_> { wire(v) }).transpose()?,
             connectivity_summary: self
                 .connectivity_summary
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .transpose()?,
             mode: self.mode,
-            tun: self.tun.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            tun: self.tun.map(|v| -> Result<_> { wire(v) }).transpose()?,
             members: self
                 .members
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             neighbors: self
                 .neighbors
-                .map(|v| -> Result<_> { Ok(u64::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
         })
     }
@@ -3774,51 +3756,45 @@ impl Wire<status::NodeStatusResponse> for p::NodeStatusResult {
                 address_forwarding_ready: self.address_forwarding_ready.ok_or(BAD)?,
                 ipv4: self
                     .node_ipv4
-                    .map(|v| -> Result<_> { Ok(v.parse().map_err(|_| BAD)?) })
+                    .map(|v| -> Result<_> { v.parse().map_err(|_| BAD) })
                     .transpose()?,
                 ipv6: self
                     .node_ipv6
-                    .map(|v| -> Result<_> { Ok(v.parse().map_err(|_| BAD)?) })
+                    .map(|v| -> Result<_> { v.parse().map_err(|_| BAD) })
                     .transpose()?,
                 resources: wire(self.resources.ok_or(BAD)?)?,
             },
             platform: status::PlatformStatus {
-                kernel_endpoint: self
-                    .kernel_endpoint
-                    .map(|v| -> Result<_> { Ok(wire(v)?) })
-                    .transpose()?,
-                kernel_relay: self.kernel_relay.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-                kernel_dataplane: self
-                    .kernel_dataplane
-                    .map(|v| -> Result<_> { Ok(wire(v)?) })
-                    .transpose()?,
+                kernel_endpoint: self.kernel_endpoint.map(|v| -> Result<_> { wire(v) }).transpose()?,
+                kernel_relay: self.kernel_relay.map(|v| -> Result<_> { wire(v) }).transpose()?,
+                kernel_dataplane: self.kernel_dataplane.map(|v| -> Result<_> { wire(v) }).transpose()?,
                 kernel_route_version: self.kernel_route_version,
                 business_materialized: self.business_materialized,
             },
             alias: self.alias,
             ready: self.ready,
             peers: self.peers.map(|v| wire(v.items)).transpose()?,
-            management: self.management.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
-            peering: self.peering.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            management: self.management.map(|v| -> Result<_> { wire(v) }).transpose()?,
+            peering: self.peering.map(|v| -> Result<_> { wire(v) }).transpose()?,
             head: self
                 .head
-                .map(|v| -> Result<_> { Ok(v.value.map(wire).transpose()?) })
+                .map(|v| -> Result<_> { v.value.map(wire).transpose() })
                 .transpose()?,
             bind: self.bind.map(|v| wire(v.items)).transpose()?,
-            transport: self.transport.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            transport: self.transport.map(|v| -> Result<_> { wire(v) }).transpose()?,
             connectivity_summary: self
                 .connectivity_summary
-                .map(|v| -> Result<_> { Ok(wire(v)?) })
+                .map(|v| -> Result<_> { wire(v) })
                 .transpose()?,
             mode: self.mode,
-            tun: self.tun.map(|v| -> Result<_> { Ok(wire(v)?) }).transpose()?,
+            tun: self.tun.map(|v| -> Result<_> { wire(v) }).transpose()?,
             members: self
                 .members
-                .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
             neighbors: self
                 .neighbors
-                .map(|v| -> Result<_> { Ok(usize::try_from(v).map_err(|_| BAD)?) })
+                .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
                 .transpose()?,
         })
     }

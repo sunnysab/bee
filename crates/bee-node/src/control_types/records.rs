@@ -100,8 +100,8 @@ impl Wire<p::BenchReceive> for m::BenchReceive {
     fn wire(self) -> Result<p::BenchReceive> {
         Ok(p::BenchReceive {
             bytes: Some(self.bytes),
-            packets: Some(self.packets.try_into().map_err(|_| BAD)?),
-            elapsed_ms: Some(self.elapsed_ms.try_into().map_err(|_| BAD)?),
+            packets: Some(u32::from(self.packets)),
+            elapsed_ms: Some(u32::from(self.elapsed_ms)),
             mbps: Some(self.mbps),
         })
     }
@@ -368,7 +368,7 @@ impl Wire<p::CapabilityRecord> for m::CapabilityRecord {
         Ok(p::CapabilityRecord {
             grant: Some(wire(self.grant)?),
             subject: Some(wire(self.subject)?),
-            mask: Some(self.mask.try_into().map_err(|_| BAD)?),
+            mask: Some(u32::from(self.mask)),
             scope: Some(wire(self.scope)?),
             not_before: Some(self.not_before),
             expires: Some(self.expires),

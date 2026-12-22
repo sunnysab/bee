@@ -322,7 +322,7 @@ enum Emit {
     Subscribed {
         epoch: u64,
         seq: u64,
-        value: Response,
+        value: Box<Response>,
     },
     Frame {
         next: u64,
@@ -365,7 +365,7 @@ fn subscribed(stream: &Stream, state: &State) -> Emit {
     Emit::Subscribed {
         epoch: state.epoch(),
         seq,
-        value: result(
+        value: Box::new(result(
             stream.id.clone(),
             Reply::EventsSubscribe(proto::EventsSubscribeResult {
                 event: Some(proto::SubscriptionEvent::Subscribed as i32),
@@ -374,7 +374,7 @@ fn subscribed(stream: &Stream, state: &State) -> Emit {
                 head_seq: Some(seq),
                 head_id: Some(head.as_bytes().to_vec()),
             }),
-        ),
+        )),
     }
 }
 
@@ -540,7 +540,7 @@ struct PendingRequest {
 enum Pending {
     Intent {
         worker: JoinHandle<(Journal, Option<audit::Audit>, Result<Option<u64>>)>,
-        request: PendingRequest,
+        request: Box<PendingRequest>,
     },
     Reload {
         worker: JoinHandle<Result<bool>>,
@@ -573,7 +573,7 @@ enum Pending {
         worker: JoinHandle<(Journal, Trail, Result<()>)>,
         reply: Sender<Response>,
         id: String,
-        response: Response,
+        response: Box<Response>,
     },
 }
 
@@ -745,7 +745,7 @@ impl Dispatcher {
             }),
             reply,
             id,
-            response,
+            response: Box::new(response),
         });
     }
 
@@ -952,7 +952,7 @@ impl Dispatcher {
             });
             self.pending = Some(Pending::Intent {
                 worker,
-                request: PendingRequest {
+                request: Box::new(PendingRequest {
                     method,
                     params,
                     authorized: target,
@@ -960,7 +960,7 @@ impl Dispatcher {
                     reply,
                     admin,
                     key,
-                },
+                }),
             });
             return None;
         }
@@ -1191,7 +1191,7 @@ impl Dispatcher {
                 reload.apply(generation, &patch, false, context)
             } else {
                 self.execute(method, params, &mut target, admin, context)
-                    .map(reload::Apply::Other)
+                    .map(|value| reload::Apply::Other(Box::new(value)))
             }
         });
         let executed = match executed {
@@ -1208,7 +1208,7 @@ impl Dispatcher {
                 return None;
             }
             Ok(reload::Apply::Complete(status)) => reload_reply(method, status),
-            Ok(reload::Apply::Other(value)) => Ok(value),
+            Ok(reload::Apply::Other(value)) => Ok(*value),
             Err(err) => Err(err),
         };
         let trail = self.trail(method, principal, attempt);
@@ -1284,7 +1284,7 @@ impl Dispatcher {
             worker,
             reply,
             id,
-            response,
+            response: Box::new(response),
         });
     }
 
@@ -1307,7 +1307,7 @@ impl Dispatcher {
                     self.journal = Some(journal);
                     self.audit = audit;
                     match result {
-                        Ok(attempt) => self.finish_intent(request, attempt, context),
+                        Ok(attempt) => self.finish_intent(*request, attempt, context),
                         Err(err) => {
                             self.records = self.journal.as_ref().map(Journal::view);
                             let response = if matches!(err, Error::Rpc(RpcFailure::ResourceExhausted)) {
@@ -1442,7 +1442,7 @@ impl Dispatcher {
                     Err(_) => false,
                 };
                 let response = if persisted {
-                    response
+                    *response
                 } else {
                     error(id, "RESULT_UNKNOWN", "The request outcome could not be persisted")
                 };
@@ -1534,7 +1534,7 @@ impl Dispatcher {
                     Err(_) => false,
                 };
                 let _ = reply.send(if persisted {
-                    response
+                    *response
                 } else {
                     if self.audit_enabled {
                         eprintln!("MANAGEMENT_RESULT_UNKNOWN");
@@ -1709,7 +1709,7 @@ impl Dispatcher {
                 stream.epoch = epoch;
                 stream.seq = seq;
                 if let Some(reply) = stream.reply.take() {
-                    let _ = reply.send(value);
+                    let _ = reply.send(*value);
                 }
                 false
             }

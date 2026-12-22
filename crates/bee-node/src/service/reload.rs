@@ -87,7 +87,7 @@ pub(super) struct PreparedReload {
 
 pub(super) enum Apply {
     Complete(ConfigReloadStatus),
-    Other(bee_control_protocol::proto::response::Outcome),
+    Other(Box<bee_control_protocol::proto::response::Outcome>),
     Write {
         worker: tokio::task::JoinHandle<Result<bool>>,
         prepared: Box<PreparedReload>,

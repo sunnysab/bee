@@ -212,7 +212,10 @@ impl<'a> SocketBee<'a> {
             ));
         }
         let actual = match &response.outcome {
-            DecodedOutcome::Result(Outcome::NodeStatus(status)) => status.network_id.as_deref(),
+            DecodedOutcome::Result(outcome) => match outcome.as_ref() {
+                Outcome::NodeStatus(status) => status.network_id.as_deref(),
+                _ => None,
+            },
             _ => None,
         }
         .ok_or_else(|| {

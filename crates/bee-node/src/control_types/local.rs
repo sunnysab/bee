@@ -312,7 +312,7 @@ impl Wire<m::ExposureLeaseParams> for p::LocalExposureLeaseRequest {
 impl Wire<p::LocalWithdrawRequest> for m::WithdrawParams {
     fn wire(self) -> Result<p::LocalWithdrawRequest> {
         Ok(p::LocalWithdrawRequest {
-            kind: Some(self.kind.try_into().map_err(|_| BAD)?),
+            kind: Some(u32::from(self.kind)),
             target: Some(wire(self.target)?),
         })
     }
@@ -328,7 +328,7 @@ impl Wire<m::WithdrawParams> for p::LocalWithdrawRequest {
 impl Wire<p::LocalRevokeRequest> for m::RevokeParams {
     fn wire(self) -> Result<p::LocalRevokeRequest> {
         Ok(p::LocalRevokeRequest {
-            kind: Some(self.kind.try_into().map_err(|_| BAD)?),
+            kind: Some(u32::from(self.kind)),
             target: Some(wire(self.target)?),
         })
     }
@@ -509,7 +509,7 @@ impl Wire<p::LocalCandidate> for m::LocalCandidate {
     fn wire(self) -> Result<p::LocalCandidate> {
         Ok(p::LocalCandidate {
             node: Some(wire(self.node)?),
-            port: Some(self.port.try_into().map_err(|_| BAD)?),
+            port: Some(u32::from(self.port)),
             definition: Some(wire(self.definition)?),
             instance: Some(wire(self.instance)?),
         })
@@ -573,8 +573,8 @@ impl Wire<p::LocalGuestBinding> for m::LocalGuestBinding {
             grant: Some(self.grant),
             index: Some(self.index.try_into().map_err(|_| BAD)?),
             guest: Some(self.guest),
-            direction: Some(self.direction.try_into().map_err(|_| BAD)?),
-            port: Some(self.port.try_into().map_err(|_| BAD)?),
+            direction: Some(u32::from(self.direction)),
+            port: Some(u32::from(self.port)),
             guest4: Some(self.guest4.to_string()),
             member4: Some(self.member4.to_string()),
             guest6: Some(self.guest6.to_string()),

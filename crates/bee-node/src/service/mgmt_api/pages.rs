@@ -680,7 +680,7 @@ fn neighbor_values(node: &Node, wall: u64, now: u64) -> Result<Vec<proto::Observ
                 alias: None,
                 node_ipv4: node.business_ip(*peer, false, wall).map(|v| v.to_string()),
                 node_ipv6: node.business_ip(*peer, true, wall).map(|v| v.to_string()),
-                endpoints: endpoints.into_iter().map(|v| wire(v)).collect::<Result<_>>()?,
+                endpoints: endpoints.into_iter().map(wire).collect::<Result<_>>()?,
                 neighbor: Some(node.neighbor_epoch(*peer).is_some()),
                 active_paths: paths.remove(peer).unwrap_or_default(),
             })

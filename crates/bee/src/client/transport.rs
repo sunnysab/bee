@@ -18,7 +18,7 @@ pub enum ClientError {
         code: String,
         reason: String,
         message: String,
-        details: Option<p::RpcErrorDetails>,
+        details: Option<Box<p::RpcErrorDetails>>,
     },
     #[error("{operation}")]
     Unknown {
@@ -78,7 +78,7 @@ impl Client {
                 other => ClientError::Transport(other),
             })?;
         match response.outcome {
-            DecodedOutcome::Result(outcome) => Ok(outcome),
+            DecodedOutcome::Result(outcome) => Ok(*outcome),
             DecodedOutcome::Error(error) => {
                 let code = error.code.as_str().to_owned();
                 let operation = match code.as_str() {
@@ -96,7 +96,7 @@ impl Client {
                         code,
                         reason: error.reason,
                         message: error.message,
-                        details: error.details,
+                        details: error.details.map(Box::new),
                     })
                 }
             }

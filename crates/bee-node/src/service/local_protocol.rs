@@ -121,7 +121,7 @@ pub(super) fn parse_decoded(
             #[cfg(feature = "connectivity-dht")]
             Op::LocalDhtSeedsRefresh(_) => Command::DhtSeedsRefresh,
             #[cfg(feature = "connectivity-dht")]
-            Op::LocalDhtSecretRotate(v) => Command::DhtSecretRotate(wire(v.clone())?),
+            Op::LocalDhtSecretRotate(v) => Command::DhtSecretRotate(wire(*v)?),
             #[cfg(not(feature = "connectivity-dht"))]
             Op::LocalDhtSeedsRefresh(_) | Op::LocalDhtSecretRotate(_) => {
                 return Err(Error::Rpc(RpcFailure::Unsupported));

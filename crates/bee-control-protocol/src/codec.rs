@@ -146,9 +146,9 @@ impl RequestError {
 #[derive(Clone, Debug)]
 pub enum DecodedOutcome {
     /// 方法结果。
-    Result(proto::response::Outcome),
+    Result(Box<proto::response::Outcome>),
     /// 结构化错误。
-    Error(ErrorBody),
+    Error(Box<ErrorBody>),
 }
 
 /// 严格解码后的响应。
@@ -413,7 +413,9 @@ pub fn decode_response(bytes: &[u8], expected: Option<&'static MethodMeta>) -> R
         let details = body.details;
         return Ok(DecodedResponse {
             id,
-            outcome: DecodedOutcome::Error(ErrorBody::from_fields(code, reason, message, retryable, details)),
+            outcome: DecodedOutcome::Error(Box::new(ErrorBody::from_fields(
+                code, reason, message, retryable, details,
+            ))),
         });
     }
     let method = method_for_result_field(outcome_field as u32)
@@ -431,7 +433,7 @@ pub fn decode_response(bytes: &[u8], expected: Option<&'static MethodMeta>) -> R
         .ok_or_else(|| Error::invalid("Invalid response result"))?;
     Ok(DecodedResponse {
         id,
-        outcome: DecodedOutcome::Result(outcome),
+        outcome: DecodedOutcome::Result(Box::new(outcome)),
     })
 }
 
