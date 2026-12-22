@@ -19,18 +19,8 @@ struct Change {
 }
 fn plan(mapping: Mapping, endpoint: Endpoint) -> Vec<Change> {
     let (local4, peer4, local6, peer6) = match endpoint {
-        Endpoint::Guest => (
-            mapping.guest4(),
-            mapping.member4(),
-            mapping.guest6(),
-            mapping.member6(),
-        ),
-        Endpoint::Member => (
-            mapping.member4(),
-            mapping.guest4(),
-            mapping.member6(),
-            mapping.guest6(),
-        ),
+        Endpoint::Guest => (mapping.guest4(), mapping.member4(), mapping.guest6(), mapping.member6()),
+        Endpoint::Member => (mapping.member4(), mapping.guest4(), mapping.member6(), mapping.guest6()),
     };
     let mut changes = Vec::new();
     for (v6, local, peer) in [
@@ -108,13 +98,7 @@ fn run(program: &'static str, arguments: &[String]) -> Result<()> {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-fn abort_arguments(
-    v6: bool,
-    local: String,
-    peer: String,
-    port: u16,
-    local_service: bool,
-) -> Vec<String> {
+fn abort_arguments(v6: bool, local: String, peer: String, port: u16, local_service: bool) -> Vec<String> {
     let (local, peer) = if v6 {
         (format!("[{local}]"), format!("[{peer}]"))
     } else {
@@ -147,8 +131,7 @@ pub struct Device {
 impl Device {
     pub fn current() -> Result<Self> {
         let ns = std::fs::metadata("/proc/thread-self/ns/net")?;
-        let socket = std::os::unix::net::UnixDatagram::unbound()
-            .map_err(|_| Error::Host(HostError::GuestTunLost))?;
+        let socket = std::os::unix::net::UnixDatagram::unbound().map_err(|_| Error::Host(HostError::GuestTunLost))?;
         let index = rustix::net::netdevice::name_to_index(&socket, "bee-guest0")
             .map_err(|_| Error::Host(HostError::GuestTunLost))?;
         Ok(Self {
@@ -226,13 +209,7 @@ impl Network {
             CidrPrefix::new(mapping.guest4().into(), 32)?,
             CidrPrefix::new(mapping.guest6().into(), 128)?,
         ]);
-        resource::check_guest_binding(
-            policy,
-            &addresses,
-            &routes,
-            endpoints,
-            Instant::now() + TIMEOUT,
-        )?;
+        resource::check_guest_binding(policy, &addresses, &routes, endpoints, Instant::now() + TIMEOUT)?;
         Self::open_in(Scope::Current(device), mapping, Endpoint::Member)
     }
 
@@ -243,18 +220,8 @@ impl Network {
             (Endpoint::Member, 2) | (Endpoint::Guest, 3)
         );
         let (local4, peer4, local6, peer6) = match endpoint {
-            Endpoint::Guest => (
-                mapping.guest4(),
-                mapping.member4(),
-                mapping.guest6(),
-                mapping.member6(),
-            ),
-            Endpoint::Member => (
-                mapping.member4(),
-                mapping.guest4(),
-                mapping.member6(),
-                mapping.guest6(),
-            ),
+            Endpoint::Guest => (mapping.guest4(), mapping.member4(), mapping.guest6(), mapping.member6()),
+            Endpoint::Member => (mapping.member4(), mapping.guest4(), mapping.member6(), mapping.guest6()),
         };
         let sockets = vec![
             abort_arguments(
@@ -379,21 +346,12 @@ mod tests {
                     ("10.240.1.2", "10.240.1.3")
                 };
                 assert_eq!(&args[4..8], ["src", local, "dst", peer]);
-                assert_eq!(
-                    &args[8..],
-                    [if service { "sport" } else { "dport" }, "=", ":8443"]
-                );
+                assert_eq!(&args[8..], [if service { "sport" } else { "dport" }, "=", ":8443"]);
                 assert!(!args.iter().any(|arg| arg == "-a" || arg == "all"));
             }
         }
         // The former reserved port is now an ordinary target and is still filtered exactly.
-        let args = abort_arguments(
-            false,
-            "10.240.1.2".to_owned(),
-            "10.240.1.3".to_owned(),
-            47818,
-            false,
-        );
+        let args = abort_arguments(false, "10.240.1.2".to_owned(), "10.240.1.3".to_owned(), 47818, false);
         assert_eq!(&args[8..], ["dport", "=", ":47818"]);
     }
     #[test]

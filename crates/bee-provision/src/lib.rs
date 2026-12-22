@@ -26,9 +26,7 @@ pub mod storage;
 pub mod ticket;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use package::{
-    AndroidBootstrap, AndroidJoined, AndroidOptions, AndroidRoute, join_android_package,
-};
+pub use package::{AndroidBootstrap, AndroidJoined, AndroidOptions, AndroidRoute, join_android_package};
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub use package::{VerifiedPackage, verify_package};
 

@@ -79,20 +79,11 @@ fn missing_extra_or_relative_arguments_fail_before_any_file_is_written() {
         // 缺 `--prefix` 的值之后还跟着位置参数。
         (&["--tun-name", "bee", output, "extra"][..], BAD_ARGUMENTS),
         // 相对输出路径在参数阶段就被拒。
-        (
-            &["host.toml"][..],
-            "The provisioning configuration is invalid",
-        ),
+        (&["host.toml"][..], "The provisioning configuration is invalid"),
         // 已移除指定成员配置的参数。
-        (
-            &["--member-config", "member.toml", output][..],
-            BAD_ARGUMENTS,
-        ),
+        (&["--member-config", "member.toml", output][..], BAD_ARGUMENTS),
         // 旧参数即使给出完整的绝对路径也应被拒绝。
-        (
-            &["--member-config", member.as_str(), output][..],
-            BAD_ARGUMENTS,
-        ),
+        (&["--member-config", member.as_str(), output][..], BAD_ARGUMENTS),
         (&["--member-config", member.as_str()][..], BAD_ARGUMENTS),
     ] {
         let arguments: Vec<&OsStr> = arguments.iter().map(OsStr::new).collect();

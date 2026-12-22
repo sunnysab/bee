@@ -15,10 +15,6 @@ pub(super) enum Command {
 
 pub(super) fn dispatch(command: Command) -> ExitCode {
     match command {
-        Command::Control {
-            socket,
-            request,
-            json,
-        } => super::endpoint::control(&socket, &request, json),
+        Command::Control { socket, request, json } => super::endpoint::control(&socket, &request, json),
     }
 }

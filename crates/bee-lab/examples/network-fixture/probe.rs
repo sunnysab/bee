@@ -79,12 +79,7 @@ fn measure(isolation: Isolation, started: Instant) -> Probe {
     let identity = match Identity::generate() {
         Ok(identity) => identity,
         Err(error) => {
-            return fail(
-                isolation,
-                None,
-                now_ms(started),
-                format!("identity: {error:?}"),
-            );
+            return fail(isolation, None, now_ms(started), format!("identity: {error:?}"));
         }
     };
     let mut trust = Trust::new(network_id(&identity.public()));
@@ -98,12 +93,7 @@ fn measure(isolation: Isolation, started: Instant) -> Probe {
     let local = match node.addresses() {
         Ok(addresses) => addresses.first().copied(),
         Err(error) => {
-            return fail(
-                isolation,
-                None,
-                now_ms(started),
-                format!("local address: {error:?}"),
-            );
+            return fail(isolation, None, now_ms(started), format!("local address: {error:?}"));
         }
     };
     let entries: Vec<Entry> = SERVERS
@@ -122,11 +112,7 @@ fn measure(isolation: Isolation, started: Instant) -> Probe {
     );
     let elapsed_ms = now_ms(started);
     let complete = checks.all() && counts.exchange_complete() && elapsed_ms <= DEADLINE_MS;
-    let verdict = if complete {
-        Verdict::Pass
-    } else {
-        Verdict::Fail
-    };
+    let verdict = if complete { Verdict::Pass } else { Verdict::Fail };
     let reason = (!complete).then(|| {
         if !counts.exchange_complete() {
             "incomplete request/reply accounting".to_string()
@@ -155,10 +141,7 @@ fn fail(isolation: Isolation, local: Option<SocketAddr>, elapsed_ms: u64, reason
     let measurement = Measurement {
         isolation: Some(isolation),
         local,
-        entries: SERVERS
-            .iter()
-            .map(|server| Entry::unobserved(*server, local))
-            .collect(),
+        entries: SERVERS.iter().map(|server| Entry::unobserved(*server, local)).collect(),
         counts: Counts::default(),
         state: Value::Null,
         checks: Checks::default(),
@@ -173,12 +156,7 @@ fn fail(isolation: Isolation, local: Option<SocketAddr>, elapsed_ms: u64, reason
 /// One already-bound Node socket asks each server once, then polls its own socket until the
 /// observation appears or this server's slice ends. Nothing is retried and no second socket is
 /// opened, so the mapping under test stays the one the Node really uses.
-fn probe_server(
-    node: &mut Node,
-    server: SocketAddr,
-    local: Option<SocketAddr>,
-    started: Instant,
-) -> Entry {
+fn probe_server(node: &mut Node, server: SocketAddr, local: Option<SocketAddr>, started: Instant) -> Entry {
     let mut entry = Entry::unobserved(server, local);
     let now = now_ms(started);
     if now >= DEADLINE_MS {
@@ -362,27 +340,16 @@ impl Checks {
     }
 }
 
-fn judge(
-    entries: &[Entry],
-    local: Option<SocketAddr>,
-    authorization_zero: bool,
-    business_zero: bool,
-) -> Checks {
+fn judge(entries: &[Entry], local: Option<SocketAddr>, authorization_zero: bool, business_zero: bool) -> Checks {
     let four = entries.len() == SERVERS.len()
-        && entries
-            .iter()
-            .map(|entry| entry.server)
-            .collect::<BTreeSet<_>>()
-            == SERVERS.into_iter().collect();
+        && entries.iter().map(|entry| entry.server).collect::<BTreeSet<_>>() == SERVERS.into_iter().collect();
     Checks {
         four_servers_observed: four
             && entries
                 .iter()
                 .all(|entry| entry.request_sent && entry.external_addr.is_some()),
         same_socket: four && entries.iter().all(|entry| entry.socket == SOCKET),
-        same_local_addr: four
-            && local.is_some()
-            && entries.iter().all(|entry| entry.local_addr == local),
+        same_local_addr: four && local.is_some() && entries.iter().all(|entry| entry.local_addr == local),
         zero_authorization_state: authorization_zero,
         zero_business_output: business_zero,
     }
@@ -543,10 +510,7 @@ fn uid_map_blocked(text: &str) -> bool {
 
 /// `/proc/self/ns/net` reads as `net:[4026532508]`.
 fn link_inode(link: &str) -> Option<u64> {
-    link.get(link.find('[')? + 1..)?
-        .strip_suffix(']')?
-        .parse()
-        .ok()
+    link.get(link.find('[')? + 1..)?.strip_suffix(']')?.parse().ok()
 }
 
 /// Pure decision for the two harness-provided inodes, so the rejection paths stay testable
@@ -569,9 +533,7 @@ fn isolation_verdict(
     if node == parent {
         return Err("NETNS_INODE_ENV_EQUAL");
     }
-    let own = own_link
-        .and_then(link_inode)
-        .ok_or("OWN_NETNS_INODE_UNKNOWN")?;
+    let own = own_link.and_then(link_inode).ok_or("OWN_NETNS_INODE_UNKNOWN")?;
     if own != node {
         return Err("OWN_NETNS_INODE_MISMATCH");
     }
@@ -589,8 +551,7 @@ pub(super) fn guard_isolation() -> Result<Value, &'static str> {
 }
 
 fn read_isolation() -> Result<Isolation, &'static str> {
-    let uid_map =
-        std::fs::read_to_string("/proc/self/uid_map").map_err(|_| "UID_MAP_UNREADABLE")?;
+    let uid_map = std::fs::read_to_string("/proc/self/uid_map").map_err(|_| "UID_MAP_UNREADABLE")?;
     let node_env = std::env::var("BEE_LAB_NODE_NETNS_INODE").ok();
     let parent_env = std::env::var("BEE_LAB_PARENT_NETNS_INODE").ok();
     let own_link = std::fs::read_link("/proc/self/ns/net")
@@ -634,8 +595,7 @@ mod tests {
     fn isolation_guard_needs_two_distinct_inodes_and_the_owned_child() {
         let nested = "0 1000 1\n";
         let link = "net:[4026532508]";
-        let ok = isolation_verdict(nested, Some("4026532508"), Some("7"), Some(link))
-            .expect("owned child context");
+        let ok = isolation_verdict(nested, Some("4026532508"), Some("7"), Some(link)).expect("owned child context");
         assert_eq!(
             (ok.node_inode, ok.parent_inode, ok.own_inode),
             (4_026_532_508, 7, 4_026_532_508)
@@ -692,13 +652,7 @@ mod tests {
             }
             .exchange_complete()
         );
-        assert!(
-            !Counts {
-                pending: 1,
-                ..complete
-            }
-            .exchange_complete()
-        );
+        assert!(!Counts { pending: 1, ..complete }.exchange_complete());
         assert!(
             !Counts {
                 rejected: 1,
@@ -721,20 +675,8 @@ mod tests {
     fn business_or_signature_traffic_is_never_a_pass() {
         let zero = Counts::default();
         assert!(zero.business_zero());
-        assert!(
-            !Counts {
-                delivered: 1,
-                ..zero
-            }
-            .business_zero()
-        );
-        assert!(
-            !Counts {
-                signatures: 1,
-                ..zero
-            }
-            .business_zero()
-        );
+        assert!(!Counts { delivered: 1, ..zero }.business_zero());
+        assert!(!Counts { signatures: 1, ..zero }.business_zero());
         assert!(
             !Counts {
                 noise_started: 1,

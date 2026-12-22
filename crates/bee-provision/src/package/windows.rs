@@ -1,10 +1,7 @@
 //! Windows 通过受保护的目录句柄发布配置，运行时使用命名管道。
 use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage};
 use crate::device::wall;
-use bee_core::{
-    Error, Result, RpcFailure, UncertainOperation, encoding::hex, identity::Identity,
-    membership::Ticket,
-};
+use bee_core::{Error, Result, RpcFailure, UncertainOperation, encoding::hex, identity::Identity, membership::Ticket};
 use bee_local_config::ProtectedDir;
 use bee_local_config::authorization;
 use bee_local_config::journal::Journal;
@@ -30,9 +27,7 @@ pub(super) fn listeners(binds: &[&str]) -> Result<Vec<String>> {
         let address = bind
             .parse::<SocketAddr>()
             .map_err(|_| Error::Rpc(RpcFailure::JoinBindAddress))?;
-        if !bee_core::transport::is_unicast_target(address)
-            || addresses.contains(&address.to_string())
-        {
+        if !bee_core::transport::is_unicast_target(address) || addresses.contains(&address.to_string()) {
             return Err(Error::Rpc(RpcFailure::JoinBindAddress));
         }
         addresses.push(address.to_string());
@@ -76,11 +71,7 @@ pub(super) fn publish(
     let config_name = config_path
         .file_name()
         .ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))?;
-    let config_dir = ProtectedDir::open(
-        config_path
-            .parent()
-            .ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))?,
-    )?;
+    let config_dir = ProtectedDir::open(config_path.parent().ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))?)?;
     match config_dir.open_file(config_name, false) {
         Ok(_) => return Err(Error::Rpc(RpcFailure::JoinConfigExists)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -138,11 +129,9 @@ pub(super) fn publish(
         }
         return Err(match cleanup {
             None => error,
-            Some(cleanup) => UncertainOperation::ProvisionPublish.caused_by_path_with_cleanup(
-                &state_path,
-                error,
-                cleanup,
-            ),
+            Some(cleanup) => {
+                UncertainOperation::ProvisionPublish.caused_by_path_with_cleanup(&state_path, error, cleanup)
+            }
         });
     }
     Ok(())

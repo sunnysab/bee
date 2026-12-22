@@ -23,10 +23,7 @@ fn grant_cli_signs_expected_grant() {
     let issuer = bee_local_config::identity::create(&issuer_path).unwrap();
     let subject = Identity::generate().unwrap().public();
     let public = bee_core::encoding::hex(&subject);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let address = format!("10.1.2.3:1:{}", now + 3600);
     let output = dir.join("grant");
     let result = Command::new(env!("CARGO_BIN_EXE_bee"))
@@ -64,11 +61,7 @@ fn grant_cli_signs_expected_grant() {
         ])
         .output()
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let grant = MemberGrant::decode(&std::fs::read(&output).unwrap()).unwrap();
     let expected = GrantExpectation {
         publisher: [1; 6],
@@ -85,10 +78,7 @@ fn grant_cli_signs_expected_grant() {
     assert_eq!(grant.expires - grant.not_before, 300);
     assert_eq!(grant.ticket_revision, 3);
     assert_eq!(grant.sequence, 4);
-    assert_eq!(
-        std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    assert_eq!(std::fs::metadata(&output).unwrap().permissions().mode() & 0o777, 0o600);
     std::fs::remove_file(output).unwrap();
     std::fs::remove_file(issuer_path).unwrap();
     std::fs::remove_dir(dir).unwrap();
@@ -139,12 +129,7 @@ fn declaration_round_trip_and_rejected_arguments() {
     let path = dir.path().join("declaration");
     for extra in [
         &[][..],
-        &[
-            "--credential-issuer",
-            &issuer,
-            "--credential-issuer",
-            &issuer,
-        ],
+        &["--credential-issuer", &issuer, "--credential-issuer", &issuer],
         &["--credential-issuer", &issuer, "--source", "10.1.0.1/24"],
         &["--credential-issuer", &issuer, "--version", "4"],
         &["--credential-issuer", &issuer, "--unknown", "1"],
@@ -158,9 +143,7 @@ fn declaration_round_trip_and_rejected_arguments() {
     assert_eq!(common::mode(&path), 0o600);
     let bytes = std::fs::read(&path).unwrap();
     let declaration = ExportDeclaration::decode(&bytes).unwrap();
-    declaration
-        .verify_for_network([1; 6], [2; 6], common::wall())
-        .unwrap();
+    declaration.verify_for_network([1; 6], [2; 6], common::wall()).unwrap();
     assert_eq!(declaration.issuer, signer.public());
     assert_eq!(declaration.publisher_root, signer.public());
     assert_eq!(declaration.recipient_root, remote_root);
@@ -211,10 +194,7 @@ fn declaration_round_trip_and_rejected_arguments() {
     };
     let reject = |result: std::process::Output, code: &str| {
         assert!(!result.status.success());
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains(code),
-            "{result:?}"
-        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains(code), "{result:?}");
         assert!(!dir.path().join("observations").exists());
     };
     reject(observe(&issuer), "PEERING_ISSUER_NOT_DELEGATED");

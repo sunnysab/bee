@@ -17,8 +17,7 @@ use bee_local_config::identity;
 use bee_local_config::network_registry::Instance;
 use bee_local_config::toml_config::ConfigValue;
 use common::{
-    MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex, path_text, protected,
-    ticket_file, unicast,
+    MAX_ENDPOINTS, MAX_MEMBER_CONFIG, checked_config_output, decode, hex, path_text, protected, ticket_file, unicast,
 };
 use common::{bind_addresses, checked_directory, wall};
 use serde::Deserialize;
@@ -46,9 +45,7 @@ pub(crate) fn valid_dht_name(value: &str) -> bool {
     };
     !host.is_empty()
         && host.parse::<IpAddr>().is_err()
-        && !host
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b == b':' || b == 0)
+        && !host.bytes().any(|b| b.is_ascii_whitespace() || b == b':' || b == 0)
         && port.parse::<u16>().is_ok_and(|port| port != 0)
 }
 
@@ -128,11 +125,7 @@ pub(crate) fn resolve_bootstrap(text: &str) -> Option<Vec<SocketAddr>> {
 
 fn resolve_name(text: &str, loopback_only: bool) -> std::result::Result<Vec<SocketAddr>, ()> {
     let mut endpoints = Vec::new();
-    for candidate in text
-        .to_socket_addrs()
-        .map_err(|_| ())?
-        .take(MAX_ENDPOINTS + 1)
-    {
+    for candidate in text.to_socket_addrs().map_err(|_| ())?.take(MAX_ENDPOINTS + 1) {
         endpoints.push(unicast(candidate, loopback_only)?);
     }
     bounded(endpoints)
@@ -154,11 +147,7 @@ impl Profile {
         if !path.is_absolute() {
             return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
         }
-        Self::parse(&protected(
-            path,
-            MAX_PROFILE,
-            RpcFailure::UnsafeNetworkProfileFile,
-        )?)
+        Self::parse(&protected(path, MAX_PROFILE, RpcFailure::UnsafeNetworkProfileFile)?)
     }
 
     pub fn ignored_scope(&self) -> Option<&'static str> {
@@ -168,16 +157,15 @@ impl Profile {
     /// 校验一份已经读出的文档字节，检查项与 `load` 完全相同。生成器在写盘之前用它复核
     /// 自己要写出的字节，因此不会留下校验不通过的文档。
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
-        let document = bee_local_config::toml_config::document(bytes)
-            .map_err(|_| Error::Rpc(RpcFailure::BadNetworkProfile))?;
-        let keys_allowed = |table: &toml_edit::Table, allowed: &[&str]| {
-            table.iter().all(|(key, _)| allowed.contains(&key))
-        };
+        let document =
+            bee_local_config::toml_config::document(bytes).map_err(|_| Error::Rpc(RpcFailure::BadNetworkProfile))?;
+        let keys_allowed =
+            |table: &toml_edit::Table, allowed: &[&str]| table.iter().all(|(key, _)| allowed.contains(&key));
         let bootstrap_allowed = match document.as_table().get("bootstrap") {
             Some(toml_edit::Item::Table(table)) => keys_allowed(table, &["public", "ticket_file"]),
-            Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) => table
-                .iter()
-                .all(|(key, _)| matches!(key, "public" | "ticket_file")),
+            Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(table))) => {
+                table.iter().all(|(key, _)| matches!(key, "public" | "ticket_file"))
+            }
             _ => true,
         };
         if !keys_allowed(
@@ -208,8 +196,7 @@ impl Profile {
         {
             return Err(Error::Rpc(RpcFailure::BadNetworkProfileAlias));
         }
-        let network =
-            decode(&raw.network).ok_or(Error::Rpc(RpcFailure::BadNetworkProfileNetwork))?;
+        let network = decode(&raw.network).ok_or(Error::Rpc(RpcFailure::BadNetworkProfileNetwork))?;
         if network == [0; 6] {
             return Err(Error::Rpc(RpcFailure::BadNetworkProfileNetwork));
         }
@@ -218,15 +205,14 @@ impl Profile {
         }
         let mut authorities = Vec::with_capacity(raw.authorities.len());
         for value in &raw.authorities {
-            let authority =
-                decode(value).ok_or(Error::Rpc(RpcFailure::BadNetworkProfileAuthorities))?;
+            let authority = decode(value).ok_or(Error::Rpc(RpcFailure::BadNetworkProfileAuthorities))?;
             if authority == [0; 32] || authorities.contains(&authority) {
                 return Err(Error::Rpc(RpcFailure::BadNetworkProfileAuthorities));
             }
             authorities.push(authority);
         }
-        let bootstrap_public = decode(&raw.bootstrap.public)
-            .ok_or(Error::Rpc(RpcFailure::BadNetworkProfileBootstrap))?;
+        let bootstrap_public =
+            decode(&raw.bootstrap.public).ok_or(Error::Rpc(RpcFailure::BadNetworkProfileBootstrap))?;
         if bootstrap_public == [0; 32] || !raw.bootstrap.ticket_file.is_absolute() {
             return Err(Error::Rpc(RpcFailure::BadNetworkProfileBootstrap));
         }
@@ -305,9 +291,7 @@ pub fn initialize(profile: &Profile, directory: &Path) -> Result<InitializedDevi
         return Err(Error::Rpc(RpcFailure::InitIdentityExists));
     }
     let device = identity::create(&path).map_err(|error| match error {
-        Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
-            Error::Rpc(RpcFailure::InitIdentityExists)
-        }
+        Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => Error::Rpc(RpcFailure::InitIdentityExists),
         other => other,
     })?;
     Ok(InitializedDevice {
@@ -419,10 +403,7 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         Err(error) => return Err(error),
     };
     let ticket = ticket_file(ticket_path)?;
-    if ticket.claims.subject != device.public()
-        || ticket.claims.revoked
-        || ticket.claims.network != profile.network
-    {
+    if ticket.claims.subject != device.public() || ticket.claims.revoked || ticket.claims.network != profile.network {
         return Err(Error::Rpc(RpcFailure::JoinTicketMismatch));
     }
     let wall = wall()?;
@@ -440,8 +421,7 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
             .map_err(|_| Error::Rpc(RpcFailure::JoinBindAddress))?
     };
     let endpoints = match bootstrap {
-        Some(text) => resolve(text, profile.loopback_only)
-            .map_err(|_| Error::Rpc(RpcFailure::JoinBootstrapAddress))?,
+        Some(text) => resolve(text, profile.loopback_only).map_err(|_| Error::Rpc(RpcFailure::JoinBootstrapAddress))?,
         None if profile.endpoints.is_empty() => {
             return Err(Error::Rpc(RpcFailure::JoinBootstrapAddress));
         }
@@ -467,19 +447,9 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         dht.insert("seeds_file".into(), path_text(&seeds_file).into());
         dht.insert(
             "bootstrap".into(),
-            ConfigValue::Array(
-                profile
-                    .dht_bootstrap
-                    .iter()
-                    .cloned()
-                    .map(ConfigValue::from)
-                    .collect(),
-            ),
+            ConfigValue::Array(profile.dht_bootstrap.iter().cloned().map(ConfigValue::from).collect()),
         );
-        dht.insert(
-            "announce".into(),
-            ConfigValue::Bool(announce || profile.announce),
-        );
+        dht.insert("announce".into(), ConfigValue::Bool(announce || profile.announce));
         let mut connectivity = BTreeMap::new();
         connectivity.insert("dht".into(), ConfigValue::Table(dht));
         Some(ConfigValue::Table(connectivity))
@@ -517,15 +487,7 @@ pub fn join_with_ticket(profile: &Profile, output: TicketJoin<'_>) -> Result<Tic
         }
         Err(error) => return Err(error.into()),
     }
-    let mut member = member_document(
-        profile,
-        &identity_path,
-        ticket_path,
-        &state,
-        &binds,
-        &endpoints,
-        dht,
-    );
+    let mut member = member_document(profile, &identity_path, ticket_path, &state, &binds, &endpoints, dht);
     if let Some(instance) = output.instance {
         let socket = instance.member_socket();
         member.insert("control_socket", ConfigValue::String(path_text(&socket)));
@@ -560,12 +522,7 @@ pub struct DiscoveryFiles {
 ///
 /// 失败时撤销本次创建的密钥；外部导入源和已有密钥从不删除。
 #[cfg(feature = "connectivity")]
-pub fn discovery(
-    profile: &Profile,
-    directory: &Path,
-    announce: bool,
-    import: Option<&Path>,
-) -> Result<DiscoveryFiles> {
+pub fn discovery(profile: &Profile, directory: &Path, announce: bool, import: Option<&Path>) -> Result<DiscoveryFiles> {
     let directory = checked_directory(directory)?;
     let identity_path = directory.join("identity");
     let device = match identity::load(&identity_path) {
@@ -579,8 +536,8 @@ pub fn discovery(
         return Err(Error::Rpc(RpcFailure::DiscoveryProfileRequired));
     }
     // 种子只收录一个身份可核验的受信 bootstrap：票据缺失或与 profile 不符都不建立材料。
-    let ticket = pinned_bootstrap(profile, &device)?
-        .ok_or(Error::Rpc(RpcFailure::DiscoveryBootstrapIdentityMismatch))?;
+    let ticket =
+        pinned_bootstrap(profile, &device)?.ok_or(Error::Rpc(RpcFailure::DiscoveryBootstrapIdentityMismatch))?;
     let secret_file = directory.join("discovery.secret");
     let seeds_file = directory.join("discovery.seeds");
     let created = if let Some(import) = import {
@@ -588,20 +545,14 @@ pub fn discovery(
         if import == secret_file {
             false
         } else {
-            source
-                .copy_to(&secret_file)
-                .map_err(discovery_secret_error)?;
+            source.copy_to(&secret_file).map_err(discovery_secret_error)?;
             true
         }
     } else {
-        drop(
-            DiscoverySecret::create(&secret_file, profile.network)
-                .map_err(discovery_secret_error)?,
-        );
+        drop(DiscoverySecret::create(&secret_file, profile.network).map_err(discovery_secret_error)?);
         true
     };
-    if let Err(error) = DiscoverySeeds::create(&seeds_file, profile.network, device.id(), &[ticket])
-    {
+    if let Err(error) = DiscoverySeeds::create(&seeds_file, profile.network, device.id(), &[ticket]) {
         let error = match error {
             Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
                 Error::Rpc(RpcFailure::DiscoverySeedsExists)
@@ -628,9 +579,7 @@ pub fn discovery(
 #[cfg(feature = "connectivity")]
 fn discovery_secret_error(error: Error) -> Error {
     match error {
-        Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => {
-            Error::Rpc(RpcFailure::DiscoverySecretExists)
-        }
+        Error::Io(error) if error.kind() == ErrorKind::AlreadyExists => Error::Rpc(RpcFailure::DiscoverySecretExists),
         other => other,
     }
 }
@@ -679,38 +628,20 @@ fn member_bytes(member: &ConfigValue) -> Result<Vec<u8>> {
         ("control_socket", "同用户管理控制 socket 的绝对路径。"),
     ] {
         let comment = if key == first {
-            format!(
-                "Bee 成员配置；请以 0600 权限保护此文件。\n此文件仅供本节点使用，不随治理在网络内同步。\n{comment}"
-            )
+            format!("Bee 成员配置；请以 0600 权限保护此文件。\n此文件仅供本节点使用，不随治理在网络内同步。\n{comment}")
         } else {
             comment.to_owned()
         };
-        bee_local_config::toml_config::comment_field(doc.as_table_mut(), key, &comment)
+        bee_local_config::toml_config::comment_field(doc.as_table_mut(), key, &comment).map_err(|_| bad())?;
+    }
+    for bootstrap in doc["bootstraps"].as_array_of_tables_mut().ok_or_else(bad)?.iter_mut() {
+        bee_local_config::toml_config::comment_section(bootstrap, "受信的引导节点。 ");
+        bee_local_config::toml_config::comment_field(bootstrap, "ticket_file", "引导节点的票据路径。")
+            .map_err(|_| bad())?;
+        bee_local_config::toml_config::comment_field(bootstrap, "endpoints", "引导节点的候选地址。")
             .map_err(|_| bad())?;
     }
-    for bootstrap in doc["bootstraps"]
-        .as_array_of_tables_mut()
-        .ok_or_else(bad)?
-        .iter_mut()
-    {
-        bee_local_config::toml_config::comment_section(bootstrap, "受信的引导节点。 ");
-        bee_local_config::toml_config::comment_field(
-            bootstrap,
-            "ticket_file",
-            "引导节点的票据路径。",
-        )
-        .map_err(|_| bad())?;
-        bee_local_config::toml_config::comment_field(
-            bootstrap,
-            "endpoints",
-            "引导节点的候选地址。",
-        )
-        .map_err(|_| bad())?;
-    }
-    if let Some(connectivity) = doc
-        .get_mut("connectivity")
-        .and_then(toml_edit::Item::as_table_mut)
-    {
+    if let Some(connectivity) = doc.get_mut("connectivity").and_then(toml_edit::Item::as_table_mut) {
         bee_local_config::toml_config::comment_section(connectivity, "成员自动发现配置。");
         let dht = connectivity["dht"].as_table_mut().ok_or_else(bad)?;
         bee_local_config::toml_config::comment_section(dht, "私有 DHT 发现与公告配置。");
@@ -725,8 +656,7 @@ fn member_bytes(member: &ConfigValue) -> Result<Vec<u8>> {
     }
     let bytes = doc.to_string().into_bytes();
     if bytes.len() > MAX_MEMBER_CONFIG
-        || bee_local_config::toml_config::deserialize::<ConfigValue>(&bytes).map_err(|_| bad())?
-            != *member
+        || bee_local_config::toml_config::deserialize::<ConfigValue>(&bytes).map_err(|_| bad())? != *member
     {
         return Err(bad());
     }
@@ -790,14 +720,8 @@ fn member_document(
 ) -> ConfigValue {
     let mut entries = BTreeMap::new();
     entries.insert("alias".into(), ConfigValue::String(profile.alias.clone()));
-    entries.insert(
-        "identity_file".into(),
-        ConfigValue::String(path_text(identity_path)),
-    );
-    entries.insert(
-        "ticket_file".into(),
-        ConfigValue::String(path_text(ticket_path)),
-    );
+    entries.insert("identity_file".into(), ConfigValue::String(path_text(identity_path)));
+    entries.insert("ticket_file".into(), ConfigValue::String(path_text(ticket_path)));
     entries.insert(
         "roots".into(),
         ConfigValue::Array(
@@ -816,10 +740,7 @@ fn member_document(
     entries.insert(
         "bootstraps".into(),
         ConfigValue::Array(vec![table([
-            (
-                "ticket_file",
-                ConfigValue::String(path_text(&profile.bootstrap_ticket)),
-            ),
+            ("ticket_file", ConfigValue::String(path_text(&profile.bootstrap_ticket))),
             (
                 "endpoints",
                 ConfigValue::Array(
@@ -837,9 +758,7 @@ fn member_document(
     entries.insert("initialize".into(), ConfigValue::Bool(true));
     entries.insert(
         "control_socket".into(),
-        ConfigValue::String(path_text(
-            &Instance::for_network(profile.network).member_socket(),
-        )),
+        ConfigValue::String(path_text(&Instance::for_network(profile.network).member_socket())),
     );
     ConfigValue::Table(entries)
 }
@@ -922,8 +841,7 @@ fn replace_config_file(path: &Path, mut member: ConfigValue, preserve_socket: bo
         Ok(()) => Ok(()),
         Err(error) => {
             if committed {
-                return Err(UncertainOperation::ProvisionPublish
-                    .caused_by_path(path, PublishedConfigError(error)));
+                return Err(UncertainOperation::ProvisionPublish.caused_by_path(path, PublishedConfigError(error)));
             }
             // 替换尚未生效：清理临时文件和本次备份；清理失败保留两个原因并报告结果未知。
             let mut files = Vec::with_capacity(2);
@@ -989,8 +907,7 @@ mod tests {
         let parsed: ConfigValue = bee_local_config::toml_config::deserialize(&bytes).unwrap();
         assert_eq!(parsed["alias"], "lab-home");
         assert_eq!(parsed["bind"][0], "eno1:47817");
-        let default_profile =
-            Profile::parse(source.split_once('\n').unwrap().1.as_bytes()).unwrap();
+        let default_profile = Profile::parse(source.split_once('\n').unwrap().1.as_bytes()).unwrap();
         assert_eq!(default_profile.alias, "bee");
     }
 }

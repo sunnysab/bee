@@ -177,11 +177,7 @@ struct Document<'a> {
     statistics_error: Option<StatisticsError>,
 }
 
-fn path_stats<'a>(
-    view: &'a StatusView,
-    path: &'a InstalledPath,
-    monotonic: Option<u64>,
-) -> PathStats<'a> {
+fn path_stats<'a>(view: &'a StatusView, path: &'a InstalledPath, monotonic: Option<u64>) -> PathStats<'a> {
     let metrics = view.metrics_of(&path.path);
     PathStats {
         path: &path.path,
@@ -247,11 +243,7 @@ fn document<'a>(view: &'a StatusView, snapshot: &'a Snapshot<'_>) -> Document<'a
             .iter()
             .map(|path| path_stats(view, path, monotonic))
             .collect(),
-        members_detail: view
-            .peers
-            .iter()
-            .filter_map(|peer| member_stats(view, peer))
-            .collect(),
+        members_detail: view.peers.iter().filter_map(|peer| member_stats(view, peer)).collect(),
         counters: statistics.map(|statistics| named(&statistics.counters)),
         gauges: statistics.map(|statistics| named(&statistics.gauges)),
         drops: statistics.map(|statistics| named(&statistics.drops)),

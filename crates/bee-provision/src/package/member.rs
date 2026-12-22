@@ -15,8 +15,7 @@ const MAX_BOOTSTRAPS: usize = 4;
 const MAX_ENDPOINTS: usize = 4;
 
 fn text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))
+    path.to_str().ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))
 }
 
 /// 已安装的成员配置和票据。入网操作不会启动节点。
@@ -122,10 +121,7 @@ impl<'a> JoinOptions<'a> {
             if !subjects.insert(subject) {
                 return Err(RpcFailure::BootstrapSubjectConflict.into());
             }
-            let name = format!(
-                "bootstrap-{}.tckt",
-                hex(&bee_core::identity::node_id(&subject))
-            );
+            let name = format!("bootstrap-{}.tckt", hex(&bee_core::identity::node_id(&subject)));
             let path = state.join(&name);
             tickets.push(BootstrapTicket {
                 name,
@@ -167,9 +163,8 @@ pub fn join(options: JoinOptions<'_>) -> Result<MemberInstallation> {
     doc["management"] = toml_edit::Item::Table(toml_edit::Table::new());
     doc["management"]["state_file"] = value(text(&state_path.join("management.state"))?);
     doc["management"]["root"] = value(hex(&verified.root));
-    doc["management"]["epoch"] = value(
-        i64::try_from(verified.epoch).map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?,
-    );
+    doc["management"]["epoch"] =
+        value(i64::try_from(verified.epoch).map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?);
     doc["management"]["realm"] = value(verified.realm.to_string());
     doc["management"]["initialize"] = value(false);
     let config = doc.to_string();

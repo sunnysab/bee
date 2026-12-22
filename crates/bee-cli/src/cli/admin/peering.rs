@@ -4,8 +4,8 @@ use crate::cli::error::CliError;
 use crate::cli::peering::{prefix, purpose};
 use bee_core::{
     management::{
-        Action, MAX_PEERING_OBSERVATIONS_BYTES, PeeringApproval, PeeringObservationKey,
-        PeeringObservationStore, PeeringVersion, State, peering_content_digest,
+        Action, MAX_PEERING_OBSERVATIONS_BYTES, PeeringApproval, PeeringObservationKey, PeeringObservationStore,
+        PeeringVersion, State, peering_content_digest,
     },
     peering::{
         EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration,
@@ -32,11 +32,7 @@ impl Declaration {
         let remote = crate::cli::decode(args.get("--remote-network")?)?;
         let (publisher, recipient, root) = match args.take("--local-root") {
             Some(pin) => (local, remote, crate::cli::decode(pin)?),
-            None => (
-                remote,
-                local,
-                crate::cli::decode(args.get("--remote-root")?)?,
-            ),
+            None => (remote, local, crate::cli::decode(args.get("--remote-root")?)?),
         };
         let key = PeeringObservationKey {
             publisher,
@@ -50,17 +46,10 @@ impl Declaration {
             EXPORT_DECLARATION_MAX_BYTES,
         )?;
         let declaration = ExportDeclaration::decode(&bytes)?;
-        if declaration.issuer != root
-            || declaration.publisher_root != root
-            || declaration.direction != key.direction
-        {
+        if declaration.issuer != root || declaration.publisher_root != root || declaration.direction != key.direction {
             return Err(CliError::precondition("PEERING_ISSUER_NOT_DELEGATED"));
         }
-        declaration.verify_for_network(
-            key.publisher,
-            key.recipient,
-            bee_provision::unix_seconds()?,
-        )?;
+        declaration.verify_for_network(key.publisher, key.recipient, bee_provision::unix_seconds()?)?;
         Ok(Self {
             local,
             local_root: if publisher == local {
@@ -97,13 +86,7 @@ impl Declaration {
         Ok(())
     }
 
-    fn record(
-        &self,
-        state: &State,
-        out: &Path,
-        initialize: bool,
-        clear: bool,
-    ) -> Result<PeeringObservationStore> {
+    fn record(&self, state: &State, out: &Path, initialize: bool, clear: bool) -> Result<PeeringObservationStore> {
         let mut store = if initialize {
             PeeringObservationStore::new()
         } else {
@@ -117,9 +100,7 @@ impl Declaration {
             // 同版本异文必须先持久化暂停，再向调用方报告冲突。
             if paused {
                 store.save(out)?;
-                return Err(
-                    bee::Error::Governance(bee::GovernanceError::PeeringVersionConflict).into(),
-                );
+                return Err(bee::Error::Governance(bee::GovernanceError::PeeringVersionConflict).into());
             }
         }
         if initialize {
@@ -137,10 +118,7 @@ fn load(path: &Path) -> Result<PeeringObservationStore> {
     )?)
 }
 
-pub(super) fn observe(
-    connection: crate::cli::endpoint::Connection,
-    args: &mut Args<'_>,
-) -> anyhow::Result<()> {
+pub(super) fn observe(connection: crate::cli::endpoint::Connection, args: &mut Args<'_>) -> anyhow::Result<()> {
     let import = Declaration::read(args)?;
     let path = Path::new(args.get("--state-file")?);
     let out = std::path::absolute(args.get("--out")?)?;
@@ -175,10 +153,7 @@ pub(super) fn observe(
     }))
 }
 
-pub(super) fn issue(
-    connection: crate::cli::endpoint::Connection,
-    args: &mut Args<'_>,
-) -> anyhow::Result<()> {
+pub(super) fn issue(connection: crate::cli::endpoint::Connection, args: &mut Args<'_>) -> anyhow::Result<()> {
     let export = Declaration::read(args)?;
     if export.digest != crate::cli::decode(args.get("--declaration")?)? {
         return Err(CliError::precondition("PEERING_DECLARATION_MISMATCH").into());
@@ -232,8 +207,7 @@ pub(super) fn approval(
 ) -> Result<Action> {
     let import = Declaration::read(args)?;
     let digest = crate::cli::decode(args.get("--declaration")?)?;
-    if network != import.local || governance_public != import.local_root || import.digest != digest
-    {
+    if network != import.local || governance_public != import.local_root || import.digest != digest {
         return Err(CliError::precondition("PEERING_DECLARATION_MISMATCH"));
     }
     let revoke = command == "transit-revoke";
@@ -271,11 +245,7 @@ pub(super) fn approval(
 }
 
 /// 构造中继批准的治理操作；两侧分别以自己的网络调用同一命令。
-pub(super) fn relay(
-    command: &str,
-    args: &mut Args<'_>,
-    local_network: bee_core::NetworkId,
-) -> Result<Action> {
+pub(super) fn relay(command: &str, args: &mut Args<'_>, local_network: bee_core::NetworkId) -> Result<Action> {
     let remote_network = crate::cli::decode(args.get("--remote-network")?)?;
     let remote_root: [u8; 32] = crate::cli::decode(args.get("--remote-root")?)?;
     let relay: bee_core::NodeId = crate::cli::decode(args.get("--relay")?)?;
@@ -299,9 +269,7 @@ pub(super) fn relay(
         bee_core::management::PERMANENT
     } else {
         let seconds = super::number::<u64>(args.get("--valid-seconds")?)?;
-        bee_provision::unix_seconds()?
-            .checked_add(seconds)
-            .ok_or_else(bad)?
+        bee_provision::unix_seconds()?.checked_add(seconds).ok_or_else(bad)?
     };
     args.finish()?;
     if remote_network == local_network {
@@ -331,10 +299,7 @@ mod tests {
     fn observation_preserves_denial_and_persists_conflict_before_refusing_approval() {
         let root = Identity::generate().unwrap();
         let state = State::new([2; 6], Identity::generate().unwrap().public(), 1).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "bee-observe-{}",
-            hex(&bee_core::random::<16>().unwrap())
-        ));
+        let dir = std::env::temp_dir().join(format!("bee-observe-{}", hex(&bee_core::random::<16>().unwrap())));
         std::fs::create_dir(&dir).unwrap();
         let out = dir.join("observations");
         let file = dir.join("declaration");
@@ -410,13 +375,7 @@ mod tests {
         let export_input = parse("approve", &export_args);
         let export = || Args::from_matches(export_input.subcommand().unwrap().1);
         assert_eq!(
-            approval(
-                "approve",
-                &mut export(),
-                declaration.publisher,
-                root.public()
-            )
-            .unwrap(),
+            approval("approve", &mut export(), declaration.publisher, root.public()).unwrap(),
             Action::PeeringApproval(action)
         );
         assert!(approval("approve", &mut export(), state.network(), state.root()).is_err());
@@ -439,13 +398,9 @@ mod tests {
             args
         };
         let mut args = scoped_args();
-        let Action::PeeringApproval(allowed) = approval(
-            "transit-approve",
-            &mut args,
-            declaration.publisher,
-            root.public(),
-        )
-        .unwrap() else {
+        let Action::PeeringApproval(allowed) =
+            approval("transit-approve", &mut args, declaration.publisher, root.public()).unwrap()
+        else {
             panic!()
         };
         args.finish().unwrap();
@@ -464,13 +419,9 @@ mod tests {
         args.take("--observations-file");
         let previous = "ab".repeat(32);
         args.options.insert("--expected-op", &previous);
-        let Action::PeeringApproval(revoked) = approval(
-            "transit-revoke",
-            &mut args,
-            declaration.publisher,
-            root.public(),
-        )
-        .unwrap() else {
+        let Action::PeeringApproval(revoked) =
+            approval("transit-revoke", &mut args, declaration.publisher, root.public()).unwrap()
+        else {
             panic!()
         };
         assert!(!revoked.enabled);

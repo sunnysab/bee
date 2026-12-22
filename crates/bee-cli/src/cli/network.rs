@@ -91,12 +91,7 @@ fn create(options: Create) -> ExitCode {
         ))
     } else {
         let mut out = io::stdout().lock();
-        delivered(
-            created
-                .cidrs
-                .iter()
-                .try_for_each(|cidr| writeln!(out, "CIDR: {cidr}")),
-        )
+        delivered(created.cidrs.iter().try_for_each(|cidr| writeln!(out, "CIDR: {cidr}")))
     }
 }
 
@@ -117,8 +112,8 @@ mod tests {
 
     #[test]
     fn create_keeps_hyphenated_values_for_business_validation() {
-        let parsed = Create::try_parse_from(["create", "--name", "-bad", "/no-such-dir/out"])
-            .expect("name value is parsed");
+        let parsed =
+            Create::try_parse_from(["create", "--name", "-bad", "/no-such-dir/out"]).expect("name value is parsed");
         assert_eq!(parsed.name, "-bad");
         assert!(Create::try_parse_from(["create", "--name", "x", "--name", "y", "/out"]).is_err());
     }

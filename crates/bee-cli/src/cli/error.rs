@@ -97,10 +97,7 @@ impl CliError {
     }
 
     /// 参数或输入文件的内容无法解析：稳定错误码不变，同时保留解析错误。
-    pub(crate) fn invalid_input(
-        code: &'static str,
-        source: impl StdError + Send + Sync + 'static,
-    ) -> Self {
+    pub(crate) fn invalid_input(code: &'static str, source: impl StdError + Send + Sync + 'static) -> Self {
         Self::BadArguments {
             code,
             source: Some(Box::new(source)),
@@ -180,9 +177,7 @@ fn client_exit(error: &bee::ClientError) -> Exit {
 /// 管理 RPC 错误的稳定文本：保留 `ClientError` 的呈现，并在有对应提示时附加。
 fn client_text(error: &bee::ClientError) -> String {
     match error {
-        bee::ClientError::ViewChanged => {
-            "CURSOR_EXPIRED  查询期间视图已变化或游标已过期，请重新查询。".to_owned()
-        }
+        bee::ClientError::ViewChanged => "CURSOR_EXPIRED  查询期间视图已变化或游标已过期，请重新查询。".to_owned(),
         bee::ClientError::Rejected { code, reason, .. } => {
             let base = error.to_string();
             let specific = (reason != code).then(|| hint(reason)).flatten();
@@ -223,9 +218,7 @@ fn core_text(error: &bee_core::Error) -> String {
             }
             Governance(_) => "治理存储空间不足，请查看节点状态中的容量和停写原因。".to_owned(),
             NetworkConfig => "网络配置超过容量，请核对成员、地址预留和报文规则数量。".to_owned(),
-            AddressState | AddressStore => {
-                "地址状态空间不足，请核对声明和保留的历史记录。".to_owned()
-            }
+            AddressState | AddressStore => "地址状态空间不足，请核对声明和保留的历史记录。".to_owned(),
             AddressOwners => "可用的地址持有人名额已满。".to_owned(),
             GuestLeases => "访客租约已满，请核对现有租约和有效期。".to_owned(),
         };

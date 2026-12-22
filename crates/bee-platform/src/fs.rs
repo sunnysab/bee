@@ -18,12 +18,7 @@ pub fn rename_noreplace(
 }
 
 /// 原子交换两个已存在的目录项，保留两侧内容。
-pub fn rename_exchange(
-    olddirfd: libc::c_int,
-    oldpath: &CStr,
-    newdirfd: libc::c_int,
-    newpath: &CStr,
-) -> io::Result<()> {
+pub fn rename_exchange(olddirfd: libc::c_int, oldpath: &CStr, newdirfd: libc::c_int, newpath: &CStr) -> io::Result<()> {
     rename_at(
         olddirfd,
         oldpath,
@@ -106,10 +101,7 @@ mod tests {
                     CString::new(destination.as_os_str().as_bytes()).unwrap(),
                 )
             } else {
-                (
-                    CString::new("source").unwrap(),
-                    CString::new("destination").unwrap(),
-                )
+                (CString::new("source").unwrap(), CString::new("destination").unwrap())
             };
 
             fs::write(&source, b"published").unwrap();

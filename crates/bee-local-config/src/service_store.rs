@@ -40,12 +40,7 @@ pub const SERVICE_SEQUENCE: &str = "service.sequence";
 pub const SERVICE_STATE: &str = "service.state";
 
 /// A rejoined identity starts with an empty service history and a fresh sequence space.
-pub fn initialize_rejoin(
-    directory: &Path,
-    network: NetworkId,
-    owner: NodeId,
-    authorities: &[[u8; 32]],
-) -> Result<()> {
+pub fn initialize_rejoin(directory: &Path, network: NetworkId, owner: NodeId, authorities: &[[u8; 32]]) -> Result<()> {
     DirBuilder::new().mode(0o700).create(directory)?;
     let _journal = Journal::open(&directory.join(SERVICE_SEQUENCE), network, owner)?;
     let _store = Store::open(
@@ -143,11 +138,7 @@ fn encode_row(row: &Row) -> Result<[u8; ROW]> {
     Ok(bytes)
 }
 
-fn decode_row(
-    bytes: &[u8],
-    network: NetworkId,
-    authorities: &[[u8; 32]],
-) -> Result<([u8; 32], Row)> {
+fn decode_row(bytes: &[u8], network: NetworkId, authorities: &[[u8; 32]]) -> Result<([u8; 32], Row)> {
     let corrupt = || Error::Store(StoreError::ServiceStateCorrupt);
     if bytes.len() != ROW {
         return Err(corrupt());
@@ -156,10 +147,7 @@ fn decode_row(
     if !(SERVICE_OBJECT_MIN..=SERVICE_OBJECT_MAX).contains(&length) {
         return Err(corrupt());
     }
-    if bytes[2 + length..2 + RECORD_MAX]
-        .iter()
-        .any(|byte| *byte != 0)
-    {
+    if bytes[2 + length..2 + RECORD_MAX].iter().any(|byte| *byte != 0) {
         return Err(corrupt());
     }
     let flags = bytes[ROW - 1];
@@ -193,9 +181,7 @@ fn decode_slot(
     bytes: &[u8],
 ) -> Result<(u64, bool, Vec<Row>)> {
     let corrupt = || Error::Store(StoreError::ServiceStateCorrupt);
-    if bytes.len() != SLOT
-        || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..]
-    {
+    if bytes.len() != SLOT || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..] {
         return Err(corrupt());
     }
     let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
@@ -221,12 +207,7 @@ fn decode_slot(
     Ok((generation, flags & FLAG_SLOT_UNAVAILABLE != 0, rows))
 }
 
-fn encode_slot(
-    prefix: &[u8; PREFIX],
-    generation: u64,
-    rows: &[Row],
-    unavailable: bool,
-) -> Result<Vec<u8>> {
+fn encode_slot(prefix: &[u8; PREFIX], generation: u64, rows: &[Row], unavailable: bool) -> Result<Vec<u8>> {
     if rows.len() > CAPACITY {
         return Err(Error::Store(StoreError::ServiceStateFull));
     }
@@ -287,10 +268,7 @@ impl Store {
             .map_err(|_| Error::Store(StoreError::ServiceStateLocked))?;
         let metadata = file.metadata()?;
         let uid = rustix::process::geteuid().as_raw();
-        if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.permissions().mode() & 0o077 != 0
-        {
+        if !metadata.is_file() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::Store(StoreError::UnsafeServiceState));
         }
         let mut prefix = [0; PREFIX];
@@ -321,12 +299,7 @@ impl Store {
         if bytes[..PREFIX] != prefix {
             return Err(Error::Store(StoreError::ServiceStateContext));
         }
-        let first = decode_slot(
-            &prefix,
-            network,
-            &authorities,
-            &bytes[PREFIX..PREFIX + SLOT],
-        )?;
+        let first = decode_slot(&prefix, network, &authorities, &bytes[PREFIX..PREFIX + SLOT])?;
         let second = decode_slot(&prefix, network, &authorities, &bytes[PREFIX + SLOT..])?;
         let (active, newer, older) = if first.0 > second.0 {
             (0, first, second)
@@ -339,8 +312,7 @@ impl Store {
         if older.1 && !newer.1 {
             return Err(Error::Store(StoreError::ServiceStateCorrupt));
         }
-        Self::check_retention(&older.2, &newer.2)
-            .map_err(|_| Error::Store(StoreError::ServiceStateCorrupt))?;
+        Self::check_retention(&older.2, &newer.2).map_err(|_| Error::Store(StoreError::ServiceStateCorrupt))?;
         Ok(Self {
             file,
             prefix,
@@ -451,10 +423,7 @@ impl Store {
         }
         if !suppressed.is_empty() {
             let mut replaced = BTreeSet::new();
-            for row in rows
-                .iter()
-                .filter(|row| row.record.claims.kind == Kind::Policy)
-            {
+            for row in rows.iter().filter(|row| row.record.claims.kind == Kind::Policy) {
                 let event = Event::decode_body(&row.record.body).map_err(|_| dropped())?;
                 if suppressed.contains(&event.key) {
                     if event.effect == Effect::Allow {
@@ -494,8 +463,7 @@ impl Store {
         let bytes = encode_slot(&self.prefix, generation, &next, unavailable)?;
         self.poisoned = true;
         let inactive = 1 - self.active;
-        self.file
-            .seek(SeekFrom::Start((PREFIX + inactive * SLOT) as u64))?;
+        self.file.seek(SeekFrom::Start((PREFIX + inactive * SLOT) as u64))?;
         self.file.write_all(&bytes)?;
         self.file.sync_all()?;
         self.rows = next;
@@ -594,19 +562,13 @@ mod tests {
         let mut store = open(&temp, &root, true).unwrap();
         let mut policy = row(&root, &subject, Kind::Policy);
         let mut consent = row(&root, &subject, Kind::GuestConsent);
-        store
-            .commit(&[policy.clone(), consent.clone()], false)
-            .unwrap();
+        store.commit(&[policy.clone(), consent.clone()], false).unwrap();
         CHECK_ROW_CALLS.with(|calls| calls.set(0));
-        store
-            .commit(&[policy.clone(), consent.clone()], false)
-            .unwrap();
+        store.commit(&[policy.clone(), consent.clone()], false).unwrap();
         policy.expired = true;
         policy.historical = true;
         consent.expired = true;
-        store
-            .commit(&[policy.clone(), consent.clone()], false)
-            .unwrap();
+        store.commit(&[policy.clone(), consent.clone()], false).unwrap();
         assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 0);
         let mut bad = consent.clone();
         bad.historical = true;
@@ -625,20 +587,14 @@ mod tests {
         changed_record.record.claims.sequence += 1;
         let mut changed_ticket = policy.clone();
         changed_ticket.ticket.as_mut().unwrap().claims.data = false;
-        assert_eq!(
-            changed_ticket.record.id().unwrap(),
-            policy.record.id().unwrap()
-        );
+        assert_eq!(changed_ticket.record.id().unwrap(), policy.record.id().unwrap());
         let mut new_invalid = row(&root, &Identity::generate().unwrap(), Kind::Policy);
         new_invalid.ticket.as_mut().unwrap().claims.data = false;
         for bad in [changed_record, changed_ticket, new_invalid] {
             CHECK_ROW_CALLS.with(|calls| calls.set(0));
             assert!(
                 store
-                    .commit(
-                        &[policy.clone(), consent.clone(), extra.clone(), bad],
-                        false
-                    )
+                    .commit(&[policy.clone(), consent.clone(), extra.clone(), bad], false)
                     .is_err()
             );
             assert_eq!(CHECK_ROW_CALLS.with(|calls| calls.get()), 1);
@@ -868,19 +824,14 @@ mod tests {
         let existing_deny = fact(4, other_key, Effect::Deny);
         let revoke = fact(5, key, Effect::Revoke);
         let wrong_key = fact(6, other_key, Effect::Revoke);
-        let previous = [
-            allow,
-            other_allow.clone(),
-            already_denied_allow,
-            existing_deny.clone(),
-        ];
+        let previous = [allow, other_allow.clone(), already_denied_allow, existing_deny.clone()];
         store.commit(&previous, false).unwrap();
         let generation = store.generation().unwrap();
         for candidate in [
             vec![existing_deny.clone()], // missing denial for one suppressed key
             vec![existing_deny.clone(), wrong_key.clone()],
             vec![existing_deny.clone(), other_allow, revoke.clone()], // only a partial drop
-            vec![wrong_key.clone(), revoke.clone()], // cannot drop a negative, even with a replacement
+            vec![wrong_key.clone(), revoke.clone()],                  // cannot drop a negative, even with a replacement
             vec![existing_deny.clone(), row(&root, &subject, Kind::Policy)], // malformed body
         ] {
             assert!(matches!(
@@ -891,20 +842,14 @@ mod tests {
         }
         let mut bad_signature = revoke.clone();
         bad_signature.record.signature[0] ^= 1;
-        assert!(
-            store
-                .commit(&[existing_deny.clone(), bad_signature], false)
-                .is_err()
-        );
+        assert!(store.commit(&[existing_deny.clone(), bad_signature], false).is_err());
         assert_eq!(store.generation().unwrap(), generation);
 
         // Durability must enforce the same transition, even with valid slot checksums
         // and valid signatures for every row in the newer slot.
         let original = std::fs::read(temp.path()).unwrap();
         let mut invalid = original.clone();
-        let sorted = store
-            .sorted_rows(&[existing_deny.clone(), wrong_key])
-            .unwrap();
+        let sorted = store.sorted_rows(&[existing_deny.clone(), wrong_key]).unwrap();
         let inactive = PREFIX + (1 - store.active) * SLOT;
         invalid[inactive..inactive + SLOT]
             .copy_from_slice(&encode_slot(&store.prefix, generation + 1, &sorted, false).unwrap());
@@ -933,9 +878,7 @@ mod tests {
         let root = Identity::generate().unwrap();
         let subject = Identity::generate().unwrap();
         let mut store = open(&temp, &root, true).unwrap();
-        store
-            .commit(&[row(&root, &subject, Kind::Policy)], false)
-            .unwrap();
+        store.commit(&[row(&root, &subject, Kind::Policy)], false).unwrap();
         drop(store);
         let original = std::fs::read(temp.path()).unwrap();
         // One older-slot checksum byte, one newer-slot checksum byte, one newer row byte.
@@ -966,15 +909,12 @@ mod tests {
         let root = Identity::generate().unwrap();
         let subject = Identity::generate().unwrap();
         let mut store = open(&temp, &root, true).unwrap();
-        store
-            .commit(&[row(&root, &subject, Kind::Policy)], false)
-            .unwrap();
+        store.commit(&[row(&root, &subject, Kind::Policy)], false).unwrap();
         drop(store);
         let original = std::fs::read(temp.path()).unwrap();
         // The single row has a minimum-length record, so its field has padding.
         let row_start = PREFIX + SLOT + 11;
-        let length =
-            u16::from_be_bytes(original[row_start..row_start + 2].try_into().unwrap()) as usize;
+        let length = u16::from_be_bytes(original[row_start..row_start + 2].try_into().unwrap()) as usize;
         assert_eq!(length, SERVICE_OBJECT_MIN);
         let padding = row_start + 2 + length;
         assert_eq!(original[padding], 0);

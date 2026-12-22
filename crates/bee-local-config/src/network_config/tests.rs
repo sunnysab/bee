@@ -1,7 +1,5 @@
 use super::*;
-use bee_core::{
-    NetworkId, NodeId, encoding::hex, identity::Identity, network_config::plan_network_changes,
-};
+use bee_core::{NetworkId, NodeId, encoding::hex, identity::Identity, network_config::plan_network_changes};
 
 const NETWORK: NetworkId = [1; 6];
 const REALM: RealmId = RealmId::new([2; 16]).unwrap();
@@ -121,9 +119,7 @@ fn export_parse_and_plan_are_stable_after_compaction() {
     apply_actions(
         &mut state,
         &root,
-        &[Action::SetGuestPolicy(
-            desired.guest_policies[&RESOURCE].clone(),
-        )],
+        &[Action::SetGuestPolicy(desired.guest_policies[&RESOURCE].clone())],
         30,
     );
     assert!(state.member(&NODE, 30).is_none());
@@ -222,20 +218,10 @@ fn dependent_addresses_are_released_before_members_and_new_reservations() {
         ]
     );
     apply_actions(&mut state, &root, &plan.actions, 11);
-    assert!(
-        plan_network_changes(&desired, &state)
-            .unwrap()
-            .actions
-            .is_empty()
-    );
+    assert!(plan_network_changes(&desired, &state).unwrap().actions.is_empty());
     // Pools cannot be removed via governance; a claim may reference a retained pool.
     desired.ip_pools.clear();
-    assert!(
-        plan_network_changes(&desired, &state)
-            .unwrap()
-            .actions
-            .is_empty()
-    );
+    assert!(plan_network_changes(&desired, &state).unwrap().actions.is_empty());
 }
 
 #[test]
@@ -245,12 +231,7 @@ fn name_is_validated_document_metadata_not_a_governance_change() {
         assert_eq!(config.name.as_deref(), Some(name));
         let root = Identity::generate().unwrap();
         let state = State::new(NETWORK, root.public(), EPOCH).unwrap();
-        assert!(
-            plan_network_changes(&config, &state)
-                .unwrap()
-                .actions
-                .is_empty()
-        );
+        assert!(plan_network_changes(&config, &state).unwrap().actions.is_empty());
         let exported = export_network_toml(&state, NETWORK, EPOCH, Some(REALM)).unwrap();
         assert_eq!(parse_text(&exported).name, None);
     }
@@ -306,10 +287,7 @@ fn duplicate_keys_and_unknown_fields_have_distinct_redacted_diagnostics() {
             "proto = 'udp'",
             "invalid network configuration: duplicate or conflicting key",
         ),
-        (
-            "verdict = 'hidden'",
-            "invalid network configuration: unknown field",
-        ),
+        ("verdict = 'hidden'", "invalid network configuration: unknown field"),
     ] {
         let text = format!("{}{}{suffix}\n", header(), packet([9; 16], 10));
         assert_eq!(parse(text.as_bytes()).unwrap_err().to_string(), code);
@@ -350,13 +328,7 @@ fn malformed_semantic_values_are_rejected() {
             "accepted {replacement}"
         );
     }
-    for prefix in [
-        "0.0.0.0/0",
-        "::/0",
-        "FD42:0:0:0::/64",
-        "2001:db8::1/128",
-        "10.0.0.1/32",
-    ] {
+    for prefix in ["0.0.0.0/0", "::/0", "FD42:0:0:0::/64", "2001:db8::1/128", "10.0.0.1/32"] {
         prefix.parse::<Cidr>().unwrap();
     }
     let text = format!("{}{}{}", header(), packet([9; 16], 10), packet([9; 16], 20));

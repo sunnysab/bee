@@ -62,8 +62,7 @@ impl Options {
 /// 严格读取一行有界的十六进制证明。
 fn receive(deadline: Instant) -> Result<Vec<u8>> {
     let bytes =
-        bee_platform::stdio::read_until_line(std::io::stdin(), MAX_BUNDLE * 2 + 1, deadline)
-            .map_err(stdio_error)?;
+        bee_platform::stdio::read_until_line(std::io::stdin(), MAX_BUNDLE * 2 + 1, deadline).map_err(stdio_error)?;
     unhex(&bytes, MAX_BUNDLE)
 }
 
@@ -82,12 +81,7 @@ impl Command {
                 if !uncertain && let Some(key) = crate::cli::diagnostic::hint_key(&error) {
                     crate::cli::diagnostic::print_hint(key);
                 }
-                if uncertain {
-                    Exit::Unknown
-                } else {
-                    Exit::Failure
-                }
-                .process()
+                if uncertain { Exit::Unknown } else { Exit::Failure }.process()
             }
         }
     }
@@ -132,12 +126,7 @@ mod tests {
             0
         );
         // SAFETY: pipe2 成功返回两个不同的有效描述符，所有权交给 File。
-        let (_reader, mut writer) = unsafe {
-            (
-                std::fs::File::from_raw_fd(fds[0]),
-                std::fs::File::from_raw_fd(fds[1]),
-            )
-        };
+        let (_reader, mut writer) = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
         loop {
             match writer.write(&[0; 4096]) {
                 Ok(count) => assert!(count > 0),
@@ -147,10 +136,7 @@ mod tests {
         }
         let started = Instant::now();
         let result = write_until(&writer, b"public request\n", started + wait);
-        assert!(matches!(
-            result,
-            Err(Error::Rpc(RpcFailure::RejoinSessionExpired))
-        ));
+        assert!(matches!(result, Err(Error::Rpc(RpcFailure::RejoinSessionExpired))));
         assert!(started.elapsed() >= wait);
     }
 }

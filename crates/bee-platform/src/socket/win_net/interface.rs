@@ -264,16 +264,11 @@ pub fn wait_snapshot_update(cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 }
 
 fn wait_snapshot_update_from(state: &SnapshotCache, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-    match state
-        .waiters
-        .try_send(SnapshotWaiter(Some(cx.waker().clone())))
-    {
+    match state.waiters.try_send(SnapshotWaiter(Some(cx.waker().clone()))) {
         Ok(()) => {}
         Err(mpsc::TrySendError::Full(mut waiter)) => {
             waiter.0.take();
-            return Poll::Ready(Err(io::Error::other(
-                "Windows interface waiter limit reached",
-            )));
+            return Poll::Ready(Err(io::Error::other("Windows interface waiter limit reached")));
         }
         Err(mpsc::TrySendError::Disconnected(mut waiter)) => {
             waiter.0.take();
@@ -313,10 +308,7 @@ fn poll_snapshot_from(state: &SnapshotCache, cx: &mut Context<'_>) -> Poll<io::R
 pub fn wait_for_snapshot() {
     let deadline = Instant::now() + Duration::from_secs(3);
     while snapshot().is_err() {
-        assert!(
-            Instant::now() < deadline,
-            "Windows interface snapshot unavailable"
-        );
+        assert!(Instant::now() < deadline, "Windows interface snapshot unavailable");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -327,20 +319,12 @@ fn interface_for(local: SocketAddr, adapters: &[WindowsAdapter]) -> Result<Inter
     }
     let mut matches = adapters.iter().filter(|adapter| {
         let scope_matches = match local {
-            SocketAddr::V6(address) if address.scope_id() != 0 => {
-                adapter.ipv6_index == Some(address.scope_id())
-            }
+            SocketAddr::V6(address) if address.scope_id() != 0 => adapter.ipv6_index == Some(address.scope_id()),
             _ => true,
         };
-        scope_matches
-            && adapter
-                .addresses
-                .iter()
-                .any(|address| address.ip == local.ip())
+        scope_matches && adapter.addresses.iter().any(|address| address.ip == local.ip())
     });
-    let adapter = matches
-        .next()
-        .ok_or(Error::Invalid("WINDOWS_INTERFACE_ADDRESS"))?;
+    let adapter = matches.next().ok_or(Error::Invalid("WINDOWS_INTERFACE_ADDRESS"))?;
     if matches.next().is_some()
         || !adapter.up
         || adapter.stable_id.is_empty()
@@ -389,10 +373,7 @@ fn option(local: SocketAddr, index: u32) -> (i32, i32, [u8; 4]) {
 }
 
 impl Interface {
-    pub fn try_bind_direct(
-        socket: &UdpSocket,
-        policy: &dyn TransportPolicy,
-    ) -> Result<(Option<Self>, bool)> {
+    pub fn try_bind_direct(socket: &UdpSocket, policy: &dyn TransportPolicy) -> Result<(Option<Self>, bool)> {
         let local = socket.local_addr()?;
         let required = policy.check_bind(Protocol::Udp, local)?;
         if local.ip().is_unspecified() {
@@ -414,14 +395,7 @@ impl Interface {
         match interface_for(local, &adapters) {
             Ok(_) => {
                 adapters.ensure_fresh()?;
-                let interface = Self::bind_with_snapshot(
-                    socket,
-                    local,
-                    policy,
-                    Protocol::Udp,
-                    false,
-                    &adapters,
-                )?;
+                let interface = Self::bind_with_snapshot(socket, local, policy, Protocol::Udp, false, &adapters)?;
                 super::receive::enable(socket, local.is_ipv4())?;
                 adapters.ensure_fresh()?;
                 Ok((Some(interface), false))
@@ -446,8 +420,7 @@ impl Interface {
     ) -> Result<Self> {
         let adapters = snapshot()?;
         adapters.ensure_fresh()?;
-        let interface =
-            Self::bind_with_snapshot(socket, local, policy, protocol, outbound, &adapters)?;
+        let interface = Self::bind_with_snapshot(socket, local, policy, protocol, outbound, &adapters)?;
         adapters.ensure_fresh()?;
         Ok(interface)
     }
@@ -471,14 +444,7 @@ impl Interface {
         }
         let (level, name, value) = option(local, interface.index);
         // SAFETY: socket 是有效 UDP socket，value 是所选地址族需要的四字节索引。
-        let status = unsafe {
-            setsockopt(
-                SOCKET(socket.as_raw_socket() as usize),
-                level,
-                name,
-                Some(&value),
-            )
-        };
+        let status = unsafe { setsockopt(SOCKET(socket.as_raw_socket() as usize), level, name, Some(&value)) };
         if status != 0 {
             return Err(Error::Rpc(RpcFailure::WindowsInterfaceBind));
         }
@@ -495,17 +461,10 @@ impl Interface {
     }
 
     pub fn same_device(&self, other: &Self) -> bool {
-        self.stable_id == other.stable_id
-            && self.index == other.index
-            && self.local.ip() == other.local.ip()
+        self.stable_id == other.stable_id && self.index == other.index && self.local.ip() == other.local.ip()
     }
 
-    pub fn check(
-        &self,
-        socket: &UdpSocket,
-        adapters: &[WindowsAdapter],
-        policy: &dyn TransportPolicy,
-    ) -> Result<()> {
+    pub fn check(&self, socket: &UdpSocket, adapters: &[WindowsAdapter], policy: &dyn TransportPolicy) -> Result<()> {
         let local = socket.local_addr()?;
         if local != self.local {
             return Err(Error::Rpc(RpcFailure::WindowsInterfaceChanged));
@@ -535,17 +494,9 @@ impl Interface {
         Ok(())
     }
 
-    fn check_identity(
-        &self,
-        socket: &impl AsRawSocket,
-        local: SocketAddr,
-        adapters: &[WindowsAdapter],
-    ) -> Result<()> {
+    fn check_identity(&self, socket: &impl AsRawSocket, local: SocketAddr, adapters: &[WindowsAdapter]) -> Result<()> {
         let current = interface_for(local, adapters)?;
-        if current.stable_id != self.stable_id
-            || current.index != self.index
-            || local.ip() != self.local.ip()
-        {
+        if current.stable_id != self.stable_id || current.index != self.index || local.ip() != self.local.ip() {
             return Err(Error::Rpc(RpcFailure::WindowsInterfaceChanged));
         }
         let (level, name, _) = option(local, self.index);
@@ -654,10 +605,7 @@ mod tests {
             })
         ));
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
-        assert!(matches!(
-            poll_snapshot_from(&cache, &mut cx),
-            Poll::Ready(Ok(()))
-        ));
+        assert!(matches!(poll_snapshot_from(&cache, &mut cx), Poll::Ready(Ok(()))));
         assert!(snapshot_from(&cache).unwrap().ensure_fresh().is_ok());
 
         assert!(publish_snapshot(&cache, &receiver, None));
@@ -673,10 +621,7 @@ mod tests {
             })
         ));
         assert_eq!(counter.0.load(Ordering::Relaxed), 2);
-        assert!(matches!(
-            poll_snapshot_from(&cache, &mut cx),
-            Poll::Ready(Ok(()))
-        ));
+        assert!(matches!(poll_snapshot_from(&cache, &mut cx), Poll::Ready(Ok(()))));
     }
 
     use bee_interface::{Address, AddressFlags};
@@ -722,17 +667,10 @@ mod tests {
         let mut changed = adapter();
         changed.stable_id.push_str("-changed");
         assert!(publish_snapshot(&cache, &receiver, make(vec![changed])));
-        assert!(
-            first
-                .ensure_fresh()
-                .is_err_and(|error| is_snapshot_unavailable(&error))
-        );
+        assert!(first.ensure_fresh().is_err_and(|error| is_snapshot_unavailable(&error)));
         let next = snapshot_from(&cache).unwrap();
         assert!(publish_snapshot(&cache, &receiver, None));
-        assert!(
-            next.ensure_fresh()
-                .is_err_and(|error| is_snapshot_unavailable(&error))
-        );
+        assert!(next.ensure_fresh().is_err_and(|error| is_snapshot_unavailable(&error)));
     }
 
     #[test]
@@ -768,11 +706,7 @@ mod tests {
             receiver: Some(receiver),
             state: Arc::clone(&state),
         });
-        assert!(
-            lease
-                .ensure_fresh()
-                .is_err_and(|error| is_snapshot_unavailable(&error))
-        );
+        assert!(lease.ensure_fresh().is_err_and(|error| is_snapshot_unavailable(&error)));
         assert_eq!(count.0.load(Ordering::Relaxed), 1);
         assert!(matches!(
             wait_snapshot_update_from(&state, &mut cx),
@@ -803,14 +737,7 @@ mod tests {
         let a = adapter();
         let v4 = interface_for("192.0.2.4:42".parse().unwrap(), std::slice::from_ref(&a)).unwrap();
         assert_eq!(v4.index, 4);
-        let v6_address = |scope| {
-            SocketAddr::V6(std::net::SocketAddrV6::new(
-                "fe80::1".parse().unwrap(),
-                42,
-                0,
-                scope,
-            ))
-        };
+        let v6_address = |scope| SocketAddr::V6(std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 42, 0, scope));
         let v6 = interface_for(v6_address(6), std::slice::from_ref(&a)).unwrap();
         assert_eq!(v6.index, 6);
         assert!(interface_for(v6_address(4), std::slice::from_ref(&a)).is_err());
@@ -823,12 +750,7 @@ mod tests {
                 .index,
             6
         );
-        assert_eq!(
-            interface_for(v6_address(9), &[a.clone(), second])
-                .unwrap()
-                .index,
-            9
-        );
+        assert_eq!(interface_for(v6_address(9), &[a.clone(), second]).unwrap().index, 9);
         assert!(interface_for("192.0.2.4:42".parse().unwrap(), &[a.clone(), a.clone()]).is_err());
         let mut changed = a;
         changed.stable_id = "{other}".into();
@@ -860,9 +782,7 @@ mod tests {
     fn pktinfo_must_be_enabled_before_datagram_arrives() {
         wait_for_snapshot();
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let local = receiver.local_addr().unwrap();
         let interface = interface_for(local, &snapshot().unwrap()).unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -883,8 +803,7 @@ mod tests {
             "before-enable result: {old:?}"
         );
         sender.send_to(b"after", local).unwrap();
-        let (length, remote) =
-            super::super::receive::recv(&receiver, &mut bytes, local, interface.index()).unwrap();
+        let (length, remote) = super::super::receive::recv(&receiver, &mut bytes, local, interface.index()).unwrap();
         assert_eq!(&bytes[..length], b"after");
         assert_eq!(remote, sender.local_addr().unwrap());
     }
@@ -894,16 +813,13 @@ mod tests {
         wait_for_snapshot();
         let policy = bee_core::policy::DirectPolicy::default();
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let interface = Interface::bind(&receiver, &policy).unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut data = [0; 8];
         sender.send_to(b"ok", interface.local()).unwrap();
         let (length, source) =
-            super::super::receive::recv(&receiver, &mut data, interface.local(), interface.index())
-                .unwrap();
+            super::super::receive::recv(&receiver, &mut data, interface.local(), interface.index()).unwrap();
         assert_eq!(&data[..length], b"ok");
         assert_eq!(source, sender.local_addr().unwrap());
         sender.send_to(b"no", interface.local()).unwrap();
@@ -914,18 +830,13 @@ mod tests {
                 interface.local(),
                 interface.index().wrapping_add(1)
             ),
-            Err(Error::Transport(
-                bee_core::TransportError::PolicyDatagramDenied
-            ))
+            Err(Error::Transport(bee_core::TransportError::PolicyDatagramDenied))
         ));
     }
 
     #[test]
     fn outbound_indices_use_the_address_family_byte_order() {
-        assert_eq!(
-            option("192.0.2.4:42".parse().unwrap(), 0x01020304).2,
-            [1, 2, 3, 4]
-        );
+        assert_eq!(option("192.0.2.4:42".parse().unwrap(), 0x01020304).2, [1, 2, 3, 4]);
         assert_eq!(
             option("[::1]:42".parse().unwrap(), 0x01020304).2,
             0x01020304u32.to_ne_bytes()

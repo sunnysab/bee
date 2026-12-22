@@ -1,8 +1,5 @@
 //! 从平台状态解析数据面角色与后端。
-use bee::{
-    KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus, KernelPreference,
-    PlatformStatus,
-};
+use bee::{KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus, KernelPreference, PlatformStatus};
 
 pub(crate) enum Backend<'a> {
     Userspace,
@@ -23,9 +20,8 @@ pub(crate) struct Dataplane<'a> {
 pub(crate) fn dataplane(platform: &PlatformStatus) -> Option<Dataplane<'_>> {
     let endpoint = platform.kernel_endpoint.as_ref()?;
     let relay = platform.kernel_relay.as_ref()?;
-    let selected = |policy: &KernelPolicyStatus| {
-        policy.enabled || policy.requested.is_some() || policy.fallback_reason.is_some()
-    };
+    let selected =
+        |policy: &KernelPolicyStatus| policy.enabled || policy.requested.is_some() || policy.fallback_reason.is_some();
     let (role, policy) = match (selected(endpoint), selected(relay)) {
         (true, true) => return None,
         (true, false) => ("endpoint", endpoint),
@@ -36,9 +32,7 @@ pub(crate) fn dataplane(platform: &PlatformStatus) -> Option<Dataplane<'_>> {
     let backend = if !policy.enabled {
         match policy.fallback_reason.as_deref() {
             Some(code) => Backend::Fallback(code),
-            None if policy.requested.is_none()
-                || policy.requested == Some(KernelPreference::Userspace) =>
-            {
+            None if policy.requested.is_none() || policy.requested == Some(KernelPreference::Userspace) => {
                 Backend::Userspace
             }
             None => return None,

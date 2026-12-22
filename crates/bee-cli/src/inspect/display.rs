@@ -2,8 +2,8 @@
 use super::{PeerView, SCHEMA, Snapshot, StatusView, TRANSPORTS};
 use crate::dataplane::{Backend, dataplane};
 use bee::{
-    ConnectivitySummary, DhtStatus, GatewayDnsStatus, MtuStatus, PeeringHandshakeState,
-    PeeringRole, PeeringStatus, PlatformStatus,
+    ConnectivitySummary, DhtStatus, GatewayDnsStatus, MtuStatus, PeeringHandshakeState, PeeringRole, PeeringStatus,
+    PlatformStatus,
 };
 use bee_core::Result;
 use std::{collections::BTreeSet, io::Write, path::Path};
@@ -76,10 +76,7 @@ fn expiry(expires_at_ms: u64, monotonic: Option<u64>) -> String {
     }
 }
 
-fn show_connectivity(
-    connectivity: Option<&ConnectivitySummary>,
-    out: &mut impl Write,
-) -> Result<()> {
+fn show_connectivity(connectivity: Option<&ConnectivitySummary>, out: &mut impl Write) -> Result<()> {
     let Some(connectivity) = connectivity else {
         return Ok(());
     };
@@ -87,11 +84,7 @@ fn show_connectivity(
     match &connectivity.dht {
         DhtStatus::Unsupported(_) => writeln!(out, "    DHT  不可用")?,
         DhtStatus::Available(dht) => {
-            let state = if dht.enabled {
-                "已启用"
-            } else {
-                "已禁用"
-            };
+            let state = if dht.enabled { "已启用" } else { "已禁用" };
             write!(out, "    DHT  {state}")?;
             if dht.enabled {
                 if let Some(hints) = dht.hints_count {
@@ -135,11 +128,7 @@ fn show_connectivity(
         .iter()
         .filter(|round| round.candidates.iter().any(|candidate| candidate.proved))
         .count();
-    writeln!(
-        out,
-        "    打洞  轮数={} 已验证轮数={proved}",
-        connectivity.punch.len()
-    )?;
+    writeln!(out, "    打洞  轮数={} 已验证轮数={proved}", connectivity.punch.len())?;
     Ok(())
 }
 
@@ -199,12 +188,7 @@ fn show_summary(view: &StatusView, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn show(
-    socket: &Path,
-    monotonic: Option<u64>,
-    view: &StatusView,
-    out: &mut impl Write,
-) -> Result<()> {
+pub(super) fn show(socket: &Path, monotonic: Option<u64>, view: &StatusView, out: &mut impl Write) -> Result<()> {
     writeln!(out, "Bee 成员状态")?;
     writeln!(out, "  控制入口  {}", socket.display())?;
     show_summary(view, out)?;
@@ -217,24 +201,12 @@ pub(super) fn show(
     }
     show_dataplane(&view.platform, out)?;
     if let Some(multicast) = view.multicast {
-        writeln!(
-            out,
-            "  组播  {}",
-            if multicast.enabled {
-                "已启用"
-            } else {
-                "未启用"
-            }
-        )?;
+        writeln!(out, "  组播  {}", if multicast.enabled { "已启用" } else { "未启用" })?;
     }
     writeln!(
         out,
         "  网桥  读取={} 写入={} 丢弃={} 已发送={} 排队={}",
-        view.bridge.reads,
-        view.bridge.writes,
-        view.bridge.dropped,
-        view.bridge.sent,
-        view.bridge.queued_packets,
+        view.bridge.reads, view.bridge.writes, view.bridge.dropped, view.bridge.sent, view.bridge.queued_packets,
     )?;
     writeln!(
         out,
@@ -307,10 +279,7 @@ fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result
             "idle" => "空闲",
             other => other,
         };
-        writeln!(
-            out,
-            "  跨网连接  {context} 角色={role} 网关={gateway} 握手={handshake}"
-        )?;
+        writeln!(out, "  跨网连接  {context} 角色={role} 网关={gateway} 握手={handshake}")?;
         if let Some(keepalive) = &mapping.keepalive {
             writeln!(
                 out,
@@ -384,19 +353,13 @@ fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result
             writeln!(
                 out,
                 "    跨网 IP  发送包={} 分片发送={} 接收包={} 重组接收={}",
-                traffic.tx_packets,
-                traffic.tx_fragmented_packets,
-                traffic.rx_packets,
-                traffic.rx_reassembled_packets,
+                traffic.tx_packets, traffic.tx_fragmented_packets, traffic.rx_packets, traffic.rx_reassembled_packets,
             )?;
             if traffic.relay_tx_frames != 0 || traffic.relay_rx_frames != 0 {
                 writeln!(
                     out,
                     "    异网中继  发送帧={} 发送字节={} 接收帧={} 接收字节={}",
-                    traffic.relay_tx_frames,
-                    traffic.relay_tx_bytes,
-                    traffic.relay_rx_frames,
-                    traffic.relay_rx_bytes,
+                    traffic.relay_tx_frames, traffic.relay_tx_bytes, traffic.relay_rx_frames, traffic.relay_rx_bytes,
                 )?;
             }
         }
@@ -407,8 +370,7 @@ fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result
                 mtu.base.family,
                 sample(Some(mtu.base.socket as u64)),
                 mtu.base.state,
-                mtu.frame_budget
-                    .map_or_else(|| "不可用".into(), |n| n.to_string()),
+                mtu.frame_budget.map_or_else(|| "不可用".into(), |n| n.to_string()),
                 mtu.local_max_bytes,
                 mtu.peer_max_bytes,
             )?;
@@ -421,12 +383,7 @@ fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result
     Ok(())
 }
 
-fn show_peer(
-    peer: &PeerView,
-    view: &StatusView,
-    monotonic: Option<u64>,
-    out: &mut impl Write,
-) -> Result<()> {
+fn show_peer(peer: &PeerView, view: &StatusView, monotonic: Option<u64>, out: &mut impl Write) -> Result<()> {
     writeln!(out)?;
     let node = short_node(&peer.node);
     if let Some(name) = view.governance_names.get(&peer.node) {
@@ -480,11 +437,7 @@ fn show_peer(
     if let Some(active) = peer.active_paths {
         writeln!(out, "  活动路径  {active}")?;
     }
-    let mut paths = view
-        .paths
-        .iter()
-        .filter(|path| path.peer == peer.node)
-        .peekable();
+    let mut paths = view.paths.iter().filter(|path| path.peer == peer.node).peekable();
     if paths.peek().is_none() {
         if peer.active_paths.is_some_and(|n| n > 0) {
             writeln!(out, "  已安装路径  未报告明细")?;
@@ -495,9 +448,11 @@ fn show_peer(
     for path in paths {
         let relay = view.peering.and_then(|peering| {
             let remote = path.remote.parse::<std::net::SocketAddr>().ok()?;
-            peering.relay.peers.iter().find(|binding| {
-                binding.synthetic == remote && hex_bytes(&binding.peer) == path.next_hop
-            })
+            peering
+                .relay
+                .peers
+                .iter()
+                .find(|binding| binding.synthetic == remote && hex_bytes(&binding.peer) == path.next_hop)
         });
         if let Some(binding) = relay {
             writeln!(
@@ -576,16 +531,8 @@ fn show_peer(
             writeln!(out, "  观测流量  无路径计数记录")?;
             continue;
         };
-        let tx_frames: u64 = metrics
-            .transports
-            .iter()
-            .map(|counter| counter.tx_frames)
-            .sum();
-        let tx_bytes: u64 = metrics
-            .transports
-            .iter()
-            .map(|counter| counter.tx_bytes)
-            .sum();
+        let tx_frames: u64 = metrics.transports.iter().map(|counter| counter.tx_frames).sum();
+        let tx_bytes: u64 = metrics.transports.iter().map(|counter| counter.tx_bytes).sum();
         writeln!(
             out,
             "  本路径 DATA  发送帧={} 发送字节={} 接收帧={} 接收字节={}",
@@ -616,12 +563,7 @@ fn show_peer(
     Ok(())
 }
 
-pub(super) fn stats(
-    view: &StatusView,
-    socket: &Path,
-    snapshot: &Snapshot<'_>,
-    out: &mut impl Write,
-) -> Result<()> {
+pub(super) fn stats(view: &StatusView, socket: &Path, snapshot: &Snapshot<'_>, out: &mut impl Write) -> Result<()> {
     writeln!(out, "Bee 运行统计")?;
     writeln!(out, "  控制入口  {}", socket.display())?;
     writeln!(out, "  数据格式  {SCHEMA}")?;
@@ -641,9 +583,7 @@ pub(super) fn stats(
             out,
             "  UDP 套接字={} 本地={} cookie={} 统计范围=套接字存续期",
             socket.socket,
-            socket
-                .local
-                .map_or_else(|| "未知".into(), |local| local.to_string()),
+            socket.local.map_or_else(|| "未知".into(), |local| local.to_string()),
             socket.cookie.as_deref().unwrap_or("未知"),
         )?;
         match &socket.receive {

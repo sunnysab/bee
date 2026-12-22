@@ -65,10 +65,7 @@ mod tests {
     const OFFLOAD: &str = include_str!("../../../../kernel-dco/src/offload.c");
 
     fn enum_values(name: &str) -> BTreeMap<String, u32> {
-        let start = HEADER
-            .find(&format!("enum {name} {{"))
-            .expect("enum exists")
-            + format!("enum {name} {{").len();
+        let start = HEADER.find(&format!("enum {name} {{")).expect("enum exists") + format!("enum {name} {{").len();
         let block = &HEADER[start..start + HEADER[start..].find("};").expect("enum closes")];
         let mut values = BTreeMap::new();
         let mut next = 0u32;
@@ -79,9 +76,7 @@ mod tests {
             }
             let (name, explicit) = entry
                 .split_once('=')
-                .map_or((entry, None), |(name, value)| {
-                    (name.trim(), Some(value.trim()))
-                });
+                .map_or((entry, None), |(name, value)| (name.trim(), Some(value.trim())));
             if let Some(value) = explicit {
                 next = value.parse().expect("enum value");
             } else if values.is_empty() {
@@ -192,36 +187,27 @@ mod tests {
     #[test]
     fn kernel_offload_layout_matches_userspace_record_lengths() {
         use bee_core::session::dco::{
-            EGRESS_RECORD_BYTES, ENDPOINT_RECORD_IPV4, ENDPOINT_RECORD_IPV6, HOP_RECORD_IPV4,
-            HOP_RECORD_IPV6, WINDOW_RECORD_BYTES,
+            EGRESS_RECORD_BYTES, ENDPOINT_RECORD_IPV4, ENDPOINT_RECORD_IPV6, HOP_RECORD_IPV4, HOP_RECORD_IPV6,
+            WINDOW_RECORD_BYTES,
         };
 
         let expected = [
-            (
-                "sizeof(struct bee_hop_record) + 2 * sizeof(__be32)",
-                HOP_RECORD_IPV4,
-            ),
+            ("sizeof(struct bee_hop_record) + 2 * sizeof(__be32)", HOP_RECORD_IPV4),
             (
                 "sizeof(struct bee_hop_record) + 2 * sizeof(struct in6_addr)",
                 HOP_RECORD_IPV6,
             ),
-            (
-                "166 + sizeof(struct bee_endpoint_record)",
-                ENDPOINT_RECORD_IPV4,
-            ),
-            (
-                "190 + sizeof(struct bee_endpoint_record)",
-                ENDPOINT_RECORD_IPV6,
-            ),
+            ("166 + sizeof(struct bee_endpoint_record)", ENDPOINT_RECORD_IPV4),
+            ("190 + sizeof(struct bee_endpoint_record)", ENDPOINT_RECORD_IPV6),
             ("sizeof(struct bee_egress)", EGRESS_RECORD_BYTES),
             ("sizeof(struct bee_window)", WINDOW_RECORD_BYTES),
         ];
         for (expression, value) in expected {
             let assertion = format!("{expression} == {value})");
             assert!(
-                OFFLOAD.lines().any(|line| {
-                    line.trim_start().starts_with("static_assert(") && line.contains(&assertion)
-                }),
+                OFFLOAD
+                    .lines()
+                    .any(|line| { line.trim_start().starts_with("static_assert(") && line.contains(&assertion) }),
                 "kernel-dco/src/offload.c does not assert {assertion}"
             );
         }

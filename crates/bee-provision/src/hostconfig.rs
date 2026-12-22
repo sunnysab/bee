@@ -2,8 +2,8 @@
 use crate::device::{publish_cleanup_error, remove_and_sync};
 use bee_core::{Error, Result, RpcFailure};
 use bee_platform::host::policy::{
-    self as policy, Coexist, DEFAULT_PEERING_FALLBACK_PRIORITY, DEFAULT_PEERING_SOURCE_PRIORITY,
-    DEFAULT_PREFIXES, DEFAULT_TUN_NAME, MAX_COEXIST, PeeringRouting,
+    self as policy, Coexist, DEFAULT_PEERING_FALLBACK_PRIORITY, DEFAULT_PEERING_SOURCE_PRIORITY, DEFAULT_PREFIXES,
+    DEFAULT_TUN_NAME, MAX_COEXIST, PeeringRouting,
 };
 use serde_json::{Value, json};
 use std::{
@@ -57,8 +57,7 @@ fn render_policy(
             "允许配置的私有地址与路由前缀。tun_gso 未指定时自动协商。",
         ),
     ] {
-        bee_local_config::toml_config::comment_field(document.as_table_mut(), field, comment)
-            .map_err(|_| bad())?;
+        bee_local_config::toml_config::comment_field(document.as_table_mut(), field, comment).map_err(|_| bad())?;
     }
     if let Some(routing) = peering_routing {
         let mut table = toml_edit::Table::new();
@@ -97,8 +96,7 @@ fn render_policy(
 /// 会留在原地，之后每次重试都被 `HOST_CONFIG_EXISTS` 拦住。清理未确认时保留两个原因并返回
 /// 结果未知，避免误报为明确未留下文件；打开时报“已存在”那一路没有创建过文件，不进入清理。
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
-    policy::Config::verify_output_parent(path)
-        .map_err(|_| Error::Rpc(RpcFailure::UnsafeProvisionConfigFile))?;
+    policy::Config::verify_output_parent(path).map_err(|_| Error::Rpc(RpcFailure::UnsafeProvisionConfigFile))?;
     let parent = path.parent().ok_or_else(bad)?;
     let mut file = OpenOptions::new()
         .write(true)
@@ -119,11 +117,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     })();
     if let Err(error) = written {
         drop(file);
-        return Err(publish_cleanup_error(
-            path,
-            error,
-            remove_and_sync(&[path], &[]),
-        ));
+        return Err(publish_cleanup_error(path, error, remove_and_sync(&[path], &[])));
     }
     Ok(())
 }
@@ -151,12 +145,7 @@ fn fwmark_option(text: &str) -> Result<Coexist> {
 
 impl Options {
     /// 解析宿主策略字段，在写文件前检查选项上限、路由标记和路径。
-    pub fn new(
-        output: PathBuf,
-        tun_name: Option<String>,
-        prefixes: Vec<String>,
-        marks: &[String],
-    ) -> Result<Self> {
+    pub fn new(output: PathBuf, tun_name: Option<String>, prefixes: Vec<String>, marks: &[String]) -> Result<Self> {
         if prefixes.len() > MAX_PREFIXES || marks.len() > MAX_COEXIST {
             return Err(bad_arguments());
         }
@@ -192,8 +181,7 @@ impl Options {
                 let routing = PeeringRouting {
                     table,
                     source_priority: source_priority.unwrap_or(DEFAULT_PEERING_SOURCE_PRIORITY),
-                    fallback_priority: fallback_priority
-                        .unwrap_or(DEFAULT_PEERING_FALLBACK_PRIORITY),
+                    fallback_priority: fallback_priority.unwrap_or(DEFAULT_PEERING_FALLBACK_PRIORITY),
                 };
                 policy::check_peering_routing(routing, &self.coexist)?;
                 self.peering_routing = Some(routing);
@@ -289,8 +277,7 @@ mod tests {
         );
         // 默认不写 `tun_gso`，宿主入口采用自动协商。
         let text = String::from_utf8(rendered()).unwrap();
-        for comment in ["# 宿主 TUN 设备名称", "# 允许配置的私有地址与路由前缀"]
-        {
+        for comment in ["# 宿主 TUN 设备名称", "# 允许配置的私有地址与路由前缀"] {
             assert!(text.contains(comment), "missing {comment}");
         }
         assert!(!text.contains("\"tun_gso\""));
@@ -299,8 +286,7 @@ mod tests {
     #[test]
     fn an_invalid_interface_name_is_refused() {
         for name in ["", "0123456789abcdef", "tun 0", "tun/0", "tun.0", "tunnél"] {
-            let bytes =
-                render(name, &default_prefixes(), &[]).expect("rendering does not judge the name");
+            let bytes = render(name, &default_prefixes(), &[]).expect("rendering does not judge the name");
             assert_eq!(
                 code(policy::Config::parse(&bytes).map(|_| ())),
                 "HOST_TUN_NAME",
@@ -313,17 +299,10 @@ mod tests {
     fn prefixes_outside_the_private_policy_are_refused() {
         for prefix in ["0.0.0.0/0", "8.8.8.0/24", "fe80::/10", "172.32.0.0/16"] {
             let bytes = render(DEFAULT_TUN_NAME, &[prefix.to_owned()], &[]).unwrap();
-            assert_ne!(
-                code(policy::Config::parse(&bytes).map(|_| ())),
-                "OK",
-                "{prefix}"
-            );
+            assert_ne!(code(policy::Config::parse(&bytes).map(|_| ())), "OK", "{prefix}");
         }
         // 越界的地址（主机位非零）各自命中既有的地址规则；重复前缀命中重叠规则。
-        for prefixes in [
-            vec!["172.29.1.0/16".to_owned()],
-            vec!["fd42:6::1/64".to_owned()],
-        ] {
+        for prefixes in [vec!["172.29.1.0/16".to_owned()], vec!["fd42:6::1/64".to_owned()]] {
             let bytes = render(DEFAULT_TUN_NAME, &prefixes, &[]).unwrap();
             assert_eq!(
                 code(policy::Config::parse(&bytes).map(|_| ())),
@@ -333,10 +312,7 @@ mod tests {
         }
         let duplicated = ["172.29.0.0/16".to_owned(), "172.29.0.0/16".to_owned()];
         let bytes = render(DEFAULT_TUN_NAME, &duplicated, &[]).unwrap();
-        assert_eq!(
-            code(policy::Config::parse(&bytes).map(|_| ())),
-            "HOST_PREFIX_OVERLAP"
-        );
+        assert_eq!(code(policy::Config::parse(&bytes).map(|_| ())), "HOST_PREFIX_OVERLAP");
     }
 
     #[test]
@@ -350,9 +326,7 @@ mod tests {
                 "BAD_PROVISION_CONFIG"
             );
         }
-        let many = (0..=MAX_PREFIXES)
-            .map(|index| format!("10.{index}.0.0/16"))
-            .collect();
+        let many = (0..=MAX_PREFIXES).map(|index| format!("10.{index}.0.0/16")).collect();
         assert_eq!(
             code(Options::new(output, None, many, &[]).map(|_| ())),
             "BAD_PROVISION_ARGUMENTS"
@@ -377,8 +351,7 @@ mod tests {
 
     #[test]
     fn the_defaults_are_the_derived_member_segments() {
-        let opts = Options::new("/etc/bee/host.toml".into(), None, vec![], &[])
-            .expect("the defaults parse");
+        let opts = Options::new("/etc/bee/host.toml".into(), None, vec![], &[]).expect("the defaults parse");
         assert_eq!(opts.tun_name, DEFAULT_TUN_NAME);
         assert_eq!(opts.prefixes, default_prefixes());
         assert!(opts.coexist.is_empty());
@@ -395,15 +368,11 @@ mod tests {
         assert_eq!(routing.table, 100);
         assert_eq!(routing.source_priority, 10000);
         assert_eq!(routing.fallback_priority, 10256);
-        let bytes =
-            render_policy(&opts.tun_name, &opts.prefixes, &opts.coexist, Some(routing)).unwrap();
+        let bytes = render_policy(&opts.tun_name, &opts.prefixes, &opts.coexist, Some(routing)).unwrap();
         policy::Config::parse(&bytes).unwrap();
         let document = bee_local_config::toml_config::document(&bytes).unwrap();
         assert_eq!(document["peering_routing"]["table"].as_integer(), Some(100));
-        assert_eq!(
-            document["peering_routing"]["source_priority"].as_integer(),
-            Some(10000)
-        );
+        assert_eq!(document["peering_routing"]["source_priority"].as_integer(), Some(10000));
         assert_eq!(
             document["peering_routing"]["fallback_priority"].as_integer(),
             Some(10256)
@@ -421,10 +390,7 @@ mod tests {
         .unwrap();
         let document = bee_local_config::toml_config::document(&bytes).unwrap();
         assert_eq!(document["peering_routing"]["table"].as_integer(), Some(200));
-        assert_eq!(
-            document["peering_routing"]["source_priority"].as_integer(),
-            Some(11000)
-        );
+        assert_eq!(document["peering_routing"]["source_priority"].as_integer(), Some(11000));
         assert_eq!(
             document["peering_routing"]["fallback_priority"].as_integer(),
             Some(22000)
@@ -435,10 +401,7 @@ mod tests {
     fn peering_routing_options_reject_partial_or_conflicting_fields() {
         let opts = Options::new("/etc/bee/host.toml".into(), None, vec![], &[]).unwrap();
         assert_eq!(
-            code(
-                opts.with_peering_routing(None, Some(10000), None)
-                    .map(|_| ())
-            ),
+            code(opts.with_peering_routing(None, Some(10000), None).map(|_| ())),
             "BAD_PROVISION_ARGUMENTS"
         );
         let opts = Options::new("/etc/bee/host.toml".into(), None, vec![], &[]).unwrap();
@@ -448,10 +411,7 @@ mod tests {
         );
         let opts = Options::new("/etc/bee/host.toml".into(), None, vec![], &[]).unwrap();
         assert_eq!(
-            code(
-                opts.with_peering_routing(Some(100), Some(32766), None)
-                    .map(|_| ())
-            ),
+            code(opts.with_peering_routing(Some(100), Some(32766), None).map(|_| ())),
             "HOST_PEERING_PRIORITY"
         );
         let marks = ["0x20/255@10100".to_owned()];

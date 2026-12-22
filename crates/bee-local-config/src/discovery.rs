@@ -206,12 +206,7 @@ const SEEDS_DOMAIN: &[u8] = b"mesh-discovery-seeds-v1\0";
 impl DiscoverySeeds {
     /// Creates a complete protected file without replacing any existing entry. Input tickets are
     /// operator-selected existing grants; signature/lease/local-deny checks happen on the Node.
-    pub fn create(
-        path: &Path,
-        network: NetworkId,
-        owner: NodeId,
-        tickets: &[Ticket],
-    ) -> Result<Self> {
+    pub fn create(path: &Path, network: NetworkId, owner: NodeId, tickets: &[Ticket]) -> Result<Self> {
         check_seeds(network, owner, tickets)?;
         let mut bytes = Vec::with_capacity(SEEDS_MAX_BYTES);
         bytes.extend_from_slice(b"SEED");
@@ -263,9 +258,7 @@ impl DiscoverySeeds {
             return Err(Error::Invalid("BAD_DISCOVERY_SEEDS_MAGIC"));
         }
         let count = usize::from(bytes[42]);
-        if !(1..=SEEDS_MAX).contains(&count)
-            || bytes.len() != SEEDS_PREFIX + count * TICKET_LEN + 32
-        {
+        if !(1..=SEEDS_MAX).contains(&count) || bytes.len() != SEEDS_PREFIX + count * TICKET_LEN + 32 {
             return Err(Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH"));
         }
         let end = bytes.len() - 32;
@@ -355,10 +348,7 @@ struct Temp {
 impl Temp {
     fn create(base: &Path) -> Result<Self> {
         let mut path = base.as_os_str().to_os_string();
-        path.push(format!(
-            ".tmp.{:032x}",
-            u128::from_be_bytes(random::<16>()?)
-        ));
+        path.push(format!(".tmp.{:032x}", u128::from_be_bytes(random::<16>()?)));
         let path = PathBuf::from(path);
         let file = private().create_new(true).open(&path)?;
         Ok(Self { path, file })
@@ -389,10 +379,7 @@ fn euid() -> u32 {
 /// Rejects symlinks, FIFOs, devices, foreign owners and any group/world permission bit.
 fn check_private_file(file: &File) -> Result<()> {
     let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.uid() != euid()
-        || metadata.permissions().mode() & 0o7777 != 0o600
-    {
+    if !metadata.is_file() || metadata.uid() != euid() || metadata.permissions().mode() & 0o7777 != 0o600 {
         return Err(Error::Store(StoreError::UnsafeDiscoverySecretFile));
     }
     Ok(())
@@ -400,17 +387,13 @@ fn check_private_file(file: &File) -> Result<()> {
 
 /// Checks the parent directory and takes the lifetime lock. Returns the directory to fsync.
 fn open_lock(path: &Path) -> Result<(PathBuf, File)> {
-    let dir = match path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
+    let dir = match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         Some(dir) => dir.to_path_buf(),
         None => PathBuf::from("."),
     };
     let metadata = std::fs::metadata(&dir)?;
     // A group- or world-writable parent lets another account swap the record under us.
-    if !metadata.is_dir() || metadata.uid() != euid() || metadata.permissions().mode() & 0o022 != 0
-    {
+    if !metadata.is_dir() || metadata.uid() != euid() || metadata.permissions().mode() & 0o022 != 0 {
         return Err(Error::Store(StoreError::UnsafeDiscoverySecretDir));
     }
     let mut lock = path.as_os_str().to_os_string();
@@ -436,11 +419,7 @@ fn checksum(first: &[u8]) -> [u8; 32] {
     out
 }
 
-pub(super) fn write_record(
-    writer: &mut impl Write,
-    network: NetworkId,
-    secret: &[u8; 32],
-) -> Result<()> {
+pub(super) fn write_record(writer: &mut impl Write, network: NetworkId, secret: &[u8; 32]) -> Result<()> {
     let mut bytes = Zeroizing::new([0u8; RECORD_BYTES]);
     bytes[..4].copy_from_slice(&MAGIC);
     bytes[4..10].copy_from_slice(&network);
@@ -451,10 +430,7 @@ pub(super) fn write_record(
     Ok(())
 }
 
-pub(super) fn read_record(
-    reader: &mut impl Read,
-    network: NetworkId,
-) -> Result<Zeroizing<[u8; 32]>> {
+pub(super) fn read_record(reader: &mut impl Read, network: NetworkId) -> Result<Zeroizing<[u8; 32]>> {
     let mut bytes = Zeroizing::new([0u8; RECORD_BYTES]);
     reader.read_exact(&mut bytes[..])?;
     let mut extra = [0u8; 1];

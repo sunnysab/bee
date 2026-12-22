@@ -3,9 +3,7 @@ mod common;
 
 use bee_core::{
     identity::Identity,
-    management::{
-        ALLOCATE_OWN_ADDRESS, Access, AddressClaimKind, Scope, State, node_resource, principal_id,
-    },
+    management::{ALLOCATE_OWN_ADDRESS, Access, AddressClaimKind, Scope, State, node_resource, principal_id},
     membership::Ticket,
 };
 use bee_local_config::network_config::parse;
@@ -73,12 +71,7 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
     create(&net, "10.94.0.0/24");
     let first = Identity::generate().unwrap();
     let second = Identity::generate().unwrap();
-    let first_output = add_at(
-        &net,
-        &first.public(),
-        &dir.path().join("first"),
-        "10.94.0.1",
-    );
+    let first_output = add_at(&net, &first.public(), &dir.path().join("first"), "10.94.0.1");
     assert!(first_output.status.success(), "{first_output:?}");
     let package = dir.path().join("second");
     let second_output = add_at(&net, &second.public(), &package, "10.94.0.2");
@@ -142,56 +135,24 @@ fn packaged_snapshot_static_claims_match_network_reservations() {
             .iter()
             .any(|member| member.node == second.id())
     );
-    let context = (
-        config.network,
-        root.public(),
-        config.epoch,
-        config.realm.unwrap(),
-    );
+    let context = (config.network, root.public(), config.epoch, config.realm.unwrap());
     let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let first_address = actual.iter().find(|claim| claim.1 == first.id()).unwrap().2;
-    let second_address = actual
-        .iter()
-        .find(|claim| claim.1 == second.id())
-        .unwrap()
-        .2;
+    let second_address = actual.iter().find(|claim| claim.1 == second.id()).unwrap().2;
     assert_eq!(
-        bee_node::test_snapshot_access(
-            context,
-            &snapshot,
-            first.id(),
-            second.id(),
-            second_address,
-            wall
-        )
-        .unwrap(),
+        bee_node::test_snapshot_access(context, &snapshot, first.id(), second.id(), second_address, wall).unwrap(),
         second.id()
     );
     assert_eq!(
-        bee_node::test_snapshot_access(
-            context,
-            &snapshot,
-            second.id(),
-            first.id(),
-            first_address,
-            wall
-        )
-        .unwrap(),
+        bee_node::test_snapshot_access(context, &snapshot, second.id(), first.id(), first_address, wall).unwrap(),
         first.id()
     );
     let unknown = Identity::generate().unwrap().id();
     assert!(matches!(
-        bee_node::test_snapshot_access(
-            context,
-            &snapshot,
-            first.id(),
-            unknown,
-            second_address,
-            wall
-        ),
+        bee_node::test_snapshot_access(context, &snapshot, first.id(), unknown, second_address, wall),
         Err(bee_core::Error::Governance(
             bee_core::management::GovernanceError::MemberDataDenied
         ))
@@ -255,35 +216,14 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     let next = snapshot(&net);
     assert_eq!(next.head().0, initial.head().0 + 2);
     assert!(next.rules().is_empty());
-    assert_eq!(
-        next.node_acl(&first.id(), &second.id(), 0).unwrap(),
-        Access::Allow
-    );
-    assert_eq!(
-        next.node_acl(&second.id(), &first.id(), 0).unwrap(),
-        Access::Allow
-    );
+    assert_eq!(next.node_acl(&first.id(), &second.id(), 0).unwrap(), Access::Allow);
+    assert_eq!(next.node_acl(&second.id(), &first.id(), 0).unwrap(), Access::Allow);
     let config = parse(&fs::read(net.join("network.toml")).unwrap()).unwrap();
     assert!(config.acl.is_empty());
-    assert_eq!(
-        config.node_default,
-        Some(bee_core::management::Effect::Allow)
-    );
-    assert!(
-        next.configured_members()
-            .iter()
-            .all(|member| member.group.is_none())
-    );
-    assert!(
-        next.configured_members()
-            .iter()
-            .any(|m| m.node == first.id())
-    );
-    assert!(
-        next.configured_members()
-            .iter()
-            .any(|m| m.node == second.id())
-    );
+    assert_eq!(config.node_default, Some(bee_core::management::Effect::Allow));
+    assert!(next.configured_members().iter().all(|member| member.group.is_none()));
+    assert!(next.configured_members().iter().any(|m| m.node == first.id()));
+    assert!(next.configured_members().iter().any(|m| m.node == second.id()));
     assert!(next.claims().is_empty());
     let grants: Vec<_> = next
         .configured_capabilities()
@@ -292,9 +232,7 @@ fn packages_include_signed_governance_and_preserve_prior_members() {
     assert_eq!(grants.len(), 2);
     let duplicate = add(&net, &first.public(), &dir.path().join("duplicate"));
     assert!(!duplicate.status.success());
-    assert!(
-        String::from_utf8_lossy(&duplicate.stderr).contains("The network member already exists")
-    );
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("The network member already exists"));
 }
 #[test]
 fn exhausted_pool_is_refused() {
@@ -303,19 +241,9 @@ fn exhausted_pool_is_refused() {
     create(&net, "10.94.0.0/32");
     let first = Identity::generate().unwrap();
     let second = Identity::generate().unwrap();
-    let output = add_at(
-        &net,
-        &first.public(),
-        &dir.path().join("first"),
-        "10.94.0.0",
-    );
+    let output = add_at(&net, &first.public(), &dir.path().join("first"), "10.94.0.0");
     assert!(output.status.success(), "{output:?}");
-    let output = add_at(
-        &net,
-        &second.public(),
-        &dir.path().join("second"),
-        "10.94.0.0",
-    );
+    let output = add_at(&net, &second.public(), &dir.path().join("second"), "10.94.0.0");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("No network address is available"));
 }
@@ -383,11 +311,7 @@ fn refresh_exports_latest_snapshot_without_advancing_governance() {
     let first_out = dir.path().join("first");
     assert!(add(&net, &first.public(), &first_out).status.success());
     let old = Ticket::decode(&fs::read(first_out.join("member.tckt")).unwrap()).unwrap();
-    assert!(
-        add(&net, &second.public(), &dir.path().join("second"))
-            .status
-            .success()
-    );
+    assert!(add(&net, &second.public(), &dir.path().join("second")).status.success());
     let before = snapshot(&net);
     let head = before.head();
     assert!(before.claims().is_empty());
@@ -405,10 +329,7 @@ fn refresh_exports_latest_snapshot_without_advancing_governance() {
         assert_eq!(invite.claims.expires - invite.claims.not_before, 3600);
         assert_eq!(certificate.claims.expires, u64::MAX);
         revision = certificate.claims.revision;
-        assert_eq!(
-            fs::read(out.join("governance.snap")).unwrap(),
-            snapshot_bytes
-        );
+        assert_eq!(fs::read(out.join("governance.snap")).unwrap(), snapshot_bytes);
         assert_eq!(fs::read(out.join("network.toml")).unwrap(), config_bytes);
         let state = snapshot(&net);
         assert_eq!(state.head(), head);
@@ -434,9 +355,7 @@ fn refresh_exports_latest_snapshot_without_advancing_governance() {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("The network member does not exist"));
     let duplicate = add(&net, &first.public(), &dir.path().join("duplicate"));
     assert!(!duplicate.status.success());
-    assert!(
-        String::from_utf8_lossy(&duplicate.stderr).contains("The network member already exists")
-    );
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("The network member already exists"));
 }
 
 #[test]
@@ -450,11 +369,7 @@ fn default_allowed_members_share_node_access_without_pairwise_rules_or_refresh_c
         Identity::generate().unwrap(),
     ];
     for (index, member) in members.iter().enumerate() {
-        let result = add(
-            &net,
-            &member.public(),
-            &dir.path().join(format!("member-{index}")),
-        );
+        let result = add(&net, &member.public(), &dir.path().join(format!("member-{index}")));
         assert!(result.status.success(), "{result:?}");
         let state = snapshot(&net);
         assert!(state.rules().is_empty());

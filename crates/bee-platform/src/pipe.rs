@@ -11,12 +11,11 @@ use windows::{
         Foundation::{ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree},
         Security::{
             Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SDDL_REVISION_1,
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
             },
-            CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation,
-            IsWellKnownSid, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES,
-            TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+            CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, IsWellKnownSid,
+            PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -24,12 +23,12 @@ use windows::{
         },
         System::{
             Pipes::{
-                GetNamedPipeInfo, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
-                NAMED_PIPE_MODE, PIPE_TYPE_MESSAGE,
+                GetNamedPipeInfo, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, NAMED_PIPE_MODE,
+                PIPE_TYPE_MESSAGE,
             },
             Threading::{
-                GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken,
-                OpenThreadToken, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
+                PROCESS_QUERY_LIMITED_INFORMATION,
             },
         },
     },
@@ -79,16 +78,8 @@ impl User {
         }
         let mut data = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
         // SAFETY: 缓冲区正确对齐且至少有 size 字节。
-        unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(data.as_mut_ptr().cast()),
-                size,
-                &mut size,
-            )
-        }
-        .map_err(system_error)?;
+        unsafe { GetTokenInformation(token, TokenUser, Some(data.as_mut_ptr().cast()), size, &mut size) }
+            .map_err(system_error)?;
         Ok(Self(data))
     }
     fn current() -> io::Result<Self> {
@@ -117,17 +108,11 @@ impl User {
 
 fn checked_name(path: &Path) -> io::Result<&OsStr> {
     let name = path.as_os_str();
-    let text = name
-        .to_str()
-        .ok_or_else(|| io::Error::other("CONTROL_PIPE_NAME"))?;
+    let text = name.to_str().ok_or_else(|| io::Error::other("CONTROL_PIPE_NAME"))?;
     let suffix = text
         .strip_prefix(r"\\.\pipe\")
         .ok_or_else(|| io::Error::other("CONTROL_PIPE_NAME"))?;
-    if suffix.is_empty()
-        || !suffix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
         return Err(io::Error::other("CONTROL_PIPE_NAME"));
     }
     Ok(name)
@@ -186,11 +171,7 @@ fn first_instance(
     create_instance(path, max_instances, &security)
 }
 
-fn create_instance(
-    path: &Path,
-    max_instances: usize,
-    security: &LocalAllocation,
-) -> io::Result<NamedPipeServer> {
+fn create_instance(path: &Path, max_instances: usize, security: &LocalAllocation) -> io::Result<NamedPipeServer> {
     let name = checked_name(path)?;
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -204,17 +185,13 @@ fn create_instance(
             .first_pipe_instance(true)
             .max_instances(max_instances)
             .reject_remote_clients(true)
-            .create_with_security_attributes_raw(
-                name,
-                (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
-            )
+            .create_with_security_attributes_raw(name, (&mut attributes as *mut SECURITY_ATTRIBUTES).cast())
     }
 }
 
 fn peer_user(pid: u32) -> io::Result<User> {
     // SAFETY: 请求查询指定进程，返回的句柄由 OwnedHandle 接管。
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-        .map_err(system_error)?;
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(system_error)?;
     let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
     User::from_process(HANDLE(process.as_raw_handle()))
 }
@@ -226,8 +203,7 @@ fn admin_token(token: HANDLE) -> io::Result<bool> {
     let mut member = false.into();
     // SAFETY: SID 缓冲区对齐且长度准确，token 是有效令牌句柄。
     unsafe {
-        CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut size)
-            .map_err(system_error)?;
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut size).map_err(system_error)?;
         CheckTokenMembership(Some(token), sid, &mut member).map_err(system_error)?
     };
     Ok(member.as_bool())
@@ -253,8 +229,7 @@ pub fn check_client(pipe: &NamedPipeServer) -> io::Result<bool> {
     let impersonation = Revert;
     let mut token = HANDLE::default();
     // SAFETY: 当前线程伪句柄有效，输出指针有效；只查询账户，不使用其他权限。
-    unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }
-        .map_err(system_error)?;
+    unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }.map_err(system_error)?;
     // SAFETY: 成功取得的令牌句柄由 OwnedHandle 唯一接管。
     let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
     let actual = User::from_token(HANDLE(token.as_raw_handle()))?;
@@ -309,15 +284,11 @@ fn connect(path: &Path) -> io::Result<NamedPipeClient> {
     }
     .map_err(system_error)?;
     if mode.0 & PIPE_TYPE_MESSAGE.0 != 0 || maximum != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "UNSAFE_CONTROL_PIPE",
-        ));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "UNSAFE_CONTROL_PIPE"));
     }
     let mut pid = 0;
     // SAFETY: pipe 是有效的客户端句柄，pid 是可写的输出指针。
-    unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }
-        .map_err(system_error)?;
+    unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }.map_err(system_error)?;
     let expected = User::current()?;
     let actual = peer_user(pid)?;
     // LocalSystem 成员服务由服务账户创建；前台成员仍要求服务端和客户端是同一账户。
@@ -330,9 +301,7 @@ fn connect(path: &Path) -> io::Result<NamedPipeClient> {
 // 两个公开端点各映射到固定名称集合；每个名称只创建一个首实例。
 fn slot_path(base: &Path, index: usize) -> io::Result<PathBuf> {
     checked_name(base)?;
-    let name = base
-        .to_str()
-        .ok_or_else(|| io::Error::other("CONTROL_PIPE_NAME"))?;
+    let name = base.to_str().ok_or_else(|| io::Error::other("CONTROL_PIPE_NAME"))?;
     Ok(PathBuf::from(format!("{name}.{index}")))
 }
 
@@ -345,11 +314,7 @@ pub fn create_admin_slots(path: &Path, count: usize) -> io::Result<Vec<NamedPipe
     create_slots_inner(path, count, true)
 }
 
-fn create_slots_inner(
-    path: &Path,
-    count: usize,
-    administrators_only: bool,
-) -> io::Result<Vec<NamedPipeServer>> {
+fn create_slots_inner(path: &Path, count: usize, administrators_only: bool) -> io::Result<Vec<NamedPipeServer>> {
     let user = User::current()?;
     (0..count)
         .map(|index| first_instance(&slot_path(path, index)?, 1, &user, administrators_only))
@@ -372,9 +337,7 @@ pub fn connect_slots(path: &Path, count: usize) -> io::Result<NamedPipeClient> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use windows::Wdk::Storage::FileSystem::{
-        FILE_ACCESS_INFORMATION, FileAccessInformation, NtQueryInformationFile,
-    };
+    use windows::Wdk::Storage::FileSystem::{FILE_ACCESS_INFORMATION, FileAccessInformation, NtQueryInformationFile};
     use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
     fn name() -> PathBuf {
@@ -391,10 +354,7 @@ mod tests {
         let name = name();
         let user = User::current().unwrap();
         let _server = first_instance(&name, 2, &user, false).unwrap();
-        assert_eq!(
-            connect(&name).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        assert_eq!(connect(&name).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]
@@ -404,10 +364,7 @@ mod tests {
         // AN 是 Anonymous Logon。此夹具不为运行测试的账户授权数据读写。
         let security = descriptor(&owner, "AN").unwrap();
         let _server = create_instance(&name, 1, &security).unwrap();
-        assert_eq!(
-            connect(&name).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        assert_eq!(connect(&name).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]
@@ -420,10 +377,7 @@ mod tests {
             .pipe_mode(PipeMode::Byte)
             .reject_remote_clients(true)
             .create(&name);
-        assert_eq!(
-            duplicate.unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
-        );
+        assert_eq!(duplicate.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test]

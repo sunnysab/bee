@@ -57,14 +57,8 @@ impl NftDocument {
                 .to_owned();
             tables.push(TableEntry {
                 name,
-                family: table
-                    .get("family")
-                    .and_then(|value| value.as_str())
-                    .map(str::to_owned),
-                comment: table
-                    .get("comment")
-                    .and_then(|value| value.as_str())
-                    .map(str::to_owned),
+                family: table.get("family").and_then(|value| value.as_str()).map(str::to_owned),
+                comment: table.get("comment").and_then(|value| value.as_str()).map(str::to_owned),
                 handle: table.get("handle").and_then(|value| value.as_u64()),
             });
         }
@@ -114,11 +108,7 @@ pub(crate) fn ownership(document: &NftDocument, marker: &str) -> Result<Ownershi
 ///
 /// `oifname` excludes the overlay link itself: a packet merely being tunnelled to another member
 /// must never be rewritten here.
-pub(crate) fn ruleset(
-    interface: &str,
-    masquerade: &BTreeSet<CidrPrefix>,
-    marker: &str,
-) -> Result<String> {
+pub(crate) fn ruleset(interface: &str, masquerade: &BTreeSet<CidrPrefix>, marker: &str) -> Result<String> {
     if !valid_interface(interface) {
         return Err(Error::Host(HostError::TunName));
     }
@@ -163,9 +153,7 @@ pub(crate) fn ruleset(
         // `daddr <prefix> masquerade` matches traffic this host sends itself, over any interface,
         // and rewrites its source to the LAN address — the machine's own egress becomes the
         // gateway's. `iifname` is what makes the rule about *forwarded member traffic only*.
-        document.push_str(&format!(
-            "    iifname {quoted} {family} daddr {prefix} masquerade\n"
-        ));
+        document.push_str(&format!("    iifname {quoted} {family} daddr {prefix} masquerade\n"));
     }
     document.push_str("  }\n");
     document.push_str("}\n");
@@ -241,8 +229,7 @@ mod tests {
     fn every_masquerade_rule_is_confined_to_the_overlay_ingress() {
         let interface = "bee0";
         let quoted = format!("iifname \"{interface}\"");
-        let document =
-            ruleset(interface, &prefixes(&["10.5.0.0/16", "fd00::/64"]), MARKER).unwrap();
+        let document = ruleset(interface, &prefixes(&["10.5.0.0/16", "fd00::/64"]), MARKER).unwrap();
         let mut rules = 0;
         for line in lines(&document) {
             if !line.contains("masquerade") {
@@ -271,10 +258,7 @@ mod tests {
             );
             // The source selector is a different defect, pinned separately: a member's packet
             // keeps its overlay source, so only the destination identifies it.
-            assert!(
-                !line.contains(" saddr "),
-                "masquerade must not select saddr:\n{line}"
-            );
+            assert!(!line.contains(" saddr "), "masquerade must not select saddr:\n{line}");
         }
         assert_eq!(rules, 2, "one rule per masqueraded prefix:\n{document}");
         // The generated document must contain no masquerade rule outside the loop above.
@@ -338,10 +322,7 @@ mod tests {
             ]}"#,
         );
         assert_eq!(ownership(&ours, MARKER).unwrap(), Ownership::Ours(42));
-        assert_eq!(
-            ownership(&ours, "different-instance").unwrap(),
-            Ownership::Foreign
-        );
+        assert_eq!(ownership(&ours, "different-instance").unwrap(), Ownership::Foreign);
         let foreign = parse(
             br#"{"nftables": [
                 {"table": {"family": "inet", "name": "bee_nat", "comment": null}}
@@ -388,18 +369,10 @@ mod nft_acceptance {
             .expect("nft must be installed for this test");
         {
             use std::io::Write;
-            child
-                .stdin
-                .as_mut()
-                .unwrap()
-                .write_all(document.as_bytes())
-                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(document.as_bytes()).unwrap();
         }
         let status = child.wait().unwrap();
-        assert!(
-            status.success(),
-            "nft rejected the generated ruleset:\n{document}"
-        );
+        assert!(status.success(), "nft rejected the generated ruleset:\n{document}");
         // 清理：测试结束时不能留下表。
         assert!(
             std::process::Command::new("nft")

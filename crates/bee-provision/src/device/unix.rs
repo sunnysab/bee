@@ -45,17 +45,12 @@ pub fn protected(path: &Path, max: usize, failure: RpcFailure) -> Result<Vec<u8>
     let metadata = file.metadata()?;
     let owner = metadata.uid();
     let allowed = owner == 0 || owner == rustix::process::geteuid().as_raw();
-    if !metadata.is_file()
-        || !allowed
-        || metadata.permissions().mode() & 0o777 != 0o600
-        || metadata.len() > max as u64
+    if !metadata.is_file() || !allowed || metadata.permissions().mode() & 0o777 != 0o600 || metadata.len() > max as u64
     {
         return Err(Error::Rpc(failure));
     }
     let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    Read::by_ref(&mut file).take(max as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > max {
         return Err(Error::Rpc(failure));
     }
@@ -88,9 +83,7 @@ pub fn ticket_file(path: &Path) -> Result<Ticket> {
 #[cfg(target_os = "linux")]
 /// 只接受字面地址：单播、非 unspecified、端口非零。
 pub fn unicast(address: SocketAddr, loopback_only: bool) -> std::result::Result<SocketAddr, ()> {
-    if !bee_core::transport::is_unicast_target(address)
-        || (loopback_only && !address.ip().is_loopback())
-    {
+    if !bee_core::transport::is_unicast_target(address) || (loopback_only && !address.ip().is_loopback()) {
         return Err(());
     }
     Ok(address)
@@ -156,8 +149,7 @@ pub fn checked_directory(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
     }
-    let metadata =
-        fs::symlink_metadata(path).map_err(|_| Error::Rpc(RpcFailure::UnsafeStateDirectory))?;
+    let metadata = fs::symlink_metadata(path).map_err(|_| Error::Rpc(RpcFailure::UnsafeStateDirectory))?;
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || metadata.uid() != rustix::process::geteuid().as_raw()
@@ -193,11 +185,8 @@ pub fn checked_config_output(path: &Path) -> Result<()> {
     if path.file_name().is_none_or(|name| name.len() > 255) {
         return Err(Error::Rpc(RpcFailure::BadConfigOutputPath));
     }
-    let parent = path
-        .parent()
-        .ok_or(Error::Rpc(RpcFailure::BadConfigOutputPath))?;
-    let metadata = fs::symlink_metadata(parent)
-        .map_err(|_| Error::Rpc(RpcFailure::UnsafeConfigOutputDirectory))?;
+    let parent = path.parent().ok_or(Error::Rpc(RpcFailure::BadConfigOutputPath))?;
+    let metadata = fs::symlink_metadata(parent).map_err(|_| Error::Rpc(RpcFailure::UnsafeConfigOutputDirectory))?;
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || metadata.uid() != rustix::process::geteuid().as_raw()
@@ -229,16 +218,10 @@ pub(crate) fn remove_and_sync(files: &[&Path], dirs: &[&Path]) -> std::io::Resul
     failure.map_or(Ok(()), Err)
 }
 
-pub(crate) fn publish_cleanup_error(
-    path: &Path,
-    error: Error,
-    cleanup: std::io::Result<()>,
-) -> Error {
+pub(crate) fn publish_cleanup_error(path: &Path, error: Error, cleanup: std::io::Result<()>) -> Error {
     match cleanup {
         Ok(()) => error,
-        Err(cleanup) => {
-            UncertainOperation::ProvisionPublish.caused_by_path_with_cleanup(path, error, cleanup)
-        }
+        Err(cleanup) => UncertainOperation::ProvisionPublish.caused_by_path_with_cleanup(path, error, cleanup),
     }
 }
 
@@ -267,13 +250,8 @@ fn remove_dir_and_sync(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))?;
-    let temporary = parent.join(format!(
-        ".bee-join-file-{}",
-        hex(&bee_core::random::<16>()?)
-    ));
+    let parent = path.parent().ok_or(Error::Rpc(RpcFailure::BadOnboardingPath))?;
+    let temporary = parent.join(format!(".bee-join-file-{}", hex(&bee_core::random::<16>()?)));
     let result = (|| {
         let mut file = OpenOptions::new()
             .write(true)
@@ -283,17 +261,15 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
             .open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        let from = CString::new(temporary.as_os_str().as_bytes())
-            .map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
-        let to = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
+        let from =
+            CString::new(temporary.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
+        let to = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
         bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
         if let Err(error) = File::open(parent).and_then(|dir| dir.sync_all()) {
             match remove_and_sync(&[path], &[]) {
                 Ok(()) => return Err(error.into()),
                 Err(cleanup) => {
-                    return Err(UncertainOperation::ProvisionPublish
-                        .caused_by_path_with_cleanup(path, error, cleanup));
+                    return Err(UncertainOperation::ProvisionPublish.caused_by_path_with_cleanup(path, error, cleanup));
                 }
             }
         }

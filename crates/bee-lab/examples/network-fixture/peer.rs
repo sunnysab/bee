@@ -8,8 +8,8 @@
 //! `result` line. Private keys, Noise/Session/Hop keys, ciphertext and payload bytes never leave
 //! the process, and no STUN mapping is ever used as a peer endpoint.
 use super::helpers::{
-    MAX_INPUT, Probe, ResourceFields, StatsFields, Verdict, hex, inner_packet, line, now_ms,
-    resources_json, stats_json, unhex, wait_until,
+    MAX_INPUT, Probe, ResourceFields, StatsFields, Verdict, hex, inner_packet, line, now_ms, resources_json,
+    stats_json, unhex, wait_until,
 };
 use bee_core::{
     EpochId, NetworkId, NodeId,
@@ -111,10 +111,7 @@ pub fn run() -> Probe {
         Err(code) => {
             return state.report(
                 Verdict::Blocked,
-                Some((
-                    code,
-                    "the owned namespace guard rejected this process".into(),
-                )),
+                Some((code, "the owned namespace guard rejected this process".into())),
                 started,
             );
         }
@@ -139,10 +136,7 @@ pub fn run() -> Probe {
         "public_key_hex": hex(&public),
     });
     let mut stdout = std::io::stdout();
-    if writeln!(stdout, "{ready}")
-        .and_then(|()| stdout.flush())
-        .is_err()
-    {
+    if writeln!(stdout, "{ready}").and_then(|()| stdout.flush()).is_err() {
         return state.report(
             Verdict::Fail,
             Some(("READY_WRITE", "the ready line could not be written".into())),
@@ -177,15 +171,10 @@ pub fn run() -> Probe {
     // Exactly the two members of this cell, and neither is a Relay: (public, relay, data).
     trust.add(public, false, true);
     trust.add(config.peer, false, true);
-    let mut node = match Node::bind_with_limits(identity, trust, &[role.bind()], Limits::default())
-    {
+    let mut node = match Node::bind_with_limits(identity, trust, &[role.bind()], Limits::default()) {
         Ok(node) => node,
         Err(error) => {
-            return state.report(
-                Verdict::Fail,
-                Some(("BIND", format!("bind: {error:?}"))),
-                started,
-            );
+            return state.report(Verdict::Fail, Some(("BIND", format!("bind: {error:?}"))), started);
         }
     };
     let local = match node.addresses() {
@@ -210,10 +199,7 @@ pub fn run() -> Probe {
         "local_addr": state.local.map(|address| address.to_string()),
         "isolation": state.isolation.clone(),
     });
-    if writeln!(stdout, "{bound}")
-        .and_then(|()| stdout.flush())
-        .is_err()
-    {
+    if writeln!(stdout, "{bound}").and_then(|()| stdout.flush()).is_err() {
         return state.report(
             Verdict::Fail,
             Some(("BOUND_WRITE", "the bound line could not be written".into())),
@@ -355,19 +341,11 @@ struct State {
     measured: Measured,
 }
 impl State {
-    fn report(
-        self,
-        verdict: Verdict,
-        error: Option<(&'static str, String)>,
-        started: Instant,
-    ) -> Probe {
+    fn report(self, verdict: Verdict, error: Option<(&'static str, String)>, started: Instant) -> Probe {
         let elapsed_ms = now_ms(started);
         // The last word on the total wall: a PASS is impossible once the 12s deadline is spent.
         if verdict == Verdict::Pass && elapsed_ms > DEADLINE_MS {
-            let error = Some((
-                "DEADLINE_EXCEEDED",
-                format!("the run finished after {elapsed_ms}ms"),
-            ));
+            let error = Some(("DEADLINE_EXCEEDED", format!("the run finished after {elapsed_ms}ms")));
             return Probe {
                 verdict: Verdict::Fail,
                 report: self.result(Verdict::Fail, error, elapsed_ms),
@@ -377,12 +355,7 @@ impl State {
         Probe { verdict, report }
     }
 
-    fn result(
-        &self,
-        verdict: Verdict,
-        error: Option<(&'static str, String)>,
-        elapsed_ms: u64,
-    ) -> Value {
+    fn result(&self, verdict: Verdict, error: Option<(&'static str, String)>, elapsed_ms: u64) -> Value {
         let (code, reason) = match error {
             Some((code, reason)) => (Value::from(code), Value::from(reason)),
             None => (Value::Null, Value::Null),
@@ -510,13 +483,7 @@ struct Protocol {
     error: Option<(&'static str, String)>,
 }
 
-fn protocol(
-    mut node: Node,
-    role: Role,
-    peer: NodeId,
-    started: Instant,
-    mut measured: Measured,
-) -> Protocol {
+fn protocol(mut node: Node, role: Role, peer: NodeId, started: Instant, mut measured: Measured) -> Protocol {
     let error = phases(&mut node, role, peer, started, &mut measured).err();
     // A Neighbor Noise step is the first real protocol attempt an admitted B can show.
     measured.tested |= node.stats.noise_started > 0;
@@ -540,9 +507,7 @@ fn phases(
     started: Instant,
     measured: &mut Measured,
 ) -> Result<(), (&'static str, String)> {
-    if !wait(node, started, |node, _| node.neighbor_epoch(peer).is_some())
-        .map_err(|error| ("NEIGHBOR_POLL", error))?
-    {
+    if !wait(node, started, |node, _| node.neighbor_epoch(peer).is_some()).map_err(|error| ("NEIGHBOR_POLL", error))? {
         return Err((
             "NEIGHBOR_TIMEOUT",
             "Neighbor READY did not complete before the deadline".into(),
@@ -555,9 +520,7 @@ fn phases(
         node.begin_session(peer, WALL, now_ms(started))
             .map_err(|error| ("SESSION_START", format!("begin_session: {error:?}")))?;
     }
-    if !wait(node, started, |node, _| node.session_epoch(peer).is_some())
-        .map_err(|error| ("SESSION_POLL", error))?
-    {
+    if !wait(node, started, |node, _| node.session_epoch(peer).is_some()).map_err(|error| ("SESSION_POLL", error))? {
         return Err((
             "SESSION_TIMEOUT",
             "end-to-end Session READY did not complete before the deadline".into(),
@@ -567,23 +530,16 @@ fn phases(
     let path = node
         .install(vec![own, peer], LEASE, WALL, now_ms(started))
         .map_err(|error| ("PATH_INSTALL", format!("install: {error:?}")))?;
-    if !wait(node, started, |node, now| node.is_active(path, now))
-        .map_err(|error| ("PATH_POLL", error))?
-    {
-        return Err((
-            "PATH_INACTIVE",
-            "the installed direct path never became active".into(),
-        ));
+    if !wait(node, started, |node, now| node.is_active(path, now)).map_err(|error| ("PATH_POLL", error))? {
+        return Err(("PATH_INACTIVE", "the installed direct path never became active".into()));
     }
     measured.path_active = true;
-    let epoch = node.session_epoch(peer).ok_or((
-        "SESSION_LOST",
-        "the end-to-end Session disappeared".to_string(),
-    ))?;
-    let neighbor = node.neighbor_epoch(peer).ok_or((
-        "NEIGHBOR_LOST",
-        "the Neighbor epoch disappeared".to_string(),
-    ))?;
+    let epoch = node
+        .session_epoch(peer)
+        .ok_or(("SESSION_LOST", "the end-to-end Session disappeared".to_string()))?;
+    let neighbor = node
+        .neighbor_epoch(peer)
+        .ok_or(("NEIGHBOR_LOST", "the Neighbor epoch disappeared".to_string()))?;
     if neighbor == epoch {
         return Err((
             "EPOCH_ALIASED",
@@ -599,8 +555,8 @@ fn phases(
         let wire = node
             .send_ip(path, &packet, TTL, Some(false), now_ms(started))
             .map_err(|error| ("DATA_SEND", format!("send_ip seq {seq}: {error:?}")))?;
-        let header = DataHeader::decode(&wire)
-            .map_err(|error| ("DATA_HEADER", format!("DataHeader::decode: {error:?}")))?;
+        let header =
+            DataHeader::decode(&wire).map_err(|error| ("DATA_HEADER", format!("DataHeader::decode: {error:?}")))?;
         counters.push(header.counter);
         measured.sent += 1;
     }
@@ -651,10 +607,7 @@ fn phases(
         ));
     }
     if foreign {
-        return Err((
-            "PEER_MISMATCH",
-            "a delivery came from a foreign peer".into(),
-        ));
+        return Err(("PEER_MISMATCH", "a delivery came from a foreign peer".into()));
     }
     if duplicate || measured.received != PACKETS as u64 {
         return Err((
@@ -685,16 +638,11 @@ fn phases(
 
 fn pump(node: &mut Node, started: Instant) -> Result<u64, String> {
     let now = now_ms(started);
-    node.poll(WALL, now)
-        .map_err(|error| format!("poll: {error:?}"))?;
+    node.poll(WALL, now).map_err(|error| format!("poll: {error:?}"))?;
     Ok(now)
 }
 
-fn wait(
-    node: &mut Node,
-    started: Instant,
-    done: impl FnMut(&mut Node, u64) -> bool,
-) -> Result<bool, String> {
+fn wait(node: &mut Node, started: Instant, done: impl FnMut(&mut Node, u64) -> bool) -> Result<bool, String> {
     wait_until(node, DEADLINE_MS, STEP_MS, |node| pump(node, started), done)
 }
 
@@ -707,10 +655,7 @@ struct Config {
 fn config(line: &str, own: [u8; 32]) -> Result<Config, &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "CONFIG_NOT_JSON")?;
     let object = value.as_object().ok_or("CONFIG_NOT_OBJECT")?;
-    if object.len() != 2
-        || !object.contains_key("peer_public_key_hex")
-        || !object.contains_key("network_id_hex")
-    {
+    if object.len() != 2 || !object.contains_key("peer_public_key_hex") || !object.contains_key("network_id_hex") {
         return Err("CONFIG_KEYS");
     }
     let peer = object["peer_public_key_hex"]
@@ -842,12 +787,7 @@ mod tests {
         assert!(b.passed(Some(Role::B)));
         assert!(!b.passed(Some(Role::A)));
         assert!(!b.passed(None));
-        let entries: Vec<Value> = SERVERS
-            .iter()
-            .copied()
-            .map(entry)
-            .map(|e| e.json())
-            .collect();
+        let entries: Vec<Value> = SERVERS.iter().copied().map(entry).map(|e| e.json()).collect();
         assert_eq!(entries.len(), 4);
         for (index, value) in entries.iter().enumerate() {
             assert_eq!(value["server"], json!(SERVERS[index].to_string()));
@@ -864,10 +804,7 @@ mod tests {
             ..entry(SERVERS[0])
         };
         assert!(!incomplete.complete());
-        assert_eq!(
-            incomplete.json()["error"],
-            json!("STUN_UNSOLICITED_RESPONSE")
-        );
+        assert_eq!(incomplete.json()["error"], json!("STUN_UNSOLICITED_RESPONSE"));
     }
 
     #[test]

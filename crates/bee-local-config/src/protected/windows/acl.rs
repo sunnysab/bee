@@ -10,18 +10,15 @@ use windows::{
         Security::{
             ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
             Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                GetSecurityInfo, SE_FILE_OBJECT,
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+                SE_FILE_OBJECT,
             },
-            CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-            GetAclInformation, GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE,
-            IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-            SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
-            WinCreatorOwnerRightsSid, WinLocalSystemSid,
+            CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+            GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid,
+            OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+            TokenUser, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinLocalSystemSid,
         },
-        System::Threading::{
-            GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
-        },
+        System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
     },
     core::{PCWSTR, PWSTR},
 };
@@ -54,17 +51,13 @@ impl User {
             Ok(()) => {
                 // SAFETY: 成功打开的令牌由 OwnedHandle 接管并在此关闭。
                 drop(unsafe { OwnedHandle::from_raw_handle(token.0) });
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "impersonation token",
-                ));
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "impersonation token"));
             }
             Err(error) if error.code().0 as u32 == (0x80070000 | ERROR_NO_TOKEN.0) => {}
             Err(error) => return Err(system_error(error)),
         }
         // SAFETY: 伪句柄有效，token 为有效输出指针。
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
-            .map_err(system_error)?;
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.map_err(system_error)?;
         // SAFETY: 成功打开的令牌句柄由 OwnedHandle 唯一接管。
         let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
         let handle = HANDLE(token.as_raw_handle());
@@ -76,20 +69,9 @@ impl User {
         }
         let mut storage = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
         // SAFETY: storage 对齐且至少有 size 字节，令牌句柄有效。
-        unsafe {
-            GetTokenInformation(
-                handle,
-                TokenUser,
-                Some(storage.as_mut_ptr().cast()),
-                size,
-                &mut size,
-            )
-        }
-        .map_err(system_error)?;
-        Ok(Self {
-            _token: token,
-            storage,
-        })
+        unsafe { GetTokenInformation(handle, TokenUser, Some(storage.as_mut_ptr().cast()), size, &mut size) }
+            .map_err(system_error)?;
+        Ok(Self { _token: token, storage })
     }
     fn sid(&self) -> PSID {
         // SAFETY: GetTokenInformation 成功写入了 TOKEN_USER，storage 保持存活。
@@ -131,10 +113,8 @@ impl User {
     fn trusted_owner(&self, sid: PSID) -> bool {
         // Windows 的卷根可能属于 NT SERVICE\TrustedInstaller。
         // 此权限只用于 owner，不允许该 SID 在 DACL 中作为写主体。
-        const TRUSTED_INSTALLER: &str =
-            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-        self.trusted(sid)
-            || (!sid.0.is_null() && sid_string(sid).is_ok_and(|sid| sid == TRUSTED_INSTALLER))
+        const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+        self.trusted(sid) || (!sid.0.is_null() && sid_string(sid).is_ok_and(|sid| sid == TRUSTED_INSTALLER))
     }
 }
 
@@ -186,8 +166,7 @@ pub(super) fn public_creation_descriptor(user: &User) -> io::Result<Descriptor> 
             "public registry directory requires an administrator",
         ));
     };
-    let sddl =
-        format!("O:{owner}D:P(A;;0x1301ff;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x001200a9;;;AU)");
+    let sddl = format!("O:{owner}D:P(A;;0x1301ff;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x001200a9;;;AU)");
     descriptor_from_sddl(&sddl)
 }
 
@@ -195,15 +174,8 @@ pub(super) fn descriptor_from_sddl(sddl: &str) -> io::Result<Descriptor> {
     let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: wide 以 NUL 结尾，descriptor 为有效输出指针。
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            PCWSTR(wide.as_ptr()),
-            1,
-            &mut descriptor,
-            None,
-        )
-    }
-    .map_err(system_error)?;
+    unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(wide.as_ptr()), 1, &mut descriptor, None) }
+        .map_err(system_error)?;
     Ok(Descriptor(descriptor))
 }
 
@@ -244,12 +216,7 @@ fn permits_untrusted(mask: u32, scope: Scope) -> bool {
     }
 }
 
-pub(super) fn safe_acl(
-    file: &File,
-    user: &User,
-    scope: Scope,
-    reason: &mut Option<&'static str>,
-) -> io::Result<bool> {
+pub(super) fn safe_acl(file: &File, user: &User, scope: Scope, reason: &mut Option<&'static str>) -> io::Result<bool> {
     let mut owner = PSID::default();
     let mut acl: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
@@ -278,8 +245,7 @@ pub(super) fn safe_acl(
         let mut control = 0;
         let mut revision = 0;
         // SAFETY: 描述符及两个输出指针有效。
-        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }
-            .map_err(system_error)?;
+        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) }.map_err(system_error)?;
         if control & SE_DACL_PROTECTED.0 == 0 {
             *reason = Some("DACL not protected");
             return Ok(false);

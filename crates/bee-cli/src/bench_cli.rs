@@ -70,9 +70,7 @@ impl Failure {
 
     fn code(&self) -> &str {
         match self {
-            Self::ControlUnknown(error) | Self::Control(error) => {
-                client_hint(error).unwrap_or("BENCH_CONTROL_FAILED")
-            }
+            Self::ControlUnknown(error) | Self::Control(error) => client_hint(error).unwrap_or("BENCH_CONTROL_FAILED"),
             Self::Rejected(reason) => reason.as_str(),
             Self::RejectedWithoutReason => "BENCH_CONTROL_REJECTED",
             Self::Incomplete(_) => "BENCH_INCOMPLETE",
@@ -96,8 +94,7 @@ fn client_hint(error: &bee::ClientError) -> Option<&'static str> {
     match error {
         bee::ClientError::Transport(source) => crate::cli::diagnostic::hint_key(source),
         bee::ClientError::Unknown {
-            source: Some(source),
-            ..
+            source: Some(source), ..
         } => crate::cli::diagnostic::hint_key(source),
         _ => None,
     }
@@ -145,9 +142,7 @@ fn measure(args: &Measurement) -> Result<(), Failure> {
     let mut report = wait(&client, &started)?;
     // 指定了单一通道时只呈现出那种传输的结果；其它传输不属于本次请求。
     if let Some(channel) = &args.channel {
-        report
-            .channels
-            .retain(|entry| entry.transport == channel.as_str());
+        report.channels.retain(|entry| entry.transport == channel.as_str());
     }
     let mut out = std::io::stdout().lock();
     let written = if args.json {
@@ -192,12 +187,7 @@ fn describe(channel: &Channel) -> String {
     if channel.receive.is_none() {
         missing.push("接收速率");
     }
-    let mut text = format!(
-        "{}/{} {}",
-        channel.path,
-        channel.transport,
-        channel.outcome()
-    );
+    let mut text = format!("{}/{} {}", channel.path, channel.transport, channel.outcome());
     if let Some(error) = &channel.error {
         text.push_str(&format!(" ({error})"));
     }
@@ -550,11 +540,7 @@ fn loss(rtt: &Rtt) -> String {
 }
 
 fn write_text(args: &Measurement, report: &Report, out: &mut impl Write) -> std::io::Result<()> {
-    let failures = report
-        .channels
-        .iter()
-        .filter(|c| c.status == Status::Failed)
-        .count();
+    let failures = report.channels.iter().filter(|c| c.status == Status::Failed).count();
     let complete = report.channels.iter().filter(|c| measured(c)).count();
     let total = report.channels.len();
     writeln!(out, "Bee 成员测速")?;
@@ -562,11 +548,7 @@ fn write_text(args: &Measurement, report: &Report, out: &mut impl Write) -> std:
     writeln!(out, "  测速目标  {}", args.target)?;
     writeln!(out, "  对端节点  {}", report.peer)?;
     writeln!(out, "  测速编号  {}", report.run_id)?;
-    writeln!(
-        out,
-        "  指定通道  {}",
-        args.channel.as_deref().unwrap_or("全部可用通道")
-    )?;
+    writeln!(out, "  指定通道  {}", args.channel.as_deref().unwrap_or("全部可用通道"))?;
     writeln!(
         out,
         "  测量结果  共 {total} 条，完整 {complete}，失败 {failures}，样本不完整 {}",
@@ -589,11 +571,7 @@ fn write_text(args: &Measurement, report: &Report, out: &mut impl Write) -> std:
             Some(Completion::SendError) => "发送失败",
             None => "未报告结束原因",
         };
-        writeln!(
-            out,
-            "\n路径  {}（{}，{}）",
-            channel.path, channel.transport, route
-        )?;
+        writeln!(out, "\n路径  {}（{}，{}）", channel.path, channel.transport, route)?;
         writeln!(out, "  下一跳  {}", channel.next_hop)?;
         write!(out, "  结果  {}，{completion}", channel.outcome())?;
         if let Some(error) = &channel.error {
@@ -634,24 +612,13 @@ fn write_text(args: &Measurement, report: &Report, out: &mut impl Write) -> std:
             None => writeln!(out, "  对端接收  未测得接收速率")?,
         }
         match channel.lost_chunks {
-            Some(lost) => writeln!(
-                out,
-                "  未计入接收  {lost} 块（含丢失和接收窗口关闭后抵达的块）"
-            )?,
+            Some(lost) => writeln!(out, "  未计入接收  {lost} 块（含丢失和接收窗口关闭后抵达的块）")?,
             None => writeln!(out, "  未计入接收  未知")?,
         }
         if let Some(reply) = &channel.reply {
             write!(out, "  回程末跳  {} {}", reply.transport, reply.next_hop)?;
             if let Some(varied) = reply.varied {
-                write!(
-                    out,
-                    "（{}）",
-                    if varied {
-                        "本轮有变化"
-                    } else {
-                        "本轮未变"
-                    }
-                )?;
+                write!(out, "（{}）", if varied { "本轮有变化" } else { "本轮未变" })?;
             }
             writeln!(out)?;
         }

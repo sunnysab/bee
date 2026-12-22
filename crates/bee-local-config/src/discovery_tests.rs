@@ -1,8 +1,6 @@
 //! Regression tests for the protected discovery secret. Every fixture here is public and is not
 //! a usable credential for any real network.
-use super::{
-    DISCOVERY_OVERLAP_MS_MAX, DiscoverySecret, RECORD_BYTES, derive, read_record, write_record,
-};
+use super::{DISCOVERY_OVERLAP_MS_MAX, DiscoverySecret, RECORD_BYTES, derive, read_record, write_record};
 use bee_core::NetworkId;
 use std::{
     os::unix::fs::PermissionsExt,
@@ -131,10 +129,7 @@ fn create_load_and_restart_forget_previous_keys() {
     manager.rotate(1_000, DISCOVERY_OVERLAP_MS_MAX).unwrap();
     let second = *manager.current().unwrap().as_bytes();
     assert_ne!(second, first);
-    assert_eq!(
-        manager.previous(600_999).unwrap().unwrap().as_bytes(),
-        &first[..]
-    );
+    assert_eq!(manager.previous(600_999).unwrap().unwrap().as_bytes(), &first[..]);
     assert!(manager.previous(601_000).unwrap().is_none());
     drop(manager);
 

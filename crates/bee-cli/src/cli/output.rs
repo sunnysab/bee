@@ -22,15 +22,12 @@ pub(super) fn events(json: bool) -> bee_core::Result<()> {
         let Some(fields) = value.as_object() else {
             return text(&mut out, &value, 0);
         };
-        let event = fields
-            .get("event")
-            .and_then(Value::as_str)
-            .unwrap_or("事件");
+        let event = fields.get("event").and_then(Value::as_str).unwrap_or("事件");
         let title = match published.event() {
-            bee_node::service::NodeEvent::Ready { .. }
-            | bee_node::service::NodeEvent::WindowsReady { .. } => "成员已就绪",
-            bee_node::service::NodeEvent::Stopped
-            | bee_node::service::NodeEvent::StoppedDetailed(_) => "成员已停止",
+            bee_node::service::NodeEvent::Ready { .. } | bee_node::service::NodeEvent::WindowsReady { .. } => {
+                "成员已就绪"
+            }
+            bee_node::service::NodeEvent::Stopped | bee_node::service::NodeEvent::StoppedDetailed(_) => "成员已停止",
             bee_node::service::NodeEvent::GuestReady { .. } => "访客已就绪",
             bee_node::service::NodeEvent::GuestStopped { .. } => "访客已停止",
             bee_node::service::NodeEvent::MemberStartup { .. } => "成员启动",
@@ -76,8 +73,7 @@ fn text(out: &mut impl Write, value: &Value, indent: usize) -> io::Result<()> {
 }
 
 fn item(out: &mut impl Write, value: &Value, indent: usize) -> io::Result<()> {
-    if matches!(value, Value::Object(map) if !map.is_empty())
-        || matches!(value, Value::Array(list) if !list.is_empty())
+    if matches!(value, Value::Object(map) if !map.is_empty()) || matches!(value, Value::Array(list) if !list.is_empty())
     {
         writeln!(out)?;
     } else {
@@ -88,11 +84,7 @@ fn item(out: &mut impl Write, value: &Value, indent: usize) -> io::Result<()> {
 
 /// 文件已发布后输出失败不能按操作未发生处理。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn report(
-    error_prefix: &str,
-    json: bool,
-    result: bee_core::Result<Value>,
-) -> std::process::ExitCode {
+pub(super) fn report(error_prefix: &str, json: bool, result: bee_core::Result<Value>) -> std::process::ExitCode {
     report_with(error_prefix, json, result, None)
 }
 
@@ -111,10 +103,7 @@ pub(super) fn report_with(
         let hint = match fields.get("event").and_then(Value::as_str) {
             Some("initialized") => Some(("next", "请用此公钥申请票据，再运行 bee member join。")),
             Some("joined") => Some(("first_start", "配置已安装。请核对配置路径，按需启动成员。")),
-            Some("network_profile_created") => Some((
-                "next",
-                "请将配置与引导票据交给设备，再运行 bee member join。",
-            )),
+            Some("network_profile_created") => Some(("next", "请将配置与引导票据交给设备，再运行 bee member join。")),
             _ => None,
         };
         if let Some((key, message)) = hint {

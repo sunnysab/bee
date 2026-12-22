@@ -20,13 +20,7 @@ pub struct IssueConfig {
 ///
 /// A successful commit consumes that identity even if subsequent proof output fails.
 /// Retrying the same request must therefore fail with `REJOIN_IDENTITY_REUSED`.
-pub fn issue(
-    request: &[u8],
-    ticket: Ticket,
-    config: IssueConfig,
-    governance: &Identity,
-    wall: u64,
-) -> Result<Vec<u8>> {
+pub fn issue(request: &[u8], ticket: Ticket, config: IssueConfig, governance: &Identity, wall: u64) -> Result<Vec<u8>> {
     let started = Instant::now();
     config.context.validate()?;
     let request = Request::decode(request)?;
@@ -40,10 +34,7 @@ pub fn issue(
         return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
     }
     ticket.verify(context.network, &context.authorities, wall)?;
-    if ticket.claims.subject != request.new_public
-        || ticket.claims.revoked
-        || ticket.claims.expires == u64::MAX
-    {
+    if ticket.claims.subject != request.new_public || ticket.claims.revoked || ticket.claims.expires == u64::MAX {
         return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
     }
     let expires = wall
@@ -79,9 +70,7 @@ pub fn issue(
             governance,
             wall,
             expires,
-            Action::RemoveMember(RemoveMember {
-                node: context.old_node,
-            }),
+            Action::RemoveMember(RemoveMember { node: context.old_node }),
         )?;
     }
     apply(
@@ -117,13 +106,7 @@ pub fn issue(
     Ok(bundle)
 }
 
-fn ensure_live(
-    started: Instant,
-    wall: u64,
-    expires: u64,
-    ticket: &Ticket,
-    context: &Context,
-) -> Result<()> {
+fn ensure_live(started: Instant, wall: u64, expires: u64, ticket: &Ticket, context: &Context) -> Result<()> {
     let elapsed = started.elapsed();
     let now = wall
         .checked_add(elapsed.as_secs())
@@ -134,13 +117,7 @@ fn ensure_live(
     ticket.verify(context.network, &context.authorities, now)
 }
 
-fn apply(
-    state: &mut State,
-    governance: &Identity,
-    wall: u64,
-    expires: u64,
-    action: Action,
-) -> Result<()> {
+fn apply(state: &mut State, governance: &Identity, wall: u64, expires: u64, action: Action) -> Result<()> {
     state
         .head()
         .0

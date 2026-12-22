@@ -19,8 +19,8 @@ use windows::{
         System::{
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
             Threading::{
-                CloseThreadpoolWait, CreateThreadpoolWait, PTP_CALLBACK_INSTANCE, PTP_WAIT,
-                SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
+                CloseThreadpoolWait, CreateThreadpoolWait, PTP_CALLBACK_INSTANCE, PTP_WAIT, SetThreadpoolWait,
+                WaitForThreadpoolWaitCallbacks,
             },
         },
     },
@@ -58,15 +58,12 @@ struct Api {
 impl Api {
     fn load() -> io::Result<Self> {
         // SAFETY: 固定文件名；主模块和依赖项均只从受系统保护的目录加载。
-        let library = Library(unsafe {
-            LoadLibraryExW(w!("wintun.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-        }?);
+        let library = Library(unsafe { LoadLibraryExW(w!("wintun.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }?);
         macro_rules! symbol {
             ($name:literal, $ty:ty) => {{
                 // SAFETY: DLL 引用保留在 Api 中，字段类型对应 Wintun SDK 中的原型。
                 unsafe {
-                    let export = GetProcAddress(library.0, s!($name))
-                        .ok_or_else(io::Error::last_os_error)?;
+                    let export = GetProcAddress(library.0, s!($name)).ok_or_else(io::Error::last_os_error)?;
                     std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(export)
                 }
             }};
@@ -77,27 +74,15 @@ impl Api {
                 unsafe extern "system" fn(PCWSTR, PCWSTR, *const GUID) -> Raw
             ),
             close: symbol!("WintunCloseAdapter", unsafe extern "system" fn(Raw)),
-            luid: symbol!(
-                "WintunGetAdapterLUID",
-                unsafe extern "system" fn(Raw, *mut NET_LUID_LH)
-            ),
-            start: symbol!(
-                "WintunStartSession",
-                unsafe extern "system" fn(Raw, u32) -> Raw
-            ),
+            luid: symbol!("WintunGetAdapterLUID", unsafe extern "system" fn(Raw, *mut NET_LUID_LH)),
+            start: symbol!("WintunStartSession", unsafe extern "system" fn(Raw, u32) -> Raw),
             end: symbol!("WintunEndSession", unsafe extern "system" fn(Raw)),
-            event: symbol!(
-                "WintunGetReadWaitEvent",
-                unsafe extern "system" fn(Raw) -> HANDLE
-            ),
+            event: symbol!("WintunGetReadWaitEvent", unsafe extern "system" fn(Raw) -> HANDLE),
             receive: symbol!(
                 "WintunReceivePacket",
                 unsafe extern "system" fn(Raw, *mut u32) -> *mut u8
             ),
-            release: symbol!(
-                "WintunReleaseReceivePacket",
-                unsafe extern "system" fn(Raw, *mut u8)
-            ),
+            release: symbol!("WintunReleaseReceivePacket", unsafe extern "system" fn(Raw, *mut u8)),
             allocate: symbol!(
                 "WintunAllocateSendPacket",
                 unsafe extern "system" fn(Raw, u32) -> *mut u8
@@ -148,12 +133,7 @@ struct ReadWait {
 
 impl ReadWait {
     fn new() -> io::Result<Self> {
-        unsafe extern "system" fn wake(
-            _: PTP_CALLBACK_INSTANCE,
-            context: *mut c_void,
-            _: PTP_WAIT,
-            _: u32,
-        ) {
+        unsafe extern "system" fn wake(_: PTP_CALLBACK_INSTANCE, context: *mut c_void, _: PTP_WAIT, _: u32) {
             // SAFETY: notify 的地址固定，释放前会等待所有回调退出。
             unsafe { &*context.cast::<tokio::sync::Notify>() }.notify_one();
         }
@@ -212,10 +192,7 @@ struct InterfaceRecord {
 }
 
 fn wide_text(value: &[u16]) -> String {
-    let length = value
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(value.len());
+    let length = value.iter().position(|&unit| unit == 0).unwrap_or(value.len());
     String::from_utf16_lossy(&value[..length])
 }
 
@@ -299,9 +276,7 @@ impl TunnelIdentity {
             let records = interface_records()?;
             if let Some(current) = records.iter().find(|record| record.guid == guid) {
                 selected = parse_adapter_number(&current.alias, ADAPTER_NAME_PREFIX)
-                    .or_else(|| {
-                        parse_adapter_number(&current.description, ADAPTER_DESCRIPTION_PREFIX)
-                    })
+                    .or_else(|| parse_adapter_number(&current.description, ADAPTER_DESCRIPTION_PREFIX))
                     .or(selected);
                 if Instant::now() >= deadline {
                     return Err(occupied());
@@ -313,17 +288,14 @@ impl TunnelIdentity {
             let mut occupied = BTreeSet::new();
             for record in &records {
                 if let Some(number) = parse_adapter_number(&record.alias, ADAPTER_NAME_PREFIX)
-                    .or_else(|| {
-                        parse_adapter_number(&record.description, ADAPTER_DESCRIPTION_PREFIX)
-                    })
+                    .or_else(|| parse_adapter_number(&record.description, ADAPTER_DESCRIPTION_PREFIX))
                 {
                     occupied.insert(number);
                 }
             }
             let number = match selected.or(saved) {
                 Some(number) if !occupied.contains(&number) => number,
-                _ => next_free_number(&occupied)
-                    .ok_or_else(|| io::Error::other("BEETUNNEL_EXHAUSTED"))?,
+                _ => next_free_number(&occupied).ok_or_else(|| io::Error::other("BEETUNNEL_EXHAUSTED"))?,
             };
             if let Some(path) = state_file {
                 save_number(path, guid_key, number)?;
@@ -358,10 +330,7 @@ impl TunnelIdentity {
 }
 
 fn occupied() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "Bee adapter alias or GUID in use",
-    )
+    io::Error::new(io::ErrorKind::AlreadyExists, "Bee adapter alias or GUID in use")
 }
 
 impl Device {
@@ -380,13 +349,7 @@ impl Device {
         let mut luid = NET_LUID_LH::default();
         // SAFETY: 两个名称是 NUL 结尾的宽字符串；GUID 在同步调用期间有效。
         // 只调用创建 API，绝不按名称打开或接管已有的适配器。
-        let handle = unsafe {
-            (api.create)(
-                PCWSTR(wide.as_ptr()),
-                PCWSTR(description_wide.as_ptr()),
-                &requested,
-            )
-        };
+        let handle = unsafe { (api.create)(PCWSTR(wide.as_ptr()), PCWSTR(description_wide.as_ptr()), &requested) };
         let handle = NonNull::new(handle).ok_or_else(io::Error::last_os_error)?;
         let adapter = Adapter { api, handle };
         // SAFETY: Adapter 持有设备句柄，LUID 输出指向可写存储。

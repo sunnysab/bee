@@ -5,8 +5,8 @@ use bee_core::{
     Error,
     identity::Identity,
     management::{
-        Action, AddMember, GrantCapability, MANAGE_MEMBERS, Op, OpId, OperationClaims, PERMANENT,
-        RevokeCapability, Scope, principal_id,
+        Action, AddMember, GrantCapability, MANAGE_MEMBERS, Op, OpId, OperationClaims, PERMANENT, RevokeCapability,
+        Scope, principal_id,
     },
 };
 
@@ -92,16 +92,8 @@ fn signed_configuration_and_permanent_member_survive_reopen() {
     let mut file = File::open(temp.path()).unwrap();
     let mut buffer = vec![0; SLOT];
     for (index, expected_generation) in [(0, 1), (1, 0)] {
-        let (generation, state) = read_slot(
-            &mut file,
-            &store.prefix,
-            NET,
-            root.public(),
-            EPOCH,
-            index,
-            &mut buffer,
-        )
-        .unwrap();
+        let (generation, state) =
+            read_slot(&mut file, &store.prefix, NET, root.public(), EPOCH, index, &mut buffer).unwrap();
         assert_eq!(generation, expected_generation);
         assert_eq!(state.encode_store().unwrap(), initial);
     }
@@ -126,12 +118,7 @@ fn signed_configuration_and_permanent_member_survive_reopen() {
     let head = store.state().unwrap().head();
     assert_eq!(head.0, 1);
     assert_eq!(
-        store
-            .state()
-            .unwrap()
-            .member(&member, WALL + 10)
-            .unwrap()
-            .expires,
+        store.state().unwrap().member(&member, WALL + 10).unwrap().expires,
         PERMANENT
     );
     drop(store);
@@ -247,12 +234,7 @@ fn compacted_checkpoint_is_persisted_and_reopens() {
     assert_eq!(store.state().unwrap().head(), head);
     for member in [first, second] {
         assert_eq!(
-            store
-                .state()
-                .unwrap()
-                .member(&member, WALL + 10)
-                .unwrap()
-                .expires,
+            store.state().unwrap().member(&member, WALL + 10).unwrap().expires,
             PERMANENT
         );
     }
@@ -290,10 +272,7 @@ fn one_lost_slot_requires_recovery_and_two_lost_slots_are_corrupt() {
     ));
     let start = PREFIX + SLOT;
     let image_len = u32::from_be_bytes(original[start + 8..start + HEADER].try_into().unwrap());
-    assert!(
-        HEADER + (image_len as usize) < SLOT - HASH,
-        "slot must have padding"
-    );
+    assert!(HEADER + (image_len as usize) < SLOT - HASH, "slot must have padding");
     // Resealed non-zero padding is still corruption in that slot, not spare space.
     let mut bad = original.clone();
     bad[start + HEADER + image_len as usize] = 1;
@@ -344,10 +323,7 @@ fn adjacent_generations_cannot_restore_an_older_signed_state() {
     store.commit(next).unwrap();
     let prefix = store.prefix;
     drop(store);
-    let empty = State::new(NET, root.public(), EPOCH)
-        .unwrap()
-        .encode_store()
-        .unwrap();
+    let empty = State::new(NET, root.public(), EPOCH).unwrap().encode_store().unwrap();
     let newer_but_stale = encode_slot(&prefix, 3, &empty).unwrap();
     let mut file = std::fs::read(temp.path()).unwrap();
     file[PREFIX..PREFIX + SLOT].copy_from_slice(&newer_but_stale);

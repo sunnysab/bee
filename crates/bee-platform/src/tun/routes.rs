@@ -181,11 +181,9 @@ pub fn private_prefix(prefix: CidrPrefix) -> bool {
         (IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
         (IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
     ];
-    ranges.into_iter().any(|(ip, len)| {
-        CidrPrefix::new(ip, len)
-            .expect("private prefix")
-            .covers(&prefix)
-    })
+    ranges
+        .into_iter()
+        .any(|(ip, len)| CidrPrefix::new(ip, len).expect("private prefix").covers(&prefix))
 }
 
 fn check_plan(plan: &AddressPlan) -> io::Result<()> {
@@ -195,17 +193,10 @@ fn check_plan(plan: &AddressPlan) -> io::Result<()> {
             "WINDOWS_HOST_PREFIX_INVALID",
         ));
     }
-    let prefixes: Vec<_> = plan
-        .routes
-        .iter()
-        .copied()
-        .filter(|p| !is_host(*p))
-        .collect();
+    let prefixes: Vec<_> = plan.routes.iter().copied().filter(|p| !is_host(*p)).collect();
     for (index, prefix) in prefixes.iter().enumerate() {
         if plan.addresses.iter().any(|ip| prefix.contains(*ip))
-            || prefixes[index + 1..]
-                .iter()
-                .any(|other| prefix.overlaps(other))
+            || prefixes[index + 1..].iter().any(|other| prefix.overlaps(other))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -275,17 +266,8 @@ fn own_broadcast_route(
 }
 
 /// 检查完整路由表，而不是仅对网络地址查询最佳路由；后者无法发现更具体的路由。
-fn check_prefix_routes(
-    device: &Device,
-    plan: &AddressPlan,
-    owned: &BTreeSet<CidrPrefix>,
-) -> io::Result<()> {
-    let prefixes: Vec<_> = plan
-        .routes
-        .iter()
-        .copied()
-        .filter(|p| !is_host(*p))
-        .collect();
+fn check_prefix_routes(device: &Device, plan: &AddressPlan, owned: &BTreeSet<CidrPrefix>) -> io::Result<()> {
+    let prefixes: Vec<_> = plan.routes.iter().copied().filter(|p| !is_host(*p)).collect();
     if prefixes.is_empty() {
         return Ok(());
     }
@@ -341,12 +323,7 @@ impl Routes {
             unsafe { GetUnicastIpAddressEntry(&mut row) }.ok()?;
             self.addresses.insert(ip, row.CreationTimeStamp);
         }
-        for prefix in plan
-            .routes
-            .difference(&self.routes)
-            .copied()
-            .collect::<Vec<_>>()
-        {
+        for prefix in plan.routes.difference(&self.routes).copied().collect::<Vec<_>>() {
             let row = forward(device.luid, prefix);
             // SAFETY: 初始化的行只指向本实例拥有的 LUID。
             unsafe { CreateIpForwardEntry2(&row) }.ok()?;
@@ -360,9 +337,7 @@ impl Routes {
         check_plan(plan)?;
         check_addresses(device, plan)?;
         check_prefix_routes(device, plan, &self.routes)?;
-        if self.routes != plan.routes
-            || self.addresses.keys().copied().collect::<BTreeSet<_>>() != plan.addresses
-        {
+        if self.routes != plan.routes || self.addresses.keys().copied().collect::<BTreeSet<_>>() != plan.addresses {
             return Err(io::Error::other("WINDOWS_HOST_PLAN_NOT_APPLIED"));
         }
         for family in [AF_INET, AF_INET6] {
@@ -420,12 +395,7 @@ impl Routes {
 
     fn remove_except(&mut self, device: &Device, plan: &AddressPlan) -> io::Result<()> {
         device.check()?;
-        for prefix in self
-            .routes
-            .difference(&plan.routes)
-            .copied()
-            .collect::<Vec<_>>()
-        {
+        for prefix in self.routes.difference(&plan.routes).copied().collect::<Vec<_>>() {
             let mut row = forward(device.luid, prefix);
             // SAFETY: 查询精确的键；只删除创建成功且仍保有预期属性的自有行。
             let status = unsafe { GetIpForwardEntry2(&mut row) };

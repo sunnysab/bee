@@ -39,15 +39,10 @@ pub struct ProfileSpec {
 
 /// 与读取配置时使用相同的地址与域名校验。
 fn usable_endpoint(text: &str) -> bool {
-    resolve_bootstrap(text)
-        .is_some_and(|addresses| addresses.iter().all(|address| is_unicast_target(*address)))
+    resolve_bootstrap(text).is_some_and(|addresses| addresses.iter().all(|address| is_unicast_target(*address)))
 }
 
-fn network_profile_document(
-    network: bee_core::NetworkId,
-    authority: [u8; 32],
-    request: &ProfileSpec,
-) -> Value {
+fn network_profile_document(network: bee_core::NetworkId, authority: [u8; 32], request: &ProfileSpec) -> Value {
     let mut document = json!({
         "alias": request.alias.as_deref().unwrap_or(DEFAULT_ALIAS),
         "network": hex(&network),
@@ -68,13 +63,9 @@ fn network_profile_document(
 /// 发布前要求父目录归 root 或当前用户所有，组和其他用户不可写。
 fn publish_network_profile(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(bad)?;
-    let metadata = std::fs::symlink_metadata(parent)
-        .map_err(|_| Error::Rpc(RpcFailure::UnsafeProvisionConfigFile))?;
+    let metadata = std::fs::symlink_metadata(parent).map_err(|_| Error::Rpc(RpcFailure::UnsafeProvisionConfigFile))?;
     let allowed = metadata.uid() == 0 || metadata.uid() == rustix::process::geteuid().as_raw();
-    if !metadata.is_dir()
-        || metadata.file_type().is_symlink()
-        || !allowed
-        || metadata.permissions().mode() & 0o022 != 0
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || !allowed || metadata.permissions().mode() & 0o022 != 0
     {
         return Err(Error::Rpc(RpcFailure::UnsafeProvisionConfigFile));
     }
@@ -111,8 +102,7 @@ pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, Prof
     {
         return Err(Error::Rpc(RpcFailure::BadProvisionArguments).into());
     }
-    bind_addresses(bind.iter().map(String::as_str), false)
-        .map_err(|index| ProfileError::InvalidBind { index })?;
+    bind_addresses(bind.iter().map(String::as_str), false).map_err(|index| ProfileError::InvalidBind { index })?;
     if !endpoints.iter().all(|endpoint| usable_endpoint(endpoint))
         || !dht_bootstrap.iter().all(|dht| {
             dht.parse::<std::net::SocketAddrV4>()
@@ -155,20 +145,14 @@ pub fn create(request: &ProfileSpec) -> std::result::Result<CreatedProfile, Prof
             } else {
                 comment.to_owned()
             };
-            bee_local_config::toml_config::comment_field(document.as_table_mut(), key, &comment)
-                .map_err(|_| bad())?;
+            bee_local_config::toml_config::comment_field(document.as_table_mut(), key, &comment).map_err(|_| bad())?;
         }
     }
     let bootstrap = document["bootstrap"].as_table_mut().ok_or_else(bad)?;
     bee_local_config::toml_config::comment_section(bootstrap, "固定的引导节点身份和成员票据。");
-    bee_local_config::toml_config::comment_field(bootstrap, "public", "引导节点的公钥。")
+    bee_local_config::toml_config::comment_field(bootstrap, "public", "引导节点的公钥。").map_err(|_| bad())?;
+    bee_local_config::toml_config::comment_field(bootstrap, "ticket_file", "引导节点票据的绝对路径。")
         .map_err(|_| bad())?;
-    bee_local_config::toml_config::comment_field(
-        bootstrap,
-        "ticket_file",
-        "引导节点票据的绝对路径。",
-    )
-    .map_err(|_| bad())?;
     let bytes = document.to_string().into_bytes();
     // 按设备端规则验证即将发布的完整文档。
     Profile::parse(&bytes).map_err(|_| Error::Rpc(RpcFailure::NetworkProfileInvalid))?;

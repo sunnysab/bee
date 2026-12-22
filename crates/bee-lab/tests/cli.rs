@@ -12,13 +12,9 @@ fn run_in(directory: &Path, args: &[&str]) -> std::process::Output {
 fn fixture_command_creates_local_test_identities() {
     let directory = tempfile::tempdir().unwrap();
     let fixture = directory.path().join("fixture");
-    let output = run_in(
-        directory.path(),
-        &["fixture", fixture.to_str().unwrap(), "2"],
-    );
+    let output = run_in(directory.path(), &["fixture", fixture.to_str().unwrap(), "2"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let public: serde_json::Value =
-        serde_json::from_slice(&fs::read(fixture.join("public.json")).unwrap()).unwrap();
+    let public: serde_json::Value = serde_json::from_slice(&fs::read(fixture.join("public.json")).unwrap()).unwrap();
     assert_eq!(public["members"].as_array().unwrap().len(), 2);
     assert_eq!(public["authority_private_exported"], false);
 }
@@ -37,10 +33,7 @@ fn fixture_rejects_relative_directory_without_show_stats_error() {
 fn lab_subcommand_help_resolves_without_reading_inputs() {
     for (command, option) in [("fixture", "<count>"), ("scenario", "--json")] {
         for flag in ["-h", "--help"] {
-            let output = run_in(
-                Path::new("/"),
-                &[command, "/nonexistent/bee/config.toml", flag],
-            );
+            let output = run_in(Path::new("/"), &[command, "/nonexistent/bee/config.toml", flag]);
             assert_eq!(output.status.code(), Some(0));
             assert!(output.stderr.is_empty());
             let help = String::from_utf8(output.stdout).unwrap();
@@ -69,10 +62,7 @@ fn scenario_requires_one_name_and_does_not_enable_root_options() {
 
 #[test]
 fn explicit_loopback_scenarios_still_report_json() {
-    for (command, expected) in [
-        ("direct", &["direct"][..]),
-        ("all", bee_node::experiment::SCENARIOS),
-    ] {
+    for (command, expected) in [("direct", &["direct"][..]), ("all", bee_node::experiment::SCENARIOS)] {
         let output = run_in(Path::new("/"), &["scenario", "--json", command]);
         assert!(output.status.success(), "{command}");
         let stdout = String::from_utf8(output.stdout).unwrap();

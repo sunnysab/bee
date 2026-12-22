@@ -45,10 +45,7 @@ pub(super) fn load_identity(path: &Path) -> Result<bee_core::identity::Identity>
     }
 }
 
-pub(super) fn verify_with_identity(
-    package: &Path,
-    device: &bee_core::identity::Identity,
-) -> Result<Materials> {
+pub(super) fn verify_with_identity(package: &Path, device: &bee_core::identity::Identity) -> Result<Materials> {
     if !package.is_absolute() {
         return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
     }
@@ -58,10 +55,7 @@ pub(super) fn verify_with_identity(
         RpcFailure::UnsafeNetworkProfileFile,
     )?)?;
     let invite = ticket_file(&package.join("invite.tckt"))?;
-    if invite.claims.subject != device.public()
-        || invite.claims.network != config.network
-        || invite.claims.revoked
-    {
+    if invite.claims.subject != device.public() || invite.claims.network != config.network || invite.claims.revoked {
         return Err(Error::Rpc(RpcFailure::JoinTicketMismatch));
     }
     if network_id(&invite.issuer) != config.network {
@@ -98,8 +92,7 @@ pub(super) fn verify_with_identity(
         crate::device::MAX_MEMBER_CONFIG,
         RpcFailure::UnsafeMemberConfig,
     )?;
-    let text =
-        std::str::from_utf8(&template).map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?;
+    let text = std::str::from_utf8(&template).map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?;
     let doc = text
         .parse::<toml_edit::DocumentMut>()
         .map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?;
@@ -112,9 +105,7 @@ pub(super) fn verify_with_identity(
     if root != invite.issuer {
         return Err(Error::Rpc(RpcFailure::JoinGovernanceRootMismatch));
     }
-    let realm = config
-        .realm
-        .ok_or(Error::Rpc(RpcFailure::NetworkRealmRequired))?;
+    let realm = config.realm.ok_or(Error::Rpc(RpcFailure::NetworkRealmRequired))?;
     let mut state = State::new(config.network, root, config.epoch)?;
     state.install_snapshot(&snapshot)?;
     let member = state
@@ -131,11 +122,9 @@ pub(super) fn verify_with_identity(
         .claims()
         .into_iter()
         .find(|claim| claim.node == device.id() && claim.realm == realm && claim.kind.is_static());
-    let pool = claim.as_ref().and_then(|claim| {
-        pools
-            .iter()
-            .find(|pool| pool.pool == claim.pool && pool.realm == realm)
-    });
+    let pool = claim
+        .as_ref()
+        .and_then(|claim| pools.iter().find(|pool| pool.pool == claim.pool && pool.realm == realm));
     Ok(Materials {
         summary: VerifiedPackage {
             network_id: config.network,

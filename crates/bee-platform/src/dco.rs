@@ -13,16 +13,14 @@ use std::{collections::BTreeMap, io, net::UdpSocket, os::fd::AsRawFd};
 pub mod abi;
 
 use abi::{
-    ATTR_ACTIVE_ENDPOINTS, ATTR_BINDING_ACTIVE, ATTR_BINDING_MODE, ATTR_KEY_SERIAL,
-    ATTR_LEASE_SECONDS, ATTR_NEXT_SERIAL, ATTR_RELAY_BYTES, ATTR_RELAY_PACKETS,
-    ATTR_RX_AUTH_ERRORS, ATTR_RX_BAD_SOURCE, ATTR_RX_BYTES, ATTR_RX_ERRORS, ATTR_RX_INACTIVE,
-    ATTR_RX_PACKETS, ATTR_RX_REPLAY, ATTR_RX_UNKNOWN_LABEL, ATTR_SOCKET_FD, ATTR_TX_BYTES,
-    ATTR_TX_ENCAPSULATED, ATTR_TX_ERRORS, ATTR_TX_LEASE_EXPIRED, ATTR_TX_NO_ROUTE, ATTR_TX_PACKETS,
-    ATTR_TX_UDP_ERRORS, ATTR_TX_UDP_SENT, ATTR_WINDOWS, CMD_CAPS_GET, CMD_ENDPOINT_ADD,
-    CMD_ENDPOINT_REPLACE, CMD_ENDPOINT_SET, CMD_LEASE_SET, CMD_RELAY_RELEASE, CMD_RELAY_REPLACE,
-    CMD_RELAY_SET, CMD_RELAY_TAKE, CMD_SOCKET_CLEAR, CMD_STATE_GET, FEATURE_BIND_LEASE,
-    FEATURE_BOUND_CONTROL, FEATURE_ENDPOINT, FEATURE_ENDPOINT_IP, FEATURE_ENDPOINT_REPLACE,
-    FEATURE_IPV6, FEATURE_MULTI_ENDPOINT, FEATURE_RELAY, FEATURE_RELAY_HANDOFF,
+    ATTR_ACTIVE_ENDPOINTS, ATTR_BINDING_ACTIVE, ATTR_BINDING_MODE, ATTR_KEY_SERIAL, ATTR_LEASE_SECONDS,
+    ATTR_NEXT_SERIAL, ATTR_RELAY_BYTES, ATTR_RELAY_PACKETS, ATTR_RX_AUTH_ERRORS, ATTR_RX_BAD_SOURCE, ATTR_RX_BYTES,
+    ATTR_RX_ERRORS, ATTR_RX_INACTIVE, ATTR_RX_PACKETS, ATTR_RX_REPLAY, ATTR_RX_UNKNOWN_LABEL, ATTR_SOCKET_FD,
+    ATTR_TX_BYTES, ATTR_TX_ENCAPSULATED, ATTR_TX_ERRORS, ATTR_TX_LEASE_EXPIRED, ATTR_TX_NO_ROUTE, ATTR_TX_PACKETS,
+    ATTR_TX_UDP_ERRORS, ATTR_TX_UDP_SENT, ATTR_WINDOWS, CMD_CAPS_GET, CMD_ENDPOINT_ADD, CMD_ENDPOINT_REPLACE,
+    CMD_ENDPOINT_SET, CMD_LEASE_SET, CMD_RELAY_RELEASE, CMD_RELAY_REPLACE, CMD_RELAY_SET, CMD_RELAY_TAKE,
+    CMD_SOCKET_CLEAR, CMD_STATE_GET, FEATURE_BIND_LEASE, FEATURE_BOUND_CONTROL, FEATURE_ENDPOINT, FEATURE_ENDPOINT_IP,
+    FEATURE_ENDPOINT_REPLACE, FEATURE_IPV6, FEATURE_MULTI_ENDPOINT, FEATURE_RELAY, FEATURE_RELAY_HANDOFF,
     FEATURE_RELAY_REPLACE,
 };
 
@@ -66,10 +64,7 @@ pub struct Binding {
     session_key: Option<KernelKey>,
 }
 
-pub fn compatible_neighbor(
-    local: std::net::SocketAddr,
-    addresses: &[std::net::SocketAddr],
-) -> bool {
+pub fn compatible_neighbor(local: std::net::SocketAddr, addresses: &[std::net::SocketAddr]) -> bool {
     matches!(addresses, [peer] if local.is_ipv6() == peer.is_ipv6()
         && bee_core::session::dco::valid_outer(*peer))
 }
@@ -87,12 +82,7 @@ impl Binding {
         Self::install(socket, Mode::Endpoint, key, seconds)
     }
 
-    pub fn install(
-        socket: UdpSocket,
-        mode: Mode,
-        key: KernelKey,
-        seconds: u32,
-    ) -> bee_core::Result<Self> {
+    pub fn install(socket: UdpSocket, mode: Mode, key: KernelKey, seconds: u32) -> bee_core::Result<Self> {
         let mut binding = Self::attach(socket, mode, key.serial(), seconds)?;
         binding.key = Some(key);
         Ok(binding)
@@ -115,24 +105,14 @@ impl Binding {
     }
 
     pub fn check_relay(ipv6: bool) -> io::Result<()> {
-        Self::resolve(
-            Mode::Relay,
-            FEATURE_RELAY_REPLACE | FEATURE_RELAY_HANDOFF,
-            ipv6,
-        )
-        .map(|_| ())
+        Self::resolve(Mode::Relay, FEATURE_RELAY_REPLACE | FEATURE_RELAY_HANDOFF, ipv6).map(|_| ())
     }
 
     pub fn check_endpoint(ipv6: bool) -> io::Result<()> {
         Self::resolve(Mode::Endpoint, FEATURE_ENDPOINT_REPLACE, ipv6).map(|_| ())
     }
 
-    pub fn take_relay(
-        socket: UdpSocket,
-        key: KernelKey,
-        seconds: u32,
-        windows: &[u8],
-    ) -> io::Result<Self> {
+    pub fn take_relay(socket: UdpSocket, key: KernelKey, seconds: u32, windows: &[u8]) -> io::Result<Self> {
         let (family, _) = Self::resolve(
             Mode::Relay,
             FEATURE_RELAY_HANDOFF | FEATURE_RELAY_REPLACE,
@@ -191,12 +171,8 @@ impl Binding {
                     | FEATURE_MULTI_ENDPOINT,
             ),
         };
-        let family = u16::from_ne_bytes(attribute(
-            &request(CTRL, GET_FAMILY, &[(2, b"bee_dco\0")], false)?,
-            1,
-        )?);
-        let features =
-            u32::from_ne_bytes(attribute(&request(family, CMD_CAPS_GET, &[], false)?, 1)?);
+        let family = u16::from_ne_bytes(attribute(&request(CTRL, GET_FAMILY, &[(2, b"bee_dco\0")], false)?, 1)?);
+        let features = u32::from_ne_bytes(attribute(&request(family, CMD_CAPS_GET, &[], false)?, 1)?);
         let required = required | extra | if ipv6 { FEATURE_IPV6 } else { 0 };
         if features & required != required {
             return Err(io::ErrorKind::Unsupported.into());
@@ -253,10 +229,7 @@ impl Binding {
         ] {
             counters.insert(key.to_owned(), u64::from_ne_bytes(attribute(&reply, id)?));
         }
-        let active_endpoints = u64::from(u32::from_ne_bytes(attribute(
-            &reply,
-            ATTR_ACTIVE_ENDPOINTS,
-        )?));
+        let active_endpoints = u64::from(u32::from_ne_bytes(attribute(&reply, ATTR_ACTIVE_ENDPOINTS)?));
         Ok(DataplaneStatistics {
             mode,
             active,
@@ -277,12 +250,7 @@ impl Binding {
         self.control(CMD_SOCKET_CLEAR, None, None)
     }
 
-    pub fn add_endpoint(
-        &self,
-        socket: UdpSocket,
-        key: KernelKey,
-        seconds: u32,
-    ) -> io::Result<Self> {
+    pub fn add_endpoint(&self, socket: UdpSocket, key: KernelKey, seconds: u32) -> io::Result<Self> {
         let binding = Self {
             socket,
             family: self.family,
@@ -326,18 +294,10 @@ impl Binding {
         Ok(())
     }
 
-    fn control(
-        &self,
-        command: u8,
-        seconds: Option<[u8; 4]>,
-        next: Option<[u8; 4]>,
-    ) -> io::Result<()> {
+    fn control(&self, command: u8, seconds: Option<[u8; 4]>, next: Option<[u8; 4]>) -> io::Result<()> {
         let fd = self.socket.as_raw_fd().to_ne_bytes();
         let serial = self.serial.to_ne_bytes();
-        let mut attrs = vec![
-            (ATTR_SOCKET_FD, fd.as_slice()),
-            (ATTR_KEY_SERIAL, serial.as_slice()),
-        ];
+        let mut attrs = vec![(ATTR_SOCKET_FD, fd.as_slice()), (ATTR_KEY_SERIAL, serial.as_slice())];
         if let Some(seconds) = &seconds {
             attrs.push((ATTR_LEASE_SECONDS, seconds));
         }
@@ -398,24 +358,12 @@ fn request(family: u16, command: u8, attrs: &[(u16, &[u8])], ack: bool) -> io::R
     if socket.send_to(&message, &kernel, 0)? != message.len() {
         return Err(io::ErrorKind::WriteZero.into());
     }
-    let mut events = [rustix::event::PollFd::new(
-        &socket,
-        rustix::event::PollFlags::IN,
-    )];
-    let timeout = std::time::Duration::from_secs(1)
-        .try_into()
-        .expect("bounded timeout");
+    let mut events = [rustix::event::PollFd::new(&socket, rustix::event::PollFlags::IN)];
+    let timeout = std::time::Duration::from_secs(1).try_into().expect("bounded timeout");
     if rustix::event::poll(&mut events, Some(&timeout))? == 0 {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    let mut reply = vec![
-        0u8;
-        if command == CMD_RELAY_RELEASE {
-            65536
-        } else {
-            8192
-        }
-    ];
+    let mut reply = vec![0u8; if command == CMD_RELAY_RELEASE { 65536 } else { 8192 }];
     let (size, sender) = socket.recv_from(&mut reply.as_mut_slice(), 0)?;
     if sender != kernel || size < 20 || reply[8..12] != 1u32.to_ne_bytes() {
         return Err(io::ErrorKind::InvalidData.into());

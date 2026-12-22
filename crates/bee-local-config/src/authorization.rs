@@ -49,11 +49,7 @@ pub struct Store {
     poisoned: bool,
 }
 
-fn encode(
-    prefix: &[u8; PREFIX],
-    generation: u64,
-    entries: &BTreeMap<NodeId, Entry>,
-) -> Result<Vec<u8>> {
+fn encode(prefix: &[u8; PREFIX], generation: u64, entries: &BTreeMap<NodeId, Entry>) -> Result<Vec<u8>> {
     if entries.len() > CAPACITY {
         return Err(Error::Rpc(RpcFailure::AuthorizationStoreFull));
     }
@@ -75,9 +71,7 @@ fn encode(
 
 fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, BTreeMap<NodeId, Entry>)> {
     let corrupt = || Error::Store(StoreError::AuthorizationStoreCorrupt);
-    if bytes.len() != SLOT
-        || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..]
-    {
+    if bytes.len() != SLOT || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - 32]) != bytes[SLOT - 32..] {
         return Err(corrupt());
     }
     let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
@@ -115,24 +109,13 @@ fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, BTreeMap<NodeId, 
 
 impl Store {
     /// The host owns the trusted parent directory and verifies ticket signatures before remember.
-    pub fn open(
-        path: &Path,
-        network: NetworkId,
-        owner: NodeId,
-        allow_create: bool,
-        require_new: bool,
-    ) -> Result<Self> {
+    pub fn open(path: &Path, network: NetworkId, owner: NodeId, allow_create: bool, require_new: bool) -> Result<Self> {
         Self::open_bound(path, network, owner, allow_create, require_new, b"AUTH")
     }
 
     #[cfg(target_os = "linux")]
     /// A separate purpose-bound revision ledger for one locally provisioned signing role.
-    pub fn open_authority(
-        path: &Path,
-        network: NetworkId,
-        signer: NodeId,
-        allow_create: bool,
-    ) -> Result<Self> {
+    pub fn open_authority(path: &Path, network: NetworkId, signer: NodeId, allow_create: bool) -> Result<Self> {
         Self::open_bound(path, network, signer, allow_create, false, b"ISSR")
     }
 
@@ -191,10 +174,7 @@ impl Store {
                 .map_err(|_| Error::Store(StoreError::AuthorizationStoreLocked))?;
             let metadata = file.metadata()?;
             let uid = rustix::process::geteuid().as_raw();
-            if !metadata.is_file()
-                || metadata.uid() != uid
-                || metadata.permissions().mode() & 0o077 != 0
-            {
+            if !metadata.is_file() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
                 return Err(Error::Store(StoreError::UnsafeAuthorizationStore));
             }
             if created {
@@ -219,9 +199,7 @@ impl Store {
         file.seek(SeekFrom::Start(0))?;
         file.read_exact(&mut bytes)?;
         if !bytes.starts_with(magic) {
-            return Err(Error::Store(
-                StoreError::AuthorizationStoreFormatIncompatible,
-            ));
+            return Err(Error::Store(StoreError::AuthorizationStoreFormatIncompatible));
         }
         if bytes[..PREFIX] != prefix {
             return Err(Error::Store(StoreError::AuthorizationStoreContext));
@@ -280,22 +258,14 @@ impl Store {
             || self
                 .entries
                 .get(&node_id(&ticket.claims.subject))
-                .is_some_and(|entry| {
-                    entry.ticket.claims.revision == ticket.claims.revision && entry.denied
-                })
+                .is_some_and(|entry| entry.ticket.claims.revision == ticket.claims.revision && entry.denied)
     }
 
     pub fn pending_proof(&self, ticket: &Ticket) -> bool {
         !self.poisoned
-            && self
-                .entries
-                .get(&node_id(&ticket.claims.subject))
-                .is_some_and(|entry| {
-                    entry.ticket == *ticket
-                        && !entry.proven
-                        && !entry.denied
-                        && !ticket.claims.revoked
-                })
+            && self.entries.get(&node_id(&ticket.claims.subject)).is_some_and(|entry| {
+                entry.ticket == *ticket && !entry.proven && !entry.denied && !ticket.claims.revoked
+            })
     }
 
     pub fn resources(&self) -> usize {
@@ -314,8 +284,7 @@ impl Store {
             .ok_or(Error::Store(StoreError::AuthorizationGenerationExhausted))?;
         let bytes = encode(&self.prefix, generation, &entries)?;
         let inactive = 1 - self.active;
-        self.file
-            .seek(SeekFrom::Start((PREFIX + inactive * SLOT) as u64))?;
+        self.file.seek(SeekFrom::Start((PREFIX + inactive * SLOT) as u64))?;
         self.file.write_all(&bytes)?;
         self.file.sync_all()?;
         self.entries = entries;
@@ -325,13 +294,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn remember(
-        &mut self,
-        ticket: Ticket,
-        member: bool,
-        proven: bool,
-        cached: bool,
-    ) -> Result<()> {
+    pub fn remember(&mut self, ticket: Ticket, member: bool, proven: bool, cached: bool) -> Result<()> {
         self.check_ticket(&ticket)?;
         ticket.encode()?;
         if ticket.claims.network != self.prefix[4..10] {
@@ -476,9 +439,7 @@ mod tests {
         let mut permanent = ticket(1, 1);
         permanent.claims.expires = u64::MAX;
         let mut store = temp.open();
-        store
-            .remember(permanent.clone(), true, true, false)
-            .unwrap();
+        store.remember(permanent.clone(), true, true, false).unwrap();
         store.expire(365 * 24 * 3600).unwrap();
         assert!(!store.denied(&permanent));
         drop(store);
@@ -627,9 +588,7 @@ fn windows_open(
         directory.open_file(name, true).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 Error::Store(StoreError::AuthorizationStoreRequired)
-            } else if error.raw_os_error()
-                == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
-            {
+            } else if error.raw_os_error() == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32) {
                 Error::Store(StoreError::AuthorizationStoreLocked)
             } else {
                 error.into()
@@ -641,10 +600,7 @@ fn windows_open(
         Ok(file) => file,
         Err(Error::Store(StoreError::AuthorizationStoreRequired)) if allow_create => {
             let nonce: [u8; 16] = bee_core::random()?;
-            let staging = format!(
-                "bee-authorization-{:032x}.staging",
-                u128::from_be_bytes(nonce)
-            );
+            let staging = format!("bee-authorization-{:032x}.staging", u128::from_be_bytes(nonce));
             let mut file = directory.create_staging_file(OsStr::new(&staging))?;
             file.try_lock()
                 .map_err(|_| Error::Store(StoreError::AuthorizationStoreLocked))?;

@@ -18,8 +18,8 @@
 //! final `result` line. Private keys, Hop/Session/business keys, raw payloads and ciphertext never
 //! leave the process; neither does an internal frame length.
 use super::helpers::{
-    IPV4_HEADER as INNER_HEADER, Lines, Probe, ResourceFields, StatsFields, Verdict, checksum, hex,
-    now_ms, resources_json, stats_json, unhex, wait_until,
+    IPV4_HEADER as INNER_HEADER, Lines, Probe, ResourceFields, StatsFields, Verdict, checksum, hex, now_ms,
+    resources_json, stats_json, unhex, wait_until,
 };
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
@@ -189,18 +189,9 @@ impl Role {
     }
     fn server_ips(self) -> [Ipv4Addr; 2] {
         match self {
-            Self::A => [
-                Ipv4Addr::new(192, 168, 170, 10),
-                Ipv4Addr::new(192, 168, 170, 11),
-            ],
-            Self::B => [
-                Ipv4Addr::new(192, 168, 170, 12),
-                Ipv4Addr::new(192, 168, 170, 13),
-            ],
-            Self::R => [
-                Ipv4Addr::new(192, 168, 170, 14),
-                Ipv4Addr::new(192, 168, 170, 15),
-            ],
+            Self::A => [Ipv4Addr::new(192, 168, 170, 10), Ipv4Addr::new(192, 168, 170, 11)],
+            Self::B => [Ipv4Addr::new(192, 168, 170, 12), Ipv4Addr::new(192, 168, 170, 13)],
+            Self::R => [Ipv4Addr::new(192, 168, 170, 14), Ipv4Addr::new(192, 168, 170, 15)],
         }
     }
     /// The four fixed observers this role asks from its one socket.
@@ -253,12 +244,8 @@ pub fn run() -> Probe {
     let mut state = State::default();
     match session(&mut state, started) {
         Ok(()) => state.report(Verdict::Pass, None, started),
-        Err(Outcome::Blocked(code, reason)) => {
-            state.report(Verdict::Blocked, Some((code, reason)), started)
-        }
-        Err(Outcome::Failed(code, reason)) => {
-            state.report(Verdict::Fail, Some((code, reason)), started)
-        }
+        Err(Outcome::Blocked(code, reason)) => state.report(Verdict::Blocked, Some((code, reason)), started),
+        Err(Outcome::Failed(code, reason)) => state.report(Verdict::Fail, Some((code, reason)), started),
     }
 }
 
@@ -270,15 +257,10 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
     state.role = Some(role);
     // The owned namespace guard runs before any bind or public-key exchange. Its actual JSON is
     // the only isolation evidence this process reports; nothing is re-read from the environment.
-    let isolation = super::probe::guard_isolation().map_err(|code| {
-        Outcome::Blocked(
-            code,
-            "the owned namespace guard rejected this process".into(),
-        )
-    })?;
+    let isolation = super::probe::guard_isolation()
+        .map_err(|code| Outcome::Blocked(code, "the owned namespace guard rejected this process".into()))?;
     state.isolation = Some(isolation);
-    let identity = Identity::generate()
-        .map_err(|error| Outcome::Failed("IDENTITY", format!("identity: {error:?}")))?;
+    let identity = Identity::generate().map_err(|error| Outcome::Failed("IDENTITY", format!("identity: {error:?}")))?;
     let public = identity.public();
     state.self_id = Some(identity.id());
     // The only bytes on stdout before the result are the local public bootstrap key.
@@ -348,25 +330,13 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
         "socket": SOCKET,
         "observations": state.measured.observations.iter().map(Obs::json).collect::<Vec<_>>(),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "OBSERVED_WRITE",
-            "the observed line could not be written".into(),
-        )
-    })?;
+    .map_err(|()| Outcome::Failed("OBSERVED_WRITE", "the observed line could not be written".into()))?;
     if let Some(outcome) = failure {
         return Err(outcome);
     }
     observations_complete(role, &state.measured.observations)
         .map_err(|(code, reason)| Outcome::Failed(code, reason))?;
-    let outcome = phases(
-        &mut node,
-        role,
-        &state.peers,
-        &lines,
-        &mut state.measured,
-        started,
-    );
+    let outcome = phases(&mut node, role, &state.peers, &lines, &mut state.measured, started);
     // Every measured value is kept even when a phase failed: nothing is inferred from the spawn.
     state.measured.tested |= node.stats.noise_started > 0;
     state.measured.session_count = node.session_count();
@@ -427,13 +397,10 @@ fn hints_phase(
     started: Instant,
 ) -> Result<(), Outcome> {
     let document = document(lines, node, started, "hints")?;
-    let endpoints = hints(&document)
-        .map_err(|code| Outcome::Failed(code, "the hints document was rejected".into()))?;
+    let endpoints = hints(&document).map_err(|code| Outcome::Failed(code, "the hints document was rejected".into()))?;
     if let Some(other) = role.counterpart() {
         node.add_peer(peers[&other], vec![endpoints[&other]])
-            .map_err(|error| {
-                Outcome::Failed("PEER_ADD", format!("add_peer {}: {error:?}", other.name()))
-            })?;
+            .map_err(|error| Outcome::Failed("PEER_ADD", format!("add_peer {}: {error:?}", other.name())))?;
         node.add_peer(peers[&Role::R], vec![endpoints[&Role::R]])
             .map_err(|error| Outcome::Failed("PEER_ADD", format!("add_peer R: {error:?}")))?;
     }
@@ -462,8 +429,7 @@ fn open_phase(
     started: Instant,
 ) -> Result<(), Outcome> {
     let document = document(lines, node, started, "open")?;
-    only_phase(&document, "open")
-        .map_err(|code| Outcome::Failed(code, "the open document was rejected".into()))?;
+    only_phase(&document, "open").map_err(|code| Outcome::Failed(code, "the open document was rejected".into()))?;
     let mut opening = Vec::new();
     if let Some(other) = role.counterpart() {
         let server = hint(measured, other)?;
@@ -482,12 +448,7 @@ fn open_phase(
         // observations instead of being folded into them.
         "stun_requests_total": node.stats.stun_requests,
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "OPENED_WRITE",
-            "the opened line could not be written".into(),
-        )
-    })
+    .map_err(|()| Outcome::Failed("OPENED_WRITE", "the opened line could not be written".into()))
 }
 
 /// Only A starts the direct Noise handshake; B only answers, so two initiators never collide with
@@ -502,8 +463,7 @@ fn direct_phase(
     started: Instant,
 ) -> Result<(), Outcome> {
     let document = document(lines, node, started, "direct")?;
-    only_phase(&document, "direct")
-        .map_err(|code| Outcome::Failed(code, "the direct document was rejected".into()))?;
+    only_phase(&document, "direct").map_err(|code| Outcome::Failed(code, "the direct document was rejected".into()))?;
     let begin = now_ms(started);
     let until = begin.saturating_add(DIRECT_WAIT_MS);
     let mut attempted = false;
@@ -511,9 +471,7 @@ fn direct_phase(
         let other = Role::B;
         let target = hint(measured, other)?;
         node.begin_neighbor_on(peers[&other], SOCKET, target, WALL, begin)
-            .map_err(|error| {
-                Outcome::Failed("DIRECT_START", format!("begin_neighbor_on: {error:?}"))
-            })?;
+            .map_err(|error| Outcome::Failed("DIRECT_START", format!("begin_neighbor_on: {error:?}")))?;
         attempted = true;
         measured.tested = true;
     }
@@ -523,8 +481,7 @@ fn direct_phase(
         })
         .map_err(|error| Outcome::Failed("DIRECT_POLL", error))?,
         None => {
-            pump_until(node, started, until)
-                .map_err(|error| Outcome::Failed("DIRECT_POLL", error))?;
+            pump_until(node, started, until).map_err(|error| Outcome::Failed("DIRECT_POLL", error))?;
             false
         }
     };
@@ -554,12 +511,7 @@ fn direct_phase(
         "failure": measured.direct.failure,
         "stats": stats_json(&node.stats, StatsFields::RebindDetail),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "DIRECT_WRITE",
-            "the direct line could not be written".into(),
-        )
-    })
+    .map_err(|()| Outcome::Failed("DIRECT_WRITE", "the direct line could not be written".into()))
 }
 
 /// A/B validate their own mapping towards the Relay and R admits them dynamically. A successful
@@ -578,16 +530,12 @@ fn neighbor_phase(
     if role.counterpart().is_some() {
         let relay = hint(measured, Role::R)?;
         node.begin_neighbor_on(peers[&Role::R], SOCKET, relay, WALL, now_ms(started))
-            .map_err(|error| {
-                Outcome::Failed("NEIGHBOR_START", format!("begin_neighbor_on R: {error:?}"))
-            })?;
+            .map_err(|error| Outcome::Failed("NEIGHBOR_START", format!("begin_neighbor_on R: {error:?}")))?;
         measured.tested = true;
     }
     let required = role.neighbors();
     let ready = wait(node, started, |node, _| {
-        required
-            .iter()
-            .all(|other| node.neighbor_epoch(peers[other]).is_some())
+        required.iter().all(|other| node.neighbor_epoch(peers[other]).is_some())
     })
     .map_err(|error| Outcome::Failed("NEIGHBOR_POLL", error))?;
     for other in &required {
@@ -637,8 +585,8 @@ fn paths_phase(
     started: Instant,
 ) -> Result<Option<ReadyTransport>, Outcome> {
     let document = document(lines, node, started, "paths")?;
-    let kind = connection_kind(&document)
-        .map_err(|code| Outcome::Failed(code, "the paths document was rejected".into()))?;
+    let kind =
+        connection_kind(&document).map_err(|code| Outcome::Failed(code, "the paths document was rejected".into()))?;
     measured.connection_kind = Some(kind);
     let Some(other) = role.counterpart() else {
         // R forwards control frames for a relayed path and sources neither a Session nor a Path.
@@ -653,12 +601,7 @@ fn paths_phase(
             "path_hops": Vec::<&'static str>::new(),
             "selected_transport": Value::Null,
         }))
-        .map_err(|()| {
-            Outcome::Failed(
-                "PATHS_WRITE",
-                "the paths_ready line could not be written".into(),
-            )
-        })?;
+        .map_err(|()| Outcome::Failed("PATHS_WRITE", "the paths_ready line could not be written".into()))?;
         return Ok(None);
     };
     let peer = peers[&other];
@@ -670,9 +613,7 @@ fn paths_phase(
     if role == Role::A {
         // The single end-to-end handshake of this cell; B only answers it.
         node.begin_session(peer, WALL, now_ms(started))
-            .map_err(|error| {
-                Outcome::Failed("SESSION_START", format!("begin_session: {error:?}"))
-            })?;
+            .map_err(|error| Outcome::Failed("SESSION_START", format!("begin_session: {error:?}")))?;
     }
     let ready = wait(node, started, |node, _| node.session_epoch(peer).is_some())
         .map_err(|error| Outcome::Failed("SESSION_POLL", error))?;
@@ -741,12 +682,7 @@ fn paths_phase(
         "path_hops": measured.path_hops.iter().map(|hop| hop.name()).collect::<Vec<_>>(),
         "selected_transport": measured.transport.as_ref().map(transport_snapshot_json),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "PATHS_WRITE",
-            "the paths_ready line could not be written".into(),
-        )
-    })?;
+    .map_err(|()| Outcome::Failed("PATHS_WRITE", "the paths_ready line could not be written".into()))?;
     Ok(Some(live))
 }
 
@@ -764,15 +700,13 @@ fn data_phase(
     live: Option<ReadyTransport>,
 ) -> Result<(), Outcome> {
     let document = document(lines, node, started, "data")?;
-    only_phase(&document, "data")
-        .map_err(|code| Outcome::Failed(code, "the data document was rejected".into()))?;
+    only_phase(&document, "data").map_err(|code| Outcome::Failed(code, "the data document was rejected".into()))?;
     let Some(other) = role.counterpart() else {
         let target = match measured.connection_kind {
             Some(ConnectionKind::Relayed) => FORWARDED,
             _ => 0,
         };
-        wait_forwarded(node, started, target)
-            .map_err(|error| Outcome::Failed("FORWARD_POLL", error))?;
+        wait_forwarded(node, started, target).map_err(|error| Outcome::Failed("FORWARD_POLL", error))?;
         // The measurement is whatever the Relay really forwarded, even when it fell short.
         measured.forwarded = Some(node.stats.forwarded);
         if measured.forwarded != Some(target) {
@@ -801,10 +735,7 @@ fn data_phase(
         .map_err(|()| Outcome::Failed("DATA_WRITE", "the data line could not be written".into()))?;
         return Ok(());
     };
-    let transport = live.ok_or(Outcome::Failed(
-        "NO_PATH",
-        "no active path transport to send on".into(),
-    ))?;
+    let transport = live.ok_or(Outcome::Failed("NO_PATH", "no active path transport to send on".into()))?;
     let path = transport.path;
     let peer = peers[&other];
     let mut block = Block::default();
@@ -837,9 +768,8 @@ fn send_seq(node: &mut Node, role: Role, path: PathId, seq: u8, now: u64) -> Res
     let wire = node
         .send_ip(path, &packet, TTL, Some(false), now)
         .map_err(|error| Outcome::Failed("DATA_SEND", format!("send_ip seq {seq}: {error:?}")))?;
-    let header = DataHeader::decode(&wire).map_err(|error| {
-        Outcome::Failed("DATA_HEADER", format!("DataHeader::decode: {error:?}"))
-    })?;
+    let header = DataHeader::decode(&wire)
+        .map_err(|error| Outcome::Failed("DATA_HEADER", format!("DataHeader::decode: {error:?}")))?;
     Ok(header.counter)
 }
 
@@ -985,28 +915,17 @@ impl Block {
         if !complete {
             return Err(Fault::Timeout.outcome(
                 matrix,
-                format!(
-                    "{phase}: {missing} of {} expected packets missing",
-                    seqs.len()
-                ),
+                format!("{phase}: {missing} of {} expected packets missing", seqs.len()),
             ));
         }
         if self.foreign {
-            return Err(Fault::Peer.outcome(
-                matrix,
-                format!("{phase}: a delivery came from a foreign peer"),
-            ));
+            return Err(Fault::Peer.outcome(matrix, format!("{phase}: a delivery came from a foreign peer")));
         }
         if self.wrong_socket {
-            return Err(Fault::Socket.outcome(
-                matrix,
-                format!("{phase}: a delivery did not arrive on socket {SOCKET}"),
-            ));
+            return Err(Fault::Socket.outcome(matrix, format!("{phase}: a delivery did not arrive on socket {SOCKET}")));
         }
         if self.duplicate {
-            return Err(
-                Fault::Duplicate.outcome(matrix, format!("{phase}: a packet was delivered twice"))
-            );
+            return Err(Fault::Duplicate.outcome(matrix, format!("{phase}: a packet was delivered twice")));
         }
         if self.unexpected {
             return Err(Fault::Payload.outcome(
@@ -1039,10 +958,7 @@ fn path_id(measured: &Measured) -> Result<PathId, Outcome> {
         .transport
         .as_ref()
         .map(|view| view.path)
-        .ok_or(Outcome::Failed(
-            "NO_PATH",
-            "no active path transport to send on".into(),
-        ))
+        .ok_or(Outcome::Failed("NO_PATH", "no active path transport to send on".into()))
 }
 
 /// The current authoritative view, re-read from the Node through the same Path id.
@@ -1079,8 +995,7 @@ fn diff(before: &TransportSnapshot, after: &TransportSnapshot) -> Option<&'stati
 /// is refused instead of being reported as an exercised branch.
 /// Once committed, even the remote tuple must stay fixed during the old-source window.
 fn steady_diff(before: &TransportSnapshot, after: &TransportSnapshot) -> Option<&'static str> {
-    diff(before, after)
-        .or_else(|| (before.remote_addr != after.remote_addr).then_some("remote_addr"))
+    diff(before, after).or_else(|| (before.remote_addr != after.remote_addr).then_some("remote_addr"))
 }
 
 fn require_relayed(measured: &Measured) -> Result<(), Outcome> {
@@ -1177,14 +1092,10 @@ fn trigger_a_phase(
                 ));
             }
             let until = now_ms(started).saturating_add(REBIND_WAIT_MS);
-            let committed = wait_bounded(node, started, until, |node, _| {
-                node.stats.rebind_commits > 0
-            })
-            .map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
+            let committed = wait_bounded(node, started, until, |node, _| node.stats.rebind_commits > 0)
+                .map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
             if !committed {
-                return Err(
-                    Fault::Timeout.outcome(false, "trigger_a: no rebind commit was reached".into())
-                );
+                return Err(Fault::Timeout.outcome(false, "trigger_a: no rebind commit was reached".into()));
             }
             // The trigger frame is a probe, never business state.
             if measured.received != PACKETS as u64 || node.resources().inbox > 0 {
@@ -1247,12 +1158,7 @@ fn trigger_a_phase(
         sent_now,
         measured.received as usize,
     ))
-    .map_err(|()| {
-        Outcome::Failed(
-            "TRIGGER_A_WRITE",
-            "the trigger_a line could not be written".into(),
-        )
-    })
+    .map_err(|()| Outcome::Failed("TRIGGER_A_WRITE", "the trigger_a line could not be written".into()))
 }
 
 /// The commit side of a remap step: the new tuple must be the only thing that moved, and the
@@ -1268,10 +1174,7 @@ fn commit_step(
     if node.stats.rebind_commits != 1 {
         return Err(Outcome::Failed(
             "REBIND_COMMIT_COUNT",
-            format!(
-                "{phase}: {} commits instead of exactly one",
-                node.stats.rebind_commits
-            ),
+            format!("{phase}: {} commits instead of exactly one", node.stats.rebind_commits),
         ));
     }
     let current = endpoint_view(node, measured, now_ms(started))?;
@@ -1332,14 +1235,10 @@ fn trigger_b_phase(
         }
         Role::B => {
             let until = now_ms(started).saturating_add(REBIND_WAIT_MS);
-            let committed = wait_bounded(node, started, until, |node, _| {
-                node.stats.rebind_commits > 0
-            })
-            .map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
+            let committed = wait_bounded(node, started, until, |node, _| node.stats.rebind_commits > 0)
+                .map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
             if !committed {
-                return Err(
-                    Fault::Timeout.outcome(false, "trigger_b: no rebind commit was reached".into())
-                );
+                return Err(Fault::Timeout.outcome(false, "trigger_b: no rebind commit was reached".into()));
             }
             // The second trigger frame is a probe for B, so nothing may be delivered here either.
             if measured.received != PACKETS as u64 || node.resources().inbox > 0 {
@@ -1395,12 +1294,7 @@ fn trigger_b_phase(
         sent_now,
         measured.received as usize,
     ))
-    .map_err(|()| {
-        Outcome::Failed(
-            "TRIGGER_B_WRITE",
-            "the trigger_b line could not be written".into(),
-        )
-    })
+    .map_err(|()| Outcome::Failed("TRIGGER_B_WRITE", "the trigger_b line could not be written".into()))
 }
 
 /// The business block after the remap: eight more packets each way on the committed tuple.
@@ -1413,8 +1307,7 @@ fn post_phase(
     started: Instant,
 ) -> Result<(), Outcome> {
     let document = document(lines, node, started, "post")?;
-    only_phase(&document, "post")
-        .map_err(|code| Outcome::Failed(code, "the post document was rejected".into()))?;
+    only_phase(&document, "post").map_err(|code| Outcome::Failed(code, "the post document was rejected".into()))?;
     require_relayed(measured)?;
     let mut sent_now = 0;
     match role.counterpart() {
@@ -1423,22 +1316,13 @@ fn post_phase(
             let mut block = Block::default();
             send_block(node, role, path, &POST_SEQS, measured, started)?;
             sent_now = POST_SEQS.len();
-            let complete = receive_block(
-                node,
-                peers[&other],
-                other,
-                &POST_SEQS,
-                measured,
-                started,
-                &mut block,
-            )
-            .map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
+            let complete = receive_block(node, peers[&other], other, &POST_SEQS, measured, started, &mut block)
+                .map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
             recount(measured);
             block.judge("post", measured, &POST_SEQS, complete, false)?;
         }
         None => {
-            wait_forwarded(node, started, FORWARDED_POST)
-                .map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
+            wait_forwarded(node, started, FORWARDED_POST).map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
             measured.forwarded = Some(node.stats.forwarded);
             if measured.forwarded != Some(FORWARDED_POST) {
                 return Err(Fault::Timeout.outcome(
@@ -1497,10 +1381,7 @@ fn old_source_phase(
             // real failure, not a value to carry forward.
             match endpoint_view(node, measured, now) {
                 Ok(view) => {
-                    if let Some(field) = before
-                        .as_ref()
-                        .and_then(|before| steady_diff(before, &view))
-                    {
+                    if let Some(field) = before.as_ref().and_then(|before| steady_diff(before, &view)) {
                         moved = Some(field);
                     }
                     current = Some(view);
@@ -1553,10 +1434,7 @@ fn old_source_phase(
         if node.stats.rebind_commits != 1 {
             return Err(Outcome::Failed(
                 "REBIND_COMMIT_COUNT",
-                format!(
-                    "old_source: {} commits instead of one",
-                    node.stats.rebind_commits
-                ),
+                format!("old_source: {} commits instead of one", node.stats.rebind_commits),
             ));
         }
         let resources = node.resources();
@@ -1585,12 +1463,7 @@ fn old_source_phase(
         0,
         measured.received as usize,
     ))
-    .map_err(|()| {
-        Outcome::Failed(
-            "OLD_SOURCE_WRITE",
-            "the old_source line could not be written".into(),
-        )
-    })
+    .map_err(|()| Outcome::Failed("OLD_SOURCE_WRITE", "the old_source line could not be written".into()))
 }
 
 /// One more packet each way on the committed tuple, so the new path is proven still usable.
@@ -1603,8 +1476,7 @@ fn verify_phase(
     started: Instant,
 ) -> Result<(), Outcome> {
     let document = document(lines, node, started, "verify")?;
-    only_phase(&document, "verify")
-        .map_err(|code| Outcome::Failed(code, "the verify document was rejected".into()))?;
+    only_phase(&document, "verify").map_err(|code| Outcome::Failed(code, "the verify document was rejected".into()))?;
     require_relayed(measured)?;
     let seqs = [VERIFY_SEQ];
     let mut sent_now = 0;
@@ -1614,22 +1486,13 @@ fn verify_phase(
             let mut block = Block::default();
             send_block(node, role, path, &seqs, measured, started)?;
             sent_now = 1;
-            let complete = receive_block(
-                node,
-                peers[&other],
-                other,
-                &seqs,
-                measured,
-                started,
-                &mut block,
-            )
-            .map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
+            let complete = receive_block(node, peers[&other], other, &seqs, measured, started, &mut block)
+                .map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
             recount(measured);
             block.judge("verify", measured, &seqs, complete, false)?;
         }
         None => {
-            wait_forwarded(node, started, FORWARDED_REBIND)
-                .map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
+            wait_forwarded(node, started, FORWARDED_REBIND).map_err(|error| Outcome::Failed("REBIND_POLL", error))?;
             measured.forwarded = Some(node.stats.forwarded);
             if measured.forwarded != Some(FORWARDED_REBIND) {
                 return Err(Fault::Timeout.outcome(
@@ -1650,12 +1513,7 @@ fn verify_phase(
         sent_now,
         measured.received as usize,
     ))
-    .map_err(|()| {
-        Outcome::Failed(
-            "VERIFY_WRITE",
-            "the verify line could not be written".into(),
-        )
-    })
+    .map_err(|()| Outcome::Failed("VERIFY_WRITE", "the verify line could not be written".into()))
 }
 
 fn finish_phase(node: &mut Node, lines: &Lines, started: Instant) -> Result<(), Outcome> {
@@ -1664,8 +1522,7 @@ fn finish_phase(node: &mut Node, lines: &Lines, started: Instant) -> Result<(), 
 }
 
 fn finish_document(document: &Value) -> Result<(), Outcome> {
-    only_phase(document, "finish")
-        .map_err(|code| Outcome::Failed(code, "the finish document was rejected".into()))
+    only_phase(document, "finish").map_err(|code| Outcome::Failed(code, "the finish document was rejected".into()))
 }
 
 /// Everything the result line may report; every field keeps the value that was measured.
@@ -1719,28 +1576,22 @@ impl Measured {
     /// One place decides what a PASS claims, so no reporting shortcut can substitute for a fact.
     fn verdict(&self, role: Option<Role>) -> Result<(), (&'static str, String)> {
         let role = role.ok_or(("NO_ROLE", "the role is unknown".to_string()))?;
-        require(
-            self.tested,
-            "NOT_TESTED",
-            "no real protocol attempt was recorded",
-        )?;
+        require(self.tested, "NOT_TESTED", "no real protocol attempt was recorded")?;
         observations_complete(role, &self.observations)?;
         require(
             self.hints.len() == 3,
             "HINTS_MISSING",
             "the three observed endpoints were not accepted",
         )?;
-        let kind = self.connection_kind.ok_or((
-            "NO_CONNECTION_KIND",
-            "no connection kind was selected".to_string(),
-        ))?;
+        let kind = self
+            .connection_kind
+            .ok_or(("NO_CONNECTION_KIND", "no connection kind was selected".to_string()))?;
         let stats = self.stats.as_ref();
         let resources = self.resources.as_ref();
         match role {
             Role::R => {
                 require(
-                    self.neighbor_epochs.len() == 2
-                        && resources.is_some_and(|resources| resources.neighbors == 2),
+                    self.neighbor_epochs.len() == 2 && resources.is_some_and(|resources| resources.neighbors == 2),
                     "RELAY_NEIGHBORS",
                     "the Relay must hold exactly its two admitted Neighbors",
                 )?;
@@ -1775,8 +1626,7 @@ impl Measured {
                     "the Relay must not report business packet counts",
                 )?;
                 require(
-                    resources
-                        .is_some_and(|resources| resources.inbox == 0 && resources.sessions == 0),
+                    resources.is_some_and(|resources| resources.inbox == 0 && resources.sessions == 0),
                     "RELAY_INBOX",
                     "the Relay must not hold a delivered packet or a Session",
                 )?;
@@ -1791,9 +1641,7 @@ impl Measured {
                     }
                 };
                 require(
-                    stats.is_some_and(|stats| {
-                        stats.forwarded == expected && stats.wire_sent_data == expected
-                    }),
+                    stats.is_some_and(|stats| stats.forwarded == expected && stats.wire_sent_data == expected),
                     "RELAY_FORWARDED",
                     "the Relay did not forward exactly the frames of the selected kind",
                 )?;
@@ -1804,8 +1652,7 @@ impl Measured {
                 )?;
                 // The Relay owns no remap state of its own; the parent's NAT does the remapping.
                 require(
-                    stats
-                        .is_some_and(|stats| stats.rebind_commits == 0 && stats.rebind_probes == 0),
+                    stats.is_some_and(|stats| stats.rebind_commits == 0 && stats.rebind_probes == 0),
                     "RELAY_REBIND",
                     "the Relay must own no remap state",
                 )?;
@@ -1862,9 +1709,7 @@ impl Measured {
                 }
                 // A plain run may not carry any remap evidence at all.
                 require(
-                    self.rebind.initial.is_none()
-                        && self.rebind.current.is_none()
-                        && !self.rebind.remote_changed,
+                    self.rebind.initial.is_none() && self.rebind.current.is_none() && !self.rebind.remote_changed,
                     "REBIND_UNEXERCISED",
                     "a plain run reported remap state",
                 )?;
@@ -1913,14 +1758,14 @@ impl Measured {
             "REBIND_DIRECT_DENIED",
             "the remap branch requires the relayed connection kind",
         )?;
-        let initial = rebind.initial.as_ref().ok_or((
-            "REBIND_CONTEXT",
-            "the pre-remap transport view is missing".to_string(),
-        ))?;
-        let current = rebind.current.as_ref().ok_or((
-            "REBIND_CONTEXT",
-            "the post-remap transport view is missing".to_string(),
-        ))?;
+        let initial = rebind
+            .initial
+            .as_ref()
+            .ok_or(("REBIND_CONTEXT", "the pre-remap transport view is missing".to_string()))?;
+        let current = rebind
+            .current
+            .as_ref()
+            .ok_or(("REBIND_CONTEXT", "the post-remap transport view is missing".to_string()))?;
         if let Some(field) = diff(initial, current) {
             return Err((
                 "REBIND_CONTEXT",
@@ -2020,19 +1865,11 @@ struct State {
     measured: Measured,
 }
 impl State {
-    fn report(
-        self,
-        verdict: Verdict,
-        error: Option<(&'static str, String)>,
-        started: Instant,
-    ) -> Probe {
+    fn report(self, verdict: Verdict, error: Option<(&'static str, String)>, started: Instant) -> Probe {
         let elapsed_ms = now_ms(started);
         // The last word on the total wall: a PASS is impossible once the deadline is spent.
         if verdict == Verdict::Pass && elapsed_ms > DEADLINE_MS {
-            let error = Some((
-                "DEADLINE_EXCEEDED",
-                format!("the run finished after {elapsed_ms}ms"),
-            ));
+            let error = Some(("DEADLINE_EXCEEDED", format!("the run finished after {elapsed_ms}ms")));
             return Probe {
                 verdict: Verdict::Fail,
                 report: self.result(Verdict::Fail, error, elapsed_ms),
@@ -2042,12 +1879,7 @@ impl State {
         Probe { verdict, report }
     }
 
-    fn result(
-        &self,
-        verdict: Verdict,
-        error: Option<(&'static str, String)>,
-        elapsed_ms: u64,
-    ) -> Value {
+    fn result(&self, verdict: Verdict, error: Option<(&'static str, String)>, elapsed_ms: u64) -> Value {
         let (code, reason) = match error {
             Some((code, reason)) => (Value::from(code), Value::from(reason)),
             None => (Value::Null, Value::Null),
@@ -2143,11 +1975,7 @@ impl State {
     }
 }
 
-fn require(
-    condition: bool,
-    code: &'static str,
-    reason: &str,
-) -> Result<(), (&'static str, String)> {
+fn require(condition: bool, code: &'static str, reason: &str) -> Result<(), (&'static str, String)> {
     if condition {
         Ok(())
     } else {
@@ -2245,19 +2073,17 @@ fn observations_complete(role: Role, observations: &[Obs]) -> Result<(), (&'stat
             ),
         ));
     }
-    if observations.iter().any(|observation| {
-        observation.socket != SOCKET as u32 || observation.expires_at <= observation.observed_at
-    }) {
+    if observations
+        .iter()
+        .any(|observation| observation.socket != SOCKET as u32 || observation.expires_at <= observation.observed_at)
+    {
         return Err((
             "STUN_INCOMPLETE",
             "an observation was not a complete same-socket record".into(),
         ));
     }
     let local = observations[0].local_addr;
-    if observations
-        .iter()
-        .any(|observation| observation.local_addr != local)
-    {
+    if observations.iter().any(|observation| observation.local_addr != local) {
         return Err((
             "STUN_SOCKET_MISMATCH",
             "the observations did not share one local address".into(),
@@ -2275,26 +2101,17 @@ struct Config {
 fn config(line: &str, own: Role, own_public: [u8; 32]) -> Result<Config, &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "CONFIG_NOT_JSON")?;
     let object = value.as_object().ok_or("CONFIG_NOT_OBJECT")?;
-    if object.len() != 2
-        || !object.contains_key("peer_public_key_hex")
-        || !object.contains_key("network_id_hex")
-    {
+    if object.len() != 2 || !object.contains_key("peer_public_key_hex") || !object.contains_key("network_id_hex") {
         return Err("CONFIG_KEYS");
     }
-    let named = object["peer_public_key_hex"]
-        .as_object()
-        .ok_or("CONFIG_PEER_MAP")?;
+    let named = object["peer_public_key_hex"].as_object().ok_or("CONFIG_PEER_MAP")?;
     let expected = own.others();
-    if named.len() != expected.len() || !expected.iter().all(|role| named.contains_key(role.name()))
-    {
+    if named.len() != expected.len() || !expected.iter().all(|role| named.contains_key(role.name())) {
         return Err("CONFIG_PEER_ROLES");
     }
     let mut peers = BTreeMap::new();
     for other in expected {
-        let key = named[other.name()]
-            .as_str()
-            .and_then(unhex)
-            .ok_or("CONFIG_PEER_KEY")?;
+        let key = named[other.name()].as_str().and_then(unhex).ok_or("CONFIG_PEER_KEY")?;
         if key == own_public {
             return Err("CONFIG_SELF_PEER");
         }
@@ -2367,39 +2184,23 @@ fn only_phase(value: &Value, phase: &str) -> Result<(), &'static str> {
 
 /// The phase gate: the next document must name exactly the phase this role is waiting for. A name
 /// outside the fixed sequence is refused instead of being skipped.
-fn classify<'a>(
-    value: &'a Value,
-    expected: &'static str,
-) -> Result<&'a Value, (&'static str, String)> {
+fn classify<'a>(value: &'a Value, expected: &'static str) -> Result<&'a Value, (&'static str, String)> {
     if !value.is_object() {
-        return Err((
-            "PHASE_NOT_OBJECT",
-            "a phase document must be a JSON object".into(),
-        ));
+        return Err(("PHASE_NOT_OBJECT", "a phase document must be a JSON object".into()));
     }
     match value.get("phase").and_then(Value::as_str) {
         Some(name) if name == expected => Ok(value),
-        Some(name) if !PHASES.contains(&name) => Err((
-            "PHASE_UNKNOWN",
-            format!("`{name}` is not a phase of this scenario"),
-        )),
-        Some(name) => Err((
-            "PHASE_ORDER",
-            format!("expected `{expected}`, received `{name}`"),
-        )),
-        None => Err((
-            "PHASE_MISSING",
-            "a phase document did not name its phase".into(),
-        )),
+        Some(name) if !PHASES.contains(&name) => {
+            Err(("PHASE_UNKNOWN", format!("`{name}` is not a phase of this scenario")))
+        }
+        Some(name) => Err(("PHASE_ORDER", format!("expected `{expected}`, received `{name}`"))),
+        None => Err(("PHASE_MISSING", "a phase document did not name its phase".into())),
     }
 }
 
 /// The name a fetched document really carries; the branch selector reads it once.
 fn phase_name(value: &Value) -> Option<String> {
-    value
-        .get("phase")
-        .and_then(Value::as_str)
-        .map(str::to_string)
+    value.get("phase").and_then(Value::as_str).map(str::to_string)
 }
 
 /// Fetches the next document only to look at its phase, so the branch after `data` is decided by
@@ -2409,9 +2210,8 @@ fn peek(lines: &Lines, node: &mut Node, started: Instant) -> Result<Value, Outco
         let now = pump(node, started).map_err(|error| Outcome::Failed("PHASE_POLL", error))?;
         match lines.pending() {
             Some(Ok(line)) => {
-                let value: Value = serde_json::from_str(&line).map_err(|_| {
-                    Outcome::Failed("DOCUMENT_NOT_JSON", "a phase document was not JSON".into())
-                })?;
+                let value: Value = serde_json::from_str(&line)
+                    .map_err(|_| Outcome::Failed("DOCUMENT_NOT_JSON", "a phase document was not JSON".into()))?;
                 // Only the branch selector reads it here; the phase validates its own document.
                 match phase_name(&value) {
                     Some(name) if PHASES.contains(&name.as_str()) => return Ok(value),
@@ -2430,10 +2230,7 @@ fn peek(lines: &Lines, node: &mut Node, started: Instant) -> Result<Value, Outco
                 }
             }
             Some(Err(code)) => {
-                return Err(Outcome::Failed(
-                    code,
-                    "a phase document was not received".into(),
-                ));
+                return Err(Outcome::Failed(code, "a phase document was not received".into()));
             }
             None => {}
         }
@@ -2449,28 +2246,18 @@ fn peek(lines: &Lines, node: &mut Node, started: Instant) -> Result<Value, Outco
 
 /// The next fixed phase document, taken from the reader while the Node keeps being polled, so
 /// waiting for stdin never blocks the network.
-fn document(
-    lines: &Lines,
-    node: &mut Node,
-    started: Instant,
-    expected: &'static str,
-) -> Result<Value, Outcome> {
+fn document(lines: &Lines, node: &mut Node, started: Instant, expected: &'static str) -> Result<Value, Outcome> {
     loop {
         let now = pump(node, started).map_err(|error| Outcome::Failed("PHASE_POLL", error))?;
         match lines.pending() {
             Some(Ok(line)) => {
-                let value: Value = serde_json::from_str(&line).map_err(|_| {
-                    Outcome::Failed("DOCUMENT_NOT_JSON", "a phase document was not JSON".into())
-                })?;
-                classify(&value, expected)
-                    .map_err(|(code, reason)| Outcome::Failed(code, reason))?;
+                let value: Value = serde_json::from_str(&line)
+                    .map_err(|_| Outcome::Failed("DOCUMENT_NOT_JSON", "a phase document was not JSON".into()))?;
+                classify(&value, expected).map_err(|(code, reason)| Outcome::Failed(code, reason))?;
                 return Ok(value);
             }
             Some(Err(code)) => {
-                return Err(Outcome::Failed(
-                    code,
-                    "a phase document was not received".into(),
-                ));
+                return Err(Outcome::Failed(code, "a phase document was not received".into()));
             }
             None => {}
         }
@@ -2493,8 +2280,7 @@ fn emit(value: &Value) -> Result<(), ()> {
 
 fn pump(node: &mut Node, started: Instant) -> Result<u64, String> {
     let now = now_ms(started);
-    node.poll(WALL, now)
-        .map_err(|error| format!("poll: {error:?}"))?;
+    node.poll(WALL, now).map_err(|error| format!("poll: {error:?}"))?;
     probe_tick(node, now)?;
     Ok(now)
 }
@@ -2529,11 +2315,7 @@ fn probe_tick(node: &mut Node, now: u64) -> Result<(), String> {
         .map_err(|error| format!("probe_all: {error:?}"))
 }
 
-fn wait(
-    node: &mut Node,
-    started: Instant,
-    done: impl FnMut(&mut Node, u64) -> bool,
-) -> Result<bool, String> {
+fn wait(node: &mut Node, started: Instant, done: impl FnMut(&mut Node, u64) -> bool) -> Result<bool, String> {
     wait_bounded(node, started, DEADLINE_MS, done)
 }
 
@@ -2544,13 +2326,7 @@ fn wait_bounded(
     until: u64,
     done: impl FnMut(&mut Node, u64) -> bool,
 ) -> Result<bool, String> {
-    wait_until(
-        node,
-        until.min(DEADLINE_MS),
-        STEP_MS,
-        |node| pump(node, started),
-        done,
-    )
+    wait_until(node, until.min(DEADLINE_MS), STEP_MS, |node| pump(node, started), done)
 }
 
 fn pump_until(node: &mut Node, started: Instant, until: u64) -> Result<(), String> {
@@ -2565,11 +2341,7 @@ fn hint(measured: &Measured, role: Role) -> Result<SocketAddr, Outcome> {
 }
 
 fn names(roles: &[Role]) -> String {
-    roles
-        .iter()
-        .map(|role| role.name())
-        .collect::<Vec<_>>()
-        .join("+")
+    roles.iter().map(|role| role.name()).collect::<Vec<_>>().join("+")
 }
 
 /// The two Relay hop epochs are per Neighbor, so the same value twice is not two hops.
@@ -2693,10 +2465,7 @@ mod tests {
             // A must name B and R, never another set and never itself.
             config_line(&[("A", [1u8; 32]), ("R", [2u8; 32])], network),
             config_line(&[("B", [1u8; 32])], network),
-            config_line(
-                &[("B", [1u8; 32]), ("R", [2u8; 32]), ("A", [9u8; 32])],
-                network,
-            ),
+            config_line(&[("B", [1u8; 32]), ("R", [2u8; 32]), ("A", [9u8; 32])], network),
             config_line(&[("B", [1u8; 32]), ("R", [1u8; 32])], network),
             config_line(&[("B", [7u8; 32]), ("R", [2u8; 32])], network),
             format!(
@@ -2732,72 +2501,34 @@ mod tests {
     #[test]
     fn hints_accept_only_the_three_fixed_public_mappings() {
         let good = hints_line(
-            [
-                "192.168.170.2:40001",
-                "192.168.170.3:40002",
-                "192.168.170.4:47777",
-            ],
+            ["192.168.170.2:40001", "192.168.170.3:40002", "192.168.170.4:47777"],
             false,
         );
         let value: Value = serde_json::from_str(&good).expect("json");
         let parsed = hints(&value).expect("three fixed mappings");
-        assert_eq!(
-            parsed[&Role::A],
-            SocketAddr::from(([192, 168, 170, 2], 40_001))
-        );
+        assert_eq!(parsed[&Role::A], SocketAddr::from(([192, 168, 170, 2], 40_001)));
         assert_eq!(parsed.len(), 3);
         for line in [
             // A foreign public address, a zero port, a global or wildcard mapping and a duplicate.
             hints_line(
-                [
-                    "192.168.170.9:40001",
-                    "192.168.170.3:40002",
-                    "192.168.170.4:47777",
-                ],
+                ["192.168.170.9:40001", "192.168.170.3:40002", "192.168.170.4:47777"],
+                false,
+            ),
+            hints_line(["192.168.170.2:0", "192.168.170.3:40002", "192.168.170.4:47777"], false),
+            hints_line(
+                ["203.0.113.7:40001", "192.168.170.3:40002", "192.168.170.4:47777"],
+                false,
+            ),
+            hints_line(["0.0.0.0:40001", "192.168.170.3:40002", "192.168.170.4:47777"], false),
+            hints_line(
+                ["192.168.170.2:40001", "192.168.170.2:40001", "192.168.170.4:47777"],
                 false,
             ),
             hints_line(
-                [
-                    "192.168.170.2:0",
-                    "192.168.170.3:40002",
-                    "192.168.170.4:47777",
-                ],
-                false,
-            ),
-            hints_line(
-                [
-                    "203.0.113.7:40001",
-                    "192.168.170.3:40002",
-                    "192.168.170.4:47777",
-                ],
-                false,
-            ),
-            hints_line(
-                [
-                    "0.0.0.0:40001",
-                    "192.168.170.3:40002",
-                    "192.168.170.4:47777",
-                ],
-                false,
-            ),
-            hints_line(
-                [
-                    "192.168.170.2:40001",
-                    "192.168.170.2:40001",
-                    "192.168.170.4:47777",
-                ],
-                false,
-            ),
-            hints_line(
-                [
-                    "192.168.170.2:40001",
-                    "192.168.170.3:40002",
-                    "192.168.170.4:47777",
-                ],
+                ["192.168.170.2:40001", "192.168.170.3:40002", "192.168.170.4:47777"],
                 true,
             ),
-            r#"{"phase":"hints","endpoints":{"A":"192.168.170.2:1","B":"192.168.170.3:2"}}"#
-                .to_string(),
+            r#"{"phase":"hints","endpoints":{"A":"192.168.170.2:1","B":"192.168.170.3:2"}}"#.to_string(),
         ] {
             let value: Value = serde_json::from_str(&line).expect("json");
             assert!(hints(&value).is_err(), "{line}");
@@ -2816,8 +2547,7 @@ mod tests {
         // Every phase of the scenario is a real phase name, including the remap branch.
         assert_eq!(PHASES.len(), 12);
         for phase in PHASES {
-            let document: Value =
-                serde_json::from_str(&format!(r#"{{"phase":"{phase}"}}"#)).expect("json");
+            let document: Value = serde_json::from_str(&format!(r#"{{"phase":"{phase}"}}"#)).expect("json");
             assert_eq!(phase_name(&document).as_deref(), Some(phase));
             assert!(classify(&document, phase).is_ok(), "{phase}");
             // A known phase still may not arrive where it is not expected.
@@ -2827,17 +2557,13 @@ mod tests {
         }
         // A name outside the fixed vocabulary is refused as unknown, never accepted.
         for name in ["rebind", "start", "paths_ready", ""] {
-            let document: Value =
-                serde_json::from_str(&format!(r#"{{"phase":"{name}"}}"#)).expect("json");
+            let document: Value = serde_json::from_str(&format!(r#"{{"phase":"{name}"}}"#)).expect("json");
             let (code, _) = classify(&document, "finish").expect_err("unknown");
             assert_eq!(code, "PHASE_UNKNOWN", "{name}");
             assert!(peek_rejects(&document));
         }
         let missing: Value = serde_json::from_str(r#"{"step":1}"#).expect("json");
-        assert_eq!(
-            classify(&missing, "finish").expect_err("no phase").0,
-            "PHASE_MISSING"
-        );
+        assert_eq!(classify(&missing, "finish").expect_err("no phase").0, "PHASE_MISSING");
         let not_object: Value = serde_json::from_str("[1]").expect("json");
         assert_eq!(
             classify(&not_object, "finish").expect_err("not object").0,
@@ -2863,18 +2589,10 @@ mod tests {
 
     #[test]
     fn paths_document_names_exactly_one_connection_kind() {
-        let direct: Value =
-            serde_json::from_str(r#"{"phase":"paths","connection_kind":"direct"}"#).expect("json");
-        assert_eq!(
-            connection_kind(&direct).expect("direct"),
-            ConnectionKind::Direct
-        );
-        let relayed: Value =
-            serde_json::from_str(r#"{"phase":"paths","connection_kind":"relayed"}"#).expect("json");
-        assert_eq!(
-            connection_kind(&relayed).expect("relayed"),
-            ConnectionKind::Relayed
-        );
+        let direct: Value = serde_json::from_str(r#"{"phase":"paths","connection_kind":"direct"}"#).expect("json");
+        assert_eq!(connection_kind(&direct).expect("direct"), ConnectionKind::Direct);
+        let relayed: Value = serde_json::from_str(r#"{"phase":"paths","connection_kind":"relayed"}"#).expect("json");
+        assert_eq!(connection_kind(&relayed).expect("relayed"), ConnectionKind::Relayed);
         for line in [
             r#"{"phase":"paths","connection_kind":"hop"}"#,
             r#"{"phase":"paths"}"#,
@@ -2883,10 +2601,7 @@ mod tests {
             let value: Value = serde_json::from_str(line).expect("json");
             assert!(connection_kind(&value).is_err(), "{line}");
         }
-        assert_eq!(
-            ConnectionKind::Direct.hops(Role::A, Role::B),
-            vec![Role::A, Role::B]
-        );
+        assert_eq!(ConnectionKind::Direct.hops(Role::A, Role::B), vec![Role::A, Role::B]);
         assert_eq!(
             ConnectionKind::Relayed.hops(Role::B, Role::A),
             vec![Role::B, Role::R, Role::A]
@@ -2901,10 +2616,7 @@ mod tests {
                 assert_eq!(packet.len(), INNER_FLOOR);
                 assert!(packet.len() >= 128);
                 assert_eq!(packet[0], 0x45);
-                assert_eq!(
-                    u16::from_be_bytes([packet[2], packet[3]]) as usize,
-                    packet.len()
-                );
+                assert_eq!(u16::from_be_bytes([packet[2], packet[3]]) as usize, packet.len());
                 assert_eq!(packet[9], INNER_PROTOCOL);
                 let sum: u32 = packet[..INNER_HEADER]
                     .as_chunks::<2>()
@@ -3235,12 +2947,7 @@ mod tests {
     #[test]
     fn the_trigger_sequence_is_spent_and_never_delivered() {
         let rebind = passing_rebind();
-        assert!(
-            !rebind
-                .received_set
-                .iter()
-                .any(|(_, seq)| *seq == TRIGGER_SEQ)
-        );
+        assert!(!rebind.received_set.iter().any(|(_, seq)| *seq == TRIGGER_SEQ));
         assert_eq!(rebind.rebind.trigger_dropped, 1);
         // Seventeen delivered sequences out of eighteen sent Counters: the gap is the trigger.
         assert_eq!(rebind.sent_counters.len() as u64, REBIND_SENT);
@@ -3271,9 +2978,7 @@ mod tests {
         assert!(rebind.counter_contiguous);
         // A reset, a repeat or a gap after the trigger is refused.
         for broken in [
-            (0..REBIND_SENT)
-                .map(|n| n % PACKETS as u64)
-                .collect::<Vec<_>>(),
+            (0..REBIND_SENT).map(|n| n % PACKETS as u64).collect::<Vec<_>>(),
             (0..REBIND_SENT).map(|n| n + 1).collect::<Vec<_>>(),
             (0..REBIND_SENT - 1).chain([99]).collect::<Vec<_>>(),
         ] {
@@ -3302,11 +3007,7 @@ mod tests {
         let mut after = before.clone();
         assert_eq!(steady_diff(&before, &after), None);
         after.remote_addr.set_port(before.remote_addr.port() + 1);
-        assert_eq!(
-            diff(&before, &after),
-            None,
-            "a transition may change only its remote"
-        );
+        assert_eq!(diff(&before, &after), None, "a transition may change only its remote");
         assert_eq!(steady_diff(&before, &after), Some("remote_addr"));
     }
 
@@ -3345,10 +3046,7 @@ mod tests {
         let initial = own_transport();
         let moved = moved_transport();
         assert_eq!(diff(&initial, &moved), None);
-        assert_eq!(
-            initial.remote_addr,
-            SocketAddr::from(([192, 168, 170, 4], 40_004))
-        );
+        assert_eq!(initial.remote_addr, SocketAddr::from(([192, 168, 170, 4], 40_004)));
         assert_ne!(initial.remote_addr, moved.remote_addr);
         // Each field a remap is not allowed to touch is caught by itself.
         for (field, edit) in [
@@ -3386,8 +3084,7 @@ mod tests {
             ),
             (
                 "kind",
-                (|t: &mut TransportSnapshot| t.kind = "TrustedLab".to_string())
-                    as fn(&mut TransportSnapshot),
+                (|t: &mut TransportSnapshot| t.kind = "TrustedLab".to_string()) as fn(&mut TransportSnapshot),
             ),
             (
                 "local_addr",
@@ -3504,16 +3201,8 @@ mod tests {
 
     #[test]
     fn relay_pass_requires_zero_business_state() {
-        assert!(
-            passing_relay(ConnectionKind::Relayed)
-                .verdict(Some(Role::R))
-                .is_ok()
-        );
-        assert!(
-            passing_relay(ConnectionKind::Direct)
-                .verdict(Some(Role::R))
-                .is_ok()
-        );
+        assert!(passing_relay(ConnectionKind::Relayed).verdict(Some(Role::R)).is_ok());
+        assert!(passing_relay(ConnectionKind::Direct).verdict(Some(Role::R)).is_ok());
         // R holds no business Session, no Path and no delivered packet.
         fails_relay(|measured| measured.session_count = 1);
         fails_relay(|measured| measured.session_epoch = Some([1u8; 16]));
@@ -3586,16 +3275,8 @@ mod tests {
         relayed.forwarded = Some(0);
         assert!(relayed.verdict(Some(Role::R)).is_err());
         // A forwarding Relay is not a data endpoint and must not pass as one.
-        assert!(
-            passing_relay(ConnectionKind::Relayed)
-                .verdict(Some(Role::A))
-                .is_err()
-        );
-        assert!(
-            passing(ConnectionKind::Relayed)
-                .verdict(Some(Role::R))
-                .is_err()
-        );
+        assert!(passing_relay(ConnectionKind::Relayed).verdict(Some(Role::A)).is_err());
+        assert!(passing(ConnectionKind::Relayed).verdict(Some(Role::R)).is_err());
     }
 
     #[test]

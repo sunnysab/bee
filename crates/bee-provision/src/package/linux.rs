@@ -1,8 +1,6 @@
 //! Linux 使用独占目录准备治理状态，再发布票据和配置。
 use super::{JoinOptions, Materials, MemberInstallation, VerifiedPackage, text};
-use crate::device::{
-    bind_addresses, checked_config_output, publish_cleanup_error, remove_and_sync, write_new,
-};
+use crate::device::{bind_addresses, checked_config_output, publish_cleanup_error, remove_and_sync, write_new};
 use bee_core::{Error, Result, RpcFailure, encoding::hex, identity::Identity};
 use bee_local_config::management_store as management;
 use std::{
@@ -19,8 +17,7 @@ pub(super) fn listeners(binds: &[&str]) -> Result<Vec<String>> {
     if binds.is_empty() {
         return Ok(Vec::new());
     }
-    bind_addresses(binds.iter().copied(), false)
-        .map_err(|_| Error::Rpc(RpcFailure::JoinBindAddress))
+    bind_addresses(binds.iter().copied(), false).map_err(|_| Error::Rpc(RpcFailure::JoinBindAddress))
 }
 
 pub(super) fn control_socket(
@@ -35,9 +32,7 @@ pub(super) fn control_socket(
     use bee_local_config::network_registry::Instance;
     match options.control {
         ControlLocation::Network => {
-            return Ok(
-                text(&Instance::for_network(verified.network_id).member_socket())?.to_owned(),
-            );
+            return Ok(text(&Instance::for_network(verified.network_id).member_socket())?.to_owned());
         }
         ControlLocation::Instance(instance) => {
             return Ok(text(&instance.member_socket())?.to_owned());
@@ -48,8 +43,7 @@ pub(super) fn control_socket(
     if options.config_output == Some(path.as_path()) || fs::symlink_metadata(&path).is_ok() {
         return Err(Error::Rpc(RpcFailure::JoinControlSocket));
     }
-    std::os::unix::net::SocketAddr::from_pathname(&path)
-        .map_err(|_| Error::Rpc(RpcFailure::JoinControlSocket))?;
+    std::os::unix::net::SocketAddr::from_pathname(&path).map_err(|_| Error::Rpc(RpcFailure::JoinControlSocket))?;
     Ok(text(&path)?.to_owned())
 }
 
@@ -101,10 +95,9 @@ pub(super) fn publish(
             write_new(&stage.join(&peer.name), &peer.bytes)?;
         }
         File::open(&stage)?.sync_all()?;
-        let from = CString::new(stage.as_os_str().as_bytes())
-            .map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
-        let to = CString::new(state_path.as_os_str().as_bytes())
-            .map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
+        let from = CString::new(stage.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
+        let to =
+            CString::new(state_path.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
         bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
         if let Err(error) = write_new(ticket_path, &ticket) {
             return Err(publish_cleanup_error(

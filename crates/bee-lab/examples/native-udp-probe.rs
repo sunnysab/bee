@@ -50,8 +50,7 @@ fn wall() -> Result<u64> {
 }
 #[cfg(target_os = "linux")]
 fn has_tamper_margin(wall: u64, long_end: u64) -> bool {
-    wall.checked_add(2)
-        .is_some_and(|deadline| deadline < long_end)
+    wall.checked_add(2).is_some_and(|deadline| deadline < long_end)
 }
 #[cfg(target_os = "linux")]
 use bee_core::encoding::hex;
@@ -85,10 +84,7 @@ fn arguments(args: &[String]) -> Result<RawFd> {
 #[cfg(target_os = "linux")]
 fn inherited_key(fd: RawFd, sealed: bool) -> Result<File> {
     // SAFETY: this borrowed validity query has no pointer argument and takes no ownership.
-    require(
-        unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0,
-        "KEY_FD_NOT_OPEN",
-    )?;
+    require(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0, "KEY_FD_NOT_OPEN")?;
     // SAFETY: the single-threaded caller uniquely transfers this inherited, now validated FD;
     // no close or allocation occurs between the borrowed query and ownership transfer.
     let file = unsafe { File::from_raw_fd(fd) };
@@ -123,10 +119,7 @@ fn create_key(fd: RawFd) -> Result<()> {
     file.seek(SeekFrom::Start(0)).map_err(|_| "KEY_SEEK")?;
     let identity = Identity::generate().map_err(|_| "KEY_GENERATE")?;
     identity.write_private(&mut file).map_err(|_| "KEY_WRITE")?;
-    require(
-        file.metadata().map_err(|_| "KEY_METADATA")?.len() == 132,
-        "KEY_LENGTH",
-    )?;
+    require(file.metadata().map_err(|_| "KEY_METADATA")?.len() == 132, "KEY_LENGTH")?;
     file.seek(SeekFrom::Start(0)).map_err(|_| "KEY_SEEK")?;
     drop(file);
     println!(
@@ -193,19 +186,8 @@ fn int_option(fd: RawFd, level: i32, option: i32) -> Result<i32> {
     let mut value: libc::c_int = 0;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: value and len are live writable buffers of the declared size; fd stays borrowed.
-    let rc = unsafe {
-        libc::getsockopt(
-            fd,
-            level,
-            option,
-            std::ptr::from_mut(&mut value).cast(),
-            &mut len,
-        )
-    };
-    require(
-        rc == 0 && len as usize == size_of::<libc::c_int>(),
-        "SOCKET_OPTION",
-    )?;
+    let rc = unsafe { libc::getsockopt(fd, level, option, std::ptr::from_mut(&mut value).cast(), &mut len) };
+    require(rc == 0 && len as usize == size_of::<libc::c_int>(), "SOCKET_OPTION")?;
     Ok(value)
 }
 #[cfg(target_os = "linux")]
@@ -279,18 +261,12 @@ fn claim(addresses: &[SocketAddr]) -> Result<Vec<SocketFact>> {
                 // SAFETY: F_GETFD has no pointer or third argument.
                 let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
                 require(
-                    flags >= 0
-                        && fd_flags >= 0
-                        && flags & libc::O_NONBLOCK != 0
-                        && fd_flags & libc::FD_CLOEXEC != 0,
+                    flags >= 0 && fd_flags >= 0 && flags & libc::O_NONBLOCK != 0 && fd_flags & libc::FD_CLOEXEC != 0,
                     "SOCKET_FLAGS",
                 )?;
                 require(device(fd)? == b"eno1\0", "SOCKET_DEVICE")?;
                 // SAFETY: static device name is NUL-terminated and live for the call.
-                require(
-                    unsafe { libc::if_nametoindex(c"eno1".as_ptr()) } == 2,
-                    "DEVICE_INDEX",
-                )?;
+                require(unsafe { libc::if_nametoindex(c"eno1".as_ptr()) } == 2, "DEVICE_INDEX")?;
                 let only = if address.is_ipv6() {
                     Some(int_option(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)?)
                 } else {
@@ -387,9 +363,7 @@ fn closed(node: &Node, clone: &HostPermit, facts: &[SocketFact]) -> Result<Value
     )?;
     let r = node.resources();
     require(
-        node.member_count().is_none()
-            && node.mesh_controller_resources().is_none()
-            && r.autonomy.is_none(),
+        node.member_count().is_none() && node.mesh_controller_resources().is_none() && r.autonomy.is_none(),
         "METADATA_NOT_RETIRED",
     )?;
     require(
@@ -415,11 +389,9 @@ fn closed(node: &Node, clone: &HostPermit, facts: &[SocketFact]) -> Result<Value
         "RESOURCES_NOT_RETIRED",
     )?;
     absent(facts)?; // Node remains alive here; compare inode identity across every self FD.
-    Ok(
-        json!({"addresses":[],"member_count":null,"controller_resources":null,
+    Ok(json!({"addresses":[],"member_count":null,"controller_resources":null,
         "autonomy":null,"socket_inodes_absent_before_drop":true,"retired_socket_inodes":facts.iter().map(|fact|fact.inode).collect::<Vec<_>>(),"shared_clone":"NATIVE_CLOSED","poll_error":"NATIVE_CLOSED",
-        "send":zero_send(node)?}),
-    )
+        "send":zero_send(node)?}))
 }
 
 // This protected snapshot only constrains the fixture and labels observed expiry;
@@ -433,10 +405,7 @@ fn permit_window(path: &Path, addresses: &[SocketAddr], public: [u8; 32]) -> Res
         .map_err(|_| "PERMIT_SNAPSHOT_OPEN")?;
     let m = file.metadata().map_err(|_| "PERMIT_SNAPSHOT_METADATA")?;
     require(
-        m.is_file()
-            && m.uid() == rustix::process::geteuid().as_raw()
-            && m.mode() & 0o7777 == 0o600
-            && m.len() <= 65536,
+        m.is_file() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o7777 == 0o600 && m.len() <= 65536,
         "PERMIT_SNAPSHOT_PROTECTION",
     )?;
     let mut bytes = Vec::new();
@@ -455,8 +424,7 @@ fn permit_window(path: &Path, addresses: &[SocketAddr], public: [u8; 32]) -> Res
         .and_then(|name| Group::new(name).ok())
         .ok_or("PERMIT_FIXTURE_SCOPE")?;
     require(
-        v["hosts"]
-            == json!([{"name":host.as_str(),"public_key":hex(&public),"network_group":group.as_str()}])
+        v["hosts"] == json!([{"name":host.as_str(),"public_key":hex(&public),"network_group":group.as_str()}])
             && v["interfaces"] == json!([{"name":"eno1","index":2,"addresses":ips}])
             && v["max_connections"] == 2
             && v["max_bytes_per_second"] == 65536
@@ -479,10 +447,7 @@ fn permit_window(path: &Path, addresses: &[SocketAddr], public: [u8; 32]) -> Res
 }
 // Only allowlisted self metadata is serialized; never include the status body or environment.
 #[cfg(target_os = "linux")]
-fn status_field<'a>(
-    text: Option<&'a str>,
-    name: &str,
-) -> std::result::Result<&'a str, &'static str> {
+fn status_field<'a>(text: Option<&'a str>, name: &str) -> std::result::Result<&'a str, &'static str> {
     let text = text.ok_or("PROC_STATUS_UNAVAILABLE")?;
     let mut fields = text.lines().filter_map(|line| {
         let (key, value) = line.split_once(':')?;
@@ -548,11 +513,7 @@ fn kernel_metadata() -> Value {
         return json!({"state":"unknown", "error":"UNAME_FAILED"});
     }
     let text = |bytes: &[libc::c_char]| {
-        let bytes: Vec<u8> = bytes
-            .iter()
-            .take_while(|&&b| b != 0)
-            .map(|&b| b as u8)
-            .collect();
+        let bytes: Vec<u8> = bytes.iter().take_while(|&&b| b != 0).map(|&b| b as u8).collect();
         String::from_utf8_lossy(&bytes).into_owned()
     };
     json!({"state":"known", "release":text(&name.release), "version":text(&name.version), "machine":text(&name.machine)})
@@ -658,16 +619,8 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
         },
     };
     let (wall, mono) = clock.now()?;
-    let mut node = Node::bind_native_member(
-        first,
-        config(),
-        &addresses,
-        Limits::default(),
-        short,
-        wall,
-        mono,
-    )
-    .map_err(|_| "SHORT_BIND")?;
+    let mut node = Node::bind_native_member(first, config(), &addresses, Limits::default(), short, wall, mono)
+        .map_err(|_| "SHORT_BIND")?;
     require(
         node.addresses().map_err(|_| "ADDRESSES")? == addresses,
         "BOUND_ADDRESSES",
@@ -695,30 +648,17 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
     drop(node);
     let (wall, mono) = clock.now()?;
     long_clone.check().map_err(|_| "WITNESS_PERMIT_EXPIRED")?;
-    let mut witness = Node::bind_native_member(
-        second,
-        config(),
-        &addresses,
-        Limits::default(),
-        long,
-        wall,
-        mono,
-    )
-    .map_err(|_| "WITNESS_BIND")?;
+    let mut witness = Node::bind_native_member(second, config(), &addresses, Limits::default(), long, wall, mono)
+        .map_err(|_| "WITNESS_BIND")?;
     require(
         witness.addresses().map_err(|_| "ADDRESSES")? == addresses,
         "BOUND_ADDRESSES",
     )?;
     let facts = claim(&addresses)?;
-    let next = witness
-        .next_record_sequence()
-        .map_err(|_| "RECORD_SEQUENCE")?;
+    let next = witness.next_record_sequence().map_err(|_| "RECORD_SEQUENCE")?;
     require(next > prior, "RECORD_SEQUENCE_NOT_ADVANCED")?;
     clock.emit("BOUND_WITNESS", json!({"sockets":facts.iter().map(SocketFact::json).collect::<Vec<_>>(),"record_sequence":next,"prior_record_sequence":prior,"node_id":hex(&witness.id()),"network_id":hex(&network),"authority_public":hex(&root.public()),"send":zero_send(&witness)?}))?;
-    let v4 = facts
-        .iter()
-        .find(|f| f.address.is_ipv4())
-        .ok_or("WITNESS_V4")?;
+    let v4 = facts.iter().find(|f| f.address.is_ipv4()).ok_or("WITNESS_V4")?;
     require(
         socket_fds()?.contains(&(v4.fd, v4.inode))
             && local_address(v4.fd)? == v4.address
@@ -729,15 +669,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
     require(has_tamper_margin(wall, long_end), "TAMPER_EXPIRY_MARGIN")?;
     // SAFETY: this is the uniquely claimed, still Node-owned IPv4 FD. A zero length
     // clears only its device option; ownership is never taken, duplicated or closed.
-    let rc = unsafe {
-        libc::setsockopt(
-            v4.fd,
-            libc::SOL_SOCKET,
-            libc::SO_BINDTODEVICE,
-            std::ptr::null(),
-            0,
-        )
-    };
+    let rc = unsafe { libc::setsockopt(v4.fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, std::ptr::null(), 0) };
     if rc != 0 {
         let failure = DeviceClearFailure::capture(rc);
         let diagnostic = failure.facts(v4, self_metadata());
@@ -752,10 +684,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
     // No logging, sleeping or packet I/O between tamper/readback and the normal SDK poll.
     let result = witness.poll(wall, mono);
     require(
-        matches!(
-            result,
-            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
-        ),
+        matches!(result, Err(Error::Transport(bee_core::TransportError::PolicyClosed))),
         "UNEXPECTED_TAMPER_POLL",
     )?;
     require(clock.now()?.0 < long_end, "TAMPER_CONFOUNDED_BY_EXPIRY")?;
@@ -791,9 +720,7 @@ fn run(args: &[String], fd: RawFd, clock: &Clock) -> Result<()> {
 fn main() {
     // Avoid accidental secret-bearing panic diagnostics; never format SDK errors or arguments.
     std::panic::set_hook(Box::new(|_| eprintln!("PROBE_PANIC")));
-    let clock = Clock {
-        start: Instant::now(),
-    };
+    let clock = Clock { start: Instant::now() };
     let limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -832,11 +759,7 @@ mod tests {
         };
         // SAFETY: this test reads and writes only its own thread-local errno slot.
         let original = unsafe { *libc::__errno_location() };
-        for (errno, name) in [
-            (libc::EPERM, "EPERM"),
-            (libc::EINVAL, "EINVAL"),
-            (libc::EBADF, "EBADF"),
-        ] {
+        for (errno, name) in [(libc::EPERM, "EPERM"), (libc::EINVAL, "EINVAL"), (libc::EBADF, "EBADF")] {
             // SAFETY: the libc errno slot belongs to this thread and is writable.
             unsafe { *libc::__errno_location() = errno };
             let failure = DeviceClearFailure::capture(-1);
@@ -885,8 +808,7 @@ mod tests {
             assert_eq!(value["CapEff"]["state"], "unknown");
             assert!(value["CapEff"]["cap_net_raw"].is_null());
         }
-        let duplicate =
-            status_metadata(Some("CapEff: 0000000000000000\nCapEff: 0000000000002000\n"));
+        let duplicate = status_metadata(Some("CapEff: 0000000000000000\nCapEff: 0000000000002000\n"));
         assert_eq!(duplicate["CapEff"]["error"], "FIELD_DUPLICATE");
         let unavailable = status_metadata(None);
         assert_eq!(unavailable["CapEff"]["state"], "unknown");
@@ -936,12 +858,7 @@ mod tests {
         }
         assert_eq!(key_fd("3"), Ok(3));
         assert_eq!(key_fd("127"), Ok(127));
-        for text in [
-            "0".repeat(12),
-            "A".repeat(12),
-            "1".repeat(11),
-            "g".repeat(12),
-        ] {
+        for text in ["0".repeat(12), "A".repeat(12), "1".repeat(11), "g".repeat(12)] {
             assert!(network(&text).is_err());
         }
         assert_eq!(network(&"01".repeat(6)), Ok([1; 6]));
@@ -963,9 +880,7 @@ mod tests {
         };
         // SAFETY: storage is sufficiently large/aligned for the copied concrete sockaddr.
         unsafe {
-            std::ptr::from_mut(&mut raw)
-                .cast::<libc::sockaddr_in>()
-                .write(addr);
+            std::ptr::from_mut(&mut raw).cast::<libc::sockaddr_in>().write(addr);
         }
         assert_eq!(
             decode_address(&raw, size_of::<libc::sockaddr_in>()),

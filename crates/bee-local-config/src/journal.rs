@@ -118,9 +118,7 @@ impl Journal {
         owner: NodeId,
         allow_create: bool,
         #[cfg(any(target_os = "linux", windows))] management: Option<&ManagementConfig>,
-        #[cfg(not(any(target_os = "linux", windows)))] management: Option<
-            &std::convert::Infallible,
-        >,
+        #[cfg(not(any(target_os = "linux", windows)))] management: Option<&std::convert::Infallible>,
     ) -> Result<Self> {
         if network == [0; 6] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_SEQUENCE_CONTEXT"));
@@ -135,11 +133,7 @@ impl Journal {
         let mut expected = Vec::with_capacity(PREFIX);
         expected.extend_from_slice(MAGIC);
         #[cfg(any(target_os = "linux", windows))]
-        let schema = if member {
-            MEMBER_SCHEMA
-        } else {
-            SERVICE_SCHEMA
-        };
+        let schema = if member { MEMBER_SCHEMA } else { SERVICE_SCHEMA };
         #[cfg(not(any(target_os = "linux", windows)))]
         let schema = SERVICE_SCHEMA;
         expected.extend_from_slice(&schema.to_be_bytes());
@@ -186,9 +180,7 @@ impl Journal {
         let (mut file, created) = if allow_create {
             match options().create_new(true).open(path) {
                 Ok(file) => (file, true),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    (options().open(path)?, false)
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (options().open(path)?, false),
                 Err(error) => return Err(error.into()),
             }
         } else {
@@ -209,10 +201,7 @@ impl Journal {
         #[cfg(unix)]
         let uid = rustix::process::geteuid().as_raw();
         #[cfg(unix)]
-        if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.permissions().mode() & 0o077 != 0
-        {
+        if !metadata.is_file() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::Store(StoreError::UnsafeSequenceJournal));
         }
         #[cfg(unix)]
@@ -260,10 +249,7 @@ impl Journal {
         let b = decode(&prefix, &bytes[SLOT..])?;
         let (active, newer, older) = if a.0 > b.0 { (0, a, b) } else { (1, b, a) };
         let initial = newer == (1, 1) && older == (0, 1);
-        if older.0.checked_add(1) != Some(newer.0)
-            || newer.1 < older.1
-            || (newer.1 == older.1 && !initial)
-        {
+        if older.0.checked_add(1) != Some(newer.0) || newer.1 < older.1 || (newer.1 == older.1 && !initial) {
             return Err(Error::Store(StoreError::SequenceJournalCorrupt));
         }
         Ok(Self {
@@ -327,9 +313,8 @@ impl Journal {
         let inactive = 1 - self.active;
         let bytes = slot(&self.prefix, generation, next);
         self.poisoned = true;
-        self.file.seek(SeekFrom::Start(
-            (self.prefix.len() + inactive * SLOT) as u64,
-        ))?;
+        self.file
+            .seek(SeekFrom::Start((self.prefix.len() + inactive * SLOT) as u64))?;
         self.file.write_all(&bytes)?;
         self.file.sync_all()?;
         self.generation = generation;
@@ -341,24 +326,16 @@ impl Journal {
 }
 
 #[cfg(windows)]
-fn windows_open(
-    path: &Path,
-    allow_create: bool,
-    prefix: &[u8],
-) -> Result<(File, bool, ProtectedDir)> {
+fn windows_open(path: &Path, allow_create: bool, prefix: &[u8]) -> Result<(File, bool, ProtectedDir)> {
     use std::{ffi::OsStr, io};
-    let parent = path
-        .parent()
-        .ok_or(Error::Store(StoreError::UnsafeSequenceJournal))?;
+    let parent = path.parent().ok_or(Error::Store(StoreError::UnsafeSequenceJournal))?;
     let name = path
         .file_name()
         .ok_or(Error::Store(StoreError::UnsafeSequenceJournal))?;
     let directory = ProtectedDir::open(parent)?;
     let existing = || {
         directory.open_file(name, true).map_err(|error| {
-            if error.raw_os_error()
-                == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
-            {
+            if error.raw_os_error() == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32) {
                 Error::Store(StoreError::SequenceJournalLocked)
             } else if error.kind() == io::ErrorKind::NotFound {
                 Error::Store(StoreError::SequenceJournalRequired)
@@ -564,9 +541,7 @@ mod tests {
         let link = t.0.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         let original_error = Journal::open(&link, [1; 6], [2; 32]).err().unwrap();
-        let existing_error = Journal::open_existing(&link, [1; 6], [2; 32])
-            .err()
-            .unwrap();
+        let existing_error = Journal::open_existing(&link, [1; 6], [2; 32]).err().unwrap();
         assert!(!matches!(
             existing_error,
             Error::Store(StoreError::SequenceJournalRequired)
@@ -760,8 +735,7 @@ mod epoch_rotation_tests {
 
     fn temp() -> std::path::PathBuf {
         let id = u64::from_be_bytes(bee_core::random().unwrap());
-        let path =
-            std::env::temp_dir().join(format!("bee-journal-rot-{}-{id:x}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("bee-journal-rot-{}-{id:x}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
@@ -784,8 +758,7 @@ mod epoch_rotation_tests {
     fn an_epoch_change_conflicts_with_the_existing_member_journal() {
         let dir = temp();
         let path = dir.join("member.sequence");
-        let mut journal =
-            Journal::open_member(&path, [1; 6], [2; 32], true, &config(&dir, 1)).unwrap();
+        let mut journal = Journal::open_member(&path, [1; 6], [2; 32], true, &config(&dir, 1)).unwrap();
         journal.reserve(10).unwrap();
         drop(journal);
         let original = std::fs::read(&path).unwrap();
@@ -793,11 +766,7 @@ mod epoch_rotation_tests {
             Journal::open_member(&path, [1; 6], [2; 32], false, &config(&dir, 2)),
             Err(Error::Store(StoreError::ManagementBindingConflict))
         ));
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            original,
-            "a conflict writes nothing"
-        );
+        assert_eq!(std::fs::read(&path).unwrap(), original, "a conflict writes nothing");
         // The same epoch but a different state file is the same conflict. The name is the
         // same length so the length check cannot fire first: the binding really is compared.
         let mut other = config(&dir, 1);
@@ -812,8 +781,7 @@ mod epoch_rotation_tests {
         ));
         // Dropping the file is the only way to bind the new context.
         std::fs::remove_file(&path).unwrap();
-        let mut fresh =
-            Journal::open_member(&path, [1; 6], [2; 32], true, &config(&dir, 2)).unwrap();
+        let mut fresh = Journal::open_member(&path, [1; 6], [2; 32], true, &config(&dir, 2)).unwrap();
         assert!(fresh.was_created());
         assert_eq!(fresh.reserve(1).unwrap(), 1..2);
         let _ = std::fs::remove_dir_all(&dir);

@@ -97,24 +97,14 @@ pub fn check_config(config: &Config, stored: &Config) -> Result<()> {
 }
 
 /// 从已验证快照初始化新成员的治理与 IPAM 持久存储。调用方只能在本函数成功后再发布包含它的目录。
-pub fn initialize_from_snapshot(
-    config: &Config,
-    network: NetworkId,
-    owner: NodeId,
-    snapshot: &[u8],
-) -> Result<()> {
+pub fn initialize_from_snapshot(config: &Config, network: NetworkId, owner: NodeId, snapshot: &[u8]) -> Result<()> {
     let mut state = State::new(network, config.governance_public, config.epoch)?;
     state.install_snapshot(snapshot)?;
     initialize_rejoin(config, network, owner, state)
 }
 
 /// 将已验证的重新入网快照导入新所有者的未发布目录。
-pub fn initialize_rejoin(
-    config: &Config,
-    network: NetworkId,
-    owner: NodeId,
-    state: State,
-) -> Result<()> {
+pub fn initialize_rejoin(config: &Config, network: NetworkId, owner: NodeId, state: State) -> Result<()> {
     if !config.initialize
         || state.network() != network
         || state.root() != config.governance_public
@@ -214,9 +204,7 @@ fn decode_slot(
     bytes: &[u8],
 ) -> Result<(u64, State)> {
     let corrupt = || Error::Store(StoreError::ManagementCorrupt);
-    if bytes.len() != SLOT
-        || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..]
-    {
+    if bytes.len() != SLOT || slot_checksum(DOMAIN, prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..] {
         return Err(corrupt());
     }
     let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
@@ -224,8 +212,7 @@ fn decode_slot(
     if length > MAX_IMAGE || bytes[HEADER + length..SLOT - HASH].iter().any(|b| *b != 0) {
         return Err(corrupt());
     }
-    let state = State::decode_store(&bytes[HEADER..HEADER + length], network, root, epoch)
-        .map_err(|_| corrupt())?;
+    let state = State::decode_store(&bytes[HEADER..HEADER + length], network, root, epoch).map_err(|_| corrupt())?;
     Ok((generation, state))
 }
 
@@ -267,15 +254,11 @@ impl Store {
                 _ => Error::from(error),
             })?;
         #[cfg(windows)]
-        let directory = ProtectedDir::open(
-            path.parent()
-                .ok_or(Error::Store(StoreError::UnsafeManagement))?,
-        )?;
+        let directory = ProtectedDir::open(path.parent().ok_or(Error::Store(StoreError::UnsafeManagement))?)?;
         #[cfg(windows)]
         let mut file = directory
             .open_file(
-                path.file_name()
-                    .ok_or(Error::Store(StoreError::UnsafeManagement))?,
+                path.file_name().ok_or(Error::Store(StoreError::UnsafeManagement))?,
                 false,
             )
             .map_err(|error| {
@@ -289,10 +272,7 @@ impl Store {
         #[cfg(unix)]
         let uid = rustix::process::geteuid().as_raw();
         #[cfg(unix)]
-        if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.permissions().mode() & 0o077 != 0
-        {
+        if !metadata.is_file() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::Store(StoreError::UnsafeManagement));
         }
         if metadata.len() != LENGTH as u64 {
@@ -404,10 +384,7 @@ impl Store {
         #[cfg(unix)]
         let uid = rustix::process::geteuid().as_raw();
         #[cfg(unix)]
-        if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.permissions().mode() & 0o077 != 0
-        {
+        if !metadata.is_file() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::Store(StoreError::UnsafeManagement));
         }
         let mut prefix = [0; PREFIX];
@@ -517,9 +494,7 @@ impl Store {
         match self.health {
             Health::Healthy => Ok(()),
             Health::RecoveryRequired => Err(Error::Store(StoreError::ManagementRecoveryRequired)),
-            Health::GenerationExhausted => {
-                Err(Error::Store(StoreError::ManagementGenerationExhausted))
-            }
+            Health::GenerationExhausted => Err(Error::Store(StoreError::ManagementGenerationExhausted)),
         }
     }
 
@@ -636,12 +611,8 @@ fn windows_open(
 ) -> Result<(File, ProtectedDir)> {
     use std::{ffi::OsStr, io};
 
-    let parent = path
-        .parent()
-        .ok_or(Error::Store(StoreError::UnsafeManagement))?;
-    let name = path
-        .file_name()
-        .ok_or(Error::Store(StoreError::UnsafeManagement))?;
+    let parent = path.parent().ok_or(Error::Store(StoreError::UnsafeManagement))?;
+    let name = path.file_name().ok_or(Error::Store(StoreError::UnsafeManagement))?;
     let directory = ProtectedDir::open(parent)?;
     if initialize {
         let state = State::new(network, root, epoch)?;
@@ -679,9 +650,7 @@ fn windows_open(
         let file = directory.open_file(name, true).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 Error::Store(StoreError::ManagementRequired)
-            } else if error.raw_os_error()
-                == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
-            {
+            } else if error.raw_os_error() == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32) {
                 Error::Store(StoreError::ManagementLocked)
             } else {
                 error.into()

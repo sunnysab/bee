@@ -29,11 +29,7 @@ fn reseal(bytes: &mut [u8], prefix: &[u8; PREFIX], slot: usize) {
     let start = PREFIX + slot * SLOT;
     let generation = u64::from_be_bytes(bytes[start..start + 8].try_into().unwrap());
     let length = u32::from_be_bytes(bytes[start + 8..start + 12].try_into().unwrap()) as usize;
-    let hash = checksum(
-        prefix,
-        generation,
-        &bytes[start + HEADER..start + HEADER + length],
-    );
+    let hash = checksum(prefix, generation, &bytes[start + HEADER..start + HEADER + length]);
     bytes[start + 12..start + HEADER].copy_from_slice(&hash);
 }
 
@@ -45,10 +41,7 @@ fn seeded_image_commits_into_the_older_slot_and_reopens() {
     let store = open(&temp, CONTEXT, true, &initial).unwrap();
     assert!(store.ensure_healthy().is_ok());
     assert_eq!(store.generation(), 2);
-    assert_eq!(
-        store.images(),
-        vec![(1, initial.clone()), (2, initial.clone())]
-    );
+    assert_eq!(store.images(), vec![(1, initial.clone()), (2, initial.clone())]);
     let mut file = File::open(temp.path()).unwrap();
     let mut buffer = vec![0; SLOT];
     for (index, expected_generation) in [(0, 1), (1, 2)] {
@@ -62,16 +55,10 @@ fn seeded_image_commits_into_the_older_slot_and_reopens() {
     // Recover the fresh pair before any commit can replace either seed slot.
     let mut store = open(&temp, CONTEXT, false, &[]).unwrap();
     assert_eq!(store.generation(), 2);
-    assert_eq!(
-        store.images(),
-        vec![(1, initial.clone()), (2, initial.clone())]
-    );
+    assert_eq!(store.images(), vec![(1, initial.clone()), (2, initial.clone())]);
     store.commit(&next).unwrap();
     assert_eq!(store.generation(), 3);
-    assert_eq!(
-        store.images(),
-        vec![(2, initial.clone()), (3, next.clone())]
-    );
+    assert_eq!(store.images(), vec![(2, initial.clone()), (3, next.clone())]);
     drop(store);
 
     let metadata = std::fs::metadata(temp.path()).unwrap();
@@ -104,10 +91,7 @@ fn missing_lock_context_and_permission_policy() {
             root: [0; 32],
             ..CONTEXT
         },
-        Context {
-            epoch: 0,
-            ..CONTEXT
-        },
+        Context { epoch: 0, ..CONTEXT },
     ] {
         assert!(matches!(
             Store::open(&temp.path(), context, true, &image),
@@ -245,10 +229,7 @@ fn validation_errors_change_nothing_but_the_capacity_holds() {
     let mut store = open(&temp, CONTEXT, true, &seed).unwrap();
     let before = std::fs::read(temp.path()).unwrap();
     let generation = store.generation();
-    assert!(matches!(
-        store.commit(&[]),
-        Err(Error::Invalid("IPAM_IMAGE_EMPTY"))
-    ));
+    assert!(matches!(store.commit(&[]), Err(Error::Invalid("IPAM_IMAGE_EMPTY"))));
     let oversize = vec![1u8; MAX_IMAGE + 1];
     assert!(matches!(
         store.commit(&oversize),

@@ -88,11 +88,7 @@ impl FloorStore {
             let sequence = u64::from_be_bytes(row[83..91].try_into().expect("fixed sequence"));
             let withdrawn = row[91] & 1 != 0;
             rows.push((
-                (
-                    CidrPrefix::new(address, len)?,
-                    AdvertiseGroup::new(group)?,
-                    advertiser,
-                ),
+                (CidrPrefix::new(address, len)?, AdvertiseGroup::new(group)?, advertiser),
                 sequence,
                 withdrawn,
             ));

@@ -54,14 +54,8 @@ fn count(total: u32) -> BTreeSet<IpAddr> {
 #[ignore = "requires scripts/owned-netns-test.py inside a fresh user/network namespace"]
 fn actual_owned_dual_stack_replacement_and_fencing() {
     assert_eq!(std::env::var("BEE_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
-    let pid = std::env::var("BEE_TEST_OWNED_ROUTES_PID")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let inode = std::env::var("BEE_TEST_OWNED_ROUTES_INODE")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let pid = std::env::var("BEE_TEST_OWNED_ROUTES_PID").unwrap().parse().unwrap();
+    let inode = std::env::var("BEE_TEST_OWNED_ROUTES_INODE").unwrap().parse().unwrap();
     let _tun = crate::tun::Tun::open_in_owned_namespace(pid, inode, "route_test0").unwrap();
     let mut routes = Routes::new(pid, inode, "route_test0").unwrap();
     let inspect = || {
@@ -72,11 +66,7 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
                 vec!["-j", "-4", "route", "show", "dev", "route_test0"],
                 vec!["-j", "-6", "route", "show", "dev", "route_test0"],
             ] {
-                let output = Command::new("timeout")
-                    .arg("5s")
-                    .arg("ip")
-                    .args(args)
-                    .output()?;
+                let output = Command::new("timeout").arg("5s").arg("ip").args(args).output()?;
                 if !output.status.success() {
                     return Err(Error::Invalid("MANAGEMENT_KERNEL_INSPECTION_FAILED"));
                 }
@@ -90,11 +80,7 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
         .unwrap()
     };
     routes
-        .apply(&desired(
-            1,
-            &["10.81.0.1", "fd81::1"],
-            &["10.81.0.2", "fd81::2"],
-        ))
+        .apply(&desired(1, &["10.81.0.1", "fd81::1"], &["10.81.0.2", "fd81::2"]))
         .unwrap();
     let first = inspect();
     println!("MANAGEMENT_KERNEL_FIRST:{}", serde_json::json!(first));
@@ -106,11 +92,7 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
             .any(|address| address["local"] == "10.81.0.1")
     );
     routes
-        .apply(&desired(
-            2,
-            &["10.81.0.3", "fd81::3"],
-            &["10.81.0.4", "fd81::4"],
-        ))
+        .apply(&desired(2, &["10.81.0.3", "fd81::3"], &["10.81.0.4", "fd81::4"]))
         .unwrap();
     let second = inspect();
     println!("MANAGEMENT_KERNEL_RENUMBERED:{}", serde_json::json!(second));
@@ -139,11 +121,13 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
     let fenced = inspect();
     println!("MANAGEMENT_KERNEL_FENCED:{}", serde_json::json!(fenced));
     assert!(fenced[1].as_array().unwrap().is_empty());
-    assert!(fenced[2].as_array().unwrap().iter().all(|route| {
-        route["dst"]
-            .as_str()
-            .is_some_and(|dst| dst.starts_with("fe80:"))
-    }));
+    assert!(
+        fenced[2]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|route| { route["dst"].as_str().is_some_and(|dst| dst.starts_with("fe80:")) })
+    );
     assert!(
         fenced[0][0]["addr_info"]
             .as_array()
@@ -152,11 +136,7 @@ fn actual_owned_dual_stack_replacement_and_fencing() {
             .all(|address| address["scope"] == "link")
     );
     routes
-        .apply(&desired(
-            2,
-            &["10.81.0.3", "fd81::3"],
-            &["10.81.0.4", "fd81::4"],
-        ))
+        .apply(&desired(2, &["10.81.0.3", "fd81::3"], &["10.81.0.4", "fd81::4"]))
         .unwrap();
     assert_eq!(routes.version(), Some(2));
     assert!(
@@ -221,13 +201,7 @@ fn desired_accepts_host_unicast_and_unique_local_six_only() {
         )
     }
     // A wider prefix and a default are routable; a global IPv6 prefix is a legitimate exit.
-    for good in [
-        "10.20.0.0/16",
-        "0.0.0.0/0",
-        "fd00::/64",
-        "::/0",
-        "2001:db8::/32",
-    ] {
+    for good in ["10.20.0.0/16", "0.0.0.0/0", "fd00::/64", "::/0", "2001:db8::/32"] {
         assert!(desired(1, &[], &[good]).validate().is_ok(), "{good}");
     }
 }
@@ -294,16 +268,7 @@ fn interface_names_are_strict_ascii_constants() {
     for name in ["bee0", "m", "tun_1", "_", "0123456789abcde"] {
         assert!(Routes::new(1, 1, name).is_ok(), "{name}");
     }
-    for name in [
-        "",
-        "0123456789abcdef",
-        "tun-0",
-        "tun.0",
-        "tun 0",
-        "tünn",
-        "tun:0",
-        "-6",
-    ] {
+    for name in ["", "0123456789abcdef", "tun-0", "tun.0", "tun 0", "tünn", "tun:0", "-6"] {
         assert!(Routes::new(1, 1, name).is_err(), "{name}");
     }
 }
@@ -398,11 +363,7 @@ fn a_same_version_rewrite_is_refused_while_a_new_version_is_not() {
             "{rewritten:?}"
         );
     }
-    assert!(
-        routes
-            .check_version(&desired(4, &["10.20.0.9"], &[]))
-            .is_ok()
-    );
+    assert!(routes.check_version(&desired(4, &["10.20.0.9"], &[])).is_ok());
 }
 
 #[test]
@@ -445,11 +406,7 @@ fn host_install_version_tracks_the_route_restored_after_endpoint_removal() {
 #[test]
 fn a_failed_apply_changes_neither_the_state_nor_the_version() {
     let mut routes = Routes::new(u32::MAX, 1, "bee0").unwrap();
-    assert!(
-        routes
-            .apply(&desired(1, &["10.20.0.1"], &["10.20.0.2"]))
-            .is_err()
-    );
+    assert!(routes.apply(&desired(1, &["10.20.0.1"], &["10.20.0.2"])).is_err());
     assert_eq!(routes.version(), None);
     assert!(routes.addresses.is_empty() && routes.routes.is_empty());
 }
@@ -460,14 +417,8 @@ fn a_failed_apply_changes_neither_the_state_nor_the_version() {
 #[ignore = "requires scripts/owned-netns-test.py inside a fresh user/network namespace"]
 fn actual_owned_partial_route_withdrawal_keeps_the_other() {
     assert_eq!(std::env::var("BEE_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
-    let pid = std::env::var("BEE_TEST_OWNED_ROUTES_PID")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let inode = std::env::var("BEE_TEST_OWNED_ROUTES_INODE")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let pid = std::env::var("BEE_TEST_OWNED_ROUTES_PID").unwrap().parse().unwrap();
+    let inode = std::env::var("BEE_TEST_OWNED_ROUTES_INODE").unwrap().parse().unwrap();
     let _tun = crate::tun::Tun::open_in_owned_namespace(pid, inode, "route_test0").unwrap();
     let mut routes = Routes::new(pid, inode, "route_test0").unwrap();
     let inspect = || {
@@ -478,11 +429,7 @@ fn actual_owned_partial_route_withdrawal_keeps_the_other() {
                 vec!["-j", "-4", "route", "show", "dev", "route_test0"],
                 vec!["-j", "-6", "route", "show", "dev", "route_test0"],
             ] {
-                let output = Command::new("timeout")
-                    .arg("5s")
-                    .arg("ip")
-                    .args(args)
-                    .output()?;
+                let output = Command::new("timeout").arg("5s").arg("ip").args(args).output()?;
                 if !output.status.success() {
                     return Err(Error::Invalid("MANAGEMENT_KERNEL_INSPECTION_FAILED"));
                 }
@@ -532,11 +479,7 @@ fn actual_owned_partial_route_withdrawal_keeps_the_other() {
         assert!(locals(&first).iter().any(|it| it == address), "{address}");
     }
     routes
-        .apply(&desired(
-            2,
-            &["10.81.0.11", "fd81::11"],
-            &["10.81.0.12", "fd81::12"],
-        ))
+        .apply(&desired(2, &["10.81.0.11", "fd81::11"], &["10.81.0.12", "fd81::12"]))
         .unwrap();
     let second = inspect();
     println!("PARTIAL_SECOND:{}", serde_json::json!(second));
@@ -555,11 +498,13 @@ fn actual_owned_partial_route_withdrawal_keeps_the_other() {
     let fenced = inspect();
     println!("PARTIAL_FENCED:{}", serde_json::json!(fenced));
     assert!(fenced[1].as_array().unwrap().is_empty());
-    assert!(fenced[2].as_array().unwrap().iter().all(|route| {
-        route["dst"]
-            .as_str()
-            .is_some_and(|dst| dst.starts_with("fe80:"))
-    }));
+    assert!(
+        fenced[2]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|route| { route["dst"].as_str().is_some_and(|dst| dst.starts_with("fe80:")) })
+    );
     assert!(
         fenced[0][0]["addr_info"]
             .as_array()
@@ -645,11 +590,7 @@ fn gateway_prefixes_are_routable_but_reserved_ones_are_not() {
 fn host_prefix_spelling_is_unchanged() {
     for (address, expected) in [("10.20.0.1", "10.20.0.1/32"), ("fc00::1", "fc00::1/128")] {
         assert_eq!(host_prefix(address.parse().unwrap()), expected);
-        let prefix = CidrPrefix::new(
-            address.parse().unwrap(),
-            if address.contains(':') { 128 } else { 32 },
-        )
-        .unwrap();
+        let prefix = CidrPrefix::new(address.parse().unwrap(), if address.contains(':') { 128 } else { 32 }).unwrap();
         assert_eq!(prefix.to_string(), expected);
     }
 }

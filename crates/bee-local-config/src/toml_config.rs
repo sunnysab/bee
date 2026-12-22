@@ -212,15 +212,10 @@ impl From<serde_json::Value> for ConfigValue {
                 }
             }
             serde_json::Value::String(value) => Self::String(value),
-            serde_json::Value::Array(values) => {
-                Self::Array(values.into_iter().map(Into::into).collect())
+            serde_json::Value::Array(values) => Self::Array(values.into_iter().map(Into::into).collect()),
+            serde_json::Value::Object(values) => {
+                Self::Table(values.into_iter().map(|(key, value)| (key, value.into())).collect())
             }
-            serde_json::Value::Object(values) => Self::Table(
-                values
-                    .into_iter()
-                    .map(|(key, value)| (key, value.into()))
-                    .collect(),
-            ),
         }
     }
 }
@@ -235,9 +230,7 @@ impl PartialEq<serde_json::Value> for ConfigValue {
             (Self::Integer(_) | Self::Unsigned(_), serde_json::Value::Number(value)) => {
                 value.as_u64() == self.as_u64() && value.as_i64() == self.as_i64()
             }
-            (Self::Array(a), serde_json::Value::Array(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b)
-            }
+            (Self::Array(a), serde_json::Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b),
             (Self::Table(a), serde_json::Value::Object(b)) => {
                 a.len() == b.len()
                     && a.iter()
@@ -286,10 +279,7 @@ impl<'de> Deserialize<'de> for ConfigValue {
                 Ok(ConfigValue::Null)
             }
 
-            fn visit_some<D: Deserializer<'de>>(
-                self,
-                deserializer: D,
-            ) -> Result<ConfigValue, D::Error> {
+            fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<ConfigValue, D::Error> {
                 ConfigValue::deserialize(deserializer)
             }
 
@@ -416,8 +406,7 @@ pub fn deserialize_value_text<T: DeserializeOwned>(value: &ConfigValue) -> Resul
     struct Field<T> {
         value: T,
     }
-    let document =
-        toml_edit::ser::to_document(&Root { value }).map_err(|error| error.to_string())?;
+    let document = toml_edit::ser::to_document(&Root { value }).map_err(|error| error.to_string())?;
     toml_edit::de::from_document::<Field<T>>(document)
         .map(|field| field.value)
         .map_err(|error| error.to_string())
@@ -449,10 +438,9 @@ mod tests {
 
     #[test]
     fn typed_tree_preserves_nested_arrays_and_rejects_json() {
-        let value: ConfigValue = deserialize(
-            b"bind = ['a', 'b']\n[[bootstraps]]\nname = 'peer'\n[connectivity.dht]\nannounce = true\n",
-        )
-        .unwrap();
+        let value: ConfigValue =
+            deserialize(b"bind = ['a', 'b']\n[[bootstraps]]\nname = 'peer'\n[connectivity.dht]\nannounce = true\n")
+                .unwrap();
         assert_eq!(value["bind"][1], "b");
         assert_eq!(value["bootstraps"][0]["name"], "peer");
         assert_eq!(value["connectivity"]["dht"]["announce"], true);

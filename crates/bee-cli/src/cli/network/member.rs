@@ -62,10 +62,8 @@ pub(in crate::cli) struct Committed {
 
 impl Committed {
     fn issue(self) -> Result<MemberPackage> {
-        let network = decode(&self.network)
-            .map_err(|_| Error::Rpc(bee_core::RpcFailure::BadProvisionArguments))?;
-        let head = decode(&self.head)
-            .map_err(|_| Error::Rpc(bee_core::RpcFailure::BadProvisionArguments))?;
+        let network = decode(&self.network).map_err(|_| Error::Rpc(bee_core::RpcFailure::BadProvisionArguments))?;
+        let head = decode(&self.head).map_err(|_| Error::Rpc(bee_core::RpcFailure::BadProvisionArguments))?;
         let public = decode(&self.public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         bee::network::issue_committed_member(&bee::network::CommittedMember {
             state_file: &self.state,
@@ -73,10 +71,7 @@ impl Committed {
             network,
             epoch: self.epoch,
             realm: self.realm,
-            head: (
-                self.head_sequence,
-                bee_core::management::CommitId::from_bytes(head),
-            ),
+            head: (self.head_sequence, bee_core::management::CommitId::from_bytes(head)),
             public,
             revision: self.revision,
             valid_seconds: self.valid_seconds,
@@ -160,11 +155,7 @@ impl Add {
 pub(super) fn run(command: Command) -> ExitCode {
     let (code, json, result) = match command {
         Command::Add(args) => ("NETWORK_MEMBER_ADD_FAILED", args.member.json, args.issue()),
-        Command::IssueCommitted(args) => (
-            "NETWORK_MEMBER_ISSUE_COMMITTED_FAILED",
-            args.json,
-            args.issue(),
-        ),
+        Command::IssueCommitted(args) => ("NETWORK_MEMBER_ISSUE_COMMITTED_FAILED", args.json, args.issue()),
         Command::Refresh { member, out } => (
             "NETWORK_MEMBER_REFRESH_FAILED",
             member.json,
@@ -202,10 +193,7 @@ mod tests {
         let fixed = ["add", "--network", "/network", "--public", "invalid"];
         let parsed = Add::try_parse_from(fixed.into_iter().chain(args.iter().map(String::as_str)))
             .map_err(|error| error.to_string())?;
-        parsed
-            .issue()
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        parsed.issue().map(|_| ()).map_err(|error| error.to_string())
     }
 
     #[test]
@@ -229,9 +217,6 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        assert_eq!(
-            add_arguments(&args).unwrap_err().to_string(),
-            "NETWORK_BAD_ADDRESS"
-        );
+        assert_eq!(add_arguments(&args).unwrap_err().to_string(), "NETWORK_BAD_ADDRESS");
     }
 }

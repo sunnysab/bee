@@ -53,9 +53,7 @@ fn initialize(dir: &Path) -> (Identity, [u8; 32], u64, Value) {
         }),
     )
     .unwrap();
-    state
-        .accept(state.prepare(op, &root, wall).unwrap())
-        .unwrap();
+    state.accept(state.prepare(op, &root, wall).unwrap()).unwrap();
     let mut store = bee_local_config::management_store::Store::open(
         &dir.join("root.state"),
         [7; 6],
@@ -90,13 +88,7 @@ fn request_subject(line: &str) -> [u8; 32] {
     *subject
 }
 
-fn prepare_issue(
-    dir: &Path,
-    anchors: &Value,
-    request: &str,
-    root: &Identity,
-    wall: u64,
-) -> [u8; 32] {
+fn prepare_issue(dir: &Path, anchors: &Value, request: &str, root: &Identity, wall: u64) -> [u8; 32] {
     let subject = request_subject(request);
     write(&dir.join("request.hex"), request.as_bytes());
     let ticket = Ticket::sign(
@@ -132,9 +124,7 @@ fn prepare_issue(
 
 fn issuer(dir: &Path) -> Command {
     let mut command = bounded_bee("20s");
-    command
-        .args(["member", "rejoin", "issue"])
-        .arg(dir.join("issue.toml"));
+    command.args(["member", "rejoin", "issue"]).arg(dir.join("issue.toml"));
     command
 }
 
@@ -159,9 +149,7 @@ fn rejoin_config_rejects_json_and_invalid_toml_before_any_exchange() {
                 .unwrap();
             assert!(!output.status.success());
             assert!(output.stdout.is_empty());
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("The rejoin proof is invalid")
-            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains("The rejoin proof is invalid"));
         }
     }
 }
@@ -198,18 +186,9 @@ fn live_cli_request_and_administrator_issue_publish_an_existing_only_identity() 
     reader.join().unwrap();
     let subject = prepare_issue(dir, &anchors, &line, &root, wall);
     let output = issuer(dir).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let child = &mut child.0;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&output.stdout)
-        .unwrap();
+    child.stdin.take().unwrap().write_all(&output.stdout).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -275,16 +254,10 @@ fn issuer_output_enospc_keeps_the_commit_and_consumes_the_new_identity() {
     };
 
     // The child owns a newly opened sink whose writes fail, not a discarded SDK result.
-    let full = fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
+    let full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
     let failed = issuer(dir).stdout(Stdio::from(full)).output().unwrap();
     assert!(!failed.status.success());
-    assert!(
-        failed.status.code().is_some(),
-        "issuer terminated by signal"
-    );
+    assert!(failed.status.code().is_some(), "issuer terminated by signal");
     assert_ne!(failed.status.code(), Some(124), "issuer timed out");
     assert_ne!(failed.status.code(), Some(137), "issuer was killed");
     let enospc = format!(

@@ -81,15 +81,9 @@ impl Prefix {
     /// zero-padded prefix length are not separate policy decisions. Host bits, the prefix range
     /// and the private scope are still checked on the parsed values.
     fn parse(value: &str) -> Result<Self> {
-        let (text, length) = value
-            .split_once('/')
-            .ok_or(Error::Invalid(HOST_PREFIX_FORMAT))?;
-        let length: u8 = length
-            .parse()
-            .map_err(|_| Error::Invalid(HOST_PREFIX_FORMAT))?;
-        let domain: IpAddr = text
-            .parse()
-            .map_err(|_| Error::Invalid(HOST_PREFIX_FORMAT))?;
+        let (text, length) = value.split_once('/').ok_or(Error::Invalid(HOST_PREFIX_FORMAT))?;
+        let length: u8 = length.parse().map_err(|_| Error::Invalid(HOST_PREFIX_FORMAT))?;
+        let domain: IpAddr = text.parse().map_err(|_| Error::Invalid(HOST_PREFIX_FORMAT))?;
         let (address, maximum): (IpAddr, u8) = match domain {
             IpAddr::V4(address) => (IpAddr::V4(address), 32),
             IpAddr::V6(address) => (IpAddr::V6(address), 128),
@@ -112,8 +106,7 @@ impl Prefix {
     }
 
     fn contains(&self, address: IpAddr) -> bool {
-        bee_core::prefix::Prefix::new(self.address, self.length)
-            .is_some_and(|prefix| prefix.contains(address))
+        bee_core::prefix::Prefix::new(self.address, self.length).is_some_and(|prefix| prefix.contains(address))
     }
 
     /// Two parsed prefixes overlap exactly when one contains the other.
@@ -160,9 +153,7 @@ pub fn parse_mark(text: &str) -> Option<u32> {
     None
 }
 
-fn deserialize_mark<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<u32, D::Error> {
+fn deserialize_mark<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<u32, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Mark {
@@ -171,8 +162,9 @@ fn deserialize_mark<'de, D: serde::Deserializer<'de>>(
     }
     match Mark::deserialize(deserializer)? {
         Mark::Integer(value) => Ok(value),
-        Mark::Text(text) => parse_mark(&text)
-            .ok_or_else(|| serde::de::Error::custom("expected an unsigned 32-bit mark")),
+        Mark::Text(text) => {
+            parse_mark(&text).ok_or_else(|| serde::de::Error::custom("expected an unsigned 32-bit mark"))
+        }
     }
 }
 
@@ -245,9 +237,7 @@ struct Raw {
     tun_gso: Option<bool>,
 }
 
-fn deserialize_gso<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<bool>, D::Error> {
+fn deserialize_gso<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<bool>, D::Error> {
     bool::deserialize(deserializer).map(Some)
 }
 
@@ -265,11 +255,7 @@ pub struct Config {
 impl Config {
     /// 路由功能可能允许转发授权网段之外的 IPv6，需保留 IPv6 的最小 MTU。
     pub fn supports_ipv6(&self, routing_enabled: bool) -> bool {
-        routing_enabled
-            || self
-                .allowed_prefixes
-                .iter()
-                .any(|prefix| prefix.address.is_ipv6())
+        routing_enabled || self.allowed_prefixes.iter().any(|prefix| prefix.address.is_ipv6())
     }
 
     pub fn peering_table(&self) -> Option<u32> {
@@ -277,11 +263,7 @@ impl Config {
     }
 
     /// 核对策略路由规则的容量、优先区间和源前缀授权。
-    pub fn check_peering(
-        &self,
-        sources: &BTreeSet<CidrPrefix>,
-        imports: &BTreeSet<CidrPrefix>,
-    ) -> Result<()> {
+    pub fn check_peering(&self, sources: &BTreeSet<CidrPrefix>, imports: &BTreeSet<CidrPrefix>) -> Result<()> {
         if sources.is_empty() && imports.is_empty() {
             return Ok(());
         }
@@ -317,9 +299,10 @@ impl Config {
             return Err(Error::Invalid(HOST_PEERING_PRIORITY));
         }
         for prefix in sources {
-            let inside = self.allowed_prefixes.iter().any(|allowed| {
-                allowed.contains(prefix.addr()) && allowed.length <= prefix.prefix_len()
-            });
+            let inside = self
+                .allowed_prefixes
+                .iter()
+                .any(|allowed| allowed.contains(prefix.addr()) && allowed.length <= prefix.prefix_len());
             if !inside {
                 return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
             }
@@ -330,10 +313,7 @@ impl Config {
     pub fn defaults() -> Result<Self> {
         Ok(Self {
             tun_name: DEFAULT_TUN_NAME.to_owned(),
-            allowed_prefixes: DEFAULT_PREFIXES
-                .into_iter()
-                .map(Prefix::parse)
-                .collect::<Result<_>>()?,
+            allowed_prefixes: DEFAULT_PREFIXES.into_iter().map(Prefix::parse).collect::<Result<_>>()?,
             coexist: Vec::new(),
             peering_routing: None,
             tun_gso: None,
@@ -357,8 +337,7 @@ impl Config {
         if bytes.len() > MAX_BYTES {
             return Err(Error::Invalid(HOST_CONFIG_SIZE));
         }
-        let document = bee_local_config::toml_config::document(bytes)
-            .map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
+        let document = bee_local_config::toml_config::document(bytes).map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
         let removed: Vec<_> = REMOVED_FIELDS
             .into_iter()
             .filter(|field| document.get(field).is_some())
@@ -370,8 +349,8 @@ impl Config {
             )
             .into());
         }
-        let raw: Raw = bee_local_config::toml_config::deserialize(bytes)
-            .map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
+        let raw: Raw =
+            bee_local_config::toml_config::deserialize(bytes).map_err(|_| Error::Invalid(HOST_CONFIG_JSON))?;
         check_coexist(&raw.coexist)?;
         if let Some(routing) = raw.peering_routing {
             check_peering_routing(routing, &raw.coexist)?;
@@ -396,11 +375,7 @@ impl Config {
     ) -> Result<()> {
         self.check_limits(addresses, routes, endpoints)?;
         for address in addresses {
-            if !self
-                .allowed_prefixes
-                .iter()
-                .any(|prefix| prefix.contains(*address))
-            {
+            if !self.allowed_prefixes.iter().any(|prefix| prefix.contains(*address)) {
                 return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
             }
             // An address equal to the transport endpoint would steer the member's own
@@ -423,12 +398,7 @@ impl Config {
                 IpAddr::V4(ip) => ip.octets()[0] == 10 && ip.octets()[1] >= 240,
                 IpAddr::V6(ip) => ip.segments()[..4] == [0xfd42, 7, 0, 0],
             };
-            if !leaf
-                && !self
-                    .allowed_prefixes
-                    .iter()
-                    .any(|prefix| prefix.contains(address))
-            {
+            if !leaf && !self.allowed_prefixes.iter().any(|prefix| prefix.contains(address)) {
                 return Err(Error::Invalid("HOST_GUEST_ADDRESS_OUTSIDE"));
             }
         }
@@ -474,9 +444,10 @@ impl Config {
             if prefix.is_default() {
                 continue;
             }
-            let inside = self.allowed_prefixes.iter().any(|allowed| {
-                allowed.contains(prefix.addr()) && allowed.length <= prefix.prefix_len()
-            });
+            let inside = self
+                .allowed_prefixes
+                .iter()
+                .any(|allowed| allowed.contains(prefix.addr()) && allowed.length <= prefix.prefix_len());
             if !inside {
                 return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
             }
@@ -701,9 +672,7 @@ fn check_directory(directory: &File) -> Result<()> {
 
 /// 策略不含秘密；服务账号只需读权限。
 fn check_file(file: &File) -> Result<()> {
-    let metadata = file
-        .metadata()
-        .map_err(|_| Error::Host(HostError::HostConfigOpen))?;
+    let metadata = file.metadata().map_err(|_| Error::Host(HostError::HostConfigOpen))?;
     if !metadata.is_file() {
         return Err(Error::Host(HostError::HostConfigNotFile));
     }
@@ -786,10 +755,7 @@ mod tests {
 
         let mut unknown = bee_local_config::toml_config::document(&standard()).unwrap();
         unknown["business_pid"] = toml_edit::value(1);
-        assert_eq!(
-            code(Config::parse(unknown.to_string().as_bytes())),
-            HOST_CONFIG_JSON
-        );
+        assert_eq!(code(Config::parse(unknown.to_string().as_bytes())), HOST_CONFIG_JSON);
         for invalid in [
             b"{}".as_slice(),
             br#"{"member_config":"/etc/bee/member.toml","runtime_uid":1000}"#.as_slice(),
@@ -842,16 +808,7 @@ mod tests {
 
     #[test]
     fn coexist_rejects_bad_selectors_priorities_and_extra_fields() {
-        for mark in [
-            "-1",
-            "4294967296",
-            "'+1'",
-            "' 1'",
-            "'0x'",
-            "'0xg'",
-            "'1_0'",
-            "true",
-        ] {
+        for mark in ["-1", "4294967296", "'+1'", "' 1'", "'0x'", "'0xg'", "'1_0'", "true"] {
             let doc = with_coexist(&[&format!("fwmark = {mark}\nmask = 255\npriority = 5200")]);
             assert_eq!(code(Config::parse(&doc)), HOST_CONFIG_JSON, "{mark}");
         }
@@ -868,19 +825,14 @@ mod tests {
             assert_eq!(code(Config::parse(&doc)), "HOST_COEXIST_PRIORITY");
         }
         let valid = "fwmark = 1\nmask = 255\npriority = 5200";
-        assert_eq!(
-            code(Config::parse(&with_coexist(&[valid; 2]))),
-            "HOST_COEXIST_PRIORITY"
-        );
+        assert_eq!(code(Config::parse(&with_coexist(&[valid; 2]))), "HOST_COEXIST_PRIORITY");
         assert_eq!(
             code(Config::parse(&with_coexist(&[valid; MAX_COEXIST + 1]))),
             "HOST_COEXIST_COUNT"
         );
         for field in ["to = '10.0.0.0/8'", "mask = 1"] {
             assert_eq!(
-                code(Config::parse(&with_coexist(&[&format!(
-                    "{valid}\n{field}"
-                )]))),
+                code(Config::parse(&with_coexist(&[&format!("{valid}\n{field}")]))),
                 HOST_CONFIG_JSON
             );
         }
@@ -889,31 +841,17 @@ mod tests {
     /// The standard document with one raw `tun_gso` fragment spliced in, so a type error or a
     /// repeated key is the only thing the parse can observe.
     fn with_gso(fragment: &str) -> Vec<u8> {
-        format!(
-            "tun_gso = {fragment}\n{}",
-            String::from_utf8(standard()).unwrap()
-        )
-        .into_bytes()
+        format!("tun_gso = {fragment}\n{}", String::from_utf8(standard()).unwrap()).into_bytes()
     }
 
     #[test]
     fn gso_is_optional_and_defaults_to_auto() {
         assert_eq!(Config::parse(&standard()).unwrap().tun_gso, None);
-        assert_eq!(
-            Config::parse(&with_gso("true")).unwrap().tun_gso,
-            Some(true)
-        );
-        assert_eq!(
-            Config::parse(&with_gso("false")).unwrap().tun_gso,
-            Some(false)
-        );
+        assert_eq!(Config::parse(&with_gso("true")).unwrap().tun_gso, Some(true));
+        assert_eq!(Config::parse(&with_gso("false")).unwrap().tun_gso, Some(false));
         // Only a TOML boolean is accepted; nothing is coerced from a string or a number.
         for invalid in ["\"true\"", "1", "0", "null", "[]", "{}"] {
-            assert_eq!(
-                code(Config::parse(&with_gso(invalid))),
-                HOST_CONFIG_JSON,
-                "{invalid}"
-            );
+            assert_eq!(code(Config::parse(&with_gso(invalid))), HOST_CONFIG_JSON, "{invalid}");
         }
         // The optional field does not relax the document: a repeated key is still refused instead
         // of being resolved by "last wins".
@@ -926,17 +864,9 @@ mod tests {
         for fragment in ["false", "true"] {
             let text = String::from_utf8(with_gso(fragment)).unwrap();
             let broken = text.replace("\"fd00::/8\"", "\"fe80::/10\"");
-            assert_eq!(
-                code(Config::parse(broken.as_bytes())),
-                HOST_PREFIX_SCOPE,
-                "{fragment}"
-            );
+            assert_eq!(code(Config::parse(broken.as_bytes())), HOST_PREFIX_SCOPE, "{fragment}");
             let unknown = format!("business_pid = 1\n{text}");
-            assert_eq!(
-                code(Config::parse(unknown.as_bytes())),
-                HOST_CONFIG_JSON,
-                "{fragment}"
-            );
+            assert_eq!(code(Config::parse(unknown.as_bytes())), HOST_CONFIG_JSON, "{fragment}");
             let config = Config::parse(text.as_bytes()).expect("an accepted document");
             assert_eq!(config.allowed_prefixes.len(), 2);
             let empty: BTreeSet<IpAddr> = BTreeSet::new();
@@ -956,9 +886,7 @@ mod tests {
     #[test]
     fn all_removed_privilege_separation_fields_are_reported() {
         let mut bytes = standard();
-        bytes.extend_from_slice(
-            b"member_config = '/etc/bee/member.toml'\nruntime_uid = 1\nruntime_gid = 2\n",
-        );
+        bytes.extend_from_slice(b"member_config = '/etc/bee/member.toml'\nruntime_uid = 1\nruntime_gid = 2\n");
         let error = Config::parse(&bytes).err().unwrap().to_string();
         for field in REMOVED_FIELDS {
             assert!(error.contains(field), "{error}");
@@ -968,11 +896,7 @@ mod tests {
     #[test]
     fn the_interface_name_is_bounded_ascii() {
         for name in ["t", "tun0", "member_host-1", "0123456789abcde"] {
-            assert_eq!(
-                code(Config::parse(&document(name, &["10.0.0.0/8"]))),
-                "OK",
-                "{name}"
-            );
+            assert_eq!(code(Config::parse(&document(name, &["10.0.0.0/8"]))), "OK", "{name}");
         }
         for name in [
             "",
@@ -1027,11 +951,7 @@ mod tests {
             // The standard IPv4 parser rejects leading-zero octets, so these stay format errors.
             "10.064.0.0/16",
         ] {
-            assert_eq!(
-                code(Config::parse(&single(prefix))),
-                HOST_PREFIX_FORMAT,
-                "{prefix}"
-            );
+            assert_eq!(code(Config::parse(&single(prefix))), HOST_PREFIX_FORMAT, "{prefix}");
         }
         for prefix in [
             "10.1.2.3/24",
@@ -1041,11 +961,7 @@ mod tests {
             // The parsed address does not sit on that boundary.
             "10.0.0.1/8",
         ] {
-            assert_eq!(
-                code(Config::parse(&single(prefix))),
-                HOST_PREFIX_HOST_BITS,
-                "{prefix}"
-            );
+            assert_eq!(code(Config::parse(&single(prefix))), HOST_PREFIX_HOST_BITS, "{prefix}");
         }
         // Zero/default, public, and supernets that cross out of a private block.
         for prefix in [
@@ -1066,11 +982,7 @@ mod tests {
             "fe00::/7",
             "fe80::/10",
         ] {
-            assert_eq!(
-                code(Config::parse(&single(prefix))),
-                HOST_PREFIX_SCOPE,
-                "{prefix}"
-            );
+            assert_eq!(code(Config::parse(&single(prefix))), HOST_PREFIX_SCOPE, "{prefix}");
         }
         for pair in [
             ["10.0.0.0/8", "10.1.0.0/16"],
@@ -1097,21 +1009,13 @@ mod tests {
 
     #[test]
     fn the_prefix_count_is_bounded() {
-        assert_eq!(
-            code(Config::parse(&document("tun0", &[]))),
-            HOST_PREFIX_COUNT
-        );
+        assert_eq!(code(Config::parse(&document("tun0", &[]))), HOST_PREFIX_COUNT);
         let many: Vec<String> = (0..MAX_PREFIXES + 1)
             .map(|index| format!("10.{index}.0.0/16"))
             .collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        assert_eq!(
-            code(Config::parse(&document("tun0", &many))),
-            HOST_PREFIX_COUNT
-        );
-        let full: Vec<String> = (0..MAX_PREFIXES)
-            .map(|index| format!("10.{index}.0.0/16"))
-            .collect();
+        assert_eq!(code(Config::parse(&document("tun0", &many))), HOST_PREFIX_COUNT);
+        let full: Vec<String> = (0..MAX_PREFIXES).map(|index| format!("10.{index}.0.0/16")).collect();
         let full: Vec<&str> = full.iter().map(String::as_str).collect();
         assert_eq!(code(Config::parse(&document("tun0", &full))), "OK");
     }
@@ -1164,39 +1068,19 @@ mod tests {
         let addresses = counted(10, 64, MAX_ENTRIES);
         let route_set = routes(&counted(10, 64, MAX_ENTRIES));
         let endpoints = counted(198, 51, MAX_ENTRIES);
-        assert!(
-            config
-                .check_addresses(&addresses, &no_routes, &empty)
-                .is_ok()
-        );
+        assert!(config.check_addresses(&addresses, &no_routes, &empty).is_ok());
         assert!(config.check_addresses(&empty, &route_set, &empty).is_ok());
-        assert!(
-            config
-                .check_addresses(&empty, &no_routes, &endpoints)
-                .is_ok()
-        );
+        assert!(config.check_addresses(&empty, &no_routes, &endpoints).is_ok());
         assert_eq!(
-            rejection(config.check_addresses(
-                &counted(10, 64, MAX_ENTRIES + 1),
-                &no_routes,
-                &empty
-            )),
+            rejection(config.check_addresses(&counted(10, 64, MAX_ENTRIES + 1), &no_routes, &empty)),
             "AddressLimit"
         );
         assert_eq!(
-            rejection(config.check_addresses(
-                &empty,
-                &routes(&counted(10, 64, MAX_ENTRIES + 1)),
-                &empty
-            )),
+            rejection(config.check_addresses(&empty, &routes(&counted(10, 64, MAX_ENTRIES + 1)), &empty)),
             "RouteLimit"
         );
         assert_eq!(
-            rejection(config.check_addresses(
-                &empty,
-                &no_routes,
-                &counted(198, 51, MAX_ENTRIES + 1)
-            )),
+            rejection(config.check_addresses(&empty, &no_routes, &counted(198, 51, MAX_ENTRIES + 1))),
             "EndpointLimit"
         );
         let shared = set(&["10.64.0.1"]);
@@ -1230,12 +1114,7 @@ mod tests {
         );
         assert!(
             config
-                .check_gateway(
-                    &routes_of(&["10.64.9.9", "fd00::9"]),
-                    &no_routes,
-                    false,
-                    &empty
-                )
+                .check_gateway(&routes_of(&["10.64.9.9", "fd00::9"]), &no_routes, false, &empty)
                 .is_ok()
         );
     }
@@ -1250,12 +1129,7 @@ mod tests {
             "EndpointConflict"
         );
         assert_eq!(
-            rejection(config.check_gateway(
-                &routes_of(&["fd00::9"]),
-                &BTreeSet::new(),
-                false,
-                &endpoints
-            )),
+            rejection(config.check_gateway(&routes_of(&["fd00::9"]), &BTreeSet::new(), false, &endpoints)),
             "EndpointConflict"
         );
         // An endpoint that is not installed is the normal case.
@@ -1324,12 +1198,7 @@ mod tests {
         );
         // Outside it: refused, even though forwarding is on.
         assert_eq!(
-            rejection(config.check_gateway(
-                &no_routes,
-                &routes_of(&["10.99.0.0/16"]),
-                true,
-                &empty
-            )),
+            rejection(config.check_gateway(&no_routes, &routes_of(&["10.99.0.0/16"]), true, &empty)),
             HOST_VIEW_OUTSIDE
         );
         // A wider prefix that merely contains a granted address is not inside the grant.
@@ -1353,12 +1222,7 @@ mod tests {
         // An endpoint inside a masqueraded prefix is a conflict: the broad NAT prefix would
         // swallow this host's own real endpoint.
         assert_eq!(
-            rejection(config.check_gateway(
-                &no_routes,
-                &routes_of(&["10.64.0.0/16"]),
-                true,
-                &set(&["10.64.3.9"])
-            )),
+            rejection(config.check_gateway(&no_routes, &routes_of(&["10.64.0.0/16"]), true, &set(&["10.64.3.9"]))),
             "EndpointConflict"
         );
     }
@@ -1374,11 +1238,7 @@ mod tests {
             "/usr//mesh-lab",
             "/",
         ] {
-            assert_eq!(
-                code(executable(Path::new(path))),
-                HOST_EXECUTABLE_PATH,
-                "{path}"
-            );
+            assert_eq!(code(executable(Path::new(path))), HOST_EXECUTABLE_PATH, "{path}");
         }
         assert_eq!(
             code(executable(Path::new(OsStr::from_bytes(b"/mesh\0lab")))),
@@ -1398,10 +1258,7 @@ mod tests {
         assert_eq!(code(executable_shape(true, 0, 0o100755)), "OK");
         assert_eq!(code(executable_shape(true, 0, 0o100700)), "OK");
         assert_eq!(code(executable_shape(true, 0, 0o100550)), "OK");
-        assert_eq!(
-            code(executable_shape(false, 0, 0o100755)),
-            "HostExecutableNotFile"
-        );
+        assert_eq!(code(executable_shape(false, 0, 0o100755)), "HostExecutableNotFile");
         for uid in [1, 1000, u32::MAX] {
             assert_eq!(
                 code(executable_shape(true, uid, 0o100755)),
@@ -1410,11 +1267,7 @@ mod tests {
             );
         }
         for mode in [0o100775, 0o100757, 0o100777, 0o100664, 0o100644] {
-            assert_eq!(
-                code(executable_shape(true, 0, mode)),
-                "HostExecutableMode",
-                "{mode:o}"
-            );
+            assert_eq!(code(executable_shape(true, 0, mode)), "HostExecutableMode", "{mode:o}");
         }
         // Root's own mode is irrelevant: the document loader keeps its stricter 0600 rule.
     }
@@ -1433,19 +1286,13 @@ mod tests {
             "/etc//host.toml",
             "/etc/./host.toml",
         ] {
-            assert_eq!(
-                code(Config::load(Path::new(path))),
-                HOST_CONFIG_PATH,
-                "{path}"
-            );
+            assert_eq!(code(Config::load(Path::new(path))), HOST_CONFIG_PATH, "{path}");
         }
         let nul = Path::new(OsStr::from_bytes(b"/host\0.json"));
         assert_eq!(code(Config::load(nul)), HOST_CONFIG_PATH);
         // Only a canonical path reaches the pin, and a missing component is a refused open, not a
         // lexical refusal. A host whose `/` is not root-owned would report the directory rule.
-        let missing = code(Config::load(Path::new(
-            "/mesh-host-policy-absent/host.toml",
-        )));
+        let missing = code(Config::load(Path::new("/mesh-host-policy-absent/host.toml")));
         assert!(
             missing == "HostConfigOpen" || missing == "HostConfigDirectory",
             "{missing}"
@@ -1455,10 +1302,8 @@ mod tests {
     fn with_peering_routing(extra: &str) -> Vec<u8> {
         let mut document = standard();
         document.extend_from_slice(
-            format!(
-                "\n[peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 10256\n{extra}\n"
-            )
-            .as_bytes(),
+            format!("\n[peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 10256\n{extra}\n")
+                .as_bytes(),
         );
         document
     }
@@ -1496,12 +1341,7 @@ mod tests {
             );
         }
         assert_eq!(
-            code(Config::parse(&with_fields(
-                100,
-                10000,
-                10256,
-                "unknown = 1"
-            ))),
+            code(Config::parse(&with_fields(100, 10000, 10256, "unknown = 1"))),
             HOST_CONFIG_JSON
         );
         for (source, fallback) in [(0, 10256), (32766, 10256), (10000, 10255), (10000, 32766)] {
@@ -1514,18 +1354,11 @@ mod tests {
         // coexist 与源规则或目的规则共用保留区间时拒绝。
         for priority in [10100, 10300] {
             let mut doc = standard();
-            doc.extend_from_slice(
-                format!("\n[[coexist]]\nfwmark = 1\nmask = 255\npriority = {priority}\n")
-                    .as_bytes(),
-            );
+            doc.extend_from_slice(format!("\n[[coexist]]\nfwmark = 1\nmask = 255\npriority = {priority}\n").as_bytes());
             doc.extend_from_slice(
                 b"\n[peering_routing]\ntable = 100\nsource_priority = 10000\nfallback_priority = 10256\n",
             );
-            assert_eq!(
-                code(Config::parse(&doc)),
-                HOST_PEERING_PRIORITY,
-                "{priority}"
-            );
+            assert_eq!(code(Config::parse(&doc)), HOST_PEERING_PRIORITY, "{priority}");
         }
     }
 
@@ -1575,10 +1408,7 @@ mod tests {
             source_priority: 10000,
             fallback_priority: 32765,
         });
-        let two_sources = BTreeSet::from([
-            source_prefix("10.64.0.0/25"),
-            source_prefix("10.64.0.128/25"),
-        ]);
+        let two_sources = BTreeSet::from([source_prefix("10.64.0.0/25"), source_prefix("10.64.0.128/25")]);
         assert_eq!(
             code(tight.check_peering(&two_sources, &imports)),
             HOST_PEERING_PRIORITY,

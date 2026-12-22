@@ -122,10 +122,7 @@ impl HostPermit {
         self.closed.store(true, Ordering::Release);
     }
 
-    pub fn bind_udp(
-        &self,
-        address: std::net::SocketAddr,
-    ) -> Result<(std::net::UdpSocket, interface::Interface)> {
+    pub fn bind_udp(&self, address: std::net::SocketAddr) -> Result<(std::net::UdpSocket, interface::Interface)> {
         self.check()?;
         let socket = std::net::UdpSocket::bind(address)?;
         let interface = interface::Interface::bind(&socket, &*self.policy)?;
@@ -149,10 +146,7 @@ impl HostPermit {
         result
     }
 
-    pub fn check_socket(
-        &self,
-        socket: &bee_io::Io<std::net::UdpSocket>,
-    ) -> Result<interface::SnapshotLease> {
+    pub fn check_socket(&self, socket: &bee_io::Io<std::net::UdpSocket>) -> Result<interface::SnapshotLease> {
         self.check()?;
         let result = interface::check_socket(&self.interfaces, socket, &*self.policy);
         if result
@@ -175,13 +169,7 @@ impl HostPermit {
         outbound: bool,
     ) -> Result<interface::Interface> {
         self.check()?;
-        interface::Interface::bind_for(
-            socket,
-            local,
-            &*self.policy,
-            bee_core::native::Protocol::Tcp,
-            outbound,
-        )
+        interface::Interface::bind_for(socket, local, &*self.policy, bee_core::native::Protocol::Tcp, outbound)
     }
 
     pub fn tcp_check(
@@ -271,23 +259,17 @@ impl HostPermit {
             .iter()
             .find(|(_, generation)| *generation == socket.generation())
             .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
-        let (length, remote) =
-            crate::socket::try_udp(socket, tokio::io::Interest::READABLE, |socket| {
-                let received = receive::recv(socket, buffer, interface.local(), interface.index())?;
-                if lease.ensure_fresh().is_err() {
-                    return Err(Error::Transport(
-                        bee_core::TransportError::PolicyDatagramDenied,
-                    ));
-                }
-                Ok(received)
-            })?;
+        let (length, remote) = crate::socket::try_udp(socket, tokio::io::Interest::READABLE, |socket| {
+            let received = receive::recv(socket, buffer, interface.local(), interface.index())?;
+            if lease.ensure_fresh().is_err() {
+                return Err(Error::Transport(bee_core::TransportError::PolicyDatagramDenied));
+            }
+            Ok(received)
+        })?;
         Ok((length, remote, lease))
     }
 
-    pub fn check_udp_send(
-        &self,
-        socket: &bee_io::Io<std::net::UdpSocket>,
-    ) -> Result<interface::SnapshotLease> {
+    pub fn check_udp_send(&self, socket: &bee_io::Io<std::net::UdpSocket>) -> Result<interface::SnapshotLease> {
         let lease = self.check_socket(socket)?;
         let (interface, _) = self
             .interfaces
@@ -314,18 +296,13 @@ impl HostPermit {
             .iter()
             .find(|(_, generation)| *generation == socket.generation())
             .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
-        let index = self.policy.check_accept(
-            bee_core::native::Protocol::Udp,
-            socket.local_addr()?,
-            remote,
-        )?;
+        let index = self
+            .policy
+            .check_accept(bee_core::native::Protocol::Udp, socket.local_addr()?, remote)?;
         if index != 0 && index != interface.index() {
-            return Err(Error::Transport(
-                bee_core::TransportError::PolicyDatagramDenied,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::PolicyDatagramDenied));
         }
-        self.policy
-            .check_endpoint(bee_core::native::Protocol::Udp, remote)
+        self.policy.check_endpoint(bee_core::native::Protocol::Udp, remote)
     }
 
     pub fn policy(&self) -> Arc<dyn TransportPolicy> {

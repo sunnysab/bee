@@ -1,7 +1,5 @@
 use super::verify;
-use crate::device::{
-    checked_directory, hex, path_text, publish_cleanup_error, remove_and_sync, write_new,
-};
+use crate::device::{checked_directory, hex, path_text, publish_cleanup_error, remove_and_sync, write_new};
 use bee_core::network_config::Cidr;
 use bee_core::{Error, NodeId, Result, RpcFailure};
 use std::{
@@ -46,11 +44,7 @@ pub struct AndroidJoined {
 
 /// Verify and publish an Android node configuration, snapshot and tunnel profile.
 /// Existing destination files are never replaced.
-pub fn join_android_package(
-    package: &Path,
-    directory: &Path,
-    options: &AndroidOptions,
-) -> Result<AndroidJoined> {
+pub fn join_android_package(package: &Path, directory: &Path, options: &AndroidOptions) -> Result<AndroidJoined> {
     let directory = checked_directory(directory)?;
     let device = verify::load_identity(&directory.join("identity"))?;
     let materials = verify::verify_with_identity(package, &device)?;
@@ -58,9 +52,7 @@ pub fn join_android_package(
     let address = verified
         .address
         .ok_or(Error::Rpc(RpcFailure::JoinStaticAddressRequired))?;
-    let cidr = verified
-        .pool
-        .ok_or(Error::Rpc(RpcFailure::JoinStaticPoolRequired))?;
+    let cidr = verified.pool.ok_or(Error::Rpc(RpcFailure::JoinStaticPoolRequired))?;
     let prefix = cidr.prefix_len();
     let pool = cidr.addr();
     // Overlay routes must not capture nearly all device traffic. These conservative
@@ -127,9 +119,8 @@ pub fn join_android_package(
     let mut management = toml_edit::Table::new();
     management["snapshot_file"] = toml_edit::value(path_text(&snapshot_path));
     management["root"] = toml_edit::value(root);
-    management["epoch"] = toml_edit::value(
-        i64::try_from(verified.epoch).map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?,
-    );
+    management["epoch"] =
+        toml_edit::value(i64::try_from(verified.epoch).map_err(|_| Error::Rpc(RpcFailure::JoinConfigInvalid))?);
     management["realm"] = toml_edit::value(verified.realm.to_string());
     config["management"] = toml_edit::Item::Table(management);
     let config = config.to_string();
@@ -147,10 +138,9 @@ pub fn join_android_package(
         write_new(&stage.join("member.tckt"), &materials.certificate.encode()?)?;
         write_new(&stage.join("governance.snap"), &materials.snapshot)?;
         File::open(&stage)?.sync_all()?;
-        let from = CString::new(stage.as_os_str().as_bytes())
-            .map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
-        let to = CString::new(state_path.as_os_str().as_bytes())
-            .map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
+        let from = CString::new(stage.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
+        let to =
+            CString::new(state_path.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::BadOnboardingPath))?;
         bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
         if let Err(error) = write_new(&config_path, config.as_bytes()) {
             return Err(publish_cleanup_error(
@@ -170,10 +160,7 @@ pub fn join_android_package(
             return Err(publish_cleanup_error(
                 &directory,
                 error.into(),
-                remove_and_sync(
-                    &[config_path.as_path(), tunnel_path.as_path()],
-                    &[state_path.as_path()],
-                ),
+                remove_and_sync(&[config_path.as_path(), tunnel_path.as_path()], &[state_path.as_path()]),
             ));
         }
         Ok(())

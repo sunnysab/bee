@@ -42,9 +42,7 @@ impl Lab {
         let owned = OwnedDir::new(&format!("bee-replace-{label}"));
         let root = owned.path();
         let authority = bee_local_config::identity::create(&root.join("authority")).unwrap();
-        let bootstrap =
-            bee_local_config::identity::create(&directory(root, "bootstrap").join("identity"))
-                .unwrap();
+        let bootstrap = bee_local_config::identity::create(&directory(root, "bootstrap").join("identity")).unwrap();
         write(
             &root.join("bootstrap.ticket"),
             &ticket(&authority, bootstrap.public(), false),
@@ -52,10 +50,7 @@ impl Lab {
         let device = directory(root, "device");
         let identity = bee_local_config::identity::create(&device.join("identity")).unwrap();
         let device_ticket = root.join("device.ticket");
-        write(
-            &device_ticket,
-            &ticket(&authority, identity.public(), false),
-        );
+        write(&device_ticket, &ticket(&authority, identity.public(), false));
         let profile = root.join("network.toml");
         write(
             &profile,
@@ -103,11 +98,7 @@ impl Lab {
     }
 
     fn replace(&self, bind: &str) -> Output {
-        self.join(&[
-            OsStr::new("--bind"),
-            OsStr::new(bind),
-            OsStr::new("--replace-config"),
-        ])
+        self.join(&[OsStr::new("--bind"), OsStr::new(bind), OsStr::new("--replace-config")])
     }
 
     fn config(&self) -> PathBuf {
@@ -140,8 +131,7 @@ fn bind_flags<'a>(binds: &[&'a str]) -> Vec<&'a OsStr> {
 }
 
 fn member_binds(lab: &Lab) -> Value {
-    let member =
-        bee_local_config::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
+    let member = bee_local_config::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
     member["bind"].clone()
 }
 
@@ -182,10 +172,7 @@ fn join_and_replace_config_use_all_overrides_in_order() {
         let mut duplicate = bind_flags(&[OTHER_BIND, OTHER_BIND]);
         duplicate.push(OsStr::new("--replace-config"));
         let error = rejected(lab.join(&duplicate));
-        assert!(
-            error.ends_with("The join bind address is invalid"),
-            "{error}"
-        );
+        assert!(error.ends_with("The join bind address is invalid"), "{error}");
         let previous = lab.device.join("member.toml.previous");
         assert!(!previous.exists());
         assert_eq!(fs::read(lab.config()).unwrap(), old);
@@ -202,34 +189,24 @@ fn join_and_replace_config_use_all_overrides_in_order() {
 #[test]
 fn join_inherits_profile_binds_and_refuses_duplicate_profiles_even_with_overrides() {
     let lab = Lab::new("profile-binds");
-    let mut profile =
-        bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
+    let mut profile = bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     let binds = [BIND, OTHER_BIND, "172.29.0.3:47817", "192.168.50.5:47817"];
     profile["bind"] = json!(["[2001:db8::1]:47817", "[2001:0db8:0:0:0:0:0:1]:47817"]);
-    rewrite(
-        &lab.profile,
-        toml_edit::ser::to_string(&profile).unwrap().as_bytes(),
-    );
+    rewrite(&lab.profile, toml_edit::ser::to_string(&profile).unwrap().as_bytes());
     let error = rejected(lab.join(&bind_flags(&binds)));
     assert!(
         error.ends_with("The network profile bind addresses are invalid"),
         "{error}"
     );
     profile["bind"] = json!(binds);
-    rewrite(
-        &lab.profile,
-        toml_edit::ser::to_string(&profile).unwrap().as_bytes(),
-    );
+    rewrite(&lab.profile, toml_edit::ser::to_string(&profile).unwrap().as_bytes());
     for invalid in [
         &[BIND, BIND][..],
         &[BIND, "0.0.0.0:47817"][..],
         &[binds[0], binds[1], binds[2], binds[3], "192.168.50.6:47817"][..],
     ] {
         let error = rejected(lab.join(&bind_flags(invalid)));
-        assert!(
-            error.ends_with("The join bind address is invalid"),
-            "{error}"
-        );
+        assert!(error.ends_with("The join bind address is invalid"), "{error}");
         assert!(!lab.config().exists());
         assert!(!lab.device.join("state").exists());
     }
@@ -254,10 +231,7 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
 
     // 同样的绑定改动，省略开关时不能覆盖也不能创建备份。
     let error = rejected(lab.join(&[OsStr::new("--bind"), OsStr::new(OTHER_BIND)]));
-    assert!(
-        error.ends_with("The join configuration already exists"),
-        "{error}"
-    );
+    assert!(error.ends_with("The join configuration already exists"), "{error}");
     assert_eq!(old, fs::read(&config_path).unwrap());
     assert!(!previous.exists());
     assert_eq!(before_state, state_snapshot(&state));
@@ -276,12 +250,7 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
     assert_eq!(mode(&config_path) & 0o077, 0);
     assert_eq!(old, fs::read(&previous).unwrap());
     assert_eq!(mode(&previous) & 0o077, 0);
-    assert!(
-        !fs::symlink_metadata(&previous)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
+    assert!(!fs::symlink_metadata(&previous).unwrap().file_type().is_symlink());
 
     // 状态目录一个字节都不动，mtime 也不变。
     assert_eq!(before_state, state_snapshot(&state));
@@ -301,10 +270,7 @@ fn replace_config_keeps_the_old_document_and_the_whole_state_directory() {
 
     // 第二次改写被拒：不会覆盖上一份证据，也不会改动当前文档。
     let error = rejected(lab.replace(BIND));
-    assert!(
-        error.ends_with("The join configuration already exists"),
-        "{error}"
-    );
+    assert!(error.ends_with("The join configuration already exists"), "{error}");
     assert_eq!(new, fs::read(&config_path).unwrap());
     assert_eq!(old, fs::read(&previous).unwrap());
 }
@@ -316,10 +282,7 @@ fn the_switch_keeps_every_existing_check() {
     let before = fs::read(lab.config()).unwrap();
     let identity = bee_local_config::identity::load(&lab.device.join("identity")).unwrap();
     // 已撤销的票据仍然被拒：改写开关不为它开新分支。
-    rewrite(
-        &lab.device_ticket,
-        &ticket(&lab.authority, identity.public(), true),
-    );
+    rewrite(&lab.device_ticket, &ticket(&lab.authority, identity.public(), true));
     let error = rejected(lab.replace(OTHER_BIND));
     assert!(
         error.ends_with("The invitation does not match the member or network"),
@@ -328,21 +291,10 @@ fn the_switch_keeps_every_existing_check() {
     assert_eq!(before, fs::read(lab.config()).unwrap());
     assert!(!lab.device.join("member.toml.previous").exists());
     // 通配、组播和端口 0 名不到任何单个本机地址，仍然被拒；公网单播不在这个列表里。
-    rewrite(
-        &lab.device_ticket,
-        &ticket(&lab.authority, identity.public(), false),
-    );
-    for bind in [
-        "0.0.0.0:47817",
-        "[::]:47817",
-        "239.1.1.1:47817",
-        "172.29.0.1:0",
-    ] {
+    rewrite(&lab.device_ticket, &ticket(&lab.authority, identity.public(), false));
+    for bind in ["0.0.0.0:47817", "[::]:47817", "239.1.1.1:47817", "172.29.0.1:0"] {
         let error = rejected(lab.replace(bind));
-        assert!(
-            error.ends_with("The join bind address is invalid"),
-            "{bind}: {error}"
-        );
+        assert!(error.ends_with("The join bind address is invalid"), "{bind}: {error}");
         assert_eq!(before, fs::read(lab.config()).unwrap(), "{bind}");
         assert!(!lab.device.join("member.toml.previous").exists(), "{bind}");
     }
@@ -368,34 +320,23 @@ fn a_public_unicast_bind_and_bootstrap_replace_like_a_private_one() {
     let mut expected: Value = bee_local_config::toml_config::value_tree(&old).unwrap();
     expected["bind"] = json!([PUBLIC_BIND]);
     expected["bootstraps"][0]["endpoints"] = json!([PUBLIC_BOOTSTRAP]);
-    let replaced: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
+    let replaced: Value = bee_local_config::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
     assert_eq!(replaced, expected);
     assert!(replaced.get("scope").is_none());
-    assert_eq!(
-        old,
-        fs::read(lab.device.join("member.toml.previous")).unwrap()
-    );
+    assert_eq!(old, fs::read(lab.device.join("member.toml.previous")).unwrap());
 }
 
 /// 旧版 profile 里的 `"scope": "loopback"` 仍描述它自己声明的约束，非 loopback 地址被拒。
 #[test]
 fn a_legacy_loopback_scope_label_still_constrains_the_address() {
     let lab = Lab::new("legacy-loopback");
-    let mut value: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
+    let mut value: Value = bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     value["scope"] = json!("loopback");
     value["bind"] = json!(["127.0.0.1:47817"]);
     value["bootstrap_endpoints"] = json!(["127.0.0.2:47818"]);
-    rewrite(
-        &lab.profile,
-        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
-    );
+    rewrite(&lab.profile, toml_edit::ser::to_string(&value).unwrap().as_bytes());
     let error = rejected(lab.join(&[OsStr::new("--bind"), OsStr::new("203.0.113.7:47817")]));
-    assert!(
-        error.ends_with("The join bind address is invalid"),
-        "{error}"
-    );
+    assert!(error.ends_with("The join bind address is invalid"), "{error}");
     assert!(!lab.config().exists());
     // 同一份 profile 里 loopback 地址照旧接受。
     success(lab.join(&[OsStr::new("--bind"), OsStr::new("127.0.0.1:47817")]));
@@ -408,25 +349,17 @@ fn a_legacy_loopback_scope_label_still_constrains_the_address() {
 #[test]
 fn a_legacy_isolated_scope_label_does_not_restrict_the_address() {
     let lab = Lab::new("legacy-isolated");
-    let mut value: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
+    let mut value: Value = bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     value["scope"] = json!("isolated");
-    rewrite(
-        &lab.profile,
-        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
-    );
+    rewrite(&lab.profile, toml_edit::ser::to_string(&value).unwrap().as_bytes());
     let output = lab.join(&[OsStr::new("--bind"), OsStr::new("203.0.113.7:47817")]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     // stdout 仍是单行 JSON：提示只走 stderr。
-    assert_eq!(
-        output.stdout.iter().filter(|byte| **byte == b'\n').count(),
-        1
-    );
+    assert_eq!(output.stdout.iter().filter(|byte| **byte == b'\n').count(), 1);
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("PROFILE_SCOPE_IGNORED"), "{stderr}");
     assert!(stderr.contains("isolated"), "{stderr}");
-    let config: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
+    let config: Value = bee_local_config::toml_config::value_tree(&fs::read(lab.config()).unwrap()).unwrap();
     assert_eq!(config["bind"], json!(["203.0.113.7:47817"]));
     assert!(config.get("scope").is_none());
 }
@@ -435,13 +368,9 @@ fn a_legacy_isolated_scope_label_does_not_restrict_the_address() {
 #[test]
 fn a_legacy_native_scope_label_is_reported_but_not_enforced() {
     let lab = Lab::new("legacy-native");
-    let mut value: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
+    let mut value: Value = bee_local_config::toml_config::value_tree(&fs::read(&lab.profile).unwrap()).unwrap();
     value["scope"] = json!("native");
-    rewrite(
-        &lab.profile,
-        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
-    );
+    rewrite(&lab.profile, toml_edit::ser::to_string(&value).unwrap().as_bytes());
     let output = lab.join(&[]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let stderr = String::from_utf8(output.stderr).unwrap();

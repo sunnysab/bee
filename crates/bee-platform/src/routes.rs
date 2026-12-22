@@ -84,21 +84,21 @@ impl Desired {
             }));
         }
         // 一个地址同时是本机地址与该链路的目标会自相矛盾。
-        if self.routes.iter().any(|route| {
-            self.addresses
-                .iter()
-                .any(|address| route.contains(*address))
-        }) {
+        if self
+            .routes
+            .iter()
+            .any(|route| self.addresses.iter().any(|address| route.contains(*address)))
+        {
             return Err(Error::Decode(DecodeError::InvalidValue {
                 field: "owned routes",
                 reason: "route covers a local address",
             }));
         }
-        if self.peering_routes.iter().any(|route| {
-            self.addresses
-                .iter()
-                .any(|address| route.contains(*address))
-        }) {
+        if self
+            .peering_routes
+            .iter()
+            .any(|route| self.addresses.iter().any(|address| route.contains(*address)))
+        {
             return Err(Error::Decode(DecodeError::InvalidValue {
                 field: "owned peering routes",
                 reason: "route covers a local address",
@@ -248,12 +248,7 @@ impl Routes {
     }
 
     /// Host requests share one deadline, including validation and every kernel operation.
-    pub fn apply_host(
-        &mut self,
-        desired: &Desired,
-        endpoints: &BTreeSet<IpAddr>,
-        deadline: Instant,
-    ) -> Result<()> {
+    pub fn apply_host(&mut self, desired: &Desired, endpoints: &BTreeSet<IpAddr>, deadline: Instant) -> Result<()> {
         desired.validate()?;
         if self
             .accepted
@@ -310,10 +305,7 @@ impl Routes {
         }
     }
 
-    pub fn host_check(
-        &self,
-        endpoints: &BTreeSet<IpAddr>,
-    ) -> Result<crate::host::resource::MaterializedCheck> {
+    pub fn host_check(&self, endpoints: &BTreeSet<IpAddr>) -> Result<crate::host::resource::MaterializedCheck> {
         let Context::Host { resource, .. } = &self.context else {
             return Err(Error::Host(HostError::HostRoutesContextRequired));
         };
@@ -397,11 +389,7 @@ impl Routes {
             let Context::Host { resource, deadline } = &mut self.context else {
                 unreachable!("checked above");
             };
-            resource.sync_peering_rules(
-                &desired.peering_sources,
-                &desired.peering_routes,
-                *deadline,
-            )?;
+            resource.sync_peering_rules(&desired.peering_sources, &desired.peering_routes, *deadline)?;
         }
         self.gateway(desired.forward, &desired.masquerade)?;
         self.peering_sources = desired.peering_sources.clone();
@@ -636,10 +624,7 @@ fn family(address: IpAddr) -> &'static str {
 fn unicast(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => {
-            !(address.is_unspecified()
-                || address.is_loopback()
-                || address.is_multicast()
-                || address.is_broadcast())
+            !(address.is_unspecified() || address.is_loopback() || address.is_multicast() || address.is_broadcast())
         }
         IpAddr::V6(address) => address.octets()[0] & 0xfe == 0xfc,
     }
@@ -649,10 +634,8 @@ fn check_interface(interface: &str) -> Result<()> {
     // Narrower than the TUN name check: only letters, digits and `_`, so no argument can look like
     // an option, a namespace name or a shell word.
     let bytes = interface.as_bytes();
-    let valid = (1..=NAME_MAX).contains(&bytes.len())
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+    let valid =
+        (1..=NAME_MAX).contains(&bytes.len()) && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
     if valid {
         Ok(())
     } else {

@@ -36,11 +36,7 @@ impl Client {
         Ok(value)
     }
 
-    pub(super) fn author_head(
-        &self,
-        author: &Identity,
-        proof: &OpId,
-    ) -> Result<GovernanceHead, CliError> {
+    pub(super) fn author_head(&self, author: &Identity, proof: &OpId) -> Result<GovernanceHead, CliError> {
         Ok(self
             .rpc
             .governance()
@@ -59,10 +55,7 @@ impl Client {
     /// 写入操作可能已经生效；结果无法交付时按未知结果报告，并把标识符附在错误后面。
     pub(super) fn output_mutation(&self, value: &Value) -> anyhow::Result<()> {
         self.write_output(value).map_err(|source| {
-            let mut error = anyhow::Error::new(CliError::undelivered(
-                "MANAGEMENT_RESULT_UNDELIVERED",
-                source,
-            ));
+            let mut error = anyhow::Error::new(CliError::undelivered("MANAGEMENT_RESULT_UNDELIVERED", source));
             for field in ["op_id", "reload_id", "rejoin_id", "run_id", "ticket_sha256"] {
                 if let Some(id) = value[field].as_str() {
                     error = error.context(format!(" ({field}={id})"));
@@ -81,15 +74,10 @@ impl Client {
         if self.json {
             return self.output(&value);
         }
-        let items = value["items"]
-            .as_array()
-            .ok_or_else(CliError::bad_response)?;
+        let items = value["items"].as_array().ok_or_else(CliError::bad_response)?;
         let mut out = std::io::stdout().lock();
         if paths {
-            writeln!(
-                out,
-                "路径  对端  类型  调度模式  传输方式  本地地址  远端地址  RTT"
-            )?;
+            writeln!(out, "路径  对端  类型  调度模式  传输方式  本地地址  远端地址  RTT")?;
             for path in items {
                 writeln!(
                     out,
@@ -107,12 +95,8 @@ impl Client {
         } else {
             writeln!(out, "节点 ID  别名  节点 IP  端点  活跃路径  RTT")?;
             for peer in items {
-                let paths = peer["active_paths"]
-                    .as_array()
-                    .ok_or_else(CliError::bad_response)?;
-                let endpoints = peer["endpoints"]
-                    .as_array()
-                    .ok_or_else(CliError::bad_response)?;
+                let paths = peer["active_paths"].as_array().ok_or_else(CliError::bad_response)?;
+                let endpoints = peer["endpoints"].as_array().ok_or_else(CliError::bad_response)?;
                 writeln!(
                     out,
                     "{}  {}  {},{}  {}  {}  {}",
@@ -134,12 +118,7 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn wait(
-        &self,
-        id: OpId,
-        timeout: u32,
-        materialized: bool,
-    ) -> anyhow::Result<OperationStatus> {
+    pub(super) fn wait(&self, id: OpId, timeout: u32, materialized: bool) -> anyhow::Result<OperationStatus> {
         self.rpc
             .governance()
             .wait_commit(&id, timeout, materialized)
@@ -172,10 +151,7 @@ impl Client {
                 }
             }
         }
-        Ok((
-            plan_network_declarations(&desired, &current, &node, &packet)?,
-            view,
-        ))
+        Ok((plan_network_declarations(&desired, &current, &node, &packet)?, view))
     }
 }
 
@@ -186,10 +162,7 @@ fn display<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or("-")
 }
 fn join(items: impl Iterator<Item = impl AsRef<str>>) -> String {
-    let text = items
-        .map(|item| item.as_ref().to_owned())
-        .collect::<Vec<_>>()
-        .join(",");
+    let text = items.map(|item| item.as_ref().to_owned()).collect::<Vec<_>>().join(",");
     if text.is_empty() { "-".into() } else { text }
 }
 fn rtt(path: &Value) -> String {

@@ -23,11 +23,7 @@ fn guest_key_cli_finishes_its_json_response_before_exiting() {
         .output()
         .unwrap();
     let cleanup = fs::remove_file(&path);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     cleanup.unwrap();
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["event"], "guest_key");
@@ -76,10 +72,7 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
         (&["admin", "guest", "bindings"], "--resource"),
         (&["admin", "connectivity", "mapping-set"], "--enabled"),
         (&["admin", "connectivity", "dht-set"], "--mode"),
-        (
-            &["admin", "connectivity", "seeds-replace"],
-            "--base-generation",
-        ),
+        (&["admin", "connectivity", "seeds-replace"], "--base-generation"),
         (&["admin", "tickets", "inspect"], "<FILE>"),
         (&["admin", "tickets", "admit"], "--subject-proof"),
         (&["admin", "tickets", "issue"], "--authority-ref"),
@@ -114,14 +107,7 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
     }
     let output = run_in(
         Path::new("/"),
-        &[
-            "admin",
-            "--admin-key",
-            "/nonexistent/key",
-            "node",
-            "peers",
-            "--help",
-        ],
+        &["admin", "--admin-key", "/nonexistent/key", "node", "peers", "--help"],
     );
     assert!(output.status.success());
     assert!(
@@ -146,8 +132,7 @@ fn help_lists_only_immediate_commands() {
         (
             &[][..],
             &[
-                "member", "guest", "network", "identity", "ticket", "peering", "admin", "tools",
-                "version", "doctor",
+                "member", "guest", "network", "identity", "ticket", "peering", "admin", "tools", "version", "doctor",
             ][..],
         ),
         (
@@ -209,10 +194,7 @@ fn help_lists_only_immediate_commands() {
                 "observability",
             ],
         ),
-        (
-            &["admin", "node"],
-            &["peers", "paths", "disconnect", "stop"],
-        ),
+        (&["admin", "node"], &["peers", "paths", "disconnect", "stop"]),
         (&["admin", "member"], &["list", "add", "remove"]),
         (&["admin", "firewall"], &["list", "set", "remove"]),
         (&["admin", "network"], &["export", "plan", "apply"]),
@@ -261,13 +243,7 @@ fn unknown_arguments_still_fail() {
         &["admin", "node", "status", "--help"],
         &["admin", "network", "status"],
         &["admin", "member", "issue-rejoin", "--help"],
-        &[
-            "admin",
-            "--socket",
-            "/missing",
-            "node",
-            "no-such-subcommand",
-        ],
+        &["admin", "--socket", "/missing", "node", "no-such-subcommand"],
     ] {
         let output = run_in(Path::new("/"), args);
         assert!(!output.status.success(), "{args:?}");

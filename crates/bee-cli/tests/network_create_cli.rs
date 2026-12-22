@@ -26,10 +26,7 @@ fn success(output: &Output) {
 
 fn rejected(output: &Output, message: &str) {
     assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains(message),
-        "{output:?}"
-    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains(message), "{output:?}");
 }
 
 fn snapshot(dir: &Path) -> State {
@@ -62,10 +59,7 @@ fn creates_private_identity_config_and_verified_snapshot() {
     let dir = root.path().join("network");
     let output = create(&dir, "test-net", &["10.88.0.0/24"]);
     success(&output);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "CIDR: 10.88.0.0/24\n"
-    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "CIDR: 10.88.0.0/24\n");
     assert_eq!(mode(&dir), 0o700);
     for file in ["authority.identity", "network.toml", "genesis.snap"] {
         assert_eq!(mode(&dir.join(file)), 0o600);
@@ -101,16 +95,10 @@ fn generates_ula_by_default_and_reports_copyable_cidr() {
     let dir = root.path().join("network");
     let output = create(&dir, "ula", &[]);
     success(&output);
-    let config: toml_edit::DocumentMut = fs::read_to_string(dir.join("network.toml"))
-        .unwrap()
-        .parse()
-        .unwrap();
+    let config: toml_edit::DocumentMut = fs::read_to_string(dir.join("network.toml")).unwrap().parse().unwrap();
     let cidr = config["ip_pools"][0]["cidr"].as_str().unwrap();
     assert!(cidr.starts_with("fd") && cidr.ends_with("/48"));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        format!("CIDR: {cidr}\n")
-    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), format!("CIDR: {cidr}\n"));
     assert_eq!(snapshot(&dir).pools().len(), 1);
 }
 
@@ -118,11 +106,7 @@ fn generates_ula_by_default_and_reports_copyable_cidr() {
 fn supports_multiple_ipv4_and_ipv6_pools_and_rejects_overlap() {
     let root = OwnedDir::new("bee-network-multi");
     let dir = root.path().join("network");
-    success(&create(
-        &dir,
-        "dual",
-        &["10.88.0.0/24", "fd12:3456:789a::/48"],
-    ));
+    success(&create(&dir, "dual", &["10.88.0.0/24", "fd12:3456:789a::/48"]));
     let state = snapshot(&dir);
     assert_eq!(state.head().0, 3);
     assert_eq!(state.pools().len(), 2);
@@ -164,10 +148,7 @@ fn rejects_invalid_names_and_cidrs_with_specific_reasons() {
     let root = OwnedDir::new("bee-network-invalid");
     let dir = root.path().join("network");
     for name in ["", "-bad", "bad name", &"a".repeat(65)] {
-        rejected(
-            &create(&dir, name, &["10.88.0.0/24"]),
-            "The network name is invalid",
-        );
+        rejected(&create(&dir, name, &["10.88.0.0/24"]), "The network name is invalid");
     }
     for (cidr, reason) in [
         ("not-a-cidr", "expected IP/prefix"),
@@ -192,14 +173,7 @@ fn write_failure_removes_temporary_directory() {
     let dir = root.path().join("network");
     let mut command = bee_command();
     command
-        .args([
-            "network",
-            "create",
-            "--name",
-            "test",
-            "--cidr",
-            "10.88.0.0/24",
-        ])
+        .args(["network", "create", "--name", "test", "--cidr", "10.88.0.0/24"])
         .arg(&dir);
     // SAFETY: the child only calls async-signal-safe libc functions before exec.
     unsafe {

@@ -50,11 +50,7 @@ impl<'a> SigningOptions<'a> {
     }
     fn open(self, client: &Client) -> Result<Writer> {
         let author = bee_local_config::identity::load(Path::new(self.signer))?;
-        if client
-            .rpc
-            .admin_public_key()
-            .is_some_and(|key| key != author.public())
-        {
+        if client.rpc.admin_public_key().is_some_and(|key| key != author.public()) {
             return Err(CliError::precondition("MANAGEMENT_SIGNER_ADMIN_MISMATCH"));
         }
         let head = client.author_head(&author, &self.proof)?;
@@ -212,11 +208,9 @@ impl Writer {
         let claims = OperationClaims {
             network: self.head.network,
             epoch: self.head.epoch,
-            author_seq: self.journal.reserve_at_least(
-                self.head
-                    .next_author_seq
-                    .ok_or_else(CliError::bad_response)?,
-            )?,
+            author_seq: self
+                .journal
+                .reserve_at_least(self.head.next_author_seq.ok_or_else(CliError::bad_response)?)?,
             issued,
             expires: PERMANENT,
             capability_proof: self.proof,
@@ -244,9 +238,7 @@ impl Writer {
         let submission = match method {
             Method::ManagementSubmitOp => client.rpc.governance().submit(
                 &op,
-                prepared
-                    .as_ref()
-                    .map(|prepared| prepared.prepare_token.as_str()),
+                prepared.as_ref().map(|prepared| prepared.prepare_token.as_str()),
                 None,
             ),
             Method::MembersAdd => client.rpc.members().add(&op, None),
@@ -254,9 +246,7 @@ impl Writer {
             _ => return Err(bad().into()),
         };
         // 提交失败时附上操作 ID，便于按 ID 查询是否已生效。
-        let submission = submission
-            .map_err(CliError::from)
-            .context(format!(" (OpId {id})"))?;
+        let submission = submission.map_err(CliError::from).context(format!(" (OpId {id})"))?;
         let external_root_required = !self.has_root() && !submission.committed();
         if external_root_required {
             eprintln!("提案 {id} 已排队，等待外部治理根节点提交。");
@@ -278,8 +268,7 @@ impl Writer {
 
 /// 复用配置文件和管理协议的字段解析规则。
 fn field<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
-    T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text))
-        .map_err(|_| bad())
+    T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(text)).map_err(|_| bad())
 }
 
 fn packet_ports(text: &str) -> Result<PacketPorts> {
@@ -384,15 +373,8 @@ fn firewall_action(args: &mut Args<'_>, remove: bool, head: &GovernanceHead) -> 
         action.encode().map_err(|_| bad())?;
         return Ok(action);
     }
-    let (rule, expected_op) = match (
-        args.flag("--new-rule"),
-        args.take("--rule"),
-        args.take("--expected-op"),
-    ) {
-        (true, None, None) => (
-            gov::RuleId::try_from(bee_core::random::<16>()?)?,
-            OpId::NONE,
-        ),
+    let (rule, expected_op) = match (args.flag("--new-rule"), args.take("--rule"), args.take("--expected-op")) {
+        (true, None, None) => (gov::RuleId::try_from(bee_core::random::<16>()?)?, OpId::NONE),
         (false, Some(rule), Some(expected)) => (rule.parse()?, existing_op(expected)?),
         _ => return Err(bad()),
     };
@@ -462,19 +444,11 @@ fn effect(args: &mut Args<'_>) -> Result<gov::Effect> {
     }
 }
 
-fn governance_action(
-    client: &Client,
-    args: &mut Args<'_>,
-    words: &[&str],
-    head: &GovernanceHead,
-) -> Result<Action> {
+fn governance_action(client: &Client, args: &mut Args<'_>, words: &[&str], head: &GovernanceHead) -> Result<Action> {
     let action = match words {
         ["firewall", "set"] => return firewall_action(args, false, head),
         ["firewall", "remove"] => return firewall_action(args, true, head),
-        [
-            "peering",
-            command @ ("approve" | "transit-approve" | "transit-revoke"),
-        ] => {
+        ["peering", command @ ("approve" | "transit-approve" | "transit-revoke")] => {
             return super::peering::approval(command, args, head.network, head.governance_public);
         }
         ["peering", command @ ("relay-approve" | "relay-revoke")] => {
@@ -501,12 +475,8 @@ fn governance_action(
                         .items
                         .iter()
                         .find_map(|row| match (packet, row) {
-                            (true, bee::AclRuleRecord::Packet(row)) if row.rule.rule == rule_id => {
-                                Some(row.op)
-                            }
-                            (false, bee::AclRuleRecord::Node(row)) if row.rule == rule_id => {
-                                Some(row.op)
-                            }
+                            (true, bee::AclRuleRecord::Packet(row)) if row.rule.rule == rule_id => Some(row.op),
+                            (false, bee::AclRuleRecord::Node(row)) if row.rule == rule_id => Some(row.op),
                             _ => None,
                         })
                         .ok_or_else(|| CliError::precondition("ACL_RULE_NOT_FOUND"))?
@@ -574,11 +544,7 @@ fn governance_action(
     Ok(action)
 }
 
-pub(super) fn write_network(
-    client: &Client,
-    args: &mut Args<'_>,
-    file: &str,
-) -> anyhow::Result<()> {
+pub(super) fn write_network(client: &Client, args: &mut Args<'_>, file: &str) -> anyhow::Result<()> {
     let signing = SigningOptions::parse(args)?;
     args.finish()?;
     let (plan, view) = client.plan(Path::new(file))?;
@@ -619,13 +585,8 @@ pub(super) fn write_network(
         }
         if client.json {
             let state = outcomes.last().map(SubmitOutcome::state);
-            let operations: Vec<Value> = outcomes
-                .iter()
-                .map(SubmitOutcome::value)
-                .collect::<Result<_>>()?;
-            client.output_mutation(
-                &json!({"state":state,"operations":operations,"summary":plan.summary}),
-            )
+            let operations: Vec<Value> = outcomes.iter().map(SubmitOutcome::value).collect::<Result<_>>()?;
+            client.output_mutation(&json!({"state":state,"operations":operations,"summary":plan.summary}))
         } else {
             super::display::network_apply(&plan.summary, &outcomes)
                 .map_err(|source| CliError::undelivered("MANAGEMENT_RESULT_UNDELIVERED", source))?;
@@ -743,12 +704,8 @@ pub(super) fn mutate(client: &Client, args: &mut Args<'_>, words: &[&str]) -> an
             action.encode()?;
             Some((Method::ManagementSubmitOp, action))
         }
-        ["governance", "grant-capability"] => {
-            Some((Method::ManagementSubmitOp, capability_action(args, true)?))
-        }
-        ["governance", "revoke-capability"] => {
-            Some((Method::ManagementSubmitOp, capability_action(args, false)?))
-        }
+        ["governance", "grant-capability"] => Some((Method::ManagementSubmitOp, capability_action(args, true)?)),
+        ["governance", "revoke-capability"] => Some((Method::ManagementSubmitOp, capability_action(args, false)?)),
         ["member", "add"] => Some((
             Method::MembersAdd,
             Action::AddMember(gov::AddMember {
@@ -802,11 +759,7 @@ mod tests {
     use bee_node::management_rpc::{ActionDto, OpDto, PrepareOp};
 
     fn action(arguments: &[&str], grant: bool) -> Result<Value> {
-        let command = if grant {
-            "grant-capability"
-        } else {
-            "revoke-capability"
-        };
+        let command = if grant { "grant-capability" } else { "revoke-capability" };
         let matches = super::super::commands::command()
             .try_get_matches_from(
                 ["admin", "governance", command, "--signer", "identity"]
@@ -930,14 +883,7 @@ mod tests {
     fn grant_requires_exactly_one_scope_and_valid_values() {
         let subject = "11".repeat(32);
         let resource = "22".repeat(16);
-        let base = [
-            "--principal",
-            &subject,
-            "--mask",
-            "4",
-            "--not-before",
-            "100",
-        ];
+        let base = ["--principal", &subject, "--mask", "4", "--not-before", "100"];
         assert!(action(&base, true).is_err());
         let mut args = base.to_vec();
         args.extend(["--scope-network", "--scope-resource", &resource]);
@@ -947,20 +893,8 @@ mod tests {
         let value = action(&args, true).unwrap();
         assert_eq!(value["scope"], json!({"kind":"network"}));
         assert_eq!(value["expires"], PERMANENT.to_string());
-        assert!(
-            action(
-                &["--principal", &subject, "--mask", "0", "--scope-network"],
-                true
-            )
-            .is_err()
-        );
-        assert!(
-            action(
-                &["--principal", "bad", "--mask", "4", "--scope-network"],
-                true
-            )
-            .is_err()
-        );
+        assert!(action(&["--principal", &subject, "--mask", "0", "--scope-network"], true).is_err());
+        assert!(action(&["--principal", "bad", "--mask", "4", "--scope-network"], true).is_err());
         assert!(action(&["--capability", "bad"], false).is_err());
     }
 }

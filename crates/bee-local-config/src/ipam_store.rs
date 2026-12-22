@@ -118,12 +118,7 @@ fn decode_slot(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<(u64, Vec<u8>)> {
     Ok((generation, image.to_vec()))
 }
 
-fn read_slot(
-    file: &mut File,
-    prefix: &[u8; PREFIX],
-    index: usize,
-    buffer: &mut [u8],
-) -> Result<(u64, Vec<u8>)> {
+fn read_slot(file: &mut File, prefix: &[u8; PREFIX], index: usize, buffer: &mut [u8]) -> Result<(u64, Vec<u8>)> {
     file.seek(SeekFrom::Start((PREFIX + index * SLOT) as u64))?;
     file.read_exact(buffer)?;
     decode_slot(prefix, buffer)
@@ -133,17 +128,8 @@ impl Store {
     /// The caller supplies an owned, trusted directory. `initialize` requires a new file
     /// and seeds generation 1 and 2 with the same `initial_image`; otherwise a missing
     /// file is `IPAM_STATE_REQUIRED` and an existing one must verify completely.
-    pub fn open(
-        path: &Path,
-        context: Context,
-        initialize: bool,
-        initial_image: &[u8],
-    ) -> Result<Self> {
-        if context.network == [0; 6]
-            || context.owner == [0; 32]
-            || context.root == [0; 32]
-            || context.epoch == 0
-        {
+    pub fn open(path: &Path, context: Context, initialize: bool, initial_image: &[u8]) -> Result<Self> {
+        if context.network == [0; 6] || context.owner == [0; 32] || context.root == [0; 32] || context.epoch == 0 {
             return Err(Error::Invalid("BAD_IPAM_CONTEXT"));
         }
         let prefix = encode_prefix(&context);
@@ -182,17 +168,13 @@ impl Store {
         #[cfg(windows)]
         let (mut file, directory) = windows_open(path, initialize, &prefix, initial_image)?;
         #[cfg(unix)]
-        file.try_lock()
-            .map_err(|_| Error::Store(StoreError::IpamLocked))?;
+        file.try_lock().map_err(|_| Error::Store(StoreError::IpamLocked))?;
         #[cfg(unix)]
         let metadata = file.metadata()?;
         #[cfg(unix)]
         let uid = rustix::process::geteuid().as_raw();
         #[cfg(unix)]
-        if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.permissions().mode() & 0o077 != 0
-        {
+        if !metadata.is_file() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::Store(StoreError::UnsafeIpam));
         }
         #[cfg(unix)]
@@ -285,11 +267,7 @@ impl Store {
 
     /// Physical index of the newest slot; the next commit overwrites the other one.
     fn newest(&self) -> usize {
-        if self.slots[1].0 > self.slots[0].0 {
-            1
-        } else {
-            0
-        }
+        if self.slots[1].0 > self.slots[0].0 { 1 } else { 0 }
     }
 
     /// Only the older-generation slot is rewritten. Generation exhaustion and any
@@ -307,8 +285,7 @@ impl Store {
         let bytes = encode_slot(&self.prefix, generation, image)?;
         self.poisoned = true;
         let slot = 1 - self.newest();
-        self.file
-            .seek(SeekFrom::Start((PREFIX + slot * SLOT) as u64))?;
+        self.file.seek(SeekFrom::Start((PREFIX + slot * SLOT) as u64))?;
         self.file.write_all(&bytes)?;
         self.file.sync_all()?;
         self.slots[slot] = (generation, image.to_vec());
@@ -331,26 +308,21 @@ fn windows_open(
     use std::{ffi::OsStr, io};
 
     let parent = path.parent().ok_or(Error::Store(StoreError::UnsafeIpam))?;
-    let name = path
-        .file_name()
-        .ok_or(Error::Store(StoreError::UnsafeIpam))?;
+    let name = path.file_name().ok_or(Error::Store(StoreError::UnsafeIpam))?;
     let directory = ProtectedDir::open(parent)?;
     if initialize {
         let nonce: [u8; 16] = bee_core::random()?;
         let staging = format!("bee-ipam-{:032x}.staging", u128::from_be_bytes(nonce));
         let mut file = directory.create_staging_file(OsStr::new(&staging))?;
         let result = (|| {
-            file.try_lock()
-                .map_err(|_| Error::Store(StoreError::IpamLocked))?;
+            file.try_lock().map_err(|_| Error::Store(StoreError::IpamLocked))?;
             file.write_all(prefix)?;
             file.write_all(&encode_slot(prefix, 1, initial_image)?)?;
             file.write_all(&encode_slot(prefix, 2, initial_image)?)?;
             file.sync_all()?;
             match directory.publish_file(&file, name) {
                 Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    Err(Error::Store(StoreError::IpamExists))
-                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(Error::Store(StoreError::IpamExists)),
                 Err(error) => Err(error.into()),
             }
         })();
@@ -363,16 +335,13 @@ fn windows_open(
         let file = directory.open_file(name, true).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 Error::Store(StoreError::IpamStateRequired)
-            } else if error.raw_os_error()
-                == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32)
-            {
+            } else if error.raw_os_error() == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32) {
                 Error::Store(StoreError::IpamLocked)
             } else {
                 error.into()
             }
         })?;
-        file.try_lock()
-            .map_err(|_| Error::Store(StoreError::IpamLocked))?;
+        file.try_lock().map_err(|_| Error::Store(StoreError::IpamLocked))?;
         Ok((file, directory))
     }
 }
@@ -382,9 +351,7 @@ pub(super) fn discard_staging(file: &File) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{
         Foundation::HANDLE,
-        Storage::FileSystem::{
-            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-        },
+        Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle},
     };
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: file is the still-open staging handle, created with DELETE access.
@@ -486,11 +453,8 @@ mod windows_tests {
         let mut store = Store::open(&path, CONTEXT, true, b"initial").unwrap();
         store.commit(b"next").unwrap();
         drop(store);
-        let mut file = protected
-            .open_file(OsStr::new("management.ipam"), true)
-            .unwrap();
-        file.seek(SeekFrom::Start((PREFIX + HEADER) as u64))
-            .unwrap();
+        let mut file = protected.open_file(OsStr::new("management.ipam"), true).unwrap();
+        file.seek(SeekFrom::Start((PREFIX + HEADER) as u64)).unwrap();
         file.write_all(b"torn").unwrap();
         file.sync_all().unwrap();
         drop(file);
@@ -536,14 +500,9 @@ mod windows_tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         let store = Store::open(&path, CONTEXT, false, &[]).unwrap();
         assert_eq!(store.generation(), 3);
-        assert_eq!(
-            store.images(),
-            vec![(2, b"initial".to_vec()), (3, b"next".to_vec())]
-        );
+        assert_eq!(store.images(), vec![(2, b"initial".to_vec()), (3, b"next".to_vec())]);
         drop(store);
-        let file = protected
-            .open_file(OsStr::new("management.ipam"), true)
-            .unwrap();
+        let file = protected.open_file(OsStr::new("management.ipam"), true).unwrap();
         file.set_len((LENGTH - 1) as u64).unwrap();
         drop(file);
         assert!(matches!(

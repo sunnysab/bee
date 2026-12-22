@@ -12,8 +12,8 @@ mod document;
 
 use crate::cli::diagnostic::Exit;
 use bee::member_status::{
-    BridgeStatus, GovernanceDnsStatus, MemberStatistics, MemberStatus, MeshStatus, MulticastStatus,
-    NeighborPmtuStatus, NeighborProbeStatus,
+    BridgeStatus, GovernanceDnsStatus, MemberStatistics, MemberStatus, MeshStatus, MulticastStatus, NeighborPmtuStatus,
+    NeighborProbeStatus,
 };
 use bee::{Client, ClientError};
 use bee::{ConnectivitySummary, PeeringStatus, PlatformStatus};
@@ -61,8 +61,7 @@ fn client_hint(error: &ClientError) -> Option<&'static str> {
     match error {
         ClientError::Transport(source) => crate::cli::diagnostic::hint_key(source),
         ClientError::Unknown {
-            source: Some(source),
-            ..
+            source: Some(source), ..
         } => crate::cli::diagnostic::hint_key(source),
         ClientError::WriteUnknown { source, .. } => client_hint(source),
         _ => None,
@@ -120,17 +119,11 @@ impl Failure {
 }
 
 fn status(socket: &Path) -> std::result::Result<MemberStatus, Failure> {
-    Client::new(socket)
-        .local_control()
-        .status()
-        .map_err(Failure::from)
+    Client::new(socket).local_control().status().map_err(Failure::from)
 }
 
 fn statistics(socket: &Path) -> std::result::Result<MemberStatistics, Failure> {
-    Client::new(socket)
-        .local_control()
-        .statistics()
-        .map_err(Failure::from)
+    Client::new(socket).local_control().statistics().map_err(Failure::from)
 }
 
 /// 只用来把路径过期时间换算成相对秒；这次附带查询失败只是少了刻度，不影响主结果。
@@ -258,10 +251,7 @@ impl Metrics {
 }
 
 /// 控制响应中的数值按位置编码，顺序不一致时不能套用本机标签。
-fn check_transport_order<'a>(
-    values: impl IntoIterator<Item = &'a str>,
-    code: &'static str,
-) -> Result<()> {
+fn check_transport_order<'a>(values: impl IntoIterator<Item = &'a str>, code: &'static str) -> Result<()> {
     if !values.into_iter().eq(TRANSPORTS) {
         return Err(invalid(code));
     }
@@ -319,13 +309,7 @@ impl<'a> StatusView<'a> {
             kernel_route_version: None,
             business_materialized: None,
         };
-        check_transport_order(
-            status
-                .path_metrics_transport_order
-                .iter()
-                .map(String::as_str),
-            code,
-        )?;
+        check_transport_order(status.path_metrics_transport_order.iter().map(String::as_str), code)?;
         let paths = status
             .scheduler
             .paths
@@ -345,16 +329,8 @@ impl<'a> StatusView<'a> {
                 (
                     hex_bytes(&neighbor.peer),
                     Neighbor {
-                        configured: neighbor
-                            .configured
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect(),
-                        live: neighbor
-                            .live_endpoints
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect(),
+                        configured: neighbor.configured.iter().map(ToString::to_string).collect(),
+                        live: neighbor.live_endpoints.iter().map(ToString::to_string).collect(),
                         hop_epoch: neighbor.hop_epoch_installed,
                         validated_tuples: neighbor.live_validated_tuples as u64,
                         probes: &neighbor.probes,
@@ -365,9 +341,7 @@ impl<'a> StatusView<'a> {
             .collect::<BTreeMap<_, _>>();
         let mut names = BTreeMap::new();
         for peer in &status.peers {
-            names
-                .entry(hex_bytes(&peer.node))
-                .or_insert_with(|| peer.name.clone());
+            names.entry(hex_bytes(&peer.node)).or_insert_with(|| peer.name.clone());
         }
         let governance_dns = status.governance_dns.as_ref();
         let governance_names = governance_dns
@@ -532,11 +506,7 @@ struct StatusDocument<'a> {
 }
 
 /// JSON 交付本地 status 响应。相对时间只供文本展示，不额外写入机器输出。
-pub(crate) fn show(
-    socket: &Path,
-    json: bool,
-    out: &mut impl Write,
-) -> std::result::Result<(), Failure> {
+pub(crate) fn show(socket: &Path, json: bool, out: &mut impl Write) -> std::result::Result<(), Failure> {
     let status = status(socket)?;
     let view = StatusView::parse(&status, "SHOW_BAD_STATUS")?;
     if json {
@@ -559,11 +529,7 @@ pub(crate) fn show(
 }
 
 /// 稳定的纯 JSON（`json` 为真时一行）或同风格文本；两种形态的字段来源完全相同。
-pub(crate) fn stats(
-    socket: &Path,
-    json: bool,
-    out: &mut impl Write,
-) -> std::result::Result<(), Failure> {
+pub(crate) fn stats(socket: &Path, json: bool, out: &mut impl Write) -> std::result::Result<(), Failure> {
     const BAD: &str = "STATS_BAD_STATUS";
     let status = status(socket)?;
     let view = StatusView::parse(&status, BAD)?;

@@ -7,8 +7,8 @@ use bee_core::{
     management::peering_content_digest,
     network_config::Cidr,
     peering::{
-        AddressScope, ExportDeclaration, GrantAddress, GrantExpectation, GrantPurpose,
-        MEMBER_GRANT_MAX_TTL_SECS, MemberGrant,
+        AddressScope, ExportDeclaration, GrantAddress, GrantExpectation, GrantPurpose, MEMBER_GRANT_MAX_TTL_SECS,
+        MemberGrant,
     },
     routing::CidrPrefix,
 };
@@ -25,8 +25,7 @@ pub(super) fn command() -> Command {
         [
             required("--local-network", "HEX"),
             required("--remote-network", "HEX"),
-            required("--purpose", "DIRECTION")
-                .value_parser(["publisher-to-recipient", "recipient-to-publisher"]),
+            required("--purpose", "DIRECTION").value_parser(["publisher-to-recipient", "recipient-to-publisher"]),
         ]
     };
     let offline = |name, about| {
@@ -72,10 +71,10 @@ pub(super) fn command() -> Command {
     };
     #[cfg(target_os = "linux")]
     let online = |name, about| {
-        Command::new(name).about(about).args(networks()).args([
-            required("--audience", "HEX"),
-            required("--declaration-file", "FILE"),
-        ])
+        Command::new(name)
+            .about(about)
+            .args(networks())
+            .args([required("--audience", "HEX"), required("--declaration-file", "FILE")])
     };
     #[cfg(target_os = "linux")]
     let root = || {
@@ -97,12 +96,7 @@ pub(super) fn command() -> Command {
         ])
     };
     #[cfg(target_os = "linux")]
-    let approved = || {
-        [
-            required("--observations-file", "FILE"),
-            option("--expected-op", "HEX"),
-        ]
-    };
+    let approved = || [required("--observations-file", "FILE"), option("--expected-op", "HEX")];
     #[cfg(target_os = "linux")]
     let subcommands = vec![
         declaration(),
@@ -114,28 +108,17 @@ pub(super) fn command() -> Command {
                 flag("--initialize").conflicts_with("--clear-denial"),
                 flag("--clear-denial"),
             ]),
-        signed(connection(online(
-            "approve",
-            "通过本地治理批准已观察的声明",
-        )))
-        .args(root())
-        .args(approved())
-        .arg(required("--declaration", "HEX")),
-        signed(connection(transit(
-            "transit-approve",
-            "批准声明范围内的一对过境地址段",
-        )))
-        .args(approved()),
+        signed(connection(online("approve", "通过本地治理批准已观察的声明")))
+            .args(root())
+            .args(approved())
+            .arg(required("--declaration", "HEX")),
+        signed(connection(transit("transit-approve", "批准声明范围内的一对过境地址段"))).args(approved()),
         connection(transit("transit-issue", "申请过境许可并保存到新文件")).args([
             required("--holder", "NODE_ID"),
             required("--out", "FILE"),
             option("--key", "KEY").allow_hyphen_values(true),
         ]),
-        signed(connection(transit(
-            "transit-revoke",
-            "撤销指定修订号的过境批准",
-        )))
-        .arg(required("--expected-op", "HEX")),
+        signed(connection(transit("transit-revoke", "撤销指定修订号的过境批准"))).arg(required("--expected-op", "HEX")),
         signed(connection(
             Command::new("relay-approve")
                 .about("批准同网成员借异网中继节点进行端到端密文中继")
@@ -172,9 +155,7 @@ pub(super) fn command() -> Command {
 
 pub(super) fn dispatch(matches: &ArgMatches) -> ExitCode {
     match matches.subcommand() {
-        Some((action @ ("declaration" | "expectation" | "grant"), args)) => {
-            result("PEERING_FAILED", run(action, args))
-        }
+        Some((action @ ("declaration" | "expectation" | "grant"), args)) => result("PEERING_FAILED", run(action, args)),
         #[cfg(target_os = "linux")]
         Some((action, args)) => super::admin::peering(action, args),
         _ => super::bad_arguments(),
@@ -182,11 +163,7 @@ pub(super) fn dispatch(matches: &ArgMatches) -> ExitCode {
 }
 
 fn run(command: &str, args: &ArgMatches) -> Result<()> {
-    let get = |name: &str| {
-        args.get_one::<String>(name)
-            .map(String::as_str)
-            .ok_or_else(bad)
-    };
+    let get = |name: &str| args.get_one::<String>(name).map(String::as_str).ok_or_else(bad);
     let values = |name: &str| {
         args.get_many::<String>(name)
             .ok_or_else(bad)
@@ -210,9 +187,7 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
         let mut scope = AddressScope {
             sources: values("--source")?.map(prefix).collect::<Result<_>>()?,
-            destinations: values("--destination")?
-                .map(prefix)
-                .collect::<Result<_>>()?,
+            destinations: values("--destination")?.map(prefix).collect::<Result<_>>()?,
         };
         credential_issuers.sort_unstable();
         scope.sources.sort_unstable();
@@ -240,10 +215,7 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
         bee_provision::storage::publish(&output, &bytes)?;
         let digest = hex(&peering_content_digest(&bytes));
         if args.get_flag("--json") {
-            super::output::write(
-                &serde_json::json!({"declaration":digest,"path":output}),
-                true,
-            )?;
+            super::output::write(&serde_json::json!({"declaration":digest,"path":output}), true)?;
         } else {
             use std::io::Write;
             writeln!(std::io::stdout().lock(), "{digest}")?;
@@ -285,9 +257,7 @@ fn run(command: &str, args: &ArgMatches) -> Result<()> {
             }
             let now = bee_provision::unix_seconds()?;
             let expires = now.checked_add(seconds).ok_or_else(bad)?;
-            let mut addresses = values("--address")?
-                .map(address)
-                .collect::<Result<Vec<_>>>()?;
+            let mut addresses = values("--address")?.map(address).collect::<Result<Vec<_>>>()?;
             addresses.sort_by_key(|entry| if entry.address.is_ipv4() { 4 } else { 6 });
             MemberGrant {
                 publisher: local,
@@ -333,11 +303,7 @@ pub(super) fn prefix(value: &str) -> Result<CidrPrefix> {
 }
 
 fn number(value: &str) -> Result<u64> {
-    value
-        .parse::<u64>()
-        .ok()
-        .filter(|value| *value != 0)
-        .ok_or_else(bad)
+    value.parse::<u64>().ok().filter(|value| *value != 0).ok_or_else(bad)
 }
 
 fn address(value: &str) -> Result<GrantAddress> {
@@ -425,10 +391,7 @@ mod tests {
         let bytes = std::fs::read(&output).unwrap();
         assert_eq!(bytes.len(), 162);
         assert_eq!(GrantExpectation::decode(&bytes).unwrap(), expected);
-        assert_eq!(
-            std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(std::fs::metadata(&output).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_file(output).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

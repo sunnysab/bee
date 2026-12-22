@@ -216,14 +216,10 @@ impl<T: Registration> Registry<T> {
         let directory = directory();
         if let Some(error) = self.errors.iter().find(|error| {
             requested.is_none_or(|instance| {
-                error.path.file_stem().and_then(|s| s.to_str()) == Some(instance.as_str())
-                    || error.path == directory
+                error.path.file_stem().and_then(|s| s.to_str()) == Some(instance.as_str()) || error.path == directory
             })
         }) {
-            return Err(SelectionError::InvalidEntry(
-                error.path.clone(),
-                error.message.clone(),
-            ));
+            return Err(SelectionError::InvalidEntry(error.path.clone(), error.message.clone()));
         }
         if let Some(instance) = requested {
             let network = self
@@ -236,27 +232,17 @@ impl<T: Registration> Registry<T> {
             }
             return Ok(network);
         }
-        let enabled: Vec<_> = self
-            .networks
-            .iter()
-            .filter(|network| network.enabled())
-            .collect();
+        let enabled: Vec<_> = self.networks.iter().filter(|network| network.enabled()).collect();
         match enabled.as_slice() {
             [] => Err(SelectionError::NoEnabled),
             [network] => Ok(network),
             _ => {
-                let mut defaults = enabled
-                    .iter()
-                    .copied()
-                    .filter(|network| network.is_default());
+                let mut defaults = enabled.iter().copied().filter(|network| network.is_default());
                 if let (Some(network), None) = (defaults.next(), defaults.next()) {
                     return Ok(network);
                 }
                 Err(SelectionError::Ambiguous(
-                    enabled
-                        .iter()
-                        .map(|network| network.instance().to_owned())
-                        .collect(),
+                    enabled.iter().map(|network| network.instance().to_owned()).collect(),
                 ))
             }
         }
@@ -282,13 +268,10 @@ pub fn control_socket(
     }
     if admin {
         let network = resolve(instance)?;
-        network
-            .admin_socket
-            .ok_or(SelectionError::NoAdmin(network.instance))
+        network.admin_socket.ok_or(SelectionError::NoAdmin(network.instance))
     } else {
         let directory = directory();
-        let registry =
-            load_public(&directory).map_err(|error| SelectionError::Registry(directory, error))?;
+        let registry = load_public(&directory).map_err(|error| SelectionError::Registry(directory, error))?;
         let network = registry.select(instance)?;
         network
             .member_socket
@@ -331,23 +314,16 @@ fn absolute_text(text: Option<&str>, field: &str) -> io::Result<PathBuf> {
 }
 
 fn hex<const N: usize>(value: &str, what: &str) -> io::Result<[u8; N]> {
-    bee_core::encoding::decode(value).ok_or_else(|| {
-        invalid(format!(
-            "{what} must be {} lowercase hexadecimal characters",
-            N * 2
-        ))
-    })
+    bee_core::encoding::decode(value)
+        .ok_or_else(|| invalid(format!("{what} must be {} lowercase hexadecimal characters", N * 2)))
 }
 
 fn parse_raw(path: &Path, bytes: &[u8]) -> io::Result<RawNetwork> {
-    let raw: RawNetwork =
-        crate::toml_config::deserialize(bytes).map_err(|_| invalid("invalid registry TOML"))?;
+    let raw: RawNetwork = crate::toml_config::deserialize(bytes).map_err(|_| invalid("invalid registry TOML"))?;
     if !valid_instance(&raw.instance)
         || path.file_name().and_then(|v| v.to_str()) != Some(&format!("{}.toml", raw.instance))
     {
-        return Err(invalid(
-            "instance does not match its filename or has an invalid name",
-        ));
+        return Err(invalid("instance does not match its filename or has an invalid name"));
     }
     if raw.name.trim().is_empty() {
         return Err(invalid("name is empty"));
@@ -356,31 +332,17 @@ fn parse_raw(path: &Path, bytes: &[u8]) -> io::Result<RawNetwork> {
     if !raw.member_config.is_absolute() || raw.member_config.file_name().is_none() {
         return Err(invalid("member_config must be an absolute file path"));
     }
-    if raw
-        .signer_file
-        .as_ref()
-        .is_some_and(|path| !valid_absolute(path))
-    {
+    if raw.signer_file.as_ref().is_some_and(|path| !valid_absolute(path)) {
         return Err(invalid("signer_file must be an absolute file path"));
     }
-    if raw
-        .member_socket
-        .as_ref()
-        .is_some_and(|path| !valid_absolute(path))
-    {
+    if raw.member_socket.as_ref().is_some_and(|path| !valid_absolute(path)) {
         return Err(invalid("member_socket must be an absolute file path"));
     }
-    if raw
-        .admin_socket
-        .as_ref()
-        .is_some_and(|path| !valid_absolute(path))
-    {
+    if raw.admin_socket.as_ref().is_some_and(|path| !valid_absolute(path)) {
         return Err(invalid("admin_socket must be an absolute file path"));
     }
     if raw.admin_socket.is_some() != raw.admin_public_key.is_some() {
-        return Err(invalid(
-            "admin_socket and admin_public_key must be configured together",
-        ));
+        return Err(invalid("admin_socket and admin_public_key must be configured together"));
     }
     if let Some(text) = raw.admin_public_key.as_deref() {
         hex::<32>(text, "admin public key")?;
@@ -389,9 +351,7 @@ fn parse_raw(path: &Path, bytes: &[u8]) -> io::Result<RawNetwork> {
 }
 
 fn valid_absolute(path: &Path) -> bool {
-    path.is_absolute()
-        && path.file_name().is_some()
-        && !path.as_os_str().as_encoded_bytes().contains(&0)
+    path.is_absolute() && path.file_name().is_some() && !path.as_os_str().as_encoded_bytes().contains(&0)
 }
 
 fn parse_public(path: &Path, bytes: &[u8]) -> io::Result<PublicNetwork> {
@@ -417,15 +377,13 @@ fn parse_public(path: &Path, bytes: &[u8]) -> io::Result<PublicNetwork> {
 fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
     let raw = parse_raw(path, bytes)?;
     let expected = hex::<6>(&raw.network, "network identifier")?;
-    let member = protected(&raw.member_config, MAX_CONFIG)
-        .map_err(|e| invalid(format!("member_config: {e}")))?;
+    let member = protected(&raw.member_config, MAX_CONFIG).map_err(|e| invalid(format!("member_config: {e}")))?;
     let member = member_view(&member)?;
     let ticket_path = member
         .ticket_file
         .as_deref()
         .ok_or_else(|| invalid("missing ticket_file"))?;
-    let ticket = protected(Path::new(ticket_path), TICKET_LEN)
-        .map_err(|e| invalid(format!("ticket_file: {e}")))?;
+    let ticket = protected(Path::new(ticket_path), TICKET_LEN).map_err(|e| invalid(format!("ticket_file: {e}")))?;
     let ticket = Ticket::decode(&ticket).map_err(|e| invalid(format!("invalid ticket: {e}")))?;
     if ticket.claims.network != expected {
         return Err(invalid("network does not match member ticket"));
@@ -436,9 +394,7 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
         .as_ref()
         .is_some_and(|socket| socket != &member_socket)
     {
-        return Err(invalid(
-            "member_socket does not match member control_socket",
-        ));
+        return Err(invalid("member_socket does not match member control_socket"));
     }
     let admin_socket = member
         .admin_socket
@@ -451,17 +407,13 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
         .map(|text| hex::<32>(text, "public key"))
         .transpose()?;
     if admin_socket.is_some() != admin_public_key.is_some() {
-        return Err(invalid(
-            "admin_socket and admin_public_key must be configured together",
-        ));
+        return Err(invalid("admin_socket and admin_public_key must be configured together"));
     }
     let registry_admin = match (&raw.admin_socket, raw.admin_public_key.as_deref()) {
         (Some(socket), Some(text)) => Some((socket.clone(), hex::<32>(text, "admin public key")?)),
         (None, None) => None,
         _ => {
-            return Err(invalid(
-                "admin_socket and admin_public_key must be configured together",
-            ));
+            return Err(invalid("admin_socket and admin_public_key must be configured together"));
         }
     };
     if let Some((socket, key)) = &registry_admin {
@@ -469,9 +421,7 @@ fn parse_entry(path: &Path, bytes: &[u8]) -> io::Result<Network> {
             return Err(invalid("admin_socket does not match member configuration"));
         }
         if admin_public_key != Some(*key) {
-            return Err(invalid(
-                "admin_public_key does not match member configuration",
-            ));
+            return Err(invalid("admin_public_key does not match member configuration"));
         }
     }
     Ok(Network {
@@ -500,20 +450,13 @@ pub fn load_public(directory: &Path) -> io::Result<Registry<PublicNetwork>> {
 }
 
 #[cfg(unix)]
-fn load_with<T: Registration>(
-    directory: &Path,
-    parse: fn(&Path, &[u8]) -> io::Result<T>,
-) -> io::Result<Registry<T>> {
+fn load_with<T: Registration>(directory: &Path, parse: fn(&Path, &[u8]) -> io::Result<T>) -> io::Result<Registry<T>> {
     let directory_file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(directory)?;
     let metadata = directory_file.metadata()?;
-    if !metadata.is_dir()
-        || metadata.uid() != 0
-        || metadata.gid() != 0
-        || metadata.mode() & 0o7777 != 0o755
-    {
+    if !metadata.is_dir() || metadata.uid() != 0 || metadata.gid() != 0 || metadata.mode() & 0o7777 != 0o755 {
         return Err(invalid("registry directory must be root:root 0755"));
     }
     let pinned = PathBuf::from(format!("/proc/self/fd/{}", directory_file.as_raw_fd()));
@@ -551,10 +494,7 @@ fn load_with<T: Registration>(
 }
 
 #[cfg(windows)]
-fn load_with<T: Registration>(
-    directory: &Path,
-    parse: fn(&Path, &[u8]) -> io::Result<T>,
-) -> io::Result<Registry<T>> {
+fn load_with<T: Registration>(directory: &Path, parse: fn(&Path, &[u8]) -> io::Result<T>) -> io::Result<Registry<T>> {
     let directory_file = crate::protected::SharedDir::open(directory)?;
     let mut result: Registry<T> = Registry::default();
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -587,10 +527,7 @@ fn record<T: Registration>(
                 });
                 result.errors.push(EntryError {
                     path: directory.join(format!("{}.toml", result.networks[previous].instance())),
-                    message: format!(
-                        "duplicate network also registered by {}",
-                        network.instance()
-                    ),
+                    message: format!("duplicate network also registered by {}", network.instance()),
                 });
                 result.networks[previous].disable();
             } else {
@@ -606,9 +543,7 @@ fn record<T: Registration>(
 }
 
 fn finish<T: Registration>(mut result: Registry<T>) -> io::Result<Registry<T>> {
-    result
-        .networks
-        .sort_by(|a, b| a.instance().cmp(b.instance()));
+    result.networks.sort_by(|a, b| a.instance().cmp(b.instance()));
     result.errors.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(result)
 }
@@ -625,17 +560,15 @@ pub fn register(instance: &str, name: &str, member_config: &Path) -> io::Result<
     let config_text = member_config
         .to_str()
         .ok_or_else(|| invalid("member_config must be valid UTF-8"))?;
-    let member = protected(member_config, MAX_CONFIG)
-        .map_err(|error| invalid(format!("member_config: {error}")))?;
+    let member = protected(member_config, MAX_CONFIG).map_err(|error| invalid(format!("member_config: {error}")))?;
     let member = member_view(&member)?;
     let ticket_path = member
         .ticket_file
         .as_deref()
         .ok_or_else(|| invalid("missing ticket_file"))?;
-    let ticket = protected(Path::new(ticket_path), TICKET_LEN)
-        .map_err(|error| invalid(format!("ticket_file: {error}")))?;
     let ticket =
-        Ticket::decode(&ticket).map_err(|error| invalid(format!("invalid ticket: {error}")))?;
+        protected(Path::new(ticket_path), TICKET_LEN).map_err(|error| invalid(format!("ticket_file: {error}")))?;
+    let ticket = Ticket::decode(&ticket).map_err(|error| invalid(format!("invalid ticket: {error}")))?;
     let control_socket = absolute_text(member.control_socket.as_deref(), "control_socket")?;
     let control_socket = control_socket
         .to_str()
@@ -661,9 +594,7 @@ pub fn register(instance: &str, name: &str, member_config: &Path) -> io::Result<
         })
         .transpose()?;
     if admin_socket.is_some() != admin_public_key.is_some() {
-        return Err(invalid(
-            "admin_socket and admin_public_key must be configured together",
-        ));
+        return Err(invalid("admin_socket and admin_public_key must be configured together"));
     }
     let mut doc = toml_edit::DocumentMut::new();
     doc["instance"] = toml_edit::value(instance);
@@ -679,8 +610,7 @@ pub fn register(instance: &str, name: &str, member_config: &Path) -> io::Result<
     }
     let rendered = doc.to_string();
     let file_name = format!("{instance}.toml");
-    parse_entry(Path::new(&file_name), rendered.as_bytes())
-        .map_err(|error| invalid(error.to_string()))?;
+    parse_entry(Path::new(&file_name), rendered.as_bytes()).map_err(|error| invalid(error.to_string()))?;
     let registry = crate::protected::SharedDir::open_or_create(&directory())?;
     registry.write_new_file(std::ffi::OsStr::new(&file_name), rendered.as_bytes())
 }
@@ -760,19 +690,13 @@ mod tests {
 
         fs::write(&ticket_path, &encoded[..encoded.len() - 1]).unwrap();
         let error = parse_entry(Path::new("home.toml"), entry.as_bytes()).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "invalid ticket: The ticket length is invalid"
-        );
+        assert_eq!(error.to_string(), "invalid ticket: The ticket length is invalid");
 
         let mut bad_magic = encoded;
         bad_magic[0] ^= 1;
         fs::write(&ticket_path, bad_magic).unwrap();
         let error = parse_entry(Path::new("home.toml"), entry.as_bytes()).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "invalid ticket: invalid magic in membership ticket"
-        );
+        assert_eq!(error.to_string(), "invalid ticket: invalid magic in membership ticket");
         fs::remove_dir_all(directory).unwrap();
     }
 }

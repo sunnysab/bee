@@ -4,9 +4,7 @@
 //! 所有未带 Bee 私有表协议标记的路由；所有命令执行固定的已验证文件，并共享本次应用的期限。
 
 use super::nat::{self, Ownership};
-use super::policy::{
-    Coexist, Config, MAX_PEERING_RULES, PEERING_RULE_PROTOCOL, PeeringRouting, Prefix, parse_mark,
-};
+use super::policy::{Coexist, Config, MAX_PEERING_RULES, PEERING_RULE_PROTOCOL, PeeringRouting, Prefix, parse_mark};
 use bee_core::{Error, HostError, Result, routing::CidrPrefix};
 use bee_interface::{AddressInfo, RouteInfo};
 use serde_json::Value;
@@ -169,21 +167,13 @@ impl RouteKind {
     }
 
     fn address_derived(self) -> bool {
-        matches!(
-            self,
-            Self::Local | Self::Broadcast | Self::Anycast | Self::Nat
-        )
+        matches!(self, Self::Local | Self::Broadcast | Self::Anycast | Self::Nat)
     }
 
     fn forwarding(self) -> bool {
         matches!(
             self,
-            Self::Unicast
-                | Self::Multicast
-                | Self::Blackhole
-                | Self::Unreachable
-                | Self::Prohibit
-                | Self::Throw
+            Self::Unicast | Self::Multicast | Self::Blackhole | Self::Unreachable | Self::Prohibit | Self::Throw
         )
     }
 }
@@ -350,8 +340,7 @@ impl Snapshot {
                 }
             }
         }
-        Ok(routes.is_subset(&installed_routes)
-            && peering_routes.is_subset(&installed_peering_routes))
+        Ok(routes.is_subset(&installed_routes) && peering_routes.is_subset(&installed_peering_routes))
     }
 }
 
@@ -374,8 +363,7 @@ fn route_destination(route: &RouteInfo, ipv6: bool) -> Result<CidrPrefix> {
     if route.destination.is_ipv6() != ipv6 {
         return Err(Error::Host(HostError::SnapshotMalformed));
     }
-    CidrPrefix::new(route.destination, route.prefix_len)
-        .map_err(|_| Error::Host(HostError::SnapshotMalformed))
+    CidrPrefix::new(route.destination, route.prefix_len).map_err(|_| Error::Host(HostError::SnapshotMalformed))
 }
 
 /// 确认主表中的精确直连路由；同名前缀在其他表或通过其他下一跳不算已安装。
@@ -392,12 +380,7 @@ fn installed_route(route: &RouteInfo, index: u32, ipv6: bool) -> Result<Option<C
 }
 
 /// 确认私有策略表中的精确直连路由。
-fn installed_route_in_table(
-    route: &RouteInfo,
-    index: u32,
-    ipv6: bool,
-    table: u32,
-) -> Result<Option<CidrPrefix>> {
+fn installed_route_in_table(route: &RouteInfo, index: u32, ipv6: bool, table: u32) -> Result<Option<CidrPrefix>> {
     if route.interface != Some(index)
         || route.table != table
         || u16::from(route.protocol) != PEERING_RULE_PROTOCOL
@@ -438,12 +421,7 @@ fn check_guest_snapshot(
     routes: &BTreeSet<CidrPrefix>,
     endpoints: &BTreeSet<IpAddr>,
 ) -> Result<()> {
-    config.check_guest_addresses(
-        addresses
-            .iter()
-            .copied()
-            .chain(routes.iter().map(CidrPrefix::addr)),
-    )?;
+    config.check_guest_addresses(addresses.iter().copied().chain(routes.iter().map(CidrPrefix::addr)))?;
     // 校验新绑定时连 Guest TUN 上已有的地址及路由也计入冲突检查。
     conflicts(
         &snapshot.foreign(0, "")?,
@@ -494,10 +472,7 @@ fn rules(config: &Config, family: &str) -> impl Iterator<Item = Rule> {
             .iter()
             .copied()
             .filter(move |&destination| family_of(destination) == family)
-            .map(move |destination| Rule {
-                selector,
-                destination,
-            })
+            .map(move |destination| Rule { selector, destination })
     })
 }
 
@@ -541,9 +516,7 @@ impl PeeringRule {
         .map(str::to_owned)
         .to_vec();
         if let Some(suppress) = self.suppress_prefixlen {
-            args.extend(
-                ["main", "suppress_prefixlength", &suppress.to_string()].map(str::to_owned),
-            );
+            args.extend(["main", "suppress_prefixlength", &suppress.to_string()].map(str::to_owned));
         } else {
             args.push(self.table.to_string());
         }
@@ -598,11 +571,7 @@ impl Resource {
     }
 
     /// 创建同一进程持有的 TUN；不创建其他 Bee 进程。
-    pub fn create(
-        config: Config,
-        mtu: usize,
-        deadline: Instant,
-    ) -> Result<(Self, crate::tun::Tun)> {
+    pub fn create(config: Config, mtu: usize, deadline: Instant) -> Result<(Self, crate::tun::Tun)> {
         require_tool_net_admin()?;
         let watcher = watch()?;
         let pin = pin_ip()?;
@@ -614,20 +583,13 @@ impl Resource {
         let before = netns()?;
         // 自动协商仅在内核不支持 GSO 时回退。
         let (file, vnet) = match config.tun_gso {
-            Some(false) => (
-                crate::tun::create_exclusive_with_mtu(&name, false, mtu)?,
-                false,
-            ),
-            Some(true) => (
-                crate::tun::create_exclusive_with_mtu(&name, true, mtu)?,
-                true,
-            ),
+            Some(false) => (crate::tun::create_exclusive_with_mtu(&name, false, mtu)?, false),
+            Some(true) => (crate::tun::create_exclusive_with_mtu(&name, true, mtu)?, true),
             None => match crate::tun::create_exclusive_with_mtu(&name, true, mtu) {
                 Ok(file) => (file, true),
-                Err(error) if crate::tun::unsupported_offload(&error) => (
-                    crate::tun::create_exclusive_with_mtu(&name, false, mtu)?,
-                    false,
-                ),
+                Err(error) if crate::tun::unsupported_offload(&error) => {
+                    (crate::tun::create_exclusive_with_mtu(&name, false, mtu)?, false)
+                }
                 Err(error) => return Err(error.into()),
             },
         };
@@ -778,13 +740,7 @@ impl Resource {
         RuleSnapshot::parse(&value)
     }
 
-    fn change_rule(
-        &self,
-        rule: Rule,
-        operation: &str,
-        error: HostError,
-        deadline: Instant,
-    ) -> Result<()> {
+    fn change_rule(&self, rule: Rule, operation: &str, error: HostError, deadline: Instant) -> Result<()> {
         let args = rule.args(operation);
         check_args(&self.config, &args, None)?;
         self.execute(error, &args, false, deadline).map(|_| ())
@@ -797,10 +753,11 @@ impl Resource {
         let snapshot = self.rule_snapshot(family, deadline)?;
         let mut first_error = None;
         for selector in &self.config.coexist {
-            let owned =
-                self.owned_rules.iter().copied().filter(|rule| {
-                    rule.selector == *selector && family_of(rule.destination) == family
-                });
+            let owned = self
+                .owned_rules
+                .iter()
+                .copied()
+                .filter(|rule| rule.selector == *selector && family_of(rule.destination) == family);
             if owned.clone().next().is_none() {
                 continue;
             }
@@ -813,9 +770,7 @@ impl Resource {
             match existing_rules(&desired, &snapshot) {
                 Ok(existing) => {
                     for rule in owned.filter(|rule| existing.contains(rule)) {
-                        if let Err(error) =
-                            self.change_rule(rule, "del", HostError::IpRuleDel, deadline)
-                        {
+                        if let Err(error) = self.change_rule(rule, "del", HostError::IpRuleDel, deadline) {
                             first_error.get_or_insert(error);
                         }
                     }
@@ -862,11 +817,9 @@ impl Resource {
         // is taken for a view outside it.
         let mut all_routes = routes.clone();
         all_routes.extend(peering_routes.iter().copied());
-        self.config
-            .check_addresses(addresses, &all_routes, endpoints)?;
+        self.config.check_addresses(addresses, &all_routes, endpoints)?;
         self.config.check_peering(peering_sources, peering_routes)?;
-        self.config
-            .check_gateway(&all_routes, masquerade, forward, endpoints)?;
+        self.config.check_gateway(&all_routes, masquerade, forward, endpoints)?;
         self.check()?;
         let observation = self.observe(deadline)?;
         conflicts(&observation, addresses, routes, masquerade, endpoints)?;
@@ -940,11 +893,7 @@ impl Resource {
             }
             // A withdrawal only removes this instance's own object; an install must still not
             // collide with an address or prefix that appeared after `validate`.
-            if installs(args) {
-                state.accepted.clone()
-            } else {
-                None
-            }
+            if installs(args) { state.accepted.clone() } else { None }
         };
         self.check()?;
         if let Some(accepted) = &install {
@@ -985,12 +934,7 @@ impl Resource {
     /// Converges kernel forwarding and the one NAT table to the gateway half of one version.
     ///
     /// 先取得本实例专用的 NAT 表，再启用转发；退出时按归属清理。
-    pub fn sync_gateway(
-        &self,
-        forward: bool,
-        masquerade: &BTreeSet<CidrPrefix>,
-        deadline: Instant,
-    ) -> Result<()> {
+    pub fn sync_gateway(&self, forward: bool, masquerade: &BTreeSet<CidrPrefix>, deadline: Instant) -> Result<()> {
         if masquerade.is_empty() {
             self.remove_nat(deadline)
         } else {
@@ -1074,36 +1018,20 @@ impl Resource {
         let Some(statement) = nat::deletion(ownership)? else {
             return Ok(());
         };
-        self.nft_call(
-            HostError::NatDelete,
-            &["-f", "-"],
-            Some(&statement),
-            deadline,
-        )
-        .map(|_| ())
+        self.nft_call(HostError::NatDelete, &["-f", "-"], Some(&statement), deadline)
+            .map(|_| ())
     }
 
     fn nat_ownership(&self, deadline: Instant) -> Result<Ownership> {
         if netns()? != self.netns {
             return Err(Error::Host(HostError::NamespaceChanged));
         }
-        let document = self.nft_call(
-            HostError::NatList,
-            &["-j", "-a", "list", "tables"],
-            None,
-            deadline,
-        )?;
+        let document = self.nft_call(HostError::NatList, &["-j", "-a", "list", "tables"], None, deadline)?;
         let document = nat::NftDocument::parse(&document)?;
         nat::ownership(&document, &self.nat_marker)
     }
 
-    fn nft_call(
-        &self,
-        kind: HostError,
-        args: &[&str],
-        stdin: Option<&str>,
-        deadline: Instant,
-    ) -> Result<Vec<u8>> {
+    fn nft_call(&self, kind: HostError, args: &[&str], stdin: Option<&str>, deadline: Instant) -> Result<Vec<u8>> {
         if Instant::now() >= deadline {
             return Err(Error::Host(HostError::NatDeadline));
         }
@@ -1111,20 +1039,10 @@ impl Resource {
         command
             .args(args)
             .env_clear()
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stderr(Stdio::null())
-            .stdout(if stdin.is_none() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-        let mut child = command
-            .spawn()
-            .map_err(|_| Error::Host(HostError::NatSpawn))?;
+            .stdout(if stdin.is_none() { Stdio::piped() } else { Stdio::null() });
+        let mut child = command.spawn().map_err(|_| Error::Host(HostError::NatSpawn))?;
         if let Some(document) = stdin {
             let Some(pipe) = child.stdin.take() else {
                 abandon(&mut child, HostError::NatStdin);
@@ -1202,18 +1120,16 @@ impl Resource {
         if index != self.index {
             return Err(lost(&mut state, HostError::TunIndex));
         }
-        let name = rustix::net::netdevice::index_to_name_inlined(&self.watcher, index).map_err(
-            |error| {
-                lost(
-                    &mut state,
-                    if error == rustix::io::Errno::ILSEQ {
-                        HostError::TunName
-                    } else {
-                        HostError::TunLost
-                    },
-                )
-            },
-        )?;
+        let name = rustix::net::netdevice::index_to_name_inlined(&self.watcher, index).map_err(|error| {
+            lost(
+                &mut state,
+                if error == rustix::io::Errno::ILSEQ {
+                    HostError::TunName
+                } else {
+                    HostError::TunLost
+                },
+            )
+        })?;
         if name.as_str() != self.name {
             return Err(lost(&mut state, HostError::TunName));
         }
@@ -1234,13 +1150,7 @@ impl Resource {
         ip_json(&self.pin, kind, args, deadline)
     }
 
-    fn execute(
-        &self,
-        kind: HostError,
-        args: &[String],
-        capture: bool,
-        deadline: Instant,
-    ) -> Result<Vec<u8>> {
+    fn execute(&self, kind: HostError, args: &[String], capture: bool, deadline: Instant) -> Result<Vec<u8>> {
         execute_ip(&self.pin, kind, args, capture, deadline)
     }
 }
@@ -1251,13 +1161,7 @@ fn ip_json(pin: &File, kind: HostError, args: &[String], deadline: Instant) -> R
 }
 
 /// 执行已验证、固定到文件描述符的 ip，并在期限内回收子进程。
-fn execute_ip(
-    pin: &File,
-    kind: HostError,
-    args: &[String],
-    capture: bool,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
+fn execute_ip(pin: &File, kind: HostError, args: &[String], capture: bool, deadline: Instant) -> Result<Vec<u8>> {
     if Instant::now() >= deadline {
         return Err(Error::Host(HostError::IpDeadline));
     }
@@ -1267,14 +1171,8 @@ fn execute_ip(
         .env_clear()
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdout(if capture {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-    let mut child = command
-        .spawn()
-        .map_err(|_| Error::Host(HostError::IpSpawn))?;
+        .stdout(if capture { Stdio::piped() } else { Stdio::null() });
+    let mut child = command.spawn().map_err(|_| Error::Host(HostError::IpSpawn))?;
     let (status, output) = supervise(&mut child, capture, deadline)?;
     if status.success() {
         Ok(output)
@@ -1293,9 +1191,9 @@ impl Resource {
         }
         let deadline = Instant::now() + super::TIMEOUT;
         let mut result = match self.nat_ownership(deadline) {
-            Ok(ownership @ (Ownership::Ours(_) | Ownership::Absent)) => self
-                .restore_forwarding()
-                .and(self.delete_nat(ownership, deadline)),
+            Ok(ownership @ (Ownership::Ours(_) | Ownership::Absent)) => {
+                self.restore_forwarding().and(self.delete_nat(ownership, deadline))
+            }
             Ok(Ownership::Foreign) => Ok(()),
             Err(error) => Err(error),
         };
@@ -1376,12 +1274,7 @@ fn require_tool_net_admin() -> Result<()> {
             ),
         )
     };
-    if child_receives_net_admin(
-        uid == 0 && euid == 0,
-        ambient == 1,
-        securebits,
-        bounding == 1,
-    ) {
+    if child_receives_net_admin(uid == 0 && euid == 0, ambient == 1, securebits, bounding == 1) {
         return Ok(());
     }
     eprintln!(
@@ -1390,12 +1283,7 @@ fn require_tool_net_admin() -> Result<()> {
     Err(Error::Host(HostError::ChildNetAdminRequired))
 }
 
-fn child_receives_net_admin(
-    root: bool,
-    ambient: bool,
-    securebits: libc::c_int,
-    bounding: bool,
-) -> bool {
+fn child_receives_net_admin(root: bool, ambient: bool, securebits: libc::c_int, bounding: bool) -> bool {
     const SECBIT_NOROOT: libc::c_int = 1;
     ambient || (root && securebits >= 0 && securebits & SECBIT_NOROOT == 0 && bounding)
 }
@@ -1473,10 +1361,7 @@ impl RuleKeys {
 enum RulePrefixField {
     Missing,
     All,
-    Valid {
-        address: IpAddr,
-        inline_len: Option<u8>,
-    },
+    Valid { address: IpAddr, inline_len: Option<u8> },
     Invalid,
 }
 
@@ -1554,10 +1439,7 @@ fn prefix_field(value: Option<&Value>) -> RulePrefixField {
         None => (text, None),
     };
     match address_text.parse::<IpAddr>() {
-        Ok(address) => RulePrefixField::Valid {
-            address,
-            inline_len,
-        },
+        Ok(address) => RulePrefixField::Valid { address, inline_len },
         Err(_) => RulePrefixField::Invalid,
     }
 }
@@ -1618,9 +1500,7 @@ impl RuleSnapshot {
             };
             let protocol = match entry.get("protocol") {
                 Some(Value::String(text)) => text.parse().ok(),
-                Some(Value::Number(number)) => {
-                    number.as_u64().and_then(|value| u32::try_from(value).ok())
-                }
+                Some(Value::Number(number)) => number.as_u64().and_then(|value| u32::try_from(value).ok()),
                 _ => None,
             };
             let fwmask = match entry.get("fwmask") {
@@ -1652,19 +1532,12 @@ impl RuleSnapshot {
     }
 }
 
-fn rule_prefix(
-    field: RulePrefixField,
-    length_field: RuleLengthField,
-    ipv6: bool,
-) -> Result<Option<CidrPrefix>> {
+fn rule_prefix(field: RulePrefixField, length_field: RuleLengthField, ipv6: bool) -> Result<Option<CidrPrefix>> {
     let malformed = || Error::Host(HostError::SnapshotMalformed);
     let (address, inline_len) = match field {
         RulePrefixField::Missing | RulePrefixField::All => return Ok(None),
         RulePrefixField::Invalid => return Err(malformed()),
-        RulePrefixField::Valid {
-            address,
-            inline_len,
-        } => (address, inline_len),
+        RulePrefixField::Valid { address, inline_len } => (address, inline_len),
     };
     if address.is_ipv6() != ipv6 {
         return Err(malformed());
@@ -1735,11 +1608,7 @@ fn policy_rules_present(
     Ok(found)
 }
 
-fn present_policy_rules(
-    rules: &[PeeringRule],
-    family: &str,
-    snapshot: &RuleSnapshot,
-) -> Result<BTreeSet<PeeringRule>> {
+fn present_policy_rules(rules: &[PeeringRule], family: &str, snapshot: &RuleSnapshot) -> Result<BTreeSet<PeeringRule>> {
     let ipv6 = family == "-6";
     let mut found = BTreeSet::new();
     for entry in &snapshot.entries {
@@ -1758,15 +1627,8 @@ fn check_peering_rule_args(config: &Config, args: &[String]) -> Result<()> {
         .peering_routing
         .ok_or(Error::Host(HostError::PolicyRoutingUnconfigured))?;
     let fallback_start = routing.fallback_priority;
-    let fallback_end = fallback_start
-        .saturating_add(MAX_PEERING_RULES as u32)
-        .min(32766);
-    let valid = |family: &str,
-                 priority: u32,
-                 prefix: CidrPrefix,
-                 table: u32,
-                 parent: bool,
-                 protocol: &str| {
+    let fallback_end = fallback_start.saturating_add(MAX_PEERING_RULES as u32).min(32766);
+    let valid = |family: &str, priority: u32, prefix: CidrPrefix, table: u32, parent: bool, protocol: &str| {
         !prefix.is_default()
             && (family == "-4") == prefix.addr().is_ipv4()
             && protocol.parse::<u16>().ok() == Some(PEERING_RULE_PROTOCOL)
@@ -1850,9 +1712,7 @@ fn existing_rules(desired: &[Rule], snapshot: &RuleSnapshot) -> Result<Vec<Rule>
     let mut found = Vec::new();
     for entry in &snapshot.entries {
         let priority = entry.priority.ok_or_else(malformed)?;
-        let mut same_priority = desired
-            .iter()
-            .filter(|rule| rule.selector.priority == priority);
+        let mut same_priority = desired.iter().filter(|rule| rule.selector.priority == priority);
         let Some(first) = same_priority.next() else {
             continue;
         };
@@ -1868,10 +1728,7 @@ fn existing_rules(desired: &[Rule], snapshot: &RuleSnapshot) -> Result<Vec<Rule>
 }
 
 fn rule_matches(rule: Rule, entry: &RuleEntry) -> bool {
-    if !entry.keys.coexist_allows()
-        || !matches!(entry.source, RulePrefixField::All)
-        || !entry.action_prohibit
-    {
+    if !entry.keys.coexist_allows() || !matches!(entry.source, RulePrefixField::All) || !entry.action_prohibit {
         return false;
     }
     // iproute2 omits the mask when all bits are selected.
@@ -1886,11 +1743,7 @@ fn rule_matches(rule: Rule, entry: &RuleEntry) -> bool {
 }
 
 fn rule_destination(entry: &RuleEntry) -> Option<(IpAddr, u8)> {
-    let RulePrefixField::Valid {
-        address,
-        inline_len,
-    } = entry.destination
-    else {
+    let RulePrefixField::Valid { address, inline_len } = entry.destination else {
         return None;
     };
     // Older iproute2 appends the length to `dst` instead of printing a separate `dstlen`.
@@ -2048,8 +1901,8 @@ fn should_restore(written: bool, value: &str) -> bool {
 }
 
 fn netns() -> Result<(u64, u64)> {
-    let metadata = std::fs::metadata("/proc/thread-self/ns/net")
-        .map_err(|_| Error::Host(HostError::NamespaceUnavailable))?;
+    let metadata =
+        std::fs::metadata("/proc/thread-self/ns/net").map_err(|_| Error::Host(HostError::NamespaceUnavailable))?;
     Ok((metadata.dev(), metadata.ino()))
 }
 
@@ -2057,15 +1910,12 @@ fn index_of(name: &str) -> Result<u32> {
     if name.is_empty() || name.len() >= IF_NAME_MAX || name.as_bytes().contains(&0) {
         return Err(Error::Host(HostError::TunName));
     }
-    let socket = std::os::unix::net::UnixDatagram::unbound()
-        .map_err(|_| Error::Host(HostError::TunIndex))?;
-    rustix::net::netdevice::name_to_index(&socket, name)
-        .map_err(|_| Error::Host(HostError::TunIndex))
+    let socket = std::os::unix::net::UnixDatagram::unbound().map_err(|_| Error::Host(HostError::TunIndex))?;
+    rustix::net::netdevice::name_to_index(&socket, name).map_err(|_| Error::Host(HostError::TunIndex))
 }
 
 fn name_of(index: u32) -> Result<String> {
-    let socket = std::os::unix::net::UnixDatagram::unbound()
-        .map_err(|_| Error::Host(HostError::TunIndex))?;
+    let socket = std::os::unix::net::UnixDatagram::unbound().map_err(|_| Error::Host(HostError::TunIndex))?;
     rustix::net::netdevice::index_to_name(&socket, index).map_err(|error| {
         Error::Host(if error == rustix::io::Errno::ILSEQ {
             HostError::TunName
@@ -2252,11 +2102,7 @@ fn route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<()> {
     if !accepted.routes.contains(&prefix) {
         return Err(Error::Host(HostError::RouteUnplanned));
     }
-    if accepted
-        .endpoints
-        .iter()
-        .any(|endpoint| prefix.contains(*endpoint))
-    {
+    if accepted.endpoints.iter().any(|endpoint| prefix.contains(*endpoint)) {
         return Err(Error::Host(HostError::EndpointConflict));
     }
     Ok(())
@@ -2267,11 +2113,7 @@ fn peering_route_add(prefix: CidrPrefix, accepted: Option<&Accepted>) -> Result<
     if !accepted.peering_routes.contains(&prefix) {
         return Err(Error::Host(HostError::RouteUnplanned));
     }
-    if accepted
-        .endpoints
-        .iter()
-        .any(|endpoint| prefix.contains(*endpoint))
-    {
+    if accepted.endpoints.iter().any(|endpoint| prefix.contains(*endpoint)) {
         return Err(Error::Host(HostError::EndpointConflict));
     }
     Ok(())
@@ -2398,12 +2240,7 @@ fn conflicts_peering(
     if observation.tables.contains(&table) {
         return Err(Error::Host(HostError::PolicyTableConflict));
     }
-    check_endpoints(
-        &BTreeSet::new(),
-        peering_routes,
-        &BTreeSet::new(),
-        endpoints,
-    )?;
+    check_endpoints(&BTreeSet::new(), peering_routes, &BTreeSet::new(), endpoints)?;
     for route in peering_routes {
         if addresses.iter().any(|address| route.contains(*address)) {
             return Err(Error::Host(HostError::LocalConflict));
@@ -2432,11 +2269,7 @@ fn conflicts(
         if observation.local.contains(address) {
             return Err(Error::Host(HostError::LocalConflict));
         }
-        if observation
-            .routes
-            .iter()
-            .any(|&prefix| covers(prefix, *address))
-        {
+        if observation.routes.iter().any(|&prefix| covers(prefix, *address)) {
             return Err(Error::Host(HostError::RouteConflict));
         }
     }
@@ -2447,11 +2280,7 @@ fn conflicts(
                 return Err(Error::Host(HostError::LocalConflict));
             }
         }
-        if observation
-            .routes
-            .iter()
-            .any(|&prefix| overlaps(prefix, *route))
-        {
+        if observation.routes.iter().any(|&prefix| overlaps(prefix, *route)) {
             return Err(Error::Host(HostError::RouteConflict));
         }
     }
@@ -2524,13 +2353,8 @@ fn supervise(child: &mut Child, capture: bool, deadline: Instant) -> Result<(Exi
         } else {
             1
         };
-        let millis = remaining
-            .as_nanos()
-            .div_ceil(1_000_000)
-            .min(i32::MAX as u128) as u64;
-        let timeout = Duration::from_millis(millis)
-            .try_into()
-            .expect("bounded timeout");
+        let millis = remaining.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as u64;
+        let timeout = Duration::from_millis(millis).try_into().expect("bounded timeout");
         if let Err(error) = rustix::event::poll(&mut events[..count], Some(&timeout))
             && error != rustix::io::Errno::INTR
         {
@@ -2541,8 +2365,7 @@ fn supervise(child: &mut Child, capture: bool, deadline: Instant) -> Result<(Exi
 
 fn set_nonblocking(pipe: &ChildStdout) -> Result<()> {
     let flags = rustix::fs::fcntl_getfl(pipe).map_err(|_| Error::Host(HostError::IpOutput))?;
-    rustix::fs::fcntl_setfl(pipe, flags | rustix::fs::OFlags::NONBLOCK)
-        .map_err(|_| Error::Host(HostError::IpOutput))
+    rustix::fs::fcntl_setfl(pipe, flags | rustix::fs::OFlags::NONBLOCK).map_err(|_| Error::Host(HostError::IpOutput))
 }
 
 /// 读到 EOF 返回 true，暂时无数据返回 false。输出超过上限时由调用方回收子进程。
@@ -2657,9 +2480,7 @@ mod tests {
         let (destination, prefix_len) = if dst == "default" {
             (if ipv6 { "::" } else { "0.0.0.0" }.to_owned(), 0)
         } else {
-            let (address, len) = dst
-                .split_once('/')
-                .unwrap_or((dst, if ipv6 { "128" } else { "32" }));
+            let (address, len) = dst.split_once('/').unwrap_or((dst, if ipv6 { "128" } else { "32" }));
             (address.to_owned(), len.parse().expect("test route length"))
         };
         RouteInfo {
@@ -2728,15 +2549,7 @@ mod tests {
     fn only_installs_need_the_extra_conflict_check() {
         for install in [
             vec!["-4", "address", "add", "10.7.0.1/32", "dev", "bee0"],
-            vec![
-                "-6",
-                "address",
-                "add",
-                "fd00::1/128",
-                "dev",
-                "bee0",
-                "nodad",
-            ],
+            vec!["-6", "address", "add", "fd00::1/128", "dev", "bee0", "nodad"],
             vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0"],
             vec!["-6", "route", "add", "fd00::2/128", "dev", "bee0"],
         ] {
@@ -2754,23 +2567,11 @@ mod tests {
     #[test]
     fn only_the_fixed_single_host_argv_is_accepted() {
         let config = config("");
-        let view = accepted(
-            &["10.7.0.1", "fd00::1"],
-            &["10.7.0.2", "fd00::2"],
-            &["10.7.0.3"],
-        );
+        let view = accepted(&["10.7.0.1", "fd00::1"], &["10.7.0.2", "fd00::2"], &["10.7.0.3"]);
         for allowed in [
             vec!["link", "set", "dev", "bee0", "up"],
             vec!["-4", "address", "add", "10.7.0.1/32", "dev", "bee0"],
-            vec![
-                "-6",
-                "address",
-                "add",
-                "fd00::1/128",
-                "dev",
-                "bee0",
-                "nodad",
-            ],
+            vec!["-6", "address", "add", "fd00::1/128", "dev", "bee0", "nodad"],
             vec!["-4", "address", "del", "10.7.0.1/32", "dev", "bee0"],
             vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0"],
             vec!["-4", "route", "del", "10.7.0.2/32", "dev", "bee0"],
@@ -2800,36 +2601,9 @@ mod tests {
             vec!["-6", "route", "add", "default", "dev", "bee0"],
             vec!["-4", "address", "add", "10.7.0.1", "dev", "bee0"],
             vec!["-6", "address", "add", "fd00::1", "dev", "bee0"],
-            vec![
-                "-4",
-                "route",
-                "add",
-                "10.7.0.2/32",
-                "dev",
-                "bee0",
-                "table",
-                "100",
-            ],
-            vec![
-                "-4",
-                "route",
-                "add",
-                "10.7.0.2/32",
-                "dev",
-                "bee0",
-                "metric",
-                "10",
-            ],
-            vec![
-                "-4",
-                "route",
-                "add",
-                "10.7.0.2/32",
-                "dev",
-                "bee0",
-                "via",
-                "10.7.0.9",
-            ],
+            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0", "table", "100"],
+            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0", "metric", "10"],
+            vec!["-4", "route", "add", "10.7.0.2/32", "dev", "bee0", "via", "10.7.0.9"],
             vec!["-4", "rule", "add", "from", "all", "lookup", "100"],
             vec!["rule", "add", "not", "lookup", "main"],
             vec!["-4", "address", "add", "fd00::1/128", "dev", "bee0"],
@@ -2847,25 +2621,9 @@ mod tests {
                 "preferred_lft",
                 "0",
             ],
-            vec![
-                "-4",
-                "address",
-                "add",
-                "10.7.0.1/32",
-                "dev",
-                "bee0",
-                "nodad",
-            ],
+            vec!["-4", "address", "add", "10.7.0.1/32", "dev", "bee0", "nodad"],
             vec!["-6", "route", "add", "fd00::2/128", "dev", "bee0", "nodad"],
-            vec![
-                "-6",
-                "address",
-                "del",
-                "fd00::1/128",
-                "dev",
-                "bee0",
-                "nodad",
-            ],
+            vec!["-6", "address", "del", "fd00::1/128", "dev", "bee0", "nodad"],
             vec!["-4", "address", "add", "10.7.0.1/32"],
             vec!["-4", "address", "add", "10.7.0.1/32", "dev", "other0"],
             vec!["-4", "route", "add", "10.7.0.2/32", "dev", "other0"],
@@ -2911,11 +2669,7 @@ mod tests {
     fn adds_require_the_validated_view_and_never_an_endpoint() {
         let config = config("");
         // 10.7.0.3 is an endpoint that the view also claims as a local address.
-        let view = accepted(
-            &["10.7.0.1", "10.7.0.3"],
-            &["10.7.0.2", "10.7.0.4"],
-            &["10.7.0.3"],
-        );
+        let view = accepted(&["10.7.0.1", "10.7.0.3"], &["10.7.0.2", "10.7.0.4"], &["10.7.0.3"]);
         assert_eq!(
             failure(check_args(
                 &config,
@@ -3070,16 +2824,10 @@ priority = 5200";
             );
         }
         assert_eq!(
-            failure(existing_rules(
-                &desired,
-                &rule_snapshot(&json!([first, first]))
-            )),
+            failure(existing_rules(&desired, &rule_snapshot(&json!([first, first])))),
             "CoexistRuleConflict"
         );
-        assert_eq!(
-            failure(RuleSnapshot::parse(&json!({}))),
-            "SnapshotMalformed"
-        );
+        assert_eq!(failure(RuleSnapshot::parse(&json!({}))), "SnapshotMalformed");
     }
 
     #[test]
@@ -3088,17 +2836,10 @@ priority = 5200";
         let parent = std::env::var("BEE_TEST_PARENT_NETNS").unwrap();
         assert_ne!(
             parent,
-            std::fs::read_link("/proc/self/ns/net")
-                .unwrap()
-                .to_str()
-                .unwrap()
+            std::fs::read_link("/proc/self/ns/net").unwrap().to_str().unwrap()
         );
         let ip = |args: &[&str]| {
-            let output = Command::new(ip_path())
-                .env_clear()
-                .args(args)
-                .output()
-                .unwrap();
+            let output = Command::new(ip_path()).env_clear().args(args).output().unwrap();
             assert!(
                 output.status.success(),
                 "{args:?}: {}",
@@ -3135,12 +2876,8 @@ priority = 5200";
         assert_eq!(ip(&["-j", "-4", "rule", "show"]), before_v4);
         ip(&["-6", "rule", "del", "pref", "5200", "table", "main"]);
 
-        let (mut resource, file) = Resource::create(
-            config(COEXIST),
-            bee_core::packetizer::DEFAULT_INNER_MTU,
-            deadline(),
-        )
-        .unwrap();
+        let (mut resource, file) =
+            Resource::create(config(COEXIST), bee_core::packetizer::DEFAULT_INNER_MTU, deadline()).unwrap();
         assert_eq!(resource.owned_rules.len(), 2);
         let current_v4 = ip(&["-j", "-4", "rule", "show"]);
         let current_v6 = ip(&["-j", "-6", "rule", "show"]);
@@ -3310,9 +3047,8 @@ priority = 5200";
             v4: vec![route_info("default", Some(6))],
             v6: vec![],
         };
-        let check = |snapshot: &Snapshot| {
-            check_guest_snapshot(snapshot, &config, &addresses, &routes, &BTreeSet::new())
-        };
+        let check =
+            |snapshot: &Snapshot| check_guest_snapshot(snapshot, &config, &addresses, &routes, &BTreeSet::new());
         check(&snapshot).unwrap();
         snapshot.v4 = vec![RouteInfo {
             table: 100,
@@ -3477,14 +3213,7 @@ priority = 5200";
         // The normal gateway shape: the prefix contains another interface's address and overlaps
         // a connected route, and that is exactly what makes it a LAN rather than a conflict.
         assert!(
-            conflicts(
-                &observation,
-                &empty,
-                &no_routes,
-                &prefixes(&["192.168.1.0/24"]),
-                &empty
-            )
-            .is_ok(),
+            conflicts(&observation, &empty, &no_routes, &prefixes(&["192.168.1.0/24"]), &empty).is_ok(),
             "a gateway's own LAN must not be refused as a local conflict"
         );
         // An endpoint inside it is still a conflict: that socket is this host's own listener.
@@ -3587,26 +3316,8 @@ priority = 5200";
         let no_routes: BTreeSet<CidrPrefix> = BTreeSet::new();
         let no_masquerade: BTreeSet<CidrPrefix> = BTreeSet::new();
         // The mirrored host route is installable as an address and as a route of its own table.
-        assert!(
-            conflicts(
-                &observation,
-                &set(&["fd00::2"]),
-                &no_routes,
-                &no_masquerade,
-                &empty
-            )
-            .is_ok()
-        );
-        assert!(
-            conflicts(
-                &observation,
-                &empty,
-                &prefixes(&["fd00::2"]),
-                &no_masquerade,
-                &empty
-            )
-            .is_ok()
-        );
+        assert!(conflicts(&observation, &set(&["fd00::2"]), &no_routes, &no_masquerade, &empty).is_ok());
+        assert!(conflicts(&observation, &empty, &prefixes(&["fd00::2"]), &no_masquerade, &empty).is_ok());
         // The capturing prefix of the same snapshot still refuses, so only `throw` was dropped.
         assert_eq!(
             failure(conflicts(
@@ -3666,11 +3377,7 @@ priority = 5200";
     #[test]
     fn malformed_snapshots_are_refused() {
         for kind in [0u8, 11, 255] {
-            assert_eq!(
-                failure(RouteKind::from_code(kind)),
-                "SnapshotMalformed",
-                "{kind}"
-            );
+            assert_eq!(failure(RouteKind::from_code(kind)), "SnapshotMalformed", "{kind}");
         }
         let v6 = route_info("fd00::/8", Some(5));
         assert_eq!(failure(route_destination(&v6, false)), "SnapshotMalformed");
@@ -3680,31 +3387,19 @@ priority = 5200";
             prefix_len: 33,
             ..route_info("10.0.0.0", Some(5))
         };
-        assert_eq!(
-            failure(route_destination(&invalid_v4, false)),
-            "SnapshotMalformed"
-        );
+        assert_eq!(failure(route_destination(&invalid_v4, false)), "SnapshotMalformed");
         let invalid_v6 = RouteInfo {
             prefix_len: 129,
             ..route_info("fd00::", Some(5))
         };
-        assert_eq!(
-            failure(route_destination(&invalid_v6, true)),
-            "SnapshotMalformed"
-        );
+        assert_eq!(failure(route_destination(&invalid_v6, true)), "SnapshotMalformed");
         let unknown = RouteInfo {
             kind: 99,
             ..route_info("10.0.0.0/8", Some(5))
         };
-        assert_eq!(
-            failure(routes_of(Some(4), &[unknown], false)),
-            "SnapshotMalformed"
-        );
+        assert_eq!(failure(routes_of(Some(4), &[unknown], false)), "SnapshotMalformed");
         let wrong_family = vec![route_info("fd00::/8", Some(5))];
-        assert_eq!(
-            failure(routes_of(Some(4), &wrong_family, false)),
-            "SnapshotMalformed"
-        );
+        assert_eq!(failure(routes_of(Some(4), &wrong_family, false)), "SnapshotMalformed");
     }
 
     #[test]
@@ -3723,26 +3418,11 @@ priority = 5200";
         batch.extend_from_slice(&control_frame(NLMSG_DONE));
         assert!(scan_links(ours, &batch).is_ok());
         // The recorded device is gone: never re-attach to a same-name replacement.
-        assert_eq!(
-            failure(scan_links(ours, &link_frame(RTM_DELLINK, 7))),
-            "LinkRemoved"
-        );
-        assert_eq!(
-            failure(scan_links(ours, &control_frame(NLMSG_OVERRUN))),
-            "LinkOverrun"
-        );
-        assert_eq!(
-            failure(scan_links(ours, &control_frame(NLMSG_ERROR))),
-            "LinkError"
-        );
-        assert_eq!(
-            failure(scan_links(ours, &control_frame(99))),
-            "LinkMalformed"
-        );
-        assert_eq!(
-            failure(scan_links(ours, &link_frame(RTM_DELLINK, -1))),
-            "LinkMalformed"
-        );
+        assert_eq!(failure(scan_links(ours, &link_frame(RTM_DELLINK, 7))), "LinkRemoved");
+        assert_eq!(failure(scan_links(ours, &control_frame(NLMSG_OVERRUN))), "LinkOverrun");
+        assert_eq!(failure(scan_links(ours, &control_frame(NLMSG_ERROR))), "LinkError");
+        assert_eq!(failure(scan_links(ours, &control_frame(99))), "LinkMalformed");
+        assert_eq!(failure(scan_links(ours, &link_frame(RTM_DELLINK, -1))), "LinkMalformed");
         // A message that claims more bytes than the datagram carries is never parsed as complete.
         let mut overrun = link_frame(RTM_NEWLINK, 7);
         overrun[0..4].copy_from_slice(&9_999u32.to_ne_bytes());
@@ -3796,15 +3476,9 @@ priority = 5200";
         resource.check().unwrap();
         let index = resource.index;
         resource.index = index + 1;
-        assert!(matches!(
-            resource.check(),
-            Err(Error::Host(HostError::TunIndex))
-        ));
+        assert!(matches!(resource.check(), Err(Error::Host(HostError::TunIndex))));
         resource.index = index;
-        assert!(matches!(
-            resource.check(),
-            Err(Error::Host(HostError::TunLost))
-        ));
+        assert!(matches!(resource.check(), Err(Error::Host(HostError::TunLost))));
     }
 
     /// The argv shapes the helper actually emits are subcommands — `["link","set",…]`,
@@ -3823,10 +3497,7 @@ priority = 5200";
         let resource = loopback_resource();
         let deadline = Instant::now() + Duration::from_secs(10);
         for (operation, argv) in [
-            (
-                HostError::OwnedIpLinkUp,
-                vec!["link", "set", "dev", "lo", "up"],
-            ),
+            (HostError::OwnedIpLinkUp, vec!["link", "set", "dev", "lo", "up"]),
             (
                 HostError::OwnedIpAddressAdd,
                 vec!["-4", "address", "add", "10.7.0.1/32", "dev", "lo"],
@@ -3846,8 +3517,7 @@ priority = 5200";
             // reported its own failure. A spawn failure would be HOST_IP_SPAWN, and a missing or
             // replaced object HOST_TUN_*, neither of which may appear here.
             assert!(
-                result.is_ok()
-                    || matches!(&result, Err(Error::Host(reason)) if *reason == operation),
+                result.is_ok() || matches!(&result, Err(Error::Host(reason)) if *reason == operation),
                 "{argv:?} must reach a child, got {result:?}"
             );
         }
@@ -3900,17 +3570,10 @@ priority = 5200";
         let parent = std::env::var("BEE_TEST_PARENT_NETNS").unwrap();
         assert_ne!(
             parent,
-            std::fs::read_link("/proc/self/ns/net")
-                .unwrap()
-                .to_str()
-                .unwrap()
+            std::fs::read_link("/proc/self/ns/net").unwrap().to_str().unwrap()
         );
         let ip = |args: &[&str]| {
-            let output = Command::new(ip_path())
-                .env_clear()
-                .args(args)
-                .output()
-                .unwrap();
+            let output = Command::new(ip_path()).env_clear().args(args).output().unwrap();
             assert!(
                 output.status.success(),
                 "{args:?}: {}",
@@ -3941,20 +3604,10 @@ priority = 5200";
         ip(&["addr", "add", "10.7.0.2/32", "dev", "dummy0"]);
         ip(&["link", "set", "dev", "dummy0", "up"]);
         ip(&["route", "add", "10.99.0.2/32", "dev", "dummy0"]);
-        ip(&[
-            "route",
-            "add",
-            "10.99.0.0/16",
-            "dev",
-            "bee0",
-            "table",
-            "100",
-        ]);
+        ip(&["route", "add", "10.99.0.0/16", "dev", "bee0", "table", "100"]);
         ip(&["route", "add", "default", "dev", "dummy0"]);
 
-        resource
-            .sync_peering_rules(&sources, &imports, deadline())
-            .unwrap();
+        resource.sync_peering_rules(&sources, &imports, deadline()).unwrap();
         assert_eq!(resource.owned_policy_rules.len(), 3);
         let rules: Value = serde_json::from_slice(&ip(&["-j", "-4", "rule", "show"])).unwrap();
         let snapshot = resource.rule_snapshot("-4", deadline()).unwrap();
@@ -4051,10 +3704,7 @@ priority = 5200";
         let parent = std::env::var("BEE_TEST_PARENT_NETNS").unwrap();
         assert_ne!(
             parent,
-            std::fs::read_link("/proc/self/ns/net")
-                .unwrap()
-                .to_str()
-                .unwrap()
+            std::fs::read_link("/proc/self/ns/net").unwrap().to_str().unwrap()
         );
         let config = Config::parse(
             b"tun_name = 'bee0'\nallowed_prefixes = ['10.7.0.0/16', '10.99.0.0/16']\n\
@@ -4094,9 +3744,11 @@ priority = 5200";
         )
         .unwrap();
         assert!(
-            rules.as_array().unwrap().iter().any(|entry| {
-                entry["priority"] == 10000 && entry["table"] == "100" && entry["protocol"] == "66"
-            }),
+            rules
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| { entry["priority"] == 10000 && entry["table"] == "100" && entry["protocol"] == "66" }),
             "{rules}"
         );
         assert!(
@@ -4109,9 +3761,11 @@ priority = 5200";
             "{rules}"
         );
         assert!(
-            rules.as_array().unwrap().iter().any(|entry| {
-                entry["priority"] == 10257 && entry["table"] == "100" && entry["protocol"] == "66"
-            }),
+            rules
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| { entry["priority"] == 10257 && entry["table"] == "100" && entry["protocol"] == "66" }),
             "{rules}"
         );
         routes.fence_host(deadline()).unwrap();
@@ -4127,17 +3781,11 @@ priority = 5200";
         let parent = std::env::var("BEE_TEST_PARENT_NETNS").unwrap();
         assert_ne!(
             parent,
-            std::fs::read_link("/proc/self/ns/net")
-                .unwrap()
-                .to_string_lossy()
+            std::fs::read_link("/proc/self/ns/net").unwrap().to_string_lossy()
         );
         let deadline = || Instant::now() + super::super::TIMEOUT;
-        let (resource, _file) = Resource::create(
-            config(COEXIST),
-            bee_core::packetizer::DEFAULT_INNER_MTU,
-            deadline(),
-        )
-        .unwrap();
+        let (resource, _file) =
+            Resource::create(config(COEXIST), bee_core::packetizer::DEFAULT_INNER_MTU, deadline()).unwrap();
         let table_exists = || {
             std::process::Command::new(nft_path())
                 .args(["list", "table", nat::FAMILY, nat::TABLE])
@@ -4146,20 +3794,12 @@ priority = 5200";
                 .status
                 .success()
         };
-        assert!(
-            !table_exists(),
-            "the namespace starts without a bee_nat table"
-        );
+        assert!(!table_exists(), "the namespace starts without a bee_nat table");
 
         let mut masquerade = BTreeSet::new();
         masquerade.insert(CidrPrefix::new("10.8.0.0".parse().unwrap(), 16).unwrap());
-        resource
-            .sync_gateway(true, &masquerade, deadline())
-            .unwrap();
-        assert!(
-            table_exists(),
-            "a gateway version must install the nat table"
-        );
+        resource.sync_gateway(true, &masquerade, deadline()).unwrap();
+        assert!(table_exists(), "a gateway version must install the nat table");
         let listing = String::from_utf8(
             std::process::Command::new(nft_path())
                 .args(["list", "table", nat::FAMILY, nat::TABLE])
@@ -4178,13 +3818,8 @@ priority = 5200";
         );
 
         // 撤掉网关：表必须真的消失，否则停止后规则还在改写宿主流量。
-        resource
-            .sync_gateway(false, &BTreeSet::new(), deadline())
-            .unwrap();
-        assert!(
-            !table_exists(),
-            "withdrawing the gateway must delete the table"
-        );
+        resource.sync_gateway(false, &BTreeSet::new(), deadline()).unwrap();
+        assert!(!table_exists(), "withdrawing the gateway must delete the table");
     }
 
     const PEERING_ROUTING: &str = "\
@@ -4208,18 +3843,12 @@ fallback_priority = 10256";
             .unwrap();
         let preference = desired
             .iter()
-            .find(|rule| {
-                matches!(rule.selector, PeeringSelector::Destination(_))
-                    && rule.suppress_prefixlen.is_some()
-            })
+            .find(|rule| matches!(rule.selector, PeeringSelector::Destination(_)) && rule.suppress_prefixlen.is_some())
             .copied()
             .unwrap();
         let fallback = desired
             .iter()
-            .find(|rule| {
-                matches!(rule.selector, PeeringSelector::Destination(_))
-                    && rule.suppress_prefixlen.is_none()
-            })
+            .find(|rule| matches!(rule.selector, PeeringSelector::Destination(_)) && rule.suppress_prefixlen.is_none())
             .copied()
             .unwrap();
         assert_eq!(
@@ -4277,10 +3906,7 @@ fallback_priority = 10256";
         assert!(check_peering_rule_args(&config, &fallback.args("del")).is_ok());
         let mut wrong = source.args("add");
         wrong[8] = "101".to_owned();
-        assert_eq!(
-            failure(check_peering_rule_args(&config, &wrong)),
-            "CommandRefused"
-        );
+        assert_eq!(failure(check_peering_rule_args(&config, &wrong)), "CommandRefused");
         let mut wrong_suppress = preference.args("add");
         wrong_suppress[10] = "1".to_owned();
         assert_eq!(
@@ -4340,12 +3966,7 @@ fallback_priority = 10256";
             "priority": 11000, "src": "all", "table": "100"
         }));
         assert_eq!(
-            failure(policy_rules_present(
-                routing,
-                &desired,
-                "-4",
-                &rule_snapshot(&occupied)
-            )),
+            failure(policy_rules_present(routing, &desired, "-4", &rule_snapshot(&occupied))),
             "PolicyTableConflict"
         );
         let mut malformed = snapshot.clone();
@@ -4442,23 +4063,14 @@ fallback_priority = 10256";
             failure(check_args(&peering_config, &wrong_protocol, Some(&view))),
             "CommandRefused"
         );
-        assert_eq!(
-            failure(check_args(&peering_config, &planned, None)),
-            "ViewNotValidated"
-        );
+        assert_eq!(failure(check_args(&peering_config, &planned, None)), "ViewNotValidated");
         assert_eq!(
             failure(check_args(&peering_config, &wrong_table, Some(&view))),
             "CommandRefused"
         );
-        assert_eq!(
-            failure(check_args(&peering_config, &planned, None)),
-            "ViewNotValidated"
-        );
+        assert_eq!(failure(check_args(&peering_config, &planned, None)), "ViewNotValidated");
         let no_policy = config("");
-        assert_eq!(
-            failure(check_args(&no_policy, &planned, Some(&view))),
-            "CommandRefused"
-        );
+        assert_eq!(failure(check_args(&no_policy, &planned, Some(&view))), "CommandRefused");
     }
 
     #[test]
@@ -4500,13 +4112,7 @@ fallback_priority = 10256";
             ..observation
         };
         assert_eq!(
-            failure(conflicts_peering(
-                &occupied,
-                &own,
-                &routes,
-                &empty,
-                Some(100)
-            )),
+            failure(conflicts_peering(&occupied, &own, &routes, &empty, Some(100))),
             "PolicyTableConflict"
         );
         assert_eq!(
@@ -4525,13 +4131,7 @@ fallback_priority = 10256";
         );
         assert!(conflicts_peering(&occupied, &own, &BTreeSet::new(), &empty, None).is_ok());
         assert_eq!(
-            failure(conflicts_peering(
-                &occupied,
-                &own,
-                &BTreeSet::new(),
-                &empty,
-                Some(100)
-            )),
+            failure(conflicts_peering(&occupied, &own, &BTreeSet::new(), &empty, Some(100))),
             "PolicyTableConflict"
         );
     }
@@ -4555,39 +4155,18 @@ fallback_priority = 10256";
         let peering = prefixes(&["10.99.0.0/16"]);
         assert!(
             snapshot
-                .contains(
-                    4,
-                    "bee0",
-                    &empty_addresses,
-                    &empty_routes,
-                    &peering,
-                    Some(100)
-                )
+                .contains(4, "bee0", &empty_addresses, &empty_routes, &peering, Some(100))
                 .unwrap()
         );
         assert!(
             !snapshot
-                .contains(
-                    4,
-                    "bee0",
-                    &empty_addresses,
-                    &empty_routes,
-                    &peering,
-                    Some(101)
-                )
+                .contains(4, "bee0", &empty_addresses, &empty_routes, &peering, Some(101))
                 .unwrap()
         );
         snapshot.v4[0].protocol = 0;
         assert!(
             !snapshot
-                .contains(
-                    4,
-                    "bee0",
-                    &empty_addresses,
-                    &empty_routes,
-                    &peering,
-                    Some(100)
-                )
+                .contains(4, "bee0", &empty_addresses, &empty_routes, &peering, Some(100))
                 .unwrap(),
             "a private-table route without the Bee protocol marker must not be adopted"
         );
@@ -4607,14 +4186,7 @@ fallback_priority = 10256";
         snapshot.v4[0].has_gateway = true;
         assert!(
             !snapshot
-                .contains(
-                    4,
-                    "bee0",
-                    &empty_addresses,
-                    &empty_routes,
-                    &peering,
-                    Some(100)
-                )
+                .contains(4, "bee0", &empty_addresses, &empty_routes, &peering, Some(100))
                 .unwrap()
         );
     }

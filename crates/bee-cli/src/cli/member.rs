@@ -136,9 +136,7 @@ pub(super) fn run(command: Command) -> ExitCode {
         Command::Status(options) => options.status(),
         #[cfg(target_os = "linux")]
         Command::Connectivity(options) => options.connectivity(),
-        Command::Stop { control, json } => {
-            control.with_member(|socket| super::endpoint::stop(&socket, json))
-        }
+        Command::Stop { control, json } => control.with_member(|socket| super::endpoint::stop(&socket, json)),
         Command::Show(Inspection { control, json }) => control.with_member(|socket| {
             inspection_result("SHOW", inspect::show(&socket, json, &mut std::io::stdout().lock()))
         }),
@@ -154,11 +152,15 @@ pub(super) fn run(command: Command) -> ExitCode {
         } => report(
             "ONBOARDING_FAILED",
             json,
-            load_profile(&profile).and_then(|profile|member::initialize(&profile,&directory)).map(|device|serde_json::json!({
-                "event":"initialized","node":hex(&device.node_id),"public":hex(&device.public),
-                "network":hex(&device.network_id),"identity_file":device.identity_file,
-                "next":"request a ticket for this public key, then run bee member join",
-            })),
+            load_profile(&profile)
+                .and_then(|profile| member::initialize(&profile, &directory))
+                .map(|device| {
+                    serde_json::json!({
+                        "event":"initialized","node":hex(&device.node_id),"public":hex(&device.public),
+                        "network":hex(&device.network_id),"identity_file":device.identity_file,
+                        "next":"request a ticket for this public key, then run bee member join",
+                    })
+                }),
         ),
         #[cfg(target_os = "linux")]
         Command::Discovery {
@@ -170,10 +172,14 @@ pub(super) fn run(command: Command) -> ExitCode {
         } => report(
             "ONBOARDING_FAILED",
             json,
-            load_profile(&profile).and_then(|profile|member::discovery(&profile,&directory,announce,secret.as_deref())).map(|files|serde_json::json!({
-                "event":"discovery_ready","network":hex(&files.network_id),"secret_file":files.secret_file,
-                "seeds_file":files.seeds_file,"bootstrap":files.bootstrap,"announce":files.announce,
-            })),
+            load_profile(&profile)
+                .and_then(|profile| member::discovery(&profile, &directory, announce, secret.as_deref()))
+                .map(|files| {
+                    serde_json::json!({
+                        "event":"discovery_ready","network":hex(&files.network_id),"secret_file":files.secret_file,
+                        "seeds_file":files.seeds_file,"bootstrap":files.bootstrap,"announce":files.announce,
+                    })
+                }),
         ),
         Command::Join(options) => super::output::report_with(
             "ONBOARDING_FAILED",
@@ -198,11 +204,7 @@ pub(super) fn run(command: Command) -> ExitCode {
                 json,
                 hostconfig::Options::new(output, tun_name, prefixes, &marks)
                     .and_then(|options| {
-                        options.with_peering_routing(
-                            peering_table,
-                            peering_source_priority,
-                            peering_fallback_priority,
-                        )
+                        options.with_peering_routing(peering_table, peering_source_priority, peering_fallback_priority)
                     })
                     .and_then(hostconfig::create),
             )

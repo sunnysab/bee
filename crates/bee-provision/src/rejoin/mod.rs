@@ -158,17 +158,11 @@ impl Session {
         }
         let ticket = Ticket::decode(ticket_bytes)?;
         ticket.verify(self.context.network, &self.context.authorities, wall)?;
-        if ticket.claims.subject != self.identity.public()
-            || ticket.claims.revoked
-            || ticket.claims.expires == u64::MAX
+        if ticket.claims.subject != self.identity.public() || ticket.claims.revoked || ticket.claims.expires == u64::MAX
         {
             return Err(Error::Rpc(RpcFailure::RejoinContextMismatch));
         }
-        let mut state = State::new(
-            self.context.network,
-            self.context.governance_public,
-            self.context.epoch,
-        )?;
+        let mut state = State::new(self.context.network, self.context.governance_public, self.context.epoch)?;
         state.install_snapshot(snapshot)?;
         if state.head() != proof.head || state.digest()? != proof.digest {
             return Err(Error::Rpc(RpcFailure::RejoinBadProof));
@@ -265,10 +259,8 @@ impl Request {
         let request = Self {
             network: bytes[6..12].try_into().expect("fixed request prefix"),
             epoch: u64::from_be_bytes(bytes[12..20].try_into().expect("fixed request prefix")),
-            realm: bee_core::management::RealmId::new(
-                bytes[20..36].try_into().expect("fixed request prefix"),
-            )
-            .ok_or(Error::Rpc(RpcFailure::RejoinContextMismatch))?,
+            realm: bee_core::management::RealmId::new(bytes[20..36].try_into().expect("fixed request prefix"))
+                .ok_or(Error::Rpc(RpcFailure::RejoinContextMismatch))?,
             old_node: bytes[36..68].try_into().expect("fixed request prefix"),
             new_public: bytes[68..100].try_into().expect("fixed request prefix"),
             nonce: bytes[100..132].try_into().expect("fixed request prefix"),
@@ -356,9 +348,7 @@ impl Proof {
             snapshot_hash: bytes[164..196].try_into().expect("fixed proof length"),
             head: (
                 u64::from_be_bytes(bytes[196..204].try_into().expect("fixed proof length")),
-                bee_core::management::CommitId::from_bytes(
-                    bytes[204..236].try_into().expect("fixed proof length"),
-                ),
+                bee_core::management::CommitId::from_bytes(bytes[204..236].try_into().expect("fixed proof length")),
             ),
             digest: bytes[236..268].try_into().expect("fixed proof length"),
             issued: u64::from_be_bytes(bytes[268..276].try_into().expect("fixed proof length")),
@@ -386,20 +376,12 @@ impl Proof {
     }
 }
 
-pub fn encode_bundle(
-    proof: &Proof,
-    root: &Identity,
-    ticket: &Ticket,
-    snapshot: &[u8],
-) -> Result<Vec<u8>> {
+pub fn encode_bundle(proof: &Proof, root: &Identity, ticket: &Ticket, snapshot: &[u8]) -> Result<Vec<u8>> {
     if snapshot.len() > MAX_SNAPSHOT {
         return Err(Error::Rpc(RpcFailure::RejoinBadProof));
     }
     let ticket = ticket.encode()?;
-    if ticket.len() != TICKET_LEN
-        || hash(&ticket) != proof.ticket_hash
-        || hash(snapshot) != proof.snapshot_hash
-    {
+    if ticket.len() != TICKET_LEN || hash(&ticket) != proof.ticket_hash || hash(snapshot) != proof.snapshot_hash {
         return Err(Error::Rpc(RpcFailure::RejoinBadProof));
     }
     let mut out = Vec::with_capacity(BUNDLE_PREFIX + snapshot.len());
@@ -423,13 +405,7 @@ fn signature_input(domain: &[u8], bytes: &[u8]) -> Vec<u8> {
     input
 }
 
-fn verify_signature(
-    network: NetworkId,
-    public: [u8; 32],
-    domain: &[u8],
-    bytes: &[u8],
-    signature: &[u8],
-) -> Result<()> {
+fn verify_signature(network: NetworkId, public: [u8; 32], domain: &[u8], bytes: &[u8], signature: &[u8]) -> Result<()> {
     // This temporary single-key table performs cryptographic verification only. It grants no
     // membership; proof verification receives its key from the independent trusted Context.
     let mut verifier = Trust::new(network);
@@ -490,19 +466,16 @@ fn bad() -> Error {
 /// 创建仅在当前进程存活的申请，并返回配置指定的发布目录。
 pub fn begin_from_file(config: &Path) -> Result<(Session, PathBuf)> {
     let cfg: BeginConfig =
-        bee_local_config::toml_config::deserialize(&protected(config, MAX_CONFIG)?)
-            .map_err(|_| bad())?;
+        bee_local_config::toml_config::deserialize(&protected(config, MAX_CONFIG)?).map_err(|_| bad())?;
     Ok((Session::begin(cfg.anchors.try_into()?)?, cfg.target))
 }
 
 /// 以管理员指定的当前治理存储为准，只接受公开请求和已签票据。
 pub fn issue_from_file(config: &Path) -> Result<Vec<u8>> {
     let cfg: IssuerConfig =
-        bee_local_config::toml_config::deserialize(&protected(config, MAX_CONFIG)?)
-            .map_err(|_| bad())?;
+        bee_local_config::toml_config::deserialize(&protected(config, MAX_CONFIG)?).map_err(|_| bad())?;
     let request_hex = protected(&cfg.request_file, REQUEST_LEN * 2 + 1)?;
-    let text = std::str::from_utf8(request_hex.strip_suffix(b"\n").unwrap_or(&request_hex))
-        .map_err(|_| bad())?;
+    let text = std::str::from_utf8(request_hex.strip_suffix(b"\n").unwrap_or(&request_hex)).map_err(|_| bad())?;
     let request = bee_core::encoding::decode::<REQUEST_LEN>(text).ok_or_else(bad)?;
     let governance = bee_local_config::identity::load(&cfg.governance_identity_file)?;
     let ticket = Ticket::decode(&protected(&cfg.ticket_file, TICKET_LEN)?)?;

@@ -24,10 +24,7 @@ fn entries(value: &Value) -> &[Value] {
 }
 
 fn context_id(status: &bee::NodeStatus, mapping: &Value) -> Option<String> {
-    let local = (
-        status.network_id,
-        decode(mapping["local_gateway"].as_str()?).ok()?,
-    );
+    let local = (status.network_id, decode(mapping["local_gateway"].as_str()?).ok()?);
     let remote = (
         decode(mapping["remote_network"].as_str()?).ok()?,
         decode(mapping["remote_gateway"].as_str()?).ok()?,
@@ -36,13 +33,7 @@ fn context_id(status: &bee::NodeStatus, mapping: &Value) -> Option<String> {
 }
 
 impl Target {
-    pub(super) fn inspect(
-        &self,
-        report: &mut Report,
-        config: &Value,
-        status: Result<Status>,
-        socket: Option<&Path>,
-    ) {
+    pub(super) fn inspect(&self, report: &mut Report, config: &Value, status: Result<Status>, socket: Option<&Path>) {
         let (protocol, number) = match self.protocol {
             PacketProto::Tcp => ("TCP", 6),
             PacketProto::Udp => ("UDP", 17),
@@ -76,9 +67,7 @@ impl Target {
             match local_status(socket) {
                 Ok(view) => {
                     let routing = match &view.topology {
-                        Some(bee::member_status::TopologyStatus::Enabled(topology)) => {
-                            topology.routing.as_ref()
-                        }
+                        Some(bee::member_status::TopologyStatus::Enabled(topology)) => topology.routing.as_ref(),
                         _ => None,
                     };
                     self.routes(report, routing);
@@ -104,27 +93,17 @@ impl Target {
         report.add("next", Level::Ok, format!("核对地址归属、两端有效规则和 {protocol} {} 监听，再对照双端应用收发及 bee member stats --json 的计数变化", self.port));
     }
 
-    fn flows(
-        &self,
-        report: &mut Report,
-        scheduler: &bee::member_status::SchedulerStatus,
-        protocol: u8,
-    ) {
+    fn flows(&self, report: &mut Report, scheduler: &bee::member_status::SchedulerStatus, protocol: u8) {
         let ip = self.ip;
         let mut found = false;
         for flow in &scheduler.flows {
-            if flow.destination != ip
-                || flow.protocol != protocol
-                || flow.destination_port != self.port.get()
-            {
+            if flow.destination != ip || flow.protocol != protocol || flow.destination_port != self.port.get() {
                 continue;
             }
             found = true;
             let installed = scheduler.paths.iter().find(|path| path.path == flow.path);
             let (level, route) = match installed {
-                Some(path) if path.peer == path.next_hop => {
-                    (Level::Ok, format!("直连 {}", hex(&path.peer)))
-                }
+                Some(path) if path.peer == path.next_hop => (Level::Ok, format!("直连 {}", hex(&path.peer))),
                 Some(path) => (
                     Level::Ok,
                     format!("经 {} 中继至 {}", hex(&path.next_hop), hex(&path.peer)),
@@ -142,10 +121,7 @@ impl Target {
                 ),
             );
         }
-        if !found
-            || scheduler.flows_total > scheduler.flows.len()
-            || scheduler.paths_total > scheduler.paths.len()
-        {
+        if !found || scheduler.flows_total > scheduler.flows.len() || scheduler.paths_total > scheduler.paths.len() {
             report.add(
                 "flow_view",
                 Level::Warning,
@@ -208,10 +184,7 @@ impl Target {
                 report.add(
                     "route",
                     Level::Warning,
-                    format!(
-                        "前缀 {} 存在冲突，不能回退到覆盖路由，请核对公告组",
-                        conflict.prefix
-                    ),
+                    format!("前缀 {} 存在冲突，不能回退到覆盖路由，请核对公告组", conflict.prefix),
                 );
                 return;
             }
@@ -221,8 +194,7 @@ impl Target {
             .iter()
             .filter_map(|route| {
                 let prefix = route.advertisement.prefix.parse::<Cidr>().ok()?;
-                (route.status == bee::RoutingRouteStatus::Active && self.covers(prefix))
-                    .then_some((prefix, route))
+                (route.status == bee::RoutingRouteStatus::Active && self.covers(prefix)).then_some((prefix, route))
             })
             .max_by_key(|(prefix, _)| prefix.prefix_len());
         match best {
@@ -260,11 +232,7 @@ impl Target {
             IpAddr::V6(_) => ("IPv6", "node_ipv6", node.ipv6.map(IpAddr::V6)),
         };
         if address == Some(self.ip) {
-            report.add(
-                "address",
-                Level::Ok,
-                "目标是本机报告的业务地址，请核对本机服务监听",
-            );
+            report.add("address", Level::Ok, "目标是本机报告的业务地址，请核对本机服务监听");
         } else if !node.address_forwarding_ready {
             report.add(
                 "address",
@@ -293,11 +261,10 @@ impl Target {
             .unwrap_or_default();
         let mut configured = false;
         for mapping in entries(&config["peering"]).iter().chain(dynamic) {
-            for prefix in entries(&mapping["import_prefixes"]).iter().filter(|value| {
-                value
-                    .as_str()
-                    .is_some_and(|prefix| self.matches_prefix(prefix))
-            }) {
+            for prefix in entries(&mapping["import_prefixes"])
+                .iter()
+                .filter(|value| value.as_str().is_some_and(|prefix| self.matches_prefix(prefix)))
+            {
                 configured = true;
                 let network = mapping["remote_network"].as_str().unwrap_or("未知");
                 let prefix = prefix.as_str().unwrap_or("未知");
@@ -307,13 +274,15 @@ impl Target {
                 }
                 report.add("peering", Level::Ok, detail);
                 if let Some(expected) = status.and_then(|s| context_id(&s.response.node, mapping))
-                    && !mappings.iter().any(|mapping| {
-                        hex(&mapping.context) == expected && mapping.target_route.is_some()
-                    })
+                    && !mappings
+                        .iter()
+                        .any(|mapping| hex(&mapping.context) == expected && mapping.target_route.is_some())
                 {
-                    report.add("gateway", Level::Warning, format!(
-                        "运行状态未见匹配目标的静态上下文 {expected}，请核对网关身份和已加载的导入前缀"
-                    ));
+                    report.add(
+                        "gateway",
+                        Level::Warning,
+                        format!("运行状态未见匹配目标的静态上下文 {expected}，请核对网关身份和已加载的导入前缀"),
+                    );
                 }
             }
         }
@@ -333,19 +302,13 @@ impl Target {
                 bee::PeeringTargetRoute::Preferred => ("跨网导入优先映射", true),
                 bee::PeeringTargetRoute::Alternate => ("其他已安装的跨网映射", true),
                 bee::PeeringTargetRoute::Pending => ("跨网映射尚未安装", false),
-                bee::PeeringTargetRoute::InvalidHost => {
-                    ("目标不是可用的跨网主机地址，请核对导入前缀和目标 IP", false)
-                }
+                bee::PeeringTargetRoute::InvalidHost => ("目标不是可用的跨网主机地址，请核对导入前缀和目标 IP", false),
             };
             let ready = matches!(
                 runtime.handshake,
                 bee::PeeringHandshakeState::Established | bee::PeeringHandshakeState::NotApplicable
             );
-            let level = if usable && ready {
-                Level::Ok
-            } else {
-                Level::Warning
-            };
+            let level = if usable && ready { Level::Ok } else { Level::Warning };
             let gateway = hex(&runtime.local_gateway);
             let mut detail = format!("{selection}，上下文 {context}，本侧网关 {gateway}");
             if runtime.handshake == bee::PeeringHandshakeState::NotApplicable {
@@ -360,9 +323,7 @@ impl Target {
                     detail.push_str(peering_advice(reason));
                 }
             } else if !ready {
-                detail.push_str(
-                    "。等待握手完成，持续未建立时对照两端的 bee doctor --only connectivity",
-                );
+                detail.push_str("。等待握手完成，持续未建立时对照两端的 bee doctor --only connectivity");
             }
             report.add("gateway", level, detail);
         }

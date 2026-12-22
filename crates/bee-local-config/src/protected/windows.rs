@@ -15,24 +15,19 @@ use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation,
-            NtCreateFile, NtSetInformationFile,
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+            FILE_SYNCHRONOUS_IO_NONALERT, FileRenameInformation, NtCreateFile, NtSetInformationFile,
         },
     },
     Win32::{
-        Foundation::{
-            HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
-        },
+        Foundation::{HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING},
         Storage::FileSystem::{
-            FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-            FileDispositionInfo, GetFileType, GetFinalPathNameByHandleW,
-            GetVolumeInformationByHandleW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-            MoveFileExW, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
-            VOLUME_NAME_NT,
+            FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE,
+            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+            FileDispositionInfo, GetFileType, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
+            SetFileInformationByHandle, VOLUME_NAME_NT,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -40,18 +35,13 @@ use windows::{
 };
 
 mod acl;
-use acl::{
-    Descriptor, Scope, User, creation_descriptor, public_creation_descriptor, safe_acl,
-    system_error,
-};
+use acl::{Descriptor, Scope, User, creation_descriptor, public_creation_descriptor, safe_acl, system_error};
 
 fn valid_component(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    if name
-        .chars()
-        .any(|c| r#"\/:*?"<>|"#.contains(c) || c.is_control())
+    if name.chars().any(|c| r#"\/:*?"<>|"#.contains(c) || c.is_control())
         || name.is_empty()
         || name.ends_with(['.', ' '])
     {
@@ -118,8 +108,7 @@ fn physical_volume_name(drive: &OsStr) -> io::Result<String> {
         .iter()
         .position(|&c| c == 0)
         .ok_or_else(|| io::Error::other("invalid DOS device name"))?;
-    let target = String::from_utf16(&target[..end])
-        .map_err(|_| io::Error::other("invalid DOS device name"))?;
+    let target = String::from_utf16(&target[..end]).map_err(|_| io::Error::other("invalid DOS device name"))?;
     if !local_volume_name(&target) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -134,22 +123,16 @@ fn check_local_volume(target: &str, root: &File) -> io::Result<()> {
     let mut actual = [0u16; 1024];
     // VOLUME_NAME_NT 返回打开句柄实际指向的 NT 设备路径。
     // SAFETY: root 是有效句柄，actual 的大小单位为 UTF-16 码元。
-    let count = unsafe {
-        GetFinalPathNameByHandleW(HANDLE(root.as_raw_handle()), &mut actual, VOLUME_NAME_NT)
-    };
+    let count = unsafe { GetFinalPathNameByHandleW(HANDLE(root.as_raw_handle()), &mut actual, VOLUME_NAME_NT) };
     if count == 0 {
         return Err(io::Error::last_os_error());
     }
     if count as usize >= actual.len() {
         return Err(io::Error::other("volume path too long"));
     }
-    let actual = String::from_utf16(&actual[..count as usize])
-        .map_err(|_| io::Error::other("invalid volume path"))?;
+    let actual = String::from_utf16(&actual[..count as usize]).map_err(|_| io::Error::other("invalid volume path"))?;
     if !actual.trim_end_matches('\\').eq_ignore_ascii_case(target) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "volume root changed",
-        ));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "volume root changed"));
     }
     Ok(())
 }
@@ -188,16 +171,10 @@ fn open_component_with_delete(
     delete: bool,
 ) -> io::Result<File> {
     if is_directory && (writable || share_delete || delete) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid directory flags",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid directory flags"));
     }
     if !valid_component(component) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid path component",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path component"));
     }
     let mut wide: Vec<u16> = component.encode_wide().collect();
     if wide.is_empty()
@@ -206,10 +183,7 @@ fn open_component_with_delete(
         || wide == [46]
         || wide == [46, 46]
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid path component",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid path component"));
     }
     let length = (wide.len() * 2) as u16;
     let name = UNICODE_STRING {
@@ -252,11 +226,7 @@ fn open_component_with_delete(
         } else {
             Default::default()
         };
-    let disposition = if create.is_some() {
-        FILE_CREATE
-    } else {
-        FILE_OPEN
-    };
+    let disposition = if create.is_some() { FILE_CREATE } else { FILE_OPEN };
     let kind = if is_directory {
         FILE_DIRECTORY_FILE
     } else {
@@ -281,7 +251,7 @@ fn open_component_with_delete(
     if status.0 < 0 {
         // SAFETY: RtlNtStatusToDosError 接受任意 NTSTATUS。
         return Err(io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(status) } as i32,
+            unsafe { RtlNtStatusToDosError(status) } as i32
         ));
     }
     if handle.0.is_null() {
@@ -290,10 +260,7 @@ fn open_component_with_delete(
     // SAFETY: NtCreateFile 成功返回由调用方拥有的文件句柄。
     let file = unsafe { File::from_raw_handle(handle.0) };
     if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "reparse point",
-        ));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "reparse point"));
     }
     Ok(file)
 }
@@ -334,15 +301,12 @@ impl ProtectedDir {
     }
 
     fn walk(path: &Path, create: bool) -> io::Result<Self> {
-        let bad_path =
-            || io::Error::new(io::ErrorKind::InvalidInput, "invalid local state directory");
+        let bad_path = || io::Error::new(io::ErrorKind::InvalidInput, "invalid local state directory");
         let mut components = path.components();
         let Some(Component::Prefix(prefix)) = components.next() else {
             return Err(bad_path());
         };
-        if !matches!(prefix.kind(), Prefix::Disk(_))
-            || !matches!(components.next(), Some(Component::RootDir))
-        {
+        if !matches!(prefix.kind(), Prefix::Disk(_)) || !matches!(components.next(), Some(Component::RootDir)) {
             return Err(bad_path());
         }
         let names = components
@@ -366,14 +330,7 @@ impl ProtectedDir {
         let mut fs_name = [0u16; 16];
         // SAFETY: 根句柄有效，输出缓冲区按 UTF-16 码元计数。
         unsafe {
-            GetVolumeInformationByHandleW(
-                HANDLE(root.as_raw_handle()),
-                None,
-                None,
-                None,
-                None,
-                Some(&mut fs_name),
-            )
+            GetVolumeInformationByHandleW(HANDLE(root.as_raw_handle()), None, None, None, None, Some(&mut fs_name))
         }
         .map_err(system_error)?;
         if fs_name[..5] != [78, 84, 70, 83, 0] {
@@ -394,11 +351,7 @@ impl ProtectedDir {
             } else {
                 open_component(parent, name, true)?
             };
-            let scope = if leaf {
-                Scope::Private
-            } else {
-                Scope::Ancestor
-            };
+            let scope = if leaf { Scope::Private } else { Scope::Ancestor };
             let scope_name = if leaf { "private" } else { "ancestor" };
             // C:\ProgramData 的标准 Users 创建子项权限不能用于其余受保护目录；
             // 这里只放宽该标准祖先，自身及其子目录仍按各自范围校验。
@@ -408,13 +361,11 @@ impl ProtectedDir {
                     .to_str()
                     .is_some_and(|name| name.eq_ignore_ascii_case("ProgramData"))
             {
-                check_object_type(&directory, true).map_err(|error| {
-                    error_at(&physical_path, name.to_string_lossy(), scope_name, error)
-                })?;
+                check_object_type(&directory, true)
+                    .map_err(|error| error_at(&physical_path, name.to_string_lossy(), scope_name, error))?;
             } else {
-                check_object(&directory, &user, true, scope).map_err(|error| {
-                    error_at(&physical_path, name.to_string_lossy(), scope_name, error)
-                })?;
+                check_object(&directory, &user, true, scope)
+                    .map_err(|error| error_at(&physical_path, name.to_string_lossy(), scope_name, error))?;
             }
             pinned.push(directory);
             physical_path.push(name);
@@ -448,15 +399,7 @@ impl ProtectedDir {
     /// 新建可通过句柄发布的暂存文件。
     pub fn create_staging_file(&self, name: &OsStr) -> io::Result<File> {
         let descriptor = creation_descriptor(&self.user)?;
-        let file = open_component_with_delete(
-            self.parent(),
-            name,
-            false,
-            true,
-            false,
-            Some(&descriptor),
-            true,
-        )?;
+        let file = open_component_with_delete(self.parent(), name, false, true, false, Some(&descriptor), true)?;
         check_object(&file, &self.user, false, Scope::Private)?;
         Ok(file)
     }
@@ -498,11 +441,7 @@ impl ProtectedDir {
         unsafe {
             (*info).root = HANDLE(self.parent().as_raw_handle());
             (*info).length = (name.len() * 2) as u32;
-            std::ptr::copy_nonoverlapping(
-                name.as_ptr(),
-                std::ptr::addr_of_mut!((*info).name).cast(),
-                name.len(),
-            );
+            std::ptr::copy_nonoverlapping(name.as_ptr(), std::ptr::addr_of_mut!((*info).name).cast(), name.len());
             let mut status = IO_STATUS_BLOCK::default();
             let result = NtSetInformationFile(
                 HANDLE(file.as_raw_handle()),
@@ -512,9 +451,7 @@ impl ProtectedDir {
                 FileRenameInformation,
             );
             if result.0 < 0 {
-                Err(io::Error::from_raw_os_error(
-                    RtlNtStatusToDosError(result) as i32
-                ))
+                Err(io::Error::from_raw_os_error(RtlNtStatusToDosError(result) as i32))
             } else {
                 Ok(())
             }
@@ -530,21 +467,20 @@ impl ProtectedDir {
                 "invalid publication filename",
             ));
         }
-        let existing =
-            match open_component_with(self.parent(), destination, false, false, true, None) {
-                Ok(_) if !replace => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "publication destination exists",
-                    ));
-                }
-                Ok(file) => {
-                    check_object(&file, &self.user, false, Scope::Private)?;
-                    Some(file)
-                }
-                Err(error) if !replace && error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
+        let existing = match open_component_with(self.parent(), destination, false, false, true, None) {
+            Ok(_) if !replace => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "publication destination exists",
+                ));
+            }
+            Ok(file) => {
+                check_object(&file, &self.user, false, Scope::Private)?;
+                Some(file)
+            }
+            Err(error) if !replace && error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         let from = open_component_with(self.parent(), staging, false, true, true, None)?;
         check_object(&from, &self.user, false, Scope::Private)?;
         if let Some(existing) = &existing {
@@ -562,13 +498,7 @@ impl ProtectedDir {
         drop(from);
         drop(existing);
         // 使用绑定到物理卷的路径，目录句柄仍固定每一级，避免重新解析盘符。
-        let source: Vec<_> = self
-            .path
-            .join(staging)
-            .as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect();
+        let source: Vec<_> = self.path.join(staging).as_os_str().encode_wide().chain([0]).collect();
         let target: Vec<_> = self
             .path
             .join(destination)
@@ -583,8 +513,7 @@ impl ProtectedDir {
                 Default::default()
             };
         // SAFETY: 两个路径以 NUL 结尾；源、目标（替换时）和所有祖先已由句柄核验。
-        unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr()), flags) }
-            .map_err(system_error)
+        unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr()), flags) }.map_err(system_error)
     }
 }
 
@@ -610,9 +539,7 @@ impl SharedDir {
         let Some(Component::Prefix(prefix)) = components.next() else {
             return Err(bad_path());
         };
-        if !matches!(prefix.kind(), Prefix::Disk(_))
-            || !matches!(components.next(), Some(Component::RootDir))
-        {
+        if !matches!(prefix.kind(), Prefix::Disk(_)) || !matches!(components.next(), Some(Component::RootDir)) {
             return Err(bad_path());
         }
         let names = components
@@ -636,14 +563,7 @@ impl SharedDir {
         let mut fs_name = [0u16; 16];
         // SAFETY: 根句柄有效，输出缓冲区按 UTF-16 码元计数。
         unsafe {
-            GetVolumeInformationByHandleW(
-                HANDLE(root.as_raw_handle()),
-                None,
-                None,
-                None,
-                None,
-                Some(&mut fs_name),
-            )
+            GetVolumeInformationByHandleW(HANDLE(root.as_raw_handle()), None, None, None, None, Some(&mut fs_name))
         }
         .map_err(system_error)?;
         if fs_name[..5] != [78, 84, 70, 83, 0] {
@@ -735,8 +655,7 @@ impl SharedDir {
 
     pub(crate) fn write_new_file(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         let descriptor = public_creation_descriptor(&self.user)?;
-        let mut file =
-            open_component_with(self.parent(), name, false, true, false, Some(&descriptor))?;
+        let mut file = open_component_with(self.parent(), name, false, true, false, Some(&descriptor))?;
         check_object(&file, &self.user, false, Scope::PublicRead)?;
         file.write_all(bytes)?;
         file.flush()?;
@@ -762,27 +681,18 @@ impl SharedDir {
 }
 
 fn file_id(file: &File) -> io::Result<u64> {
-    use windows::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
+    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: 文件句柄与输出指针均有效。
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information) }
-        .map_err(system_error)?;
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information) }.map_err(system_error)?;
     if information.nNumberOfLinks != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "unexpected hard link",
-        ));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unexpected hard link"));
     }
     Ok((u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow))
 }
 
 fn error_at(path: &Path, name: impl std::fmt::Display, scope: &str, error: io::Error) -> io::Error {
-    io::Error::new(
-        error.kind(),
-        format!("{} [{name}, {scope}]: {error}", path.display()),
-    )
+    io::Error::new(error.kind(), format!("{} [{name}, {scope}]: {error}", path.display()))
 }
 
 fn check_object(file: &File, user: &User, directory: bool, scope: Scope) -> io::Result<()> {
@@ -812,10 +722,7 @@ fn check_object(file: &File, user: &User, directory: bool, scope: Scope) -> io::
     if !safe_acl(file, user, scope, &mut reason)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "unsafe protected object: {}",
-                reason.unwrap_or("ACL rejected")
-            ),
+            format!("unsafe protected object: {}", reason.unwrap_or("ACL rejected")),
         ));
     }
     if !directory {
@@ -844,10 +751,7 @@ fn check_object_type(file: &File, directory: bool) -> io::Result<()> {
 /// 创建并返回 Windows 服务实例的受保护日志目录。
 pub fn service_log_dir(instance: &str) -> io::Result<PathBuf> {
     if !crate::network_registry::valid_instance(instance) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid service instance",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid service instance"));
     }
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
@@ -926,11 +830,7 @@ mod tests {
         let temp = Temp::new();
         let directory = ProtectedDir::create(&temp.0).unwrap();
         let name = OsStr::new("state");
-        directory
-            .create_file(name)
-            .unwrap()
-            .write_all(b"state")
-            .unwrap();
+        directory.create_file(name).unwrap().write_all(b"state").unwrap();
         assert!(ProtectedDir::create(&temp.0).is_err());
         drop(directory);
         assert_eq!(protected(&temp.0.join(name), 5).unwrap(), b"state");
@@ -959,17 +859,7 @@ mod tests {
         let directory = ProtectedDir::create(&temp.0).unwrap();
         let name = OsStr::new("public");
         let permissions = acl::descriptor_from_sddl("D:P(A;;FA;;;WD)").unwrap();
-        drop(
-            open_component_with(
-                directory.parent(),
-                name,
-                false,
-                true,
-                false,
-                Some(&permissions),
-            )
-            .unwrap(),
-        );
+        drop(open_component_with(directory.parent(), name, false, true, false, Some(&permissions)).unwrap());
         assert_eq!(
             directory.open_file(name, false).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
@@ -1017,20 +907,10 @@ mod tests {
                 })
             });
             let results = jobs.map(|job| job.join().unwrap());
-            assert_eq!(
-                results.iter().filter(|(_, result)| result.is_ok()).count(),
-                1
-            );
-            results
-                .into_iter()
-                .find(|(_, result)| result.is_ok())
-                .unwrap()
-                .0
+            assert_eq!(results.iter().filter(|(_, result)| result.is_ok()).count(), 1);
+            results.into_iter().find(|(_, result)| result.is_ok()).unwrap().0
         });
-        assert_eq!(
-            protected(&temp.0.join(target), 3).unwrap(),
-            winner.as_bytes()
-        );
+        assert_eq!(protected(&temp.0.join(target), 3).unwrap(), winner.as_bytes());
     }
 
     #[test]
@@ -1042,9 +922,7 @@ mod tests {
         file.write_all(b"original").unwrap();
         assert!(fs::rename(temp.0.join(name), temp.0.join("other")).is_err());
         assert!(directory.publish_file(&file, name).is_err());
-        directory
-            .publish_file(&file, OsStr::new("identity"))
-            .unwrap();
+        directory.publish_file(&file, OsStr::new("identity")).unwrap();
         drop(file);
         assert_eq!(protected(&temp.0.join("identity"), 8).unwrap(), b"original");
     }
@@ -1056,23 +934,14 @@ mod tests {
         let directory = ProtectedDir::create(&temp.0).unwrap();
         let name = OsStr::new("bee-identity-0123456789abcdef0123456789abcdef.staging");
         let file = directory.create_staging_file(name).unwrap();
-        let path: Vec<u16> = temp
-            .0
-            .join(name)
-            .as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect();
+        let path: Vec<u16> = temp.0.join(name).as_os_str().encode_wide().chain([0]).collect();
         let mut short = [0u16; 1024];
         // SAFETY: 输入路径以 NUL 结尾，输出缓冲区有效。
         let len = unsafe { GetShortPathNameW(PCWSTR(path.as_ptr()), Some(&mut short)) } as usize;
         assert!(len > 0 && len < short.len());
         let short = String::from_utf16(&short[..len]).unwrap();
         let alias = Path::new(&short).file_name().unwrap();
-        if !alias
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&name.to_string_lossy())
-        {
+        if !alias.to_string_lossy().eq_ignore_ascii_case(&name.to_string_lossy()) {
             assert!(directory.publish_file(&file, alias).is_err());
             assert!(temp.0.join(name).exists());
         }
@@ -1084,17 +953,9 @@ mod tests {
         let directory = ProtectedDir::create(&temp.0).unwrap();
         let next = OsStr::new("next");
         let state = OsStr::new("state");
-        directory
-            .create_file(next)
-            .unwrap()
-            .write_all(b"old")
-            .unwrap();
+        directory.create_file(next).unwrap().write_all(b"old").unwrap();
         directory.publish(next, state, false).unwrap();
-        directory
-            .create_file(next)
-            .unwrap()
-            .write_all(b"new")
-            .unwrap();
+        directory.create_file(next).unwrap().write_all(b"new").unwrap();
         assert!(directory.publish(next, state, false).is_err());
         assert_eq!(protected(&temp.0.join(state), 3).unwrap(), b"old");
         directory.publish(next, state, true).unwrap();

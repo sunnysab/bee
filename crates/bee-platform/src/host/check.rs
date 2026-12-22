@@ -17,10 +17,7 @@ pub struct HostCheck {
 }
 
 pub enum HostCheckEvent {
-    Ready {
-        generation: u64,
-        verified: Result<bool>,
-    },
+    Ready { generation: u64, verified: Result<bool> },
     Pending,
     Stopped,
 }
@@ -52,12 +49,7 @@ impl HostCheck {
         })
     }
 
-    pub fn submit(
-        &self,
-        generation: u64,
-        request: MaterializedCheck,
-        deadline: Instant,
-    ) -> Result<()> {
+    pub fn submit(&self, generation: u64, request: MaterializedCheck, deadline: Instant) -> Result<()> {
         self.sender
             .as_ref()
             .ok_or(Error::Host(HostError::CheckStopped))?
@@ -74,10 +66,7 @@ impl HostCheck {
 
     pub fn try_recv(&mut self) -> HostCheckEvent {
         match self.receiver.try_recv() {
-            Ok((generation, verified)) => HostCheckEvent::Ready {
-                generation,
-                verified,
-            },
+            Ok((generation, verified)) => HostCheckEvent::Ready { generation, verified },
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => HostCheckEvent::Pending,
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => HostCheckEvent::Stopped,
         }

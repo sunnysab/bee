@@ -12,8 +12,8 @@
 //! measurement of a real end-to-end application request and its echo, which includes both
 //! endpoints' scheduling and is not an underlay latency.
 use super::helpers::{
-    IPV4_HEADER, Lines, Probe, ResourceFields, StatsFields, Verdict, checksum, hex, now_ms,
-    resources_json, stats_json, unhex, wait_until,
+    IPV4_HEADER, Lines, Probe, ResourceFields, StatsFields, Verdict, checksum, hex, now_ms, resources_json, stats_json,
+    unhex, wait_until,
 };
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
@@ -89,17 +89,11 @@ impl Role {
         match self {
             Self::A => vec![
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 2)), 47_777),
-                SocketAddr::new(
-                    IpAddr::V6(Ipv6Addr::new(0xfd77, 0, 0, 0, 0, 0, 0, 2)),
-                    47_777,
-                ),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfd77, 0, 0, 0, 0, 0, 0, 2)), 47_777),
             ],
             Self::B => vec![
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 78, 0, 2)), 47_777),
-                SocketAddr::new(
-                    IpAddr::V6(Ipv6Addr::new(0xfd78, 0, 0, 0, 0, 0, 0, 2)),
-                    47_777,
-                ),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfd78, 0, 0, 0, 0, 0, 0, 2)), 47_777),
             ],
         }
     }
@@ -153,12 +147,8 @@ pub fn run() -> Probe {
     let mut state = State::default();
     match session(&mut state, started) {
         Ok(()) => state.report(Verdict::Pass, None, started),
-        Err(Outcome::Blocked(code, reason)) => {
-            state.report(Verdict::Blocked, Some((code, reason)), started)
-        }
-        Err(Outcome::Failed(code, reason)) => {
-            state.report(Verdict::Fail, Some((code, reason)), started)
-        }
+        Err(Outcome::Blocked(code, reason)) => state.report(Verdict::Blocked, Some((code, reason)), started),
+        Err(Outcome::Failed(code, reason)) => state.report(Verdict::Fail, Some((code, reason)), started),
     }
 }
 
@@ -170,15 +160,10 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
     state.role = Some(role);
     // The owned namespace guard runs before any bind or public-key exchange. Its actual JSON is
     // the only isolation evidence this process reports.
-    let isolation = super::probe::guard_isolation().map_err(|code| {
-        Outcome::Blocked(
-            code,
-            "the owned namespace guard rejected this process".into(),
-        )
-    })?;
+    let isolation = super::probe::guard_isolation()
+        .map_err(|code| Outcome::Blocked(code, "the owned namespace guard rejected this process".into()))?;
     state.isolation = Some(isolation);
-    let identity = Identity::generate()
-        .map_err(|error| Outcome::Failed("IDENTITY", format!("identity: {error:?}")))?;
+    let identity = Identity::generate().map_err(|error| Outcome::Failed("IDENTITY", format!("identity: {error:?}")))?;
     let public = identity.public();
     state.self_id = Some(identity.id());
     emit(&json!({
@@ -199,8 +184,8 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
         };
         Outcome::Failed(code, "the controlled config was not received".into())
     })?;
-    let config = config(&line, public)
-        .map_err(|code| Outcome::Failed(code, "the controlled config was rejected".into()))?;
+    let config =
+        config(&line, public).map_err(|code| Outcome::Failed(code, "the controlled config was rejected".into()))?;
     let peer = node_id(&config.peer);
     state.peer = Some(peer);
     state.network = Some(config.network);
@@ -263,10 +248,9 @@ fn protocol(
     measured: &mut Measured,
     started: Instant,
 ) -> Result<(), Outcome> {
-    let peer = state.peer.ok_or(Outcome::Failed(
-        "NO_PEER",
-        "the peer identity is missing".into(),
-    ))?;
+    let peer = state
+        .peer
+        .ok_or(Outcome::Failed("NO_PEER", "the peer identity is missing".into()))?;
     observe(node, role, started)?;
     let hints = read_hints(node, role, lines, started)?;
     // Two fixed addresses only: the peer's real public mapping and its fixed ULA. Neither is a
@@ -279,9 +263,7 @@ fn protocol(
     read_phase(Phase::Neighbor4, node, &mut stages, lines, started)?;
     if role == Role::A {
         node.begin_neighbor_on(peer, 0, hints.peer_external_v4, WALL, now_ms(started))
-            .map_err(|error| {
-                Outcome::Failed("NEIGHBOR4_START", format!("begin_neighbor_on: {error:?}"))
-            })?;
+            .map_err(|error| Outcome::Failed("NEIGHBOR4_START", format!("begin_neighbor_on: {error:?}")))?;
         // A real Neighbor attempt has started, so this is no longer a pure setup failure.
         measured.tested = true;
     }
@@ -293,20 +275,13 @@ fn protocol(
         "role": role.name(),
         "hop_epoch": hex(&hop_v4),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "NEIGHBOR4_WRITE",
-            "the neighbor4 line could not be written".into(),
-        )
-    })?;
+    .map_err(|()| Outcome::Failed("NEIGHBOR4_WRITE", "the neighbor4 line could not be written".into()))?;
 
     // The IPv6 leg authenticates on the second socket, only after both sides saw the IPv4 hop.
     read_phase(Phase::Neighbor6, node, &mut stages, lines, started)?;
     if role == Role::A {
         node.begin_neighbor_on(peer, 1, role.peer_ula(), WALL, now_ms(started))
-            .map_err(|error| {
-                Outcome::Failed("NEIGHBOR6_START", format!("begin_neighbor_on: {error:?}"))
-            })?;
+            .map_err(|error| Outcome::Failed("NEIGHBOR6_START", format!("begin_neighbor_on: {error:?}")))?;
     }
     // The current Hop epoch must have moved off the IPv4 value before any Path is installed.
     let hop = await_hop(node, peer, started, Some(hop_v4), "NEIGHBOR6_TIMEOUT")?;
@@ -318,12 +293,7 @@ fn protocol(
         "hop_epoch": hex(&hop),
         "previous_hop_epoch": hex(&hop_v4),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "NEIGHBOR6_WRITE",
-            "the neighbor6 line could not be written".into(),
-        )
-    })?;
+    .map_err(|()| Outcome::Failed("NEIGHBOR6_WRITE", "the neighbor6 line could not be written".into()))?;
 
     // The single end-to-end Session, then the two paths on the current Hop epoch.
     read_phase(Phase::Paths, node, &mut stages, lines, started)?;
@@ -344,20 +314,14 @@ fn observe(node: &mut Node, role: Role, started: Instant) -> Result<(), Outcome>
     let servers = role.stun_servers();
     let now = now_ms(started);
     for server in &servers {
-        node.begin_stun(0, *server, now).map_err(|error| {
-            Outcome::Failed(
-                "STUN_REQUEST",
-                format!("begin_stun {server} on socket 0: {error:?}"),
-            )
-        })?;
+        node.begin_stun(0, *server, now)
+            .map_err(|error| Outcome::Failed("STUN_REQUEST", format!("begin_stun {server} on socket 0: {error:?}")))?;
     }
     let complete = wait(node, started, |node, now| {
         let observations = node.stun_observations(now);
-        servers.iter().all(|server| {
-            observations
-                .iter()
-                .any(|o| o.socket == 0 && o.server == *server)
-        })
+        servers
+            .iter()
+            .all(|server| observations.iter().any(|o| o.socket == 0 && o.server == *server))
     })
     .map_err(|error| Outcome::Failed("STUN_POLL", error))?;
     let ours: Vec<StunObservation> = node
@@ -376,10 +340,7 @@ fn observe(node: &mut Node, role: Role, started: Instant) -> Result<(), Outcome>
         ));
     }
     // Completeness is the whole record: one socket, one local address and an unexpired mapping.
-    if ours
-        .iter()
-        .any(|o| o.socket != 0 || o.expires_at <= o.observed_at)
-    {
+    if ours.iter().any(|o| o.socket != 0 || o.expires_at <= o.observed_at) {
         return Err(Outcome::Failed(
             "STUN_INCOMPLETE",
             "an observation was not a complete same-socket record".into(),
@@ -407,35 +368,21 @@ fn observe(node: &mut Node, role: Role, started: Instant) -> Result<(), Outcome>
             "expires_at": o.expires_at,
         })).collect::<Vec<_>>(),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "OBSERVED_WRITE",
-            "the observed line could not be written".into(),
-        )
-    })?;
+    .map_err(|()| Outcome::Failed("OBSERVED_WRITE", "the observed line could not be written".into()))?;
     Ok(())
 }
 
 /// Waits for the single peer hint document while still polling the Node.
-fn read_hints(
-    node: &mut Node,
-    role: Role,
-    lines: &Lines,
-    started: Instant,
-) -> Result<Hints, Outcome> {
+fn read_hints(node: &mut Node, role: Role, lines: &Lines, started: Instant) -> Result<Hints, Outcome> {
     loop {
         let now = pump(node, started).map_err(|error| Outcome::Failed("HINT_POLL", error))?;
         match lines.pending() {
             Some(Ok(line)) => {
-                return hints(&line, role).map_err(|code| {
-                    Outcome::Failed(code, "the peer hint document was rejected".into())
-                });
+                return hints(&line, role)
+                    .map_err(|code| Outcome::Failed(code, "the peer hint document was rejected".into()));
             }
             Some(Err(code)) => {
-                return Err(Outcome::Failed(
-                    code,
-                    "the peer hint document was not received".into(),
-                ));
+                return Err(Outcome::Failed(code, "the peer hint document was not received".into()));
             }
             None => {}
         }
@@ -460,9 +407,8 @@ fn read_phase(
         let now = pump(node, started).map_err(|error| Outcome::Failed("PHASE_POLL", error))?;
         match lines.pending() {
             Some(Ok(line)) => {
-                let got = phase_document(&line).map_err(|code| {
-                    Outcome::Failed(code, "the phase document was rejected".into())
-                })?;
+                let got = phase_document(&line)
+                    .map_err(|code| Outcome::Failed(code, "the phase document was rejected".into()))?;
                 if got != phase {
                     return Err(Outcome::Failed(
                         "PHASE_ORDER",
@@ -475,10 +421,7 @@ fn read_phase(
                 return Ok(());
             }
             Some(Err(code)) => {
-                return Err(Outcome::Failed(
-                    code,
-                    "the phase document was not received".into(),
-                ));
+                return Err(Outcome::Failed(code, "the phase document was not received".into()));
             }
             None => {}
         }
@@ -501,8 +444,7 @@ fn await_hop(
     code: &'static str,
 ) -> Result<EpochId, Outcome> {
     let ready = wait(node, started, |node, _| {
-        node.neighbor_epoch(peer)
-            .is_some_and(|epoch| Some(epoch) != previous)
+        node.neighbor_epoch(peer).is_some_and(|epoch| Some(epoch) != previous)
     })
     .map_err(|error| Outcome::Failed("NEIGHBOR_POLL", error))?;
     match (ready, node.neighbor_epoch(peer)) {
@@ -523,15 +465,12 @@ fn paths_stage(
     measured: &mut Measured,
     started: Instant,
 ) -> Result<[ReadyTransport; 2], Outcome> {
-    let peer = state.peer.ok_or(Outcome::Failed(
-        "NO_PEER",
-        "the peer identity is missing".into(),
-    ))?;
+    let peer = state
+        .peer
+        .ok_or(Outcome::Failed("NO_PEER", "the peer identity is missing".into()))?;
     if role == Role::A {
         node.begin_session(peer, WALL, now_ms(started))
-            .map_err(|error| {
-                Outcome::Failed("SESSION_START", format!("begin_session: {error:?}"))
-            })?;
+            .map_err(|error| Outcome::Failed("SESSION_START", format!("begin_session: {error:?}")))?;
         measured.tested = true;
     }
     let ready = wait(node, started, |node, _| node.session_epoch(peer).is_some())
@@ -591,12 +530,7 @@ fn paths_stage(
         "hop_epoch": hex(&hop),
         "ready_transports": transports.iter().map(transport_json).collect::<Vec<_>>(),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "PATHS_WRITE",
-            "the paths_ready line could not be written".into(),
-        )
-    })?;
+    .map_err(|()| Outcome::Failed("PATHS_WRITE", "the paths_ready line could not be written".into()))?;
     Ok(transports)
 }
 
@@ -610,10 +544,9 @@ fn check_transport(
     hop: EpochId,
     started: Instant,
 ) -> Result<ReadyTransport, Outcome> {
-    let peer = state.peer.ok_or(Outcome::Failed(
-        "NO_PEER",
-        "the peer identity is missing".into(),
-    ))?;
+    let peer = state
+        .peer
+        .ok_or(Outcome::Failed("NO_PEER", "the peer identity is missing".into()))?;
     if node.session_epoch(peer) != Some(epoch) || node.neighbor_epoch(peer) != Some(hop) {
         return Err(Outcome::Failed(
             "STALE_CURRENT_CONTEXT",
@@ -678,8 +611,8 @@ fn drive(
         }
     }
     // The Manager only ever sees the two authoritative views and the real echo samples.
-    let mut manager = Manager::new(network)
-        .map_err(|error| Outcome::Failed("MANAGER", format!("Manager::new: {error:?}")))?;
+    let mut manager =
+        Manager::new(network).map_err(|error| Outcome::Failed("MANAGER", format!("Manager::new: {error:?}")))?;
     for (index, transport) in transports.iter().enumerate() {
         let now = now_ms(started);
         let rtt_us = measured
@@ -721,12 +654,7 @@ fn drive(
     for round in 0..SELECTED {
         let inner6 = round % 2 == 1;
         let selected = manager
-            .select(
-                peer,
-                if inner6 { flow_v6() } else { flow_v4() },
-                epoch,
-                now_ms(started),
-            )
+            .select(peer, if inner6 { flow_v6() } else { flow_v4() }, epoch, now_ms(started))
             .map_err(|error| Outcome::Failed("MANAGER_SELECT", format!("select: {error:?}")))?;
         selects += 1;
         let flow = family_slot(inner6);
@@ -769,15 +697,7 @@ fn drive(
         }
         // The inner flow family is independent of the family that actually carries the frame.
         let inner = inner_packet(Role::A, seq, inner6);
-        request(
-            node,
-            state,
-            &transports[index],
-            &inner,
-            seq,
-            measured,
-            started,
-        )?;
+        request(node, state, &transports[index], &inner, seq, measured, started)?;
         seq += 1;
     }
     measured.manager_selects = Some(selects);
@@ -798,9 +718,7 @@ fn echo(
     let mut seen: BTreeSet<u8> = BTreeSet::new();
     let complete = wait(node, started, |node, _| {
         while let Some(received) = node.receive_ip() {
-            if let Err((code, reason)) = echo_one(
-                node, state, transports, &received, started, measured, &mut seen,
-            ) {
+            if let Err((code, reason)) = echo_one(node, state, transports, &received, started, measured, &mut seen) {
                 failure = Some((code, reason));
                 return true;
             }
@@ -865,28 +783,19 @@ fn echo_one(
         ));
     }
     if !seen.insert(seq) {
-        return Err((
-            "SEQUENCE_DUPLICATE",
-            format!("inner sequence {seq} arrived twice"),
-        ));
+        return Err(("SEQUENCE_DUPLICATE", format!("inner sequence {seq} arrived twice")));
     }
-    let family = family_of(&state.local_addrs, received.socket).ok_or((
-        "NO_SUCH_SOCKET",
-        format!("delivery on socket {}", received.socket),
-    ))?;
+    let family = family_of(&state.local_addrs, received.socket)
+        .ok_or(("NO_SUCH_SOCKET", format!("delivery on socket {}", received.socket)))?;
     let transport = &transports[family_slot(family)];
     if received.peer != transport.peer {
-        return Err((
-            "PEER_MISMATCH",
-            "a delivery came from a foreign peer".to_string(),
-        ));
+        return Err(("PEER_MISMATCH", "a delivery came from a foreign peer".to_string()));
     }
     // Re-read the authoritative view: the echo must leave on the current Hop and Session epoch.
     let now = now_ms(started);
-    let hop = node.neighbor_epoch(transport.peer).ok_or((
-        "NO_HOP_EPOCH",
-        "the current Hop epoch disappeared".to_string(),
-    ))?;
+    let hop = node
+        .neighbor_epoch(transport.peer)
+        .ok_or(("NO_HOP_EPOCH", "the current Hop epoch disappeared".to_string()))?;
     let current = match check_transport(node, state, transport.path, family, epoch, hop, started) {
         Ok(current) => current,
         Err(Outcome::Failed(code, reason)) | Err(Outcome::Blocked(code, reason)) => {
@@ -939,10 +848,9 @@ fn request(
     measured: &mut Measured,
     started: Instant,
 ) -> Result<(), Outcome> {
-    let peer = state.peer.ok_or(Outcome::Failed(
-        "NO_PEER",
-        "the peer identity is missing".into(),
-    ))?;
+    let peer = state
+        .peer
+        .ok_or(Outcome::Failed("NO_PEER", "the peer identity is missing".into()))?;
     let epoch = measured.session_epoch.ok_or(Outcome::Failed(
         "NO_SESSION_EPOCH",
         "the end-to-end Session epoch is missing".into(),
@@ -979,8 +887,7 @@ fn request(
         .send_ip(transport.path, inner, TTL, Some(is6), now)
         .map_err(|error| Outcome::Failed("DATA_SEND", format!("send_ip seq {seq}: {error:?}")))?;
     let counter = wire_counter(&wire).map_err(|(code, reason)| Outcome::Failed(code, reason))?;
-    let (wire_label, _) =
-        wire_header(&wire).map_err(|(code, reason)| Outcome::Failed(code, reason))?;
+    let (wire_label, _) = wire_header(&wire).map_err(|(code, reason)| Outcome::Failed(code, reason))?;
     if wire_label != transport.label {
         return Err(Outcome::Failed(
             "LABEL_MISMATCH",
@@ -1069,13 +976,7 @@ fn request(
 }
 
 /// The frozen read-only view checks that keep a stale or unlabelled transport out of a send.
-fn view_check(
-    view: &View,
-    want: bool,
-    epoch: EpochId,
-    hop: EpochId,
-    now: u64,
-) -> Result<(), &'static str> {
+fn view_check(view: &View, want: bool, epoch: EpochId, hop: EpochId, now: u64) -> Result<(), &'static str> {
     if view.epoch != epoch {
         return Err("STALE_SESSION_EPOCH");
     }
@@ -1113,10 +1014,7 @@ fn view_of(transport: &ReadyTransport) -> View {
 }
 
 fn kind_matches(kind: TransportKind, ipv6: bool) -> bool {
-    matches!(
-        (kind, ipv6),
-        (TransportKind::Udp4, false) | (TransportKind::Udp6, true)
-    )
+    matches!((kind, ipv6), (TransportKind::Udp4, false) | (TransportKind::Udp6, true))
 }
 
 /// The actual family of an actual socket index, never inferred from an inner header.
@@ -1130,8 +1028,7 @@ fn family_slot(ipv6: bool) -> usize {
 }
 
 fn wire_header(wire: &[u8]) -> Result<(u16, u64), (&'static str, String)> {
-    let header = DataHeader::decode(wire)
-        .map_err(|error| ("DATA_HEADER", format!("DataHeader::decode: {error:?}")))?;
+    let header = DataHeader::decode(wire).map_err(|error| ("DATA_HEADER", format!("DataHeader::decode: {error:?}")))?;
     Ok((header.label, header.counter))
 }
 
@@ -1193,20 +1090,15 @@ impl Measured {
 
     /// One place decides what a PASS claims, so no reporting shortcut can substitute for a fact.
     fn verdict(&self, role: Role) -> Result<(), (&'static str, String)> {
-        require(
-            self.tested,
-            "NOT_TESTED",
-            "no real protocol attempt was recorded",
-        )?;
+        require(self.tested, "NOT_TESTED", "no real protocol attempt was recorded")?;
         require(
             self.session_epoch.is_some(),
             "NO_SESSION_EPOCH",
             "the end-to-end Session epoch is missing",
         )?;
-        let hop = self.hop_epoch.ok_or((
-            "NO_HOP_EPOCH",
-            "the current Hop epoch is missing".to_string(),
-        ))?;
+        let hop = self
+            .hop_epoch
+            .ok_or(("NO_HOP_EPOCH", "the current Hop epoch is missing".to_string()))?;
         require(
             self.hop_v4.is_some_and(|v4| v4 != hop),
             "HOP_EPOCH_ALIASED",
@@ -1218,9 +1110,7 @@ impl Measured {
             "exactly one end-to-end Session is required",
         )?;
         require(
-            self.transports
-                .as_ref()
-                .is_some_and(|views| views.len() == 2),
+            self.transports.as_ref().is_some_and(|views| views.len() == 2),
             "NO_TRANSPORTS",
             "both family transport views must be measured",
         )?;
@@ -1257,10 +1147,8 @@ impl Measured {
             Role::A => {
                 require(
                     self.rtts.len() == usize::from(REQUESTS)
-                        && self.rtts.iter().filter(|sample| !sample.0).count()
-                            >= usize::from(KNOWN_PER_FAMILY)
-                        && self.rtts.iter().filter(|sample| sample.0).count()
-                            >= usize::from(KNOWN_PER_FAMILY),
+                        && self.rtts.iter().filter(|sample| !sample.0).count() >= usize::from(KNOWN_PER_FAMILY)
+                        && self.rtts.iter().filter(|sample| sample.0).count() >= usize::from(KNOWN_PER_FAMILY),
                     "NO_ECHO_SAMPLE",
                     "the app echo samples are missing or not per family",
                 )?;
@@ -1287,11 +1175,7 @@ impl Measured {
     }
 }
 
-fn require(
-    condition: bool,
-    code: &'static str,
-    reason: &str,
-) -> Result<(), (&'static str, String)> {
+fn require(condition: bool, code: &'static str, reason: &str) -> Result<(), (&'static str, String)> {
     if condition {
         Ok(())
     } else {
@@ -1321,19 +1205,11 @@ struct State {
     measured: Measured,
 }
 impl State {
-    fn report(
-        self,
-        verdict: Verdict,
-        error: Option<(&'static str, String)>,
-        started: Instant,
-    ) -> Probe {
+    fn report(self, verdict: Verdict, error: Option<(&'static str, String)>, started: Instant) -> Probe {
         let elapsed_ms = now_ms(started);
         // The last word on the total wall: a PASS is impossible once the deadline is spent.
         if verdict == Verdict::Pass && elapsed_ms > DEADLINE_MS {
-            let error = Some((
-                "DEADLINE_EXCEEDED",
-                format!("the run finished after {elapsed_ms}ms"),
-            ));
+            let error = Some(("DEADLINE_EXCEEDED", format!("the run finished after {elapsed_ms}ms")));
             return Probe {
                 verdict: Verdict::Fail,
                 report: self.result(Verdict::Fail, error, elapsed_ms),
@@ -1362,12 +1238,7 @@ impl State {
         Probe { verdict, report }
     }
 
-    fn result(
-        &self,
-        verdict: Verdict,
-        error: Option<(&'static str, String)>,
-        elapsed_ms: u64,
-    ) -> Value {
+    fn result(&self, verdict: Verdict, error: Option<(&'static str, String)>, elapsed_ms: u64) -> Value {
         let (code, reason) = match error {
             Some((code, reason)) => (Value::from(code), Value::from(reason)),
             None => (Value::Null, Value::Null),
@@ -1431,10 +1302,7 @@ struct Config {
 fn config(line: &str, own_public: [u8; 32]) -> Result<Config, &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "CONFIG_NOT_JSON")?;
     let object = value.as_object().ok_or("CONFIG_NOT_OBJECT")?;
-    if object.len() != 2
-        || !object.contains_key("peer_public_key_hex")
-        || !object.contains_key("network_id_hex")
-    {
+    if object.len() != 2 || !object.contains_key("peer_public_key_hex") || !object.contains_key("network_id_hex") {
         return Err("CONFIG_KEYS");
     }
     let peer = object["peer_public_key_hex"]
@@ -1463,9 +1331,7 @@ fn hints(line: &str, role: Role) -> Result<Hints, &'static str> {
     if object.len() != 1 || !object.contains_key("peer_external_v4") {
         return Err("HINTS_KEYS");
     }
-    let text = object["peer_external_v4"]
-        .as_str()
-        .ok_or("HINTS_PEER_ADDRESS")?;
+    let text = object["peer_external_v4"].as_str().ok_or("HINTS_PEER_ADDRESS")?;
     let address: SocketAddr = text.parse().map_err(|_| "HINTS_PEER_ADDRESS")?;
     let IpAddr::V4(v4) = address.ip() else {
         return Err("HINTS_NOT_IPV4");
@@ -1515,12 +1381,7 @@ struct Stages {
 }
 impl Stages {
     fn accept(&mut self, phase: Phase) -> Result<(), &'static str> {
-        let order = [
-            Phase::Neighbor4,
-            Phase::Neighbor6,
-            Phase::Paths,
-            Phase::Data,
-        ];
+        let order = [Phase::Neighbor4, Phase::Neighbor6, Phase::Paths, Phase::Data];
         if order.get(self.next) != Some(&phase) {
             return Err("PHASE_ORDER");
         }
@@ -1536,10 +1397,7 @@ fn phase_document(line: &str) -> Result<Phase, &'static str> {
     if object.len() != 1 {
         return Err("PHASE_KEYS");
     }
-    object["phase"]
-        .as_str()
-        .and_then(Phase::parse)
-        .ok_or("PHASE_NAME")
+    object["phase"].as_str().and_then(Phase::parse).ok_or("PHASE_NAME")
 }
 
 fn emit(value: &Value) -> Result<(), ()> {
@@ -1551,16 +1409,11 @@ fn emit(value: &Value) -> Result<(), ()> {
 
 fn pump(node: &mut Node, started: Instant) -> Result<u64, String> {
     let now = now_ms(started);
-    node.poll(WALL, now)
-        .map_err(|error| format!("poll: {error:?}"))?;
+    node.poll(WALL, now).map_err(|error| format!("poll: {error:?}"))?;
     Ok(now)
 }
 
-fn wait(
-    node: &mut Node,
-    started: Instant,
-    done: impl FnMut(&mut Node, u64) -> bool,
-) -> Result<bool, String> {
+fn wait(node: &mut Node, started: Instant, done: impl FnMut(&mut Node, u64) -> bool) -> Result<bool, String> {
     wait_until(node, DEADLINE_MS, STEP_MS, |node| pump(node, started), done)
 }
 
@@ -1726,10 +1579,7 @@ mod tests {
             Err("CONFIG_KEYS")
         );
         assert_eq!(
-            config(
-                &format!(r#"{{"peer_public_key_hex":"{}"}}"#, "aa".repeat(32)),
-                own
-            ),
+            config(&format!(r#"{{"peer_public_key_hex":"{}"}}"#, "aa".repeat(32)), own),
             Err("CONFIG_KEYS")
         );
         // A peer key must be 64 lowercase hex characters and not this process's own key.
@@ -1768,40 +1618,16 @@ mod tests {
         );
         assert!(hints(r#"{"peer_external_v4":"192.168.170.2:40100"}"#, Role::B).is_ok());
         for (bad, code) in [
-            (
-                r#"{"peer_external_v4":"192.168.170.3:40100","x":1}"#,
-                "HINTS_KEYS",
-            ),
+            (r#"{"peer_external_v4":"192.168.170.3:40100","x":1}"#, "HINTS_KEYS"),
             (r#"{}"#, "HINTS_KEYS"),
             (r#"{"peer_external_v4":1}"#, "HINTS_PEER_ADDRESS"),
-            (
-                r#"{"peer_external_v4":"192.168.170.3"}"#,
-                "HINTS_PEER_ADDRESS",
-            ),
-            (
-                r#"{"peer_external_v4":"[fd00::1]:40100"}"#,
-                "HINTS_NOT_IPV4",
-            ),
-            (
-                r#"{"peer_external_v4":"192.168.170.3:0"}"#,
-                "HINTS_ZERO_PORT",
-            ),
-            (
-                r#"{"peer_external_v4":"192.168.170.2:40100"}"#,
-                "HINTS_NOT_PEER_PUBLIC",
-            ),
-            (
-                r#"{"peer_external_v4":"10.78.0.2:40100"}"#,
-                "HINTS_NOT_PEER_PUBLIC",
-            ),
-            (
-                r#"{"peer_external_v4":"192.168.171.3:40100"}"#,
-                "HINTS_NOT_PEER_PUBLIC",
-            ),
-            (
-                r#"{"peer_external_v4":"8.8.8.8:40100"}"#,
-                "HINTS_NOT_PEER_PUBLIC",
-            ),
+            (r#"{"peer_external_v4":"192.168.170.3"}"#, "HINTS_PEER_ADDRESS"),
+            (r#"{"peer_external_v4":"[fd00::1]:40100"}"#, "HINTS_NOT_IPV4"),
+            (r#"{"peer_external_v4":"192.168.170.3:0"}"#, "HINTS_ZERO_PORT"),
+            (r#"{"peer_external_v4":"192.168.170.2:40100"}"#, "HINTS_NOT_PEER_PUBLIC"),
+            (r#"{"peer_external_v4":"10.78.0.2:40100"}"#, "HINTS_NOT_PEER_PUBLIC"),
+            (r#"{"peer_external_v4":"192.168.171.3:40100"}"#, "HINTS_NOT_PEER_PUBLIC"),
+            (r#"{"peer_external_v4":"8.8.8.8:40100"}"#, "HINTS_NOT_PEER_PUBLIC"),
         ] {
             assert_eq!(hints(bad, Role::A), Err(code), "for {bad}");
         }
@@ -1840,26 +1666,16 @@ mod tests {
             assert_eq!(servers.len(), 4);
             assert_eq!(servers.iter().collect::<BTreeSet<_>>().len(), 4);
             assert!(servers.iter().all(|server| {
-                server.ip().to_string().starts_with("192.168.170.")
-                    && [3478, 3479].contains(&server.port())
+                server.ip().to_string().starts_with("192.168.170.") && [3478, 3479].contains(&server.port())
             }));
         }
-        assert_eq!(
-            Role::A.stun_servers()[0],
-            "192.168.170.10:3478".parse().unwrap()
-        );
-        assert_eq!(
-            Role::B.stun_servers()[3],
-            "192.168.170.13:3479".parse().unwrap()
-        );
+        assert_eq!(Role::A.stun_servers()[0], "192.168.170.10:3478".parse().unwrap());
+        assert_eq!(Role::B.stun_servers()[3], "192.168.170.13:3479".parse().unwrap());
     }
 
     #[test]
     fn phase_documents_and_phase_order_are_fixed() {
-        assert_eq!(
-            phase_document(r#"{"phase":"neighbor4"}"#),
-            Ok(Phase::Neighbor4)
-        );
+        assert_eq!(phase_document(r#"{"phase":"neighbor4"}"#), Ok(Phase::Neighbor4));
         assert_eq!(phase_document(r#"{"phase":"data"}"#), Ok(Phase::Data));
         for bad in [
             r#"{"phase":"neighbor4","x":1}"#,
@@ -1902,10 +1718,7 @@ mod tests {
             .map(|word| u16::from_be_bytes([word[0], word[1]]) as u32)
             .sum();
         assert_eq!(sum, 0xffff);
-        assert_eq!(
-            usize::from(u16::from_be_bytes([packet[2], packet[3]])),
-            packet.len()
-        );
+        assert_eq!(usize::from(u16::from_be_bytes([packet[2], packet[3]])), packet.len());
         // The IPv6 payload length excludes its fixed header.
         let packet6 = inner_packet(Role::B, 23, true);
         assert_eq!(
@@ -1958,22 +1771,13 @@ mod tests {
         };
         assert_eq!(view_check(&view, false, epoch, hop, 0), Ok(()));
         // The second NeighborAuth retires the old Hop epoch: the old path view is never used.
-        assert_eq!(
-            view_check(&view, false, epoch, [9u8; 16], 0),
-            Err("STALE_HOP_EPOCH")
-        );
-        assert_eq!(
-            view_check(&view, false, [9u8; 16], hop, 0),
-            Err("STALE_SESSION_EPOCH")
-        );
+        assert_eq!(view_check(&view, false, epoch, [9u8; 16], 0), Err("STALE_HOP_EPOCH"));
+        assert_eq!(view_check(&view, false, [9u8; 16], hop, 0), Err("STALE_SESSION_EPOCH"));
         assert_eq!(
             view_check(&View { label: 0, ..view }, false, epoch, hop, 0),
             Err("NO_LABEL")
         );
-        assert_eq!(
-            view_check(&view, true, epoch, hop, 0),
-            Err("TRANSPORT_FAMILY")
-        );
+        assert_eq!(view_check(&view, true, epoch, hop, 0), Err("TRANSPORT_FAMILY"));
         assert_eq!(
             view_check(
                 &View {
@@ -1987,21 +1791,9 @@ mod tests {
             ),
             Err("TRANSPORT_FAMILY")
         );
+        assert_eq!(view_check(&view, false, epoch, hop, 1_000), Err("TRANSPORT_EXPIRED"));
         assert_eq!(
-            view_check(&view, false, epoch, hop, 1_000),
-            Err("TRANSPORT_EXPIRED")
-        );
-        assert_eq!(
-            view_check(
-                &View {
-                    generation: 0,
-                    ..view
-                },
-                false,
-                epoch,
-                hop,
-                0
-            ),
+            view_check(&View { generation: 0, ..view }, false, epoch, hop, 0),
             Err("NO_GENERATION")
         );
     }
@@ -2015,15 +1807,11 @@ mod tests {
         assert_eq!((flow4.source_port, flow4.destination_port), (0, 0));
         assert_eq!(
             flow4.source,
-            IpAddr::V4(Ipv4Addr::from(
-                <[u8; 4]>::try_from(&packet4[12..16]).unwrap()
-            ))
+            IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet4[12..16]).unwrap()))
         );
         assert_eq!(
             flow4.destination,
-            IpAddr::V4(Ipv4Addr::from(
-                <[u8; 4]>::try_from(&packet4[16..20]).unwrap()
-            ))
+            IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet4[16..20]).unwrap()))
         );
         let packet6 = inner_packet(Role::A, 0, true);
         let flow6 = flow_v6();
@@ -2031,15 +1819,11 @@ mod tests {
         assert_eq!((flow6.source_port, flow6.destination_port), (0, 0));
         assert_eq!(
             flow6.source,
-            IpAddr::V6(Ipv6Addr::from(
-                <[u8; 16]>::try_from(&packet6[8..24]).unwrap()
-            ))
+            IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet6[8..24]).unwrap()))
         );
         assert_eq!(
             flow6.destination,
-            IpAddr::V6(Ipv6Addr::from(
-                <[u8; 16]>::try_from(&packet6[24..40]).unwrap()
-            ))
+            IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet6[24..40]).unwrap()))
         );
     }
 
@@ -2058,10 +1842,7 @@ mod tests {
     fn a_run_without_measurements_is_not_a_pass() {
         assert_eq!(
             Measured::default().verdict(Role::A),
-            Err((
-                "NOT_TESTED",
-                "no real protocol attempt was recorded".to_string()
-            ))
+            Err(("NOT_TESTED", "no real protocol attempt was recorded".to_string()))
         );
         // A pass needs a real Session, two distinct hops and the measured counters.
         let mut measured = Measured {
@@ -2073,10 +1854,7 @@ mod tests {
             Err("NO_SESSION_EPOCH")
         );
         measured.session_epoch = Some([3; 16]);
-        assert_eq!(
-            measured.verdict(Role::B).map_err(|(code, _)| code),
-            Err("NO_HOP_EPOCH")
-        );
+        assert_eq!(measured.verdict(Role::B).map_err(|(code, _)| code), Err("NO_HOP_EPOCH"));
         measured.hop_epoch = Some([4; 16]);
         assert_eq!(
             measured.verdict(Role::B).map_err(|(code, _)| code),
@@ -2106,10 +1884,7 @@ mod tests {
         // A Straw sample alone cannot make a run pass without the per-family data counts.
         measured.counters = (0..u64::from(REQUESTS)).collect();
         measured.finish();
-        assert_eq!(
-            measured.verdict(Role::B).map_err(|(code, _)| code),
-            Err("DATA_COUNT")
-        );
+        assert_eq!(measured.verdict(Role::B).map_err(|(code, _)| code), Err("DATA_COUNT"));
         measured.sent = Some(u64::from(REQUESTS));
         measured.received = Some(u64::from(REQUESTS));
         measured.payload_verified = Some(u64::from(REQUESTS));
@@ -2129,9 +1904,7 @@ mod tests {
             measured.verdict(Role::A).map_err(|(code, _)| code),
             Err("NO_ECHO_SAMPLE")
         );
-        measured.rtts = (0..u64::from(REQUESTS))
-            .map(|seq| (seq % 2 == 1, 1_000))
-            .collect();
+        measured.rtts = (0..u64::from(REQUESTS)).map(|seq| (seq % 2 == 1, 1_000)).collect();
         assert_eq!(
             measured.verdict(Role::A).map_err(|(code, _)| code),
             Err("MANAGER_SELECT_COUNT")

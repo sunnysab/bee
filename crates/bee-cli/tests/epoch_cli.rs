@@ -4,10 +4,7 @@
 
 use bee_core::{
     identity::Identity,
-    management::{
-        Action, AddMember, Commit, MAX_MEMBERS, Op, OperationClaims, PERMANENT, PoolKind,
-        SetIpPool, State,
-    },
+    management::{Action, AddMember, Commit, MAX_MEMBERS, Op, OperationClaims, PERMANENT, PoolKind, SetIpPool, State},
 };
 use bee_local_config::management_store::Store;
 use std::{
@@ -18,10 +15,7 @@ use std::{
 };
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_bee"))
-        .args(args)
-        .output()
-        .unwrap()
+    Command::new(env!("CARGO_BIN_EXE_bee")).args(args).output().unwrap()
 }
 
 const POOL_COUNT: usize = 17;
@@ -30,10 +24,7 @@ struct Lab(PathBuf);
 impl Lab {
     fn new(label: &str) -> Self {
         let id = u64::from_be_bytes(bee_core::random().unwrap());
-        let path = std::env::temp_dir().join(format!(
-            "bee-epoch-cli-{label}-{}-{id:x}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("bee-epoch-cli-{label}-{}-{id:x}", std::process::id()));
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         Self(path)
@@ -93,8 +84,7 @@ impl Lab {
             .accept(Commit::signed(&root, overflow, seq + 1, id, wall).unwrap())
             .unwrap_err();
         assert!(state.is_unavailable());
-        let mut store =
-            Store::open(&self.state(), network, owner, root.public(), epoch, true).unwrap();
+        let mut store = Store::open(&self.state(), network, owner, root.public(), epoch, true).unwrap();
         store.commit(state).unwrap();
         root
     }
@@ -153,10 +143,7 @@ fn a_reset_refuses_until_a_verified_backup_exists_and_never_writes_a_plan() {
     ]);
     assert!(plan.status.success(), "{}", stderr(&plan));
     assert!(Path::new(state).exists());
-    assert!(
-        !Path::new(backup).exists(),
-        "a plan must not create the backup tree"
-    );
+    assert!(!Path::new(backup).exists(), "a plan must not create the backup tree");
 
     // A wrong confirmation is refused.
     let wrong = run(&[
@@ -193,25 +180,11 @@ fn a_reset_refuses_until_a_verified_backup_exists_and_never_writes_a_plan() {
         "rotate-epoch",
     ]);
     assert_eq!(unbacked.status.code(), Some(1));
-    assert!(
-        stderr(&unbacked).contains("BACKUP_MISSING"),
-        "{}",
-        stderr(&unbacked)
-    );
-    assert!(
-        Path::new(state).exists(),
-        "no byte may be removed without a backup"
-    );
+    assert!(stderr(&unbacked).contains("BACKUP_MISSING"), "{}", stderr(&unbacked));
+    assert!(Path::new(state).exists(), "no byte may be removed without a backup");
 
     // With the backup written and verified, the same command removes the file.
-    let backup_run = run(&[
-        "admin",
-        "governance",
-        "epoch-backup",
-        state,
-        "--backup-dir",
-        backup,
-    ]);
+    let backup_run = run(&["admin", "governance", "epoch-backup", state, "--backup-dir", backup]);
     assert!(backup_run.status.success(), "{}", stderr(&backup_run));
     let applied = run(&[
         "admin",
@@ -262,14 +235,7 @@ fn a_non_capacity_latch_requires_the_matching_force_reason() {
         "{}",
         String::from_utf8_lossy(&plan.stdout)
     );
-    let backup_run = run(&[
-        "admin",
-        "governance",
-        "epoch-backup",
-        state,
-        "--backup-dir",
-        backup,
-    ]);
+    let backup_run = run(&["admin", "governance", "epoch-backup", state, "--backup-dir", backup]);
     assert!(backup_run.status.success(), "{}", stderr(&backup_run));
 
     let unforced = run(&[
@@ -290,10 +256,7 @@ fn a_non_capacity_latch_requires_the_matching_force_reason() {
         "{}",
         stderr(&unforced)
     );
-    assert!(
-        Path::new(state).exists(),
-        "an unforced reset must not delete"
-    );
+    assert!(Path::new(state).exists(), "an unforced reset must not delete");
 
     let wrong = run(&[
         "admin",

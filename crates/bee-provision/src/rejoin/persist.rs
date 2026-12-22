@@ -45,10 +45,9 @@ fn new_file(path: &Path) -> Result<File> {
 }
 
 fn publish_noreplace(source: &Path, destination: &Path) -> Result<()> {
-    let source = CString::new(source.as_os_str().as_bytes())
-        .map_err(|_| Error::Rpc(RpcFailure::RejoinTargetExists))?;
-    let destination = CString::new(destination.as_os_str().as_bytes())
-        .map_err(|_| Error::Rpc(RpcFailure::RejoinTargetExists))?;
+    let source = CString::new(source.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::RejoinTargetExists))?;
+    let destination =
+        CString::new(destination.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::RejoinTargetExists))?;
     bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &source, libc::AT_FDCWD, &destination)?;
     Ok(())
 }
@@ -74,10 +73,7 @@ impl Session {
         let head = verified.state.head();
         if head.0 < seq
             || (head.0 == seq && head.1 != id)
-            || verified
-                .state
-                .commit_id(seq)
-                .is_some_and(|known| known != id)
+            || verified.state.commit_id(seq).is_some_and(|known| known != id)
         {
             return Err(Error::Rpc(RpcFailure::StaleVersion));
         }
@@ -108,11 +104,7 @@ impl Session {
 }
 
 impl super::Verified {
-    fn publish(
-        self,
-        target: &Path,
-        mut checkpoint: impl FnMut(&str, &Path) -> Result<()>,
-    ) -> Result<Published> {
+    fn publish(self, target: &Path, mut checkpoint: impl FnMut(&str, &Path) -> Result<()>) -> Result<Published> {
         let verified = self;
         let leaf = target
             .as_os_str()
@@ -150,13 +142,8 @@ impl super::Verified {
         checkpoint("journal", &target)?;
         let _journal = Journal::open_member(&sequence, network, owner, true, &management)?;
         checkpoint("authorization", &target)?;
-        let mut authorization = authorization::Store::open(
-            &target.join("member.sequence.auth"),
-            network,
-            owner,
-            true,
-            true,
-        )?;
+        let mut authorization =
+            authorization::Store::open(&target.join("member.sequence.auth"), network, owner, true, true)?;
         checkpoint("authorization_remember", &target)?;
         authorization.remember(verified.ticket.clone(), true, true, false)?;
 

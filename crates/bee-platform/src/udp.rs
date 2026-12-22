@@ -105,8 +105,7 @@ pub fn check_socket_namespace(socket: &UdpSocket) -> Result<()> {
     let code = "NATIVE_SOCKET_NAMESPACE";
     let reference = udp_fd(false).map_err(|_| bee_core::Error::Invalid(code))?;
     let actual = namespace_cookie(socket.as_fd()).map_err(|_| bee_core::Error::Invalid(code))?;
-    let expected =
-        namespace_cookie(reference.as_fd()).map_err(|_| bee_core::Error::Invalid(code))?;
+    let expected = namespace_cookie(reference.as_fd()).map_err(|_| bee_core::Error::Invalid(code))?;
     require(actual == expected, code)
 }
 
@@ -134,10 +133,7 @@ pub fn socket_device(fd: RawFd) -> io::Result<([u8; libc::IFNAMSIZ], usize)> {
         return Err(io::Error::last_os_error());
     }
     if length as usize > actual.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "SO_BINDTODEVICE",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "SO_BINDTODEVICE"));
     }
     Ok((actual, length as usize))
 }
@@ -185,17 +181,8 @@ pub fn configure_pmtu(socket: &UdpSocket) -> io::Result<()> {
     // IPv6 套接字也可能通过 IPv4 路由发送给映射地址。
     let mut options = [(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_RECVERR)]
         .into_iter()
-        .chain(ipv6.then_some((
-            libc::IPPROTO_IPV6,
-            libc::IPV6_MTU_DISCOVER,
-            libc::IPV6_RECVERR,
-        )))
-        .flat_map(|(level, discover, errors)| {
-            [
-                (level, discover, libc::IP_PMTUDISC_PROBE),
-                (level, errors, 1),
-            ]
-        });
+        .chain(ipv6.then_some((libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_RECVERR)))
+        .flat_map(|(level, discover, errors)| [(level, discover, libc::IP_PMTUDISC_PROBE), (level, errors, 1)]);
     options.try_for_each(|(level, option, value)| set_udp_option(socket, level, option, value))
 }
 
@@ -209,12 +196,7 @@ pub fn set_send_buffer(socket: &UdpSocket, bytes: i32) -> io::Result<()> {
     set_udp_option(socket, libc::SOL_SOCKET, libc::SO_SNDBUF, bytes)
 }
 
-fn set_udp_option(
-    socket: &UdpSocket,
-    level: libc::c_int,
-    option: libc::c_int,
-    value: libc::c_int,
-) -> io::Result<()> {
+fn set_udp_option(socket: &UdpSocket, level: libc::c_int, option: libc::c_int, value: libc::c_int) -> io::Result<()> {
     // SAFETY: 套接字在调用期间存活，选项值及长度均按 c_int 传递。
     if unsafe {
         libc::setsockopt(

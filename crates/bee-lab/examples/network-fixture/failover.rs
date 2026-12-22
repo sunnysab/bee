@@ -16,8 +16,8 @@
 //! final `result` line. Private, Noise, Hop, Session and business keys, ciphertext and raw payloads
 //! never leave the process; a sent frame is reduced to its literal `SHA256(DATA[4:-16])` digest.
 use super::helpers::{
-    IPV4_HEADER as INNER_HEADER, MAX_INPUT, Probe, ResourceFields, StatsFields, Verdict, checksum,
-    hex, line, now_ms, resources_json, stats_json, unhex, wait_until,
+    IPV4_HEADER as INNER_HEADER, MAX_INPUT, Probe, ResourceFields, StatsFields, Verdict, checksum, hex, line, now_ms,
+    resources_json, stats_json, unhex, wait_until,
 };
 use bee_core::{
     EpochId, NetworkId, NodeId, PathId,
@@ -73,12 +73,7 @@ const REQUEST: u8 = 0;
 /// The serial prelude: one TTL-3 echo, then the two frames the relays must drop.
 const PRELUDE: [(u16, u8); 3] = [(0, 3), (1, 2), (2, 1)];
 /// The four real application samples, two per non-serial path.
-const SAMPLES: [(u16, Route); 4] = [
-    (3, Route::P1),
-    (4, Route::P1),
-    (5, Route::P2),
-    (6, Route::P2),
-];
+const SAMPLES: [(u16, Route); 4] = [(3, Route::P1), (4, Route::P1), (5, Route::P2), (6, Route::P2)];
 /// The three inner sequences of cycle 0; every cycle adds three, so the last one is 36.
 const FAULT_SEQ: u16 = 7;
 const BACKUP_SEQ: u16 = 8;
@@ -274,12 +269,8 @@ pub fn run() -> Probe {
     let mut state = State::default();
     match session(&mut state, started) {
         Ok(()) => state.report(Verdict::Pass, None, started),
-        Err(Outcome::Blocked(code, reason)) => {
-            state.report(Verdict::Blocked, Some((code, reason)), started)
-        }
-        Err(Outcome::Failed(code, reason)) => {
-            state.report(Verdict::Fail, Some((code, reason)), started)
-        }
+        Err(Outcome::Blocked(code, reason)) => state.report(Verdict::Blocked, Some((code, reason)), started),
+        Err(Outcome::Failed(code, reason)) => state.report(Verdict::Fail, Some((code, reason)), started),
     }
 }
 
@@ -291,15 +282,10 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
     state.role = Some(role);
     // The owned namespace guard runs before any bind or public-key exchange; its actual JSON is
     // the only isolation evidence this process reports.
-    let isolation = super::probe::guard_isolation().map_err(|code| {
-        Outcome::Blocked(
-            code,
-            "the owned namespace guard rejected this process".into(),
-        )
-    })?;
+    let isolation = super::probe::guard_isolation()
+        .map_err(|code| Outcome::Blocked(code, "the owned namespace guard rejected this process".into()))?;
     state.isolation = Some(isolation);
-    let identity = Identity::generate()
-        .map_err(|error| Outcome::Failed("IDENTITY", format!("identity: {error:?}")))?;
+    let identity = Identity::generate().map_err(|error| Outcome::Failed("IDENTITY", format!("identity: {error:?}")))?;
     let public = identity.public();
     let self_id = identity.id();
     state.self_id = Some(self_id);
@@ -361,22 +347,13 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
     .map_err(|()| Outcome::Failed("BOUND_WRITE", "the bound line could not be written".into()))?;
     let mut gate = Gate::for_role(role);
     let mut measured = Measured::default();
-    let outcome = flow(
-        &mut node,
-        role,
-        state,
-        &lines,
-        &mut gate,
-        &mut measured,
-        started,
-    );
+    let outcome = flow(&mut node, role, state, &lines, &mut gate, &mut measured, started);
     // Every measured value survives a phase failure; nothing is inferred from the spawn.
     measured.tested |= node.stats.noise_started > 0 || measured.sent > 0;
     measured.session_count = Some(node.session_count());
-    measured.session_epoch = measured.session_epoch.or_else(|| {
-        role.other()
-            .and_then(|other| node.session_epoch(state.peers[&other]))
-    });
+    measured.session_epoch = measured
+        .session_epoch
+        .or_else(|| role.other().and_then(|other| node.session_epoch(state.peers[&other])));
     measured.hops = role
         .required_neighbors()
         .iter()
@@ -413,17 +390,11 @@ fn flow(
         "own_external_addr": external.to_string(),
         "observations": observations.iter().map(Obs::json).collect::<Vec<_>>(),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "OBSERVED_WRITE",
-            "the observed line could not be written".into(),
-        )
-    })?;
+    .map_err(|()| Outcome::Failed("OBSERVED_WRITE", "the observed line could not be written".into()))?;
     state.observations = observations;
 
     let value = document(lines, node, started, gate, Phase::Hints)?;
-    let endpoints = hints(&value)
-        .map_err(|code| Outcome::Failed(code, "the hints document was rejected".into()))?;
+    let endpoints = hints(&value).map_err(|code| Outcome::Failed(code, "the hints document was rejected".into()))?;
     emit(&json!({
         "event": "hints",
         "scenario_id": SCENARIO,
@@ -436,19 +407,14 @@ fn flow(
     // its own Cookie+Noise gate, which is the only way into a relay.
     for other in role.configured() {
         node.add_peer(state.peers[other], vec![endpoints[other]])
-            .map_err(|error| {
-                Outcome::Failed("PEER_ADD", format!("add_peer {}: {error:?}", other.name()))
-            })?;
+            .map_err(|error| Outcome::Failed("PEER_ADD", format!("add_peer {}: {error:?}", other.name())))?;
     }
 
     document(lines, node, started, gate, Phase::Neighbors)?;
     for other in role.initiates() {
         node.begin_neighbor(state.peers[other], WALL, now_ms(started))
             .map_err(|error| {
-                Outcome::Failed(
-                    "NEIGHBOR_START",
-                    format!("begin_neighbor {}: {error:?}", other.name()),
-                )
+                Outcome::Failed("NEIGHBOR_START", format!("begin_neighbor {}: {error:?}", other.name()))
             })?;
         measured.tested = true;
     }
@@ -458,9 +424,7 @@ fn flow(
         .map(|other| state.peers[other])
         .collect();
     let ready = wait(node, started, DEADLINE_MS, |node, _| {
-        required
-            .iter()
-            .all(|peer| node.neighbor_epoch(*peer).is_some())
+        required.iter().all(|peer| node.neighbor_epoch(*peer).is_some())
     })
     .map_err(|error| Outcome::Failed("NEIGHBOR_POLL", error))?;
     if !ready {
@@ -505,20 +469,14 @@ fn flow(
         "role": role.name(),
         "session_count": node.session_count(),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "SERVING_WRITE",
-            "the serving line could not be written".into(),
-        )
-    })?;
+    .map_err(|()| Outcome::Failed("SERVING_WRITE", "the serving line could not be written".into()))?;
     match role {
         Role::A => a_serve(node, state, lines, gate, measured, started),
         Role::B | Role::R1 | Role::R2 => {
             if role == Role::B {
-                let other = role.other().ok_or(Outcome::Failed(
-                    "NO_PEER",
-                    "the peer identity is missing".into(),
-                ))?;
+                let other = role
+                    .other()
+                    .ok_or(Outcome::Failed("NO_PEER", "the peer identity is missing".into()))?;
                 // The echo target is the peer's real NodeId, resolved from this cell's own map.
                 let peer_id = peer(state, other)?;
                 let epoch = measured.session_epoch.ok_or(Outcome::Failed(
@@ -589,17 +547,9 @@ fn observe(node: &mut Node, role: Role, started: Instant) -> Result<Vec<Obs>, Ou
         ));
     }
     let expected = role.servers();
-    let mapped = expected.map(|server| {
-        ours.iter()
-            .find(|o| o.server == server)
-            .map(|o| o.external_addr)
-    });
+    let mapped = expected.map(|server| ours.iter().find(|o| o.server == server).map(|o| o.external_addr));
     let profile_matches = mapping_profile(mapped, role.data());
-    if ours
-        .iter()
-        .any(|o| o.external_addr.ip() != IpAddr::V4(role.public()))
-        || !profile_matches
-    {
+    if ours.iter().any(|o| o.external_addr.ip() != IpAddr::V4(role.public())) || !profile_matches {
         return Err(Outcome::Failed(
             "STUN_MAPPING_MISMATCH",
             "same-socket observations did not match the role's calibrated mapping profile".into(),
@@ -643,9 +593,7 @@ fn sessions_stage(
         if role == Role::A {
             // The one end-to-end handshake of this cell; B only answers it.
             node.begin_session(other_id, WALL, now_ms(started))
-                .map_err(|error| {
-                    Outcome::Failed("SESSION_START", format!("begin_session: {error:?}"))
-                })?;
+                .map_err(|error| Outcome::Failed("SESSION_START", format!("begin_session: {error:?}")))?;
             measured.tested = true;
         }
         let ready = wait(node, started, setup_until, |node, _| {
@@ -671,12 +619,7 @@ fn sessions_stage(
         "session_epoch": measured.session_epoch.map(|epoch| hex(&epoch)),
         "session_count": node.session_count(),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "SESSION_WRITE",
-            "the Session barrier could not be written".into(),
-        )
-    })?;
+    .map_err(|()| Outcome::Failed("SESSION_WRITE", "the Session barrier could not be written".into()))?;
     Ok(())
 }
 
@@ -700,12 +643,7 @@ fn paths_stage(
             "paths": Value::Object(serde_json::Map::new()),
             "paths_installed": 0,
         }))
-        .map_err(|()| {
-            Outcome::Failed(
-                "PATHS_WRITE",
-                "the paths_ready line could not be written".into(),
-            )
-        })?;
+        .map_err(|()| Outcome::Failed("PATHS_WRITE", "the paths_ready line could not be written".into()))?;
         return Ok(());
     }
     let other = role.other().ok_or(Outcome::Failed(
@@ -728,19 +666,11 @@ fn paths_stage(
     for route in Route::ALL {
         let path = node
             .install(state.hops(route)?, LEASE, WALL, now_ms(started))
-            .map_err(|error| {
-                Outcome::Failed(
-                    "PATH_INSTALL",
-                    format!("install {}: {error:?}", route.name()),
-                )
-            })?;
+            .map_err(|error| Outcome::Failed("PATH_INSTALL", format!("install {}: {error:?}", route.name())))?;
         installed[route.slot()] = Some(path);
     }
     let active = wait(node, started, setup_until, |node, now| {
-        installed
-            .iter()
-            .flatten()
-            .all(|path| node.is_active(*path, now))
+        installed.iter().flatten().all(|path| node.is_active(*path, now))
     })
     .map_err(|error| Outcome::Failed("PATH_POLL", error))?;
     if !active {
@@ -754,10 +684,8 @@ fn paths_stage(
         ));
     }
     for route in Route::ALL {
-        let path = installed[route.slot()].ok_or(Outcome::Failed(
-            "NO_PATH",
-            "the installed path id is missing".into(),
-        ))?;
+        let path =
+            installed[route.slot()].ok_or(Outcome::Failed("NO_PATH", "the installed path id is missing".into()))?;
         let view = check_view(node, path, epoch, state.next_hop(route)?, other_id, started)?;
         measured.views[route.slot()] = Some(view);
     }
@@ -771,12 +699,7 @@ fn paths_stage(
         "paths": measured.path_views(),
         "paths_installed": Route::ALL.len(),
     }))
-    .map_err(|()| {
-        Outcome::Failed(
-            "PATHS_WRITE",
-            "the paths_ready line could not be written".into(),
-        )
-    })?;
+    .map_err(|()| Outcome::Failed("PATHS_WRITE", "the paths_ready line could not be written".into()))?;
     Ok(())
 }
 
@@ -849,24 +772,14 @@ impl<'a> Serve<'a> {
         let mut prelude = Vec::new();
         for (index, (seq, ttl)) in PRELUDE.iter().copied().enumerate() {
             let since = Instant::now();
-            let counter = send(
-                self.node,
-                self.measured,
-                &serial,
-                Route::Serial,
-                seq,
-                ttl,
-                self.started,
-            )?;
+            let counter = send(self.node, self.measured, &serial, Route::Serial, seq, ttl, self.started)?;
             // The frame `send` just recorded: its real wire length and protected digest are reused
             // here instead of being re-encrypted or recomputed.
             let (wire_len, sha256) = self
                 .measured
                 .frames
                 .last()
-                .map_or((0, String::new()), |frame| {
-                    (frame.wire_len, frame.digest.clone())
-                });
+                .map_or((0, String::new()), |frame| (frame.wire_len, frame.digest.clone()));
             let window = self::window(
                 self.node,
                 self.started,
@@ -874,11 +787,7 @@ impl<'a> Serve<'a> {
                 self.other,
                 self.epoch,
                 &inner(seq, Route::Serial),
-                if index == 0 {
-                    ECHO_WAIT_MS
-                } else {
-                    LOSS_WAIT_MS
-                },
+                if index == 0 { ECHO_WAIT_MS } else { LOSS_WAIT_MS },
             )?;
             self.measured.absorb(&window);
             if let Some((rtt, _)) = window.matched {
@@ -930,12 +839,7 @@ impl<'a> Serve<'a> {
             "echoed": 1,
             "timed_out": PRELUDE.len() - 1,
         }))
-        .map_err(|()| {
-            Outcome::Failed(
-                "PRELUDE_WRITE",
-                "the prelude_done line could not be written".into(),
-            )
-        })?;
+        .map_err(|()| Outcome::Failed("PRELUDE_WRITE", "the prelude_done line could not be written".into()))?;
         Ok(())
     }
 
@@ -946,8 +850,7 @@ impl<'a> Serve<'a> {
                 "NO_PATH_VIEW",
                 format!("the {} path view is missing", route.name()),
             ))?;
-            let (_, rtt, _) =
-                expect_echo(self.node, self.measured, &view, route, seq, self.started)?;
+            let (_, rtt, _) = expect_echo(self.node, self.measured, &view, route, seq, self.started)?;
             self.measured.rtts.push((route, rtt));
         }
         Ok(())
@@ -959,16 +862,16 @@ impl<'a> Serve<'a> {
             "NO_NETWORK",
             "the controlled NetworkId is missing".into(),
         ))?;
-        let mut manager = Manager::new(network)
-            .map_err(|error| Outcome::Failed("MANAGER", format!("Manager::new: {error:?}")))?;
-        let p1 = self.measured.view(Route::P1).ok_or(Outcome::Failed(
-            "NO_PATH_VIEW",
-            "the P1 view is missing".into(),
-        ))?;
-        let p2 = self.measured.view(Route::P2).ok_or(Outcome::Failed(
-            "NO_PATH_VIEW",
-            "the P2 view is missing".into(),
-        ))?;
+        let mut manager =
+            Manager::new(network).map_err(|error| Outcome::Failed("MANAGER", format!("Manager::new: {error:?}")))?;
+        let p1 = self
+            .measured
+            .view(Route::P1)
+            .ok_or(Outcome::Failed("NO_PATH_VIEW", "the P1 view is missing".into()))?;
+        let p2 = self
+            .measured
+            .view(Route::P2)
+            .ok_or(Outcome::Failed("NO_PATH_VIEW", "the P2 view is missing".into()))?;
         let flow = flow_key();
         // Seed the sticky flow on the one view the Manager may see first, with a real sample.
         manager
@@ -1055,12 +958,7 @@ impl<'a> Serve<'a> {
                     ),
                     now_ms(self.started),
                 )
-                .map_err(|error| {
-                    Outcome::Failed(
-                        "MANAGER_READY",
-                        format!("ready {}: {error:?}", route.name()),
-                    )
-                })?;
+                .map_err(|error| Outcome::Failed("MANAGER_READY", format!("ready {}: {error:?}", route.name())))?;
         }
         sticky.selected = sticky
             .manager
@@ -1073,11 +971,7 @@ impl<'a> Serve<'a> {
     /// Manager view only after that observation.
     fn fault(&mut self, cycle: u64, sticky: &mut Sticky) -> Result<Fault, Outcome> {
         let current = direct_route(sticky.selected.path, &sticky.p1, &sticky.p2)?;
-        let standby = if current == Route::P1 {
-            Route::P2
-        } else {
-            Route::P1
-        };
+        let standby = if current == Route::P1 { Route::P2 } else { Route::P1 };
         let (fault_seq, backup_seq, restore_seq) = cycle_seqs(cycle)?;
         let faulted_view = self.measured.view(current).ok_or(Outcome::Failed(
             "NO_PATH_VIEW",
@@ -1095,21 +989,10 @@ impl<'a> Serve<'a> {
             "relay": relay_name(current),
             "path_id": hex(&sticky.selected.path),
         }))
-        .map_err(|()| {
-            Outcome::Failed(
-                "FAULT_WRITE",
-                "the fault_request line could not be written".into(),
-            )
-        })?;
+        .map_err(|()| Outcome::Failed("FAULT_WRITE", "the fault_request line could not be written".into()))?;
 
         // The trusted NAT controller has already confirmed its drop before this document arrives.
-        let faulted = document(
-            self.lines,
-            self.node,
-            self.started,
-            self.gate,
-            Phase::Faulted,
-        )?;
+        let faulted = document(self.lines, self.node, self.started, self.gate, Phase::Faulted)?;
         cycle_document(&faulted, cycle)?;
         let faulted_at = Instant::now();
 
@@ -1206,24 +1089,14 @@ impl<'a> Serve<'a> {
         if moved.path != backup.path {
             return Err(Outcome::Failed(
                 "BACKUP_NOT_SELECTED",
-                format!(
-                    "the Manager did not move the flow to the standby {}",
-                    standby.name()
-                ),
+                format!("the Manager did not move the flow to the standby {}", standby.name()),
             ));
         }
-        let (backup_counter, backup_rtt, echoed_at) = expect_echo(
-            self.node,
-            self.measured,
-            &backup,
-            standby,
-            backup_seq,
-            self.started,
-        )?;
+        let (backup_counter, backup_rtt, echoed_at) =
+            expect_echo(self.node, self.measured, &backup, standby, backup_seq, self.started)?;
         self.measured.rtts.push((standby, backup_rtt));
         let failover_us =
-            u32::try_from(echoed_at.saturating_duration_since(faulted_at).as_micros())
-                .unwrap_or(u32::MAX);
+            u32::try_from(echoed_at.saturating_duration_since(faulted_at).as_micros()).unwrap_or(u32::MAX);
         self.measured.failovers.push(failover_us);
         emit(&json!({
             "event": "recovered",
@@ -1244,20 +1117,9 @@ impl<'a> Serve<'a> {
             "to_path": hex(&backup.path),
             "late": self.measured.strays.len(),
         }))
-        .map_err(|()| {
-            Outcome::Failed(
-                "RECOVERED_WRITE",
-                "the recovered line could not be written".into(),
-            )
-        })?;
+        .map_err(|()| Outcome::Failed("RECOVERED_WRITE", "the recovered line could not be written".into()))?;
 
-        let restored = document(
-            self.lines,
-            self.node,
-            self.started,
-            self.gate,
-            Phase::Restored,
-        )?;
+        let restored = document(self.lines, self.node, self.started, self.gate, Phase::Restored)?;
         cycle_document(&restored, cycle)?;
         // The old path is still a real, active transport: one echo proves the drop is really gone.
         let old = check_view(
@@ -1268,14 +1130,8 @@ impl<'a> Serve<'a> {
             self.other,
             self.started,
         )?;
-        let (restore_counter, restore_rtt, _) = expect_echo(
-            self.node,
-            self.measured,
-            &old,
-            current,
-            restore_seq,
-            self.started,
-        )?;
+        let (restore_counter, restore_rtt, _) =
+            expect_echo(self.node, self.measured, &old, current, restore_seq, self.started)?;
         self.measured.rtts.push((current, restore_rtt));
         self.measured.views[current.slot()] = Some(old);
         // A fresh authoritative view with a real recovery sample and the loss measured so far;
@@ -1346,12 +1202,7 @@ impl<'a> Serve<'a> {
             "sent": self.measured.sent,
             "received": self.measured.received,
         }))
-        .map_err(|()| {
-            Outcome::Failed(
-                "CYCLE_WRITE",
-                "the cycle_done line could not be written".into(),
-            )
-        })?;
+        .map_err(|()| Outcome::Failed("CYCLE_WRITE", "the cycle_done line could not be written".into()))?;
         Ok(())
     }
 
@@ -1369,12 +1220,7 @@ impl<'a> Serve<'a> {
             "failover_p95_us": self.measured.failover_percentile(95),
             "failover_max_us": self.measured.failovers.iter().max().copied(),
         }))
-        .map_err(|()| {
-            Outcome::Failed(
-                "SUMMARY_WRITE",
-                "the summary_ready line could not be written".into(),
-            )
-        })?;
+        .map_err(|()| Outcome::Failed("SUMMARY_WRITE", "the summary_ready line could not be written".into()))?;
         Ok(())
     }
 
@@ -1504,10 +1350,7 @@ fn echo_ready(
         if inner_packet(inner.role, REQUEST, inner.seq, inner.route) != received.packet {
             return Err(Outcome::Failed(
                 "INNER_BYTES",
-                format!(
-                    "inner sequence {} does not match its expected bytes",
-                    inner.seq
-                ),
+                format!("inner sequence {} does not match its expected bytes", inner.seq),
             ));
         }
         if measured.seqs.contains(&inner.seq) {
@@ -1542,12 +1385,7 @@ fn send(
     let now = now_ms(started);
     let current = node
         .path_transport(view.path, false, now)
-        .map_err(|error| {
-            Outcome::Failed(
-                "TRANSPORT_VIEW",
-                format!("path_transport {}: {error:?}", route.name()),
-            )
-        })?;
+        .map_err(|error| Outcome::Failed("TRANSPORT_VIEW", format!("path_transport {}: {error:?}", route.name())))?;
     let live = View::of(&current);
     if live.epoch != view.epoch
         || live.hop_epoch != view.hop_epoch
@@ -1558,30 +1396,18 @@ fn send(
     {
         return Err(Outcome::Failed(
             "TRANSPORT_CHANGED",
-            format!(
-                "the {} transport drifted before sequence {seq}",
-                route.name()
-            ),
+            format!("the {} transport drifted before sequence {seq}", route.name()),
         ));
     }
     let wire = node
         .send_ip(view.path, &inner(seq, route), ttl, Some(false), now)
-        .map_err(|error| {
-            Outcome::Failed(
-                "DATA_SEND",
-                format!("send_ip {} seq {seq}: {error:?}", route.name()),
-            )
-        })?;
-    let header = DataHeader::decode(&wire).map_err(|error| {
-        Outcome::Failed("DATA_HEADER", format!("DataHeader::decode: {error:?}"))
-    })?;
+        .map_err(|error| Outcome::Failed("DATA_SEND", format!("send_ip {} seq {seq}: {error:?}", route.name())))?;
+    let header = DataHeader::decode(&wire)
+        .map_err(|error| Outcome::Failed("DATA_HEADER", format!("DataHeader::decode: {error:?}")))?;
     if header.label != view.label || header.ttl != ttl {
         return Err(Outcome::Failed(
             "FRAME_METADATA",
-            format!(
-                "sequence {seq} left with label {} TTL {}",
-                header.label, header.ttl
-            ),
+            format!("sequence {seq} left with label {} TTL {}", header.label, header.ttl),
         ));
     }
     measured.frames.push(Frame {
@@ -1684,16 +1510,11 @@ fn window(
                     window.matched = Some((us, Instant::now()));
                 }
             } else {
-                window
-                    .strays
-                    .push(parse_inner(&received.packet).map(|inner| inner.seq));
+                window.strays.push(parse_inner(&received.packet).map(|inner| inner.seq));
             }
         }
         // Millisecond truncation can otherwise end a 150ms loss window almost 1ms early.
-        if window.matched.is_some()
-            || since.elapsed() >= Duration::from_millis(wait_ms)
-            || now >= DEADLINE_MS
-        {
+        if window.matched.is_some() || since.elapsed() >= Duration::from_millis(wait_ms) || now >= DEADLINE_MS {
             return Ok(window);
         }
         std::thread::sleep(Duration::from_millis(STEP_MS));
@@ -1713,25 +1534,18 @@ fn document(
         let now = pump(node, started).map_err(|error| Outcome::Failed("PHASE_POLL", error))?;
         match lines.pending() {
             Some(Ok(line)) => {
-                let value: Value = serde_json::from_str(&line).map_err(|_| {
-                    Outcome::Failed("DOCUMENT_NOT_JSON", "a phase document was not JSON".into())
-                })?;
-                let name = value
-                    .get("phase")
-                    .and_then(Value::as_str)
-                    .ok_or(Outcome::Failed(
-                        "PHASE_MISSING",
-                        "a phase document did not name its phase".into(),
-                    ))?;
+                let value: Value = serde_json::from_str(&line)
+                    .map_err(|_| Outcome::Failed("DOCUMENT_NOT_JSON", "a phase document was not JSON".into()))?;
+                let name = value.get("phase").and_then(Value::as_str).ok_or(Outcome::Failed(
+                    "PHASE_MISSING",
+                    "a phase document did not name its phase".into(),
+                ))?;
                 let phase = Phase::parse(name).ok_or(Outcome::Failed(
                     "PHASE_UNKNOWN",
                     format!("`{name}` is not a phase of this scenario"),
                 ))?;
                 gate.accept(phase).map_err(|code| {
-                    Outcome::Failed(
-                        code,
-                        format!("expected `{}`, received `{name}`", expected.name()),
-                    )
+                    Outcome::Failed(code, format!("expected `{}`, received `{name}`", expected.name()))
                 })?;
                 if phase != expected {
                     return Err(Outcome::Failed(
@@ -1742,20 +1556,14 @@ fn document(
                 return Ok(value);
             }
             Some(Err(code)) => {
-                return Err(Outcome::Failed(
-                    code,
-                    "a phase document was not received".into(),
-                ));
+                return Err(Outcome::Failed(code, "a phase document was not received".into()));
             }
             None => {}
         }
         if now >= DEADLINE_MS {
             return Err(Outcome::Failed(
                 "PHASE_TIMEOUT",
-                format!(
-                    "the `{}` document did not arrive before the deadline",
-                    expected.name()
-                ),
+                format!("the `{}` document did not arrive before the deadline", expected.name()),
             ));
         }
         std::thread::sleep(Duration::from_millis(STEP_MS));
@@ -1775,19 +1583,12 @@ fn await_finish(
         each(node, started)?;
         match lines.pending() {
             Some(Ok(line)) => {
-                let value: Value = serde_json::from_str(&line).map_err(|_| {
-                    Outcome::Failed(
-                        "DOCUMENT_NOT_JSON",
-                        "the finish document was not JSON".into(),
-                    )
-                })?;
-                let name = value
-                    .get("phase")
-                    .and_then(Value::as_str)
-                    .ok_or(Outcome::Failed(
-                        "PHASE_MISSING",
-                        "the finish document did not name its phase".into(),
-                    ))?;
+                let value: Value = serde_json::from_str(&line)
+                    .map_err(|_| Outcome::Failed("DOCUMENT_NOT_JSON", "the finish document was not JSON".into()))?;
+                let name = value.get("phase").and_then(Value::as_str).ok_or(Outcome::Failed(
+                    "PHASE_MISSING",
+                    "the finish document did not name its phase".into(),
+                ))?;
                 let phase = Phase::parse(name).ok_or(Outcome::Failed(
                     "PHASE_UNKNOWN",
                     format!("`{name}` is not a phase of this scenario"),
@@ -1796,9 +1597,8 @@ fn await_finish(
                     // The parent may broadcast the cycle documents; they are not this role's step.
                     continue;
                 }
-                gate.accept(phase).map_err(|code| {
-                    Outcome::Failed(code, format!("expected `finish`, received `{name}`"))
-                })?;
+                gate.accept(phase)
+                    .map_err(|code| Outcome::Failed(code, format!("expected `finish`, received `{name}`")))?;
                 if phase != Phase::Finish {
                     return Err(Outcome::Failed(
                         "PHASE_ORDER",
@@ -1808,10 +1608,7 @@ fn await_finish(
                 return Ok(());
             }
             Some(Err(code)) => {
-                return Err(Outcome::Failed(
-                    code,
-                    "the finish document was not received".into(),
-                ));
+                return Err(Outcome::Failed(code, "the finish document was not received".into()));
             }
             None => {}
         }
@@ -2009,40 +1806,23 @@ struct Config {
 fn config(line: &str, role: Role, own: [u8; 32]) -> Result<Config, &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "CONFIG_NOT_JSON")?;
     let object = value.as_object().ok_or("CONFIG_NOT_OBJECT")?;
-    if object.len() != 2
-        || !object.contains_key("peer_public_key_hex")
-        || !object.contains_key("network_id_hex")
-    {
+    if object.len() != 2 || !object.contains_key("peer_public_key_hex") || !object.contains_key("network_id_hex") {
         return Err("CONFIG_KEYS");
     }
-    let named = object["peer_public_key_hex"]
-        .as_object()
-        .ok_or("CONFIG_PEER_MAP")?;
+    let named = object["peer_public_key_hex"].as_object().ok_or("CONFIG_PEER_MAP")?;
     let expected = role.others();
-    if named.len() != expected.len()
-        || !expected
-            .iter()
-            .all(|other| named.contains_key(other.name()))
-    {
+    if named.len() != expected.len() || !expected.iter().all(|other| named.contains_key(other.name())) {
         return Err("CONFIG_PEER_ROLES");
     }
     let mut publics = BTreeMap::new();
     for other in expected {
-        let key = named[other.name()]
-            .as_str()
-            .and_then(unhex)
-            .ok_or("CONFIG_PEER_KEY")?;
+        let key = named[other.name()].as_str().and_then(unhex).ok_or("CONFIG_PEER_KEY")?;
         if key == own {
             return Err("CONFIG_SELF_PEER");
         }
         publics.insert(other, key);
     }
-    if publics
-        .values()
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-        != publics.len()
-    {
+    if publics.values().collect::<std::collections::BTreeSet<_>>().len() != publics.len() {
         return Err("CONFIG_DUPLICATE_PEER");
     }
     let network = object["network_id_hex"]
@@ -2078,12 +1858,7 @@ fn hints(value: &Value) -> Result<BTreeMap<Role, SocketAddr>, &'static str> {
         }
         named.insert(role, address);
     }
-    if named
-        .values()
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-        != named.len()
-    {
+    if named.values().collect::<std::collections::BTreeSet<_>>().len() != named.len() {
         return Err("HINTS_DUPLICATE");
     }
     Ok(named)
@@ -2098,8 +1873,7 @@ fn emit(value: &Value) -> Result<(), ()> {
 
 fn pump(node: &mut Node, started: Instant) -> Result<u64, String> {
     let now = now_ms(started);
-    node.poll(WALL, now)
-        .map_err(|error| format!("poll: {error:?}"))?;
+    node.poll(WALL, now).map_err(|error| format!("poll: {error:?}"))?;
     probe_tick(node, now)?;
     Ok(now)
 }
@@ -2138,13 +1912,7 @@ fn wait(
     until: u64,
     done: impl FnMut(&mut Node, u64) -> bool,
 ) -> Result<bool, String> {
-    wait_until(
-        node,
-        until.min(DEADLINE_MS),
-        STEP_MS,
-        |node| pump(node, started),
-        done,
-    )
+    wait_until(node, until.min(DEADLINE_MS), STEP_MS, |node| pump(node, started), done)
 }
 
 /// The literal fixture digest `SHA256(DATA[4:-16])`: the hop-mutable prefix and the trailing
@@ -2283,12 +2051,9 @@ fn check_view(
     started: Instant,
 ) -> Result<View, Outcome> {
     let now = now_ms(started);
-    let transport = node.path_transport(path, false, now).map_err(|error| {
-        Outcome::Failed(
-            "TRANSPORT_VIEW",
-            format!("path_transport {path:?}: {error:?}"),
-        )
-    })?;
+    let transport = node
+        .path_transport(path, false, now)
+        .map_err(|error| Outcome::Failed("TRANSPORT_VIEW", format!("path_transport {path:?}: {error:?}")))?;
     let view = View::of(&transport);
     if view.epoch != epoch {
         return Err(Outcome::Failed(
@@ -2468,19 +2233,11 @@ impl State {
         };
         self.id(next)
     }
-    fn report(
-        self,
-        verdict: Verdict,
-        error: Option<(&'static str, String)>,
-        started: Instant,
-    ) -> Probe {
+    fn report(self, verdict: Verdict, error: Option<(&'static str, String)>, started: Instant) -> Probe {
         let elapsed_ms = now_ms(started);
         // The last word on the total wall: a PASS is impossible once the 90s deadline is spent.
         if verdict == Verdict::Pass && elapsed_ms > DEADLINE_MS {
-            let error = Some((
-                "DEADLINE_EXCEEDED",
-                format!("the run finished after {elapsed_ms}ms"),
-            ));
+            let error = Some(("DEADLINE_EXCEEDED", format!("the run finished after {elapsed_ms}ms")));
             return Probe {
                 verdict: Verdict::Fail,
                 report: self.result(Verdict::Fail, error, elapsed_ms),
@@ -2489,12 +2246,7 @@ impl State {
         let report = self.result(verdict, error, elapsed_ms);
         Probe { verdict, report }
     }
-    fn result(
-        &self,
-        verdict: Verdict,
-        error: Option<(&'static str, String)>,
-        elapsed_ms: u64,
-    ) -> Value {
+    fn result(&self, verdict: Verdict, error: Option<(&'static str, String)>, elapsed_ms: u64) -> Value {
         let (code, reason) = match error {
             Some((code, reason)) => (Value::from(code), Value::from(reason)),
             None => (Value::Null, Value::Null),
@@ -2507,11 +2259,7 @@ impl State {
                 .map(|(role, id)| (role.name().to_string(), Value::from(hex(id))))
                 .collect(),
         );
-        let locals = self
-            .local
-            .iter()
-            .map(SocketAddr::to_string)
-            .collect::<Vec<_>>();
+        let locals = self.local.iter().map(SocketAddr::to_string).collect::<Vec<_>>();
         let counters = measured.counters.clone();
         let stats = measured
             .stats
@@ -2647,16 +2395,8 @@ impl Measured {
     /// The TTL prelude and the fault frame of a cycle stay counted, so a recovered path is not
     /// reported as lossless; an unmeasured route is reported as lossless, never as a guess.
     fn loss_ppm(&self, route: Route) -> u32 {
-        let sent = self
-            .frames
-            .iter()
-            .filter(|frame| frame.route == route)
-            .count() as u64;
-        let success = self
-            .rtts
-            .iter()
-            .filter(|(sample, _)| *sample == route)
-            .count() as u64;
+        let sent = self.frames.iter().filter(|frame| frame.route == route).count() as u64;
+        let success = self.rtts.iter().filter(|(sample, _)| *sample == route).count() as u64;
         let failed = sent.saturating_sub(success);
         u32::try_from(failed.saturating_mul(1_000_000) / sent.max(1)).unwrap_or(1_000_000)
     }
@@ -2675,10 +2415,7 @@ impl Measured {
         Value::Object(
             Route::ALL
                 .iter()
-                .filter_map(|route| {
-                    self.view(*route)
-                        .map(|view| (route.name().to_string(), view.json()))
-                })
+                .filter_map(|route| self.view(*route).map(|view| (route.name().to_string(), view.json())))
                 .collect(),
         )
     }
@@ -2697,10 +2434,7 @@ impl Measured {
         self.sent.saturating_sub(self.received)
     }
     fn unique_counters(&self) -> usize {
-        self.counters
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
+        self.counters.iter().collect::<std::collections::BTreeSet<_>>().len()
     }
     /// The sent Counters must be unique and contiguous from 0: a restarted Counter is refused.
     fn counter_contiguous(&self, expected: usize) -> bool {
@@ -2752,10 +2486,7 @@ impl Measured {
                 || !positive("restore_rtt_us")
                 || !number("cooldown_ms").is_some_and(|ms| ms >= COOLDOWN_MS)
             {
-                return Err((
-                    "CYCLE_INVALID",
-                    "a cycle is not its own ordered, timed real switch",
-                ));
+                return Err(("CYCLE_INVALID", "a cycle is not its own ordered, timed real switch"));
             }
             // A sends three frames per cycle after the prelude and samples, so the Counters are
             // fixed: a gap, a repeat or a restarted Counter is refused here.
@@ -2765,10 +2496,7 @@ impl Measured {
                 .zip(expected)
                 .any(|(key, counter)| number(key) != Some(counter))
             {
-                return Err((
-                    "COUNTER_INVALID",
-                    "a cycle did not use its own contiguous Counters",
-                ));
+                return Err(("COUNTER_INVALID", "a cycle did not use its own contiguous Counters"));
             }
         }
         Ok(())
@@ -2776,11 +2504,7 @@ impl Measured {
 
     /// One place decides what a PASS claims, per role, so no reporting shortcut substitutes a fact.
     fn judge(&self, role: Role) -> Result<(), (&'static str, String)> {
-        require(
-            self.tested,
-            "NOT_TESTED",
-            "no real protocol attempt was recorded",
-        )?;
+        require(self.tested, "NOT_TESTED", "no real protocol attempt was recorded")?;
         require(
             self.session_count == Some(role.expected_sessions()),
             "SESSION_COUNT",
@@ -2797,11 +2521,7 @@ impl Measured {
                 "NO_PATH_VIEWS",
                 "all three installed path views must be measured",
             )?;
-            require(
-                self.stats.is_some(),
-                "NO_STATS",
-                "the Node counters were not read back",
-            )?;
+            require(self.stats.is_some(), "NO_STATS", "the Node counters were not read back")?;
             require(
                 self.counter_contiguous(if role == Role::A {
                     SENT as usize
@@ -2818,10 +2538,10 @@ impl Measured {
                 "DATA_COUNT",
                 "the measured counts are not the fixed verified delivery/echo pairs",
             )?;
-            let stats = self.stats.as_ref().ok_or((
-                "NO_STATS",
-                "the Node counters were not read back".to_string(),
-            ))?;
+            let stats = self
+                .stats
+                .as_ref()
+                .ok_or(("NO_STATS", "the Node counters were not read back".to_string()))?;
             require(
                 stats.sent_data == self.sent,
                 "NODE_COUNTERS",
@@ -2843,26 +2563,13 @@ impl Measured {
                         .map_err(|(code, reason)| (code, reason.to_string()))?;
                     // Both non-serial paths must carry real samples, not a substituted constant.
                     require(
-                        self.rtts
-                            .iter()
-                            .filter(|(route, _)| *route == Route::P1)
-                            .count()
-                            >= 2
-                            && self
-                                .rtts
-                                .iter()
-                                .filter(|(route, _)| *route == Route::P2)
-                                .count()
-                                >= 2,
+                        self.rtts.iter().filter(|(route, _)| *route == Route::P1).count() >= 2
+                            && self.rtts.iter().filter(|(route, _)| *route == Route::P2).count() >= 2,
                         "NO_ECHO_SAMPLE",
                         "at least two real application samples per path are required",
                     )?;
                     require(self.late() == 0, "STRAY_ECHO", "a late echo was recorded")?;
-                    require(
-                        self.duplicate == 0,
-                        "ECHO_DUPLICATE",
-                        "an echo arrived twice",
-                    )?;
+                    require(self.duplicate == 0, "ECHO_DUPLICATE", "an echo arrived twice")?;
                     require(
                         self.lost() == LOST,
                         "LOSS_COUNT",
@@ -2884,26 +2591,23 @@ impl Measured {
             "a Relay must hold no business Session and no source path",
         )?;
         require(
-            self.sent == 0
-                && self.received == 0
-                && self.payload_verified == 0
-                && self.frames.is_empty(),
+            self.sent == 0 && self.received == 0 && self.payload_verified == 0 && self.frames.is_empty(),
             "RELAY_BUSINESS",
             "a Relay sends and delivers no business frame",
         )?;
-        let resources = self.resources.as_ref().ok_or((
-            "NO_RESOURCES",
-            "the Node resources were not read back".to_string(),
-        ))?;
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or(("NO_RESOURCES", "the Node resources were not read back".to_string()))?;
         require(
             resources.inbox == 0,
             "RELAY_INBOX",
             "a Relay queued a business delivery",
         )?;
-        let stats = self.stats.as_ref().ok_or((
-            "NO_STATS",
-            "the Node counters were not read back".to_string(),
-        ))?;
+        let stats = self
+            .stats
+            .as_ref()
+            .ok_or(("NO_STATS", "the Node counters were not read back".to_string()))?;
         require(
             stats.forwarded > 0,
             "RELAY_FORWARDED",
@@ -2919,11 +2623,7 @@ impl Measured {
 }
 
 fn require(ok: bool, code: &'static str, reason: &str) -> Result<(), (&'static str, String)> {
-    if ok {
-        Ok(())
-    } else {
-        Err((code, reason.to_string()))
-    }
+    if ok { Ok(()) } else { Err((code, reason.to_string())) }
 }
 
 #[cfg(test)]
@@ -2946,55 +2646,30 @@ mod tests {
     fn config_requires_exactly_the_three_controlled_keys() {
         let own = [7u8; 32];
         let network = [3u8; 6];
-        let good = config_line(
-            &[("B", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32])],
-            network,
-            "",
-        );
+        let good = config_line(&[("B", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32])], network, "");
         let parsed = config(&good, Role::A, own).expect("three controlled keys");
         assert_eq!(parsed.publics[&Role::B], [1u8; 32]);
         assert_eq!(parsed.publics[&Role::R2], [4u8; 32]);
         assert_eq!(parsed.network, network);
         for line in [
             // A must name B, R1 and R2, never itself and never another set.
-            config_line(
-                &[("A", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32])],
-                network,
-                "",
-            ),
+            config_line(&[("A", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32])], network, ""),
             config_line(&[("B", [1u8; 32]), ("R1", [2u8; 32])], network, ""),
             config_line(
-                &[
-                    ("B", [1u8; 32]),
-                    ("R1", [2u8; 32]),
-                    ("R2", [4u8; 32]),
-                    ("A", [9u8; 32]),
-                ],
+                &[("B", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32]), ("A", [9u8; 32])],
                 network,
                 "",
             ),
-            config_line(
-                &[("B", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [1u8; 32])],
-                network,
-                "",
-            ),
-            config_line(
-                &[("B", [7u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32])],
-                network,
-                "",
-            ),
+            config_line(&[("B", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [1u8; 32])], network, ""),
+            config_line(&[("B", [7u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32])], network, ""),
             config_line(
                 &[("B", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32])],
                 network,
                 r#","extra":1"#,
             ),
             // A 31-byte NetworkId stays a negative case: only the hex string is shortened here.
-            config_line(
-                &[("B", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32])],
-                network,
-                "",
-            )
-            .replace(&hex(&network), &hex(&network[..5])),
+            config_line(&[("B", [1u8; 32]), ("R1", [2u8; 32]), ("R2", [4u8; 32])], network, "")
+                .replace(&hex(&network), &hex(&network[..5])),
             "[]".to_string(),
             "not json".to_string(),
         ] {
@@ -3003,11 +2678,7 @@ mod tests {
         // A relay names the two endpoints plus the other relay, and rejects a duplicated key.
         assert!(
             config(
-                &config_line(
-                    &[("A", [1u8; 32]), ("B", [2u8; 32]), ("R2", [1u8; 32])],
-                    network,
-                    ""
-                ),
+                &config_line(&[("A", [1u8; 32]), ("B", [2u8; 32]), ("R2", [1u8; 32])], network, ""),
                 Role::R1,
                 own
             )
@@ -3024,10 +2695,7 @@ mod tests {
             .iter()
             .map(|(role, address)| format!(r#""{role}":"{address}""#))
             .collect();
-        format!(
-            r#"{{"phase":"hints","endpoints":{{{}}}{extra}}}"#,
-            map.join(",")
-        )
+        format!(r#"{{"phase":"hints","endpoints":{{{}}}{extra}}}"#, map.join(","))
     }
 
     fn published(role: Role) -> SocketAddr {
@@ -3182,8 +2850,7 @@ mod tests {
         let ok: Value = serde_json::from_str(r#"{"phase":"faulted","cycle":0}"#).expect("json");
         assert!(cycle_document(&ok, 0).is_ok());
         assert!(cycle_document(&ok, 1).is_err());
-        let extra: Value =
-            serde_json::from_str(r#"{"phase":"restored","cycle":0,"x":1}"#).expect("json");
+        let extra: Value = serde_json::from_str(r#"{"phase":"restored","cycle":0,"x":1}"#).expect("json");
         assert!(cycle_document(&extra, 0).is_err());
     }
 
@@ -3275,11 +2942,7 @@ mod tests {
             5..=6 => Route::P2,
             _ => {
                 let cycle = (counter - 7) / 3;
-                let selected = if cycle.is_multiple_of(2) {
-                    Route::P1
-                } else {
-                    Route::P2
-                };
+                let selected = if cycle.is_multiple_of(2) { Route::P1 } else { Route::P2 };
                 // Offset 0 is dropped; offset 1 uses the backup and offset 2 the restored path.
                 if (counter - 7) % 3 != 1 {
                     selected
@@ -3591,10 +3254,7 @@ mod tests {
         state.peers.insert(Role::B, [2; 32]);
         state.peers.insert(Role::R2, [4; 32]);
         // A relay is never asked for a source-path view and never gets one.
-        assert!(matches!(
-            state.hops(Route::P1),
-            Err(Outcome::Failed("NOT_ENDPOINT", _))
-        ));
+        assert!(matches!(state.hops(Route::P1), Err(Outcome::Failed("NOT_ENDPOINT", _))));
         assert!(matches!(
             state.next_hop(Route::P1),
             Err(Outcome::Failed("NOT_ENDPOINT", _))
@@ -3656,10 +3316,7 @@ mod tests {
             ..Default::default()
         };
         with_path.views[0] = endpoint(&mut state).views[0];
-        assert_eq!(
-            with_path.judge(Role::R1).unwrap_err().0,
-            "RELAY_HAS_SESSION"
-        );
+        assert_eq!(with_path.judge(Role::R1).unwrap_err().0, "RELAY_HAS_SESSION");
 
         let no_forward = Measured {
             tested: true,
@@ -3723,11 +3380,7 @@ mod tests {
         };
         assert_eq!(spawned.judge(Role::B).unwrap_err().0, "NOT_TESTED");
         // A blocked verdict never becomes a PASS.
-        let report = State::default().report(
-            Verdict::Blocked,
-            Some(("BAD_ROLE", "role".into())),
-            Instant::now(),
-        );
+        let report = State::default().report(Verdict::Blocked, Some(("BAD_ROLE", "role".into())), Instant::now());
         assert_eq!(report.report["status"], json!("BLOCKED"));
         assert_eq!(report.report["scenario_id"], json!("nat_failover"));
         assert_eq!(report.report["mesh_protocol_tested"], json!(false));
@@ -3745,14 +3398,8 @@ mod tests {
         state.peers.insert(Role::B, [2; 32]);
         state.peers.insert(Role::R1, [3; 32]);
         state.peers.insert(Role::R2, [4; 32]);
-        assert_eq!(
-            state.hops(Route::P1).unwrap(),
-            vec![[1; 32], [3; 32], [2; 32]]
-        );
-        assert_eq!(
-            state.hops(Route::P2).unwrap(),
-            vec![[1; 32], [4; 32], [2; 32]]
-        );
+        assert_eq!(state.hops(Route::P1).unwrap(), vec![[1; 32], [3; 32], [2; 32]]);
+        assert_eq!(state.hops(Route::P2).unwrap(), vec![[1; 32], [4; 32], [2; 32]]);
         assert_eq!(
             state.hops(Route::Serial).unwrap(),
             vec![[1; 32], [3; 32], [4; 32], [2; 32]]
@@ -3780,10 +3427,7 @@ mod tests {
         assert_eq!(Role::A.others(), vec![Role::B, Role::R1, Role::R2]);
         assert_eq!(Role::R1.others(), vec![Role::A, Role::B, Role::R2]);
         assert_eq!(Role::A.servers().len(), SERVERS_PER_ROLE);
-        assert_eq!(
-            Role::R2.servers()[0],
-            "192.168.170.16:3478".parse().expect("address")
-        );
+        assert_eq!(Role::R2.servers()[0], "192.168.170.16:3478".parse().expect("address"));
         assert_eq!(Route::parse(4), None);
     }
 }

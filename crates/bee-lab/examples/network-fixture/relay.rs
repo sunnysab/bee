@@ -11,8 +11,8 @@
 //! `neighbor_ready` line and one final `result` line. Private keys, Hop/Session/business keys,
 //! raw payloads and ciphertext never leave the process; neither does an internal frame length.
 use super::helpers::{
-    Lines, Probe, ResourceFields, StatsFields, Verdict, hex, inner_packet, now_ms, resources_json,
-    stats_json, unhex, wait_until,
+    Lines, Probe, ResourceFields, StatsFields, Verdict, hex, inner_packet, now_ms, resources_json, stats_json, unhex,
+    wait_until,
 };
 use bee_core::{
     EpochId, Error, NetworkId, NodeId,
@@ -144,12 +144,8 @@ pub fn run() -> Probe {
     let mut state = State::default();
     match session(&mut state, started) {
         Ok(()) => state.report(Verdict::Pass, None, started),
-        Err(Outcome::Blocked(code, reason)) => {
-            state.report(Verdict::Blocked, Some((code, reason)), started)
-        }
-        Err(Outcome::Failed(code, reason)) => {
-            state.report(Verdict::Fail, Some((code, reason)), started)
-        }
+        Err(Outcome::Blocked(code, reason)) => state.report(Verdict::Blocked, Some((code, reason)), started),
+        Err(Outcome::Failed(code, reason)) => state.report(Verdict::Fail, Some((code, reason)), started),
     }
 }
 
@@ -161,15 +157,10 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
     state.role = Some(role);
     // The owned namespace guard runs before any bind or public-key exchange. Its actual JSON is
     // the only isolation evidence this process reports; nothing is re-read from the environment.
-    let isolation = super::probe::guard_isolation().map_err(|code| {
-        Outcome::Blocked(
-            code,
-            "the owned namespace guard rejected this process".into(),
-        )
-    })?;
+    let isolation = super::probe::guard_isolation()
+        .map_err(|code| Outcome::Blocked(code, "the owned namespace guard rejected this process".into()))?;
     state.isolation = Some(isolation);
-    let identity = Identity::generate()
-        .map_err(|error| Outcome::Failed("IDENTITY", format!("identity: {error:?}")))?;
+    let identity = Identity::generate().map_err(|error| Outcome::Failed("IDENTITY", format!("identity: {error:?}")))?;
     let public = identity.public();
     state.self_id = Some(identity.id());
     // The only bytes on stdout before the result are the local public bootstrap key.
@@ -232,23 +223,12 @@ fn session(state: &mut State, started: Instant) -> Result<(), Outcome> {
         "isolation": state.isolation.clone(),
     }))
     .map_err(|()| Outcome::Failed("BOUND_WRITE", "the bound line could not be written".into()))?;
-    let outcome = protocol(
-        &mut node,
-        role,
-        &state.peers,
-        &lines,
-        &mut state.measured,
-        started,
-    );
+    let outcome = protocol(&mut node, role, &state.peers, &lines, &mut state.measured, started);
     // Every measured value is kept even when a phase failed: nothing is inferred from the spawn.
     state.measured.tested |= node.stats.noise_started > 0;
     state.measured.session_count = node.session_count();
     state.measured.session_epoch = match role.counterpart() {
-        Some(other) => state
-            .peers
-            .get(&other)
-            .copied()
-            .and_then(|id| node.session_epoch(id)),
+        Some(other) => state.peers.get(&other).copied().and_then(|id| node.session_epoch(id)),
         None => None,
     };
     state.measured.resources = Some(node.resources());
@@ -278,9 +258,7 @@ fn protocol(
             .map_err(|error| Outcome::Failed("ROUTE_ADD", format!("set_route: {error:?}")))?;
         // Only the endpoint side starts its Neighbor handshake; R admits it dynamically.
         node.begin_neighbor_on(relay, SOCKET, address, WALL, now_ms(started))
-            .map_err(|error| {
-                Outcome::Failed("NEIGHBOR_START", format!("begin_neighbor_on: {error:?}"))
-            })?;
+            .map_err(|error| Outcome::Failed("NEIGHBOR_START", format!("begin_neighbor_on: {error:?}")))?;
         // A real Neighbor attempt has started, so this is no longer a pure setup failure.
         measured.tested = true;
     }
@@ -315,12 +293,9 @@ fn wait_neighbors(
 ) -> Result<(), Outcome> {
     let required = role.neighbors();
     let ready = wait(node, started, |node, _| {
-        required.iter().all(|other| {
-            peers
-                .get(other)
-                .and_then(|id| node.neighbor_epoch(*id))
-                .is_some()
-        })
+        required
+            .iter()
+            .all(|other| peers.get(other).and_then(|id| node.neighbor_epoch(*id)).is_some())
     })
     .map_err(|error| Outcome::Failed("NEIGHBOR_POLL", error))?;
     for other in &required {
@@ -333,11 +308,7 @@ fn wait_neighbors(
             "NEIGHBOR_TIMEOUT",
             format!(
                 "Neighbor READY did not complete for {} before the deadline",
-                required
-                    .iter()
-                    .map(|role| role.name())
-                    .collect::<Vec<_>>()
-                    .join("+")
+                required.iter().map(|role| role.name()).collect::<Vec<_>>().join("+")
             ),
         ));
     }
@@ -358,18 +329,12 @@ fn await_start(node: &mut Node, lines: &Lines, started: Instant) -> Result<(), O
         match lines.pending() {
             Some(Ok(line)) => {
                 if let Err(code) = start_document(&line) {
-                    return Err(Outcome::Failed(
-                        code,
-                        "the start document was rejected".into(),
-                    ));
+                    return Err(Outcome::Failed(code, "the start document was rejected".into()));
                 }
                 return Ok(());
             }
             Some(Err(code)) => {
-                return Err(Outcome::Failed(
-                    code,
-                    "the start document was not received".into(),
-                ));
+                return Err(Outcome::Failed(code, "the start document was not received".into()));
             }
             None => {}
         }
@@ -413,9 +378,7 @@ fn endpoint(
     if role == Role::A {
         // The single end-to-end handshake of this cell; B only answers it.
         node.begin_session(peer, WALL, now_ms(started))
-            .map_err(|error| {
-                Outcome::Failed("SESSION_START", format!("begin_session: {error:?}"))
-            })?;
+            .map_err(|error| Outcome::Failed("SESSION_START", format!("begin_session: {error:?}")))?;
     }
     let ready = wait(node, started, |node, _| node.session_epoch(peer).is_some())
         .map_err(|error| Outcome::Failed("SESSION_POLL", error))?;
@@ -442,9 +405,7 @@ fn endpoint(
         // must be refused. This says nothing about whether any UDP hole punching would work.
         let now = now_ms(started);
         match node.install(vec![own, peer], LEASE, WALL, now) {
-            Err(Error::Path(bee_core::PathError::NoNeighbor)) => {
-                measured.direct_denied = Some("NO_NEIGHBOR")
-            }
+            Err(Error::Path(bee_core::PathError::NoNeighbor)) => measured.direct_denied = Some("NO_NEIGHBOR"),
             Err(error) => {
                 return Err(Outcome::Failed(
                     "DIRECT_NEGATIVE",
@@ -479,12 +440,9 @@ fn endpoint(
         let packet = inner_packet(role.byte(), seq);
         let wire = node
             .send_ip(path, &packet, TTL, Some(false), now_ms(started))
-            .map_err(|error| {
-                Outcome::Failed("DATA_SEND", format!("send_ip seq {seq}: {error:?}"))
-            })?;
-        let header = DataHeader::decode(&wire).map_err(|error| {
-            Outcome::Failed("DATA_HEADER", format!("DataHeader::decode: {error:?}"))
-        })?;
+            .map_err(|error| Outcome::Failed("DATA_SEND", format!("send_ip seq {seq}: {error:?}")))?;
+        let header = DataHeader::decode(&wire)
+            .map_err(|error| Outcome::Failed("DATA_HEADER", format!("DataHeader::decode: {error:?}")))?;
         counters.push(header.counter);
         measured.sent += 1;
     }
@@ -495,9 +453,7 @@ fn endpoint(
     measured.counter_contiguous = sorted.into_iter().eq(0..PACKETS as u64);
     // The expected deliveries are the counterpart's packets, not our own.
     let other = role.counterpart().expect("endpoint role");
-    let expected: Vec<Vec<u8>> = (0..PACKETS as u8)
-        .map(|seq| inner_packet(other.byte(), seq))
-        .collect();
+    let expected: Vec<Vec<u8>> = (0..PACKETS as u8).map(|seq| inner_packet(other.byte(), seq)).collect();
     let mut verified = [false; PACKETS];
     let mut conformant = true;
     let mut foreign = false;
@@ -571,10 +527,8 @@ fn endpoint(
 
 /// R has no business state at all: it only polls and forwards until both directions are through.
 fn relay_only(node: &mut Node, started: Instant) -> Result<(), Outcome> {
-    let complete = wait(node, started, |node, _| {
-        node.stats.forwarded >= FORWARDED as u64
-    })
-    .map_err(|error| Outcome::Failed("FORWARD_POLL", error))?;
+    let complete = wait(node, started, |node, _| node.stats.forwarded >= FORWARDED as u64)
+        .map_err(|error| Outcome::Failed("FORWARD_POLL", error))?;
     if !complete {
         return Err(Outcome::Failed(
             "FORWARD_TIMEOUT",
@@ -611,18 +565,13 @@ impl Measured {
     /// One place decides what a PASS claims, so no reporting shortcut can substitute for a fact.
     fn verdict(&self, role: Option<Role>) -> Result<(), (&'static str, String)> {
         let role = role.ok_or(("NO_ROLE", "the role is unknown".to_string()))?;
-        require(
-            self.tested,
-            "NOT_TESTED",
-            "no real protocol attempt was recorded",
-        )?;
+        require(self.tested, "NOT_TESTED", "no real protocol attempt was recorded")?;
         let stats = self.stats.as_ref();
         let resources = self.resources.as_ref();
         match role {
             Role::R => {
                 require(
-                    self.neighbor_epochs.len() == 2
-                        && resources.is_some_and(|resources| resources.neighbors == 2),
+                    self.neighbor_epochs.len() == 2 && resources.is_some_and(|resources| resources.neighbors == 2),
                     "RELAY_NEIGHBORS",
                     "the Relay must hold exactly its two admitted Neighbors",
                 )?;
@@ -678,11 +627,7 @@ impl Measured {
                     "SESSION_COUNT",
                     "exactly one end-to-end Session is required",
                 )?;
-                require(
-                    self.path_active,
-                    "PATH_INACTIVE",
-                    "the relay path never became active",
-                )?;
+                require(self.path_active, "PATH_INACTIVE", "the relay path never became active")?;
                 require(
                     self.sent == PACKETS as u64
                         && self.received == PACKETS as u64
@@ -724,11 +669,7 @@ impl Measured {
     }
 }
 
-fn require(
-    condition: bool,
-    code: &'static str,
-    reason: &str,
-) -> Result<(), (&'static str, String)> {
+fn require(condition: bool, code: &'static str, reason: &str) -> Result<(), (&'static str, String)> {
     if condition {
         Ok(())
     } else {
@@ -747,19 +688,11 @@ struct State {
     measured: Measured,
 }
 impl State {
-    fn report(
-        self,
-        verdict: Verdict,
-        error: Option<(&'static str, String)>,
-        started: Instant,
-    ) -> Probe {
+    fn report(self, verdict: Verdict, error: Option<(&'static str, String)>, started: Instant) -> Probe {
         let elapsed_ms = now_ms(started);
         // The last word on the total wall: a PASS is impossible once the 12s deadline is spent.
         if verdict == Verdict::Pass && elapsed_ms > DEADLINE_MS {
-            let error = Some((
-                "DEADLINE_EXCEEDED",
-                format!("the run finished after {elapsed_ms}ms"),
-            ));
+            let error = Some(("DEADLINE_EXCEEDED", format!("the run finished after {elapsed_ms}ms")));
             return Probe {
                 verdict: Verdict::Fail,
                 report: self.result(Verdict::Fail, error, elapsed_ms),
@@ -769,12 +702,7 @@ impl State {
         Probe { verdict, report }
     }
 
-    fn result(
-        &self,
-        verdict: Verdict,
-        error: Option<(&'static str, String)>,
-        elapsed_ms: u64,
-    ) -> Value {
+    fn result(&self, verdict: Verdict, error: Option<(&'static str, String)>, elapsed_ms: u64) -> Value {
         let (code, reason) = match error {
             Some((code, reason)) => (Value::from(code), Value::from(reason)),
             None => (Value::Null, Value::Null),
@@ -835,26 +763,17 @@ struct Config {
 fn config(line: &str, own: Role, own_public: [u8; 32]) -> Result<Config, &'static str> {
     let value: Value = serde_json::from_str(line).map_err(|_| "CONFIG_NOT_JSON")?;
     let object = value.as_object().ok_or("CONFIG_NOT_OBJECT")?;
-    if object.len() != 2
-        || !object.contains_key("peer_public_key_hex")
-        || !object.contains_key("network_id_hex")
-    {
+    if object.len() != 2 || !object.contains_key("peer_public_key_hex") || !object.contains_key("network_id_hex") {
         return Err("CONFIG_KEYS");
     }
-    let named = object["peer_public_key_hex"]
-        .as_object()
-        .ok_or("CONFIG_PEER_MAP")?;
+    let named = object["peer_public_key_hex"].as_object().ok_or("CONFIG_PEER_MAP")?;
     let expected = own.others();
-    if named.len() != expected.len() || !expected.iter().all(|role| named.contains_key(role.name()))
-    {
+    if named.len() != expected.len() || !expected.iter().all(|role| named.contains_key(role.name())) {
         return Err("CONFIG_PEER_ROLES");
     }
     let mut peers = BTreeMap::new();
     for other in expected {
-        let key = named[other.name()]
-            .as_str()
-            .and_then(unhex)
-            .ok_or("CONFIG_PEER_KEY")?;
+        let key = named[other.name()].as_str().and_then(unhex).ok_or("CONFIG_PEER_KEY")?;
         if key == own_public {
             return Err("CONFIG_SELF_PEER");
         }
@@ -889,16 +808,11 @@ fn emit(value: &Value) -> Result<(), ()> {
 
 fn pump(node: &mut Node, started: Instant) -> Result<u64, String> {
     let now = now_ms(started);
-    node.poll(WALL, now)
-        .map_err(|error| format!("poll: {error:?}"))?;
+    node.poll(WALL, now).map_err(|error| format!("poll: {error:?}"))?;
     Ok(now)
 }
 
-fn wait(
-    node: &mut Node,
-    started: Instant,
-    done: impl FnMut(&mut Node, u64) -> bool,
-) -> Result<bool, String> {
+fn wait(node: &mut Node, started: Instant, done: impl FnMut(&mut Node, u64) -> bool) -> Result<bool, String> {
     wait_until(node, DEADLINE_MS, STEP_MS, |node| pump(node, started), done)
 }
 
@@ -948,10 +862,7 @@ mod tests {
         let good = config_line(&[("B", [9u8; 32]), ("R", [7u8; 32])], network);
         let parsed = config(&good, Role::A, own).expect("two named roles");
         assert_eq!(parsed.network, network);
-        assert_eq!(
-            parsed.peers.keys().copied().collect::<Vec<_>>(),
-            vec![Role::B, Role::R]
-        );
+        assert_eq!(parsed.peers.keys().copied().collect::<Vec<_>>(), vec![Role::B, Role::R]);
         assert_eq!(parsed.peers[&Role::R], [7u8; 32]);
         // R names A and B only, and never itself.
         let relay = config_line(&[("A", [9u8; 32]), ("B", [7u8; 32])], network);
@@ -961,10 +872,7 @@ mod tests {
             // the own role must not appear
             config_line(&[("A", [9u8; 32]), ("B", [7u8; 32])], network),
             // an unknown or extra role is an error
-            config_line(
-                &[("B", [9u8; 32]), ("R", [7u8; 32]), ("C", [5u8; 32])],
-                network,
-            ),
+            config_line(&[("B", [9u8; 32]), ("R", [7u8; 32]), ("C", [5u8; 32])], network),
             // exactly two named roles are required
             config_line(&[("B", [9u8; 32])], network),
             // the same key twice is not two roles
@@ -986,8 +894,7 @@ mod tests {
             r#"{"peer_public_key_hex":{"B":"00","R":"11"}}"#.to_string(),
             r#"{"peer_public_key_hex":{"B":1,"R":2},"network_id_hex":"33"}"#.to_string(),
             r#"{"peer_public_key_hex":[1,2],"network_id_hex":"33"}"#.to_string(),
-            r#"{"peer_public_key_hex":{"B":"00","R":"11"},"network_id_hex":"33","x":1}"#
-                .to_string(),
+            r#"{"peer_public_key_hex":{"B":"00","R":"11"},"network_id_hex":"33","x":1}"#.to_string(),
             "[]".to_string(),
             "not json".to_string(),
         ] {
@@ -995,10 +902,7 @@ mod tests {
         }
         // A peer key that is the own key is rejected outright.
         let self_named = config_line(&[("B", own), ("R", [7u8; 32])], network);
-        assert!(matches!(
-            config(&self_named, Role::A, own),
-            Err("CONFIG_SELF_PEER")
-        ));
+        assert!(matches!(config(&self_named, Role::A, own), Err("CONFIG_SELF_PEER")));
         assert_eq!(unhex::<32>(&hex(&own)), Some(own));
         assert_eq!(unhex::<32>("00"), None);
         assert_eq!(unhex::<32>(&"AB".repeat(32)), None);

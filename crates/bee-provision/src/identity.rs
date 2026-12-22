@@ -36,13 +36,9 @@ pub fn create(path: &Path) -> Result<PublicIdentity> {
     #[cfg(windows)]
     let _directory = {
         use bee_local_config::ProtectedDir;
-        let parent = path
-            .parent()
-            .ok_or(Error::Rpc(RpcFailure::UnsafeIdentityFile))?;
+        let parent = path.parent().ok_or(Error::Rpc(RpcFailure::UnsafeIdentityFile))?;
         match ProtectedDir::open(parent) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ProtectedDir::create(parent)?
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProtectedDir::create(parent)?,
             result => result?,
         }
     };

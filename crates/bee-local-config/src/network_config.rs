@@ -18,9 +18,7 @@ const BAD: Error = Error::Decode(DecodeError::InvalidValue {
 struct Hex<const N: usize>([u8; N]);
 
 impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
-    fn deserialize<D: de::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         let bad = || de::Error::custom("invalid identifier");
         let id = bee_core::encoding::decode_mixed(&text).ok_or_else(bad)?;
@@ -289,10 +287,7 @@ struct RawConnectivity {
     dht_allow: DhtMode,
 }
 
-fn index<K: Ord, T>(
-    rows: impl IntoIterator<Item = T>,
-    key: impl Fn(&T) -> K,
-) -> Result<BTreeMap<K, T>> {
+fn index<K: Ord, T>(rows: impl IntoIterator<Item = T>, key: impl Fn(&T) -> K) -> Result<BTreeMap<K, T>> {
     let mut map = BTreeMap::new();
     for row in rows {
         if map.insert(key(&row), row).is_some() {
@@ -315,13 +310,11 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
     if bytes.len() > NetworkConfig::MAX_BYTES {
         return Err(Error::Capacity(bee_core::CapacityError::NetworkConfig));
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| Error::Rpc(bee_core::RpcFailure::BadNetworkConfigToml))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::Rpc(bee_core::RpcFailure::BadNetworkConfigToml))?;
     // Keep the immutable document for deserialization so TOML is only parsed once.
     let doc = text.parse::<toml_edit::Document<_>>().map_err(|error| {
         let message = error.message();
-        if message.contains("duplicate key") || message.starts_with("cannot extend value of type ")
-        {
+        if message.contains("duplicate key") || message.starts_with("cannot extend value of type ") {
             DecodeError::InvalidValue {
                 field: "network configuration",
                 reason: "duplicate or conflicting key",
@@ -373,10 +366,7 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
             |m| m.node,
         )?,
         acl: index(
-            raw.acl
-                .into_iter()
-                .map(RawAcl::resolve)
-                .collect::<Result<Vec<_>>>()?,
+            raw.acl.into_iter().map(RawAcl::resolve).collect::<Result<Vec<_>>>()?,
             |r| r.rule,
         )?,
         packet_acl: raw.packet_acl,
@@ -413,13 +403,11 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
             |p| p.resource,
         )?,
         connectivity_policies: index(
-            raw.connectivity_policies
-                .into_iter()
-                .map(|p| SetConnectivityPolicy {
-                    node: p.node.0,
-                    mapping_allow: p.mapping_allow,
-                    dht_allow: p.dht_allow,
-                }),
+            raw.connectivity_policies.into_iter().map(|p| SetConnectivityPolicy {
+                node: p.node.0,
+                mapping_allow: p.mapping_allow,
+                dht_allow: p.dht_allow,
+            }),
             |p| p.node,
         )?,
     };
@@ -448,10 +436,7 @@ fn effect_name(effect: Effect) -> &'static str {
 }
 
 fn row<const N: usize>(fields: [(&str, Item); N]) -> Table {
-    fields
-        .into_iter()
-        .map(|(key, val)| (key.to_owned(), val))
-        .collect()
+    fields.into_iter().map(|(key, val)| (key.to_owned(), val)).collect()
 }
 
 fn comment_prefix(comment: &str) -> String {
@@ -468,12 +453,7 @@ fn comment_field(table: &mut Table, name: &str, comment: &str) -> std::result::R
     Ok(())
 }
 
-fn section(
-    doc: &mut DocumentMut,
-    key: &str,
-    comment: &str,
-    rows: impl IntoIterator<Item = Table>,
-) -> Result<()> {
+fn section(doc: &mut DocumentMut, key: &str, comment: &str, rows: impl IntoIterator<Item = Table>) -> Result<()> {
     let mut tables: ArrayOfTables = rows.into_iter().collect();
     if let Some(first) = tables.get_mut(0) {
         comment_section(first, &format!("\n{comment}"));
@@ -487,12 +467,7 @@ fn section(
 
 /// Export committed declarations, including expired terms and inactive connectivity policies.
 /// Document metadata such as the name is not stored in governance and cannot be exported.
-pub fn export_network_toml(
-    state: &State,
-    network: NetworkId,
-    epoch: u64,
-    realm: Option<RealmId>,
-) -> Result<String> {
+pub fn export_network_toml(state: &State, network: NetworkId, epoch: u64, realm: Option<RealmId>) -> Result<String> {
     export_declarations(state.declarations()?, network, epoch, realm)
 }
 
@@ -537,23 +512,17 @@ pub fn export_declarations(
         &mut doc,
         "service_names",
         "服务名称绑定到服务 ID，不指定后端地址。",
-        c.service_names.iter().map(|(service, name)| {
-            row([
-                ("service", value(hex(service))),
-                ("name", value(name.as_str())),
-            ])
-        }),
+        c.service_names
+            .iter()
+            .map(|(service, name)| row([("service", value(hex(service))), ("name", value(name.as_str()))])),
     )?;
     section(
         &mut doc,
         "dns_aliases",
         "区内 CNAME 别名及其目标短名。",
-        c.dns_aliases.iter().map(|(name, target)| {
-            row([
-                ("name", value(name.as_str())),
-                ("target", value(target.as_str())),
-            ])
-        }),
+        c.dns_aliases
+            .iter()
+            .map(|(name, target)| row([("name", value(name.as_str())), ("target", value(target.as_str()))])),
     )?;
     section(
         &mut doc,

@@ -60,8 +60,7 @@ pub(super) fn run(command: Command) -> ExitCode {
             let instance = options.instance.as_str().to_owned();
             let label = options.name.unwrap_or_else(|| instance.clone());
             let result: bee_core::Result<Value> = (|| {
-                bee::network_registry::register(&instance, &label, &options.config)
-                    .map_err(io_error)?;
+                bee::network_registry::register(&instance, &label, &options.config).map_err(io_error)?;
                 let info = match windows_service::install(&instance) {
                     Ok(info) => info,
                     Err(error) => {
@@ -132,20 +131,14 @@ pub(super) fn run(command: Command) -> ExitCode {
         Command::Status(options) => {
             let json = options.json;
             let instance = options.instance.as_str();
-            let result = windows_service::status(instance)
-                .map_err(io_error)
-                .and_then(|info| {
-                    serde_json::to_value(info)
-                        .map_err(|error| bee_core::Error::Io(std::io::Error::other(error)))
-                });
+            let result = windows_service::status(instance).map_err(io_error).and_then(|info| {
+                serde_json::to_value(info).map_err(|error| bee_core::Error::Io(std::io::Error::other(error)))
+            });
             report("SERVICE_FAILED", json, result)
         }
         Command::Run(options) => {
             let instance = options.instance.as_str();
-            super::result(
-                "SERVICE_FAILED",
-                windows_service::run(instance).map_err(io_error),
-            )
+            super::result("SERVICE_FAILED", windows_service::run(instance).map_err(io_error))
         }
     }
 }

@@ -48,12 +48,7 @@ impl Guard {
     }
 
     /// While materialization is pending, both old and requested destinations remain protected.
-    pub fn protect(
-        &mut self,
-        routes: BTreeSet<CidrPrefix>,
-        endpoints: &BTreeSet<IpAddr>,
-        pending: bool,
-    ) -> Result<()> {
+    pub fn protect(&mut self, routes: BTreeSet<CidrPrefix>, endpoints: &BTreeSet<IpAddr>, pending: bool) -> Result<()> {
         if pending {
             self.routes.extend(routes);
         } else {

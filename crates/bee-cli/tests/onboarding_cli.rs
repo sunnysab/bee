@@ -42,15 +42,12 @@ impl Lab {
         let owned = OwnedDir::new(&format!("bee-onboarding-{label}"));
         let root = owned.path();
         let authority = bee_local_config::identity::create(&root.join("authority")).unwrap();
-        let home =
-            bee_local_config::identity::create(&directory(root, "home").join("identity")).unwrap();
+        let home = bee_local_config::identity::create(&directory(root, "home").join("identity")).unwrap();
         write(
             &root.join("home/home.ticket"),
             &ticket(&authority, home.public(), false),
         );
-        let bootstrap =
-            bee_local_config::identity::create(&directory(root, "bootstrap").join("identity"))
-                .unwrap();
+        let bootstrap = bee_local_config::identity::create(&directory(root, "bootstrap").join("identity")).unwrap();
         write(
             &root.join("bootstrap.ticket"),
             &ticket(&authority, bootstrap.public(), false),
@@ -58,10 +55,7 @@ impl Lab {
         let device = directory(root, "device");
         let identity = bee_local_config::identity::create(&device.join("identity")).unwrap();
         let device_ticket = root.join("device.ticket");
-        write(
-            &device_ticket,
-            &ticket(&authority, identity.public(), false),
-        );
+        write(&device_ticket, &ticket(&authority, identity.public(), false));
         Self {
             owned,
             authority,
@@ -103,8 +97,7 @@ impl Lab {
     /// loopback 内，测试因此不需要命令行 `--bootstrap-endpoint`。
     fn discovery_profile(&self, dht: Value) -> PathBuf {
         let mut value: Value =
-            bee_local_config::toml_config::value_tree(&fs::read(self.profile(None)).unwrap())
-                .unwrap();
+            bee_local_config::toml_config::value_tree(&fs::read(self.profile(None)).unwrap()).unwrap();
         value["bootstrap"] = json!({
             "public": hex(&self.bootstrap.public()),
             "ticket_file": self.root().join("bootstrap.ticket"),
@@ -161,19 +154,10 @@ fn profile_rejects_json_duplicates_unknowns_and_invalid_types() {
     assert_ne!(wrong_type, text);
     // 每个用例写明自己该被哪一类错误拒绝：未知字段与其余解析失败不是同一种失败。
     for (bytes, expected) in [
-        (
-            &br#"{"alias":"lab-home"}"#[..],
-            "The network profile cannot be parsed",
-        ),
-        (
-            unknown.as_bytes(),
-            "The network profile has an unknown field",
-        ),
+        (&br#"{"alias":"lab-home"}"#[..], "The network profile cannot be parsed"),
+        (unknown.as_bytes(), "The network profile has an unknown field"),
         (duplicate.as_bytes(), "The network profile cannot be parsed"),
-        (
-            wrong_type.as_bytes(),
-            "The network profile cannot be parsed",
-        ),
+        (wrong_type.as_bytes(), "The network profile cannot be parsed"),
         (&[0xff][..], "The network profile cannot be parsed"),
     ] {
         rewrite(&profile, bytes);
@@ -222,10 +206,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
         profile.as_os_str(),
         lab.device.as_os_str(),
     ]));
-    assert!(
-        error.ends_with("The local identity already exists"),
-        "{error}"
-    );
+    assert!(error.ends_with("The local identity already exists"), "{error}");
     assert_eq!(before, fs::read(lab.device.join("identity")).unwrap());
 
     // 身份文件位置上的符号链接同样不会被跟随或替换。
@@ -243,15 +224,10 @@ fn init_creates_one_identity_and_never_replaces_it() {
         profile.as_os_str(),
         other.as_os_str(),
     ]));
-    assert!(
-        error.ends_with("The local identity already exists"),
-        "{error}"
-    );
+    assert!(error.ends_with("The local identity already exists"), "{error}");
     assert_eq!(
         other_identity.id(),
-        bee_local_config::identity::load(&other.join("identity"))
-            .unwrap()
-            .id()
+        bee_local_config::identity::load(&other.join("identity")).unwrap().id()
     );
 }
 
@@ -259,10 +235,7 @@ fn init_creates_one_identity_and_never_replaces_it() {
 fn join_writes_one_protected_member_configuration() {
     let lab = Lab::new("join");
     let profile = lab.profile(Some([PROFILE_BOOTSTRAP]));
-    let value = success(lab.join(
-        &profile,
-        &[OsStr::new("--bootstrap-endpoint"), OsStr::new(BOOTSTRAP)],
-    ));
+    let value = success(lab.join(&profile, &[OsStr::new("--bootstrap-endpoint"), OsStr::new(BOOTSTRAP)]));
     assert_eq!(value["event"], "joined");
     assert_eq!(value["network"], hex(&NETWORK));
     assert_eq!(
@@ -277,12 +250,7 @@ fn join_writes_one_protected_member_configuration() {
 
     let config_path = lab.device.join("member.toml");
     assert_eq!(mode(&config_path), 0o600);
-    assert!(
-        !fs::symlink_metadata(&config_path)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
+    assert!(!fs::symlink_metadata(&config_path).unwrap().file_type().is_symlink());
     let bytes = fs::read(&config_path).unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
     for comment in [
@@ -311,18 +279,12 @@ fn join_writes_one_protected_member_configuration() {
     assert!(config.get("scope").is_none());
     assert_eq!(config["roots"], json!([hex(&lab.authority.public())]));
     assert_eq!(config["bind"], json!([BIND]));
-    assert_eq!(
-        config["ticket_file"],
-        json!(lab.device_ticket.to_string_lossy())
-    );
+    assert_eq!(config["ticket_file"], json!(lab.device_ticket.to_string_lossy()));
     assert_eq!(
         config["identity_file"],
         json!(lab.device.join("identity").to_string_lossy())
     );
-    assert_eq!(
-        config["state_dir"],
-        json!(lab.device.join("state").to_string_lossy())
-    );
+    assert_eq!(config["state_dir"], json!(lab.device.join("state").to_string_lossy()));
     assert_eq!(mode(&lab.device.join("state")), 0o700);
     assert_eq!(
         config["bootstraps"],
@@ -336,10 +298,7 @@ fn join_writes_one_protected_member_configuration() {
     let second = directory(lab.root(), "device-b");
     let identity = bee_local_config::identity::create(&second.join("identity")).unwrap();
     let second_ticket = lab.root().join("device-b.ticket");
-    write(
-        &second_ticket,
-        &ticket(&lab.authority, identity.public(), false),
-    );
+    write(&second_ticket, &ticket(&lab.authority, identity.public(), false));
     let output = cli(&[
         OsStr::new("member"),
         OsStr::new("join"),
@@ -358,10 +317,7 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
     let lab = Lab::new("mismatch");
     let profile = lab.profile(None);
     // 票据签给了另一台设备：本地身份不能使用别人的成员资格。
-    rewrite(
-        &lab.device_ticket,
-        &ticket(&lab.authority, lab.home.public(), false),
-    );
+    rewrite(&lab.device_ticket, &ticket(&lab.authority, lab.home.public(), false));
     let error = rejected(lab.join(&profile, &[]));
     assert!(
         error.ends_with("The invitation does not match the member or network"),
@@ -371,17 +327,10 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
 
     // 恢复本设备自己的票据，改让 profile 钉住另一个 bootstrap 公钥。
     let identity = bee_local_config::identity::load(&lab.device.join("identity")).unwrap();
-    rewrite(
-        &lab.device_ticket,
-        &ticket(&lab.authority, identity.public(), false),
-    );
-    let mut value: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
+    rewrite(&lab.device_ticket, &ticket(&lab.authority, identity.public(), false));
+    let mut value: Value = bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     value["bootstrap"]["public"] = json!(hex(&lab.authority.public()));
-    rewrite(
-        &profile,
-        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
-    );
+    rewrite(&profile, toml_edit::ser::to_string(&value).unwrap().as_bytes());
     let error = rejected(lab.join(&profile, &[]));
     assert!(
         error.ends_with("The bootstrap identity does not match the profile"),
@@ -391,14 +340,8 @@ fn join_rejects_tickets_and_bootstraps_that_do_not_match_the_pinned_identities()
 
     // 撤销的自身票据同样不建立成员配置。
     value["bootstrap"]["public"] = json!(hex(&lab.home.public()));
-    rewrite(
-        &profile,
-        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
-    );
-    rewrite(
-        &lab.device_ticket,
-        &ticket(&lab.authority, identity.public(), true),
-    );
+    rewrite(&profile, toml_edit::ser::to_string(&value).unwrap().as_bytes());
+    rewrite(&lab.device_ticket, &ticket(&lab.authority, identity.public(), true));
     let error = rejected(lab.join(&profile, &[]));
     assert!(
         error.ends_with("The invitation does not match the member or network"),
@@ -559,10 +502,7 @@ fn discovery_creates_one_private_secret_and_seed_list_and_never_replaces_them() 
 
     // 第二次 discovery 被拒绝，密钥文件一个字节都不改。
     let error = rejected(lab.discovery(&profile));
-    assert!(
-        error.ends_with("The discovery secret already exists"),
-        "{error}"
-    );
+    assert!(error.ends_with("The discovery secret already exists"), "{error}");
     assert_eq!(secret, fs::read(&secret_file).unwrap());
     assert_eq!(seeds, fs::read(&seeds_file).unwrap());
 }
@@ -574,10 +514,7 @@ fn join_wires_the_private_dht_only_after_the_discovery_material_exists() {
     let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
     // 发现材料缺失时拒绝写出成员配置，也不留下半成品。
     let error = rejected(lab.join(&profile, &[]));
-    assert!(
-        error.ends_with("The discovery materials are required"),
-        "{error}"
-    );
+    assert!(error.ends_with("The discovery materials are required"), "{error}");
     assert!(!lab.device.join("member.toml").exists());
 
     success(lab.discovery(&profile));
@@ -635,31 +572,17 @@ fn the_announce_opt_in_reaches_the_member_dht_configuration() {
         let lab = Lab::new(&format!("announce-{flag}-{profile_announce}"));
         let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
         if profile_announce {
-            let mut value: Value =
-                bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
+            let mut value: Value = bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
             value["announce"] = json!(true);
-            rewrite(
-                &profile,
-                toml_edit::ser::to_string(&value).unwrap().as_bytes(),
-            );
+            rewrite(&profile, toml_edit::ser::to_string(&value).unwrap().as_bytes());
         }
         success(lab.discovery(&profile));
-        let extra: Vec<&OsStr> = if flag {
-            vec![OsStr::new("--announce")]
-        } else {
-            vec![]
-        };
+        let extra: Vec<&OsStr> = if flag { vec![OsStr::new("--announce")] } else { vec![] };
         success(lab.join(&profile, &extra));
-        let config: Value = bee_local_config::toml_config::value_tree(
-            &fs::read(lab.device.join("member.toml")).unwrap(),
-        )
-        .unwrap();
+        let config: Value =
+            bee_local_config::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap()).unwrap();
         let dht = &config["connectivity"]["dht"];
-        assert_eq!(
-            dht["announce"],
-            json!(expected),
-            "{flag}/{profile_announce}"
-        );
+        assert_eq!(dht["announce"], json!(expected), "{flag}/{profile_announce}");
         // 公告开关只写 `announce`：兼容用的退役键不再出现。
         assert!(
             dht.get("allow_unverified_announce").is_none(),
@@ -684,14 +607,8 @@ fn discovery_reports_the_announce_opt_in_without_changing_its_material() {
     let seeds = fs::read(lab.device.join("discovery.seeds")).unwrap();
     // 已建立的材料不会被第二次调用改写，无论开关如何。
     let error = rejected(lab.discovery(&profile));
-    assert!(
-        error.ends_with("The discovery secret already exists"),
-        "{error}"
-    );
-    assert_eq!(
-        secret,
-        fs::read(lab.device.join("discovery.secret")).unwrap()
-    );
+    assert!(error.ends_with("The discovery secret already exists"), "{error}");
+    assert_eq!(secret, fs::read(lab.device.join("discovery.secret")).unwrap());
     assert_eq!(seeds, fs::read(lab.device.join("discovery.seeds")).unwrap());
     // `--announce` 是合法形状，只是材料已存在所以仍然拒绝。
     let error = rejected(cli(&[
@@ -702,20 +619,15 @@ fn discovery_reports_the_announce_opt_in_without_changing_its_material() {
         profile.as_os_str(),
         lab.device.as_os_str(),
     ]));
-    assert!(
-        error.ends_with("The discovery secret already exists"),
-        "{error}"
-    );
+    assert!(error.ends_with("The discovery secret already exists"), "{error}");
 }
 
 #[test]
 fn profiles_without_a_trusted_dht_bootstrap_keep_the_previous_member_configuration() {
     let lab = Lab::new("no-dht");
     success(lab.join(&lab.profile(Some([PROFILE_BOOTSTRAP])), &[]));
-    let config: Value = bee_local_config::toml_config::value_tree(
-        &fs::read(lab.device.join("member.toml")).unwrap(),
-    )
-    .unwrap();
+    let config: Value =
+        bee_local_config::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap()).unwrap();
     assert!(config.get("connectivity").is_none());
     assert_eq!(config["alias"], "lab-home");
 }
@@ -780,10 +692,7 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
     assert_eq!(mode(&destination.join("discovery.secret")), 0o600);
     fs::remove_file(destination.join("discovery.secret")).unwrap();
     let error = rejected(run());
-    assert!(
-        error.ends_with("The discovery seeds already exist"),
-        "{error}"
-    );
+    assert!(error.ends_with("The discovery seeds already exist"), "{error}");
     assert!(!destination.join("discovery.secret").exists());
     assert!(source.exists());
     // Creating a fresh random secret also rolls back if the seeds already exist.
@@ -794,10 +703,7 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
         profile.as_os_str(),
         destination.as_os_str(),
     ]));
-    assert!(
-        error.ends_with("The discovery seeds already exist"),
-        "{error}"
-    );
+    assert!(error.ends_with("The discovery seeds already exist"), "{error}");
     assert!(!destination.join("discovery.secret").exists());
     // An already installed secret may explicitly be reused without being overwritten.
     fs::copy(&source, destination.join("discovery.secret")).unwrap();
@@ -820,19 +726,12 @@ fn discovery_imports_the_same_secret_and_rolls_back_on_seed_conflict() {
 fn dht_profile_preserves_dns_names_for_member_discovery() {
     let lab = Lab::new("discovery-dns");
     let profile = lab.discovery_profile(json!(["router.example:6881"]));
-    let mut value =
-        bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
+    let mut value = bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     value.as_object_mut().unwrap().remove("scope");
-    rewrite(
-        &profile,
-        toml_edit::ser::to_string(&value).unwrap().as_bytes(),
-    );
+    rewrite(&profile, toml_edit::ser::to_string(&value).unwrap().as_bytes());
     success(lab.discovery(&profile));
     success(lab.join(&profile, &[]));
-    let config = bee_local_config::toml_config::value_tree(
-        &fs::read(lab.device.join("member.toml")).unwrap(),
-    )
-    .unwrap();
+    let config = bee_local_config::toml_config::value_tree(&fs::read(lab.device.join("member.toml")).unwrap()).unwrap();
     assert_eq!(
         config["connectivity"]["dht"]["bootstrap"],
         json!(["router.example:6881"])
@@ -845,10 +744,7 @@ fn discovery_is_rejected_when_the_connectivity_feature_is_off() {
     let lab = Lab::new("no-connectivity");
     let profile = lab.discovery_profile(json!([DHT_BOOTSTRAP]));
     let error = rejected(lab.discovery(&profile));
-    assert!(
-        error.ends_with("Connectivity support is not enabled"),
-        "{error}"
-    );
+    assert!(error.ends_with("Connectivity support is not enabled"), "{error}");
     assert!(!lab.device.join("discovery.secret").exists());
     assert!(!lab.device.join("discovery.seeds").exists());
 }

@@ -8,8 +8,8 @@ use bee_core::{
     identity::{network_id, node_id},
     ipam::Cidr,
     management::{
-        ALLOCATE_OWN_ADDRESS, Action, AddMember, AddressClaimKind, GrantCapability, Op,
-        OperationClaims, PERMANENT, PoolKind, ReserveAddress, Scope, State, principal_id,
+        ALLOCATE_OWN_ADDRESS, Action, AddMember, AddressClaimKind, GrantCapability, Op, OperationClaims, PERMANENT,
+        PoolKind, ReserveAddress, Scope, State, principal_id,
     },
     membership::{Ticket, TicketClaims},
 };
@@ -50,19 +50,17 @@ fn copy_directory(source: &Path, target: &Path) -> Result<()> {
 }
 
 fn exchange(from: &Path, to: &Path) -> Result<()> {
-    let from = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
-    let to = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
+    let from =
+        CString::new(from.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     bee_platform::fs::rename_exchange(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
     Ok(())
 }
 
 fn publish_directory(from: &Path, to: &Path) -> Result<()> {
-    let from = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
-    let to = CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
+    let from =
+        CString::new(from.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
     bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)?;
     Ok(())
 }
@@ -92,8 +90,7 @@ fn reserve_revision(directory: &Path, node: &[u8; 32], existing: bool) -> Result
     let certificate = invite
         .checked_add(1)
         .ok_or(Error::Rpc(RpcFailure::NetworkRevisionExhausted))?;
-    let temporary =
-        super::Temporary(revisions.join(format!(".revision-{}", hex(&bee_core::random::<16>()?))));
+    let temporary = super::Temporary(revisions.join(format!(".revision-{}", hex(&bee_core::random::<16>()?))));
     write_file(&temporary.0, certificate.to_string().as_bytes())?;
     fs::rename(&temporary.0, path)?;
     File::open(&revisions)?.sync_all()?;
@@ -101,10 +98,7 @@ fn reserve_revision(directory: &Path, node: &[u8; 32], existing: bool) -> Result
     Ok(invite)
 }
 
-fn issue_tickets(
-    authority: &bee_core::identity::Identity,
-    mut ticket: TicketClaims,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+fn issue_tickets(authority: &bee_core::identity::Identity, mut ticket: TicketClaims) -> Result<(Vec<u8>, Vec<u8>)> {
     let invite = Ticket::sign(ticket.clone(), authority)?.encode()?;
     ticket.revision += 1;
     ticket.expires = PERMANENT;
@@ -151,12 +145,7 @@ pub fn refresh_member(network: &Path, public: [u8; 32], out: &Path) -> Result<Me
     issue(network, public, out, None)
 }
 
-fn issue(
-    directory: &Path,
-    subject: [u8; 32],
-    out: &Path,
-    addition: Option<&MemberAdd<'_>>,
-) -> Result<MemberPackage> {
+fn issue(directory: &Path, subject: [u8; 32], out: &Path, addition: Option<&MemberAdd<'_>>) -> Result<MemberPackage> {
     let refresh = addition.is_none();
     let valid = addition.map_or(3600, |spec| spec.valid_seconds);
     let directory = fs::canonicalize(directory)?;
@@ -166,10 +155,7 @@ fn issue(
     let network_name = directory
         .file_name()
         .ok_or(Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
-    let lock_path = network_parent.join(format!(
-        ".bee-member-add-{}.lock",
-        hex(network_name.as_bytes())
-    ));
+    let lock_path = network_parent.join(format!(".bee-member-add-{}.lock", hex(network_name.as_bytes())));
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -188,9 +174,7 @@ fn issue(
     if config.network != network_id(&authority.public()) {
         return Err(Error::Rpc(RpcFailure::NetworkAuthorityMismatch));
     }
-    let realm = config
-        .realm
-        .ok_or(Error::Rpc(RpcFailure::NetworkRealmRequired))?;
+    let realm = config.realm.ok_or(Error::Rpc(RpcFailure::NetworkRealmRequired))?;
     let mut state = State::new(config.network, authority.public(), config.epoch)?;
     let original_snapshot = protected(
         &directory.join("genesis.snap"),
@@ -314,9 +298,7 @@ fn issue(
             subject,
             revision,
             not_before: now,
-            expires: now
-                .checked_add(valid)
-                .ok_or(Error::Rpc(RpcFailure::ProvisionClock))?,
+            expires: now.checked_add(valid).ok_or(Error::Rpc(RpcFailure::ProvisionClock))?,
             relay: member.relay,
             data: member.data,
             revoked: false,
@@ -335,30 +317,18 @@ fn issue(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let output_parent = fs::canonicalize(parent)?;
-    let within_network = output_parent
-        .strip_prefix(&directory)
-        .ok()
-        .map(Path::to_path_buf);
+    let within_network = output_parent.strip_prefix(&directory).ok().map(Path::to_path_buf);
     let stage_parent = if within_network.is_some() {
         network_parent
     } else {
         parent
     };
-    let stage = stage_package(
-        stage_parent,
-        &invite,
-        &certificate,
-        &snapshot,
-        &config_bytes,
-        &template,
-    )?;
+    let stage = stage_package(stage_parent, &invite, &certificate, &snapshot, &config_bytes, &template)?;
     let output_name = out
         .file_name()
         .ok_or(Error::Rpc(RpcFailure::NetworkMemberPackagePath))?;
-    let network_stage = super::Temporary(network_parent.join(format!(
-        ".bee-network-update-{}",
-        hex(&bee_core::random::<16>()?)
-    )));
+    let network_stage =
+        super::Temporary(network_parent.join(format!(".bee-network-update-{}", hex(&bee_core::random::<16>()?))));
     copy_directory(&directory, &network_stage.0)?;
     if !refresh {
         fs::remove_file(network_stage.0.join("genesis.snap"))?;
@@ -378,8 +348,9 @@ fn issue(
         if within_network.is_none() {
             return match remove_and_sync(&[], &[out]) {
                 Ok(()) => Err(error),
-                Err(cleanup) => Err(UncertainOperation::ProvisionPublish
-                    .caused_by_path_with_cleanup(out, error, cleanup)),
+                Err(cleanup) => {
+                    Err(UncertainOperation::ProvisionPublish.caused_by_path_with_cleanup(out, error, cleanup))
+                }
             };
         }
         return Err(error);
@@ -439,15 +410,12 @@ pub struct CommittedMember<'a> {
 }
 
 pub fn issue_committed_member(spec: &CommittedMember<'_>) -> Result<MemberPackage> {
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&spec.public)
-        .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+    let key =
+        ed25519_dalek::VerifyingKey::from_bytes(&spec.public).map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
     if key.is_weak() {
         return Err(Error::Rpc(RpcFailure::BadPublicKey));
     }
-    if spec.revision == 0
-        || spec.revision.checked_add(1).is_none()
-        || !(1..=3600).contains(&spec.valid_seconds)
-    {
+    if spec.revision == 0 || spec.revision.checked_add(1).is_none() || !(1..=3600).contains(&spec.valid_seconds) {
         return Err(Error::Rpc(RpcFailure::BadProvisionArguments));
     }
     if !spec.out.is_absolute() || spec.out.file_name().is_none() {
@@ -459,18 +427,13 @@ pub fn issue_committed_member(spec: &CommittedMember<'_>) -> Result<MemberPackag
             .ok_or(Error::Rpc(RpcFailure::NetworkMemberPackagePath))?,
     )?;
     for input in [spec.state_file, spec.authority_file] {
-        let input_parent = fs::canonicalize(
-            input
-                .parent()
-                .ok_or(Error::Rpc(RpcFailure::NetworkMemberPackagePath))?,
-        )?;
+        let input_parent = fs::canonicalize(input.parent().ok_or(Error::Rpc(RpcFailure::NetworkMemberPackagePath))?)?;
         if parent.starts_with(input_parent) {
             return Err(Error::Rpc(RpcFailure::NetworkMemberPackagePath));
         }
     }
     let authority = bee_local_config::identity::load(spec.authority_file)?;
-    let (mut state, context) =
-        bee_local_config::management_store::Store::open_read_only(spec.state_file)?;
+    let (mut state, context) = bee_local_config::management_store::Store::open_read_only(spec.state_file)?;
     if context.network != spec.network
         || context.epoch != spec.epoch
         || context.root != authority.public()
@@ -502,13 +465,9 @@ pub fn issue_committed_member(spec: &CommittedMember<'_>) -> Result<MemberPackag
         .into_iter()
         .find(|claim| claim.node == node && claim.realm == spec.realm && claim.kind.is_static())
         .map(|claim| claim.address);
-    let config = bee_local_config::network_config::export_network_toml(
-        &state,
-        spec.network,
-        spec.epoch,
-        Some(spec.realm),
-    )?
-    .into_bytes();
+    let config =
+        bee_local_config::network_config::export_network_toml(&state, spec.network, spec.epoch, Some(spec.realm))?
+            .into_bytes();
     let snapshot = state.compact(&authority)?;
     let (invite, certificate) = issue_tickets(
         &authority,
@@ -526,14 +485,7 @@ pub fn issue_committed_member(spec: &CommittedMember<'_>) -> Result<MemberPackag
         },
     )?;
     let template = format!("[management]\nroot = \"{}\"\n", hex(&authority.public()));
-    let stage = stage_package(
-        &parent,
-        &invite,
-        &certificate,
-        &snapshot,
-        &config,
-        &template,
-    )?;
+    let stage = stage_package(&parent, &invite, &certificate, &snapshot, &config, &template)?;
     publish_directory(&stage.0, spec.out)?;
     if let Err(error) = File::open(&parent).and_then(|dir| dir.sync_all()) {
         return Err(UncertainOperation::ProvisionPublish.caused_by_path(&parent, error));

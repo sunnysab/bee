@@ -211,16 +211,11 @@ impl Tun {
     }
 
     pub fn set_owned_mtu(&mut self, mtu: usize) -> Result<usize> {
-        let (index, namespace) = self
-            .owned_identity
-            .ok_or(Error::Host(HostError::TunNotOwned))?;
+        let (index, namespace) = self.owned_identity.ok_or(Error::Host(HostError::TunNotOwned))?;
         if current_netns_inode()? != namespace {
             return Err(Error::Host(HostError::TunNamespaceMismatch));
         }
-        let file = self
-            .file
-            .as_ref()
-            .ok_or(Error::Host(HostError::TunDeviceClosed))?;
+        let file = self.file.as_ref().ok_or(Error::Host(HostError::TunDeviceClosed))?;
         let mut actual = request(&self.name);
         // SAFETY: 文件描述符有效，内核向 ifreq 写入设备信息。
         if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNGETIFF, &mut actual) } < 0 {
@@ -239,20 +234,13 @@ impl Tun {
         if current != mtu {
             set_mtu(&self.name, mtu)?;
         }
-        let actual = if current == mtu {
-            current
-        } else {
-            get_mtu(&self.name)?
-        };
+        let actual = if current == mtu { current } else { get_mtu(&self.name)? };
         self.mtu = actual;
         self.segments.retain(|segment| segment.len() <= actual);
         Ok(actual)
     }
 
-    pub fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    pub fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         // A cached segment is deliverable now; waiting for the descriptor would stall a packet that
         // is already in hand.
         if !self.segments.is_empty() {
@@ -260,23 +248,14 @@ impl Tun {
         }
         match &mut self.file {
             Some(file) => file.poll_read_ready(cx),
-            None => std::task::Poll::Ready(Err(std::io::Error::new(
-                ErrorKind::BrokenPipe,
-                "TUN_DEVICE_CLOSED",
-            ))),
+            None => std::task::Poll::Ready(Err(std::io::Error::new(ErrorKind::BrokenPipe, "TUN_DEVICE_CLOSED"))),
         }
     }
 
-    pub fn poll_write_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    pub fn poll_write_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         match &mut self.file {
             Some(file) => file.poll_write_ready(cx),
-            None => std::task::Poll::Ready(Err(std::io::Error::new(
-                ErrorKind::BrokenPipe,
-                "TUN_DEVICE_CLOSED",
-            ))),
+            None => std::task::Poll::Ready(Err(std::io::Error::new(ErrorKind::BrokenPipe, "TUN_DEVICE_CLOSED"))),
         }
     }
 
@@ -359,16 +338,9 @@ impl Tun {
 
     fn read_frame(&mut self) -> Result<Option<&mut [u8]>> {
         // 比允许的最大帧多读一个字节，以便识别截断。MTU 降低后也只读当前上限。
-        let capacity = if self.vnet {
-            VNET_HDR + SUPER_MAX
-        } else {
-            self.mtu
-        } + 1;
+        let capacity = if self.vnet { VNET_HDR + SUPER_MAX } else { self.mtu } + 1;
         let frame = Self::frame_buffer(&mut self.scratch, capacity);
-        let file = self
-            .file
-            .as_mut()
-            .ok_or(Error::Host(HostError::TunDeviceClosed))?;
+        let file = self.file.as_mut().ok_or(Error::Host(HostError::TunDeviceClosed))?;
         let len = loop {
             match file.try_io(tokio::io::Interest::READABLE, |mut fd| fd.read(frame)) {
                 Ok(0) => return Err(Error::Host(HostError::TunDeviceClosed)),
@@ -432,16 +404,13 @@ pub fn in_owned_namespace<T: Send + 'static>(
     {
         return Err(Error::Host(HostError::TunNamespaceNotHarnessChild));
     }
-    if File::open(format!("/proc/{pid}/ns/user"))?
-        .metadata()?
-        .ino()
+    if File::open(format!("/proc/{pid}/ns/user"))?.metadata()?.ino()
         != File::open("/proc/self/ns/user")?.metadata()?.ino()
     {
         return Err(Error::Host(HostError::TunUserNamespaceMismatch));
     }
     let ns = File::open(format!("/proc/{pid}/ns/net"))?;
-    if ns.metadata()?.ino() != inode || inode == File::open("/proc/self/ns/net")?.metadata()?.ino()
-    {
+    if ns.metadata()?.ino() != inode || inode == File::open("/proc/self/ns/net")?.metadata()?.ino() {
         return Err(Error::Host(HostError::TunNamespaceInodeMismatch));
     }
     // The shared executor must inherit the caller's namespace, never the setup thread's.
@@ -517,10 +486,8 @@ fn create_file(name: &str, exclusive: bool, vnet: bool, mtu: usize) -> std::io::
     let mut request = request(name);
     // SAFETY: the ifreq and owned TUN descriptor stay live; the validated name is NUL-terminated.
     let attached = unsafe {
-        request.ifr_ifru.ifru_flags = IFF_TUN
-            | IFF_NO_PI
-            | if exclusive { IFF_TUN_EXCL } else { 0 }
-            | if vnet { IFF_VNET_HDR } else { 0 };
+        request.ifr_ifru.ifru_flags =
+            IFF_TUN | IFF_NO_PI | if exclusive { IFF_TUN_EXCL } else { 0 } | if vnet { IFF_VNET_HDR } else { 0 };
         libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request)
     };
     if attached < 0 {
@@ -544,9 +511,7 @@ fn unsupported(error: std::io::Error) -> std::io::Error {
 }
 
 pub fn unsupported_offload(error: &std::io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|cause| cause.is::<UnsupportedOffload>())
+    error.get_ref().is_some_and(|cause| cause.is::<UnsupportedOffload>())
 }
 
 fn offload_error() -> std::io::Error {
@@ -647,9 +612,9 @@ fn check_name(name: &str) -> std::io::Result<()> {
     let bytes = name.as_bytes();
     let valid = !bytes.is_empty()
         && bytes.len() <= NAME_MAX
-        && bytes.iter().all(|byte| {
-            byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_' || *byte == b'.'
-        })
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_' || *byte == b'.')
         && name != "."
         && name != "..";
     if valid {
@@ -699,19 +664,15 @@ fn set_mtu(name: &str, mtu: usize) -> std::io::Result<()> {
     }
     // SAFETY: `fd` was just created here and is not owned by anything else.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mtu = libc::c_int::try_from(mtu)
-        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "TUN_MTU_INVALID"))?;
+    let mtu =
+        libc::c_int::try_from(mtu).map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "TUN_MTU_INVALID"))?;
     let mut request = request(name);
     // SAFETY: `request` is a live `ifreq` whose name field is NUL-terminated; the MTU write only
     // stores an integer member of its union, and SIOCSIFMTU reads exactly those members. The
     // socket is a valid descriptor used solely as its ioctl handle.
     let applied = unsafe {
         request.ifr_ifru.ifru_mtu = mtu;
-        libc::ioctl(
-            fd.as_raw_fd(),
-            libc::SIOCSIFMTU as _,
-            &mut request as *mut libc::ifreq,
-        )
+        libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFMTU as _, &mut request as *mut libc::ifreq)
     };
     if applied < 0 {
         return Err(std::io::Error::last_os_error());
@@ -823,12 +784,12 @@ fn complete(packet: &mut [u8], header: &Header) -> Result<()> {
             reason: "does not match transport header",
         }));
     }
-    let field =
-        l4.checked_add(header.csum_offset)
-            .ok_or(Error::Decode(DecodeError::InvalidValue {
-                field: "checksum offset",
-                reason: "outside packet",
-            }))?;
+    let field = l4
+        .checked_add(header.csum_offset)
+        .ok_or(Error::Decode(DecodeError::InvalidValue {
+            field: "checksum offset",
+            reason: "outside packet",
+        }))?;
     if field + 2 > packet.len() {
         return Err(Error::Decode(DecodeError::InvalidValue {
             field: "checksum offset",
@@ -1066,12 +1027,13 @@ impl TcpRun {
         let len = packet.len() as u16;
         vnet[0] = NEEDS_CSUM;
         vnet[1] = if ip == 20 { GSO_TCPV4 } else { GSO_TCPV6 };
-        for (field, value) in vnet[2..].as_chunks_mut::<2>().0.iter_mut().zip([
-            self.header,
-            self.mss,
-            ip,
-            TCP_CSUM_OFFSET,
-        ]) {
+        for (field, value) in
+            vnet[2..]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip([self.header, self.mss, ip, TCP_CSUM_OFFSET])
+        {
             field.copy_from_slice(&(value as u16).to_le_bytes());
         }
         if ip == 20 {
@@ -1100,10 +1062,7 @@ impl Tun {
         if mss < MIN_SLICE
             || packet[ip + 12] & 0x0f != 0
             || packet[ip + 13] != 0x10
-            || !matches!(
-                &packet[ip + 20..header],
-                [] | [1, 1, 8, 10, _, _, _, _, _, _, _, _]
-            )
+            || !matches!(&packet[ip + 20..header], [] | [1, 1, 8, 10, _, _, _, _, _, _, _, _])
             || !TcpRun::checksum_ok(packet, ip)
         {
             return None;
@@ -1242,9 +1201,7 @@ mod tests {
     const SEQ: u32 = 0x1122_3344;
     const ACK: u32 = 0x5566_7788;
     const IP_ID: u16 = 0x4321;
-    const OPTIONS: [u8; 12] = [
-        0x01, 0x01, 0x08, 0x0a, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00,
-    ];
+    const OPTIONS: [u8; 12] = [0x01, 0x01, 0x08, 0x0a, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00];
 
     fn golden_cases() -> &'static [Golden] {
         &[
@@ -1313,8 +1270,7 @@ mod tests {
             packet[4..6].copy_from_slice(&((total - 40) as u16).to_be_bytes());
             packet[6] = TCP_PROTOCOL;
             packet[7] = 64;
-            packet[8..24]
-                .copy_from_slice(&[0xfd, 0x42, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99]);
+            packet[8..24].copy_from_slice(&[0xfd, 0x42, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99]);
             packet[24..40].copy_from_slice(&[0xfd, 0x42, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
         } else {
             packet[0] = 0x45;
@@ -1370,17 +1326,9 @@ mod tests {
             segment.len(),
             identity,
             length,
-            u32::from_be_bytes([
-                segment[ip + 4],
-                segment[ip + 5],
-                segment[ip + 6],
-                segment[ip + 7],
-            ]),
+            u32::from_be_bytes([segment[ip + 4], segment[ip + 5], segment[ip + 6], segment[ip + 7]]),
             segment[ip + 13],
-            u16::from_be_bytes([
-                segment[ip + TCP_CSUM_OFFSET],
-                segment[ip + TCP_CSUM_OFFSET + 1],
-            ]),
+            u16::from_be_bytes([segment[ip + TCP_CSUM_OFFSET], segment[ip + TCP_CSUM_OFFSET + 1]]),
         )
     }
 
@@ -1392,9 +1340,7 @@ mod tests {
             assert_eq!(segments.len(), case.expected.len());
             let ip = if case.v6 { 40 } else { 20 };
             let hdr_len = ip + 20 + OPTIONS.len();
-            for (index, (segment, expected)) in
-                segments.iter().zip(case.expected.iter()).enumerate()
-            {
+            for (index, (segment, expected)) in segments.iter().zip(case.expected.iter()).enumerate() {
                 let observed = fields(segment, ip);
                 assert_eq!(&observed, expected, "segment {index} of the golden case");
                 if case.v6 {
@@ -1433,10 +1379,7 @@ mod tests {
                     assert_eq!(flags & (TCP_PSH | TCP_FIN), 0);
                     assert_eq!(flags & TCP_CWR, 0);
                 } else {
-                    assert_eq!(
-                        flags & (TCP_PSH | TCP_FIN),
-                        case.flags & (TCP_PSH | TCP_FIN)
-                    );
+                    assert_eq!(flags & (TCP_PSH | TCP_FIN), case.flags & (TCP_PSH | TCP_FIN));
                 }
             }
         }
@@ -1455,19 +1398,13 @@ mod tests {
                 u16::from_be_bytes([segment[4], segment[5]]),
                 IP_ID.wrapping_add(index as u16)
             );
-            assert_eq!(
-                u16::from_be_bytes([segment[2], segment[3]]) as usize,
-                segment.len()
-            );
+            assert_eq!(u16::from_be_bytes([segment[2], segment[3]]) as usize, segment.len());
         }
         // A super packet over the identity space still wraps instead of panicking.
         let mut wrapped = golden_frame(case);
         wrapped[VNET_HDR + 4..VNET_HDR + 6].copy_from_slice(&u16::MAX.to_be_bytes());
         let segments = decode(&wrapped).expect("wrapped identity is still valid");
-        assert_eq!(
-            u16::from_be_bytes([segments[0][4], segments[0][5]]),
-            u16::MAX
-        );
+        assert_eq!(u16::from_be_bytes([segments[0][4], segments[0][5]]), u16::MAX);
         assert_eq!(u16::from_be_bytes([segments[1][4], segments[1][5]]), 0);
     }
 
@@ -1525,11 +1462,7 @@ mod tests {
         let segments = decode(&golden_frame(&case)).expect("exact slices");
         assert_eq!(segments.len(), case.payload.div_ceil(1228));
         let full = segments.len() - 1;
-        assert!(
-            segments[..full]
-                .iter()
-                .all(|segment| segment.len() == 52 + 1228)
-        );
+        assert!(segments[..full].iter().all(|segment| segment.len() == 52 + 1228));
         assert_eq!(segments[full].len(), 52 + (case.payload - full * 1228));
     }
 
@@ -1554,8 +1487,7 @@ mod tests {
             packet[0] = 0x60;
             packet[4..6].copy_from_slice(&(total - 40).to_be_bytes());
             packet[6] = TCP_PROTOCOL;
-            packet[8..24]
-                .copy_from_slice(&[0xfd, 0x42, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99]);
+            packet[8..24].copy_from_slice(&[0xfd, 0x42, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99]);
             packet[24..40].copy_from_slice(&[0xfd, 0x42, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
         } else {
             packet[0] = 0x45;
@@ -1581,8 +1513,7 @@ mod tests {
     fn plain_packet_completion_matches_the_reference_checksum() {
         for v6 in [false, true] {
             let (packet, ip) = needs_csum_packet(v6);
-            let segments = decode(&plain_frame(packet.clone(), ip, TCP_CSUM_OFFSET))
-                .expect("plain NEEDS_CSUM frame");
+            let segments = decode(&plain_frame(packet.clone(), ip, TCP_CSUM_OFFSET)).expect("plain NEEDS_CSUM frame");
             assert_eq!(segments.len(), 1);
             let segment = &segments[0];
             let field = ip + TCP_CSUM_OFFSET;
@@ -1652,17 +1583,11 @@ mod tests {
     fn unsupported_headers_are_refused_instead_of_forwarded() {
         // flags: DATA_VALID, RSC and UDP_TUNNEL, separately and together.
         for flags in [DATA_VALID, RSC, UDP_TUNNEL, DATA_VALID | RSC] {
-            assert!(
-                decode(&broken(0, |_, frame| frame[0] = flags)).is_err(),
-                "{flags}"
-            );
+            assert!(decode(&broken(0, |_, frame| frame[0] = flags)).is_err(), "{flags}");
         }
         // gso_type: UDP segmentation, UFO, UDP L4 and the ECN marker.
         for gso in [3u8, 0x20, 5, 0x80, GSO_TCPV4 | 0x80, 2, 0xff] {
-            assert!(
-                decode(&broken(0, |_, frame| frame[1] = gso)).is_err(),
-                "{gso}"
-            );
+            assert!(decode(&broken(0, |_, frame| frame[1] = gso)).is_err(), "{gso}");
         }
         // gso_size zero would make every segment zero payload.
         assert!(matches!(
@@ -1674,10 +1599,7 @@ mod tests {
         ));
         // hdr_len that disagrees with the real IP plus TCP header.
         for hdr in [0u16, 20, 40, 51, 53, 60, 300, 1000] {
-            assert!(
-                decode(&broken(0, |_, frame| set_hdr(frame, 2, hdr))).is_err(),
-                "{hdr}"
-            );
+            assert!(decode(&broken(0, |_, frame| set_hdr(frame, 2, hdr))).is_err(), "{hdr}");
         }
         // csum_start that is not the transport offset.
         for start in [0u16, 4, 12, 19, 21, 24, 40, 52] {
@@ -1890,11 +1812,7 @@ mod tests {
         for start in [0u16, 12, 19, 21, 40] {
             assert!(
                 matches!(
-                    decode(&plain_frame(
-                        packet.clone(),
-                        start as usize,
-                        TCP_CSUM_OFFSET
-                    )),
+                    decode(&plain_frame(packet.clone(), start as usize, TCP_CSUM_OFFSET)),
                     Err(Error::Decode(DecodeError::InvalidValue {
                         field: "checksum start",
                         reason: "does not match transport header"
@@ -1950,8 +1868,7 @@ mod tests {
         let (mut tun, wire) = Tun::test_pair_with(true).unwrap();
         // 先读入带校验和卸载标志的帧，下一次写入不能继承旧头部或多余的尾部数据。
         let (previous, ip) = needs_csum_packet(false);
-        wire.send(&plain_frame(previous, ip, TCP_CSUM_OFFSET))
-            .unwrap();
+        wire.send(&plain_frame(previous, ip, TCP_CSUM_OFFSET)).unwrap();
         assert!(tun.read_packet().unwrap().is_some());
         let packet = ipv4(20 + 8, 20);
         tun.write_packet(&packet).unwrap();
@@ -1982,17 +1899,9 @@ mod tests {
             let ip = if case.v6 { 40 } else { 20 };
             for (index, expected) in case.expected.iter().enumerate() {
                 let segment = tun.read_packet().unwrap().expect("queued segment");
-                assert_eq!(
-                    fields(&segment, ip),
-                    *expected,
-                    "frame {frame_index}, segment {index}"
-                );
+                assert_eq!(fields(&segment, ip), *expected, "frame {frame_index}, segment {index}");
                 assert!(segment.len() <= MTU);
-                assert_eq!(
-                    tun.take_progress(),
-                    index == 0,
-                    "frame {frame_index}, segment {index}"
-                );
+                assert_eq!(tun.take_progress(), index == 0, "frame {frame_index}, segment {index}");
             }
         }
         assert_eq!(tun.read_packet().unwrap(), Some(plain));
@@ -2071,21 +1980,13 @@ mod tests {
                 std::io::Error::from_raw_os_error(errno)
             )));
         }
-        assert!(!unsupported_offload(&std::io::Error::from(
-            ErrorKind::Unsupported
-        )));
+        assert!(!unsupported_offload(&std::io::Error::from(ErrorKind::Unsupported)));
         let file = File::open("/dev/null").unwrap();
         assert!(Tun::from_file(file, "beehost0", 1, false).is_err());
         let file = File::open("/dev/null").unwrap();
         assert!(Tun::from_file(file, "beehost0", 1, true).is_err());
-        assert_eq!(
-            create_exclusive("", false).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            create_exclusive("", true).unwrap_err().kind(),
-            ErrorKind::InvalidInput
-        );
+        assert_eq!(create_exclusive("", false).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(create_exclusive("", true).unwrap_err().kind(), ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -2095,10 +1996,7 @@ mod tests {
         // hands out nothing, not even a packet it already parsed.
         tun.segments.push_back(ipv4(20, 20));
         let mut cx = closed_waker();
-        assert!(matches!(
-            tun.poll_ready(&mut cx),
-            std::task::Poll::Ready(Ok(()))
-        ));
+        assert!(matches!(tun.poll_ready(&mut cx), std::task::Poll::Ready(Ok(()))));
         tun.close();
         tun.close();
         assert!(tun.segments.is_empty());
@@ -2110,10 +2008,7 @@ mod tests {
             tun.write_packet(&ipv4(20, 20)),
             Err(Error::Host(HostError::TunDeviceClosed))
         ));
-        assert!(matches!(
-            tun.poll_ready(&mut cx),
-            std::task::Poll::Ready(Err(_))
-        ));
+        assert!(matches!(tun.poll_ready(&mut cx), std::task::Poll::Ready(Err(_))));
     }
 
     /// A context is only needed to poll readiness, and these tests never depend on being woken.
@@ -2218,8 +2113,7 @@ mod tests {
             std::env::var_os("BEE_LAB_OWNED_NETNS_OPT_IN").is_some(),
             "set BEE_LAB_OWNED_NETNS_OPT_IN inside the owned namespace"
         );
-        let file = create_exclusive_with_mtu("meshlab1", true, 1428)
-            .expect("owned netns with CAP_NET_ADMIN");
+        let file = create_exclusive_with_mtu("meshlab1", true, 1428).expect("owned netns with CAP_NET_ADMIN");
         // The negotiation is observable on the descriptor, so the handover checks have real input.
         assert_eq!(header_size(&file).unwrap(), Some(VNET_HDR));
         let index = {
@@ -2279,10 +2173,7 @@ mod tests {
     }
 
     fn ip(args: &[&str]) {
-        let status = std::process::Command::new("ip")
-            .args(args)
-            .status()
-            .expect("run ip");
+        let status = std::process::Command::new("ip").args(args).status().expect("run ip");
         assert!(status.success(), "ip {args:?}");
     }
 
@@ -2374,10 +2265,7 @@ mod tests {
                     assert_eq!(ip, 20);
                     assert_eq!(reference_sum(&segment[..ip]), 0xffff);
                     assert_eq!(
-                        u16::from_be_bytes([
-                            segment[ip + TCP_CSUM_OFFSET],
-                            segment[ip + TCP_CSUM_OFFSET + 1]
-                        ]),
+                        u16::from_be_bytes([segment[ip + TCP_CSUM_OFFSET], segment[ip + TCP_CSUM_OFFSET + 1]]),
                         reference_checksum(segment, ip, 4, TCP_CSUM_OFFSET),
                         "slice {index} transport checksum"
                     );
@@ -2390,11 +2278,7 @@ mod tests {
                 validate_packet(segment).expect("a device frame is a complete packet");
                 assert!(segment.len() <= MTU);
                 let ip = ip_header_len(segment).expect("IP header");
-                let protocol = if segment[0] >> 4 == 4 {
-                    segment[9]
-                } else {
-                    segment[6]
-                };
+                let protocol = if segment[0] >> 4 == 4 { segment[9] } else { segment[6] };
                 // Anything but TCP (the kernel's router solicitation, for instance) is only
                 // checked as a packet: it is not part of this connection.
                 if protocol != TCP_PROTOCOL {
@@ -2402,12 +2286,7 @@ mod tests {
                 }
                 let tcp = tcp_header_len(segment, ip).expect("TCP header");
                 let flags = segment[ip + 13];
-                let sequence = u32::from_be_bytes([
-                    segment[ip + 4],
-                    segment[ip + 5],
-                    segment[ip + 6],
-                    segment[ip + 7],
-                ]);
+                let sequence = u32::from_be_bytes([segment[ip + 4], segment[ip + 5], segment[ip + 6], segment[ip + 7]]);
                 let body = &segment[ip + tcp..];
                 if flags & 0x04 != 0 {
                     panic!("the test peer must not reset the connection");

@@ -3,8 +3,8 @@
 #![cfg(target_os = "linux")]
 
 use bee_core::management::{
-    Action, AddMember, AddressClaimKind, DhtMode, Op, OperationClaims, PERMANENT, PoolKind,
-    ReserveAddress, SetConnectivityPolicy, SetIpPool,
+    Action, AddMember, AddressClaimKind, DhtMode, Op, OperationClaims, PERMANENT, PoolKind, ReserveAddress,
+    SetConnectivityPolicy, SetIpPool,
 };
 use serde_json::{Value, json};
 use std::{
@@ -71,10 +71,7 @@ fn checked_ancestors(path: &Path, uid: u32) -> Result<()> {
 
 fn protected_directory(path: &Path, uid: u32) -> Result<fs::Metadata> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir()
-        || metadata.uid() != uid
-        || metadata.permissions().mode() & 0o7777 != 0o700
-    {
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o7777 != 0o700 {
         return Err(invalid().into());
     }
     Ok(metadata)
@@ -104,11 +101,7 @@ fn drill_destination(path: &Path, uid: u32) -> Result<()> {
     let run = private.parent().ok_or_else(invalid)?;
     protected_directory(run, uid)?;
     protected_directory(private, uid)?;
-    for directory in [
-        repository.as_path(),
-        base.parent().ok_or_else(invalid)?,
-        &base,
-    ] {
+    for directory in [repository.as_path(), base.parent().ok_or_else(invalid)?, &base] {
         if fs::symlink_metadata(directory)?.uid() != uid {
             return Err(invalid().into());
         }
@@ -220,12 +213,7 @@ fn assert_fixture(path: &Path, uid: u32) -> Result<()> {
     }
     let public: Value = serde_json::from_slice(&fs::read(path.join("public.json"))?)?;
     let plan: Value = serde_json::from_slice(&fs::read(path.join("recovery-plan.json"))?)?;
-    let mut keys: Vec<_> = plan
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
+    let mut keys: Vec<_> = plan.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
@@ -254,32 +242,20 @@ fn assert_fixture(path: &Path, uid: u32) -> Result<()> {
     assert_eq!(plan["realm"], hex(&[1; 16]));
     assert_eq!(plan["epoch"], 1);
     assert_eq!(plan["service_delegate_port"], 8080);
-    let network: [u8; 6] = unhex(plan["network"].as_str().unwrap())?
-        .try_into()
-        .unwrap();
-    let root: [u8; 32] = unhex(plan["governance_root"].as_str().unwrap())?
-        .try_into()
-        .unwrap();
-    let local: [u8; 32] = unhex(plan["subject_node"].as_str().unwrap())?
-        .try_into()
-        .unwrap();
+    let network: [u8; 6] = unhex(plan["network"].as_str().unwrap())?.try_into().unwrap();
+    let root: [u8; 32] = unhex(plan["governance_root"].as_str().unwrap())?.try_into().unwrap();
+    let local: [u8; 32] = unhex(plan["subject_node"].as_str().unwrap())?.try_into().unwrap();
     let namespace: [u8; 16] = unhex(plan["service"]["namespace"].as_str().unwrap())?
         .try_into()
         .unwrap();
     assert_eq!(
         plan["service"]["id"],
-        hex(&bee_core::service::registry::service_id(
-            network, &root, &namespace
-        ))
+        hex(&bee_core::service::registry::service_id(network, &root, &namespace))
     );
     let configure = plan["configure"].as_array().unwrap();
     assert_eq!(configure.len(), 3);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    for (index, command) in configure
-        .iter()
-        .chain(std::iter::once(&plan["advance"]))
-        .enumerate()
-    {
+    for (index, command) in configure.iter().chain(std::iter::once(&plan["advance"])).enumerate() {
         assert_eq!(command.as_object().unwrap().len(), 2);
         assert_eq!(command["method"], "local.config_submit");
         let bytes = unhex(command["params"]["body"].as_str().unwrap())?;
@@ -341,9 +317,9 @@ struct Temporary {
 }
 impl Drop for Temporary {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
-            metadata.is_dir() && metadata.dev() == self.device && metadata.ino() == self.inode
-        }) {
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|metadata| metadata.is_dir() && metadata.dev() == self.device && metadata.ino() == self.inode)
+        {
             let fixture = self.path.join("fixture");
             if fs::symlink_metadata(&fixture).is_ok_and(|metadata| metadata.is_dir()) {
                 // The fixture also creates governance and IPAM state beside FILES, so

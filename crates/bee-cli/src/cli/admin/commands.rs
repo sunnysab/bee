@@ -17,9 +17,7 @@ fn second(name: &'static str) -> Arg {
     Arg::new("second").value_name(name).required(true)
 }
 fn key() -> Arg {
-    option("--key", "KEY")
-        .allow_hyphen_values(true)
-        .help("幂等请求键")
+    option("--key", "KEY").allow_hyphen_values(true).help("幂等请求键")
 }
 fn page(command: Command) -> Command {
     command.args([option("--limit", "N"), option("--cursor", "TOKEN")])
@@ -35,8 +33,7 @@ pub(in crate::cli) fn command() -> Command {
         ]),
         group("config", "检查和重载节点配置").subcommands([
             action("get", "查看当前配置"),
-            action("validate", "校验 TOML 配置补丁")
-                .args([option("--base-generation", "N"), first("PATCH")]),
+            action("validate", "校验 TOML 配置补丁").args([option("--base-generation", "N"), first("PATCH")]),
             action("reload", "应用 TOML 配置补丁").args([
                 option("--base-generation", "N"),
                 flag("--durable"),
@@ -47,9 +44,8 @@ pub(in crate::cli) fn command() -> Command {
         governance(),
         group("dns", "管理网络 DNS 名称").subcommands([
             page(action("list", "分页列出 DNS 配置")),
-            signed(action("set-domain", "设置网络域名")).arg(
-                required("--domain", "DOMAIN").help("小写单标签网络名加 .bee，例如 office.bee"),
-            ),
+            signed(action("set-domain", "设置网络域名"))
+                .arg(required("--domain", "DOMAIN").help("小写单标签网络名加 .bee，例如 office.bee")),
             signed(action("set-node", "设置节点名称")).args([
                 required("--node-id", "HEX"),
                 required("--name", "NAME").help("节点单标签名称"),
@@ -73,8 +69,7 @@ pub(in crate::cli) fn command() -> Command {
                 required("--node-id", "HEX"),
                 flag("--relay"),
                 flag("--data"),
-                option("--expires", "UNIX_SECONDS|permanent")
-                    .help("到期 Unix 秒数，省略时永久有效"),
+                option("--expires", "UNIX_SECONDS|permanent").help("到期 Unix 秒数，省略时永久有效"),
             ]),
             signed(action("remove", "撤销成员资格")).arg(required("--node-id", "HEX")),
         ]),
@@ -89,29 +84,18 @@ pub(in crate::cli) fn command() -> Command {
             signed(action("apply", "应用网络声明")).arg(first("FILE")),
         ]),
         group("audit", "查看管理审计日志").subcommand(
-            page(action(
-                "list",
-                "读取一页审计事件，需要全网 DELEGATE_ADMIN 权限",
-            ))
-            .arg(option("--after-seq", "N")),
+            page(action("list", "读取一页审计事件，需要全网 DELEGATE_ADMIN 权限")).arg(option("--after-seq", "N")),
         ),
         tickets(),
         group("rejoin", "为运行中的成员换用新身份").subcommands([
-            action("prepare", "创建会话并返回签名请求")
-                .args([option("--checkpoint-id", "HEX"), key()]),
-            action("import", "将 RJNB 导入原会话").args([
-                first("FILE"),
-                required("--rejoin-id", "HEX"),
-                key(),
-            ]),
+            action("prepare", "创建会话并返回签名请求").args([option("--checkpoint-id", "HEX"), key()]),
+            action("import", "将 RJNB 导入原会话").args([first("FILE"), required("--rejoin-id", "HEX"), key()]),
         ]),
-        group("requests", "查询持久化写请求").subcommand(
-            action("get", "按原始 JSON 参数查询结果").args([
-                required("--method", "METHOD"),
-                key().required(true),
-                required("--params", "FILE"),
-            ]),
-        ),
+        group("requests", "查询持久化写请求").subcommand(action("get", "按原始 JSON 参数查询结果").args([
+            required("--method", "METHOD"),
+            key().required(true),
+            required("--params", "FILE"),
+        ])),
         group("bench", "管理节点吞吐量测量").subcommands([
             action("start", "按节点 ID 或 IP 开始测量").args([
                 first("TARGET"),
@@ -120,15 +104,14 @@ pub(in crate::cli) fn command() -> Command {
             ]),
             action("status", "读取一次测量快照").arg(first("RUN_ID")),
         ]),
-        group("observability", "查看本地观测结果")
-            .subcommand(page(action("nodes", "读取一页已知节点"))),
+        group("observability", "查看本地观测结果").subcommand(page(action("nodes", "读取一页已知节点"))),
     ])
 }
 
 fn governance() -> Command {
     use bee_core::management::{
-        ALLOCATE_ADDRESSES, ALLOCATE_OWN_ADDRESS, DELEGATE_ADMIN, MANAGE_ACL, MANAGE_IP_POOLS,
-        MANAGE_MEMBERS, MANAGE_PEERING, PUBLISH_SERVICES,
+        ALLOCATE_ADDRESSES, ALLOCATE_OWN_ADDRESS, DELEGATE_ADMIN, MANAGE_ACL, MANAGE_IP_POOLS, MANAGE_MEMBERS,
+        MANAGE_PEERING, PUBLISH_SERVICES,
     };
     let mask_help = format!(
         "权限位
@@ -156,16 +139,14 @@ fn governance() -> Command {
                 option("--expires", "SECS|never").help("到期 Unix 秒数，省略时永久有效"),
             ])
             .after_help(mask_help),
-        signed(action("revoke-capability", "按授权操作 ID 撤销权限"))
-            .arg(required("--capability", "HEX")),
+        signed(action("revoke-capability", "按授权操作 ID 撤销权限")).arg(required("--capability", "HEX")),
         action("op-status", "查询治理操作状态").arg(first("OP_ID")),
         action("wait", "等待提交或物化").args([
             option("--timeout", "MS"),
             flag("--require-materialized"),
             first("OP_ID"),
         ]),
-        action("epoch-inspect", "离线检查治理存储")
-            .args([first("STATE_FILE"), option("--backup-dir", "DIR")]),
+        action("epoch-inspect", "离线检查治理存储").args([first("STATE_FILE"), option("--backup-dir", "DIR")]),
         action("epoch-export", "离线导出治理声明").args([
             first("STATE_FILE"),
             option("--realm", "HEX"),
@@ -191,14 +172,9 @@ fn governance() -> Command {
 fn guest() -> Command {
     let selection = || [required("--grant", "HEX"), required("--index", "N")];
     group("guest", "管理访客授权与证明").subcommands([
-        page(action(
-            "grants",
-            "查看一页访客授权，需要资源级 MANAGE_ACL 权限",
-        ))
-        .arg(required("--resource", "HEX")),
+        page(action("grants", "查看一页访客授权，需要资源级 MANAGE_ACL 权限")).arg(required("--resource", "HEX")),
         action("bindings", "查看本机访客绑定").arg(required("--resource", "HEX")),
-        action("resource", "推导访客本地资源 ID")
-            .args([required("--guest", "HEX"), required("--service", "HEX")]),
+        action("resource", "推导访客本地资源 ID").args([required("--guest", "HEX"), required("--service", "HEX")]),
         action("policy-put", "从 JSON 文件发布访客或服务策略").args([
             key(),
             first("SCOPE").value_parser(["service", "epoch", "local"]),
@@ -268,28 +244,21 @@ fn acl() -> Command {
             option("--valid-until", "SECS"),
         ])
     };
-    let remove = |name, about| {
-        signed(action(name, about)).args([required("--rule", "ID"), option("--expected", "OP_ID")])
-    };
+    let remove =
+        |name, about| signed(action(name, about)).args([required("--rule", "ID"), option("--expected", "OP_ID")]);
     group("acl", "管理访问控制规则").subcommands([
         action("list", "列出访问控制规则"),
         signed(action("set-default", "设置本网成员间的默认访问策略"))
             .arg(required("--effect", "EFFECT").value_parser(["allow", "deny"])),
-        action("evaluate", "判断资源访问权限，节点互通使用 node:节点ID")
-            .args([first("SUBJECT"), second("RESOURCE")]),
+        action("evaluate", "判断资源访问权限，节点互通使用 node:节点ID").args([first("SUBJECT"), second("RESOURCE")]),
         action("multicast-resource", "离线计算组播或广播的治理资源 ID").args([
             required("--role", "ROLE").value_parser(["publish", "subscribe", "relay"]),
             required("--domain", "U32").help("虚拟域编号；当前运行时使用 1"),
             required("--group", "IP").help("精确组播或 IPv4 广播地址"),
             required("--source", "IP|any").help("any 表示组级规则；IP 表示来源级规则"),
         ]),
-        put("put", "设置节点访问规则")
-            .args([required("--subject", "HEX"), required("--resource", "ID")]),
-        put(
-            "put-packet",
-            "设置报文规则，选择器支持 any、CIDR 和 node:HEX",
-        )
-        .args([
+        put("put", "设置节点访问规则").args([required("--subject", "HEX"), required("--resource", "ID")]),
+        put("put-packet", "设置报文规则，选择器支持 any、CIDR 和 node:HEX").args([
             required("--priority", "N"),
             required("--src", "SELECTOR"),
             required("--dst", "SELECTOR"),

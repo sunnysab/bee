@@ -46,9 +46,7 @@ fn never_expires() -> u64 {
     u64::MAX
 }
 
-fn deserialize_expires<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<u64, D::Error> {
+fn deserialize_expires<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<u64, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Expires {
@@ -78,8 +76,7 @@ pub fn issue(authority_file: &Path, output_file: &Path, claims: TicketClaims) ->
 pub fn issue_from_file(path: &Path) -> Result<Ticket> {
     absolute(path)?;
     let config: IssueConfig =
-        bee_local_config::toml_config::deserialize(&read_protected(path, MAX_CONFIG)?)
-            .map_err(|_| bad())?;
+        bee_local_config::toml_config::deserialize(&read_protected(path, MAX_CONFIG)?).map_err(|_| bad())?;
     issue(
         &config.authority_file,
         &config.output_file,

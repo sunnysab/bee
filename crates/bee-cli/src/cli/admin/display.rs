@@ -26,10 +26,7 @@ pub(super) fn network_plan(out: &mut impl Write, summary: &NetworkPlanSummary) -
     Ok(())
 }
 
-pub(super) fn network_apply(
-    summary: &NetworkPlanSummary,
-    operations: &[SubmitOutcome],
-) -> io::Result<()> {
+pub(super) fn network_apply(summary: &NetworkPlanSummary, operations: &[SubmitOutcome]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if operations.is_empty() {
         writeln!(out, "网络配置未变化，无需提交。")?;

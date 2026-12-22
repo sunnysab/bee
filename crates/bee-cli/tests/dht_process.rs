@@ -32,11 +32,7 @@
 //! ```
 //!
 //! 可加 `--exact` 和用例名只运行一项。外层 `timeout` 为整组用例提供总时限。
-#![cfg(all(
-    target_os = "linux",
-    feature = "connectivity-dht",
-    feature = "connectivity-mapping"
-))]
+#![cfg(all(target_os = "linux", feature = "connectivity-dht", feature = "connectivity-mapping"))]
 
 use bee_core::{NodeId, membership::Ticket};
 use mainline::Testnet;
@@ -147,11 +143,7 @@ fn capture_output(child: Child, budget: Duration) -> io::Result<Output> {
             && !open.contains(&true)
         {
             let [stdout, stderr] = output;
-            return Ok(Output {
-                status,
-                stdout,
-                stderr,
-            });
+            return Ok(Output { status, stdout, stderr });
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -159,9 +151,7 @@ fn capture_output(child: Child, budget: Duration) -> io::Result<Output> {
         }
         // Wake periodically to check child exit, even when the pipes are already closed.
         let timeout = left.min(Duration::from_millis(10)).try_into().unwrap();
-        let mut fds = pipes
-            .each_ref()
-            .map(|pipe| PollFd::new(pipe, PollFlags::IN));
+        let mut fds = pipes.each_ref().map(|pipe| PollFd::new(pipe, PollFlags::IN));
         let mut active = 0;
         for (i, &enabled) in open.iter().enumerate() {
             if enabled {
@@ -204,8 +194,7 @@ fn run(mut command: Command, what: &str) -> String {
         }
         panic!("{what}: output collection failed: {error}");
     });
-    let stdout = String::from_utf8(output.stdout)
-        .unwrap_or_else(|error| panic!("{what}: unreadable stdout: {error}"));
+    let stdout = String::from_utf8(output.stdout).unwrap_or_else(|error| panic!("{what}: unreadable stdout: {error}"));
     assert!(
         output.status.success(),
         "{what}: exit={:?} stderr={}",
@@ -323,9 +312,8 @@ fn require_owned_cell() {
         "an owned user namespace is required, not the host one"
     );
     let user = fs::metadata("/proc/self/ns/user").unwrap();
-    let owner = netns_owner(Path::new("/proc/self/ns/net")).unwrap_or_else(|error| {
-        panic!("the network namespace has no readable user namespace owner: {error}")
-    });
+    let owner = netns_owner(Path::new("/proc/self/ns/net"))
+        .unwrap_or_else(|error| panic!("the network namespace has no readable user namespace owner: {error}"));
     assert_eq!(
         owner,
         (user.dev(), user.ino()),
@@ -358,10 +346,7 @@ fn require_owned_cell() {
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "dht-{:016x}",
-            u64::from_be_bytes(bee_core::random().unwrap())
-        ));
+        let dir = std::env::temp_dir().join(format!("dht-{:016x}", u64::from_be_bytes(bee_core::random().unwrap())));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         Self(dir.canonicalize().unwrap())
     }
@@ -401,8 +386,7 @@ struct Fixture {
 fn fixture(dir: &Path) -> Fixture {
     let generated = dir.join("managed-fixture");
     bee_node::service::fixture::create(&generated, 2).unwrap();
-    let public: Value =
-        serde_json::from_slice(&fs::read(generated.join("public.json")).unwrap()).unwrap();
+    let public: Value = serde_json::from_slice(&fs::read(generated.join("public.json")).unwrap()).unwrap();
     let nodes: Vec<_> = ["a", "b"]
         .into_iter()
         .enumerate()
@@ -513,9 +497,7 @@ struct Natpmp {
 impl Natpmp {
     fn start(gateway: Ipv4Addr, external: Ipv4Addr) -> Self {
         let socket = UdpSocket::bind((gateway, PMP_PORT)).expect("owned NAT-PMP port");
-        socket
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let worker = thread::spawn(move || {
@@ -618,8 +600,7 @@ impl Member {
         };
         match capture_output(child, COMMAND) {
             Ok(output) if matches!(output.status.code(), Some(0 | 3)) => {
-                let reply: Value =
-                    serde_json::from_slice(&output.stdout).unwrap_or(json!({"unreadable": true}));
+                let reply: Value = serde_json::from_slice(&output.stdout).unwrap_or(json!({"unreadable": true}));
                 if let Some(error) = reply.get("error") {
                     json!({
                         "event": "command_error",
@@ -675,12 +656,7 @@ impl Member {
         names
             .iter()
             .zip(values)
-            .map(|(name, value)| {
-                (
-                    name.as_str().unwrap().to_owned(),
-                    value.as_u64().unwrap_or_default(),
-                )
-            })
+            .map(|(name, value)| (name.as_str().unwrap().to_owned(), value.as_u64().unwrap_or_default()))
             .collect()
     }
 
@@ -800,13 +776,7 @@ fn underlay(keepers: &[Keeper; 2], addresses: [Ipv4Addr; 2]) {
     ip(None, &["link", "add", "bee-test", "type", "bridge"]);
     ip(
         None,
-        &[
-            "address",
-            "add",
-            &format!("{UNDERLAY_GATEWAY}/24"),
-            "dev",
-            "bee-test",
-        ],
+        &["address", "add", &format!("{UNDERLAY_GATEWAY}/24"), "dev", "bee-test"],
     );
     ip(None, &["link", "set", "bee-test", "up"]);
     for (index, (keeper, address)) in keepers.iter().zip(addresses).enumerate() {
@@ -869,9 +839,7 @@ impl Cell {
                 .build()
                 .expect("private testnet")
         });
-        let bootstrap = testnet
-            .as_ref()
-            .map_or_else(Vec::new, |net| net.bootstrap.clone());
+        let bootstrap = testnet.as_ref().map_or_else(Vec::new, |net| net.bootstrap.clone());
         let responder = Natpmp::start(gateway, addresses[1]);
         let fixture = fixture(&dir);
         discovery_material(&dir, &fixture);
@@ -907,9 +875,7 @@ impl Cell {
                         connectivity["dht"]["listen_port"] = json!(MEMBER_DHT_PORT);
                     } else {
                         connectivity["dht"]["bootstrap"] =
-                            json!([
-                                SocketAddrV4::new(Ipv4Addr::LOCALHOST, MEMBER_DHT_PORT).to_string()
-                            ]);
+                            json!([SocketAddrV4::new(Ipv4Addr::LOCALHOST, MEMBER_DHT_PORT).to_string()]);
                     }
                 }
                 // Only the publisher owns a mapping backend, so the reader has no tuple to publish
@@ -935,10 +901,7 @@ impl Cell {
                     "control_socket": member.socket.to_str().unwrap(),
                     "connectivity": connectivity,
                 });
-                private(
-                    &member.config,
-                    toml_edit::ser::to_string(&value).unwrap().as_bytes(),
-                );
+                private(&member.config, toml_edit::ser::to_string(&value).unwrap().as_bytes());
                 member
             })
             .collect::<Vec<_>>();
@@ -971,7 +934,16 @@ impl Cell {
             command
                 .arg(format!("--net={}", keeper.ns.display()))
                 // 在成员的私有 mount namespace 使用内置 host 默认值，隔离宿主安装的配置。
-                .args(["--", "unshare", "--mount", "--propagation", "private", "--", "sh", "-ec"])
+                .args([
+                    "--",
+                    "unshare",
+                    "--mount",
+                    "--propagation",
+                    "private",
+                    "--",
+                    "sh",
+                    "-ec",
+                ])
                 .arg("if [ -d /etc/bee ]; then mount -t tmpfs -o size=64k tmpfs /etc/bee; fi; exec \"$@\"")
                 .arg("dht-process")
                 .arg(env!("CARGO_BIN_EXE_bee"))
@@ -1099,17 +1071,10 @@ impl Cell {
         let status = client.finish(PEER, "tcp client");
         drop(backend);
         let read = read.unwrap_or_else(|error| panic!("tcp client reply unreadable: {error}"));
-        assert!(
-            status.success(),
-            "tcp client failed: exit={:?}",
-            status.code()
-        );
+        assert!(status.success(), "tcp client failed: exit={:?}", status.code());
         let _ = read;
         let mut fields = text.split_whitespace();
-        let received = fields
-            .next()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0);
+        let received = fields.next().and_then(|value| value.parse().ok()).unwrap_or(0);
         (received, fields.next() == Some("True"))
     }
 
@@ -1161,8 +1126,7 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
     phase.enter("mapping observation");
     let left = phase.left("b mapping observation");
     wait_until("b mapping observation", left.min(CYCLE), || {
-        cell.member("b").status()["connectivity"]["mapping"]["external"].as_str()
-            == Some(&b_mesh.to_string())
+        cell.member("b").status()["connectivity"]["mapping"]["external"].as_str() == Some(&b_mesh.to_string())
     });
     phase.enter("announcement");
     let left = phase.left("b announce success");
@@ -1184,17 +1148,12 @@ fn private_dht_process_discovery_authenticates_tun_traffic() {
     let (a_id, b_id) = (cell.fixture.nodes[0].id, cell.fixture.nodes[1].id);
     phase.enter("lookup authentication");
     let left = phase.left("a authenticated b from the DHT record");
-    wait_until(
-        "a authenticated b from the DHT record",
-        left.min(CYCLE),
-        || cell.active_paths("a", b_id) >= 1,
-    );
-    let neighbor = cell.neighbor("a", b_id).unwrap_or_else(|| {
-        panic!(
-            "a: no discovered neighbor; {}",
-            phase_diagnostics(&cell, &phase)
-        )
+    wait_until("a authenticated b from the DHT record", left.min(CYCLE), || {
+        cell.active_paths("a", b_id) >= 1
     });
+    let neighbor = cell
+        .neighbor("a", b_id)
+        .unwrap_or_else(|| panic!("a: no discovered neighbor; {}", phase_diagnostics(&cell, &phase)));
     assert_eq!(
         neighbor["configured"],
         json!([]),
@@ -1259,15 +1218,10 @@ fn two_daemons_discover_each_other_without_a_dht_router_fixture() {
     let mut cell = Cell::prepare(true, Topology::UserspaceDirect);
     let first = cell.member("b").config();
     let follower = cell.member("a").config();
-    let port = first["connectivity"]["dht"]["listen_port"]
-        .as_u64()
-        .unwrap();
+    let port = first["connectivity"]["dht"]["listen_port"].as_u64().unwrap();
     let bootstrap = format!("127.0.0.1:{port}");
     assert_eq!(first["connectivity"]["dht"]["bootstrap"], json!([]));
-    assert_eq!(
-        follower["connectivity"]["dht"]["bootstrap"],
-        json!([bootstrap])
-    );
+    assert_eq!(follower["connectivity"]["dht"]["bootstrap"], json!([bootstrap]));
     for config in [&first, &follower] {
         assert_eq!(config["bootstraps"], json!([]));
         let dht = &config["connectivity"]["dht"];
@@ -1278,23 +1232,19 @@ fn two_daemons_discover_each_other_without_a_dht_router_fixture() {
     cell.start("b");
     cell.await_ready("b", READY);
     assert_eq!(cell.active_paths("b", cell.member("a").id), 0);
-    wait_until(
-        "first peer listening on its configured DHT port",
-        READY,
-        || cell.member("b").status()["connectivity"]["dht"]["local"] == bootstrap,
-    );
+    wait_until("first peer listening on its configured DHT port", READY, || {
+        cell.member("b").status()["connectivity"]["dht"]["local"] == bootstrap
+    });
     cell.start("a");
     cell.await_ready("a", READY);
 
     let ids = [hex(&cell.member("a").id), hex(&cell.member("b").id)];
     let has_direct_path = |status: &Value, peer: &str| {
-        status["scheduler"]["paths"]
-            .as_array()
-            .is_some_and(|paths| {
-                paths
-                    .iter()
-                    .any(|path| path["peer"] == peer && path["next_hop"] == peer)
-            })
+        status["scheduler"]["paths"].as_array().is_some_and(|paths| {
+            paths
+                .iter()
+                .any(|path| path["peer"] == peer && path["next_hop"] == peer)
+        })
     };
     let phase = Phase::at("direct discovery", CYCLE + CYCLE);
     // The first peer must publish through the follower, then a lookup must find the record.
@@ -1303,18 +1253,11 @@ fn two_daemons_discover_each_other_without_a_dht_router_fixture() {
         if has_direct_path(&statuses[0], &ids[1]) && has_direct_path(&statuses[1], &ids[0]) {
             break statuses;
         }
-        assert!(
-            Instant::now() < phase.deadline,
-            "{}",
-            phase_diagnostics(&cell, &phase)
-        );
+        assert!(Instant::now() < phase.deadline, "{}", phase_diagnostics(&cell, &phase));
         thread::sleep(Duration::from_millis(200));
     };
     let [a_counters, b_counters] = [cell.member("a").counters(), cell.member("b").counters()];
-    assert!(
-        b_counters["dht_announce_success_total"] >= 1,
-        "{b_counters:?}"
-    );
+    assert!(b_counters["dht_announce_success_total"] >= 1, "{b_counters:?}");
     assert!(
         a_counters["discovery_candidates_authenticated_total"] >= 1,
         "{a_counters:?}"
@@ -1346,8 +1289,7 @@ fn a_cell_without_announcement_reaches_no_authenticated_path() {
     phase.enter("mapping observation");
     let left = phase.left("b mapping observation");
     wait_until("b mapping observation", left.min(CYCLE), || {
-        cell.member("b").status()["connectivity"]["mapping"]["external"].as_str()
-            == Some(&b_mesh.to_string())
+        cell.member("b").status()["connectivity"]["mapping"]["external"].as_str() == Some(&b_mesh.to_string())
     });
     for role in ["a", "b"] {
         assert!(
@@ -1410,10 +1352,7 @@ fn a_cell_without_announcement_reaches_no_authenticated_path() {
         })
     );
     let (_addresses, mappings) = cell.shutdown();
-    assert!(
-        mappings >= 1,
-        "the fixture never answered a real mapping request"
-    );
+    assert!(mappings >= 1, "the fixture never answered a real mapping request");
 }
 
 /// The nested shape that must be refused: an outer process creates its own `lo`-only network
@@ -1460,12 +1399,7 @@ fn a_nested_user_namespace_is_refused_before_any_system_operation() {
         .expect("nested probe");
     let status = reap(&mut probe, COMMAND, "nested ownership probe");
     let mut stdout = String::new();
-    probe
-        .stdout
-        .as_mut()
-        .unwrap()
-        .read_to_string(&mut stdout)
-        .unwrap();
+    probe.stdout.as_mut().unwrap().read_to_string(&mut stdout).unwrap();
     assert!(status.success(), "nested probe failed: {stdout}");
     // Either the kernel refuses the query (EPERM) or it answers with a different owner; both are
     // the side-effect-free refusal this cell relies on, and neither is "the environment failed".
@@ -1512,10 +1446,7 @@ fn ownership_check_accepts_only_the_cells_own_network_namespace() {
         let answer = netns_owner(Path::new(candidate));
         match answer {
             Ok(owner) => {
-                assert_ne!(
-                    owner, own,
-                    "{candidate} cannot be owned by this cell's user namespace"
-                );
+                assert_ne!(owner, own, "{candidate} cannot be owned by this cell's user namespace");
                 refused.push(json!({"path": candidate, "answer": "different_owner"}));
             }
             Err(error) => refused.push(json!({

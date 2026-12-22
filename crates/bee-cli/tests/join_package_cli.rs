@@ -19,14 +19,7 @@ impl Fixture {
         let device = directory(root.path(), "device");
         let identity = bee_local_config::identity::create(&device.join("identity")).unwrap();
         let output = bee_command()
-            .args([
-                "network",
-                "create",
-                "--name",
-                "test",
-                "--cidr",
-                "10.94.0.0/24",
-            ])
+            .args(["network", "create", "--name", "test", "--cidr", "10.94.0.0/24"])
             .arg(&net)
             .output()
             .unwrap();
@@ -61,10 +54,7 @@ impl Fixture {
     fn rejected(&self, code: &str) {
         let output = self.join();
         assert!(!output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(code),
-            "{output:?}"
-        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains(code), "{output:?}");
         assert!(!self.device.join("member.tckt").exists());
         assert!(!self.device.join("member.toml").exists());
     }
@@ -74,28 +64,19 @@ fn redeem_writes_permanent_ticket_config_and_owner_bound_governance() {
     let fixture = Fixture::new();
     let peer = fixture.root.path().join("peer.tckt");
     let other = fixture.root.path().join("other.tckt");
-    let authority =
-        bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let authority = bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
     let cert = fs::read(fixture.package.join("member.tckt")).unwrap();
     for path in [&peer, &other] {
         let mut claims = Ticket::decode(&cert).unwrap().claims;
         claims.subject = bee_core::identity::Identity::generate().unwrap().public();
-        common::write(
-            path,
-            &Ticket::sign(claims, &authority).unwrap().encode().unwrap(),
-        );
+        common::write(path, &Ticket::sign(claims, &authority).unwrap().encode().unwrap());
     }
     let output = bee_command()
         .args(["member", "join", "--json", "--package"])
         .arg(&fixture.package)
         .args(["--local-socket", "--bootstrap"])
         .arg(&peer)
-        .args([
-            "127.0.0.1:51821",
-            "--bind",
-            "127.0.0.1:51820",
-            "--bootstrap",
-        ])
+        .args(["127.0.0.1:51821", "--bind", "127.0.0.1:51820", "--bootstrap"])
         .arg(&other)
         .args(["127.0.0.1:51822", "--bootstrap"])
         .arg(&peer)
@@ -139,10 +120,8 @@ fn redeem_writes_permanent_ticket_config_and_owner_bound_governance() {
 #[test]
 fn verified_package_produces_android_config_and_tunnel() {
     let fixture = Fixture::new();
-    let network = bee_local_config::network_config::parse(
-        &fs::read(fixture.package.join("network.toml")).unwrap(),
-    )
-    .unwrap();
+    let network =
+        bee_local_config::network_config::parse(&fs::read(fixture.package.join("network.toml")).unwrap()).unwrap();
     let verified = bee_provision::verify_package(&fixture.package, &fixture.device).unwrap();
     let reservation = network
         .ip_reservations
@@ -151,18 +130,14 @@ fn verified_package_produces_android_config_and_tunnel() {
         .unwrap();
     let pool = &network.ip_pools[&reservation.pool];
     assert_eq!(verified.address, Some(reservation.address));
-    assert_eq!(
-        verified.pool.map(|pool| pool.prefix_len()),
-        Some(pool.prefix_len)
-    );
+    assert_eq!(verified.pool.map(|pool| pool.prefix_len()), Some(pool.prefix_len));
     assert_eq!(verified.realm, network.realm.unwrap());
     assert_eq!(verified.epoch, network.epoch);
     let options = bee_provision::AndroidOptions {
         bind: vec!["127.0.0.1:0".parse().unwrap()],
         ..Default::default()
     };
-    let joined =
-        bee_provision::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
+    let joined = bee_provision::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
     assert_eq!(joined.node_config_path.file_name().unwrap(), "node.toml");
     let config = fs::read(&joined.node_config_path).unwrap();
     bee_local_config::android::parse(&config).unwrap();
@@ -173,22 +148,14 @@ fn verified_package_produces_android_config_and_tunnel() {
     for _ in 0..2 {
         assert!(matches!(
             bee_node::test_android_startup(&joined.node_config_path),
-            Err(bee_core::Error::Store(
-                bee_core::StoreError::SequenceJournalRequired
-            ))
+            Err(bee_core::Error::Store(bee_core::StoreError::SequenceJournalRequired))
         ));
         assert!(!journal.exists());
     }
     let doc: toml_edit::DocumentMut = std::str::from_utf8(&config).unwrap().parse().unwrap();
-    assert_eq!(
-        doc["identity_file"].as_str(),
-        fixture.device.join("identity").to_str()
-    );
+    assert_eq!(doc["identity_file"].as_str(), fixture.device.join("identity").to_str());
     assert_eq!(doc["ticket_file"].as_str(), joined.ticket_path.to_str());
-    assert_eq!(
-        doc["state_dir"].as_str(),
-        fixture.device.join("state").to_str()
-    );
+    assert_eq!(doc["state_dir"].as_str(), fixture.device.join("state").to_str());
     assert_eq!(doc["roots"][0].as_str(), Some(hex(&verified.root).as_str()));
     assert_eq!(doc["bind"][0].as_str(), Some("127.0.0.1:0"));
     assert_eq!(doc["initialize"].as_bool(), Some(true));
@@ -196,18 +163,12 @@ fn verified_package_produces_android_config_and_tunnel() {
         doc["management"]["snapshot_file"].as_str(),
         joined.snapshot_path.to_str()
     );
-    assert_eq!(
-        doc["management"]["root"].as_str(),
-        Some(hex(&verified.root).as_str())
-    );
+    assert_eq!(doc["management"]["root"].as_str(), Some(hex(&verified.root).as_str()));
     assert_eq!(
         doc["management"]["realm"].as_str(),
         Some(hex(verified.realm.as_bytes()).as_str())
     );
-    assert_eq!(
-        doc["management"]["epoch"].as_integer(),
-        Some(verified.epoch as i64)
-    );
+    assert_eq!(doc["management"]["epoch"].as_integer(), Some(verified.epoch as i64));
     let tunnel = fs::read(&joined.tunnel_path).unwrap();
     assert_eq!(
         tunnel,
@@ -249,19 +210,12 @@ fn android_config_keeps_caller_supplied_network_settings() {
         dns: vec!["192.0.2.53".parse().unwrap()],
         lan: vec!["192.168.4.0/24".parse().unwrap()],
     };
-    let joined =
-        bee_provision::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
+    let joined = bee_provision::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
     let config = fs::read(&joined.node_config_path).unwrap();
     bee_local_config::android::parse(&config).unwrap();
     let doc: toml_edit::DocumentMut = std::str::from_utf8(&config).unwrap().parse().unwrap();
-    assert_eq!(
-        doc["bootstraps"][0]["endpoints"][0].as_str(),
-        Some("192.0.2.1:5555")
-    );
-    assert_eq!(
-        doc["routes"][0]["node"].as_str(),
-        Some(hex(&[1; 32]).as_str())
-    );
+    assert_eq!(doc["bootstraps"][0]["endpoints"][0].as_str(), Some("192.0.2.1:5555"));
+    assert_eq!(doc["routes"][0]["node"].as_str(), Some(hex(&[1; 32]).as_str()));
     let tunnel = fs::read_to_string(joined.tunnel_path).unwrap();
     assert!(tunnel.ends_with("dns=192.0.2.53\nlan=192.168.4.0/24\n"));
 }
@@ -336,20 +290,17 @@ fn runtime_config_validation_rejects_invalid_bind_and_route() {
         bind: vec!["192.0.2.10:51820".parse().unwrap()],
         ..Default::default()
     };
-    let joined =
-        bee_provision::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
+    let joined = bee_provision::join_android_package(&fixture.package, &fixture.device, &options).unwrap();
     let text = fs::read_to_string(joined.node_config_path).unwrap();
     assert!(bee_local_config::android::parse(text.as_bytes()).is_ok());
     let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
     doc["bind"] = toml_edit::value(toml_edit::Array::new());
     assert!(matches!(
         bee_local_config::android::parse(doc.to_string().as_bytes()),
-        Err(bee_core::Error::Decode(
-            bee_core::DecodeError::InvalidValue {
-                field: "bind addresses",
-                ..
-            }
-        ))
+        Err(bee_core::Error::Decode(bee_core::DecodeError::InvalidValue {
+            field: "bind addresses",
+            ..
+        }))
     ));
     let mut doc: toml_edit::DocumentMut = text.parse().unwrap();
     let mut routes = toml_edit::ArrayOfTables::new();
@@ -360,12 +311,10 @@ fn runtime_config_validation_rejects_invalid_bind_and_route() {
     doc["routes"] = toml_edit::Item::ArrayOfTables(routes);
     assert!(matches!(
         bee_local_config::android::parse(doc.to_string().as_bytes()),
-        Err(bee_core::Error::Decode(
-            bee_core::DecodeError::InvalidValue {
-                field: "routes",
-                ..
-            }
-        ))
+        Err(bee_core::Error::Decode(bee_core::DecodeError::InvalidValue {
+            field: "routes",
+            ..
+        }))
     ));
 }
 
@@ -373,12 +322,9 @@ fn runtime_config_validation_rejects_invalid_bind_and_route() {
 fn signed_default_route_pool_is_rejected() {
     use bee_core::management::{Action, Op, OperationClaims, PERMANENT, SetIpPool, State};
     let fixture = Fixture::new();
-    let authority =
-        bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
-    let config = bee_local_config::network_config::parse(
-        &fs::read(fixture.package.join("network.toml")).unwrap(),
-    )
-    .unwrap();
+    let authority = bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let config =
+        bee_local_config::network_config::parse(&fs::read(fixture.package.join("network.toml")).unwrap()).unwrap();
     let path = fixture.package.join("governance.snap");
     let mut state = State::new(config.network, authority.public(), config.epoch).unwrap();
     state.install_snapshot(&fs::read(&path).unwrap()).unwrap();
@@ -416,9 +362,7 @@ fn signed_default_route_pool_is_rejected() {
     };
     assert!(matches!(
         bee_provision::join_android_package(&fixture.package, &fixture.device, &options),
-        Err(bee_core::Error::Rpc(
-            bee_core::RpcFailure::AndroidPoolPrefixTooWide
-        ))
+        Err(bee_core::Error::Rpc(bee_core::RpcFailure::AndroidPoolPrefixTooWide))
     ));
     assert!(!fixture.device.join("node.toml").exists());
 }
@@ -426,35 +370,25 @@ fn signed_default_route_pool_is_rejected() {
 #[test]
 fn certificate_with_different_not_before_is_rejected() {
     let fixture = Fixture::new();
-    let authority =
-        bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let authority = bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
     let path = fixture.package.join("member.tckt");
     let mut claims = Ticket::decode(&fs::read(&path).unwrap()).unwrap().claims;
     claims.not_before -= 1;
-    rewrite(
-        &path,
-        &Ticket::sign(claims, &authority).unwrap().encode().unwrap(),
-    );
+    rewrite(&path, &Ticket::sign(claims, &authority).unwrap().encode().unwrap());
     fixture.rejected("The member certificate does not match the invitation");
 }
 #[test]
 fn expired_invite_is_rejected() {
     let fixture = Fixture::new();
-    let authority =
-        bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let authority = bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
     let path = fixture.package.join("invite.tckt");
     let mut claims = Ticket::decode(&fs::read(&path).unwrap()).unwrap().claims;
     claims.not_before = common::wall() - 7200;
     claims.expires = claims.not_before + 3600;
-    rewrite(
-        &path,
-        &Ticket::sign(claims, &authority).unwrap().encode().unwrap(),
-    );
+    rewrite(&path, &Ticket::sign(claims, &authority).unwrap().encode().unwrap());
     assert!(matches!(
         bee_provision::verify_package(&fixture.package, &fixture.device),
-        Err(bee_core::Error::Rpc(
-            bee_core::RpcFailure::TicketNotValidNow
-        ))
+        Err(bee_core::Error::Rpc(bee_core::RpcFailure::TicketNotValidNow))
     ));
     fixture.rejected("Invalid signature or insufficient governance permission");
 }
@@ -467,15 +401,11 @@ fn missing_certificate_is_rejected() {
 #[test]
 fn wrong_revision_is_rejected() {
     let fixture = Fixture::new();
-    let authority =
-        bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
+    let authority = bee_local_config::identity::load(&fixture.net.join("authority.identity")).unwrap();
     let path = fixture.package.join("member.tckt");
     let mut claims = Ticket::decode(&fs::read(&path).unwrap()).unwrap().claims;
     claims.revision += 1;
-    rewrite(
-        &path,
-        &Ticket::sign(claims, &authority).unwrap().encode().unwrap(),
-    );
+    rewrite(&path, &Ticket::sign(claims, &authority).unwrap().encode().unwrap());
     fixture.rejected("The member certificate does not match the invitation");
 }
 #[test]
@@ -497,9 +427,7 @@ fn substituted_governance_root_is_rejected() {
     let fixture = Fixture::new();
     let path = fixture.package.join("member.toml.template");
     let mut doc: toml_edit::DocumentMut = fs::read_to_string(&path).unwrap().parse().unwrap();
-    doc["management"]["root"] = toml_edit::value(hex(&bee_core::identity::Identity::generate()
-        .unwrap()
-        .public()));
+    doc["management"]["root"] = toml_edit::value(hex(&bee_core::identity::Identity::generate().unwrap().public()));
     rewrite(&path, doc.to_string().as_bytes());
     fixture.rejected("The governance root does not match the issuer");
 }

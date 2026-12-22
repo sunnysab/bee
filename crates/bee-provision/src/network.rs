@@ -51,30 +51,21 @@ fn parse_cidr(value: &str) -> std::result::Result<Cidr, CreateError> {
         value: value.to_owned(),
         reason: reason.to_owned(),
     };
-    let (address, prefix) = value
-        .split_once('/')
-        .ok_or_else(|| invalid("expected IP/prefix"))?;
+    let (address, prefix) = value.split_once('/').ok_or_else(|| invalid("expected IP/prefix"))?;
     let address: IpAddr = address.parse().map_err(|_| invalid("invalid IP address"))?;
-    let prefix: u8 = prefix
-        .parse()
-        .map_err(|_| invalid("invalid prefix length"))?;
-    let cidr = Cidr::new(address, prefix)
-        .map_err(|_| invalid("prefix length is out of range or host bits are not zero"))?;
+    let prefix: u8 = prefix.parse().map_err(|_| invalid("invalid prefix length"))?;
+    let cidr =
+        Cidr::new(address, prefix).map_err(|_| invalid("prefix length is out of range or host bits are not zero"))?;
     if matches!(address, IpAddr::V4(v4) if v4.is_unspecified() && prefix == 0) {
         return Err(invalid("IPv4 default route 0.0.0.0/0 is not a pool"));
     }
     if address.is_ipv4() {
         for (base, prefix, reason) in [
             ("127.0.0.0", 8, "pool must not overlap loopback addresses"),
-            (
-                "169.254.0.0",
-                16,
-                "pool must not overlap link-local addresses",
-            ),
+            ("169.254.0.0", 16, "pool must not overlap link-local addresses"),
             ("224.0.0.0", 4, "pool must not overlap multicast addresses"),
         ] {
-            let reserved =
-                Cidr::new(base.parse().expect("fixed IP address"), prefix).expect("fixed CIDR");
+            let reserved = Cidr::new(base.parse().expect("fixed IP address"), prefix).expect("fixed CIDR");
             if cidr.overlaps(&reserved) {
                 return Err(invalid(reason));
             }
@@ -86,15 +77,15 @@ fn parse_cidr(value: &str) -> std::result::Result<Cidr, CreateError> {
                 field: "address pool prefix",
                 ..
             }) => "IPv6 prefix must be /48 or longer",
+            Error::Decode(DecodeError::InvalidValue { field: "IPv6 pool", .. }) => {
+                "IPv6 pool must be an RFC 4193 ULA in fd00::/8"
+            }
             Error::Decode(DecodeError::InvalidValue {
-                field: "IPv6 pool",
-                ..
-            }) => "IPv6 pool must be an RFC 4193 ULA in fd00::/8",
-            Error::Decode(DecodeError::InvalidValue {
-                field: "IPAM address",
-                ..
+                field: "IPAM address", ..
             }) => match address {
-                IpAddr::V4(_) => "IPv4 pool address must not be unspecified, broadcast, multicast, loopback or link-local",
+                IpAddr::V4(_) => {
+                    "IPv4 pool address must not be unspecified, broadcast, multicast, loopback or link-local"
+                }
                 IpAddr::V6(_) => "IPv6 pool must be an RFC 4193 ULA in fd00::/8",
             },
             Error::Rpc(RpcFailure::VipConflict) => "pool must not overlap the reserved VIP range",
@@ -171,9 +162,7 @@ pub fn create_network(
             reason: "pools in the same realm must not overlap".into(),
         });
     }
-    if !output.is_absolute()
-        || !matches!(output.components().next_back(), Some(Component::Normal(_)))
-    {
+    if !output.is_absolute() || !matches!(output.components().next_back(), Some(Component::Normal(_))) {
         return Err(Error::Rpc(RpcFailure::NetworkCreatePathInvalid).into());
     }
     let parent = output
@@ -267,11 +256,9 @@ pub fn create_network(
     File::open(&temporary.0)?.sync_all()?;
     let from = CString::new(temporary.0.as_os_str().as_bytes())
         .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
-    let to = CString::new(output.as_os_str().as_bytes())
-        .map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
-    if let Err(error) =
-        bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to)
-    {
+    let to =
+        CString::new(output.as_os_str().as_bytes()).map_err(|_| Error::Rpc(RpcFailure::NetworkCreatePathInvalid))?;
+    if let Err(error) = bee_platform::fs::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to) {
         return if error.kind() == std::io::ErrorKind::AlreadyExists {
             Err(Error::Rpc(RpcFailure::NetworkCreatePathExists).into())
         } else {

@@ -30,22 +30,14 @@ fn network(value: &str) -> Result<bee_core::NetworkId, &'static str> {
 
 pub(super) fn run(command: Command) -> ExitCode {
     match command {
-        Command::Run {
-            config,
-            policy,
-            json,
-        } => super::result(
+        Command::Run { config, policy, json } => super::result(
             "GUEST_FAILED",
             super::output::events(json).and_then(|()| match policy {
                 Some(policy) => service::run_native_guest(&config, &policy),
                 None => service::run_guest(&config),
             }),
         ),
-        Command::KeyCreate {
-            network_id,
-            path,
-            json,
-        } => {
+        Command::KeyCreate { network_id, path, json } => {
             use bee_core::service::grant::guest_id;
             use bee_node::management_rpc::hex;
             let created = bee::identity::create(&path).map(|identity| {

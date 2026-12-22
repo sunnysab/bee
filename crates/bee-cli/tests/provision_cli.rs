@@ -10,20 +10,14 @@ use std::{ffi::OsStr, fs, os::unix::fs::symlink, path::Path, process::Output};
 
 /// 参数错误与已存在都只走这一个前缀；调用方再核对具体错误码。
 fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr)
-        .trim_end()
-        .to_owned()
+    String::from_utf8_lossy(&output.stderr).trim_end().to_owned()
 }
 
 fn cli(command: &[&str], path: &Path) -> Output {
     bee_command().args(command).arg(path).output().unwrap()
 }
 fn success(output: Output) -> Value {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.stderr.is_empty());
     serde_json::from_slice(&output.stdout).unwrap()
 }
@@ -50,10 +44,7 @@ fn host_config_rejects_bad_coexist_flags_before_writing() {
     let owned = OwnedDir::new("bee-host-config");
     let file = owned.path().join("host.toml");
     for (flags, error) in [
-        (
-            &["--coexist-fwmark"][..],
-            "The provisioning arguments are invalid",
-        ),
+        (&["--coexist-fwmark"][..], "The provisioning arguments are invalid"),
         (
             &["--coexist-fwmark", "0xg/0xff@10"],
             "The provisioning arguments are invalid",
@@ -62,12 +53,7 @@ fn host_config_rejects_bad_coexist_flags_before_writing() {
         (&["--coexist-fwmark", "1/0xfe@10"], "HOST_COEXIST_MARK"),
         (&["--coexist-fwmark", "0/1@32766"], "HOST_COEXIST_PRIORITY"),
         (
-            &[
-                "--coexist-fwmark",
-                "1/1@5200",
-                "--coexist-fwmark",
-                "2/2@5200",
-            ],
+            &["--coexist-fwmark", "1/1@5200", "--coexist-fwmark", "2/2@5200"],
             "HOST_COEXIST_PRIORITY",
         ),
         (
@@ -90,11 +76,7 @@ fn host_config_rejects_bad_coexist_flags_before_writing() {
         }
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
-        assert!(
-            stderr(&output).ends_with(error),
-            "{flags:?}: {}",
-            stderr(&output)
-        );
+        assert!(stderr(&output).ends_with(error), "{flags:?}: {}", stderr(&output));
         assert!(!file.exists());
     }
 }
@@ -151,18 +133,9 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
     for name in ["device-a", "device-b"] {
         directory(dir, name);
     }
-    let authority = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
-    let a = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("device-a/identity"),
-    ));
-    let b = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("device-b/identity"),
-    ));
+    let authority = success(cli(&["identity", "create", "--json"], &dir.join("authority")));
+    let a = success(cli(&["identity", "create", "--json"], &dir.join("device-a/identity")));
+    let b = success(cli(&["identity", "create", "--json"], &dir.join("device-b/identity")));
     assert_ne!(a["public"], b["public"]);
     for (path, created) in [
         (dir.join("authority"), &authority),
@@ -200,14 +173,8 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
             .verify([7; 6], &[array32(b["public"].as_str().unwrap())], now)
             .is_err()
     );
-    assert_eq!(
-        ticket.claims.subject,
-        array32(a["public"].as_str().unwrap())
-    );
-    assert_ne!(
-        ticket.claims.subject,
-        array32(b["public"].as_str().unwrap())
-    );
+    assert_eq!(ticket.claims.subject, array32(a["public"].as_str().unwrap()));
+    assert_ne!(ticket.claims.subject, array32(b["public"].as_str().unwrap()));
     let wrong_sequence = dir.join("device-b/wrong-member.sequence");
     let management = bee_local_config::management_store::Config {
         state_file: dir.join("device-a/management"),
@@ -230,9 +197,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
             now,
             0,
         ),
-        Err(bee_core::Error::Rpc(
-            bee_core::RpcFailure::SelfTicketMismatch
-        ))
+        Err(bee_core::Error::Rpc(bee_core::RpcFailure::SelfTicketMismatch))
     ));
     assert!(!wrong_sequence.exists());
     assert!(!wrong_sequence.with_extension("sequence.auth").exists());
@@ -263,10 +228,7 @@ fn devices_keep_their_own_identities_and_original_verification_accepts_the_issue
 fn omitted_expiry_is_a_long_lived_ticket() {
     let owned = OwnedDir::new("bee-provision-expiry");
     let dir = owned.path();
-    let public = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
+    let public = success(cli(&["identity", "create", "--json"], &dir.join("authority")));
     let mut cfg = config(dir, &public);
     cfg.as_object_mut().unwrap().remove("expires");
     let path = dir.join("issue.toml");
@@ -280,10 +242,7 @@ fn omitted_expiry_is_a_long_lived_ticket() {
 fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let public = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
+    let public = success(cli(&["identity", "create", "--json"], &dir.join("authority")));
     let original = fs::read(dir.join("authority")).unwrap();
     let base = config(dir, &public);
     let mut cases = Vec::new();
@@ -300,10 +259,7 @@ fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
         ("authority_file", json!("relative")),
         ("output_file", json!("relative")),
         ("expires", json!(1)),
-        (
-            "expires",
-            json!(base["not_before"].as_u64().unwrap() + 3601),
-        ),
+        ("expires", json!(base["not_before"].as_u64().unwrap() + 3601)),
         ("not_before", json!(i64::MAX)),
         ("revoked", json!(true)),
     ] {
@@ -323,11 +279,7 @@ fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
             .replace("expires = \"never\"", "expires = \"forever\"")
             .into_bytes(),
     );
-    cases.push(
-        encoded
-            .replace("expires = \"never\"", "expires = 1.0")
-            .into_bytes(),
-    );
+    cases.push(encoded.replace("expires = \"never\"", "expires = 1.0").into_bytes());
     cases.push(format!("{encoded}\n[relay]\na = 1\n").into_bytes());
     cases.push(
         encoded
@@ -354,34 +306,19 @@ fn invalid_issuance_does_not_publish_a_ticket_or_modify_the_authority() {
 fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let public = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
+    let public = success(cli(&["identity", "create", "--json"], &dir.join("authority")));
     let original = fs::read(dir.join("authority")).unwrap();
-    rejected(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
+    rejected(cli(&["identity", "create", "--json"], &dir.join("authority")));
     symlink(dir.join("authority"), dir.join("identity-link")).unwrap();
-    rejected(cli(
-        &["identity", "show", "--json"],
-        &dir.join("identity-link"),
-    ));
-    rejected(cli(
-        &["identity", "create", "--json"],
-        &dir.join("identity-link"),
-    ));
+    rejected(cli(&["identity", "show", "--json"], &dir.join("identity-link")));
+    rejected(cli(&["identity", "create", "--json"], &dir.join("identity-link")));
     set_mode(dir.join("authority"), 0o644);
     rejected(cli(&["identity", "show", "--json"], &dir.join("authority")));
     set_mode(dir.join("authority"), 0o600);
     let cfg = config(dir, &public);
     write(&dir.join("issue.toml"), &toml_config(&cfg));
     symlink(dir.join("issue.toml"), dir.join("config-link")).unwrap();
-    rejected(cli(
-        &["ticket", "issue", "--json"],
-        &dir.join("config-link"),
-    ));
+    rejected(cli(&["ticket", "issue", "--json"], &dir.join("config-link")));
     set_mode(dir.join("issue.toml"), 0o644);
     rejected(cli(&["ticket", "issue", "--json"], &dir.join("issue.toml")));
     set_mode(dir.join("issue.toml"), 0o600);
@@ -404,10 +341,7 @@ fn provisioning_rejects_unsafe_files_and_never_overwrites_existing_paths() {
 fn finite_and_revoked_tickets_keep_the_original_membership_rules() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let public = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
+    let public = success(cli(&["identity", "create", "--json"], &dir.join("authority")));
     for revoked in [false, true] {
         let mut cfg = config(dir, &public);
         cfg["expires"] = json!(cfg["not_before"].as_u64().unwrap() + 3600);
@@ -421,11 +355,8 @@ fn finite_and_revoked_tickets_keep_the_original_membership_rules() {
         success(cli(&["ticket", "issue", "--json"], &path));
         let ticket = Ticket::decode(&fs::read(target).unwrap()).unwrap();
         let now = wall();
-        let mut members = bee_core::membership::Members::new(
-            [7; 6],
-            vec![array32(public["public"].as_str().unwrap())],
-        )
-        .unwrap();
+        let mut members =
+            bee_core::membership::Members::new([7; 6], vec![array32(public["public"].as_str().unwrap())]).unwrap();
         members.apply(ticket.clone(), now, 0).unwrap();
         assert_eq!(
             members
@@ -449,11 +380,7 @@ fn issue_options(authority: &Path, network: &str, subject: &Value) -> Vec<String
 }
 
 fn argument_list(values: &[String]) -> Vec<&OsStr> {
-    let mut arguments = vec![
-        OsStr::new("ticket"),
-        OsStr::new("issue"),
-        OsStr::new("--json"),
-    ];
+    let mut arguments = vec![OsStr::new("ticket"), OsStr::new("issue"), OsStr::new("--json")];
     arguments.extend(values.iter().map(OsStr::new));
     arguments
 }
@@ -466,10 +393,7 @@ fn network_id(public: &Value) -> bee_core::NetworkId {
 fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let authority = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
+    let authority = success(cli(&["identity", "create", "--json"], &dir.join("authority")));
     let device = success(cli(&["identity", "create", "--json"], &dir.join("device")));
     let network = "07".repeat(6);
     let target = dir.join("member.ticket");
@@ -497,10 +421,7 @@ fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
     let ticket = Ticket::decode(&bytes).unwrap();
     ticket.verify([7; 6], &[root], now).unwrap();
     assert!(ticket.verify([8; 6], &[root], now).is_err());
-    assert_eq!(
-        ticket.claims.subject,
-        array32(device["public"].as_str().unwrap())
-    );
+    assert_eq!(ticket.claims.subject, array32(device["public"].as_str().unwrap()));
     assert_eq!(ticket.claims.revision, 1);
     assert_eq!(ticket.claims.expires, u64::MAX);
     assert!(ticket.claims.not_before <= now);
@@ -519,10 +440,7 @@ fn the_option_form_signs_a_ticket_the_original_verifier_accepts() {
 fn the_option_form_honours_every_default_and_switch() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
+    success(cli(&["identity", "create", "--json"], &dir.join("authority")));
     let device = success(cli(&["identity", "create", "--json"], &dir.join("device")));
     let authority = dir.join("authority");
     let network = "07".repeat(6);
@@ -648,22 +566,13 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
     let malformed = [
         ("missing --out", base.clone()),
         ("extra positional argument", after_out(&["extra"])),
-        (
-            "duplicate --out",
-            after_out(&["--out", second.to_str().unwrap()]),
-        ),
+        ("duplicate --out", after_out(&["--out", second.to_str().unwrap()])),
         ("unknown option", after_out(&["--unknown", "value"])),
         ("mixed config and flags", after_out(&["issue.toml"])),
         ("validity zero", after_out(&["--valid-seconds", "0"])),
-        (
-            "validity above 3600",
-            after_out(&["--valid-seconds", "3601"]),
-        ),
+        ("validity above 3600", after_out(&["--valid-seconds", "3601"])),
         ("negative validity", after_out(&["--valid-seconds", "-1"])),
-        (
-            "non-numeric validity",
-            after_out(&["--valid-seconds", "abc"]),
-        ),
+        ("non-numeric validity", after_out(&["--valid-seconds", "abc"])),
         ("duplicate --relay", after_out(&["--relay", "--relay"])),
         (
             "missing --out value after --relay",
@@ -681,22 +590,13 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
                 &["--out", out],
             ),
         ),
-        (
-            "relative output path",
-            append(&base, &["--out", "relative.ticket"]),
-        ),
+        ("relative output path", append(&base, &["--out", "relative.ticket"])),
     ];
-    for ((name, args), code, error) in malformed
-        .into_iter()
-        .map(|row| (row, 2, "BAD_ARGUMENTS"))
-        .chain(bad_paths.into_iter().map(|row| {
-            (
-                row,
-                1,
-                "PROVISION_FAILED: The provisioning configuration is invalid",
-            )
-        }))
-    {
+    for ((name, args), code, error) in malformed.into_iter().map(|row| (row, 2, "BAD_ARGUMENTS")).chain(
+        bad_paths
+            .into_iter()
+            .map(|row| (row, 1, "PROVISION_FAILED: The provisioning configuration is invalid")),
+    ) {
         let output = bee_command()
             .current_dir(dir)
             .args(argument_list(&args))
@@ -704,11 +604,7 @@ fn the_option_form_refuses_bad_shapes_and_bounds() {
             .unwrap();
         assert_eq!(output.status.code(), Some(code), "{name}: {output:?}");
         assert!(output.stdout.is_empty(), "{name}: {output:?}");
-        assert_eq!(
-            stderr(&output).lines().next(),
-            Some(error),
-            "{name}: {args:?}"
-        );
+        assert_eq!(stderr(&output).lines().next(), Some(error), "{name}: {args:?}");
         for path in [&target, &second, &dir.join("relative.ticket")] {
             assert!(!path.exists(), "{name}: published {}", path.display());
         }
@@ -741,11 +637,7 @@ fn profile_options(
 }
 
 fn profile_arguments<'a>(options: &'a [String], output: &'a Path) -> Vec<&'a OsStr> {
-    let mut arguments = vec![
-        OsStr::new("network"),
-        OsStr::new("profile"),
-        OsStr::new("--json"),
-    ];
+    let mut arguments = vec![OsStr::new("network"), OsStr::new("profile"), OsStr::new("--json")];
     arguments.extend(options.iter().map(OsStr::new));
     arguments.push(output.as_os_str());
     arguments
@@ -763,10 +655,7 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
     let dir = owned.path();
     let authority = dir.join("authority");
     success(cli(&["identity", "create", "--json"], &authority));
-    let bootstrap = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("bootstrap"),
-    ));
+    let bootstrap = success(cli(&["identity", "create", "--json"], &dir.join("bootstrap")));
     let ticket = dir.join("bootstrap.ticket");
     let binds = [
         PROFILE_BIND,
@@ -820,10 +709,7 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
 
     let path = dir.join("refused.toml");
     for (binds, error) in [
-        (
-            &[PROFILE_BIND, PROFILE_BIND][..],
-            "The network profile is invalid",
-        ),
+        (&[PROFILE_BIND, PROFILE_BIND][..], "The network profile is invalid"),
         (
             &["[2001:db8::1]:47817", "[2001:0db8:0:0:0:0:0:1]:47817"][..],
             "The network profile is invalid",
@@ -836,15 +722,9 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
         let output = argv(&profile_arguments(&options(binds), &path));
         assert_eq!(output.status.code(), Some(1));
         let message = stderr(&output);
-        assert!(
-            message.ends_with(&format!("PROVISION_FAILED: {error}")),
-            "{message}"
-        );
+        assert!(message.ends_with(&format!("PROVISION_FAILED: {error}")), "{message}");
         if error == "The network profile is invalid" {
-            assert!(
-                message.contains(&format!("{:?}", binds.last().unwrap())),
-                "{message}"
-            );
+            assert!(message.contains(&format!("{:?}", binds.last().unwrap())), "{message}");
         }
         assert!(!path.exists());
     }
@@ -854,22 +734,13 @@ fn network_profile_writes_two_through_four_ordered_binds_and_rejects_duplicates(
 fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let authority = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
-    let bootstrap = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("bootstrap"),
-    ));
+    let authority = success(cli(&["identity", "create", "--json"], &dir.join("authority")));
+    let bootstrap = success(cli(&["identity", "create", "--json"], &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let network = network_id(&authority["public"]);
     let signer = bee_local_config::identity::load(&dir.join("authority")).unwrap();
     let seed = directory(dir, "device");
-    let device = success(cli(
-        &["identity", "create", "--json"],
-        &seed.join("identity"),
-    ));
+    let device = success(cli(&["identity", "create", "--json"], &seed.join("identity")));
     // bootstrap 票据必须真实可验：`join` 会用它证明钉住的身份仍由 Authority 授权。
     write(
         &bootstrap_ticket,
@@ -902,18 +773,10 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     assert_eq!(created["event"], "network_profile_created");
     assert_eq!(created["alias"], json!("bee"));
     assert_eq!(created["network"], json!(hex(&network)));
-    assert_eq!(
-        created["authorities"],
-        json!([authority["public"].as_str().unwrap()])
-    );
+    assert_eq!(created["authorities"], json!([authority["public"].as_str().unwrap()]));
     assert_eq!(created["bootstrap_endpoints"], json!([PROFILE_ENDPOINT]));
     assert_eq!(created["path"], json!(profile.to_string_lossy()));
-    assert!(
-        created["next"]
-            .as_str()
-            .unwrap()
-            .contains("bee member join")
-    );
+    assert!(created["next"].as_str().unwrap().contains("bee member join"));
     // 输出里没有任何私钥材料：只是标识、地址与路径。键集合固定为这八项。
     let mut keys: Vec<_> = created.as_object().unwrap().keys().cloned().collect();
     keys.sort();
@@ -946,12 +809,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
         assert!(text.contains(comment), "missing {comment}");
     }
     assert_eq!(mode(&profile) & 0o077, 0);
-    assert!(
-        !fs::symlink_metadata(&profile)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
+    assert!(!fs::symlink_metadata(&profile).unwrap().file_type().is_symlink());
     let document: Value = bee_local_config::toml_config::value_tree(&bytes).unwrap();
     // 字段名与既有的管理员文档一字不差，没有多余或改名的键。
     let mut keys: Vec<_> = document.as_object().unwrap().keys().cloned().collect();
@@ -982,10 +840,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     let again = argv(&profile_arguments(&options, &profile));
     assert_eq!(again.status.code(), Some(1));
     assert!(again.stdout.is_empty());
-    assert_eq!(
-        stderr(&again),
-        "PROVISION_FAILED: The network profile already exists"
-    );
+    assert_eq!(stderr(&again), "PROVISION_FAILED: The network profile already exists");
     assert_eq!(bytes, fs::read(&profile).unwrap());
     // 生成的 profile 能被既有加载器接受：同一份 NetworkID 派生出的票据让 `join` 接受它。
     let member_ticket = dir.join("device.ticket");
@@ -1006,8 +861,7 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
     assert_eq!(joined["network"], json!(hex(&network)));
     assert_eq!(joined["bootstraps"], json!([PROFILE_ENDPOINT]));
     let member: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap())
-            .unwrap();
+        bee_local_config::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap()).unwrap();
     assert_eq!(member["bind"], json!([PROFILE_BIND]));
     // 成员配置不再写 `scope`：部署范围不是成员可以声明的属性。
     assert!(member.get("scope").is_none());
@@ -1018,15 +872,9 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
             "endpoints": [PROFILE_ENDPOINT],
         }])
     );
-    assert_eq!(
-        member["roots"],
-        json!([authority["public"].as_str().unwrap()])
-    );
+    assert_eq!(member["roots"], json!([authority["public"].as_str().unwrap()]));
     // `state/` 是刚刚由 `join` 建立的那一个，路径来自同一个状态目录。
-    assert_eq!(
-        member["state_dir"],
-        json!(seed.join("state").to_string_lossy())
-    );
+    assert_eq!(member["state_dir"], json!(seed.join("state").to_string_lossy()));
     assert_eq!(member["initialize"], true);
     assert_eq!(member["alias"], "bee");
 }
@@ -1037,22 +885,13 @@ fn a_generated_network_profile_is_accepted_by_join_and_never_replaced() {
 fn a_network_profile_and_join_accept_public_unicast_addresses() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let authority = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
-    let bootstrap = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("bootstrap"),
-    ));
+    let authority = success(cli(&["identity", "create", "--json"], &dir.join("authority")));
+    let bootstrap = success(cli(&["identity", "create", "--json"], &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let network = network_id(&authority["public"]);
     let signer = bee_local_config::identity::load(&dir.join("authority")).unwrap();
     let seed = directory(dir, "device");
-    let device = success(cli(
-        &["identity", "create", "--json"],
-        &seed.join("identity"),
-    ));
+    let device = success(cli(&["identity", "create", "--json"], &seed.join("identity")));
     write(
         &bootstrap_ticket,
         &Ticket::sign(
@@ -1085,8 +924,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     assert_eq!(created["event"], "network_profile_created");
     assert_eq!(created["bootstrap_endpoints"], json!([PUBLIC_ENDPOINT]));
     assert!(created.get("scope").is_none());
-    let document: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
+    let document: Value = bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     assert_eq!(document["bind"], json!([PUBLIC_BIND]));
     assert_eq!(document["bootstrap_endpoints"], json!([PUBLIC_ENDPOINT]));
     assert_eq!(document["dht_bootstrap"], json!([PUBLIC_ENDPOINT]));
@@ -1121,8 +959,7 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
     assert_eq!(joined["event"], "joined");
     assert_eq!(joined["bootstraps"], json!([PUBLIC_ENDPOINT]));
     let member: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap())
-            .unwrap();
+        bee_local_config::toml_config::value_tree(&fs::read(seed.join("member.toml")).unwrap()).unwrap();
     assert_eq!(member["bind"], json!([PUBLIC_BIND]));
     assert!(member.get("scope").is_none());
     assert_eq!(
@@ -1140,14 +977,8 @@ fn a_network_profile_and_join_accept_public_unicast_addresses() {
 fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    let authority = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
-    let bootstrap = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("bootstrap"),
-    ));
+    let authority = success(cli(&["identity", "create", "--json"], &dir.join("authority")));
+    let bootstrap = success(cli(&["identity", "create", "--json"], &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let signer = bee_local_config::identity::load(&dir.join("authority")).unwrap();
     write(
@@ -1182,8 +1013,7 @@ fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
     assert_eq!(created["event"], "network_profile_created");
     // 写出的文档保持操作员给出的写法，不替他们改成解析结果。
     assert_eq!(created["bootstrap_endpoints"], json!([hostname]));
-    let document: Value =
-        bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
+    let document: Value = bee_local_config::toml_config::value_tree(&fs::read(&profile).unwrap()).unwrap();
     assert_eq!(document["bootstrap_endpoints"], json!([hostname]));
 
     // 一个解不出来的名字与一个根本不是地址的词都不是可用的 profile，且不留文件。
@@ -1210,14 +1040,8 @@ fn a_network_profile_endpoint_may_name_a_host_the_join_loader_resolves() {
 fn a_generated_network_profile_refuses_non_unicast_or_portless_addresses() {
     let owned = OwnedDir::new("bee-provision");
     let dir = owned.path();
-    success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("authority"),
-    ));
-    let bootstrap = success(cli(
-        &["identity", "create", "--json"],
-        &dir.join("bootstrap"),
-    ));
+    success(cli(&["identity", "create", "--json"], &dir.join("authority")));
+    let bootstrap = success(cli(&["identity", "create", "--json"], &dir.join("bootstrap")));
     let bootstrap_ticket = dir.join("bootstrap.ticket");
     let profile = dir.join("network.toml");
     // 通配、组播、广播和端口 0 名不到任何一个对端，因此不进入 profile；公网单播不在这个列表里。

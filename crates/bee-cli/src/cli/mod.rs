@@ -45,11 +45,7 @@ use clap::{CommandFactory, Parser};
 
 /// Bee 虚拟网络管理工具
 #[derive(Parser)]
-#[command(
-    name = "bee",
-    disable_help_subcommand = true,
-    args_conflicts_with_subcommands = true
-)]
+#[command(name = "bee", disable_help_subcommand = true, args_conflicts_with_subcommands = true)]
 struct Cli {
     /// 显示版本号
     #[arg(short = 'V', long)]
@@ -97,17 +93,14 @@ enum Command {
 }
 
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
-    let cli = match Cli::try_parse_from(
-        std::iter::once(OsStr::new("bee")).chain(args.iter().map(OsString::as_os_str)),
-    ) {
+    let cli = match Cli::try_parse_from(std::iter::once(OsStr::new("bee")).chain(args.iter().map(OsString::as_os_str)))
+    {
         Ok(cli) => cli,
         Err(error) => {
             if error.use_stderr() {
                 let code = match args {
                     [group, ..] if group == OsStr::new("doctor") => "DOCTOR_BAD_ARGUMENTS",
-                    [group, action, ..]
-                        if group == OsStr::new("member") && action == OsStr::new("bench") =>
-                    {
+                    [group, action, ..] if group == OsStr::new("member") && action == OsStr::new("bench") => {
                         if error.kind() == clap::error::ErrorKind::InvalidValue {
                             "BENCH_BAD_CHANNEL"
                         } else {
@@ -161,6 +154,5 @@ fn result(error_prefix: &str, result: bee_core::Result<()>) -> ExitCode {
 
 #[cfg(any(target_os = "linux", windows))]
 fn decode<const N: usize>(value: &str) -> bee_core::Result<[u8; N]> {
-    bee_node::management_rpc::decode(value)
-        .map_err(|_| bee_core::Error::Rpc(bee_core::RpcFailure::BadProvisionConfig))
+    bee_node::management_rpc::decode(value).map_err(|_| bee_core::Error::Rpc(bee_core::RpcFailure::BadProvisionConfig))
 }

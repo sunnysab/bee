@@ -19,10 +19,7 @@ impl<T> WorkerReplies<T> {
         )
     }
 
-    pub fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
+    pub fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
         use std::task::Poll;
         if self.pending.is_none() {
             let Some(reply) = std::task::ready!(self.receiver.poll_recv(cx)) else {
@@ -34,15 +31,11 @@ impl<T> WorkerReplies<T> {
     }
 
     pub fn try_recv(&mut self) -> Result<T, tokio::sync::mpsc::error::TryRecvError> {
-        self.pending
-            .take()
-            .map_or_else(|| self.receiver.try_recv(), Ok)
+        self.pending.take().map_or_else(|| self.receiver.try_recv(), Ok)
     }
 
     pub fn blocking_recv(&mut self) -> Option<T> {
-        self.pending
-            .take()
-            .or_else(|| self.receiver.blocking_recv())
+        self.pending.take().or_else(|| self.receiver.blocking_recv())
     }
 
     pub async fn recv(&mut self) -> Option<T> {

@@ -8,10 +8,7 @@
 
 use bee_core::RpcFailure;
 use bee_core::{DecodeError, Error, Result};
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-support"))
-))]
+#[cfg(any(target_os = "android", all(target_os = "linux", any(test, feature = "test-support"))))]
 use std::{
     fs::OpenOptions,
     io::Read,
@@ -21,10 +18,7 @@ use std::{
 use std::{net::SocketAddr, path::PathBuf};
 
 /// 配置上限；与 `service::member_config` 的同类边界保持同一量级。
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-support"))
-))]
+#[cfg(any(target_os = "android", all(target_os = "linux", any(test, feature = "test-support"))))]
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 /// 静态邻居上限，与监听地址上限同源。
 pub const MAX_NEIGHBORS: usize = bee_core::transport::MAX_BIND_ADDRESSES;
@@ -117,20 +111,14 @@ pub fn parse(bytes: &[u8]) -> Result<Config> {
     Ok(config)
 }
 
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-support"))
-))]
+#[cfg(any(target_os = "android", all(target_os = "linux", any(test, feature = "test-support"))))]
 pub fn load(path: &Path) -> Result<Config> {
     let bytes = protected(path, MAX_CONFIG_BYTES)?;
     parse(&bytes)
 }
 
 /// 读取一份只对本 UID 开放、非符号链接的普通文件。
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-support"))
-))]
+#[cfg(any(target_os = "android", all(target_os = "linux", any(test, feature = "test-support"))))]
 pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -148,32 +136,22 @@ pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>> {
         ));
     }
     let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    Read::by_ref(&mut file).take(max as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > max {
-        return Err(invalid(
-            "android configuration file",
-            "file exceeds the size limit",
-        ));
+        return Err(invalid("android configuration file", "file exceeds the size limit"));
     }
     Ok(bytes)
 }
 
 pub fn hex32(text: &str) -> Result<[u8; 32]> {
-    bee_core::encoding::decode_mixed_radix(text)
-        .ok_or_else(|| invalid("node ID", "expected 32 hexadecimal bytes"))
+    bee_core::encoding::decode_mixed_radix(text).ok_or_else(|| invalid("node ID", "expected 32 hexadecimal bytes"))
 }
 
 pub fn realm(text: &str) -> Result<bee_core::management::RealmId> {
-    text.parse()
-        .map_err(|_| invalid("realm ID", "invalid identifier"))
+    text.parse().map_err(|_| invalid("realm ID", "invalid identifier"))
 }
 
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-support"))
-))]
+#[cfg(any(target_os = "android", all(target_os = "linux", any(test, feature = "test-support"))))]
 pub fn read_ticket(path: &Path) -> Result<bee_core::membership::Ticket> {
     bee_core::membership::Ticket::decode(&protected(path, bee_core::membership::TICKET_LEN)?)
 }
@@ -245,10 +223,7 @@ mod tests {
         ] {
             assert!(matches!(
                 hex32(bad),
-                Err(Error::Decode(DecodeError::InvalidValue {
-                    field: "node ID",
-                    ..
-                }))
+                Err(Error::Decode(DecodeError::InvalidValue { field: "node ID", .. }))
             ));
         }
     }
@@ -256,10 +231,7 @@ mod tests {
     #[test]
     fn bind_entries_are_literal_unicast_pairs_only() {
         // 与 `member_config` 的字面绑定规则一致：监听项必须是具体单播地址，通配被拒绝。
-        assert_eq!(
-            addresses(&["192.0.2.9:51830".to_owned()]).unwrap()[0].port(),
-            51830
-        );
+        assert_eq!(addresses(&["192.0.2.9:51830".to_owned()]).unwrap()[0].port(), 51830);
         for bad in [
             vec!["eth0:51830".to_owned()],
             // 与 Linux 的字面绑定规则一致：通配不是具体地址，端口 0 也不是具体端口。
@@ -325,10 +297,7 @@ node = "cc"
 next = "dd"
 "#;
         let config: Config = crate::toml_config::deserialize(text.as_bytes()).unwrap();
-        assert_eq!(
-            config.management.snapshot_file,
-            PathBuf::from("/a/governance.snap")
-        );
+        assert_eq!(config.management.snapshot_file, PathBuf::from("/a/governance.snap"));
         assert_eq!(config.management.root, "aa");
         assert_eq!(config.management.epoch, 1);
         assert_eq!(config.management.realm, "bb");
@@ -339,29 +308,17 @@ next = "dd"
         assert_eq!(config.bind, ["192.0.2.9:51830"]);
         assert!(config.initialize);
         assert_eq!(config.bootstraps.len(), 1);
-        assert_eq!(
-            config.bootstraps[0].ticket_file,
-            PathBuf::from("/a/peer.ticket")
-        );
+        assert_eq!(config.bootstraps[0].ticket_file, PathBuf::from("/a/peer.ticket"));
         assert_eq!(config.bootstraps[0].endpoints, ["192.0.2.8:51830"]);
         assert_eq!(config.routes.len(), 1);
         assert_eq!(
-            (
-                config.routes[0].node.as_str(),
-                config.routes[0].next.as_str()
-            ),
+            (config.routes[0].node.as_str(), config.routes[0].next.as_str()),
             ("cc", "dd")
         );
-        assert_eq!(
-            endpoints(&config.bootstraps[0].endpoints).unwrap()[0].port(),
-            51830
-        );
+        assert_eq!(endpoints(&config.bootstraps[0].endpoints).unwrap()[0].port(), 51830);
         assert!(matches!(
             hex32(&config.routes[0].node),
-            Err(Error::Decode(DecodeError::InvalidValue {
-                field: "node ID",
-                ..
-            }))
+            Err(Error::Decode(DecodeError::InvalidValue { field: "node ID", .. }))
         ));
     }
 

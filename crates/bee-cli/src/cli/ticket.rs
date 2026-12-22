@@ -66,9 +66,7 @@ impl Fields {
         let (Some(authority), Some(network), Some(public), Some(out)) =
             (self.authority, self.network, self.public, self.out)
         else {
-            return Err(bee_core::Error::Rpc(
-                bee_core::RpcFailure::BadProvisionArguments,
-            ));
+            return Err(bee_core::Error::Rpc(bee_core::RpcFailure::BadProvisionArguments));
         };
         let now = bee_provision::unix_seconds()?;
         ticket::issue(
