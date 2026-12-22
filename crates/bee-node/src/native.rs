@@ -13,9 +13,7 @@ use bee_core::native::{Interface, Protocol};
 use bee_core::transport::TransportKind;
 use bee_core::{Error, NodeId, Result};
 #[cfg(test)]
-use bee_platform::udp::{
-    check_socket_namespace_fd, namespace_cookie, same_namespace, socket_cookie, udp_receive,
-};
+use bee_platform::udp::{check_socket_namespace_fd, namespace_cookie, same_namespace, socket_cookie, udp_receive};
 use bee_platform::udp::{socket_device, udp_fd};
 use bee_wire::{FrameKind, classify};
 use std::ffi::CString;
@@ -27,11 +25,7 @@ use std::os::fd::AsFd;
 use std::os::fd::{AsRawFd, RawFd};
 
 fn require(ok: bool, code: &'static str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::Invalid(code))
-    }
+    if ok { Ok(()) } else { Err(Error::Invalid(code)) }
 }
 
 // Keeping each concrete sockaddr avoids alignment-dependent storage casts.
@@ -82,9 +76,7 @@ fn interface(permit: &HostPermit, local: SocketAddr) -> Result<&Interface> {
         .interfaces()
         .iter()
         .filter(|interface| interface.addresses.contains(&local.ip()));
-    let interface = matches
-        .next()
-        .ok_or(Error::Invalid("NATIVE_INTERFACE_DENIED"))?;
+    let interface = matches.next().ok_or(Error::Invalid("NATIVE_INTERFACE_DENIED"))?;
     require(
         matches.next().is_none() && interface.index == index,
         "NATIVE_INTERFACE_DENIED",
@@ -118,8 +110,7 @@ fn observe_device(fd: RawFd, name: &CString) -> Result<([u8; libc::IFNAMSIZ], us
     }
     let (actual, length) = socket_device(fd)?;
     require(
-        length == name.as_bytes_with_nul().len()
-            && actual.get(..length) == Some(name.as_bytes_with_nul()),
+        length == name.as_bytes_with_nul().len() && actual.get(..length) == Some(name.as_bytes_with_nul()),
         "NATIVE_SOCKET_DEVICE",
     )?;
     // Look up the name in the calling thread's namespace, not the socket's namespace.
@@ -130,9 +121,7 @@ fn observe_device(fd: RawFd, name: &CString) -> Result<([u8; libc::IFNAMSIZ], us
         None,
     )
     .map_err(io::Error::from)?;
-    let name = name
-        .to_str()
-        .map_err(|_| Error::Invalid("NATIVE_SOCKET_DEVICE_NAME"))?;
+    let name = name.to_str().map_err(|_| Error::Invalid("NATIVE_SOCKET_DEVICE_NAME"))?;
     let index = rustix::net::netdevice::name_to_index(&current, name).map_err(io::Error::from)?;
     Ok((actual, length, index))
 }
@@ -167,10 +156,7 @@ fn set_device(fd: RawFd, name: &CString, index: u32) -> Result<()> {
     check_device(fd, name, index)
 }
 
-fn direct_interface_index(
-    local: std::net::IpAddr,
-    addresses: &[bee_interface::AddressInfo],
-) -> Option<u32> {
+fn direct_interface_index(local: std::net::IpAddr, addresses: &[bee_interface::AddressInfo]) -> Option<u32> {
     if local.is_unspecified() {
         return None;
     }
@@ -190,9 +176,7 @@ pub(crate) fn bind_direct_pmtu_device(socket: &UdpSocket) -> bool {
     if local.is_unspecified() {
         return false;
     }
-    let Ok(addresses) =
-        bee_interface::addresses(std::time::Instant::now() + std::time::Duration::from_secs(2))
-    else {
+    let Ok(addresses) = bee_interface::addresses(std::time::Instant::now() + std::time::Duration::from_secs(2)) else {
         return false;
     };
     bind_direct_pmtu_device_for_addresses(socket, local, &addresses)
@@ -251,16 +235,9 @@ pub(crate) fn check_udp_socket(permit: &HostPermit, socket: &UdpSocket) -> Resul
         }
         let local = udp_local_addr(socket)?;
         let interface = interface(permit, local)?;
-        check_device(
-            socket.as_raw_fd(),
-            &device_name(&interface.name)?,
-            interface.index,
-        )?;
+        check_device(socket.as_raw_fd(), &device_name(&interface.name)?, interface.index)?;
         let flags = rustix::fs::fcntl_getfl(socket).map_err(io::Error::from)?;
-        require(
-            flags.contains(rustix::fs::OFlags::NONBLOCK),
-            "NATIVE_SOCKET_BLOCKING",
-        )?;
+        require(flags.contains(rustix::fs::OFlags::NONBLOCK), "NATIVE_SOCKET_BLOCKING")?;
         Ok(local)
     })();
     if result.is_err() {
@@ -294,17 +271,13 @@ pub(crate) fn send_udp(
         Some(TransportKind::Udp4),
     );
     match peer {
-        Some(peer) if dynamic => permit
-            .core()
-            .check_discovery_peer(Protocol::Udp, peer, remote)?,
+        Some(peer) if dynamic => permit.core().check_discovery_peer(Protocol::Udp, peer, remote)?,
         Some(peer) => permit.core().check_peer(Protocol::Udp, peer, remote)?,
         None if classify(bytes) == FrameKind::Data => {
             return Err(Error::Invalid("NATIVE_PEER_REQUIRED"));
         }
         None if dynamic => {
-            permit
-                .core()
-                .check_discovery_endpoint(Protocol::Udp, remote)?;
+            permit.core().check_discovery_endpoint(Protocol::Udp, remote)?;
         }
         None => permit.core().check_endpoint(Protocol::Udp, remote)?,
     }
@@ -316,11 +289,7 @@ pub(crate) fn send_udp(
     Ok(socket.send_to(bytes, remote)?)
 }
 
-pub(crate) fn recv_udp(
-    permit: &HostPermit,
-    socket: &UdpSocket,
-    buffer: &mut [u8],
-) -> Result<(usize, SocketAddr)> {
+pub(crate) fn recv_udp(permit: &HostPermit, socket: &UdpSocket, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
     let local = check_udp_socket(permit, socket)?;
     #[cfg(test)]
     let received = socket_test::recv(socket, buffer);
@@ -330,23 +299,18 @@ pub(crate) fn recv_udp(
         Some(result) => result?,
         None => socket.recv_from(buffer)?,
     };
-    let accepted = permit
-        .core()
-        .check_accept(Protocol::Udp, local, remote)
-        .and_then(|_| {
-            if discovery_udp4(
-                permit.core().discovery_peers(),
-                local,
-                remote,
-                Some(TransportKind::Udp4),
-            ) {
-                permit
-                    .core()
-                    .check_discovery_endpoint(Protocol::Udp, remote)
-            } else {
-                permit.core().check_endpoint(Protocol::Udp, remote)
-            }
-        });
+    let accepted = permit.core().check_accept(Protocol::Udp, local, remote).and_then(|_| {
+        if discovery_udp4(
+            permit.core().discovery_peers(),
+            local,
+            remote,
+            Some(TransportKind::Udp4),
+        ) {
+            permit.core().check_discovery_endpoint(Protocol::Udp, remote)
+        } else {
+            permit.core().check_endpoint(Protocol::Udp, remote)
+        }
+    });
     if let Err(error) = accepted {
         // 被许可策略直接拒绝的来源不会进入协议分流，仍在此处扣费。
         permit.core().charge_bytes(n)?;
@@ -441,9 +405,7 @@ pub(crate) fn recv_batch(
         let header = &messages[i].msg_hdr;
         let length = messages[i].msg_len as usize;
         received[i] = (|| {
-            if header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
-                || length > buffers[i].len()
-            {
+            if header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 || length > buffers[i].len() {
                 return None;
             }
             let remote = udp_address(&names[i], header.msg_namelen)?;
@@ -467,9 +429,7 @@ pub(crate) fn recv_batch(
                             return None;
                         }
                         // UDP_SEGMENT 发送参数是 u16，UDP_GRO 收到的段长是本机 int。
-                        let size = libc::CMSG_DATA(header_ptr)
-                            .cast::<libc::c_int>()
-                            .read_unaligned();
+                        let size = libc::CMSG_DATA(header_ptr).cast::<libc::c_int>().read_unaligned();
                         if size <= 0 || size as usize > length {
                             return None;
                         }
@@ -556,11 +516,7 @@ impl Drop for PreviousAffinity {
 }
 
 /// 只提交同一地址的完整 DATA 帧，返回内核实际接受的前缀长度。
-pub(crate) fn send_batch(
-    socket: &UdpSocket,
-    remote: SocketAddr,
-    frames: &[&[u8]],
-) -> io::Result<usize> {
+pub(crate) fn send_batch(socket: &UdpSocket, remote: SocketAddr, frames: &[&[u8]]) -> io::Result<usize> {
     let address = Address::new(remote);
     let (name, len) = address.parts();
     let count = frames.len().min(UDP_BATCH);
@@ -579,9 +535,7 @@ pub(crate) fn send_batch(
     // UDP_SEGMENT 让内核只查一次路由。分段尺寸仅对这次发送生效，每段仍是一帧完整的 DATA。
     if count > 1
         && (1..=bee_wire::DATA_FRAME_MAX).contains(&frames[0].len())
-        && frames[..count - 1]
-            .iter()
-            .all(|f| f.len() == frames[0].len())
+        && frames[..count - 1].iter().all(|f| f.len() == frames[0].len())
         && (1..=frames[0].len()).contains(&frames[count - 1].len())
     {
         let size = frames[0].len() as u16;
@@ -685,13 +639,7 @@ pub(crate) fn mesh_udp_error(socket: &UdpSocket) -> io::Result<Option<MeshUdpErr
     // The fixed 96-byte control buffer fits in socklen_t on both libc implementations.
     msg.msg_controllen = size_of_val(&control) as _;
     // SAFETY: every buffer in msg is live, writable and sized for its input length.
-    let len = unsafe {
-        libc::recvmsg(
-            socket.as_raw_fd(),
-            &mut msg,
-            libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT,
-        )
-    };
+    let len = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT) };
     if len < 0 {
         let error = io::Error::last_os_error();
         return if error.kind() == io::ErrorKind::WouldBlock {
@@ -713,8 +661,7 @@ pub(crate) fn mesh_udp_error(socket: &UdpSocket) -> io::Result<Option<MeshUdpErr
         let mut header = libc::CMSG_FIRSTHDR(&msg);
         while let Some(cmsg) = header.as_ref() {
             let ipv4 = (cmsg.cmsg_level, cmsg.cmsg_type) == (libc::IPPROTO_IP, libc::IP_RECVERR);
-            let ipv6 =
-                (cmsg.cmsg_level, cmsg.cmsg_type) == (libc::IPPROTO_IPV6, libc::IPV6_RECVERR);
+            let ipv6 = (cmsg.cmsg_level, cmsg.cmsg_type) == (libc::IPPROTO_IPV6, libc::IPV6_RECVERR);
             let needed = libc::CMSG_LEN(size_of::<libc::sock_extended_err>() as u32) as usize;
             let remaining = control.as_ptr().addr() + msg.msg_controllen as usize - header.addr();
             let cmsg_len = cmsg.cmsg_len as usize;
@@ -731,12 +678,10 @@ pub(crate) fn mesh_udp_error(socket: &UdpSocket) -> io::Result<Option<MeshUdpErr
                         return Ok(Some(MeshUdpError::LocalMtu { remote, mtu }));
                     }
                     let ptb = (wire_is_ipv4
-                        && (error.ee_origin, error.ee_type, error.ee_code)
-                            == (libc::SO_EE_ORIGIN_ICMP, 3, 4))
+                        && (error.ee_origin, error.ee_type, error.ee_code) == (libc::SO_EE_ORIGIN_ICMP, 3, 4))
                         || (ipv6
                             && !wire_is_ipv4
-                            && (error.ee_origin, error.ee_type, error.ee_code)
-                                == (libc::SO_EE_ORIGIN_ICMP6, 2, 0));
+                            && (error.ee_origin, error.ee_type, error.ee_code) == (libc::SO_EE_ORIGIN_ICMP6, 2, 0));
                     if ptb && mtu != 0 && len as usize == quote.len() {
                         return Ok(Some(MeshUdpError::PacketTooBig { remote, mtu, quote }));
                     }
@@ -796,10 +741,7 @@ pub(crate) mod socket_test {
         local: SocketAddr,
         operation: impl FnOnce(Rc<RefCell<State>>) -> T,
     ) -> T {
-        with_entries(
-            identities.into_iter().map(|identity| (identity, local)),
-            operation,
-        )
+        with_entries(identities.into_iter().map(|identity| (identity, local)), operation)
     }
 
     pub(crate) fn with_entries<T>(
@@ -834,10 +776,7 @@ pub(crate) mod socket_test {
         pub(crate) fn inject(&mut self, fault: Fault) {
             self.injection_attempts += 1;
             if let Some(current) = self.fault {
-                assert_eq!(
-                    current, fault,
-                    "repeated injection must preserve the original fault"
-                );
+                assert_eq!(current, fault, "repeated injection must preserve the original fault");
                 return;
             }
             self.fault = Some(fault);
@@ -856,30 +795,18 @@ pub(crate) mod socket_test {
             let permit = node.native_io.native.as_ref().unwrap();
             let local = "192.0.2.1:49001".parse().unwrap();
             let remote = "192.0.2.3:49000".parse().unwrap();
-            socket_test::with(
-                vec![socket_test::identity(socket.as_raw_fd())],
-                local,
-                |spy| {
-                    permit.core().charge_control(2).unwrap();
-                    assert!(matches!(
-                        send_udp(
-                            permit,
-                            socket,
-                            Some(peer),
-                            remote,
-                            UdpPayload::Metered(&[0; 512])
-                        ),
-                        Err(Error::Transport(
-                            bee_core::TransportError::NativeRateLimited
-                        ))
-                    ));
-                    assert_eq!(spy.borrow().io.sendto, 0);
-                    permit
-                        .core()
-                        .charge_bytes(1024)
-                        .expect("a rejected control frame spends no bytes");
-                },
-            );
+            socket_test::with(vec![socket_test::identity(socket.as_raw_fd())], local, |spy| {
+                permit.core().charge_control(2).unwrap();
+                assert!(matches!(
+                    send_udp(permit, socket, Some(peer), remote, UdpPayload::Metered(&[0; 512])),
+                    Err(Error::Transport(bee_core::TransportError::NativeRateLimited))
+                ));
+                assert_eq!(spy.borrow().io.sendto, 0);
+                permit
+                    .core()
+                    .charge_bytes(1024)
+                    .expect("a rejected control frame spends no bytes");
+            });
         });
     }
 
@@ -888,19 +815,10 @@ pub(crate) mod socket_test {
         with(Vec::new(), "192.0.2.1:49001".parse().unwrap(), |state| {
             let mut state = state.borrow_mut();
             state.inject(Fault::Index);
-            state.io = Io {
-                sendto: 1,
-                recvfrom: 2,
-            };
+            state.io = Io { sendto: 1, recvfrom: 2 };
             state.consumed = 3;
             state.inject(Fault::Index);
-            assert_eq!(
-                state.io,
-                Io {
-                    sendto: 1,
-                    recvfrom: 2
-                }
-            );
+            assert_eq!(state.io, Io { sendto: 1, recvfrom: 2 });
             assert_eq!(state.consumed, 3);
             assert_eq!(state.injection_attempts, 2);
         });
@@ -924,9 +842,7 @@ pub(crate) mod socket_test {
                 return false;
             };
             let mut state = state.borrow_mut();
-            if (state.entries.is_empty() || matches(&state, fd))
-                && state.fault == Some(Fault::BindDevice)
-            {
+            if (state.entries.is_empty() || matches(&state, fd)) && state.fault == Some(Fault::BindDevice) {
                 state.consumed += 1;
                 return true;
             }
@@ -967,10 +883,7 @@ pub(crate) mod socket_test {
             Some(Ok(bytes.len()))
         })
     }
-    pub(super) fn recv(
-        socket: &UdpSocket,
-        buffer: &mut [u8],
-    ) -> Option<Result<(usize, SocketAddr)>> {
+    pub(super) fn recv(socket: &UdpSocket, buffer: &mut [u8]) -> Option<Result<(usize, SocketAddr)>> {
         ACTIVE.with(|active| {
             let active = active.borrow();
             let mut state = active.as_ref()?.borrow_mut();
@@ -1004,10 +917,7 @@ mod tests {
             let source = tx.local_addr().unwrap();
             // 第二项超出 UDP 长度限制。首项已经投送，调用者只能从未发送的位置继续。
             let oversized = vec![0; 65536];
-            assert_eq!(
-                send_batch(&tx, target, &[b"a", &oversized, b"c"]).unwrap(),
-                1
-            );
+            assert_eq!(send_batch(&tx, target, &[b"a", &oversized, b"c"]).unwrap(), 1);
             assert_eq!(send_batch(&tx, target, &[b"b", b"c"]).unwrap(), 2);
             let mut buffers = vec![[0; 65536]; 4];
             let mut received = [None; 4];
@@ -1018,9 +928,7 @@ mod tests {
                 assert_eq!(buffers[i][0], *expected);
             }
             assert_eq!(
-                recv_batch(&rx, &mut buffers, &mut received)
-                    .unwrap_err()
-                    .kind(),
+                recv_batch(&rx, &mut buffers, &mut received).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
         }
@@ -1050,9 +958,7 @@ mod tests {
             &[address(1), address(2)]
         ));
         assert!(!bind_direct_pmtu_device_for_addresses(&socket, local, &[]));
-        socket
-            .send_to(b"data", receiver.local_addr().unwrap())
-            .unwrap();
+        socket.send_to(b"data", receiver.local_addr().unwrap()).unwrap();
         let mut bytes = [0; 8];
         assert_eq!(receiver.recv_from(&mut bytes).unwrap().0, 4);
         assert_eq!(&bytes[..4], b"data");
@@ -1084,9 +990,7 @@ mod tests {
                 assert_eq!(state.borrow().consumed, 1);
             },
         );
-        socket
-            .send_to(b"data", receiver.local_addr().unwrap())
-            .unwrap();
+        socket.send_to(b"data", receiver.local_addr().unwrap()).unwrap();
         let mut bytes = [0; 8];
         assert_eq!(receiver.recv_from(&mut bytes).unwrap().0, 4);
         assert_eq!(&bytes[..4], b"data");
@@ -1117,9 +1021,7 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(1)))
             .unwrap();
         assert!(!bind_direct_pmtu_device(&socket));
-        socket
-            .send_to(b"data", receiver.local_addr().unwrap())
-            .unwrap();
+        socket.send_to(b"data", receiver.local_addr().unwrap()).unwrap();
         let mut bytes = [0; 8];
         assert_eq!(receiver.recv_from(&mut bytes).unwrap().0, 4);
         assert_eq!(&bytes[..4], b"data");
@@ -1165,9 +1067,7 @@ mod tests {
         let empty = udp_receive(&observer).unwrap();
         assert_eq!(empty.memory_bytes, 0);
         assert!(empty.buffer_bytes > 0);
-        observer
-            .send_to(b"data", observer.local_addr().unwrap())
-            .unwrap();
+        observer.send_to(b"data", observer.local_addr().unwrap()).unwrap();
         let queued = udp_receive(&observer).unwrap();
         assert!(queued.memory_bytes >= 4);
         assert_eq!(queued.drops, 0);

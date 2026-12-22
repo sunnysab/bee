@@ -41,20 +41,17 @@ impl Node {
         if self.udp_pmtu_key(key.peer, key.endpoint, now) != Some(key) {
             return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
         }
-        let peer_max = self.pmtu_capability(key).ok_or(Error::Transport(
-            bee_core::TransportError::PmtuNotNegotiated,
-        ))?;
+        let peer_max = self
+            .pmtu_capability(key)
+            .ok_or(Error::Transport(bee_core::TransportError::PmtuNotNegotiated))?;
         let local = self
             .transports
             .neighbors
             .get(&key.peer)
             .and_then(|neighbor| neighbor.mtus.get(&key.endpoint))
-            .map(|mtu| {
-                bee_core::packetizer::udp_payload_limit(*mtu, key.endpoint.address.is_ipv6())
-            })
+            .map(|mtu| bee_core::packetizer::udp_payload_limit(*mtu, key.endpoint.address.is_ipv6()))
             .unwrap_or(bee_wire::DATA_FRAME_MAX);
-        let hard = (usize::from(peer_max).min(local) as u16)
-            .min(self.transports.link_limit(key.endpoint.socket));
+        let hard = (usize::from(peer_max).min(local) as u16).min(self.transports.link_limit(key.endpoint.socket));
         let cap = self
             .observed_udp_limit(key.peer, key.endpoint, now)
             .unwrap_or(usize::from(hard))
@@ -83,14 +80,8 @@ impl Node {
         #[cfg(target_os = "linux")]
         self.check_host_endpoint(address.ip())?;
         self.check_native_sockets()?;
-        let socket = self
-            .transports
-            .sockets
-            .get(index)
-            .ok_or(Error::Invalid("NO_SOCKET"))?;
-        let result = self
-            .native_io
-            .send_udp_checked(socket, peer, address, payload);
+        let socket = self.transports.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
+        let result = self.native_io.send_udp_checked(socket, peer, address, payload);
         if result.is_err() {
             self.check_native()?;
         }
@@ -108,21 +99,15 @@ impl Node {
     ) -> Result<usize> {
         let bytes = payload.bytes();
         if classify(bytes) == FrameKind::Multicast {
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressUnsupportedDirectData,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::EgressUnsupportedDirectData));
         }
         if !self.egress.enabled() {
             return self.send_udp_frame_raw(index, peer, address, payload);
         }
         if classify(bytes) == FrameKind::Data {
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressUnsupportedDirectData,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::EgressUnsupportedDirectData));
         }
-        let cost = bytes
-            .len()
-            .saturating_add(if address.is_ipv6() { 48 } else { 28 });
+        let cost = bytes.len().saturating_add(if address.is_ipv6() { 48 } else { 28 });
         let now = self.clock_ms;
         if !self.egress.budget.check(EgressClass::Control, cost, now) {
             return Err(Error::Transport(bee_core::TransportError::OutputLimited));
@@ -154,13 +139,7 @@ impl Node {
         feature = "test-support",
         all(target_os = "linux", feature = "isolated-kernel-fixture")
     ))]
-    pub(crate) fn transmit_bytes(
-        &mut self,
-        next: NodeId,
-        address: SocketAddr,
-        bytes: &[u8],
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn transmit_bytes(&mut self, next: NodeId, address: SocketAddr, bytes: &[u8], now: u64) -> Result<()> {
         let endpoint = self.udp_endpoint(next, address)?;
         self.transmit_on(next, endpoint, bytes, now, None)
     }
@@ -200,11 +179,7 @@ impl Node {
             FrameSend {
                 frames: &[bytes],
                 data: None,
-                context: Some(FrameContext::Multicast {
-                    next,
-                    endpoint,
-                    guard,
-                }),
+                context: Some(FrameContext::Multicast { next, endpoint, guard }),
                 bypass: false,
             },
             now,
@@ -270,8 +245,7 @@ impl Node {
             if frame.network != &bee_core::SessionScope::Member(self.trust.network).bytes() {
                 return Err(Error::Path(bee_core::PathError::NetworkDenied));
             }
-            self.trust
-                .member(&bee_core::identity::node_id(frame.origin_public))?;
+            self.trust.member(&bee_core::identity::node_id(frame.origin_public))?;
             let expires = frame.expires;
             #[cfg(target_os = "linux")]
             if frame.header.message_type == bee_wire::control::multicast::MESSAGE_TYPE {
@@ -279,9 +253,7 @@ impl Node {
             }
             #[cfg(any(target_os = "linux", windows))]
             let publication = {
-                if let Ok(Payload::Autonomy { record }) =
-                    Payload::decode(frame.header.message_type, frame.payload)
-                {
+                if let Ok(Payload::Autonomy { record }) = Payload::decode(frame.header.message_type, frame.payload) {
                     self.local_publication_tag(&record, now)?
                 } else {
                     None
@@ -301,9 +273,7 @@ impl Node {
             self.path_runtime
                 .check_policy_family(next, endpoint.address.is_ipv6())?;
             if endpoint.tcp || !self.transports.pmtu_platform_ready(endpoint.socket) {
-                return Err(Error::Transport(
-                    bee_core::TransportError::PmtuPlatformDisabled,
-                ));
+                return Err(Error::Transport(bee_core::TransportError::PmtuPlatformDisabled));
             }
             let packet = bee_wire::pmtu::Packet::decode(bytes)?;
             let key = self
@@ -313,25 +283,18 @@ impl Node {
                 bee_wire::pmtu::Kind::Request => self.pmtu_capability(key),
                 bee_wire::pmtu::Kind::Ack => self.local_pmtu_capability(key),
             }
-            .ok_or(Error::Transport(
-                bee_core::TransportError::PmtuNotNegotiated,
-            ))?;
+            .ok_or(Error::Transport(bee_core::TransportError::PmtuNotNegotiated))?;
             let session = self
                 .session_engine
                 .hop_keys
                 .get(&(next, key.hop_epoch))
-                .ok_or(Error::Transport(
-                    bee_core::TransportError::PmtuNotNegotiated,
-                ))?;
+                .ok_or(Error::Transport(bee_core::TransportError::PmtuNotNegotiated))?;
             if packet.epoch() != &key.hop_epoch
-                || (packet.kind() == bee_wire::pmtu::Kind::Request
-                    && packet.measured_len() > peer_max)
+                || (packet.kind() == bee_wire::pmtu::Kind::Request && packet.measured_len() > peer_max)
             {
                 return Err(Error::Transport(bee_core::TransportError::PmtuContext));
             }
-            session
-                .send
-                .verify_pmtu(packet.authenticated_bytes(), packet.mac())?;
+            session.send.verify_pmtu(packet.authenticated_bytes(), packet.mac())?;
         }
         if matches!(kind, FrameKind::Data | FrameKind::Multicast) {
             let budget = self.outbound_budget(next, endpoint, now)?;
@@ -347,16 +310,13 @@ impl Node {
         if !neighbor.endpoints.contains(&address) {
             return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
         }
-        if !endpoint.tcp
-            && self.transports.udp_local(endpoint.socket)?.is_ipv6() != address.is_ipv6()
-        {
+        if !endpoint.tcp && self.transports.udp_local(endpoint.socket)?.is_ipv6() != address.is_ipv6() {
             return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
         }
         let (key, payload) = if endpoint.tcp {
             (None, UdpPayload::Metered(bytes))
         } else {
-            if kind == FrameKind::Pmtu
-                && bee_wire::pmtu::Packet::decode(bytes)?.kind() == bee_wire::pmtu::Kind::Request
+            if kind == FrameKind::Pmtu && bee_wire::pmtu::Packet::decode(bytes)?.kind() == bee_wire::pmtu::Kind::Request
             {
                 let key = self
                     .udp_pmtu_key(next, endpoint, now)
@@ -388,8 +348,9 @@ impl Node {
                 | FrameKind::Unknown => None,
             };
             let payload = match (&kind, mode) {
-                (FrameKind::Data, Some(IngressMode::HopAuth { .. }))
-                | (FrameKind::Multicast, _) => UdpPayload::AuthenticatedData(bytes),
+                (FrameKind::Data, Some(IngressMode::HopAuth { .. })) | (FrameKind::Multicast, _) => {
+                    UdpPayload::AuthenticatedData(bytes)
+                }
                 _ => UdpPayload::Metered(bytes),
             };
             (key, payload)
@@ -481,9 +442,7 @@ impl Node {
                 .sockets
                 .get(endpoint.socket)
                 .ok_or(Error::Invalid("NO_SOCKET"))?;
-            let sent = self
-                .native_io
-                .send_udp_frames(socket, next, address, payload, frames);
+            let sent = self.native_io.send_udp_frames(socket, next, address, payload, frames);
             if sent.is_err() {
                 self.check_native()?;
             }
@@ -516,9 +475,7 @@ impl Node {
             self.stats.udp_sent_frames += count as u64;
         }
         for bytes in &frames[..count] {
-            if let Some(metrics) =
-                path.and_then(|path| self.path_runtime.path_metrics.get_mut(&path))
-            {
+            if let Some(metrics) = path.and_then(|path| self.path_runtime.path_metrics.get_mut(&path)) {
                 if is_tcp {
                     metrics.record_tcp_enqueue(bytes.len() + 2);
                 } else {
@@ -553,11 +510,7 @@ impl Node {
         if kind == FrameKind::Data
             && let Some(path) = path
         {
-            self.note_controller_path_bytes(
-                path,
-                frames[..count].iter().map(|frame| frame.len()).sum(),
-                now,
-            );
+            self.note_controller_path_bytes(path, frames[..count].iter().map(|frame| frame.len()).sum(), now);
         }
         Ok(count)
     }
@@ -600,9 +553,7 @@ impl Node {
                     || expected_endpoint != endpoint
                     || self.dataplane.is_some_and(|selection| selection.kernel())
                 {
-                    return Err(Error::Transport(
-                        bee_core::TransportError::EgressUnsupportedBackend,
-                    ));
+                    return Err(Error::Transport(bee_core::TransportError::EgressUnsupportedBackend));
                 }
                 if !self.egress.enabled() {
                     return Err(Error::Transport(bee_core::TransportError::EgressDisabled));
@@ -610,14 +561,10 @@ impl Node {
                 self.validate_multicast_send(guard, next, endpoint, frames[0], now)?;
             }
             #[cfg(not(target_os = "linux"))]
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressUnsupportedBackend,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::EgressUnsupportedBackend));
         }
         #[cfg(target_os = "linux")]
-        if matches!(context, Some(FrameContext::Multicast { .. }))
-            && classify(frames[0]) != FrameKind::Multicast
-        {
+        if matches!(context, Some(FrameContext::Multicast { .. })) && classify(frames[0]) != FrameKind::Multicast {
             return Err(Error::Multicast(bee_core::MulticastError::Decode(
                 bee_core::DecodeError::InvalidValue {
                     field: "multicast frame context",
@@ -644,9 +591,7 @@ impl Node {
             return Err(Error::Transport(bee_core::TransportError::EgressUdpOnly));
         }
         if frames.len() != 1 {
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressBatchUnsupported,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::EgressBatchUnsupported));
         }
         let bytes = frames[0];
         let context = match context {
@@ -718,14 +663,7 @@ impl Node {
         now: u64,
         target: Option<Endpoint>,
     ) -> Result<Datagram> {
-        self.sign_packet_with(
-            next,
-            recipient,
-            payload,
-            (wall, now),
-            target,
-            (false, false),
-        )
+        self.sign_packet_with(next, recipient, payload, (wall, now), target, (false, false))
     }
 
     /// `announce_bench` is set only for an E2E SESSION_READY this build can answer;
@@ -744,9 +682,7 @@ impl Node {
         if payload.needs_ack() && self.pending.len() >= self.limits.pending {
             return Err(Error::Transport(bee_core::TransportError::PendingLimited));
         }
-        let family = self
-            .path_runtime
-            .policy_control_family(payload, self.id())?;
+        let family = self.path_runtime.policy_control_family(payload, self.id())?;
         let target = match target {
             Some(target) => target,
             None => match family {
@@ -756,11 +692,7 @@ impl Node {
         };
         #[cfg(test)]
         if let Payload::Request(request) = payload {
-            install_fault::run(
-                install_fault::Stage::RequestRandom,
-                self,
-                Some(request.path),
-            )?;
+            install_fault::run(install_fault::Stage::RequestRandom, self, Some(request.path))?;
         }
         let limit = self.control_carrier_limit(target);
         #[cfg(target_os = "linux")]
@@ -803,14 +735,8 @@ impl Node {
                 limit,
             )?
         } else {
-            self.signer.encode_with_limit(
-                &self.identity,
-                self.trust.network,
-                recipient,
-                payload,
-                wall,
-                limit,
-            )?
+            self.signer
+                .encode_with_limit(&self.identity, self.trust.network, recipient, payload, wall, limit)?
         };
         let id = bytes[9..25].try_into().expect("encoded header");
         let signed = bee_wire::envelope::SignedFrame::decode(&bytes, limit)?;
@@ -840,8 +766,8 @@ impl Node {
                     .is_some_and(|handshake| handshake.mode == Mode::NeighborAuth),
                 _ => false,
             };
-            let udp_generation = (neighbor_handshake && !target.tcp)
-                .then(|| self.transports.sockets[target.socket].generation());
+            let udp_generation =
+                (neighbor_handshake && !target.tcp).then(|| self.transports.sockets[target.socket].generation());
             self.pending.insert(
                 id,
                 Pending {
@@ -879,14 +805,7 @@ impl Node {
         now: u64,
         announce_bench: bool,
     ) -> Result<Datagram> {
-        let packet = self.sign_packet_with(
-            next,
-            recipient,
-            payload,
-            (wall, now),
-            None,
-            (announce_bench, false),
-        )?;
+        let packet = self.sign_packet_with(next, recipient, payload, (wall, now), None, (announce_bench, false))?;
         self.transmit(&packet, now)?;
         Ok(packet)
     }
@@ -933,17 +852,12 @@ impl Node {
                     self.sign_packet(next, recipient, &payload, wall, now, None)?
                 }
                 Effect::Forward { next } => {
-                    let bytes = Envelope::forward(
-                        original.ok_or(Error::Invalid("MISSING_FORWARD_FRAME"))?,
-                    )?;
+                    let bytes = Envelope::forward(original.ok_or(Error::Invalid("MISSING_FORWARD_FRAME"))?)?;
                     let id = bytes[9..25].try_into().expect("validated header");
-                    if self.pending.len() >= self.limits.pending && !self.pending.contains_key(&id)
-                    {
+                    if self.pending.len() >= self.limits.pending && !self.pending.contains_key(&id) {
                         return Err(Error::Transport(bee_core::TransportError::PendingLimited));
                     }
-                    let family = self
-                        .path_runtime
-                        .forward_control_family(&bytes, self.id())?;
+                    let family = self.path_runtime.forward_control_family(&bytes, self.id())?;
                     let target = match family {
                         Some(ipv6) => self.ready_data_endpoint(next, now, Some(ipv6))?,
                         None => self.ready_control_endpoint(next, now)?,

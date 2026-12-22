@@ -31,9 +31,7 @@ impl<'a> UdpPayload<'a> {
 
     pub(crate) fn charge(self, policy: &dyn TransportPolicy) -> Result<()> {
         match self {
-            Self::AuthenticatedData(bytes)
-                if matches!(classify(bytes), FrameKind::Data | FrameKind::Multicast) =>
-            {
+            Self::AuthenticatedData(bytes) if matches!(classify(bytes), FrameKind::Data | FrameKind::Multicast) => {
                 Ok(())
             }
             _ => policy.charge_datagram(self.bytes().len()),
@@ -121,9 +119,7 @@ impl GroSocket {
             return Ok(count);
         }
         // 按上一批的聚合度限制预读。估计偏低时仅复制跨轮次尾部，偏高时继续非阻塞读取。
-        let limit = buffers
-            .len()
-            .min(budget.div_ceil(self.segments_per_message));
+        let limit = buffers.len().min(budget.div_ceil(self.segments_per_message));
         let n = socket.try_io(tokio::io::Interest::READABLE, |raw| {
             native::recv_batch(raw, &mut buffers[..limit], received)
         })?;
@@ -208,9 +204,7 @@ impl NativeIo {
     pub(crate) fn protect_windows_host(&mut self, index: u32) -> Result<()> {
         for (interface, generation) in self.direct_interfaces.iter().flatten() {
             if !self.direct_pending.contains(generation)
-                && interface
-                    .as_ref()
-                    .is_none_or(|interface| interface.index() == index)
+                && interface.as_ref().is_none_or(|interface| interface.index() == index)
             {
                 return Err(Error::Invalid("WINDOWS_HOST_UNDERLAY_REQUIRED"));
             }
@@ -248,10 +242,7 @@ impl NativeIo {
     }
 
     #[cfg(target_os = "windows")]
-    pub(super) fn ensure_windows_underlay(
-        &self,
-        interface: Option<&permit::interface::Interface>,
-    ) -> Result<()> {
+    pub(super) fn ensure_windows_underlay(&self, interface: Option<&permit::interface::Interface>) -> Result<()> {
         if let Some(tunnel) = self.host_tunnel_index
             && interface.is_none_or(|interface| interface.index() == tunnel)
         {
@@ -290,8 +281,7 @@ impl NativeIo {
 
     #[cfg(target_os = "windows")]
     pub(super) fn retire_direct_interface(&mut self, index: usize) {
-        if let Some((_, generation)) = self.direct_interfaces.get_mut(index).and_then(Option::take)
-        {
+        if let Some((_, generation)) = self.direct_interfaces.get_mut(index).and_then(Option::take) {
             self.direct_pending.remove(&generation);
         }
     }
@@ -310,8 +300,7 @@ impl NativeIo {
             self.policy
                 .check_outbound_source(bee_core::native::Protocol::Udp, local)?
         } else {
-            self.policy
-                .check_bind(bee_core::native::Protocol::Udp, local)?
+            self.policy.check_bind(bee_core::native::Protocol::Udp, local)?
         };
         let (interface, _) = self
             .direct_interfaces
@@ -320,9 +309,7 @@ impl NativeIo {
             .find(|(_, generation)| *generation == socket.generation())
             .ok_or(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))?;
         if let Some(tunnel) = self.host_tunnel_index
-            && interface
-                .as_ref()
-                .is_none_or(|interface| interface.index() == tunnel)
+            && interface.as_ref().is_none_or(|interface| interface.index() == tunnel)
         {
             return Err(Error::Invalid("WINDOWS_HOST_UNDERLAY_REQUIRED"));
         }
@@ -346,9 +333,7 @@ impl NativeIo {
         self.direct_interfaces
             .iter()
             .flatten()
-            .any(|(interface, generation)| {
-                interface.is_some() && *generation == socket.generation()
-            })
+            .any(|(interface, generation)| interface.is_some() && *generation == socket.generation())
     }
 
     #[cfg(test)]
@@ -377,16 +362,13 @@ impl NativeIo {
                 None
             };
             for (index, socket) in sockets.slots() {
-                let Some((interface, generation)) =
-                    self.direct_interfaces.get(index).and_then(Option::as_ref)
-                else {
+                let Some((interface, generation)) = self.direct_interfaces.get(index).and_then(Option::as_ref) else {
                     return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
                 };
                 if *generation != socket.generation() {
                     return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
                 }
-                let index = policy
-                    .check_outbound_source(bee_core::native::Protocol::Udp, socket.local_addr()?)?;
+                let index = policy.check_outbound_source(bee_core::native::Protocol::Udp, socket.local_addr()?)?;
                 if let Some(interface) = interface {
                     if index != 0 && index != interface.index() {
                         return Err(Error::Rpc(RpcFailure::WindowsInterfaceDenied));
@@ -404,10 +386,7 @@ impl NativeIo {
     }
 
     #[cfg(target_os = "windows")]
-    pub(super) fn poll_interface_ready(
-        &self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    pub(super) fn poll_interface_ready(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         if self.native.is_some()
             || !self.direct_pending.is_empty()
             || self
@@ -423,10 +402,7 @@ impl NativeIo {
     }
 
     #[cfg(target_os = "windows")]
-    pub(super) fn upgrade_direct_interfaces(
-        &mut self,
-        transports: &mut NeighborTransports,
-    ) -> Result<()> {
+    pub(super) fn upgrade_direct_interfaces(&mut self, transports: &mut NeighborTransports) -> Result<()> {
         if self.native.is_some() || self.direct_pending.is_empty() {
             return Ok(());
         }
@@ -435,22 +411,18 @@ impl NativeIo {
             if !self.direct_pending.contains(&generation) {
                 continue;
             }
-            let Some((_, expected)) = self.direct_interfaces.get(index).and_then(Option::as_ref)
-            else {
+            let Some((_, expected)) = self.direct_interfaces.get(index).and_then(Option::as_ref) else {
                 return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
             };
             if *expected != generation {
                 return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
             }
-            let (interface, pending) =
-                permit::interface::Interface::try_bind_direct(socket, &*self.policy)?;
+            let (interface, pending) = permit::interface::Interface::try_bind_direct(socket, &*self.policy)?;
             if pending {
                 return Err(permit::interface::snapshot_pending());
             }
             if let Some(tunnel) = self.host_tunnel_index
-                && interface
-                    .as_ref()
-                    .is_none_or(|interface| interface.index() == tunnel)
+                && interface.as_ref().is_none_or(|interface| interface.index() == tunnel)
             {
                 return Err(Error::Invalid("WINDOWS_HOST_UNDERLAY_REQUIRED"));
             }
@@ -460,11 +432,7 @@ impl NativeIo {
                 false
             };
             transports.pmtu_socket_ready[index] = ready.then_some(generation);
-            if let Some(entry) = self
-                .direct_interfaces
-                .get_mut(index)
-                .and_then(Option::as_mut)
-            {
+            if let Some(entry) = self.direct_interfaces.get_mut(index).and_then(Option::as_mut) {
                 entry.0 = interface;
             }
             self.direct_pending.remove(&generation);
@@ -530,9 +498,7 @@ impl NativeIo {
                 None
             };
             for (index, socket) in transports.sockets.slots() {
-                let Some((interface, generation)) =
-                    self.direct_interfaces.get(index).and_then(Option::as_ref)
-                else {
+                let Some((interface, generation)) = self.direct_interfaces.get(index).and_then(Option::as_ref) else {
                     return Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized));
                 };
                 if *generation != socket.generation() {
@@ -559,15 +525,8 @@ impl NativeIo {
             .is_ok()
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "connectivity", feature = "connectivity-dht")
-    ))]
-    pub(super) fn discovered_peer_address_permitted(
-        &self,
-        peer: NodeId,
-        address: SocketAddr,
-    ) -> bool {
+    #[cfg(all(target_os = "linux", any(feature = "connectivity", feature = "connectivity-dht")))]
+    pub(super) fn discovered_peer_address_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
         if let Some(permit) = &self.native {
             // An isolated DHT role only admits explicitly declared peers.
             if permit.core().isolated_dht_role() {
@@ -596,11 +555,9 @@ impl NativeIo {
     ) -> Result<usize> {
         #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native {
-            return bee_platform::socket::try_udp(
-                socket,
-                tokio::io::Interest::WRITABLE,
-                |socket| native::send_udp(permit, socket, peer, address, payload),
-            );
+            return bee_platform::socket::try_udp(socket, tokio::io::Interest::WRITABLE, |socket| {
+                native::send_udp(permit, socket, peer, address, payload)
+            });
         }
         #[cfg(target_os = "windows")]
         let interface_lease = {
@@ -717,11 +674,7 @@ impl NativeIo {
         None
     }
 
-    pub(super) fn recv_udp(
-        &self,
-        socket: &runtime::Io<UdpSocket>,
-        buffer: &mut [u8],
-    ) -> Result<(usize, SocketAddr)> {
+    pub(super) fn recv_udp(&self, socket: &runtime::Io<UdpSocket>, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
         #[cfg(target_os = "windows")]
         if let Some(permit) = &self.native {
             let (length, remote, lease) = permit.recv_udp(socket, buffer)?;
@@ -730,54 +683,44 @@ impl NativeIo {
                 return Err(error);
             }
             if lease.ensure_fresh().is_err() {
-                return Err(Error::Transport(
-                    bee_core::TransportError::PolicyDatagramDenied,
-                ));
+                return Err(Error::Transport(bee_core::TransportError::PolicyDatagramDenied));
             }
             return Ok((length, remote));
         }
         #[cfg(target_os = "windows")]
         let interface_lease = self.check_direct_socket(socket, false)?;
-        let received =
-            bee_platform::socket::try_udp(socket, tokio::io::Interest::READABLE, |raw| {
-                #[cfg(target_os = "linux")]
-                if let Some(permit) = &self.native {
-                    return native::recv_udp(permit, raw, buffer);
-                }
-                #[cfg(target_os = "windows")]
-                if let Some((Some(interface), _)) = self
-                    .direct_interfaces
-                    .iter()
-                    .flatten()
-                    .find(|(_, generation)| *generation == socket.generation())
-                {
-                    return permit::receive::recv(
-                        raw,
-                        buffer,
-                        interface.local(),
-                        interface.index(),
-                    );
-                }
-                raw.recv_from(buffer).map_err(Into::into)
-            })?;
+        let received = bee_platform::socket::try_udp(socket, tokio::io::Interest::READABLE, |raw| {
+            #[cfg(target_os = "linux")]
+            if let Some(permit) = &self.native {
+                return native::recv_udp(permit, raw, buffer);
+            }
+            #[cfg(target_os = "windows")]
+            if let Some((Some(interface), _)) = self
+                .direct_interfaces
+                .iter()
+                .flatten()
+                .find(|(_, generation)| *generation == socket.generation())
+            {
+                return permit::receive::recv(raw, buffer, interface.local(), interface.index());
+            }
+            raw.recv_from(buffer).map_err(Into::into)
+        })?;
         #[cfg(target_os = "windows")]
         {
             self.check_received_udp(socket.local_addr()?, received.1)?;
             if let Some(lease) = &interface_lease
                 && lease.ensure_fresh().is_err()
             {
-                return Err(Error::Transport(
-                    bee_core::TransportError::PolicyDatagramDenied,
-                ));
+                return Err(Error::Transport(bee_core::TransportError::PolicyDatagramDenied));
             }
         }
         Ok(received)
     }
 
     pub(super) fn check_received_udp(&self, local: SocketAddr, remote: SocketAddr) -> Result<()> {
-        let index =
-            self.transport_policy()
-                .check_accept(bee_core::native::Protocol::Udp, local, remote)?;
+        let index = self
+            .transport_policy()
+            .check_accept(bee_core::native::Protocol::Udp, local, remote)?;
         #[cfg(target_os = "windows")]
         if self.native.is_none() && index != 0 {
             let matching = self
@@ -788,9 +731,7 @@ impl NativeIo {
                 .filter(|interface| interface.local() == local)
                 .collect::<Vec<_>>();
             if matching.len() != 1 || matching[0].index() != index {
-                return Err(Error::Transport(
-                    bee_core::TransportError::PolicyDatagramDenied,
-                ));
+                return Err(Error::Transport(bee_core::TransportError::PolicyDatagramDenied));
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -806,9 +747,10 @@ impl NativeIo {
         known: Option<NodeId>,
         transport: Option<TransportKind>,
     ) -> Result<bool> {
-        let dynamic_udp4 = self.native.as_ref().is_some_and(|permit| {
-            native::discovery_udp4(permit.core().discovery_peers(), local, address, transport)
-        });
+        let dynamic_udp4 = self
+            .native
+            .as_ref()
+            .is_some_and(|permit| native::discovery_udp4(permit.core().discovery_peers(), local, address, transport));
         if let Some(permit) = &self.native {
             permit
                 .core()
@@ -818,16 +760,12 @@ impl NativeIo {
                     .core()
                     .check_discovery_endpoint(bee_core::native::Protocol::Udp, address)?;
                 if let Some(peer) = known {
-                    permit.core().check_discovery_peer(
-                        bee_core::native::Protocol::Udp,
-                        peer,
-                        address,
-                    )?;
+                    permit
+                        .core()
+                        .check_discovery_peer(bee_core::native::Protocol::Udp, peer, address)?;
                 }
             } else {
-                permit
-                    .core()
-                    .check_endpoint(bee_core::native::Protocol::Udp, address)?;
+                permit.core().check_endpoint(bee_core::native::Protocol::Udp, address)?;
             }
         } else if !bee_core::transport::is_unicast_target(address)
             || self
@@ -835,9 +773,7 @@ impl NativeIo {
                 .check_endpoint(bee_core::native::Protocol::Udp, address)
                 .is_err()
         {
-            return Err(Error::Transport(
-                bee_core::TransportError::PolicyDatagramDenied,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::PolicyDatagramDenied));
         }
         Ok(dynamic_udp4)
     }
@@ -897,24 +833,16 @@ pub(crate) mod windows_tests {
         crate::permit::interface::wait_for_snapshot();
         node.check_native_sockets().unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sender
-            .send_to(&[0xff], node.addresses().unwrap()[0])
-            .unwrap();
+        sender.send_to(&[0xff], node.addresses().unwrap()[0]).unwrap();
         let mut peek = [0; 8];
         node.transports.sockets[0].peek_from(&mut peek).unwrap();
         let dropped = node.stats.dropped;
         inject(node.id(), Fault::Publications);
         let result = node.poll(crate::experiment::WALL, 0);
-        assert!(matches!(
-            result,
-            Err(Error::Invalid("NATIVE_RESULT_UNCERTAIN"))
-        ));
+        assert!(matches!(result, Err(Error::Invalid("NATIVE_RESULT_UNCERTAIN"))));
         assert_eq!(node.stats.dropped, dropped + 1);
         assert_eq!(
-            node.transports.sockets[0]
-                .peek_from(&mut peek)
-                .unwrap_err()
-                .kind(),
+            node.transports.sockets[0].peek_from(&mut peek).unwrap_err().kind(),
             ErrorKind::WouldBlock
         );
         assert!(FAULT.with(|fault| fault.get()).is_none());
@@ -939,18 +867,13 @@ pub(crate) mod windows_tests {
             let target = nodes[1].addresses().unwrap()[0];
             let handshake = nodes[0].begin_neighbor(receiver, WALL, 0).unwrap();
             let mut frame = [0u8; 2048];
-            let (length, source) = nodes[1].transports.sockets[0]
-                .peek_from(&mut frame)
-                .unwrap();
+            let (length, source) = nodes[1].transports.sockets[0].peek_from(&mut frame).unwrap();
             let frame = frame[..length].to_vec();
             let envelope = Envelope::decode(&frame, &nodes[1].trust, WALL).unwrap();
-            assert!(
-                matches!(&envelope.payload, Payload::Signal { id, step: 1, .. } if *id == handshake)
-            );
+            assert!(matches!(&envelope.payload, Payload::Signal { id, step: 1, .. } if *id == handshake));
             assert_eq!(source, nodes[0].addresses().unwrap()[0]);
             let pending_before: BTreeSet<_> = nodes[1].pending.keys().copied().collect();
-            let handshakes_before: BTreeSet<_> =
-                nodes[1].session_engine.handshakes.keys().copied().collect();
+            let handshakes_before: BTreeSet<_> = nodes[1].session_engine.handshakes.keys().copied().collect();
             let dropped = nodes[1]
                 .stats
                 .drop_reasons
@@ -960,11 +883,7 @@ pub(crate) mod windows_tests {
             let noise_before = nodes[1].stats.noise_started;
             inject(receiver, point);
             nodes[1].poll(WALL, 0).unwrap();
-            assert_eq!(
-                FAULT.with(|fault| fault.get()),
-                None,
-                "注入点必须被实际经过"
-            );
+            assert_eq!(FAULT.with(|fault| fault.get()), None, "注入点必须被实际经过");
             let mut peek = [0u8; 2048];
             match point {
                 Fault::Receive => {
@@ -983,10 +902,7 @@ pub(crate) mod windows_tests {
                 Fault::Publications => unreachable!("此循环只注入 UDP 收发的三个位置"),
                 Fault::Dispatch | Fault::Reply => {
                     assert_eq!(
-                        nodes[1].transports.sockets[0]
-                            .peek_from(&mut peek)
-                            .unwrap_err()
-                            .kind(),
+                        nodes[1].transports.sockets[0].peek_from(&mut peek).unwrap_err().kind(),
                         ErrorKind::WouldBlock
                     );
                     assert_eq!(
@@ -1023,9 +939,7 @@ pub(crate) mod windows_tests {
             assert!(nodes[1].replay.check(&envelope, &frame, WALL).unwrap());
             nodes[1].replay.forget(&envelope);
             if point != Fault::Receive {
-                nodes[0]
-                    .transmit_bytes(receiver, target, &frame, 0)
-                    .unwrap();
+                nodes[0].transmit_bytes(receiver, target, &frame, 0).unwrap();
             }
             nodes[1].poll(WALL, 0).unwrap();
             assert!(nodes[1].session_engine.handshakes.contains_key(&handshake));
@@ -1033,10 +947,7 @@ pub(crate) mod windows_tests {
             pump(&mut nodes, 0).unwrap();
             assert!(!nodes[0].session_engine.handshakes.contains_key(&handshake));
             assert_ne!(nodes[0].neighbor_epoch(receiver), Some(old_epoch));
-            assert_eq!(
-                nodes[0].neighbor_epoch(receiver),
-                nodes[1].neighbor_epoch(sender)
-            );
+            assert_eq!(nodes[0].neighbor_epoch(receiver), nodes[1].neighbor_epoch(sender));
         }
     }
 
@@ -1048,10 +959,7 @@ pub(crate) mod windows_tests {
             node.stats.sent_data += 1;
             Ok(())
         });
-        assert!(matches!(
-            result,
-            Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))
-        ));
+        assert!(matches!(result, Err(Error::Rpc(RpcFailure::WindowsSocketUnauthorized))));
         assert_eq!(node.stats.sent_data, 0);
     }
 
@@ -1062,10 +970,7 @@ pub(crate) mod windows_tests {
             node.stats.sent_data += 1;
             Err(crate::permit::interface::snapshot_pending())
         });
-        assert!(matches!(
-            result,
-            Err(Error::Invalid("NATIVE_RESULT_UNCERTAIN"))
-        ));
+        assert!(matches!(result, Err(Error::Invalid("NATIVE_RESULT_UNCERTAIN"))));
         assert_eq!(node.stats.sent_data, 1);
     }
 
@@ -1089,16 +994,7 @@ pub(crate) mod windows_tests {
         })
         .await;
         assert!(!node.native_io.direct_pending.contains(&generation));
-        assert_eq!(
-            node.native_io.direct_interfaces[0].as_ref().unwrap().1,
-            generation
-        );
-        assert!(
-            node.native_io.direct_interfaces[0]
-                .as_ref()
-                .unwrap()
-                .0
-                .is_some()
-        );
+        assert_eq!(node.native_io.direct_interfaces[0].as_ref().unwrap().1, generation);
+        assert!(node.native_io.direct_interfaces[0].as_ref().unwrap().0.is_some());
     }
 }

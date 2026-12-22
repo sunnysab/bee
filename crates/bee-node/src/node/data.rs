@@ -3,8 +3,8 @@ use super::send::FrameSend;
 use super::{Endpoint, Node, Received};
 use crate::egress::TransmitOutcome;
 use crate::{
-    Action, E2ePayload, EpochId, Error, Ingress, IngressMode, NodeId, PathId, Result, SessionScope,
-    TransportKind, metrics, telemetry,
+    Action, E2ePayload, EpochId, Error, Ingress, IngressMode, NodeId, PathId, Result, SessionScope, TransportKind,
+    metrics, telemetry,
 };
 use bee_core::RpcFailure;
 
@@ -35,11 +35,7 @@ impl PreparedPacket {
         let mut frames = self.packet.seal()?;
         if let Some(key) = self.hop {
             for frame in &mut frames {
-                frame.extend(key.tag(
-                    self.destination.path,
-                    self.destination.route.generation,
-                    frame,
-                )?);
+                frame.extend(key.tag(self.destination.path, self.destination.route.generation, frame)?);
             }
         }
         Ok((self.destination, frames))
@@ -94,11 +90,7 @@ impl Node {
         if binding.scope != SessionScope::Member(self.trust.network) || binding.ingress != peer {
             return Err(Error::Label(bee_core::LabelError::IngressForbidden));
         }
-        let budget = usize::from(
-            self.path_runtime
-                .paths
-                .signed_frame_budget(path, generation)?,
-        );
+        let budget = usize::from(self.path_runtime.paths.signed_frame_budget(path, generation)?);
         if bytes.len() > budget {
             return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
         }
@@ -130,11 +122,7 @@ impl Node {
                 if len > budget {
                     return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
                 }
-                match self
-                    .path_runtime
-                    .paths
-                    .remote_capacity(path, generation, now)
-                {
+                match self.path_runtime.paths.remote_capacity(path, generation, now) {
                     Some(bee_path::Capacity::Unusable) => {
                         return Err(Error::Transport(bee_core::TransportError::MtuTooSmall));
                     }
@@ -143,16 +131,11 @@ impl Node {
                     }
                     _ => {}
                 }
-                let family = self
-                    .path_runtime
-                    .path_policy_family(path, None, self.id())?;
+                let family = self.path_runtime.path_policy_family(path, None, self.id())?;
                 let endpoint = self.ready_forward_endpoint(next, now, len, family)?;
                 Some(endpoint)
             }
-            Action::Deliver {
-                peer: source,
-                epoch,
-            } => {
+            Action::Deliver { peer: source, epoch } => {
                 if self.inbox.len() + self.peering.inbox_len() >= self.limits.inbox {
                     return Err(Error::Transport(bee_core::TransportError::InboxLimited));
                 }
@@ -191,8 +174,7 @@ impl Node {
         let tcp = arrival.tcp;
         let kind = transport.unwrap_or_else(|| arrival.kind());
         metrics.record_receive(kind, bytes.len());
-        self.telemetry
-            .rx(kind, bytes.len() + if tcp { 2 } else { 0 });
+        self.telemetry.rx(kind, bytes.len() + if tcp { 2 } else { 0 });
         metrics.last_rx_ms = Some(now);
         Ok(AdmittedData {
             checked,
@@ -213,10 +195,7 @@ impl Node {
                     endpoint: target.expect("checked forward endpoint"),
                     mode,
                 },
-                Action::Deliver { peer, epoch } => AdmittedDataTarget::Deliver {
-                    source: peer,
-                    epoch,
-                },
+                Action::Deliver { peer, epoch } => AdmittedDataTarget::Deliver { source: peer, epoch },
             },
         })
     }
@@ -252,9 +231,7 @@ impl Node {
                     endpoint: target,
                 };
                 let outcome = match outbound {
-                    IngressMode::TrustedLab => {
-                        self.transmit_forward_frame(&bytes[..data_len], now, context)?
-                    }
+                    IngressMode::TrustedLab => self.transmit_forward_frame(&bytes[..data_len], now, context)?,
                     IngressMode::HopAuth { epoch } => {
                         let key = self
                             .session_engine
@@ -300,9 +277,7 @@ impl Node {
                         };
                         packet
                     }
-                    E2ePayload::Transit(_)
-                    | E2ePayload::TransitWithdrawal(_)
-                    | E2ePayload::TransitQuery(_) => {
+                    E2ePayload::Transit(_) | E2ePayload::TransitWithdrawal(_) | E2ePayload::TransitQuery(_) => {
                         return Err(Error::Rpc(RpcFailure::TransitWrongSession));
                     }
                     E2ePayload::RelayFrame(_) => {
@@ -340,14 +315,7 @@ impl Node {
     }
 
     /// Compatibility entry for callers expecting exactly one wire frame.
-    pub fn send_ip(
-        &mut self,
-        path: PathId,
-        packet: &[u8],
-        ttl: u8,
-        ipv6: Option<bool>,
-        now: u64,
-    ) -> Result<Vec<u8>> {
+    pub fn send_ip(&mut self, path: PathId, packet: &[u8], ttl: u8, ipv6: Option<bool>, now: u64) -> Result<Vec<u8>> {
         self.native_operation(|node| node.send_ip_active(path, packet, ttl, ipv6, now))
     }
 
@@ -373,9 +341,9 @@ impl Node {
                 peering: None,
             },
         )?;
-        frames.pop().ok_or(Error::Transport(
-            bee_core::TransportError::EmptyPacketization,
-        ))
+        frames
+            .pop()
+            .ok_or(Error::Transport(bee_core::TransportError::EmptyPacketization))
     }
 
     /// Complete IP packet entry; every output fragment uses the existing Session and Hop gates.
@@ -531,20 +499,12 @@ impl Node {
         let route = self.path_runtime.paths.route(path, now / 1000)?;
         #[cfg(any(target_os = "linux", windows))]
         self.check_member_lease(route.peer, now, true)?;
-        let ipv6 = self
-            .path_runtime
-            .path_policy_family(path, ipv6, self.id())?;
+        let ipv6 = self.path_runtime.path_policy_family(path, ipv6, self.id())?;
         self.check_management_access(route.peer, true, Some(now))?;
         #[cfg(target_os = "linux")]
         if let Some(context) = options.peering {
             let ip = bee_core::packet::PacketView::parse(packet)?;
-            if !self.peering_gateway_member_shape(
-                context,
-                route.peer,
-                ip.destination(),
-                ip.source(),
-                now,
-            ) {
+            if !self.peering_gateway_member_shape(context, route.peer, ip.destination(), ip.source(), now) {
                 return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
             }
         } else {
@@ -582,11 +542,7 @@ impl Node {
         // 预算仍按本包路径计算，投送前还会检查端点是否已撤回。
         #[cfg(target_os = "linux")]
         let endpoint = match options.outlet {
-            Some((next, endpoint))
-                if next == route.next && ipv6 == Some(endpoint.address.is_ipv6()) =>
-            {
-                endpoint
-            }
+            Some((next, endpoint)) if next == route.next && ipv6 == Some(endpoint.address.is_ipv6()) => endpoint,
             _ => self.ready_data_endpoint(route.next, now, ipv6)?,
         };
         #[cfg(not(target_os = "linux"))]
@@ -606,8 +562,7 @@ impl Node {
             .sessions
             .get(&(route.peer, route.epoch))
             .ok_or(Error::Path(bee_core::PathError::NoSession))?;
-        let work =
-            session.prepare_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?;
+        let work = session.prepare_packet(packet, route.label, ttl, budget, hop_auth, now / 1000)?;
         let hop = match route.mode {
             IngressMode::TrustedLab => None,
             IngressMode::HopAuth { epoch } => Some(std::sync::Arc::clone(
@@ -673,12 +628,7 @@ impl Node {
         }
         Ok(())
     }
-    pub(crate) fn transmit_packet(
-        &mut self,
-        destination: Destination,
-        frames: &[Vec<u8>],
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn transmit_packet(&mut self, destination: Destination, frames: &[Vec<u8>], now: u64) -> Result<()> {
         self.transmit_run(destination, frames, std::iter::empty(), now)
             .map(|_| ())
     }
@@ -750,9 +700,8 @@ impl Node {
                     || next.endpoint != endpoint
                     || (frame.len() > first.len()
                         && frame.len()
-                            > *budget.get_or_insert_with(|| {
-                                self.outbound_budget(route.next, endpoint, now).unwrap_or(0)
-                            }))
+                            > *budget
+                                .get_or_insert_with(|| self.outbound_budget(route.next, endpoint, now).unwrap_or(0)))
                 {
                     break;
                 }
@@ -760,11 +709,8 @@ impl Node {
                 count += 1;
             }
             if count > 1 {
-                self.path_runtime.path_policy_family(
-                    path,
-                    Some(endpoint.address.is_ipv6()),
-                    self.id(),
-                )?;
+                self.path_runtime
+                    .path_policy_family(path, Some(endpoint.address.is_ipv6()), self.id())?;
                 let outcome = self.transmit_frames_core(
                     route.next,
                     endpoint,
@@ -789,19 +735,13 @@ impl Node {
         };
         let mut outcome = TransmitOutcome::default();
         if batchable && frames.len() > 1 {
-            self.path_runtime.path_policy_family(
-                path,
-                Some(endpoint.address.is_ipv6()),
-                self.id(),
-            )?;
+            self.path_runtime
+                .path_policy_family(path, Some(endpoint.address.is_ipv6()), self.id())?;
             let mut offset = 0;
             while offset < frames.len() {
                 let mut batch = [frames[offset].as_slice(); crate::native_io::UDP_BATCH];
                 let count = (frames.len() - offset).min(batch.len());
-                for (slot, frame) in batch[..count]
-                    .iter_mut()
-                    .zip(&frames[offset..offset + count])
-                {
+                for (slot, frame) in batch[..count].iter_mut().zip(&frames[offset..offset + count]) {
                     *slot = frame;
                 }
                 let part = self.transmit_frames_core(
@@ -836,10 +776,8 @@ impl Node {
         #[cfg(target_os = "linux")]
         if frames.len() > 1
             && packet_len + overhead > usize::from(route.frame_budget)
-            && let Some(bee_path::Capacity::Bytes(confirmed)) = self
-                .path_runtime
-                .paths
-                .confirmed_capacity(path, route.generation, now)
+            && let Some(bee_path::Capacity::Bytes(confirmed)) =
+                self.path_runtime.paths.confirmed_capacity(path, route.generation, now)
             && let Ok(local) = self.outbound_budget(route.next, endpoint, now)
         {
             let wanted = local.min(usize::from(confirmed));
@@ -861,20 +799,14 @@ impl Node {
     }
 
     /// 只从队首消费匹配的包。每个出队的包仍单独通过全部交付检查。
-    pub(crate) fn receive_ip_if(
-        &mut self,
-        matches: impl Fn(&Received) -> bool,
-    ) -> Option<Received> {
+    pub(crate) fn receive_ip_if(&mut self, matches: impl Fn(&Received) -> bool) -> Option<Received> {
         self.native_operation(|node| {
             #[cfg(target_os = "linux")]
             node.check_native_sockets()?;
             while let Some(packet) = node.inbox.pop_front_if(|p| matches(p)) {
                 let allowed = node
                     .path_runtime
-                    .check_policy_distance(
-                        packet.peer,
-                        if packet.peer == packet.ingress { 1 } else { 2 },
-                    )
+                    .check_policy_distance(packet.peer, if packet.peer == packet.ingress { 1 } else { 2 })
                     .and_then(|()| {
                         let ipv6 = node.transports.udp_local(packet.socket)?.is_ipv6();
                         node.path_runtime.check_policy_family(packet.peer, ipv6)
@@ -885,35 +817,25 @@ impl Node {
                 }
                 // 入队之后、交付之前的最后一次授权：路由表、成员租约与策略都可能已经变化。
                 #[cfg(any(target_os = "linux", windows))]
-                let queued_at = Some(
-                    node.enrollment
-                        .as_ref()
-                        .map_or(0, |state| state.current_now()),
-                );
+                let queued_at = Some(node.enrollment.as_ref().map_or(0, |state| state.current_now()));
                 #[cfg(not(any(target_os = "linux", windows)))]
                 let queued_at: Option<u64> = None;
                 #[cfg(any(target_os = "linux", windows))]
-                if queued_at
-                    .is_some_and(|now| node.check_member_lease(packet.peer, now, true).is_err())
-                {
+                if queued_at.is_some_and(|now| node.check_member_lease(packet.peer, now, true).is_err()) {
                     node.stats.dropped += 1;
                     node.telemetry.record_drop("MEMBER_QUEUED_ACCESS_REJECTED");
                     continue;
                 }
                 if node
                     .check_management_access(packet.peer, false, queued_at)
-                    .and_then(|()| {
-                        node.check_management_packet(packet.peer, false, &packet.packet, queued_at)
-                    })
+                    .and_then(|()| node.check_management_packet(packet.peer, false, &packet.packet, queued_at))
                     .is_err()
                 {
                     node.stats.dropped += 1;
-                    node.telemetry
-                        .record_drop("MANAGEMENT_QUEUED_ACCESS_REJECTED");
+                    node.telemetry.record_drop("MANAGEMENT_QUEUED_ACCESS_REJECTED");
                     continue;
                 }
-                if let Err(error) = node.check_packet_acl(packet.peer, false, &packet.packet, None)
-                {
+                if let Err(error) = node.check_packet_acl(packet.peer, false, &packet.packet, None) {
                     node.record_drop(error);
                     continue;
                 }
@@ -926,17 +848,9 @@ impl Node {
         .flatten()
     }
 
-    pub(super) fn check_data_access(
-        &self,
-        path: PathId,
-        ingress: NodeId,
-        action: Action,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn check_data_access(&self, path: PathId, ingress: NodeId, action: Action, now: u64) -> Result<()> {
         let hops = self.path_runtime.paths.hops(path);
-        let path_policy = hops.map_or(Ok(()), |hops| {
-            self.path_runtime.check_path_policy_hops(hops, self.id())
-        });
+        let path_policy = hops.map_or(Ok(()), |hops| self.path_runtime.check_path_policy_hops(hops, self.id()));
         self.access_gate.check_data_access(
             (self.id(), ingress),
             action,
@@ -955,15 +869,12 @@ impl Node {
         packet: &[u8],
         now: Option<u64>,
     ) -> Result<()> {
-        let checked =
-            self.access_gate
-                .check_management_packet(self.id(), peer, outgoing, packet, now);
+        let checked = self
+            .access_gate
+            .check_management_packet(self.id(), peer, outgoing, packet, now);
         // 跨网只放宽远端地址归属，成员授权和报文 ACL 仍由收发路径逐包检查。
         #[cfg(any(target_os = "linux", windows))]
-        if matches!(
-            checked,
-            Err(Error::Rpc(RpcFailure::ManagementAddressDenied))
-        ) {
+        if matches!(checked, Err(Error::Rpc(RpcFailure::ManagementAddressDenied))) {
             match self.peering_member_authorizes_packet(peer, outgoing, packet, now) {
                 Some(true) => return Ok(()),
                 #[cfg(target_os = "linux")]
@@ -984,19 +895,11 @@ impl Node {
             self.revoke_kernel_endpoint();
         }
         self.packet_acl_epoch = self.packet_acl_epoch.wrapping_add(1);
-        self.purge_egress_matching(|context| {
-            matches!(context, super::egress::FrameContext::SourcePath { .. })
-        });
+        self.purge_egress_matching(|context| matches!(context, super::egress::FrameContext::SourcePath { .. }));
         self.access_gate.set_local_packet_acl(rules);
     }
 
-    pub(crate) fn check_packet_acl(
-        &self,
-        peer: NodeId,
-        outgoing: bool,
-        packet: &[u8],
-        now: Option<u64>,
-    ) -> Result<()> {
+    pub(crate) fn check_packet_acl(&self, peer: NodeId, outgoing: bool, packet: &[u8], now: Option<u64>) -> Result<()> {
         self.access_gate
             .check_packet_acl(self.id(), peer, outgoing, packet, now)
     }

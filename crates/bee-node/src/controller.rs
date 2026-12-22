@@ -4,12 +4,10 @@ use crate::{Node, ReadyTransport};
 #[cfg(target_os = "linux")]
 use bee_core::PeerContextId;
 use bee_core::RpcFailure;
-use bee_core::path_policy::{
-    CompiledPathPolicy, Effective, Origin, PathFamily, PolicyAuthority, RoutePolicy,
-};
+use bee_core::path_policy::{CompiledPathPolicy, Effective, Origin, PathFamily, PolicyAuthority, RoutePolicy};
 use bee_core::{
-    EpochId, Error, NetworkId, NodeId, PathId, Result, SessionError, native::NativePermit,
-    session::Mode, topology::GraphSnapshot,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, SessionError, native::NativePermit, session::Mode,
+    topology::GraphSnapshot,
 };
 use bee_path::{
     Phase,
@@ -41,9 +39,7 @@ impl Managed {
             Some(ipv6) => node.path_transport(self.id, ipv6, now),
             None => {
                 let route = node.path_runtime.paths.route(self.id, now / 1000)?;
-                let family = node
-                    .path_runtime
-                    .path_policy_family(self.id, None, node.id())?;
+                let family = node.path_runtime.path_policy_family(self.id, None, node.id())?;
                 let endpoint = node.ready_data_endpoint(route.next, now, family)?;
                 node.path_transport(self.id, endpoint.address.is_ipv6(), now)
             }
@@ -101,9 +97,7 @@ impl DirectRecovery {
             // 冷启动时中继可能先就绪，不应推迟首次直连。
             Self::Initial | Self::Direct { .. } => false,
             Self::Confirming {
-                path,
-                endpoint: old,
-                ..
+                path, endpoint: old, ..
             } if path == view.path && old == endpoint => true,
             _ => {
                 *self = Self::Confirming {
@@ -150,12 +144,10 @@ impl State {
     pub(crate) fn relay_rekeyed(&mut self, relay: NodeId) {
         // 旧首跳密钥失效时立即复核，仍由 reconcile 检查会话、授权、拓扑和退避。
         if self.manager.mode() == ScheduleMode::Failover
-            && self.targets.values().any(|target| {
-                target
-                    .paths
-                    .iter()
-                    .any(|p| p.hops.len() > 2 && p.hops[1] == relay)
-            })
+            && self
+                .targets
+                .values()
+                .any(|target| target.paths.iter().any(|p| p.hops.len() > 2 && p.hops[1] == relay))
         {
             self.next_tick = 0;
         }
@@ -219,9 +211,7 @@ impl Node {
         use bee_core::topology::{LinkView, NodeView};
         let own = self.id();
         for (peer, binding) in &self.peering.relay.peers {
-            let (Ok(own_member), Ok(peer_member)) =
-                (self.trust.member(&own), self.trust.member(peer))
-            else {
+            let (Ok(own_member), Ok(peer_member)) = (self.trust.member(&own), self.trust.member(peer)) else {
                 continue;
             };
             graph.nodes.entry(own).or_insert_with(|| NodeView {
@@ -236,9 +226,11 @@ impl Node {
                 data: peer_member.data,
                 boot: [1; 16],
             });
-            if !graph.links.iter().any(|link| {
-                (link.a == own && link.b == *peer) || (link.a == *peer && link.b == own)
-            }) {
+            if !graph
+                .links
+                .iter()
+                .any(|link| (link.a == own && link.b == *peer) || (link.a == *peer && link.b == own))
+            {
                 let transport = if binding.synthetic.is_ipv6() {
                     bee_core::transport::TransportKind::Udp6
                 } else {
@@ -278,11 +270,7 @@ impl Node {
     }
 
     /// Set the local declaration before authentication or path installation starts.
-    pub fn set_initial_path_policy(
-        &mut self,
-        policy: CompiledPathPolicy,
-        authority: PolicyAuthority,
-    ) -> Result<()> {
+    pub fn set_initial_path_policy(&mut self, policy: CompiledPathPolicy, authority: PolicyAuthority) -> Result<()> {
         if !self.session_engine.hop_keys.is_empty()
             || !self.session_engine.handshakes.is_empty()
             || self.path_runtime.paths.path_count() != 0
@@ -385,9 +373,9 @@ impl Node {
                 continue;
             };
             let allowed = [false, true].into_iter().any(|ipv6| {
-                hops.iter().enumerate().all(|(index, peer)| {
-                    index == at || rule_allows(candidate(*peer), at.abs_diff(index), ipv6)
-                })
+                hops.iter()
+                    .enumerate()
+                    .all(|(index, peer)| index == at || rule_allows(candidate(*peer), at.abs_diff(index), ipv6))
             });
             if !allowed {
                 for peer in [hops.first(), hops.last()]
@@ -405,9 +393,8 @@ impl Node {
             .keys()
             .copied()
             .filter(|peer| {
-                self.ready_transports(*peer, now).any(|(endpoint, _)| {
-                    rule_allows(candidate(*peer), 1, endpoint.address.is_ipv6())
-                })
+                self.ready_transports(*peer, now)
+                    .any(|(endpoint, _)| rule_allows(candidate(*peer), 1, endpoint.address.is_ipv6()))
             })
             .collect();
         let mut blocked = BTreeSet::new();
@@ -425,9 +412,11 @@ impl Node {
                 surviving.contains(&hops[1])
                     && [false, true].into_iter().any(|ipv6| {
                         self.path_transport_ready(*path, ipv6, now).is_ok()
-                            && hops.iter().enumerate().skip(1).all(|(distance, peer)| {
-                                rule_allows(candidate(*peer), distance, ipv6)
-                            })
+                            && hops
+                                .iter()
+                                .enumerate()
+                                .skip(1)
+                                .all(|(distance, peer)| rule_allows(candidate(*peer), distance, ipv6))
                     })
             });
             if !ready {
@@ -459,8 +448,8 @@ impl Node {
     ) -> Result<()> {
         self.check_policy_activation(&policy, authority, &governed, wall, now)?;
         #[cfg(target_os = "linux")]
-        let kernel_ipv6 = (!self.kernel_endpoints.is_empty() || self.dedicated_relay())
-            && self.transports.udp_local(0)?.is_ipv6();
+        let kernel_ipv6 =
+            (!self.kernel_endpoints.is_empty() || self.dedicated_relay()) && self.transports.udp_local(0)?.is_ipv6();
         #[cfg(target_os = "linux")]
         self.retain_kernel_endpoints(now, |hops| {
             hops.iter().enumerate().skip(1).all(|(distance, peer)| {
@@ -502,11 +491,11 @@ impl Node {
                 matches!(
                     self.path_runtime.paths.phase(*path),
                     Some(Phase::Pending | Phase::Active)
-                ) && self.path_runtime.paths.hops(*path).is_some_and(|hops| {
-                    self.path_runtime
-                        .hops_policy_family(hops, None, self.id())
-                        .is_err()
-                })
+                ) && self
+                    .path_runtime
+                    .paths
+                    .hops(*path)
+                    .is_some_and(|hops| self.path_runtime.hops_policy_family(hops, None, self.id()).is_err())
             })
             .collect();
         for path in forbidden {
@@ -550,10 +539,7 @@ impl Node {
                     .remove(&peer)
                     .expect("listed");
                 for path in &mut target.paths {
-                    if let Ok(Some(family)) =
-                        self.path_runtime
-                            .path_policy_family(path.id, None, self.id())
-                    {
+                    if let Ok(Some(family)) = self.path_runtime.path_policy_family(path.id, None, self.id()) {
                         path.family = Some(family);
                     }
                 }
@@ -629,13 +615,7 @@ impl Node {
                     )
                 });
             for plan in plans {
-                let existing = self
-                    .enrollment
-                    .as_ref()
-                    .expect("enabled")
-                    .controller
-                    .prepared
-                    .get(peer);
+                let existing = self.enrollment.as_ref().expect("enabled").controller.prepared.get(peer);
                 if existing.is_some_and(|paths| {
                     paths.iter().any(|path| {
                         path.hops == plan.hops
@@ -721,12 +701,7 @@ impl Node {
         &'static str,
         Option<&'static str>,
     ) {
-        let Some(Effective::Rule {
-            route,
-            family,
-            origin,
-        }) = self.path_runtime.effective_path_rule(view.peer)
-        else {
+        let Some(Effective::Rule { route, family, origin }) = self.path_runtime.effective_path_rule(view.peer) else {
             return (None, None, "any", None);
         };
         let origin = match origin {
@@ -746,10 +721,9 @@ impl Node {
             PathFamily::Ipv4Only => "ipv4_only",
             PathFamily::Ipv6Only => "ipv6_only",
         };
-        let fallback = (route == RoutePolicy::PreferRelay
-            && view.next_hop == view.peer
-            && !self.has_ready_relay(view.peer, now))
-        .then_some("RELAY_PREFERENCE_FALLBACK");
+        let fallback =
+            (route == RoutePolicy::PreferRelay && view.next_hop == view.peer && !self.has_ready_relay(view.peer, now))
+                .then_some("RELAY_PREFERENCE_FALLBACK");
         (Some(origin), Some(name), family, fallback)
     }
 
@@ -801,11 +775,7 @@ impl Node {
             .is_some_and(|state| state.controller.manager.is_aggregate_flow(flow))
     }
     pub fn aggregate_config(&self) -> Option<AggregateConfig> {
-        self.enrollment
-            .as_ref()?
-            .controller
-            .manager
-            .aggregate_config()
+        self.enrollment.as_ref()?.controller.manager.aggregate_config()
     }
 
     pub(crate) fn note_controller_path_bytes(&mut self, path: PathId, bytes: usize, now: u64) {
@@ -834,15 +804,13 @@ impl Node {
             let target = controller.targets.get(&peer)?;
             Some((&controller.manager, target, self.session_epoch(peer)?))
         });
-        current
-            .into_iter()
-            .flat_map(move |(manager, target, epoch)| {
-                target
-                    .paths
-                    .iter()
-                    .filter(move |path| manager.path_usable(path.id, peer, epoch, now))
-                    .filter_map(move |path| path.transport(self, now).ok())
-            })
+        current.into_iter().flat_map(move |(manager, target, epoch)| {
+            target
+                .paths
+                .iter()
+                .filter(move |path| manager.path_usable(path.id, peer, epoch, now))
+                .filter_map(move |path| path.transport(self, now).ok())
+        })
     }
 
     pub fn mesh_path_views(&self, now: u64) -> Vec<ReadyTransport> {
@@ -932,11 +900,11 @@ impl Node {
         let Some(target) = e.controller.targets.remove(&peer) else {
             return Ok(());
         };
-        for path in target.paths.into_iter().chain(
-            target
-                .mtu_replacement
-                .map(|replacement| replacement.candidate),
-        ) {
+        for path in target
+            .paths
+            .into_iter()
+            .chain(target.mtu_replacement.map(|replacement| replacement.candidate))
+        {
             self.enrollment
                 .as_mut()
                 .expect("enabled")
@@ -967,19 +935,10 @@ impl Node {
     }
 
     pub fn mesh_paths(&self, peer: NodeId, now: u64) -> Vec<PathId> {
-        self.ready_peer_paths(peer, now)
-            .map(|view| view.path)
-            .collect()
+        self.ready_peer_paths(peer, now).map(|view| view.path).collect()
     }
     /// Sends once; a failed/partial encryption is never retried invisibly on another path.
-    pub fn send_mesh(
-        &mut self,
-        peer: NodeId,
-        flow: FlowKey,
-        packet: &[u8],
-        ttl: u8,
-        now: u64,
-    ) -> Result<Selected> {
+    pub fn send_mesh(&mut self, peer: NodeId, flow: FlowKey, packet: &[u8], ttl: u8, now: u64) -> Result<Selected> {
         self.send_mesh_outcome(peer, flow, packet, ttl, now)
             .map(|(selected, _)| selected)
     }
@@ -1073,17 +1032,13 @@ impl Node {
             // 绑定时间相同，期间没有端点撤销、路径切换或重选。授权、分片和计数仍逐包执行。
             let mut sticky: Option<MeshSend> = None;
             let mut jobs = packets.drain(..).map(|(peer, flow, packet)| {
-                let send = if let Some(last) =
-                    sticky.take().filter(|s| s.peer == peer && s.flow == flow)
-                {
+                let send = if let Some(last) = sticky.take().filter(|s| s.peer == peer && s.flow == flow) {
                     bee_core::session::validate_ip(&packet)?;
                     sticky = Some(last);
                     last
                 } else {
                     let send = node.select_mesh(peer, flow, &packet, now)?;
-                    if send.endpoint.is_some_and(|endpoint| !endpoint.tcp)
-                        && !node.is_aggregate_flow(flow)
-                    {
+                    if send.endpoint.is_some_and(|endpoint| !endpoint.tcp) && !node.is_aggregate_flow(flow) {
                         let mut next = send;
                         next.previous = Some(send.selected.path);
                         next.selected.reason = bee_path::manager::REASON_STICKY;
@@ -1095,8 +1050,7 @@ impl Node {
                     .endpoint
                     .filter(|ep| !ep.tcp)
                     .map(|ep| (send.selected.next_hop, ep));
-                let job =
-                    node.prepare_member_packet(send.selected.path, &packet, send.ipv6, outlet, now);
+                let job = node.prepare_member_packet(send.selected.path, &packet, send.ipv6, outlet, now);
                 Ok((send, job))
             });
             let mut sealed = workers.map(&mut jobs, |job: Result<_>| {
@@ -1136,13 +1090,7 @@ impl Node {
         })
     }
 
-    fn select_mesh(
-        &mut self,
-        peer: NodeId,
-        flow: FlowKey,
-        packet: &[u8],
-        now: u64,
-    ) -> Result<MeshSend> {
+    fn select_mesh(&mut self, peer: NodeId, flow: FlowKey, packet: &[u8], now: u64) -> Result<MeshSend> {
         if matches!(
             self.path_runtime.effective_path_rule(peer),
             Some(Effective::Rule {
@@ -1163,21 +1111,11 @@ impl Node {
         let mut mtu_too_small = false;
         let mut ready = Vec::new();
         let mut stale = Vec::new();
-        for path in &self
-            .enrollment
-            .as_ref()
-            .expect("enabled")
-            .controller
-            .targets[&peer]
-            .paths
-        {
+        for path in &self.enrollment.as_ref().expect("enabled").controller.targets[&peer].paths {
             match path.transport(self, now) {
                 Ok(view) => ready.push(view),
                 Err(error) => {
-                    mtu_too_small |= matches!(
-                        error,
-                        Error::Transport(bee_core::TransportError::MtuTooSmall)
-                    );
+                    mtu_too_small |= matches!(error, Error::Transport(bee_core::TransportError::MtuTooSmall));
                     stale.push(path.id);
                 }
             }
@@ -1192,15 +1130,12 @@ impl Node {
         }
         if self.is_aggregate_flow(flow) {
             if packet.len() > 1156 {
-                return Err(Error::Transport(
-                    bee_core::TransportError::AggregateMtuUnsupported,
-                ));
+                return Err(Error::Transport(bee_core::TransportError::AggregateMtuUnsupported));
             }
             for view in &ready {
                 if !matches!(
                     view.kind,
-                    bee_core::transport::TransportKind::Udp4
-                        | bee_core::transport::TransportKind::Udp6
+                    bee_core::transport::TransportKind::Udp4 | bee_core::transport::TransportKind::Udp6
                 ) {
                     continue;
                 }
@@ -1211,12 +1146,8 @@ impl Node {
                     tcp: false,
                 };
                 let budget = self.effective_frame_budget(view.path, route, endpoint, now)?;
-                if packet.len() + 44 > budget
-                    || !matches!(route.mode, bee_core::control::IngressMode::HopAuth { .. })
-                {
-                    return Err(Error::Transport(
-                        bee_core::TransportError::AggregateMtuUnsupported,
-                    ));
+                if packet.len() + 44 > budget || !matches!(route.mode, bee_core::control::IngressMode::HopAuth { .. }) {
+                    return Err(Error::Transport(bee_core::TransportError::AggregateMtuUnsupported));
                 }
             }
         }
@@ -1245,14 +1176,12 @@ impl Node {
             .map(|view| {
                 matches!(
                     view.kind,
-                    bee_core::transport::TransportKind::Udp6
-                        | bee_core::transport::TransportKind::Tcp6
+                    bee_core::transport::TransportKind::Udp6 | bee_core::transport::TransportKind::Tcp6
                 )
             })
             .unwrap_or(matches!(
                 selected.kind,
-                bee_core::transport::TransportKind::Udp6
-                    | bee_core::transport::TransportKind::Tcp6
+                bee_core::transport::TransportKind::Udp6 | bee_core::transport::TransportKind::Tcp6
             ));
         let endpoint = view
             .map(|view| crate::Endpoint {
@@ -1260,8 +1189,7 @@ impl Node {
                 address: view.remote_addr,
                 tcp: matches!(
                     view.kind,
-                    bee_core::transport::TransportKind::Tcp4
-                        | bee_core::transport::TransportKind::Tcp6
+                    bee_core::transport::TransportKind::Tcp4 | bee_core::transport::TransportKind::Tcp6
                 ),
             })
             .or_else(|| self.ready_data_endpoint(selected.next_hop, now, Some(ipv6)).ok());
@@ -1304,8 +1232,7 @@ impl Node {
             return Err(error);
         }
         if previous.is_some_and(|path| path != selected.path) {
-            self.telemetry
-                .add(crate::telemetry::Counter::PathQualityMoves, 1);
+            self.telemetry.add(crate::telemetry::Counter::PathQualityMoves, 1);
         }
         // 只有成功发送的业务包才能证明已经从直连退到中继。不能用候选就绪顺序推断。
         let controller = &mut self.enrollment.as_mut().expect("enabled").controller;
@@ -1343,13 +1270,7 @@ impl Node {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn note_budget_pressure(
-        &mut self,
-        peer: NodeId,
-        path: PathId,
-        now: u64,
-        wanted: u16,
-    ) {
+    pub(crate) fn note_budget_pressure(&mut self, peer: NodeId, path: PathId, now: u64, wanted: u16) {
         let Some(managed) = self
             .enrollment
             .as_mut()
@@ -1358,9 +1279,10 @@ impl Node {
         else {
             return;
         };
-        if managed.pressure.is_none_or(|previous| {
-            now > previous.at_ms || (now == previous.at_ms && wanted >= previous.wanted)
-        }) {
+        if managed
+            .pressure
+            .is_none_or(|previous| now > previous.at_ms || (now == previous.at_ms && wanted >= previous.wanted))
+        {
             managed.pressure = Some(BudgetPressure { at_ms: now, wanted });
         }
     }
@@ -1419,18 +1341,11 @@ impl Node {
             .enrollment
             .as_ref()
             .and_then(|state| state.controller.targets.get(&peer))
-            .and_then(|target| {
-                target
-                    .paths
-                    .iter()
-                    .find(|managed| managed.id == previous_path)
-            })
+            .and_then(|target| target.paths.iter().find(|managed| managed.id == previous_path))
             .is_some_and(|managed| managed.transport(self, now).is_ok());
-        self.telemetry
-            .add(crate::telemetry::Counter::PathSwitches, 1);
+        self.telemetry.add(crate::telemetry::Counter::PathSwitches, 1);
         if previous_len == 2 && relay && !previous_usable {
-            self.telemetry
-                .add(crate::telemetry::Counter::RelayFallback, 1);
+            self.telemetry.add(crate::telemetry::Counter::RelayFallback, 1);
         }
     }
     pub(crate) fn controller_tick(&mut self, wall: u64, now: u64) -> Result<()> {
@@ -1462,24 +1377,17 @@ impl Node {
                 Some(Phase::Pending | Phase::Active)
             )
         });
-        let governed =
-            self.governed_path_rules(&self.path_runtime.local, self.path_runtime.authority);
+        let governed = self.governed_path_rules(&self.path_runtime.local, self.path_runtime.authority);
         if governed != self.path_runtime.governed {
             let policy = self.path_runtime.local.clone();
-            if let Err(error) =
-                self.activate_path_policy(policy, self.path_runtime.authority, governed, wall, now)
-            {
+            if let Err(error) = self.activate_path_policy(policy, self.path_runtime.authority, governed, wall, now) {
                 self.record_drop(error);
             }
         }
         self.project_management_graph(&mut graph, wall, now);
         self.project_relay_graph(&mut graph);
         self.control_routes(&graph, now);
-        let edges: BTreeSet<_> = graph
-            .links
-            .iter()
-            .map(|l| (l.a.min(l.b), l.a.max(l.b)))
-            .collect();
+        let edges: BTreeSet<_> = graph.links.iter().map(|l| (l.a.min(l.b), l.a.max(l.b))).collect();
         let targets: Vec<_> = self
             .enrollment
             .as_ref()
@@ -1523,13 +1431,7 @@ impl Node {
         Ok(())
     }
     #[cfg(target_os = "linux")]
-    pub(crate) fn gateway_advertised(
-        &self,
-        gateway: NodeId,
-        context: PeerContextId,
-        wall: u64,
-        now: u64,
-    ) -> bool {
+    pub(crate) fn gateway_advertised(&self, gateway: NodeId, context: PeerContextId, wall: u64, now: u64) -> bool {
         self.enrollment
             .as_ref()
             .and_then(|e| e.autonomy.topology.gateway_contexts(&gateway, wall, now))
@@ -1544,9 +1446,7 @@ impl Node {
                 .as_ref()
                 .is_some_and(|state| state.controller.routes.contains_key(&gateway))
             && self.check_member_lease(gateway, now, true).is_ok()
-            && self
-                .check_management_access(gateway, true, Some(now))
-                .is_ok()
+            && self.check_management_access(gateway, true, Some(now)).is_ok()
             && self.mesh_path_ready(gateway, now)
     }
 
@@ -1556,8 +1456,7 @@ impl Node {
         let mut groups = std::mem::take(&mut self.peering.gateway_groups);
         for group in groups.values_mut() {
             let eligible = |&(gateway, context): &(NodeId, PeerContextId)| {
-                self.gateway_advertised(gateway, context, wall, now)
-                    && self.gateway_reachable(graph, gateway, now)
+                self.gateway_advertised(gateway, context, wall, now) && self.gateway_reachable(graph, gateway, now)
             };
             let best = group.candidates.iter().copied().find(eligible);
             let previous = group.recovering.take();
@@ -1567,14 +1466,11 @@ impl Node {
                 && group.selected.as_ref().is_some_and(eligible)
             {
                 let boot = graph.nodes[&gateway].boot;
-                let Some(record) = state.autonomy.topology.gateway_record(&gateway, wall, now)
-                else {
+                let Some(record) = state.autonomy.topology.gateway_record(&gateway, wall, now) else {
                     continue;
                 };
                 if !previous.is_some_and(|pending| {
-                    pending.gateway == gateway
-                        && pending.boot == boot
-                        && record.sequence > pending.sequence
+                    pending.gateway == gateway && pending.boot == boot && record.sequence > pending.sequence
                 }) {
                     group.recovering = Some(crate::peering::GatewayRecovery {
                         gateway,
@@ -1602,13 +1498,10 @@ impl Node {
         for (link, direct) in self.configured_dynamic_routes() {
             let mut best = None;
             for (&(a, b), edge) in &cross.edges {
-                let (gateway, remote) = if edge.a_network == link.local_network
-                    && edge.b_network == link.remote_network
+                let (gateway, remote) = if edge.a_network == link.local_network && edge.b_network == link.remote_network
                 {
                     (a, b)
-                } else if edge.b_network == link.local_network
-                    && edge.a_network == link.remote_network
-                {
+                } else if edge.b_network == link.local_network && edge.a_network == link.remote_network {
                     (b, a)
                 } else {
                     continue;
@@ -1616,10 +1509,7 @@ impl Node {
                 if gateway == own
                     || remote != link.remote_node
                     || edge.peering != link.pair.bytes()[..16]
-                    || !graph
-                        .nodes
-                        .get(&gateway)
-                        .is_some_and(|node| node.data && node.relay)
+                    || !graph.nodes.get(&gateway).is_some_and(|node| node.data && node.relay)
                     || !self.transit_advertised(direct, gateway, edge.proof, wall, now)
                     || !self.gateway_reachable(graph, gateway, now)
                 {
@@ -1631,10 +1521,8 @@ impl Node {
                 }
             }
             if let Some((_, gateway)) = best
-                && let Ok(context) = PeerContextId::derive(
-                    (link.local_network, gateway),
-                    (link.remote_network, link.remote_node),
-                )
+                && let Ok(context) =
+                    PeerContextId::derive((link.local_network, gateway), (link.remote_network, link.remote_node))
             {
                 let mut route = direct.clone();
                 route.context = context;
@@ -1642,14 +1530,7 @@ impl Node {
                 desired.insert(context, route);
             }
         }
-        let prior = std::mem::take(
-            &mut self
-                .enrollment
-                .as_mut()
-                .expect("enabled")
-                .controller
-                .peering_routes,
-        );
+        let prior = std::mem::take(&mut self.enrollment.as_mut().expect("enabled").controller.peering_routes);
         for (context, route) in &prior {
             if desired.get(context) != Some(route) {
                 self.remove_control_peering_route(route);
@@ -1665,11 +1546,7 @@ impl Node {
                 installed.insert(context, route);
             }
         }
-        self.enrollment
-            .as_mut()
-            .expect("enabled")
-            .controller
-            .peering_routes = installed;
+        self.enrollment.as_mut().expect("enabled").controller.peering_routes = installed;
     }
     fn control_routes(&mut self, graph: &GraphSnapshot, now: u64) {
         let own = self.id();
@@ -1714,8 +1591,7 @@ impl Node {
                 queue.push_back((next, first, depth + 1));
             }
         }
-        let prior =
-            std::mem::take(&mut self.enrollment.as_mut().expect("enabled").controller.routes);
+        let prior = std::mem::take(&mut self.enrollment.as_mut().expect("enabled").controller.routes);
         for (peer, next) in prior {
             if self.path_runtime.routes.get(&peer) == Some(&next) {
                 self.path_runtime.routes.remove(&peer);
@@ -1741,31 +1617,22 @@ impl Node {
         target.paths.retain_mut(|p| {
             let phase = self.path_runtime.paths.phase(p.id);
             let eligible = self.check_member_lease(peer, now, true).is_ok()
-                && self
-                    .path_runtime
-                    .check_path_policy_hops(&p.hops, self.id())
-                    .is_ok()
+                && self.path_runtime.check_path_policy_hops(&p.hops, self.id()).is_ok()
                 && epoch == Some(p.epoch)
                 && edges_present(&p.hops, edges);
             let keep = if eligible && phase == Some(Phase::Active) {
-                let epochs = self
-                    .path_runtime
-                    .paths
-                    .route(p.id, now / 1000)
-                    .ok()
-                    .and_then(|route| {
-                        let bee_core::control::IngressMode::HopAuth { epoch } = route.mode else {
-                            return None;
-                        };
-                        Some((epoch, self.neighbor_epoch(route.next)?))
-                    });
+                let epochs = self.path_runtime.paths.route(p.id, now / 1000).ok().and_then(|route| {
+                    let bee_core::control::IngressMode::HopAuth { epoch } = route.mode else {
+                        return None;
+                    };
+                    Some((epoch, self.neighbor_epoch(route.next)?))
+                });
                 match epochs {
                     Some((old, current)) if old == current => {
                         p.family.is_none()
                             || matches!(
                                 p.transport(self, now),
-                                Ok(_)
-                                    | Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
+                                Ok(_) | Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
                             )
                     }
                     Some(_) if backing_off => {
@@ -1797,9 +1664,7 @@ impl Node {
             }
             return Ok(());
         }
-        let constraints = self.interface_constraints(plan_constraints(
-            self.path_runtime.effective_path_rule(peer),
-        )?);
+        let constraints = self.interface_constraints(plan_constraints(self.path_runtime.effective_path_rule(peer))?);
         let planner = Planner::new(self.trust.network)?;
         let quotes = target
             .paths
@@ -1841,13 +1706,7 @@ impl Node {
                 }
             }
         }
-        let mode = self
-            .enrollment
-            .as_ref()
-            .expect("enabled")
-            .controller
-            .manager
-            .mode();
+        let mode = self.enrollment.as_ref().expect("enabled").controller.manager.mode();
         if mode != ScheduleMode::Failover {
             target.direct_recovery = DirectRecovery::Initial;
         } else if let (Some(view), Some(standby)) = (direct, relay) {
@@ -1898,10 +1757,7 @@ impl Node {
                         && h.mode == Mode::EndToEnd
                         && h.initiator
                         && h.expected_epoch.is_none()
-                        && now
-                            >= h.expires
-                                .saturating_sub(crate::HALF_OPEN_TTL_MS)
-                                .saturating_add(2000)
+                        && now >= h.expires.saturating_sub(crate::HALF_OPEN_TTL_MS).saturating_add(2000)
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -1947,18 +1803,13 @@ impl Node {
                     .map(|kind| {
                         Some(matches!(
                             kind,
-                            bee_core::transport::TransportKind::Udp6
-                                | bee_core::transport::TransportKind::Tcp6
+                            bee_core::transport::TransportKind::Udp6 | bee_core::transport::TransportKind::Tcp6
                         ))
                     })
                     .collect()
             };
             for family in families {
-                if backing_off
-                    && !rekeyed
-                        .iter()
-                        .any(|(hops, f)| *hops == plan.hops && *f == family)
-                {
+                if backing_off && !rekeyed.iter().any(|(hops, f)| *hops == plan.hops && *f == family) {
                     continue;
                 }
                 // Only replace a relay when the planner ranks direct first.
@@ -2057,23 +1908,14 @@ impl Node {
             }
             _ => 0,
         };
-        let family_penalty =
-            u64::from(self.path_runtime.endpoint_family_rank(view.endpoint())) << 40;
-        let priority = path
-            .cost
-            .saturating_add(route_penalty)
-            .saturating_add(family_penalty);
+        let family_penalty = u64::from(self.path_runtime.endpoint_family_rank(view.endpoint())) << 40;
+        let priority = path.cost.saturating_add(route_penalty).saturating_add(family_penalty);
         let (rtt_us, loss_ppm) = self
             .path_runtime
             .path_metrics
             .get(&path.id)
             .map_or((None, None), |metrics| (metrics.rtt_us, metrics.loss_ppm));
-        let manager = &mut self
-            .enrollment
-            .as_mut()
-            .expect("enabled")
-            .controller
-            .manager;
+        let manager = &mut self.enrollment.as_mut().expect("enabled").controller.manager;
         manager.ready(
             ReadyPath {
                 path: path.id,
@@ -2104,11 +1946,7 @@ impl Node {
         if let Some(replacement) = &target.mtu_replacement {
             let mut registration_error = None;
             let old_slot = target.paths.iter().position(|p| p.id == replacement.old);
-            let old_route = self
-                .path_runtime
-                .paths
-                .route(replacement.old, now / 1000)
-                .ok();
+            let old_route = self.path_runtime.paths.route(replacement.old, now / 1000).ok();
             let valid = old_slot.is_some()
                 && replacement.candidate.epoch == epoch
                 && old_route.is_some_and(|route| {
@@ -2116,9 +1954,7 @@ impl Node {
                         && route.epoch == epoch
                         && if replacement.requested > route.frame_budget {
                             old_slot
-                                .and_then(|slot| {
-                                    self.available_raise_budget(&target.paths[slot], now)
-                                })
+                                .and_then(|slot| self.available_raise_budget(&target.paths[slot], now))
                                 .is_some_and(|budget| budget >= replacement.requested)
                         } else {
                             self.needs_mtu_replacement(replacement.old, now)
@@ -2130,31 +1966,23 @@ impl Node {
                     Some(Phase::Active) => {
                         let candidate = &replacement.candidate;
                         let ready = candidate.transport(self, now).ok().and_then(|view| {
-                            let route = self
-                                .path_runtime
-                                .paths
-                                .route(candidate.id, now / 1000)
-                                .ok()?;
+                            let route = self.path_runtime.paths.route(candidate.id, now / 1000).ok()?;
                             let endpoint = view.endpoint();
                             (route.epoch == epoch
                                 && route.frame_budget == replacement.requested
                                 && self
                                     .effective_frame_budget(candidate.id, route, endpoint, now)
-                                    .is_ok_and(|budget| {
-                                        budget >= usize::from(replacement.requested)
-                                    }))
+                                    .is_ok_and(|budget| budget >= usize::from(replacement.requested)))
                             .then_some(view)
                         });
                         if let Some(view) = ready {
                             match self.register_ready_path(peer, epoch, candidate, view, now) {
                                 Ok(()) => {
-                                    let replacement =
-                                        target.mtu_replacement.take().expect("checked");
+                                    let replacement = target.mtu_replacement.take().expect("checked");
                                     let slot = old_slot.expect("checked");
                                     let mut candidate = replacement.candidate;
                                     candidate.pressure = None;
-                                    candidate.last_raise_attempt_ms =
-                                        target.paths[slot].last_raise_attempt_ms;
+                                    candidate.last_raise_attempt_ms = target.paths[slot].last_raise_attempt_ms;
                                     target.paths[slot] = candidate;
                                     self.enrollment
                                         .as_mut()
@@ -2202,15 +2030,12 @@ impl Node {
             target.next_mtu_attempt = now.saturating_add(2_000);
             (slot, bee_wire::DATA_FRAME_MIN as u16, false)
         } else {
-            let Some((slot, requested)) =
-                target.paths.iter().enumerate().find_map(|(slot, path)| {
-                    if path.epoch != epoch {
-                        return None;
-                    }
-                    self.wanted_signed_budget(path, now)
-                        .map(|wanted| (slot, wanted))
-                })
-            else {
+            let Some((slot, requested)) = target.paths.iter().enumerate().find_map(|(slot, path)| {
+                if path.epoch != epoch {
+                    return None;
+                }
+                self.wanted_signed_budget(path, now).map(|wanted| (slot, wanted))
+            }) else {
                 return Ok(());
             };
             (slot, requested, true)
@@ -2309,8 +2134,7 @@ fn hard_rule(rule: Option<Effective>) -> bool {
     match rule {
         Some(Effective::Conflict) => true,
         Some(Effective::Rule { route, family, .. }) => {
-            matches!(route, RoutePolicy::DirectOnly | RoutePolicy::RelayOnly)
-                || family != PathFamily::Any
+            matches!(route, RoutePolicy::DirectOnly | RoutePolicy::RelayOnly) || family != PathFamily::Any
         }
         None => false,
     }
@@ -2322,13 +2146,10 @@ fn candidate_rule(
     governed: &BTreeMap<NodeId, Effective>,
     peer: NodeId,
 ) -> Option<Effective> {
-    governed.get(&peer).copied().or_else(|| {
-        bee_core::path_policy::effective(
-            policy.rule_for(&peer).map(|(rule, _, _)| rule),
-            None,
-            authority,
-        )
-    })
+    governed
+        .get(&peer)
+        .copied()
+        .or_else(|| bee_core::path_policy::effective(policy.rule_for(&peer).map(|(rule, _, _)| rule), None, authority))
 }
 
 fn rule_allows(rule: Option<Effective>, distance: usize, ipv6: bool) -> bool {
@@ -2345,11 +2166,7 @@ fn rule_allows(rule: Option<Effective>, distance: usize, ipv6: bool) -> bool {
 fn plan_constraints(rule: Option<Effective>) -> Result<PlanConstraints> {
     match rule {
         Some(Effective::Conflict) => Err(Error::Path(bee_core::PathError::PolicyConflict)),
-        Some(Effective::Rule {
-            route,
-            family,
-            origin,
-        }) => Ok(PlanConstraints {
+        Some(Effective::Rule { route, family, origin }) => Ok(PlanConstraints {
             route: Some(route),
             family,
             rule_origin: origin,
@@ -2377,10 +2194,7 @@ fn local_send_error(error: &Error) -> bool {
             | bee_core::TransportError::EgressPathChanged,
         ) => true,
         Error::Session(SessionError::FragmentationNotNegotiated) => true,
-        Error::Invalid(reason) => matches!(
-            *reason,
-            "UDP_ASYNC_ERROR" | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"
-        ),
+        Error::Invalid(reason) => matches!(*reason, "UDP_ASYNC_ERROR" | "PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"),
         Error::Io(error) => {
             crate::native_io::is_message_too_large(error)
                 || matches!(
@@ -2388,8 +2202,7 @@ fn local_send_error(error: &Error) -> bool {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                 )
         }
-        Error::Wire(_)
-        | Error::Rpc(RpcFailure::PacketAclDenied | RpcFailure::PeeringMemberEgressDenied) => true,
+        Error::Wire(_) | Error::Rpc(RpcFailure::PacketAclDenied | RpcFailure::PeeringMemberEgressDenied) => true,
         _ => false,
     }
 }

@@ -65,10 +65,7 @@ fn path_policy_failed_reload_preserves_generation_neighbor_and_ready_path() {
         WALL + 5,
         5_001,
     );
-    assert!(matches!(
-        result,
-        Err(Error::Invalid("POLICY_WOULD_ISOLATE"))
-    ));
+    assert!(matches!(result, Err(Error::Invalid("POLICY_WOULD_ISOLATE"))));
     assert_eq!(node.policy_status().0, generation);
     assert_eq!(node.policy_status().1, "blocked");
     assert!(node.policy_status().2.contains(&peer));
@@ -213,19 +210,9 @@ fn path_policy_relay_reload_retires_both_direct_labels_only_after_relay_ready() 
         Err(Error::Invalid("POLICY_WOULD_ISOLATE"))
     ));
     assert!(lab.nodes[0].neighbor_epoch(peer).is_some());
-    assert!(
-        lab.nodes[0]
-            .path_runtime
-            .effective_path_rule(peer)
-            .is_none()
-    );
+    assert!(lab.nodes[0].path_runtime.effective_path_rule(peer).is_none());
     lab.pump(5_025, 5_500);
-    let relay_path = lab.nodes[0]
-        .enrollment
-        .as_ref()
-        .unwrap()
-        .controller
-        .prepared[&peer]
+    let relay_path = lab.nodes[0].enrollment.as_ref().unwrap().controller.prepared[&peer]
         .iter()
         .find(|path| lab.nodes[0].is_active(path.id, 5_500))
         .unwrap()
@@ -261,15 +248,8 @@ fn path_policy_relay_reload_retires_both_direct_labels_only_after_relay_ready() 
     assert!(lab.nodes[0].neighbor_epoch(relay).is_some());
     assert!(lab.nodes[0].is_active(relay_path, 5_501));
     for path in direct {
-        assert_eq!(
-            lab.nodes[0].path_runtime.paths.phase(path),
-            Some(Phase::Dead)
-        );
-        assert!(
-            lab.nodes[0]
-                .send_packet(path, &packet(), 8, None, 5_502)
-                .is_err()
-        );
+        assert_eq!(lab.nodes[0].path_runtime.paths.phase(path), Some(Phase::Dead));
+        assert!(lab.nodes[0].send_packet(path, &packet(), 8, None, 5_502).is_err());
     }
     assert!(matches!(
         lab.nodes[0].install(vec![source, peer], LEASE, WALL + 5, 5_502),
@@ -335,10 +315,7 @@ fn completed_session_does_not_wait_out_its_retry_before_installing_the_first_pat
     assert_eq!(node.enrollment.as_ref().unwrap().controller.next_tick, 5225);
     lab.pump(5050, 5750);
     let node = &lab.nodes[0];
-    assert!(
-        node.session_epoch(peer).is_some(),
-        "session must already be complete"
-    );
+    assert!(node.session_epoch(peer).is_some(), "session must already be complete");
     assert!(
         node.mesh_path_views(5750)
             .iter()
@@ -368,9 +345,7 @@ fn completed_session_does_not_wait_out_its_retry_before_installing_the_first_pat
 fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
     use crate::mtu_tests::{large_packet, limit_ipv6};
 
-    let mut lab = Lab::with_bindings(2, true, crate::Limits::default(), |_| {
-        vec!["[::1]:0".parse().unwrap()]
-    });
+    let mut lab = Lab::with_bindings(2, true, crate::Limits::default(), |_| vec!["[::1]:0".parse().unwrap()]);
     lab.pump(0, 24_975);
     let peer = lab.nodes[1].id();
     let source = lab.nodes[0].id();
@@ -388,27 +363,17 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
         }
     }
     let remote = lab.nodes[1].addresses().unwrap()[0];
-    lab.nodes[0]
-        .begin_neighbor_at(peer, remote, WALL + 24, 24_975)
-        .unwrap();
+    lab.nodes[0].begin_neighbor_at(peer, remote, WALL + 24, 24_975).unwrap();
     lab.pump(24_976, 25_000);
     lab.nodes[0].begin_session(peer, WALL + 25, 25_000).unwrap();
     lab.pump(25_025, 26_500);
     for (index, neighbor) in [(0, peer), (1, source)] {
         let node = &lab.nodes[index];
-        let endpoint = node
-            .ready_data_endpoint(neighbor, 26_500, Some(true))
-            .unwrap();
+        let endpoint = node.ready_data_endpoint(neighbor, 26_500, Some(true)).unwrap();
         let key = node.udp_pmtu_key(neighbor, endpoint, 26_500).unwrap();
         assert!(node.pmtu_capability(key).is_some());
-        assert_eq!(
-            node.outbound_budget(neighbor, endpoint, 26_500).unwrap(),
-            1452
-        );
-        assert_eq!(
-            node.transports.pmtud[&(neighbor, endpoint)].last_event,
-            "ack"
-        );
+        assert_eq!(node.outbound_budget(neighbor, endpoint, 26_500).unwrap(), 1452);
+        assert_eq!(node.transports.pmtud[&(neighbor, endpoint)].last_event, "ack");
     }
     let hops = vec![source, peer];
     let old = lab.nodes[0]
@@ -455,27 +420,14 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
     assert!(
         matches!(node.send_mesh(peer, flow(), &packet, 8, 27_001), Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EMSGSIZE))
     );
-    assert_eq!(
-        node.send_mesh(peer, flow(), &packet, 8, 27_002)
-            .unwrap()
-            .path,
-        old
-    );
+    assert_eq!(node.send_mesh(peer, flow(), &packet, 8, 27_002).unwrap().path, old);
 
     node.controller_tick(WALL + 27, 27_200).unwrap();
     let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
     let replacement = target.mtu_replacement.as_ref().unwrap().candidate.id;
     assert_ne!(replacement, old);
-    assert_eq!(
-        node.path_runtime.paths.phase(replacement),
-        Some(Phase::Pending)
-    );
-    assert_eq!(
-        node.send_mesh(peer, flow(), &packet, 8, 27_201)
-            .unwrap()
-            .path,
-        old
-    );
+    assert_eq!(node.path_runtime.paths.phase(replacement), Some(Phase::Pending));
+    assert_eq!(node.send_mesh(peer, flow(), &packet, 8, 27_201).unwrap().path, old);
     // 注入记录验证降签完成后清除旧需求；真实业务记录由分片测试验证。
     node.note_budget_pressure(peer, old, 27_201, 1400);
     lab.pump(27_225, 27_400);
@@ -496,9 +448,7 @@ fn pmtu_emsgsize_replaces_a_managed_path_only_after_ready() {
     assert_eq!(usize::from(route.frame_budget), bee_wire::DATA_FRAME_MIN);
     assert_eq!(route.epoch, epoch);
     assert_eq!(
-        node.send_mesh(peer, flow(), &packet, 8, 27_401)
-            .unwrap()
-            .path,
+        node.send_mesh(peer, flow(), &packet, 8, 27_401).unwrap().path,
         replacement
     );
     let quiet = node.signer.remaining();
@@ -584,9 +534,7 @@ fn managed_raise_with_real_reports(case: RaiseCase) {
     let route = node.path_runtime.paths.route(old, 26).unwrap();
     assert_eq!(route.frame_budget, 1200);
     let epoch = route.epoch;
-    let endpoint = node
-        .ready_data_endpoint(route.next, 26_500, Some(false))
-        .unwrap();
+    let endpoint = node.ready_data_endpoint(route.next, 26_500, Some(false)).unwrap();
     let local = node.outbound_budget(route.next, endpoint, 26_500).unwrap();
     assert!(local >= 1324, "首跳容量 {local}");
     node.enrollment
@@ -617,12 +565,7 @@ fn managed_raise_with_real_reports(case: RaiseCase) {
             .is_none()
     );
     let packet = Lab::ipv4(0, 1, &[0; 1260]);
-    assert!(
-        node.send_packet(old, &packet, 8, Some(false), 26_501)
-            .unwrap()
-            .len()
-            > 1
-    );
+    assert!(node.send_packet(old, &packet, 8, Some(false), 26_501).unwrap().len() > 1);
     assert!(
         node.enrollment.as_ref().unwrap().controller.targets[&peer].paths[0]
             .pressure
@@ -689,12 +632,7 @@ fn managed_raise_with_real_reports(case: RaiseCase) {
             .controller
             .targets
             .insert(peer, target);
-        assert!(
-            node.send_packet(old, &packet, 8, Some(false), 26_602)
-                .unwrap()
-                .len()
-                > 1
-        );
+        assert!(node.send_packet(old, &packet, 8, Some(false), 26_602).unwrap().len() > 1);
         lab.pump(26_602, 26_602);
         assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
         return;
@@ -709,10 +647,7 @@ fn managed_raise_with_real_reports(case: RaiseCase) {
     let candidate = replacement.candidate.id;
     let requested = replacement.requested;
     assert!(requested >= 1324);
-    assert_eq!(
-        node.path_runtime.paths.phase(candidate),
-        Some(Phase::Pending)
-    );
+    assert_eq!(node.path_runtime.paths.phase(candidate), Some(Phase::Pending));
     if case == RaiseCase::CapacityDrops {
         node.transports
             .neighbors
@@ -733,10 +668,7 @@ fn managed_raise_with_real_reports(case: RaiseCase) {
         assert!(target.mtu_replacement.is_none());
         assert_eq!(target.paths[0].id, old);
         assert!(target.paths[0].pressure.is_some());
-        assert_eq!(
-            node.path_runtime.paths.phase(candidate),
-            Some(Phase::Draining)
-        );
+        assert_eq!(node.path_runtime.paths.phase(candidate), Some(Phase::Draining));
         assert!(node.is_active(old, 26_802));
         node.enrollment
             .as_mut()
@@ -744,22 +676,12 @@ fn managed_raise_with_real_reports(case: RaiseCase) {
             .controller
             .targets
             .insert(peer, target);
-        assert!(
-            node.send_packet(old, &packet, 8, Some(false), 26_802)
-                .unwrap()
-                .len()
-                > 1
-        );
+        assert!(node.send_packet(old, &packet, 8, Some(false), 26_802).unwrap().len() > 1);
         lab.pump(26_802, 26_802);
         assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
         return;
     }
-    assert!(
-        node.send_packet(old, &packet, 8, Some(false), 26_801)
-            .unwrap()
-            .len()
-            > 1
-    );
+    assert!(node.send_packet(old, &packet, 8, Some(false), 26_801).unwrap().len() > 1);
     lab.pump(26_825, 27_200);
     let node = &mut lab.nodes[0];
     assert_eq!(node.mesh_paths(peer, 27_200), [candidate]);
@@ -770,9 +692,7 @@ fn managed_raise_with_real_reports(case: RaiseCase) {
     let raised = node.path_runtime.paths.route(candidate, 27).unwrap();
     assert_eq!(raised.frame_budget, requested);
     assert_eq!(raised.epoch, epoch);
-    let frames = node
-        .send_packet(candidate, &packet, 8, Some(false), 27_201)
-        .unwrap();
+    let frames = node.send_packet(candidate, &packet, 8, Some(false), 27_201).unwrap();
     assert_eq!(frames.len(), 1);
     assert!(frames[0].len() > 1200);
     lab.pump(27_225, 27_225);
@@ -813,9 +733,7 @@ fn flow_balance_builds_two_real_families_and_keeps_tcp_bindings_sticky() {
     lab.nodes[0]
         .record_path_probe(views[0].path, Some(900_000), 5400)
         .unwrap();
-    lab.nodes[0]
-        .record_path_probe(views[1].path, Some(1), 5400)
-        .unwrap();
+    lab.nodes[0].record_path_probe(views[1].path, Some(1), 5400).unwrap();
     lab.pump(5400, 5600);
     for index in 0..16 {
         let now = 5600 + index * 25;
@@ -845,9 +763,7 @@ fn flow_balance_builds_two_real_families_and_keeps_tcp_bindings_sticky() {
 #[test]
 fn aggregate_preflight_rejects_unusable_remote_capacity_on_other_path() {
     let mut lab = Lab::dual(2);
-    lab.nodes[0]
-        .set_path_mode(ScheduleMode::FlowBalance)
-        .unwrap();
+    lab.nodes[0].set_path_mode(ScheduleMode::FlowBalance).unwrap();
     let peer = lab.nodes[1].id();
     lab.nodes[0].connect_mesh(peer).unwrap();
     lab.pump(0, 5000);
@@ -856,10 +772,7 @@ fn aggregate_preflight_rejects_unusable_remote_capacity_on_other_path() {
     let views = node.mesh_path_views(5000);
     assert_eq!(views.len(), 2);
     let selected = node.send_mesh(peer, flow, &packet, 8, 5000).unwrap();
-    let other = views
-        .iter()
-        .find(|view| view.path != selected.path)
-        .unwrap();
+    let other = views.iter().find(|view| view.path != selected.path).unwrap();
     assert!(
         node.path_runtime
             .paths
@@ -940,9 +853,7 @@ fn managed_fragmentation_records_confirmed_capacity_for_only_its_path() {
         .begin_neighbor_at(peer, address, WALL + 24, 24_975)
         .unwrap();
     lab.pump(24_976, 25_000);
-    lab.nodes[0]
-        .set_path_mode(ScheduleMode::FlowBalance)
-        .unwrap();
+    lab.nodes[0].set_path_mode(ScheduleMode::FlowBalance).unwrap();
     lab.nodes[0].connect_mesh(peer).unwrap();
     lab.pump(25_025, 26_500);
     let views = lab.nodes[0].mesh_path_views(26_500);
@@ -954,14 +865,7 @@ fn managed_fragmentation_records_confirmed_capacity_for_only_its_path() {
     let path = selected.path;
     let family = false;
     let node = &mut lab.nodes[0];
-    assert_eq!(
-        node.path_runtime
-            .paths
-            .route(path, 26)
-            .unwrap()
-            .frame_budget,
-        1200
-    );
+    assert_eq!(node.path_runtime.paths.route(path, 26).unwrap().frame_budget, 1200);
     assert!(
         node.enrollment.as_ref().unwrap().controller.targets[&peer]
             .paths
@@ -980,9 +884,7 @@ fn managed_fragmentation_records_confirmed_capacity_for_only_its_path() {
     lab.pump(26_500, 26_500);
     let node = &mut lab.nodes[0];
     let route = node.path_runtime.paths.route(path, 26).unwrap();
-    let endpoint = node
-        .ready_data_endpoint(route.next, 26_500, Some(family))
-        .unwrap();
+    let endpoint = node.ready_data_endpoint(route.next, 26_500, Some(family)).unwrap();
     let local = node.outbound_budget(route.next, endpoint, 26_500).unwrap();
     let Some(bee_path::Capacity::Bytes(remote)) =
         node.path_runtime
@@ -1004,29 +906,15 @@ fn managed_fragmentation_records_confirmed_capacity_for_only_its_path() {
         .mtus
         .insert(endpoint, 1280);
     let large = Lab::ipv4(0, 1, &[0; 1260]);
-    assert!(
-        node.outbound_budget(selected.next_hop, endpoint, 26_500)
-            .unwrap()
-            < 1324
-    );
-    assert!(
-        node.send_packet(path, &large, 8, Some(family), 26_500)
-            .unwrap()
-            .len()
-            > 1
-    );
+    assert!(node.outbound_budget(selected.next_hop, endpoint, 26_500).unwrap() < 1324);
+    assert!(node.send_packet(path, &large, 8, Some(family), 26_500).unwrap().len() > 1);
     assert!(
         node.enrollment.as_ref().unwrap().controller.targets[&peer]
             .paths
             .iter()
             .all(|p| p.pressure.is_none())
     );
-    let mtus = &mut node
-        .transports
-        .neighbors
-        .get_mut(&selected.next_hop)
-        .unwrap()
-        .mtus;
+    let mtus = &mut node.transports.neighbors.get_mut(&selected.next_hop).unwrap().mtus;
     if let Some(mtu) = old_mtu {
         mtus.insert(endpoint, mtu);
     } else {
@@ -1036,37 +924,20 @@ fn managed_fragmentation_records_confirmed_capacity_for_only_its_path() {
     assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, large);
     let node = &mut lab.nodes[0];
     let small = Lab::ipv4(0, 1, &[0; 4]);
-    node.send_packet(path, &small, 8, Some(family), 26_500)
-        .unwrap();
+    node.send_packet(path, &small, 8, Some(family), 26_500).unwrap();
     assert!(
         node.enrollment.as_ref().unwrap().controller.targets[&peer]
             .paths
             .iter()
             .all(|p| p.pressure.is_none())
     );
-    assert!(
-        node.send_packet(path, &large, 8, Some(family), 26_501)
-            .unwrap()
-            .len()
-            > 1
-    );
+    assert!(node.send_packet(path, &large, 8, Some(family), 26_501).unwrap().len() > 1);
     let target = &node.enrollment.as_ref().unwrap().controller.targets[&peer];
     assert_eq!(
         target.paths.iter().find(|p| p.id == path).unwrap().pressure,
-        Some(BudgetPressure {
-            at_ms: 26_501,
-            wanted
-        })
+        Some(BudgetPressure { at_ms: 26_501, wanted })
     );
-    assert!(
-        target
-            .paths
-            .iter()
-            .find(|p| p.id != path)
-            .unwrap()
-            .pressure
-            .is_none()
-    );
+    assert!(target.paths.iter().find(|p| p.id != path).unwrap().pressure.is_none());
     lab.pump(26_501, 26_501);
     assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, small);
     assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, large);
@@ -1075,9 +946,7 @@ fn managed_fragmentation_records_confirmed_capacity_for_only_its_path() {
 #[test]
 fn flow_balance_reserves_the_other_family_slot_in_a_single_family_graph() {
     let mut lab = Lab::new(3);
-    lab.nodes[0]
-        .set_path_mode(ScheduleMode::FlowBalance)
-        .unwrap();
+    lab.nodes[0].set_path_mode(ScheduleMode::FlowBalance).unwrap();
     let peer = lab.nodes[2].id();
     lab.nodes[0].connect_mesh(peer).unwrap();
     lab.pump(0, 5000);
@@ -1089,33 +958,21 @@ fn flow_balance_reserves_the_other_family_slot_in_a_single_family_graph() {
 #[test]
 fn control_backpressure_and_one_failed_tuple_do_not_retire_the_other_family() {
     let mut lab = Lab::dual(2);
-    lab.nodes[0]
-        .set_path_mode(ScheduleMode::FlowBalance)
-        .unwrap();
+    lab.nodes[0].set_path_mode(ScheduleMode::FlowBalance).unwrap();
     let peer = lab.nodes[1].id();
     lab.nodes[0].connect_mesh(peer).unwrap();
     lab.pump(0, 5000);
     let (flow, packet) = tcp_business(50_000);
-    let selected = lab.nodes[0]
-        .send_mesh(peer, flow, &packet, 8, 5000)
-        .unwrap();
+    let selected = lab.nodes[0].send_mesh(peer, flow, &packet, 8, 5000).unwrap();
     lab.pump(5000, 5000);
     assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
     let bindings = lab.nodes[0].mesh_flow_bindings();
     let output = std::mem::replace(&mut lab.nodes[0].output, crate::Bucket::new(0, 0));
-    lab.nodes[0]
-        .send_mesh(peer, flow, &packet, 8, 5000)
-        .unwrap();
+    lab.nodes[0].send_mesh(peer, flow, &packet, 8, 5000).unwrap();
     lab.pump(5000, 5000);
     assert_eq!(lab.nodes[1].receive_ip().unwrap().packet, packet);
     assert_eq!(lab.nodes[0].mesh_flow_bindings(), bindings);
-    assert_eq!(
-        lab.nodes[0]
-            .mesh_controller_resources()
-            .unwrap()
-            .ready_paths,
-        2
-    );
+    assert_eq!(lab.nodes[0].mesh_controller_resources().unwrap().ready_paths, 2);
     lab.nodes[0].output = output;
     assert!(lab.nodes[0].send_mesh(peer, flow, &[], 8, 5000).is_err());
     assert_eq!(lab.nodes[0].mesh_flow_bindings(), bindings);
@@ -1124,9 +981,7 @@ fn control_backpressure_and_one_failed_tuple_do_not_retire_the_other_family() {
     let endpoint = lab.nodes[0].udp_endpoint(peer, address).unwrap();
     lab.nodes[0].withdraw_endpoint(peer, endpoint);
     let (new_flow, new_packet) = tcp_business(50_001);
-    let moved = lab.nodes[0]
-        .send_mesh(peer, new_flow, &new_packet, 8, 5000)
-        .unwrap();
+    let moved = lab.nodes[0].send_mesh(peer, new_flow, &new_packet, 8, 5000).unwrap();
     assert_ne!(moved.kind, selected.kind);
     assert_eq!(moved.epoch, selected.epoch);
     lab.nodes[1].poll(WALL + 5, 5000).unwrap();
@@ -1144,14 +999,9 @@ fn native_disconnect_releases_two_managed_paths_without_losing_outer_context() {
     lab.pump(0, 5000);
     let node = &mut lab.nodes[0];
     let first = node.enrollment.as_ref().unwrap().controller.targets[&peer].paths[0].id;
-    let second = node
-        .install(vec![node.id(), peer], LEASE, WALL + 5, 5000)
-        .unwrap();
+    let second = node.install(vec![node.id(), peer], LEASE, WALL + 5, 5000).unwrap();
     assert_ne!(first, second);
-    assert!(
-        node.path_runtime.source_paths.contains(&first)
-            && node.path_runtime.source_paths.contains(&second)
-    );
+    assert!(node.path_runtime.source_paths.contains(&first) && node.path_runtime.source_paths.contains(&second));
     let target = node
         .enrollment
         .as_mut()
@@ -1185,10 +1035,7 @@ fn native_reconcile_failure_does_not_reinsert_the_removed_target() {
     let mut lab = Lab::new(3);
     lab.pump(0, 1500);
     let peers = [lab.nodes[1].id(), lab.nodes[2].id()];
-    let publics = [
-        lab.nodes[1].identity.public(),
-        lab.nodes[2].identity.public(),
-    ];
+    let publics = [lab.nodes[1].identity.public(), lab.nodes[2].identity.public()];
     let node = &mut lab.nodes[0];
     for peer in peers {
         node.connect_mesh(peer).unwrap();
@@ -1202,22 +1049,11 @@ fn native_reconcile_failure_does_not_reinsert_the_removed_target() {
         let result = node.native_operation(|node| {
             let result = node.controller_tick(WALL + 2, 2000);
             assert!(result.is_err());
-            let state = &node
-                .enrollment
-                .as_ref()
-                .expect("deferred metadata")
-                .controller;
-            assert_eq!(
-                state.targets.len(),
-                1,
-                "failed local intent must not be reinserted"
-            );
+            let state = &node.enrollment.as_ref().expect("deferred metadata").controller;
+            assert_eq!(state.targets.len(), 1, "failed local intent must not be reinserted");
             assert_eq!(node.signer.remaining(), remaining - 1);
             assert_eq!(
-                node.pending
-                    .keys()
-                    .copied()
-                    .collect::<std::collections::BTreeSet<_>>(),
+                node.pending.keys().copied().collect::<std::collections::BTreeSet<_>>(),
                 pending
             );
             result
@@ -1293,16 +1129,10 @@ fn application_demand_drives_real_noise_and_primary_standby_install_without_rout
     for now in (9_025..=10_000).step_by(25) {
         lab.pump(now, now);
         let source = &lab.nodes[1];
-        if source
-            .neighbor_epoch(r)
-            .is_some_and(|current| current != hop)
-        {
+        if source.neighbor_epoch(r).is_some_and(|current| current != hop) {
             let target = &source.enrollment.as_ref().unwrap().controller.targets[&b];
             assert!(
-                target
-                    .paths
-                    .iter()
-                    .any(|p| p.hops[1] == r && p.id != standby.path),
+                target.paths.iter().any(|p| p.hops[1] == r && p.id != standby.path),
                 "首跳换代后应立即发起备用路径重建，now={now}"
             );
         }
@@ -1339,19 +1169,10 @@ fn application_demand_drives_real_noise_and_primary_standby_install_without_rout
         assert!(views.iter().any(|v| v.next_hop == r));
         assert_eq!(views[0].epoch, views[1].epoch);
     }
-    assert_eq!(
-        lab.nodes[0].session_count(),
-        0,
-        "relay has no E2E business keys"
-    );
+    assert_eq!(lab.nodes[0].session_count(), 0, "relay has no E2E business keys");
     let packet = Lab::ipv4(1, 2, &[0; 4]);
-    let selected = lab.nodes[1]
-        .send_mesh(b, flow(), &packet, 8, 10_000)
-        .unwrap();
-    assert_eq!(
-        selected.next_hop, b,
-        "policy priority prefers the direct route"
-    );
+    let selected = lab.nodes[1].send_mesh(b, flow(), &packet, 8, 10_000).unwrap();
+    assert_eq!(selected.next_hop, b, "policy priority prefers the direct route");
     lab.pump(10_025, 10_200);
     let got = lab.nodes[2].receive_ip().unwrap();
     assert_eq!(got.packet, packet);
@@ -1360,9 +1181,7 @@ fn application_demand_drives_real_noise_and_primary_standby_install_without_rout
     assert_eq!(epoch, source_epoch);
     // A local direct-link loss must not revoke the target identity or the relayed standby.
     lab.nodes[1].mark_down(b, WALL + 10, 10_200);
-    let standby = lab.nodes[1]
-        .send_mesh(b, flow(), &packet, 8, 10_200)
-        .unwrap();
+    let standby = lab.nodes[1].send_mesh(b, flow(), &packet, 8, 10_200).unwrap();
     assert_eq!(standby.next_hop, r);
     lab.pump(10_225, 10_400);
     assert_eq!(lab.nodes[2].receive_ip().unwrap().epoch, epoch);
@@ -1370,9 +1189,7 @@ fn application_demand_drives_real_noise_and_primary_standby_install_without_rout
     assert!(lab.nodes[0].stats.forwarded > 0);
 }
 fn counter(node: &Node, which: Counter, now: u64) -> u64 {
-    node.statistics_registry()
-        .snapshot(WALL + now / 1000, now)
-        .counters[which as usize]
+    node.statistics_registry().snapshot(WALL + now / 1000, now).counters[which as usize]
 }
 #[test]
 fn a_completed_single_hop_path_counts_one_direct_success() {
@@ -1397,24 +1214,18 @@ fn a_dead_direct_path_counts_one_relay_fallback_and_one_switch() {
     // The relayed standby completed too, but only the single-hop path is a direct success.
     assert_eq!(counter(&lab.nodes[1], Counter::DirectSuccess, 10_000), 1);
     let packet = Lab::ipv4(1, 2, &[0; 4]);
-    let selected = lab.nodes[1]
-        .send_mesh(b, flow(), &packet, 8, 10_000)
-        .unwrap();
+    let selected = lab.nodes[1].send_mesh(b, flow(), &packet, 8, 10_000).unwrap();
     assert_eq!(selected.next_hop, b);
     assert_eq!(counter(&lab.nodes[1], Counter::PathSwitches, 10_000), 0);
     assert_eq!(counter(&lab.nodes[1], Counter::RelayFallback, 10_000), 0);
     lab.pump(10_025, 10_200);
     lab.nodes[1].mark_down(b, WALL + 10, 10_200);
-    let standby = lab.nodes[1]
-        .send_mesh(b, flow(), &packet, 8, 10_200)
-        .unwrap();
+    let standby = lab.nodes[1].send_mesh(b, flow(), &packet, 8, 10_200).unwrap();
     assert_eq!(standby.next_hop, r);
     assert_eq!(counter(&lab.nodes[1], Counter::PathSwitches, 10_200), 1);
     assert_eq!(counter(&lab.nodes[1], Counter::RelayFallback, 10_200), 1);
     lab.pump(10_225, 10_400);
-    let again = lab.nodes[1]
-        .send_mesh(b, flow(), &packet, 8, 10_400)
-        .unwrap();
+    let again = lab.nodes[1].send_mesh(b, flow(), &packet, 8, 10_400).unwrap();
     assert_eq!(again.next_hop, r);
     // Staying on the relayed path is not a second switch and not a second fallback.
     assert_eq!(counter(&lab.nodes[1], Counter::PathSwitches, 10_400), 1);
@@ -1431,9 +1242,7 @@ fn a_failed_direct_upgrade_keeps_both_ready_relay_paths() {
     let mut fallback = Vec::new();
     for relay in [0, 3] {
         let hops = vec![a, lab.nodes[relay].id(), b];
-        let id = lab.nodes[1]
-            .install(hops.clone(), 60, WALL + 5, 5500)
-            .unwrap();
+        let id = lab.nodes[1].install(hops.clone(), 60, WALL + 5, 5500).unwrap();
         fallback.push((id, hops));
     }
     let now = 6000;
@@ -1466,10 +1275,7 @@ fn a_failed_direct_upgrade_keeps_both_ready_relay_paths() {
         |_, _| Err(Error::Invalid("TEST_DIRECT_INSTALL_FAILED")),
         || node.reconcile(b, &mut target, &graph, &edges, wall, now),
     );
-    assert!(matches!(
-        result,
-        Err(Error::Invalid("TEST_DIRECT_INSTALL_FAILED"))
-    ));
+    assert!(matches!(result, Err(Error::Invalid("TEST_DIRECT_INSTALL_FAILED"))));
     assert_eq!(target.paths.len(), 2);
     for (id, _) in &fallback {
         node.path_transport(*id, false, now).unwrap();
@@ -1504,10 +1310,7 @@ fn tcp_install_lab() -> (Lab, NodeId, std::net::SocketAddr) {
         .unwrap();
     lab.nodes[0].begin_neighbor(peer, WALL + 1, 1000).unwrap();
     lab.pump(1000, 2000);
-    assert_eq!(
-        lab.nodes[0].neighbor_epoch(peer),
-        lab.nodes[1].neighbor_epoch(own)
-    );
+    assert_eq!(lab.nodes[0].neighbor_epoch(peer), lab.nodes[1].neighbor_epoch(own));
     assert!(lab.nodes[0].neighbor_epoch(peer).is_some());
     lab.nodes[0].connect_mesh(peer).unwrap();
     lab.pump(2025, 5000);
@@ -1546,10 +1349,7 @@ fn fill_tcp_carrier(node: &mut Node, peer: NodeId, address: std::net::SocketAddr
         .sign_packet(
             peer,
             peer,
-            &Payload::Ack {
-                id: [1; 16],
-                stage: 1,
-            },
+            &Payload::Ack { id: [1; 16], stage: 1 },
             WALL + 5,
             5000,
             None,
@@ -1617,24 +1417,15 @@ fn install_admission_failures_do_not_allocate_sign_or_send() {
         }
         let result = node.install(vec![source, peer], 60, WALL + 5, 5000);
         let expected = match stage {
-            Pending => matches!(
-                result,
-                Err(Error::Transport(bee_core::TransportError::PendingLimited))
-            ),
-            Output => matches!(
-                result,
-                Err(Error::Transport(bee_core::TransportError::OutputLimited))
-            ),
+            Pending => matches!(result, Err(Error::Transport(bee_core::TransportError::PendingLimited))),
+            Output => matches!(result, Err(Error::Transport(bee_core::TransportError::OutputLimited))),
             TcpCarrier => {
                 matches!(&result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock && error.to_string() == "STREAM_BACKPRESSURE")
             }
         };
         assert!(expected, "{stage:?} admission: {result:?}");
         let after = node.resources();
-        assert_eq!(
-            after.paths, before.paths,
-            "{stage:?}: leaked an Installer entry"
-        );
+        assert_eq!(after.paths, before.paths, "{stage:?}: leaked an Installer entry");
         assert_eq!(after.labels, before.labels, "{stage:?}");
         assert_eq!(node.path_runtime.source_paths, source_paths, "{stage:?}");
         assert_eq!(
@@ -1648,10 +1439,7 @@ fn install_admission_failures_do_not_allocate_sign_or_send() {
             sent,
             "{stage:?}"
         );
-        assert_eq!(
-            after.tcp_queued_frames, before.tcp_queued_frames,
-            "{stage:?}"
-        );
+        assert_eq!(after.tcp_queued_frames, before.tcp_queued_frames, "{stage:?}");
         assert_eq!(node.session_epoch(peer), Some(epoch), "{stage:?}");
 
         let (now, pump_start, pump_end) = match stage {
@@ -1700,11 +1488,8 @@ fn new_install_controls<'a>(
         .iter()
         .filter(|(id, _)| !before.contains_key(*id))
         .map(move |(id, pending)| {
-            let envelope =
-                bee_core::control::Envelope::decode(&pending.packet.bytes, &node.trust, WALL + 5)
-                    .unwrap_or_else(|error| {
-                        panic!("{stage}: invalid signed pending control: {error}")
-                    });
+            let envelope = bee_core::control::Envelope::decode(&pending.packet.bytes, &node.trust, WALL + 5)
+                .unwrap_or_else(|error| panic!("{stage}: invalid signed pending control: {error}"));
             assert_eq!(envelope.id, *id, "{stage}: pending control ID");
             envelope.payload
         })
@@ -1751,10 +1536,7 @@ impl InstallBaseline {
             .install(vec![node.id(), self.peer], 60, WALL + 9, 9000)
             .unwrap_or_else(|error| panic!("{stage}: fresh install: {error}"));
         lab.pump(9025, 10000);
-        assert!(
-            lab.nodes[0].is_active(fresh, 10000),
-            "{stage}: fresh path not ACTIVE"
-        );
+        assert!(lab.nodes[0].is_active(fresh, 10000), "{stage}: fresh path not ACTIVE");
     }
 }
 
@@ -1792,9 +1574,7 @@ fn an_output_rejected_install_cannot_retransmit_into_an_unregistered_active_path
     let unregistered_active = requests
         .iter()
         .filter(|path| {
-            node.is_active(**path, 7000)
-                && !node.path_runtime.source_paths.contains(*path)
-                && !managed.contains(*path)
+            node.is_active(**path, 7000) && !node.path_runtime.source_paths.contains(*path) && !managed.contains(*path)
         })
         .count();
     assert_eq!(
@@ -1842,8 +1622,7 @@ fn a_signed_install_failure_cannot_retry_into_an_unregistered_active_path() {
     );
     assert!(node.signer.remaining() < remaining, "REQUEST was signed");
     assert!(
-        new_install_controls(node, &pending, stage)
-            .all(|payload| !matches!(payload, Payload::Request(_))),
+        new_install_controls(node, &pending, stage).all(|payload| !matches!(payload, Payload::Request(_))),
         "{stage}: failed install still has a retryable REQUEST"
     );
     assert_eq!(node.path_runtime.source_paths, baseline.sources);
@@ -1852,9 +1631,7 @@ fn a_signed_install_failure_cannot_retry_into_an_unregistered_active_path() {
     drop(node.transports.sockets.remove(0));
     let socket = std::net::UdpSocket::bind(address).unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.transports
-        .sockets
-        .insert(0, crate::runtime::Io::new(socket));
+    node.transports.sockets.insert(0, crate::runtime::Io::new(socket));
     baseline.assert_after_retries(&mut lab, 0, stage);
     baseline.assert_fresh_install(&mut lab, stage);
 }
@@ -1874,11 +1651,7 @@ fn random_boundary_failures_cancel_only_the_new_install() {
         let hop_epoch = node
             .neighbor_epoch(peer)
             .unwrap_or_else(|| panic!("{stage:?}: real NeighborAuth session"));
-        let route = node
-            .path_runtime
-            .paths
-            .route(baseline.managed[0], 5)
-            .unwrap();
+        let route = node.path_runtime.paths.route(baseline.managed[0], 5).unwrap();
         let paths = node.path_runtime.paths.path_count();
         let labels: Vec<_> = node
             .path_runtime
@@ -1887,10 +1660,7 @@ fn random_boundary_failures_cancel_only_the_new_install() {
             .bindings()
             .map(|(label, b)| (label, b.path, b.generation, b.state, b.lease_until))
             .collect();
-        assert!(
-            !labels.is_empty(),
-            "real reverse READY path owns an inbound Label"
-        );
+        assert!(!labels.is_empty(), "real reverse READY path owns an inbound Label");
         let pending = pending_controls(node);
         let controller = node.mesh_controller_resources().unwrap();
         let remaining = node.signer.remaining();
@@ -1900,10 +1670,7 @@ fn random_boundary_failures_cancel_only_the_new_install() {
         let result = install_fault::with(
             stage,
             move |node, path| {
-                assert!(
-                    observed.borrow().is_none(),
-                    "{stage:?}: one-shot checkpoint"
-                );
+                assert!(observed.borrow().is_none(), "{stage:?}: one-shot checkpoint");
                 assert_eq!(node.signer.remaining(), remaining);
                 match stage {
                     Stage::PathRandom => {
@@ -1912,11 +1679,7 @@ fn random_boundary_failures_cancel_only_the_new_install() {
                     }
                     Stage::RequestRandom => {
                         let path = path.expect("Installer already allocated the real path");
-                        assert_eq!(
-                            node.path_runtime.paths.phase(path),
-                            Some(Phase::Pending),
-                            "{stage:?}"
-                        );
+                        assert_eq!(node.path_runtime.paths.phase(path), Some(Phase::Pending), "{stage:?}");
                         assert_eq!(node.path_runtime.paths.path_count(), paths + 1);
                     }
                     Stage::RequestSigned => unreachable!(),
@@ -1935,11 +1698,7 @@ fn random_boundary_failures_cancel_only_the_new_install() {
             .unwrap_or_else(|| panic!("{stage:?}: requested checkpoint not reached"));
         assert_eq!(failed.is_some(), stage == Stage::RequestRandom, "{stage:?}");
         if let Some(path) = failed {
-            assert_eq!(
-                node.path_runtime.paths.phase(path),
-                Some(Phase::Draining),
-                "{stage:?}"
-            );
+            assert_eq!(node.path_runtime.paths.phase(path), Some(Phase::Draining), "{stage:?}");
             assert!(!node.is_active(path, 5000), "{stage:?}");
         }
         assert_eq!(
@@ -1947,15 +1706,9 @@ fn random_boundary_failures_cancel_only_the_new_install() {
             paths + usize::from(failed.is_some()),
             "{stage:?}"
         );
+        assert_eq!(node.path_runtime.source_paths, baseline.sources, "{stage:?}");
         assert_eq!(
-            node.path_runtime.source_paths, baseline.sources,
-            "{stage:?}"
-        );
-        assert_eq!(
-            node.path_runtime
-                .paths
-                .route(baseline.managed[0], 5)
-                .unwrap(),
+            node.path_runtime.paths.route(baseline.managed[0], 5).unwrap(),
             route,
             "{stage:?}"
         );
@@ -2011,11 +1764,7 @@ fn random_boundary_failures_cancel_only_the_new_install() {
         let node = &lab.nodes[0];
         if let Some(path) = failed {
             assert!(!node.is_active(path, 9000), "{stage:?}");
-            assert_eq!(
-                node.path_runtime.paths.phase(path),
-                Some(Phase::Draining),
-                "{stage:?}"
-            );
+            assert_eq!(node.path_runtime.paths.phase(path), Some(Phase::Draining), "{stage:?}");
         }
         assert!(node.signer.remaining() <= after);
         assert_eq!(node.session_epoch(peer), Some(baseline.epoch), "{stage:?}");
@@ -2043,20 +1792,23 @@ fn pending_path_keeps_the_newer_signed_mtu_report_through_ready() {
     let (mut lab, peer) = install_lab(false);
     let source = lab.nodes[0].id();
     let (wall, now) = (WALL + 5, 5000);
-    let path = lab.nodes[0]
-        .install(vec![source, peer], 60, wall, now)
-        .unwrap();
+    let path = lab.nodes[0].install(vec![source, peer], 60, wall, now).unwrap();
     lab.nodes[1].poll(wall, now).unwrap();
     lab.nodes[0].poll(wall, now).unwrap();
     lab.nodes[1].poll(wall, now).unwrap();
 
     // READY 已发送且尚未处理；先交付同一下游签发的异步下调，再让源节点读队列。
     let terminal = &mut lab.nodes[1];
-    let older = terminal.responses.values().flat_map(|r| &r.output).find_map(|p| {
-        let e = Envelope::decode(&p.bytes, &terminal.trust, wall).ok()?;
-        matches!(e.payload, Payload::PathMtuReport { path: id, capacity: 1472, .. } if id == path)
-            .then_some((e, p.bytes.clone()))
-    }).expect("COMMIT 应触发终点签发容量报告");
+    let older = terminal
+        .responses
+        .values()
+        .flat_map(|r| &r.output)
+        .find_map(|p| {
+            let e = Envelope::decode(&p.bytes, &terminal.trust, wall).ok()?;
+            matches!(e.payload, Payload::PathMtuReport { path: id, capacity: 1472, .. } if id == path)
+                .then_some((e, p.bytes.clone()))
+        })
+        .expect("COMMIT 应触发终点签发容量报告");
     let report = Payload::PathMtuReport {
         path,
         generation: 1,
@@ -2065,24 +1817,13 @@ fn pending_path_keeps_the_newer_signed_mtu_report_through_ready() {
     };
     let bytes = terminal
         .signer
-        .encode(
-            &terminal.identity,
-            terminal.trust.network,
-            source,
-            &report,
-            wall,
-        )
+        .encode(&terminal.identity, terminal.trust.network, source, &report, wall)
         .unwrap();
     let node = &mut lab.nodes[0];
     let envelope = Envelope::decode(&bytes, &node.trust, wall).unwrap();
-    let address = *node.transports.neighbors[&peer]
-        .configured
-        .iter()
-        .next()
-        .unwrap();
+    let address = *node.transports.neighbors[&peer].configured.iter().next().unwrap();
     assert!(older.0.sequence < envelope.sequence);
-    node.control(&envelope, peer, address, &bytes, wall, now)
-        .unwrap();
+    node.control(&envelope, peer, address, &bytes, wall, now).unwrap();
     assert!(
         node.control(&older.0, peer, address, &older.1, wall, now)
             .unwrap()
@@ -2090,17 +1831,11 @@ fn pending_path_keeps_the_newer_signed_mtu_report_through_ready() {
     );
     let expected = Some(bee_path::Capacity::Bytes(1200));
     assert_eq!(node.path_runtime.paths.phase(path), Some(Phase::Pending));
-    assert_eq!(
-        node.path_runtime.paths.remote_capacity(path, 1, now),
-        expected
-    );
+    assert_eq!(node.path_runtime.paths.remote_capacity(path, 1, now), expected);
     assert!(node.path_runtime.paths.route(path, now / 1000).is_err());
     node.poll(wall, now).unwrap();
     assert!(node.is_active(path, now));
-    assert_eq!(
-        node.path_runtime.paths.remote_capacity(path, 1, now),
-        expected
-    );
+    assert_eq!(node.path_runtime.paths.remote_capacity(path, 1, now), expected);
 }
 
 #[test]
@@ -2110,9 +1845,7 @@ fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_othe
         let (mut lab, peer) = install_lab(false);
         let previous = lab.nodes[0].mesh_paths(peer, 5000);
         let source = lab.nodes[0].id();
-        let path = lab.nodes[0]
-            .install(vec![source, peer], 60, WALL + 5, 5000)
-            .unwrap();
+        let path = lab.nodes[0].install(vec![source, peer], 60, WALL + 5, 5000).unwrap();
         lab.nodes[1].poll(WALL + 5, 5000).unwrap();
         if ready {
             lab.nodes[0].poll(WALL + 5, 5000).unwrap();
@@ -2133,19 +1866,11 @@ fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_othe
             })
             .unwrap_or_else(|| panic!("{stage}: real signed response, held before source receipt"));
         let node = &mut lab.nodes[0];
-        assert_eq!(
-            node.path_runtime.paths.phase(path),
-            Some(Phase::Pending),
-            "{stage}"
-        );
+        assert_eq!(node.path_runtime.paths.phase(path), Some(Phase::Pending), "{stage}");
         // Exercise the same cancellation primitive on a real in-flight transaction.
         // This is a late-frame component test, not a second OS-error experiment.
         node.abort_failed_install(path, WALL + 5, 5000);
-        assert_eq!(
-            node.path_runtime.paths.phase(path),
-            Some(Phase::Draining),
-            "{stage}"
-        );
+        assert_eq!(node.path_runtime.paths.phase(path), Some(Phase::Draining), "{stage}");
         let envelope = Envelope::decode(&bytes, &node.trust, WALL + 5).unwrap();
         let address = node.transports.neighbors[&peer]
             .configured
@@ -2167,11 +1892,7 @@ fn cancelling_an_install_rejects_real_late_offer_and_ready_without_retiring_othe
         let paths = node.path_runtime.paths.path_count();
         node.abort_failed_install(path, WALL + 5, 5000);
         assert_eq!(node.path_runtime.paths.path_count(), paths, "{stage}");
-        assert_eq!(
-            node.path_runtime.paths.phase(path),
-            Some(Phase::Draining),
-            "{stage}"
-        );
+        assert_eq!(node.path_runtime.paths.phase(path), Some(Phase::Draining), "{stage}");
     }
 }
 
@@ -2251,11 +1972,7 @@ fn a_fresh_local_context_rejoins_on_a_new_socket_and_replaces_old_business_epoch
     lab.nodes.push(fresh);
     lab.pump(5025, 14_000);
     let graph = lab.nodes[1].mesh_topology(WALL + 14, 14_000).unwrap();
-    assert_ne!(
-        graph.nodes[&b].boot, old_boot,
-        "stats={:?}",
-        lab.nodes[0].stats
-    );
+    assert_ne!(graph.nodes[&b].boot, old_boot, "stats={:?}", lab.nodes[0].stats);
     assert_ne!(lab.nodes[1].session_epoch(b), Some(epoch));
     assert!(
         !lab.nodes[1].mesh_paths(b, 14_000).is_empty(),
@@ -2343,12 +2060,7 @@ fn new_boot_retires_business_keys_even_after_the_old_live_node_record_expired() 
     lab.nodes[1]
         .receive_autonomy(ingress, &new.encode().unwrap(), WALL + 40, 40_000)
         .unwrap();
-    assert!(
-        !lab.nodes[1]
-            .session_engine
-            .sessions
-            .contains_key(&(b, epoch))
-    );
+    assert!(!lab.nodes[1].session_engine.sessions.contains_key(&(b, epoch)));
     assert!(lab.nodes[1].session_epoch(b).is_none());
 }
 #[test]
@@ -2364,8 +2076,7 @@ fn missing_return_route_never_consumes_the_received_initial_noise_state() {
         let f=bee_wire::envelope::SignedFrame::decode(&p.packet.bytes,1200).unwrap();
         matches!(bee_core::control::Payload::decode(f.header.message_type,f.payload),Ok(bee_core::control::Payload::Signal{id,mode:Mode::EndToEnd,step:1,..}) if id==hid)
     }).unwrap().packet.bytes.clone();
-    let envelope =
-        bee_core::control::Envelope::decode(&raw, &lab.nodes[2].trust, WALL + 1).unwrap();
+    let envelope = bee_core::control::Envelope::decode(&raw, &lab.nodes[2].trust, WALL + 1).unwrap();
     let address = lab.nodes[0].addresses().unwrap()[0];
     lab.nodes[2].path_runtime.routes.remove(&a);
     lab.nodes[2].transports.neighbors.remove(&a);
@@ -2427,9 +2138,7 @@ fn an_initial_neighbor_request_lost_before_cookie_is_retransmitted() {
         while node.transports.sockets[0].recv_from(&mut bytes).is_ok() {}
     }
     let handshake = lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
-    let (size, _) = lab.nodes[0].transports.sockets[0]
-        .recv_from(&mut bytes)
-        .unwrap();
+    let (size, _) = lab.nodes[0].transports.sockets[0].recv_from(&mut bytes).unwrap();
     let frame = bee_wire::envelope::SignedFrame::decode(&bytes[..size], UDP_MAX).unwrap();
     assert!(
         matches!(Payload::decode(frame.header.message_type, frame.payload).unwrap(),
@@ -2483,12 +2192,9 @@ fn neighbor_auth_recovers_when_any_one_handshake_datagram_is_lost() {
                 let stage = if bee_wire::classify(&bytes[..size]) == bee_wire::FrameKind::Cookie {
                     "cookie"
                 } else {
-                    let frame =
-                        bee_wire::envelope::SignedFrame::decode(&bytes[..size], UDP_MAX).unwrap();
+                    let frame = bee_wire::envelope::SignedFrame::decode(&bytes[..size], UDP_MAX).unwrap();
                     match Payload::decode(frame.header.message_type, frame.payload).unwrap() {
-                        Payload::Signal {
-                            step: 1, cookie, ..
-                        } if cookie == [0; 16] => "initial",
+                        Payload::Signal { step: 1, cookie, .. } if cookie == [0; 16] => "initial",
                         Payload::Signal { step: 1, .. } => "cookie_request",
                         Payload::Signal { step: 2, .. } => "signal2",
                         Payload::Signal { step: 3, .. } => "signal3",
@@ -2547,9 +2253,7 @@ fn initial_neighbor_retries_require_the_exact_live_unsplit_context() {
             while node.transports.sockets[0].recv_from(&mut bytes).is_ok() {}
         }
         let handshake = lab.nodes[1].begin_neighbor(relay, WALL + 1, 1000).unwrap();
-        lab.nodes[0].transports.sockets[0]
-            .recv_from(&mut bytes)
-            .unwrap();
+        lab.nodes[0].transports.sockets[0].recv_from(&mut bytes).unwrap();
         let node = &mut lab.nodes[1];
         let context = node.session_engine.handshakes.get_mut(&handshake).unwrap();
         match condition {
@@ -2588,9 +2292,7 @@ fn authenticated_incoming_neighbor_is_not_blocked_by_an_unproven_outbound_hint()
     let n = lab.nodes[0].transports.neighbors.get_mut(&b).unwrap();
     n.configured = BTreeSet::from([bad]);
     n.endpoints = BTreeSet::from([bad]);
-    let outbound = lab.nodes[0]
-        .begin_neighbor_at(b, bad, WALL + 1, 1000)
-        .unwrap();
+    let outbound = lab.nodes[0].begin_neighbor_at(b, bad, WALL + 1, 1000).unwrap();
     lab.nodes[1].begin_neighbor(a, WALL + 1, 1000).unwrap();
     lab.pump(1025, 2500);
     assert!(
@@ -2599,12 +2301,7 @@ fn authenticated_incoming_neighbor_is_not_blocked_by_an_unproven_outbound_hint()
         lab.nodes[0].stats,
         lab.nodes[1].stats
     );
-    assert!(
-        !lab.nodes[0]
-            .session_engine
-            .handshakes
-            .contains_key(&outbound)
-    );
+    assert!(!lab.nodes[0].session_engine.handshakes.contains_key(&outbound));
 }
 #[test]
 fn crossed_initial_e2e_handshakes_agree_on_one_epoch_without_rewinding_split_state() {
@@ -2633,11 +2330,7 @@ fn crossed_e2e_initials_never_cancel_a_split_or_responder_context() {
         let peer = lab.nodes[1].id();
         let own = lab.nodes[0].id();
         let pending = lab.nodes[0].begin_session(peer, WALL + 1, 1000).unwrap();
-        let state = lab.nodes[0]
-            .session_engine
-            .handshakes
-            .get_mut(&pending)
-            .unwrap();
+        let state = lab.nodes[0].session_engine.handshakes.get_mut(&pending).unwrap();
         if split {
             state.expected_epoch = Some([7; 16]);
         } else {
@@ -2691,10 +2384,7 @@ fn simultaneous_ready_neighbor_rekeys_choose_one_transcript_without_dropping_bot
     lab.nodes[0].begin_neighbor(b, WALL + 1, 1000).unwrap();
     lab.nodes[1].begin_neighbor(a, WALL + 1, 1000).unwrap();
     lab.pump(1025, 2500);
-    assert_eq!(
-        lab.nodes[0].neighbor_epoch(b),
-        lab.nodes[1].neighbor_epoch(a)
-    );
+    assert_eq!(lab.nodes[0].neighbor_epoch(b), lab.nodes[1].neighbor_epoch(a));
     assert_ne!(lab.nodes[0].neighbor_epoch(b), Some(old));
 }
 #[test]
@@ -2708,10 +2398,7 @@ fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
     let expected: Vec<_> = (0..16u8)
         .map(|n| Lab::ipv4(0, 1, &vec![n; if n < 8 { 1388 } else { 512 }]))
         .collect();
-    let mut batch: Vec<_> = expected
-        .iter()
-        .map(|packet| (peer, flow(), packet.clone()))
-        .collect();
+    let mut batch: Vec<_> = expected.iter().map(|packet| (peer, flow(), packet.clone())).collect();
     batch.insert(3, (peer, flow(), Vec::new()));
     let before = node.stats.wire_sent_data;
     let results = node.send_mesh_batch(&mut batch, 10_000).unwrap();
@@ -2760,11 +2447,7 @@ fn parallel_member_batch_keeps_fragments_and_later_packets_in_order() {
     node.withdraw_endpoint(peer, remaining);
     assert!(!node.mesh_path_ready(peer, 10_100));
     assert!(node.mesh_paths(peer, 10_100).is_empty());
-    assert!(
-        node.mesh_path_views(10_100)
-            .iter()
-            .all(|view| view.peer != peer)
-    );
+    assert!(node.mesh_path_views(10_100).iter().all(|view| view.peer != peer));
     #[cfg(target_os = "linux")]
     assert!(!node.gateway_reachable(&graph, peer, 10_100));
 }
@@ -2778,14 +2461,7 @@ fn direct_dual_stack_uses_only_the_confirmed_tuple_for_full_size_frames() {
     let packet = Lab::ipv4(0, 1, &[7; 1388]);
     let node = &mut lab.nodes[0];
     let first = node.mesh_paths(peer, 25_000)[0];
-    assert_eq!(
-        node.path_runtime
-            .paths
-            .route(first, 25)
-            .unwrap()
-            .frame_budget,
-        1200
-    );
+    assert_eq!(node.path_runtime.paths.route(first, 25).unwrap().frame_budget, 1200);
     let before = node.stats.wire_sent_data;
     node.send_mesh(peer, flow(), &packet, 8, 25_000).unwrap();
     assert_eq!(node.stats.wire_sent_data - before, 2);
@@ -2795,22 +2471,13 @@ fn direct_dual_stack_uses_only_the_confirmed_tuple_for_full_size_frames() {
     let node = &mut lab.nodes[0];
     let path = node.mesh_paths(peer, 45_000)[0];
     assert_ne!(path, first);
-    assert!(
-        node.path_runtime
-            .paths
-            .route(path, 45)
-            .unwrap()
-            .frame_budget
-            >= 1452
-    );
+    assert!(node.path_runtime.paths.route(path, 45).unwrap().frame_budget >= 1452);
     let before = node.stats.wire_sent_data;
     let selected = node.send_mesh(peer, flow(), &packet, 8, 45_000).unwrap();
     assert_eq!(node.stats.wire_sent_data - before, 1);
     // 另一地址族没有该元组的 PMTU 证据，在同一条签名路径上仍须分片。
     let other = selected.kind != bee_core::transport::TransportKind::Udp6;
-    let frames = node
-        .send_packet(path, &packet, 8, Some(other), 45_000)
-        .unwrap();
+    let frames = node.send_packet(path, &packet, 8, Some(other), 45_000).unwrap();
     assert_eq!(frames.len(), 2);
     lab.pump(45_001, 45_100);
     for _ in 0..2 {
@@ -2841,9 +2508,7 @@ fn automatic_dual_stack_authenticates_both_families_and_uses_one_business_counte
     let node = &mut lab.nodes[0];
     let preferred = node.ready_data_endpoint(b, 10_000, None).unwrap();
     let mut remaining = graph.clone();
-    remaining
-        .links
-        .retain(|link| link.transport != preferred.kind());
+    remaining.links.retain(|link| link.transport != preferred.kind());
     node.control_routes(&remaining, 10_000);
     assert_ne!(
         node.ready_data_endpoint(b, 10_000, None).unwrap().kind(),
@@ -2851,10 +2516,7 @@ fn automatic_dual_stack_authenticates_both_families_and_uses_one_business_counte
     );
     assert_eq!(node.ready_transports(b, 10_000).count(), 2);
     node.control_routes(&graph, 10_000);
-    assert_eq!(
-        node.ready_data_endpoint(b, 10_000, None).unwrap(),
-        preferred
-    );
+    assert_eq!(node.ready_data_endpoint(b, 10_000, None).unwrap(), preferred);
     let path = lab.nodes[0].mesh_paths(b, 10_000)[0];
     let v4 = lab.nodes[0].path_transport(path, false, 10_000).unwrap();
     let v6 = lab.nodes[0].path_transport(path, true, 10_000).unwrap();
