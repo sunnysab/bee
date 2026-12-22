@@ -218,7 +218,10 @@ impl Node {
                 id: own,
                 relay: own_member.relay,
                 data: own_member.data,
-                boot: self.boot_id(),
+                boot: self
+                    .enrollment
+                    .as_ref()
+                    .map_or_else(|| [1; 16], |state| state.autonomy.boot_id()),
             });
             graph.nodes.entry(*peer).or_insert_with(|| NodeView {
                 id: *peer,

@@ -13,6 +13,7 @@ pub struct StoppedDetails {
     pub path_metrics_total: usize,
     pub path_metrics_report_limit: usize,
     pub path_metrics: Vec<PathMetricsRecord>,
+    #[cfg(target_os = "linux")]
     pub bridge: crate::service::bridge::Stats,
     pub egress: EgressStats,
     pub multicast: Option<MulticastStatus>,

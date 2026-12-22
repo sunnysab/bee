@@ -203,6 +203,7 @@ pub(super) fn config_submit(
     })
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn config_status(node: &Node) -> Result<mc::LocalConfigStatus> {
     let state = node
         .management_state()
@@ -260,14 +261,14 @@ pub(super) fn stun_status(node: &mut Node, now: u64) -> mc::LocalStunStatus {
     }
 }
 
-#[cfg(feature = "connectivity-dht")]
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 pub(super) fn dht_seeds_refresh(node: &mut Node) -> Result<mc::LocalDhtSeedsRefreshed> {
     Ok(mc::LocalDhtSeedsRefreshed {
         seeds_count: node.refresh_discovery_seeds()?,
     })
 }
 
-#[cfg(feature = "connectivity-dht")]
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 pub(super) fn dht_secret_rotate(
     node: &mut Node,
     params: &mc::DhtSecretRotateParams,
@@ -292,6 +293,7 @@ pub(super) fn disconnect(
     Ok(mc::LocalDisconnected { peer: params.peer })
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn definition(
     node: &mut Node,
     params: &mc::DefinitionParams,
@@ -304,6 +306,7 @@ pub(super) fn definition(
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn instance(node: &mut Node, params: &mc::InstanceParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let body = params.body.decode(625)?;
     let instance = bee_core::service::registry::Instance::decode_body(&body)?;
@@ -311,6 +314,7 @@ pub(super) fn instance(node: &mut Node, params: &mc::InstanceParams, wall: u64, 
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn policy(node: &mut Node, params: &mc::PolicyParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let body = params.body.decode(625)?;
     let event = bee_core::service::policy::Event::decode_body(&body)?;
@@ -318,6 +322,7 @@ pub(super) fn policy(node: &mut Node, params: &mc::PolicyParams, wall: u64, now:
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn candidates(
     node: &mut Node,
     params: &mc::CandidatesParams,
@@ -337,6 +342,7 @@ pub(super) fn candidates(
     Ok(mc::LocalCandidates { items })
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn guest_resource(node: &Node, params: &mc::GuestResourceParams) -> mc::LocalGuestResource {
     mc::LocalGuestResource {
         id: Hex(bee_core::service::grant::guest_service_id(
@@ -347,6 +353,7 @@ pub(super) fn guest_resource(node: &Node, params: &mc::GuestResourceParams) -> m
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn guest_grant(
     node: &mut Node,
     params: &mc::GuestGrantParams,
@@ -359,6 +366,7 @@ pub(super) fn guest_grant(
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn guest_bundle(
     node: &mut Node,
     params: &mc::GuestBundleParams,
@@ -369,6 +377,7 @@ pub(super) fn guest_bundle(
     Ok(mc::LocalGuestBundle { bundle })
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn exposure_lease(
     node: &mut Node,
     params: &mc::ExposureLeaseParams,
@@ -381,11 +390,13 @@ pub(super) fn exposure_lease(
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn withdraw(node: &mut Node, params: &mc::WithdrawParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let id = node.submit_service_withdrawal(params.kind, params.target.0, wall, now)?;
     Ok(mc::LocalObject { id: Hex(id) })
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn revoke(node: &mut Node, params: &mc::RevokeParams, wall: u64, now: u64) -> Result<mc::LocalObject> {
     let id = node.submit_guest_revocation(
         bee_core::service::grant::Revocation {

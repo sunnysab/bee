@@ -109,27 +109,52 @@ impl NodeEvent {
             }),
             NodeEvent::Stopped => json!({"event": "stopped"}),
             NodeEvent::StoppedDetailed(details) => {
-                let StoppedDetails {
-                    scheduler,
-                    path_metrics_total,
-                    path_metrics_report_limit,
-                    path_metrics,
-                    bridge,
-                    egress,
-                    multicast,
-                    mesh,
-                } = details.as_ref();
-                json!({
-                    "event": "stopped",
-                    "scheduler": scheduler,
-                    "path_metrics_total": path_metrics_total,
-                    "path_metrics_report_limit": path_metrics_report_limit,
-                    "path_metrics": path_metrics,
-                    "bridge": bridge,
-                    "egress": egress,
-                    "multicast": multicast,
-                    "mesh": mesh,
-                })
+                #[cfg(target_os = "linux")]
+                {
+                    let StoppedDetails {
+                        scheduler,
+                        path_metrics_total,
+                        path_metrics_report_limit,
+                        path_metrics,
+                        bridge,
+                        egress,
+                        multicast,
+                        mesh,
+                    } = details.as_ref();
+                    json!({
+                        "event": "stopped",
+                        "scheduler": scheduler,
+                        "path_metrics_total": path_metrics_total,
+                        "path_metrics_report_limit": path_metrics_report_limit,
+                        "path_metrics": path_metrics,
+                        "bridge": bridge,
+                        "egress": egress,
+                        "multicast": multicast,
+                        "mesh": mesh,
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let StoppedDetails {
+                        scheduler,
+                        path_metrics_total,
+                        path_metrics_report_limit,
+                        path_metrics,
+                        egress,
+                        multicast,
+                        mesh,
+                    } = details.as_ref();
+                    json!({
+                        "event": "stopped",
+                        "scheduler": scheduler,
+                        "path_metrics_total": path_metrics_total,
+                        "path_metrics_report_limit": path_metrics_report_limit,
+                        "path_metrics": path_metrics,
+                        "egress": egress,
+                        "multicast": multicast,
+                        "mesh": mesh,
+                    })
+                }
             }
             NodeEvent::MemberStartup { stage, unix_us } => {
                 json!({"event": "member_startup", "stage": stage, "unix_us": unix_us})
