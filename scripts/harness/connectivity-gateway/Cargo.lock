@@ -70,6 +70,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyhow"
+version = "1.0.105"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -150,8 +156,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bee-control-json"
+version = "0.5.0"
+dependencies = [
+ "base16ct",
+ "base64",
+ "bee-control-protocol",
+ "serde_json",
+]
+
+[[package]]
+name = "bee-control-protocol"
+version = "0.5.0"
+dependencies = [
+ "ed25519-dalek",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "bee-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "base16ct",
@@ -175,11 +203,11 @@ dependencies = [
 
 [[package]]
 name = "bee-dataplane"
-version = "0.4.1"
+version = "0.5.0"
 
 [[package]]
 name = "bee-interface"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "futures-util",
  "netlink-packet-route 0.34.0",
@@ -190,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "bee-io"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "libc",
  "netlink-sys",
@@ -200,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "bee-local-config"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bee-core",
  "bee-wire",
@@ -218,9 +246,11 @@ dependencies = [
 
 [[package]]
 name = "bee-node"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64",
+ "bee-control-json",
+ "bee-control-protocol",
  "bee-core",
  "bee-interface",
  "bee-io",
@@ -236,7 +266,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "sha2",
  "socket2",
  "thiserror 2.0.21",
@@ -248,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "bee-path"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bee-core",
  "thiserror 2.0.21",
@@ -256,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "bee-platform"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "arc-swap",
  "bee-core",
@@ -277,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "bee-provision"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bee-core",
  "bee-local-config",
@@ -294,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "bee-wire"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bee-dataplane",
  "thiserror 2.0.21",
@@ -741,6 +770,12 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
+
+[[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elliptic-curve"
@@ -1389,6 +1424,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1590,6 +1634,12 @@ dependencies = [
  "wasi",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "multimap"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "multiversion_no_op"
@@ -1960,6 +2010,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "petgraph"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3672b37090dbd86368a4145bc067582552b29c27377cad4e0a306c97f9bd7772"
+dependencies = [
+ "fixedbitset",
+ "indexmap",
+]
+
+[[package]]
 name = "pin-project"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2090,6 +2150,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
+name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "primefield"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2135,6 +2205,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "prost"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
+dependencies = [
+ "bytes",
+ "prost-derive",
+]
+
+[[package]]
+name = "prost-build"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
+dependencies = [
+ "heck",
+ "itertools",
+ "log",
+ "multimap",
+ "once_cell",
+ "petgraph",
+ "prettyplease",
+ "prost",
+ "prost-types",
+ "regex",
+ "syn 2.0.119",
+ "tempfile",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
+dependencies = [
+ "anyhow",
+ "itertools",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "prost-types"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52c2c1bf36ddb1a1c396b3601a3cec27c2462e45f07c386894ec3ccf5332bd16"
+dependencies = [
+ "prost",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2174,6 +2296,18 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
 
 [[package]]
 name = "regex-automata"
@@ -2359,17 +2493,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "serde_path_to_error"
-version = "0.1.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
-dependencies = [
- "itoa",
- "serde",
- "serde_core",
 ]
 
 [[package]]
@@ -2586,6 +2709,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

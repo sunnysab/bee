@@ -1,3 +1,11 @@
+bee (0.5.0) unstable; urgency=medium
+
+  * 控制协议切换为 Protobuf 有界帧，新增跨网加密流量中继和 Windows 服务模式。
+  * 批量处理 Linux UDP 收发，并改进发送批次的 CPU 亲和性。
+  * 修正 Windows 快照不确定时的成员存活和私有目录 ACL 判定。
+
+ -- Bee Mesh contributors <i@sunnysab.cn>  Tue, 22 Dec 2026 15:45:00 +0800
+
 bee (0.4.1) unstable; urgency=medium
 
   * 支持多网络跨网策略路由，优先保留主表中的非默认路由。
