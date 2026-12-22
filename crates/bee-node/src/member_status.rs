@@ -6,12 +6,11 @@ use crate::egress::EgressStats;
 use crate::management_rpc::{HeadRef, Hex, RoutingObservation};
 use crate::metrics::{PathMetrics, ProbeMetrics};
 use crate::status::{
-    ConnectivitySummary, KernelDataplaneStatus, KernelPolicyStatus, ManagementStatus, MtuStatus,
-    PeerStatus, PeeringStatus, ResourceUsage, TransportStatusResponse, WindowsTunStatus,
+    ConnectivitySummary, KernelDataplaneStatus, KernelPolicyStatus, ManagementStatus, MtuStatus, PeerStatus,
+    PeeringStatus, ResourceUsage, TransportStatusResponse, WindowsTunStatus,
 };
 use crate::telemetry::{
-    BOUNDS_US, CLAIM_STATES, Counter, DropReason, Gauge, HistogramKind, LookupSize, MappingFailure,
-    Snapshot,
+    BOUNDS_US, CLAIM_STATES, Counter, DropReason, Gauge, HistogramKind, LookupSize, MappingFailure, Snapshot,
 };
 use bee_core::{EpochId, NodeId, PathId, Result, transport::TransportKind};
 use serde::{Deserialize, Serialize};
@@ -39,8 +38,7 @@ mod id_vec {
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Vec<NodeId>, D::Error> {
-        Vec::<Hex<32>>::deserialize(deserializer)
-            .map(|values| values.into_iter().map(|id| id.0).collect())
+        Vec::<Hex<32>>::deserialize(deserializer).map(|values| values.into_iter().map(|id| id.0).collect())
     }
 }
 
@@ -62,10 +60,7 @@ mod id {
 }
 
 pub fn transport_order() -> Vec<String> {
-    TransportKind::NAMES
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
+    TransportKind::NAMES.into_iter().map(str::to_owned).collect()
 }
 
 /// 受治理视图确认的 DNS 域和成员名。
@@ -724,34 +719,16 @@ impl MemberStatistics {
         Self {
             mode: mode.to_owned(),
             snapshot,
-            counter_names: Counter::ALL
-                .iter()
-                .map(|counter| counter.name().to_owned())
-                .collect(),
-            gauge_names: Gauge::ALL
-                .iter()
-                .map(|gauge| gauge.name().to_owned())
-                .collect(),
-            drop_reasons: DropReason::ALL
-                .iter()
-                .map(|reason| reason.name().to_owned())
-                .collect(),
+            counter_names: Counter::ALL.iter().map(|counter| counter.name().to_owned()).collect(),
+            gauge_names: Gauge::ALL.iter().map(|gauge| gauge.name().to_owned()).collect(),
+            drop_reasons: DropReason::ALL.iter().map(|reason| reason.name().to_owned()).collect(),
             mapping_failure_reasons: MappingFailure::ALL
                 .iter()
                 .map(|reason| reason.name().to_owned())
                 .collect(),
-            lookup_size_buckets: LookupSize::ALL
-                .iter()
-                .map(|bucket| bucket.name().to_owned())
-                .collect(),
-            claim_states: CLAIM_STATES
-                .iter()
-                .map(|state| (*state).to_owned())
-                .collect(),
-            histogram_names: HistogramKind::ALL
-                .iter()
-                .map(|kind| kind.name().to_owned())
-                .collect(),
+            lookup_size_buckets: LookupSize::ALL.iter().map(|bucket| bucket.name().to_owned()).collect(),
+            claim_states: CLAIM_STATES.iter().map(|state| (*state).to_owned()).collect(),
+            histogram_names: HistogramKind::ALL.iter().map(|kind| kind.name().to_owned()).collect(),
             histogram_bounds_us: BOUNDS_US.to_vec(),
             transport_order: transport_order(),
             relay_punch_events,

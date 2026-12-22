@@ -54,9 +54,7 @@ fn lost_probe_then_recover() {
     let replacement = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     replacement.set_nonblocking(true).unwrap();
     let new_address = replacement.local_addr().unwrap();
-    nodes[0]
-        .replace_direct_socket(0, replacement.into())
-        .unwrap();
+    nodes[0].replace_direct_socket(0, replacement.into()).unwrap();
     let relay_address = nodes[1].addresses().unwrap()[0];
     let (family, port, ip) = crate::address_fields(new_address);
 
@@ -105,8 +103,7 @@ fn lost_probe_then_recover() {
     let mut buffer = [0u8; 1200];
     let mut fresh = None;
     while let Ok((n, _)) = nodes[0].transports.sockets[0].recv_from(&mut buffer) {
-        let Ok(envelope) = Envelope::decode(&buffer[..n], &nodes[1].trust, WALL + later / 1000)
-        else {
+        let Ok(envelope) = Envelope::decode(&buffer[..n], &nodes[1].trust, WALL + later / 1000) else {
             continue;
         };
         if let Payload::Probe {
@@ -137,10 +134,7 @@ fn lost_probe_then_recover() {
     let rejected = nodes[1].stats.rebind_rejected;
     let _ = send_ack(&mut nodes[0], relay, relay_address, &stale, later);
     nodes[1].poll(WALL + later / 1000, later).unwrap();
-    assert_eq!(
-        nodes[1].stats.rebind_commits, 0,
-        "an expired challenge cannot switch"
-    );
+    assert_eq!(nodes[1].stats.rebind_commits, 0, "an expired challenge cannot switch");
     assert!(
         nodes[1].stats.rebind_rejected > rejected,
         "the stale answer is rejected: {:?}",
@@ -177,21 +171,13 @@ fn lost_probe_then_recover() {
         .unwrap();
     assert!(DataHeader::decode(&after).unwrap().counter > 0);
     experiment::pump(&mut nodes, later).unwrap();
-    assert_eq!(
-        nodes[2].receive_ip().unwrap().packet,
-        experiment::ipv4(PAYLOAD)
-    );
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, experiment::ipv4(PAYLOAD));
     assert_eq!(nodes[0].session_epoch(sink), Some(epoch_a));
     assert_eq!(nodes[2].session_epoch(source), Some(epoch_b));
     assert_eq!(nodes[0].session_count(), 1);
     assert_eq!(nodes[2].session_count(), 1);
     assert_eq!(
-        nodes[0]
-            .path_runtime
-            .paths
-            .route(forward, later / 1000)
-            .unwrap()
-            .label,
+        nodes[0].path_runtime.paths.route(forward, later / 1000).unwrap().label,
         label
     );
     assert_eq!(
@@ -264,9 +250,7 @@ fn rb01_source_port_migration() {
     replacement.set_nonblocking(true).unwrap();
     let new_address = replacement.local_addr().unwrap();
     assert_ne!(new_address, old_address);
-    nodes[0]
-        .replace_direct_socket(0, replacement.into())
-        .unwrap();
+    nodes[0].replace_direct_socket(0, replacement.into()).unwrap();
     assert_eq!(nodes[0].addresses().unwrap()[0], new_address);
 
     // A larger IP payload pays for the ~265B signed Probe: one frame carries >= 3x that credit.
@@ -286,14 +270,8 @@ fn rb01_source_port_migration() {
         old_address,
         "the old tuple stays the only validated transport before the challenge"
     );
-    assert_eq!(
-        nodes[1].stats.forwarded, forwarded,
-        "triggering DATA forwarded"
-    );
-    assert_eq!(
-        nodes[2].stats.delivered, delivered,
-        "triggering DATA delivered"
-    );
+    assert_eq!(nodes[1].stats.forwarded, forwarded, "triggering DATA forwarded");
+    assert_eq!(nodes[2].stats.delivered, delivered, "triggering DATA delivered");
     assert_eq!(nodes[1].resources().rebind_probes, 1, "one cached probe");
     assert!(
         nodes[1].stats.rebind_probe_bytes >= 265,
@@ -355,12 +333,7 @@ fn rb01_source_port_migration() {
     assert_eq!(nodes[2].session_count(), 1);
     assert_eq!(nodes[0].neighbor_epoch(relay), Some(hop));
     assert_eq!(
-        nodes[0]
-            .path_runtime
-            .paths
-            .route(forward, AT / 1000)
-            .unwrap()
-            .label,
+        nodes[0].path_runtime.paths.route(forward, AT / 1000).unwrap().label,
         label
     );
     assert_eq!(
@@ -378,9 +351,7 @@ fn rb01_source_port_migration() {
 fn capture_probe(socket: &UdpSocket, relay: &crate::Node, now: u64) -> Payload {
     let mut buffer = [0u8; 1200];
     loop {
-        let (n, _) = socket
-            .recv_from(&mut buffer)
-            .expect("signed probe on the wire");
+        let (n, _) = socket.recv_from(&mut buffer).expect("signed probe on the wire");
         let Ok(envelope) = Envelope::decode(&buffer[..n], &relay.trust, WALL + now / 1000) else {
             continue;
         };
@@ -445,9 +416,7 @@ fn rb02_invalid_and_replayed_response() {
     replacement.set_nonblocking(true).unwrap();
     let new_address = replacement.local_addr().unwrap();
     assert_ne!(new_address, old_address);
-    nodes[0]
-        .replace_direct_socket(0, replacement.into())
-        .unwrap();
+    nodes[0].replace_direct_socket(0, replacement.into()).unwrap();
 
     // A large authenticated frame pays for the ~265B signed probe and creates the candidate.
     let big = experiment::ipv4(&[0x33; 880]);
@@ -490,15 +459,8 @@ fn rb02_invalid_and_replayed_response() {
     let rejected = nodes[1].stats.rebind_rejected;
     let _ = send_ack(&mut nodes[0], relay, relay_address, &wrong, now);
     nodes[1].poll(WALL + now / 1000, now).unwrap();
-    assert_eq!(
-        nodes[1].stats.rebind_commits, 0,
-        "a bad token must not switch"
-    );
-    assert_eq!(
-        nodes[1].stats.rebind_rejected,
-        rejected + 1,
-        "a bad token is counted"
-    );
+    assert_eq!(nodes[1].stats.rebind_commits, 0, "a bad token must not switch");
+    assert_eq!(nodes[1].stats.rebind_rejected, rejected + 1, "a bad token is counted");
     assert_eq!(
         nodes[1].endpoint(source, now, None).unwrap(),
         old_address,
@@ -558,15 +520,9 @@ fn rb02_invalid_and_replayed_response() {
     let after = nodes[0]
         .send_ip(forward, &experiment::ipv4(PAYLOAD), 8, None, now)
         .unwrap();
-    assert_eq!(
-        DataHeader::decode(&after).unwrap().counter,
-        trigger_counter + 1
-    );
+    assert_eq!(DataHeader::decode(&after).unwrap().counter, trigger_counter + 1);
     experiment::pump(&mut nodes, now).unwrap();
-    assert_eq!(
-        nodes[2].receive_ip().unwrap().packet,
-        experiment::ipv4(PAYLOAD)
-    );
+    assert_eq!(nodes[2].receive_ip().unwrap().packet, experiment::ipv4(PAYLOAD));
     assert_eq!(
         drain_data(&retired_socket),
         0,
@@ -576,12 +532,7 @@ fn rb02_invalid_and_replayed_response() {
     assert_eq!(nodes[2].session_epoch(source), Some(epoch_b));
     assert_eq!(nodes[0].neighbor_epoch(relay), Some(hop));
     assert_eq!(
-        nodes[0]
-            .path_runtime
-            .paths
-            .route(forward, now / 1000)
-            .unwrap()
-            .label,
+        nodes[0].path_runtime.paths.route(forward, now / 1000).unwrap().label,
         label
     );
     assert_eq!(nodes[0].session_count(), 1);

@@ -96,9 +96,7 @@ impl Namespace {
         self.0.iter().all(|(k, v)| {
             matches!(
                 (&**k, &**v),
-                (NS_NO_PREFIX, NS_EMPTY_URI)
-                    | (NS_XMLNS_PREFIX, NS_XMLNS_URI)
-                    | (NS_XML_PREFIX, NS_XML_URI)
+                (NS_NO_PREFIX, NS_EMPTY_URI) | (NS_XMLNS_PREFIX, NS_XMLNS_URI) | (NS_XML_PREFIX, NS_XML_URI)
             )
         })
     }
@@ -300,11 +298,7 @@ impl NamespaceStack {
         P: Into<String> + AsRef<str>,
         U: Into<String> + AsRef<str>,
     {
-        if self
-            .0
-            .iter()
-            .any(|ns| ns.get(&prefix) == Some(uri.as_ref()))
-        {
+        if self.0.iter().any(|ns| ns.get(&prefix) == Some(uri.as_ref())) {
             false
         } else {
             self.put(prefix, uri);

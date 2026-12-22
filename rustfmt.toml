@@ -1,0 +1,20 @@
+# rustfmt 配置，选项说明见 https://rust-lang.github.io/rustfmt/
+# 行宽：放宽到 120，减少链式调用与宏的换行
+max_width = 120
+
+# 与现状一致的显式默认值，避免环境差异
+tab_spaces = 4
+hard_tabs = false
+newline_style = "Unix"
+
+# 可选风格（按需打开，会触发大面积重排）：
+# group_imports = "StdExternalCrate"   # import 按 std/外部/本 crate 分组
+# imports_granularity = "Crate"        # 每个 crate 合并为一条 use
+# match_block_trailing_comma = true    # match 块尾逗号
+# force_multiline_blocks = true        # 多行块强制换行
+# hex_literal_case = "Upper"           # 十六进制字面量大写
+
+# 仅 nightly 可用（需 cargo +nightly fmt）：
+# format_code_in_doc_comments = true
+# wrap_comments = true
+# normalize_comments = true

@@ -139,9 +139,5 @@ fn run_scenarios(name: &str, structured: bool) -> ExitCode {
         }
     }
     eprintln!("仅验证本机 loopback 通信，不测试 NAT 穿越或 TUN；不证明公网可达性。");
-    if passed {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    if passed { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

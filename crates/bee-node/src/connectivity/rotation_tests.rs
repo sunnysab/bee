@@ -79,13 +79,8 @@ fn a_rotated_key_only_survives_its_window_and_a_foreign_key_never_matches() -> R
     // One atomic rotation at logical time zero; the old key is reachable only through `previous`.
     secret.rotate(0, DISCOVERY_OVERLAP_MS_MAX)?;
     let current = *secret.current()?.as_bytes();
-    assert!(
-        current != old,
-        "rotation must publish a different current key"
-    );
-    let previous_key = secret
-        .previous(0)?
-        .ok_or(Error::Invalid("ROTATION_NO_PREVIOUS"))?;
+    assert!(current != old, "rotation must publish a different current key");
+    let previous_key = secret.previous(0)?.ok_or(Error::Invalid("ROTATION_NO_PREVIOUS"))?;
     let previous = *previous_key.as_bytes();
     assert!(
         previous == old,
@@ -116,19 +111,13 @@ fn a_rotated_key_only_survives_its_window_and_a_foreign_key_never_matches() -> R
     settle();
     let seen = searcher.lookup(current)?;
     assert!(seen.contains(&mesh), "current key tuple missing: {seen:?}");
-    assert!(
-        seen.iter()
-            .all(|peer| peer.port() != announcer.local_addr().port())
-    );
+    assert!(seen.iter().all(|peer| peer.port() != announcer.local_addr().port()));
     settle();
     let seen = searcher.lookup(previous)?;
     assert!(seen.contains(&mesh), "previous key tuple missing: {seen:?}");
     settle();
     let seen = searcher.lookup(foreign_key)?;
-    assert!(
-        !seen.contains(&mesh),
-        "a foreign network key reached this tuple"
-    );
+    assert!(!seen.contains(&mesh), "a foreign network key reached this tuple");
 
     // A key is not an identity: the announced tuple still needs a trusted member.
     let stranger = Identity::generate()?;

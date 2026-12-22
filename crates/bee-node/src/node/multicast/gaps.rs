@@ -32,9 +32,7 @@ impl Gaps {
             self.previous <<= advance;
         }
         let expired = missing - u64::from(self.pending.count_ones());
-        self.expired = self
-            .expired
-            .saturating_add(u32::try_from(expired).unwrap_or(u32::MAX));
+        self.expired = self.expired.saturating_add(u32::try_from(expired).unwrap_or(u32::MAX));
     }
 
     pub(super) fn report(&mut self) -> u32 {

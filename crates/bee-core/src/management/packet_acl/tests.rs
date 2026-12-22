@@ -37,14 +37,8 @@ fn priority_and_deny_ties_are_order_independent() {
     let packet = ipv4_udp();
     let allow = rule(Effect::Allow, 3);
     let deny = rule(Effect::Deny, 3);
-    assert_eq!(
-        verdict(&[allow.clone(), deny.clone()], &packet),
-        Access::Deny
-    );
-    assert_eq!(
-        verdict(&[deny.clone(), allow.clone()], &packet),
-        Access::Deny
-    );
+    assert_eq!(verdict(&[allow.clone(), deny.clone()], &packet), Access::Deny);
+    assert_eq!(verdict(&[deny.clone(), allow.clone()], &packet), Access::Deny);
     let later = rule(Effect::Deny, 4);
     assert_eq!(verdict(&[later, allow], &packet), Access::Allow);
     assert_eq!(verdict(&[], &packet), Access::Absent);
@@ -148,14 +142,7 @@ fn packet_view_separates_ip_shell_tun_and_tracking() {
     assert_eq!(transport.echo().unwrap().sequence, 7);
     echo[53] = 24;
     let view = PacketView::parse(&echo).unwrap();
-    assert_eq!(
-        view.firewall_transport()
-            .unwrap()
-            .echo()
-            .unwrap()
-            .identifier,
-        24
-    );
+    assert_eq!(view.firewall_transport().unwrap().echo().unwrap().identifier, 24);
     echo[6] = 44;
     let fragment = PacketView::parse(&echo).unwrap();
     assert!(fragment.is_fragment());

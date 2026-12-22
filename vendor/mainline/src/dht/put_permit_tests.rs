@@ -10,19 +10,14 @@ use std::{
 fn until(mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while !predicate() {
-        assert!(
-            Instant::now() < deadline,
-            "actor did not reach the expected state"
-        );
+        assert!(Instant::now() < deadline, "actor did not reach the expected state");
         thread::sleep(Duration::from_millis(5));
     }
 }
 
 fn passive_client() -> (Dht, UdpSocket) {
     let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("passive loopback socket");
-    receiver
-        .set_nonblocking(true)
-        .expect("nonblocking observation");
+    receiver.set_nonblocking(true).expect("nonblocking observation");
     let SocketAddr::V4(address) = receiver.local_addr().expect("bound socket") else {
         unreachable!()
     };
@@ -43,8 +38,7 @@ fn put_count(receiver: &UdpSocket) -> usize {
     loop {
         match receiver.recv_from(&mut bytes) {
             Ok((len, _)) => {
-                let message =
-                    crate::common::Message::from_bytes(&bytes[..len]).expect("KRPC packet");
+                let message = crate::common::Message::from_bytes(&bytes[..len]).expect("KRPC packet");
                 if matches!(
                     message.message_type,
                     crate::common::MessageType::Request(crate::common::RequestSpecific {
@@ -89,10 +83,7 @@ fn a_guard_revoked_before_actor_registration_never_creates_a_put() {
     until(|| dht.work.len() == 1);
     allowed.store(false, Ordering::Release);
     stall(&dht, false);
-    assert!(matches!(
-        caller.join().expect("caller"),
-        Err(RequestError::Cancelled)
-    ));
+    assert!(matches!(caller.join().expect("caller"), Err(RequestError::Cancelled)));
     until(|| dht.counters().waiters() == 0 && dht.counters().active_queries() <= 1);
     assert_eq!(put_count(&receiver), 0);
     dht.shutdown_timeout(Duration::from_secs(2))
@@ -117,10 +108,7 @@ fn revocation_during_token_wait_cancels_the_query_and_releases_its_dependency() 
     until(|| dht.counters().waiters() == 1 && dht.counters().active_queries() >= 2);
     let cancelled = dht.counters().cancelled();
     allowed.store(false, Ordering::Release);
-    assert!(matches!(
-        caller.join().expect("caller"),
-        Err(RequestError::Cancelled)
-    ));
+    assert!(matches!(caller.join().expect("caller"), Err(RequestError::Cancelled)));
     until(|| dht.counters().waiters() == 0 && dht.counters().active_queries() <= 1);
     assert!(dht.counters().cancelled() > cancelled);
     assert_eq!(put_count(&receiver), 0);
@@ -170,17 +158,13 @@ fn revoking_a_put_keeps_an_independently_waited_lookup_alive() {
     });
     until(|| dht.counters().waiters() == 2);
     allowed.store(false, Ordering::Release);
-    assert!(matches!(
-        caller.join().expect("caller"),
-        Err(RequestError::Cancelled)
-    ));
+    assert!(matches!(caller.join().expect("caller"), Err(RequestError::Cancelled)));
     until(|| dht.counters().waiters() == 1);
     assert!(
         dht.counters().active_queries() >= 1,
         "the independent GET was cancelled"
     );
-    dht.cancel(target)
-        .expect("explicitly end the remaining lookup");
+    dht.cancel(target).expect("explicitly end the remaining lookup");
     assert!(matches!(status.recv(), Err(RequestError::Cancelled)));
     drop(peers);
     assert_eq!(put_count(&receiver), 0);
@@ -198,10 +182,7 @@ fn shutdown_ends_a_guarded_token_wait_and_releases_the_socket() {
     });
     until(|| dht.counters().waiters() == 1);
     dht.request_shutdown();
-    assert!(matches!(
-        caller.join().expect("caller"),
-        Err(RequestError::Cancelled)
-    ));
+    assert!(matches!(caller.join().expect("caller"), Err(RequestError::Cancelled)));
     dht.shutdown_timeout(Duration::from_secs(2))
         .expect("confirmed shutdown");
     assert!(dht.counters().closed());

@@ -25,8 +25,7 @@ pub(crate) fn checked_directory(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Error::Rpc(RpcFailure::BadOnboardingPath));
     }
-    bee_local_config::ProtectedDir::open(path)
-        .map_err(|_| Error::Rpc(RpcFailure::UnsafeStateDirectory))?;
+    bee_local_config::ProtectedDir::open(path).map_err(|_| Error::Rpc(RpcFailure::UnsafeStateDirectory))?;
     Ok(path.to_path_buf())
 }
 

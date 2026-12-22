@@ -20,6 +20,6 @@ pub fn run(options: RunOptions<'_>) -> bee_core::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub use bee_provision::onboarding::{
-    DiscoveryFiles, InitializedDevice, JoinTarget, Profile, TicketInstallation, TicketJoin,
-    discovery, initialize, join_with_ticket,
+    DiscoveryFiles, InitializedDevice, JoinTarget, Profile, TicketInstallation, TicketJoin, discovery, initialize,
+    join_with_ticket,
 };

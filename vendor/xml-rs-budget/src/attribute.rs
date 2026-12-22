@@ -19,12 +19,7 @@ pub struct Attribute<'a> {
 
 impl fmt::Display for Attribute<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}=\"{}\"",
-            self.name,
-            Escaped::<AttributeEscapes>::new(self.value)
-        )
+        write!(f, "{}=\"{}\"", self.name, Escaped::<AttributeEscapes>::new(self.value))
     }
 }
 
@@ -82,12 +77,7 @@ impl OwnedAttribute {
 
 impl fmt::Display for OwnedAttribute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}=\"{}\"",
-            self.name,
-            Escaped::<AttributeEscapes>::new(&self.value)
-        )
+        write!(f, "{}=\"{}\"", self.name, Escaped::<AttributeEscapes>::new(&self.value))
     }
 }
 

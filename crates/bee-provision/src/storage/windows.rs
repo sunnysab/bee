@@ -34,9 +34,7 @@ pub fn read_protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
         return Err(unsafe_file());
     }
     let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    Read::by_ref(&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(bad());
     }
@@ -62,11 +60,7 @@ pub(crate) fn publish_new(path: &Path, bytes: &[u8], prefix: &str) -> Result<()>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let staging = format!(
-        ".{prefix}-{}-{}",
-        std::process::id(),
-        hex(&bee_core::random::<16>()?)
-    );
+    let staging = format!(".{prefix}-{}-{}", std::process::id(), hex(&bee_core::random::<16>()?));
     let staging_path = parent.join(&staging);
     let mut file = directory
         .create_staging_file(OsStr::new(&staging))

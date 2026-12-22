@@ -26,9 +26,7 @@ fn real_three_node_dual_stack_fragment_forwarding_never_creates_relay_session() 
     for outer6 in [false, true] {
         for inner6 in [false, true] {
             let packet = ip(1280, inner6);
-            let frames = nodes[0]
-                .send_packet(p, &packet, 8, Some(outer6), 0)
-                .unwrap();
+            let frames = nodes[0].send_packet(p, &packet, 8, Some(outer6), 0).unwrap();
             assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1200, 192]);
             pump(&mut nodes, 0).unwrap();
             assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
@@ -60,10 +58,7 @@ fn path_budget_is_immutable_and_each_hop_rejects_an_oversized_proposal() {
         .unwrap();
     pump(&mut nodes, 1_000).unwrap();
     assert!(!nodes[0].is_active(rejected, 1_000));
-    assert_eq!(
-        nodes[1].stats.drop_reasons.get(&DropReason::Transport),
-        Some(&1)
-    );
+    assert_eq!(nodes[1].stats.drop_reasons.get(&DropReason::Transport), Some(&1));
     assert_eq!(nodes[1].resources().paths, 0);
     let safe = nodes[0].install(ids.clone(), 60, WALL + 1, 1_000).unwrap();
     pump(&mut nodes, 1_000).unwrap();
@@ -89,9 +84,7 @@ fn proven_1500_budget_sends_1280_without_fragmentation() {
     }
     session(&mut nodes, 0, 2, 0).unwrap();
     pump(&mut nodes, 1_000).unwrap();
-    let p = nodes[0]
-        .install_with_budget(ids, 60, 1452, WALL + 1, 1_000)
-        .unwrap();
+    let p = nodes[0].install_with_budget(ids, 60, 1452, WALL + 1, 1_000).unwrap();
     pump(&mut nodes, 1_000).unwrap();
     assert!(nodes[0].is_active(p, 1_000));
     let packet = ip(1280, true);
@@ -148,28 +141,20 @@ fn only_authenticated_fragments_allocate_and_loss_timeout_and_revocation_release
         frame.extend(key.tag(p, route.generation, frame).unwrap());
     }
     let address = nodes[0].endpoint(route.next, 0, None).unwrap();
-    nodes[0]
-        .transmit_bytes(route.next, address, &forged, 0)
-        .unwrap();
+    nodes[0].transmit_bytes(route.next, address, &forged, 0).unwrap();
     pump(&mut nodes, 0).unwrap();
     assert_eq!(nodes[2].resources().reassembly_groups, 0);
     assert_eq!(nodes[1].resources().reassembly_groups, 0);
-    nodes[0]
-        .transmit_bytes(route.next, address, &frames[0], 0)
-        .unwrap();
+    nodes[0].transmit_bytes(route.next, address, &frames[0], 0).unwrap();
     pump(&mut nodes, 0).unwrap();
     assert_eq!(nodes[2].resources().reassembly_reserved_bytes, 1280);
-    nodes[0]
-        .transmit_bytes(route.next, address, &frames[0], 1)
-        .unwrap();
+    nodes[0].transmit_bytes(route.next, address, &frames[0], 1).unwrap();
     pump(&mut nodes, 1).unwrap();
     assert_eq!(nodes[2].resources().reassembly_reserved_bytes, 1280);
     assert!(nodes[2].receive_ip().is_none());
     pump(&mut nodes, 5000).unwrap();
     assert_eq!(nodes[2].resources().reassembly_reserved_bytes, 0);
-    nodes[0]
-        .transmit_bytes(route.next, address, &frames[1], 5001)
-        .unwrap();
+    nodes[0].transmit_bytes(route.next, address, &frames[1], 5001).unwrap();
     pump(&mut nodes, 5001).unwrap();
     assert_eq!(nodes[2].resources().reassembly_reserved_bytes, 1280);
     let source = nodes[0].id();
@@ -201,9 +186,7 @@ fn an_inflight_fragment_group_survives_authenticated_tuple_migration_and_epoch_r
     fn emit(nodes: &mut [Node], path: bee_core::PathId, frame: &[u8], now: u64) {
         let r = nodes[0].path_runtime.paths.route(path, now / 1000).unwrap();
         let address = nodes[0].endpoint(r.next, now, None).unwrap();
-        nodes[0]
-            .transmit_bytes(r.next, address, frame, now)
-            .unwrap();
+        nodes[0].transmit_bytes(r.next, address, frame, now).unwrap();
         pump(nodes, now).unwrap();
     }
     let mut nodes = setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();

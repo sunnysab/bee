@@ -93,8 +93,7 @@ fn ipv4(bytes: &[u8]) -> Option<MembershipCandidate<'_>> {
         return None;
     }
     let header_len = usize::from(bytes[0] & 15) * 4;
-    if !(20..=bytes.len()).contains(&header_len)
-        || usize::from(u16::from_be_bytes([bytes[2], bytes[3]])) != bytes.len()
+    if !(20..=bytes.len()).contains(&header_len) || usize::from(u16::from_be_bytes([bytes[2], bytes[3]])) != bytes.len()
     {
         return None;
     }
@@ -143,10 +142,7 @@ fn ipv6(bytes: &[u8]) -> Option<MembershipCandidate<'_>> {
         if protocol == IPV6_FRAGMENT {
             return None;
         }
-        if !matches!(
-            protocol,
-            IPV6_HOP_BY_HOP | IPV6_ROUTING | IPV6_DESTINATION_OPTIONS
-        ) {
+        if !matches!(protocol, IPV6_HOP_BY_HOP | IPV6_ROUTING | IPV6_DESTINATION_OPTIONS) {
             return None;
         }
         let header = bytes.get(offset..offset + 2)?;

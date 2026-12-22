@@ -22,8 +22,7 @@ pub struct NetworkExport {
 
 impl Network<'_> {
     pub fn export(&self) -> Result<NetworkExport, ClientError> {
-        let listing: Listing<NetworkExportChunk, GovernanceView> =
-            self.client.list_typed(Collection::NetworkExport)?;
+        let listing: Listing<NetworkExportChunk, GovernanceView> = self.client.list_typed(Collection::NetworkExport)?;
         let mut toml = String::new();
         for chunk in listing.items {
             if toml.len().saturating_add(chunk.toml.len()) > NetworkConfig::MAX_BYTES {

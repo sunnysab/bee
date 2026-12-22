@@ -76,9 +76,7 @@ impl Scheduler {
             {
                 0
             } else {
-                tree.peers
-                    .iter()
-                    .fold(tree.limit, |rate, p| rate.min(p.rate))
+                tree.peers.iter().fold(tree.limit, |rate, p| rate.min(p.rate))
             };
         }
         let index = self
@@ -178,9 +176,7 @@ impl Scheduler {
         {
             0
         } else {
-            tree.peers
-                .iter()
-                .fold(tree.limit, |rate, p| rate.min(p.rate))
+            tree.peers.iter().fold(tree.limit, |rate, p| rate.min(p.rate))
         };
     }
 
@@ -207,17 +203,13 @@ impl Scheduler {
         {
             0
         } else {
-            tree.peers
-                .iter()
-                .fold(tree.limit, |rate, p| rate.min(p.rate))
+            tree.peers.iter().fold(tree.limit, |rate, p| rate.min(p.rate))
         };
     }
 
     /// Last computed safe rate, in bits per second; unknown tree IDs return zero.
     /// Call `select` or `feedback` with the current time to update freshness first.
     pub fn safe_rate(&self, tree: u8) -> u64 {
-        self.trees
-            .get(usize::from(tree))
-            .map_or(0, |tree| tree.rate)
+        self.trees.get(usize::from(tree)).map_or(0, |tree| tree.rate)
     }
 }

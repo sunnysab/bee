@@ -181,9 +181,7 @@ impl Response {
             DecodeError::Malformed
         );
 
-        let _version: Version = buf[0]
-            .try_into()
-            .map_err(|_| e!(DecodeError::InvalidVersion))?;
+        let _version: Version = buf[0].try_into().map_err(|_| e!(DecodeError::InvalidVersion))?;
 
         let opcode = buf[1];
         ensure!(
@@ -197,9 +195,7 @@ impl Response {
         // buf[2] reserved
 
         // return early if the result code is an error
-        let result_code: ResultCode = buf[3]
-            .try_into()
-            .map_err(|_| e!(DecodeError::InvalidResultCode))?;
+        let result_code: ResultCode = buf[3].try_into().map_err(|_| e!(DecodeError::InvalidResultCode))?;
         match result_code {
             ResultCode::Success => {}
             ResultCode::Error(error_code) => return Err(error_code.into()),
@@ -213,8 +209,7 @@ impl Response {
 
         // buf[12..24] reserved
 
-        let data = OpcodeData::decode(opcode, &buf[24..])
-            .map_err(|_| e!(DecodeError::InvalidOpcodeData))?;
+        let data = OpcodeData::decode(opcode, &buf[24..]).map_err(|_| e!(DecodeError::InvalidOpcodeData))?;
 
         Ok(Response {
             lifetime_seconds,
@@ -288,9 +283,9 @@ mod tests {
     fn test_decode_known_response_vector() {
         // only test vector in the tailscale impl: a map response
         let encoded = [
-            2, 129, 0, 0, 0, 0, 28, 32, 0, 2, 155, 237, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 129,
-            112, 9, 24, 241, 208, 251, 45, 157, 76, 10, 188, 17, 0, 0, 0, 4, 210, 4, 210, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 255, 255, 135, 180, 175, 246,
+            2, 129, 0, 0, 0, 0, 28, 32, 0, 2, 155, 237, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 129, 112, 9, 24, 241, 208,
+            251, 45, 157, 76, 10, 188, 17, 0, 0, 0, 4, 210, 4, 210, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 135, 180,
+            175, 246,
         ];
         let response = Response::decode(&encoded).unwrap();
         assert_eq!(&response.encode(), &encoded);

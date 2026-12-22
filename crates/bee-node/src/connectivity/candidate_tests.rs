@@ -12,9 +12,7 @@ use bee_core::{
 use std::net::SocketAddr;
 
 fn bound(hop_auth: bool, count: usize) -> Result<Vec<Node>> {
-    let identities: Vec<Identity> = (0..count)
-        .map(|_| Identity::generate())
-        .collect::<Result<_>>()?;
+    let identities: Vec<Identity> = (0..count).map(|_| Identity::generate()).collect::<Result<_>>()?;
     let mut trust = Trust::new(network_id(&identities[0].public()));
     for identity in &identities {
         trust.add(identity.public(), true, true);
@@ -79,10 +77,7 @@ fn discovered_address_authenticates_a_trusted_identity_and_carries_data() -> Res
     let packet = ipv4(b"discovered neighbor carries authenticated data");
     nodes[0].send_ip(route, &packet, 8, None, 0)?;
     pump(&mut nodes, 0)?;
-    assert_eq!(
-        nodes[1].receive_ip().map(|received| received.packet),
-        Some(packet)
-    );
+    assert_eq!(nodes[1].receive_ip().map(|received| received.packet), Some(packet));
     let counters = nodes[0].statistics_snapshot(WALL, 0);
     assert_eq!(
         counters.counters[crate::telemetry::Counter::DiscoveryCandidatesAuthenticated as usize],
@@ -116,10 +111,7 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     for text in ["0.0.0.0:7", "224.0.0.1:7", "255.255.255.255:7"] {
         let result = nodes[0].begin_discovered_neighbor(b, text.parse().unwrap(), WALL, 0);
         assert!(
-            matches!(
-                result,
-                Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"))
-            ),
+            matches!(result, Err(Error::Invalid("DISCOVERED_NEIGHBOR_BAD_ADDRESS"))),
             "{text}: {result:?}"
         );
     }
@@ -140,19 +132,9 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
         nodes[0].begin_discovered_neighbor(b, c_address, WALL, 0),
         Err(Error::Discovery(bee_core::DiscoveryError::CrossPeer))
     ));
-    assert_eq!(
-        nodes[0].transports.neighbors.len(),
-        1,
-        "no placeholder left behind"
-    );
+    assert_eq!(nodes[0].transports.neighbors.len(), 1, "no placeholder left behind");
     assert!(!nodes[0].path_runtime.routes.contains_key(&b));
-    assert!(
-        !nodes[0]
-            .session_engine
-            .handshakes
-            .values()
-            .any(|h| h.peer == b)
-    );
+    assert!(!nodes[0].session_engine.handshakes.values().any(|h| h.peer == b));
 
     // A healthy Neighbor keeps its configured tuple and its Hop epoch while another Peer is still
     // only being attempted through the discovered entry.
@@ -165,11 +147,7 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     nodes[0].begin_discovered_neighbor(b, b_address, WALL, 0)?;
     assert_eq!(nodes[0].neighbor_epoch(c), Some(hop));
     assert_eq!(nodes[0].transports.neighbors[&c].validated, validated);
-    assert!(
-        nodes[0].transports.neighbors[&c]
-            .configured
-            .contains(&c_address)
-    );
+    assert!(nodes[0].transports.neighbors[&c].configured.contains(&c_address));
     assert_eq!(nodes[0].transports.neighbors.len(), 2);
 
     // The trusted-lab policy has no per-hop authentication to attach an attempt to.
@@ -178,9 +156,7 @@ fn unknown_self_unusable_or_foreign_addresses_grant_nothing() -> Result<()> {
     let address = lab[1].addresses()?[0];
     assert!(matches!(
         lab[0].begin_discovered_neighbor(peer, address, WALL, 0),
-        Err(Error::Discovery(
-            bee_core::DiscoveryError::NeighborUnsupported
-        ))
+        Err(Error::Discovery(bee_core::DiscoveryError::NeighborUnsupported))
     ));
     assert!(lab[0].transports.neighbors.is_empty());
     Ok(())
@@ -209,10 +185,7 @@ fn crossed_discovery_converges_on_one_neighbor_epoch() -> Result<()> {
     let packet = ipv4(b"crossed discovery converges on one hop epoch");
     nodes[0].send_ip(route, &packet, 8, None, 0)?;
     pump(&mut nodes, 0)?;
-    assert_eq!(
-        nodes[1].receive_ip().map(|received| received.packet),
-        Some(packet)
-    );
+    assert_eq!(nodes[1].receive_ip().map(|received| received.packet), Some(packet));
     Ok(())
 }
 
@@ -247,13 +220,7 @@ fn an_active_hop_refuses_lookup_results_without_touching_its_state() -> Result<(
     assert_eq!(nodes[0].neighbor_epoch(target), Some(hop));
     assert_eq!(nodes[0].session_epoch(target), Some(epoch));
     assert_eq!(nodes[0].transports.neighbors[&target].endpoints.len(), 1);
-    assert!(
-        !nodes[0]
-            .session_engine
-            .handshakes
-            .values()
-            .any(|h| h.peer == target)
-    );
+    assert!(!nodes[0].session_engine.handshakes.values().any(|h| h.peer == target));
     let after = nodes[0].send_ip(route, &ipv4(b"after"), 8, None, 0)?;
     assert_eq!(bee_wire::DataHeader::decode(&after)?.counter, before + 1);
     pump(&mut nodes, 0)?;
@@ -283,19 +250,8 @@ fn failed_initial_send_rolls_back_only_its_discovered_attempt() -> Result<()> {
     assert_eq!(nodes[0].pending.len(), 1);
     assert_eq!(nodes[0].pending[&first_message].packet.bytes, first_packet);
     assert_eq!(nodes[0].pending[&first_message].packet.next, first);
-    assert!(
-        nodes[0]
-            .session_engine
-            .handshakes
-            .contains_key(&first_handshake)
-    );
-    assert!(
-        !nodes[0]
-            .session_engine
-            .handshakes
-            .values()
-            .any(|h| h.peer == second)
-    );
+    assert!(nodes[0].session_engine.handshakes.contains_key(&first_handshake));
+    assert!(!nodes[0].session_engine.handshakes.values().any(|h| h.peer == second));
     assert!(!nodes[0].transports.neighbors.contains_key(&second));
     assert!(!nodes[0].path_runtime.routes.contains_key(&second));
     assert_eq!(nodes[0].tuple_owner(second_address), None);

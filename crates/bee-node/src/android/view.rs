@@ -157,8 +157,8 @@ mod tests {
     use bee_core::{
         identity::Identity,
         management::{
-            Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind,
-            PutAclRule, ReserveAddress, SetIpPool, node_resource,
+            Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind, PutAclRule,
+            ReserveAddress, SetIpPool, node_resource,
         },
     };
 
@@ -275,10 +275,7 @@ mod tests {
             gate.check_management_packet(b, a, false, &packet, Some(ipam::OBSERVE_MS))
                 .is_ok()
         );
-        assert_eq!(
-            packet_destination(&gate, a, &packet, ipam::OBSERVE_MS).unwrap(),
-            b
-        );
+        assert_eq!(packet_destination(&gate, a, &packet, ipam::OBSERVE_MS).unwrap(), b);
         assert!(packet_destination(&gate, a, &packet[..10], ipam::OBSERVE_MS).is_err());
         packet[15] = 3;
         assert!(matches!(

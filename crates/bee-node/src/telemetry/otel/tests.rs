@@ -94,10 +94,7 @@ fn exports_one_real_otlp_request() {
     let shutdown_elapsed = started.elapsed();
     stop.store(true, Ordering::Relaxed);
     let request = server.join().unwrap();
-    assert!(
-        flushed.is_ok(),
-        "the flush must reach the loopback collector"
-    );
+    assert!(flushed.is_ok(), "the flush must reach the loopback collector");
     assert!(stopped.is_ok(), "the final export must reach the collector");
     // The SDK bound is 5 s; the assertion keeps a wide hardware margin on purpose.
     assert!(shutdown_elapsed < Duration::from_secs(30));
@@ -111,10 +108,7 @@ fn exports_one_real_otlp_request() {
     assert!(body > 0, "the OTLP body must not be empty");
     // Exporting is read-only for the registry.
     registry.add(Counter::PacketsSent, 2);
-    assert_eq!(
-        registry.snapshot(0, 0).counters[Counter::PacketsSent as usize],
-        3
-    );
+    assert_eq!(registry.snapshot(0, 0).counters[Counter::PacketsSent as usize], 3);
 }
 
 #[test]
@@ -131,19 +125,13 @@ fn unreachable_collector_keeps_registry_and_bounded_shutdown() {
         Err(bee_core::Error::Invalid("OTEL_FLUSH_FAILED"))
     ));
     registry.add(Counter::BytesSent, 1);
-    assert_eq!(
-        registry.snapshot(0, 0).counters[Counter::BytesSent as usize],
-        8
-    );
+    assert_eq!(registry.snapshot(0, 0).counters[Counter::BytesSent as usize], 8);
     let started = Instant::now();
     let shutdown = exporter.shutdown();
     assert!(started.elapsed() < Duration::from_secs(30));
     assert!(exporter.shutdown().is_ok(), "shutdown stays idempotent");
     if let Err(error) = shutdown {
-        assert!(matches!(
-            error,
-            bee_core::Error::Invalid("OTEL_SHUTDOWN_FAILED")
-        ));
+        assert!(matches!(error, bee_core::Error::Invalid("OTEL_SHUTDOWN_FAILED")));
     }
 }
 
@@ -152,9 +140,7 @@ fn unreachable_collector_keeps_registry_and_bounded_shutdown() {
 /// The listener is non-blocking with a hard deadline, so a stray periodic export that lands
 /// before the manual flush can neither hang the test nor replace the first request.
 fn serve(listener: TcpListener, stop: &AtomicBool) -> Option<(String, usize)> {
-    listener
-        .set_nonblocking(true)
-        .expect("listener stays usable");
+    listener.set_nonblocking(true).expect("listener stays usable");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut seen = None;
     while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {

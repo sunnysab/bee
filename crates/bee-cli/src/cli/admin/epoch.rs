@@ -61,10 +61,7 @@ fn export(options: &Options) -> Result<()> {
     let text = epoch::salvage_toml(&options.state_file, options.realm)?;
     let inspection = epoch::inspect(&options.state_file)?;
     if let Some(path) = &options.output {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -218,11 +215,7 @@ fn text(inspection: &Inspection) -> String {
         inspection.context.epoch,
         inspection.head.0,
         inspection.head.1,
-        if inspection.unavailable {
-            "不可用"
-        } else {
-            "可用"
-        },
+        if inspection.unavailable { "不可用" } else { "可用" },
         inspection.rotation_reason().unwrap_or("无"),
     );
     let usage = inspection.usage;
@@ -244,11 +237,7 @@ fn text(inspection: &Inspection) -> String {
 fn emit(options: &Options, value: &serde_json::Value, human: &str) -> Result<()> {
     let mut out = std::io::stdout().lock();
     if options.json {
-        writeln!(
-            out,
-            "{}",
-            serde_json::to_string(value).map_err(CliError::from)?
-        )?;
+        writeln!(out, "{}", serde_json::to_string(value).map_err(CliError::from)?)?;
     } else {
         write!(out, "{human}")?;
     }

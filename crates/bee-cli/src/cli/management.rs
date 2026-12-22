@@ -86,9 +86,7 @@ pub(super) fn connection(command: Command) -> Command {
             .conflicts_with("--socket")
             .global(true),
         option("--socket", "PATH").help("本地控制入口").global(true),
-        option("--admin-key", "FILE")
-            .help("本地管理认证身份")
-            .global(true),
+        option("--admin-key", "FILE").help("本地管理认证身份").global(true),
         flag("--json").help("输出 JSON").global(true),
     ])
 }

@@ -73,11 +73,7 @@ mod tests {
         assert!(create(&identity_path).is_err());
         for entry in std::fs::read_dir(&path).unwrap() {
             let entry = entry.unwrap();
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("bee-identity-")
-            {
+            if entry.file_name().to_string_lossy().starts_with("bee-identity-") {
                 assert_eq!(entry.metadata().unwrap().len(), 0);
             }
         }

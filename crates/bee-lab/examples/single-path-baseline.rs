@@ -26,11 +26,8 @@ fn main() -> bee_core::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn resource_counts() -> std::io::Result<(usize, usize)> {
-    let count = |path| -> std::io::Result<usize> {
-        Ok(std::fs::read_dir(path)?
-            .collect::<std::io::Result<Vec<_>>>()?
-            .len())
-    };
+    let count =
+        |path| -> std::io::Result<usize> { Ok(std::fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?.len()) };
     Ok((count("/proc/self/fd")?, count("/proc/self/task")?))
 }
 

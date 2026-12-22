@@ -75,9 +75,7 @@ pub fn protected(path: &Path, max: usize) -> Result<Vec<u8>, ConfigError> {
         ));
     }
     let mut b = Vec::new();
-    Read::by_ref(&mut f)
-        .take(max as u64 + 1)
-        .read_to_end(&mut b)?;
+    Read::by_ref(&mut f).take(max as u64 + 1).read_to_end(&mut b)?;
     if b.len() > max {
         return Err(ConfigError::invalid(path, "file exceeds the size limit"));
     }

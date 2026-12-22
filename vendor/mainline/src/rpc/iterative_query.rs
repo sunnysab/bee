@@ -182,9 +182,7 @@ impl IterativeQuery {
     }
 
     pub fn mutable_outcome(&self) -> GetMutableOutcome {
-        self.mutable_outcome
-            .clone()
-            .finish(self.visited.len() as u32)
+        self.mutable_outcome.clone().finish(self.visited.len() as u32)
     }
 
     pub fn best_address(&self) -> Option<SocketAddrV4> {
@@ -221,8 +219,7 @@ impl IterativeQuery {
             return;
         }
 
-        if self.strict && self.public_address_votes.len() >= client_limits::MAX_PUBLIC_ADDRESS_VOTES
-        {
+        if self.strict && self.public_address_votes.len() >= client_limits::MAX_PUBLIC_ADDRESS_VOTES {
             return;
         }
 
@@ -283,9 +280,7 @@ impl IterativeQuery {
         self.query_requests.push(tid);
         self.visited.insert(address);
 
-        if self.deadline_reached()
-            || self.inflight_requests.len() >= client_limits::MAX_INFLIGHT_REQUEST_IDS
-        {
+        if self.deadline_reached() || self.inflight_requests.len() >= client_limits::MAX_INFLIGHT_REQUEST_IDS {
             return false;
         }
         // The liveness ping is best effort; a refusal means the budget is spent for this tick.
@@ -394,11 +389,7 @@ impl IterativeQuery {
 
         // A strict query with deferred candidates was throttled: budget can still arrive before
         // the deadline, so empty inflight alone must not finish it.
-        let done = self.deferred.is_empty()
-            && !self
-                .inflight_requests
-                .iter()
-                .any(|&tid| socket.inflight(tid));
+        let done = self.deferred.is_empty() && !self.inflight_requests.iter().any(|&tid| socket.inflight(tid));
 
         if done {
             debug!(id=?self.target(), closest = ?self.closest.len(), visited = ?self.visited.len(), responders = ?self.responders.len(), "Done query");
@@ -411,8 +402,7 @@ impl IterativeQuery {
 
     /// Whether the strict profile's deadline has passed.
     fn deadline_reached(&self) -> bool {
-        self.deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     /// Visit the closest candidates and remove them as candidates.
@@ -485,9 +475,7 @@ mod tests {
 
     fn loopback_listener() -> (UdpSocket, SocketAddrV4) {
         let listener = UdpSocket::bind(loopback(0)).unwrap();
-        listener
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
+        listener.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
         let address = match listener.local_addr().unwrap() {
             SocketAddr::V4(address) => address,
             SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
@@ -535,14 +523,8 @@ mod tests {
         }
 
         assert_eq!(query.visited.len(), client_limits::MAX_VISITED);
-        assert_eq!(
-            query.query_requests.len(),
-            client_limits::MAX_QUERY_REQUEST_IDS
-        );
-        assert_eq!(
-            query.inflight_requests.len(),
-            client_limits::MAX_INFLIGHT_REQUEST_IDS
-        );
+        assert_eq!(query.query_requests.len(), client_limits::MAX_QUERY_REQUEST_IDS);
+        assert_eq!(query.inflight_requests.len(), client_limits::MAX_INFLIGHT_REQUEST_IDS);
 
         // An unknown address at capacity and a repeated visit must not grow anything.
         assert!(!query.visit(&mut socket, loopback(client_limits::MAX_VISITED as u16 + 1)));
@@ -553,14 +535,8 @@ mod tests {
             query.deferred.is_empty(),
             "an exhausted visit budget must not pile up pending addresses"
         );
-        assert_eq!(
-            query.query_requests.len(),
-            client_limits::MAX_QUERY_REQUEST_IDS
-        );
-        assert_eq!(
-            query.inflight_requests.len(),
-            client_limits::MAX_INFLIGHT_REQUEST_IDS
-        );
+        assert_eq!(query.query_requests.len(), client_limits::MAX_QUERY_REQUEST_IDS);
+        assert_eq!(query.inflight_requests.len(), client_limits::MAX_INFLIGHT_REQUEST_IDS);
     }
 
     #[test]
@@ -593,10 +569,7 @@ mod tests {
 
         assert!(!query.tick(&mut socket));
         assert!(query.visited.contains(&listener_addr));
-        assert!(
-            query.deferred.is_empty(),
-            "a retried candidate must leave pending"
-        );
+        assert!(query.deferred.is_empty(), "a retried candidate must leave pending");
         assert_eq!(query.query_requests.len(), 1);
         assert_eq!(query.mutable_outcome().queried, 1);
         assert!(
@@ -683,10 +656,7 @@ mod tests {
                 .expect("monotonic clock must allow backdating the deadline"),
         );
 
-        assert!(
-            query.tick(&mut socket),
-            "the deadline must end a throttled query"
-        );
+        assert!(query.tick(&mut socket), "the deadline must end a throttled query");
     }
 
     #[test]
@@ -743,9 +713,7 @@ mod tests {
     #[test]
     fn client_bound_query_deadline_stops_traffic_and_completes() {
         let listener = UdpSocket::bind(loopback(0)).unwrap();
-        listener
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
+        listener.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
         let listener_addr = match listener.local_addr().unwrap() {
             SocketAddr::V4(address) => address,
             SocketAddr::V6(_) => unreachable!("loopback is ipv4"),
@@ -774,10 +742,7 @@ mod tests {
         let visited = query.visited.clone();
 
         assert!(query.tick(&mut socket), "an expired query must be done");
-        assert_eq!(
-            query.visited, visited,
-            "an expired query must not visit new nodes"
-        );
+        assert_eq!(query.visited, visited, "an expired query must not visit new nodes");
         assert!(
             !query.visit(&mut socket, loopback(3)),
             "direct bootstrap/extra visits must also respect the deadline"

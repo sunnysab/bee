@@ -135,8 +135,7 @@ impl Node {
     pub(crate) fn already_exists(&self, nodes: &[Self]) -> bool {
         nodes.iter().any(|existing| {
             self.same_ip(existing)
-                && (!existing.is_secure()
-                    || self.id().first_21_bits() == existing.id().first_21_bits())
+                && (!existing.is_secure() || self.id().first_21_bits() == existing.id().first_21_bits())
         })
     }
 }

@@ -3,15 +3,9 @@
 //! 该快照不会在线同步，也不能防止首次导入旧快照；治理变更须重新导入刷新的成员包。
 //! TUN 成员数据支持静态直连及单中继路径；目标与中继均需配置成员票据和端点。
 
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-support"))
-))]
+#[cfg(any(target_os = "android", all(target_os = "linux", any(test, feature = "test-support"))))]
 use bee_local_config::android as config;
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-support"))
-))]
+#[cfg(any(target_os = "android", all(target_os = "linux", any(test, feature = "test-support"))))]
 mod sequence;
 #[cfg(any(target_os = "android", test, feature = "test-support"))]
 mod view;
@@ -30,21 +24,14 @@ pub fn test_android_startup(path: &std::path::Path) -> bee_core::Result<()> {
 }
 
 // 运行时本体只在 Android 目标上存在；配置解析与判定在宿主测试轮次也编译。
-#[cfg(any(
-    target_os = "android",
-    all(target_os = "linux", any(test, feature = "test-support"))
-))]
+#[cfg(any(target_os = "android", all(target_os = "linux", any(test, feature = "test-support"))))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod runtime;
 #[cfg(target_os = "android")]
 pub(crate) use runtime::{last_error, set_tun, start, stop, take_tun_fd};
 
 /// Dial immediately on the first tick, then at most once per interval.
-#[cfg(any(
-    target_os = "android",
-    test,
-    all(target_os = "linux", feature = "test-support")
-))]
+#[cfg(any(target_os = "android", test, all(target_os = "linux", feature = "test-support")))]
 fn dial_if_due(last_dial: &mut Option<u64>, now: u64, dial: impl FnOnce()) {
     const DIAL_INTERVAL_MS: u64 = 5_000;
     if last_dial.is_none_or(|last| now.saturating_sub(last) >= DIAL_INTERVAL_MS) {

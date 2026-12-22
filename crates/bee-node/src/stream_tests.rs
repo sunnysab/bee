@@ -9,12 +9,8 @@ fn attach(nodes: &mut [Node], a: usize, b: usize, now: u64) {
     let ids: Vec<_> = nodes.iter().map(Node::id).collect();
     let addresses: Vec<_> = nodes.iter().map(|n| n.addresses().unwrap()[0]).collect();
     let (client, server) = stream::lab_pair(now).unwrap();
-    nodes[a]
-        .attach_tcp(ids[b], 0, addresses[b], client, WALL, now)
-        .unwrap();
-    nodes[b]
-        .attach_tcp(ids[a], 0, addresses[a], server, WALL, now)
-        .unwrap();
+    nodes[a].attach_tcp(ids[b], 0, addresses[b], client, WALL, now).unwrap();
+    nodes[b].attach_tcp(ids[a], 0, addresses[a], server, WALL, now).unwrap();
 }
 fn settle(nodes: &mut [Node], now: u64) {
     for _ in 0..30 {
@@ -46,15 +42,9 @@ fn tcp_only_requires_new_neighbor_auth_then_preserves_e2e_hop_gates() {
     settle(&mut nodes, 0);
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
     assert_eq!(nodes[1].session_count(), 0);
+    assert_eq!(nodes[0].path_transport(p, false, 0).unwrap().kind, TransportKind::Tcp6);
     assert_eq!(
-        nodes[0].path_transport(p, false, 0).unwrap().kind,
-        TransportKind::Tcp6
-    );
-    assert_eq!(
-        nodes
-            .iter()
-            .map(|n| n.stats.udp_sent_frames)
-            .collect::<Vec<_>>(),
+        nodes.iter().map(|n| n.stats.udp_sent_frames).collect::<Vec<_>>(),
         udp_before
     );
     assert!(nodes.iter().all(|n| n.stats.tcp_received_frames > 0));
@@ -70,9 +60,7 @@ fn tcp_only_requires_new_neighbor_auth_then_preserves_e2e_hop_gates() {
     settle(&mut nodes, 200);
     let restored = path(&mut nodes, &[0, 1, 2], 200).unwrap();
     settle(&mut nodes, 200);
-    nodes[0]
-        .send_packet(restored, &packet, 8, None, 200)
-        .unwrap();
+    nodes[0].send_packet(restored, &packet, 8, None, 200).unwrap();
     settle(&mut nodes, 200);
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
 }
@@ -92,11 +80,7 @@ fn tcp_transport_does_not_authorize_revoked_data_or_skip_resource_limits() {
     nodes[1].revoke_member(a, WALL, 1);
     assert_eq!(nodes[1].resources().tcp_connections, 0);
     assert!(nodes[1].session_engine.sessions.is_empty());
-    assert!(
-        nodes[1]
-            .send_packet(p, &ipv4(b"forbidden"), 8, None, 1)
-            .is_err()
-    );
+    assert!(nodes[1].send_packet(p, &ipv4(b"forbidden"), 8, None, 1).is_err());
 }
 
 #[test]
@@ -106,10 +90,7 @@ fn raw_tcp_carries_noise_ciphertext_and_relay_cannot_decrypt_business_data() {
         node.require_tcp();
     }
     let ids: Vec<_> = nodes.iter().map(Node::id).collect();
-    let addresses: Vec<_> = nodes
-        .iter()
-        .map(|node| node.addresses().unwrap()[0])
-        .collect();
+    let addresses: Vec<_> = nodes.iter().map(|node| node.addresses().unwrap()[0]).collect();
     for (a, b) in [(0, 1), (1, 2)] {
         nodes[a].add_peer(ids[b], vec![addresses[b]]).unwrap();
         nodes[b].add_peer(ids[a], vec![addresses[a]]).unwrap();
@@ -163,10 +144,7 @@ fn raw_tcp_carries_noise_ciphertext_and_relay_cannot_decrypt_business_data() {
         .iter()
         .filter(|frame| bee_wire::classify(frame) == bee_wire::FrameKind::Data)
         .collect();
-    assert!(
-        !data.is_empty(),
-        "capture actual DATA before the relay's Mesh decoder"
-    );
+    assert!(!data.is_empty(), "capture actual DATA before the relay's Mesh decoder");
     assert!(
         data.iter()
             .all(|frame| !frame.windows(marker.len()).any(|part| part == marker))

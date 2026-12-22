@@ -30,9 +30,7 @@ pub fn read_protected(path: &Path, limit: usize) -> Result<Vec<u8>> {
         return Err(Error::Rpc(RpcFailure::UnsafeProvisionConfigFile));
     }
     let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    Read::by_ref(&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(bad());
     }

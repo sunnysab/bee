@@ -46,11 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "XML document version {}, encoded in {}, {}standalone",
                 version,
                 encoding,
-                if standalone.unwrap_or(false) {
-                    ""
-                } else {
-                    "not "
-                }
+                if standalone.unwrap_or(false) { "" } else { "not " }
             ),
             XmlEvent::EndDocument => println!("Document finished"),
             XmlEvent::ProcessingInstruction { .. } => processing_instructions += 1,

@@ -64,9 +64,7 @@ fn approve(
 }
 fn observed(n: u64, digest: u8, state: &State) -> PeeringObservationStore {
     let mut store = PeeringObservationStore::new();
-    store
-        .observe(forward(), version(n), [digest; 32], state)
-        .unwrap();
+    store.observe(forward(), version(n), [digest; 32], state).unwrap();
     store
 }
 
@@ -80,29 +78,20 @@ fn peering_highest_version_survives_restart() {
     ));
     store.save(&path).unwrap();
     let restored = PeeringObservationStore::load(&path).unwrap();
-    assert_eq!(
-        restored.highest_seen(forward()),
-        Some((version(7), [7; 32], false))
-    );
+    assert_eq!(restored.highest_seen(forward()), Some((version(7), [7; 32], false)));
     let mut updated = restored;
     updated.observe(forward(), version(8), [8; 32], &s).unwrap();
     updated.save(&path).unwrap();
     let reopened = PeeringObservationStore::load(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    assert_eq!(
-        reopened.highest_seen(forward()),
-        Some((version(8), [8; 32], false))
-    );
+    assert_eq!(reopened.highest_seen(forward()), Some((version(8), [8; 32], false)));
 }
 #[test]
 fn peering_lower_version_does_not_overwrite() {
     let s = state();
     let mut store = observed(7, 7, &s);
     assert!(store.observe(forward(), version(6), [6; 32], &s).is_err());
-    assert_eq!(
-        store.highest_seen(forward()),
-        Some((version(7), [7; 32], false))
-    );
+    assert_eq!(store.highest_seen(forward()), Some((version(7), [7; 32], false)));
 }
 #[test]
 fn peering_directions_count_independently() {
@@ -131,10 +120,7 @@ fn peering_higher_version_clears_pause_only() {
     let mut store = observed(1, 1, &s);
     store.observe(forward(), version(1), [2; 32], &s).unwrap();
     store.observe(forward(), version(2), [3; 32], &s).unwrap();
-    assert_eq!(
-        store.highest_seen(forward()),
-        Some((version(2), [3; 32], false))
-    );
+    assert_eq!(store.highest_seen(forward()), Some((version(2), [3; 32], false)));
     assert!(!store.permits(forward(), &s));
 }
 #[test]

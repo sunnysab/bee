@@ -9,19 +9,13 @@ fn runtime_persistence_failure_blocks_next_poll_and_member_send_boundary() {
     let peer = lab.nodes[1].id();
     assert!(lab.nodes[1].session_epoch(destination).is_some());
     assert!(!lab.nodes[1].mesh_paths(destination, 5000).is_empty());
-    let path = lab.nodes[1]
-        .install(vec![peer, destination], 30, 1005, 5000)
-        .unwrap();
+    let path = lab.nodes[1].install(vec![peer, destination], 30, 1005, 5000).unwrap();
     lab.pump(5000, 5000);
     assert!(lab.nodes[1].is_active(path, 5000));
     let first = crate::autonomy::tests::Lab::ipv4(1, 0, b"positive control");
     let second = crate::autonomy::tests::Lab::ipv4(1, 0, b"queued before persistence failure");
-    lab.nodes[1]
-        .send_packet(path, &first, 8, None, 5000)
-        .unwrap();
-    lab.nodes[1]
-        .send_packet(path, &second, 8, None, 5000)
-        .unwrap();
+    lab.nodes[1].send_packet(path, &first, 8, None, 5000).unwrap();
+    lab.nodes[1].send_packet(path, &second, 8, None, 5000).unwrap();
     lab.pump(5000, 5000);
     assert_eq!(lab.nodes[0].resources().inbox, 2);
     let received = lab.nodes[0].receive_ip().unwrap();

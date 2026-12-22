@@ -67,8 +67,7 @@ impl InflightRequests {
 
     /// Drop every inflight request issued by the query for `scope` O(n)
     pub fn remove_scope(&mut self, scope: Id) {
-        self.requests
-            .retain(|_, request| request.scope != Some(scope));
+        self.requests.retain(|_, request| request.scope != Some(scope));
     }
 
     /// Check if a transaction_id is still inflight and not expired O(log n)

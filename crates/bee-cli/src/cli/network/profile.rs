@@ -51,11 +51,7 @@ impl Profile {
         };
         let created = profile::create(&request).map_err(|error| match error {
             ProfileError::InvalidBind { index } => {
-                eprintln!(
-                    "第 {} 个 --bind 无效，值为 {:?}",
-                    index + 1,
-                    request.binds[index]
-                );
+                eprintln!("第 {} 个 --bind 无效，值为 {:?}", index + 1, request.binds[index]);
                 bee_core::Error::Rpc(bee_core::RpcFailure::NetworkProfileInvalid)
             }
             ProfileError::Provision(error) => error,

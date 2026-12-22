@@ -39,17 +39,10 @@ fn announce_is_key_scoped_and_never_borrows_the_dht_port() {
 
     settle();
     let peers = searcher.lookup(key).expect("lookup");
-    assert!(
-        peers.contains(&mesh),
-        "announced endpoint missing: {peers:?}"
-    );
+    assert!(peers.contains(&mesh), "announced endpoint missing: {peers:?}");
     assert!(peers.len() <= MAX_RESULTS);
     assert!(peers.iter().all(|peer| peer.port() != 0));
-    assert!(
-        peers
-            .iter()
-            .all(|peer| peer.port() != announcer.local_addr().port())
-    );
+    assert!(peers.iter().all(|peer| peer.port() != announcer.local_addr().port()));
 
     settle();
     let peers = searcher.lookup(unrelated).expect("lookup");
@@ -64,10 +57,7 @@ fn announce_refuses_a_foreign_wan_a_zero_port_or_the_dht_port() {
     // A different WAN host than the public address this actor confirmed.
     assert!(
         backend
-            .announce(
-                key,
-                SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), MESH_PORT)
-            )
+            .announce(key, SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), MESH_PORT))
             .is_err()
     );
     // Port 0 and the DHT socket's own port are never a mesh port.
@@ -80,10 +70,7 @@ fn announce_refuses_a_foreign_wan_a_zero_port_or_the_dht_port() {
     // A public endpoint is not permitted in a loopback fixture.
     assert!(
         backend
-            .announce(
-                key,
-                SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), MESH_PORT)
-            )
+            .announce(key, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), MESH_PORT))
             .is_err()
     );
 }
@@ -123,9 +110,7 @@ fn an_unknown_or_contradicting_wan_is_never_assumed() {
     // public announcement accepts only the mesh-socket observation, never the KRPC vote.
     assert!(matches!(
         verify_announce(vote, mesh, 6881, false),
-        Err(bee_core::Error::Dht(
-            bee_core::DhtError::MeshAddressNotPermitted
-        ))
+        Err(bee_core::Error::Dht(bee_core::DhtError::MeshAddressNotPermitted))
     ));
 }
 
@@ -135,10 +120,7 @@ fn cancel_and_repeated_close_converge_and_release_the_actor() {
     let key = [0x44; 20];
     let local = backend.local_addr();
 
-    assert!(
-        backend.cancel(key).is_ok(),
-        "cancelling an idle backend is a no-op"
-    );
+    assert!(backend.cancel(key).is_ok(), "cancelling an idle backend is a no-op");
 
     backend.close().expect("close");
     backend.close().expect("repeated close converges");
@@ -232,14 +214,8 @@ fn public_target_conservatively_rejects_special_use_ranges() {
             "ordinary boundary {ip}"
         );
     }
-    assert!(!public_target(SocketAddrV4::new(
-        Ipv4Addr::new(8, 8, 8, 8),
-        0
-    )));
-    assert!(public_target(SocketAddrV4::new(
-        Ipv4Addr::new(8, 8, 8, 8),
-        1
-    )));
+    assert!(!public_target(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 0)));
+    assert!(public_target(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 1)));
 }
 
 #[test]
@@ -257,9 +233,7 @@ fn a_public_bootstrap_opens_without_a_permit_and_keeps_its_shape_rule() {
     ] {
         assert!(matches!(
             DhtBackend::open(Ipv4Addr::LOCALHOST, &[denied]),
-            Err(bee_core::Error::Rpc(
-                bee_core::RpcFailure::DhtBootstrapNotPermitted
-            ))
+            Err(bee_core::Error::Rpc(bee_core::RpcFailure::DhtBootstrapNotPermitted))
         ));
     }
 }

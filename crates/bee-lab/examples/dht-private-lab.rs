@@ -66,10 +66,7 @@ mod lab {
                 return Ok(FOREIGN_KEY);
             }
             let secret = DiscoverySecret::load(&self.secret, self.network).map_err(error_code)?;
-            let key = secret
-                .current()
-                .map_err(error_code)
-                .map(|key| *key.as_bytes());
+            let key = secret.current().map_err(error_code).map(|key| *key.as_bytes());
             drop(secret); // 释放 <secret>.lock；daemon 可能同时要自己的副本。
             key
         }

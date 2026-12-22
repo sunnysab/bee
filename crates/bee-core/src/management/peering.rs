@@ -10,8 +10,7 @@ use std::collections::BTreeMap;
 /// 每个内容库最多保存的声明数。
 pub const MAX_PEERING_CONTENT: usize = 32;
 /// 内容库的最大编码字节数。
-pub const MAX_PEERING_CONTENT_BYTES: usize =
-    6 + MAX_PEERING_CONTENT * (32 + 2 + EXPORT_DECLARATION_MAX_BYTES);
+pub const MAX_PEERING_CONTENT_BYTES: usize = 6 + MAX_PEERING_CONTENT * (32 + 2 + EXPORT_DECLARATION_MAX_BYTES);
 const BAD: Error = Error::Decode(crate::DecodeError::InvalidValue {
     field: "peering content store",
     reason: "invalid declaration, digest or store encoding",

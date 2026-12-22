@@ -155,12 +155,7 @@ impl tracing::Subscriber for EventCounter {
     fn event(&self, _: &tracing::Event<'_>) {
         let thread = thread::current().id();
 
-        *self
-            .0
-            .lock()
-            .expect("event counter lock")
-            .entry(thread)
-            .or_default() += 1;
+        *self.0.lock().expect("event counter lock").entry(thread).or_default() += 1;
     }
 
     fn enter(&self, _: &tracing::span::Id) {}
@@ -221,8 +216,7 @@ fn actor_bound_full_work_queue_still_cancels_and_shuts_down() {
     );
 
     // Both go through the priority channel and the independent stop flag.
-    dht.cancel(target)
-        .expect("cancel must not need the work queue");
+    dht.cancel(target).expect("cancel must not need the work queue");
     dht.shutdown_timeout(Duration::from_secs(2))
         .expect("shutdown must not need the work queue");
 
@@ -249,10 +243,7 @@ fn actor_bound_active_entries_are_capped() {
         client_limits::MAX_ACTIVE_QUERIES,
         "the combined GET + PUT budget must not grow past its fixed size"
     );
-    assert!(
-        dht.counters().rejected() > 0,
-        "refused queries must be counted"
-    );
+    assert!(dht.counters().rejected() > 0, "refused queries must be counted");
 }
 
 #[test]
@@ -283,9 +274,7 @@ fn actor_bound_slow_consumer_does_not_stall_the_actor() {
     assert!(wait_until(|| dht.counters().active_queries() > 0));
 
     // Results are pushed without blocking, so the priority channel still answers.
-    let info = dht
-        .try_info()
-        .expect("a slow consumer must not stall the actor");
+    let info = dht.try_info().expect("a slow consumer must not stall the actor");
     assert!(!info.server_mode(), "a strict node never serves requests");
 
     drop(unread);
@@ -357,9 +346,7 @@ fn actor_bound_dropped_put_waiter_drops_its_token_lookup() {
     // The PUT and the token lookup it owned are both gone; only the internal bootstrap lookup,
     // which has no waiter and must survive, is left.
     assert!(
-        wait_until_for(Duration::from_secs(1), || {
-            dht.counters().active_queries() == 1
-        }),
+        wait_until_for(Duration::from_secs(1), || { dht.counters().active_queries() == 1 }),
         "an orphaned token lookup must be released with its PUT"
     );
     assert!(
@@ -382,9 +369,7 @@ fn actor_bound_put_reuses_an_existing_token_lookup() {
     let put = dht.put_inner(announce(target, 45_557), None);
 
     assert!(
-        wait_until_for(Duration::from_secs(1), || {
-            dht.counters().active_queries() == 4
-        }),
+        wait_until_for(Duration::from_secs(1), || { dht.counters().active_queries() == 4 }),
         "an existing lookup for the same target must not cost a second slot"
     );
     assert!(
@@ -430,11 +415,7 @@ fn actor_bound_put_does_not_replace_an_inflight_query() {
         matches!(same.try_recv(), Err(flume::TryRecvError::Empty)),
         "the identical request must be reused instead of restarting"
     );
-    assert_eq!(
-        dht.counters().active_queries(),
-        3,
-        "no running query may be replaced"
-    );
+    assert_eq!(dht.counters().active_queries(), 3, "no running query may be replaced");
 
     drop((first, same));
 }
@@ -451,9 +432,7 @@ fn actor_bound_try_get_peers_reports_terminal_status() {
     }
     assert!(wait_until(|| full.counters().rejected() > 0));
 
-    let (stream, status) = full
-        .try_get_peers(Id::random())
-        .expect("the work queue has room");
+    let (stream, status) = full.try_get_peers(Id::random()).expect("the work queue has room");
     let end = status_within(status, Duration::from_secs(2));
     assert!(
         matches!(end, Some(Err(RequestError::Busy))),
@@ -469,8 +448,7 @@ fn actor_bound_try_get_peers_reports_terminal_status() {
     let (stream, status) = live.try_get_peers(target).expect("the work queue has room");
     assert!(wait_until(|| live.counters().active_queries() > 0));
 
-    live.cancel(target)
-        .expect("cancel must not need the work queue");
+    live.cancel(target).expect("cancel must not need the work queue");
 
     let end = status_within(status, Duration::from_secs(2));
     assert!(
@@ -482,9 +460,7 @@ fn actor_bound_try_get_peers_reports_terminal_status() {
 
     // Normal end: the query finishes on its own, with no peers and no error.
     let isolated = strict_isolated_client();
-    let (stream, status) = isolated
-        .try_get_peers(Id::random())
-        .expect("the work queue has room");
+    let (stream, status) = isolated.try_get_peers(Id::random()).expect("the work queue has room");
 
     let end = status_within(status, Duration::from_secs(2));
     assert!(
@@ -661,8 +637,5 @@ fn actor_bound_strict_client_reads_and_announces_on_testnet() {
         }
     }
 
-    assert!(
-        found,
-        "the announced peer must be readable through the strict client"
-    );
+    assert!(found, "the announced peer must be readable through the strict client");
 }

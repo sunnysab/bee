@@ -13,11 +13,7 @@ fn enum_indices_and_names_are_fixed() {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         );
-        assert!(
-            names.insert(counter.name()),
-            "reused name {}",
-            counter.name()
-        );
+        assert!(names.insert(counter.name()), "reused name {}", counter.name());
     }
     assert_eq!(names.len(), Counter::ALL.len());
     assert_eq!(Counter::COUNT, Counter::ALL.len());
@@ -70,11 +66,7 @@ fn enum_indices_and_names_are_fixed() {
     assert_eq!(LookupSize::COUNT, LookupSize::ALL.len());
     for (index, reason) in MappingFailure::ALL.into_iter().enumerate() {
         assert_eq!(reason as usize, index);
-        assert!(
-            names.insert(reason.name()),
-            "reused label {}",
-            reason.name()
-        );
+        assert!(names.insert(reason.name()), "reused label {}", reason.name());
     }
     for (index, size) in LookupSize::ALL.into_iter().enumerate() {
         assert_eq!(size as usize, index);
@@ -135,10 +127,7 @@ fn disabling_stops_writes_without_resetting_history() {
     let resumed = registry.snapshot(1_700_000_001, 43);
     assert!(resumed.enabled);
     assert_eq!(resumed.counters[Counter::PacketsSent as usize], 5);
-    assert_eq!(
-        resumed.histograms[HistogramKind::PathRttMicros as usize].count,
-        1
-    );
+    assert_eq!(resumed.histograms[HistogramKind::PathRttMicros as usize].count, 1);
 }
 
 #[test]
@@ -208,10 +197,7 @@ fn drop_classes_are_fixed_and_unknown_reasons_are_other() {
     assert_eq!(snapshot.counters[Counter::ReplayRejects as usize], 1);
 
     assert_eq!(DropReason::classify("HOP"), DropReason::Other);
-    assert_eq!(
-        DropReason::classify("REBIND_CHALLENGE_EXPIRED"),
-        DropReason::Expired
-    );
+    assert_eq!(DropReason::classify("REBIND_CHALLENGE_EXPIRED"), DropReason::Expired);
     for code in [
         "RETRY_RATE_LIMITED",
         "RESPONSE_RESOURCE_LIMITED",
@@ -256,18 +242,9 @@ fn mapping_failures_and_lookup_sizes_are_closed_buckets() {
 
     let snapshot = registry.snapshot(0, 0);
     assert_eq!(snapshot.mapping_failures[MappingFailure::Scope as usize], 2);
-    assert_eq!(
-        snapshot.mapping_failures[MappingFailure::Policy as usize],
-        2
-    );
-    assert_eq!(
-        snapshot.mapping_failures[MappingFailure::Binding as usize],
-        2
-    );
-    assert_eq!(
-        snapshot.mapping_failures[MappingFailure::Backend as usize],
-        2
-    );
+    assert_eq!(snapshot.mapping_failures[MappingFailure::Policy as usize], 2);
+    assert_eq!(snapshot.mapping_failures[MappingFailure::Binding as usize], 2);
+    assert_eq!(snapshot.mapping_failures[MappingFailure::Backend as usize], 2);
     assert_eq!(snapshot.mapping_failures[MappingFailure::Other as usize], 2);
     assert_eq!(snapshot.mapping_failures.iter().sum::<u64>(), 10);
 
@@ -290,26 +267,17 @@ fn batched_mapping_failures_and_drops_saturate() {
     ] {
         registry.record_mapping_failure_count(code, u64::MAX - 1);
         registry.record_mapping_failure_count(code, 2);
-        assert_eq!(
-            registry.snapshot(0, 0).mapping_failures[class as usize],
-            u64::MAX
-        );
+        assert_eq!(registry.snapshot(0, 0).mapping_failures[class as usize], u64::MAX);
     }
     registry.record_drop_count("HOP_AUTH_FAILED", u64::MAX);
     registry.record_drop("HOP_AUTH_FAILED");
     let snapshot = registry.snapshot(0, 0);
     assert_eq!(snapshot.drops[DropReason::HopAuth as usize], u64::MAX);
-    assert_eq!(
-        snapshot.counters[Counter::HopAuthFailures as usize],
-        u64::MAX
-    );
+    assert_eq!(snapshot.counters[Counter::HopAuthFailures as usize], u64::MAX);
     registry.set_enabled(false);
     registry.record_mapping_failure_count("PORT_MAPPING_TIMEOUT", 1);
     registry.record_drop_count("REPLAY_WINDOW", 4);
-    assert_eq!(
-        registry.snapshot(0, 0).drops[DropReason::Replay as usize],
-        0
-    );
+    assert_eq!(registry.snapshot(0, 0).drops[DropReason::Replay as usize], 0);
 }
 
 #[test]
@@ -341,20 +309,13 @@ fn counters_and_histograms_saturate_instead_of_wrapping() {
     registry.add(Counter::BytesSent, u64::MAX - 1);
     registry.add(Counter::BytesSent, 5);
     registry.add(Counter::BytesSent, 1);
-    assert_eq!(
-        registry.snapshot(0, 0).counters[Counter::BytesSent as usize],
-        u64::MAX
-    );
+    assert_eq!(registry.snapshot(0, 0).counters[Counter::BytesSent as usize], u64::MAX);
     registry.set_counter(Counter::BytesSent, 7);
-    assert_eq!(
-        registry.snapshot(0, 0).counters[Counter::BytesSent as usize],
-        u64::MAX
-    );
+    assert_eq!(registry.snapshot(0, 0).counters[Counter::BytesSent as usize], u64::MAX);
 
     registry.observe(HistogramKind::ManagementPersistMicros, u64::MAX);
     registry.observe(HistogramKind::ManagementPersistMicros, 10);
-    let histogram =
-        registry.snapshot(0, 0).histograms[HistogramKind::ManagementPersistMicros as usize];
+    let histogram = registry.snapshot(0, 0).histograms[HistogramKind::ManagementPersistMicros as usize];
     assert_eq!(histogram.count, 2);
     assert_eq!(histogram.sum_us, u64::MAX);
     assert_eq!(histogram.buckets[8], 1);
@@ -368,15 +329,9 @@ fn set_counter_never_rewinds_and_gauges_overwrite() {
     let registry = Registry::default();
     registry.set_counter(Counter::ConfigCommitted, 9);
     registry.set_counter(Counter::ConfigCommitted, 5);
-    assert_eq!(
-        registry.snapshot(0, 0).counters[Counter::ConfigCommitted as usize],
-        9
-    );
+    assert_eq!(registry.snapshot(0, 0).counters[Counter::ConfigCommitted as usize], 9);
     registry.add(Counter::ConfigCommitted, 1);
-    assert_eq!(
-        registry.snapshot(0, 0).counters[Counter::ConfigCommitted as usize],
-        10
-    );
+    assert_eq!(registry.snapshot(0, 0).counters[Counter::ConfigCommitted as usize], 10);
 
     registry.set(Gauge::TcpQueued, 4);
     registry.set(Gauge::TcpQueued, 1);

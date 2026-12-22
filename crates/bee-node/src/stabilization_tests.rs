@@ -34,9 +34,7 @@ fn ipv4_profile_cannot_authorize_an_ipv6_oversized_egress() {
         let mut packet = vec![0; 1428];
         packet[0] = 0x60;
         packet[4..6].copy_from_slice(&1388u16.to_be_bytes());
-        let frames = nodes[0]
-            .send_packet(path, &packet, 8, Some(true), 0)
-            .unwrap();
+        let frames = nodes[0].send_packet(path, &packet, 8, Some(true), 0).unwrap();
         println!(
             "MTU_REPRO ipv6_udp_payload={} ipv6_wire={} counter={}",
             frames[0].len(),
@@ -45,10 +43,7 @@ fn ipv4_profile_cannot_authorize_an_ipv6_oversized_egress() {
         );
     }
     assert!(
-        matches!(
-            result,
-            Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
-        ),
+        matches!(result, Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))),
         "actual: {result:?}"
     );
 }

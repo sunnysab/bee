@@ -371,8 +371,7 @@ mod tests {
     impl Temp {
         fn new() -> Self {
             let id = u64::from_be_bytes(bee_core::random().unwrap());
-            let path =
-                std::env::temp_dir().join(format!("bee-persist-{}-{id:x}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("bee-persist-{}-{id:x}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
@@ -477,10 +476,7 @@ mod tests {
             Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
         ));
         persistence.gate.release();
-        assert!(matches!(
-            wait(&mut persistence).await,
-            Completion::Committed
-        ));
+        assert!(matches!(wait(&mut persistence).await, Completion::Committed));
         assert!(!persistence.busy());
         assert_eq!(persistence.rows().unwrap(), std::slice::from_ref(&fact));
         assert!(!persistence.unavailable().unwrap());
@@ -495,10 +491,7 @@ mod tests {
         let mut persistence = open(&temp, &root, true).unwrap();
         assert_eq!(persistence.generation().unwrap(), 1);
         persistence.submit(Vec::new(), true).unwrap();
-        assert!(matches!(
-            wait(&mut persistence).await,
-            Completion::Committed
-        ));
+        assert!(matches!(wait(&mut persistence).await, Completion::Committed));
         assert!(persistence.rows().unwrap().is_empty());
         assert!(persistence.unavailable().unwrap());
         assert_eq!(persistence.generation().unwrap(), 2);
@@ -517,9 +510,7 @@ mod tests {
         let journal = Journal::open(&temp.sequence(), NET, OWNER).unwrap();
         let mut persistence = Persistence::new(store, journal).unwrap();
         let extra = row(&root, &Identity::generate().unwrap());
-        persistence
-            .submit(vec![fact.clone(), extra], false)
-            .unwrap();
+        persistence.submit(vec![fact.clone(), extra], false).unwrap();
         loop {
             match persistence.poll() {
                 Ok(Some(completion)) => {

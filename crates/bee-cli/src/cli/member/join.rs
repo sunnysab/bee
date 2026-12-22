@@ -6,16 +6,11 @@ use std::path::PathBuf;
 #[derive(clap::Args)]
 #[cfg_attr(
     target_os = "linux",
-    command(
-        after_help = "请使用绝对路径。默认写入权限为 0700 的状态目录下的 member.toml。
+    command(after_help = "请使用绝对路径。默认写入权限为 0700 的状态目录下的 member.toml。
 成员包模式允许最多四张引导票据，每张票据最多四个不同的单播地址。
-票据模式须同时提供 --ticket 和 --network。覆盖配置前请核对身份与原配置。"
-    )
+票据模式须同时提供 --ticket 和 --network。覆盖配置前请核对身份与原配置。")
 )]
-#[cfg_attr(
-    windows,
-    command(after_help = "请使用绝对路径，默认写入状态目录下的 member.toml。")
-)]
+#[cfg_attr(windows, command(after_help = "请使用绝对路径，默认写入状态目录下的 member.toml。"))]
 pub(in crate::cli) struct Join {
     /// 离线成员包目录
     #[arg(long, value_name = "DIR")]

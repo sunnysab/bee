@@ -103,9 +103,7 @@ impl Verdict {
 /// oversized input from EOF at the limit, without buffering the rest of an oversized line.
 pub(super) fn line(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
     let mut buffer = Vec::new();
-    reader
-        .take((MAX_INPUT + 1) as u64)
-        .read_until(b'\n', &mut buffer)?;
+    reader.take((MAX_INPUT + 1) as u64).read_until(b'\n', &mut buffer)?;
     Ok(buffer)
 }
 
@@ -205,10 +203,7 @@ pub(super) fn stats_json(stats: &Stats, fields: StatsFields) -> Value {
     if matches!(fields, StatsFields::RebindDetail) {
         report["cookie_key_rotations"] = json!(stats.cookie_key_rotations);
     }
-    if matches!(
-        fields,
-        StatsFields::RebindSummary | StatsFields::RebindDetail
-    ) {
+    if matches!(fields, StatsFields::RebindSummary | StatsFields::RebindDetail) {
         report["rebind_candidates"] = json!(stats.rebind_candidates);
         report["rebind_probes"] = json!(stats.rebind_probes);
         if matches!(fields, StatsFields::RebindDetail) {
@@ -220,10 +215,7 @@ pub(super) fn stats_json(stats: &Stats, fields: StatsFields) -> Value {
     }
     report["stun_requests"] = json!(stats.stun_requests);
     report["stun_replies"] = json!(stats.stun_replies);
-    if matches!(
-        fields,
-        StatsFields::RebindDetail | StatsFields::StunRejections
-    ) {
+    if matches!(fields, StatsFields::RebindDetail | StatsFields::StunRejections) {
         report["stun_rejected"] = json!(stats.stun_rejected);
     }
     report["last_drop"] = json!(stats.last_drop);
@@ -280,10 +272,7 @@ mod tests {
                 let packet = inner_packet(role, seq);
                 assert_eq!(packet.len(), IPV4_HEADER + MARKER.len() + 2);
                 assert_eq!(packet[0], 0x45);
-                assert_eq!(
-                    u16::from_be_bytes([packet[2], packet[3]]) as usize,
-                    packet.len()
-                );
+                assert_eq!(u16::from_be_bytes([packet[2], packet[3]]) as usize, packet.len());
                 assert_eq!(packet[9], INNER_PROTOCOL);
                 let sum: u32 = packet[..IPV4_HEADER]
                     .as_chunks::<2>()

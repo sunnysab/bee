@@ -128,11 +128,7 @@ impl Limits {
             self.neighbor,
             self.label,
         ] {
-            if rate.burst == 0
-                || rate.per_second == 0
-                || rate.burst > 1_000_000
-                || rate.per_second > 1_000_000
-            {
+            if rate.burst == 0 || rate.per_second == 0 || rate.burst > 1_000_000 || rate.per_second > 1_000_000 {
                 return Err(Error::Invalid("BAD_RATE_LIMITS"));
             }
         }
@@ -186,18 +182,14 @@ impl Admission {
         let ip = ip.to_canonical();
         let prefix = prefix(ip);
         if (!self.sources.contains_key(&ip) && self.sources.len() >= limits.ip_entries)
-            || (!self.prefixes.contains_key(&prefix)
-                && self.prefixes.len() >= limits.prefix_entries)
+            || (!self.prefixes.contains_key(&prefix) && self.prefixes.len() >= limits.prefix_entries)
         {
             return Err(Error::Invalid("RETRY_RATE_LIMITED"));
         }
         // Count locally before spending anything or allocating either table entry.
-        let source_has_credit = self
-            .sources
-            .get(&ip)
-            .map_or(limits.source_retries.burst > 0, |source| {
-                source.bucket.has_credit(1, now)
-            });
+        let source_has_credit = self.sources.get(&ip).map_or(limits.source_retries.burst > 0, |source| {
+            source.bucket.has_credit(1, now)
+        });
         let prefix_has_credit = self
             .prefixes
             .get(&prefix)
@@ -318,8 +310,7 @@ mod tests {
         assert_eq!(gate.entries(), (2, 1));
         gate.prune(1_000);
         assert_eq!(gate.entries(), (0, 0));
-        gate.retry("2001:db8::1".parse().unwrap(), 1_000, &limits)
-            .unwrap();
+        gate.retry("2001:db8::1".parse().unwrap(), 1_000, &limits).unwrap();
     }
 
     #[test]
@@ -392,8 +383,7 @@ mod tests {
             ..Limits::default()
         };
         let mut gate = Admission::new(&limits);
-        gate.retry("192.0.2.1".parse().unwrap(), 0, &limits)
-            .unwrap();
+        gate.retry("192.0.2.1".parse().unwrap(), 0, &limits).unwrap();
         gate.prune(60_000);
         assert_eq!(gate.entries().0, 1);
         gate.prune(1_000_000);

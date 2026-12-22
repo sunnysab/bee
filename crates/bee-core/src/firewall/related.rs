@@ -11,12 +11,7 @@ pub fn allows_related(
     authorization: Authorization,
     now: Instant,
 ) -> bool {
-    if scope == [0; 32]
-        || !rules.valid(scope)
-        || table
-            .observe_policy(scope, authorization, rules, now)
-            .is_err()
-    {
+    if scope == [0; 32] || !rules.valid(scope) || table.observe_policy(scope, authorization, rules, now).is_err() {
         return false;
     }
     let Some(transport) = packet.firewall_transport() else {

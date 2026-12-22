@@ -58,10 +58,6 @@ pub struct TransitGrantIssued {
     pub not_before: u64,
     #[serde(with = "decimal_text")]
     pub expires: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_hex_bytes"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "optional_hex_bytes")]
     pub grant: Option<[u8; TRANSIT_GRANT_BYTES]>,
 }

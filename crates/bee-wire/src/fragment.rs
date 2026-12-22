@@ -132,10 +132,7 @@ mod tests {
         assert_eq!(FragmentHeader::decode(&[0; 12]), Err(WireError::Invalid));
         let mut short_total = vec![0; 13];
         short_total[8..10].copy_from_slice(&19u16.to_be_bytes());
-        assert_eq!(
-            FragmentHeader::decode(&short_total),
-            Err(WireError::Invalid)
-        );
+        assert_eq!(FragmentHeader::decode(&short_total), Err(WireError::Invalid));
         let mut truncated = vec![0; 33];
         truncated[8..10].copy_from_slice(&20u16.to_be_bytes());
         assert_eq!(FragmentHeader::decode(&truncated), Err(WireError::Invalid));

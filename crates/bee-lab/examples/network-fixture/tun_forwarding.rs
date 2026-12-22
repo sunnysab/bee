@@ -72,12 +72,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let [pid_a, inode_a, pid_b, inode_b, options @ ..] = args else {
         return Err(Error::Invalid("TUN_FORWARDING_ARGUMENTS"));
     };
-    let (tcp_only, mtu) = match options
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+    let (tcp_only, mtu) = match options.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] | ["udp"] | ["udp", "1280"] => (false, 1280),
         ["tcp"] | ["tcp", "1280"] => (true, 1280),
         ["udp", "1500"] => (false, 1500),
@@ -91,9 +86,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let (mut tun_b, control_b) = open_tun(pid_b, inode_b)?;
     let start = Instant::now();
     let deadline = start + Duration::from_secs(60);
-    let identities = (0..3)
-        .map(|_| Identity::generate())
-        .collect::<Result<Vec<_>>>()?;
+    let identities = (0..3).map(|_| Identity::generate()).collect::<Result<Vec<_>>>()?;
     let mut trust = Trust::new([0x4d; 6]);
     for (index, id) in identities.iter().enumerate() {
         trust.add(id.public(), index == 1, index != 1);
@@ -103,10 +96,7 @@ pub fn run(args: &[String]) -> Result<()> {
         .map(|id| Node::bind(id, trust.clone(), &["[::1]:0".parse().expect("literal")]))
         .collect::<Result<Vec<_>>>()?;
     let ids = nodes.iter().map(Node::id).collect::<Vec<_>>();
-    let addresses = nodes
-        .iter()
-        .map(Node::addresses)
-        .collect::<Result<Vec<_>>>()?;
+    let addresses = nodes.iter().map(Node::addresses).collect::<Result<Vec<_>>>()?;
     for (a, b) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
         nodes[a].add_peer(ids[b], addresses[b].clone())?;
         nodes[a].set_transport_mtu(ids[b], 0, addresses[b][0], mtu)?;
@@ -143,8 +133,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let budget = if mtu == 1500 { 1452 } else { 1200 };
     let now = start.elapsed().as_millis() as u64;
     let ab = nodes[0].install_with_budget(ids.clone(), 60, budget, WALL, now)?;
-    let ba =
-        nodes[2].install_with_budget(ids.iter().rev().copied().collect(), 60, budget, WALL, now)?;
+    let ba = nodes[2].install_with_budget(ids.iter().rev().copied().collect(), 60, budget, WALL, now)?;
     while !nodes[0].is_active(ab, start.elapsed().as_millis() as u64)
         || !nodes[2].is_active(ba, start.elapsed().as_millis() as u64)
     {
@@ -185,10 +174,7 @@ pub fn run(args: &[String]) -> Result<()> {
             for _ in 0..16 {
                 match tun.read_packet() {
                     Ok(Some(packet)) => {
-                        if nodes[index]
-                            .send_packet(path, &packet, 8, Some(true), now)
-                            .is_err()
-                        {
+                        if nodes[index].send_packet(path, &packet, 8, Some(true), now).is_err() {
                             invalid += 1;
                         }
                     }
@@ -218,10 +204,7 @@ pub fn run(args: &[String]) -> Result<()> {
         nodes[0].resources().reassembly_reserved_bytes,
         nodes[2].resources().reassembly_reserved_bytes,
     ];
-    while nodes
-        .iter()
-        .any(|node| node.resources().reassembly_groups != 0)
-    {
+    while nodes.iter().any(|node| node.resources().reassembly_groups != 0) {
         if drain.elapsed() > Duration::from_millis(5200) {
             return Err(Error::Invalid("REASSEMBLY_DRAIN_DEADLINE"));
         }
@@ -231,10 +214,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    if nodes[1].session_count() != 0
-        || nodes[1].resources().reassembly_groups != 0
-        || nodes[1].stats.delivered != 0
-    {
+    if nodes[1].session_count() != 0 || nodes[1].resources().reassembly_groups != 0 || nodes[1].stats.delivered != 0 {
         return Err(Error::Invalid("RELAY_BUSINESS_STATE"));
     }
     let sent = [nodes[0].stats.sent_data, nodes[2].stats.sent_data];
@@ -292,10 +272,7 @@ mod tests {
             ("1 1 0 2", "TUN_NAMESPACE_REQUIRED"),
             ("1 1 2 not-an-inode tcp 1500", "TUN_NAMESPACE_REQUIRED"),
         ] {
-            let args = input
-                .split_ascii_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
+            let args = input.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>();
             assert!(
                 matches!(run(&args), Err(Error::Invalid(code)) if code == expected),
                 "{input}"

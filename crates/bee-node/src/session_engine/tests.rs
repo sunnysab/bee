@@ -65,9 +65,7 @@ fn same_reply(left: &Prepared, right: &Prepared) {
 fn session_signal1_signing_transmit_and_outer_cleanup_failures_are_distinct() {
     for fault in 0..3 {
         let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-        let [a, b] = nodes.as_mut_slice() else {
-            unreachable!()
-        };
+        let [a, b] = nodes.as_mut_slice() else { unreachable!() };
         let id = a.begin_session(b.id(), WALL, 0).unwrap();
         let (source, mut bytes, first) = receive(b, 1);
         let pending = b.pending.len();
@@ -123,11 +121,7 @@ fn session_signal1_signing_transmit_and_outer_cleanup_failures_are_distinct() {
             b.session_failure(failure);
             assert!(!b.session_engine.handshakes.contains_key(&id));
         }
-        assert_eq!(
-            b.pending.len(),
-            pending,
-            "unsent delivery cannot survive cleanup"
-        );
+        assert_eq!(b.pending.len(), pending, "unsent delivery cannot survive cleanup");
         assert!(b.session_engine.sessions.is_empty());
         assert!(b.session_epoch(a.id()).is_none());
     }
@@ -137,9 +131,7 @@ fn session_signal1_signing_transmit_and_outer_cleanup_failures_are_distinct() {
 fn session_signal_retries_do_not_advance_noise_and_reject_changed_request_or_noise() {
     for mode in [Mode::EndToEnd, Mode::NeighborAuth] {
         let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-        let [a, b] = nodes.as_mut_slice() else {
-            unreachable!()
-        };
+        let [a, b] = nodes.as_mut_slice() else { unreachable!() };
         let id = match mode {
             Mode::EndToEnd => a.begin_session(b.id(), WALL, 0),
             Mode::Peering => unreachable!("仅覆盖成员会话"),
@@ -163,9 +155,7 @@ fn session_signal_retries_do_not_advance_noise_and_reject_changed_request_or_noi
             wrong_request.id[0] ^= 1;
             assert!(matches!(
                 accept(node, &wrong_request),
-                Err(Failure::Protocol(Error::Invalid(
-                    "HANDSHAKE_ALREADY_FINISHED"
-                )))
+                Err(Failure::Protocol(Error::Invalid("HANDSHAKE_ALREADY_FINISHED")))
             ));
             let mut wrong_noise = signal.clone();
             let Payload::Signal { noise, .. } = &mut wrong_noise.payload else {
@@ -174,9 +164,7 @@ fn session_signal_retries_do_not_advance_noise_and_reject_changed_request_or_noi
             noise[0] ^= 1;
             assert!(matches!(
                 accept(node, &wrong_noise),
-                Err(Failure::Protocol(Error::Invalid(
-                    "HANDSHAKE_ALREADY_FINISHED"
-                )))
+                Err(Failure::Protocol(Error::Invalid("HANDSHAKE_ALREADY_FINISHED")))
             ));
             assert!(node.session_engine.handshakes[&id].expected_epoch.is_none());
             node.signal(&signal, WALL, 0).unwrap();
@@ -186,14 +174,8 @@ fn session_signal_retries_do_not_advance_noise_and_reject_changed_request_or_noi
         let a = &nodes[0];
         let b = &nodes[1];
         match mode {
-            Mode::EndToEnd => assert_eq!(
-                a.session_epoch(b.id()).unwrap(),
-                b.session_epoch(a.id()).unwrap()
-            ),
-            Mode::NeighborAuth => assert_eq!(
-                a.neighbor_epoch(b.id()).unwrap(),
-                b.neighbor_epoch(a.id()).unwrap()
-            ),
+            Mode::EndToEnd => assert_eq!(a.session_epoch(b.id()).unwrap(), b.session_epoch(a.id()).unwrap()),
+            Mode::NeighborAuth => assert_eq!(a.neighbor_epoch(b.id()).unwrap(), b.neighbor_epoch(a.id()).unwrap()),
             Mode::Peering => unreachable!("仅覆盖成员会话"),
         }
     }
@@ -203,9 +185,7 @@ fn session_signal_retries_do_not_advance_noise_and_reject_changed_request_or_noi
 fn session_authorization_denial_never_publishes_staged_neighbor_keys() {
     for denied_step in 1..=4 {
         let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-        let [a, b] = nodes.as_mut_slice() else {
-            unreachable!()
-        };
+        let [a, b] = nodes.as_mut_slice() else { unreachable!() };
         let id = a.begin_neighbor(b.id(), WALL, 0).unwrap();
         for step in 1..=denied_step {
             let node = if step % 2 == 1 { &mut *b } else { &mut *a };
@@ -228,11 +208,7 @@ fn session_authorization_denial_never_publishes_staged_neighbor_keys() {
             ));
             assert_eq!(node.neighbor_epoch(peer), previous);
             assert_eq!(
-                node.session_engine
-                    .hop_keys
-                    .keys()
-                    .copied()
-                    .collect::<BTreeSet<_>>(),
+                node.session_engine.hop_keys.keys().copied().collect::<BTreeSet<_>>(),
                 epochs
             );
             assert!(node.session_engine.sessions.is_empty());
@@ -244,9 +220,7 @@ fn session_authorization_denial_never_publishes_staged_neighbor_keys() {
 #[test]
 fn session_ready_send_failure_freezes_capabilities_only_after_successful_retry() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-    let [a, b] = nodes.as_mut_slice() else {
-        unreachable!()
-    };
+    let [a, b] = nodes.as_mut_slice() else { unreachable!() };
     let id = a.begin_session(b.id(), WALL, 0).unwrap();
     let (_, _, first) = receive(b, 1);
     b.signal(&first, WALL, 0).unwrap();
@@ -338,9 +312,7 @@ fn session_cookie_rotation_failure_preserves_keys_time_and_rotation_count() {
 fn session_invalid_noise_destroys_the_consumed_half_open() {
     for step in [2, 3] {
         let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-        let [a, b] = nodes.as_mut_slice() else {
-            unreachable!()
-        };
+        let [a, b] = nodes.as_mut_slice() else { unreachable!() };
         let id = a.begin_session(b.id(), WALL, 0).unwrap();
         let (_, _, first) = receive(b, 1);
         b.signal(&first, WALL, 0).unwrap();
@@ -357,9 +329,7 @@ fn session_invalid_noise_destroys_the_consumed_half_open() {
         };
         let last = noise.last_mut().unwrap();
         *last ^= 1;
-        let failure = accept(node, &signal)
-            .err()
-            .expect("corrupt Noise is rejected");
+        let failure = accept(node, &signal).err().expect("corrupt Noise is rejected");
         assert!(matches!(&failure, Failure::Protocol(_)));
         assert!(matches!(failure.into_parts().1, Retry::Never));
         assert!(!node.session_engine.handshakes.contains_key(&id));
@@ -371,9 +341,7 @@ fn session_invalid_noise_destroys_the_consumed_half_open() {
 #[test]
 fn session_neighbor_ready_send_failure_cleans_pending_and_preserves_retry_keys() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-    let [a, b] = nodes.as_mut_slice() else {
-        unreachable!()
-    };
+    let [a, b] = nodes.as_mut_slice() else { unreachable!() };
     let previous = a.neighbor_epoch(b.id());
     let id = a.begin_neighbor(b.id(), WALL, 0).unwrap();
     let (_, _, first) = receive(b, 1);
@@ -404,9 +372,7 @@ fn session_neighbor_ready_send_failure_cleans_pending_and_preserves_retry_keys()
 #[test]
 fn signal_busy_neighbor_does_not_consume_noise_quota() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-    let [a, b] = nodes.as_mut_slice() else {
-        unreachable!()
-    };
+    let [a, b] = nodes.as_mut_slice() else { unreachable!() };
     let existing = b.begin_neighbor(a.id(), WALL, 0).unwrap();
     let incoming = a.begin_neighbor(b.id(), WALL, 0).unwrap();
     assert_ne!(existing, incoming);
@@ -432,9 +398,7 @@ fn signal_busy_neighbor_does_not_consume_noise_quota() {
 #[test]
 fn signal_peer_handshake_limit_does_not_consume_noise_quota() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-    let [a, b] = nodes.as_mut_slice() else {
-        unreachable!()
-    };
+    let [a, b] = nodes.as_mut_slice() else { unreachable!() };
     b.begin_session(a.id(), WALL, 0).unwrap();
     a.begin_session(b.id(), WALL, 0).unwrap();
     let (_, _, first) = receive(b, 1);
@@ -484,9 +448,7 @@ fn signal_full_hop_capacity_preserves_crossed_initial_handshake() {
 fn signal_global_handshake_limit_and_id_collision_do_not_consume_noise_quota() {
     for global_limit in [true, false] {
         let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-        let [a, b] = nodes.as_mut_slice() else {
-            unreachable!()
-        };
+        let [a, b] = nodes.as_mut_slice() else { unreachable!() };
         let existing = b.begin_session(a.id(), WALL, 0).unwrap();
         a.begin_session(b.id(), WALL, 0).unwrap();
         let (_, _, mut first) = receive(b, 1);
@@ -515,9 +477,7 @@ fn signal_global_handshake_limit_and_id_collision_do_not_consume_noise_quota() {
 #[test]
 fn signal_cached_initial_bypasses_handshake_limits_and_noise_charge() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-    let [a, b] = nodes.as_mut_slice() else {
-        unreachable!()
-    };
+    let [a, b] = nodes.as_mut_slice() else { unreachable!() };
     a.begin_neighbor(b.id(), WALL, 0).unwrap();
     let (_, _, first) = receive(b, 1);
     b.signal(&first, WALL, 0).unwrap();

@@ -87,20 +87,14 @@ mod tests {
             // dup shares the open-file description exactly as a descriptor inherited by fork.
             // Keep it alive after the original descriptor closes; no process or timing race.
             let inherited = file.try_clone().unwrap();
-            assert!(matches!(
-                load(&path),
-                Err(Error::Store(StoreError::IdentityFileLocked))
-            ));
+            assert!(matches!(load(&path), Err(Error::Store(StoreError::IdentityFileLocked))));
             let result = if successful {
                 Ok(Identity::generate().unwrap())
             } else {
                 Err(Error::Invalid("TEST_OWNED_READ_FAILURE"))
             };
             drop(file);
-            assert!(matches!(
-                load(&path),
-                Err(Error::Store(StoreError::IdentityFileLocked))
-            ));
+            assert!(matches!(load(&path), Err(Error::Store(StoreError::IdentityFileLocked))));
             let completed = finish(&inherited, result);
             assert_eq!(completed.is_ok(), successful);
             assert_eq!(load(&path).unwrap().id(), identity.id());
@@ -132,10 +126,7 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!(load(&path).unwrap().id(), id);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 132);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let held = File::open(&path).unwrap();
         held.try_lock().unwrap();
         assert!(load(&path).is_err());

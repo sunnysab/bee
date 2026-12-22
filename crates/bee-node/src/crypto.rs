@@ -18,9 +18,7 @@ pub(crate) struct Workers(Vec<Lane>);
 impl Workers {
     #[cfg(target_os = "linux")]
     pub(crate) fn new() -> Result<Self> {
-        let count = thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(9);
+        let count = thread::available_parallelism().map_or(1, usize::from).min(9);
         let mut pool = Self::default();
         for index in 1..count {
             let (sender, receiver) = mpsc::sync_channel::<Work>(1);

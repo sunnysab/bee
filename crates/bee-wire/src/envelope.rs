@@ -112,9 +112,7 @@ impl<'a> SignedFrame<'a> {
             issued: u64::from_be_bytes(body[104..112].try_into().expect("checked body length")),
             expires: u64::from_be_bytes(body[112..120].try_into().expect("checked body length")),
             payload: &body[122..signature_offset],
-            signature: body[signature_offset..]
-                .try_into()
-                .expect("checked signature length"),
+            signature: body[signature_offset..].try_into().expect("checked signature length"),
             unsigned_body: &body[..signature_offset],
         })
     }
@@ -144,8 +142,7 @@ mod tests {
         assert_eq!(
             header.encode().unwrap(),
             [
-                0x43, 0x54, 0x52, 0x4c, 1, 6, 8, 0, 0xca, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
-                13, 14, 15
+                0x43, 0x54, 0x52, 0x4c, 1, 6, 8, 0, 0xca, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
             ]
         );
         assert!(SignedFrame::decode(&header.encode().unwrap(), UDP_MAX).is_err());
@@ -222,19 +219,9 @@ mod tests {
             .to_vec();
             frame.resize(CONTROL_OVERHEAD + payload, 0);
             frame[HEADER_LEN + 64] = 1;
-            frame[HEADER_LEN + 120..HEADER_LEN + 122]
-                .copy_from_slice(&(payload as u16).to_be_bytes());
-            assert_eq!(
-                SignedFrame::decode(&frame, UDP_MAX).is_ok(),
-                payload == UDP_PAYLOAD_MAX
-            );
-            assert_eq!(
-                SignedFrame::decode(&frame, STREAM_MAX)
-                    .unwrap()
-                    .payload
-                    .len(),
-                payload
-            );
+            frame[HEADER_LEN + 120..HEADER_LEN + 122].copy_from_slice(&(payload as u16).to_be_bytes());
+            assert_eq!(SignedFrame::decode(&frame, UDP_MAX).is_ok(), payload == UDP_PAYLOAD_MAX);
+            assert_eq!(SignedFrame::decode(&frame, STREAM_MAX).unwrap().payload.len(), payload);
             if frame.len() == STREAM_MAX {
                 frame.push(0);
                 assert!(matches!(

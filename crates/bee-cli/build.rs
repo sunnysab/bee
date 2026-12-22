@@ -10,17 +10,11 @@ fn commit() -> Option<String> {
         return None;
     }
     let git = |args: &[&str]| {
-        let output = Command::new("git")
-            .current_dir(&root)
-            .args(args)
-            .output()
-            .ok()?;
+        let output = Command::new("git").current_dir(&root).args(args).output().ok()?;
         if !output.status.success() {
             return None;
         }
-        String::from_utf8(output.stdout)
-            .ok()
-            .map(|line| line.trim().to_owned())
+        String::from_utf8(output.stdout).ok().map(|line| line.trim().to_owned())
     };
     // 让 Git 定位工作树的 HEAD 和共享的分支引用，不扫描源码或工作区改动。
     let branch = git(&["symbolic-ref", "-q", "HEAD"]);
