@@ -12,8 +12,8 @@ use bee_core::{
     Error, Result,
     identity::{Identity, network_id},
     management::{
-        Action, AddMember, AddressClaimKind, DhtMode, Op, OperationClaims, PERMANENT, PoolKind,
-        ReserveAddress, SetConnectivityPolicy, SetIpPool,
+        Action, AddMember, AddressClaimKind, DhtMode, Op, OperationClaims, PERMANENT, PoolKind, ReserveAddress,
+        SetConnectivityPolicy, SetIpPool,
     },
     native::{Host, Limits, MappingProtocol, Spec},
 };
@@ -43,11 +43,9 @@ fn wall() -> Result<u64> {
     test_support::unix_time("MAPPING_FIXTURE_CLOCK")
 }
 fn socket_cookie(socket: &UdpSocket) -> Result<u64> {
-    bee_platform::udp::namespace_cookie(std::os::fd::AsFd::as_fd(socket)).map_err(|error| {
-        match error {
-            Error::Io(_) => error,
-            _ => Error::Invalid("MAPPING_FIXTURE_COOKIE"),
-        }
+    bee_platform::udp::namespace_cookie(std::os::fd::AsFd::as_fd(socket)).map_err(|error| match error {
+        Error::Io(_) => error,
+        _ => Error::Invalid("MAPPING_FIXTURE_COOKIE"),
     })
 }
 
@@ -65,12 +63,7 @@ pub(super) struct Gateway {
     task: Option<JoinHandle<()>>,
 }
 impl Gateway {
-    pub(super) fn start(
-        protocol: MappingProtocol,
-        expires: u64,
-        external: SocketAddrV4,
-        granted: u32,
-    ) -> Result<Self> {
+    pub(super) fn start(protocol: MappingProtocol, expires: u64, external: SocketAddrV4, granted: u32) -> Result<Self> {
         let socket = test_support::bind_udp(GATEWAY, Duration::from_millis(20))?;
         let stop = Arc::new(AtomicBool::new(false));
         let facts = Arc::new(Mutex::new(WireFacts::default()));
@@ -84,12 +77,7 @@ impl Gateway {
                 }
                 let (n, peer) = match socket.recv_from(&mut buffer) {
                     Ok(value) => value,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                         continue;
                     }
                     Err(_) => {
@@ -160,9 +148,7 @@ impl Gateway {
                             ..
                         }) if client_ip == *MESH.ip() && internal_port == MESH.port() => {
                             if lifetime == 0 {
-                                if suggested_external_port != 0
-                                    || !suggested_external_ip.is_unspecified()
-                                {
+                                if suggested_external_port != 0 || !suggested_external_ip.is_unspecified() {
                                     recorded.lock().unwrap().error = Some("PCP cleanup tuple");
                                     break;
                                 }
@@ -211,8 +197,7 @@ impl Gateway {
     pub(super) fn join(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::Release);
         if let Some(task) = self.task.take() {
-            task.join()
-                .map_err(|_| Error::Invalid("MAPPING_GATEWAY_JOIN"))?;
+            task.join().map_err(|_| Error::Invalid("MAPPING_GATEWAY_JOIN"))?;
         }
         Ok(())
     }
@@ -247,11 +232,7 @@ pub(super) struct Forwarder {
 }
 
 impl Forwarder {
-    pub(super) fn start(
-        external: SocketAddrV4,
-        internal: SocketAddrV4,
-        deadline: u64,
-    ) -> Result<Self> {
+    pub(super) fn start(external: SocketAddrV4, internal: SocketAddrV4, deadline: u64) -> Result<Self> {
         let socket = test_support::bind_udp(external, Duration::from_millis(20))?;
         let stop = Arc::new(AtomicBool::new(false));
         let facts = Arc::new(Mutex::new(ForwardFacts::default()));
@@ -265,8 +246,7 @@ impl Forwarder {
                 }
                 match socket.recv_from(&mut buffer) {
                     Ok((length, peer)) => {
-                        let from_internal =
-                            peer.ip() == *internal.ip() && peer.port() == internal.port();
+                        let from_internal = peer.ip() == *internal.ip() && peer.port() == internal.port();
                         if from_internal {
                             let Some(client) = client else { continue };
                             let mut facts = recorded.lock().unwrap();
@@ -280,10 +260,7 @@ impl Forwarder {
                             facts.external += 1;
                             facts.sources.insert(peer);
                             client = Some(peer);
-                            if socket
-                                .send_to(&buffer[..length], SocketAddr::V4(internal))
-                                .is_err()
-                            {
+                            if socket.send_to(&buffer[..length], SocketAddr::V4(internal)).is_err() {
                                 facts.error = Some("forward");
                                 break;
                             }
@@ -314,19 +291,13 @@ impl Forwarder {
     /// `(external, internal, sources, error)` seen so far; counters only.
     pub(super) fn facts(&self) -> (usize, usize, BTreeSet<SocketAddr>, Option<&'static str>) {
         let facts = self.facts.lock().unwrap();
-        (
-            facts.external,
-            facts.internal,
-            facts.sources.clone(),
-            facts.error,
-        )
+        (facts.external, facts.internal, facts.sources.clone(), facts.error)
     }
 
     fn join(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::Release);
         if let Some(task) = self.task.take() {
-            task.join()
-                .map_err(|_| Error::Invalid("MAPPING_FORWARDER_JOIN"))?;
+            task.join().map_err(|_| Error::Invalid("MAPPING_FORWARDER_JOIN"))?;
         }
         Ok(())
     }
@@ -345,11 +316,7 @@ fn forwarder_relays_both_directions_and_counts_them() -> Result<()> {
     let probe = UdpSocket::bind("127.0.0.1:0")?;
     let external: SocketAddrV4 = probe.local_addr()?.to_string().parse().unwrap();
     drop(probe);
-    let forwarder = Forwarder::start(
-        external,
-        internal_addr.to_string().parse().unwrap(),
-        wall()? + 30,
-    )?;
+    let forwarder = Forwarder::start(external, internal_addr.to_string().parse().unwrap(), wall()? + 30)?;
     let client = test_support::bind_udp("127.0.0.1:0", Duration::from_secs(2))?;
     client.send_to(b"probe", SocketAddr::V4(external))?;
     let mut buffer = [0u8; 16];
@@ -440,9 +407,7 @@ fn rx_work<T>(
 fn rx_closed(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::PermissionDenied
         && matches!(
-            error
-                .get_ref()
-                .and_then(|inner| inner.downcast_ref::<Error>()),
+            error.get_ref().and_then(|inner| inner.downcast_ref::<Error>()),
             Some(Error::Transport(bee_core::TransportError::PolicyClosed))
         )
 }
@@ -485,12 +450,7 @@ fn rx_supervisor_handshake_contract() {
     for (port, line) in [(49_152, "armed 49152\n"), (65_535, "armed 65535\n")] {
         assert_eq!(arm_line(port), line);
     }
-    for (line, ready) in [
-        ("1 0\n", true),
-        ("1 0", false),
-        ("0 1\n", false),
-        ("1 0\n\n", false),
-    ] {
+    for (line, ready) in [("1 0\n", true), ("1 0", false), ("0 1\n", false), ("1 0\n\n", false)] {
         assert_eq!(ack_ready(line), ready, "ack {line:?}");
     }
 }
@@ -530,10 +490,7 @@ fn rx_closed_accepts_only_the_shared_revocation() {
         Error::Invalid("NATIVE_MAPPING_NOT_CURRENT"),
     );
     assert!(!rx_closed(&other));
-    let plain = io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "NATIVE_MAPPING_SOCKET_EXHAUSTED",
-    );
+    let plain = io::Error::new(io::ErrorKind::PermissionDenied, "NATIVE_MAPPING_SOCKET_EXHAUSTED");
     assert!(!rx_closed(&plain));
 }
 
@@ -589,8 +546,8 @@ pub(super) fn drive(
         deadline,
         "MAPPING_FIXTURE_DEADLINE",
         || {
-            let now = u64::try_from(started.elapsed().as_millis())
-                .map_err(|_| Error::Invalid("MAPPING_FIXTURE_CLOCK"))?;
+            let now =
+                u64::try_from(started.elapsed().as_millis()).map_err(|_| Error::Invalid("MAPPING_FIXTURE_CLOCK"))?;
             node.poll(wall()?, now)?;
             Ok(ready(node).then_some(()))
         },
@@ -627,9 +584,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
     let deadline = started + Duration::from_secs(20);
     let build = fixture_build_authority()?;
     let expires = build.expires_at;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
@@ -737,9 +692,7 @@ fn run(protocol: MappingProtocol) -> Result<()> {
                 .is_some_and(|view| view.active() && view.addresses.active().len() == 1)
         })?;
         capability.check_socket_namespace(&node.transports.sockets[0])?;
-        if crate::native::check_udp_socket(&capability, &node.transports.sockets[0])?
-            != SocketAddr::V4(MESH)
-        {
+        if crate::native::check_udp_socket(&capability, &node.transports.sockets[0])? != SocketAddr::V4(MESH) {
             return Err(Error::Invalid("MAPPING_FIXTURE_MESH_FD"));
         }
         let cookie = socket_cookie(&node.transports.sockets[0])?;
@@ -864,20 +817,14 @@ fn run(protocol: MappingProtocol) -> Result<()> {
                 "native_mapping_chain tuple={EXTERNAL} observer={observer_source} forwarded={external_hits} returned={internal_hits} undeclared_source={denied} arrived_and_rejected=true"
             );
         }
-        node.submit_config(
-            ops[4].clone(),
-            wall()?,
-            started.elapsed().as_millis() as u64,
-        )?;
+        node.submit_config(ops[4].clone(), wall()?, started.elapsed().as_millis() as u64)?;
         // The new policy head retires the old answer during polling, so latch the
         // withdrawal instead of sampling it before the loop can run.
         let mut withdrawn = false;
         drive(&runtime, &mut node, started, deadline, |node| {
             withdrawn |= node.port_mapping_observation().is_none();
             node.management_ready()
-                && node
-                    .management_state()
-                    .is_some_and(|state| state.head().0 == 5)
+                && node.management_state().is_some_and(|state| state.head().0 == 5)
                 && node.port_mapping_observation().is_some()
                 && node
                     .native_mapping_snapshot_for_test()
@@ -951,18 +898,12 @@ fn run(protocol: MappingProtocol) -> Result<()> {
     cleanup?;
     joined?;
     let (a, b, cookie, published) = scenario?;
-    assert!(
-        gateway_error.is_none(),
-        "gateway protocol failure: {gateway_error:?}"
-    );
+    assert!(gateway_error.is_none(), "gateway protocol failure: {gateway_error:?}");
     assert!(maps >= 2 && deletes >= 1);
     if protocol == MappingProtocol::NatPmp {
         assert!(queries >= 2);
     }
-    assert!(
-        mesh_rebound.is_ok(),
-        "the owned Mesh socket must be released"
-    );
+    assert!(mesh_rebound.is_ok(), "the owned Mesh socket must be released");
     assert!(
         control_rebound,
         "the mapping control socket or the IGD resources must be released"
@@ -971,13 +912,11 @@ fn run(protocol: MappingProtocol) -> Result<()> {
         let (removed, entries) = ledgers.ok_or(Error::Invalid("MAPPING_FIXTURE_IGD_LEDGER"))?;
         // The cleanup must have deleted the tuple this run published, and that entry must be gone.
         assert!(
-            removed
-                .iter()
-                .any(|tuple| tuple.external == published.port()
-                    && tuple.protocol == "UDP"
-                    && tuple.remote_host.is_empty()
-                    && tuple.internal_client == *MESH.ip()
-                    && tuple.internal_port == MESH.port()),
+            removed.iter().any(|tuple| tuple.external == published.port()
+                && tuple.protocol == "UDP"
+                && tuple.remote_host.is_empty()
+                && tuple.internal_client == *MESH.ip()
+                && tuple.internal_port == MESH.port()),
             "cleanup must delete the published mapping: {removed:?}"
         );
         assert!(
@@ -1034,8 +973,7 @@ fn write_fd_line(fd: RawFd, line: &[u8]) -> Result<()> {
     while offset < line.len() {
         // SAFETY: `fd` is the inherited write end borrowed for this call; the remaining slice is
         // live for the call, and this process never closes or takes ownership of the descriptor.
-        let written =
-            unsafe { libc::write(fd, line[offset..].as_ptr().cast(), line.len() - offset) };
+        let written = unsafe { libc::write(fd, line[offset..].as_ptr().cast(), line.len() - offset) };
         if written < 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
@@ -1064,10 +1002,7 @@ fn read_ack(fd: RawFd, deadline: Instant) -> Result<String> {
         }
         // SAFETY: inherited_fd 已核实该管道打开，监督进程的协议保证本线程不关闭它。
         let pipe = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-        let mut events = [rustix::event::PollFd::new(
-            &pipe,
-            rustix::event::PollFlags::IN,
-        )];
+        let mut events = [rustix::event::PollFd::new(&pipe, rustix::event::PollFlags::IN)];
         let timeout = remaining
             .min(std::time::Duration::from_millis(i32::MAX as u64))
             .try_into()
@@ -1136,17 +1071,11 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
     let deadline = started + Duration::from_secs(20);
     let build = fixture_build_authority()?;
     let expires = build.expires_at;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
-    let limits = if default_budget {
-        fixture_limits()
-    } else {
-        rx_limits()
-    };
+    let limits = if default_budget { fixture_limits() } else { rx_limits() };
     let capability = permit(&ids, MappingProtocol::Upnp, limits)?;
     let authority = Identity::generate()?;
     let at = wall()?;
@@ -1244,9 +1173,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
             .is_some_and(|view| view.active() && view.addresses.active().len() == 1)
     })?;
     capability.check_socket_namespace(&node.transports.sockets[0])?;
-    if crate::native::check_udp_socket(&capability, &node.transports.sockets[0])?
-        != SocketAddr::V4(MESH)
-    {
+    if crate::native::check_udp_socket(&capability, &node.transports.sockets[0])? != SocketAddr::V4(MESH) {
         return Err(Error::Invalid("MAPPING_FIXTURE_MESH_FD"));
     }
     let binding = portmapper::GatewayBinding {
@@ -1260,13 +1187,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         .as_ref()
         .ok_or(Error::Invalid("MAPPING_FIXTURE_VIEW"))?;
     let member = node.native_member_fence(0, 0)?;
-    let (factory, config) = Factory::prepare(
-        capability.clone(),
-        &node.transports.sockets[0],
-        &binding,
-        member,
-        view,
-    )?;
+    let (factory, config) = Factory::prepare(capability.clone(), &node.transports.sockets[0], &binding, member, view)?;
     let client = {
         // `new_bound_controlled` needs the runtime that will drive its service.
         let _entered = runtime.enter();
@@ -1287,17 +1208,11 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
     }
     let datagram = {
         let _entered = runtime.enter();
-        factory.datagram(
-            &binding,
-            controlled::Protocol::UpnpSsdp,
-            controlled::Purpose::Live,
-        )?
+        factory.datagram(&binding, controlled::Protocol::UpnpSsdp, controlled::Purpose::Live)?
     };
     let control = match datagram.local_addr()? {
         SocketAddr::V4(address)
-            if *address.ip() == *MESH.ip()
-                && address.port() != 0
-                && address.port() != MESH.port() =>
+            if *address.ip() == *MESH.ip() && address.port() != 0 && address.port() != MESH.port() =>
         {
             address
         }
@@ -1314,10 +1229,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
     let mut reply = [0u8; 1024];
     let (read, source) = rx_work(&runtime, deadline, datagram.recv_from(&mut reply))?;
     let text = String::from_utf8_lossy(&reply[..read]);
-    if source != gateway_reply
-        || !text.starts_with("HTTP/1.1 200")
-        || !text.contains("InternetGatewayDevice:1")
-    {
+    if source != gateway_reply || !text.starts_with("HTTP/1.1 200") || !text.contains("InternetGatewayDevice:1") {
         return Err(Error::Invalid("MAPPING_FIXTURE_SSDP_REPLY"));
     }
     // Binding 1900 needs no privilege and coexists with the fixture's wildcard socket through the
@@ -1386,15 +1298,11 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
                     large_accepted_bytes += read;
                 }
                 Err(refused) => {
-                    let code = refused
-                        .get_ref()
-                        .and_then(|inner| inner.downcast_ref::<Error>());
+                    let code = refused.get_ref().and_then(|inner| inner.downcast_ref::<Error>());
                     if refused.kind() != io::ErrorKind::PermissionDenied
                         || !matches!(
                             code,
-                            Some(Error::Transport(
-                                bee_core::TransportError::NativeRateLimited
-                            ))
+                            Some(Error::Transport(bee_core::TransportError::NativeRateLimited))
                         )
                     {
                         return Err(Error::Invalid("MAPPING_FIXTURE_RATE_LIMIT"));
@@ -1428,15 +1336,11 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         let mut tiny = [0u8; 256];
         let refused = rx_work(&runtime, deadline, datagram.recv_from(&mut tiny))
             .expect_err("the oversized attack must be refused");
-        let code = refused
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<Error>());
+        let code = refused.get_ref().and_then(|inner| inner.downcast_ref::<Error>());
         if refused.kind() != std::io::ErrorKind::PermissionDenied
             || !matches!(
                 code,
-                Some(Error::Transport(
-                    bee_core::TransportError::NativeRateLimited
-                ))
+                Some(Error::Transport(bee_core::TransportError::NativeRateLimited))
             )
         {
             return Err(Error::Invalid("MAPPING_FIXTURE_RATE_LIMIT"));
@@ -1482,9 +1386,7 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         ),
     )
     .map_err(|_| Error::Invalid("MAPPING_FIXTURE_HTTP"))?;
-    if descriptor.as_slice() != IGD_DESCRIPTOR.as_bytes()
-        || igd.facts.lock().unwrap().descriptions == 0
-    {
+    if descriptor.as_slice() != IGD_DESCRIPTOR.as_bytes() || igd.facts.lock().unwrap().descriptions == 0 {
         return Err(Error::Invalid("MAPPING_FIXTURE_HTTP_DESCRIPTOR"));
     }
     let sibling_http = if default_budget {
@@ -1527,21 +1429,11 @@ fn run_upnp_rx_budget(default_budget: bool) -> Result<()> {
         Err(Error::Transport(bee_core::TransportError::PolicyClosed)) => {}
         _ => return Err(Error::Invalid("MAPPING_FIXTURE_REVOKE")),
     }
-    match Factory::prepare(
-        capability.clone(),
-        &node.transports.sockets[0],
-        &binding,
-        member,
-        view,
-    ) {
+    match Factory::prepare(capability.clone(), &node.transports.sockets[0], &binding, member, view) {
         Err(error) if rx_closed(&error) => {}
         _ => return Err(Error::Invalid("MAPPING_FIXTURE_REVOKE")),
     }
-    match factory.datagram(
-        &binding,
-        controlled::Protocol::UpnpSsdp,
-        controlled::Purpose::Live,
-    ) {
+    match factory.datagram(&binding, controlled::Protocol::UpnpSsdp, controlled::Purpose::Live) {
         Err(error) if rx_closed(&error) => {}
         _ => return Err(Error::Invalid("MAPPING_FIXTURE_REVOKE")),
     }
@@ -1739,11 +1631,7 @@ struct Entry {
 
 impl Entry {
     fn key(&self) -> (String, u16, String) {
-        (
-            self.remote_host.clone(),
-            self.external,
-            self.protocol.clone(),
-        )
+        (self.remote_host.clone(), self.external, self.protocol.clone())
     }
 
     fn tuple(&self) -> Tuple {
@@ -1828,11 +1716,7 @@ impl Ledger {
 
     /// Reserves the first free port above the suggestion and records it: the port the gateway
     /// really mapped, never the one the request asked for.
-    fn add_any(
-        &mut self,
-        mut entry: Entry,
-        suggested: Option<u16>,
-    ) -> std::result::Result<u16, (u16, &'static str)> {
+    fn add_any(&mut self, mut entry: Entry, suggested: Option<u16>) -> std::result::Result<u16, (u16, &'static str)> {
         if self.entries.len() >= TABLE_CAP {
             return Err((728, "NoPortMapsAvailable"));
         }
@@ -2009,12 +1893,7 @@ impl Igd {
             while !seen.load(Ordering::Acquire) {
                 let (n, peer) = match ssdp.recv_from(&mut buffer) {
                     Ok(value) => value,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                         continue;
                     }
                     Err(_) => {
@@ -2080,10 +1959,7 @@ const OVERSIZED_HEAD: &str = "431 Request Header Fields Too Large";
 ///
 /// `Ok(None)` is a closed connection; `Err` is a line that would exceed the budget, which the
 /// caller refuses instead of parsing.
-fn limited_line(
-    reader: &mut impl std::io::BufRead,
-    budget: &mut usize,
-) -> std::io::Result<Option<String>> {
+fn limited_line(reader: &mut impl std::io::BufRead, budget: &mut usize) -> std::io::Result<Option<String>> {
     use std::io::{BufRead, Read};
     let mut line = String::new();
     let read = reader.take(*budget as u64).read_line(&mut line)?;
@@ -2091,22 +1967,14 @@ fn limited_line(
         return Ok(None);
     }
     if read >= *budget || !line.ends_with('\n') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "request line",
-        ));
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request line"));
     }
     *budget -= read;
     Ok(Some(line))
 }
 
 /// Writes one HTTP response; the fixture never keeps a connection alive.
-fn respond(
-    stream: &mut std::net::TcpStream,
-    status: &str,
-    payload: &str,
-    content_type: &str,
-) -> Result<()> {
+fn respond(stream: &mut std::net::TcpStream, status: &str, payload: &str, content_type: &str) -> Result<()> {
     use std::io::Write;
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}; charset=\"utf-8\"\r\n\
@@ -2119,12 +1987,7 @@ fn respond(
     Ok(())
 }
 
-fn serve_igd(
-    mut stream: std::net::TcpStream,
-    facts: &Mutex<IgdFacts>,
-    host: Ipv4Addr,
-    schema: &str,
-) -> Result<()> {
+fn serve_igd(mut stream: std::net::TcpStream, facts: &Mutex<IgdFacts>, host: Ipv4Addr, schema: &str) -> Result<()> {
     use std::io::{BufReader, Read};
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut budget = MAX_REQUEST_HEAD;
@@ -2236,9 +2099,7 @@ fn add_entry(message: &controlled::SoapMessage, now: u64) -> Option<Entry> {
         internal_port: number(message, "NewInternalPort")?,
         // An IGD treats an absent `NewEnabled` as an enabled entry.
         enabled: arg(message, "NewEnabled") != Some("0"),
-        description: arg(message, "NewPortMappingDescription")
-            .unwrap_or_default()
-            .to_owned(),
+        description: arg(message, "NewPortMappingDescription").unwrap_or_default().to_owned(),
         lease,
         expires: lease_expiry(now, lease),
     })
@@ -2302,10 +2163,8 @@ fn soap(body: &[u8], facts: &Mutex<IgdFacts>, host: Ipv4Addr) -> (u16, String) {
             }
         }
         "DeletePortMapping" => {
-            let (Some(external), Some(protocol)) = (
-                number(&message, "NewExternalPort"),
-                arg(&message, "NewProtocol"),
-            ) else {
+            let (Some(external), Some(protocol)) = (number(&message, "NewExternalPort"), arg(&message, "NewProtocol"))
+            else {
                 return (500, upnp_fault(402, "InvalidArgs"));
             };
             let remote_host = arg(&message, "NewRemoteHost").unwrap_or_default();
@@ -2317,9 +2176,7 @@ fn soap(body: &[u8], facts: &Mutex<IgdFacts>, host: Ipv4Addr) -> (u16, String) {
         }
         "GetGenericPortMappingEntry" => {
             state.ledger.expire(now);
-            let Some(index) =
-                arg(&message, "NewPortMappingIndex").and_then(|index| index.parse::<u32>().ok())
-            else {
+            let Some(index) = arg(&message, "NewPortMappingIndex").and_then(|index| index.parse::<u32>().ok()) else {
                 return (500, upnp_fault(402, "InvalidArgs"));
             };
             match state.ledger.entry(index) {
@@ -2367,12 +2224,7 @@ fn upnp_fixture_answers_a_real_igd_client() -> Result<()> {
         assert_eq!(external, std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
         let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 47817));
         let mapped = runtime
-            .block_on(gateway.add_any_port(
-                igd_next::PortMappingProtocol::UDP,
-                local,
-                60,
-                "bee-fixture",
-            ))
+            .block_on(gateway.add_any_port(igd_next::PortMappingProtocol::UDP, local, 60, "bee-fixture"))
             .map_err(|_| Error::Invalid("IGD_FIXTURE_MAP"))?;
         assert_ne!(mapped, 0);
         // The post-Add enumeration the Native path needs now reads the entry the table holds.
@@ -2404,9 +2256,7 @@ fn upnp_fixture_answers_a_real_igd_client() -> Result<()> {
             .block_on(gateway.remove_port(igd_next::PortMappingProtocol::UDP, mapped))
             .map_err(|_| Error::Invalid("IGD_FIXTURE_UNMAP"))?;
         assert!(
-            runtime
-                .block_on(gateway.get_generic_port_mapping_entry(0))
-                .is_err(),
+            runtime.block_on(gateway.get_generic_port_mapping_entry(0)).is_err(),
             "a deleted entry is out of range"
         );
         assert!(
@@ -2439,10 +2289,7 @@ fn upnp_fixture_answers_a_real_igd_client() -> Result<()> {
         assert!(facts.searches >= 1, "no SSDP search arrived");
         assert!(facts.descriptions >= 1, "device description was not read");
         assert!(facts.schemas >= 1, "service description was not read");
-        assert!(
-            facts.ledger.entries.is_empty(),
-            "the deleted mapping left the table"
-        );
+        assert!(facts.ledger.entries.is_empty(), "the deleted mapping left the table");
         assert_eq!(facts.ledger.installed.len(), 1, "one Add reached the table");
         assert_eq!(facts.ledger.removed.len(), 1, "one Delete removed it");
     }
@@ -2501,12 +2348,7 @@ fn igd_table_reports_and_deletes_only_entries_it_holds() {
     assert_eq!(ledger.add(ours(49_152, 60, now)), Ok(()));
     let entry = ledger.entry(0).expect("the installed tuple is enumerable");
     assert_eq!(
-        (
-            entry.external,
-            entry.internal_port,
-            entry.internal_client,
-            entry.lease
-        ),
+        (entry.external, entry.internal_port, entry.internal_client, entry.lease),
         (49_152, 47_817, Ipv4Addr::new(11, 0, 0, 1), 60)
     );
     assert!(entry.enabled && entry.description == "pm-fixture");
@@ -2533,20 +2375,12 @@ fn igd_table_grants_a_reserved_port_and_keeps_foreign_entries() {
         .expect("the gateway finds another free port");
     assert_ne!(granted, 49_152);
     assert_eq!(
-        ledger
-            .entry(1)
-            .map(|entry| (entry.external, entry.internal_port)),
+        ledger.entry(1).map(|entry| (entry.external, entry.internal_port)),
         Some((granted, 47_817))
     );
     // The same port held by another client is a conflict, and the foreign entry stays.
-    assert_eq!(
-        ledger.add(ours(49_152, 60, now)),
-        Err((718, "ConflictInMappingEntry"))
-    );
-    assert_eq!(
-        ledger.entry(0).map(|entry| entry.description.as_str()),
-        Some("foreign")
-    );
+    assert_eq!(ledger.add(ours(49_152, 60, now)), Err((718, "ConflictInMappingEntry")));
+    assert_eq!(ledger.entry(0).map(|entry| entry.description.as_str()), Some("foreign"));
     // A delete that names another protocol is not the entry that is there.
     assert!(!ledger.delete("", granted, "TCP"));
     assert_eq!(ledger.entry(1).map(|entry| entry.external), Some(granted));
@@ -2589,12 +2423,7 @@ fn igd_table_drops_mappings_when_their_lease_ends() {
     // A zero lease is permanent, so no expiry ever drops it.
     assert_eq!(ledger.add(ours(51_002, 0, now)), Ok(()));
     // Identity, not position: dropping one entry shifts every later index.
-    let held = |ledger: &Ledger, external: u16| {
-        ledger
-            .entries
-            .values()
-            .any(|entry| entry.external == external)
-    };
+    let held = |ledger: &Ledger, external: u16| ledger.entries.values().any(|entry| entry.external == external);
     ledger.expire(now + 5);
     assert!(!held(&ledger, 51_001), "the 5s lease is really gone");
     assert!(held(&ledger, 51_000), "the 60s lease still holds");
@@ -2619,18 +2448,12 @@ fn igd_table_refuses_new_entries_past_its_bound() {
     for port in 0..TABLE_CAP as u16 {
         assert_eq!(ledger.add(ours(50_000 + port, 60, now)), Ok(()));
     }
-    assert_eq!(
-        ledger.add(ours(51_000, 60, now)),
-        Err((728, "NoPortMapsAvailable"))
-    );
+    assert_eq!(ledger.add(ours(51_000, 60, now)), Err((728, "NoPortMapsAvailable")));
     assert_eq!(
         ledger.add_any(ours(0, 60, now), None),
         Err((728, "NoPortMapsAvailable"))
     );
     // A renewal of a held tuple takes no new slot, so a full table still accepts it.
     assert_eq!(ledger.add(ours(50_001, 60, now)), Ok(()));
-    assert_eq!(
-        ledger.entry(TABLE_CAP as u32).map(|entry| entry.external),
-        None
-    );
+    assert_eq!(ledger.entry(TABLE_CAP as u32).map(|entry| entry.external), None);
 }

@@ -26,18 +26,15 @@ use windows::{
             ERROR_SERVICE_SPECIFIC_ERROR,
         },
         System::Services::{
-            ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW,
-            DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
-            RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
-            SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO,
-            SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-            SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
-            SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-            SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
-            SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE,
-            SERVICE_STATUS_PROCESS, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-            SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
-            StartServiceW,
+            ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
+            OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
+            SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_SHUTDOWN,
+            SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
+            SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
+            SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
+            SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
+            SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+            StartServiceCtrlDispatcherW, StartServiceW,
         },
     },
     core::{PCWSTR, PWSTR},
@@ -82,8 +79,7 @@ impl Drop for ScHandle {
 
 fn open_scm(access: u32) -> io::Result<ScHandle> {
     // SAFETY: 查询本机 SCM，空数据库名表示 ServicesActive。
-    let handle =
-        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }.map_err(system_error)?;
+    let handle = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }.map_err(system_error)?;
     Ok(ScHandle(handle))
 }
 
@@ -98,15 +94,8 @@ fn query_status(service: SC_HANDLE) -> io::Result<SERVICE_STATUS_PROCESS> {
     let mut buffer = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
     let mut needed = 0u32;
     // SAFETY: buffer 足够容纳 SERVICE_STATUS_PROCESS，长度与结构体一致。
-    unsafe {
-        QueryServiceStatusEx(
-            service,
-            SC_STATUS_PROCESS_INFO,
-            Some(&mut buffer),
-            &mut needed,
-        )
-    }
-    .map_err(system_error)?;
+    unsafe { QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, Some(&mut buffer), &mut needed) }
+        .map_err(system_error)?;
     if (needed as usize) < std::mem::size_of::<SERVICE_STATUS_PROCESS>() {
         return Err(io::Error::other("SCM_STATUS_SHORT"));
     }
@@ -145,11 +134,7 @@ pub fn status(instance: &str) -> io::Result<ServiceInfo> {
     })
 }
 
-fn wait_for_state(
-    service: SC_HANDLE,
-    want: u32,
-    timeout: Duration,
-) -> io::Result<SERVICE_STATUS_PROCESS> {
+fn wait_for_state(service: SC_HANDLE, want: u32, timeout: Duration) -> io::Result<SERVICE_STATUS_PROCESS> {
     let deadline = Instant::now() + timeout;
     loop {
         let status = query_status(service)?;
@@ -172,10 +157,7 @@ fn wait_for_state(
 
 pub fn install(instance: &str) -> io::Result<ServiceInfo> {
     if !network_registry::valid_instance(instance) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid service instance",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid service instance"));
     }
     let exe = std::env::current_exe()?;
     let exe = exe
@@ -323,10 +305,7 @@ pub fn stop(instance: &str) -> io::Result<ServiceInfo> {
 /// 由 `bee service run --instance NAME` 调用，交给 SCM 分派服务主函数。
 pub fn run(instance: &str) -> io::Result<()> {
     if !network_registry::valid_instance(instance) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid service instance",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid service instance"));
     }
     SERVICE_INSTANCE
         .set(instance.to_owned())
@@ -406,9 +385,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     };
     let name = wide(&service_name(&instance));
     // SAFETY: 服务名以 NUL 结尾，处理函数为有效 extern 回调。
-    let Ok(handle) =
-        (unsafe { RegisterServiceCtrlHandlerExW(pcwstr(&name), Some(service_handler), None) })
-    else {
+    let Ok(handle) = (unsafe { RegisterServiceCtrlHandlerExW(pcwstr(&name), Some(service_handler), None) }) else {
         return;
     };
     STATUS_HANDLE.store(handle.0, Ordering::Release);
@@ -434,11 +411,7 @@ fn record_startup_error(instance: &str, error: &io::Error) {
         .join("Bee");
     let _ = std::fs::create_dir_all(&base);
     let path = base.join("service-error.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(file, "instance={instance} error={error}");
     }
 }
@@ -448,18 +421,16 @@ fn initialize_and_run(instance: &str) -> io::Result<()> {
     *STOP.lock().map_err(|_| io::Error::other("STOP_LOCK"))? = Some(sender);
     let result = (|| -> io::Result<()> {
         init_log(instance)?;
-        output::set_event_writer(log_published)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        output::set_event_writer(log_published).map_err(|error| io::Error::other(error.to_string()))?;
         log_event(NodeEvent::ServiceStarting {
             instance: instance.to_owned(),
             service: service_name(instance),
         })?;
-        let selected: Instance =
-            instance
-                .parse::<Instance>()
-                .map_err(|error: network_registry::SelectionError| {
-                    io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
-                })?;
+        let selected: Instance = instance
+            .parse::<Instance>()
+            .map_err(|error: network_registry::SelectionError| {
+                io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+            })?;
         let network = network_registry::resolve(Some(&selected))
             .map_err(|error| io::Error::new(io::ErrorKind::NotFound, error.to_string()))?;
         let running = || {
@@ -498,9 +469,7 @@ fn open_log_file(dir: &Path, create: bool) -> io::Result<(File, PathBuf)> {
     let name = OsStr::new("member.jsonl");
     let mut file = match directory.open_file(name, true) {
         Ok(file) => file,
-        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-            directory.create_file(name)?
-        }
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => directory.create_file(name)?,
         Err(error) => return Err(error),
     };
     file.seek(SeekFrom::End(0))?;
@@ -549,10 +518,7 @@ fn log_value(value: &Value) -> io::Result<()> {
         log.file = Some(file);
     }
     let line = serde_json::to_string(value).map_err(io::Error::other)?;
-    let file = log
-        .file
-        .as_mut()
-        .ok_or_else(|| io::Error::other("LOG_FILE_MISSING"))?;
+    let file = log.file.as_mut().ok_or_else(|| io::Error::other("LOG_FILE_MISSING"))?;
     file.write_all(line.as_bytes())?;
     file.write_all(b"\n")?;
     file.flush()

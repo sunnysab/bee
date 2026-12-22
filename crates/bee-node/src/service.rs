@@ -103,9 +103,7 @@ pub(crate) fn check_state(path: &Path, initialize: bool) -> Result<()> {
     {
         return Err(Error::Invalid("UNSAFE_SERVICE_DIRECTORY"));
     }
-    if !initialize
-        && !(path.join(SERVICE_SEQUENCE).try_exists()? && path.join(SERVICE_STATE).try_exists()?)
-    {
+    if !initialize && !(path.join(SERVICE_SEQUENCE).try_exists()? && path.join(SERVICE_STATE).try_exists()?) {
         return Err(Error::Invalid("SERVICE_STATE_REQUIRED"));
     }
     Ok(())
@@ -195,10 +193,7 @@ pub struct Resources {
     pub sent: u64,
 }
 impl Plane {
-    pub(crate) fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         if !self.store.busy() && !self.incoming.is_empty() {
             return std::task::Poll::Ready(Ok(()));
         }
@@ -252,24 +247,23 @@ impl Plane {
             if row.record.claims.kind == Kind::Policy {
                 snapshots.push(policy::Snapshot {
                     record: row.record.clone(),
-                    ticket: row.ticket.clone().ok_or(Error::Service(
-                        bee_core::ServiceError::ServiceMemberProofRequired,
-                    ))?,
+                    ticket: row
+                        .ticket
+                        .clone()
+                        .ok_or(Error::Service(bee_core::ServiceError::ServiceMemberProofRequired))?,
                     expired: row.expired,
                     historical: row.historical,
                 });
-            } else if matches!(
-                row.record.claims.kind,
-                Kind::ServiceDefinition | Kind::ServiceInstance
-            ) || (row.record.claims.kind == Kind::Revocation
-                && bee_core::service::grant::Revocation::decode_body(&row.record.body)?.target_kind
-                    >= 5)
+            } else if matches!(row.record.claims.kind, Kind::ServiceDefinition | Kind::ServiceInstance)
+                || (row.record.claims.kind == Kind::Revocation
+                    && bee_core::service::grant::Revocation::decode_body(&row.record.body)?.target_kind >= 5)
             {
                 let fact = bee_core::service::registry::Fact {
                     record: row.record.clone(),
-                    ticket: row.ticket.clone().ok_or(Error::Service(
-                        bee_core::ServiceError::ServiceMemberProofRequired,
-                    ))?,
+                    ticket: row
+                        .ticket
+                        .clone()
+                        .ok_or(Error::Service(bee_core::ServiceError::ServiceMemberProofRequired))?,
                     expired: row.expired,
                 };
                 match row.record.claims.kind {
@@ -292,23 +286,10 @@ impl Plane {
                 return Err(Error::Invalid("SERVICE_STATE_KIND_NOT_ENABLED"));
             }
         }
-        let policy =
-            policy::State::restore(network, snapshots, store.unavailable()?, members, wall, now)?;
-        let guests = bee_core::service::guest::State::restore(
-            network,
-            guest_rows,
-            store.unavailable()?,
-            members,
-            wall,
-            now,
-        )?;
-        let registry = bee_core::service::registry::Registry::restore(
-            network,
-            members,
-            registry_rows,
-            wall,
-            now,
-        )?;
+        let policy = policy::State::restore(network, snapshots, store.unavailable()?, members, wall, now)?;
+        let guests =
+            bee_core::service::guest::State::restore(network, guest_rows, store.unavailable()?, members, wall, now)?;
+        let registry = bee_core::service::registry::Registry::restore(network, members, registry_rows, wall, now)?;
         let exposures = exposure::Table::restore(network, exposure_rows, members, wall, now)?;
         let sequence = journal.reserve(64)?;
         let store = persistence::Persistence::new(store, journal)?;
@@ -348,23 +329,10 @@ impl Plane {
     ) {
         self.guests
             .set_management_limit(state.clone(), ready.clone(), version.clone());
-        self.management = Some(Management {
-            state,
-            ready,
-            version,
-        });
+        self.management = Some(Management { state, ready, version });
     }
-    fn persist_all(
-        &mut self,
-        policy: policy::State,
-        guests: bee_core::service::guest::State,
-    ) -> Result<()> {
-        self.persist_components(
-            policy,
-            guests,
-            self.registry.clone(),
-            self.exposures.clone(),
-        )
+    fn persist_all(&mut self, policy: policy::State, guests: bee_core::service::guest::State) -> Result<()> {
+        self.persist_components(policy, guests, self.registry.clone(), self.exposures.clone())
     }
     fn persist_components(
         &mut self,
@@ -435,20 +403,14 @@ impl Plane {
         };
         match completed {
             Some(persistence::Completion::Committed) => {
-                let candidate = self
-                    .pending
-                    .take()
-                    .ok_or(Error::Invalid("SERVICE_COMMIT_CONTEXT"))?;
+                let candidate = self.pending.take().ok_or(Error::Invalid("SERVICE_COMMIT_CONTEXT"))?;
                 self.policy = candidate.policy;
                 self.guests = candidate.guests;
                 self.registry = candidate.registry;
                 self.exposures = candidate.exposures;
                 if let Some(limit) = &self.management {
-                    self.guests.set_management_limit(
-                        limit.state.clone(),
-                        limit.ready.clone(),
-                        limit.version.clone(),
-                    );
+                    self.guests
+                        .set_management_limit(limit.state.clone(), limit.ready.clone(), limit.version.clone());
                 }
                 for (id, peers, skip) in std::mem::take(&mut self.deferred) {
                     self.enqueue(id, &peers, skip)?;
@@ -474,10 +436,7 @@ impl Plane {
         if self.store.unavailable()? {
             return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
-        if !self
-            .checked_expiry_through
-            .is_some_and(|(w, n)| wall <= w && now <= n)
-        {
+        if !self.checked_expiry_through.is_some_and(|(w, n)| wall <= w && now <= n) {
             // Core expiring/pruning is one-way: if ticking a clone slightly ahead does not
             // change its snapshot, no earlier tick at this wall time will either. Never apply
             // the probe to the live state or delay an actual expiry when it fails.
@@ -490,12 +449,7 @@ impl Plane {
                 let mut next = self.candidate();
                 next.tick(wall, now);
                 if !next.matches_snapshot(self) {
-                    self.persist_components(
-                        next.policy,
-                        next.guests,
-                        next.registry,
-                        next.exposures,
-                    )?;
+                    self.persist_components(next.policy, next.guests, next.registry, next.exposures)?;
                     return self.store.ensure_healthy();
                 }
                 self.checked_expiry_through = Some((wall, now));
@@ -517,14 +471,7 @@ impl Plane {
             exposures: self.exposures.clone(),
         }
     }
-    fn accept(
-        &mut self,
-        r: Record,
-        ticket: Option<Ticket>,
-        members: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<Apply> {
+    fn accept(&mut self, r: Record, ticket: Option<Ticket>, members: &Members, wall: u64, now: u64) -> Result<Apply> {
         self.advance_state(wall, now)?;
         self.governance(&r, wall)?;
         if !self.input.take(1, now) {
@@ -534,11 +481,9 @@ impl Plane {
             if ticket.is_some() {
                 return Err(Error::Invalid("SERVICE_HISTORICAL_CONTEXT"));
             }
-            if matches!(
-                r.claims.kind,
-                Kind::ServiceDefinition | Kind::ServiceInstance
-            ) || (r.claims.kind == Kind::Revocation
-                && bee_core::service::grant::Revocation::decode_body(&r.body)?.target_kind >= 5)
+            if matches!(r.claims.kind, Kind::ServiceDefinition | Kind::ServiceInstance)
+                || (r.claims.kind == Kind::Revocation
+                    && bee_core::service::grant::Revocation::decode_body(&r.body)?.target_kind >= 5)
             {
                 return self.accept_registry(r, members, wall, now);
             }
@@ -567,11 +512,7 @@ impl Plane {
         let Some(management) = &self.management else {
             return Ok(());
         };
-        if management
-            .active()
-            .is_ok_and(|state| self.scoped(state, r, wall))
-            || self.narrowing(r)
-        {
+        if management.active().is_ok_and(|state| self.scoped(state, r, wall)) || self.narrowing(r) {
             return Ok(());
         }
         Err(Error::Rpc(RpcFailure::ManagementServiceUnauthorized))
@@ -580,10 +521,8 @@ impl Plane {
     fn scoped(&self, state: &management::State, r: &Record, wall: u64) -> bool {
         let principal = principal_id(&r.origin);
         let permitted = |mask: u16, scope: Scope| state.permits(principal, mask, scope, wall);
-        let permits_resource = |mask, bytes| {
-            management::ResourceId::new(bytes)
-                .is_some_and(|id| permitted(mask, Scope::Resource(id)))
-        };
+        let permits_resource =
+            |mask, bytes| management::ResourceId::new(bytes).is_some_and(|id| permitted(mask, Scope::Resource(id)));
         match r.claims.kind {
             Kind::Policy => Event::decode_body(&r.body).is_ok_and(|event| {
                 event.effect == policy::Effect::Allow
@@ -597,17 +536,16 @@ impl Plane {
                 .is_ok_and(|definition| permits_resource(PUBLISH_SERVICES, definition.service)),
             Kind::ServiceInstance => Instance::decode_body(&r.body)
                 .is_ok_and(|instance| permits_resource(PUBLISH_SERVICES, instance.service)),
-            Kind::ExposureLease => Lease::decode_body(&r.body)
-                .is_ok_and(|lease| permits_resource(PUBLISH_SERVICES, lease.service)),
+            Kind::ExposureLease => {
+                Lease::decode_body(&r.body).is_ok_and(|lease| permits_resource(PUBLISH_SERVICES, lease.service))
+            }
             Kind::GuestGrant => Grant::decode_body(&r.body, r.claims.network).is_ok_and(|grant| {
                 grant.capabilities.iter().all(|cap| {
                     let Some(resource) = management::ResourceId::new(cap.resource) else {
                         return false;
                     };
                     permitted(MANAGE_ACL, Scope::Resource(resource))
-                        && state
-                            .guest_policy(&resource)
-                            .is_some_and(|policy| policy.enabled)
+                        && state.guest_policy(&resource).is_some_and(|policy| policy.enabled)
                 })
             }),
             Kind::Revocation => Revocation::decode_body(&r.body).is_ok_and(|revoke| {
@@ -630,9 +568,7 @@ impl Plane {
     /// is re-signed to stay alive). A Deny never becomes an Allow here.
     fn narrowing(&self, r: &Record) -> bool {
         match r.claims.kind {
-            Kind::Policy => {
-                Event::decode_body(&r.body).is_ok_and(|event| event.effect != policy::Effect::Allow)
-            }
+            Kind::Policy => Event::decode_body(&r.body).is_ok_and(|event| event.effect != policy::Effect::Allow),
             Kind::Revocation => {
                 self.guests
                     .snapshot()
@@ -659,8 +595,7 @@ impl Plane {
                 .into_iter()
                 .filter(|fact| fact.record.claims.kind == Kind::GuestGrant)
                 .filter_map(|fact| {
-                    let grant =
-                        Grant::decode_body(&fact.record.body, fact.record.claims.network).ok()?;
+                    let grant = Grant::decode_body(&fact.record.body, fact.record.claims.network).ok()?;
                     let hit = if revoke.target_kind == 1 {
                         fact.record.id().is_ok_and(|id| id == revoke.target)
                     } else {
@@ -668,12 +603,7 @@ impl Plane {
                     };
                     hit.then_some(grant)
                 })
-                .flat_map(|grant| {
-                    grant
-                        .capabilities
-                        .into_iter()
-                        .map(|cap| (cap.resource, MANAGE_ACL))
-                })
+                .flat_map(|grant| grant.capabilities.into_iter().map(|cap| (cap.resource, MANAGE_ACL)))
                 .collect(),
             // ExposureID is the 16-byte id padded to 32.
             3 => self
@@ -771,8 +701,7 @@ impl Plane {
     }
     fn enqueue(&mut self, id: [u8; 32], peers: &[NodeId], skip: Option<NodeId>) -> Result<()> {
         if self.store.busy() {
-            if self.queue.len() + self.deferred.len() < QUEUE
-                && !self.deferred.iter().any(|(known, _, _)| *known == id)
+            if self.queue.len() + self.deferred.len() < QUEUE && !self.deferred.iter().any(|(known, _, _)| *known == id)
             {
                 self.deferred.push_back((id, peers.to_vec(), skip));
             }
@@ -838,8 +767,7 @@ impl Plane {
             let fresh = heads.iter().any(|head| {
                 rows.iter().any(|r| {
                     r.record.id().is_ok_and(|id| id == *head)
-                        && Event::decode_body(&r.record.body)
-                            .is_ok_and(|e| e.effect != policy::Effect::Allow)
+                        && Event::decode_body(&r.record.body).is_ok_and(|e| e.effect != policy::Effect::Allow)
                         && Self::current_member_record(&r.record, members, wall, now)
                 })
             });
@@ -899,13 +827,7 @@ impl Plane {
 }
 impl Node {
     /// Explicit local enablement; initializes neither public listeners nor production permission.
-    pub fn enable_service_plane(
-        &mut self,
-        path: &Path,
-        initialize: bool,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub fn enable_service_plane(&mut self, path: &Path, initialize: bool, wall: u64, now: u64) -> Result<()> {
         if self.service_plane.is_some() {
             return Err(Error::Invalid("SERVICE_ALREADY_ENABLED"));
         }
@@ -914,24 +836,12 @@ impl Node {
             .enrollment
             .as_ref()
             .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
-        let mut p = Plane::open(
-            path,
-            &e.members,
-            self.id(),
-            e.roots.clone(),
-            initialize,
-            wall,
-            now,
-        )?;
+        let mut p = Plane::open(path, &e.members, self.id(), e.roots.clone(), initialize, wall, now)?;
         if let Some(view) = &self.access_gate.management_view {
             p.set_management_limit(view.state.clone(), view.ready.clone(), view.version.clone());
         }
         self.service_plane = Some(p);
-        self.enrollment
-            .as_mut()
-            .expect("checked")
-            .autonomy
-            .request_refresh();
+        self.enrollment.as_mut().expect("checked").autonomy.request_refresh();
         Ok(())
     }
     async fn service_write<T>(
@@ -1038,26 +948,12 @@ impl Node {
     }
     /// Publishes only after durable completion. The packet loop uses the private
     /// submission seam so it can keep processing I/O while this write is in flight.
-    pub async fn publish_policy(
-        &mut self,
-        event: Event,
-        expires: u64,
-        wall: u64,
-        now: u64,
-    ) -> Result<[u8; 32]> {
-        self.service_write(wall, now, |node| {
-            node.submit_policy(event, expires, wall, now)
-        })
-        .await
+    pub async fn publish_policy(&mut self, event: Event, expires: u64, wall: u64, now: u64) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| node.submit_policy(event, expires, wall, now))
+            .await
     }
 
-    pub(crate) fn submit_policy(
-        &mut self,
-        event: Event,
-        expires: u64,
-        wall: u64,
-        now: u64,
-    ) -> Result<[u8; 32]> {
+    pub(crate) fn submit_policy(&mut self, event: Event, expires: u64, wall: u64, now: u64) -> Result<[u8; 32]> {
         self.check_member_lease(self.id(), now, false)?;
         let peers = self.service_peers(wall, now);
         let e = self
@@ -1078,10 +974,7 @@ impl Node {
         if let Some(view) = &self.access_gate.management_view {
             let allowed = key.subject_kind == 1
                 && view.ready.load(Ordering::Acquire)
-                && view
-                    .state
-                    .member(&key.subject, wall)
-                    .is_some_and(|member| member.data)
+                && view.state.member(&key.subject, wall).is_some_and(|member| member.data)
                 && management::ResourceId::new(key.resource).is_some_and(|resource| {
                     self.access_gate
                         .service_resource_allowed(view, key.subject, resource, wall)
@@ -1219,10 +1112,7 @@ impl Node {
             return Ok(());
         };
         p.advance(wall, now)?;
-        let e = self
-            .enrollment
-            .as_ref()
-            .expect("enabled requires enrollment");
+        let e = self.enrollment.as_ref().expect("enabled requires enrollment");
         p.refresh_negatives(&self.identity, &e.members, &peers, wall, now)?;
         if p.store.busy() {
             return Ok(());
@@ -1269,23 +1159,18 @@ impl Node {
                         .is_ok_and(|m| m.revision == r.claims.issuer_revision)
                     && r.check_time(wall).is_ok();
                 let current = current
-                    && (r.claims.kind != Kind::ServiceInstance
-                        || p.registry.instance_frontier_contains(r.id()?));
+                    && (r.claims.kind != Kind::ServiceInstance || p.registry.instance_frontier_contains(r.id()?));
                 if !current && r.claims.kind != Kind::Policy {
                     continue;
                 }
                 let payload = bee_core::control::Payload::ServiceObject {
                     record: r.encode()?,
-                    historical_ticket: if r.claims.kind == Kind::Policy
-                        && (f.row.historical || !current)
-                    {
+                    historical_ticket: if r.claims.kind == Kind::Policy && (f.row.historical || !current) {
                         Some(
                             f.row
                                 .ticket
                                 .as_ref()
-                                .ok_or(Error::Service(
-                                    bee_core::ServiceError::ServiceMemberProofRequired,
-                                ))?
+                                .ok_or(Error::Service(bee_core::ServiceError::ServiceMemberProofRequired))?
                                 .encode()?,
                         )
                     } else {

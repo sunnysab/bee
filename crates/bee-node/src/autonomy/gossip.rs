@@ -25,8 +25,7 @@ impl Node {
         }
         s.queue.retain_mut(|f| {
             f.targets.retain(|id| *id != peer);
-            !matches!(f.key,Key::Node(id) if id==peer)
-                && !matches!(f.key,Key::Link(a,b,_) if a==peer || b==peer)
+            !matches!(f.key,Key::Node(id) if id==peer) && !matches!(f.key,Key::Link(a,b,_) if a==peer || b==peer)
         });
     }
 
@@ -36,10 +35,7 @@ impl Node {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn local_node_gossip_events(
-        &self,
-        sequence: Option<u64>,
-    ) -> impl Iterator<Item = &NodeGossipEvent> {
+    pub(crate) fn local_node_gossip_events(&self, sequence: Option<u64>) -> impl Iterator<Item = &NodeGossipEvent> {
         self.enrollment
             .iter()
             .flat_map(|e| &e.autonomy.local_node_gossip)
@@ -68,13 +64,7 @@ impl Node {
     }
 
     #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn receive_autonomy(
-        &mut self,
-        ingress: NodeId,
-        bytes: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn receive_autonomy(&mut self, ingress: NodeId, bytes: &[u8], wall: u64, now: u64) -> Result<()> {
         self.receive_autonomy_message(ingress, bytes, wall, now, None)
     }
 
@@ -134,13 +124,10 @@ impl Node {
                 .enrollment
                 .as_mut()
                 .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
-            if e.autonomy.topology.insert_forwarded_cross_link(
-                record.clone(),
-                &e.members,
-                ingress,
-                wall,
-                now,
-            )? {
+            if e.autonomy
+                .topology
+                .insert_forwarded_cross_link(record.clone(), &e.members, ingress, wall, now)?
+            {
                 e.autonomy.accepted += 1;
                 self.flood(
                     cross_record_key(&record)?,
@@ -178,9 +165,7 @@ impl Node {
             let old_hop = s.observed_hops.get(&id).copied();
             self.admit_member_ticket(ticket.clone(), wall, now)?;
             if old_boot.is_some_and(|old| old != *boot) {
-                let fresh = self
-                    .neighbor_epoch(id)
-                    .is_some_and(|epoch| Some(epoch) != old_hop);
+                let fresh = self.neighbor_epoch(id).is_some_and(|epoch| Some(epoch) != old_hop);
                 self.retire_peer_business(id, wall, now);
                 if !fresh {
                     self.mark_down(id, wall, now);
@@ -195,9 +180,7 @@ impl Node {
                 .filter(|h| {
                     !own.contains(&h.address)
                         && match h.transport {
-                            TransportKind::Udp4 | TransportKind::Udp6 => {
-                                self.autonomy_udp_permitted(id, h.address)
-                            }
+                            TransportKind::Udp4 | TransportKind::Udp6 => self.autonomy_udp_permitted(id, h.address),
                             TransportKind::Tcp4 | TransportKind::Tcp6 => self
                                 .transport_policy()
                                 .check_peer(bee_core::native::Protocol::Tcp, id, h.address)
@@ -221,11 +204,7 @@ impl Node {
         // Merge by address and transport: signed record hints keep their exact order and
         // priority, and an exact pin only fills a free slot. The directory caps hints at four.
         let mut hints = observed;
-        for address in pinned
-            .iter()
-            .copied()
-            .filter(|address| !own.contains(address))
-        {
+        for address in pinned.iter().copied().filter(|address| !own.contains(address)) {
             if hints.len() >= 4 {
                 break;
             }
@@ -250,24 +229,16 @@ impl Node {
             .enrollment
             .as_mut()
             .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
-        if !e
-            .autonomy
-            .topology
-            .insert(record.clone(), &e.members, wall, now)?
-        {
+        if !e.autonomy.topology.insert(record.clone(), &e.members, wall, now)? {
             return Ok(());
         }
         e.autonomy.accepted += 1;
-        let joined_bootstrap =
-            matches!(&record.body, Body::Node { .. }) && e.autonomy.bootstrap.remove(&id);
+        let joined_bootstrap = matches!(&record.body, Body::Node { .. }) && e.autonomy.bootstrap.remove(&id);
         if matches!(&record.body, Body::Node { .. }) {
             if let Some(epoch) = observed_hop {
                 e.autonomy.observed_hops.insert(id, epoch);
             }
-            e.autonomy
-                .dial_after
-                .entry(id)
-                .or_insert(now.saturating_add(1000));
+            e.autonomy.dial_after.entry(id).or_insert(now.saturating_add(1000));
             if joined_bootstrap {
                 e.autonomy.directory.remove(&id);
             }
@@ -303,8 +274,7 @@ impl Node {
             .keys()
             .copied()
             .filter(|peer| {
-                self.ready_transports(*peer, now).next().is_some()
-                    && self.check_member_lease(*peer, now, false).is_ok()
+                self.ready_transports(*peer, now).next().is_some() && self.check_member_lease(*peer, now, false).is_ok()
             })
             .take(MAX_GOSSIP_PEERS)
             .collect()
@@ -331,27 +301,12 @@ impl Node {
         // 邻居可能在本机公告发出后才上线，复用原签名和期限，不等整轮拓扑补发。
         let expires = record.expires;
         match record.encode() {
-            Ok(bytes) => self.flood(
-                Key::Node(own),
-                bytes,
-                expires,
-                FloodSource::LocalFor(peer),
-                wall,
-                now,
-            ),
+            Ok(bytes) => self.flood(Key::Node(own), bytes, expires, FloodSource::LocalFor(peer), wall, now),
             Err(error) => self.record_drop(error),
         }
     }
 
-    pub(super) fn flood(
-        &mut self,
-        key: Key,
-        bytes: Vec<u8>,
-        expires: u64,
-        source: FloodSource,
-        wall: u64,
-        now: u64,
-    ) {
+    pub(super) fn flood(&mut self, key: Key, bytes: Vec<u8>, expires: u64, source: FloodSource, wall: u64, now: u64) {
         if !self.current_local_record(&key, &bytes, now) {
             return;
         }

@@ -5,19 +5,11 @@ impl Node {
     pub(super) fn local_mapping_fingerprint(&self, now: u64) -> Option<MappingFingerprint> {
         #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
         {
-            if self.transports.tcp_only
-                || !self.transports.require_hop_auth
-                || self.trust.member(&self.id()).is_err()
-            {
+            if self.transports.tcp_only || !self.transports.require_hop_auth || self.trust.member(&self.id()).is_err() {
                 return None;
             }
             let observation = self.port_mapping_observation()?;
-            let local = self
-                .transports
-                .sockets
-                .get(observation.socket)?
-                .local_addr()
-                .ok()?;
+            let local = self.transports.sockets.get(observation.socket)?.local_addr().ok()?;
             if !self.transports.udp_available(observation.socket)
                 || observation.validation_deadline_ms <= now
                 || local != SocketAddr::V4(observation.local)
@@ -114,9 +106,8 @@ impl Node {
             return true;
         }
         self.current_local_publication(now).is_some_and(|sequence| {
-            Record::decode(bytes).is_ok_and(|r| {
-                r.sequence == sequence && r.id() == self.id() && matches!(r.body, Body::Node { .. })
-            })
+            Record::decode(bytes)
+                .is_ok_and(|r| r.sequence == sequence && r.id() == self.id() && matches!(r.body, Body::Node { .. }))
         })
     }
 
@@ -158,11 +149,12 @@ impl Node {
             .members
             .ticket(&id)
             .is_none_or(|t| t.claims.revision < ticket.claims.revision);
-        self.enrollment
-            .as_mut()
-            .expect("enabled")
-            .authorization
-            .remember(ticket.clone(), ticket.claims.revoked, false, true)?;
+        self.enrollment.as_mut().expect("enabled").authorization.remember(
+            ticket.clone(),
+            ticket.claims.revoked,
+            false,
+            true,
+        )?;
         if changed && id != self.id() && self.gossip_peers(now).contains(&id) {
             // Best effort before closing the subject's transport; safety never depends on delivery.
             let _ = self.send_new(id, id, &record_payload(ticket.encode()?), wall, now);
@@ -200,20 +192,11 @@ impl Node {
             .as_ref()
             .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let expires = e.own.claims.expires.min(wall.saturating_add(30));
-        let record = Record::sign(
-            body,
-            &self.identity,
-            self.trust.network,
-            sequence,
-            wall,
-            expires,
-        )?;
+        let record = Record::sign(body, &self.identity, self.trust.network, sequence, wall, expires)?;
         let bytes = record.encode()?;
         let reflections = self.bootstrap_observations(now);
         let e = self.enrollment.as_mut().expect("present");
-        e.autonomy
-            .topology
-            .insert(record.clone(), &e.members, wall, now)?;
+        e.autonomy.topology.insert(record.clone(), &e.members, wall, now)?;
         if matches!(record.body, Body::Node { .. }) {
             e.autonomy.own_reflections = reflections;
             e.autonomy.own_node = Some((

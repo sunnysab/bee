@@ -33,13 +33,7 @@ fn sign_as(
     now: u64,
 ) -> Vec<u8> {
     node.signer
-        .encode(
-            &node.identity,
-            network,
-            recipient,
-            payload,
-            WALL + now / 1000,
-        )
+        .encode(&node.identity, network, recipient, payload, WALL + now / 1000)
         .expect("signed control frame")
 }
 
@@ -62,13 +56,8 @@ fn drops(node: &crate::Node, reason: DropReason) -> u64 {
 fn capture_challenge(socket: &UdpSocket, relay: &crate::Node, now: u64) -> Option<Payload> {
     let mut buffer = [0u8; 1200];
     let (n, _) = socket.recv_from(&mut buffer).ok()?;
-    let envelope =
-        Envelope::decode(&buffer[..n], &relay.trust, WALL + now / 1000).expect("signed PROBE");
-    assert_eq!(
-        envelope.origin,
-        relay.id(),
-        "the challenge comes from the Relay"
-    );
+    let envelope = Envelope::decode(&buffer[..n], &relay.trust, WALL + now / 1000).expect("signed PROBE");
+    assert_eq!(envelope.origin, relay.id(), "the challenge comes from the Relay");
     Some(envelope.payload)
 }
 
@@ -103,13 +92,7 @@ fn ack_payload(challenge: &Payload, echoed: std::net::SocketAddr) -> Payload {
 
 /// Hop epoch the local Installer actually bound one of this node's paths to.
 fn hop_epoch_of(node: &crate::Node, path: PathId, now_secs: u64) -> EpochId {
-    match node
-        .path_runtime
-        .paths
-        .route(path, now_secs)
-        .expect("active path")
-        .mode
-    {
+    match node.path_runtime.paths.route(path, now_secs).expect("active path").mode {
         IngressMode::HopAuth { epoch } => epoch,
         IngressMode::TrustedLab => panic!("expected a hop-authenticated path"),
     }
@@ -226,13 +209,7 @@ fn rb04_candidate_races() {
             let echoed = racers[*index].local_addr().unwrap();
             sends.push((
                 *index,
-                sign_as(
-                    &mut nodes[0],
-                    network,
-                    relay,
-                    &ack_payload(payload, echoed),
-                    AT,
-                ),
+                sign_as(&mut nodes[0], network, relay, &ack_payload(payload, echoed), AT),
             ));
         }
     }
@@ -242,9 +219,7 @@ fn rb04_candidate_races() {
         for (sender, bytes) in &sends {
             let socket = &racers[*sender];
             scope.spawn(move || {
-                socket
-                    .send_to(bytes, relay_address)
-                    .expect("concurrent probe answer");
+                socket.send_to(bytes, relay_address).expect("concurrent probe answer");
             });
         }
     });
@@ -320,11 +295,7 @@ fn rb04_candidate_races() {
     assert_eq!(resources.neighbors, 2);
     assert_eq!(resources.sessions, relay_sessions, "no endpoint keys at R");
     assert_eq!(resources.labels, relay_labels);
-    assert_eq!(
-        nodes[1].transports.neighbors[&source].validated.len(),
-        1,
-        "one seat"
-    );
+    assert_eq!(nodes[1].transports.neighbors[&source].validated.len(), 1, "one seat");
     assert_eq!(nodes[1].transports.rebindings.seat_count(), 1, "one seat");
     assert_eq!(
         nodes[1].transports.neighbors[&source].endpoints.len(),
@@ -338,12 +309,7 @@ fn rb04_candidate_races() {
     assert_eq!(nodes[0].neighbor_epoch(relay), Some(hop));
     assert_eq!(nodes[1].neighbor_epoch(source), Some(hop));
     assert_eq!(
-        nodes[0]
-            .path_runtime
-            .paths
-            .route(forward, AT / 1000)
-            .unwrap()
-            .label,
+        nodes[0].path_runtime.paths.route(forward, AT / 1000).unwrap().label,
         label
     );
     assert_eq!(
@@ -417,14 +383,10 @@ fn rb06_context_isolation() {
     replacement.set_nonblocking(true).unwrap();
     let moved = replacement.local_addr().unwrap();
     assert_ne!(moved, original);
-    nodes[0]
-        .replace_direct_socket(0, replacement.into())
-        .unwrap();
+    nodes[0].replace_direct_socket(0, replacement.into()).unwrap();
 
     // A large authenticated frame pays for the ~265B signed Probe and opens one bounded candidate.
-    let first = nodes[0]
-        .send_ip(forward, &big, 8, Some(false), now)
-        .unwrap();
+    let first = nodes[0].send_ip(forward, &big, 8, Some(false), now).unwrap();
     let mut counter = DataHeader::decode(&first).unwrap().counter;
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(nodes[1].transports.rebindings.candidate_count(), 1);
@@ -436,17 +398,15 @@ fn rb06_context_isolation() {
     );
 
     // Capture R's signed challenge instead of answering it, then attack its context.
-    let challenge = capture_challenge(&nodes[0].transports.sockets[0], &nodes[1], now)
-        .expect("signed challenge on the wire");
+    let challenge =
+        capture_challenge(&nodes[0].transports.sockets[0], &nodes[1], now).expect("signed challenge on the wire");
     let echo = ack_payload(&challenge, moved);
 
     // (1) A genuine signature from a member that is *not* the tuple's Peer. B is already trusted
     // and is an authenticated Neighbor of R, so only the tuple owner may complete this challenge.
     let wrong_peer_origin = drops(&nodes[1], DropReason::Unauthorized);
     let wrong_peer = sign_as(&mut nodes[2], network, relay, &echo, now);
-    nodes[0].transports.sockets[0]
-        .send_to(&wrong_peer, relay_v4)
-        .unwrap();
+    nodes[0].transports.sockets[0].send_to(&wrong_peer, relay_v4).unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
         drops(&nodes[1], DropReason::Unauthorized),
@@ -455,23 +415,18 @@ fn rb06_context_isolation() {
         nodes[1].stats.drop_reasons
     );
     assert_eq!(nodes[1].stats.rebind_commits, 0);
-    assert_eq!(
-        nodes[1].endpoint(source, now, Some(false)).unwrap(),
-        original
-    );
+    assert_eq!(nodes[1].endpoint(source, now, Some(false)).unwrap(), original);
 
     // (2) A genuine signature under the wrong Network is refused before any Ed25519 work.
     let wrong_network = drops(&nodes[1], DropReason::Unauthorized);
     let foreign = sign_as(&mut nodes[0], [0x5a; 6], relay, &echo, now);
-    let decoded = bee_wire::envelope::SignedFrame::decode(&foreign, bee_core::control::UDP_MAX)
-        .expect("framed control");
+    let decoded =
+        bee_wire::envelope::SignedFrame::decode(&foreign, bee_core::control::UDP_MAX).expect("framed control");
     assert!(
         *decoded.network != bee_core::SessionScope::Member(nodes[1].trust.network).bytes(),
         "the signed frame really claims another Network"
     );
-    nodes[0].transports.sockets[0]
-        .send_to(&foreign, relay_v4)
-        .unwrap();
+    nodes[0].transports.sockets[0].send_to(&foreign, relay_v4).unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
         drops(&nodes[1], DropReason::Unauthorized),
@@ -485,9 +440,7 @@ fn rb06_context_isolation() {
     // arrival is a different local socket, so the IPv4 descriptor cannot be claimed at all.
     let wrong_seat = drops(&nodes[1], DropReason::Other);
     let crossed = sign_as(&mut nodes[0], network, relay, &echo, now);
-    nodes[0].transports.sockets[1]
-        .send_to(&crossed, relay_v6)
-        .unwrap();
+    nodes[0].transports.sockets[1].send_to(&crossed, relay_v6).unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
         drops(&nodes[1], DropReason::Other),
@@ -509,9 +462,7 @@ fn rb06_context_isolation() {
 
     // Control group: the untouched descriptor still confirms before the Hop epoch changes.
     let good = sign_as(&mut nodes[0], network, relay, &echo, now);
-    nodes[0].transports.sockets[0]
-        .send_to(&good, relay_v4)
-        .unwrap();
+    nodes[0].transports.sockets[0].send_to(&good, relay_v4).unwrap();
     nodes[1].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(nodes[1].stats.rebind_commits, 1, "exactly one commit");
     assert_eq!(
@@ -531,9 +482,7 @@ fn rb06_context_isolation() {
     nodes[0]
         .replace_direct_socket(0, rival.try_clone().unwrap().into())
         .unwrap();
-    let second = nodes[0]
-        .send_ip(forward, &big, 8, Some(false), later)
-        .unwrap();
+    let second = nodes[0].send_ip(forward, &big, 8, Some(false), later).unwrap();
     counter += 1;
     assert_eq!(DataHeader::decode(&second).unwrap().counter, counter);
     nodes[1].poll(WALL + later / 1000, later).unwrap();
@@ -625,9 +574,7 @@ fn rb06_context_isolation() {
     );
 
     // Only a new Label on a new Path may open one after the rekey.
-    nodes[0]
-        .replace_direct_socket(0, moved_socket.into())
-        .unwrap();
+    nodes[0].replace_direct_socket(0, moved_socket.into()).unwrap();
     let fresh = experiment::path(&mut nodes, &[0, 1, 2], 5_000).unwrap();
     assert_ne!(
         nodes[0].path_runtime.paths.route(fresh, 5).unwrap().label,
@@ -642,9 +589,7 @@ fn rb06_context_isolation() {
     let fourth = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     fourth.set_nonblocking(true).unwrap();
     nodes[0].replace_direct_socket(0, fourth.into()).unwrap();
-    let current = nodes[0]
-        .send_ip(fresh, &big, 8, Some(false), 5_000)
-        .unwrap();
+    let current = nodes[0].send_ip(fresh, &big, 8, Some(false), 5_000).unwrap();
     counter += 1;
     assert_eq!(
         DataHeader::decode(&current).unwrap().counter,

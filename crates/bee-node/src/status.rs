@@ -4,11 +4,10 @@ use crate::{
     autonomy::PunchStatus,
     management_rpc::Hex,
     member_status::{
-        AggregateFlowStatus, AggregateQueueStatus, AggregateStatus, BootstrapObservationStatus,
-        CapabilityStatus, DiagnosticsStatus, GovernanceDnsMember, GovernanceDnsStatus, MeshStatus,
-        NeighborPmtuStatus, NeighborProbeStatus, NeighborStatus, PathMetricsRecord,
-        ReachablePeerStatus, SchedulerFlowStatus, SchedulerPathStatus, SchedulerStatus,
-        UdpReceiveStatus, UdpSocketStatus,
+        AggregateFlowStatus, AggregateQueueStatus, AggregateStatus, BootstrapObservationStatus, CapabilityStatus,
+        DiagnosticsStatus, GovernanceDnsMember, GovernanceDnsStatus, MeshStatus, NeighborPmtuStatus,
+        NeighborProbeStatus, NeighborStatus, PathMetricsRecord, ReachablePeerStatus, SchedulerFlowStatus,
+        SchedulerPathStatus, SchedulerStatus, UdpReceiveStatus, UdpSocketStatus,
     },
 };
 use bee_core::{NetworkId, NodeId};
@@ -21,16 +20,11 @@ use std::{
 mod id {
     use super::*;
 
-    pub fn serialize<const N: usize, S: serde::Serializer>(
-        bytes: &[u8; N],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<const N: usize, S: serde::Serializer>(bytes: &[u8; N], serializer: S) -> Result<S::Ok, S::Error> {
         Hex(*bytes).serialize(serializer)
     }
 
-    pub fn deserialize<'de, const N: usize, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<[u8; N], D::Error> {
+    pub fn deserialize<'de, const N: usize, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[u8; N], D::Error> {
         Ok(Hex::deserialize(deserializer)?.0)
     }
 }
@@ -40,10 +34,7 @@ pub use crate::management_rpc::HeadRef;
 mod nested_id {
     use super::*;
 
-    pub fn serialize<S: serde::Serializer>(
-        value: &Option<Option<[u8; 32]>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: serde::Serializer>(value: &Option<Option<[u8; 32]>>, serializer: S) -> Result<S::Ok, S::Error> {
         match value {
             Some(Some(id)) => Hex(*id).serialize(serializer),
             _ => serializer.serialize_none(),
@@ -53,28 +44,21 @@ mod nested_id {
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Option<[u8; 32]>>, D::Error> {
-        Ok(Some(
-            Option::<Hex<32>>::deserialize(deserializer)?.map(|id| id.0),
-        ))
+        Ok(Some(Option::<Hex<32>>::deserialize(deserializer)?.map(|id| id.0)))
     }
 }
 
 mod nested_head {
     use super::*;
 
-    pub fn serialize<S: serde::Serializer>(
-        value: &Option<Option<HeadRef>>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: serde::Serializer>(value: &Option<Option<HeadRef>>, serializer: S) -> Result<S::Ok, S::Error> {
         match value {
             Some(Some(head)) => head.serialize(serializer),
             _ => serializer.serialize_none(),
         }
     }
 
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Option<HeadRef>>, D::Error> {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<HeadRef>>, D::Error> {
         Ok(Some(Option::<HeadRef>::deserialize(deserializer)?))
     }
 }
@@ -756,18 +740,15 @@ pub(crate) fn management_status(node: &Node) -> ManagementStatus {
     // A restored image carries only the short diagnostic, so the finer cause degrades to
     // `null` rather than guessing a budget or table.
     let (exhausted, table) = match termination {
-        Some(bee_core::management::Termination::Capacity(
-            bee_core::management::CapacityKind::Material,
-        )) => (Some(ManagementExhaustion::Material), None),
-        Some(bee_core::management::Termination::Capacity(
-            bee_core::management::CapacityKind::Image,
-        )) => (Some(ManagementExhaustion::Image), None),
-        Some(bee_core::management::Termination::Capacity(
-            bee_core::management::CapacityKind::Table(table),
-        )) => (
-            Some(ManagementExhaustion::Table),
-            Some(table.name().to_owned()),
-        ),
+        Some(bee_core::management::Termination::Capacity(bee_core::management::CapacityKind::Material)) => {
+            (Some(ManagementExhaustion::Material), None)
+        }
+        Some(bee_core::management::Termination::Capacity(bee_core::management::CapacityKind::Image)) => {
+            (Some(ManagementExhaustion::Image), None)
+        }
+        Some(bee_core::management::Termination::Capacity(bee_core::management::CapacityKind::Table(table))) => {
+            (Some(ManagementExhaustion::Table), Some(table.name().to_owned()))
+        }
         _ => (None, None),
     };
     let capacity = usage.map(|usage| ManagementCapacity {
@@ -868,12 +849,7 @@ pub(crate) fn connectivity_summary(
 }
 
 /// 仅公开受信成员在当前已授权治理视图中的名称，不回退到旧视图。
-pub(crate) fn governance_dns(
-    node: &Node,
-    peers: &[PeerStatus],
-    wall: u64,
-    now: u64,
-) -> Option<GovernanceDnsStatus> {
+pub(crate) fn governance_dns(node: &Node, peers: &[PeerStatus], wall: u64, now: u64) -> Option<GovernanceDnsStatus> {
     let state = node.authorized_config().ok()?;
     let view = node.access_gate.management_view.as_ref()?;
     let wall = wall.max(view.wall_at(Some(now)));
@@ -882,13 +858,10 @@ pub(crate) fn governance_dns(
         .iter()
         .filter(|peer| state.member(&peer.node, wall).is_some())
         .filter_map(|peer| {
-            state
-                .node_names()
-                .get(&peer.node)
-                .map(|name| GovernanceDnsMember {
-                    node: peer.node,
-                    name: name.to_string(),
-                })
+            state.node_names().get(&peer.node).map(|name| GovernanceDnsMember {
+                node: peer.node,
+                name: name.to_string(),
+            })
         })
         .collect::<Vec<_>>();
     Some(GovernanceDnsStatus {
@@ -938,12 +911,10 @@ pub(crate) fn mesh_status(node: &Node) -> MeshStatus {
                     cookie: bee_platform::udp::socket_cookie(socket.as_fd())
                         .ok()
                         .map(|id| id.to_string()),
-                    receive: bee_platform::udp::udp_receive(socket).map(|receive| {
-                        UdpReceiveStatus {
-                            memory_bytes: receive.memory_bytes,
-                            buffer_bytes: receive.buffer_bytes,
-                            drops: receive.drops,
-                        }
+                    receive: bee_platform::udp::udp_receive(socket).map(|receive| UdpReceiveStatus {
+                        memory_bytes: receive.memory_bytes,
+                        buffer_bytes: receive.buffer_bytes,
+                        drops: receive.drops,
                     }),
                 })
                 .collect()
@@ -986,11 +957,7 @@ pub(crate) fn path_metrics(node: &Node) -> Vec<PathMetricsRecord> {
         .collect()
 }
 
-pub(crate) fn diagnostics(
-    node: &Node,
-    now: u64,
-    paths: &[ReadyTransport],
-) -> bee_core::Result<DiagnosticsStatus> {
+pub(crate) fn diagnostics(node: &Node, now: u64, paths: &[ReadyTransport]) -> bee_core::Result<DiagnosticsStatus> {
     let neighbors = node
         .transports
         .neighbors
@@ -1054,11 +1021,7 @@ pub(crate) fn diagnostics(
                 probes,
                 pmtu,
                 hop_epoch_installed: node.neighbor_epoch(*peer).is_some(),
-                live_validated_tuples: neighbor
-                    .validated
-                    .values()
-                    .filter(|until| **until > now)
-                    .count(),
+                live_validated_tuples: neighbor.validated.values().filter(|until| **until > now).count(),
             }
         })
         .collect::<Vec<_>>();
@@ -1174,22 +1137,14 @@ pub(crate) fn scheduler_status(node: &Node, now: u64, paths: &[ReadyTransport]) 
                     remote: view.remote_addr,
                     expires_at_ms: view.expires_at,
                     dev: bound_device(
-                        node.transports
-                            .sockets
-                            .get(view.socket)
-                            .map(|socket| &**socket),
+                        node.transports.sockets.get(view.socket).map(|socket| &**socket),
                         view.kind,
                         view.local_addr,
                     ),
                     rule_origin: origin.map(str::to_owned),
                     route_constraint: route.map(str::to_owned),
                     family_constraint: family.to_owned(),
-                    outer_family: if view.remote_addr.is_ipv6() {
-                        "ipv6"
-                    } else {
-                        "ipv4"
-                    }
-                    .to_owned(),
+                    outer_family: if view.remote_addr.is_ipv6() { "ipv6" } else { "ipv4" }.to_owned(),
                     fallback_reason: fallback.map(str::to_owned),
                 }
             })

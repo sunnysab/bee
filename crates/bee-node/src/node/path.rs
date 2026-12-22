@@ -33,18 +33,12 @@ pub(crate) struct PmtuLimit {
 
 impl Pending {
     fn initial_request(&self, public: &[u8; 32], peer: Option<NodeId>) -> Option<PathId> {
-        let frame = bee_wire::envelope::SignedFrame::decode(
-            &self.packet.bytes,
-            bee_wire::envelope::STREAM_MAX,
-        )
-        .ok()?;
+        let frame = bee_wire::envelope::SignedFrame::decode(&self.packet.bytes, bee_wire::envelope::STREAM_MAX).ok()?;
         if frame.origin_public != public {
             return None;
         }
         match Payload::decode(frame.header.message_type, frame.payload).ok()? {
-            Payload::Request(request)
-                if request.generation == 1 && peer.is_none_or(|id| id == request.target) =>
-            {
+            Payload::Request(request) if request.generation == 1 && peer.is_none_or(|id| id == request.target) => {
                 Some(request.path)
             }
             _ => None,
@@ -88,37 +82,23 @@ impl Node {
     pub(crate) fn log_lost_paths(&self, before: Vec<(PathId, NodeId)>, reason: &'static str) {
         for (path, peer) in before {
             if self.path_runtime.paths.phase(path) != Some(bee_path::Phase::Active) {
-                crate::service::output::emit_level("warn", || {
-                    crate::service::NodeEvent::PathLost {
-                        peer: crate::management_rpc::hex(&peer),
-                        path_id: crate::management_rpc::hex(&path),
-                        reason,
-                    }
+                crate::service::output::emit_level("warn", || crate::service::NodeEvent::PathLost {
+                    peer: crate::management_rpc::hex(&peer),
+                    path_id: crate::management_rpc::hex(&path),
+                    reason,
                 });
             }
         }
     }
 
-    pub fn install(
-        &mut self,
-        hops: Vec<NodeId>,
-        lease: u16,
-        wall: u64,
-        now: u64,
-    ) -> Result<PathId> {
+    pub fn install(&mut self, hops: Vec<NodeId>, lease: u16, wall: u64, now: u64) -> Result<PathId> {
         self.install_budgeted(hops, lease, DATA_FRAME_MIN as u16, wall, now)
     }
 
     /// Effective PMTU of one explicitly configured, actual socket/remote transport.
     /// 未配置或重新绑定的 UDP 元组使用 1200 字节的保守预算。
     #[cfg(any(test, feature = "test-support"))]
-    pub fn set_transport_mtu(
-        &mut self,
-        peer: NodeId,
-        socket: usize,
-        remote: SocketAddr,
-        mtu: usize,
-    ) -> Result<()> {
+    pub fn set_transport_mtu(&mut self, peer: NodeId, socket: usize, remote: SocketAddr, mtu: usize) -> Result<()> {
         if self.path_runtime.paths.path_count() != 0 {
             return Err(Error::Invalid("LINK_BUDGET_FROZEN"));
         }
@@ -128,12 +108,7 @@ impl Node {
     pub(super) fn control_carrier_limit(&self, endpoint: Endpoint) -> usize {
         self.transports.control_carrier_limit(endpoint)
     }
-    pub(crate) fn udp_pmtu_key(
-        &self,
-        peer: NodeId,
-        endpoint: Endpoint,
-        now: u64,
-    ) -> Option<PmtuKey> {
+    pub(crate) fn udp_pmtu_key(&self, peer: NodeId, endpoint: Endpoint, now: u64) -> Option<PmtuKey> {
         self.transports
             .udp_pmtu_key(peer, endpoint, now, &self.session_engine.hop_preferred)
     }
@@ -178,11 +153,7 @@ impl Node {
         self.session_engine
             .pmtu_bindings
             .get(&key)
-            .filter(|_| {
-                self.session_engine
-                    .hop_keys
-                    .contains_key(&(key.peer, key.hop_epoch))
-            })
+            .filter(|_| self.session_engine.hop_keys.contains_key(&(key.peer, key.hop_epoch)))
             .copied()
     }
     pub(crate) fn local_pmtu_capability(&self, key: PmtuKey) -> Option<u16> {
@@ -191,21 +162,11 @@ impl Node {
         }
         self.session_engine.local_pmtu_bindings.get(&key).copied()
     }
-    pub(crate) fn observed_udp_limit(
-        &self,
-        peer: NodeId,
-        endpoint: Endpoint,
-        now: u64,
-    ) -> Option<usize> {
+    pub(crate) fn observed_udp_limit(&self, peer: NodeId, endpoint: Endpoint, now: u64) -> Option<usize> {
         self.transports
             .observed_udp_limit(peer, endpoint, now, &self.session_engine.hop_preferred)
     }
-    pub(crate) fn outbound_budget(
-        &self,
-        peer: NodeId,
-        endpoint: Endpoint,
-        now: u64,
-    ) -> Result<usize> {
+    pub(crate) fn outbound_budget(&self, peer: NodeId, endpoint: Endpoint, now: u64) -> Result<usize> {
         self.transports
             .outbound_budget(peer, endpoint, now, &self.session_engine.hop_preferred)
     }
@@ -216,31 +177,17 @@ impl Node {
         endpoint: Endpoint,
         now: u64,
     ) -> Result<usize> {
-        let budget =
-            usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
-        match self
-            .path_runtime
-            .paths
-            .remote_capacity(path, route.generation, now)
-        {
-            Some(bee_path::Capacity::Unusable) => {
-                Err(Error::Transport(bee_core::TransportError::MtuTooSmall))
-            }
+        let budget = usize::from(route.frame_budget).min(self.outbound_budget(route.next, endpoint, now)?);
+        match self.path_runtime.paths.remote_capacity(path, route.generation, now) {
+            Some(bee_path::Capacity::Unusable) => Err(Error::Transport(bee_core::TransportError::MtuTooSmall)),
             Some(bee_path::Capacity::Bytes(capacity)) => Ok(budget.min(usize::from(capacity))),
             None => Ok(budget),
         }
     }
     /// 直连源端可在发送前按实际出口重新分片；中继仍要保证各个可选出口能转发整帧。
-    pub(crate) fn path_egress_budget(
-        &self,
-        hops: &[NodeId],
-        peer: NodeId,
-        now: u64,
-    ) -> Result<usize> {
+    pub(crate) fn path_egress_budget(&self, hops: &[NodeId], peer: NodeId, now: u64) -> Result<usize> {
         if hops.len() == 2 {
-            let family = self
-                .path_runtime
-                .hops_policy_family(hops, None, self.id())?;
+            let family = self.path_runtime.hops_policy_family(hops, None, self.id())?;
             let endpoint = self.ready_data_endpoint(peer, now, family)?;
             return self.outbound_budget(peer, endpoint, now);
         }
@@ -258,26 +205,17 @@ impl Node {
     }
     pub(super) fn forget_udp_pmtu(&mut self, matches: impl Fn(PmtuKey) -> bool) {
         self.transports.forget_udp_pmtu(&matches);
-        self.session_engine
-            .pmtu_bindings
-            .retain(|key, _| !matches(*key));
-        self.session_engine
-            .local_pmtu_bindings
-            .retain(|key, _| !matches(*key));
+        self.session_engine.pmtu_bindings.retain(|key, _| !matches(*key));
+        self.session_engine.local_pmtu_bindings.retain(|key, _| !matches(*key));
     }
 
     pub(super) fn expire_udp_pmtu(&mut self, now: u64) {
-        self.transports
-            .expire_udp_pmtu(now, &self.session_engine.hop_preferred);
+        self.transports.expire_udp_pmtu(now, &self.session_engine.hop_preferred);
         let transports = &self.transports;
         let epochs = &self.session_engine.hop_preferred;
-        let live = |key: &PmtuKey| {
-            transports.udp_pmtu_key(key.peer, key.endpoint, now, epochs) == Some(*key)
-        };
+        let live = |key: &PmtuKey| transports.udp_pmtu_key(key.peer, key.endpoint, now, epochs) == Some(*key);
         self.session_engine.pmtu_bindings.retain(|key, _| live(key));
-        self.session_engine
-            .local_pmtu_bindings
-            .retain(|key, _| live(key));
+        self.session_engine.local_pmtu_bindings.retain(|key, _| live(key));
     }
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn lower_udp_pmtu(&mut self, key: PmtuKey, limit: usize, now: u64) {
@@ -292,41 +230,25 @@ impl Node {
         failed: Option<(PmtuKey, usize)>,
         now: u64,
     ) {
-        self.transports.apply_udp_error(
-            socket,
-            error,
-            failed,
-            now,
-            &self.session_engine.hop_preferred,
-        );
+        self.transports
+            .apply_udp_error(socket, error, failed, now, &self.session_engine.hop_preferred);
     }
     /// Drains the kernel's queued per-datagram errors.
     ///
     /// Android 没有 `IP_RECVERR` 错误队列，[`native::mesh_udp_error`] 也无从存在；这里的
     /// 平台分支因此什么都不排空，而 PMTU 观测只能来自显式的 [`Self::lower_udp_pmtu`]。
     #[cfg(target_os = "linux")]
-    pub(crate) fn drain_udp_errors(
-        &mut self,
-        socket: usize,
-        now: u64,
-        failed: Option<(PmtuKey, usize)>,
-    ) -> bool {
+    pub(crate) fn drain_udp_errors(&mut self, socket: usize, now: u64, failed: Option<(PmtuKey, usize)>) -> bool {
         self.transports
             .drain_udp_errors(socket, now, failed, &self.session_engine.hop_preferred)
     }
     #[cfg(not(target_os = "linux"))]
-    pub(crate) fn drain_udp_errors(
-        &mut self,
-        _socket: usize,
-        _now: u64,
-        _failed: Option<(PmtuKey, usize)>,
-    ) -> bool {
+    pub(crate) fn drain_udp_errors(&mut self, _socket: usize, _now: u64, _failed: Option<(PmtuKey, usize)>) -> bool {
         false
     }
     pub(crate) fn check_path_budget(&self, request: &Request, now: u64) -> Result<()> {
         request.validate()?;
-        self.path_runtime
-            .check_path_policy_hops(&request.hops, self.id())?;
+        self.path_runtime.check_path_policy_hops(&request.hops, self.id())?;
         let index = request
             .hops
             .iter()
@@ -374,9 +296,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<PathId> {
-        self.native_operation(|node| {
-            node.install_with_budget_active(hops, lease, frame_budget, wall, now)
-        })
+        self.native_operation(|node| node.install_with_budget_active(hops, lease, frame_budget, wall, now))
     }
 
     fn install_with_budget_active(
@@ -434,11 +354,7 @@ impl Node {
             return Err(Error::Invalid("SEQUENCE_EXHAUSTED"));
         }
         let bytes = usize::from(self.control_frame_len(&Payload::Request(request.clone()))?);
-        let peer = self
-            .transports
-            .neighbors
-            .get_mut(&next)
-            .expect("checked adjacent peer");
+        let peer = self.transports.neighbors.get_mut(&next).expect("checked adjacent peer");
         if !peer.endpoints.contains(&endpoint.address)
             || !peer.output.can_take(bytes, now)
             || !self.output.can_take(bytes, now)
@@ -446,18 +362,12 @@ impl Node {
             return Err(Error::Transport(bee_core::TransportError::OutputLimited));
         }
         if endpoint.tcp
-            && let Some(edge) = self
-                .transports
-                .tcp
-                .get(&(endpoint.socket, endpoint.address))
+            && let Some(edge) = self.transports.tcp.get(&(endpoint.socket, endpoint.address))
             && edge.carrier.queued_frames() >= stream::MAX_QUEUE
         {
             return Err(std::io::Error::new(ErrorKind::WouldBlock, "STREAM_BACKPRESSURE").into());
         }
-        let effects = self
-            .path_runtime
-            .paths
-            .start(request, now / 1000, &access)?;
+        let effects = self.path_runtime.paths.start(request, now / 1000, &access)?;
         if let Err(error) = self.effects(effects, None, wall, now) {
             self.abort_failed_install(path, wall, now);
             return Err(error);
@@ -483,18 +393,12 @@ impl Node {
     }
     /// Resolve an ACTIVE path to a current, actually validated transport without refreshing it.
     pub fn path_transport(&self, path: PathId, ipv6: bool, now: u64) -> Result<ReadyTransport> {
-        self.path_runtime
-            .path_policy_family(path, Some(ipv6), self.id())?;
+        self.path_runtime.path_policy_family(path, Some(ipv6), self.id())?;
         self.path_transport_ready(path, ipv6, now)
     }
 
     // Readiness only: candidate activation must inspect a different family before publication.
-    pub(crate) fn path_transport_ready(
-        &self,
-        path: PathId,
-        ipv6: bool,
-        now: u64,
-    ) -> Result<ReadyTransport> {
+    pub(crate) fn path_transport_ready(&self, path: PathId, ipv6: bool, now: u64) -> Result<ReadyTransport> {
         let route = self.path_runtime.paths.route(path, now / 1000)?;
         if !self.trust.member(&self.id())?.data || !self.trust.member(&route.peer)?.data {
             return Err(Error::Rpc(RpcFailure::DataDenied));
@@ -509,17 +413,10 @@ impl Node {
         if self.neighbor_epoch(route.next) != Some(hop_epoch) {
             return Err(Error::Path(bee_core::PathError::StaleHopEpoch));
         }
-        if !self
-            .session_engine
-            .hop_keys
-            .contains_key(&(route.next, hop_epoch))
-        {
+        if !self.session_engine.hop_keys.contains_key(&(route.next, hop_epoch)) {
             return Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled));
         }
-        let session_ready = self
-            .session_engine
-            .sessions
-            .contains_key(&(route.peer, route.epoch));
+        let session_ready = self.session_engine.sessions.contains_key(&(route.peer, route.epoch));
         // 移交内核后用户态不再持有 DATA 密钥，调度器仍需保留有效路径。
         #[cfg(target_os = "linux")]
         let session_ready = session_ready || self.kernel_session_live(route.peer, route.epoch, now);
@@ -534,10 +431,7 @@ impl Node {
             let edge = &self.transports.tcp[&(endpoint.socket, endpoint.address)];
             (edge.carrier.local_addr()?, edge.carrier.peer_addr()?)
         } else {
-            (
-                self.transports.udp_local(endpoint.socket)?,
-                endpoint.address,
-            )
+            (self.transports.udp_local(endpoint.socket)?, endpoint.address)
         };
         if local_addr.is_ipv6() != remote_addr.is_ipv6() {
             return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));

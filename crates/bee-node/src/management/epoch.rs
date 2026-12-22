@@ -37,11 +37,7 @@ pub const CONFIRM: &str = "rotate-epoch";
 /// Files whose on-disk prefix embeds the governance epoch. Reopening them under a new epoch
 /// fails on the prefix itself (`MANAGEMENT_STATE_CONTEXT`, and for the member journal
 /// `MANAGEMENT_BINDING_CONFLICT`), so they cannot be reused at all.
-const EPOCH_BOUND: &[&str] = &[
-    "member.sequence",
-    "management.state",
-    "management.state.ipam",
-];
+const EPOCH_BOUND: &[&str] = &["member.sequence", "management.state", "management.state.ipam"];
 
 /// Files that carry no epoch in their prefix but block a fresh `initialize = true` start
 /// simply by existing: the paired stores refuse a pre-existing partner
@@ -113,11 +109,7 @@ pub fn inspect(state_file: &Path) -> Result<Inspection> {
     let (state, context) = Store::open_read_only(state_file)?;
     let directory = state_directory(state_file);
     let mut files = Vec::new();
-    for name in EPOCH_BOUND
-        .iter()
-        .chain(INITIALIZE_BLOCKED)
-        .chain(PRESERVED)
-    {
+    for name in EPOCH_BOUND.iter().chain(INITIALIZE_BLOCKED).chain(PRESERVED) {
         let path = directory.join(name);
         if let Ok(metadata) = fs::symlink_metadata(&path) {
             files.push(BoundFile {
@@ -247,11 +239,7 @@ pub fn plan(state_file: &Path, backup_dir: &Path, target_epoch: u64) -> Result<R
 
 /// 成员须保持停机。先复查计划和全部备份，再逐个删除并同步父目录。
 /// 删除过程不具备原子性，新纪元的状态由成员下次初始化时创建。
-pub fn reset(
-    approved: &ResetPlan,
-    confirmation: &str,
-    force_reason: Option<&str>,
-) -> Result<Vec<PathBuf>> {
+pub fn reset(approved: &ResetPlan, confirmation: &str, force_reason: Option<&str>) -> Result<Vec<PathBuf>> {
     if confirmation != CONFIRM {
         return Err(Error::Invalid("MANAGEMENT_RESET_NOT_CONFIRMED"));
     }
@@ -272,11 +260,7 @@ pub fn reset(
         return Err(Error::Invalid("MANAGEMENT_RESET_PLAN_CHANGED"));
     }
     for file in current.inspection.epoch_bound() {
-        let backup = backup_path(
-            &approved.backup_dir,
-            &current.inspection.state_file,
-            &file.path,
-        );
+        let backup = backup_path(&approved.backup_dir, &current.inspection.state_file, &file.path);
         verify_backup(&file.path, &backup)?;
     }
     let mut removed = Vec::new();

@@ -16,11 +16,7 @@ impl Node {
     /// so it may never be reachable from off-host. The gate is enforced here, at the one place
     /// that can turn the mode on, instead of being re-derived by each caller.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn bind_trusted_lab(
-        identity: Identity,
-        trust: Trust,
-        addresses: &[SocketAddr],
-    ) -> Result<Self> {
+    pub fn bind_trusted_lab(identity: Identity, trust: Trust, addresses: &[SocketAddr]) -> Result<Self> {
         Self::bind_policy(
             identity,
             trust,
@@ -96,15 +92,7 @@ impl Node {
         permit: permit::HostPermit,
     ) -> Result<Self> {
         permit.check()?;
-        Self::bind_policy(
-            identity,
-            trust,
-            addresses,
-            true,
-            limits,
-            permit.policy(),
-            Some(permit),
-        )
+        Self::bind_policy(identity, trust, addresses, true, limits, permit.policy(), Some(permit))
     }
     pub(crate) fn bind_policy(
         identity: Identity,
@@ -199,11 +187,7 @@ impl Node {
             policy.check_bind(bee_core::native::Protocol::Udp, *address)?;
         }
         let allow_relay = trust.member(&identity.id())?.relay;
-        let paths = Installer::with_label_start(
-            identity.id(),
-            trust.network,
-            u16::from_be_bytes(random()?),
-        );
+        let paths = Installer::with_label_start(identity.id(), trust.network, u16::from_be_bytes(random()?));
         limits.validate(trust.members.len())?;
         let rebind_config = RebindConfig {
             max_candidates: limits.rebind_candidates,
@@ -246,8 +230,7 @@ impl Node {
                 (socket, Some(interface), false)
             } else {
                 let socket = UdpSocket::bind(address)?;
-                let (interface, pending) =
-                    permit::interface::Interface::try_bind_direct(&socket, &*policy)?;
+                let (interface, pending) = permit::interface::Interface::try_bind_direct(&socket, &*policy)?;
                 (socket, interface, pending)
             };
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -265,8 +248,7 @@ impl Node {
                     }
             };
             #[cfg(target_os = "windows")]
-            let pmtu_ready =
-                neighbor_transports::configure_windows_udp(&socket)? && windows_interface.is_some();
+            let pmtu_ready = neighbor_transports::configure_windows_udp(&socket)? && windows_interface.is_some();
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let pmtu_ready = false;
             let socket: runtime::Io<UdpSocket> = socket.into();
@@ -338,12 +320,7 @@ impl Node {
             admission: Admission::new(&limits),
             limits,
             label_rates: BTreeMap::new(),
-            transports: NeighborTransports::new(
-                sockets,
-                pmtu_socket_ready,
-                require_hop_auth,
-                rebindings,
-            ),
+            transports: NeighborTransports::new(sockets, pmtu_socket_ready, require_hop_auth, rebindings),
             native_io,
             native_depth: 0,
             signer: ControlSender::default(),

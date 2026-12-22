@@ -45,16 +45,13 @@ fn wait_for_batch(nodes: &mut [Node], index: usize, previous: u64, now: u64) -> 
 fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> Result<()> {
     let test_body_started = Instant::now();
     // Keep the runtime alive until Node owners have signalled their workers, even on unwinding.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let a_files = Scratch::new()?;
     let b_files = Scratch::new()?;
     let root = Identity::generate()?;
-    let (mut nodes, tickets): (Vec<_>, Vec<_>) =
-        members(&root, &[(&a_files, "a", 1), (&b_files, "b", 2)], &[], true)?
-            .into_iter()
-            .unzip();
+    let (mut nodes, tickets): (Vec<_>, Vec<_>) = members(&root, &[(&a_files, "a", 1), (&b_files, "b", 2)], &[], true)?
+        .into_iter()
+        .unzip();
     // Finish address observation before mapping starts: publishing new IPAM state bumps the
     // management view version and withdraws a mapping bound to the previous version.
     let now = test_fixtures::activate_addresses(&mut nodes)?;
@@ -91,12 +88,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
 
     // This retains a real Client created by enable_port_mapping; only its watch is replaced.
     let answer = injected_discovery_watch(&mut nodes[1], &runtime)?;
-    crate::connectivity::mapping::tests::announced(
-        &answer,
-        mesh,
-        mesh,
-        Some(Duration::from_secs(120)),
-    );
+    crate::connectivity::mapping::tests::announced(&answer, mesh, mesh, Some(Duration::from_secs(120)));
     nodes[1].poll(WALL, now)?;
     let observation = nodes[1]
         .port_mapping_observation()
@@ -113,10 +105,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     // and must not veto the publisher's later guarded PUT or the protected-seed DATA chain.
     for _ in 0..3 {
         nodes[1].poll(WALL, now)?;
-        assert_eq!(
-            nodes[1].stats.drop_reasons.get(&DropReason::Other),
-            Some(&1)
-        );
+        assert_eq!(nodes[1].stats.drop_reasons.get(&DropReason::Other), Some(&1));
     }
 
     let searcher = backend(&bootstrap)?;
@@ -146,10 +135,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
             .addresses()
             .is_ok_and(|addresses| addresses.contains(&SocketAddr::V4(mesh))),
         nodes[1].stats.drop_reasons,
-        nodes[1]
-            .discovery
-            .as_ref()
-            .map(|discovery| discovery.test_status())
+        nodes[1].discovery.as_ref().map(|discovery| discovery.test_status())
     );
     let b_dht = nodes[1]
         .discovery_local_addr()
@@ -171,9 +157,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     nodes[0].enable_discovery_with_seeds(seeds, lookup, runtime.handle(), WALL, now)?;
     assert_eq!(nodes[0].member_count(), Some(2));
     assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
-    assert!(
-        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
-    );
+    assert!(nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty());
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert!(nodes[0].neighbor_epoch(b_id).is_none());
     let mut first_hint_sample = None;
@@ -200,8 +184,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
         .ok_or(Error::Invalid("AUTOMATIC_JOIN_NOT_READY"))?;
     assert_eq!(nodes[1].neighbor_epoch(a_id), Some(hop));
     let neighbor_ready_observed = Instant::now();
-    let new_authenticated_neighbors =
-        usize::from(neighbor_before.is_none() && nodes[0].neighbor_epoch(b_id).is_some());
+    let new_authenticated_neighbors = usize::from(neighbor_before.is_none() && nodes[0].neighbor_epoch(b_id).is_some());
     assert!(nodes[1].stats.cookie_retries_sent > 0 && nodes[1].stats.cookies_validated > 0);
     assert!(nodes[0].stats.signature_checks > 0 && nodes[1].stats.signature_checks > 0);
     assert!(nodes[1].stats.noise_started > 0);
@@ -226,18 +209,15 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
         .ok_or(Error::Invalid("AUTOMATIC_JOIN_SESSION_NOT_READY"))?;
     assert_eq!(nodes[1].session_epoch(a_id), Some(epoch));
     let session_ready_observed = Instant::now();
-    let new_e2e_ready_sessions =
-        usize::from(session_before.is_none() && nodes[0].session_epoch(b_id).is_some());
+    let new_e2e_ready_sessions = usize::from(session_before.is_none() && nodes[0].session_epoch(b_id).is_some());
     let route = path(&mut nodes, &[0, 1], now)?;
     assert_eq!(
-        nodes[0].statistics_snapshot(WALL, now).counters
-            [crate::telemetry::Counter::CandidateToPathSuccess as usize],
+        nodes[0].statistics_snapshot(WALL, now).counters[crate::telemetry::Counter::CandidateToPathSuccess as usize],
         1
     );
     pump(&mut nodes, now)?;
     assert_eq!(
-        nodes[0].statistics_snapshot(WALL, now).counters
-            [crate::telemetry::Counter::CandidateToPathSuccess as usize],
+        nodes[0].statistics_snapshot(WALL, now).counters[crate::telemetry::Counter::CandidateToPathSuccess as usize],
         1
     );
     let transport = nodes[0].path_transport(route, false, now)?;
@@ -247,34 +227,22 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     let packet = ipv4(b"automatic mapping publisher to protected seeds to real Noise DATA");
     nodes[0].send_ip(route, &packet, 8, None, now)?;
     pump(&mut nodes, now)?;
-    let received = nodes[1]
-        .receive_ip()
-        .ok_or(Error::Invalid("AUTOMATIC_JOIN_NO_DATA"))?;
+    let received = nodes[1].receive_ip().ok_or(Error::Invalid("AUTOMATIC_JOIN_NO_DATA"))?;
     assert_eq!(received.packet, packet);
-    assert_eq!(
-        (received.peer, received.ingress, received.epoch),
-        (a_id, a_id, epoch)
-    );
+    assert_eq!((received.peer, received.ingress, received.epoch), (a_id, a_id, epoch));
     let first_data_observed = Instant::now();
-    let new_e2e_sessions_with_first_data = usize::from(
-        session_before.is_none() && nodes[0].session_epoch(b_id) == Some(received.epoch),
-    );
+    let new_e2e_sessions_with_first_data =
+        usize::from(session_before.is_none() && nodes[0].session_epoch(b_id) == Some(received.epoch));
     assert!(nodes[1].receive_ip().is_none());
     assert_eq!(
-        nodes[1]
-            .port_mapping_observation()
-            .expect("mapping")
-            .reachable,
+        nodes[1].port_mapping_observation().expect("mapping").reachable,
         Reachability::Unknown
     );
     assert_eq!(nodes[1].member_count(), Some(2));
     let a_mesh = mesh_addr(&nodes[0])?;
     let seen = searcher.lookup(key)?;
     assert!(seen.contains(&mesh));
-    assert!(
-        !seen.contains(&a_mesh),
-        "lookup-only A announced its socket"
-    );
+    assert!(!seen.contains(&a_mesh), "lookup-only A announced its socket");
     searcher.close()?;
 
     // Stop both real workers, join their actors, and release the real mapping owner on its runtime.
@@ -299,10 +267,7 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
         .receive_ip()
         .ok_or(Error::Invalid("AUTOMATIC_JOIN_CLEANUP_LOST_DATA"))?;
     assert_eq!(received.packet, packet);
-    assert_eq!(
-        (received.peer, received.ingress, received.epoch),
-        (a_id, a_id, epoch)
-    );
+    assert_eq!((received.peer, received.ingress, received.epoch), (a_id, a_id, epoch));
     assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
     nodes[0].release(route, WALL, now)?;
     pump(&mut nodes, now)?;
@@ -310,13 +275,10 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     runtime.shutdown_timeout(Duration::from_secs(5));
 
     let (hint_observed, (generation, sequence, unique_hints, attempted_unique_hints)) =
-        first_hint_sample.ok_or(Error::Invalid(
-            "AUTOMATIC_JOIN_METRIC_NO_OBSERVED_HINT_BATCH",
-        ))?;
+        first_hint_sample.ok_or(Error::Invalid("AUTOMATIC_JOIN_METRIC_NO_OBSERVED_HINT_BATCH"))?;
     let elapsed_ms = |at: Instant| at.duration_since(test_body_started).as_secs_f64() * 1000.0;
-    let conversion = |numerator: usize, denominator: usize| {
-        (denominator > 0).then(|| numerator as f64 / denominator as f64)
-    };
+    let conversion =
+        |numerator: usize, denominator: usize| (denominator > 0).then(|| numerator as f64 / denominator as f64);
     assert!(conversion(new_authenticated_neighbors, 0).is_none());
     assert!(attempted_unique_hints <= unique_hints);
     assert!(new_authenticated_neighbors <= attempted_unique_hints);
@@ -324,8 +286,8 @@ fn automatic_publisher_to_protected_seed_lookup_authenticates_udp_and_data() -> 
     assert!(new_e2e_sessions_with_first_data <= new_e2e_ready_sessions);
     let neighbor_ratio = conversion(new_authenticated_neighbors, unique_hints)
         .map_or_else(|| "null".to_string(), |ratio| ratio.to_string());
-    let session_ratio = conversion(new_e2e_ready_sessions, unique_hints)
-        .map_or_else(|| "null".to_string(), |ratio| ratio.to_string());
+    let session_ratio =
+        conversion(new_e2e_ready_sessions, unique_hints).map_or_else(|| "null".to_string(), |ratio| ratio.to_string());
     let conversion_status = if unique_hints == 0 {
         "NOT_APPLICABLE"
     } else {

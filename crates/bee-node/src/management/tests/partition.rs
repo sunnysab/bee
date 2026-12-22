@@ -101,9 +101,7 @@ fn digest(node: &Node) -> [u8; 32] {
 }
 
 fn commit_id(node: &Node, sequence: u64) -> Option<bee_core::management::CommitId> {
-    node.management_state()
-        .expect("management state")
-        .commit_id(sequence)
+    node.management_state().expect("management state").commit_id(sequence)
 }
 
 use bee_core::encoding::hex;
@@ -151,11 +149,7 @@ fn receive_marker(node: &Node, marker: &[u8], attempts: usize) -> bool {
 fn blackhole_all(lab: &Lab, witness: &UdpSocket, round: u8) -> Vec<KernelBlackhole> {
     let mut guards = Vec::new();
     for (index, node) in lab.nodes.iter().enumerate() {
-        assert_eq!(
-            node.transports.sockets.len(),
-            1,
-            "the lab binds one socket per Node"
-        );
+        assert_eq!(node.transports.sockets.len(), 1, "the lab binds one socket per Node");
         let address = node.transports.sockets[0].local_addr().unwrap();
         assert!(address.is_ipv4(), "the lab binds IPv4 loopback only");
         let marker = send_marker(witness, address, round);
@@ -164,9 +158,11 @@ fn blackhole_all(lab: &Lab, witness: &UdpSocket, round: u8) -> Vec<KernelBlackho
             "node {index}: the pre-partition marker never arrived"
         );
         for socket in &node.transports.sockets {
-            guards.push(KernelBlackhole::attach(socket).unwrap_or_else(|error| {
-                panic!("node {index}: a kernel UDP socket filter is unavailable: {error:?}")
-            }));
+            guards.push(
+                KernelBlackhole::attach(socket).unwrap_or_else(|error| {
+                    panic!("node {index}: a kernel UDP socket filter is unavailable: {error:?}")
+                }),
+            );
         }
         let marker = send_marker(witness, address, round + 32);
         assert!(
@@ -191,12 +187,7 @@ fn poll_window(lab: &mut Lab, started: Instant, duration: Duration) {
     }
 }
 
-fn poll_until(
-    lab: &mut Lab,
-    started: Instant,
-    limit: Duration,
-    mut done: impl FnMut(&Lab) -> bool,
-) {
+fn poll_until(lab: &mut Lab, started: Instant, limit: Duration, mut done: impl FnMut(&Lab) -> bool) {
     let deadline = Instant::now() + limit;
     loop {
         let (wall, now) = clock(started);
@@ -265,17 +256,10 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
             vec![],
         ));
     }
-    let grants: Vec<OpId> = initial[3..]
-        .iter()
-        .map(|grant| grant.id().unwrap())
-        .collect();
-    lab.nodes[0]
-        .attach_management_signer(governance_root)
-        .unwrap();
+    let grants: Vec<OpId> = initial[3..].iter().map(|grant| grant.id().unwrap()).collect();
+    lab.nodes[0].attach_management_signer(governance_root).unwrap();
     for operation in initial {
-        lab.nodes[0]
-            .submit_config(operation, WALL + 1, 1500)
-            .unwrap();
+        lab.nodes[0].submit_config(operation, WALL + 1, 1500).unwrap();
     }
     drive(&mut lab, started, &[0, 1, 2], |lab, _| {
         lab.nodes
@@ -297,11 +281,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         let witness = UdpSocket::bind("127.0.0.1:0").unwrap();
         witness.set_nonblocking(true).unwrap();
         let guards = blackhole_all(&lab, &witness, round as u8);
-        let sent: Vec<u64> = lab
-            .nodes
-            .iter()
-            .map(|node| node.stats.udp_sent_frames)
-            .collect();
+        let sent: Vec<u64> = lab.nodes.iter().map(|node| node.stats.udp_sent_frames).collect();
         let operations: Vec<Op> = (0..3)
             .map(|index| {
                 acl_op(
@@ -313,18 +293,13 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
                 )
             })
             .collect();
-        let proposals: Vec<OpId> = operations
-            .iter()
-            .map(|operation| operation.id().unwrap())
-            .collect();
+        let proposals: Vec<OpId> = operations.iter().map(|operation| operation.id().unwrap()).collect();
         if round == 0 {
             first = Some(operations[0].clone());
         }
         let (wall, now) = clock(started);
         for (index, operation) in operations.iter().enumerate() {
-            lab.nodes[index]
-                .submit_config(operation.clone(), wall, now)
-                .unwrap();
+            lab.nodes[index].submit_config(operation.clone(), wall, now).unwrap();
         }
         poll_window(&mut lab, started, Duration::from_millis(PARTITION_MS));
         // The root still holds the signer; it must confirm while every peer is unreachable.
@@ -392,10 +367,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
                 node.transports.sockets[0].local_addr().unwrap(),
                 round as u8 + 64,
             );
-            assert!(
-                receive_marker(node, &marker, 200),
-                "kernel filter was not detached"
-            );
+            assert!(receive_marker(node, &marker, 200), "kernel filter was not detached");
         }
         drive(&mut lab, started, &[0, 1, 2], |lab, _| {
             lab.nodes.iter().all(|node| {
@@ -409,12 +381,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
             })
         });
         let after = heads(&lab);
-        assert_eq!(
-            after,
-            vec![head + 3; 3],
-            "round {}: heads did not converge",
-            round + 1
-        );
+        assert_eq!(after, vec![head + 3; 3], "round {}: heads did not converge", round + 1);
         let materialized = digest(&lab.nodes[0]);
         let mut positions = Vec::new();
         for (index, proposal) in proposals.iter().enumerate() {
@@ -422,9 +389,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
                 .management_state()
                 .unwrap()
                 .op_sequence(proposal)
-                .unwrap_or_else(|| {
-                    panic!("round {}: proposal {index} is not committed", round + 1)
-                });
+                .unwrap_or_else(|| panic!("round {}: proposal {index} is not committed", round + 1));
             assert!(
                 (head + 1..=head + 3).contains(&position),
                 "round {}: proposal {index} landed outside its round window",
@@ -559,28 +524,14 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
     assert_eq!(heads(&lab), before, "a replay advanced a head");
     for (index, node) in lab.nodes.iter().enumerate() {
         let state = node.management_state().unwrap();
-        assert_eq!(
-            digest(node),
-            materialized,
-            "replay changed node {index} facts"
-        );
+        assert_eq!(digest(node), materialized, "replay changed node {index} facts");
         assert_eq!(state.op_sequence(&replay_id), Some(position));
-        assert_eq!(
-            state.rules().len(),
-            rules,
-            "replay duplicated a rule on node {index}"
-        );
+        assert_eq!(state.rules().len(), rules, "replay duplicated a rule on node {index}");
         assert!(node.management_plane.as_ref().unwrap().proposals.is_empty());
     }
 
     // A revoked administrator cannot propose new work, but its previously confirmed ACL stays.
-    let root = lab.nodes[0]
-        .management_plane
-        .as_ref()
-        .unwrap()
-        .signer
-        .as_ref()
-        .unwrap();
+    let root = lab.nodes[0].management_plane.as_ref().unwrap().signer.as_ref().unwrap();
     let revoke = op(
         root,
         7,
@@ -590,9 +541,9 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
     let (wall, now) = clock(started);
     lab.nodes[0].submit_config(revoke, wall, now).unwrap();
     drive(&mut lab, started, &[0, 1, 2], |lab, _| {
-        lab.nodes.iter().all(|node| {
-            node.management_ready() && node.management_state().unwrap().head().0 == head + 1
-        })
+        lab.nodes
+            .iter()
+            .all(|node| node.management_ready() && node.management_state().unwrap().head().0 == head + 1)
     });
     head += 1;
     let (wall, now) = clock(started);
@@ -602,12 +553,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         let state = node.management_state().unwrap();
         assert!(
             state
-                .capability_for(
-                    principal_id(&admins[0].public()),
-                    MANAGE_ACL,
-                    Scope::Network,
-                    wall
-                )
+                .capability_for(principal_id(&admins[0].public()), MANAGE_ACL, Scope::Network, wall)
                 .is_none()
         );
         assert!(state.rules().iter().any(|rule| rule.op == replay_id));
@@ -635,9 +581,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
         keys.push(key);
         tickets.push(node.enrollment.as_ref().unwrap().own.clone());
     }
-    let sequence_files: Vec<_> = (0..3)
-        .map(|index| lab.dir.join(index.to_string()))
-        .collect();
+    let sequence_files: Vec<_> = (0..3).map(|index| lab.dir.join(index.to_string())).collect();
     let authorities = vec![lab.root.public()];
     let limits = crate::Limits::default();
     let management: Vec<_> = lab
@@ -701,12 +645,7 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
             // The root is offline; durable revocation blocks future work, not committed ACL.
             assert_eq!(
                 state
-                    .capability_for(
-                        principal_id(&admin.public()),
-                        MANAGE_ACL,
-                        Scope::Network,
-                        wall
-                    )
+                    .capability_for(principal_id(&admin.public()), MANAGE_ACL, Scope::Network, wall)
                     .is_some(),
                 admin_index != 0,
                 "node {index} restored the wrong administrator authority"
@@ -722,15 +661,10 @@ fn ten_kernel_udp_partitions_converge_and_restart_without_revival() {
     }
     let origin = nodes[0];
     poll_until(&mut lab, started, Duration::from_secs(15), |lab| {
-        lab.nodes[1..]
-            .iter()
-            .all(|node| node.neighbor_epoch(origin).is_some())
+        lab.nodes[1..].iter().all(|node| node.neighbor_epoch(origin).is_some())
     });
     for (index, node) in lab.nodes.iter().enumerate() {
-        assert!(
-            node.management_ready(),
-            "node {index} is not managed after the restart"
-        );
+        assert!(node.management_ready(), "node {index} is not managed after the restart");
         assert_eq!(
             node.management_state().unwrap().head().0,
             head,

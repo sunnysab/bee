@@ -48,8 +48,8 @@ pub(crate) struct DefaultRoute {
 /// back to a guess, because a mapping requested through the wrong gateway describes a tuple this
 /// host does not own.
 fn default_route() -> Result<DefaultRoute> {
-    let text = std::fs::read_to_string(ROUTE_FILE)
-        .map_err(|_| Error::PortMapping(bee_core::PortMappingError::NoGateway))?;
+    let text =
+        std::fs::read_to_string(ROUTE_FILE).map_err(|_| Error::PortMapping(bee_core::PortMappingError::NoGateway))?;
     parse_default_route(&text)
 }
 
@@ -61,9 +61,7 @@ fn parse_default_route(text: &str) -> Result<DefaultRoute> {
             continue;
         };
         let parse = |value: &str| u32::from_str_radix(value, 16).ok();
-        let (Some(destination), Some(gateway), Some(flags)) =
-            (parse(destination), parse(gateway), parse(flags))
-        else {
+        let (Some(destination), Some(gateway), Some(flags)) = (parse(destination), parse(gateway), parse(flags)) else {
             continue;
         };
         // The table stores every address in host order as a big-endian hex word, so a default
@@ -96,11 +94,7 @@ pub(crate) fn interface_for(address: Ipv4Addr) -> Result<String> {
 /// listens on. An explicit gateway keeps that local address; the automatic path additionally
 /// requires the socket to live on the device that carries the declared interface, because a
 /// mapping requested from another address would describe a tuple this Node never uses.
-pub(crate) fn resolve(
-    gateway: Gateway,
-    local: SocketAddrV4,
-    interface: Option<&str>,
-) -> Result<GatewayBinding> {
+pub(crate) fn resolve(gateway: Gateway, local: SocketAddrV4, interface: Option<&str>) -> Result<GatewayBinding> {
     if local.port() == 0 || local.ip().is_unspecified() {
         return Err(Error::Invalid("PORT_MAPPING_BAD_PORT"));
     }
@@ -108,26 +102,20 @@ pub(crate) fn resolve(
     let interface = match interface {
         // An operator-named device has to be one this host really owns the address on.
         Some(named) if named != owned => {
-            return Err(Error::PortMapping(
-                bee_core::PortMappingError::BindingMismatch,
-            ));
+            return Err(Error::PortMapping(bee_core::PortMappingError::BindingMismatch));
         }
         Some(named) => named.to_owned(),
         None => owned,
     };
     if interface.is_empty() {
-        return Err(Error::PortMapping(
-            bee_core::PortMappingError::BindingMismatch,
-        ));
+        return Err(Error::PortMapping(bee_core::PortMappingError::BindingMismatch));
     }
     let gateway_addr = match gateway {
         Gateway::Explicit(gateway_addr) => gateway_addr,
         Gateway::Auto => {
             let route = default_route()?;
             if route.interface != interface {
-                return Err(Error::PortMapping(
-                    bee_core::PortMappingError::BindingMismatch,
-                ));
+                return Err(Error::PortMapping(bee_core::PortMappingError::BindingMismatch));
             }
             route.gateway
         }
@@ -141,12 +129,9 @@ pub(crate) fn resolve(
         .validate()
         .map_err(|_| Error::PortMapping(bee_core::PortMappingError::BindingMismatch))?;
     // Use the same route proof that the SDK will re-check after every kernel change.
-    if matches!(gateway, Gateway::Explicit(_))
-        && (gateway_addr.is_loopback() || !portmapper::gateway_on_link(&binding))
+    if matches!(gateway, Gateway::Explicit(_)) && (gateway_addr.is_loopback() || !portmapper::gateway_on_link(&binding))
     {
-        return Err(Error::PortMapping(
-            bee_core::PortMappingError::BindingMismatch,
-        ));
+        return Err(Error::PortMapping(bee_core::PortMappingError::BindingMismatch));
     }
     Ok(binding)
 }
@@ -204,8 +189,7 @@ mod tests {
         };
         let local: SocketAddrV4 = match netif::local_ipv4().ok().and_then(|addresses| {
             addresses.into_iter().find_map(|(name, ip)| {
-                (name == interface && !ip.is_loopback() && !ip.is_unspecified())
-                    .then_some(SocketAddrV4::new(ip, 47817))
+                (name == interface && !ip.is_loopback() && !ip.is_unspecified()).then_some(SocketAddrV4::new(ip, 47817))
             })
         }) {
             Some(address) => address,
@@ -218,11 +202,7 @@ mod tests {
         assert!(binding.validate().is_ok());
         // A device this host does not own the address on is refused, not silently replaced.
         assert!(matches!(
-            refusal(resolve(
-                Gateway::Explicit(gateway),
-                local,
-                Some("not-this-host")
-            )),
+            refusal(resolve(Gateway::Explicit(gateway), local, Some("not-this-host"))),
             Error::PortMapping(bee_core::PortMappingError::BindingMismatch)
         ));
     }
@@ -277,8 +257,9 @@ mod tests {
 
     /// The first non-loopback IPv4 address this host owns, when it has one.
     fn local_address() -> Option<SocketAddrV4> {
-        netif::local_ipv4().ok()?.into_iter().find_map(|(_, ip)| {
-            (!ip.is_loopback() && !ip.is_unspecified()).then_some(SocketAddrV4::new(ip, 47817))
-        })
+        netif::local_ipv4()
+            .ok()?
+            .into_iter()
+            .find_map(|(_, ip)| (!ip.is_loopback() && !ip.is_unspecified()).then_some(SocketAddrV4::new(ip, 47817)))
     }
 }

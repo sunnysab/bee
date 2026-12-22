@@ -36,11 +36,7 @@ pub(crate) struct FixtureAuthorization {
     pub(crate) isolated_dht: Vec<SocketAddrV4>,
 }
 
-pub(super) fn strict_fixture_mapping(
-    mapping: &GatewayMapping,
-    public_dht: bool,
-    _discovery_peers: bool,
-) -> Result<()> {
+pub(super) fn strict_fixture_mapping(mapping: &GatewayMapping, public_dht: bool, _discovery_peers: bool) -> Result<()> {
     // The dynamic-peer role is authorized next to a mapping on purpose: the fixture relays a dial
     // to the mapped tuple, so the publisher has to admit an address the mapping itself produced.
     // Everything else about a mapping fixture stays fixed.
@@ -92,10 +88,7 @@ impl FixtureAuthorization {
                 && wall < raw.expires_at,
             "FIXTURE_AUTHORIZATION_WINDOW",
         )?;
-        let gateway_mapping = raw
-            .gateway_mapping
-            .map(RawGatewayMapping::into_mapping)
-            .transpose()?;
+        let gateway_mapping = raw.gateway_mapping.map(RawGatewayMapping::into_mapping).transpose()?;
         if let Some(mapping) = &gateway_mapping {
             // The grant hands out roles, not one node's shape: it may pair a gateway mapping with
             // the dynamic-peer role so a fixture can run a publisher and a dialer. No single node
@@ -107,16 +100,13 @@ impl FixtureAuthorization {
             !(raw.public_dht && !raw.isolated_dht.is_empty())
                 && raw.isolated_dht.len() <= 3
                 && raw.isolated_dht.iter().all(|address| {
-                    matches!(address.ip().octets(), [11, 0, 0, 1..=3])
-                        && (6881..=6883).contains(&address.port())
+                    matches!(address.ip().octets(), [11, 0, 0, 1..=3]) && (6881..=6883).contains(&address.port())
                 }),
             "FIXTURE_ISOLATED_DHT_DENIED",
         )?;
         let mut unique = BTreeSet::new();
         require(
-            raw.isolated_dht
-                .iter()
-                .all(|address| unique.insert(*address)),
+            raw.isolated_dht.iter().all(|address| unique.insert(*address)),
             "FIXTURE_ISOLATED_DHT_DENIED",
         )?;
         let source = hex(&raw.source_manifest_sha256)?;
@@ -145,8 +135,8 @@ impl FixtureAuthorization {
 /// A build without the fixture environment carries no grant, so every fixture constructor then
 /// refuses with `NATIVE_FIXTURE_AUTHORITY_MISSING` instead of inventing a topology.
 pub(crate) fn fixture_build_authority() -> Result<FixtureAuthorization> {
-    let document = option_env!("BEE_FIXTURE_AUTHORIZATION_JSON")
-        .ok_or(Error::Invalid("NATIVE_FIXTURE_AUTHORITY_MISSING"))?;
+    let document =
+        option_env!("BEE_FIXTURE_AUTHORIZATION_JSON").ok_or(Error::Invalid("NATIVE_FIXTURE_AUTHORITY_MISSING"))?;
     let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| Error::Invalid("FIXTURE_CLOCK"))?
@@ -173,16 +163,10 @@ pub(super) fn check_fixture_discovery_authority(
         require(
             candidate.pins.as_ref() == Some(&build.pins)
                 && candidate.cleanup_id == Some(build.cleanup_id)
-                && candidate
-                    .created_at
-                    .is_some_and(|at| at >= build.created_at)
-                && candidate
-                    .expires_at
-                    .is_some_and(|at| at <= build.expires_at)
+                && candidate.created_at.is_some_and(|at| at >= build.created_at)
+                && candidate.expires_at.is_some_and(|at| at <= build.expires_at)
                 && match (candidate.expires_at, candidate.created_at) {
-                    (Some(expires), Some(created)) => {
-                        (1..=90).contains(&expires.saturating_sub(created))
-                    }
+                    (Some(expires), Some(created)) => (1..=90).contains(&expires.saturating_sub(created)),
                     _ => false,
                 }
                 && (!candidate.public_dht || build.public_dht)
@@ -204,11 +188,7 @@ pub(super) fn check_fixture_discovery_authority(
     )
 }
 
-pub(super) fn fixture_mapping_ready(
-    spec: &Spec,
-    authority: &Spec,
-    build: &FixtureAuthorization,
-) -> Result<()> {
+pub(super) fn fixture_mapping_ready(spec: &Spec, authority: &Spec, build: &FixtureAuthorization) -> Result<()> {
     check_fixture_discovery_authority(spec, authority, build)?;
     for candidate in [spec, authority] {
         if let Some(mapping) = &candidate.gateway_mapping {
@@ -244,8 +224,7 @@ pub(super) fn authorize_fixture(
             endpoint.protocol == Protocol::Udp
                 && match endpoint.address {
                     SocketAddr::V4(address) => {
-                        matches!(address.ip().octets(), [11, 0, 0, 1..=3])
-                            && (6881..=6883).contains(&address.port())
+                        matches!(address.ip().octets(), [11, 0, 0, 1..=3]) && (6881..=6883).contains(&address.port())
                     }
                     SocketAddr::V6(_) => false,
                 }
@@ -265,10 +244,7 @@ pub(super) fn authorize_fixture(
         discovery::routes::check()?;
         (fixture, build.isolated_dht)
     } else {
-        (
-            isolated::facts(host_userns_inode, host_netns_inode)?,
-            Vec::new(),
-        )
+        (isolated::facts(host_userns_inode, host_netns_inode)?, Vec::new())
     };
     NativePermit::authorize_isolated_dht_fixture(spec, authority, fixture, isolated_dht)
 }

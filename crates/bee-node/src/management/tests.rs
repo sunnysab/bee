@@ -7,8 +7,8 @@ mod ipam_auto;
 mod partition;
 use crate::autonomy::tests::Lab;
 use bee_core::management::{
-    Action, AddMember, CapacityKind, Commit, Effect, MAX_MEMBERS, OpId, OperationClaims, PERMANENT,
-    PutAclRule, RemoveAclRule, Termination, node_resource,
+    Action, AddMember, CapacityKind, Commit, Effect, MAX_MEMBERS, OpId, OperationClaims, PERMANENT, PutAclRule,
+    RemoveAclRule, Termination, node_resource,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -65,9 +65,7 @@ fn daemon_shutdown_waits_for_an_accepted_management_commit_and_releases_the_stor
 
 #[test]
 fn reopen_reauthorizes_durable_ipam_when_only_governance_advanced() {
-    use bee_core::management::{
-        ALLOCATE_ADDRESSES, GrantCapability, RevokeCapability, Scope, principal_id,
-    };
+    use bee_core::management::{ALLOCATE_ADDRESSES, GrantCapability, RevokeCapability, Scope, principal_id};
 
     let lab = managed_lab(1);
     let root = Identity::generate().unwrap();
@@ -84,8 +82,7 @@ fn reopen_reauthorizes_durable_ipam_when_only_governance_advanced() {
         realm,
         initialize: false,
     };
-    let mut store =
-        store::Store::open(&state_file, network, owner, root.public(), 1, true).unwrap();
+    let mut store = store::Store::open(&state_file, network, owner, root.public(), 1, true).unwrap();
     let mut state = store.state().unwrap().clone();
     let grant = op(
         &root,
@@ -139,9 +136,7 @@ fn reopen_reauthorizes_durable_ipam_when_only_governance_advanced() {
         .unwrap();
     addresses.tick(&state, WALL, ipam::OBSERVE_MS).unwrap();
     assert_eq!(addresses.entries()[0].phase, ipam::Phase::Active);
-    address_store
-        .commit(&addresses.encode_store().unwrap())
-        .unwrap();
+    address_store.commit(&addresses.encode_store().unwrap()).unwrap();
     drop(address_store);
 
     // Model interruption after the governance sync but before IPAM writes a successor.
@@ -192,9 +187,7 @@ fn large_snapshot_catchup_requires_recent_progress() {
     let target = [82; 32];
     let other = [83; 32];
     let hello = receiver.hello(&local).unwrap();
-    let offer = sender
-        .receive(target, &hello, &advanced, WALL, 0, true)
-        .unwrap();
+    let offer = sender.receive(target, &hello, &advanced, WALL, 0, true).unwrap();
     let [(hint_target, hint), (offer_target, manifest)] = offer.outbound.as_slice() else {
         panic!("catch-up offer must include a preceding progress hint");
     };
@@ -213,11 +206,7 @@ fn large_snapshot_catchup_requires_recent_progress() {
     );
     assert!(snapshot.len() > 2 * bee_wire::control::MANAGEMENT_MESSAGE_MAX);
 
-    let mut receive = |peer, bytes: &[u8], now| {
-        receiver
-            .receive(peer, bytes, &local, WALL, now, true)
-            .unwrap()
-    };
+    let mut receive = |peer, bytes: &[u8], now| receiver.receive(peer, bytes, &local, WALL, now, true).unwrap();
     assert!(receive(source, manifest, 0).outbound.is_empty());
     assert!(receive(source, hint, 0).outbound.is_empty());
     assert!(receive(other, manifest, 0).outbound.is_empty());
@@ -242,9 +231,7 @@ fn large_snapshot_catchup_requires_recent_progress() {
     let mut candidate = None;
     for (peer, fetch) in requests {
         assert_eq!(peer, source);
-        let reply = sender
-            .receive(target, &fetch, &advanced, WALL, 20_002, true)
-            .unwrap();
+        let reply = sender.receive(target, &fetch, &advanced, WALL, 20_002, true).unwrap();
         for (peer, chunk) in reply.outbound {
             assert_eq!(peer, target);
             candidate = candidate.or(receive(source, &chunk, 20_002).candidate);
@@ -291,9 +278,7 @@ fn snapshot_fetch_uses_the_replacement_checkpoint_at_the_same_base() {
         }
         .encode()
         .unwrap();
-        sync.receive([1; 32], &request, state, WALL, 0, true)
-            .unwrap()
-            .outbound
+        sync.receive([1; 32], &request, state, WALL, 0, true).unwrap().outbound
     };
     assert_eq!(fetch(&first, &state).len(), 1);
     assert!(fetch(&first, &replacement).is_empty());
@@ -364,12 +349,7 @@ fn packet() -> Vec<u8> {
     bytes
 }
 #[track_caller]
-fn pump_until(
-    lab: &mut Lab,
-    started: Instant,
-    indices: &[usize],
-    mut done: impl FnMut(&mut Lab, u64) -> bool,
-) -> u64 {
+fn pump_until(lab: &mut Lab, started: Instant, indices: &[usize], mut done: impl FnMut(&mut Lab, u64) -> bool) -> u64 {
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
         let now = 1500 + started.elapsed().as_millis() as u64;
@@ -386,10 +366,7 @@ fn pump_until(
                 .iter()
                 .map(|n| n.management_state().map(State::head))
                 .collect::<Vec<_>>(),
-            lab.nodes
-                .iter()
-                .map(|n| &n.stats.last_drop)
-                .collect::<Vec<_>>(),
+            lab.nodes.iter().map(|n| &n.stats.last_drop).collect::<Vec<_>>(),
             // Built only on failure, so the passing path pays nothing.
             {
                 let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
@@ -492,9 +469,7 @@ fn submit_propagate_observe(
     mut observed: impl FnMut(&Lab) -> bool,
 ) -> u64 {
     for operation in operations {
-        lab.nodes[0]
-            .submit_config(operation, WALL + now / 1000, now)
-            .unwrap();
+        lab.nodes[0].submit_config(operation, WALL + now / 1000, now).unwrap();
     }
     pump_until(lab, started, indices, |lab, _| {
         indices.iter().all(|&i| {
@@ -521,26 +496,15 @@ fn local_governance_removal_commits_offline_and_denies_business() {
     lab.nodes[0].attach_management_signer(root).unwrap();
     let started = Instant::now();
     let now = submit_propagate_observe(&mut lab, started, &[0], 1500, [add], 1, |_| true);
-    lab.nodes[0]
-        .submit_config(removal, WALL + now / 1000, now)
-        .unwrap();
+    lab.nodes[0].submit_config(removal, WALL + now / 1000, now).unwrap();
     let now = pump_until(&mut lab, started, &[0], |lab, _| {
         lab.nodes[0].management_state().unwrap().has_op(&removal_id)
     });
     let state = lab.nodes[0].management_state().unwrap();
     assert!(state.has_member_history(&local));
-    assert!(
-        state
-            .configured_members()
-            .iter()
-            .all(|member| member.node != local)
-    );
+    assert!(state.configured_members().iter().all(|member| member.node != local));
     assert!(lab.nodes[0].trust.member(&local).is_ok());
-    assert!(
-        lab.nodes[0]
-            .check_management_access(local, true, Some(now))
-            .is_err()
-    );
+    assert!(lab.nodes[0].check_management_access(local, true, Some(now)).is_err());
 }
 
 #[test]
@@ -552,11 +516,7 @@ fn committed_removal_still_allows_revocation_ticket_to_reach_other_members() {
     let mut private = Vec::new();
     lab.root.write_private(&mut private).unwrap();
     let signer = Identity::read_private(&mut private.as_slice()).unwrap();
-    let sequence = lab.nodes[0]
-        .management_state()
-        .unwrap()
-        .next_root_sequence()
-        .unwrap();
+    let sequence = lab.nodes[0].management_state().unwrap().next_root_sequence().unwrap();
     let removal = op(
         &lab.root,
         sequence,
@@ -568,8 +528,7 @@ fn committed_removal_still_allows_revocation_ticket_to_reach_other_members() {
     lab.nodes[0].attach_management_signer(signer).unwrap();
     let started = Instant::now();
     let now = submit_propagate_observe(&mut lab, started, &[0, 1], 1500, [removal], head, |lab| {
-        lab.nodes[0].management_state().unwrap().has_op(&id)
-            && lab.nodes[1].management_state().unwrap().has_op(&id)
+        lab.nodes[0].management_state().unwrap().has_op(&id) && lab.nodes[1].management_state().unwrap().has_op(&id)
     });
     assert!(
         lab.nodes[1]
@@ -662,8 +621,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     );
     lab.nodes[0].attach_management_signer(root).unwrap();
     let started = Instant::now();
-    let now =
-        submit_propagate_observe(&mut lab, started, &[0, 1, 2], 1500, operations, 6, |_| true);
+    let now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], 1500, operations, 6, |_| true);
     let statistics = lab.nodes[0].statistics_snapshot(WALL + now / 1000, now);
     assert_eq!(
         statistics.counters[crate::telemetry::Counter::ConfigSubmitAccepted as usize],
@@ -673,11 +631,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         statistics.counters[crate::telemetry::Counter::ConfigCommitted as usize],
         6
     );
-    assert!(
-        statistics.histograms[crate::telemetry::HistogramKind::ManagementPersistMicros as usize]
-            .count
-            > 0
-    );
+    assert!(statistics.histograms[crate::telemetry::HistogramKind::ManagementPersistMicros as usize].count > 0);
     submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, leases, 8, |lab| {
         lab.nodes.iter().all(|node| {
             node.access_gate
@@ -700,29 +654,20 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     // Punching can install a relayed path first and promote a direct one later. The pinned path
     // must already egress to the receiver itself, because the issuer stops polling below.
     let direct = |lab: &Lab, now: u64| {
-        lab.nodes[1]
-            .mesh_paths(ids[2], now)
-            .into_iter()
-            .find(|path| {
-                lab.nodes[1]
-                    .path_runtime
-                    .paths
-                    .route(*path, now / 1000)
-                    .is_ok_and(|route| route.next == ids[2] && route.peer == ids[2])
-            })
+        lab.nodes[1].mesh_paths(ids[2], now).into_iter().find(|path| {
+            lab.nodes[1]
+                .path_runtime
+                .paths
+                .route(*path, now / 1000)
+                .is_ok_and(|route| route.next == ids[2] && route.peer == ids[2])
+        })
     };
-    let mut now = pump_until(&mut lab, started, &[0, 1, 2], |lab, now| {
-        direct(lab, now).is_some()
-    });
+    let mut now = pump_until(&mut lab, started, &[0, 1, 2], |lab, now| direct(lab, now).is_some());
     let path = direct(&lab, now).expect("a current direct managed path");
     let mut bytes = packet();
     let epoch = lab.nodes[1].session_epoch(ids[2]).unwrap();
-    let first_frames = lab.nodes[1]
-        .send_packet(path, &bytes, 8, Some(false), now)
-        .unwrap();
-    let first_counter = bee_wire::DataHeader::decode(&first_frames[0])
-        .unwrap()
-        .counter;
+    let first_frames = lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now).unwrap();
+    let first_counter = bee_wire::DataHeader::decode(&first_frames[0]).unwrap().counter;
     pump_until(&mut lab, started, &[0, 1, 2], |lab, _| {
         lab.nodes[2]
             .receive_ip()
@@ -735,9 +680,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     icmp[20..].fill(0);
     icmp[20] = 8;
     for payload in [&bytes, &icmp] {
-        lab.nodes[1]
-            .send_packet(path, payload, 8, Some(false), now)
-            .unwrap();
+        lab.nodes[1].send_packet(path, payload, 8, Some(false), now).unwrap();
         now = pump_until(&mut lab, started, &[0, 1, 2], |lab, _| {
             lab.nodes[2]
                 .receive_ip()
@@ -760,13 +703,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     lab.nodes[2].set_statistics_enabled(true);
     let deny = {
         use bee_core::management::{PacketAddrMatch, PacketFilterRule, PacketProto};
-        let root = lab.nodes[0]
-            .management_plane
-            .as_ref()
-            .unwrap()
-            .signer
-            .as_ref()
-            .unwrap();
+        let root = lab.nodes[0].management_plane.as_ref().unwrap().signer.as_ref().unwrap();
         op(
             root,
             12,
@@ -788,19 +725,12 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     };
     let deny_id = deny.id().unwrap();
     now = submit_propagate_observe(&mut lab, started, &[0, 2], now, [deny], 9, |_| true);
-    lab.nodes[1]
-        .send_packet(path, &bytes, 8, Some(false), now)
-        .unwrap();
-    now = pump_until(&mut lab, started, &[0, 2], |lab, _| {
-        !lab.nodes[2].inbox.is_empty()
-    });
+    lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now).unwrap();
+    now = pump_until(&mut lab, started, &[0, 2], |lab, _| !lab.nodes[2].inbox.is_empty());
     let bucket = crate::telemetry::DropReason::PacketAclDenied as usize;
     let before = lab.nodes[2].statistics_snapshot(WALL, now).drops[bucket];
     assert!(lab.nodes[2].receive_ip().is_none());
-    assert_eq!(
-        lab.nodes[2].statistics_snapshot(WALL, now).drops[bucket],
-        before + 1
-    );
+    assert_eq!(lab.nodes[2].statistics_snapshot(WALL, now).drops[bucket], before + 1);
     now = pump_until(&mut lab, started, &[0, 1, 2], |lab, _| {
         lab.nodes[1].management_ready() && lab.nodes[1].management_state().unwrap().head().0 == 9
     });
@@ -809,18 +739,9 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
         lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now),
         Err(Error::Rpc(RpcFailure::PacketAclDenied))
     ));
-    assert_eq!(
-        lab.nodes[1].statistics_snapshot(WALL, now).drops[bucket],
-        before + 1
-    );
+    assert_eq!(lab.nodes[1].statistics_snapshot(WALL, now).drops[bucket], before + 1);
     let remove = {
-        let root = lab.nodes[0]
-            .management_plane
-            .as_ref()
-            .unwrap()
-            .signer
-            .as_ref()
-            .unwrap();
+        let root = lab.nodes[0].management_plane.as_ref().unwrap().signer.as_ref().unwrap();
         op(
             root,
             13,
@@ -835,13 +756,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
 
     let old_packet = bytes.clone();
     let renumber = {
-        let root = lab.nodes[0]
-            .management_plane
-            .as_ref()
-            .unwrap()
-            .signer
-            .as_ref()
-            .unwrap();
+        let root = lab.nodes[0].management_plane.as_ref().unwrap().signer.as_ref().unwrap();
         op(
             root,
             10,
@@ -878,9 +793,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     ));
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
     bytes[19] = 3;
-    let frames = lab.nodes[1]
-        .send_packet(path, &bytes, 8, Some(false), now)
-        .unwrap();
+    let frames = lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now).unwrap();
     assert_eq!(
         bee_wire::DataHeader::decode(&frames[0]).unwrap().counter,
         first_counter + 4
@@ -905,34 +818,25 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
             .is_ok_and(|route| route.next == ids[2] && route.peer == ids[2]),
         "the pinned path must egress to the receiver once the issuer stops polling"
     );
-    lab.nodes[1]
-        .send_packet(path, &bytes, 8, Some(false), now)
-        .unwrap();
+    lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now).unwrap();
     now = pump_until(&mut lab, started, &[1, 2], |lab, _| {
         lab.nodes[2]
             .receive_ip()
             .is_some_and(|received| received.packet == bytes)
     });
     let plane = lab.nodes[0].management_plane.as_ref().unwrap();
-    assert_eq!(
-        plane.acl_scope(&revoke.action),
-        Some((ids[1], node_resource(&ids[2])))
-    );
+    assert_eq!(plane.acl_scope(&revoke.action), Some((ids[1], node_resource(&ids[2]))));
     now = submit_propagate_observe(&mut lab, started, &[0, 1, 2], now, [revoke], 12, |_| true);
     let sent = lab.nodes[1].stats.sent_data;
     assert!(matches!(
         lab.nodes[1].send_packet(path, &bytes, 8, Some(false), now),
-        Err(Error::Governance(
-            bee_core::management::GovernanceError::AclDenied
-        ))
+        Err(Error::Governance(bee_core::management::GovernanceError::AclDenied))
     ));
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
     icmp[19] = 3;
     assert!(matches!(
         lab.nodes[1].send_packet(path, &icmp, 8, Some(false), now),
-        Err(Error::Governance(
-            bee_core::management::GovernanceError::AclDenied
-        ))
+        Err(Error::Governance(bee_core::management::GovernanceError::AclDenied))
     ));
     assert_eq!(lab.nodes[1].stats.sent_data, sent);
 
@@ -940,13 +844,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
     // No forged view, session, path, or credentials are installed for these negatives.
     let expires = WALL + now / 1000 + 10;
     let term = {
-        let root = lab.nodes[0]
-            .management_plane
-            .as_ref()
-            .unwrap()
-            .signer
-            .as_ref()
-            .unwrap();
+        let root = lab.nodes[0].management_plane.as_ref().unwrap().signer.as_ref().unwrap();
         op(
             root,
             11,
@@ -985,9 +883,7 @@ fn real_udp_config_sync_and_issuer_offline_data_use_the_last_confirmed_state() {
 
 #[test]
 fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
-    use bee_core::management::{
-        GrantCapability, PoolKind, Scope, SetGuestPolicy, SetIpPool, principal_id,
-    };
+    use bee_core::management::{GrantCapability, PoolKind, Scope, SetGuestPolicy, SetIpPool, principal_id};
     use bee_core::service::{
         grant::{Capability, Grant, guest_id},
         policy::{Effect as LegacyEffect, Event, Key},
@@ -1146,10 +1042,8 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
                 == 4
     });
     let wall = WALL + now / 1000;
-    let first =
-        serde_json::to_value(lab.nodes[0].guest_bundle(grant, 0, wall, now).unwrap()).unwrap();
-    let second =
-        serde_json::to_value(lab.nodes[0].guest_bundle(grant, 1, wall, now).unwrap()).unwrap();
+    let first = serde_json::to_value(lab.nodes[0].guest_bundle(grant, 0, wall, now).unwrap()).unwrap();
+    let second = serde_json::to_value(lab.nodes[0].guest_bundle(grant, 1, wall, now).unwrap()).unwrap();
     assert_ne!(first["guest_addresses"], second["guest_addresses"]);
     assert!(
         lab.nodes[0]
@@ -1162,27 +1056,11 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
     lab.nodes[0].management_plane.as_mut().unwrap().guest_cache = None;
     for _ in 0..8 {
         let own = lab.nodes[0].id();
-        assert!(
-            lab.nodes[0]
-                .receive_management(own, &[0], wall, now)
-                .is_err()
-        );
+        assert!(lab.nodes[0].receive_management(own, &[0], wall, now).is_err());
     }
-    assert!(
-        lab.nodes[0]
-            .management_plane
-            .as_ref()
-            .unwrap()
-            .guest_cache
-            .is_none()
-    );
+    assert!(lab.nodes[0].management_plane.as_ref().unwrap().guest_cache.is_none());
     let _ = lab.nodes[0].collect_guest_leases(wall, now).unwrap();
-    assert!(
-        lab.nodes[0]
-            .collect_guest_leases(wall, now)
-            .unwrap()
-            .is_none()
-    );
+    assert!(lab.nodes[0].collect_guest_leases(wall, now).unwrap().is_none());
     assert!(
         lab.nodes[0]
             .management_state()
@@ -1221,11 +1099,7 @@ fn managed_guest_bundle_requests_are_per_cap_and_revoke_independently() {
     );
     let plane = lab.nodes[0].management_plane.as_ref().unwrap();
     let mut address_state = (*plane.addresses).clone();
-    assert!(
-        address_state
-            .accept(stale, &plane.state, wall, now)
-            .is_err()
-    );
+    assert!(address_state.accept(stale, &plane.state, wall, now).is_err());
 }
 
 #[test]
@@ -1242,12 +1116,7 @@ fn managed_binding_requires_the_original_member_state_pair() {
     lab.nodes[0].identity.write_private(&mut file).unwrap();
     drop(file);
     let ticket = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
-    let mut management = lab.nodes[0]
-        .enrollment
-        .as_ref()
-        .unwrap()
-        .management_config
-        .clone();
+    let mut management = lab.nodes[0].enrollment.as_ref().unwrap().management_config.clone();
     management.initialize = false;
     let state_file = management.state_file.clone();
     let mut ipam_file = state_file.as_os_str().to_os_string();
@@ -1310,14 +1179,9 @@ fn managed_binding_requires_the_original_member_state_pair() {
             }
         }
         for (path, bytes) in &snapshots {
-            let missing = (*path == sequence && missing_sequence)
-                || (*path == authorization && missing_authorization);
+            let missing = (*path == sequence && missing_sequence) || (*path == authorization && missing_authorization);
             if missing {
-                assert!(
-                    !path.exists(),
-                    "managed recovery created {}",
-                    path.display()
-                );
+                assert!(!path.exists(), "managed recovery created {}", path.display());
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -1389,20 +1253,14 @@ fn drain_persist(plane: &mut Plane) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while plane.busy {
         crate::runtime::handle().block_on(async {
-            tokio::time::timeout_at(
-                deadline.into(),
-                std::future::poll_fn(|cx| plane.poll_ready(cx)),
-            )
-            .await
-            .expect("management worker did not notify")
-            .unwrap();
+            tokio::time::timeout_at(deadline.into(), std::future::poll_fn(|cx| plane.poll_ready(cx)))
+                .await
+                .expect("management worker did not notify")
+                .unwrap();
         });
         assert!(plane.busy);
         plane.tick(&[], WALL, 2000).unwrap();
-        assert!(
-            Instant::now() < deadline,
-            "management worker did not publish"
-        );
+        assert!(Instant::now() < deadline, "management worker did not publish");
     }
 }
 
@@ -1593,13 +1451,10 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
     }
     for action in address_actions(&[(peer, 1), (own, 2)]) {
         let sequence = state.head().0 + 1;
-        let commit = state
-            .prepare(op(&root, sequence, action, vec![]), &root, WALL)
-            .unwrap();
+        let commit = state.prepare(op(&root, sequence, action, vec![]), &root, WALL).unwrap();
         state.accept(commit).unwrap();
     }
-    let mut addresses =
-        bee_core::ipam::State::new([7; 6], own, [1; 16].try_into().unwrap()).unwrap();
+    let mut addresses = bee_core::ipam::State::new([7; 6], own, [1; 16].try_into().unwrap()).unwrap();
     addresses.tick(&state, WALL, 0).unwrap();
     addresses.tick(&state, WALL, 2000).unwrap();
     let ready = Arc::new(AtomicBool::new(true));
@@ -1645,12 +1500,7 @@ fn queued_delivery_rechecks_the_current_view_without_another_poll() {
     );
     let commit = state.prepare(deny, &root, WALL).unwrap();
     state.accept(commit).unwrap();
-    lab.nodes[0]
-        .access_gate
-        .management_view
-        .as_mut()
-        .unwrap()
-        .state = Arc::new(state);
+    lab.nodes[0].access_gate.management_view.as_mut().unwrap().state = Arc::new(state);
     lab.nodes[0].inbox.push_back(received());
     assert!(lab.nodes[0].receive_ip().is_none());
 }

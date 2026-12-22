@@ -26,14 +26,14 @@ use bee_core::{
     Error, NetworkId, Result,
     identity::{Identity, network_id},
     management::{
-        Action, AddMember, AddressClaimKind, DhtMode, Effect, GrantCapability, MANAGE_PEERING, Op,
-        OperationClaims, PERMANENT, PoolKind, PutAclRule, RemoveMember, ReserveAddress,
-        RevokeCapability, Scope, SetConnectivityPolicy, SetIpPool, node_resource, principal_id,
+        Action, AddMember, AddressClaimKind, DhtMode, Effect, GrantCapability, MANAGE_PEERING, Op, OperationClaims,
+        PERMANENT, PoolKind, PutAclRule, RemoveMember, ReserveAddress, RevokeCapability, Scope, SetConnectivityPolicy,
+        SetIpPool, node_resource, principal_id,
     },
     membership::Ticket,
     native::{
-        ConnectionLease, Endpoint, Group, Host, HostBinding, Interface, Limits, Listener,
-        MappingProtocol, Protocol, Source, Spec,
+        ConnectionLease, Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, MappingProtocol, Protocol,
+        Source, Spec,
     },
 };
 use mainline::Dht;
@@ -94,10 +94,7 @@ fn permit(ids: &[Identity; 3]) -> Result<HostPermit> {
             // Replies come back from both responders, so their aliases must be accepted here
             // as well; the per-datagram DHT target check still restricts them to the two
             // declared announce/get_peers endpoints.
-            test_support::listener(
-                SOURCE,
-                &[*SOURCE.ip(), *HOLDER.ip(), *BOOTSTRAP.ip()].map(Into::into),
-            ),
+            test_support::listener(SOURCE, &[*SOURCE.ip(), *HOLDER.ip(), *BOOTSTRAP.ip()].map(Into::into)),
         ],
         limits: Limits {
             max_connections: 8,
@@ -230,10 +227,7 @@ fn responder(
 
 /// The KRPC method of a bencoded request, for fixture diagnostics only.
 fn request_kind(request: &[u8]) -> &'static str {
-    let start = request
-        .windows(3)
-        .position(|window| window == b"1:q")
-        .map(|at| at + 3);
+    let start = request.windows(3).position(|window| window == b"1:q").map(|at| at + 3);
     let Some(start) = start else {
         return "unknown";
     };
@@ -332,10 +326,7 @@ fn bencode_bytes<'a>(request: &'a [u8], marker: &[u8], length: usize) -> Option<
 fn bencode_int(request: &[u8], marker: &[u8]) -> Option<u64> {
     let start = request.windows(marker.len()).position(|w| w == marker)? + marker.len();
     let end = start + request.get(start..)?.iter().position(|b| *b == b'e')?;
-    std::str::from_utf8(request.get(start..end)?)
-        .ok()?
-        .parse()
-        .ok()
+    std::str::from_utf8(request.get(start..end)?).ok()?.parse().ok()
 }
 
 /// A fixture DHT server that really stores what an `announce_peer` tells it and serves that value
@@ -346,10 +337,7 @@ fn bencode_int(request: &[u8], marker: &[u8]) -> Option<u64> {
 /// Ask the fixture store for the key over one KRPC exchange and return the peers it serves. This
 /// reads what the fixture actually stored, so a client library's bootstrap details cannot hide it.
 fn store_read(store: SocketAddrV4, key: [u8; 20]) -> Result<Vec<SocketAddrV4>> {
-    let socket = test_support::bind_udp(
-        SocketAddrV4::new(*store.ip(), 6_883),
-        Duration::from_secs(1),
-    )?;
+    let socket = test_support::bind_udp(SocketAddrV4::new(*store.ip(), 6_883), Duration::from_secs(1))?;
     let mut request = Vec::new();
     request.extend_from_slice(b"d1:ad2:id20:");
     request.extend_from_slice(&[0x59; 20]);
@@ -405,12 +393,7 @@ fn fixture_reply(
     if kind == "get_peers" && !values.is_empty() {
         let compact: Vec<u8> = values
             .iter()
-            .flat_map(|peer| {
-                peer.ip()
-                    .octets()
-                    .into_iter()
-                    .chain(peer.port().to_be_bytes())
-            })
+            .flat_map(|peer| peer.ip().octets().into_iter().chain(peer.port().to_be_bytes()))
             .collect();
         eprintln!(
             "native_isolated_dht store reply get_peers values={} bytes={}",
@@ -472,10 +455,7 @@ fn fixture_reply_matches_the_store_reader_and_mainline_contract() {
         assert_eq!(has(b"5:nodes"), !has_peers, "{kind} {tid:?}");
         assert_eq!(has(b"5:token"), kind == "get_peers");
         if kind == "find_node" {
-            assert!(
-                has(b"5:nodes26"),
-                "find_node must name a node for bootstrap"
-            );
+            assert!(has(b"5:nodes26"), "find_node must name a node for bootstrap");
         }
         assert_eq!((reply.first(), reply.last()), (Some(&b'd'), Some(&b'e')));
         for key in [b"1:r".as_slice(), b"2:id", b"2:ip", b"1:t", b"1:y"] {
@@ -483,12 +463,8 @@ fn fixture_reply_matches_the_store_reader_and_mainline_contract() {
         }
         if tid.len() == 4 {
             let message = Message::from_bytes(&reply).expect("mainline must decode the reply");
-            let MessageType::Response(ResponseSpecific::GetPeers(answer)) = message.message_type
-            else {
-                panic!(
-                    "expected a get_peers response, got {:?}",
-                    message.message_type
-                );
+            let MessageType::Response(ResponseSpecific::GetPeers(answer)) = message.message_type else {
+                panic!("expected a get_peers response, got {:?}", message.message_type);
             };
             assert_eq!(answer.values, values);
             assert_eq!(answer.responder_id.as_bytes(), &id);
@@ -530,11 +506,7 @@ fn fixture_measures_only_get_peers_and_keeps_the_old_answer_path() {
     // The old fixture behaviour: an open gate answers every method, get_peers included.
     for bytes in [&ping, &find, &get_peers] {
         let outcome = measure(bytes, true);
-        assert!(
-            outcome.answered,
-            "an open gate must answer {}",
-            outcome.kind
-        );
+        assert!(outcome.answered, "an open gate must answer {}", outcome.kind);
         assert_eq!(outcome.measured, outcome.kind == "get_peers");
     }
     // An unrelated datagram is neither counted nor suppressed.
@@ -554,17 +526,11 @@ fn fixture_measures_only_get_peers_and_keeps_the_old_answer_path() {
     bootstrap.extend_from_slice(&holder_id);
     bootstrap.extend_from_slice(&[11, 0, 0, 3]);
     bootstrap.extend_from_slice(&6882u16.to_be_bytes());
-    assert_eq!(
-        advertised(holder_id, true, true),
-        [holder.clone(), undeclared].concat()
-    );
+    assert_eq!(advertised(holder_id, true, true), [holder.clone(), undeclared].concat());
     assert_eq!(advertised(holder_id, true, false), holder);
     // The black-hole profile names the bound bootstrap it already talks to, never the holder.
     assert_eq!(advertised(holder_id, false, false), bootstrap);
-    assert_ne!(
-        advertised(holder_id, false, false),
-        advertised(holder_id, true, false)
-    );
+    assert_ne!(advertised(holder_id, false, false), advertised(holder_id, true, false));
 }
 
 fn store_responder(
@@ -657,11 +623,7 @@ fn transaction(request: &[u8]) -> Option<Vec<u8>> {
         .ok()?;
     let valid = request.get(index) == Some(&b':') && (1..=64).contains(&length);
     valid
-        .then(|| {
-            request
-                .get(index + 1..index + 1 + length)
-                .map(<[u8]>::to_vec)
-        })
+        .then(|| request.get(index + 1..index + 1 + length).map(<[u8]>::to_vec))
         .flatten()
 }
 
@@ -808,12 +770,7 @@ fn out_of_set_probe() -> Result<(Ipv4Addr, i32)> {
     let probed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 3), 9999);
     let mut probe = None;
     let mut probe_error = None;
-    for alias in [
-        *MESH.ip(),
-        *HOLDER.ip(),
-        *BOOTSTRAP.ip(),
-        Ipv4Addr::UNSPECIFIED,
-    ] {
+    for alias in [*MESH.ip(), *HOLDER.ip(), *BOOTSTRAP.ip(), Ipv4Addr::UNSPECIFIED] {
         let socket = UdpSocket::bind(SocketAddrV4::new(alias, 0))?;
         match socket.send_to(b"probe", SocketAddr::V4(probed)) {
             Ok(_) => {
@@ -847,9 +804,7 @@ fn out_of_set_probe() -> Result<(Ipv4Addr, i32)> {
 fn fixture(seed: bool) -> Result<()> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(15);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
@@ -973,19 +928,17 @@ fn fixture(seed: bool) -> Result<()> {
         eprintln!("native_isolated_dht stage=discovery");
         // The same protected record `protected_key` created holds the key the seeded record was
         // stored under; a second path would derive a different key.
-        let config = |bootstrap: Vec<SocketAddrV4>, names: Vec<String>| {
-            crate::connectivity::discovery::Config {
-                secret: scratch.record(),
-                seeds: vec![],
-                bootstrap,
-                bootstrap_names: names,
-                options: crate::connectivity::discovery::DhtOptions {
-                    read_only: Some(true),
-                    ..Default::default()
-                },
-                source_socket: None,
-                announce: false,
-            }
+        let config = |bootstrap: Vec<SocketAddrV4>, names: Vec<String>| crate::connectivity::discovery::Config {
+            secret: scratch.record(),
+            seeds: vec![],
+            bootstrap,
+            bootstrap_names: names,
+            options: crate::connectivity::discovery::DhtOptions {
+                read_only: Some(true),
+                ..Default::default()
+            },
+            source_socket: None,
+            announce: false,
         };
         // B-07: neither a host name nor a missing literal bootstrap may let the library fall back
         // to its own default public nodes; both starts are refused before any actor exists.
@@ -1008,10 +961,7 @@ fn fixture(seed: bool) -> Result<()> {
             while observer.recv_from(&mut buffer).is_ok() {
                 undeclared_hits += 1;
             }
-            if let Some((_, snapshot)) = node
-                .discovery
-                .as_ref()
-                .and_then(|worker| worker.test_snapshot())
+            if let Some((_, snapshot)) = node.discovery.as_ref().and_then(|worker| worker.test_snapshot())
                 && snapshot.sequence > 0
             {
                 // A seeded key is only satisfied by the announced address and no error. An empty
@@ -1020,8 +970,7 @@ fn fixture(seed: bool) -> Result<()> {
                 let satisfied = if seed {
                     snapshot.error.is_none() && snapshot.hints.contains(&announced)
                 } else {
-                    snapshot.hints.is_empty()
-                        && matches!(snapshot.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
+                    snapshot.hints.is_empty() && matches!(snapshot.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
                 };
                 if satisfied {
                     return Ok(Some(()));
@@ -1232,9 +1181,7 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
     // The harness owns the real payload deadline. This bound only keeps the payload from hanging
     // past it when the expected stop never arrives, so it stays above the 20 s allowance.
     let limit = started + Duration::from_secs(if mode == Lifecycle::Timeout { 25 } else { 15 });
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
@@ -1302,10 +1249,7 @@ fn lifecycle(mode: Lifecycle) -> Result<()> {
         },
         runtime.handle(),
     )?;
-    eprintln!(
-        "native_isolated_dht_lifecycle stop={} stage=lookup",
-        mode.name()
-    );
+    eprintln!("native_isolated_dht_lifecycle stop={} stage=lookup", mode.name());
     // Armed means: a real handler is installed and one real `get_peers` has been observed while no
     // result was published yet. Only then may the supervisor signal, and only then does the timeout
     // case's outer deadline matter. Pings and `find_node` are not evidence for this, so only the
@@ -1484,10 +1428,7 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
             host(Host::new("local").unwrap(), ids[0].public()),
             // The other node takes the second host label: a discovered tuple is only attributable
             // to a peer the permit already knows.
-            host(
-                Host::new("work").unwrap(),
-                peer.unwrap_or_else(|| ids[1].public()),
-            ),
+            host(Host::new("work").unwrap(), peer.unwrap_or_else(|| ids[1].public())),
             host(Host::new("node-a").unwrap(), ids[2].public()),
         ],
         interfaces: vec![Interface {
@@ -1507,11 +1448,7 @@ fn chain_permit(ids: &[Identity; 3], network: NetworkId, role: ChainRole) -> Res
             endpoint(Host::new("node-a").unwrap(), BOOTSTRAP),
         ]
         .into_iter()
-        .chain(
-            extra
-                .into_iter()
-                .map(|(host, address)| endpoint(host, address)),
-        )
+        .chain(extra.into_iter().map(|(host, address)| endpoint(host, address)))
         .collect(),
         listeners: vec![
             Listener {
@@ -1795,11 +1732,7 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
         state: Arc::new(state.clone()),
         ready: Arc::new(AtomicBool::new(true)),
         version: Arc::new(AtomicU64::new(1)),
-        addresses: Arc::new(ipam::State::new(
-            network,
-            expected[0].node,
-            expected[0].realm,
-        )?),
+        addresses: Arc::new(ipam::State::new(network, expected[0].node, expected[0].realm)?),
         routes_required: false,
         routes_version: 0,
         transport_version: 0,
@@ -1835,10 +1768,7 @@ fn ticket_ipam_readiness_requires_both_active_static_reservations() -> Result<()
     assert!(ticket_ipam_ready(&view, &expected));
     assert!(!ticket_ipam_ready(&view, &[]));
     assert!(!ticket_ipam_ready(&view, &expected[..1]));
-    assert!(!ticket_ipam_ready(
-        &view,
-        &[expected[0].clone(), expected[0].clone()]
-    ));
+    assert!(!ticket_ipam_ready(&view, &[expected[0].clone(), expected[0].clone()]));
     for wrong in [
         ReserveAddress {
             claim: bee_core::management::AddressClaimId::new([9; 32]).unwrap(),
@@ -1926,9 +1856,7 @@ fn chain_member_withdrawal(
             false
         },
     );
-    let announces_after = announces
-        .load(Ordering::Relaxed)
-        .saturating_sub(announces_before);
+    let announces_after = announces.load(Ordering::Relaxed).saturating_sub(announces_before);
     let gone = node.port_mapping_observation().is_none();
     (withdrawn, gone, announces_after)
 }
@@ -1966,21 +1894,12 @@ impl ChainCommits {
         })
     }
 
-    fn wait_head(
-        &self,
-        node: &mut Node,
-        head: u64,
-        seconds: u64,
-        commit_error: &'static str,
-    ) -> Result<()> {
+    fn wait_head(&self, node: &mut Node, head: u64, seconds: u64, commit_error: &'static str) -> Result<()> {
         self.wait(
             node,
             Instant::now() + Duration::from_secs(seconds),
             commit_error,
-            |node| {
-                node.management_state()
-                    .is_some_and(|state| state.head().0 == head)
-            },
+            |node| node.management_state().is_some_and(|state| state.head().0 == head),
         )
     }
 
@@ -2005,35 +1924,22 @@ impl ChainCommits {
 fn chain_body(mode: ChainMode) -> Result<()> {
     let degraded = mode == ChainMode::DhtUnreachable;
     let ticket_data = mode == ChainMode::TicketRevisionData;
-    let ticket_revision = matches!(
-        mode,
-        ChainMode::TicketRevision | ChainMode::TicketRevisionData
-    );
+    let ticket_revision = matches!(mode, ChainMode::TicketRevision | ChainMode::TicketRevisionData);
     use super::native_mapping_tests::{Forwarder, Gateway};
 
     let started = Instant::now();
     // One discovery cycle is one full lookup (about 13 s) and the announce follows it, so the case
     // needs more than a single query; the launcher's 35 s payload allowance still bounds it.
     let deadline = started + Duration::from_secs(32);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
-    let ids = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let ids = [Identity::generate()?, Identity::generate()?, Identity::generate()?];
     let network = network_id(&ids[0].public());
     let local = ids[0].id();
     let subject = ids[0].public();
     let publisher_public = subject;
     // Both sides' identities exist before either permit: each side's host list names the other.
-    let ids_b = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let ids_b = [Identity::generate()?, Identity::generate()?, Identity::generate()?];
     let peer = ids_b[0].id();
     let permit = chain_permit(
         &ids,
@@ -2337,20 +2243,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             } else {
                 mapping_deadline
             };
-            let driven = super::native_mapping_tests::drive(
-                &runtime,
-                &mut node,
-                started,
-                mapping_deadline,
-                |node| node.port_mapping_observation().is_some(),
-            );
+            let driven = super::native_mapping_tests::drive(&runtime, &mut node, started, mapping_deadline, |node| {
+                node.port_mapping_observation().is_some()
+            });
             if ticket_revision && Instant::now() >= deadline {
                 return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
             }
             if driven.is_err() {
-                let telemetry = node
-                    .telemetry
-                    .snapshot(wall, started.elapsed().as_millis() as u64);
+                let telemetry = node.telemetry.snapshot(wall, started.elapsed().as_millis() as u64);
                 eprintln!(
                     "native_isolated_chain stage=miss attempts={} successes={} snapshot={}",
                     telemetry.counters[crate::telemetry::Counter::PortMappingAttempts as usize],
@@ -2416,15 +2316,10 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let refused_by = match node.enable_port_mapping(binding, runtime.handle()) {
                 Ok(()) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_RESTART_ACCEPTED")),
                 Err(Error::Invalid("PORT_MAPPING_SCOPE_DENIED")) => "PORT_MAPPING_SCOPE_DENIED",
-                Err(Error::PortMapping(bee_core::PortMappingError::CleanupPending)) => {
-                    "PORT_MAPPING_CLEANUP_PENDING"
-                }
+                Err(Error::PortMapping(bee_core::PortMappingError::CleanupPending)) => "PORT_MAPPING_CLEANUP_PENDING",
                 Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_POLICY_CODE")),
             };
-            let head_after = node
-                .management_state()
-                .map(|state| state.head().0)
-                .unwrap_or(0);
+            let head_after = node.management_state().map(|state| state.head().0).unwrap_or(0);
             if head_after != head_before + 1 {
                 return Err(Error::Invalid("NATIVE_CHAIN_POLICY_HEAD"));
             }
@@ -2454,21 +2349,15 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         } else {
             probe_deadline
         };
-        let _ = super::native_mapping_tests::drive(
-            &runtime,
-            &mut node,
-            started,
-            probe_deadline,
-            |node| {
-                node.stats
-                    .drop_reasons
-                    .get(&DropReason::Unauthorized)
-                    .copied()
-                    .unwrap_or(0)
-                    > denied_before
-                    && forwarder.facts().0 >= 1
-            },
-        );
+        let _ = super::native_mapping_tests::drive(&runtime, &mut node, started, probe_deadline, |node| {
+            node.stats
+                .drop_reasons
+                .get(&DropReason::Unauthorized)
+                .copied()
+                .unwrap_or(0)
+                > denied_before
+                && forwarder.facts().0 >= 1
+        });
         if ticket_revision && Instant::now() >= deadline {
             return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
         }
@@ -2488,9 +2377,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // The dynamic-peer role admits an unknown public IPv4 UDP source by design, so a relayed
         // probe may be accepted instead of denied. Arrival is proven by the forwarder's own
         // counters; a denial, when it happens, is recorded but no longer required.
-        eprintln!(
-            "native_isolated_chain stage=probe forwarded={forwarded} denied={denied_before}->{denied}"
-        );
+        eprintln!("native_isolated_chain stage=probe forwarded={forwarded} denied={denied_before}->{denied}");
         let _ = denied_before;
         eprintln!("native_isolated_chain stage=discovery");
         let seed_path_a = scratch.0.join("seeds-publisher");
@@ -2525,28 +2412,26 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         let mut published = false;
         let mut forced = 0usize;
         let mut last_cycle = Instant::now() - Duration::from_millis(500);
-        let _ =
-            super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
-                if degraded {
-                    // The storage target never answers, so the first stable refusal is the result.
-                    return node
-                        .discovery
-                        .as_ref()
-                        .and_then(|worker| worker.test_snapshot())
-                        .and_then(|(_, snapshot)| snapshot.announce_error)
-                        .is_some_and(|code| code.starts_with("DHT_PUT_"));
-                }
-                // The worker's first cycle starts before this Node can approve anything and the next
-                // one is sixty seconds away, so ask for extra cycles while an approval exists. The
-                // control channel is bounded, so a refused request is retried instead of trusted.
-                if force_approved_cycle(node, &mut last_cycle, 200) {
-                    forced += 1;
-                }
-                let found = store_read(HOLDER, read_key)
-                    .is_ok_and(|peers| peers.contains(&observation.external));
-                published |= found;
-                found
-            });
+        let _ = super::native_mapping_tests::drive(&runtime, &mut node, started, deadline, |node| {
+            if degraded {
+                // The storage target never answers, so the first stable refusal is the result.
+                return node
+                    .discovery
+                    .as_ref()
+                    .and_then(|worker| worker.test_snapshot())
+                    .and_then(|(_, snapshot)| snapshot.announce_error)
+                    .is_some_and(|code| code.starts_with("DHT_PUT_"));
+            }
+            // The worker's first cycle starts before this Node can approve anything and the next
+            // one is sixty seconds away, so ask for extra cycles while an approval exists. The
+            // control channel is bounded, so a refused request is retried instead of trusted.
+            if force_approved_cycle(node, &mut last_cycle, 200) {
+                forced += 1;
+            }
+            let found = store_read(HOLDER, read_key).is_ok_and(|peers| peers.contains(&observation.external));
+            published |= found;
+            found
+        });
         if ticket_revision && Instant::now() >= deadline {
             return Err(Error::Invalid("NATIVE_CHAIN_TICKET_DEADLINE"));
         }
@@ -2587,9 +2472,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // Both proofs must hold: the store's own record (what a real announce_peer told it) and an
         // independent client that reads the same tuple back over the same fixture server.
         let stored_ok = stored.lock().unwrap().contains(&observation.external);
-        eprintln!(
-            "native_isolated_chain stage=put-check stored={stored_ok} client_read={published}"
-        );
+        eprintln!("native_isolated_chain stage=put-check stored={stored_ok} client_read={published}");
         if !stored_ok || !published {
             let (hints, announce_error, lookup_error) = node
                 .discovery
@@ -2605,9 +2488,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             eprintln!(
                 "native_isolated_chain stage=put-miss hints={hints} announce_error={announce_error} lookup_error={lookup_error} responder_hits={} forced={forced} approval={:?} mapping={:?}",
                 hits.load(Ordering::Relaxed),
-                node.discovery
-                    .as_ref()
-                    .and_then(|worker| worker.test_approval()),
+                node.discovery.as_ref().and_then(|worker| worker.test_approval()),
                 node.port_mapping_observation().map(|observed| (
                     observed.generation,
                     observed.observed_ms,
@@ -2673,10 +2554,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                     .enrollment
                     .as_ref()
                     .ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_ENROLLMENT"))?;
-                if !changed
-                    || state.own != replacement
-                    || state.members.ticket(&local) != Some(&replacement)
-                {
+                if !changed || state.own != replacement || state.members.ticket(&local) != Some(&replacement) {
                     return Err(Error::Invalid("NATIVE_CHAIN_TICKET_NOT_ACCEPTED"));
                 }
                 state.own.claims.revision
@@ -2705,15 +2583,15 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 return Err(Error::Invalid("NATIVE_CHAIN_TICKET_NOT_WITHDRAWN"));
             }
             let code = match node.admit_member_ticket(old_ticket, wall, now) {
-                Err(Error::Rpc(failure)) if failure.reason() == "STALE_REVISION" => {
-                    "STALE_REVISION"
-                }
+                Err(Error::Rpc(failure)) if failure.reason() == "STALE_REVISION" => "STALE_REVISION",
                 Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_CODE")),
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_TICKET_STALE_ACCEPTED")),
             };
-            if node.enrollment.as_ref().is_none_or(|state| {
-                state.own != replacement || state.members.ticket(&local) != Some(&replacement)
-            }) || node.management_state().map(|state| state.head()) != Some(head_after)
+            if node
+                .enrollment
+                .as_ref()
+                .is_none_or(|state| state.own != replacement || state.members.ticket(&local) != Some(&replacement))
+                || node.management_state().map(|state| state.head()) != Some(head_after)
                 || node.port_mapping_serial != generation_after
                 || node.port_mapping_observation().is_some()
                 || old_owner.current()
@@ -2758,9 +2636,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                                 .test_announce_result(handle.clone(), old_approval)
                             {
                                 if Instant::now() >= deadline {
-                                    return Err(Error::Invalid(
-                                        "NATIVE_CHAIN_TICKET_CYCLE_TIMEOUT",
-                                    ));
+                                    return Err(Error::Invalid("NATIVE_CHAIN_TICKET_CYCLE_TIMEOUT"));
                                 }
                                 return Ok(outcome);
                             }
@@ -2817,17 +2693,16 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 || !approval_gone
                 || !generation_advanced
                 || head_after != head_before
-                || node.enrollment.as_ref().is_none_or(|state| {
-                    state.own != replacement || state.members.ticket(&local) != Some(&replacement)
-                })
+                || node
+                    .enrollment
+                    .as_ref()
+                    .is_none_or(|state| state.own != replacement || state.members.ticket(&local) != Some(&replacement))
             {
                 return Err(Error::Invalid("NATIVE_CHAIN_TICKET_FINAL_STATE"));
             }
             // In-flight I/O cannot be recalled. This global delta is diagnostic only; the tracked
             // cycle's NotAttempted result is the evidence that this cycle attempted no PUT.
-            let inflight_announces = announces
-                .load(Ordering::Relaxed)
-                .saturating_sub(announces_before);
+            let inflight_announces = announces.load(Ordering::Relaxed).saturating_sub(announces_before);
             ticket_record = Some((
                 revision_before,
                 revision_after,
@@ -2860,9 +2735,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 Err(Error::Rpc(bee_core::RpcFailure::PermissionDenied)) => "NATIVE_BIND_DENIED",
                 // Any other refusal or an acceptance means this case did not observe the bind rule.
                 Err(_) => {
-                    return Err(Error::Invalid(
-                        "NATIVE_CHAIN_FOREIGN_INTERFACE_UNATTRIBUTED",
-                    ));
+                    return Err(Error::Invalid("NATIVE_CHAIN_FOREIGN_INTERFACE_UNATTRIBUTED"));
                 }
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_FOREIGN_INTERFACE_ALLOWED")),
             };
@@ -2968,12 +2841,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             // Auxiliary view only: it must agree with the commits, but the product refusal below
             // is what this case counts.
             let held = node.management_state().and_then(|state| {
-                state.capability_for(
-                    principal_id(&ids_b[0].public()),
-                    MANAGE_PEERING,
-                    Scope::Network,
-                    wall,
-                )
+                state.capability_for(principal_id(&ids_b[0].public()), MANAGE_PEERING, Scope::Network, wall)
             });
             if held != Some(grant_id) {
                 return Err(Error::Invalid("NATIVE_CHAIN_PROOF_VIEW"));
@@ -2994,12 +2862,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             node.submit_config(revoke, wall, 0)?;
             commits.wait_head(&mut node, 12, 3, "NATIVE_CHAIN_REVOKE_NOT_COMMITTED")?;
             let withdrawn = node.management_state().and_then(|state| {
-                state.capability_for(
-                    principal_id(&ids_b[0].public()),
-                    MANAGE_PEERING,
-                    Scope::Network,
-                    wall,
-                )
+                state.capability_for(principal_id(&ids_b[0].public()), MANAGE_PEERING, Scope::Network, wall)
             });
             if withdrawn.is_some() {
                 return Err(Error::Invalid("NATIVE_CHAIN_REVOKE_VIEW"));
@@ -3025,9 +2888,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             )?;
             let head_before = node.management_state().map_or(0, |state| state.head().0);
             let code = match node.submit_config(after, wall, 0) {
-                Err(Error::Governance(
-                    bee_core::management::GovernanceError::RevokedCapability,
-                )) => "MANAGEMENT_REVOKED_CAPABILITY",
+                Err(Error::Governance(bee_core::management::GovernanceError::RevokedCapability)) => {
+                    "MANAGEMENT_REVOKED_CAPABILITY"
+                }
                 Err(_) => "OTHER",
                 Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_REVOKED_ACCEPTED")),
             };
@@ -3057,12 +2920,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let mut observed_wall = 0;
             // Refresh only while valid so the first expired poll cannot hide an announce.
             let mut announces_before = announces.load(Ordering::Relaxed);
-            let expired = super::native_mapping_tests::drive(
-                &runtime,
-                &mut node,
-                started,
-                expiry_deadline,
-                |_node| match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            let expired = super::native_mapping_tests::drive(&runtime, &mut node, started, expiry_deadline, |_node| {
+                match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
                     Ok(since) => {
                         observed_wall = since.as_secs();
                         if observed_wall < member_expires {
@@ -3077,8 +2936,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                         clock_error = Some(Error::Invalid("MAPPING_FIXTURE_CLOCK"));
                         true
                     }
-                },
-            );
+                }
+            });
             if let Some(error) = clock_error {
                 return Err(error);
             }
@@ -3196,8 +3055,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                         .as_ref()
                         .and_then(|worker| worker.test_snapshot())
                         .is_some_and(|(_, snapshot)| {
-                            snapshot.error.is_none()
-                                && snapshot.hints.contains(&observation.external)
+                            snapshot.error.is_none() && snapshot.hints.contains(&observation.external)
                         })
                 },
             );
@@ -3225,24 +3083,16 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             let forward_b = Forwarder::start(CHAIN_EXTERNAL_B, MESH, wall + 40)?;
             let change_deadline = Instant::now() + Duration::from_secs(25);
             let mut last_cycle = Instant::now() - Duration::from_millis(500);
-            let walked = super::native_mapping_tests::drive(
-                &runtime,
-                &mut node,
-                started,
-                change_deadline,
-                |node| {
-                    // The worker's next scheduled cycle is a minute away, so ask for one whenever a
-                    // fresh approval exists; the request is bounded and retried, never trusted.
-                    force_approved_cycle(node, &mut last_cycle, 200);
-                    node.port_mapping_observation()
-                        .is_some_and(|observed| observed.external == CHAIN_EXTERNAL_B)
-                        && stored.lock().unwrap().contains(&CHAIN_EXTERNAL_B)
-                },
-            );
+            let walked = super::native_mapping_tests::drive(&runtime, &mut node, started, change_deadline, |node| {
+                // The worker's next scheduled cycle is a minute away, so ask for one whenever a
+                // fresh approval exists; the request is bounded and retried, never trusted.
+                force_approved_cycle(node, &mut last_cycle, 200);
+                node.port_mapping_observation()
+                    .is_some_and(|observed| observed.external == CHAIN_EXTERNAL_B)
+                    && stored.lock().unwrap().contains(&CHAIN_EXTERNAL_B)
+            });
             let observed = node.port_mapping_observation();
-            let announces_after = announces
-                .load(Ordering::Relaxed)
-                .saturating_sub(announces_before);
+            let announces_after = announces.load(Ordering::Relaxed).saturating_sub(announces_before);
             let switched = observed
                 .as_ref()
                 .is_some_and(|value| value.external == CHAIN_EXTERNAL_B);
@@ -3271,13 +3121,9 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             gateway.join()?;
             eprintln!("native_isolated_chain stage=mapping-expiry-fault gateway_joined=true");
             let expiry_deadline = Instant::now() + Duration::from_secs(20);
-            let walked = super::native_mapping_tests::drive(
-                &runtime,
-                &mut node,
-                started,
-                expiry_deadline,
-                |node| node.port_mapping_observation().is_none(),
-            );
+            let walked = super::native_mapping_tests::drive(&runtime, &mut node, started, expiry_deadline, |node| {
+                node.port_mapping_observation().is_none()
+            });
             let observation_gone = node.port_mapping_observation().is_none();
             let approval_gone = node
                 .discovery
@@ -3290,16 +3136,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 worker.test_cycle();
             }
             let revive_deadline = Instant::now() + Duration::from_millis(800);
-            let _ = super::native_mapping_tests::drive(
-                &runtime,
-                &mut node,
-                started,
-                revive_deadline,
-                |_| false,
-            );
-            let announces_after = announces
-                .load(Ordering::Relaxed)
-                .saturating_sub(announces_before);
+            let _ = super::native_mapping_tests::drive(&runtime, &mut node, started, revive_deadline, |_| false);
+            let announces_after = announces.load(Ordering::Relaxed).saturating_sub(announces_before);
             let still_gone = node.port_mapping_observation().is_none()
                 && node
                     .discovery
@@ -3310,12 +3148,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 "native_isolated_chain stage=mapping-expired expired={observation_gone} \
                  approval_gone={approval_gone} still_gone={still_gone}"
             );
-            if walked.is_err()
-                || !observation_gone
-                || !approval_gone
-                || !still_gone
-                || announces_after != 0
-            {
+            if walked.is_err() || !observation_gone || !approval_gone || !still_gone || announces_after != 0 {
                 return Err(Error::Invalid("NATIVE_CHAIN_MAPPING_NOT_EXPIRED"));
             }
             chain_drop_witness()?;
@@ -3336,10 +3169,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         if mode == ChainMode::DhtDenied {
             // The announce is already real here; a committed Off must stop it without a test-only
             // switch, and the fixture's own counters are the evidence.
-            let head_before = node
-                .management_state()
-                .map(|state| state.head().0)
-                .unwrap_or(0);
+            let head_before = node.management_state().map(|state| state.head().0).unwrap_or(0);
             let generation_before = node
                 .discovery
                 .as_ref()
@@ -3568,12 +3398,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             return Err(Error::Invalid("NATIVE_CHAIN_PEER_SEED"));
         }
         let ticket_current = |publisher: &Node, reader: &Node| {
-            publisher.enrollment.as_ref().is_some_and(|state| {
-                state.own == ticket_a && state.members.ticket(&local) == Some(&ticket_a)
-            }) && reader
+            publisher
                 .enrollment
                 .as_ref()
-                .is_some_and(|state| state.members.ticket(&local) == Some(&ticket_a))
+                .is_some_and(|state| state.own == ticket_a && state.members.ticket(&local) == Some(&ticket_a))
+                && reader
+                    .enrollment
+                    .as_ref()
+                    .is_some_and(|state| state.members.ticket(&local) == Some(&ticket_a))
         };
         if ticket_data {
             assert!(ticket_current(&node, &node_b));
@@ -3608,15 +3440,8 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 node_b.inbox.len(),
             );
             stranger_code = Some(
-                match node_b.begin_discovered_neighbor(
-                    stranger,
-                    SocketAddr::V4(observation.external),
-                    wall,
-                    now,
-                ) {
-                    Err(Error::Rpc(failure)) if failure.reason() == "NOT_AUTHORIZED" => {
-                        "NOT_AUTHORIZED"
-                    }
+                match node_b.begin_discovered_neighbor(stranger, SocketAddr::V4(observation.external), wall, now) {
+                    Err(Error::Rpc(failure)) if failure.reason() == "NOT_AUTHORIZED" => "NOT_AUTHORIZED",
                     Err(_) => return Err(Error::Invalid("NATIVE_CHAIN_STRANGER_CODE")),
                     Ok(_) => return Err(Error::Invalid("NATIVE_CHAIN_STRANGER_ACCEPTED")),
                 },
@@ -3641,15 +3466,14 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             assert!(ticket_current(&node, &node_b));
         }
         let mut got = false;
-        let lookup =
-            super::native_mapping_tests::drive(&runtime, &mut node_b, started, deadline, |node| {
-                got |= node
-                    .discovery
-                    .as_ref()
-                    .and_then(|worker| worker.test_snapshot())
-                    .is_some_and(|(_, snapshot)| snapshot.hints.contains(&observation.external));
-                got
-            });
+        let lookup = super::native_mapping_tests::drive(&runtime, &mut node_b, started, deadline, |node| {
+            got |= node
+                .discovery
+                .as_ref()
+                .and_then(|worker| worker.test_snapshot())
+                .is_some_and(|(_, snapshot)| snapshot.hints.contains(&observation.external));
+            got
+        });
         if ticket_data {
             lookup?;
             if Instant::now() >= deadline {
@@ -3688,8 +3512,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         // The peer holds the dynamic-peer role, so the tuple it looked up is a legal dial target;
         // the identity still comes from the protected seed, never from the address. A busy
         // handshake code means the worker already dialled the same peer, which is the same attempt.
-        match node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now)
-        {
+        match node_b.begin_discovered_neighbor(local, SocketAddr::V4(CHAIN_EXTERNAL), wall_now, now) {
             Ok(_) => eprintln!("native_isolated_chain stage=dial started=explicit"),
             Err(Error::Invalid("HOP_HANDSHAKE_BUSY")) => {
                 eprintln!("native_isolated_chain stage=dial started=worker")
@@ -3710,8 +3533,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             thread::sleep(Duration::from_millis(5));
         }
         let Some(epoch) = node_b.neighbor_epoch(local) else {
-            let (peer_side, publisher_side) =
-                (node_b.neighbor_epoch(local), node.neighbor_epoch(peer));
+            let (peer_side, publisher_side) = (node_b.neighbor_epoch(local), node.neighbor_epoch(peer));
             eprintln!(
                 "native_isolated_chain stage=noise-miss peer={peer_side:?} publisher={publisher_side:?} \
                  peer_drops={:?} publisher_drops={:?}",
@@ -3888,12 +3710,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
             if node.receive_ip().is_some_and(|received| {
                 if ticket_data {
                     assert_eq!(
-                        (
-                            received.socket,
-                            received.peer,
-                            received.ingress,
-                            received.epoch
-                        ),
+                        (received.socket, received.peer, received.ingress, received.epoch),
                         (0, peer, peer, session)
                     );
                 }
@@ -3919,9 +3736,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 .map_or((0, "none"), |(_, snapshot)| {
                     (snapshot.hints.len(), snapshot.error.unwrap_or("none"))
                 });
-            eprintln!(
-                "native_isolated_chain stage=peer-miss hints={hints} error={error} key_same=true"
-            );
+            eprintln!("native_isolated_chain stage=peer-miss hints={hints} error={error} key_same=true");
             return Err(Error::Invalid("NATIVE_CHAIN_PEER_LOOKUP"));
         }
         if ticket_data {
@@ -3953,12 +3768,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 if let Some(received) = node_b.receive_ip() {
                     assert_eq!(received.packet, response);
                     assert_eq!(
-                        (
-                            received.socket,
-                            received.peer,
-                            received.ingress,
-                            received.epoch
-                        ),
+                        (received.socket, received.peer, received.ingress, received.epoch),
                         (0, local, local, session)
                     );
                     returned = true;
@@ -3993,10 +3803,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
                 .own
                 .claims
                 .revision;
-            assert_eq!(
-                (ticket_a.claims.revision, peer_revision, own_revision),
-                (2, 2, 2)
-            );
+            assert_eq!((ticket_a.claims.revision, peer_revision, own_revision), (2, 2, 2));
             ticket_data_record = Some((ticket_a.claims.revision, peer_revision, own_revision));
         }
         let peer_cleanup = node_b.stop_discovery();
@@ -4029,8 +3836,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
     result?;
     stopped?;
     discovery_stopped?;
-    let rebound_result =
-        UdpSocket::bind(SocketAddr::V4(SOURCE)).and_then(|_| UdpSocket::bind(SocketAddr::V4(MESH)));
+    let rebound_result = UdpSocket::bind(SocketAddr::V4(SOURCE)).and_then(|_| UdpSocket::bind(SocketAddr::V4(MESH)));
     let rebound = rebound_result.is_ok();
     rebound_result.map_err(|_| Error::Invalid("NATIVE_CHAIN_REBIND"))?;
     let (external, forwarded, responder_hits, store_hits, generation) =
@@ -4056,8 +3862,7 @@ fn chain_body(mode: ChainMode) -> Result<()> {
         if ticket_data {
             let (seed_revision, peer_revision, own_revision) =
                 ticket_data_record.ok_or(Error::Invalid("NATIVE_CHAIN_TICKET_DATA_SUMMARY"))?;
-            let stranger_code =
-                stranger_code.ok_or(Error::Invalid("NATIVE_CHAIN_STRANGER_SUMMARY"))?;
+            let stranger_code = stranger_code.ok_or(Error::Invalid("NATIVE_CHAIN_STRANGER_SUMMARY"))?;
             eprintln!(
                 "native_isolated_ticket_data revision_before={revision_before} \
                  revision_after={revision_after} code={code} mapping_withdrawn={mapping_withdrawn} \

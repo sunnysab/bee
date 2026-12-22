@@ -119,12 +119,7 @@ pub(super) fn management_config(
         realm: [1; 16].try_into().unwrap(),
         initialize: true,
     };
-    bee_local_config::management_store::initialize_rejoin(
-        &config,
-        state.network(),
-        owner,
-        state.clone(),
-    )?;
+    bee_local_config::management_store::initialize_rejoin(&config, state.network(), owner, state.clone())?;
     config.initialize = false;
     Ok(config)
 }
@@ -150,9 +145,7 @@ pub(super) fn activate_addresses(nodes: &mut [crate::Node]) -> Result<u64> {
             return Ok(now);
         }
         if std::time::Instant::now() >= deadline {
-            return Err(bee_core::Error::Invalid(
-                "FIXTURE_ADDRESS_ACTIVATION_TIMEOUT",
-            ));
+            return Err(bee_core::Error::Invalid("FIXTURE_ADDRESS_ACTIVATION_TIMEOUT"));
         }
         std::thread::yield_now();
     }

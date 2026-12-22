@@ -16,8 +16,8 @@ use bee_core::{
     control::{ControlSender, HEADER, Payload, UDP_MAX},
     identity::{Identity, Trust, network_id},
     management::{
-        Action, AddMember, AddressClaimKind, DhtMode, Effect, Op, OperationClaims, PERMANENT,
-        PoolKind, PutAclRule, ReserveAddress, SetConnectivityPolicy, SetIpPool, node_resource,
+        Action, AddMember, AddressClaimKind, DhtMode, Effect, Op, OperationClaims, PERMANENT, PoolKind, PutAclRule,
+        ReserveAddress, SetConnectivityPolicy, SetIpPool, node_resource,
     },
     membership::Ticket,
     native::{Host, Limits, Spec},
@@ -46,14 +46,9 @@ fn permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
     let sources = ["11.0.0.1", "11.0.0.2", "11.0.0.3"].map(|ip| ip.parse().unwrap());
     let anchors = PermitAnchors::from_env("NATIVE_TEST_ANCHOR")?;
     let make = |which: usize| -> Result<HostPermit> {
-        let ip: IpAddr = (if which == 0 { "11.0.0.1" } else { "11.0.0.2" })
-            .parse()
-            .unwrap();
+        let ip: IpAddr = (if which == 0 { "11.0.0.1" } else { "11.0.0.2" }).parse().unwrap();
         let addresses: Vec<SocketAddr> = if which == 0 {
-            vec![
-                "11.0.0.1:47817".parse().unwrap(),
-                "11.0.0.1:47821".parse().unwrap(),
-            ]
+            vec!["11.0.0.1:47817".parse().unwrap(), "11.0.0.1:47821".parse().unwrap()]
         } else {
             vec!["11.0.0.2:47819".parse().unwrap()]
         };
@@ -106,9 +101,7 @@ fn tick(nodes: &mut [Node], started: Instant) -> Result<(u64, u64)> {
 #[test]
 #[ignore = "requires fixed build authorization and a parent-owned isolated namespace"]
 fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     let ids = test_support::identities()?;
     let network = network_id(&ids[0].public());
@@ -127,9 +120,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
     assert_eq!(root_public, root_b.public());
     let started = Instant::now();
     let bind = |identity, ticket, address, permit, sequence| {
-        bind_peer(
-            &scratch, &authority, sequence, identity, ticket, address, permit,
-        )
+        bind_peer(&scratch, &authority, sequence, identity, ticket, address, permit)
     };
     let mut nodes = vec![
         bind(
@@ -301,10 +292,7 @@ fn owned_native_peers_discover_authenticate_and_exchange_data() -> Result<()> {
     poll_until(deadline, "worker or neighbor readiness deadline", || {
         tick(&mut nodes, started)?;
         if batch.is_none()
-            && let Some((generation, snapshot)) = nodes[0]
-                .discovery
-                .as_ref()
-                .and_then(|worker| worker.test_snapshot())
+            && let Some((generation, snapshot)) = nodes[0].discovery.as_ref().and_then(|worker| worker.test_snapshot())
         {
             assert_eq!(generation, 1);
             assert_eq!((snapshot.generation, snapshot.sequence), (generation, 1));
@@ -427,11 +415,7 @@ fn resign_and_check(
     let mut trust = Trust::new(network);
     trust.add(identity.public(), true, true);
     assert_eq!(
-        trust.verify(
-            *signed.origin_public,
-            &signed.signature_input(),
-            signed.signature
-        )?,
+        trust.verify(*signed.origin_public, &signed.signature_input(), signed.signature)?,
         identity.id()
     );
     assert_eq!(signed.recipient, &recipient, "target preserved");
@@ -445,15 +429,8 @@ fn assert_session_ready_frame(frame: &[u8], id: [u8; 16], epoch: [u8; 16], hash:
     assert_eq!(frame[5], 2, "session ready message type");
     let body = usize::from(u16::from_be_bytes([frame[7], frame[8]]));
     assert_eq!(frame.len(), HEADER + body, "declared body length");
-    let payload = usize::from(u16::from_be_bytes([
-        frame[HEADER + 120],
-        frame[HEADER + 121],
-    ]));
-    assert_eq!(
-        frame.len(),
-        HEADER + 186 + payload,
-        "declared payload length"
-    );
+    let payload = usize::from(u16::from_be_bytes([frame[HEADER + 120], frame[HEADER + 121]]));
+    assert_eq!(frame.len(), HEADER + 186 + payload, "declared payload length");
     let start = HEADER + 122;
     assert_eq!(&frame[start..start + 16], &id[..]);
     assert_eq!(&frame[start + 16..start + 32], &epoch[..]);
@@ -469,32 +446,16 @@ fn assert_session_ready_frame(frame: &[u8], id: [u8; 16], epoch: [u8; 16], hash:
 /// dynamic-peer role alone, with no public DHT, no gateway mapping and no isolated DHT targets.
 fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
     let build = fixture_build_authority()?;
-    if build.public_dht
-        || !build.discovery_peers
-        || build.gateway_mapping.is_some()
-        || !build.isolated_dht.is_empty()
-    {
+    if build.public_dht || !build.discovery_peers || build.gateway_mapping.is_some() || !build.isolated_dht.is_empty() {
         return Err(Error::Invalid("NATIVE_TEST_PEER_ROLE"));
     }
     let hosts = test_support::hosts(ids);
     let anchors = PermitAnchors::from_env("NATIVE_TEST_ANCHOR")?;
     let make = |which: usize| -> Result<HostPermit> {
         let (local, peer, local_port, peer_port, peer_host) = if which == 0 {
-            (
-                "11.0.0.1",
-                "11.0.0.2",
-                47817,
-                47819,
-                Host::new("work").unwrap(),
-            )
+            ("11.0.0.1", "11.0.0.2", 47817, 47819, Host::new("work").unwrap())
         } else {
-            (
-                "11.0.0.2",
-                "11.0.0.1",
-                47819,
-                47817,
-                Host::new("local").unwrap(),
-            )
+            ("11.0.0.2", "11.0.0.1", 47819, 47817, Host::new("local").unwrap())
         };
         let local: IpAddr = local.parse().unwrap();
         let peer: IpAddr = peer.parse().unwrap();
@@ -506,14 +467,8 @@ fn peer_permits(ids: &[Identity; 3]) -> Result<[HostPermit; 2]> {
             expires_at: Some(build.expires_at),
             hosts: hosts.clone(),
             interfaces: vec![test_support::loopback(local, "NATIVE_TEST_LOOPBACK")?],
-            allowed_endpoints: vec![test_support::endpoint(
-                peer_host,
-                SocketAddr::new(peer, peer_port),
-            )],
-            listeners: vec![test_support::listener(
-                SocketAddr::new(local, local_port),
-                &[peer],
-            )],
+            allowed_endpoints: vec![test_support::endpoint(peer_host, SocketAddr::new(peer, peer_port))],
+            listeners: vec![test_support::listener(SocketAddr::new(local, local_port), &[peer])],
             limits: Limits {
                 max_connections: 8,
                 max_bytes_per_second: 1_048_576,
@@ -535,16 +490,12 @@ fn peer_ticket(network: NetworkId, subject: [u8; 32], authority: &Identity) -> R
     member_ticket(network, subject, authority, WALL, WALL + 3600)
 }
 
-fn peer_management(
-    scratch: &Scratch,
-    sequence: &str,
-) -> Result<bee_local_config::management_store::Config> {
+fn peer_management(scratch: &Scratch, sequence: &str) -> Result<bee_local_config::management_store::Config> {
     let root = bee_local_config::identity::load(&scratch.0.join("governance-key"))?;
     Ok(bee_local_config::management_store::Config {
-        state_file: scratch.0.join(format!(
-            "management-{}",
-            sequence.trim_end_matches("-sequence")
-        )),
+        state_file: scratch
+            .0
+            .join(format!("management-{}", sequence.trim_end_matches("-sequence"))),
         governance_public: root.public(),
         epoch: 1,
         realm: [1; 16].try_into().unwrap(),
@@ -697,13 +648,7 @@ impl Rounds {
 }
 
 /// Waits for one mutual Neighbor epoch on the two direct peers named by index.
-fn await_neighbor(
-    nodes: &mut [Node],
-    rounds: &mut Rounds,
-    a: usize,
-    b: usize,
-    deadline: &'static str,
-) -> Result<()> {
+fn await_neighbor(nodes: &mut [Node], rounds: &mut Rounds, a: usize, b: usize, deadline: &'static str) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(10);
     poll_until(limit, deadline, || {
         rounds.poll(nodes, 0)?;
@@ -714,13 +659,7 @@ fn await_neighbor(
 
 /// Commits the signed operations on one replica at one setup clock and waits for each committed
 /// head, so a commit dependency is satisfied before the next operation is submitted.
-fn commit_operations(
-    nodes: &mut [Node],
-    target: usize,
-    operations: &[Op],
-    wall: u64,
-    now: u64,
-) -> Result<()> {
+fn commit_operations(nodes: &mut [Node], target: usize, operations: &[Op], wall: u64, now: u64) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(25);
     for (index, operation) in operations.iter().enumerate() {
         nodes[target].submit_config(operation.clone(), wall, now)?;
@@ -738,19 +677,12 @@ fn commit_operations(
 
 /// A static claim is materialized through Proposed -> Tentative -> Active, so this waits for the
 /// real published view instead of assuming the commit alone did it.
-fn await_address_view(
-    nodes: &mut [Node],
-    target: usize,
-    rounds: &mut Rounds,
-    deadline: &'static str,
-) -> Result<()> {
+fn await_address_view(nodes: &mut [Node], target: usize, rounds: &mut Rounds, deadline: &'static str) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(25);
     poll_until(limit, deadline, || {
         rounds.poll(nodes, 0)?;
         let ready = nodes[target].management_ready()
-            && nodes[target]
-                .address_view()
-                .is_some_and(|view| view.entries.len() == 2);
+            && nodes[target].address_view().is_some_and(|view| view.entries.len() == 2);
         Ok(ready.then_some(()))
     })
 }
@@ -789,8 +721,7 @@ impl Ladder {
     /// clock cannot move backwards between segments and the Node's own byte buckets keep refilling;
     /// a per-segment base is the bug this method exists to make impossible.
     fn now(&self, at: Instant) -> u64 {
-        self.base_now
-            .saturating_add(millis(at.duration_since(self.started)))
+        self.base_now.saturating_add(millis(at.duration_since(self.started)))
     }
 }
 
@@ -807,11 +738,7 @@ fn since_us(start: Instant) -> u64 {
 }
 
 fn per_second(bytes: u64, seconds: f64) -> f64 {
-    if seconds > 0.0 {
-        bytes as f64 / seconds
-    } else {
-        0.0
-    }
+    if seconds > 0.0 { bytes as f64 / seconds } else { 0.0 }
 }
 
 /// A drop-class delta of one Node over one window: only positive differences, so a counter that
@@ -912,16 +839,11 @@ impl Samples {
         self.pending.push_back((sequence, at));
     }
     fn received(&mut self, sequence: u16, at: Instant) {
-        let Some(index) = self
-            .pending
-            .iter()
-            .position(|(pending, _)| *pending == sequence)
-        else {
+        let Some(index) = self.pending.iter().position(|(pending, _)| *pending == sequence) else {
             return;
         };
         let (_, sent) = self.pending.remove(index).expect("position found");
-        let micros =
-            u64::try_from(at.saturating_duration_since(sent).as_micros()).unwrap_or(u64::MAX);
+        let micros = u64::try_from(at.saturating_duration_since(sent).as_micros()).unwrap_or(u64::MAX);
         if self.values.len() < PERF_SAMPLE_CAP {
             self.values.push(micros);
         }
@@ -933,10 +855,7 @@ impl Samples {
         }
         let mut sorted = self.values.clone();
         sorted.sort_unstable();
-        (
-            Some(nearest_rank(&sorted, 50)),
-            Some(nearest_rank(&sorted, 95)),
-        )
+        (Some(nearest_rank(&sorted, 50)), Some(nearest_rank(&sorted, 95)))
     }
 }
 
@@ -976,9 +895,7 @@ fn perf_fields(packet: &[u8]) -> Result<(u8, u8, u16, u32)> {
         return Err(Error::Invalid("BAD_INNER_IP_HEADER"));
     }
     let payload = &packet[20..];
-    if payload[..PERF_MARKER.len()] != PERF_MARKER[..]
-        || payload[12..].iter().any(|byte| *byte != PERF_FILLER)
-    {
+    if payload[..PERF_MARKER.len()] != PERF_MARKER[..] || payload[12..].iter().any(|byte| *byte != PERF_FILLER) {
         return Err(Error::Invalid("BAD_PAYLOAD_MARKER"));
     }
     Ok((
@@ -1047,8 +964,7 @@ impl SegmentState {
                 continue;
             }
             let elapsed_us = since_us(self.started);
-            let stamp =
-                u32::try_from(elapsed_us).map_err(|_| Error::Invalid("NATIVE_PEER_PERF_STAMP"))?;
+            let stamp = u32::try_from(elapsed_us).map_err(|_| Error::Invalid("NATIVE_PEER_PERF_STAMP"))?;
             let now = self.base_now.saturating_add(elapsed_us / 1_000);
             let packet = perf_packet(self.segment, phase, self.sequence, stamp)?;
             // The sample is taken before the real send, so the number covers the system call and
@@ -1194,14 +1110,7 @@ fn perf_segment(
     let mut measured = Traffic::default();
     let mut drain = Traffic::default();
     let mut samples = Samples::new();
-    let warm_missed = state.window(
-        nodes,
-        PERF_WARMUP,
-        Some(rate),
-        PERF_WARMUP_MS,
-        &mut warm,
-        &mut samples,
-    )?;
+    let warm_missed = state.window(nodes, PERF_WARMUP, Some(rate), PERF_WARMUP_MS, &mut warm, &mut samples)?;
     let measure_started = Instant::now();
     let missed = state.window(
         nodes,
@@ -1212,14 +1121,7 @@ fn perf_segment(
         &mut samples,
     )?;
     let measure_ended = Instant::now();
-    state.window(
-        nodes,
-        PERF_DRAIN,
-        None,
-        PERF_DRAIN_MS,
-        &mut drain,
-        &mut samples,
-    )?;
+    state.window(nodes, PERF_DRAIN, None, PERF_DRAIN_MS, &mut drain, &mut samples)?;
     let ended = Instant::now();
     let started_at = millis(started.duration_since(ladder.started));
     let end_at = millis(ended.duration_since(ladder.started));
@@ -1403,48 +1305,20 @@ fn session_ready_wire_versions_are_exact_and_resignable() -> Result<()> {
     // The same construction path the Native case uses: three real encodes on one sender reserve
     // three message ids, so no frame reuses another's id.
     let mut sender = ControlSender::default();
-    let [legal, base_data, base_control] = session_ready_frames(
-        &mut sender,
-        &identity,
-        network,
-        recipient,
-        (id, epoch, hash),
-        WALL,
-    )?;
+    let [legal, base_data, base_control] =
+        session_ready_frames(&mut sender, &identity, network, recipient, (id, epoch, hash), WALL)?;
     for frame in [&legal, &base_data, &base_control] {
         assert_session_ready_frame(frame, id, epoch, hash);
     }
-    assert_ne!(
-        &legal[9..25],
-        &base_data[9..25],
-        "each frame carries its own id"
-    );
-    assert_ne!(
-        &base_data[9..25],
-        &base_control[9..25],
-        "each frame carries its own id"
-    );
-    assert_ne!(
-        &legal[9..25],
-        &base_control[9..25],
-        "each frame carries its own id"
-    );
+    assert_ne!(&legal[9..25], &base_data[9..25], "each frame carries its own id");
+    assert_ne!(&base_data[9..25], &base_control[9..25], "each frame carries its own id");
+    assert_ne!(&legal[9..25], &base_control[9..25], "each frame carries its own id");
     // Each version frame is re-signed from its own base, so it keeps that base's id, header,
     // network and recipient; the refusal below is the decoder's version gate, not a bad tag.
     let data = resign_and_check(&identity, network, recipient, &base_data, DATA_VERSION)?;
-    let control = resign_and_check(
-        &identity,
-        network,
-        recipient,
-        &base_control,
-        CONTROL_VERSION,
-    )?;
+    let control = resign_and_check(&identity, network, recipient, &base_control, CONTROL_VERSION)?;
     assert_eq!(&data[9..25], &base_data[9..25], "resign keeps the frame id");
-    assert_eq!(
-        &control[9..25],
-        &base_control[9..25],
-        "resign keeps the frame id"
-    );
+    assert_eq!(&control[9..25], &base_control[9..25], "resign keeps the frame id");
     let mut trust = Trust::new(network);
     trust.add(identity.public(), true, true);
     for (offset, frame) in [(DATA_VERSION, &data), (CONTROL_VERSION, &control)] {
@@ -1495,9 +1369,7 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
     let b_mesh: SocketAddr = "11.0.0.2:47819".parse().unwrap();
     let root = bee_local_config::identity::create(&scratch.0.join("governance-key"))?;
     let bind = |identity, ticket, address, permit, sequence| {
-        bind_peer(
-            &scratch, &authority, sequence, identity, ticket, address, permit,
-        )
+        bind_peer(&scratch, &authority, sequence, identity, ticket, address, permit)
     };
     let mut nodes = vec![
         bind(a, ticket_a.clone(), a_mesh, permit_a, "a-sequence")?,
@@ -1557,30 +1429,12 @@ fn owned_native_peer_control_version_is_exact() -> Result<()> {
         assert_session_ready_frame(frame, id, epoch, hash);
     }
     let bad_data = resign_and_check(&sender.identity, network, b_id, &base_data, DATA_VERSION)?;
-    let bad_control = resign_and_check(
-        &sender.identity,
-        network,
-        b_id,
-        &base_control,
-        CONTROL_VERSION,
-    )?;
+    let bad_control = resign_and_check(&sender.identity, network, b_id, &base_control, CONTROL_VERSION)?;
     // Three real reservations of the same durable sender: no nonce or message id is reused, so a
     // replay refusal can never be mistaken for the version gate.
-    assert_ne!(
-        &legal[9..25],
-        &bad_data[9..25],
-        "each frame carries its own id"
-    );
-    assert_ne!(
-        &bad_data[9..25],
-        &bad_control[9..25],
-        "each frame carries its own id"
-    );
-    assert_ne!(
-        &legal[9..25],
-        &bad_control[9..25],
-        "each frame carries its own id"
-    );
+    assert_ne!(&legal[9..25], &bad_data[9..25], "each frame carries its own id");
+    assert_ne!(&bad_data[9..25], &bad_control[9..25], "each frame carries its own id");
+    assert_ne!(&legal[9..25], &bad_control[9..25], "each frame carries its own id");
     // One frame per poll with a whole second of logical time between them: the per-neighbour
     // signature bucket and the node budgets refill, so a rate limit cannot stand in for the gate.
     for (index, frame) in [&legal, &bad_data, &bad_control].into_iter().enumerate() {
@@ -1694,13 +1548,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     nodes[0].add_peer(b_id, vec![b_mesh])?;
     nodes[1].add_peer(a_id, vec![a_mesh])?;
     nodes[0].begin_neighbor_at(b_id, b_mesh, WALL, 0)?;
-    await_neighbor(
-        &mut nodes,
-        &mut rounds,
-        0,
-        1,
-        "neighbor authentication deadline",
-    )?;
+    await_neighbor(&mut nodes, &mut rounds, 0, 1, "neighbor authentication deadline")?;
     // The smallest committed state that makes real DATA pass both directions: members, one member
     // pool, both static addresses and the two ACL rules. No connectivity policy is committed here,
     // because this case starts neither the DHT nor a mapping role.
@@ -1708,12 +1556,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let (wall, now) = rounds.poll(&mut nodes, 0)?;
     nodes[1].attach_management_signer(root)?;
     commit_operations(&mut nodes, 1, &operations, wall, now)?;
-    await_address_view(
-        &mut nodes,
-        1,
-        &mut rounds,
-        "management address publication deadline",
-    )?;
+    await_address_view(&mut nodes, 1, &mut rounds, "management address publication deadline")?;
     let (_, now) = rounds.poll(&mut nodes, 0)?;
     crate::experiment::session(&mut nodes, 0, 1, now)?;
     let route = crate::experiment::path(&mut nodes, &[0, 1], now)?;
@@ -1762,9 +1605,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let state_before = std::fs::read(&state_file)?;
     // Drop is the whole shutdown: the Node owns the management plane, so its worker thread, the store, the
     // address store, the journal and the authorization file are all closed before the rebind.
-    let b_node = nodes
-        .pop()
-        .ok_or(Error::Invalid("NATIVE_TEST_RESTART_DROP"))?;
+    let b_node = nodes.pop().ok_or(Error::Invalid("NATIVE_TEST_RESTART_DROP"))?;
     assert!(b_node.discovery.is_none() && b_node.discovery_cleanup.is_none());
     drop(b_node);
     // The first peer must still own its mesh tuple, and a second bind to the restarted peer's tuple
@@ -1782,18 +1623,10 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     // The same journal continues instead of restarting: its next reservation can never be 1 again.
     let journal_next = {
         let management = peer_management(&scratch, "b-sequence")?;
-        let mut journal = bee_local_config::journal::Journal::open_member(
-            &sequence_b,
-            network,
-            b_id,
-            false,
-            &management,
-        )?;
+        let mut journal =
+            bee_local_config::journal::Journal::open_member(&sequence_b, network, b_id, false, &management)?;
         let reserved = journal.reserve(1)?;
-        assert!(
-            reserved.start > 1,
-            "the journal must continue, never restart"
-        );
+        assert!(reserved.start > 1, "the journal must continue, never restart");
         reserved.start
     };
     let identity_after = std::fs::read(&b_path)?;
@@ -1833,42 +1666,24 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         .management_state()
         .ok_or(Error::Invalid("NATIVE_TEST_MANAGEMENT"))?
         .head();
-    assert_eq!(
-        head_after, head_before,
-        "the committed head must be restored"
-    );
+    assert_eq!(head_after, head_before, "the committed head must be restored");
     assert!(
         nodes[1]
             .management_state()
             .is_some_and(|state| state.has_op(&first_op_id))
     );
-    await_address_view(
-        &mut nodes,
-        1,
-        &mut rounds,
-        "restored management view deadline",
-    )?;
+    await_address_view(&mut nodes, 1, &mut rounds, "restored management view deadline")?;
     // Re-prove reachability of both tuples and the Hop epoch, so the replay below reaches the label
     // lookup on a genuinely validated tuple instead of failing as an unknown endpoint.
     nodes[1].add_peer(a_id, vec![a_mesh])?;
     nodes[0].begin_neighbor_at(b_id, b_mesh, wall, now)?;
-    await_neighbor(
-        &mut nodes,
-        &mut rounds,
-        0,
-        1,
-        "second neighbor authentication deadline",
-    )?;
+    await_neighbor(&mut nodes, &mut rounds, 0, 1, "second neighbor authentication deadline")?;
     assert_eq!(
         nodes[1].session_engine.sessions.len(),
         0,
         "no Session before the replay"
     );
-    assert_eq!(
-        nodes[1].path_runtime.paths.path_count(),
-        0,
-        "no Path before the replay"
-    );
+    assert_eq!(nodes[1].path_runtime.paths.path_count(), 0, "no Path before the replay");
     let (wall, now) = rounds.poll(&mut nodes, 1000)?;
     assert!(now < 60_000, "the case must stay inside the 60s lease");
     eprintln!(
@@ -1882,15 +1697,9 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     nodes[1].poll(wall, now)?;
     let invalid_label = drops(&nodes[1], DropReason::Malformed) - invalid_before;
     let replay_delivered = nodes[1].stats.delivered - delivered_before;
-    assert_eq!(
-        invalid_label, 1,
-        "the old frame is refused once, by the label"
-    );
+    assert_eq!(invalid_label, 1, "the old frame is refused once, by the label");
     assert_eq!(replay_delivered, 0, "the replay delivers nothing");
-    assert!(
-        nodes[1].receive_ip().is_none(),
-        "the replay surfaces no packet"
-    );
+    assert!(nodes[1].receive_ip().is_none(), "the replay surfaces no packet");
     eprintln!(
         "native_peer_restart stage=old_replay_refused now={now} invalid_label={invalid_label} \
          replay_delivered={replay_delivered}"
@@ -1913,9 +1722,7 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
         let (_, next) = rounds.poll(&mut nodes, 2)?;
         now = next;
     }
-    if nodes[0].session_epoch(b_id).is_none()
-        || nodes[0].session_epoch(b_id) != nodes[1].session_epoch(nodes[0].id())
-    {
+    if nodes[0].session_epoch(b_id).is_none() || nodes[0].session_epoch(b_id) != nodes[1].session_epoch(nodes[0].id()) {
         eprintln!(
             "native_peer_restart stage=session2_miss sessions={}/{} neighbours={}/{} \
              handshakes={}/{} drops0={:?} drops1={:?}",
@@ -1961,13 +1768,8 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let second = nodes[0].send_packet(route, &packet, 8, None, now)?;
     assert_eq!(second.len(), 1, "one unfragmented DATA frame");
     rounds.poll(&mut nodes, 0)?;
-    let redelivered = nodes[1]
-        .receive_ip()
-        .is_some_and(|received| received.packet == packet);
-    assert!(
-        redelivered,
-        "the same 43-byte packet must be delivered again"
-    );
+    let redelivered = nodes[1].receive_ip().is_some_and(|received| received.packet == packet);
+    assert!(redelivered, "the same 43-byte packet must be delivered again");
     eprintln!(
         "native_peer_restart stage=data2 now={now} redelivered={redelivered} sessions={}",
         nodes[1].session_engine.sessions.len()
@@ -1986,17 +1788,12 @@ fn owned_native_peer_asymmetric_restart_exact() -> Result<()> {
     let store_intact = state_before_submit == state_before;
     assert!(store_intact, "a restart must not rewrite the store");
     let code = match nodes[1].submit_config(first_op, wall, now) {
-        Err(Error::Governance(bee_core::management::GovernanceError::AlreadySubmitted)) => {
-            "MANAGEMENT_OP_RESUBMITTED"
-        }
+        Err(Error::Governance(bee_core::management::GovernanceError::AlreadySubmitted)) => "MANAGEMENT_OP_RESUBMITTED",
         _ => return Err(Error::Invalid("NATIVE_TEST_RESUBMISSION_NOT_REFUSED")),
     };
     assert_eq!(code, "MANAGEMENT_OP_RESUBMITTED");
     let state_bytes_unchanged = std::fs::read(&state_file)? == state_before_submit;
-    assert!(
-        state_bytes_unchanged,
-        "a refused resubmission writes nothing"
-    );
+    assert!(state_bytes_unchanged, "a refused resubmission writes nothing");
     assert_eq!(
         nodes[1]
             .management_state()
@@ -2094,33 +1891,16 @@ fn owned_native_peer_rate_ladder_exact() -> Result<()> {
     nodes[1].add_peer(a_id, vec![a_mesh])?;
     nodes[0].begin_neighbor_at(b_id, b_mesh, WALL, 0)?;
     let mut rounds = Rounds::new();
-    await_neighbor(
-        &mut nodes,
-        &mut rounds,
-        0,
-        1,
-        "neighbor authentication deadline",
-    )?;
+    await_neighbor(&mut nodes, &mut rounds, 0, 1, "neighbor authentication deadline")?;
     // The two declared mesh tuples are really owned by these Nodes for the whole ladder, so no
     // packet of this case can have left or arrived through another socket.
-    assert!(
-        UdpSocket::bind(a_mesh).is_err(),
-        "the source tuple must stay bound"
-    );
-    assert!(
-        UdpSocket::bind(b_mesh).is_err(),
-        "the peer tuple must stay bound"
-    );
+    assert!(UdpSocket::bind(a_mesh).is_err(), "the source tuple must stay bound");
+    assert!(UdpSocket::bind(b_mesh).is_err(), "the peer tuple must stay bound");
     let operations = data_operations(&root, network, a_id, b_id)?;
     let (wall, now) = rounds.poll(&mut nodes, 0)?;
     nodes[1].attach_management_signer(root)?;
     commit_operations(&mut nodes, 1, &operations, wall, now)?;
-    await_address_view(
-        &mut nodes,
-        1,
-        &mut rounds,
-        "management address publication deadline",
-    )?;
+    await_address_view(&mut nodes, 1, &mut rounds, "management address publication deadline")?;
     let (_, base_now) = rounds.poll(&mut nodes, 0)?;
     // One explicit local direct edge, the same single public call `experiment::setup` makes for a
     // direct edge; every transport, ACL and HopAuth check still runs on the real peer.
@@ -2155,14 +1935,8 @@ fn owned_native_peer_rate_ladder_exact() -> Result<()> {
     assert_eq!(nodes[1].session_epoch(a_id), Some(epoch));
     assert_eq!(nodes[0].session_count(), 1);
     assert_eq!(nodes[1].session_count(), 1);
-    assert!(nodes[0].is_active(
-        route,
-        base_now.saturating_add(millis(ladder.started.elapsed()))
-    ));
-    assert!(
-        UdpSocket::bind(b_mesh).is_err(),
-        "the peer tuple must still be bound"
-    );
+    assert!(nodes[0].is_active(route, base_now.saturating_add(millis(ladder.started.elapsed()))));
+    assert!(UdpSocket::bind(b_mesh).is_err(), "the peer tuple must still be bound");
     let received = totals.received.saturating_add(totals.drain_received);
     let in_flight = totals
         .sent_ok
@@ -2171,11 +1945,7 @@ fn owned_native_peer_rate_ladder_exact() -> Result<()> {
     // The arms and rates are the very arrays the loop above ran, so a changed ladder can never print
     // the old plan; the harness anchors the exact plan it approved.
     let arms = PERF_ARMS.join(",");
-    let rates = PERF_RATES
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
+    let rates = PERF_RATES.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
     let delivered_wire_bytes = received.saturating_mul(PERF_WIRE_LEN as u64);
     // The send-error and output-limited fields are structural: any such failure ends the case
     // above, so this line exists only for a run that saw none of them.
@@ -2215,31 +1985,19 @@ fn pacer_counts_missed_slots_and_never_replays_them() -> Result<()> {
         }
     }
     assert_eq!(sent, 4, "one send per due slot, never a catch-up burst");
-    assert_eq!(
-        pacer.missed, 3,
-        "the three skipped slots are missed, not resent"
-    );
+    assert_eq!(pacer.missed, 3, "the three skipped slots are missed, not resent");
     let mut slow = Pacer::new(512);
     assert!(slow.tick(0));
     assert!(!slow.tick(1_953), "still inside the first 512 pps slot");
     assert!(slow.tick(1_954), "the next due slot sends once");
     assert_eq!(slow.missed, 0);
-    assert!(
-        slow.tick(10_000),
-        "a stalled loop sends one packet, not five"
-    );
-    assert_eq!(
-        slow.missed, 3,
-        "the slots that elapsed are recorded once each"
-    );
+    assert!(slow.tick(10_000), "a stalled loop sends one packet, not five");
+    assert_eq!(slow.missed, 3, "the slots that elapsed are recorded once each");
     // A window-local pacer starts at its own zero, so the 500 ms warmup that came before it is not
     // a missed slot; feeding it the segment clock instead books 2048 phantom misses at 4096 pps.
     let mut window = Pacer::new(4096);
     assert!(window.tick(0));
-    assert_eq!(
-        window.missed, 0,
-        "a window's first due slot is never a miss"
-    );
+    assert_eq!(window.missed, 0, "a window's first due slot is never a miss");
     let mut offset = Pacer::new(4096);
     assert!(offset.tick(500_000));
     assert_eq!(
@@ -2307,10 +2065,7 @@ fn perf_packets_are_fixed_and_attributed_to_their_own_window() -> Result<()> {
     for offset in [0usize, 20, 40] {
         let mut corrupt = packet.clone();
         corrupt[offset] ^= 0x80;
-        assert!(
-            perf_fields(&corrupt).is_err(),
-            "byte {offset} accepted a change"
-        );
+        assert!(perf_fields(&corrupt).is_err(), "byte {offset} accepted a change");
     }
     let mut short = packet.clone();
     short.pop();
@@ -2362,13 +2117,7 @@ fn flip_step(step: u8) -> Result<()> {
     let mut filled = 0usize;
     while filled < buffer.len() && !buffer[..filled].contains(&b'\n') {
         // SAFETY: the descriptor is an inherited pipe read end and the buffer is writable.
-        let read = unsafe {
-            libc::read(
-                ack,
-                buffer[filled..].as_mut_ptr().cast(),
-                buffer.len() - filled,
-            )
-        };
+        let read = unsafe { libc::read(ack, buffer[filled..].as_mut_ptr().cast(), buffer.len() - filled) };
         if read <= 0 {
             return Err(Error::Invalid("NATIVE_FLIP_ACK_IO"));
         }
@@ -2404,8 +2153,8 @@ fn flip_armed() -> Result<()> {
 /// The payload's own actor facts: no capability in any of the five sets and `NoNewPrivs=1`, read
 /// from this running process instead of printed as a constant.
 fn assert_payload_actor() -> Result<()> {
-    let status = std::fs::read_to_string("/proc/thread-self/status")
-        .map_err(|_| Error::Invalid("NATIVE_FLIP_PAYLOAD_ACTOR"))?;
+    let status =
+        std::fs::read_to_string("/proc/thread-self/status").map_err(|_| Error::Invalid("NATIVE_FLIP_PAYLOAD_ACTOR"))?;
     for key in ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
         let line = status
             .lines()
@@ -2484,13 +2233,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     nodes[1].add_peer(a_id, vec![a_mesh])?;
     nodes[0].begin_neighbor_at(b_id, b_mesh, WALL, 0)?;
     let mut rounds = Rounds::new();
-    await_neighbor(
-        &mut nodes,
-        &mut rounds,
-        0,
-        1,
-        "neighbor authentication deadline",
-    )?;
+    await_neighbor(&mut nodes, &mut rounds, 0, 1, "neighbor authentication deadline")?;
     let root = bee_local_config::identity::create(&scratch.0.join("governance-key"))?;
     let root_public = root.public();
     let operations = data_operations(&root, network, a_id, b_id)?;
@@ -2508,12 +2251,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
         now,
     )?;
     commit_operations(&mut nodes, 1, &operations, wall, now)?;
-    await_address_view(
-        &mut nodes,
-        1,
-        &mut rounds,
-        "management address publication deadline",
-    )?;
+    await_address_view(&mut nodes, 1, &mut rounds, "management address publication deadline")?;
     // One explicit local direct edge, the same single public call `experiment::setup` makes for a
     // direct edge; every transport, ACL and HopAuth check still runs on the real peer.
     nodes[0].set_route(b_id, b_id)?;
@@ -2533,11 +2271,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     assert_eq!(first.len(), PERF_WIRE_LEN);
     let counter_before = bee_wire::DataHeader::decode(&first)?.counter;
     rounds.poll(&mut nodes, 0)?;
-    assert!(
-        nodes[1]
-            .receive_ip()
-            .is_some_and(|received| received.packet == packet)
-    );
+    assert!(nodes[1].receive_ip().is_some_and(|received| received.packet == packet));
     let head_before = nodes[1]
         .management_state()
         .ok_or(Error::Invalid("NATIVE_FLIP_MANAGEMENT"))?
@@ -2604,10 +2338,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
         .receive_ip()
         .ok_or(Error::Invalid("NATIVE_FLIP_UP_NO_DELIVERY"))?;
     assert_eq!(delivered.packet, packet);
-    assert_eq!(
-        (delivered.socket, delivered.peer, delivered.ingress),
-        (0, a_id, a_id)
-    );
+    assert_eq!((delivered.socket, delivered.peer, delivered.ingress), (0, a_id, a_id));
     assert_eq!(delivered.epoch, epoch);
     assert_eq!(nodes[0].session_epoch(b_id), Some(epoch));
     assert_eq!(nodes[0].session_count(), 1);
@@ -2665,10 +2396,7 @@ fn owned_native_peer_interface_flip() -> Result<()> {
     assert!(nodes[1].transports.sockets.is_empty());
     // Only now is the address back, so binding the exact tuple proves the closed peer released it:
     // while the alias was deleted the same bind would fail with EADDRNOTAVAIL for another reason.
-    assert!(
-        UdpSocket::bind(b_mesh).is_ok(),
-        "the closed peer's tuple must be free"
-    );
+    assert!(UdpSocket::bind(b_mesh).is_ok(), "the closed peer's tuple must be free");
     // The healthy source was never touched by the peer's closure.
     assert!(
         nodes[0]

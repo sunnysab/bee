@@ -1,7 +1,6 @@
 #[cfg(feature = "isolated-kernel-fixture")]
 use super::fixture::{
-    FixtureAuthorization, RawFixtureAuthorization, check_fixture_discovery_authority,
-    fixture_mapping_ready,
+    FixtureAuthorization, RawFixtureAuthorization, check_fixture_discovery_authority, fixture_mapping_ready,
 };
 use super::*;
 #[cfg(feature = "isolated-kernel-fixture")]
@@ -37,12 +36,7 @@ fn declaration_defaults_to_no_mapping_and_a_grant_is_self_checking() {
         .unwrap()
         .protocols
         .retain(|p| *p != MappingProtocol::NatPmp);
-    narrowed
-        .gateway_mapping
-        .as_mut()
-        .unwrap()
-        .upnp_http_ports
-        .pop();
+    narrowed.gateway_mapping.as_mut().unwrap().upnp_http_ports.pop();
     assert!(NativePermit::authorize(narrowed.clone(), &declared).is_ok());
     narrowed.gateway_mapping = None;
     assert!(NativePermit::authorize(narrowed, &declared).is_ok());
@@ -52,12 +46,7 @@ fn declaration_defaults_to_no_mapping_and_a_grant_is_self_checking() {
     assert!(NativePermit::authorize(declared.clone(), &without).is_err());
     // A wider child is a wider authority, not a narrower request.
     let mut wider = declared.clone();
-    wider
-        .gateway_mapping
-        .as_mut()
-        .unwrap()
-        .upnp_http_ports
-        .push(49002);
+    wider.gateway_mapping.as_mut().unwrap().upnp_http_ports.push(49002);
     assert!(NativePermit::authorize(wider, &declared).is_err());
 }
 
@@ -86,10 +75,7 @@ fn mapping_toml_is_strict_in_the_declaration() {
     }
     for field in ["gateway", "mesh", "protocols", "upnp_http_ports"] {
         let mut bad = permit.clone();
-        bad["gateway_mapping"]
-            .as_object_mut()
-            .unwrap()
-            .remove(field);
+        bad["gateway_mapping"].as_object_mut().unwrap().remove(field);
         assert!(spec(&bad).is_err(), "{field}");
     }
     let encoded = toml_edit::ser::to_string(&permit).unwrap();
@@ -146,10 +132,7 @@ fn fixture_grant_is_fixed_strict_and_window_bounded() {
         ("upnp_http_ports", json!([49004])),
         ("upnp_http_ports", json!([0])),
         ("upnp_http_ports", json!([49000, 49000])),
-        (
-            "upnp_http_ports",
-            json!([49000, 49001, 49002, 49003, 49004]),
-        ),
+        ("upnp_http_ports", json!([49000, 49001, 49002, 49003, 49004])),
         ("extra", json!(true)),
     ] {
         let mut bad = doc.clone();
@@ -160,10 +143,7 @@ fn fixture_grant_is_fixed_strict_and_window_bounded() {
     // the dial from the mapped tuple; the public role stays refused.
     let mut peers = doc.clone();
     peers["discovery_peers"] = json!(true);
-    assert!(
-        fixed(&peers).is_ok(),
-        "a grant may pair a mapping with the peer role"
-    );
+    assert!(fixed(&peers).is_ok(), "a grant may pair a mapping with the peer role");
     let mut public = doc.clone();
     public["public_dht"] = json!(true);
     assert!(fixed(&public).is_err());
@@ -174,9 +154,7 @@ fn fixture_grant_is_fixed_strict_and_window_bounded() {
     let duplicate = fixed_grant()
         .to_string()
         .replacen('{', "{\"mesh\":\"11.0.0.1:47817\",", 1);
-    let text = doc
-        .to_string()
-        .replace(&fixed_grant().to_string(), &duplicate);
+    let text = doc.to_string().replace(&fixed_grant().to_string(), &duplicate);
     assert!(parse::<RawFixtureAuthorization>(text.as_bytes()).is_err());
     let mut absent = doc.clone();
     absent.as_object_mut().unwrap().remove("gateway_mapping");
@@ -188,10 +166,7 @@ fn fixture_grant_is_fixed_strict_and_window_bounded() {
         windowed["created_at"] = json!(created);
         windowed["expires_at"] = json!(expires);
         assert_eq!(
-            crate::permit::tests::code(FixtureAuthorization::decode(
-                windowed.to_string().as_bytes(),
-                wall
-            )),
+            crate::permit::tests::code(FixtureAuthorization::decode(windowed.to_string().as_bytes(), wall)),
             "FIXTURE_AUTHORIZATION_WINDOW",
             "{created}..{expires} at {wall}"
         );
@@ -245,12 +220,7 @@ fn fixture_mapping_metadata_eligibility_checks_both_grants_without_os_facts() {
     assert!(check_fixture_discovery_authority(&empty, &excessive, &build).is_err());
     assert!(check_fixture_discovery_authority(&excessive, &parent, &build).is_err());
     let mut extra_port = parent.clone();
-    extra_port
-        .gateway_mapping
-        .as_mut()
-        .unwrap()
-        .upnp_http_ports
-        .push(49002);
+    extra_port.gateway_mapping.as_mut().unwrap().upnp_http_ports.push(49002);
     assert!(check_fixture_discovery_authority(&empty, &extra_port, &build).is_err());
     assert!(check_fixture_discovery_authority(&extra_port, &parent, &build).is_err());
     let mut restricted_document = fixed_document();
@@ -260,9 +230,7 @@ fn fixture_mapping_metadata_eligibility_checks_both_grants_without_os_facts() {
     rebound_parent.pins = Some(restricted.pins.clone());
     let mut rebound_child = empty.clone();
     rebound_child.pins = Some(restricted.pins.clone());
-    assert!(
-        check_fixture_discovery_authority(&rebound_child, &rebound_parent, &restricted).is_err()
-    );
+    assert!(check_fixture_discovery_authority(&rebound_child, &rebound_parent, &restricted).is_err());
     let mut only_pcp = parent.clone();
     only_pcp.gateway_mapping.as_mut().unwrap().protocols = vec![MappingProtocol::Pcp];
     let mut only_pmp = parent.clone();

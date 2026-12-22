@@ -21,10 +21,7 @@ use std::{
 struct InterfaceUnavailable;
 
 pub(crate) fn is_interface_unavailable(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock
-        && error
-            .get_ref()
-            .is_some_and(|inner| inner.is::<InterfaceUnavailable>())
+    error.kind() == io::ErrorKind::WouldBlock && error.get_ref().is_some_and(|inner| inner.is::<InterfaceUnavailable>())
 }
 
 fn denied(error: bee_core::Error) -> io::Error {
@@ -60,10 +57,7 @@ pub struct NativeTcpIo {
 }
 fn check_udp_lifetime(lifetime: &Weak<()>) -> io::Result<()> {
     if lifetime.upgrade().is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "TCP_UDP_SOCKET_RETIRED",
-        ));
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "TCP_UDP_SOCKET_RETIRED"));
     }
     Ok(())
 }
@@ -88,9 +82,7 @@ impl NativeTcpIo {
         let policy = self.permit.policy();
         match self.peer {
             Some(peer) => policy.check_peer(Protocol::Tcp, peer, self.remote),
-            None => self
-                .permit
-                .tcp_check_accept(self.local, self.remote, &self.interface),
+            None => self.permit.tcp_check_accept(self.local, self.remote, &self.interface),
         }
         .map_err(denied)?;
         let udp = self
@@ -163,11 +155,7 @@ impl Write for NativeTcpIo {
 pub type NativeTcpFrames = Framed<NativeTcpIo>;
 impl NativeTcpFrames {
     pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let checked = poll_verification(
-            cx,
-            || self.io.check(),
-            crate::permit::interface::wait_snapshot_update,
-        );
+        let checked = poll_verification(cx, || self.io.check(), crate::permit::interface::wait_snapshot_update);
         match checked {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -196,9 +184,7 @@ impl NativeTcpFrames {
     }
     pub(crate) fn check_udp(&mut self, udp: &Io<UdpSocket>) -> bee_core::Result<()> {
         let lease = self.io.check_snapshot()?;
-        self.io
-            .permit
-            .tcp_matches_udp(udp, &self.io.interface, &lease)
+        self.io.permit.tcp_matches_udp(udp, &self.io.interface, &lease)
     }
     pub fn local_addr(&mut self) -> io::Result<SocketAddr> {
         self.io.check()?;
@@ -223,17 +209,12 @@ pub(crate) async fn native_client(
         || !bee_core::transport::is_unicast_target(remote)
         || local.is_ipv6() != remote.is_ipv6()
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SERVICE_TCP_BAD_ENDPOINT",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "SERVICE_TCP_BAD_ENDPOINT"));
     }
     permit.check().map_err(denied)?;
     let policy = permit.policy();
     policy.check_identity(peer).map_err(denied)?;
-    policy
-        .check_peer(Protocol::Tcp, peer, remote)
-        .map_err(denied)?;
+    policy.check_peer(Protocol::Tcp, peer, remote).map_err(denied)?;
     let socket = if local.is_ipv6() {
         tokio::net::TcpSocket::new_v6()?
     } else {
@@ -242,12 +223,8 @@ pub(crate) async fn native_client(
     socket.bind(local)?;
     let local = socket.local_addr()?;
     let interface = permit.tcp_bind(&socket, local, true).map_err(denied)?;
-    let lease = permit
-        .tcp_check(&socket, local, &interface, true)
-        .map_err(denied)?;
-    permit
-        .tcp_matches_udp(udp, &interface, &lease)
-        .map_err(denied)?;
+    let lease = permit.tcp_check(&socket, local, &interface, true).map_err(denied)?;
+    permit.tcp_matches_udp(udp, &interface, &lease).map_err(denied)?;
     lease.ensure_fresh().map_err(denied)?;
     let socket = tokio::time::timeout(Duration::from_secs(5), socket.connect(remote))
         .await
@@ -299,10 +276,7 @@ pub(crate) fn native_listener(
     local: SocketAddr,
 ) -> io::Result<NativeTcpListener> {
     if !bee_core::transport::is_unicast_ip(local.ip()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "SERVICE_TCP_BAD_ENDPOINT",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "SERVICE_TCP_BAD_ENDPOINT"));
     }
     permit.check().map_err(denied)?;
     let socket = if local.is_ipv6() {
@@ -313,18 +287,12 @@ pub(crate) fn native_listener(
     socket.bind(local)?;
     let local = socket.local_addr()?;
     let interface = permit.tcp_bind(&socket, local, false).map_err(denied)?;
-    let lease = permit
-        .tcp_check(&socket, local, &interface, false)
-        .map_err(denied)?;
-    permit
-        .tcp_matches_udp(udp, &interface, &lease)
-        .map_err(denied)?;
+    let lease = permit.tcp_check(&socket, local, &interface, false).map_err(denied)?;
+    permit.tcp_matches_udp(udp, &interface, &lease).map_err(denied)?;
     lease.ensure_fresh().map_err(denied)?;
     let socket = socket.listen(64)?.into_std()?;
     lease.ensure_fresh().map_err(denied)?;
-    permit
-        .tcp_check(&socket, local, &interface, false)
-        .map_err(denied)?;
+    permit.tcp_check(&socket, local, &interface, false).map_err(denied)?;
     Ok(NativeTcpListener {
         socket: socket.into(),
         permit: permit.clone(),
@@ -364,11 +332,7 @@ impl NativeTcpListener {
     }
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let checked = poll_verification(
-            cx,
-            || self.check(),
-            crate::permit::interface::wait_snapshot_update,
-        );
+        let checked = poll_verification(cx, || self.check(), crate::permit::interface::wait_snapshot_update);
         match checked {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -386,9 +350,7 @@ impl NativeTcpListener {
         let lease = self.check_snapshot()?;
         check_udp_lifetime(&self.udp_lifetime)?;
         lease.ensure_fresh().map_err(denied)?;
-        let (socket, remote) = self
-            .socket
-            .try_io(tokio::io::Interest::READABLE, TcpListener::accept)?;
+        let (socket, remote) = self.socket.try_io(tokio::io::Interest::READABLE, TcpListener::accept)?;
         if lease.ensure_fresh().is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -408,10 +370,7 @@ impl NativeTcpListener {
                     "TCP_SOCKET_TUPLE_CHANGED",
                 ));
             }
-            let interface = self
-                .permit
-                .tcp_bind(&socket, local, false)
-                .map_err(denied)?;
+            let interface = self.permit.tcp_bind(&socket, local, false).map_err(denied)?;
             if interface != self.interface {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -480,10 +439,7 @@ mod tests {
                     || {
                         attempts += 1;
                         if attempts == 1 {
-                            Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                InterfaceUnavailable,
-                            ))
+                            Err(io::Error::new(io::ErrorKind::WouldBlock, InterfaceUnavailable))
                         } else {
                             Ok(())
                         }
@@ -506,9 +462,7 @@ mod tests {
             || Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
             |_| panic!("永久错误不可等待"),
         );
-        assert!(
-            matches!(denied, Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied)
-        );
+        assert!(matches!(denied, Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied));
         let other_block = poll_verification(
             &mut cx,
             || Err(io::ErrorKind::WouldBlock.into()),
@@ -545,23 +499,13 @@ mod tests {
             .await
             .is_err()
         );
-        let client = native_client(
-            &permit,
-            &udp,
-            "127.0.0.1:0".parse().unwrap(),
-            [7; 32],
-            address,
-            0,
-        )
-        .await
-        .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            poll_fn(|cx| listener.poll_ready(cx)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let client = native_client(&permit, &udp, "127.0.0.1:0".parse().unwrap(), [7; 32], address, 0)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| listener.poll_ready(cx)))
+            .await
+            .unwrap()
+            .unwrap();
         let accepted = listener.accept(0).unwrap();
         (permit, udp, listener, client, accepted)
     }
@@ -588,18 +532,12 @@ mod tests {
         let new_udp: Io<UdpSocket> = new_udp.into();
         assert_ne!(new_udp.generation(), old_generation);
         assert!(client.check_udp(&new_udp).is_err());
-        assert_eq!(
-            client.io.write(b"x").unwrap_err().kind(),
-            io::ErrorKind::NotConnected
-        );
+        assert_eq!(client.io.write(b"x").unwrap_err().kind(), io::ErrorKind::NotConnected);
         assert_eq!(
             accepted.io.read(&mut bytes).unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
-        assert_eq!(
-            listener.accept(0).err().unwrap().kind(),
-            io::ErrorKind::NotConnected
-        );
+        assert_eq!(listener.accept(0).err().unwrap().kind(), io::ErrorKind::NotConnected);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -634,13 +572,7 @@ mod tests {
         .unwrap();
         let lease = accepted.io.check_snapshot().unwrap().expired_for_test();
         let mut input = [0; 3];
-        let consumed = accepted
-            .io
-            .socket
-            .as_mut()
-            .unwrap()
-            .read(&mut input)
-            .unwrap();
+        let consumed = accepted.io.socket.as_mut().unwrap().read(&mut input).unwrap();
         assert_eq!(consumed, 3);
         let error = accepted.io.finish_io(&lease, Ok(consumed)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);

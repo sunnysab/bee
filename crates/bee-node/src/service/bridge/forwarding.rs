@@ -125,13 +125,8 @@ impl Forwarding {
                 if policy.facts.1 == facts.1
                     && let Some(addresses) = affected
                 {
-                    self.table.advance_firewall(
-                        context.bytes(),
-                        policy.version,
-                        &policy.rules,
-                        &rules,
-                        addresses,
-                    );
+                    self.table
+                        .advance_firewall(context.bytes(), policy.version, &policy.rules, &rules, addresses);
                 }
                 policy.rules = rules;
                 policy.pending = pending.cloned();
@@ -144,9 +139,7 @@ impl Forwarding {
                 generation: session.generation,
                 valid_until: session.authorized_until,
                 deadline: instant
-                    .checked_add(Duration::from_millis(
-                        session.expires_at_ms.saturating_sub(now),
-                    ))
+                    .checked_add(Duration::from_millis(session.expires_at_ms.saturating_sub(now)))
                     .ok_or(Error::Rpc(RpcFailure::PeeringSessionExpired))?,
             }),
         };
@@ -185,13 +178,7 @@ impl Bridge {
                 ForwardTo::Peering(context)
             }
             LocalIngress::Member(peer)
-                if node.peering_gateway_member_shape(
-                    context,
-                    peer,
-                    flow.source,
-                    flow.destination,
-                    now,
-                ) =>
+                if node.peering_gateway_member_shape(context, peer, flow.source, flow.destination, now) =>
             {
                 ForwardTo::Peering(context)
             }
@@ -207,9 +194,7 @@ impl Bridge {
             node.check_packet_acl(session.remote, true, &packet, Some(now))?;
         }
         let instant = Instant::now();
-        let (table, rules, authorization) = self
-            .forwarding
-            .policy(node, context, session, instant, clock)?;
+        let (table, rules, authorization) = self.forwarding.policy(node, context, session, instant, clock)?;
         let ip = PacketView::parse(&packet)?;
         let Verdict::Allow { change, .. } = table.evaluate(
             context.bytes(),
@@ -295,9 +280,7 @@ impl Bridge {
             {
                 ForwardTo::Tun
             }
-            Some(owner)
-                if node.peering_gateway_member_shape(context, owner, destination, source, now) =>
-            {
+            Some(owner) if node.peering_gateway_member_shape(context, owner, destination, source, now) => {
                 ForwardTo::Member(owner)
             }
             _ => return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied)),
@@ -314,16 +297,12 @@ impl Bridge {
         }
         if egress == ForwardTo::Tun {
             node.check_packet_acl(remote, false, &received.packet, Some(now))?;
-            if flow.protocol == 6
-                && !node.service_external_tcp_allowed(flow.destination_port, wall, now)?
-            {
+            if flow.protocol == 6 && !node.service_external_tcp_allowed(flow.destination_port, wall, now)? {
                 return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
             }
         }
         let instant = Instant::now();
-        let (table, rules, authorization) = self
-            .forwarding
-            .policy(node, context, session, instant, clock)?;
+        let (table, rules, authorization) = self.forwarding.policy(node, context, session, instant, clock)?;
         let change = if let Some(quoted) = quoted {
             if !firewall::allows_related(
                 table,
@@ -347,9 +326,7 @@ impl Bridge {
                 Some(&received.scope),
             ) {
                 Verdict::Allow { change, .. } => Some(change),
-                Verdict::Deny(DenyReason::Capacity)
-                    if matches!(received.scope, SessionScope::Dynamic(_)) =>
-                {
+                Verdict::Deny(DenyReason::Capacity) if matches!(received.scope, SessionScope::Dynamic(_)) => {
                     return Err(Error::Rpc(RpcFailure::PeeringFlowCapacity));
                 }
                 Verdict::Deny(_) => return Err(Error::Rpc(RpcFailure::PeeringFirewallDenied)),
@@ -360,10 +337,7 @@ impl Bridge {
                 let mtu = node.transports.tun_mtu;
                 if received.packet.len() > mtu {
                     // 仅对获准且要求禁止分片的原始业务包回应，不为丢弃的包提交连接状态。
-                    if self.host.is_some()
-                        && quoted.is_none()
-                        && (source.is_ipv6() || received.packet[6] & 0x40 != 0)
-                    {
+                    if self.host.is_some() && quoted.is_none() && (source.is_ipv6() || received.packet[6] & 0x40 != 0) {
                         let error = hop::error_packet(
                             hop::IcmpError::PacketTooBig,
                             &received.packet,
@@ -375,9 +349,7 @@ impl Bridge {
                         node.send_peering_ip(context, &error, wall, now)?;
                         self.stats.sent += 1;
                     }
-                    return Err(Error::Transport(
-                        bee_core::TransportError::PeeringMtuExceeded,
-                    ));
+                    return Err(Error::Transport(bee_core::TransportError::PeeringMtuExceeded));
                 }
                 write_tun(self.host.as_mut(), &received.packet)?;
             }
@@ -424,11 +396,7 @@ impl Bridge {
     }
 
     #[cfg(test)]
-    pub(crate) fn peering_test_ingress(
-        node: &mut Node,
-        received: Received,
-        clock: (u64, u64),
-    ) -> Result<()> {
+    pub(crate) fn peering_test_ingress(node: &mut Node, received: Received, clock: (u64, u64)) -> Result<()> {
         Self::default().remote_peering(node, received, &BTreeMap::new(), clock)
     }
 
@@ -445,10 +413,8 @@ impl Bridge {
         let source = if reverse == ForwardTo::Peering(context) {
             node.peering_import(ip.source()).and_then(|route| {
                 node.address_view()?.entries.into_iter().find_map(|entry| {
-                    (entry.node == own
-                        && entry.address.is_ipv6() == is_v6
-                        && route.exports(entry.address))
-                    .then_some(entry.address)
+                    (entry.node == own && entry.address.is_ipv6() == is_v6 && route.exports(entry.address))
+                        .then_some(entry.address)
                 })
             })
         } else {
@@ -482,9 +448,7 @@ impl Bridge {
 
 fn check_len(packet: &[u8], mtu: usize) -> Result<()> {
     if packet.len() > mtu {
-        return Err(Error::Transport(
-            bee_core::TransportError::PeeringMtuExceeded,
-        ));
+        return Err(Error::Transport(bee_core::TransportError::PeeringMtuExceeded));
     }
     Ok(())
 }

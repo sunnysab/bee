@@ -157,15 +157,12 @@ fn parse_accounts(bytes: &[u8], start: usize, count: usize) -> Result<BTreeMap<K
 
 fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<Slot> {
     let corrupt = || Error::Store(StoreError::GuestBudgetCorrupt);
-    if bytes.len() != SLOT
-        || checksum(DOMAIN, prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..]
-    {
+    if bytes.len() != SLOT || checksum(DOMAIN, prefix, &bytes[..SLOT - HASH]) != bytes[SLOT - HASH..] {
         return Err(corrupt());
     }
     let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
     let account_count = u16::from_be_bytes(bytes[8..10].try_into().expect("fixed slot")) as usize;
-    let tombstone_count =
-        u16::from_be_bytes(bytes[10..12].try_into().expect("fixed slot")) as usize;
+    let tombstone_count = u16::from_be_bytes(bytes[10..12].try_into().expect("fixed slot")) as usize;
     if account_count > CAPACITY || tombstone_count > TOMBSTONES {
         return Err(corrupt());
     }
@@ -201,9 +198,7 @@ fn decode(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<Slot> {
 /// v1 has no tombstones; it is read only to seed a complete v2 file.
 fn decode_v1(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<Slot> {
     let corrupt = || Error::Store(StoreError::GuestBudgetCorrupt);
-    if bytes.len() != V1_SLOT
-        || checksum(V1_DOMAIN, prefix, &bytes[..V1_SLOT - HASH]) != bytes[V1_SLOT - HASH..]
-    {
+    if bytes.len() != V1_SLOT || checksum(V1_DOMAIN, prefix, &bytes[..V1_SLOT - HASH]) != bytes[V1_SLOT - HASH..] {
         return Err(corrupt());
     }
     let generation = u64::from_be_bytes(bytes[..8].try_into().expect("fixed slot"));
@@ -215,28 +210,17 @@ fn decode_v1(prefix: &[u8; PREFIX], bytes: &[u8]) -> Result<Slot> {
     if bytes[end..V1_SLOT - HASH].iter().any(|byte| *byte != 0) {
         return Err(corrupt());
     }
-    Ok((
-        generation,
-        parse_accounts(bytes, V1_HEADER, count)?,
-        BTreeSet::new(),
-    ))
+    Ok((generation, parse_accounts(bytes, V1_HEADER, count)?, BTreeSet::new()))
 }
 
-fn decode_pair(
-    bytes: &[u8],
-    slot_len: usize,
-    prefix: &[u8; PREFIX],
-    decode: SlotDecoder,
-) -> Result<(Slot, Slot)> {
+fn decode_pair(bytes: &[u8], slot_len: usize, prefix: &[u8; PREFIX], decode: SlotDecoder) -> Result<(Slot, Slot)> {
     let first = decode(prefix, &bytes[..slot_len]);
     let second = decode(prefix, &bytes[slot_len..]);
     match (first, second) {
         (Ok(first), Ok(second)) => Ok((first, second)),
         // A single valid slot may be paired with the torn target of an interrupted
         // reservation or reclamation. Never restore its credit or hide a tombstone.
-        (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
-            Err(Error::Store(StoreError::GuestBudgetRecoveryRequired))
-        }
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => Err(Error::Store(StoreError::GuestBudgetRecoveryRequired)),
         (Err(_), Err(_)) => Err(Error::Store(StoreError::GuestBudgetCorrupt)),
     }
 }
@@ -300,12 +284,7 @@ impl Ledger {
 
     /// The parent directory must already be trusted. Missing ledgers never reset implicitly.
     /// A complete v1 pair upgrades only after both slots validate under the exclusive lock.
-    pub(crate) fn open(
-        path: &Path,
-        network: [u8; 6],
-        owner: [u8; 32],
-        initialize: bool,
-    ) -> Result<Self> {
+    pub(crate) fn open(path: &Path, network: [u8; 6], owner: [u8; 32], initialize: bool) -> Result<Self> {
         if network == [0; 6] || owner == [0; 32] {
             return Err(Error::Invalid("BAD_GUEST_BUDGET_CONTEXT"));
         }
@@ -321,10 +300,7 @@ impl Ledger {
         };
         let metadata = file.metadata()?;
         let uid = rustix::process::geteuid().as_raw();
-        if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.permissions().mode() & 0o7777 != 0o600
-        {
+        if !metadata.is_file() || metadata.uid() != uid || metadata.permissions().mode() & 0o7777 != 0o600 {
             return Err(Error::Store(StoreError::UnsafeGuestBudget));
         }
         let prefix = encode_prefix(SCHEMA, network, owner);
@@ -438,9 +414,7 @@ impl Ledger {
         match self.health {
             Health::Healthy => Ok(()),
             Health::RecoveryRequired => Err(Error::Store(StoreError::GuestBudgetRecoveryRequired)),
-            Health::GenerationExhausted => {
-                Err(Error::Store(StoreError::GuestBudgetGenerationExhausted))
-            }
+            Health::GenerationExhausted => Err(Error::Store(StoreError::GuestBudgetGenerationExhausted)),
         }
     }
 
@@ -508,21 +482,9 @@ impl Ledger {
         Ok(())
     }
 
-    pub(crate) fn charge(
-        &mut self,
-        grant: [u8; 32],
-        cap_index: u8,
-        limit: u64,
-        amount: u64,
-    ) -> Result<()> {
+    pub(crate) fn charge(&mut self, grant: [u8; 32], cap_index: u8, limit: u64, amount: u64) -> Result<()> {
         self.ensure_healthy()?;
-        if grant == [0; 32]
-            || cap_index > 3
-            || limit == 0
-            || amount == 0
-            || amount > limit
-            || amount > CHUNK
-        {
+        if grant == [0; 32] || cap_index > 3 || limit == 0 || amount == 0 || amount > limit || amount > CHUNK {
             return Err(Error::Invalid("BAD_GUEST_BUDGET_CHARGE"));
         }
         if self.retired.contains(&grant) {
@@ -621,10 +583,7 @@ impl Ledger {
                 if account.limit != old_account.limit {
                     return Err(Error::Store(StoreError::GuestBudgetLimitMismatch));
                 }
-                account.reserved = account
-                    .reserved
-                    .saturating_add(old_account.reserved)
-                    .min(account.limit);
+                account.reserved = account.reserved.saturating_add(old_account.reserved).min(account.limit);
                 account.credit = 0;
                 moved = true;
             }
@@ -656,11 +615,7 @@ impl Ledger {
         self.replace_accounts(accounts, retired)
     }
 
-    fn replace_accounts(
-        &mut self,
-        accounts: BTreeMap<Key, Account>,
-        retired: BTreeSet<[u8; 32]>,
-    ) -> Result<()> {
+    fn replace_accounts(&mut self, accounts: BTreeMap<Key, Account>, retired: BTreeSet<[u8; 32]>) -> Result<()> {
         if retired.len() > TOMBSTONES {
             return Err(Error::Store(StoreError::GuestBudgetTombstonesFull));
         }
@@ -739,11 +694,7 @@ mod tests {
         bytes[start + SLOT - HASH..start + SLOT].copy_from_slice(&hash);
     }
 
-    fn v1_slot(
-        prefix: &[u8; PREFIX],
-        generation: u64,
-        accounts: &BTreeMap<Key, Account>,
-    ) -> Vec<u8> {
+    fn v1_slot(prefix: &[u8; PREFIX], generation: u64, accounts: &BTreeMap<Key, Account>) -> Vec<u8> {
         let mut bytes = vec![0; V1_SLOT];
         bytes[..8].copy_from_slice(&generation.to_be_bytes());
         bytes[8..10].copy_from_slice(&(accounts.len() as u16).to_be_bytes());
@@ -790,12 +741,7 @@ mod tests {
         ledger.charge(GRANT, 0, 2 * CHUNK, CHUNK).unwrap();
         assert!(ledger.charge(GRANT, 0, 2 * CHUNK, 1).is_err());
         drop(ledger);
-        assert!(
-            temp.open(false)
-                .unwrap()
-                .charge(GRANT, 0, 2 * CHUNK, 1)
-                .is_err()
-        );
+        assert!(temp.open(false).unwrap().charge(GRANT, 0, 2 * CHUNK, 1).is_err());
     }
 
     #[test]
@@ -905,11 +851,7 @@ mod tests {
             } else {
                 let mut expected = before;
                 expected.accounts.get_mut(&(GRANT, 0)).unwrap().credit = 0;
-                assert_eq!(
-                    PublishedState::snapshot(&ledger),
-                    expected,
-                    "{stage} reopen"
-                );
+                assert_eq!(PublishedState::snapshot(&ledger), expected, "{stage} reopen");
                 reserve(&mut ledger).unwrap_or_else(|error| panic!("{stage} retry: {error}"));
             }
         }
@@ -992,8 +934,7 @@ mod tests {
             assert!(temp.open(false).is_err());
         }
         let mut bytes = original;
-        bytes[start + ACCOUNTS + 41..start + ACCOUNTS + ROW]
-            .copy_from_slice(&(CHUNK + 1).to_be_bytes());
+        bytes[start + ACCOUNTS + 41..start + ACCOUNTS + ROW].copy_from_slice(&(CHUNK + 1).to_be_bytes());
         reseal(&mut bytes, active);
         temp.replace(&bytes);
         assert!(temp.open(false).is_err());
@@ -1009,12 +950,7 @@ mod tests {
         drop(ledger);
         let original = std::fs::read(temp.path()).unwrap();
         let start = PREFIX + active * SLOT;
-        for (offset, value) in [
-            (ACCOUNTS + 33, 3 * CHUNK),
-            (ACCOUNTS + 41, CHUNK - 1),
-            (0, 1),
-            (0, 4),
-        ] {
+        for (offset, value) in [(ACCOUNTS + 33, 3 * CHUNK), (ACCOUNTS + 41, CHUNK - 1), (0, 1), (0, 4)] {
             let mut bytes = original.clone();
             bytes[start + offset..start + offset + 8].copy_from_slice(&value.to_be_bytes());
             reseal(&mut bytes, active);
@@ -1065,12 +1001,7 @@ mod tests {
             },
         );
         let mut bytes = ledger.prefix.to_vec();
-        bytes.extend(encode(
-            &ledger.prefix,
-            0,
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-        ));
+        bytes.extend(encode(&ledger.prefix, 0, &BTreeMap::new(), &BTreeSet::new()));
         bytes.extend(encode(&ledger.prefix, 1, &accounts, &BTreeSet::new()));
         drop(ledger);
         temp.replace(&bytes);
@@ -1132,21 +1063,11 @@ mod tests {
         // A non-mutating failure leaves the account, tombstone set and generation retryable.
         ledger.fault = Some(Fault::WriteBefore);
         let result = ledger.reclaim(&BTreeSet::from([GRANT]));
-        assert!(
-            matches!(result, Err(Error::Io(_))),
-            "reclaim before write: {result:?}"
-        );
+        assert!(matches!(result, Err(Error::Io(_))), "reclaim before write: {result:?}");
         assert!(ledger.healthy(), "reclaim before write");
         assert!(ledger.retired.is_empty(), "reclaim before write");
-        assert!(
-            ledger.accounts.contains_key(&(GRANT, 0)),
-            "reclaim before write"
-        );
-        assert_eq!(
-            PublishedState::snapshot(&ledger),
-            before,
-            "reclaim before write"
-        );
+        assert!(ledger.accounts.contains_key(&(GRANT, 0)), "reclaim before write");
+        assert_eq!(PublishedState::snapshot(&ledger), before, "reclaim before write");
 
         ledger.reclaim(&BTreeSet::from([GRANT])).unwrap();
         assert_eq!(ledger.generation, generation + 1);
@@ -1220,10 +1141,7 @@ mod tests {
     #[test]
     fn ambiguous_persistence_fails_closed_until_locked_reopen() {
         for mutation in [Mutation::Reserve, Mutation::Reclaim] {
-            for (fault, complete_slot) in [
-                (Fault::WritePartial(ACCOUNTS + 8), false),
-                (Fault::Sync, true),
-            ] {
+            for (fault, complete_slot) in [(Fault::WritePartial(ACCOUNTS + 8), false), (Fault::Sync, true)] {
                 let stage = format!("{mutation:?} at {fault:?}");
                 let temp = Temp::new();
                 let mut ledger = temp.open(true).unwrap();
@@ -1234,10 +1152,7 @@ mod tests {
                 ledger.fault = Some(fault);
                 let result = mutation.apply(&mut ledger);
                 assert!(
-                    matches!(
-                        result,
-                        Err(Error::Store(StoreError::GuestBudgetRecoveryRequired))
-                    ),
+                    matches!(result, Err(Error::Store(StoreError::GuestBudgetRecoveryRequired))),
                     "{stage}: {result:?}"
                 );
                 assert!(!ledger.healthy(), "{stage}");
@@ -1248,10 +1163,7 @@ mod tests {
                     ("reclaim", ledger.reclaim(&BTreeSet::from([GRANT]))),
                 ] {
                     assert!(
-                        matches!(
-                            result,
-                            Err(Error::Store(StoreError::GuestBudgetRecoveryRequired))
-                        ),
+                        matches!(result, Err(Error::Store(StoreError::GuestBudgetRecoveryRequired))),
                         "{stage} retry {operation}: {result:?}"
                     );
                 }
@@ -1306,11 +1218,7 @@ mod tests {
                 ])
                 .output()
                 .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             return;
         }
 
@@ -1322,8 +1230,7 @@ mod tests {
                     libc::kill(self.0, libc::SIGKILL);
                     let mut status = 0;
                     while libc::waitpid(self.0, &mut status, 0) < 0 {
-                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                        {
+                        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                             break;
                         }
                     }
@@ -1358,10 +1265,7 @@ mod tests {
         }
         let child = Child(pid);
         drop(writer);
-        let mut events = [rustix::event::PollFd::new(
-            &reader,
-            rustix::event::PollFlags::IN,
-        )];
+        let mut events = [rustix::event::PollFd::new(&reader, rustix::event::PollFlags::IN)];
         let timeout = std::time::Duration::from_secs(1).try_into().unwrap();
         assert_eq!(rustix::event::poll(&mut events, Some(&timeout)).unwrap(), 1);
         let mut ready = [0u8];
@@ -1403,12 +1307,7 @@ mod tests {
             );
         }
         let mut bytes = ledger.prefix.to_vec();
-        bytes.extend(encode(
-            &ledger.prefix,
-            0,
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-        ));
+        bytes.extend(encode(&ledger.prefix, 0, &BTreeMap::new(), &BTreeSet::new()));
         bytes.extend(encode(&ledger.prefix, 1, &accounts, &BTreeSet::new()));
         drop(ledger);
         temp.replace(&bytes);

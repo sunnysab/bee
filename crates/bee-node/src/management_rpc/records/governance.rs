@@ -7,10 +7,7 @@ pub struct CommitRecord {
 }
 
 impl Serialize for CommitRecord {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         CommitDto::try_from(self.commit.clone())
             .map_err(<S::Error as serde::ser::Error>::custom)?
             .serialize(serializer)
@@ -18,9 +15,7 @@ impl Serialize for CommitRecord {
 }
 
 impl<'de> Deserialize<'de> for CommitRecord {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         Commit::try_from(CommitDto::deserialize(deserializer)?)
             .map(|commit| Self { commit })
             .map_err(de::Error::custom)
@@ -40,11 +35,7 @@ pub struct GovernanceView {
     pub head_id: CommitId,
     #[serde(with = "hex_bytes")]
     pub digest: [u8; 32],
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_decimal_text"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "optional_decimal_text")]
     pub retained_from: Option<u64>,
 }
 
@@ -137,19 +128,14 @@ impl OperationStatus {
         match self.state {
             OperationState::Committed => self.committed && self.commit.is_some(),
             OperationState::Queued | OperationState::Unknown => {
-                !self.committed
-                    && self.commit.is_none()
-                    && !self.materialized
-                    && !self.business_materialized
+                !self.committed && self.commit.is_none() && !self.materialized && !self.business_materialized
             }
         }
     }
 }
 
 impl<'de> Deserialize<'de> for OperationStatus {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {
@@ -205,10 +191,7 @@ impl QueuedSubmission {
 }
 
 impl Serialize for QueuedSubmission {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Wire {
             #[serde(with = "identifier_text")]
@@ -226,9 +209,7 @@ impl Serialize for QueuedSubmission {
 }
 
 impl<'de> Deserialize<'de> for QueuedSubmission {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Wire {

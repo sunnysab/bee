@@ -106,12 +106,8 @@ pub(super) fn quoted_error(ip: PacketView<'_>, bytes: &[u8], mtu: usize) -> Opti
     };
     let reported = match body.get(..2)? {
         [kind, 0] if *kind == expected => None,
-        [3, 4] if length == 20 => Some(usize::from(u16::from_be_bytes(
-            body.get(6..8)?.try_into().ok()?,
-        ))),
-        [2, 0] if length == 40 => {
-            Some(u32::from_be_bytes(body.get(4..8)?.try_into().ok()?) as usize)
-        }
+        [3, 4] if length == 20 => Some(usize::from(u16::from_be_bytes(body.get(6..8)?.try_into().ok()?))),
+        [2, 0] if length == 40 => Some(u32::from_be_bytes(body.get(4..8)?.try_into().ok()?) as usize),
         _ => return None,
     };
     if tun_rs::checksum(body, pseudo) != u16::MAX {
@@ -124,17 +120,11 @@ pub(super) fn quoted_error(ip: PacketView<'_>, bytes: &[u8], mtu: usize) -> Opti
             && quote[0] == 0x45
             && reported.map_or(quote[8] <= 1, |_| quote[6] & 0x40 != 0) =>
         {
-            (
-                usize::from(u16::from_be_bytes([quote[2], quote[3]])),
-                quote[9],
-                20,
-            )
+            (usize::from(u16::from_be_bytes([quote[2], quote[3]])), quote[9], 20)
         }
-        6 if length == 40 && quote.len() >= 48 && (reported.is_some() || quote[7] <= 1) => (
-            40 + usize::from(u16::from_be_bytes([quote[4], quote[5]])),
-            quote[6],
-            40,
-        ),
+        6 if length == 40 && quote.len() >= 48 && (reported.is_some() || quote[7] <= 1) => {
+            (40 + usize::from(u16::from_be_bytes([quote[4], quote[5]])), quote[6], 40)
+        }
         _ => return None,
     };
     let required = match protocol {
@@ -151,9 +141,7 @@ pub(super) fn quoted_error(ip: PacketView<'_>, bytes: &[u8], mtu: usize) -> Opti
     quoted.resize(declared, 0);
     if let Some(limit) = reported {
         let minimum = if length == 20 { 68 } else { 1280 };
-        if !(minimum..declared).contains(&limit)
-            || PacketView::parse(&quoted).ok()?.destination() != ip.source()
-        {
+        if !(minimum..declared).contains(&limit) || PacketView::parse(&quoted).ok()?.destination() != ip.source() {
             return None;
         }
     }

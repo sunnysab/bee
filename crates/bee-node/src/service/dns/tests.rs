@@ -19,11 +19,7 @@ fn example_zone(domain: &str) -> DnsZone {
 
 fn wire_name(name: &str) -> Vec<u8> {
     let mut wire = Vec::new();
-    for label in name
-        .trim_end_matches('.')
-        .split('.')
-        .filter(|label| !label.is_empty())
-    {
+    for label in name.trim_end_matches('.').split('.').filter(|label| !label.is_empty()) {
         wire.push(label.len() as u8);
         wire.extend_from_slice(label.as_bytes());
     }
@@ -107,12 +103,7 @@ impl Response {
                 } else {
                     cur.take(len).unwrap().to_vec()
                 };
-                Record {
-                    owner,
-                    kind,
-                    ttl,
-                    data,
-                }
+                Record { owner, kind, ttl, data }
             })
             .collect();
         let opt = match additional {
@@ -136,10 +127,7 @@ impl Response {
     }
 
     fn rcode(&self) -> u16 {
-        (self.flags & RCODE)
-            | self
-                .opt
-                .map_or(0, |(_, control)| ((control >> 24) as u16) << 4)
+        (self.flags & RCODE) | self.opt.map_or(0, |(_, control)| ((control >> 24) as u16) << 4)
     }
 
     fn assert_one(&self, kind: u16, ttl: u32, data: &[u8]) {
@@ -169,31 +157,16 @@ fn validates_configured_labels_and_wire_length() {
         Err(ZoneError::InvalidLabel)
     ));
     assert!(DnsZone::new("bee", 0).is_ok());
-    assert!(matches!(
-        DnsZone::new("bee", 1 << 31),
-        Err(ZoneError::InvalidTtl)
-    ));
-    let longest = [
-        "a".repeat(63),
-        "b".repeat(63),
-        "c".repeat(63),
-        "d".repeat(61),
-    ]
-    .join(".");
+    assert!(matches!(DnsZone::new("bee", 1 << 31), Err(ZoneError::InvalidTtl)));
+    let longest = ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61)].join(".");
     let mut zone = DnsZone::new(&longest, 30).unwrap();
     assert_eq!(request(&zone, &query(&longest, ANY)).rcode(), 0);
     assert_eq!(
         zone.insert_node([0; 32], None, Some(NODE4), None),
         Err(ZoneError::NameTooLong)
     );
-    assert_eq!(
-        zone.insert_service("x", VIP, 443, 0, 0),
-        Err(ZoneError::NameTooLong)
-    );
-    assert_eq!(
-        request(&zone, &query(&format!("{longest}d"), ANY)).rcode(),
-        1
-    );
+    assert_eq!(zone.insert_service("x", VIP, 443, 0, 0), Err(ZoneError::NameTooLong));
+    assert_eq!(request(&zone, &query(&format!("{longest}d"), ANY)).rcode(), 1);
     assert!(matches!(
         DnsZone::new(&format!("{longest}d"), 30),
         Err(ZoneError::NameTooLong)
@@ -203,14 +176,7 @@ fn validates_configured_labels_and_wire_length() {
     message.extend_from_slice(&wire_name(&longest));
     let pos = message.len();
     message.extend_from_slice(b"\x01x\xc0\x0c");
-    assert!(
-        Cursor {
-            bytes: &message,
-            pos
-        }
-        .name()
-        .is_none()
-    );
+    assert!(Cursor { bytes: &message, pos }.name().is_none());
 }
 
 #[test]
@@ -330,16 +296,8 @@ fn collision_rejection_keeps_the_previous_snapshot_contents() {
         [CNAME, CNAME, A]
     );
     assert_eq!(
-        response
-            .answers
-            .iter()
-            .map(|r| r.owner.clone())
-            .collect::<Vec<_>>(),
-        [
-            wire_name("office.bee"),
-            wire_name("work.bee"),
-            wire_name("desk.bee")
-        ]
+        response.answers.iter().map(|r| r.owner.clone()).collect::<Vec<_>>(),
+        [wire_name("office.bee"), wire_name("work.bee"), wire_name("desk.bee")]
     );
     assert_eq!(response.answers[2].data, NODE4.octets());
     let response = request(&zone, &query("work.bee", AAAA));
@@ -348,10 +306,7 @@ fn collision_rejection_keeps_the_previous_snapshot_contents() {
         [CNAME, AAAA]
     );
     assert_eq!(response.answers[1].data, NODE6.octets());
-    assert_eq!(
-        zone.insert_alias("desk", "work"),
-        Err(ZoneError::AliasCollision)
-    );
+    assert_eq!(zone.insert_alias("desk", "work"), Err(ZoneError::AliasCollision));
     let other = Ipv4Addr::new(10, 1, 2, 77);
     assert_eq!(
         zone.insert_node([1; 32], Some("dEsK"), Some(other), None),
@@ -391,17 +346,10 @@ fn collision_rejection_keeps_the_previous_snapshot_contents() {
     request(&zone, &query("desk.bee", A)).assert_one(A, 42, &NODE4.octets());
     request(&zone, &query("editor.svc.bee", A)).assert_one(A, 42, &VIP.ipv4.octets());
     assert_eq!(request(&zone, &query("01010101.bee", A)).rcode(), 3);
-    assert_eq!(
-        request(&zone, &query("77.2.1.10.in-addr.arpa", PTR)).rcode(),
-        5
-    );
+    assert_eq!(request(&zone, &query("77.2.1.10.in-addr.arpa", PTR)).rcode(), 5);
     assert_eq!(request(&zone, &query("other.svc.bee", A)).rcode(), 3);
     zone.insert_node([1; 32], None, Some(other), None).unwrap();
-    request(&zone, &query("77.2.1.10.in-addr.arpa", PTR)).assert_one(
-        PTR,
-        42,
-        &wire_name("0101010101010101.bee"),
-    );
+    request(&zone, &query("77.2.1.10.in-addr.arpa", PTR)).assert_one(PTR, 42, &wire_name("0101010101010101.bee"));
 }
 
 #[test]
@@ -421,8 +369,7 @@ fn enforces_zone_capacity_and_derives_registry_vips() {
     for n in 0..=MAX_ZONE_SERVICES {
         let mut id = [0; 16];
         id[14..].copy_from_slice(&(n as u16).to_be_bytes());
-        let result =
-            zone.insert_service(&format!("service-{n}"), ServiceVip::from_id(&id), 443, 0, 0);
+        let result = zone.insert_service(&format!("service-{n}"), ServiceVip::from_id(&id), 443, 0, 0);
         let expected = if n < MAX_ZONE_SERVICES {
             Ok(())
         } else {
@@ -434,8 +381,7 @@ fn enforces_zone_capacity_and_derives_registry_vips() {
     assert_eq!(
         key,
         [
-            0x74, 0xc2, 0xb8, 0x23, 0x36, 0x11, 0x4a, 0x40, 0x65, 0x8f, 0xc1, 0x83, 0x4a, 0x00,
-            0x61, 0xf4
+            0x74, 0xc2, 0xb8, 0x23, 0x36, 0x11, 0x4a, 0x40, 0x65, 0x8f, 0xc1, 0x83, 0x4a, 0x00, 0x61, 0xf4
         ]
     );
     assert_eq!(key, service_namespace_from_name("editor"));
@@ -451,13 +397,7 @@ fn enforces_zone_capacity_and_derives_registry_vips() {
 }
 
 fn long_zone() -> (DnsZone, String) {
-    let domain = [
-        "a".repeat(63),
-        "b".repeat(63),
-        "c".repeat(63),
-        "d".repeat(52),
-    ]
-    .join(".");
+    let domain = ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(52)].join(".");
     let mut zone = DnsZone::new(&domain, 30).unwrap();
     zone.insert_service("edit", VIP, 443, 0, 0).unwrap();
     (zone, format!("edit.svc.{domain}"))
@@ -497,9 +437,7 @@ async fn udp_request(socket: &UdpSocket, packet: &[u8]) -> Response {
 
 async fn tcp_request(stream: &TcpStream, packet: &[u8]) -> Response {
     timeout(WAIT, async {
-        write_all(stream, &(packet.len() as u16).to_be_bytes())
-            .await
-            .unwrap();
+        write_all(stream, &(packet.len() as u16).to_be_bytes()).await.unwrap();
         write_all(stream, packet).await.unwrap();
         let mut len = [0; 2];
         read_exact(stream, &mut len).await.unwrap();
@@ -514,9 +452,7 @@ async fn tcp_request(stream: &TcpStream, packet: &[u8]) -> Response {
 }
 
 async fn bind(zone: DnsZone) -> DnsServer {
-    DnsServer::bind("127.0.0.1:0".parse().unwrap(), zone)
-        .await
-        .unwrap()
+    DnsServer::bind("127.0.0.1:0".parse().unwrap(), zone).await.unwrap()
 }
 
 #[tokio::test]
@@ -528,13 +464,9 @@ async fn dynamic_bind_serves_tcp_and_udp_on_the_same_port() {
     let packet = query("desk.bee", A);
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     udp.connect(addr).await.unwrap();
-    udp_request(&udp, &packet)
-        .await
-        .assert_one(A, 42, &NODE4.octets());
+    udp_request(&udp, &packet).await.assert_one(A, 42, &NODE4.octets());
     let tcp = TcpStream::connect(addr).await.unwrap();
-    tcp_request(&tcp, &packet)
-        .await
-        .assert_one(A, 42, &NODE4.octets());
+    tcp_request(&tcp, &packet).await.assert_one(A, 42, &NODE4.octets());
     server.shutdown().await.unwrap();
 }
 
@@ -564,10 +496,7 @@ async fn udp_answers_mesh_names_services_and_reverse_owners() {
     let resp = udp_request(&udp, &query("abababab.bee", AAAA)).await;
     resp.assert_one(AAAA, 42, &NODE6.octets());
     let resp = udp_request(&udp, &query("abababababababab.bee", ANY)).await;
-    assert_eq!(
-        resp.answers.iter().map(|rr| rr.kind).collect::<Vec<_>>(),
-        [A, AAAA]
-    );
+    assert_eq!(resp.answers.iter().map(|rr| rr.kind).collect::<Vec<_>>(), [A, AAAA]);
 
     for name in ["editor.bee", "EDITOR.SVC.bee"] {
         let resp = udp_request(&udp, &query(name, ANY)).await;
@@ -611,10 +540,7 @@ async fn udp_answers_mesh_names_services_and_reverse_owners() {
     }
     assert_eq!(udp_request(&udp, &query("no.bee", A)).await.rcode(), 3);
     assert_eq!(udp_request(&udp, &query("no.example", A)).await.rcode(), 5);
-    assert_eq!(
-        udp_request(&udp, &packet[..packet.len() - 1]).await.rcode(),
-        1
-    );
+    assert_eq!(udp_request(&udp, &packet[..packet.len() - 1]).await.rcode(), 1);
     let mut looped = packet[..12].to_vec();
     looped.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
     assert_eq!(udp_request(&udp, &looped).await.rcode(), 1);
@@ -624,9 +550,7 @@ async fn udp_answers_mesh_names_services_and_reverse_owners() {
     options[2..4].copy_from_slice(&size.to_be_bytes());
     let mut maximum = edns_query("DeSk.bEE", A, 1232, 0, &options);
     assert_eq!(maximum.len(), MAX_UDP_PAYLOAD);
-    udp_request(&udp, &maximum)
-        .await
-        .assert_one(A, 42, &NODE4.octets());
+    udp_request(&udp, &maximum).await.assert_one(A, 42, &NODE4.octets());
     maximum.push(0);
     assert_eq!(udp_request(&udp, &maximum).await.rcode(), 1);
     server.shutdown().await.unwrap();
@@ -650,22 +574,13 @@ async fn tcp_handles_udp_truncation_multiple_frames_and_live_updates() {
     let resp = tcp_request(&client, &packet).await;
     assert_eq!(resp.flags & TC, 0);
     assert_eq!(resp.answers.len(), 3);
-    assert_eq!(
-        tcp_request(&client, &packet[..packet.len() - 1])
-            .await
-            .rcode(),
-        1
-    );
+    assert_eq!(tcp_request(&client, &packet[..packet.len() - 1]).await.rcode(), 1);
 
     handle.update_zone(example_zone("bee"));
     assert_eq!(udp_request(&udp, &packet).await.rcode(), 5);
     let other = query("desk.bee", AAAA);
-    udp_request(&udp, &other)
-        .await
-        .assert_one(AAAA, 42, &NODE6.octets());
-    tcp_request(&client, &other)
-        .await
-        .assert_one(AAAA, 42, &NODE6.octets());
+    udp_request(&udp, &other).await.assert_one(AAAA, 42, &NODE6.octets());
+    tcp_request(&client, &other).await.assert_one(AAAA, 42, &NODE6.octets());
 
     let oversized = TcpStream::connect(local).await.unwrap();
     write_all(&oversized, &((MAX_TCP_PAYLOAD + 1) as u16).to_be_bytes())

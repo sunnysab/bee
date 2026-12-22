@@ -7,9 +7,7 @@ mod candidate_tests;
 #[cfg(feature = "connectivity-mapping")]
 pub mod mapping;
 #[cfg(feature = "connectivity")]
-pub use bee_local_config::discovery::{
-    DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret, DiscoverySeeds,
-};
+pub use bee_local_config::discovery::{DISCOVERY_OVERLAP_MS_MAX, DiscoveryKey20, DiscoverySecret, DiscoverySeeds};
 
 /// Protected discovery-record decoders exposed for out-of-tree fuzzing only; not a stable API.
 ///
@@ -50,11 +48,7 @@ mod join_tests;
 mod rotation_tests;
 #[cfg(all(test, feature = "connectivity", feature = "connectivity-dht"))]
 mod test_fixtures;
-#[cfg(all(
-    test,
-    feature = "connectivity-dht",
-    feature = "isolated-kernel-fixture"
-))]
+#[cfg(all(test, feature = "connectivity-dht", feature = "isolated-kernel-fixture"))]
 mod test_support;
 
 #[cfg(all(test, feature = "connectivity-dht"))]

@@ -77,17 +77,10 @@ fn keys(value: &ConfigValue, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 fn text<'a>(value: &'a ConfigValue, key: &str) -> Result<&'a str> {
-    value
-        .get(key)
-        .and_then(ConfigValue::as_str)
-        .ok_or_else(command_error)
+    value.get(key).and_then(ConfigValue::as_str).ok_or_else(command_error)
 }
 fn address(value: &ConfigValue) -> Result<SocketAddr> {
-    let address: SocketAddr = value
-        .as_str()
-        .ok_or_else(invalid)?
-        .parse()
-        .map_err(|_| invalid())?;
+    let address: SocketAddr = value.as_str().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
     if address.ip().is_unspecified() || address.ip().is_multicast() || address.port() == 0 {
         return Err(invalid());
     }
@@ -98,11 +91,7 @@ impl Config {
         self.listen
             .iter()
             .copied()
-            .chain(
-                self.dial
-                    .iter()
-                    .flat_map(|dial| [dial.source, dial.endpoint]),
-            )
+            .chain(self.dial.iter().flat_map(|dial| [dial.source, dial.endpoint]))
             .map(|address| address.ip())
             .collect()
     }
@@ -119,10 +108,7 @@ impl Config {
             .get("listen")
             .and_then(ConfigValue::as_array)
             .ok_or_else(invalid)?;
-        let dials = value
-            .get("dial")
-            .and_then(ConfigValue::as_array)
-            .ok_or_else(invalid)?;
+        let dials = value.get("dial").and_then(ConfigValue::as_array).ok_or_else(invalid)?;
         if listeners.len() > 4 || dials.len() > 4 {
             return Err(invalid());
         }
@@ -135,10 +121,7 @@ impl Config {
             config.listen.push(listener);
         }
         for dial in dials {
-            keys(
-                dial,
-                &["peer", "source", "endpoint", "simultaneous_open_at"],
-            )?;
+            keys(dial, &["peer", "source", "endpoint", "simultaneous_open_at"])?;
             let dial = Dial {
                 peer: decode(text(dial, "peer")?)?,
                 source: address(dial.get("source").ok_or_else(invalid)?)?,
@@ -150,9 +133,7 @@ impl Config {
                     .map(|value| {
                         value
                             .as_u64()
-                            .filter(|at| {
-                                *at != 0 && at.checked_add(SIMULTANEOUS_WINDOW_SECS).is_some()
-                            })
+                            .filter(|at| *at != 0 && at.checked_add(SIMULTANEOUS_WINDOW_SECS).is_some())
                             .map(|at| SimultaneousOpen { at, started: false })
                             .ok_or_else(invalid)
                     })
@@ -162,8 +143,7 @@ impl Config {
                 || dial.source == dial.endpoint
                 || config.dial.iter().any(|old| {
                     old.source == dial.source
-                        || (old.peer == dial.peer
-                            && old.simultaneous.is_some() == dial.simultaneous.is_some())
+                        || (old.peer == dial.peer && old.simultaneous.is_some() == dial.simultaneous.is_some())
                 })
                 || config.listen.contains(&dial.source)
             {
@@ -235,22 +215,14 @@ fn replaceable(node: &Node, peer: NodeId, now: u64) -> bool {
 }
 
 /// Select only an already configured UDP peer and a real socket on the TCP interface/family.
-fn mapping(
-    node: &Node,
-    peer: NodeId,
-    local: SocketAddr,
-    direction: Direction,
-    now: u64,
-) -> Result<Mapping> {
+fn mapping(node: &Node, peer: NodeId, local: SocketAddr, direction: Direction, now: u64) -> Result<Mapping> {
     node.transport_policy().check_alive()?;
     check_member(node, peer, now)?;
     let interface = match &node.native_io.native {
         Some(permit) => {
             permit.core().check_identity(peer)?;
             let interface = match direction {
-                Direction::Connected => {
-                    permit.core().check_outbound_source(Protocol::Tcp, local)?
-                }
+                Direction::Connected => permit.core().check_outbound_source(Protocol::Tcp, local)?,
                 Direction::Accepted => permit.core().check_bind(Protocol::Tcp, local)?,
             };
             Some(interface)
@@ -258,11 +230,7 @@ fn mapping(
         // Without a permit the OS decided which device carries this stream; the policy still has
         // to admit the tuple before it can stand for a Mesh peer.
         None => {
-            if !node
-                .transport_policy()
-                .check_endpoint(Protocol::Tcp, local)
-                .is_ok()
-            {
+            if !node.transport_policy().check_endpoint(Protocol::Tcp, local).is_ok() {
                 return Err(invalid());
             }
             None
@@ -275,10 +243,7 @@ fn mapping(
             continue;
         }
         if let Some(interface) = interface
-            && node
-                .transport_policy()
-                .check_bind(Protocol::Udp, udp_local)?
-                != interface
+            && node.transport_policy().check_bind(Protocol::Udp, udp_local)? != interface
         {
             continue;
         }
@@ -316,8 +281,7 @@ fn attach_candidate(
         .expect("installed TCP carrier")
         .initial_signal_role = Some(signal);
     if matches!(signal, SignalRole::Initiator)
-        && let Err(error) =
-            node.begin_tcp_neighbor(peer, mapping.socket, mapping.logical, wall, now)
+        && let Err(error) = node.begin_tcp_neighbor(peer, mapping.socket, mapping.logical, wall, now)
     {
         node.retire_tcp(
             peer,
@@ -355,15 +319,11 @@ struct Attempt {
 }
 impl Attempt {
     fn ready(&self, now: u64) -> bool {
-        now >= self.next
-            && self
-                .udp_started
-                .is_some_and(|at| now.saturating_sub(at) >= WINDOW)
+        now >= self.next && self.udp_started.is_some_and(|at| now.saturating_sub(at) >= WINDOW)
     }
     fn observe_probe(&mut self, result: Result<bee_core::PathId>, now: u64) {
-        let observed = result.is_ok()
-            || fallback_errno(&result)
-            || matches!(&result, Err(Error::Invalid("HOP_HANDSHAKE_BUSY")));
+        let observed =
+            result.is_ok() || fallback_errno(&result) || matches!(&result, Err(Error::Invalid("HOP_HANDSHAKE_BUSY")));
         if observed {
             self.udp_started = Some(now);
         } else {
@@ -476,8 +436,7 @@ impl Transport {
             node.transport_policy().check_bind(Protocol::Tcp, *local)?;
         }
         for dial in &config.dial {
-            node.transport_policy()
-                .check_endpoint(Protocol::Tcp, dial.source)?;
+            node.transport_policy().check_endpoint(Protocol::Tcp, dial.source)?;
             node.transport_policy()
                 .check_peer(Protocol::Tcp, dial.peer, dial.endpoint)?;
             mapping(node, dial.peer, dial.source, Direction::Connected, 0)?;
@@ -506,11 +465,7 @@ impl Transport {
     }
 
     fn eligible(&self, node: &Node, peer: NodeId, now: u64) -> bool {
-        replaceable(node, peer, now)
-            && self
-                .attempts
-                .get(&peer)
-                .is_some_and(|attempt| attempt.ready(now))
+        replaceable(node, peer, now) && self.attempts.get(&peer).is_some_and(|attempt| attempt.ready(now))
     }
 
     fn owns_simultaneous_window(config: &Config, peer: NodeId, wall: u64) -> bool {
@@ -579,8 +534,7 @@ impl Transport {
                 .filter_map(|socket| socket.local_addr().ok())
                 .find_map(|udp_local| mapping_udp(node, peer, udp_local, now).ok());
             if let Some(mapping) = local {
-                let probed =
-                    node.begin_neighbor_on(peer, mapping.socket, mapping.logical, wall, now);
+                let probed = node.begin_neighbor_on(peer, mapping.socket, mapping.logical, wall, now);
                 // A silent peer and a refused probe look identical from the outside unless the
                 // classification is stated, which is what made the fallback hard to debug.
                 let classification = match &probed {
@@ -635,22 +589,10 @@ impl Transport {
         if expected != mapping {
             return Err(invalid());
         }
-        attach_candidate(
-            node,
-            peer,
-            mapping,
-            signal,
-            wall,
-            now,
-            |node| match frames {
-                Carrier::Native(frames) => {
-                    node.attach_native_tcp(peer, mapping.socket, mapping.logical, frames, wall, now)
-                }
-                Carrier::Direct(frames) => {
-                    node.attach_direct_tcp(peer, mapping.socket, mapping.logical, frames, wall, now)
-                }
-            },
-        )?;
+        attach_candidate(node, peer, mapping, signal, wall, now, |node| match frames {
+            Carrier::Native(frames) => node.attach_native_tcp(peer, mapping.socket, mapping.logical, frames, wall, now),
+            Carrier::Direct(frames) => node.attach_direct_tcp(peer, mapping.socket, mapping.logical, frames, wall, now),
+        })?;
         self.authenticating.insert(peer, now.saturating_add(WINDOW));
         // 附加已经成功。这一行只是观测：写不出去不能把它反成附加失败，也不能引发重试。
         emit_best_effort(super::NodeEvent::TcpAttached {
@@ -663,10 +605,7 @@ impl Transport {
         Ok(())
     }
 
-    pub(super) fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
+    pub(super) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
         use std::{future::Future, pin::Pin, task::Poll};
         let mut readiness = crate::runtime::Readiness::default();
         for job in self.jobs.values_mut() {
@@ -721,9 +660,7 @@ impl Transport {
         let completed: Vec<_> = self
             .jobs
             .iter()
-            .filter_map(|(peer, job)| {
-                (job.completed.is_some() || job.thread.is_finished()).then_some(*peer)
-            })
+            .filter_map(|(peer, job)| (job.completed.is_some() || job.thread.is_finished()).then_some(*peer))
             .collect();
         for peer in completed {
             let mut job = self.jobs.remove(&peer).expect("completed TCP job");
@@ -804,8 +741,7 @@ impl Transport {
                 None if Self::owns_simultaneous_window(&self.config, dial.peer, wall) => continue,
                 None => None,
             };
-            let Ok(mapping) = mapping(node, dial.peer, dial.source, Direction::Connected, now)
-            else {
+            let Ok(mapping) = mapping(node, dial.peer, dial.source, Direction::Connected, now) else {
                 continue;
             };
             node.transport_policy()
@@ -818,25 +754,14 @@ impl Transport {
                     .config
                     .dial
                     .iter()
-                    .any(|candidate| {
-                        candidate.peer == dial.peer && candidate.simultaneous.is_some()
-                    })
+                    .any(|candidate| candidate.peer == dial.peer && candidate.simultaneous.is_some())
                     .then(|| Arc::new(AtomicBool::new(false)));
                 let worker_cancel = cancel.clone();
                 let thread = runtime.spawn_blocking(move || {
-                    stream::native_client_until(
-                        &permit,
-                        dial.source,
-                        dial.peer,
-                        dial.endpoint,
-                        now,
-                        || {
-                            worker_cancel
-                                .as_ref()
-                                .is_some_and(|flag| flag.load(Ordering::Relaxed))
-                                || deadline.is_some_and(|until| Instant::now() >= until)
-                        },
-                    )
+                    stream::native_client_until(&permit, dial.source, dial.peer, dial.endpoint, now, || {
+                        worker_cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+                            || deadline.is_some_and(|until| Instant::now() >= until)
+                    })
                     .map(Carrier::Native)
                 });
                 (thread, cancel)
@@ -845,9 +770,7 @@ impl Transport {
                     runtime.spawn(async move {
                         let connect = stream::connect_direct(dial.source, dial.endpoint, now);
                         match deadline {
-                            Some(until) if Instant::now() >= until => {
-                                Err(io::ErrorKind::TimedOut.into())
-                            }
+                            Some(until) if Instant::now() >= until => Err(io::ErrorKind::TimedOut.into()),
                             Some(until) => tokio::time::timeout_at(until.into(), connect)
                                 .await
                                 .map_err(|_| io::ErrorKind::TimedOut)?,
@@ -920,9 +843,7 @@ impl Transport {
             let Ok(peer) = hint(node, &frames[0]) else {
                 continue;
             };
-            if !self.eligible(node, peer, now)
-                || Self::owns_simultaneous_window(&self.config, peer, wall)
-            {
+            if !self.eligible(node, peer, now) || Self::owns_simultaneous_window(&self.config, peer, wall) {
                 continue;
             }
             let local = candidate.frames.local_addr()?;
@@ -1096,11 +1017,7 @@ mod tests {
         ];
         drop(reserved);
         let mut transports: [Transport; 2] = std::array::from_fn(|i| {
-            Transport::open(
-                &nodes[i],
-                Config::parse(Some(&config[i]), false).unwrap().unwrap(),
-            )
-            .unwrap()
+            Transport::open(&nodes[i], Config::parse(Some(&config[i]), false).unwrap().unwrap()).unwrap()
         });
 
         // Observe a real successful UDP send, then do not deliver its packets to either Node.
@@ -1131,17 +1048,10 @@ mod tests {
                     node.poll(wall, now).unwrap();
                 }
                 if (0..2).all(|i| tcp_ready(&nodes[i], ids[1 - i], now)) {
-                    let initiator = if simultaneous && ids[1] < ids[0] {
-                        1
-                    } else {
-                        0
-                    };
+                    let initiator = if simultaneous && ids[1] < ids[0] { 1 } else { 0 };
                     assert!(initiated[initiator]);
                     assert!(!initiated[1 - initiator]);
-                    assert_eq!(
-                        nodes[0].neighbor_epoch(ids[1]),
-                        nodes[1].neighbor_epoch(ids[0])
-                    );
+                    assert_eq!(nodes[0].neighbor_epoch(ids[1]), nodes[1].neighbor_epoch(ids[0]));
                     assert!(nodes.iter().any(|n| n.stats.cookie_retries_sent > 0));
                     for i in 0..2 {
                         let mut edges = nodes[i].transports.tcp.values();
@@ -1178,24 +1088,14 @@ mod tests {
             SignalRole::Initiator,
             WALL,
             WINDOW,
-            |node| {
-                node.attach_tcp(
-                    ids[1],
-                    mapping.socket,
-                    mapping.logical,
-                    frames,
-                    WALL,
-                    WINDOW,
-                )
-            },
+            |node| node.attach_tcp(ids[1], mapping.socket, mapping.logical, frames, WALL, WINDOW),
         )
         .unwrap();
 
         // Capture a real, correctly addressed SIGNAL1 from the non-initiating member, then
         // present it on the TCP carrier to exercise the shared Cookie/Noise admission gate.
         let target = node.addresses().unwrap()[0];
-        peer.begin_neighbor_on(ids[0], 0, target, WALL, WINDOW)
-            .unwrap();
+        peer.begin_neighbor_on(ids[0], 0, target, WALL, WINDOW).unwrap();
         let mut frame = [0; STREAM_MAX];
         let len = node.transports.sockets[0].recv_from(&mut frame).unwrap().0;
         let cookies = node.stats.cookie_retries_sent;
@@ -1228,21 +1128,11 @@ mod tests {
             SignalRole::Responder,
             WALL,
             WINDOW,
-            |node| {
-                node.attach_tcp(
-                    ids[1],
-                    mapping.socket,
-                    mapping.logical,
-                    frames,
-                    WALL,
-                    WINDOW,
-                )
-            },
+            |node| node.attach_tcp(ids[1], mapping.socket, mapping.logical, frames, WALL, WINDOW),
         )
         .unwrap();
         let before = node.stats.udp_sent_frames;
-        node.begin_neighbor_at(ids[1], mapping.logical, WALL, WINDOW)
-            .unwrap();
+        node.begin_neighbor_at(ids[1], mapping.logical, WALL, WINDOW).unwrap();
         assert_eq!(node.stats.udp_sent_frames, before + 1);
         assert_eq!(node.stats.tcp_sent_frames, 0);
     }
@@ -1257,11 +1147,7 @@ mod tests {
 
     #[test]
     fn completed_dial_rejects_a_wrong_source_and_discards_late_or_revoked_socket() {
-        for (wrong_source, late, revoked) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-        ] {
+        for (wrong_source, late, revoked) in [(true, false, false), (false, true, false), (false, false, true)] {
             let ([mut node, remote_node], ids) = unlinked_pair();
             let peer = ids[1];
             let listener = loopback_port();
@@ -1316,11 +1202,7 @@ mod tests {
             if revoked {
                 node.trust.members.remove(&peer);
             }
-            let wall = if late {
-                WALL + SIMULTANEOUS_WINDOW_SECS
-            } else {
-                WALL
-            };
+            let wall = if late { WALL + SIMULTANEOUS_WINDOW_SECS } else { WALL };
             transport.tick(&mut node, wall, WINDOW).unwrap();
             assert!(!occupied(&node, peer));
             assert!(transport.jobs.is_empty());
@@ -1357,9 +1239,7 @@ mod tests {
         )
         .unwrap();
         transport.tick(&mut node, WALL - 1, 0).unwrap();
-        peer_node
-            .begin_neighbor_on(ids[0], 0, local, WALL - 1, 0)
-            .unwrap();
+        peer_node.begin_neighbor_on(ids[0], 0, local, WALL - 1, 0).unwrap();
         let mut frame = [0u8; STREAM_MAX];
         let len = node.transports.sockets[0].recv_from(&mut frame).unwrap().0;
         let connect_ordinary = || {
@@ -1431,13 +1311,7 @@ mod tests {
                 .unwrap(),
             listen
         );
-        assert!(
-            !node
-                .session_engine
-                .handshakes
-                .values()
-                .any(|h| h.tcp && h.initiator)
-        );
+        assert!(!node.session_engine.handshakes.values().any(|h| h.tcp && h.initiator));
     }
 
     #[test]
@@ -1452,29 +1326,21 @@ mod tests {
         let mut scheduled = valid.clone();
         scheduled["dial"][0]["simultaneous_open_at"] = json!(WALL);
         scheduled["dial"][0]["source"] = json!("192.0.2.1:49003");
-        scheduled["dial"]
-            .as_array_mut()
-            .unwrap()
-            .push(valid["dial"][0].clone());
+        scheduled["dial"].as_array_mut().unwrap().push(valid["dial"][0].clone());
         assert!(Config::parse(Some(&scheduled), false).is_ok());
         for timestamp in [json!(0), json!(-1), json!(u64::MAX)] {
             scheduled["dial"][0]["simultaneous_open_at"] = timestamp;
             assert!(Config::parse(Some(&scheduled), false).is_err());
         }
         assert!(Config::parse(Some(&Value::Null), true).is_err());
-        assert!(
-            Config::parse(Some(&json!({"listen":["192.0.2.1:47818"],"dial":[]})), true).is_ok()
-        );
+        assert!(Config::parse(Some(&json!({"listen":["192.0.2.1:47818"],"dial":[]})), true).is_ok());
         for listen in [json!(["0.0.0.0:49001"]), json!(["192.0.2.1:0"])] {
             assert!(Config::parse(Some(&json!({"listen":listen,"dial":[]})), true).is_err());
         }
         let duplicate = json!({"listen":["192.0.2.1:49001","192.0.2.1:49001"],"dial":[]});
         assert!(Config::parse(Some(&duplicate), true).is_err());
         let mut duplicate = valid.clone();
-        duplicate["dial"]
-            .as_array_mut()
-            .unwrap()
-            .push(valid["dial"][0].clone());
+        duplicate["dial"].as_array_mut().unwrap().push(valid["dial"][0].clone());
         assert!(Config::parse(Some(&duplicate), true).is_err());
         let too_many = json!({"listen":["192.0.2.1:49001", "192.0.2.1:49002",
             "192.0.2.1:49003", "192.0.2.1:49004", "192.0.2.1:49005"],"dial":[]});
@@ -1513,19 +1379,11 @@ mod tests {
     }
     #[test]
     fn udp_kernel_policy_denial_starts_a_bounded_tcp_fallback_window() {
-        for errno in [
-            libc::EPERM,
-            libc::EACCES,
-            libc::ENETUNREACH,
-            libc::EHOSTUNREACH,
-        ] {
+        for errno in [libc::EPERM, libc::EACCES, libc::ENETUNREACH, libc::EHOSTUNREACH] {
             let mut attempt = Attempt::default();
             attempt.observe_probe(Err(io::Error::from_raw_os_error(errno).into()), 100);
             assert!(!attempt.ready(100 + WINDOW - 1));
-            assert!(
-                attempt.ready(100 + WINDOW),
-                "UDP errno {errno} starved TCP fallback"
-            );
+            assert!(attempt.ready(100 + WINDOW), "UDP errno {errno} starved TCP fallback");
         }
     }
 
@@ -1620,29 +1478,18 @@ mod tests {
         use crate::experiment::{WALL, pump, setup_hop};
         let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
         let ids = [nodes[0].id(), nodes[1].id()];
-        let addresses = [
-            nodes[0].addresses().unwrap()[0],
-            nodes[1].addresses().unwrap()[0],
-        ];
+        let addresses = [nodes[0].addresses().unwrap()[0], nodes[1].addresses().unwrap()[0]];
         nodes[0].mark_down(ids[1], WALL, 0);
         nodes[1].mark_down(ids[0], WALL, 0);
         assert!(nodes.iter().all(|node| node.links(0).is_empty()));
-        let cookies_before: u64 = nodes
-            .iter()
-            .map(|node| node.stats.cookie_retries_sent)
-            .sum();
+        let cookies_before: u64 = nodes.iter().map(|node| node.stats.cookie_retries_sent).sum();
         let old_udp = nodes[0].begin_neighbor(ids[1], WALL, 0).unwrap();
         for node in &mut nodes {
             node.transports.tcp_only = true;
         }
         // Drop the real Loopback UDP probe as the lab fault adapter, before TCP installation.
-        nodes[1].transports.sockets[0]
-            .recv_from(&mut [0; 2048])
-            .unwrap();
-        let udp_before: Vec<_> = nodes
-            .iter()
-            .map(|node| node.stats.udp_sent_frames)
-            .collect();
+        nodes[1].transports.sockets[0].recv_from(&mut [0; 2048]).unwrap();
+        let udp_before: Vec<_> = nodes.iter().map(|node| node.stats.udp_sent_frames).collect();
         let mut attempt = Attempt::default();
         attempt.observe_probe(Err(Error::Invalid("HOP_HANDSHAKE_BUSY")), 0);
         assert!(attempt.ready(WINDOW));
@@ -1656,15 +1503,9 @@ mod tests {
             logical: addresses[0],
         };
         // Only the guarded factory is adapted to Loopback; scheduler installation/startup is real.
-        attach_candidate(
-            &mut nodes[0],
-            ids[1],
-            a,
-            SignalRole::Initiator,
-            WALL,
-            WINDOW,
-            |node| node.attach_tcp(ids[1], a.socket, a.logical, left, WALL, WINDOW),
-        )
+        attach_candidate(&mut nodes[0], ids[1], a, SignalRole::Initiator, WALL, WINDOW, |node| {
+            node.attach_tcp(ids[1], a.socket, a.logical, left, WALL, WINDOW)
+        })
         .unwrap();
         let mut initial = Vec::new();
         for _ in 0..30 {
@@ -1680,21 +1521,14 @@ mod tests {
         );
         assert_eq!(hint(&nodes[1], &initial[0]).unwrap(), ids[0]);
         let signed = bee_wire::envelope::SignedFrame::decode(&initial[0], STREAM_MAX).unwrap();
-        let Payload::Signal { id, step: 1, .. } =
-            Payload::decode(signed.header.message_type, signed.payload).unwrap()
+        let Payload::Signal { id, step: 1, .. } = Payload::decode(signed.header.message_type, signed.payload).unwrap()
         else {
             panic!("expected new SIGNAL1");
         };
         assert_ne!(id, old_udp);
-        attach_candidate(
-            &mut nodes[1],
-            ids[0],
-            b,
-            SignalRole::Responder,
-            WALL,
-            WINDOW,
-            |node| node.attach_tcp(ids[0], b.socket, b.logical, right, WALL, WINDOW),
-        )
+        attach_candidate(&mut nodes[1], ids[0], b, SignalRole::Responder, WALL, WINDOW, |node| {
+            node.attach_tcp(ids[0], b.socket, b.logical, right, WALL, WINDOW)
+        })
         .unwrap();
         assert!(
             nodes[1].session_engine.handshakes.is_empty(),
@@ -1723,22 +1557,13 @@ mod tests {
         }
         assert!(nodes[0].links(WINDOW).contains_key(&ids[1]));
         assert!(nodes[1].links(WINDOW).contains_key(&ids[0]));
-        assert!(
-            nodes
-                .iter()
-                .map(|node| node.stats.cookie_retries_sent)
-                .sum::<u64>()
-                > cookies_before
-        );
+        assert!(nodes.iter().map(|node| node.stats.cookie_retries_sent).sum::<u64>() > cookies_before);
         for (index, node) in nodes.iter().enumerate() {
             assert_eq!(node.stats.udp_sent_frames, udp_before[index]);
             assert!(node.stats.tcp_sent_frames > 0);
             let mut bytes = [0; 2048];
             assert_eq!(
-                node.transports.sockets[0]
-                    .recv_from(&mut bytes)
-                    .unwrap_err()
-                    .kind(),
+                node.transports.sockets[0].recv_from(&mut bytes).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock,
                 "all neighbor frames must use the TCP carrier"
             );
@@ -1772,10 +1597,7 @@ mod tests {
                 )
             },
         );
-        assert!(matches!(
-            result,
-            Err(Error::Invalid("SESSION_RESOURCE_LIMITED"))
-        ));
+        assert!(matches!(result, Err(Error::Invalid("SESSION_RESOURCE_LIMITED"))));
         assert!(!occupied(&nodes[0], peer));
         assert!(
             protected(&nodes[0], peer, 0),
@@ -1801,19 +1623,13 @@ mod tests {
         for _ in 0..30 {
             pump(&mut nodes, 0).unwrap();
         }
-        assert_eq!(
-            nodes[0].path_runtime.paths.phase(ready),
-            Some(bee_path::Phase::Active)
-        );
+        assert_eq!(nodes[0].path_runtime.paths.phase(ready), Some(bee_path::Phase::Active));
         let neighbor = nodes[0].transports.neighbors.get_mut(&peer).unwrap();
         neighbor.validated.clear();
         assert!(nodes[0].links(0).is_empty());
         // A still-READY path is an independent veto until local path maintenance retires it.
         assert!(!replaceable(&nodes[0], peer, 0));
-        assert_eq!(
-            nodes[0].path_runtime.paths.phase(ready),
-            Some(bee_path::Phase::Active)
-        );
+        assert_eq!(nodes[0].path_runtime.paths.phase(ready), Some(bee_path::Phase::Active));
     }
     #[test]
     fn async_close_retires_shared_capability_and_waits_for_owned_jobs() {
@@ -1836,9 +1652,7 @@ mod tests {
                 flag.store(true, Ordering::Release);
                 Err(io::ErrorKind::Interrupted.into())
             });
-            running
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .unwrap();
+            running.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
             let peer = [9; 32];
             let source = "192.0.2.1:49001".parse().unwrap();
             let endpoint = "192.0.2.2:49001".parse().unwrap();
@@ -1887,12 +1701,7 @@ mod tests {
             transport.detect(node, crate::experiment::WALL, WINDOW);
             assert!(!occupied(node, peer));
             assert!(transport.authenticating.is_empty());
-            assert!(
-                transport
-                    .attempts
-                    .get(&peer)
-                    .is_none_or(|a| !a.ready(WINDOW))
-            );
+            assert!(transport.attempts.get(&peer).is_none_or(|a| !a.ready(WINDOW)));
             assert!(
                 protected(node, peer, WINDOW),
                 "only the unverified TCP candidate expires"

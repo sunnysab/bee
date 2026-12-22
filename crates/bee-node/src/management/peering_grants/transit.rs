@@ -11,27 +11,18 @@ use bee_core::{
     peering::{
         WithdrawalTarget,
         transit::{
-            TRANSIT_GRANT_MAX_TTL_SECS, TransitExpectation, TransitGrant, TransitQuery,
-            TransitScope, TransitWithdrawal,
+            TRANSIT_GRANT_MAX_TTL_SECS, TransitExpectation, TransitGrant, TransitQuery, TransitScope, TransitWithdrawal,
         },
     },
 };
 
 impl Node {
-    pub(crate) fn answer_transit_query(
-        &self,
-        query: TransitQuery,
-        declaration: [u8; 32],
-    ) -> Option<TransitWithdrawal> {
+    pub(crate) fn answer_transit_query(&self, query: TransitQuery, declaration: [u8; 32]) -> Option<TransitWithdrawal> {
         let plane = self.management_plane.as_ref()?;
         if plane.busy || plane.disabled || plane.materialization_failed {
             return None;
         }
-        query.revocation(
-            plane.signer.as_ref()?,
-            self.authorized_config().ok()?,
-            declaration,
-        )
+        query.revocation(plane.signer.as_ref()?, self.authorized_config().ok()?, declaration)
     }
 
     pub(crate) fn transit_delegation(
@@ -41,9 +32,7 @@ impl Node {
     ) -> Result<&super::LocalGrantDelegation> {
         self.management_plane
             .as_ref()
-            .ok_or(Error::Governance(
-                bee_core::management::GovernanceError::NotEnabled,
-            ))?
+            .ok_or(Error::Governance(bee_core::management::GovernanceError::NotEnabled))?
             .transit_delegation(audience, digest)
     }
 
@@ -58,19 +47,13 @@ impl Node {
     ) -> Result<TransitGrant> {
         self.management_plane
             .as_ref()
-            .ok_or(Error::Governance(
-                bee_core::management::GovernanceError::NotEnabled,
-            ))?
+            .ok_or(Error::Governance(bee_core::management::GovernanceError::NotEnabled))?
             .sign_transit(self, holder, scope, None, wall, now)
     }
 }
 
 impl Plane {
-    fn transit_delegation(
-        &self,
-        audience: [u8; 32],
-        digest: [u8; 32],
-    ) -> Result<&super::LocalGrantDelegation> {
+    fn transit_delegation(&self, audience: [u8; 32], digest: [u8; 32]) -> Result<&super::LocalGrantDelegation> {
         let (_, delegations) = self
             .grants
             .as_ref()
@@ -119,11 +102,7 @@ impl Plane {
         now: u64,
     ) -> Result<TransitGrant> {
         let state = node.grant_view(wall, now)?.state.as_ref();
-        if self.busy
-            || self.disabled
-            || self.materialization_failed
-            || self.has_pending_member_claims()
-        {
+        if self.busy || self.disabled || self.materialization_failed || self.has_pending_member_claims() {
             return Err(Error::Rpc(RpcFailure::PeeringBadView));
         }
         let root = self
@@ -143,9 +122,7 @@ impl Plane {
         let delegation = self.transit_delegation(scope.audience, scope.declaration)?;
         delegation.check(state, member_signer.public(), wall)?;
         let d = &delegation.declaration;
-        if TransitScope::for_declaration(d, scope.audience, scope.source, scope.destination)?
-            != scope
-        {
+        if TransitScope::for_declaration(d, scope.audience, scope.source, scope.destination)? != scope {
             return Err(Error::Rpc(RpcFailure::TransitScopeDenied));
         }
         for target in [
@@ -190,8 +167,7 @@ impl Plane {
                 wall,
             )?;
         }
-        let ttl = TRANSIT_GRANT_MAX_TTL_SECS
-            .min(enrollment.members.remaining(&holder, wall, now)? / 1000);
+        let ttl = TRANSIT_GRANT_MAX_TTL_SECS.min(enrollment.members.remaining(&holder, wall, now)? / 1000);
         let expires = wall
             .saturating_add(ttl)
             .min(member.expires)
@@ -215,12 +191,7 @@ impl Plane {
 }
 
 impl Node {
-    pub(super) fn renew_transit_grants(
-        &mut self,
-        plane: &mut Plane,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn renew_transit_grants(&mut self, plane: &mut Plane, wall: u64, now: u64) -> Result<()> {
         let own = self.id();
         let mut due = Vec::new();
         // 每轮只准备一个直邻发送批次，避免大量许可同时到期挤满治理队列。
@@ -228,12 +199,7 @@ impl Node {
             let Some(renewal) = link.governance.renewal.as_mut() else {
                 continue;
             };
-            if renewal.authority != own
-                && !self
-                    .session_engine
-                    .hop_preferred
-                    .contains_key(&renewal.authority)
-            {
+            if renewal.authority != own && !self.session_engine.hop_preferred.contains_key(&renewal.authority) {
                 continue;
             }
             for (index, grant) in link.transit_grants.iter().enumerate() {
@@ -250,9 +216,7 @@ impl Node {
                     continue;
                 }
                 let id = bee_core::random()?;
-                renewal
-                    .transit_requests
-                    .insert(index, (id, now.saturating_add(5000)));
+                renewal.transit_requests.insert(index, (id, now.saturating_add(5000)));
                 due.push((renewal.authority, id, grant.original().clone()));
                 if due.len() == 4 {
                     break 'links;
@@ -297,9 +261,7 @@ impl Node {
                 renewal
                     .transit_requests
                     .iter()
-                    .find_map(|(&index, &(id, _))| {
-                        (id == request_id).then_some((renewal.context, index))
-                    })
+                    .find_map(|(&index, &(id, _))| (id == request_id).then_some((renewal.context, index)))
             })
             .ok_or(Error::Invalid("PEERING_UNEXPECTED_RESPONSE"))?;
         let link = &self.peering.dynamic_links[&context.bytes()];

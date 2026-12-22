@@ -2,10 +2,7 @@
 use bee_core::{
     identity::{Identity, node_id},
     ipam::{self, Allocation},
-    management::{
-        self, Action, AddMember, GrantCapability, PERMANENT, PoolKind, Scope, SetGuestPolicy,
-        SetIpPool,
-    },
+    management::{self, Action, AddMember, GrantCapability, PERMANENT, PoolKind, Scope, SetGuestPolicy, SetIpPool},
     membership::{Members, Ticket, TicketClaims},
     service::{
         Record,
@@ -43,10 +40,7 @@ fn fixture(name: &str) -> Record {
 fn owner() -> Identity {
     // Public test-vector signing seed; keep a freshly generated, valid Noise key pair.
     let mut bytes = Vec::new();
-    Identity::generate()
-        .unwrap()
-        .write_private(&mut bytes)
-        .unwrap();
+    Identity::generate().unwrap().write_private(&mut bytes).unwrap();
     bytes[4..36].fill(0x42);
     let mut hash = Sha256::new();
     hash.update(b"mesh-private-identity-v1\0");
@@ -79,14 +73,8 @@ fn seal(state: &mut management::State, root: &Identity, sequence: &mut u64, acti
 #[ignore = "requires scripts/owned-netns-test.py inside an owned user/network namespace"]
 fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
     assert_eq!(std::env::var("BEE_TEST_OWNED_KERNEL").as_deref(), Ok("1"));
-    let pid = std::env::var("BEE_TEST_OWNED_ROUTES_PID")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let inode = std::env::var("BEE_TEST_OWNED_ROUTES_INODE")
-        .unwrap()
-        .parse()
-        .unwrap();
+    let pid = std::env::var("BEE_TEST_OWNED_ROUTES_PID").unwrap().parse().unwrap();
+    let inode = std::env::var("BEE_TEST_OWNED_ROUTES_INODE").unwrap().parse().unwrap();
     let owner = owner();
     let root = Identity::generate().unwrap();
     let member_root = Identity::generate().unwrap();
@@ -178,11 +166,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
     }
     let governance = Arc::new(governance);
     let version = Arc::new(AtomicU64::new(1));
-    guests.set_management_limit(
-        governance.clone(),
-        Arc::new(AtomicBool::new(true)),
-        version.clone(),
-    );
+    guests.set_management_limit(governance.clone(), Arc::new(AtomicBool::new(true)), version.clone());
     let first = guests
         .allocation_lease(grant_id, 0, &members, &mut policy, WALL, 0)
         .unwrap();
@@ -233,32 +217,16 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
     let mut mappings = Vec::new();
     for index in 0..2 {
         let mut context = GuestVerifier::new(&mut guests, &members, &mut policy)
-            .authorize(
-                grant_id,
-                index,
-                if index == 1 { Some(local) } else { None },
-                WALL,
-                2000,
-            )
+            .authorize(grant_id, index, if index == 1 { Some(local) } else { None }, WALL, 2000)
             .unwrap();
-        context
-            .bind_ipam(&addresses, &governance, WALL, 2000)
-            .unwrap();
+        context.bind_ipam(&addresses, &governance, WALL, 2000).unwrap();
         mappings.push(Mapping::new(&context).unwrap());
         contexts.push(context);
     }
     assert_ne!(mappings[0].guest4(), mappings[1].guest4());
     assert_ne!(mappings[0].guest6(), mappings[1].guest6());
-    assert!(
-        members
-            .get(&node_id(&grant.guest_public), WALL, 2000)
-            .is_err()
-    );
-    assert!(
-        governance
-            .member(&node_id(&grant.guest_public), WALL)
-            .is_none()
-    );
+    assert!(members.get(&node_id(&grant.guest_public), WALL, 2000).is_err());
+    assert!(governance.member(&node_id(&grant.guest_public), WALL).is_none());
     let _tun = tun::Tun::open_in_owned_namespace(pid, inode, "bee-guest0").unwrap();
     let mut first_network = Some(Network::open(pid, inode, mappings[0], Endpoint::Guest).unwrap());
     let _second_network = Network::open(pid, inode, mappings[1], Endpoint::Guest).unwrap();
@@ -268,9 +236,7 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
                 .args(["5s", "ip", "-j", "address", "show", "dev", "bee-guest0"])
                 .output()?;
             if !output.status.success() {
-                return Err(bee_core::Error::Invalid(
-                    "MANAGEMENT_GUEST_KERNEL_INSPECTION",
-                ));
+                return Err(bee_core::Error::Invalid("MANAGEMENT_GUEST_KERNEL_INSPECTION"));
             }
             serde_json::from_slice::<serde_json::Value>(&output.stdout)
                 .map_err(|_| bee_core::Error::Invalid("MANAGEMENT_GUEST_KERNEL_JSON"))
@@ -287,18 +253,12 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
         .map(|address| address.parse().unwrap())
         .collect();
     for mapping in &mappings {
-        assert!(
-            locals.contains(&mapping.guest4().into()) && locals.contains(&mapping.guest6().into())
-        );
+        assert!(locals.contains(&mapping.guest4().into()) && locals.contains(&mapping.guest6().into()));
     }
     // Explicit clock boundary; the Linux address removals below are real, not simulated.
     addresses.tick(&governance, WALL + 11, 2010).unwrap();
     version.fetch_add(1, Ordering::AcqRel);
-    assert!(
-        contexts[0]
-            .bind_ipam(&addresses, &governance, WALL, 2010)
-            .is_err()
-    );
+    assert!(contexts[0].bind_ipam(&addresses, &governance, WALL, 2010).is_err());
     drop(first_network.take());
     let after = inspect();
     println!("MANAGEMENT_GUEST_KERNEL_FIRST_RETIRED:{after}");
@@ -309,23 +269,11 @@ fn actual_per_cap_guest_withdrawal_keeps_the_other_cap_routes() {
         .filter_map(|address| address["local"].as_str())
         .map(|address| address.parse().unwrap())
         .collect();
-    assert!(
-        !locals.contains(&mappings[0].guest4().into())
-            && !locals.contains(&mappings[0].guest6().into())
-    );
-    assert!(
-        locals.contains(&mappings[1].guest4().into())
-            && locals.contains(&mappings[1].guest6().into())
-    );
+    assert!(!locals.contains(&mappings[0].guest4().into()) && !locals.contains(&mappings[0].guest6().into()));
+    assert!(locals.contains(&mappings[1].guest4().into()) && locals.contains(&mappings[1].guest6().into()));
     assert!(
         addresses
-            .guest_addresses(
-                first.proof(),
-                first.node(),
-                first.allocator(),
-                &governance,
-                WALL + 11
-            )
+            .guest_addresses(first.proof(), first.node(), first.allocator(), &governance, WALL + 11)
             .is_err()
     );
     addresses

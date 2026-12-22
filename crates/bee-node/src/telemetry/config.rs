@@ -12,17 +12,10 @@ fn diagnostic(code: &str, location: &str) -> Error {
 }
 
 fn key_path(parent: &str, key: &str) -> String {
-    if !key.is_empty()
-        && key.len() <= 64
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         format!("{parent}.{key}")
     } else {
-        let name: String = key
-            .chars()
-            .take(64)
-            .flat_map(char::escape_default)
-            .collect();
+        let name: String = key.chars().take(64).flat_map(char::escape_default).collect();
         format!("{parent}[\"{name}\"]")
     }
 }
@@ -55,14 +48,8 @@ pub(crate) fn parse(value: Option<&ConfigValue>) -> Result<Config> {
         });
     };
     let object = value.as_object().ok_or_else(|| invalid(LOCATION))?;
-    if let Some(key) = object
-        .keys()
-        .find(|key| !matches!(key.as_str(), "mode" | "endpoint"))
-    {
-        return Err(diagnostic(
-            "UNKNOWN_MEMBER_CONFIG_FIELD",
-            &key_path(LOCATION, key),
-        ));
+    if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "mode" | "endpoint")) {
+        return Err(diagnostic("UNKNOWN_MEMBER_CONFIG_FIELD", &key_path(LOCATION, key)));
     }
     let mode = object
         .get("mode")
@@ -118,12 +105,7 @@ mod tests {
             let parsed = parse(Some(&value)).unwrap();
             assert_eq!(parsed.mode(), mode);
             assert_eq!(parsed.endpoint(), None);
-            assert!(
-                parse(Some(
-                    &json!({"mode":mode,"endpoint":"http://127.0.0.1:4318"})
-                ))
-                .is_err()
-            );
+            assert!(parse(Some(&json!({"mode":mode,"endpoint":"http://127.0.0.1:4318"}))).is_err());
         }
         for value in [
             json!(null),

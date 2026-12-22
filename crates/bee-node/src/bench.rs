@@ -7,8 +7,8 @@
 //! 发送端与接收端都只按首块到末块这段窗口计时。时长在线上以整毫秒传，窗口不足一毫秒时
 //! 不给速率；短窗口不是稳态结果，也不是链路容量。
 use crate::management_rpc::{
-    BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt,
-    BenchRunState, BenchSent, BenchStatus,
+    BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt, BenchRunState, BenchSent,
+    BenchStatus,
 };
 use crate::{IngressMode, Node, ReadyTransport, TransportKind};
 use bee_core::RpcFailure;
@@ -100,12 +100,7 @@ impl Node {
         self.native_operation(|node| node.send_bench_locked_active(expected, message, now))
     }
 
-    fn send_bench_locked_active(
-        &mut self,
-        expected: &ReadyTransport,
-        message: &BenchMessage,
-        now: u64,
-    ) -> Result<()> {
+    fn send_bench_locked_active(&mut self, expected: &ReadyTransport, message: &BenchMessage, now: u64) -> Result<()> {
         self.check_native()?;
         self.check_member_lease(expected.peer, now, true)?;
         self.check_bench_access(expected.peer, now)?;
@@ -126,8 +121,7 @@ impl Node {
                 now,
             )?;
         }
-        let endpoint =
-            self.ready_data_endpoint(route.next, now, Some(expected.remote_addr.is_ipv6()))?;
+        let endpoint = self.ready_data_endpoint(route.next, now, Some(expected.remote_addr.is_ipv6()))?;
         let budget = self.effective_frame_budget(expected.path, route, endpoint, now)?;
         let mut frame = self
             .session_engine
@@ -145,13 +139,7 @@ impl Node {
         if frame.len() > budget {
             return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
         }
-        self.transmit_on(
-            route.next,
-            endpoint,
-            &frame,
-            now,
-            Some((expected.path, route.mode)),
-        )?;
+        self.transmit_on(route.next, endpoint, &frame, now, Some((expected.path, route.mode)))?;
         self.stats.sent_data += 1;
         Ok(())
     }
@@ -277,10 +265,7 @@ impl Receiver {
     /// 首块到末块的毫秒数；不足一毫秒或没有两个样本时为 0，即线上的“未测到时长”。
     fn window_ms(&self) -> u16 {
         match (self.first, self.last) {
-            (Some(first), Some(last)) => last
-                .duration_since(first)
-                .as_millis()
-                .min(u128::from(RECEIVE_MS)) as u16,
+            (Some(first), Some(last)) => last.duration_since(first).as_millis().min(u128::from(RECEIVE_MS)) as u16,
             _ => 0,
         }
     }
@@ -291,10 +276,7 @@ fn end_message(channel: &Channel) -> BenchMessage {
     BenchMessage::End {
         run: channel.wire_run,
         sent_bytes: channel.bytes,
-        elapsed_ms: channel
-            .send_window_ms()
-            .unwrap_or(0)
-            .min(u64::from(u32::MAX)) as u32,
+        elapsed_ms: channel.send_window_ms().unwrap_or(0).min(u64::from(u32::MAX)) as u32,
     }
 }
 
@@ -316,10 +298,7 @@ impl Node {
         let peer = view
             .entries
             .iter()
-            .find(|entry| {
-                entry.address == address
-                    && entry.kind != bee_core::management::AddressClaimKind::Guest
-            })
+            .find(|entry| entry.address == address && entry.kind != bee_core::management::AddressClaimKind::Guest)
             .map(|entry| entry.node)
             .ok_or(Error::Rpc(RpcFailure::BenchAddressUnknownOrConflict))?;
         if peer == self.id() {
@@ -336,10 +315,7 @@ impl Node {
         requested: Option<TransportKind>,
         now: u64,
     ) -> Result<BenchRunStart> {
-        if peer == self.id()
-            || !self.trust.member(&peer)?.data
-            || !self.trust.member(&self.id())?.data
-        {
+        if peer == self.id() || !self.trust.member(&peer)?.data || !self.trust.member(&self.id())?.data {
             return Err(Error::Rpc(RpcFailure::DataDenied));
         }
         self.check_native()?;
@@ -383,9 +359,7 @@ impl Node {
     }
 
     pub(crate) fn bench_status(&self, id: u32) -> Result<BenchRunView> {
-        self.bench
-            .snapshot(id)
-            .ok_or(Error::Rpc(RpcFailure::BenchRunNotFound))
+        self.bench.snapshot(id).ok_or(Error::Rpc(RpcFailure::BenchRunNotFound))
     }
 
     /// 仅由已验证 HopAuth 和 E2E 的 DATA Deliver 调用。
@@ -415,9 +389,7 @@ impl Node {
         if let Some(reply) = reply {
             let mut paths = self.bench_paths(source, now);
             paths.sort_by_key(|path| (path.kind != kind || path.next_hop != ingress, path.path));
-            let path = paths
-                .first()
-                .ok_or(Error::Rpc(RpcFailure::BenchNoReturnPath))?;
+            let path = paths.first().ok_or(Error::Rpc(RpcFailure::BenchNoReturnPath))?;
             self.send_bench_locked(path, &reply, now)?;
         }
         Ok(())
@@ -426,13 +398,12 @@ impl Node {
     pub(crate) fn bench_tick(&mut self, now: u64) {
         let mut state = std::mem::take(&mut self.bench);
         state.tick(now, |path, message| {
-            self.send_bench_locked(path, message, now)
-                .map_err(|error| match error {
-                    Error::Invalid(reason) => reason,
-                    Error::Transport(_) => "transport",
-                    Error::Rpc(failure) => failure.reason(),
-                    _ => "BENCH_SEND_FAILED",
-                })
+            self.send_bench_locked(path, message, now).map_err(|error| match error {
+                Error::Invalid(reason) => reason,
+                Error::Transport(_) => "transport",
+                Error::Rpc(failure) => failure.reason(),
+                _ => "BENCH_SEND_FAILED",
+            })
         });
         self.bench = state;
     }
@@ -448,9 +419,7 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn running(&self) -> bool {
-        self.run
-            .as_ref()
-            .is_some_and(|run| run.current < run.channels.len())
+        self.run.as_ref().is_some_and(|run| run.current < run.channels.len())
     }
 
     /// Chunk 阶段仍有负载待发时成立。owner 循环据此在当前 poll 之后立即再让出一次，
@@ -475,11 +444,7 @@ impl State {
         if id == 0 || paths.is_empty() || paths.len() > MAX_CHANNELS {
             return Err(RpcFailure::BenchNoChannel);
         }
-        if self
-            .run
-            .as_ref()
-            .is_some_and(|run| run.current < run.channels.len())
-        {
+        if self.run.as_ref().is_some_and(|run| run.current < run.channels.len()) {
             return Err(RpcFailure::BenchBusy);
         }
         for (index, (path, wire_run)) in paths.iter().enumerate() {
@@ -609,10 +574,9 @@ impl State {
             }
             match phase {
                 Phase::Ping => {
-                    channel.ping_times.insert(
-                        channel.ping_sent,
-                        ping_sent_at.expect("Ping 已记录发送时间"),
-                    );
+                    channel
+                        .ping_times
+                        .insert(channel.ping_sent, ping_sent_at.expect("Ping 已记录发送时间"));
                     channel.ping_sent += 1;
                     channel.next_send = now.saturating_add(PING_INTERVAL_MS);
                     if channel.ping_sent == PINGS {
@@ -671,11 +635,7 @@ impl State {
                 let channel = self.active_channel(peer, epoch, run)?;
                 let sent = channel.ping_times.remove(&seq)?;
                 channel.rtts.push(sent.elapsed().as_secs_f64() * 1000.0);
-                if channel
-                    .reply
-                    .as_ref()
-                    .is_some_and(|prior| *prior != incoming)
-                {
+                if channel.reply.as_ref().is_some_and(|prior| *prior != incoming) {
                     channel.reply_varied = true;
                 }
                 channel.reply.get_or_insert(incoming);
@@ -691,14 +651,14 @@ impl State {
                     || budget_bytes == 0
                     || budget_bytes > MAX_BYTES
                     || self.receivers.len() >= MAX_RECEIVERS
-                    || self.receivers.iter().any(|receiver| {
-                        receiver.peer == peer && receiver.epoch == epoch && receiver.run == run
-                    })
+                    || self
+                        .receivers
+                        .iter()
+                        .any(|receiver| receiver.peer == peer && receiver.epoch == epoch && receiver.run == run)
                 {
                     return None;
                 }
-                let receive =
-                    Receive::with_budget(run, budget_ms, budget_bytes, MAX_PACKETS).ok()?;
+                let receive = Receive::with_budget(run, budget_ms, budget_bytes, MAX_PACKETS).ok()?;
                 self.receivers.push(Receiver {
                     peer,
                     epoch,
@@ -713,9 +673,10 @@ impl State {
                 None
             }
             BenchMessage::Chunk { run, seq, data } => {
-                let receiver = self.receivers.iter_mut().find(|receiver| {
-                    receiver.peer == peer && receiver.epoch == epoch && receiver.run == run
-                })?;
+                let receiver = self
+                    .receivers
+                    .iter_mut()
+                    .find(|receiver| receiver.peer == peer && receiver.epoch == epoch && receiver.run == run)?;
                 // 收到 End 之后窗口已经关闭；排空期之外的迟到 Chunk 不再计入。
                 if receiver.closed {
                     return None;
@@ -731,9 +692,10 @@ impl State {
                 if now < self.next_reply {
                     return None;
                 }
-                let index = self.receivers.iter().position(|receiver| {
-                    receiver.peer == peer && receiver.epoch == epoch && receiver.run == run
-                })?;
+                let index = self
+                    .receivers
+                    .iter()
+                    .position(|receiver| receiver.peer == peer && receiver.epoch == epoch && receiver.run == run)?;
                 let reply = {
                     let receiver = &mut self.receivers[index];
                     if receiver.answers >= SUMMARY_ANSWERS {
@@ -742,8 +704,7 @@ impl State {
                     receiver.closed = true;
                     receiver.answers += 1;
                     // 保留记录供有限次重摘要：UDP 丢一个 Summary 时不必重跑整轮。
-                    receiver.deadline =
-                        receiver.deadline.max(now.saturating_add(SUMMARY_RETAIN_MS));
+                    receiver.deadline = receiver.deadline.max(now.saturating_add(SUMMARY_RETAIN_MS));
                     receiver.receive.summary(receiver.window_ms()).ok()?
                 };
                 self.next_reply = now.saturating_add(REPLY_INTERVAL_MS);
@@ -764,11 +725,7 @@ impl State {
                     return None;
                 }
                 channel.receive = Some((received_bytes, received_packets, elapsed_ms));
-                if channel
-                    .reply
-                    .as_ref()
-                    .is_some_and(|prior| *prior != incoming)
-                {
+                if channel.reply.as_ref().is_some_and(|prior| *prior != incoming) {
                     channel.reply_varied = true;
                 }
                 channel.reply.get_or_insert(incoming);
@@ -783,21 +740,13 @@ impl State {
         }
     }
 
-    fn active_channel(
-        &mut self,
-        peer: NodeId,
-        epoch: EpochId,
-        wire_run: u32,
-    ) -> Option<&mut Channel> {
+    fn active_channel(&mut self, peer: NodeId, epoch: EpochId, wire_run: u32) -> Option<&mut Channel> {
         let run = self.run.as_mut()?;
         if run.peer != peer {
             return None;
         }
         let channel = run.channels.get_mut(run.current)?;
-        if channel.path.epoch != epoch
-            || channel.wire_run != wire_run
-            || channel.phase == Phase::Done
-        {
+        if channel.path.epoch != epoch || channel.wire_run != wire_run || channel.phase == Phase::Done {
             return None;
         }
         Some(channel)
@@ -864,9 +813,7 @@ fn measurement_record(peer: NodeId, channel: &Channel) -> BenchMeasurement {
         .reply
         .as_ref()
         .filter(|reply| {
-            channel.reply_varied
-                || reply.next_hop != channel.path.next_hop
-                || reply.transport != channel.path.kind
+            channel.reply_varied || reply.next_hop != channel.path.next_hop || reply.transport != channel.path.kind
         })
         .map(|reply| BenchReply {
             transport: reply.transport,

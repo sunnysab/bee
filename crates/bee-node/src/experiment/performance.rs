@@ -80,13 +80,7 @@ pub fn run(ipv6: bool) -> Result<Value> {
     let measured_secs = measured_wall.as_secs_f64();
 
     let before_drain = measured.received;
-    let drain = drain_phase(
-        &mut nodes,
-        &mut measured,
-        source,
-        session_epoch,
-        bench_start,
-    )?;
+    let drain = drain_phase(&mut nodes, &mut measured, source, session_epoch, bench_start)?;
     let drops_after = snapshot_drops(&nodes);
     let resources_before_drop = vec![
         json!({"node": "A", "resources": resource_json(&nodes[0].resources())}),
@@ -120,8 +114,7 @@ pub fn run(ipv6: bool) -> Result<Value> {
             0.0
         }
     };
-    let delivery_ratio =
-        (measured.sent_ok > 0).then(|| measured.received as f64 / measured.sent_ok as f64);
+    let delivery_ratio = (measured.sent_ok > 0).then(|| measured.received as f64 / measured.sent_ok as f64);
     if cpu_end < cpu_start {
         return Err(Error::Invalid("CPU_CLOCK_WENT_BACKWARDS"));
     }
@@ -336,31 +329,19 @@ impl Phase {
             return Err(Error::Invalid("DUPLICATE_OR_OUT_OF_ORDER_PACKET"));
         }
         if sequence > self.expected_seq {
-            self.sequence_gaps = self
-                .sequence_gaps
-                .saturating_add(sequence - self.expected_seq);
-            while self
-                .pending
-                .front()
-                .is_some_and(|(pending, _)| *pending < sequence)
-            {
+            self.sequence_gaps = self.sequence_gaps.saturating_add(sequence - self.expected_seq);
+            while self.pending.front().is_some_and(|(pending, _)| *pending < sequence) {
                 self.pending.pop_front();
             }
         }
-        self.expected_seq = sequence
-            .checked_add(1)
-            .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
+        self.expected_seq = sequence.checked_add(1).ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
         self.received = self.received.saturating_add(1);
         self.received_ip_bytes = self.received_ip_bytes.saturating_add(IP_LEN as u64);
         if self.sample_latency
-            && let Some(index) = self
-                .pending
-                .iter()
-                .position(|(pending, _)| *pending == sequence)
+            && let Some(index) = self.pending.iter().position(|(pending, _)| *pending == sequence)
         {
             let (_, sent_at) = self.pending.remove(index).expect("position found");
-            let micros = u64::try_from(received_at.saturating_duration_since(sent_at).as_micros())
-                .unwrap_or(u64::MAX);
+            let micros = u64::try_from(received_at.saturating_duration_since(sent_at).as_micros()).unwrap_or(u64::MAX);
             if self.latency_us.len() < LATENCY_SAMPLES {
                 self.latency_us.push(micros);
             }
@@ -398,9 +379,7 @@ fn run_send_loop(
                 phase.last_counter = Some(counter);
                 let sent_at = Instant::now();
                 phase.sent(sequence, frame.len(), sent_at);
-                *next_sequence = sequence
-                    .checked_add(1)
-                    .ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
+                *next_sequence = sequence.checked_add(1).ok_or(Error::Invalid("SEQUENCE_EXHAUSTED"))?;
                 let wall = super::WALL + now / 1000;
                 nodes[0].poll(wall, now)?;
                 nodes[1].poll(wall, now)?;
@@ -416,12 +395,7 @@ fn run_send_loop(
     Ok(())
 }
 
-fn drain_inbox(
-    nodes: &mut [Node],
-    phase: &mut Phase,
-    source: NodeId,
-    session_epoch: EpochId,
-) -> Result<u64> {
+fn drain_inbox(nodes: &mut [Node], phase: &mut Phase, source: NodeId, session_epoch: EpochId) -> Result<u64> {
     let mut count = 0u64;
     while let Some(received) = nodes[1].receive_ip() {
         let received_at = Instant::now();
@@ -506,11 +480,7 @@ fn decode_sequence(packet: &[u8]) -> Result<u64> {
         return Err(Error::Invalid("BAD_INNER_IP_HEADER"));
     }
     let payload = &packet[20..];
-    if payload[..MARKER.len()] != MARKER[..]
-        || payload[MARKER.len() + 8..]
-            .iter()
-            .any(|byte| *byte != FILLER)
-    {
+    if payload[..MARKER.len()] != MARKER[..] || payload[MARKER.len() + 8..].iter().any(|byte| *byte != FILLER) {
         return Err(Error::Invalid("BAD_PAYLOAD_MARKER"));
     }
     let sequence: [u8; 8] = payload[MARKER.len()..MARKER.len() + 8]
@@ -536,16 +506,10 @@ fn phase_json(phase: &Phase) -> Value {
 }
 
 fn snapshot_drops(nodes: &[Node]) -> Vec<BTreeMap<DropReason, u64>> {
-    nodes
-        .iter()
-        .map(|node| node.stats.drop_reasons.clone())
-        .collect()
+    nodes.iter().map(|node| node.stats.drop_reasons.clone()).collect()
 }
 
-fn drop_delta(
-    before: &BTreeMap<DropReason, u64>,
-    after: &BTreeMap<DropReason, u64>,
-) -> Result<BTreeMap<String, u64>> {
+fn drop_delta(before: &BTreeMap<DropReason, u64>, after: &BTreeMap<DropReason, u64>) -> Result<BTreeMap<String, u64>> {
     if before
         .iter()
         .any(|(reason, count)| after.get(reason).is_none_or(|next| next < count))
@@ -589,10 +553,7 @@ fn resource_json(resources: &crate::Resources) -> Value {
 }
 
 fn process_cpu_seconds() -> Result<f64> {
-    let mut timestamp = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
+    let mut timestamp = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `timestamp` is a valid writable timespec for the duration of the call, and
     // `CLOCK_PROCESS_CPUTIME_ID` is the process CPU clock on Linux.
     let status = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut timestamp) };

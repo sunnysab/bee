@@ -64,13 +64,8 @@ pub(crate) struct Challenge {
 }
 
 impl Node {
-    pub(crate) fn reserve_discovery_tuple(
-        &mut self,
-        peer: NodeId,
-        address: SocketAddr,
-    ) -> Result<(bool, bool)> {
-        self.transports
-            .reserve_discovery_tuple(peer, address, &self.limits)
+    pub(crate) fn reserve_discovery_tuple(&mut self, peer: NodeId, address: SocketAddr) -> Result<(bool, bool)> {
+        self.transports.reserve_discovery_tuple(peer, address, &self.limits)
     }
 
     /// Only locally configured endpoints may be probed or used as a forwarding destination.
@@ -83,10 +78,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         if (self.relay.is_some() || !self.kernel_endpoints.is_empty())
             && (self.transports.neighbors.contains_key(&id)
-                || !bee_platform::dco::compatible_neighbor(
-                    self.transports.udp_local(0)?,
-                    &addresses,
-                ))
+                || !bee_platform::dco::compatible_neighbor(self.transports.udp_local(0)?, &addresses))
         {
             return Err(Error::Invalid("DCO_BAD_NEIGHBOR"));
         }
@@ -133,18 +125,15 @@ impl Node {
         if !self.transports.neighbors.contains_key(&next) {
             return Err(Error::Path(bee_core::PathError::NoNeighbor));
         }
-        if !self.path_runtime.routes.contains_key(&destination)
-            && self.path_runtime.routes.len() >= 4096
-        {
+        if !self.path_runtime.routes.contains_key(&destination) && self.path_runtime.routes.len() >= 4096 {
             return Err(Error::Path(bee_core::PathError::ResourceLimited));
         }
         self.path_runtime.routes.insert(destination, next);
         Ok(())
     }
     pub(crate) fn live(&self, now: u64) -> BTreeSet<NodeId> {
-        self.transports.live(now, |endpoint| {
-            self.path_runtime.endpoint_family_rank(endpoint)
-        })
+        self.transports
+            .live(now, |endpoint| self.path_runtime.endpoint_family_rank(endpoint))
     }
     pub(crate) fn links(&self, now: u64) -> BTreeMap<NodeId, IngressMode> {
         self.transports
@@ -162,20 +151,11 @@ impl Node {
         }
         epochs
     }
-    pub(crate) fn endpoint(
-        &self,
-        next: NodeId,
-        now: u64,
-        ipv6: Option<bool>,
-    ) -> Result<SocketAddr> {
+    pub(crate) fn endpoint(&self, next: NodeId, now: u64, ipv6: Option<bool>) -> Result<SocketAddr> {
         Ok(self.ready_endpoint(next, now, ipv6)?.address)
     }
 
-    pub(crate) fn ready_transports(
-        &self,
-        peer: NodeId,
-        now: u64,
-    ) -> impl Iterator<Item = (Endpoint, u64)> + '_ {
+    pub(crate) fn ready_transports(&self, peer: NodeId, now: u64) -> impl Iterator<Item = (Endpoint, u64)> + '_ {
         self.transports.ready_transports(peer, now)
     }
     fn endpoint_rank(&self, peer: NodeId, now: u64) -> impl Fn(Endpoint) -> u8 + Copy + '_ {
@@ -206,41 +186,22 @@ impl Node {
             self.path_runtime.endpoint_family_rank(endpoint)
         }
     }
-    pub(crate) fn ready_endpoint(
-        &self,
-        peer: NodeId,
-        now: u64,
-        ipv6: Option<bool>,
-    ) -> Result<Endpoint> {
+    pub(crate) fn ready_endpoint(&self, peer: NodeId, now: u64, ipv6: Option<bool>) -> Result<Endpoint> {
         self.transports
             .ready_endpoint(peer, now, ipv6, self.endpoint_rank(peer, now))
     }
-    pub(crate) fn ready_data_endpoint(
-        &self,
-        peer: NodeId,
-        now: u64,
-        ipv6: Option<bool>,
-    ) -> Result<Endpoint> {
+    pub(crate) fn ready_data_endpoint(&self, peer: NodeId, now: u64, ipv6: Option<bool>) -> Result<Endpoint> {
         let rank = self.endpoint_rank(peer, now);
         let select = |family| {
-            self.transports.ready_data_endpoint(
-                peer,
-                now,
-                family,
-                &self.session_engine.hop_preferred,
-                rank,
-            )
+            self.transports
+                .ready_data_endpoint(peer, now, family, &self.session_engine.hop_preferred, rank)
         };
         let preferred = select(ipv6)?;
         // 同优先级双栈出口按实际确认的帧预算选族，不随本包长度逐包换路。
         // 指定地址族、已确认的重绑定及 TCP 仍按原规则选择。
         if ipv6.is_none()
             && !preferred.tcp
-            && self
-                .transports
-                .rebind_selected
-                .get(&(peer, preferred.socket as u32))
-                != Some(&preferred.address)
+            && self.transports.rebind_selected.get(&(peer, preferred.socket as u32)) != Some(&preferred.address)
             && let Ok(other) = select(Some(!preferred.address.is_ipv6()))
             && !other.tcp
             && rank(other) == rank(preferred)
@@ -292,12 +253,7 @@ impl Node {
         self.transports.udp_endpoint(next, address)
     }
     #[cfg(test)]
-    pub(crate) fn validate_transport(
-        &mut self,
-        peer: NodeId,
-        endpoint: Endpoint,
-        until: u64,
-    ) -> Result<()> {
+    pub(crate) fn validate_transport(&mut self, peer: NodeId, endpoint: Endpoint, until: u64) -> Result<()> {
         self.transports.validate_transport(peer, endpoint, until)
     }
     pub(crate) fn tuple_owner(&self, address: SocketAddr) -> Option<NodeId> {
@@ -448,19 +404,12 @@ impl Node {
         self.transports.rebind_credit_allows(transport, len, now)?;
         // Credit is available: charge the hierarchical retry budget, then the candidate's 3x
         // credit, and only then pay for the signature.
-        self.admission
-            .retry(challenge.remote_addr.ip(), now, &self.limits)?;
-        self.transports
-            .rebindings
-            .reserve_probe(transport, len, now)?;
+        self.admission.retry(challenge.remote_addr.ip(), now, &self.limits)?;
+        self.transports.rebindings.reserve_probe(transport, len, now)?;
         // Reserved against the exact signed length, so the 3x bound is charged real wire bytes.
-        let bytes = self.signer.encode(
-            &self.identity,
-            self.trust.network,
-            challenge.peer,
-            &payload,
-            wall,
-        )?;
+        let bytes = self
+            .signer
+            .encode(&self.identity, self.trust.network, challenge.peer, &payload, wall)?;
         if bytes.len() != usize::from(len) {
             return Err(Error::ControlState(bee_core::ControlStateError::TooLarge));
         }
@@ -503,9 +452,7 @@ impl Node {
     /// every retransmission again so a retry can never outgrow the candidate's 3x credit.
     pub(super) fn rebind_tick(&mut self, now: u64) -> Result<()> {
         for transport in self.transports.due_rebind_probes(now) {
-            let Some((packet, len, attempt, next_at)) =
-                self.transports.prepare_rebind_retry(transport, now)?
-            else {
+            let Some((packet, len, attempt, next_at)) = self.transports.prepare_rebind_retry(transport, now)? else {
                 continue;
             };
             self.transmit(&packet, now)?;
@@ -532,29 +479,13 @@ impl Node {
             &mut self.stats,
         )
     }
-    pub(super) fn rebind_ack_mismatch(
-        &mut self,
-        ingress: NodeId,
-        endpoint: Endpoint,
-        payload: &Payload,
-        now: u64,
-    ) {
-        self.transports.rebind_ack_mismatch(
-            ingress,
-            endpoint,
-            payload,
-            now,
-            self.trust.network,
-            &mut self.stats,
-        );
+    pub(super) fn rebind_ack_mismatch(&mut self, ingress: NodeId, endpoint: Endpoint, payload: &Payload, now: u64) {
+        self.transports
+            .rebind_ack_mismatch(ingress, endpoint, payload, now, self.trust.network, &mut self.stats);
     }
     /// Re-checks every fact the challenge depended on, then commits in one transaction. Session,
     /// Counter, Path, Label and Hop keys are untouched: only the Neighbor tuple changes.
-    pub(super) fn rebind_confirm(
-        &mut self,
-        pending: bee_core::rebind::Pending,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn rebind_confirm(&mut self, pending: bee_core::rebind::Pending, now: u64) -> Result<()> {
         let challenge = pending.challenge;
         let Ok(binding) = self.path_runtime.paths.labels.get(challenge.label).cloned() else {
             self.stats.rebind_rejected += 1;
@@ -570,12 +501,7 @@ impl Node {
                 == (IngressMode::HopAuth {
                     epoch: challenge.hop_epoch,
                 })
-            && self
-                .session_engine
-                .hop_preferred
-                .get(&challenge.peer)
-                .copied()
-                == Some(challenge.hop_epoch);
+            && self.session_engine.hop_preferred.get(&challenge.peer).copied() == Some(challenge.hop_epoch);
         // Membership is existence only for the ingress Peer: a legitimate Relay is
         // `relay=true/data=false` and must stay usable as a hop. Endpoint DATA permission is the
         // single owner of the two real roles below, never a blanket neighbour permission.
@@ -615,25 +541,17 @@ impl Node {
         let policy = &mut self.path_runtime.policy;
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         let discovery = &mut self.discovery;
-        transports.rebind_confirm(
-            challenge,
-            now,
-            usable && member && roles,
-            stats,
-            |peer, socket| {
-                #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-                connectivity::discovery::forget_transport(discovery, Some(peer), Some(socket));
-                #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
-                let _ = socket;
-                policy.live_neighbors.insert(peer);
-            },
-        )?;
+        transports.rebind_confirm(challenge, now, usable && member && roles, stats, |peer, socket| {
+            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            connectivity::discovery::forget_transport(discovery, Some(peer), Some(socket));
+            #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+            let _ = socket;
+            policy.live_neighbors.insert(peer);
+        })?;
         for endpoint in replaced {
             self.clear_neighbor_probe(challenge.peer, endpoint);
         }
-        self.forget_udp_pmtu(|key| {
-            key.peer == challenge.peer && key.endpoint.socket == challenge.socket as usize
-        });
+        self.forget_udp_pmtu(|key| key.peer == challenge.peer && key.endpoint.socket == challenge.socket as usize);
         Ok(())
     }
 
@@ -681,16 +599,13 @@ impl Node {
         for (&peer, n) in &self.transports.neighbors {
             if !self.transports.tcp_only && !self.transports.require_hop_auth {
                 // Trusted lab has signed probes without a prior NeighborAuth exchange.
-                targets.extend(n.configured.iter().filter_map(|&address| {
-                    self.udp_endpoint(peer, address)
-                        .ok()
-                        .map(|endpoint| (peer, endpoint))
-                }));
+                targets.extend(
+                    n.configured
+                        .iter()
+                        .filter_map(|&address| self.udp_endpoint(peer, address).ok().map(|endpoint| (peer, endpoint))),
+                );
             }
-            targets.extend(
-                self.ready_transports(peer, now)
-                    .map(|(endpoint, _)| (peer, endpoint)),
-            );
+            targets.extend(self.ready_transports(peer, now).map(|(endpoint, _)| (peer, endpoint)));
         }
         targets.sort_unstable();
         targets.dedup();
@@ -740,11 +655,7 @@ impl Node {
                     expires: now + {
                         #[cfg(target_os = "linux")]
                         {
-                            if self.enrollment.is_some() {
-                                5000
-                            } else {
-                                10_000
-                            }
+                            if self.enrollment.is_some() { 5000 } else { 10_000 }
                         }
                         #[cfg(not(target_os = "linux"))]
                         {
@@ -779,10 +690,7 @@ impl Node {
                     && !c.tcp
                     && c.socket == endpoint.socket
                     && c.address == endpoint.address
-                    && self
-                        .pending
-                        .get(&c.message_id)
-                        .is_some_and(|p| p.attempt >= 2)
+                    && self.pending.get(&c.message_id).is_some_and(|p| p.attempt >= 2)
             })
     }
 
@@ -796,20 +704,11 @@ impl Node {
         if let Some(neighbor) = self.transports.neighbors.get_mut(&peer)
             && (neighbor.probes.contains_key(&endpoint) || neighbor.probes.len() < 128)
         {
-            neighbor
-                .probes
-                .entry(endpoint)
-                .or_default()
-                .observe(received, rtt_us);
+            neighbor.probes.entry(endpoint).or_default().observe(received, rtt_us);
         }
     }
 
-    pub(crate) fn transport_rtt(
-        &self,
-        peer: NodeId,
-        kind: TransportKind,
-        now: u64,
-    ) -> (Option<u32>, bool) {
+    pub(crate) fn transport_rtt(&self, peer: NodeId, kind: TransportKind, now: u64) -> (Option<u32>, bool) {
         let Ok(endpoint) = self.transports.ready_data_endpoint_for_kind(
             peer,
             now,
@@ -858,8 +757,7 @@ impl Node {
         self.session_engine
             .handshakes
             .retain(|_, h| h.mode != Mode::NeighborAuth || h.tcp || h.socket != index);
-        self.pending
-            .retain(|_, p| p.packet.socket != index || p.packet.tcp);
+        self.pending.retain(|_, p| p.packet.socket != index || p.packet.tcp);
         self.challenges.retain(|_, challenge| {
             if challenge.tcp || challenge.socket != index {
                 return true;
@@ -922,12 +820,7 @@ impl Node {
         });
     }
 
-    pub(crate) fn clear_expired_neighbor_probe(
-        &mut self,
-        peer: NodeId,
-        endpoint: Endpoint,
-        expired_at: Option<u64>,
-    ) {
+    pub(crate) fn clear_expired_neighbor_probe(&mut self, peer: NodeId, endpoint: Endpoint, expired_at: Option<u64>) {
         if let Some(neighbor) = self.transports.neighbors.get_mut(&peer) {
             neighbor.probes.remove(&endpoint);
         }
@@ -944,18 +837,12 @@ impl Node {
         }
     }
 
-    pub(crate) fn refresh_validated_transport(
-        &mut self,
-        peer: NodeId,
-        endpoint: Endpoint,
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn refresh_validated_transport(&mut self, peer: NodeId, endpoint: Endpoint, now: u64) -> Result<()> {
         let deadline = self.transports.validated_until(peer, endpoint);
         if !endpoint.tcp && deadline.is_none_or(|until| until <= now) {
             self.clear_expired_neighbor_probe(peer, endpoint, deadline);
         }
-        self.transports
-            .refresh_validated_transport(peer, endpoint, now)
+        self.transports.refresh_validated_transport(peer, endpoint, now)
     }
 
     /// One failed tuple must not retire the other family's Hop/Session or validated tuple.
@@ -968,9 +855,7 @@ impl Node {
         self.discovery_forget_transport(peer, Some(endpoint.socket));
         self.forget_udp_pmtu(|key| key.peer == peer && key.endpoint == endpoint);
         if let Some(neighbor) = self.transports.neighbors.get_mut(&peer) {
-            neighbor
-                .validated
-                .remove(&(endpoint.socket, endpoint.address));
+            neighbor.validated.remove(&(endpoint.socket, endpoint.address));
         }
         self.clear_neighbor_probe(peer, endpoint);
     }
@@ -1011,18 +896,13 @@ impl Node {
             n.probes.retain(|endpoint, _| endpoint.tcp);
         }
         self.challenges.retain(|_, challenge| {
-            challenge.peer != peer
-                || challenge.tcp
-                || challenge.path != [0; 16]
-                || challenge.candidate != 0
+            challenge.peer != peer || challenge.tcp || challenge.path != [0; 16] || challenge.candidate != 0
         });
         #[cfg(target_os = "linux")]
         let before = self.active_source_paths();
         #[cfg(target_os = "linux")]
         let effects = if self.enrollment.is_some() {
-            self.path_runtime
-                .paths
-                .invalidate_neighbor(peer, now / 1000)
+            self.path_runtime.paths.invalidate_neighbor(peer, now / 1000)
         } else {
             self.path_runtime.paths.invalidate(peer, now / 1000)
         };
@@ -1038,15 +918,11 @@ impl Node {
     }
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn retire_peer_business(&mut self, peer: NodeId, wall: u64, now: u64) {
-        self.session_engine
-            .sessions
-            .retain(|(owner, _), _| *owner != peer);
+        self.session_engine.sessions.retain(|(owner, _), _| *owner != peer);
         if self.session_engine.preferred.remove(&peer).is_some() {
-            crate::service::output::emit_level("warn", || {
-                crate::service::NodeEvent::SessionDropped {
-                    peer: crate::management_rpc::hex(&peer),
-                    reason: "policy_changed",
-                }
+            crate::service::output::emit_level("warn", || crate::service::NodeEvent::SessionDropped {
+                peer: crate::management_rpc::hex(&peer),
+                reason: "policy_changed",
             });
         }
         self.session_engine
@@ -1059,10 +935,7 @@ impl Node {
         self.responses.retain(|(origin, _), _| *origin != peer);
         let paths = &self.path_runtime.paths;
         self.pending.retain(|_, p| {
-            let Ok(f) = bee_wire::envelope::SignedFrame::decode(
-                &p.packet.bytes,
-                bee_wire::envelope::STREAM_MAX,
-            ) else {
+            let Ok(f) = bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, bee_wire::envelope::STREAM_MAX) else {
                 return false;
             };
             f.recipient != &peer
@@ -1113,11 +986,9 @@ impl Node {
         #[cfg(any(target_os = "linux", windows))]
         if self.enrollment.is_some() && peer == self.id() {
             for owner in self.session_engine.preferred.keys() {
-                crate::service::output::emit_level("warn", || {
-                    crate::service::NodeEvent::SessionDropped {
-                        peer: crate::management_rpc::hex(owner),
-                        reason: "local_member_retired",
-                    }
+                crate::service::output::emit_level("warn", || crate::service::NodeEvent::SessionDropped {
+                    peer: crate::management_rpc::hex(owner),
+                    reason: "local_member_retired",
                 });
             }
             self.session_engine.sessions.clear();
@@ -1134,22 +1005,17 @@ impl Node {
             if local_revoked || packet.next == peer {
                 return false;
             }
-            let Ok(frame) = bee_wire::envelope::SignedFrame::decode(
-                &packet.bytes,
-                bee_wire::envelope::STREAM_MAX,
-            ) else {
+            let Ok(frame) = bee_wire::envelope::SignedFrame::decode(&packet.bytes, bee_wire::envelope::STREAM_MAX)
+            else {
                 return false;
             };
-            if bee_core::identity::node_id(frame.origin_public) == peer || frame.recipient == &peer
-            {
+            if bee_core::identity::node_id(frame.origin_public) == peer || frame.recipient == &peer {
                 return false;
             }
             let Ok(payload) = Payload::decode(frame.header.message_type, frame.payload) else {
                 return false;
             };
-            !payload
-                .path()
-                .is_some_and(|(path, _)| paths.contains_hop(path, peer))
+            !payload.path().is_some_and(|(path, _)| paths.contains_hop(path, peer))
         };
         self.pending.retain(|_, pending| allowed(&pending.packet));
         self.responses.retain(|(origin, _), cached| {
@@ -1165,11 +1031,8 @@ impl Node {
         self.path_runtime
             .routes
             .retain(|destination, next| *destination != peer && *next != peer);
-        self.inbox
-            .retain(|received| !local_revoked && received.peer != peer);
-        self.session_engine
-            .sessions
-            .retain(|(owner, _), _| *owner != peer);
+        self.inbox.retain(|received| !local_revoked && received.peer != peer);
+        self.session_engine.sessions.retain(|(owner, _), _| *owner != peer);
         if local_revoked {
             self.reassembler
                 .retain_scoped_epochs(SessionScope::Member(self.trust.network), &BTreeSet::new());
@@ -1183,11 +1046,9 @@ impl Node {
         self.session_engine.preferred.remove(&peer);
         #[cfg(target_os = "linux")]
         if removed {
-            crate::service::output::emit_level("warn", || {
-                crate::service::NodeEvent::SessionDropped {
-                    peer: crate::management_rpc::hex(&peer),
-                    reason: "member_retired",
-                }
+            crate::service::output::emit_level("warn", || crate::service::NodeEvent::SessionDropped {
+                peer: crate::management_rpc::hex(&peer),
+                reason: "member_retired",
             });
         }
         self.mark_down(peer, wall, now);
@@ -1251,10 +1112,7 @@ mod probe_tests {
         }
         let mut nodes: Vec<_> = identities
             .into_iter()
-            .map(|identity| {
-                Node::bind_trusted_lab(identity, trust.clone(), &[([127, 0, 0, 1], 0).into()])
-                    .unwrap()
-            })
+            .map(|identity| Node::bind_trusted_lab(identity, trust.clone(), &[([127, 0, 0, 1], 0).into()]).unwrap())
             .collect();
         let ids = [nodes[0].id(), nodes[1].id()];
         let addresses = [nodes[0].addresses().unwrap(), nodes[1].addresses().unwrap()];
@@ -1289,32 +1147,20 @@ mod probe_tests {
                 .insert((endpoint.socket, endpoint.address), 100);
         }
         let selected = nodes[0].ready_data_endpoint(peer, 1, Some(false)).unwrap();
-        let alternate = *endpoints
-            .iter()
-            .find(|&&endpoint| endpoint != selected)
-            .unwrap();
+        let alternate = *endpoints.iter().find(|&&endpoint| endpoint != selected).unwrap();
         nodes[0].observe_neighbor_probe(peer, selected, true, Some(80_000));
         nodes[0].observe_neighbor_probe(peer, alternate, true, Some(1_000));
         assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 1), 85);
         assert_eq!(nodes[0].link_cost(peer, TransportKind::Tcp4, 1), 105);
 
         let (frames, _other) = crate::stream::lab_pair(0).unwrap();
-        let tcp = Endpoint {
-            tcp: true,
-            ..selected
-        };
+        let tcp = Endpoint { tcp: true, ..selected };
         let mut edge = crate::tcp::Edge::new(peer, crate::tcp::Carrier::Lab(frames));
         edge.ready = true;
         edge.until = 100;
-        nodes[0]
-            .transports
-            .tcp
-            .insert((tcp.socket, tcp.address), edge);
+        nodes[0].transports.tcp.insert((tcp.socket, tcp.address), edge);
         nodes[0].observe_neighbor_probe(peer, tcp, true, Some(23_000));
-        assert_eq!(
-            nodes[0].ready_data_endpoint(peer, 1, Some(false)).unwrap(),
-            tcp
-        );
+        assert_eq!(nodes[0].ready_data_endpoint(peer, 1, Some(false)).unwrap(), tcp);
         assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 1), 85);
         assert_eq!(nodes[0].link_cost(peer, TransportKind::Tcp4, 1), 28);
         nodes[0]
@@ -1399,9 +1245,7 @@ mod probe_tests {
         let node = &mut nodes[0];
         let neighbor = node.transports.neighbors.get_mut(&peer).unwrap();
         neighbor.endpoints.insert(alternate.address);
-        neighbor
-            .validated
-            .insert((primary.socket, primary.address), 100);
+        neighbor.validated.insert((primary.socket, primary.address), 100);
         neighbor
             .validated
             .insert((alternate.socket, alternate.address), 100_000);
@@ -1416,8 +1260,7 @@ mod probe_tests {
         node.observe_neighbor_probe(other_peer, primary, true, Some(7_000));
         node.challenges.insert([1; 16], challenge(peer, primary));
         node.challenges.insert([2; 16], challenge(peer, alternate));
-        node.challenges
-            .insert([4; 16], challenge(other_peer, primary));
+        node.challenges.insert([4; 16], challenge(other_peer, primary));
         node.withdraw_endpoint(peer, primary);
         let neighbor = &node.transports.neighbors[&peer];
         assert!(!neighbor.probes.contains_key(&primary));
@@ -1444,23 +1287,16 @@ mod probe_tests {
         let mut fresh = challenge(peer, primary);
         fresh.sent_at = Some(60_002);
         node.challenges.insert([5; 16], fresh);
-        node.refresh_validated_transport(peer, primary, 60_002)
-            .unwrap();
+        node.refresh_validated_transport(peer, primary, 60_002).unwrap();
         assert_eq!(node.link_cost(peer, TransportKind::Udp4, 60_002), 9);
         assert!(!node.challenges.contains_key(&[1; 16]));
         assert!(node.challenges.remove(&[5; 16]).is_some());
         assert_eq!(node.link_cost(peer, TransportKind::Udp4, 60_002), 9);
         assert!(node.challenges.contains_key(&[2; 16]));
-        assert_eq!(
-            node.transports.neighbors[&peer].probes[&alternate].rtt_us,
-            Some(2_000)
-        );
+        assert_eq!(node.transports.neighbors[&peer].probes[&alternate].rtt_us, Some(2_000));
 
         let (frames, _other) = crate::stream::lab_pair(0).unwrap();
-        let tcp = Endpoint {
-            tcp: true,
-            ..primary
-        };
+        let tcp = Endpoint { tcp: true, ..primary };
         let mut edge = crate::tcp::Edge::new(peer, crate::tcp::Carrier::Lab(frames));
         edge.ready = true;
         edge.until = 100_000;
@@ -1476,10 +1312,7 @@ mod probe_tests {
         edge.until = 100_000;
         node.transports.tcp.insert((tcp.socket, tcp.address), edge);
         assert_eq!(node.link_cost(peer, TransportKind::Tcp4, 60_002), 9);
-        assert_eq!(
-            node.transports.neighbors[&peer].probes[&alternate].rtt_us,
-            Some(2_000)
-        );
+        assert_eq!(node.transports.neighbors[&peer].probes[&alternate].rtt_us, Some(2_000));
 
         node.observe_neighbor_probe(peer, primary, true, Some(40_000));
         node.challenges.insert([1; 16], challenge(peer, primary));
@@ -1492,8 +1325,7 @@ mod probe_tests {
             node.transports.neighbors[&other_peer].probes[&primary].rtt_us,
             Some(7_000)
         );
-        node.refresh_validated_transport(peer, primary, 60_003)
-            .unwrap();
+        node.refresh_validated_transport(peer, primary, 60_003).unwrap();
         assert_eq!(node.link_cost(peer, TransportKind::Udp4, 60_003), 9);
     }
 
@@ -1561,16 +1393,8 @@ mod probe_tests {
             relay.transports.neighbors[&source].live_endpoints(1000),
             BTreeSet::from([new.address])
         );
-        assert!(
-            !relay.transports.neighbors[&source]
-                .probes
-                .contains_key(&old)
-        );
-        assert!(
-            !relay.transports.neighbors[&source]
-                .probes
-                .contains_key(&new)
-        );
+        assert!(!relay.transports.neighbors[&source].probes.contains_key(&old));
+        assert!(!relay.transports.neighbors[&source].probes.contains_key(&new));
         assert!(!relay.challenges.contains_key(&[1; 16]));
         assert!(!relay.challenges.contains_key(&[2; 16]));
         assert!(relay.challenges.contains_key(&[3; 16]));
@@ -1615,18 +1439,9 @@ mod probe_tests {
             },
         );
         pump(&mut nodes, 101).unwrap();
-        assert!(
-            !nodes[0].transports.neighbors[&peer]
-                .probes
-                .contains_key(&endpoint)
-        );
+        assert!(!nodes[0].transports.neighbors[&peer].probes.contains_key(&endpoint));
         assert!(nodes[0].challenges.remove(&[9; 16]).is_some());
-        assert!(
-            !nodes[0]
-                .challenges
-                .values()
-                .any(|challenge| challenge.peer == peer)
-        );
+        assert!(!nodes[0].challenges.values().any(|challenge| challenge.peer == peer));
         assert_eq!(nodes[0].link_cost(peer, TransportKind::Udp4, 101), 105);
 
         nodes[0].probe_all(WALL, 101).unwrap();
@@ -1640,11 +1455,7 @@ mod probe_tests {
         let peer = nodes[1].id();
         nodes[0].probe_all(WALL, 0).unwrap();
         pump(&mut nodes, 100).unwrap();
-        let metrics = nodes[0].transports.neighbors[&peer]
-            .probes
-            .values()
-            .next()
-            .unwrap();
+        let metrics = nodes[0].transports.neighbors[&peer].probes.values().next().unwrap();
         assert_eq!(
             (
                 metrics.probe_sent,
@@ -1657,11 +1468,7 @@ mod probe_tests {
         assert!(nodes[0].path_metrics().is_empty());
         nodes[0].probe_all(WALL + 1, 1017).unwrap();
         nodes[0].maintain(WALL + 11, 11_017).unwrap();
-        let metrics = nodes[0].transports.neighbors[&peer]
-            .probes
-            .values()
-            .next()
-            .unwrap();
+        let metrics = nodes[0].transports.neighbors[&peer].probes.values().next().unwrap();
         assert_eq!(
             (
                 metrics.probe_sent,
@@ -1675,12 +1482,7 @@ mod probe_tests {
         nodes[0].maintain(WALL + 21, 21_000).unwrap();
         assert!(nodes[0].challenges.is_empty());
         nodes[0].maintain(WALL + 21, 21_017).unwrap();
-        assert!(
-            nodes[0]
-                .challenges
-                .values()
-                .any(|c| c.sent_at == Some(21_017))
-        );
+        assert!(nodes[0].challenges.values().any(|c| c.sent_at == Some(21_017)));
         let mut retried = pair();
         let peer = retried[1].id();
         retried[0].probe_all(WALL, 0).unwrap();
@@ -1693,11 +1495,7 @@ mod probe_tests {
         assert!(retried[0].udp_probe_delayed(peer, endpoint, 700));
         pump(&mut retried, 700).unwrap();
         assert!(!retried[0].udp_probe_delayed(peer, endpoint, 700));
-        let metrics = retried[0].transports.neighbors[&peer]
-            .probes
-            .values()
-            .next()
-            .unwrap();
+        let metrics = retried[0].transports.neighbors[&peer].probes.values().next().unwrap();
         assert_eq!(
             (
                 metrics.probe_sent,

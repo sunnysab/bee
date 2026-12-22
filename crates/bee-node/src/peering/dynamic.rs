@@ -1,6 +1,4 @@
-use super::{
-    KEEPALIVE_INTERVAL_MS, Keepalive, Peering, PeeringRoute, RETRY_MS, RemoteReady, peering_ready,
-};
+use super::{KEEPALIVE_INTERVAL_MS, Keepalive, Peering, PeeringRoute, RETRY_MS, RemoteReady, peering_ready};
 #[cfg(target_os = "linux")]
 use crate::status::{PeeringKeepaliveStatus, PeeringRole};
 use crate::{Endpoint, HALF_OPEN_TTL_MS, Node, Received};
@@ -11,12 +9,10 @@ use bee_core::{
     EpochId, Error, NetworkId, NodeId, PeerContextId, Result, SessionScope,
     control::{IngressMode, Payload},
     label::{Action, Binding, State as LabelState},
-    management::{
-        PeeringObservationKey, PeeringObservationStore, PeeringVersion, peering_content_digest,
-    },
+    management::{PeeringObservationKey, PeeringObservationStore, PeeringVersion, peering_content_digest},
     peering::{
-        ExportDeclaration, GrantExpectation, GrantPurpose, MemberGrant, NetworkPairId, PeerLinkId,
-        Role, SessionInstance,
+        ExportDeclaration, GrantExpectation, GrantPurpose, MemberGrant, NetworkPairId, PeerLinkId, Role,
+        SessionInstance,
     },
     routing::CidrPrefix,
     session::{DynamicPeeringHandshake, DynamicPeeringSession},
@@ -85,22 +81,14 @@ impl DynamicPeeringTrust {
         }
         #[cfg(target_os = "linux")]
         {
-            let context = PeerContextId::derive(
-                (node.trust.network, node.id()),
-                (grant.publisher, grant.node_id()),
-            )?;
+            let context = PeerContextId::derive((node.trust.network, node.id()), (grant.publisher, grant.node_id()))?;
             // 首次握手尚未发布路由，替换握手也必须核对新凭据。
             if let Some(route) = node
                 .peering
                 .dynamic_links
                 .get(&context.bytes())
                 .and_then(|link| link.route.as_ref())
-                .or_else(|| {
-                    node.peering
-                        .routes
-                        .iter()
-                        .find(|route| route.context == context)
-                })
+                .or_else(|| node.peering.routes.iter().find(|route| route.context == context))
             {
                 self.check_routes(&route.export_prefixes, &route.import_prefixes)?;
                 node.check_import_grant(route, grant, wall)?;
@@ -129,10 +117,7 @@ impl DynamicPeeringTrust {
             (sources, &self.declaration.scope.sources),
             (destinations, &self.declaration.scope.destinations),
         ] {
-            if routes
-                .iter()
-                .any(|p| !allowed.iter().any(|limit| limit.covers(p)))
-            {
+            if routes.iter().any(|p| !allowed.iter().any(|limit| limit.covers(p))) {
                 return Err(Error::Rpc(RpcFailure::PeeringPrefixDenied));
             }
         }
@@ -169,9 +154,9 @@ impl DynamicFlight {
     }
 
     fn reply(&self, input: &Payload) -> Option<Arc<[u8]>> {
-        self.replies.iter().find_map(|(request, output)| {
-            (request.as_ref() == Some(input)).then(|| Arc::clone(output))
-        })
+        self.replies
+            .iter()
+            .find_map(|(request, output)| (request.as_ref() == Some(input)).then(|| Arc::clone(output)))
     }
 }
 
@@ -230,8 +215,7 @@ pub(crate) struct DynamicIngress<'a> {
 pub(crate) struct DynamicGovernance {
     pub(crate) transit_dirty: bool,
     transit_pending: std::collections::BTreeSet<usize>,
-    pub(crate) transit_withdrawals:
-        std::collections::BTreeMap<usize, bee_core::peering::transit::TransitWithdrawal>,
+    pub(crate) transit_withdrawals: std::collections::BTreeMap<usize, bee_core::peering::transit::TransitWithdrawal>,
     pub(crate) renewal: Option<crate::management::peering_grants::GrantRenewal>,
     rotation: rotation::Rotation,
 }
@@ -316,21 +300,18 @@ impl DynamicLink {
             .active
             .as_ref()
             .is_some_and(|entry| node.live_dynamic_forwarding(entry, wall, now));
-        let last_rejection =
-            if !(self.local_grant.not_before..self.local_grant.expires).contains(&wall) {
-                Some("PEERING_GRANT_EXPIRED".to_string())
-            } else if !(self.trust.declaration.not_before..self.trust.declaration.expires)
-                .contains(&wall)
-            {
-                Some("PEERING_DELEGATION_EXPIRED".to_string())
-            } else {
-                self.trust
-                    .check_live_approval(node, wall, now)
-                    .err()
-                    .as_ref()
-                    .map(|error| error.to_string())
-                    .or_else(|| self.last_rejection.clone())
-            };
+        let last_rejection = if !(self.local_grant.not_before..self.local_grant.expires).contains(&wall) {
+            Some("PEERING_GRANT_EXPIRED".to_string())
+        } else if !(self.trust.declaration.not_before..self.trust.declaration.expires).contains(&wall) {
+            Some("PEERING_DELEGATION_EXPIRED".to_string())
+        } else {
+            self.trust
+                .check_live_approval(node, wall, now)
+                .err()
+                .as_ref()
+                .map(|error| error.to_string())
+                .or_else(|| self.last_rejection.clone())
+        };
         super::PeeringLinkStatus {
             role,
             handshake: super::handshake_state(established, self.attempt.is_some()),
@@ -341,9 +322,7 @@ impl DynamicLink {
     }
 
     fn channels(&self) -> impl Iterator<Item = &DynamicPeeringEntry> {
-        self.active
-            .iter()
-            .chain(self.retiring.iter().map(|old| &old.channel))
+        self.active.iter().chain(self.retiring.iter().map(|old| &old.channel))
     }
 
     fn has_channel(&self) -> bool {
@@ -363,9 +342,7 @@ impl DynamicLink {
     pub(super) fn refresh_dns(&mut self, candidates: Vec<SocketAddr>, now: u64) {
         // 保持轮询进度，解析器可能只改变了返回顺序。
         if candidates.len() == self.dns_candidates.len()
-            && candidates
-                .iter()
-                .all(|address| self.dns_candidates.contains(address))
+            && candidates.iter().all(|address| self.dns_candidates.contains(address))
         {
             return;
         }
@@ -468,10 +445,7 @@ impl Peering {
         }
     }
 
-    pub(super) fn dynamic_endpoints(
-        &self,
-        except: Option<[u8; 32]>,
-    ) -> impl Iterator<Item = SocketAddr> + '_ {
+    pub(super) fn dynamic_endpoints(&self, except: Option<[u8; 32]>) -> impl Iterator<Item = SocketAddr> + '_ {
         self.dynamic_links
             .iter()
             .filter(move |(key, _)| Some(**key) != except)
@@ -480,11 +454,7 @@ impl Peering {
                     .iter()
                     .copied()
                     .chain(link.channels().map(|entry| entry.endpoint.address))
-                    .chain(
-                        link.attempt
-                            .as_ref()
-                            .map(|attempt| attempt.endpoint().address),
-                    )
+                    .chain(link.attempt.as_ref().map(|attempt| attempt.endpoint().address))
             })
     }
 
@@ -534,10 +504,10 @@ impl Peering {
             let (Some(entry), Some(route)) = (&mut link.active, &link.route) else {
                 continue;
             };
-            entry.has_backup = entry.session.grant.addresses.iter().any(|address| {
-                imports.get(&address.address).is_some_and(|&n| n > 1)
-                    && route.imports(address.address)
-            });
+            entry.has_backup =
+                entry.session.grant.addresses.iter().any(|address| {
+                    imports.get(&address.address).is_some_and(|&n| n > 1) && route.imports(address.address)
+                });
         }
     }
 
@@ -546,9 +516,7 @@ impl Peering {
     }
 
     pub(super) fn dynamic_sessions(&self) -> impl Iterator<Item = &DynamicPeeringEntry> {
-        self.dynamic_links
-            .values()
-            .filter_map(|link| link.active.as_ref())
+        self.dynamic_links.values().filter_map(|link| link.active.as_ref())
     }
 }
 
@@ -598,11 +566,7 @@ fn verify_dynamic_control(
     {
         return Err(Error::Invalid("BAD_PEERING_CONTROL"));
     }
-    bee_core::identity::verify_signature(
-        frame.origin_public,
-        &frame.signature_input(),
-        frame.signature,
-    )
+    bee_core::identity::verify_signature(frame.origin_public, &frame.signature_input(), frame.signature)
 }
 
 // 有效期、序号和签名随续签变化。地址按协议规定的 IPv4、IPv6 顺序编码。
@@ -635,10 +599,7 @@ impl DynamicPeeringEntry {
     #[cfg(target_os = "linux")]
     pub(super) fn deprioritized(&self) -> bool {
         // 当前刚发出的请求不算丢失，前三次都没有收到匹配应答才切换。
-        self.has_backup
-            && (self.local_mtu_blocked
-                || self.remote_mtu_blocked
-                || self.keepalive.pending.len() > 3)
+        self.has_backup && (self.local_mtu_blocked || self.remote_mtu_blocked || self.keepalive.pending.len() > 3)
     }
 
     fn continues(&self, previous: &Self, link: &DynamicLink) -> bool {
@@ -658,9 +619,7 @@ impl DynamicPeeringEntry {
     }
 
     fn expired(&self, wall: u64, now: u64) -> bool {
-        wall >= self.credential_expires
-            || now >= self.expires_at_ms
-            || now >= self.keepalive.deadline
+        wall >= self.credential_expires || now >= self.expires_at_ms || now >= self.keepalive.deadline
     }
 
     #[cfg(target_os = "linux")]
@@ -686,9 +645,7 @@ impl DynamicPeeringEntry {
     }
 
     fn check_pending(&self, node: &Node, wall: u64, now: u64) -> Result<()> {
-        if self.session.link != self.instance.link
-            || self.session.grant.node_id() != self.instance.link.remote_node
-        {
+        if self.session.link != self.instance.link || self.session.grant.node_id() != self.instance.link.remote_node {
             return Err(Error::Invalid("IDENTITY_MISMATCH"));
         }
         if !(self.not_before..self.credential_expires).contains(&wall)

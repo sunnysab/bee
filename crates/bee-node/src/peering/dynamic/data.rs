@@ -3,12 +3,7 @@ use super::*;
 use crate::peering::PeerPayload;
 
 impl Node {
-    pub(in crate::peering) fn live_dynamic_forwarding(
-        &self,
-        entry: &DynamicPeeringEntry,
-        wall: u64,
-        now: u64,
-    ) -> bool {
+    pub(in crate::peering) fn live_dynamic_forwarding(&self, entry: &DynamicPeeringEntry, wall: u64, now: u64) -> bool {
         wall >= entry.not_before
             && !entry.expired(wall, now)
             && entry.trust.check_live_approval(self, wall, now).is_ok()
@@ -51,13 +46,10 @@ impl Node {
             .peering_key(instance.link.remote_node, endpoint, &entry.session.hop)
             .ok_or(Error::Rpc(RpcFailure::PeeringOutputUnavailable))?;
         let budget = self.peering_budget(key, remote.budget, now)?;
-        let mut frames = entry.session.data.encrypt_relay_frame(
-            frame,
-            remote.label,
-            budget,
-            true,
-            now / 1000,
-        )?;
+        let mut frames = entry
+            .session
+            .data
+            .encrypt_relay_frame(frame, remote.label, budget, true, now / 1000)?;
         let hop = &entry.session.hop.send;
         for frame in &mut frames {
             frame.extend(hop.tag(instance.handshake_id, 1, frame)?);
@@ -65,11 +57,7 @@ impl Node {
         let mut tx_frames = 0;
         let mut tx_bytes = 0;
         let sent: Result<()> = frames.into_iter().try_for_each(|frame| {
-            self.send_peering_frame(
-                key,
-                crate::native_io::UdpPayload::AuthenticatedData(&frame),
-                now,
-            )?;
+            self.send_peering_frame(key, crate::native_io::UdpPayload::AuthenticatedData(&frame), now)?;
             tx_frames += 1;
             tx_bytes += frame.len() as u64;
             self.stats.wire_sent_data += 1;
@@ -133,11 +121,7 @@ impl Node {
         let mut tx_frames = 0;
         let mut tx_bytes = 0;
         let sent: Result<()> = frames.into_iter().try_for_each(|frame| {
-            self.send_peering_frame(
-                key,
-                crate::native_io::UdpPayload::AuthenticatedData(&frame),
-                now,
-            )?;
+            self.send_peering_frame(key, crate::native_io::UdpPayload::AuthenticatedData(&frame), now)?;
             tx_frames += 1;
             tx_bytes += frame.len() as u64;
             self.stats.wire_sent_data += 1;
@@ -190,18 +174,10 @@ impl Node {
             .dynamic_links
             .get(&key)
             .filter(|registered| registered.id == link)
-            .and_then(|registered| {
-                registered
-                    .channels()
-                    .find(|entry| entry.local_label == label)
-            })
+            .and_then(|registered| registered.channels().find(|entry| entry.local_label == label))
             .ok_or(Error::Rpc(RpcFailure::PeeringSessionExpired))?;
         entry.trust.check_live_approval(self, wall, now)?;
-        if entry.endpoint != endpoint
-            || endpoint.tcp
-            || self.transports.tcp_only
-            || entry.expired(wall, now)
-        {
+        if entry.endpoint != endpoint || endpoint.tcp || self.transports.tcp_only || entry.expired(wall, now) {
             return Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated));
         }
         if bytes.len() > bee_wire::DATA_FRAME_MAX {
@@ -215,12 +191,8 @@ impl Node {
             return Err(Error::Transport(bee_core::TransportError::InboxLimited));
         }
         #[cfg(target_os = "linux")]
-        self.native_io.check_ingress(
-            local,
-            endpoint.address,
-            Some(link.remote_node),
-            Some(endpoint.kind()),
-        )?;
+        self.native_io
+            .check_ingress(local, endpoint.address, Some(link.remote_node), Some(endpoint.kind()))?;
         #[cfg(not(target_os = "linux"))]
         let _ = local;
         self.native_io.transport_policy().check_peer(
@@ -229,21 +201,15 @@ impl Node {
             endpoint.address,
         )?;
         let scope = SessionScope::Dynamic(link);
-        let (source, epoch, len) = self.path_runtime.paths.labels.receive_scoped(
-            scope,
-            link.remote_node,
-            entry.local_label,
-            bytes,
-            now,
-        )?;
+        let (source, epoch, len) =
+            self.path_runtime
+                .paths
+                .labels
+                .receive_scoped(scope, link.remote_node, entry.local_label, bytes, now)?;
         if epoch != entry.session.data.epoch {
             return Err(Error::Rpc(RpcFailure::PeeringEpochMismatch));
         }
-        let registered = self
-            .peering
-            .dynamic_links
-            .get_mut(&key)
-            .expect("checked link");
+        let registered = self.peering.dynamic_links.get_mut(&key).expect("checked link");
         registered.traffic.rx_frames += 1;
         registered.traffic.rx_bytes += bytes.len() as u64;
         let entry = registered
@@ -271,14 +237,10 @@ impl Node {
             self.telemetry.rx(endpoint.kind(), bytes.len());
             return self.receive_transit_update(key, label, *grant, wall, now);
         }
-        let Some(peer_payload) = registered.traffic.receive_packet(
-            &mut self.reassembler,
-            scope,
-            source,
-            epoch,
-            payload,
-            now,
-        )?
+        let Some(peer_payload) =
+            registered
+                .traffic
+                .receive_packet(&mut self.reassembler, scope, source, epoch, payload, now)?
         else {
             return Ok(());
         };

@@ -40,13 +40,7 @@ fn unconfirmed_session_epoch_cannot_prepare_a_receive_label() {
         family: 0,
     });
     let mut frame = ControlSender::default()
-        .encode(
-            &nodes[0].identity,
-            nodes[0].trust.network,
-            b,
-            &request,
-            WALL,
-        )
+        .encode(&nodes[0].identity, nodes[0].trust.network, b, &request, WALL)
         .unwrap();
     let source = nodes[0].addresses().unwrap()[0];
     assert!(matches!(
@@ -85,12 +79,7 @@ fn a_wildcard_listener_is_refused_before_any_socket_exists() {
         trust.add(identity.public(), true, true);
         assert!(
             matches!(
-                Node::bind_with_limits(
-                    identity,
-                    trust,
-                    &[address.parse().unwrap()],
-                    Limits::default()
-                ),
+                Node::bind_with_limits(identity, trust, &[address.parse().unwrap()], Limits::default()),
                 Err(Error::Rpc(RpcFailure::PermissionDenied))
             ),
             "{address}"
@@ -112,15 +101,7 @@ fn a_wildcard_listener_is_refused_before_any_socket_exists() {
     let identity = Identity::generate().unwrap();
     let mut trust = Trust::new([1; 6]);
     trust.add(identity.public(), true, true);
-    assert!(
-        Node::bind_with_limits(
-            identity,
-            trust,
-            &["127.0.0.1:0".parse().unwrap()],
-            Limits::default()
-        )
-        .is_ok()
-    );
+    assert!(Node::bind_with_limits(identity, trust, &["127.0.0.1:0".parse().unwrap()], Limits::default()).is_ok());
 }
 
 #[test]
@@ -128,16 +109,9 @@ fn a_peer_endpoint_must_be_a_unicast_tuple_and_never_a_duplicate() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
     let peer = nodes[1].id();
     // Every shape a transport cannot dial is refused, whatever policy the Node runs.
-    for address in [
-        "0.0.0.0:9000",
-        "224.0.0.1:9000",
-        "255.255.255.255:9000",
-        "192.0.2.1:0",
-    ] {
+    for address in ["0.0.0.0:9000", "224.0.0.1:9000", "255.255.255.255:9000", "192.0.2.1:0"] {
         assert!(
-            nodes[0]
-                .add_peer(peer, vec![address.parse().unwrap()])
-                .is_err(),
+            nodes[0].add_peer(peer, vec![address.parse().unwrap()]).is_err(),
             "{address}"
         );
     }
@@ -216,10 +190,7 @@ fn a_direct_datagram_over_the_byte_rate_is_dropped_instead_of_ending_the_poll() 
         node.stats.drop_reasons
     );
     assert_eq!(node.stats.last_drop, Some(DropReason::Capacity));
-    assert_eq!(
-        node.stats.dropped, 1,
-        "only the refused datagram was counted"
-    );
+    assert_eq!(node.stats.dropped, 1, "only the refused datagram was counted");
     assert!(
         node.addresses().is_ok(),
         "the listener is still bound after refusing one datagram"
@@ -281,21 +252,15 @@ fn authenticated_udp_data_survives_an_empty_bucket_but_handshakes_and_probes_do_
     assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
     assert!(matches!(
         nodes[0].begin_neighbor(peer, WALL, 0),
-        Err(Error::Transport(
-            bee_core::TransportError::PolicyRateLimited
-        ))
+        Err(Error::Transport(bee_core::TransportError::PolicyRateLimited))
     ));
     assert!(matches!(
         nodes[0].probe_all(WALL, 0),
-        Err(Error::Transport(
-            bee_core::TransportError::PolicyRateLimited
-        ))
+        Err(Error::Transport(bee_core::TransportError::PolicyRateLimited))
     ));
     assert!(matches!(
         nodes[0].send_udp_checked(0, Some(peer), remote, &frames[0]),
-        Err(Error::Transport(
-            bee_core::TransportError::PolicyRateLimited
-        ))
+        Err(Error::Transport(bee_core::TransportError::PolicyRateLimited))
     ));
 
     // 同一已验证地址上的重放和篡改仍要计费；其他地址也不能借原帧创建重绑定候选。
@@ -307,8 +272,7 @@ fn authenticated_udp_data_survives_an_empty_bucket_but_handshakes_and_probes_do_
     let unknown = UdpSocket::bind("127.0.0.1:0").unwrap();
     unknown.send_to(&frames[0], remote).unwrap();
     let id = [91; 16];
-    let mut handshake =
-        Handshake::new_neighbor(&nodes[0].identity, &nodes[0].trust, peer, true, id, WALL).unwrap();
+    let mut handshake = Handshake::new_neighbor(&nodes[0].identity, &nodes[0].trust, peer, true, id, WALL).unwrap();
     let initial = ControlSender::default()
         .encode(
             &nodes[0].identity,
@@ -334,10 +298,7 @@ fn authenticated_udp_data_survives_an_empty_bucket_but_handshakes_and_probes_do_
         .copied()
         .unwrap_or(0);
     nodes[1].poll(WALL, 0).unwrap();
-    assert_eq!(
-        nodes[1].stats.drop_reasons[&DropReason::Capacity],
-        before + 4
-    );
+    assert_eq!(nodes[1].stats.drop_reasons[&DropReason::Capacity], before + 4);
     assert_eq!(nodes[1].stats.cookie_retries_sent, retries);
     assert_eq!(nodes[1].transports.rebindings.candidate_count(), 0);
     assert!(nodes[1].receive_ip().is_none());
@@ -373,12 +334,7 @@ fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     let address = source.local_addr().unwrap();
     node.add_peer(client.id(), vec![address]).unwrap();
     // Noise2 fits, but the subsequent 230B ACK cannot fit in the remaining output credit.
-    node.transports
-        .neighbors
-        .get_mut(&client.id())
-        .unwrap()
-        .output
-        .tokens = 600;
+    node.transports.neighbors.get_mut(&client.id()).unwrap().output.tokens = 600;
     let hid = [91; 16];
     let mut h = Handshake::new_neighbor(&client, &node.trust, node.id(), true, hid, WALL).unwrap();
     let cookie = node
@@ -415,12 +371,7 @@ fn initial_ack_output_exhaustion_keeps_a_retriable_signed_response() {
     assert!(cached.output.iter().any(|p| p.bytes[5] == 1));
     let first = source.recv_from(&mut [0; 1200]).unwrap().0;
     assert!(first > 230);
-    node.transports
-        .neighbors
-        .get_mut(&client.id())
-        .unwrap()
-        .output
-        .tokens = 1 << 20;
+    node.transports.neighbors.get_mut(&client.id()).unwrap().output.tokens = 1 << 20;
     node.datagram(address, &mut request, WALL, 0, true).unwrap();
     assert!(source.recv_from(&mut [0; 1200]).unwrap().0 > 0);
     assert_eq!(node.session_engine.handshakes.len(), 1);
@@ -432,13 +383,7 @@ fn member_revocation_purges_undelivered_business_inbox() {
     session(&mut nodes, 0, 1, 0).unwrap();
     let route = crate::experiment::path(&mut nodes, &[0, 1], 0).unwrap();
     nodes[0]
-        .send_ip(
-            route,
-            &crate::experiment::ipv4(b"queued before revocation"),
-            8,
-            None,
-            0,
-        )
+        .send_ip(route, &crate::experiment::ipv4(b"queued before revocation"), 8, None, 0)
         .unwrap();
     pump(&mut nodes, 0).unwrap();
     assert_eq!(nodes[1].resources().inbox, 1);
@@ -458,8 +403,7 @@ fn member_revocation_purges_signed_transit_control_and_cached_replies() {
     let source = nodes[0].id();
     let public = nodes[0].identity.public();
     assert!(nodes[1].pending.values().any(|p| {
-        bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX)
-            .is_ok_and(|e| *e.origin_public == public)
+        bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX).is_ok_and(|e| *e.origin_public == public)
     }));
     nodes[1].revoke_member(source, WALL, 0);
     assert!(nodes[1].pending.values().all(|p| {
@@ -467,12 +411,7 @@ fn member_revocation_purges_signed_transit_control_and_cached_replies() {
             && bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, UDP_MAX)
                 .is_ok_and(|e| *e.origin_public != public)
     }));
-    assert!(
-        nodes[1]
-            .responses
-            .keys()
-            .all(|(origin, _)| *origin != source)
-    );
+    assert!(nodes[1].responses.keys().all(|(origin, _)| *origin != source));
 }
 
 fn multi_socket_pair(server_multi: bool) -> (Node, Node) {
@@ -482,18 +421,11 @@ fn multi_socket_pair(server_multi: bool) -> (Node, Node) {
     trust.add(a.public(), true, true);
     trust.add(b.public(), true, true);
     let one = ["127.0.0.1:0".parse().unwrap()];
-    let two = [
-        "127.0.0.1:0".parse().unwrap(),
-        "127.0.0.2:0".parse().unwrap(),
-    ];
+    let two = ["127.0.0.1:0".parse().unwrap(), "127.0.0.2:0".parse().unwrap()];
     let mut server = Node::bind(a, trust.clone(), if server_multi { &two } else { &one }).unwrap();
     let mut client = Node::bind(b, trust, if server_multi { &one } else { &two }).unwrap();
-    server
-        .add_peer(client.id(), client.addresses().unwrap())
-        .unwrap();
-    client
-        .add_peer(server.id(), server.addresses().unwrap())
-        .unwrap();
+    server.add_peer(client.id(), client.addresses().unwrap()).unwrap();
+    client.add_peer(server.id(), server.addresses().unwrap()).unwrap();
     (server, client)
 }
 
@@ -501,23 +433,16 @@ fn multi_socket_pair(server_multi: bool) -> (Node, Node) {
 fn retry_noise_and_ready_reply_from_the_second_same_family_listener() {
     let (mut server, mut client) = multi_socket_pair(true);
     let address = server.addresses().unwrap()[1];
-    client
-        .begin_neighbor_at(server.id(), address, WALL, 0)
-        .unwrap();
+    client.begin_neighbor_at(server.id(), address, WALL, 0).unwrap();
     server.poll(WALL, 0).unwrap();
-    let (len, source) = client.transports.sockets[0]
-        .peek_from(&mut [0; 1200])
-        .unwrap();
+    let (len, source) = client.transports.sockets[0].peek_from(&mut [0; 1200]).unwrap();
     assert_eq!((len, source), (42, address));
     for _ in 0..32 {
         client.poll(WALL, 0).unwrap();
         server.poll(WALL, 0).unwrap();
     }
     assert!(server.neighbor_epoch(client.id()).is_some());
-    assert_eq!(
-        server.neighbor_epoch(client.id()),
-        client.neighbor_epoch(server.id())
-    );
+    assert_eq!(server.neighbor_epoch(client.id()), client.neighbor_epoch(server.id()));
     let client_address = client.addresses().unwrap()[0];
     assert!(
         server.transports.neighbors[&client.id()]
@@ -535,18 +460,13 @@ fn retry_noise_and_ready_reply_from_the_second_same_family_listener() {
 fn initiating_on_a_second_local_socket_preserves_the_transaction_binding() {
     let (mut server, mut client) = multi_socket_pair(false);
     let address = server.addresses().unwrap()[0];
-    client
-        .begin_neighbor_on(server.id(), 1, address, WALL, 0)
-        .unwrap();
+    client.begin_neighbor_on(server.id(), 1, address, WALL, 0).unwrap();
     for _ in 0..32 {
         server.poll(WALL, 0).unwrap();
         client.poll(WALL, 0).unwrap();
     }
     assert!(client.neighbor_epoch(server.id()).is_some());
-    assert_eq!(
-        server.neighbor_epoch(client.id()),
-        client.neighbor_epoch(server.id())
-    );
+    assert_eq!(server.neighbor_epoch(client.id()), client.neighbor_epoch(server.id()));
     assert!(
         client.transports.neighbors[&server.id()]
             .validated
@@ -563,9 +483,7 @@ fn initiating_on_a_second_local_socket_preserves_the_transaction_binding() {
 fn a_retry_on_the_wrong_local_socket_cannot_resign_or_validate_a_transaction() {
     let (server, mut client) = multi_socket_pair(false);
     let address = server.addresses().unwrap()[0];
-    let hid = client
-        .begin_neighbor_on(server.id(), 1, address, WALL, 0)
-        .unwrap();
+    let hid = client.begin_neighbor_on(server.id(), 1, address, WALL, 0).unwrap();
     let mut retry = bee_wire::cookie::Retry {
         handshake: hid,
         bucket: (WALL / 10) as u32,
@@ -573,17 +491,9 @@ fn a_retry_on_the_wrong_local_socket_cannot_resign_or_validate_a_transaction() {
     }
     .encode()
     .unwrap();
-    assert!(
-        client
-            .datagram_at(0, address, &mut retry, WALL, 0, true)
-            .is_err()
-    );
+    assert!(client.datagram_at(0, address, &mut retry, WALL, 0, true).is_err());
     assert_eq!(client.session_engine.handshakes[&hid].cookie_retries, 0);
-    assert!(
-        client.transports.neighbors[&server.id()]
-            .validated
-            .is_empty()
-    );
+    assert!(client.transports.neighbors[&server.id()].validated.is_empty());
 }
 
 #[test]
@@ -626,13 +536,7 @@ fn service_codec_registration_does_not_enable_service_admission_or_transit() {
     let routes = nodes[1].path_runtime.routes.clone();
     for recipient in [nodes[1].id(), nodes[2].id()] {
         let mut frame = ControlSender::default()
-            .encode(
-                &nodes[0].identity,
-                nodes[0].trust.network,
-                recipient,
-                &payload,
-                WALL,
-            )
+            .encode(&nodes[0].identity, nodes[0].trust.network, recipient, &payload, WALL)
             .unwrap();
         assert!(matches!(
             nodes[1].datagram(source, &mut frame, WALL, 0, true),

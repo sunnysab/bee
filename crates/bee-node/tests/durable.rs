@@ -28,17 +28,12 @@ struct Actor {
 impl Actor {
     fn spawn(dir: &Path, role: &str, bootstrap: Option<&str>) -> Self {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "--exact",
-            "durable_process_actor",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("BEE_TEST_DURABLE_CHILD", role)
-        .env("BEE_TEST_DURABLE_DIR", dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        cmd.args(["--exact", "durable_process_actor", "--nocapture", "--test-threads=1"])
+            .env("BEE_TEST_DURABLE_CHILD", role)
+            .env("BEE_TEST_DURABLE_DIR", dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
         if let Some(addr) = bootstrap {
             cmd.env("BEE_TEST_DURABLE_BOOTSTRAP", addr);
         }
@@ -70,13 +65,7 @@ impl Actor {
             }
         }
     }
-    fn spawn_nat(
-        dir: &Path,
-        role: &str,
-        bind: &str,
-        seeds: &[(String, String)],
-        namespace: Option<&Path>,
-    ) -> Self {
+    fn spawn_nat(dir: &Path, role: &str, bind: &str, seeds: &[(String, String)], namespace: Option<&Path>) -> Self {
         let mut cmd = if let Some(ns) = namespace {
             let mut c = Command::new("nsenter");
             c.arg(format!("--net={}", ns.display()));
@@ -88,12 +77,7 @@ impl Actor {
             c
         };
         cmd.arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "durable_process_actor",
-                "--nocapture",
-                "--test-threads=1",
-            ])
+            .args(["--exact", "durable_process_actor", "--nocapture", "--test-threads=1"])
             .env("BEE_TEST_DURABLE_CHILD", role)
             .env("BEE_TEST_DURABLE_DIR", dir)
             .env("BEE_TEST_DURABLE_BIND", bind)
@@ -162,8 +146,8 @@ fn fixture() -> (Temp, Identity) {
     let root = Identity::generate().unwrap();
     fs::write(dir.join("root.pub"), root.public()).unwrap();
     let now = wall();
-    let identities = ["a", "b"]
-        .map(|role| bee_local_config::identity::create(&dir.join(format!("{role}.id"))).unwrap());
+    let identities =
+        ["a", "b"].map(|role| bee_local_config::identity::create(&dir.join(format!("{role}.id"))).unwrap());
     for (role, identity) in ["a", "b"].into_iter().zip(&identities) {
         let t = Ticket::sign(
             TicketClaims {
@@ -362,13 +346,7 @@ impl NatPeer {
             self.namespace.as_raw_fd()
         ))
     }
-    fn create(
-        dir: &Path,
-        role: &str,
-        address: &str,
-        gateway: &str,
-        seeds: Vec<(String, String)>,
-    ) -> Self {
+    fn create(dir: &Path, role: &str, address: &str, gateway: &str, seeds: Vec<(String, String)>) -> Self {
         let bind = format!("{address}:47777");
         let mut actor = Actor::spawn_nat(dir, role, &bind, &seeds, None);
         let event = actor.next("namespace");
@@ -386,16 +364,8 @@ impl NatPeer {
         let parent = format!("p_{role}");
         let child = format!("v_{role}");
         let pid = peer.actor.child.id().to_string();
-        tool(
-            "ip",
-            &[
-                "link", "add", &parent, "type", "veth", "peer", "name", &child,
-            ],
-        );
-        tool(
-            "ip",
-            &["addr", "add", &format!("{gateway}/24"), "dev", &parent],
-        );
+        tool("ip", &["link", "add", &parent, "type", "veth", "peer", "name", &child]);
+        tool("ip", &["addr", "add", &format!("{gateway}/24"), "dev", &parent]);
         tool("ip", &["link", "set", &parent, "up"]);
         tool("ip", &["link", "set", &child, "netns", &pid]);
         for args in [
@@ -570,8 +540,7 @@ fn owned_nat_relays_recover_ten_real_process_faults_without_manual_overlay_route
         rounds.push(json!({"round":round,"failed_role":failed_role(&first,&r1_id),"old_pid":old_pid,"new_pid":restarted["pid"],
             "failover_ms":failover_ms,"restore_spare_ms":restore.elapsed().as_millis(),"standby_ready_before_fault":true,"epoch_unchanged":true,"delivered":true,"relay_business_sessions":[0,0]}));
     }
-    let rules: Value =
-        serde_json::from_str(&tool("nft", &["-j", "list", "table", "ip", "owned_nat"])).unwrap();
+    let rules: Value = serde_json::from_str(&tool("nft", &["-j", "list", "table", "ip", "owned_nat"])).unwrap();
     let nat_a = nft_counter(&rules, "nat_a");
     let nat_b = nft_counter(&rules, "nat_b");
     let direct = nft_counter(&rules, "direct_a_b") + nft_counter(&rules, "direct_b_a");
@@ -608,9 +577,7 @@ fn public_probe_numbers_correlate_actual_actor_delivery_without_logging_payload(
         assert_eq!(got["probe"], probe);
         assert_eq!(
             got["ingress"],
-            json!(bee_core::identity::node_id(
-                &ticket(&temp.0, "b").claims.subject
-            ))
+            json!(bee_core::identity::node_id(&ticket(&temp.0, "b").claims.subject))
         );
 
         assert_eq!(sent["epoch"], got["epoch"]);

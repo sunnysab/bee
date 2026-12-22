@@ -5,9 +5,7 @@
 //! user/net namespace, and neither relaxes a runtime check: the listener's own
 //! counters, resources and sockets are the evidence. A plain `UdpSocket::send_to`
 //! is never accepted as raw injection.
-use super::{
-    RAW_SCRIPT, drop_count, endpoint, lab, raw_inject, synthetic_frame, to_hex, total_drops,
-};
+use super::{RAW_SCRIPT, drop_count, endpoint, lab, raw_inject, synthetic_frame, to_hex, total_drops};
 use crate::{
     Node,
     experiment::{self, WALL},
@@ -132,8 +130,7 @@ fn drain_datagrams(socket: &UdpSocket) -> Vec<Vec<u8>> {
 /// a bounded real-time retry: a datagram the kernel dropped still fails the test.
 fn poll_until(node: &mut Node, wall: u64, now: u64, what: &str, done: impl Fn(&Node) -> bool) {
     for _ in 0..200 {
-        node.poll(wall, now)
-            .expect("poll after an injected datagram");
+        node.poll(wall, now).expect("poll after an injected datagram");
         if done(node) {
             return;
         }
@@ -314,14 +311,7 @@ fn raw_cookie_admission_is_bounded() {
         total_drops(&node),
     );
     let wrong_network: NetworkId = [0x5a; 6];
-    let wrong = signal1(
-        &outsider,
-        wrong_network,
-        node.id(),
-        [0x77; 16],
-        [0; 16],
-        WALL,
-    );
+    let wrong = signal1(&outsider, wrong_network, node.id(), [0x77; 16], [0; 16], WALL);
     let line = raw_inject(source, target, &wrong);
     assert!(line.contains("sent=1"), "{line}");
     let expected = node.stats.unverified_input_bytes + wrong.len() as u64;
@@ -351,10 +341,7 @@ fn raw_cookie_admission_is_bounded() {
         before_wrong_network.3 + 1,
         "a wrong Network must be exactly one silent drop"
     );
-    assert!(
-        drain_datagrams(&victim).is_empty(),
-        "a wrong Network was answered"
-    );
+    assert!(drain_datagrams(&victim).is_empty(), "a wrong Network was answered");
     assert_empty_state(&protocol_state(&node), "wrong_network_signal");
 
     // The captured Cookie was genuine and must be dead after the simulated clocks
@@ -392,24 +379,13 @@ fn raw_cookie_admission_is_bounded() {
         node.stats.noise_started,
         total_drops(&node),
     );
-    let echo = signal1(
-        &outsider,
-        network,
-        node.id(),
-        old.handshake,
-        old.cookie,
-        expired_wall,
-    );
+    let echo = signal1(&outsider, network, node.id(), old.handshake, old.cookie, expired_wall);
     let line = raw_inject(source, target, &echo);
     assert!(line.contains("sent=1"), "{line}");
     let expected = node.stats.unverified_input_bytes + echo.len() as u64;
-    poll_until(
-        &mut node,
-        expired_wall,
-        expired_now,
-        "expired-Cookie echo",
-        |node| node.stats.unverified_input_bytes >= expected,
-    );
+    poll_until(&mut node, expired_wall, expired_now, "expired-Cookie echo", |node| {
+        node.stats.unverified_input_bytes >= expected
+    });
     // 超时 Cookie 与之前的错网络 SIGNAL1 同归 Unauthorized：累计两次，本次只增一次。
     assert_eq!(
         drop_count(&node, DropReason::Unauthorized),
@@ -675,10 +651,7 @@ fn raw_stream_batches_are_received_and_dropped() {
         "unmeasured": ["real_nat_topology", "performance", "mixed_key_rotation_load"],
     });
     let line = serde_json::to_string(&value).expect("serializable evidence");
-    assert!(
-        !line.contains(&frame_hex),
-        "report leaked the injected frame bytes"
-    );
+    assert!(!line.contains(&frame_hex), "report leaked the injected frame bytes");
     println!("{ABUSE_PREFIX}{line}");
 }
 
@@ -705,12 +678,7 @@ fn churn_source(batch: u64) -> SocketAddr {
 /// timer runs here, so no legitimate control work is counted as attack work. The
 /// wait is a yield loop with a counted round budget, never a sleep, so the report
 /// can state truthfully that no real time was waited on.
-fn receive_until(
-    relay: &mut Node,
-    now: u64,
-    expected: u64,
-    rounds: &mut u64,
-) -> bee_core::Result<()> {
+fn receive_until(relay: &mut Node, now: u64, expected: u64, rounds: &mut u64) -> bee_core::Result<()> {
     let wall = WALL + now / 1000;
     for _ in 0..RECEIVE_ROUNDS {
         *rounds += 1;
@@ -771,9 +739,7 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
     // Bind the first churn tuple before any traffic: it is the sampled witness for
     // "an unverified source receives nothing". One source of 1600 is witnessed.
     let witness = UdpSocket::bind(churn_source(1)).expect("bind the sampled churn source");
-    witness
-        .set_nonblocking(true)
-        .expect("nonblocking witness socket");
+    witness.set_nonblocking(true).expect("nonblocking witness socket");
 
     let mut child = Command::new("python3")
         .arg(RAW_SCRIPT)
@@ -910,13 +876,7 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
     experiment::pump(&mut lab.nodes, final_now).expect("final maintenance pump");
     let expected_total = relay_baseline.0 + CHURN_PACKETS * CHURN_FRAME_BYTES;
     let before_final_attack = lab.nodes[1].stats.signature_checks;
-    receive_until(
-        &mut lab.nodes[1],
-        final_now,
-        expected_total,
-        &mut receive_rounds,
-    )
-    .expect("final churn drain");
+    receive_until(&mut lab.nodes[1], final_now, expected_total, &mut receive_rounds).expect("final churn drain");
     attack_signature_delta += lab.nodes[1].stats.signature_checks - before_final_attack;
     experiment::pump(&mut lab.nodes, final_now).expect("final maintenance pump");
     let after = &lab.nodes[1];
@@ -1094,10 +1054,7 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
     // Unverified DATA is not business traffic: the only forwarded/wire DATA at R
     // is the one legitimate frame per batch. DATA has no ACK and no automatic
     // retransmission here; only CONTROL messages are queued for retry.
-    assert_eq!(
-        legit_sent, CHURN_BATCHES,
-        "every batch needs one legit frame"
-    );
+    assert_eq!(legit_sent, CHURN_BATCHES, "every batch needs one legit frame");
     assert_eq!(
         legit_delivered, legit_sent,
         "loopback legit baseline lost frames: {legit_delivered}/{legit_sent}"
@@ -1117,34 +1074,18 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
         "unverified DATA earned a Cookie: drop reasons {:?}",
         after.stats.drop_reasons
     );
-    assert_eq!(
-        unverified_response, 0,
-        "unverified DATA earned response bytes"
-    );
+    assert_eq!(unverified_response, 0, "unverified DATA earned response bytes");
     assert_eq!(
         attack_signature_delta, 0,
         "unverified DATA paid for signature verification inside the isolated attack segment"
     );
-    assert_eq!(
-        noise_started, 0,
-        "unverified DATA started a Noise handshake"
-    );
-    assert_eq!(
-        witnessed_replies.len(),
-        0,
-        "an unverified sampled source was answered"
-    );
-    assert_eq!(
-        max_handshakes, relay_baseline.8.handshakes,
-        "new handshakes"
-    );
+    assert_eq!(noise_started, 0, "unverified DATA started a Noise handshake");
+    assert_eq!(witnessed_replies.len(), 0, "an unverified sampled source was answered");
+    assert_eq!(max_handshakes, relay_baseline.8.handshakes, "new handshakes");
     assert_eq!(max_neighbors, relay_baseline.8.neighbors, "new Neighbors");
     assert_eq!(max_paths, relay_baseline.8.paths, "new Paths");
     assert_eq!(max_labels, relay_baseline.8.labels, "new Labels");
-    assert_eq!(
-        max_hop_epochs, relay_baseline.8.hop_epochs,
-        "new Hop epochs"
-    );
+    assert_eq!(max_hop_epochs, relay_baseline.8.hop_epochs, "new Hop epochs");
     // Every injected copy is accounted for: an application drop, a rate-limit drop
     // or a scope/parse rejection, but never a silent success.
     assert!(
@@ -1152,22 +1093,10 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
         "churn datagrams are not accounted for: {:?}",
         after.stats.drop_reasons
     );
-    assert!(
-        max_sources <= limits.ip_entries,
-        "source table over its limit"
-    );
-    assert!(
-        max_prefixes <= limits.prefix_entries,
-        "prefix table over its limit"
-    );
-    assert!(
-        max_pending <= limits.pending,
-        "pending queue over its limit"
-    );
-    assert!(
-        max_responses <= limits.responses,
-        "response cache over its limit"
-    );
+    assert!(max_sources <= limits.ip_entries, "source table over its limit");
+    assert!(max_prefixes <= limits.prefix_entries, "prefix table over its limit");
+    assert!(max_pending <= limits.pending, "pending queue over its limit");
+    assert!(max_responses <= limits.responses, "response cache over its limit");
     assert!(max_inbox <= limits.inbox, "inbox over its limit");
     assert!(
         after.stats.cookie_key_rotations >= 16,
@@ -1182,8 +1111,5 @@ fn raw_source_churn_and_key_rotation_are_bounded() {
         "the A-B Counter reset or repeated: {:?}",
         lab.nodes[2].stats.drop_reasons
     );
-    assert!(
-        resources.labels >= 1 && resources.paths >= 1,
-        "the A-B path was lost"
-    );
+    assert!(resources.labels >= 1 && resources.paths >= 1, "the A-B path was lost");
 }

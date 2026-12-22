@@ -40,9 +40,7 @@ impl Node {
             let boot = e.autonomy.boot;
             let relay = e.own.claims.relay;
             let ticket = e.own.encode()?;
-            let noise_static = self
-                .identity
-                .certificate(self.trust.network, wall, wall + 30)[38..70]
+            let noise_static = self.identity.certificate(self.trust.network, wall, wall + 30)[38..70]
                 .try_into()
                 .expect("certificate width");
             let endpoints = self.local_node_endpoints(now)?;
@@ -86,10 +84,7 @@ impl Node {
             } else {
                 0
             };
-            let record = e
-                .autonomy
-                .topology
-                .next_record(&mut e.autonomy.cursor, wall, now);
+            let record = e.autonomy.topology.next_record(&mut e.autonomy.cursor, wall, now);
             if let Some(t) = authority {
                 self.flood(
                     Key::Ticket(bee_core::identity::node_id(&t.claims.subject)),
@@ -127,13 +122,8 @@ impl Node {
                     .min_by_key(|(_, f)| {
                         let node = matches!(f.key, Key::Node(_));
                         let other_fresh_class = !f.repair && s.prefer_node != node;
-                        let other_node_class =
-                            !f.repair && node && s.prefer_own_node != (f.key == own_node);
-                        (
-                            f.repair != s.prefer_repair,
-                            other_fresh_class,
-                            other_node_class,
-                        )
+                        let other_node_class = !f.repair && node && s.prefer_own_node != (f.key == own_node);
+                        (f.repair != s.prefer_repair, other_fresh_class, other_node_class)
                     })
                     .map(|(index, _)| index)
                     .expect("nonempty")
@@ -144,13 +134,10 @@ impl Node {
             // the recipient blocking a held Punch with the ordinary pending order.
             let f = &s.queue[index];
             let waiting = match f.key {
-                Key::Node(origin)
-                    if origin != own && congested && !f.repair && s.prefer_waiting_punch =>
-                {
-                    s.punch
-                        .waiting_punch_target(f, origin, &self.session_engine.hop_preferred)
-                        .filter(|&target| target != 0)
-                }
+                Key::Node(origin) if origin != own && congested && !f.repair && s.prefer_waiting_punch => s
+                    .punch
+                    .waiting_punch_target(f, origin, &self.session_engine.hop_preferred)
+                    .filter(|&target| target != 0),
                 _ => None,
             }
             .map(|target| (target, f.targets[target]));
@@ -158,9 +145,7 @@ impl Node {
                 .filter(|(_, peer)| self.gossip_peers(now).contains(peer))
                 .map(|(target, _)| target);
             let repair = self.enrollment.as_ref().expect("present").autonomy.queue[index].repair;
-            let first_link = congested
-                .then(|| self.first_link_slot(index, own, now))
-                .flatten();
+            let first_link = congested.then(|| self.first_link_slot(index, own, now)).flatten();
             let (index, target) = first_link.unwrap_or((index, waiting.unwrap_or(0)));
             let s = &mut self.enrollment.as_mut().expect("present").autonomy;
             let f = &mut s.queue[index];
@@ -195,9 +180,7 @@ impl Node {
                 f.bytes.clone()
             };
             // Never flush stale local provenance or force-validate withdrawn recipients.
-            if !self.current_local_record(&key, &bytes, now)
-                || !self.gossip_peers(now).contains(&peer)
-            {
+            if !self.current_local_record(&key, &bytes, now) || !self.gossip_peers(now).contains(&peer) {
                 continue;
             }
             let node_record = match key {
@@ -214,17 +197,11 @@ impl Node {
                 let (message_id, stage, error) = match &result {
                     Ok(packet) => (
                         Some(packet.bytes[9..25].try_into().expect("signed header")),
-                        if packet.tcp {
-                            "tcp_enqueued"
-                        } else {
-                            "udp_sent"
-                        },
+                        if packet.tcp { "tcp_enqueued" } else { "udp_sent" },
                         None,
                     ),
                     Err(Error::Invalid(reason)) => (None, "send_failed", Some(*reason)),
-                    Err(Error::Path(bee_core::PathError::NoNeighbor)) => {
-                        (None, "send_failed", Some("NO_NEIGHBOR"))
-                    }
+                    Err(Error::Path(bee_core::PathError::NoNeighbor)) => (None, "send_failed", Some("NO_NEIGHBOR")),
                     Err(Error::Path(bee_core::PathError::NoSession)) => {
                         (None, "send_failed", Some("SESSION_NOT_READY"))
                     }
@@ -267,17 +244,9 @@ impl Node {
         Ok(())
     }
 
-    pub(super) fn first_link_slot(
-        &self,
-        ordinary: usize,
-        own: NodeId,
-        now: u64,
-    ) -> Option<(usize, usize)> {
+    pub(super) fn first_link_slot(&self, ordinary: usize, own: NodeId, now: u64) -> Option<(usize, usize)> {
         let s = &self.enrollment.as_ref()?.autonomy;
-        if !s.prefer_first_link
-            || s.first_links.is_empty()
-            || !matches!(s.queue[ordinary].key, Key::Link(..))
-        {
+        if !s.prefer_first_link || s.first_links.is_empty() || !matches!(s.queue[ordinary].key, Key::Link(..)) {
             return None;
         }
         // Borrow only a Link slot, never a Node or authority-ticket turn.
@@ -294,9 +263,9 @@ impl Node {
                 return None;
             }
             let hop = self.session_engine.hop_keys.get(&(peer, epoch))?;
-            if !Record::decode(&flood.bytes).is_ok_and(|record| {
-                matches!(record.body, Body::Link { up: true, proof, .. } if proof == hop.hash)
-            }) {
+            if !Record::decode(&flood.bytes)
+                .is_ok_and(|record| matches!(record.body, Body::Link { up: true, proof, .. } if proof == hop.hash))
+            {
                 return None;
             }
             let target = flood.targets.iter().position(|&target| target == peer)?;
@@ -326,13 +295,7 @@ impl Node {
                 }
             }
         }
-        let prior = self
-            .enrollment
-            .as_ref()
-            .expect("present")
-            .autonomy
-            .links
-            .clone();
+        let prior = self.enrollment.as_ref().expect("present").autonomy.links.clone();
         self.enrollment
             .as_mut()
             .expect("present")
@@ -355,9 +318,7 @@ impl Node {
                     now,
                 )?;
                 let state = &mut self.enrollment.as_mut().expect("present").autonomy;
-                let session_changed = prior
-                    .get(key)
-                    .is_none_or(|old| (old.0, old.1) != (fact.0, fact.1));
+                let session_changed = prior.get(key).is_none_or(|old| (old.0, old.1) != (fact.0, fact.1));
                 // 普通首次引导保留队列顺序，避免推迟其他成员的地址公告。
                 let restarted = prior.get(key).is_some_and(|old| old.0 != fact.0);
                 if restarted || (session_changed && state.punch.contains(&key.0)) {
@@ -406,12 +367,7 @@ impl Node {
                         now,
                     )?;
                 }
-                self.enrollment
-                    .as_mut()
-                    .expect("present")
-                    .autonomy
-                    .links
-                    .remove(key);
+                self.enrollment.as_mut().expect("present").autonomy.links.remove(key);
             }
         }
         Ok(())
@@ -441,13 +397,16 @@ impl Node {
             return false;
         }
         self.current_local_publication(now).is_none()
-            || e.autonomy.topology.node_record(&self.id(), wall, now).is_none_or(|record| {
-                !matches!(&record.body, Body::Node { endpoints, .. } if endpoints.iter().any(|hint| {
-                    matches!(hint.address, SocketAddr::V4(address)
-                        if hint.transport == TransportKind::Udp4
-                            && bee_core::native::public_dht_target(address))
-                }))
-            })
+            || e.autonomy
+                .topology
+                .node_record(&self.id(), wall, now)
+                .is_none_or(|record| {
+                    !matches!(&record.body, Body::Node { endpoints, .. } if endpoints.iter().any(|hint| {
+                        matches!(hint.address, SocketAddr::V4(address)
+                            if hint.transport == TransportKind::Udp4
+                                && bee_core::native::public_dht_target(address))
+                    }))
+                })
     }
 
     pub(super) fn discover_peers(&mut self, wall: u64, now: u64) -> Result<()> {
@@ -489,27 +448,26 @@ impl Node {
                         *peer != self.id()
                             && !state.seeds.contains_key(peer)
                             && self.punch_relay(*peer, now).is_some()
-                            && !state
-                                .directory
-                                .current(peer, now)
-                                .is_some_and(|(_, hints)| {
-                                    hints.iter().any(|hint| {
-                                        matches!(hint.address, SocketAddr::V4(address)
+                            && !state.directory.current(peer, now).is_some_and(|(_, hints)| {
+                                hints.iter().any(|hint| {
+                                    matches!(hint.address, SocketAddr::V4(address)
                                 if hint.transport == TransportKind::Udp4
                                     && !bee_core::native::public_dht_target(address)
                                     && self.peer_address_permitted(*peer, hint.address))
-                                    })
                                 })
+                            })
                     })
                     .flat_map(|peer| {
-                        state.directory.current(&peer, now).into_iter().flat_map(
-                            move |(_, hints)| {
+                        state
+                            .directory
+                            .current(&peer, now)
+                            .into_iter()
+                            .flat_map(move |(_, hints)| {
                                 hints
                                     .iter()
                                     .filter(|hint| hint.address.is_ipv4())
                                     .map(move |hint| (peer, hint.address))
-                            },
-                        )
+                            })
                     }),
             );
         }
@@ -519,10 +477,7 @@ impl Node {
             // every private DATA hint. Explicit seeds and other relays remain eligible.
             let endpoint_only = !state.own.claims.data
                 && !state.autonomy.seeds.contains_key(peer)
-                && state
-                    .members
-                    .get(peer, wall, now)
-                    .is_ok_and(|claims| claims.data);
+                && state.members.get(peer, wall, now).is_ok_and(|claims| claims.data);
             let waiting_for_initiator = self.id() > *peer
                 && now < state.autonomy.dial_after.get(peer).copied().unwrap_or(0)
                 && !state.autonomy.bootstrap.contains(peer);
@@ -538,14 +493,7 @@ impl Node {
                 .handshakes
                 .values()
                 .filter(|h| {
-                    h.mode == Mode::NeighborAuth
-                        && !self
-                            .enrollment
-                            .as_ref()
-                            .unwrap()
-                            .autonomy
-                            .punch
-                            .contains(&h.peer)
+                    h.mode == Mode::NeighborAuth && !self.enrollment.as_ref().unwrap().autonomy.punch.contains(&h.peer)
                 })
                 .map(|h| h.peer),
         );
@@ -561,10 +509,7 @@ impl Node {
                 break;
             };
             if self.check_member_lease(peer, now, false).is_err()
-                || self
-                    .path_runtime
-                    .check_policy_family(peer, address.is_ipv6())
-                    .is_err()
+                || self.path_runtime.check_policy_family(peer, address.is_ipv6()).is_err()
                 || !self.autonomy_udp_permitted(peer, address)
             {
                 continue;
@@ -601,18 +546,11 @@ impl Node {
                 if self.add_peer(peer, vec![address]).is_err() {
                     continue;
                 }
-            } else if !self.transports.neighbors[&peer]
-                .configured
-                .contains(&address)
-            {
+            } else if !self.transports.neighbors[&peer].configured.contains(&address) {
                 let n = self.transports.neighbors.get_mut(&peer).expect("present");
                 if n.validated.values().any(|until| *until > now) {
                     // An alternative family is still only a candidate, never an overwrite.
-                    if n.configured.len() >= 2
-                        || n.configured
-                            .iter()
-                            .any(|a| a.is_ipv6() == address.is_ipv6())
-                    {
+                    if n.configured.len() >= 2 || n.configured.iter().any(|a| a.is_ipv6() == address.is_ipv6()) {
                         continue;
                     }
                     n.configured.insert(address);

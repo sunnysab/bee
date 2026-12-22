@@ -12,10 +12,7 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let record = Record::decode(bytes)?;
-        if session.local != self.id()
-            || record.id() != session.peer
-            || record.network != session.peer_network
-        {
+        if session.local != self.id() || record.id() != session.peer || record.network != session.peer_network {
             return Err(Error::Invalid("CROSS_PEERING_MISMATCH"));
         }
         let state = self
@@ -26,11 +23,10 @@ impl Node {
             return Err(Error::Invalid("CROSS_PEERING_MISMATCH"));
         }
         state.members.get(&session.local, wall, now)?;
-        let inserted =
-            state
-                .autonomy
-                .topology
-                .insert_cross_link(record.clone(), session, wall, now)?;
+        let inserted = state
+            .autonomy
+            .topology
+            .insert_cross_link(record.clone(), session, wall, now)?;
         if !state
             .autonomy
             .cross_links
@@ -66,12 +62,7 @@ impl Node {
 
     /// 只在旧会话仍处于 READY 且授权有效时发布撤销声明。
     #[cfg(target_os = "linux")]
-    pub(crate) fn publish_cross_link_down(
-        &mut self,
-        session: &CrossLinkSession,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn publish_cross_link_down(&mut self, session: &CrossLinkSession, wall: u64, now: u64) -> Result<()> {
         if !self.cross_link_sessions(wall, now).iter().any(|current| {
             same_cross_session(current, session)
                 && current.expires == session.expires
@@ -158,9 +149,7 @@ impl Node {
         let prior = std::mem::take(&mut state.autonomy.cross_links);
         for (old, _) in &prior {
             if !sessions.iter().any(|current| {
-                same_cross_session(old, current)
-                    && old.expires == current.expires
-                    && old.deadline == current.deadline
+                same_cross_session(old, current) && old.expires == current.expires && old.deadline == current.deadline
             }) {
                 state.autonomy.topology.remove_cross_link_session(old);
             }
@@ -193,12 +182,11 @@ impl Node {
         for session in due {
             if let Err(error) = self.publish_cross_link(&session, true, wall, now) {
                 if let Some(state) = self.enrollment.as_mut()
-                    && let Some((_, next)) =
-                        state.autonomy.cross_links.iter_mut().find(|(current, _)| {
-                            same_cross_session(current, &session)
-                                && current.expires == session.expires
-                                && current.deadline == session.deadline
-                        })
+                    && let Some((_, next)) = state.autonomy.cross_links.iter_mut().find(|(current, _)| {
+                        same_cross_session(current, &session)
+                            && current.expires == session.expires
+                            && current.deadline == session.deadline
+                    })
                 {
                     *next = now.saturating_add(CROSS_LINK_RETRY);
                 }
@@ -222,10 +210,7 @@ impl Node {
             let topology = &state.autonomy.topology;
             if !self.management_ready()
                 || topology.node_record(&self.id(), wall, now).is_none()
-                || topology
-                    .gateway_contexts(&self.id(), wall, now)
-                    .unwrap_or_default()
-                    == contexts
+                || topology.gateway_contexts(&self.id(), wall, now).unwrap_or_default() == contexts
             {
                 return;
             }

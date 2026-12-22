@@ -5,10 +5,7 @@ use bee_core::{
     NetworkId,
     control::{Envelope, Payload},
     identity::{Identity, Trust},
-    routing::{
-        AcceptPolicy, AdvertiseGroup, AdvertiseMode, Config, PrefixGrant, RouteAdvertisement,
-        RouteRecord,
-    },
+    routing::{AcceptPolicy, AdvertiseGroup, AdvertiseMode, Config, PrefixGrant, RouteAdvertisement, RouteRecord},
 };
 use bee_platform::floors::FloorStore;
 const WALL: u64 = 1_800_000_000;
@@ -75,12 +72,7 @@ fn advertisement(
     }
 }
 
-fn record(
-    advertiser: &Identity,
-    advertisement: RouteAdvertisement,
-    issued: u64,
-    expires: u64,
-) -> Vec<u8> {
+fn record(advertiser: &Identity, advertisement: RouteAdvertisement, issued: u64, expires: u64) -> Vec<u8> {
     RouteRecord::sign(advertisement, advertiser, NET, [3; 16], issued, expires)
         .unwrap()
         .encode()
@@ -124,11 +116,7 @@ fn version_floors_round_trip_through_the_store() {
     assert_eq!(rows[0].1, 7);
     let mut restarted = router(vec![grant_for(&peer, "site", prefix("10.3.0.0", 24))], 0);
     restarted.restore_floors(rows);
-    assert!(
-        restarted
-            .floors()
-            .any(|(row, sequence, _)| row == key && sequence == 7)
-    );
+    assert!(restarted.floors().any(|(row, sequence, _)| row == key && sequence == 7));
     // 存档本身不可被截断或篡改：任何长度不符都失败关闭。
     std::fs::write(&path, b"RTFL\x01\x00\x00\x00\x01").unwrap();
     assert!(matches!(
@@ -148,14 +136,7 @@ fn a_route_payload_reaches_its_own_branch_not_the_unsupported_fallback() {
     let network = lab.nodes[1].trust.network;
     let boot = lab.nodes[0].boot_id();
     let bytes = RouteRecord::sign(
-        advertisement(
-            &lab.nodes[0].identity,
-            "site",
-            prefix("10.4.0.0", 24),
-            1,
-            1_500,
-            60,
-        ),
+        advertisement(&lab.nodes[0].identity, "site", prefix("10.4.0.0", 24), 1, 1_500, 60),
         &lab.nodes[0].identity,
         network,
         boot,
@@ -195,9 +176,7 @@ fn a_route_payload_reaches_its_own_branch_not_the_unsupported_fallback() {
         issued: WALL,
         expires: WALL + 30,
         hop_limit: 8,
-        payload: Payload::Route {
-            record: bytes.clone(),
-        },
+        payload: Payload::Route { record: bytes.clone() },
     };
     let result = lab.nodes[1].control_at(&envelope, peer, (endpoint, false), &[], WALL + 1, 1_500);
     assert!(
@@ -206,10 +185,7 @@ fn a_route_payload_reaches_its_own_branch_not_the_unsupported_fallback() {
     );
     // 记录本身合法，因此这条分支真正执行到了接收与重算。
     result.unwrap();
-    assert_eq!(
-        lab.nodes[1].routing_observation().unwrap().candidates.len(),
-        1
-    );
+    assert_eq!(lab.nodes[1].routing_observation().unwrap().candidates.len(), 1);
     // 直连邻居校验：同一份记录换个 ingress 投递仍被拒，且不依赖兜底。
     assert!(matches!(
         lab.nodes[1].control_at(&envelope, target, (endpoint, false), &[], WALL + 1, 1_500),

@@ -263,8 +263,7 @@ impl Punches {
     }
     pub(super) fn expire_deferred(&mut self, wall: u64, now: u64) {
         self.expire_drift(now);
-        self.deferred
-            .retain(|held| held.expires > wall && held.deadline > now);
+        self.deferred.retain(|held| held.expires > wall && held.deadline > now);
         // A borrowed reference never outlives the submitted frame's own window.
         self.submissions
             .retain(|sent| sent.expires > wall && sent.deadline > now);
@@ -290,10 +289,7 @@ impl Punches {
             {
                 return None;
             }
-            flood
-                .targets
-                .iter()
-                .position(|peer| *peer == held.recipient)
+            flood.targets.iter().position(|peer| *peer == held.recipient)
         })
     }
     #[cfg(all(test, target_os = "linux"))]
@@ -308,11 +304,7 @@ impl Punches {
         pair_is_live(&self.bindings, pair)
     }
 
-    fn pairs(
-        &self,
-        address: SocketAddr,
-        start: usize,
-    ) -> impl Iterator<Item = CandidatePairKey> + '_ {
+    fn pairs(&self, address: SocketAddr, start: usize) -> impl Iterator<Item = CandidatePairKey> + '_ {
         self.bindings
             .range(start..)
             .chain(self.bindings.range(..start))
@@ -325,13 +317,7 @@ impl Punches {
             })
     }
 
-    pub(super) fn has_alternate(
-        &self,
-        peer: NodeId,
-        address: SocketAddr,
-        count: u8,
-        now: u64,
-    ) -> bool {
+    pub(super) fn has_alternate(&self, peer: NodeId, address: SocketAddr, count: u8, now: u64) -> bool {
         self.rounds.get(&peer).is_some_and(|round| {
             round.deadline > now
                 && round.room_for_pair()
@@ -341,9 +327,7 @@ impl Punches {
                     .filter(|pair| pair.remote_address == address)
                     .count()
                     == usize::from(count)
-                && self
-                    .pairs(address, round.first_socket)
-                    .any(|pair| round.untried(&pair))
+                && self.pairs(address, round.first_socket).any(|pair| round.untried(&pair))
         })
     }
 
@@ -389,9 +373,11 @@ impl Punches {
         {
             return;
         }
-        if self.reverse_checks.iter().any(|check| {
-            check.peer == peer && check.pair == pair && check.transaction == transaction
-        }) {
+        if self
+            .reverse_checks
+            .iter()
+            .any(|check| check.peer == peer && check.pair == pair && check.transaction == transaction)
+        {
             return;
         }
         if self.reverse_checks.len() >= MAX_REVERSE_CHECKS {
@@ -412,13 +398,7 @@ impl Punches {
         });
     }
     /// Proof is already committed when this runs; a later tick may retry only the setup.
-    fn defer_auth_retry(
-        &mut self,
-        peer: NodeId,
-        pair: CandidatePairKey,
-        transaction: [u8; 16],
-        now: u64,
-    ) {
+    fn defer_auth_retry(&mut self, peer: NodeId, pair: CandidatePairKey, transaction: [u8; 16], now: u64) {
         if !self.pair_live(&pair) {
             return;
         }
@@ -428,9 +408,11 @@ impl Punches {
         if round.id != transaction || round.deadline <= now || !round.proved.contains(&pair) {
             return;
         }
-        if self.auth_retries.iter().any(|retry| {
-            retry.peer == peer && retry.pair == pair && retry.transaction == transaction
-        }) {
+        if self
+            .auth_retries
+            .iter()
+            .any(|retry| retry.peer == peer && retry.pair == pair && retry.transaction == transaction)
+        {
             return;
         }
         if self.auth_retries.len() >= MAX_AUTH_RETRIES {
@@ -465,11 +447,9 @@ impl Punches {
             self.announcement_rejections
                 .retain(|event| event.peer != peer && event.ingress != peer);
             self.direct_probe_events.retain(|event| event.peer != peer);
-            self.deferred.retain(|held| {
-                held.origin != peer && held.ingress != peer && held.recipient != peer
-            });
-            self.submissions
-                .retain(|sent| sent.origin != peer && sent.next != peer);
+            self.deferred
+                .retain(|held| held.origin != peer && held.ingress != peer && held.recipient != peer);
+            self.submissions.retain(|sent| sent.origin != peer && sent.next != peer);
             self.reverse_checks.retain(|check| check.peer != peer);
             self.auth_retries.retain(|retry| retry.peer != peer);
         }
@@ -594,10 +574,7 @@ impl Node {
             add(next);
         }
         for next in enrollment.autonomy.seeds.keys().copied() {
-            if next != peer
-                && live.contains(&next)
-                && self.trust.member(&next).is_ok_and(|m| m.relay)
-            {
+            if next != peer && live.contains(&next) && self.trust.member(&next).is_ok_and(|m| m.relay) {
                 add(next);
             }
         }
@@ -614,12 +591,12 @@ impl Node {
 
     fn punch_entries(&self, wall: u64, now: u64) -> Option<(u64, Vec<Candidate>)> {
         self.current_local_publication(now)?;
-        let record =
-            self.enrollment
-                .as_ref()?
-                .autonomy
-                .topology
-                .node_record(&self.id(), wall, now)?;
+        let record = self
+            .enrollment
+            .as_ref()?
+            .autonomy
+            .topology
+            .node_record(&self.id(), wall, now)?;
         let Body::Node { endpoints, .. } = &record.body else {
             return None;
         };
@@ -644,13 +621,7 @@ impl Node {
     }
 
     #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn manual_punch_ready(
-        &self,
-        peer: NodeId,
-        address: SocketAddr,
-        wall: u64,
-        now: u64,
-    ) -> bool {
+    pub(super) fn manual_punch_ready(&self, peer: NodeId, address: SocketAddr, wall: u64, now: u64) -> bool {
         self.check_discovery_management(peer, wall, now).is_ok()
             && self.punch_entries(wall, now).is_some()
             && self.punch_relay(peer, now).is_some()
@@ -719,8 +690,7 @@ impl Node {
                 })
             })
             .collect::<BTreeMap<_, _>>();
-        let denied =
-            self.check_native().is_err() || self.check_member_lease(self.id(), now, false).is_err();
+        let denied = self.check_native().is_err() || self.check_member_lease(self.id(), now, false).is_err();
         let invalid: BTreeSet<_> = self
             .enrollment
             .as_ref()
@@ -746,10 +716,8 @@ impl Node {
                             hints
                                 .iter()
                                 .filter(|hint| {
-                                    matches!(
-                                        hint.transport,
-                                        TransportKind::Udp4 | TransportKind::Udp6
-                                    ) && self.autonomy_udp_permitted(*peer, hint.address)
+                                    matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
+                                        && self.autonomy_udp_permitted(*peer, hint.address)
                                 })
                                 .map(|hint| hint.address)
                                 .collect(),
@@ -787,25 +755,19 @@ impl Node {
         let p = &mut e.autonomy.punch;
         // Only a socket identity replacement (or a lost authorization context) is invalidating.
         // Adding or withdrawing one local binding changes only that binding's candidate state.
-        let prior_generations: BTreeSet<_> = p
-            .bindings
-            .values()
-            .map(|binding| binding.generation)
-            .collect();
+        let prior_generations: BTreeSet<_> = p.bindings.values().map(|binding| binding.generation).collect();
         let replaced = p.bindings.iter().any(|(index, old)| {
-            bindings.get(index).is_some_and(|new| {
-                new.generation != old.generation && !prior_generations.contains(&new.generation)
-            })
+            bindings
+                .get(index)
+                .is_some_and(|new| new.generation != old.generation && !prior_generations.contains(&new.generation))
         });
         let moved = p.bindings.iter().any(|(index, old)| {
             bindings
                 .get(index)
                 .is_some_and(|new| new.generation == old.generation && new.address != old.address)
         });
-        let invalidating = (denied && p.context_live)
-            || replaced
-            || moved
-            || (!p.bindings.is_empty() && bindings.is_empty());
+        let invalidating =
+            (denied && p.context_live) || replaced || moved || (!p.bindings.is_empty() && bindings.is_empty());
         p.context_live = !denied;
         if invalidating {
             p.rounds.clear();
@@ -815,10 +777,7 @@ impl Node {
             p.reverse_checks.clear();
             p.auth_retries.clear();
             p.anchor = None;
-            p.generation = p
-                .generation
-                .checked_add(1)
-                .expect("punch generation exhausted");
+            p.generation = p.generation.checked_add(1).expect("punch generation exhausted");
         } else {
             for (peer, round) in &mut p.rounds {
                 round.retire_candidates(|pair| live(peer, pair));
@@ -836,12 +795,10 @@ impl Node {
         });
         p.submissions
             .retain(|sent| now < sent.deadline && !invalid.contains(&sent.origin));
-        p.reverse_checks.retain(|check| {
-            now < check.deadline && !invalid.contains(&check.peer) && live(&check.peer, &check.pair)
-        });
-        p.auth_retries.retain(|retry| {
-            now < retry.deadline && !invalid.contains(&retry.peer) && live(&retry.peer, &retry.pair)
-        });
+        p.reverse_checks
+            .retain(|check| now < check.deadline && !invalid.contains(&check.peer) && live(&check.peer, &check.pair));
+        p.auth_retries
+            .retain(|retry| now < retry.deadline && !invalid.contains(&retry.peer) && live(&retry.peer, &retry.pair));
         p.bindings = bindings;
         for r in p.rounds.values_mut().filter(|r| r.deadline <= now) {
             r.sent.clear();
@@ -853,13 +810,7 @@ impl Node {
     }
 
     /// Called only after Directory charged one fair, per-tuple attempt.
-    pub(super) fn punch_candidate(
-        &mut self,
-        peer: NodeId,
-        address: SocketAddr,
-        wall: u64,
-        now: u64,
-    ) -> Result<bool> {
+    pub(super) fn punch_candidate(&mut self, peer: NodeId, address: SocketAddr, wall: u64, now: u64) -> Result<bool> {
         if !self.transports.require_hop_auth
             || self.transports.tcp_only
             || self.enrollment.is_none()
@@ -898,9 +849,10 @@ impl Node {
                     requests: 0,
                     acknowledged: false,
                     pending_probe: None,
-                    first_socket: p.rounds.get(&peer).map_or(0, |round| {
-                        (round.first_socket + 1) % crate::MAX_BIND_ADDRESSES
-                    }),
+                    first_socket: p
+                        .rounds
+                        .get(&peer)
+                        .map_or(0, |round| (round.first_socket + 1) % crate::MAX_BIND_ADDRESSES),
                     attempted: Vec::new(),
                     remote_final: false,
                     replies: 0,
@@ -914,19 +866,14 @@ impl Node {
             );
         }
         // STUN 只决定公网候选先走哪个出口，仍由签名应答和 NeighborAuth 验证路径。
-        let public_v4 =
-            matches!(address, SocketAddr::V4(v4) if bee_core::native::public_dht_target(v4));
+        let public_v4 = matches!(address, SocketAddr::V4(v4) if bee_core::native::public_dht_target(v4));
         let p = &self.enrollment.as_ref().expect("enabled").autonomy.punch;
         let pair = p
             .active_pair(&p.rounds[&peer], address, |pair| {
                 public_v4
                     && p.bindings.get(&pair.local_socket).is_some_and(|binding| {
-                        self.stun.has_public_v4_mapping(
-                            pair.local_socket,
-                            pair.generation,
-                            binding.address,
-                            now,
-                        )
+                        self.stun
+                            .has_public_v4_mapping(pair.local_socket, pair.generation, binding.address, now)
                     })
             })
             .ok_or(Error::Punch(bee_core::PunchError::NoPair))?;
@@ -963,14 +910,7 @@ impl Node {
             }
         }
         #[cfg(test)]
-        let wait = wait
-            && !self
-                .enrollment
-                .as_ref()
-                .unwrap()
-                .autonomy
-                .punch
-                .immediate_last_probe;
+        let wait = wait && !self.enrollment.as_ref().unwrap().autonomy.punch.immediate_last_probe;
         if wait {
             self.enrollment
                 .as_mut()
@@ -1092,14 +1032,7 @@ impl Node {
         };
         for (check, challenge) in due {
             if self
-                .send_punch_probe(
-                    check.peer,
-                    check.pair,
-                    check.transaction,
-                    challenge,
-                    wall,
-                    now,
-                )
+                .send_punch_probe(check.peer, check.pair, check.transaction, challenge, wall, now)
                 .is_err()
             {
                 self.stats.control_errors += 1;
@@ -1129,10 +1062,7 @@ impl Node {
                 let Some(round) = p.rounds.get(&retry.peer) else {
                     continue;
                 };
-                if round.id != retry.transaction
-                    || round.deadline <= now
-                    || !round.proved.contains(&retry.pair)
-                {
+                if round.id != retry.transaction || round.deadline <= now || !round.proved.contains(&retry.pair) {
                     continue;
                 }
                 due.push(retry);
@@ -1156,9 +1086,11 @@ impl Node {
                             .get(&(retry.pair.local_socket, retry.pair.remote_address))
                     })
                     .is_some_and(|until| *until > now);
-            let busy = self.session_engine.handshakes.values().any(|handshake| {
-                handshake.peer == retry.peer && handshake.mode == Mode::NeighborAuth
-            });
+            let busy = self
+                .session_engine
+                .handshakes
+                .values()
+                .any(|handshake| handshake.peer == retry.peer && handshake.mode == Mode::NeighborAuth);
             if authenticated {
                 continue;
             }
@@ -1196,13 +1128,7 @@ impl Node {
     }
 
     /// 根据 Directory 或未过期的漂移观察重新检查远端候选。
-    fn punch_pair_permitted(
-        &self,
-        peer: NodeId,
-        pair: CandidatePairKey,
-        wall: u64,
-        now: u64,
-    ) -> bool {
+    fn punch_pair_permitted(&self, peer: NodeId, pair: CandidatePairKey, wall: u64, now: u64) -> bool {
         if !self.transports.require_hop_auth
             || self.transports.tcp_only
             || self.punch_relay(peer, now).is_none()
@@ -1223,23 +1149,18 @@ impl Node {
         if !state.punch.pair_live(&pair) {
             return false;
         }
-        (state
-            .directory
-            .current(&peer, now)
-            .is_some_and(|(_, hints)| {
-                hints.iter().any(|hint| {
-                    hint.address == pair.remote_address
-                        && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
-                })
+        (state.directory.current(&peer, now).is_some_and(|(_, hints)| {
+            hints.iter().any(|hint| {
+                hint.address == pair.remote_address
+                    && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
             })
-            || state.punch.drift(peer, now).is_some_and(|observation| {
-                observation.remote == pair.remote_address
-                    && observation.socket == pair.local_socket
-                    && observation.generation == pair.generation
-            }))
-            && self.transports.sockets[pair.local_socket]
-                .local_addr()
-                .is_ok_and(|local| local.is_ipv6() == pair.remote_address.is_ipv6())
+        }) || state.punch.drift(peer, now).is_some_and(|observation| {
+            observation.remote == pair.remote_address
+                && observation.socket == pair.local_socket
+                && observation.generation == pair.generation
+        })) && self.transports.sockets[pair.local_socket]
+            .local_addr()
+            .is_ok_and(|local| local.is_ipv6() == pair.remote_address.is_ipv6())
     }
 
     pub(super) fn flush_last_probes(&mut self, wall: u64, now: u64) {
@@ -1256,9 +1177,9 @@ impl Node {
             .filter_map(|(&peer, r)| {
                 let work = r.pending_probe?;
                 if r.deadline <= now
-                    || r.proved.iter().any(|pair| {
-                        pair.remote_address.is_ipv6() == work.pair.remote_address.is_ipv6()
-                    })
+                    || r.proved
+                        .iter()
+                        .any(|pair| pair.remote_address.is_ipv6() == work.pair.remote_address.is_ipv6())
                 {
                     r.pending_probe = None;
                     return None;
@@ -1271,10 +1192,7 @@ impl Node {
             })
             .collect();
         for (peer, pair, id) in due {
-            if self
-                .send_punch_probe(peer, pair, id, None, wall, now)
-                .is_err()
-            {
+            if self.send_punch_probe(peer, pair, id, None, wall, now).is_err() {
                 self.stats.control_errors += 1;
             }
         }
@@ -1335,8 +1253,7 @@ impl Node {
             }
             // Hold while this relay is missing the referenced version or still owes it to the peer.
             if next == e.recipient
-                && let Some(reason) =
-                    self.relay_punch_wait(e.origin, *announcement, next, wall, now)
+                && let Some(reason) = self.relay_punch_wait(e.origin, *announcement, next, wall, now)
             {
                 self.hold_punch(raw, e, ingress, (wall, now), None)?;
                 self.record_relay_punch(e.id, now, reason.to_string());
@@ -1345,9 +1262,7 @@ impl Node {
             let result = self.forward_punch(raw, e.recipient, next, now);
             if matches!(
                 result,
-                Err(Error::Transport(
-                    bee_core::TransportError::NativeRateLimited
-                ))
+                Err(Error::Transport(bee_core::TransportError::NativeRateLimited))
             ) && next == e.recipient
                 && let Some(epoch) = self.neighbor_epoch(next)
             {
@@ -1360,18 +1275,9 @@ impl Node {
             return Ok(Vec::new());
         }
         let mut directory = None;
-        let check = self.punch_check_entries(
-            e.origin,
-            *announcement,
-            entries,
-            wall,
-            now,
-            Some(&mut directory),
-        );
-        if matches!(
-            check,
-            Err(Error::Punch(bee_core::PunchError::NoAnnouncement))
-        ) && let Some(enrollment) = &mut self.enrollment
+        let check = self.punch_check_entries(e.origin, *announcement, entries, wall, now, Some(&mut directory));
+        if matches!(check, Err(Error::Punch(bee_core::PunchError::NoAnnouncement)))
+            && let Some(enrollment) = &mut self.enrollment
         {
             let state = &mut enrollment.autonomy;
             let record = state.topology.node_record(&e.origin, wall, now);
@@ -1380,9 +1286,7 @@ impl Node {
                 Body::Node { endpoints, .. } => Some(
                     endpoints
                         .iter()
-                        .filter(|hint| {
-                            matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
-                        })
+                        .filter(|hint| matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6))
                         .count(),
                 ),
                 _ => None,
@@ -1435,9 +1339,10 @@ impl Node {
                     requests: 0,
                     acknowledged: false,
                     pending_probe: None,
-                    first_socket: p.rounds.get(&e.origin).map_or(0, |round| {
-                        (round.first_socket + 1) % crate::MAX_BIND_ADDRESSES
-                    }),
+                    first_socket: p
+                        .rounds
+                        .get(&e.origin)
+                        .map_or(0, |round| (round.first_socket + 1) % crate::MAX_BIND_ADDRESSES),
                     attempted: Vec::new(),
                     remote_final: false,
                     replies: 0,
@@ -1534,9 +1439,9 @@ impl Node {
         if e.hop_limit <= 1 {
             return Err(Error::ControlState(bee_core::ControlStateError::Ttl));
         }
-        let epoch = self.neighbor_epoch(ingress).ok_or(Error::Punch(
-            bee_core::PunchError::RequiresAuthenticatedIngress,
-        ))?;
+        let epoch = self
+            .neighbor_epoch(ingress)
+            .ok_or(Error::Punch(bee_core::PunchError::RequiresAuthenticatedIngress))?;
         let Payload::Punch {
             id,
             generation,
@@ -1592,13 +1497,7 @@ impl Node {
     }
 
     /// The only relay path. Deferred releases reuse it, so both cases pass the same authorization.
-    fn forward_punch(
-        &mut self,
-        raw: &[u8],
-        recipient: NodeId,
-        expected: NodeId,
-        now: u64,
-    ) -> Result<()> {
+    fn forward_punch(&mut self, raw: &[u8], recipient: NodeId, expected: NodeId, now: u64) -> Result<()> {
         if !self.trust.member(&self.id())?.relay || !self.management_relay_allowed(now) {
             return Err(Error::Access(bee_core::AccessError::RelayDenied));
         }
@@ -1620,14 +1519,7 @@ impl Node {
     /// Release only frames whose referenced version already left towards the same next hop. Every
     /// stored field is re-derived: membership, relay and discovery grants, the ingress Hop epoch,
     /// the current next hop, the original signature and both deadlines. A failed check discards.
-    pub(super) fn release_held_punches(
-        &mut self,
-        origin: NodeId,
-        sequence: u64,
-        next: NodeId,
-        wall: u64,
-        now: u64,
-    ) {
+    pub(super) fn release_held_punches(&mut self, origin: NodeId, sequence: u64, next: NodeId, wall: u64, now: u64) {
         self.flush_held_punches(wall, now, |frame| {
             frame.egress_retry.is_none()
                 && frame.origin == origin
@@ -1637,9 +1529,7 @@ impl Node {
     }
 
     pub(super) fn retry_relay_egress(&mut self, wall: u64, now: u64) {
-        self.flush_held_punches(wall, now, |frame| {
-            frame.egress_retry.is_some_and(|(due, _)| due <= now)
-        });
+        self.flush_held_punches(wall, now, |frame| frame.egress_retry.is_some_and(|(due, _)| due <= now));
     }
 
     fn flush_held_punches(&mut self, wall: u64, now: u64, due: impl Fn(&Deferred) -> bool) {
@@ -1665,20 +1555,14 @@ impl Node {
             if frame.deadline <= now || frame.expires <= wall {
                 continue;
             }
-            if self.neighbor_epoch(frame.ingress) != Some(frame.epoch)
-                || !self.live(now).contains(&frame.ingress)
-            {
+            if self.neighbor_epoch(frame.ingress) != Some(frame.epoch) || !self.live(now).contains(&frame.ingress) {
                 continue;
             }
             if self.check_member_lease(frame.origin, now, false).is_err()
                 || self.check_member_lease(frame.ingress, now, false).is_err()
-                || self
-                    .check_member_lease(frame.recipient, now, false)
-                    .is_err()
+                || self.check_member_lease(frame.recipient, now, false).is_err()
                 || self.check_member_lease(self.id(), now, false).is_err()
-                || self
-                    .check_discovery_management(frame.origin, wall, now)
-                    .is_err()
+                || self.check_discovery_management(frame.origin, wall, now).is_err()
                 || self.trust.member(&self.id()).is_err()
                 || self.trust.member(&frame.origin).is_err()
                 || self.trust.member(&frame.recipient).is_err()
@@ -1743,8 +1627,7 @@ impl Node {
         if let Some(observed) = observed_directory {
             *observed = current.map(|(sequence, hints)| (sequence, hints.len()));
         }
-        let (sequence, hints) =
-            current.ok_or(Error::Punch(bee_core::PunchError::NoAnnouncement))?;
+        let (sequence, hints) = current.ok_or(Error::Punch(bee_core::PunchError::NoAnnouncement))?;
         if announcement > sequence || hints.is_empty() {
             return Err(Error::Punch(bee_core::PunchError::NoAnnouncement));
         }
@@ -1761,8 +1644,7 @@ impl Node {
         for entry in entries {
             let address = crate::socket_address(entry.family, entry.port, entry.ip)?;
             if !endpoints.iter().any(|hint| {
-                hint.address == address
-                    && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
+                hint.address == address && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
             }) {
                 return Err(Error::Punch(bee_core::PunchError::UnannouncedEndpoint));
             }
@@ -1779,8 +1661,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Option<Result<()>> {
-        let frame =
-            bee_wire::envelope::SignedFrame::decode(bytes, bee_core::control::UDP_MAX).ok()?;
+        let frame = bee_wire::envelope::SignedFrame::decode(bytes, bee_core::control::UDP_MAX).ok()?;
         if frame.header.message_type != 0x15 {
             return None;
         }
@@ -1802,15 +1683,12 @@ impl Node {
             && frame.recipient == &self.id()
             && self.trust.member(&peer).is_ok()
             && let Some(e) = self.enrollment.as_mut()
-            && e.autonomy
-                .directory
-                .current(&peer, now)
-                .is_some_and(|(_, hints)| {
-                    hints.iter().any(|hint| {
-                        hint.address == endpoint.address
-                            && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
-                    })
+            && e.autonomy.directory.current(&peer, now).is_some_and(|(_, hints)| {
+                hints.iter().any(|hint| {
+                    hint.address == endpoint.address
+                        && matches!(hint.transport, TransportKind::Udp4 | TransportKind::Udp6)
                 })
+            })
         {
             let events = &mut e.autonomy.punch.direct_probe_events;
             if events.len() == DIRECT_PROBE_EVENT_LIMIT {
@@ -1866,8 +1744,7 @@ impl Node {
             .get(&peer)
             .ok_or(Error::Punch(bee_core::PunchError::Unsolicited))?;
         *stage = "scope";
-        if frame.network != &bee_core::SessionScope::Member(self.trust.network).bytes()
-            || frame.recipient != &self.id()
+        if frame.network != &bee_core::SessionScope::Member(self.trust.network).bytes() || frame.recipient != &self.id()
         {
             return Err(Error::Punch(bee_core::PunchError::Unsolicited));
         }
@@ -1889,19 +1766,16 @@ impl Node {
         }
         *stage = "binding";
         let binding_ok = pair.is_some_and(|pair| {
-            self.transports
-                .sockets
-                .get(pair.local_socket)
-                .is_some_and(|socket| {
-                    socket.generation() == pair.generation
-                        && socket.local_addr().is_ok_and(|address| {
-                            p.bindings.get(&pair.local_socket)
-                                == Some(&LocalBinding {
-                                    generation: pair.generation,
-                                    address,
-                                })
-                        })
-                })
+            self.transports.sockets.get(pair.local_socket).is_some_and(|socket| {
+                socket.generation() == pair.generation
+                    && socket.local_addr().is_ok_and(|address| {
+                        p.bindings.get(&pair.local_socket)
+                            == Some(&LocalBinding {
+                                generation: pair.generation,
+                                address,
+                            })
+                    })
+            })
         });
         if !binding_ok {
             return Err(Error::Punch(bee_core::PunchError::Unsolicited));
@@ -1925,9 +1799,7 @@ impl Node {
             .current(&peer, now)
             .ok_or(Error::Punch(bee_core::PunchError::NoAnnouncement))?;
         // 对称 NAT 的端口可能随目的地变化，实际地址仍需经过回程挑战验证。
-        if !hints
-            .iter()
-            .any(|hint| hint.address.ip() == endpoint.address.ip())
+        if !hints.iter().any(|hint| hint.address.ip() == endpoint.address.ip())
             || self.local_binding(endpoint.address)
             || !self.autonomy_udp_permitted(peer, endpoint.address)
         {
@@ -1990,9 +1862,7 @@ impl Node {
                     && e.autonomy
                         .directory
                         .current(&peer, now)
-                        .is_some_and(|(_, hints)| {
-                            !hints.iter().any(|hint| hint.address == endpoint.address)
-                        })
+                        .is_some_and(|(_, hints)| !hints.iter().any(|hint| hint.address == endpoint.address))
                 {
                     let observation = DriftObservation {
                         round: round_id,
@@ -2011,9 +1881,7 @@ impl Node {
             self.reserve_discovery_tuple(peer, endpoint.address)?;
             let packet = self.sign_packet(peer, peer, &ack, wall, now, Some(endpoint))?;
             if packet.bytes.len() > bytes.len() {
-                return Err(Error::Transport(
-                    bee_core::TransportError::AmplificationLimited,
-                ));
+                return Err(Error::Transport(bee_core::TransportError::AmplificationLimited));
             }
             self.transmit(&packet, now)?;
             self.punch_count(peer, true);
@@ -2045,9 +1913,7 @@ impl Node {
                         && o.socket == pair.local_socket
                         && o.generation == pair.generation
                 })
-                .ok_or(Error::Punch(
-                    bee_core::PunchError::DriftChallengeUnverifiable,
-                ))?;
+                .ok_or(Error::Punch(bee_core::PunchError::DriftChallengeUnverifiable))?;
             if drift_challenge != Some(observation.challenge) {
                 return Err(Error::Punch(bee_core::PunchError::DriftChallengeMismatch));
             }
@@ -2071,20 +1937,18 @@ impl Node {
             .values()
             .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth);
         if !redundant && !busy {
-            let started = self
-                .reserve_discovery_tuple(peer, pair.remote_address)
-                .and_then(|_| {
-                    // The original chain remains the only authentication and installation
-                    // authority. A failure here never rolls back the proof above.
-                    self.begin_handshake_at_active(
-                        peer,
-                        Mode::NeighborAuth,
-                        wall,
-                        now,
-                        Some(pair.remote_address),
-                        Some(pair.local_socket),
-                    )
-                });
+            let started = self.reserve_discovery_tuple(peer, pair.remote_address).and_then(|_| {
+                // The original chain remains the only authentication and installation
+                // authority. A failure here never rolls back the proof above.
+                self.begin_handshake_at_active(
+                    peer,
+                    Mode::NeighborAuth,
+                    wall,
+                    now,
+                    Some(pair.remote_address),
+                    Some(pair.local_socket),
+                )
+            });
             if started.is_err()
                 && let Some(e) = self.enrollment.as_mut()
             {
@@ -2116,12 +1980,7 @@ impl Node {
             .flat_map(|e| &e.autonomy.punch.relay_punch_events)
     }
 
-    pub(crate) fn record_relay_punch_error(
-        &mut self,
-        message_id: [u8; 16],
-        now: u64,
-        error: &Error,
-    ) {
+    pub(crate) fn record_relay_punch_error(&mut self, message_id: [u8; 16], now: u64, error: &Error) {
         let outcome = error.to_string();
         self.record_relay_punch(message_id, now, outcome);
     }
@@ -2152,14 +2011,15 @@ impl Node {
                 let SocketAddr::V4(bound) = hint.address else {
                     continue;
                 };
-                if hint.transport != TransportKind::Udp4
-                    || !bee_core::native::public_dht_target(bound)
-                {
+                if hint.transport != TransportKind::Udp4 || !bee_core::native::public_dht_target(bound) {
                     continue;
                 }
-                let Some(socket) = self.transports.sockets.iter().find(|socket| {
-                    crate::native::udp_local_addr(socket).ok() == Some(hint.address)
-                }) else {
+                let Some(socket) = self
+                    .transports
+                    .sockets
+                    .iter()
+                    .find(|socket| crate::native::udp_local_addr(socket).ok() == Some(hint.address))
+                else {
                     continue;
                 };
                 if crate::native::check_udp_socket(permit, socket).ok() != Some(hint.address) {
@@ -2274,9 +2134,7 @@ impl Node {
         };
         let sent = &mut e.autonomy.punch.submissions;
         // One entry per pair, always the newest version that actually left this node.
-        sent.retain(|prior| {
-            prior.deadline > now && !(prior.origin == origin && prior.next == next)
-        });
+        sent.retain(|prior| prior.deadline > now && !(prior.origin == origin && prior.next == next));
         if sent.len() >= MAX_SUBMISSIONS {
             sent.pop_front();
         }
@@ -2294,14 +2152,7 @@ impl Node {
     /// True only if this exact body, inside its original window, already left this node towards
     /// this same next hop on the same Hop epoch. Never a delivery claim, and never a substitute
     /// for the receiver's own authorization, sequence and expiry checks.
-    fn submission_covers(
-        &self,
-        origin: NodeId,
-        reference: u64,
-        next: NodeId,
-        wall: u64,
-        now: u64,
-    ) -> bool {
+    fn submission_covers(&self, origin: NodeId, reference: u64, next: NodeId, wall: u64, now: u64) -> bool {
         let Some(state) = self.enrollment.as_ref().map(|e| &e.autonomy) else {
             return false;
         };
@@ -2359,25 +2210,16 @@ impl Node {
     }
 
     #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn diagnostic_punch_round(
-        &self,
-        peer: NodeId,
-    ) -> Option<(u8, u64, bool, bool, bool)> {
-        self.enrollment
-            .as_ref()?
-            .autonomy
-            .punch
-            .rounds
-            .get(&peer)
-            .map(|round| {
-                (
-                    round.requests,
-                    round.deadline,
-                    round.acknowledged,
-                    round.remote_final,
-                    round.pending_probe.is_some(),
-                )
-            })
+    pub(super) fn diagnostic_punch_round(&self, peer: NodeId) -> Option<(u8, u64, bool, bool, bool)> {
+        self.enrollment.as_ref()?.autonomy.punch.rounds.get(&peer).map(|round| {
+            (
+                round.requests,
+                round.deadline,
+                round.acknowledged,
+                round.remote_final,
+                round.pending_probe.is_some(),
+            )
+        })
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -2404,8 +2246,7 @@ impl Node {
             .rounds
             .iter()
             .map(|(peer, r)| {
-                let direct = self.session_engine.hop_preferred.contains_key(peer)
-                    && self.live(now).contains(peer);
+                let direct = self.session_engine.hop_preferred.contains_key(peer) && self.live(now).contains(peer);
                 let auth = self
                     .session_engine
                     .handshakes
@@ -2413,11 +2254,7 @@ impl Node {
                     .any(|h| h.peer == *peer && h.mode == Mode::NeighborAuth);
                 let denied = self.check_member_lease(*peer, now, false).is_err()
                     || self.check_member_lease(self.id(), now, false).is_err()
-                    || self
-                        .native_io
-                        .native
-                        .as_ref()
-                        .is_some_and(|p| p.check().is_err());
+                    || self.native_io.native.as_ref().is_some_and(|p| p.check().is_err());
                 PunchStatus {
                     peer: *peer,
                     generation: e.autonomy.punch.generation,

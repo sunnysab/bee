@@ -41,10 +41,7 @@ impl RouteSharing<'_> {
                     && grant.scope.declaration == link.trust.expected.declaration
                     && grant.scope.audience == link.trust.expected.audience
                     && grant.scope.source.covers(&prefix)
-                    && first
-                        .export_prefixes
-                        .iter()
-                        .any(|p| grant.scope.destination.covers(p))
+                    && first.export_prefixes.iter().any(|p| grant.scope.destination.covers(p))
             })
         };
         first.export_prefixes == second.export_prefixes
@@ -76,25 +73,21 @@ impl PeeringRoute {
                     || !prefix.routable()
                     || prefix.addr().to_canonical() != prefix.addr()
                     || (dynamic && !member_prefix(prefix))
-                    || prefixes
-                        .iter()
-                        .any(|(other, owner, owner_shared, owner_export)| {
-                            if *other != prefix {
-                                return other.overlaps(&prefix);
-                            }
-                            if *owner == self.context || *owner_export != export {
-                                return true;
-                            }
-                            if export {
-                                return shared != *owner_shared;
-                            }
-                            direct != Some(owner)
-                                && sharing.backups.get(owner) != Some(&self.context)
-                                && !sharing.transit_pair(self.context, *owner, prefix)
-                        })
-                    || !opposite
-                        .iter()
-                        .any(|p| p.addr().is_ipv4() == prefix.addr().is_ipv4())
+                    || prefixes.iter().any(|(other, owner, owner_shared, owner_export)| {
+                        if *other != prefix {
+                            return other.overlaps(&prefix);
+                        }
+                        if *owner == self.context || *owner_export != export {
+                            return true;
+                        }
+                        if export {
+                            return shared != *owner_shared;
+                        }
+                        direct != Some(owner)
+                            && sharing.backups.get(owner) != Some(&self.context)
+                            && !sharing.transit_pair(self.context, *owner, prefix)
+                    })
+                    || !opposite.iter().any(|p| p.addr().is_ipv4() == prefix.addr().is_ipv4())
                 {
                     return Err(Error::Invalid("BAD_PEERING_ROUTE_PREFIX"));
                 }
@@ -106,13 +99,7 @@ impl PeeringRoute {
 }
 
 // 提示只用于筛选候选。签名记录绑定发布者，握手摘要绑定当前双向邻接。
-fn transit_hint(
-    proof: [u8; 32],
-    owner: NodeId,
-    grant: &MemberGrant,
-    source: IpAddr,
-    destination: IpAddr,
-) -> [u8; 16] {
+fn transit_hint(proof: [u8; 32], owner: NodeId, grant: &MemberGrant, source: IpAddr, destination: IpAddr) -> [u8; 16] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(b"bee-transit-route-v1\0");
@@ -142,20 +129,11 @@ impl PeeringRoute {
 
 impl Node {
     pub(super) fn append_transit_hints(&self, hints: &mut Vec<[u8; 16]>, wall: u64, now: u64) {
-        let Some(view) = self
-            .access_gate
-            .management_view
-            .as_ref()
-            .filter(|v| v.active())
-        else {
+        let Some(view) = self.access_gate.management_view.as_ref().filter(|v| v.active()) else {
             return;
         };
         for link in self.peering.dynamic_links.values() {
-            let Some(route) = link
-                .route
-                .as_ref()
-                .filter(|_| link.local_declaration.is_some())
-            else {
+            let Some(route) = link.route.as_ref().filter(|_| link.local_declaration.is_some()) else {
                 continue;
             };
             let Some(entry) = self
@@ -173,13 +151,7 @@ impl Node {
                     continue;
                 };
                 if owner != self.id()
-                    && self.transit_covers_export(
-                        link,
-                        &entry.local_grant,
-                        source,
-                        destination,
-                        Some(now),
-                    )
+                    && self.transit_covers_export(link, &entry.local_grant, source, destination, Some(now))
                 {
                     hints.push(transit_hint(
                         entry.session.proof(),
@@ -252,9 +224,7 @@ impl Node {
                 continue;
             }
             // 批准和签名绑定整对 CIDR，实际包地址由 authorize 单独核对。
-            if !transit.scope.source.contains(source)
-                || !transit.scope.destination.contains(destination)
-            {
+            if !transit.scope.source.contains(source) || !transit.scope.destination.contains(destination) {
                 continue;
             }
             let Ok(scope) = transit.expected_scope(
@@ -274,20 +244,15 @@ impl Node {
                     .management_view
                     .as_ref()
                     .filter(|view| {
-                        view.state.root() == link.id.remote_root
-                            && view.state.network() == link.id.remote_network
+                        view.state.root() == link.id.remote_root && view.state.network() == link.id.remote_network
                     })
                     // 缺少对端视图时，使用签名许可；许可最长有效期为 300 秒。
-                    .map_or(Some(transit.revision), |view| {
-                        scope.approved_revision(&view.state).ok()
-                    }),
+                    .map_or(Some(transit.revision), |view| scope.approved_revision(&view.state).ok()),
             };
             match transit.authorize(
                 &expected,
                 grant.node_id(),
-                link.id.pair.bytes()[..16]
-                    .try_into()
-                    .expect("网络对长度固定"),
+                link.id.pair.bytes()[..16].try_into().expect("网络对长度固定"),
                 source,
                 destination,
                 wall,
@@ -305,9 +270,7 @@ impl Node {
             return Ok(());
         }
         if !self.peering.routes.is_empty() {
-            return Err(Error::Rpc(
-                bee_core::RpcFailure::PeeringRoutesAlreadyConfigured,
-            ));
+            return Err(Error::Rpc(bee_core::RpcFailure::PeeringRoutesAlreadyConfigured));
         }
         self.validate_peering_routes(&routes, &[])?;
         self.peering.routes = routes;
@@ -326,15 +289,8 @@ impl Node {
         Ok(())
     }
 
-    pub(super) fn validate_peering_routes(
-        &self,
-        routes: &[PeeringRoute],
-        candidates: &[DynamicLink],
-    ) -> Result<()> {
-        super::validate_forwarding_mtu(
-            self.transports.tun_mtu,
-            self.session_engine.supports_fragmentation(),
-        )?;
+    pub(super) fn validate_peering_routes(&self, routes: &[PeeringRoute], candidates: &[DynamicLink]) -> Result<()> {
+        super::validate_forwarding_mtu(self.transports.tun_mtu, self.session_engine.supports_fragmentation())?;
         let mut contexts = BTreeSet::new();
         let mut endpoints = self.host_endpoints()?;
         let mut prefixes = Vec::new();
@@ -369,10 +325,7 @@ impl Node {
         }
         for route in &self.peering.routes {
             contexts.insert(route.context);
-            let dynamic = self
-                .peering
-                .dynamic_links
-                .contains_key(&route.context.bytes())
+            let dynamic = self.peering.dynamic_links.contains_key(&route.context.bytes())
                 && !self.peering.peers.contains_key(&route.context.bytes());
             route.check_prefixes(&mut prefixes, dynamic, &sharing)?;
         }
@@ -387,16 +340,13 @@ impl Node {
                 || route.local_gateway == [0; 32]
                 || (route.local_gateway == self.id())
                     != (candidate.is_some() || self.has_peering_context(route.context))
-                || (candidate.is_none()
-                    && registered.is_some()
-                    && !self.has_peering_context(route.context))
+                || (candidate.is_none() && registered.is_some() && !self.has_peering_context(route.context))
                 || route.export_prefixes.is_empty()
                 || route.import_prefixes.is_empty()
             {
                 return Err(Error::Invalid("BAD_PEERING_ROUTE"));
             }
-            let dynamic =
-                candidate.or_else(|| registered.filter(|_| !self.peering.peers.contains_key(&key)));
+            let dynamic = candidate.or_else(|| registered.filter(|_| !self.peering.peers.contains_key(&key)));
             route.check_prefixes(&mut prefixes, dynamic.is_some(), &sharing)?;
             if let Some(link) = dynamic {
                 self.check_direct_route(route, link, registered.is_none())?;
@@ -429,19 +379,12 @@ impl Node {
             .iter()
             .any(|(prefix, _, _, _)| endpoints.iter().any(|ip| prefix.contains(*ip)))
         {
-            return Err(Error::Rpc(
-                bee_core::RpcFailure::PeeringUnderlayPrefixConflict,
-            ));
+            return Err(Error::Rpc(bee_core::RpcFailure::PeeringUnderlayPrefixConflict));
         }
         Ok(())
     }
 
-    pub(super) fn check_import_grant(
-        &self,
-        route: &PeeringRoute,
-        grant: &MemberGrant,
-        wall: u64,
-    ) -> Result<()> {
+    pub(super) fn check_import_grant(&self, route: &PeeringRoute, grant: &MemberGrant, wall: u64) -> Result<()> {
         if route.import_prefixes.iter().all(|prefix| {
             if granted(prefix.addr(), grant) {
                 // 不能让两条已认证的直连同时声明同一导入地址。
@@ -456,15 +399,8 @@ impl Node {
             }
             member_prefix(*prefix)
                 && route.export_prefixes.iter().any(|destination| {
-                    self.check_transit_import(
-                        route.context,
-                        grant,
-                        prefix.addr(),
-                        destination.addr(),
-                        wall,
-                        false,
-                    )
-                    .is_ok()
+                    self.check_transit_import(route.context, grant, prefix.addr(), destination.addr(), wall, false)
+                        .is_ok()
                 })
         }) {
             Ok(())
@@ -481,9 +417,10 @@ impl Node {
     ) -> Result<()> {
         if route.export_prefixes.iter().all(|prefix| {
             granted(prefix.addr(), grant)
-                || route.import_prefixes.iter().any(|remote| {
-                    self.transit_covers_export(link, grant, prefix.addr(), remote.addr(), None)
-                })
+                || route
+                    .import_prefixes
+                    .iter()
+                    .any(|remote| self.transit_covers_export(link, grant, prefix.addr(), remote.addr(), None))
         }) {
             Ok(())
         } else {
@@ -511,10 +448,7 @@ impl Node {
         let wall = view.wall_at(now).max(enrollment.wall);
         if !enrollment.own.claims.relay
             || enrollment.own.claims.revision != member.ticket_revision
-            || !view
-                .state
-                .member(&self.id(), wall)
-                .is_some_and(|m| m.data && m.relay)
+            || !view.state.member(&self.id(), wall).is_some_and(|m| m.data && m.relay)
             || declaration.issuer != link.id.local_root
             || declaration.publisher_root != link.id.local_root
             || declaration.recipient_root != link.id.remote_root
@@ -524,14 +458,10 @@ impl Node {
             return false;
         }
         link.transit_grants.iter().any(|transit| {
-            if !transit.scope.source.contains(source)
-                || !transit.scope.destination.contains(destination)
-            {
+            if !transit.scope.source.contains(source) || !transit.scope.destination.contains(destination) {
                 return false;
             }
-            let Ok(scope) =
-                transit.expected_scope(&declaration.scope, link.id.pair, *digest, member.audience)
-            else {
+            let Ok(scope) = transit.expected_scope(&declaration.scope, link.id.pair, *digest, member.audience) else {
                 return false;
             };
             let expected = TransitExpectation {
@@ -544,9 +474,7 @@ impl Node {
                 .authorize(
                     &expected,
                     self.id(),
-                    link.id.pair.bytes()[..16]
-                        .try_into()
-                        .expect("网络对长度固定"),
+                    link.id.pair.bytes()[..16].try_into().expect("网络对长度固定"),
                     source,
                     destination,
                     wall,
@@ -555,21 +483,14 @@ impl Node {
         })
     }
 
-    pub(super) fn check_direct_route(
-        &self,
-        route: &PeeringRoute,
-        link: &DynamicLink,
-        registering: bool,
-    ) -> Result<()> {
+    pub(super) fn check_direct_route(&self, route: &PeeringRoute, link: &DynamicLink, registering: bool) -> Result<()> {
         self.check_export_grant(route, link, &link.local_grant)?;
         // 启动时转发表尚未发布，直接按当前治理视图核对非 Guest 成员归属。
         let view = self
             .access_gate
             .management_view
             .as_ref()
-            .ok_or(Error::Governance(
-                bee_core::management::GovernanceError::NotEnabled,
-            ))?;
+            .ok_or(Error::Governance(bee_core::management::GovernanceError::NotEnabled))?;
         let wall = view.wall_at(None);
         for prefix in &route.export_prefixes {
             let address = prefix.addr();
@@ -603,8 +524,7 @@ impl Node {
     }
 
     pub(crate) fn has_peering_context(&self, context: PeerContextId) -> bool {
-        self.peering.peers.contains_key(&context.bytes())
-            || self.peering.dynamic_session(context).is_some()
+        self.peering.peers.contains_key(&context.bytes()) || self.peering.dynamic_session(context).is_some()
     }
 
     pub(crate) fn configured_dynamic_routes(
@@ -631,12 +551,7 @@ impl Node {
     pub(crate) fn peering_import(&self, remote: IpAddr) -> Option<&PeeringRoute> {
         self.peering_routes()
             .iter()
-            .filter(|route| {
-                route
-                    .import_prefixes
-                    .iter()
-                    .any(|prefix| prefix.contains(remote))
-            })
+            .filter(|route| route.import_prefixes.iter().any(|prefix| prefix.contains(remote)))
             .min_by_key(|route| {
                 let entry = self.peering.dynamic_session(route.context);
                 let transit = entry.is_some_and(|entry| !granted(remote, &entry.session.grant));
@@ -646,12 +561,7 @@ impl Node {
     }
 
     /// 回程包按原始代发方向核对许可，避免握手后已到期的许可继续承载回流。
-    pub(crate) fn peering_egress(
-        &self,
-        local: IpAddr,
-        remote: IpAddr,
-        wall: u64,
-    ) -> Result<&PeeringRoute> {
+    pub(crate) fn peering_egress(&self, local: IpAddr, remote: IpAddr, wall: u64) -> Result<&PeeringRoute> {
         let route = self
             .peering_import(remote)
             .filter(|route| route.local_gateway == self.id())
@@ -702,8 +612,7 @@ mod tests {
 
     fn route(index: u8) -> PeeringRoute {
         PeeringRoute {
-            context: PeerContextId::derive(([index; 6], [1; 32]), ([index + 20; 6], [2; 32]))
-                .unwrap(),
+            context: PeerContextId::derive(([index; 6], [1; 32]), ([index + 20; 6], [2; 32])).unwrap(),
             local_gateway: [42; 32],
             export_prefixes: vec![CidrPrefix::new([10, index, 0, 0].into(), 24).unwrap()],
             import_prefixes: vec![CidrPrefix::new([10, index + 20, 0, 0].into(), 24).unwrap()],
@@ -743,19 +652,11 @@ mod tests {
         for reverse in [false, true] {
             let mut prefixes = Vec::new();
             if reverse {
-                backup
-                    .check_prefixes(&mut prefixes, false, &sharing)
-                    .unwrap();
-                direct
-                    .check_prefixes(&mut prefixes, true, &sharing)
-                    .unwrap();
+                backup.check_prefixes(&mut prefixes, false, &sharing).unwrap();
+                direct.check_prefixes(&mut prefixes, true, &sharing).unwrap();
             } else {
-                direct
-                    .check_prefixes(&mut prefixes, true, &sharing)
-                    .unwrap();
-                backup
-                    .check_prefixes(&mut prefixes, false, &sharing)
-                    .unwrap();
+                direct.check_prefixes(&mut prefixes, true, &sharing).unwrap();
+                backup.check_prefixes(&mut prefixes, false, &sharing).unwrap();
             }
             let mut another = backup.clone();
             another.context = route(3).context;
@@ -766,9 +667,7 @@ mod tests {
             ));
         }
         let mut prefixes = Vec::new();
-        direct
-            .check_prefixes(&mut prefixes, true, &sharing)
-            .unwrap();
+        direct.check_prefixes(&mut prefixes, true, &sharing).unwrap();
         assert!(
             backup
                 .check_prefixes(&mut prefixes, false, &RouteSharing::default())
@@ -804,9 +703,7 @@ mod tests {
         ));
         assert!(matches!(
             node.configure_peering_routes(vec![route(4)]),
-            Err(Error::Rpc(
-                bee_core::RpcFailure::PeeringRoutesAlreadyConfigured
-            ))
+            Err(Error::Rpc(bee_core::RpcFailure::PeeringRoutesAlreadyConfigured))
         ));
         assert!(node.configure_peering_routes(vec![]).is_ok());
         assert_eq!(node.peering_routes().len(), 2);

@@ -116,11 +116,7 @@ impl DhtBackend {
         if bootstrap.len() > MAX_BOOTSTRAP || (bootstrap.is_empty() && read_only) {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
         }
-        if options.listen_port == Some(0)
-            || options
-                .public_ip
-                .is_some_and(|ip| !usable_source(IpAddr::V4(ip)))
-        {
+        if options.listen_port == Some(0) || options.public_ip.is_some_and(|ip| !usable_source(IpAddr::V4(ip))) {
             return Err(Error::Dht(bee_core::DhtError::LocalAddressNotPermitted));
         }
         if !usable_source(IpAddr::V4(local)) {
@@ -132,8 +128,7 @@ impl DhtBackend {
         // Naming a non-public bootstrap is the operator's explicit opt-in for a private testnet;
         // it also decides which target rule every request of this backend has to pass.
         let private_targets = bootstrap.iter().any(|address| !public_target(*address))
-            || (bootstrap.is_empty()
-                && !public_target(SocketAddrV4::new(options.public_ip.unwrap_or(local), 1)));
+            || (bootstrap.is_empty() && !public_target(SocketAddrV4::new(options.public_ip.unwrap_or(local), 1)));
         // A public rendezvous publishes reachability, so its announcements need the live fence.
         let requires_guard = !private_targets;
         // The filter is a plain fn pointer and cannot capture, so it names the one rule every
@@ -163,11 +158,7 @@ impl DhtBackend {
         }
         builder
             .bind_address(local)
-            .request_filter(if private_targets {
-                lab_target
-            } else {
-                default_target
-            })
+            .request_filter(if private_targets { lab_target } else { default_target })
             .request_timeout(REQUEST_TIMEOUT);
         if let Some(guard) = guard {
             builder.request_guard(guard);
@@ -205,8 +196,7 @@ impl DhtBackend {
     /// Requests the isolated build may even consider; `check_dht_endpoint` still narrows them.
     fn fixture_target(address: SocketAddrV4) -> bool {
         public_target(address)
-            || (matches!(address.ip().octets(), [11, 0, 0, 1..=3])
-                && (6881..=6883).contains(&address.port()))
+            || (matches!(address.ip().octets(), [11, 0, 0, 1..=3]) && (6881..=6883).contains(&address.port()))
     }
 
     pub(super) fn open_native_guarded(
@@ -235,11 +225,7 @@ impl DhtBackend {
             .bind_address(*local.ip())
             .port(local.port())
             .bootstrap(bootstrap)
-            .request_filter(if isolated {
-                Self::fixture_target
-            } else {
-                default_target
-            })
+            .request_filter(if isolated { Self::fixture_target } else { default_target })
             .request_guard(guard)
             .request_timeout(REQUEST_TIMEOUT);
         let client = builder.build_with_io(Box::new(io)).map_err(|source| {
@@ -318,11 +304,7 @@ impl DhtBackend {
     #[allow(deprecated)]
     pub fn lookup(&self, key: [u8; 20]) -> Result<Vec<SocketAddrV4>> {
         let _active = self.enter()?;
-        let epoch = self
-            .native_status
-            .as_ref()
-            .map(|status| status.sample())
-            .transpose()?;
+        let epoch = self.native_status.as_ref().map(|status| status.sample()).transpose()?;
         #[cfg(test)]
         {
             *lock(&self.lookup_observation) = None;
@@ -349,10 +331,7 @@ impl DhtBackend {
                         zero = zero.saturating_add(usize::from(peer.port() == 0));
                         private = private.saturating_add(usize::from(peer.ip().is_private()));
                     }
-                    if found.len() < MAX_RESULTS
-                        && self.scoped_target(peer)
-                        && !found.contains(&peer)
-                    {
+                    if found.len() < MAX_RESULTS && self.scoped_target(peer) && !found.contains(&peer) {
                         found.push(peer);
                     }
                 }
@@ -390,12 +369,7 @@ impl DhtBackend {
     /// Announce with the Node's own mesh-socket WAN observation.
     ///
     /// A public announcement requires `mesh`; a lab backend may fall back to the KRPC vote.
-    pub fn announce_observed(
-        &self,
-        key: [u8; 20],
-        external: SocketAddrV4,
-        mesh: SocketAddrV4,
-    ) -> Result<()> {
+    pub fn announce_observed(&self, key: [u8; 20], external: SocketAddrV4, mesh: SocketAddrV4) -> Result<()> {
         let guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| true);
         self.announce_with(key, external, Some(*mesh.ip()), Some(guard))
     }
@@ -432,11 +406,7 @@ impl DhtBackend {
             return Err(Error::Dht(bee_core::DhtError::AnnounceGuardRequired));
         }
         let _active = self.enter()?;
-        let epoch = self
-            .native_status
-            .as_ref()
-            .map(|status| status.sample())
-            .transpose()?;
+        let epoch = self.native_status.as_ref().map(|status| status.sample()).transpose()?;
         let client = self.client()?;
         let info = client.try_info().map_err(request_error)?;
         verify_announce(
@@ -474,9 +444,7 @@ impl DhtBackend {
         }
     }
     pub(super) fn native_fatal(&self) -> bool {
-        self.native_status
-            .as_ref()
-            .is_some_and(|status| status.fatal())
+        self.native_status.as_ref().is_some_and(|status| status.fatal())
     }
 
     /// Cancel the in-flight query for `key`.
@@ -532,9 +500,7 @@ impl DhtBackend {
         };
 
         // A cheap channel clone, so a timeout cannot drop the last owner and join unbounded.
-        match super::discovery::timed("dht.close.shutdown_timeout", || {
-            client.shutdown_timeout(CLOSE_TIMEOUT)
-        }) {
+        match super::discovery::timed("dht.close.shutdown_timeout", || client.shutdown_timeout(CLOSE_TIMEOUT)) {
             Ok(()) => {
                 *lock(&self.state) = State::Closed;
                 Ok(())
@@ -653,10 +619,7 @@ fn lab_target(address: SocketAddrV4) -> bool {
     if !unicast(address) {
         return false;
     }
-    public_target(address)
-        || address.ip().is_loopback()
-        || address.ip().is_private()
-        || address.ip().is_link_local()
+    public_target(address) || address.ip().is_loopback() || address.ip().is_private() || address.ip().is_link_local()
 }
 
 /// Whether one local address may be bound as the DHT source.
@@ -673,9 +636,7 @@ fn request_error(error: RequestError) -> Error {
         // a peer error response and a timeout need different fixes.
         RequestError::Query(error) => Error::Dht(match error {
             PutError::Query(PutQueryError::NoClosestNodes) => bee_core::DhtError::PutNoClosest,
-            PutError::Query(PutQueryError::ErrorResponse(_)) => {
-                bee_core::DhtError::PutErrorResponse
-            }
+            PutError::Query(PutQueryError::ErrorResponse(_)) => bee_core::DhtError::PutErrorResponse,
             PutError::Query(PutQueryError::Timeout) => bee_core::DhtError::PutTimeout,
             PutError::Query(PutQueryError::Busy) => bee_core::DhtError::PutBusy,
             PutError::Query(PutQueryError::Cancelled) => bee_core::DhtError::PutCancelled,
@@ -685,9 +646,7 @@ fn request_error(error: RequestError) -> Error {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -727,10 +686,7 @@ mod native_boundary_tests {
                 None,
             )
         };
-        assert!(matches!(
-            open(Some(true)),
-            Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"))
-        ));
+        assert!(matches!(open(Some(true)), Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"))));
         for read_only in [None, Some(false)] {
             open(read_only)?.close()?;
         }

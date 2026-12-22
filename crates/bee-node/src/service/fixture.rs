@@ -3,9 +3,9 @@ use bee_core::{
     Error, Result,
     identity::{Identity, network_id},
     management::{
-        Action, AddMember, AddressClaimKind, DhtMode, Effect, GrantCapability, Op, OperationClaims,
-        PERMANENT, PERMISSIONS, PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy,
-        SetGuestPolicy, SetIpPool, State, node_resource, principal_id,
+        Action, AddMember, AddressClaimKind, DhtMode, Effect, GrantCapability, Op, OperationClaims, PERMANENT,
+        PERMISSIONS, PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy, SetGuestPolicy, SetIpPool,
+        State, node_resource, principal_id,
     },
     membership::{Ticket, TicketClaims},
 };
@@ -63,21 +63,15 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
             },
             &authority,
         )?;
-        write(
-            &directory.join(format!("node{index}.ticket")),
-            &ticket.encode()?,
-        )?;
+        write(&directory.join(format!("node{index}.ticket")), &ticket.encode()?)?;
         let ipv4 = std::net::Ipv4Addr::new(172, 29, 0, index as u8 + 1);
         let ipv6 = std::net::Ipv6Addr::new(0xfd42, 6, 0, 0, 0, 0, 0, index as u16 + 1);
         identities.push((id.id(), id.public(), ipv4, ipv6));
         members.push(json!({"role":format!("node{index}"),"node":hex(&id.id()),"public":hex(&id.public()),"ipv4":ipv4,"ipv6":ipv6,"identity_file":directory.join(format!("node{index}.id")),"ticket_file":directory.join(format!("node{index}.ticket")),"management":{"state_file":directory.join(format!("node{index}.management")),"root":hex(&governance.public()),"epoch":1,"realm":hex(&[1;16]),"signer_file":signer_file,"initialize":false}}));
     }
     let namespace = [0x6d; 16];
-    let service = bee_core::service::registry::service_id(
-        network,
-        &owner_public.expect("nonempty fixture"),
-        &namespace,
-    );
+    let service =
+        bee_core::service::registry::service_id(network, &owner_public.expect("nonempty fixture"), &namespace);
     let mut actions = Vec::new();
     for (pool, address, prefix_len, kind) in [
         ([1; 16], "172.29.0.0", 24, PoolKind::Member),
@@ -119,12 +113,9 @@ pub fn create(directory: &Path, count: usize) -> Result<()> {
             not_before: now,
             expires: PERMANENT,
         }));
-        for (family, pool, address) in [(0, [1; 16], (*ipv4).into()), (1, [2; 16], (*ipv6).into())]
-        {
+        for (family, pool, address) in [(0, [1; 16], (*ipv4).into()), (1, [2; 16], (*ipv6).into())] {
             actions.push(Action::ReserveAddress(ReserveAddress {
-                claim: bee_core::management::AddressClaimId::try_from(
-                    [1 + 2 * index as u8 + family; 32],
-                )?,
+                claim: bee_core::management::AddressClaimId::try_from([1 + 2 * index as u8 + family; 32])?,
                 realm: [1; 16].try_into()?,
                 pool: pool.try_into()?,
                 node: *node,
@@ -205,8 +196,7 @@ mod tests {
         assert!(create(Path::new("relative"), 2).is_err());
         create(&path, 2).unwrap();
         assert!(create(&path, 2).is_err());
-        let public: serde_json::Value =
-            serde_json::from_slice(&fs::read(path.join("public.json")).unwrap()).unwrap();
+        let public: serde_json::Value = serde_json::from_slice(&fs::read(path.join("public.json")).unwrap()).unwrap();
         assert_eq!(public["authority_private_exported"], false);
         for index in 0..2 {
             assert!(identity::load(&path.join(format!("node{index}.id"))).is_ok());

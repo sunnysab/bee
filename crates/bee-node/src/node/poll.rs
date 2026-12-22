@@ -81,10 +81,7 @@ impl Node {
             let offset = request.len() - 16;
             let tag = session.send.pmtu_tag(&request[..offset]);
             request[offset..].copy_from_slice(&tag);
-            if self
-                .transmit_on(key.peer, endpoint, &request, now, None)
-                .is_ok()
-            {
+            if self.transmit_on(key.peer, endpoint, &request, now, None).is_ok() {
                 if let Some(state) = self
                     .transports
                     .pmtud
@@ -106,14 +103,8 @@ impl Node {
         std::future::poll_fn(|cx| self.poll_ready(cx)).await
     }
 
-    pub(crate) fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Result<()>> {
-        if let Err(error) = self
-            .check_native()
-            .and_then(|()| self.check_management_available())
-        {
+    pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<()>> {
+        if let Err(error) = self.check_native().and_then(|()| self.check_management_available()) {
             return std::task::Poll::Ready(Err(error));
         }
         #[cfg(target_os = "windows")]
@@ -123,13 +114,9 @@ impl Node {
             std::task::Poll::Ready(Ok(())) => {}
         }
         #[cfg(target_os = "windows")]
-        if let Err(error) = self
-            .native_io
-            .upgrade_direct_interfaces(&mut self.transports)
-        {
+        if let Err(error) = self.native_io.upgrade_direct_interfaces(&mut self.transports) {
             if crate::permit::interface::is_snapshot_unavailable(&error) {
-                return crate::permit::interface::wait_snapshot_update(cx)
-                    .map(|result| result.map_err(Into::into));
+                return crate::permit::interface::wait_snapshot_update(cx).map(|result| result.map_err(Into::into));
             }
             return std::task::Poll::Ready(Err(error));
         }
@@ -192,10 +179,12 @@ impl Node {
             return None;
         }
         let key = self.session_engine.hop_keys.get(&(peer, hop_epoch))?;
-        self.session_engine
-            .sessions
-            .get(&(peer, epoch))?
-            .prepare_open(wire, binding.path, binding.generation, &key.receive)
+        self.session_engine.sessions.get(&(peer, epoch))?.prepare_open(
+            wire,
+            binding.path,
+            binding.generation,
+            &key.receive,
+        )
     }
 
     /// Process a bounded batch, then timers. Callers own the monotonic/wall clock sources.
@@ -213,12 +202,7 @@ impl Node {
         result
     }
 
-    pub(crate) fn poll_with_buffer(
-        &mut self,
-        wall: u64,
-        now: u64,
-        buffers: &mut [[u8; 65536]],
-    ) -> Result<()> {
+    pub(crate) fn poll_with_buffer(&mut self, wall: u64, now: u64, buffers: &mut [[u8; 65536]]) -> Result<()> {
         let result = self.native_operation(|node| node.poll_active(wall, now, buffers));
         #[cfg(target_os = "linux")]
         if !self.kernel_endpoints.is_empty() {
@@ -314,8 +298,8 @@ impl Node {
         self.admission.prune(now);
         self.peering_tick(wall, now);
         self.path_runtime.policy.live_neighbors = self.live(now);
-        self.path_runtime.policy.allow_relay = self.trust.member(&self.id()).is_ok_and(|m| m.relay)
-            && self.management_relay_allowed(now);
+        self.path_runtime.policy.allow_relay =
+            self.trust.member(&self.id()).is_ok_and(|m| m.relay) && self.management_relay_allowed(now);
         let connections: Vec<_> = self.transports.tcp.keys().copied().collect();
         for key in connections {
             // Node mutation is exclusive during this bounded poll; refresh the fence for each carrier.
@@ -342,11 +326,10 @@ impl Node {
                 publication,
                 |path, bytes, complete| writes.push((path, bytes, complete)),
                 |queued, complete| {
-                    self.queued_member_write(queued, complete, now)
-                        .map_err(|error| {
-                            self.record_drop(error);
-                            std::io::ErrorKind::PermissionDenied.into()
-                        })
+                    self.queued_member_write(queued, complete, now).map_err(|error| {
+                        self.record_drop(error);
+                        std::io::ErrorKind::PermissionDenied.into()
+                    })
                 },
             );
             self.transports.tcp.insert(key, edge);
@@ -362,14 +345,9 @@ impl Node {
                 Ok(frames) => {
                     for mut frame in frames {
                         self.stats.tcp_received_frames += 1;
-                        if let Err(error) = self.datagram_at_from(
-                            key.0,
-                            key.1,
-                            &mut frame,
-                            wall,
-                            now,
-                            (true, Some(kind)),
-                        ) {
+                        if let Err(error) =
+                            self.datagram_at_from(key.0, key.1, &mut frame, wall, now, (true, Some(kind)))
+                        {
                             self.record_drop(error);
                         }
                     }
@@ -394,11 +372,7 @@ impl Node {
         self.expire_udp_pmtu(now);
         let mut jobs = Vec::new();
         let socket_indices: Vec<usize> = if self.udp_receive_enabled() {
-            self.transports
-                .sockets
-                .slots()
-                .map(|(index, _)| index)
-                .collect()
+            self.transports.sockets.slots().map(|(index, _)| index).collect()
         } else {
             Vec::new()
         };
@@ -412,12 +386,7 @@ impl Node {
                     break;
                 }
                 let limit = buffers.len().min(remaining);
-                let result = self.recv_udp_batch_checked(
-                    socket_index,
-                    &mut buffers[..limit],
-                    &mut received,
-                    remaining,
-                );
+                let result = self.recv_udp_batch_checked(socket_index, &mut buffers[..limit], &mut received, remaining);
                 let (count, batch) = match result {
                     Ok((0, _)) => break,
                     Ok(result) => result,
@@ -438,10 +407,7 @@ impl Node {
                     }
                 };
                 let messages = &received[..count];
-                let count = messages
-                    .iter()
-                    .map(|m| m.map_or(1, UdpMessage::count))
-                    .sum::<usize>();
+                let count = messages.iter().map(|m| m.map_or(1, UdpMessage::count)).sum::<usize>();
                 remaining -= count;
                 // 两遍遍历使用相同的逻辑顺序。只借用分段范围，不逐帧复制或分配缓冲区。
                 let frames = messages.iter().enumerate().flat_map(|(slot, message)| {
@@ -461,8 +427,7 @@ impl Node {
                 let mut bytes = 0;
                 if batch
                     && self.crypto.parallel(count)
-                    && messages.iter().flatten().map(|m| m.length).sum::<usize>()
-                        >= crate::crypto::MIN_BATCH_BYTES
+                    && messages.iter().flatten().map(|m| m.length).sum::<usize>() >= crate::crypto::MIN_BATCH_BYTES
                     && !self.transports.trusted_sockets.contains(&socket_index)
                 {
                     for (i, frame) in frames.clone().enumerate() {
@@ -470,18 +435,14 @@ impl Node {
                             continue;
                         };
                         let buffer = &buffers[slot][range];
-                        if let Some(job) =
-                            self.prepare_member_frame(socket_index, address, buffer, now)
-                        {
+                        if let Some(job) = self.prepare_member_frame(socket_index, address, buffer, now) {
                             prepared[i] = true;
                             bytes += buffer.len();
                             jobs.push(job);
                         }
                     }
                 }
-                let mut checked = if self.crypto.parallel(jobs.len())
-                    && bytes >= crate::crypto::MIN_BATCH_BYTES
-                {
+                let mut checked = if self.crypto.parallel(jobs.len()) && bytes >= crate::crypto::MIN_BATCH_BYTES {
                     Some(
                         self.crypto
                             .map(&mut jobs.drain(..), bee_core::session::OpenFrame::check)?,
@@ -576,10 +537,7 @@ impl Node {
     // 成员守护进程在本批 TUN 收发后再做周期发布，避免数据包等待拓扑通告签名。
     pub(crate) fn poll_publications(&mut self, wall: u64, now: u64) -> Result<()> {
         #[cfg(all(test, target_os = "windows"))]
-        crate::native_io::windows_tests::fail_once(
-            self.id(),
-            crate::native_io::windows_tests::Fault::Publications,
-        )?;
+        crate::native_io::windows_tests::fail_once(self.id(), crate::native_io::windows_tests::Fault::Publications)?;
         self.native_operation(|node| {
             #[cfg(any(target_os = "linux", windows))]
             if let Err(error) = node.autonomy_tick(wall, now) {
@@ -631,10 +589,7 @@ impl Node {
             .transports
             .sockets
             .iter()
-            .position(|s| {
-                s.local_addr()
-                    .is_ok_and(|a| a.is_ipv6() == address.is_ipv6())
-            })
+            .position(|s| s.local_addr().is_ok_and(|a| a.is_ipv6() == address.is_ipv6()))
             .ok_or(Error::Invalid("NO_SOCKET_FAMILY"))?;
         self.datagram_at(socket, address, bytes, wall, now, require_hop_auth)
     }
@@ -649,14 +604,7 @@ impl Node {
         require_hop_auth: bool,
     ) -> Result<()> {
         // Injection and logical-frame delivery do not prove the physical arrival transport.
-        self.datagram_at_from(
-            socket_index,
-            address,
-            bytes,
-            wall,
-            now,
-            (require_hop_auth, None),
-        )
+        self.datagram_at_from(socket_index, address, bytes, wall, now, (require_hop_auth, None))
     }
 
     pub(crate) fn maintain(&mut self, wall: u64, now: u64) -> Result<()> {
@@ -799,9 +747,10 @@ impl Node {
             for (&peer, neighbor) in &self.transports.neighbors {
                 if !neighbors.contains_key(&peer)
                     && let Some(&epoch) = self.session_engine.hop_preferred.get(&peer)
-                    && neighbor.validated.iter().any(|(&(socket, _), &until)| {
-                        until > now && !self.transports.udp_available(socket)
-                    })
+                    && neighbor
+                        .validated
+                        .iter()
+                        .any(|(&(socket, _), &until)| until > now && !self.transports.udp_available(socket))
                 {
                     neighbors.insert(peer, IngressMode::HopAuth { epoch });
                 }
@@ -824,11 +773,7 @@ impl Node {
             let stream = &edge.carrier;
             stream.retain_path_ids(&mut retained_paths);
         }
-        for retired in self
-            .path_runtime
-            .paths
-            .reap_retired(wall, now / 1000, &retained_paths)
-        {
+        for retired in self.path_runtime.paths.reap_retired(wall, now / 1000, &retained_paths) {
             self.path_runtime.source_paths.remove(&retired);
             self.path_runtime.path_metrics.remove(&retired);
         }
@@ -845,8 +790,7 @@ impl Node {
             }
             // One half-open dial that reached its own deadline instead of a mutual READY.
             if h.initiator {
-                self.telemetry
-                    .add(crate::telemetry::Counter::DialTimeouts, 1);
+                self.telemetry.add(crate::telemetry::Counter::DialTimeouts, 1);
             }
         }
         self.expire_probes(wall, now);
@@ -867,11 +811,7 @@ impl Node {
             .filter(|(peer, neighbor)| {
                 // An in-flight attempt owns its tuple before that tuple is validated, so the
                 // placeholder lives exactly as long as the attempt does.
-                let attempting = self
-                    .session_engine
-                    .handshakes
-                    .values()
-                    .any(|h| h.peer == **peer);
+                let attempting = self.session_engine.handshakes.values().any(|h| h.peer == **peer);
                 neighbor.dynamic
                     && !attempting
                     && (neighbor.validated.values().all(|until| *until <= now)
@@ -900,11 +840,8 @@ impl Node {
                 needed.insert((r.peer, r.epoch));
             }
         }
-        self.session_engine.retain_epochs(
-            needed,
-            self.path_runtime.paths.hop_references(),
-            &self.trust,
-        );
+        self.session_engine
+            .retain_epochs(needed, self.path_runtime.paths.hop_references(), &self.trust);
         self.reassembler.retain_scoped_epochs(
             SessionScope::Member(self.trust.network),
             &self.session_engine.sessions.keys().copied().collect(),
@@ -922,34 +859,20 @@ impl Node {
             self.check_native()?;
         }
         let socket = &self.transports.sockets[index];
-        if let Some(result) = self
-            .native_io
-            .recv_udp_batch(index, socket, buffers, received, budget)
-        {
+        if let Some(result) = self.native_io.recv_udp_batch(index, socket, buffers, received, budget) {
             return result.map(|count| (count, true));
         }
         #[cfg(all(test, target_os = "windows"))]
-        crate::native_io::windows_tests::fail_once(
-            self.id(),
-            crate::native_io::windows_tests::Fault::Receive,
-        )?;
+        crate::native_io::windows_tests::fail_once(self.id(), crate::native_io::windows_tests::Fault::Receive)?;
         let (length, remote) = self.recv_udp_checked(index, &mut buffers[0])?;
         received[0] = Some(UdpMessage::single(length, remote));
         Ok((1, false))
     }
 
     /// 只校验 socket 和端点；UDP 字节在分流时按认证结果计费。
-    pub(crate) fn recv_udp_checked(
-        &mut self,
-        index: usize,
-        buffer: &mut [u8],
-    ) -> Result<(usize, SocketAddr)> {
+    pub(crate) fn recv_udp_checked(&mut self, index: usize, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
         self.check_native_sockets()?;
-        let socket = self
-            .transports
-            .sockets
-            .get(index)
-            .ok_or(Error::Invalid("NO_SOCKET"))?;
+        let socket = self.transports.sockets.get(index).ok_or(Error::Invalid("NO_SOCKET"))?;
         let result = self.native_io.recv_udp(socket, buffer);
         if result.is_err() {
             self.check_native()?;

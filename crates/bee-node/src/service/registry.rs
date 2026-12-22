@@ -6,22 +6,14 @@ use bee_core::service::{
     registry::{self, Candidate, Definition, Instance},
 };
 impl Plane {
-    pub(super) fn accept_registry(
-        &mut self,
-        r: Record,
-        m: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<Apply> {
+    pub(super) fn accept_registry(&mut self, r: Record, m: &Members, wall: u64, now: u64) -> Result<Apply> {
         let mut cancel = Vec::new();
         if r.claims.kind == Kind::Revocation {
             let revoke = Revocation::decode_body(&r.body)?;
             let before = self.registry.snapshot();
             if revoke.target_kind == 5 {
                 for fact in before.instances {
-                    if fact.record.id()? == revoke.target
-                        && node_id(&fact.record.origin) == self.owner
-                    {
+                    if fact.record.id()? == revoke.target && node_id(&fact.record.origin) == self.owner {
                         let instance = Instance::decode_body(&fact.record.body)?;
                         cancel.push((instance.service, instance.id));
                     }
@@ -30,12 +22,7 @@ impl Plane {
                 for fact in before.definitions {
                     if fact.record.id()? == revoke.target {
                         let d = Definition::decode_body(&fact.record.body)?;
-                        cancel.extend(
-                            self.local_instances
-                                .keys()
-                                .filter(|key| key.0 == d.service)
-                                .copied(),
-                        );
+                        cancel.extend(self.local_instances.keys().filter(|key| key.0 == d.service).copied());
                     }
                 }
             }
@@ -99,9 +86,7 @@ impl Plane {
             let Some((definition, body)) = self.registry.definition(&service, m, wall, now) else {
                 continue;
             };
-            if !m
-                .get(&identity.id(), wall, now)
-                .is_ok_and(|member| member.data)
+            if !m.get(&identity.id(), wall, now).is_ok_and(|member| member.data)
                 || !body.delegates.contains(&registry::Delegate {
                     node: identity.id(),
                     port,
@@ -163,11 +148,7 @@ impl Node {
 
     /// 按 object_id 排序，只返回当前有效的公开 Definition。
     /// 使用 Registry 副本进行时间校验，读取本身不改变已发布的状态。
-    pub(super) fn current_service_definitions(
-        &self,
-        wall: u64,
-        now: u64,
-    ) -> Result<Vec<([u8; 32], Definition)>> {
+    pub(super) fn current_service_definitions(&self, wall: u64, now: u64) -> Result<Vec<([u8; 32], Definition)>> {
         let enrollment = self
             .enrollment
             .as_ref()
@@ -200,11 +181,7 @@ impl Node {
     /// 只读已接受的签名事实快照与撤销索引：不推进时钟、不 clone Registry、不调用
     /// `definition()`、不重验签，也不构造候选。返回 `false` 表示没有可证明的发布事实，
     /// 不区分从未发布、过期、撤销和冲突；调用方按未知处理。
-    pub(super) fn service_definition_published(
-        &self,
-        service: [u8; 16],
-        wall: u64,
-    ) -> Result<bool> {
+    pub(super) fn service_definition_published(&self, service: [u8; 16], wall: u64) -> Result<bool> {
         // 与写入路径共用同一健康判断：写入 worker 毒化后不再回答已发布事实。
         self.service_store_healthy()
             .map_err(|_| Error::Rpc(RpcFailure::ServiceStateUnavailable))?;
@@ -300,24 +277,12 @@ impl Node {
         p.enqueue(id, &peers, None)?;
         Ok(id)
     }
-    pub async fn publish_service_instance(
-        &mut self,
-        instance: Instance,
-        wall: u64,
-        now: u64,
-    ) -> Result<[u8; 32]> {
-        self.service_write(wall, now, |node| {
-            node.submit_service_instance(instance, wall, now)
-        })
-        .await
+    pub async fn publish_service_instance(&mut self, instance: Instance, wall: u64, now: u64) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| node.submit_service_instance(instance, wall, now))
+            .await
     }
 
-    pub(crate) fn submit_service_instance(
-        &mut self,
-        instance: Instance,
-        wall: u64,
-        now: u64,
-    ) -> Result<[u8; 32]> {
+    pub(crate) fn submit_service_instance(&mut self, instance: Instance, wall: u64, now: u64) -> Result<[u8; 32]> {
         self.check_member_lease(self.id(), now, true)?;
         let peers = self.service_peers(wall, now);
         let e = self
@@ -328,11 +293,7 @@ impl Node {
             .service_plane
             .as_mut()
             .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
-        if !p
-            .local_instances
-            .contains_key(&(instance.service, instance.id))
-            && p.local_instances.len() >= 16
-        {
+        if !p.local_instances.contains_key(&(instance.service, instance.id)) && p.local_instances.len() >= 16 {
             return Err(Error::Rpc(RpcFailure::LocalServiceBudget));
         }
         let r = p.publish_registry(
@@ -387,14 +348,7 @@ impl Node {
         let r = p.publish_registry(
             &self.identity,
             &e.members,
-            (
-                Kind::Revocation,
-                Revocation {
-                    target_kind,
-                    target,
-                }
-                .encode_body()?,
-            ),
+            (Kind::Revocation, Revocation { target_kind, target }.encode_body()?),
             u64::MAX,
             wall,
             now,
@@ -404,11 +358,7 @@ impl Node {
         Ok(id)
     }
     /// Stops local renewals only; the last signed lease expires normally unless explicitly withdrawn.
-    pub fn stop_service_publication(
-        &mut self,
-        service: [u8; 16],
-        instance: [u8; 16],
-    ) -> Result<()> {
+    pub fn stop_service_publication(&mut self, service: [u8; 16], instance: [u8; 16]) -> Result<()> {
         let p = self
             .service_plane
             .as_mut()
@@ -418,12 +368,7 @@ impl Node {
         Ok(())
     }
     /// Signed live declarations only. Caller must still authorize and locally health-check a connection.
-    pub fn service_candidates(
-        &mut self,
-        service: [u8; 16],
-        wall: u64,
-        now: u64,
-    ) -> Result<Vec<Candidate>> {
+    pub fn service_candidates(&mut self, service: [u8; 16], wall: u64, now: u64) -> Result<Vec<Candidate>> {
         self.check_member_lease(self.id(), now, false)?;
         let e = self
             .enrollment

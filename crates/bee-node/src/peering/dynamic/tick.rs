@@ -6,22 +6,22 @@ impl Node {
     pub(crate) fn peering_dynamic_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         self.reap_dynamic_peering_sessions(wall, now);
         // 出站 DATA 和未完成的换钥都不能证明双向可达，旧通道继续独立探测。
-        let pending: Vec<_> = self
-            .peering
-            .dynamic_links
-            .iter()
-            .filter_map(|(&key, link)| {
-                let probe = link.active.as_ref().is_some_and(|entry| {
-                    now >= entry.next_probe && (entry.has_backup || now >= entry.keepalive.next)
-                });
-                let dial = now >= link.next_attempt_ms
-                    && (link.attempt.is_some()
-                        || link.dial_dns()
-                        || (link.active.is_none() && !link.endpoints.is_empty())
-                        || link.replace_at_ms().is_some_and(|due| now >= due));
-                (probe || dial).then_some((key, probe, dial))
-            })
-            .collect();
+        let pending: Vec<_> =
+            self.peering
+                .dynamic_links
+                .iter()
+                .filter_map(|(&key, link)| {
+                    let probe = link.active.as_ref().is_some_and(|entry| {
+                        now >= entry.next_probe && (entry.has_backup || now >= entry.keepalive.next)
+                    });
+                    let dial = now >= link.next_attempt_ms
+                        && (link.attempt.is_some()
+                            || link.dial_dns()
+                            || (link.active.is_none() && !link.endpoints.is_empty())
+                            || link.replace_at_ms().is_some_and(|due| now >= due));
+                    (probe || dial).then_some((key, probe, dial))
+                })
+                .collect();
         let mut result = Ok(());
         for (key, probe, dial) in pending {
             if probe {
@@ -38,12 +38,7 @@ impl Node {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(super) fn send_dynamic_keepalive(
-        &mut self,
-        key: [u8; 32],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn send_dynamic_keepalive(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
         let entry = self.peering.dynamic_active_mut(&key)?;
         let interval = entry.keepalive_interval();
         entry.next_probe = now.saturating_add(FAILOVER_INTERVAL_MS);
@@ -71,10 +66,7 @@ impl Node {
         self.peering.dynamic_active_mut(&key)?.local_mtu_blocked = mtu_blocked;
         let frame = self.encode_dynamic(id, &payload, wall)?;
         self.send_dynamic_peering(endpoint, id, &frame, now)?;
-        self.peering
-            .dynamic_active_mut(&key)?
-            .keepalive
-            .sent(payload, interval);
+        self.peering.dynamic_active_mut(&key)?.keepalive.sent(payload, interval);
         #[cfg(target_os = "linux")]
         if sync {
             self.send_transit_updates(key, wall, now)?;
@@ -85,18 +77,13 @@ impl Node {
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn tick_dynamic_link(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
-        let link = self
-            .peering
-            .dynamic_links
-            .get_mut(&key)
-            .expect("registered link");
+        let link = self.peering.dynamic_links.get_mut(&key).expect("registered link");
         if link.attempt.is_some() {
             return self.flush_dynamic(key, wall, now);
         }
         let id = link.id;
         // 凭据换代优先使用已认证地址。本机换址后仍需从 DNS 重新发现对端。
-        let dns = link.dial_dns()
-            && (link.rebind_pending || link.replace_at_ms().is_none_or(|due| now < due));
+        let dns = link.dial_dns() && (link.rebind_pending || link.replace_at_ms().is_none_or(|due| now < due));
         let address = if dns {
             let address = link.dns_candidates[0];
             link.dns_candidates.rotate_left(1);
@@ -131,33 +118,22 @@ impl Node {
             wall,
             now,
         )?;
-        let link = self
-            .peering
-            .dynamic_links
-            .get_mut(&key)
-            .expect("registered link");
+        let link = self.peering.dynamic_links.get_mut(&key).expect("registered link");
         link.attempt = Some(DynamicAttempt::Noise(Box::new(attempt)));
         link.next_attempt_ms = now.saturating_add(RETRY_MS);
         #[cfg(target_os = "linux")]
-        crate::service::output::emit_level("info", || {
-            crate::service::NodeEvent::PeeringHandshakeStarted {
-                context: crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
-                remote_network: crate::management_rpc::hex(&id.remote_network),
-                remote_gateway: crate::management_rpc::hex(&id.remote_node),
-                endpoint: address.to_string(),
-            }
+        crate::service::output::emit_level("info", || crate::service::NodeEvent::PeeringHandshakeStarted {
+            context: crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
+            remote_network: crate::management_rpc::hex(&id.remote_network),
+            remote_gateway: crate::management_rpc::hex(&id.remote_node),
+            endpoint: address.to_string(),
         });
         Ok(())
     }
 
     /// 发往 Bee 对端的单向小数据报，无 STUN 服务器、响应或重传状态。
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(super) fn send_dynamic_punch(
-        &mut self,
-        link: PeerLinkId,
-        endpoint: Endpoint,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn send_dynamic_punch(&mut self, link: PeerLinkId, endpoint: Endpoint, now: u64) -> Result<()> {
         let frame = bee_wire::stun::binding_request(&bee_core::random()?);
         self.send_dynamic_peering(endpoint, link, &frame, now)
     }
@@ -174,8 +150,7 @@ impl Node {
             DynamicAttempt::Noise(noise) => {
                 noise.trust.check_live_approval(self, wall, now)?;
                 if !(noise.grant.not_before..noise.grant.expires).contains(&wall)
-                    || !(noise.trust.declaration.not_before..noise.trust.declaration.expires)
-                        .contains(&wall)
+                    || !(noise.trust.declaration.not_before..noise.trust.declaration.expires).contains(&wall)
                 {
                     return Err(Error::Rpc(RpcFailure::PeeringGrantExpired));
                 }

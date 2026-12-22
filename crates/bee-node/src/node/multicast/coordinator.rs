@@ -8,9 +8,9 @@ fn plan_failure(error: PlanError) -> Error {
         PlanError::PublisherUnauthorized | PlanError::ReceiverUnauthorized { .. } => {
             Error::Multicast(MulticastError::Unauthorized)
         }
-        PlanError::AuthorizationExpired
-        | PlanError::DeadlineExceeded { .. }
-        | PlanError::SpreadExceeded { .. } => Error::Multicast(MulticastError::Expired),
+        PlanError::AuthorizationExpired | PlanError::DeadlineExceeded { .. } | PlanError::SpreadExceeded { .. } => {
+            Error::Multicast(MulticastError::Expired)
+        }
         PlanError::DepthLimitExceeded { .. }
         | PlanError::AdjacencyLimitExceeded { .. }
         | PlanError::SourceCapacityInsufficient
@@ -93,10 +93,7 @@ impl Distribution {
                 if p.local_delivery
                     && node
                         .path_runtime
-                        .check_policy_distance(
-                            peer,
-                            if p.parent.peer == k.publisher { 1 } else { 2 },
-                        )
+                        .check_policy_distance(peer, if p.parent.peer == k.publisher { 1 } else { 2 })
                         .is_err()
                 {
                     return false;
@@ -105,23 +102,13 @@ impl Distribution {
                     && s.capacity.get(&peer).is_some_and(|c| {
                         c.expires > now
                             && (p.children.is_empty()
-                                || (c.relay > 0
-                                    && node.mc_allowed(&m.config, &k, peer, Role::Relay, now)))
+                                || (c.relay > 0 && node.mc_allowed(&m.config, &k, peer, Role::Relay, now)))
                     })
                     && s.edge(m, node, k, p.parent.peer, peer, now)
-                        .is_some_and(|e| {
-                            e.epoch == p.parent.adjacency_epoch && e.budget >= p.frame_budget
-                        })
+                        .is_some_and(|e| e.epoch == p.parent.adjacency_epoch && e.budget >= p.frame_budget)
             })
     }
-    fn progress(
-        &mut self,
-        node: &Node,
-        m: &State,
-        k: SessionKey,
-        now: u64,
-        out: &mut Outbox,
-    ) -> Result<bool> {
+    fn progress(&mut self, node: &Node, m: &State, k: SessionKey, now: u64, out: &mut Outbox) -> Result<bool> {
         if let Some(error) = self.rejected.clone() {
             return Err(Error::Multicast(error));
         }
@@ -214,8 +201,8 @@ pub(super) struct Source {
 }
 impl Source {
     pub fn new(k: SessionKey) -> Result<Self> {
-        let instance = PublisherInstance::new(k.publisher, k.instance)
-            .map_err(|e| Error::Multicast(MulticastError::from(e)))?;
+        let instance =
+            PublisherInstance::new(k.publisher, k.instance).map_err(|e| Error::Multicast(MulticastError::from(e)))?;
         let leases = SubscriptionLeaseTable::new(Default::default(), instance)
             .map_err(|e| Error::Multicast(MulticastError::from(e)))?;
         Ok(Self {
@@ -237,15 +224,12 @@ impl Source {
             .active
             .iter()
             .flat_map(|p| {
-                p.roots
-                    .iter()
-                    .enumerate()
-                    .map(move |(i, c)| MulticastSourceTreeStatus {
-                        tree: i,
-                        safe_bps: p.scheduler.safe_rate(i as u8),
-                        children: c.iter().map(|l| l.peer).collect(),
-                        budget: p.budgets[i],
-                    })
+                p.roots.iter().enumerate().map(move |(i, c)| MulticastSourceTreeStatus {
+                    tree: i,
+                    safe_bps: p.scheduler.safe_rate(i as u8),
+                    children: c.iter().map(|l| l.peer).collect(),
+                    budget: p.budgets[i],
+                })
             })
             .collect();
         let mutual = self
@@ -286,14 +270,7 @@ impl Source {
             .as_ref()
             .is_some_and(|p| p.version == v && p.receivers.contains(&peer) && p.expires > now)
     }
-    pub fn subscribed(
-        &self,
-        node: &Node,
-        config: &Config,
-        k: SessionKey,
-        peer: NodeId,
-        now: u64,
-    ) -> bool {
+    pub fn subscribed(&self, node: &Node, config: &Config, k: SessionKey, peer: NodeId, now: u64) -> bool {
         self.capacity.get(&peer).is_some_and(|c| c.expires > now)
             && node.mc_allowed(config, &k, peer, Role::Subscribe, now)
             && (!k.group.is_multicast()
@@ -302,15 +279,7 @@ impl Source {
                     .iter_active(now)
                     .any(|(key, l)| key.subscriber == peer && l.filter.accepts(k.source)))
     }
-    fn edge(
-        &self,
-        m: &State,
-        node: &Node,
-        k: SessionKey,
-        a: NodeId,
-        b: NodeId,
-        now: u64,
-    ) -> Option<Edge> {
+    fn edge(&self, m: &State, node: &Node, k: SessionKey, a: NodeId, b: NodeId, now: u64) -> Option<Edge> {
         if a == k.publisher {
             let (ep, cap, budget) = m.link(node, b, now).ok()?;
             return Some(Edge {
@@ -322,13 +291,11 @@ impl Source {
         }
         let x = self.links.get(&(a, b))?;
         let y = self.links.get(&(b, a))?;
-        (x.epoch == y.epoch && x.ipv6 == y.ipv6 && x.expires > now && y.expires > now).then_some(
-            Edge {
-                budget: x.budget.min(y.budget),
-                expires: x.expires.min(y.expires),
-                ..*x
-            },
-        )
+        (x.epoch == y.epoch && x.ipv6 == y.ipv6 && x.expires > now && y.expires > now).then_some(Edge {
+            budget: x.budget.min(y.budget),
+            expires: x.expires.min(y.expires),
+            ..*x
+        })
     }
     pub fn control(
         &mut self,
@@ -363,10 +330,7 @@ impl Source {
                 egress_bps,
                 relay_bps,
                 lease_ms,
-            } if *subscriber_boot == cap.boot
-                && (subscribe || can_relay)
-                && relay_bps <= egress_bps =>
-            {
+            } if *subscriber_boot == cap.boot && (subscribe || can_relay) && relay_bps <= egress_bps => {
                 if !self.capacity.contains_key(&peer) && self.capacity.len() >= MAX_PEERS {
                     return Err(Error::Multicast(MulticastError::Capacity));
                 }
@@ -392,11 +356,7 @@ impl Source {
                 && node.mc_peer_allowed(*other, now) =>
             {
                 if !self.links.contains_key(&(peer, *other))
-                    && self
-                        .links
-                        .range((peer, [0; 32])..=(peer, [255; 32]))
-                        .count()
-                        >= 16
+                    && self.links.range((peer, [0; 32])..=(peer, [255; 32])).count() >= 16
                 {
                     return Err(Error::Multicast(MulticastError::Capacity));
                 }
@@ -417,10 +377,7 @@ impl Source {
                 sources,
             } if subscribe => {
                 if *exclude && bee_core::multicast::authorization::is_ssm_group(k.group) {
-                    return Err(protocol_error(
-                        "multicast subscribe",
-                        "SSM requires an include filter",
-                    ));
+                    return Err(protocol_error("multicast subscribe", "SSM requires an include filter"));
                 }
                 let key = lease_key(subscription)?;
                 let set = sources.iter().copied().collect();
@@ -429,10 +386,7 @@ impl Source {
                 } else {
                     FilterState::Include(set)
                 };
-                let previous = self
-                    .leases
-                    .get(&key, now)
-                    .is_some_and(|l| l.filter == filter);
+                let previous = self.leases.get(&key, now).is_some_and(|l| l.filter == filter);
                 self.leases
                     .declare(
                         &instance,
@@ -450,10 +404,7 @@ impl Source {
                     self.changed = now;
                 }
             }
-            Message::Refresh {
-                subscription,
-                lease_ms,
-            } if subscribe => {
+            Message::Refresh { subscription, lease_ms } if subscribe => {
                 self.leases
                     .refresh(
                         &instance,
@@ -499,15 +450,10 @@ impl Source {
                 let p = self
                     .pending
                     .as_mut()
-                    .filter(|p| {
-                        p.version == *version && p.timeout > now && p.participants.contains(&peer)
-                    })
+                    .filter(|p| p.version == *version && p.timeout > now && p.participants.contains(&peer))
                     .ok_or(Error::Multicast(MulticastError::Stale))?;
                 if !p.assignments.values().all(|a| a.ready.until > now) {
-                    return Err(protocol_error(
-                        "multicast activate",
-                        "confirmation is incomplete",
-                    ));
+                    return Err(protocol_error("multicast activate", "confirmation is incomplete"));
                 }
                 p.activated.insert(peer);
             }
@@ -541,9 +487,7 @@ impl Source {
                 } else {
                     branch.empty_since = None;
                 }
-                let drops = lost_packets
-                    .saturating_add(*queue_drops)
-                    .saturating_add(*rate_drops);
+                let drops = lost_packets.saturating_add(*queue_drops).saturating_add(*rate_drops);
                 p.scheduler
                     .feedback(*tree, peer, *delivered_bytes, drops, *queue_ms, now);
             }
@@ -553,11 +497,7 @@ impl Source {
                 } else {
                     MulticastError::Rejected
                 };
-                if let Some(p) = self
-                    .pending
-                    .as_mut()
-                    .filter(|p| p.participants.contains(&peer))
-                {
+                if let Some(p) = self.pending.as_mut().filter(|p| p.participants.contains(&peer)) {
                     p.rejected = Some(rejection.clone());
                 }
                 return Err(Error::Multicast(rejection));
@@ -578,8 +518,7 @@ impl Source {
             .version
             .checked_add(1)
             .ok_or(Error::Multicast(MulticastError::Exhausted))?;
-        let epoch =
-            u32::try_from(version).map_err(|_| Error::Multicast(MulticastError::Exhausted))?;
+        let epoch = u32::try_from(version).map_err(|_| Error::Multicast(MulticastError::Exhausted))?;
         let expires = now.saturating_add(u64::from(PLAN_LEASE));
         let mut nodes = BTreeMap::new();
         let mut relays = BTreeSet::new();
@@ -731,14 +670,11 @@ impl Source {
         let mut roots = Vec::new();
         let mut budgets = Vec::new();
         let mut reserve = 0u64;
-        let mut scheduler =
-            Scheduler::new(&trees.iter().map(|t| t.rate_bps).collect::<Vec<_>>(), now)
-                .map_err(|_| protocol_error("multicast scheduler", "invalid tree rates"))?;
+        let mut scheduler = Scheduler::new(&trees.iter().map(|t| t.rate_bps).collect::<Vec<_>>(), now)
+            .map_err(|_| protocol_error("multicast scheduler", "invalid tree rates"))?;
         for (i, t) in trees.iter().enumerate() {
-            let rate = u64::try_from(
-                (u128::from(t.rate_bps) * u128::from(wire)).div_ceil(u128::from(payload)),
-            )
-            .map_err(|_| Error::Multicast(MulticastError::Capacity))?;
+            let rate = u64::try_from((u128::from(t.rate_bps) * u128::from(wire)).div_ceil(u128::from(payload)))
+                .map_err(|_| Error::Multicast(MulticastError::Capacity))?;
             let children = |id: NodeId| -> Vec<Link> {
                 t.branches
                     .get(&id)
@@ -802,10 +738,7 @@ impl Source {
             counters: [0; 16],
             roots,
             budgets,
-            pacing: trees
-                .iter()
-                .map(|t| super::rate_bucket(t.rate_bps))
-                .collect(),
+            pacing: trees.iter().map(|t| super::rate_bucket(t.rate_bps)).collect(),
             assignments,
             activated: BTreeSet::new(),
             participants: masks.into_keys().collect(),
@@ -824,9 +757,8 @@ impl Source {
         out: &mut Outbox,
     ) -> Result<()> {
         self.leases.expire(now).map_err(MulticastError::from)?;
-        self.capacity.retain(|id, c| {
-            c.expires > now && m.peers.get(id).is_some_and(|cap| cap.boot == c.boot)
-        });
+        self.capacity
+            .retain(|id, c| c.expires > now && m.peers.get(id).is_some_and(|cap| cap.boot == c.boot));
         self.links.retain(|_, edge| edge.expires > now);
         let allowed = m.allowed(node, k, now);
         if allowed && now >= self.advertise {
@@ -871,9 +803,7 @@ impl Source {
                     for &(tree, peer) in p.assignments.keys() {
                         p.scheduler.recover(tree, peer, now);
                     }
-                    m.reservations
-                        .activate(k, p.version, now)
-                        .map_err(reservation_error)?;
+                    m.reservations.activate(k, p.version, now).map_err(reservation_error)?;
                     if let Some(old) = self.active.take() {
                         old.retire(m, k, out);
                     }

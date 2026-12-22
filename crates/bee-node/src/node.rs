@@ -274,9 +274,7 @@ impl Node {
             .access_gate
             .management_view
             .as_ref()
-            .ok_or(Error::Governance(
-                bee_core::management::GovernanceError::NotEnabled,
-            ))?;
+            .ok_or(Error::Governance(bee_core::management::GovernanceError::NotEnabled))?;
         if !view.ready.load(std::sync::atomic::Ordering::Acquire) || view.state.is_unavailable() {
             return Err(Error::Governance(
                 bee_core::management::GovernanceError::ViewUnavailable,
@@ -294,33 +292,15 @@ impl Node {
         self.native_io.peer_address_permitted(peer, address)
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        any(feature = "connectivity", feature = "connectivity-dht")
-    ))]
-    pub(crate) fn discovered_peer_address_permitted(
-        &self,
-        peer: NodeId,
-        address: SocketAddr,
-    ) -> bool {
-        self.native_io
-            .discovered_peer_address_permitted(peer, address)
+    #[cfg(all(target_os = "linux", any(feature = "connectivity", feature = "connectivity-dht")))]
+    pub(crate) fn discovered_peer_address_permitted(&self, peer: NodeId, address: SocketAddr) -> bool {
+        self.native_io.discovered_peer_address_permitted(peer, address)
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn check_discovery_management(
-        &self,
-        peer: NodeId,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
-        self.access_gate.check_discovery_management(
-            self.id(),
-            peer,
-            wall,
-            now,
-            self.management_plane.is_some(),
-        )
+    pub(crate) fn check_discovery_management(&self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
+        self.access_gate
+            .check_discovery_management(self.id(), peer, wall, now, self.management_plane.is_some())
     }
 
     pub fn id(&self) -> NodeId {
@@ -335,9 +315,7 @@ impl Node {
             .iter()
             .zip(&mut self.transports.pmtu_socket_ready)
         {
-            if tun_index == 0
-                || bee_platform::udp::bound_interface(socket).is_none_or(|index| index == tun_index)
-            {
+            if tun_index == 0 || bee_platform::udp::bound_interface(socket).is_none_or(|index| index == tun_index) {
                 *ready = None;
             }
         }
@@ -346,8 +324,7 @@ impl Node {
     /// 在保留已绑定 socket 能力的同时替换直接传输策略。
     #[cfg(test)]
     pub(crate) fn replace_direct_policy(&mut self, policy: Arc<dyn TransportPolicy>) -> Result<()> {
-        self.native_io
-            .replace_direct_policy(&self.transports.sockets, policy)
+        self.native_io.replace_direct_policy(&self.transports.sockets, policy)
     }
 
     /// 用新 socket 替换直接策略的 UDP 载体，并使旧代次的 PMTU 凭证失效。
@@ -360,9 +337,7 @@ impl Node {
         if self.native_io.native.is_some() {
             return Err(Error::Invalid("NATIVE_SOCKET_UNAUTHORIZED"));
         }
-        if self.transports.sockets.get(index).is_none()
-            || index >= self.transports.pmtu_socket_ready.len()
-        {
+        if self.transports.sockets.get(index).is_none() || index >= self.transports.pmtu_socket_ready.len() {
             return Err(Error::Invalid("NO_SOCKET"));
         }
         self.native_io.check_alive()?;
@@ -376,8 +351,7 @@ impl Node {
         }
         #[cfg(target_os = "windows")]
         let (interface, ready, pending) = {
-            let (interface, pending) =
-                permit::interface::Interface::try_bind_direct(&socket, self.transport_policy())?;
+            let (interface, pending) = permit::interface::Interface::try_bind_direct(&socket, self.transport_policy())?;
             let ready = neighbor_transports::configure_windows_udp(&socket)? && interface.is_some();
             (interface, ready, pending)
         };
@@ -423,38 +397,27 @@ impl Node {
         }
         #[cfg(target_os = "windows")]
         {
-            let (interface, pending) =
-                permit::interface::Interface::try_bind_direct(&socket, self.transport_policy())?;
+            let (interface, pending) = permit::interface::Interface::try_bind_direct(&socket, self.transport_policy())?;
             self.native_io.ensure_windows_underlay(interface.as_ref())?;
             let ready = neighbor_transports::configure_windows_udp(&socket)? && interface.is_some();
             let generation = socket.generation();
-            let old =
-                self.transports
-                    .install_socket(index, socket, local, ready.then_some(generation));
-            self.native_io.install_direct_interface(
-                &self.transports.sockets,
-                index,
-                interface,
-                generation,
-                pending,
-            )?;
+            let old = self
+                .transports
+                .install_socket(index, socket, local, ready.then_some(generation));
+            self.native_io
+                .install_direct_interface(&self.transports.sockets, index, interface, generation, pending)?;
             Ok(old)
         }
     }
 
     /// Retire a Direct UDP slot without moving the remaining listeners or their indexes.
     #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn retire_direct_socket(
-        &mut self,
-        index: usize,
-        now: u64,
-    ) -> Option<runtime::Io<UdpSocket>> {
+    pub(crate) fn retire_direct_socket(&mut self, index: usize, now: u64) -> Option<runtime::Io<UdpSocket>> {
         self.forget_local_socket_state(index, now);
         #[cfg(target_os = "windows")]
         self.native_io.retire_direct_interface(index);
         let old = self.transports.remove_socket(index)?;
-        self.transports
-            .forget_udp_pmtu(|key| key.endpoint.socket == index);
+        self.transports.forget_udp_pmtu(|key| key.endpoint.socket == index);
         self.transports
             .peering_mtu
             .retain(|key, _| key.endpoint.socket != index);
@@ -470,12 +433,7 @@ impl Node {
     }
     /// 将治理约束应用到供自动选路使用的拓扑。
     #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn project_management_graph(
-        &self,
-        graph: &mut bee_core::topology::GraphSnapshot,
-        wall: u64,
-        now: u64,
-    ) {
+    pub(crate) fn project_management_graph(&self, graph: &mut bee_core::topology::GraphSnapshot, wall: u64, now: u64) {
         self.access_gate.project_management_graph(graph, wall, now);
     }
 
@@ -483,14 +441,8 @@ impl Node {
         self.access_gate.check_management_hops(hops, now)
     }
 
-    pub(crate) fn check_management_access(
-        &self,
-        peer: NodeId,
-        outgoing: bool,
-        now: Option<u64>,
-    ) -> Result<()> {
-        self.access_gate
-            .check_management_access(self.id(), peer, outgoing, now)
+    pub(crate) fn check_management_access(&self, peer: NodeId, outgoing: bool, now: Option<u64>) -> Result<()> {
+        self.access_gate.check_management_access(self.id(), peer, outgoing, now)
     }
 
     pub(crate) fn management_relay_allowed(&self, now: u64) -> bool {
@@ -504,18 +456,10 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn kernel_status(
-        &self,
-        mode: bee_platform::dco::Mode,
-        now: u64,
-    ) -> crate::status::KernelPolicyStatus {
+    pub(crate) fn kernel_status(&self, mode: bee_platform::dco::Mode, now: u64) -> crate::status::KernelPolicyStatus {
         let selection = self.dataplane.filter(|selection| selection.mode == mode);
         let (enabled, active, active_paths) = match mode {
-            bee_platform::dco::Mode::Relay => (
-                self.kernel_relay_selected(),
-                self.kernel_relay_active(),
-                None,
-            ),
+            bee_platform::dco::Mode::Relay => (self.kernel_relay_selected(), self.kernel_relay_active(), None),
             bee_platform::dco::Mode::Endpoint => {
                 let paths = self.kernel_endpoint_path_count(now);
                 (!self.kernel_endpoints.is_empty(), paths > 0, Some(paths))
@@ -587,22 +531,14 @@ impl Node {
                 .map(|edge| edge.carrier.retained_bytes())
                 .sum::<usize>()
                 + self.reassembler.resources().1
-                + self
-                    .pending
-                    .values()
-                    .map(|p| p.packet.bytes.capacity())
-                    .sum::<usize>()
+                + self.pending.values().map(|p| p.packet.bytes.capacity()).sum::<usize>()
                 + self
                     .responses
                     .values()
                     .flat_map(|c| &c.output)
                     .map(|p| p.bytes.capacity())
                     .sum::<usize>()
-                + self
-                    .inbox
-                    .iter()
-                    .map(|p| p.packet.capacity())
-                    .sum::<usize>()
+                + self.inbox.iter().map(|p| p.packet.capacity()).sum::<usize>()
                 + self
                     .transports
                     .rebind_probes
@@ -683,12 +619,8 @@ mod node_flow_tests {
                 let unbound = UdpSocket::bind("127.0.0.1:0").unwrap();
                 unbound.set_nonblocking(true).unwrap();
                 node.transports.sockets[0] = unbound.into();
-                node.transports.pmtu_socket_ready[0] =
-                    Some(node.transports.sockets[0].generation());
-                assert_eq!(
-                    bee_platform::udp::bound_interface(&node.transports.sockets[0]),
-                    None
-                );
+                node.transports.pmtu_socket_ready[0] = Some(node.transports.sockets[0].generation());
+                assert_eq!(bee_platform::udp::bound_interface(&node.transports.sockets[0]), None);
             }
             let before = node.transports.sockets[0].generation();
             node.exclude_tun_pmtu(tun_index);
@@ -764,45 +696,22 @@ mod node_flow_tests {
             fn check_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
                 self.0.check_endpoint(protocol, remote)
             }
-            fn check_peer(
-                &self,
-                protocol: Protocol,
-                peer: NodeId,
-                remote: SocketAddr,
-            ) -> Result<()> {
+            fn check_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
                 self.0.check_peer(protocol, peer, remote)
             }
             fn check_bind(&self, _protocol: Protocol, _address: SocketAddr) -> Result<u32> {
                 Ok(0)
             }
-            fn check_outbound_source(
-                &self,
-                _protocol: Protocol,
-                _local: SocketAddr,
-            ) -> Result<u32> {
+            fn check_outbound_source(&self, _protocol: Protocol, _local: SocketAddr) -> Result<u32> {
                 Ok(0)
             }
-            fn check_accept(
-                &self,
-                protocol: Protocol,
-                local: SocketAddr,
-                remote: SocketAddr,
-            ) -> Result<u32> {
+            fn check_accept(&self, protocol: Protocol, local: SocketAddr, remote: SocketAddr) -> Result<u32> {
                 self.0.check_accept(protocol, local, remote)
             }
-            fn check_discovery_endpoint(
-                &self,
-                protocol: Protocol,
-                remote: SocketAddr,
-            ) -> Result<()> {
+            fn check_discovery_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
                 self.0.check_discovery_endpoint(protocol, remote)
             }
-            fn check_discovery_peer(
-                &self,
-                protocol: Protocol,
-                peer: NodeId,
-                remote: SocketAddr,
-            ) -> Result<()> {
+            fn check_discovery_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
                 self.0.check_discovery_peer(protocol, peer, remote)
             }
             fn check_dht_endpoint(&self, remote: SocketAddrV4) -> Result<()> {
@@ -847,8 +756,7 @@ mod node_flow_tests {
             Arc::new(WildcardPolicy(DirectPolicy::default())),
         )
         .unwrap();
-        let concrete =
-            Node::bind(second, trust.clone(), &["127.0.0.1:0".parse().unwrap()]).unwrap();
+        let concrete = Node::bind(second, trust.clone(), &["127.0.0.1:0".parse().unwrap()]).unwrap();
         let wildcard6 = Node::bind_with_policy(
             third,
             trust,
@@ -901,8 +809,7 @@ mod node_flow_tests {
         }
         let mut nodes = vec![wildcard, concrete];
         let ids = [nodes[0].id(), nodes[1].id()];
-        let wildcard_address =
-            SocketAddr::from(([127, 0, 0, 1], nodes[0].addresses().unwrap()[0].port()));
+        let wildcard_address = SocketAddr::from(([127, 0, 0, 1], nodes[0].addresses().unwrap()[0].port()));
         let concrete_address = nodes[1].addresses().unwrap()[0];
         nodes[0].add_peer(ids[1], vec![concrete_address]).unwrap();
         nodes[1].add_peer(ids[0], vec![wildcard_address]).unwrap();
@@ -915,11 +822,7 @@ mod node_flow_tests {
         nodes[0].begin_neighbor(ids[1], WALL, 0).unwrap();
         crate::experiment::pump(&mut nodes, 0).unwrap();
         let epoch = nodes[0].neighbor_epoch(ids[1]).unwrap();
-        assert!(
-            nodes[1].session_engine.hop_keys[&(ids[0], epoch)]
-                .pmtu_max
-                .is_none()
-        );
+        assert!(nodes[1].session_engine.hop_keys[&(ids[0], epoch)].pmtu_max.is_none());
         crate::experiment::session(&mut nodes, 0, 1, 0).unwrap();
         let path = crate::experiment::path(&mut nodes, &[0, 1], 0).unwrap();
         let packet = crate::experiment::ipv4(&[0x42; 32]);
@@ -942,9 +845,7 @@ mod node_flow_tests {
     #[test]
     fn noise_completion_retries_after_signing_and_transmit_failures() {
         let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-        let [a, b] = nodes.as_mut_slice() else {
-            unreachable!()
-        };
+        let [a, b] = nodes.as_mut_slice() else { unreachable!() };
         let id = a.begin_session(b.id(), WALL, 0).unwrap();
         let (source, mut first) = receive_signal(b, 1);
         b.datagram(source, &mut first, WALL, 0, true).unwrap();
@@ -976,28 +877,19 @@ mod node_flow_tests {
             // Ordinary replay now resends the cached reply without re-completing Noise.
             node.datagram(source, &mut frame, WALL, 0, true).unwrap();
             assert_eq!(node.pending.len(), pending + 1);
-            assert_eq!(
-                node.session_engine.handshakes[&id].expected_epoch,
-                Some(epoch)
-            );
+            assert_eq!(node.session_engine.handshakes[&id].expected_epoch, Some(epoch));
             assert_eq!(node.session_engine.sessions.len(), 1);
         }
         experiment::pump(&mut nodes, 0).unwrap();
         let epoch = nodes[0].session_epoch(nodes[1].id()).unwrap();
         assert_eq!(nodes[1].session_epoch(nodes[0].id()), Some(epoch));
-        assert!(
-            nodes
-                .iter()
-                .all(|node| node.session_engine.handshakes.is_empty())
-        );
+        assert!(nodes.iter().all(|node| node.session_engine.handshakes.is_empty()));
     }
 
     #[test]
     fn solicited_noise_retry_survives_retirement_of_the_initial_delivery() {
         let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
-        let [a, b] = nodes.as_mut_slice() else {
-            unreachable!()
-        };
+        let [a, b] = nodes.as_mut_slice() else { unreachable!() };
         a.mark_down(b.id(), WALL, 0);
         b.mark_down(a.id(), WALL, 0);
         let id = a.begin_neighbor(b.id(), WALL, 0).unwrap();
@@ -1042,9 +934,7 @@ mod node_flow_tests {
         let a_addr = receiver.addresses().unwrap()[0];
         let b_addr = sender.addresses().unwrap()[0];
         let ticket = sender.enrollment.as_ref().unwrap().own.clone();
-        receiver
-            .add_bootstrap(ticket, vec![b_addr], WALL, 0)
-            .unwrap();
+        receiver.add_bootstrap(ticket, vec![b_addr], WALL, 0).unwrap();
         let (left, right) = stream::lab_pair(0).unwrap();
         receiver.require_tcp();
         sender.require_tcp();
@@ -1052,26 +942,15 @@ mod node_flow_tests {
         sender.attach_tcp(a, 0, a_addr, right, WALL, 0).unwrap();
         sender.begin_tcp_neighbor(a, 0, a_addr, WALL, 0).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !receiver.transports.tcp[&(0, b_addr)].ready
-            || !sender.transports.tcp[&(0, a_addr)].ready
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "TCP NeighborAuth did not finish"
-            );
+        while !receiver.transports.tcp[&(0, b_addr)].ready || !sender.transports.tcp[&(0, a_addr)].ready {
+            assert!(std::time::Instant::now() < deadline, "TCP NeighborAuth did not finish");
             receiver.poll(WALL, 0).unwrap();
             sender.poll(WALL, 0).unwrap();
             std::thread::yield_now();
         }
         assert!(receiver.transports.neighbors[&b].validated.is_empty());
         assert!(receiver.neighbor_epoch(b).is_some());
-        let head = receiver
-            .access_gate
-            .management_view
-            .as_ref()
-            .unwrap()
-            .state
-            .head();
+        let head = receiver.access_gate.management_view.as_ref().unwrap().state.head();
         let message = Packet {
             network: sender.trust.network,
             epoch: 1,
@@ -1091,14 +970,7 @@ mod node_flow_tests {
             )
             .unwrap();
         receiver
-            .datagram_at_from(
-                0,
-                b_addr,
-                &mut frame,
-                WALL,
-                0,
-                (true, Some(TransportKind::Tcp4)),
-            )
+            .datagram_at_from(0, b_addr, &mut frame, WALL, 0, (true, Some(TransportKind::Tcp4)))
             .unwrap();
     }
 }

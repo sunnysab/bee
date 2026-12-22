@@ -59,9 +59,10 @@ impl Node {
                 .set(Gauge::PortMappingActive, u64::from(observation.is_some()));
             self.telemetry.set(
                 Gauge::PortMappingVerified,
-                u64::from(observation.is_some_and(|answer| {
-                    answer.reachable == crate::connectivity::mapping::Reachability::Verified
-                })),
+                u64::from(
+                    observation
+                        .is_some_and(|answer| answer.reachable == crate::connectivity::mapping::Reachability::Verified),
+                ),
             );
         }
         #[cfg(any(target_os = "linux", windows))]
@@ -70,8 +71,7 @@ impl Node {
             self.telemetry.set(Gauge::SyncPending, pending as u64);
             self.telemetry.set(Gauge::GuestLeases, leases as u64);
             self.telemetry.set_claims(claims);
-            self.telemetry
-                .set_counter(Counter::ConfigCommitted, committed);
+            self.telemetry.set_counter(Counter::ConfigCommitted, committed);
             if pending == 0 {
                 self.telemetry_pending_since = None;
             } else {

@@ -13,9 +13,7 @@ use crate::Node;
 use crate::experiment::{ipv4, ipv6, path, pump, session, setup_hop};
 use bee_core::transport::TransportKind;
 use bee_core::{EpochId, Error, NetworkId, NodeId, PathId};
-use bee_path::manager::{
-    COOLDOWN_MS, FlowKey, Manager, REASON_QUALITY, REASON_STICKY, ReadyPath, Selected,
-};
+use bee_path::manager::{COOLDOWN_MS, FlowKey, Manager, REASON_QUALITY, REASON_STICKY, ReadyPath, Selected};
 use bee_wire::DataHeader;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -51,14 +49,7 @@ fn lab() -> Lab {
     }
 }
 
-fn readiness(
-    lab: &Lab,
-    path: PathId,
-    transport: u64,
-    kind: TransportKind,
-    rtt_us: u32,
-    now: u64,
-) -> ReadyPath {
+fn readiness(lab: &Lab, path: PathId, transport: u64, kind: TransportKind, rtt_us: u32, now: u64) -> ReadyPath {
     ReadyPath {
         path,
         peer: lab.peer,
@@ -96,10 +87,7 @@ fn business_v6() -> FlowKey {
 
 /// Send through the selected path and return the wire frame for header inspection.
 fn send(lab: &mut Lab, selected: &Selected, packet: &[u8], now: u64) -> Vec<u8> {
-    assert_eq!(
-        selected.epoch, lab.epoch,
-        "selection left the business epoch"
-    );
+    assert_eq!(selected.epoch, lab.epoch, "selection left the business epoch");
     // The selector is a hint: the Installer stays authoritative for label/peer/epoch.
     assert!(
         lab.nodes[0].is_active(selected.path, now),
@@ -146,24 +134,15 @@ fn dual_stack_ready_paths_share_one_session_across_one_hundred_selections() {
         // 150ms steps keep the simulated run (14.85s) inside the 60s path lease.
         let now = round * 150;
         manager
-            .ready(
-                readiness(&lab, lab.v4, 1, TransportKind::Udp4, 8_000, now),
-                now,
-            )
+            .ready(readiness(&lab, lab.v4, 1, TransportKind::Udp4, 8_000, now), now)
             .unwrap();
         // Every fifth round the IPv6 path is clearly cheaper, so the sticky flow must rebalance.
         let v6_rtt = if round % 5 == 0 { 2_000 } else { 12_000 };
         manager
-            .ready(
-                readiness(&lab, lab.v6, 2, TransportKind::Udp6, v6_rtt, now),
-                now,
-            )
+            .ready(readiness(&lab, lab.v6, 2, TransportKind::Udp6, v6_rtt, now), now)
             .unwrap();
         if round % 3 == 2 {
-            let failed = manager
-                .select(lab.peer, flow4, lab.epoch, now)
-                .unwrap()
-                .path;
+            let failed = manager.select(lab.peer, flow4, lab.epoch, now).unwrap().path;
             assert!(manager.invalidate(failed, now), "unknown path invalidated");
             let moved = manager.select(lab.peer, flow4, lab.epoch, now).unwrap();
             assert_ne!(moved.path, failed, "a cooling path was re-selected");
@@ -191,10 +170,7 @@ fn dual_stack_ready_paths_share_one_session_across_one_hundred_selections() {
         }
     }
     // One Session, one Counter space, one label per path, no epoch churn.
-    assert_eq!(
-        (lab.nodes[0].session_count(), lab.nodes[1].session_count()),
-        (1, 1)
-    );
+    assert_eq!((lab.nodes[0].session_count(), lab.nodes[1].session_count()), (1, 1));
     assert_eq!(lab.nodes[0].session_epoch(lab.peer), Some(lab.epoch));
     assert_eq!(counters.len(), 200);
     assert_eq!(counters.last(), Some(&199));
@@ -207,10 +183,7 @@ fn dual_stack_ready_paths_share_one_session_across_one_hundred_selections() {
         v4_data > 0 && v6_data > 0,
         "both families must carry business DATA, got {v4_data}/{v6_data}"
     );
-    assert!(
-        sticky > 0 && quality > 0,
-        "stickiness or rebalancing never ran"
-    );
+    assert!(sticky > 0 && quality > 0, "stickiness or rebalancing never ran");
     assert_eq!(failovers, 33);
     let last_counter = counters.last().copied();
     println!(
@@ -229,16 +202,10 @@ fn unreachable_is_explicit_and_never_resets_epoch_or_counter() {
     let packet = ipv4(b"pathmanager bounded outage");
     let now = 0;
     manager
-        .ready(
-            readiness(&lab, lab.v4, 1, TransportKind::Udp4, 8_000, now),
-            now,
-        )
+        .ready(readiness(&lab, lab.v4, 1, TransportKind::Udp4, 8_000, now), now)
         .unwrap();
     manager
-        .ready(
-            readiness(&lab, lab.v6, 2, TransportKind::Udp6, 9_000, now),
-            now,
-        )
+        .ready(readiness(&lab, lab.v6, 2, TransportKind::Udp6, 9_000, now), now)
         .unwrap();
     assert_eq!(manager.path_count(), 2);
     let first = manager.select(lab.peer, flow, lab.epoch, now).unwrap();
@@ -272,9 +239,7 @@ fn unreachable_is_explicit_and_never_resets_epoch_or_counter() {
             resumed_at,
         )
         .unwrap();
-    let resumed = manager
-        .select(lab.peer, flow, lab.epoch, resumed_at)
-        .unwrap();
+    let resumed = manager.select(lab.peer, flow, lab.epoch, resumed_at).unwrap();
     let frame = send(&mut lab, &resumed, &packet, resumed_at);
     assert_eq!(DataHeader::decode(&frame).unwrap().counter, 1);
     deliver(&mut lab, &packet, resumed_at, resumed.kind);

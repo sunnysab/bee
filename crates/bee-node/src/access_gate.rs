@@ -24,29 +24,21 @@ impl ManagementView {
         if self.simulated_clock {
             return self.wall.saturating_add(elapsed);
         }
-        self.wall
-            .saturating_add(elapsed.max(self.observed.elapsed().as_secs()))
+        self.wall.saturating_add(elapsed.max(self.observed.elapsed().as_secs()))
     }
     /// 地址归属查询只服务于 Linux 的管理面与业务代理；Android 的地址由 VpnService 声明，
     /// 这里没有可以按成员核对的所有权视图。
     #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn address_for(
-        &self,
-        peer: NodeId,
-        ipv6: bool,
-        wall: u64,
-    ) -> Option<std::net::IpAddr> {
+    pub(crate) fn address_for(&self, peer: NodeId, ipv6: bool, wall: u64) -> Option<std::net::IpAddr> {
         if !self.active() {
             return None;
         }
-        self.addresses
-            .member_address_at(peer, ipv6, &self.state, wall)
+        self.addresses.member_address_at(peer, ipv6, &self.state, wall)
     }
     pub(crate) fn active(&self) -> bool {
         self.ready.load(std::sync::atomic::Ordering::Acquire)
             && !self.state.is_unavailable()
-            && (!self.routes_required
-                || self.routes_version == self.version.load(std::sync::atomic::Ordering::Acquire))
+            && (!self.routes_required || self.routes_version == self.version.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -90,10 +82,7 @@ impl AccessGate {
         }
         if let Some(view) = &self.management_view {
             let wall = view.wall_at(Some(now)).max(wall);
-            if !view.active()
-                || view.state.member(&local, wall).is_none()
-                || view.state.member(&peer, wall).is_none()
-            {
+            if !view.active() || view.state.member(&local, wall).is_none() || view.state.member(&peer, wall).is_none() {
                 return Err(Error::Governance(GovernanceError::ViewUnavailable));
             }
         }
@@ -102,12 +91,7 @@ impl AccessGate {
 
     /// 拓扑投影只由 `autonomy` 与 `controller` 的 Linux 治理路径调用。
     #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn project_management_graph(
-        &self,
-        graph: &mut bee_core::topology::GraphSnapshot,
-        wall: u64,
-        now: u64,
-    ) {
+    pub(crate) fn project_management_graph(&self, graph: &mut bee_core::topology::GraphSnapshot, wall: u64, now: u64) {
         let Some(view) = &self.management_view else {
             return;
         };
@@ -156,9 +140,7 @@ impl AccessGate {
         now: u64,
         path: (Option<&[NodeId]>, Result<()>),
         trust: &Trust,
-        #[cfg(any(target_os = "linux", windows))] enrollment: Option<
-            &crate::enrollment::Enrollment,
-        >,
+        #[cfg(any(target_os = "linux", windows))] enrollment: Option<&crate::enrollment::Enrollment>,
     ) -> Result<()> {
         let (local, ingress) = peers;
         let (hops, path_policy) = path;
@@ -169,10 +151,7 @@ impl AccessGate {
         self.check_member_lease(enrollment, local, ingress, now, false)?;
         path_policy?;
         if self.management_view.is_some() {
-            self.check_management_hops(
-                hops.ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?,
-                now,
-            )?;
+            self.check_management_hops(hops.ok_or(Error::Invalid("MANAGEMENT_UNKNOWN_PATH"))?, now)?;
         }
         match action {
             Action::Forward { next, .. } => {
@@ -247,11 +226,7 @@ impl AccessGate {
             return Err(Error::Governance(GovernanceError::ViewUnavailable));
         }
         let wall = view.wall_at(now);
-        let (subject, destination) = if outgoing {
-            (local, peer)
-        } else {
-            (peer, local)
-        };
+        let (subject, destination) = if outgoing { (local, peer) } else { (peer, local) };
         self.check_node_acl(view, subject, destination, wall)
     }
 
@@ -268,8 +243,7 @@ impl AccessGate {
         }) {
             return Err(Error::Governance(GovernanceError::AclDenied));
         }
-        if view.state.node_acl(&subject, &destination, wall)? != bee_core::management::Access::Allow
-        {
+        if view.state.node_acl(&subject, &destination, wall)? != bee_core::management::Access::Allow {
             return Err(Error::Governance(GovernanceError::AclDenied));
         }
         Ok(())
@@ -309,11 +283,7 @@ impl AccessGate {
                 )),
             )
         };
-        let (from, to) = if outgoing {
-            (local, peer)
-        } else {
-            (peer, local)
-        };
+        let (from, to) = if outgoing { (local, peer) } else { (peer, local) };
         let wall = view.wall_at(now);
         let source_owner = view.addresses.owner_at(source, &view.state, wall);
         let destination_owner = view.addresses.owner_at(destination, &view.state, wall);
@@ -325,12 +295,7 @@ impl AccessGate {
 
     /// 测速帧没有内层 IP 头，不能代替 IP 包匹配过滤规则。
     #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn check_bench_ip_policy(
-        &self,
-        local: NodeId,
-        peer: NodeId,
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn check_bench_ip_policy(&self, local: NodeId, peer: NodeId, now: u64) -> Result<()> {
         let denied = Error::Rpc(RpcFailure::BenchManagedIpPolicyRequired);
         if !self.local_packet_acl.is_empty() {
             return Err(denied);
@@ -341,8 +306,7 @@ impl AccessGate {
                 return Err(denied);
             }
             if ![false, true].into_iter().any(|ipv6| {
-                view.address_for(local, ipv6, wall).is_some()
-                    && view.address_for(peer, ipv6, wall).is_some()
+                view.address_for(local, ipv6, wall).is_some() && view.address_for(peer, ipv6, wall).is_some()
             }) {
                 return Err(Error::Rpc(RpcFailure::BenchAddressUnconfirmed));
             }
@@ -350,10 +314,7 @@ impl AccessGate {
         Ok(())
     }
 
-    pub(crate) fn set_local_packet_acl(
-        &mut self,
-        rules: Vec<bee_core::management::PacketFilterRule>,
-    ) {
+    pub(crate) fn set_local_packet_acl(&mut self, rules: Vec<bee_core::management::PacketFilterRule>) {
         self.local_packet_acl = rules;
     }
 
@@ -366,11 +327,7 @@ impl AccessGate {
         now: Option<u64>,
     ) -> Result<()> {
         use bee_core::management::{Access, evaluate_packet_rules};
-        let (src, dst) = if outgoing {
-            (local, peer)
-        } else {
-            (peer, local)
-        };
+        let (src, dst) = if outgoing { (local, peer) } else { (peer, local) };
         if !self.local_packet_acl.is_empty()
             && evaluate_packet_rules(&self.local_packet_acl, src, dst, packet) == Access::Deny
         {
@@ -381,8 +338,7 @@ impl AccessGate {
                 return Err(Error::Governance(GovernanceError::ViewUnavailable));
             }
             let wall = view.wall_at(now);
-            if view.state.has_active_packet_rules(wall)
-                && view.state.packet_acl(src, dst, packet, wall) == Access::Deny
+            if view.state.has_active_packet_rules(wall) && view.state.packet_acl(src, dst, packet, wall) == Access::Deny
             {
                 return Err(Error::Rpc(RpcFailure::PacketAclDenied));
             }
@@ -402,8 +358,7 @@ impl AccessGate {
 
     pub(crate) fn invalidate(&self) {
         if let Some(view) = &self.management_view {
-            view.ready
-                .store(false, std::sync::atomic::Ordering::Release);
+            view.ready.store(false, std::sync::atomic::Ordering::Release);
         }
     }
 }

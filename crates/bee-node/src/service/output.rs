@@ -281,11 +281,7 @@ impl NodeEvent {
                 "local": local,
                 "remote": remote,
             }),
-            NodeEvent::PathLost {
-                peer,
-                path_id,
-                reason,
-            } => json!({
+            NodeEvent::PathLost { peer, path_id, reason } => json!({
                 "event": "path_lost",
                 "peer": peer,
                 "path_id": path_id,
@@ -322,10 +318,7 @@ impl NodeEvent {
                 "context": context,
                 "reason": reason,
             }),
-            NodeEvent::PeeringKeepaliveMissed {
-                context,
-                missed_count,
-            } => json!({
+            NodeEvent::PeeringKeepaliveMissed { context, missed_count } => json!({
                 "event": "peering_keepalive_missed",
                 "context": context,
                 "missed_count": missed_count,
@@ -513,9 +506,7 @@ fn send(event: PublishedEvent) -> Result<()> {
             mpsc::error::TrySendError::Full(_) => {
                 Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputBackpressure)
             }
-            mpsc::error::TrySendError::Closed(_) => {
-                Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputClosed)
-            }
+            mpsc::error::TrySendError::Closed(_) => Error::ServiceRuntime(bee_core::ServiceRuntimeError::OutputClosed),
         })
 }
 

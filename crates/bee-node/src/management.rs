@@ -16,8 +16,8 @@ use bee_core::{
     identity::Identity,
     ipam::{self, AddressClaim},
     management::{
-        AddressClaimId, AddressClaimKind, Commit, Op, OpId, OperationClaims, PERMANENT,
-        ReleaseAddress, ReserveAddress, State,
+        AddressClaimId, AddressClaimKind, Commit, Op, OpId, OperationClaims, PERMANENT, ReleaseAddress, ReserveAddress,
+        State,
     },
 };
 use std::{
@@ -45,9 +45,7 @@ pub(crate) fn log_governance_action(
     use bee_core::management::Action;
     if !matches!(
         action,
-        Action::SetConnectivityPolicy(_)
-            | Action::PutFirewallRule(_)
-            | Action::RemoveFirewallRule(_)
+        Action::SetConnectivityPolicy(_) | Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_)
     ) {
         return;
     }
@@ -258,10 +256,7 @@ impl Plane {
             && self.routes_version != self.version.load(Ordering::Acquire)
     }
 
-    pub(crate) fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         if self.busy && !self.disabled {
             return self.completed.poll_ready(cx);
         }
@@ -281,9 +276,7 @@ impl Plane {
             .as_ref()
             .is_some_and(|key| key.public() != config.governance_public)
         {
-            return Err(Error::ManagementState(
-                bee_core::ManagementStateError::NotRootWriter,
-            ));
+            return Err(Error::ManagementState(bee_core::ManagementStateError::NotRootWriter));
         }
         let mut store = store::Store::open(
             &config.state_file,
@@ -311,10 +304,7 @@ impl Plane {
             &seed.encode_store()?,
         )?;
         address_store.ensure_healthy()?;
-        version.store(
-            store.generation().max(address_store.generation()),
-            Ordering::Release,
-        );
+        version.store(store.generation().max(address_store.generation()), Ordering::Release);
         let mut restored: Option<ipam::State> = None;
         // The files are not an atomic pair. An interruption can leave governance ahead
         // of IPAM. Reauthorize both IPAM images against the newest durable governance,
@@ -326,67 +316,50 @@ impl Plane {
             }
             restored = Some(next);
         }
-        let addresses =
-            Arc::new(restored.ok_or(Error::Store(bee_core::StoreError::IpamStateRequired))?);
+        let addresses = Arc::new(restored.ok_or(Error::Store(bee_core::StoreError::IpamStateRequired))?);
         #[cfg(target_os = "linux")]
-        let grants = peering_grants::PeeringGrantService::open(
-            &store::normalize(&config)?.state_file,
-            network,
-            false,
-        )?;
+        let grants = peering_grants::PeeringGrantService::open(&store::normalize(&config)?.state_file, network, false)?;
         #[cfg(target_os = "linux")]
         if let Some(service) = &grants {
-            service
-                .issuer
-                .occupancy()
-                .check_view(&state, &addresses, wall)?;
+            service.issuer.occupancy().check_view(&state, &addresses, wall)?;
         }
         let ready = Arc::new(AtomicBool::new(!state.is_unavailable()));
         let shared = ready.clone();
         let (sender, receiver) = mpsc::sync_channel::<Candidate>(1);
         let (finished, completed) = bee_platform::worker::WorkerReplies::channel();
-        let worker = thread::Builder::new()
-            .name("mesh-config-store".into())
-            .spawn(move || {
-                while let Ok(candidate) = receiver.recv() {
-                    let started = Instant::now();
-                    let result = (|| {
-                        let encoded = candidate
-                            .addresses
-                            .encode_store()
-                            .map_err(CommitFailure::stop)?;
-                        if let Some(configuration) = candidate.configuration
-                            && let Err(error) = store.commit(configuration)
-                        {
-                            // Store health proves a failed seek/first write did not change
-                            // either durable view. Everything else stays fail-closed.
-                            return Err(CommitFailure {
-                                retryable: store.is_healthy() && matches!(error, Error::Io(_)),
-                                error,
-                            });
-                        }
-                        address_store
-                            .commit(&encoded)
-                            .map_err(CommitFailure::stop)?;
-                        Ok(Published {
-                            configuration: Arc::new(
-                                store.state().map_err(CommitFailure::stop)?.clone(),
-                            ),
-                            addresses: Arc::new(candidate.addresses),
-                        })
-                    })();
-                    telemetry.observe(
-                        crate::telemetry::HistogramKind::ManagementPersistMicros,
-                        started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
-                    );
-                    if result.is_err() {
-                        shared.store(false, Ordering::Release);
+        let worker = thread::Builder::new().name("mesh-config-store".into()).spawn(move || {
+            while let Ok(candidate) = receiver.recv() {
+                let started = Instant::now();
+                let result = (|| {
+                    let encoded = candidate.addresses.encode_store().map_err(CommitFailure::stop)?;
+                    if let Some(configuration) = candidate.configuration
+                        && let Err(error) = store.commit(configuration)
+                    {
+                        // Store health proves a failed seek/first write did not change
+                        // either durable view. Everything else stays fail-closed.
+                        return Err(CommitFailure {
+                            retryable: store.is_healthy() && matches!(error, Error::Io(_)),
+                            error,
+                        });
                     }
-                    if finished.blocking_send(result).is_err() {
-                        break;
-                    }
+                    address_store.commit(&encoded).map_err(CommitFailure::stop)?;
+                    Ok(Published {
+                        configuration: Arc::new(store.state().map_err(CommitFailure::stop)?.clone()),
+                        addresses: Arc::new(candidate.addresses),
+                    })
+                })();
+                telemetry.observe(
+                    crate::telemetry::HistogramKind::ManagementPersistMicros,
+                    started.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+                );
+                if result.is_err() {
+                    shared.store(false, Ordering::Release);
                 }
-            })?;
+                if finished.blocking_send(result).is_err() {
+                    break;
+                }
+            }
+        })?;
         Ok(Self {
             state,
             ready,
@@ -473,11 +446,7 @@ impl Plane {
         match candidate.accept(commit) {
             Ok(_) => self.persist(candidate),
             Err(error) => {
-                if candidate.is_unavailable()
-                    || matches!(
-                        error,
-                        Error::Governance(GovernanceError::AuthorEquivocation)
-                    )
+                if candidate.is_unavailable() || matches!(error, Error::Governance(GovernanceError::AuthorEquivocation))
                 {
                     self.persist(candidate)?;
                 }
@@ -487,9 +456,7 @@ impl Plane {
     }
     fn persist(&mut self, candidate: State) -> Result<()> {
         let mut addresses = (*self.addresses).clone();
-        self.materialization_failed = addresses
-            .tick(&candidate, self.clock.0, self.clock.1)
-            .is_err();
+        self.materialization_failed = addresses.tick(&candidate, self.clock.0, self.clock.1).is_err();
         self.enqueue_candidate(Candidate {
             configuration: Some(candidate),
             addresses,
@@ -535,10 +502,7 @@ impl Plane {
     }
 
     #[cfg(target_os = "linux")]
-    fn acl_scope(
-        &self,
-        update: &bee_core::management::Action,
-    ) -> Option<(NodeId, bee_core::management::ResourceId)> {
+    fn acl_scope(&self, update: &bee_core::management::Action) -> Option<(NodeId, bee_core::management::ResourceId)> {
         use bee_core::management::Action;
         match update {
             Action::PutAclRule(rule) => {
@@ -549,10 +513,7 @@ impl Plane {
                     .is_none_or(|old| (old.subject, old.resource) == scope)
                     .then_some(scope)
             }
-            Action::RemoveAclRule(remove) => self
-                .state
-                .rule(&remove.rule)
-                .map(|old| (old.subject, old.resource)),
+            Action::RemoveAclRule(remove) => self.state.rule(&remove.rule).map(|old| (old.subject, old.resource)),
             _ => None,
         }
     }
@@ -564,10 +525,7 @@ impl Plane {
             return None;
         }
         let update = Self::single_update(&self.state, &published.configuration)?;
-        if matches!(
-            update,
-            Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_)
-        ) {
+        if matches!(update, Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_)) {
             return Some(Vec::new());
         }
         let (subject, resource) = self.acl_scope(&update)?;
@@ -575,11 +533,7 @@ impl Plane {
     }
 
     #[cfg(target_os = "linux")]
-    fn acl_addresses(
-        &self,
-        subject: NodeId,
-        resource: bee_core::management::ResourceId,
-    ) -> Option<Vec<IpAddr>> {
+    fn acl_addresses(&self, subject: NodeId, resource: bee_core::management::ResourceId) -> Option<Vec<IpAddr>> {
         use bee_core::management::node_resource;
         let incoming = resource == node_resource(&self.owner);
         if !incoming && subject != self.owner {
@@ -630,14 +584,10 @@ impl Plane {
         let update = candidate
             .configuration
             .as_ref()
-            .filter(|_| {
-                !self.materialization_failed
-                    && candidate.addresses.revision() == self.addresses.revision()
-            })
+            .filter(|_| !self.materialization_failed && candidate.addresses.revision() == self.addresses.revision())
             .and_then(|next| Self::single_update(&self.state, next));
         let confirmed = self.ready.load(Ordering::Acquire)
-            && (!self.routes_required
-                || self.routes_version == self.version.load(Ordering::Acquire));
+            && (!self.routes_required || self.routes_version == self.version.load(Ordering::Acquire));
         // 全新放行规则只扩大权限。其他防火墙变更由内置桥接器在写盘期间同时限制新旧范围。
         self.write_policy = match update.as_ref() {
             Some(Action::PutFirewallRule(put))
@@ -687,10 +637,7 @@ impl Plane {
                 && self.write_policy == WritePolicy::Pause
                 && (candidate.configuration.is_none()
                     || self.host.pending_acl.is_some()
-                    || matches!(
-                        update,
-                        Some(Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_))
-                    )))
+                    || matches!(update, Some(Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_)))))
             .then(Instant::now);
         }
         if self.write_policy == WritePolicy::Pause {
@@ -742,12 +689,7 @@ impl Plane {
             let occupancy = service.issuer.occupancy();
             match &op.action {
                 Action::ReleaseAddress(release) => {
-                    if let Some(claim) = self
-                        .state
-                        .claims()
-                        .iter()
-                        .find(|claim| claim.claim == release.claim)
-                    {
+                    if let Some(claim) = self.state.claims().iter().find(|claim| claim.claim == release.claim) {
                         occupancy.check_release(claim.realm, claim.address, wall)?;
                     }
                 }
@@ -771,8 +713,7 @@ impl Plane {
             });
             ipam::validate_pools(&pools)?;
         }
-        if matches!(&op.action,bee_core::management::Action::ReserveAddress(claim) if !claim.kind.is_static())
-        {
+        if matches!(&op.action,bee_core::management::Action::ReserveAddress(claim) if !claim.kind.is_static()) {
             return Err(bee_core::DecodeError::InvalidValue {
                 field: "management reservation kind",
                 reason: "reservation must be static",
@@ -817,14 +758,10 @@ impl Plane {
         self.clock = (wall, now);
         let packet = Packet::decode(bytes)?;
         if packet.network != self.state.network() {
-            return Err(Error::ManagementState(
-                bee_core::ManagementStateError::NetworkMismatch,
-            ));
+            return Err(Error::ManagementState(bee_core::ManagementStateError::NetworkMismatch));
         }
         if packet.epoch != self.state.epoch() {
-            return Err(Error::ManagementState(
-                bee_core::ManagementStateError::EpochMismatch,
-            ));
+            return Err(Error::ManagementState(bee_core::ManagementStateError::EpochMismatch));
         }
         match packet.message {
             #[cfg(windows)]
@@ -883,22 +820,13 @@ impl Plane {
                 }
                 return Ok(());
             }
-            if self.claims.len() >= 64
-                || self
-                    .claims
-                    .iter()
-                    .filter(|(source, _)| *source == peer)
-                    .count()
-                    >= 8
-            {
+            if self.claims.len() >= 64 || self.claims.iter().filter(|(source, _)| *source == peer).count() >= 8 {
                 return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
             }
             self.claims.push_back((peer, claim));
             return Ok(());
         }
-        let effects = self
-            .sync
-            .receive(peer, bytes, &self.state, wall, now, !self.busy)?;
+        let effects = self.sync.receive(peer, bytes, &self.state, wall, now, !self.busy)?;
         self.effects(effects, peers, wall)
     }
     // Claims received while the writer was busy must reach arbitration before an
@@ -927,18 +855,11 @@ impl Plane {
                 Some((allocation, pool, cidr))
             })
             .collect();
-        let preferences = [
-            policy.prefer_v4.map(IpAddr::V4),
-            policy.prefer_v6.map(IpAddr::V6),
-        ];
+        let preferences = [policy.prefer_v4.map(IpAddr::V4), policy.prefer_v6.map(IpAddr::V6)];
         let invalid = preferences.map(|preferred| {
             preferred.is_some_and(|ip| {
-                pools
-                    .iter()
-                    .any(|(_, pool, _)| pool.address.is_ipv4() == ip.is_ipv4())
-                    && !pools
-                        .iter()
-                        .any(|(_, _, cidr)| cidr.contains(ip) && cidr.usable(ip))
+                pools.iter().any(|(_, pool, _)| pool.address.is_ipv4() == ip.is_ipv4())
+                    && !pools.iter().any(|(_, _, cidr)| cidr.contains(ip) && cidr.usable(ip))
             })
         });
         let mut error = invalid
@@ -965,8 +886,7 @@ impl Plane {
                     .is_some_and(|entry| match entry.phase {
                         ipam::Phase::Proposed | ipam::Phase::Tentative => true,
                         ipam::Phase::Active => {
-                            entry.valid_until.saturating_sub(wall)
-                                > u64::from(pool.lease_secs / 3).min(30)
+                            entry.valid_until.saturating_sub(wall) > u64::from(pool.lease_secs / 3).min(30)
                         }
                         _ => false,
                     })
@@ -988,8 +908,7 @@ impl Plane {
             ) {
                 Ok(claim) => proposals.push(claim),
                 Err(
-                    failure @ (Error::Invalid("MANAGEMENT_OUT_OF_POOL")
-                    | Error::Ipam(IpamError::PreferredIpConflict)),
+                    failure @ (Error::Invalid("MANAGEMENT_OUT_OF_POOL") | Error::Ipam(IpamError::PreferredIpConflict)),
                 ) => {
                     error.get_or_insert(failure);
                 }
@@ -1052,10 +971,7 @@ impl Plane {
             .state
             .pools()
             .into_iter()
-            .filter(|pool| {
-                pool.realm == candidate.realm()
-                    && pool.kind == bee_core::management::PoolKind::Guest
-            })
+            .filter(|pool| pool.realm == candidate.realm() && pool.kind == bee_core::management::PoolKind::Guest)
             .collect();
         for lease in &self.guest_leases {
             if !self.guest_requests.contains(&lease.proof())
@@ -1072,9 +988,7 @@ impl Plane {
                             && entry.authority_proof == lease.proof()
                             && matches!(
                                 entry.phase,
-                                ipam::Phase::Active
-                                    | ipam::Phase::Proposed
-                                    | ipam::Phase::Tentative
+                                ipam::Phase::Active | ipam::Phase::Proposed | ipam::Phase::Tentative
                             )
                     }),
                     pool.pool,
@@ -1101,8 +1015,7 @@ impl Plane {
                         && match entry.phase {
                             ipam::Phase::Proposed | ipam::Phase::Tentative => true,
                             ipam::Phase::Active => {
-                                entry.valid_until.saturating_sub(wall)
-                                    > u64::from(pool.lease_secs / 3).min(30)
+                                entry.valid_until.saturating_sub(wall) > u64::from(pool.lease_secs / 3).min(30)
                             }
                             _ => false,
                         }
@@ -1136,17 +1049,8 @@ impl Plane {
         error.map_or(Ok(proposals), Err)
     }
 
-    fn resources(
-        &mut self,
-        identity: &Identity,
-        peers: &[NodeId],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
-        if self.busy
-            || self.disabled
-            || (now < self.resource_at && !self.has_pending_member_claims())
-        {
+    fn resources(&mut self, identity: &Identity, peers: &[NodeId], wall: u64, now: u64) -> Result<()> {
+        if self.busy || self.disabled || (now < self.resource_at && !self.has_pending_member_claims()) {
             return Ok(());
         }
         self.resource_at = now.saturating_add(100);
@@ -1194,10 +1098,7 @@ impl Plane {
             return;
         }
         self.auto_pin_seen = Some(signature);
-        let Some(entries) = self
-            .addresses
-            .validated_member_entries_at(&self.state, wall)
-        else {
+        let Some(entries) = self.addresses.validated_member_entries_at(&self.state, wall) else {
             return;
         };
         let realm = self.addresses.realm();
@@ -1212,10 +1113,7 @@ impl Plane {
             if pool.kind != bee_core::management::PoolKind::Member
                 || pool.realm != realm
                 || pool.address.is_ipv6() != entry.address.is_ipv6()
-                || !self
-                    .state
-                    .member(&entry.node, wall)
-                    .is_some_and(|member| member.data)
+                || !self.state.member(&entry.node, wall).is_some_and(|member| member.data)
             {
                 continue;
             }
@@ -1247,12 +1145,9 @@ impl Plane {
                 return;
             }
             if reserved
-                || self.state.released_static_reservation(
-                    realm,
-                    entry.pool,
-                    entry.node,
-                    entry.address,
-                )
+                || self
+                    .state
+                    .released_static_reservation(realm, entry.pool, entry.node, entry.address)
             {
                 continue;
             }
@@ -1308,9 +1203,7 @@ impl Plane {
         ) else {
             return false;
         };
-        if self.state.validate_proposal(&op, wall).is_err()
-            || self.validate_resources(&op, wall).is_err()
-        {
+        if self.state.validate_proposal(&op, wall).is_err() || self.validate_resources(&op, wall).is_err() {
             return false;
         }
         self.proposals.push_back(op);
@@ -1373,11 +1266,7 @@ impl Plane {
                         cursor = commit.seq + 1;
                     }
                 }
-                let records: Vec<_> = self
-                    .state
-                    .commits_from(previous + 1, 8)
-                    .into_iter()
-                    .collect();
+                let records: Vec<_> = self.state.commits_from(previous + 1, 8).into_iter().collect();
                 for record in records {
                     let bytes = self.packet(Message::Record(record))?;
                     self.flood(peers, bytes);
@@ -1391,11 +1280,7 @@ impl Plane {
                 for claim in std::mem::take(&mut self.announcements) {
                     let packet = self.packet(Message::AddressClaim(claim.encode()?))?;
                     let effects = Effects {
-                        outbound: peers
-                            .iter()
-                            .take(QUEUE)
-                            .map(|peer| (*peer, packet.clone()))
-                            .collect(),
+                        outbound: peers.iter().take(QUEUE).map(|peer| (*peer, packet.clone())).collect(),
                         ..Effects::default()
                     };
                     self.effects(effects, peers, wall)?;
@@ -1478,13 +1363,7 @@ impl Drop for Plane {
 
 impl Node {
     /// Opens management only for the immutable context bound into the member journal.
-    pub fn enable_management(
-        &mut self,
-        config: Config,
-        signer: Option<Identity>,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub fn enable_management(&mut self, config: Config, signer: Option<Identity>, wall: u64, now: u64) -> Result<()> {
         self.check_management_available()?;
         if self.management_plane.is_some() || self.access_gate.management_view.is_some() {
             return Err(Error::Rpc(RpcFailure::Conflict));
@@ -1497,10 +1376,7 @@ impl Node {
         if self.enrollment.is_none() {
             return Err(Error::Rpc(RpcFailure::MembershipNotEnabled));
         }
-        store::check_config(
-            &config,
-            &self.enrollment.as_ref().expect("checked").management_config,
-        )?;
+        store::check_config(&config, &self.enrollment.as_ref().expect("checked").management_config)?;
         self.access_gate.management_failed = true;
         let plane = Plane::open(
             config.clone(),
@@ -1528,11 +1404,7 @@ impl Node {
         self.management_plane = Some(plane);
         self.access_gate.management_failed = false;
         self.inbox.clear();
-        self.enrollment
-            .as_mut()
-            .expect("checked")
-            .autonomy
-            .request_refresh();
+        self.enrollment.as_mut().expect("checked").autonomy.request_refresh();
         Ok(())
     }
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
@@ -1554,10 +1426,7 @@ impl Node {
             };
             claims[index] += 1;
         }
-        let pending = plane.sync.resources().0
-            + plane.proposals.len()
-            + plane.claims.len()
-            + usize::from(plane.busy);
+        let pending = plane.sync.resources().0 + plane.proposals.len() + plane.claims.len() + usize::from(plane.busy);
         let leases = plane
             .guest_leases
             .iter()
@@ -1567,11 +1436,7 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    fn collect_guest_leases(
-        &mut self,
-        wall: u64,
-        now: u64,
-    ) -> Result<Option<Vec<ipam::GuestLease>>> {
+    fn collect_guest_leases(&mut self, wall: u64, now: u64) -> Result<Option<Vec<ipam::GuestLease>>> {
         if !self.management_ready() || self.service_pending() {
             return Ok(None);
         }
@@ -1611,11 +1476,7 @@ impl Node {
             .as_ref()
             .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
         let mut leases = service.address_leases(&needed, &enrollment.members, wall, now)?;
-        let previous: std::collections::BTreeSet<_> = plane
-            .guest_leases
-            .iter()
-            .map(ipam::GuestLease::node)
-            .collect();
+        let previous: std::collections::BTreeSet<_> = plane.guest_leases.iter().map(ipam::GuestLease::node).collect();
         leases.sort_by_key(|lease| (!previous.contains(&lease.node()), lease.proof()));
         let mut owners = std::collections::BTreeSet::new();
         leases.retain(|lease| {
@@ -1662,9 +1523,7 @@ impl Node {
         if plane.owner != owner || plane.disabled {
             return Err(Error::Governance(GovernanceError::Unavailable));
         }
-        if plane.guest_requests.len() >= ipam::MAX_LEASES
-            && !plane.guest_requests.contains(&lease.proof())
-        {
+        if plane.guest_requests.len() >= ipam::MAX_LEASES && !plane.guest_requests.contains(&lease.proof()) {
             return Err(Error::Capacity(bee_core::CapacityError::GuestLeases));
         }
         let owners: std::collections::BTreeSet<_> = plane
@@ -1676,11 +1535,7 @@ impl Node {
         if owners.len() >= ipam::MAX_ACTIVE_GUEST && !owners.contains(&lease.node()) {
             return Err(Error::Capacity(bee_core::CapacityError::GuestLeases));
         }
-        if !plane
-            .guest_leases
-            .iter()
-            .any(|known| known.proof() == lease.proof())
-        {
+        if !plane.guest_leases.iter().any(|known| known.proof() == lease.proof()) {
             if plane.guest_leases.len() >= ipam::MAX_LEASES {
                 return Err(Error::Capacity(bee_core::CapacityError::GuestLeases));
             }
@@ -1753,9 +1608,11 @@ impl Node {
         }
         let proof = ipam::guest_proof(self.trust.network, grant, index)?;
         let principal = bee_core::management::principal_id(&self.identity.public());
-        let Some(lease) = plane.guest_leases.iter().find(|lease| {
-            lease.proof() == proof && lease.allocator() == principal && lease.expires() > wall
-        }) else {
+        let Some(lease) = plane
+            .guest_leases
+            .iter()
+            .find(|lease| lease.proof() == proof && lease.allocator() == principal && lease.expires() > wall)
+        else {
             return Ok(None);
         };
         match plane
@@ -1940,13 +1797,11 @@ impl Node {
             .management_plane
             .as_mut()
             .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
-        if !plane.ready.load(Ordering::Acquire) || plane.version.load(Ordering::Acquire) != version
-        {
+        if !plane.ready.load(Ordering::Acquire) || plane.version.load(Ordering::Acquire) != version {
             return Err(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"));
         }
         #[cfg(target_os = "linux")]
-        let refresh_gateways =
-            plane.routes_version != version && !self.peering.gateway_groups.is_empty();
+        let refresh_gateways = plane.routes_version != version && !self.peering.gateway_groups.is_empty();
         plane.routes_version = version;
         #[cfg(target_os = "linux")]
         let check_endpoints = if plane.write_policy == WritePolicy::NodeAcl {
@@ -1980,8 +1835,7 @@ impl Node {
             .management_plane
             .as_mut()
             .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
-        if !plane.ready.load(Ordering::Acquire) || plane.version.load(Ordering::Acquire) != address
-        {
+        if !plane.ready.load(Ordering::Acquire) || plane.version.load(Ordering::Acquire) != address {
             return Err(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"));
         }
         plane.host.kernel_routes = Some((address, routing, kernel));
@@ -2012,19 +1866,12 @@ impl Node {
         let plane = self.management_plane.as_ref()?;
         let (address, routing, kernel) = plane.host.kernel_routes?;
         (self.managed_business_ready()
-            && self
-                .address_view()
-                .is_some_and(|view| view.version == address)
+            && self.address_view().is_some_and(|view| view.version == address)
             && self.routing_version() == routing)
             .then_some(kernel)
     }
 
-    pub(crate) fn business_ip(
-        &self,
-        peer: NodeId,
-        ipv6: bool,
-        wall: u64,
-    ) -> Option<std::net::IpAddr> {
+    pub(crate) fn business_ip(&self, peer: NodeId, ipv6: bool, wall: u64) -> Option<std::net::IpAddr> {
         let view = self.access_gate.management_view.as_ref()?;
         view.address_for(peer, ipv6, wall)
     }
@@ -2042,9 +1889,7 @@ impl Node {
             .as_mut()
             .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
         if signer.public() != plane.state.root() {
-            return Err(Error::ManagementState(
-                bee_core::ManagementStateError::NotRootWriter,
-            ));
+            return Err(Error::ManagementState(bee_core::ManagementStateError::NotRootWriter));
         }
         if plane.signer.is_some() {
             return Err(Error::Rpc(RpcFailure::Conflict));
@@ -2054,10 +1899,7 @@ impl Node {
     }
 
     /// 治理/租约/成员资格修订指纹；任何一项变化都要求重新计算有效订阅。
-    pub(crate) fn multicast_authorization_revision(
-        &self,
-        now: u64,
-    ) -> MulticastAuthorizationRevision {
+    pub(crate) fn multicast_authorization_revision(&self, now: u64) -> MulticastAuthorizationRevision {
         let governance_available = self.check_management_available().is_ok();
         let view = self.access_gate.management_view.as_ref();
         let view_active = view.is_some_and(ManagementView::active);
@@ -2138,11 +1980,8 @@ impl Node {
         wall: u64,
         facts: &'a bee_core::multicast::authorization::MemberFacts,
         local: &'a bee_core::multicast::authorization::LocalMulticastSelection,
-    ) -> bee_core::multicast::authorization::AuthorizationContext<'a, bee_core::management::State>
-    {
-        use bee_core::multicast::authorization::{
-            AuthorizationContext, DEFAULT_VIRTUAL_DOMAIN, MulticastPathScope,
-        };
+    ) -> bee_core::multicast::authorization::AuthorizationContext<'a, bee_core::management::State> {
+        use bee_core::multicast::authorization::{AuthorizationContext, DEFAULT_VIRTUAL_DOMAIN, MulticastPathScope};
         AuthorizationContext {
             grants: state,
             wall,
@@ -2181,12 +2020,7 @@ impl Node {
     ) -> std::result::Result<bool, bee_core::multicast::authorization::MulticastAuthError> {
         let (state, wall, facts) = self.multicast_context(now)?;
         let context = self.multicast_authorization_context(state, wall, &facts, local);
-        bee_core::multicast::authorization::subscribe_source_allowed(
-            &context,
-            group,
-            application,
-            source,
-        )
+        bee_core::multicast::authorization::subscribe_source_allowed(&context, group, application, source)
     }
 
     /// Last durable facts for diagnostics; use authorized_config for enforcing current access.
@@ -2216,12 +2050,9 @@ impl Node {
     }
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn config_proposal_queued(&self, id: &bee_core::management::OpId) -> bool {
-        self.management_plane.as_ref().is_some_and(|plane| {
-            plane
-                .proposals
-                .iter()
-                .any(|op| op.id().is_ok_and(|known| &known == id))
-        })
+        self.management_plane
+            .as_ref()
+            .is_some_and(|plane| plane.proposals.iter().any(|op| op.id().is_ok_and(|known| &known == id)))
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -2263,9 +2094,7 @@ impl Node {
     /// The host withdrew the writer (worker loss, refused persist) without the state itself
     /// being latched. Losing the worker is irreversible for this process.
     pub fn management_writer_lost(&self) -> bool {
-        self.management_plane
-            .as_ref()
-            .is_some_and(|plane| plane.disabled)
+        self.management_plane.as_ref().is_some_and(|plane| plane.disabled)
     }
 
     /// The host refused to publish the address projection of a durable state. That is a
@@ -2313,29 +2142,23 @@ impl Node {
                 .pending_acl
                 .filter(|_| plane.write_policy == WritePolicy::NodeAcl);
         }
-        let ready = (!plane.busy
-            || (plane.write_policy != WritePolicy::Pause && plane.ready.load(Ordering::Acquire)))
+        let ready = (!plane.busy || (plane.write_policy != WritePolicy::Pause && plane.ready.load(Ordering::Acquire)))
             && !plane.has_pending_member_claims()
             && !plane.disabled
             && !plane.materialization_failed
             && !plane.state.is_unavailable();
         #[cfg(target_os = "linux")]
-        let recheck_kernel = (self.kernel_relay_active()
-            || self.kernel_endpoint_epochs().next().is_some())
+        let recheck_kernel = (self.kernel_relay_active() || self.kernel_endpoint_epochs().next().is_some())
             && (!ready
-                || self
-                    .access_gate
-                    .management_view
-                    .as_ref()
-                    .is_none_or(|view| {
-                        !view.active()
-                            || view.addresses.revision() != plane.addresses.revision()
-                            || (view.state.head() != plane.state.head()
-                                && !Plane::approval_update(
-                                    &view.state,
-                                    Plane::single_update(&view.state, &plane.state).as_ref(),
-                                ))
-                    }));
+                || self.access_gate.management_view.as_ref().is_none_or(|view| {
+                    !view.active()
+                        || view.addresses.revision() != plane.addresses.revision()
+                        || (view.state.head() != plane.state.head()
+                            && !Plane::approval_update(
+                                &view.state,
+                                Plane::single_update(&view.state, &plane.state).as_ref(),
+                            ))
+                }));
         #[cfg(target_os = "linux")]
         if recheck_kernel {
             self.revoke_kernel_relay();
@@ -2369,11 +2192,7 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         if let Some(service) = &mut self.service_plane {
-            service.set_management_limit(
-                plane.state.clone(),
-                plane.ready.clone(),
-                plane.version.clone(),
-            );
+            service.set_management_limit(plane.state.clone(), plane.ready.clone(), plane.version.clone());
         }
         #[cfg(target_os = "linux")]
         let mut cross_link_wall = None;
@@ -2395,12 +2214,7 @@ impl Node {
                     .addresses
                     .entries()
                     .into_iter()
-                    .filter(|entry| {
-                        matches!(
-                            entry.phase,
-                            ipam::Phase::Conflict | ipam::Phase::Renumbering
-                        )
-                    })
+                    .filter(|entry| matches!(entry.phase, ipam::Phase::Conflict | ipam::Phase::Renumbering))
                     .map(|entry| entry.id)
                     .collect();
                 let conflicts = plane
@@ -2408,10 +2222,8 @@ impl Node {
                     .entries()
                     .into_iter()
                     .filter(|entry| {
-                        matches!(
-                            entry.phase,
-                            ipam::Phase::Conflict | ipam::Phase::Renumbering
-                        ) && !previous.contains(&entry.id)
+                        matches!(entry.phase, ipam::Phase::Conflict | ipam::Phase::Renumbering)
+                            && !previous.contains(&entry.id)
                     })
                     .count();
                 self.telemetry
@@ -2437,13 +2249,7 @@ impl Node {
             self.withdraw_unavailable_cross_links(effective_wall, now);
         }
     }
-    pub(crate) fn receive_management(
-        &mut self,
-        peer: NodeId,
-        bytes: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn receive_management(&mut self, peer: NodeId, bytes: &[u8], wall: u64, now: u64) -> Result<()> {
         let peers = self.management_peers(wall, now);
         let mut plane = self
             .management_plane
@@ -2484,9 +2290,7 @@ impl Node {
             let Some(&(peer, _)) = plane.outgoing.front() else {
                 break;
             };
-            if self.check_member_lease(peer, now, false).is_err()
-                || self.endpoint(peer, now, None).is_err()
-            {
+            if self.check_member_lease(peer, now, false).is_err() || self.endpoint(peer, now, None).is_err() {
                 plane.outgoing.pop_front();
                 continue;
             }

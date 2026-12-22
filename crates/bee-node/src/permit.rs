@@ -12,8 +12,8 @@
 #[cfg(feature = "isolated-kernel-fixture")]
 use bee_core::native::FIXTURE_UPNP_PORTS;
 use bee_core::native::{
-    Endpoint, GatewayMapping, Group, Host, HostBinding, Interface, Limits, Listener,
-    MappingProtocol, NativePermit, Pins, Protocol, Source, Spec,
+    Endpoint, GatewayMapping, Group, Host, HostBinding, Interface, Limits, Listener, MappingProtocol, NativePermit,
+    Pins, Protocol, Source, Spec,
 };
 use bee_core::policy::TransportPolicy;
 use bee_core::{Error, NetworkId, NodeId, Result};
@@ -46,11 +46,7 @@ pub(crate) use fixture::fixture_build_authority;
 
 const MAX_JSON: usize = 64 * 1024;
 fn require(ok: bool, code: &'static str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::Invalid(code))
-    }
+    if ok { Ok(()) } else { Err(Error::Invalid(code)) }
 }
 fn hex<const N: usize>(value: &str) -> Result<[u8; N]> {
     let out = bee_core::encoding::decode(value).ok_or(Error::Invalid("NATIVE_HEX"))?;
@@ -305,10 +301,7 @@ impl RawSubject {
             cleanup_id: optional_cleanup(self.cleanup_id)?,
             public_dht: self.public_dht,
             discovery_peers: self.discovery_peers,
-            gateway_mapping: self
-                .gateway_mapping
-                .map(RawGatewayMapping::into_mapping)
-                .transpose()?,
+            gateway_mapping: self.gateway_mapping.map(RawGatewayMapping::into_mapping).transpose()?,
         })
     }
 }
@@ -372,11 +365,7 @@ impl RawPermit {
 /// Failure is a refusal, never a downgrade: a permit that is malformed, out of date, addressed to
 /// another node or outside its own rate ceilings is an error, and the caller is then left with no
 /// policy at all.
-pub(crate) fn authorized_spec(
-    bytes: &[u8],
-    actual_network: NetworkId,
-    actual_local: NodeId,
-) -> Result<Spec> {
+pub(crate) fn authorized_spec(bytes: &[u8], actual_network: NetworkId, actual_local: NodeId) -> Result<Spec> {
     let spec = parse::<RawPermit>(bytes)?.into_spec()?;
     require(
         spec.network_id == actual_network && spec.local_node_id == actual_local,
@@ -401,9 +390,7 @@ fn read_protected(path: &Path) -> Result<Vec<u8>> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| Error::Invalid("NATIVE_FILE_OPEN"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|_| Error::Invalid("NATIVE_FILE_METADATA"))?;
+    let metadata = file.metadata().map_err(|_| Error::Invalid("NATIVE_FILE_METADATA"))?;
     let euid = rustix::process::geteuid().as_raw();
     check_file_metadata(&metadata, euid)?;
     let mut bytes = Vec::new();
@@ -457,8 +444,7 @@ fn check_observed(interface: &Interface, observed: &Observed) -> Result<()> {
     )?;
     require(
         observed.addresses.iter().all(|address| {
-            interface.addresses.contains(address)
-                || matches!(address, IpAddr::V6(ip) if ip.is_unicast_link_local())
+            interface.addresses.contains(address) || matches!(address, IpAddr::V6(ip) if ip.is_unicast_link_local())
         }),
         "NATIVE_OS_ADDRESS_UNDECLARED",
     )
@@ -481,8 +467,7 @@ fn kernel_reference(interface: &Interface) -> Result<Kernel> {
     // getifaddrs 与生产侧的 ioctl/proc 独立。地址按标签匹配，不能只按
     // ifindex 收集，否则会把 probe0:alias 之类的地址计入 probe0。
     use nix::net::if_::{InterfaceFlags, if_nametoindex};
-    let index =
-        if_nametoindex(interface.name.as_str()).map_err(|_| Error::Invalid("NATIVE_OS_INDEX"))?;
+    let index = if_nametoindex(interface.name.as_str()).map_err(|_| Error::Invalid("NATIVE_OS_INDEX"))?;
     require(index != 0 && index == interface.index, "NATIVE_OS_INDEX")?;
     let mut addresses = BTreeSet::new();
     let mut flags = InterfaceFlags::empty();
@@ -499,8 +484,7 @@ fn kernel_reference(interface: &Interface) -> Result<Kernel> {
             }
         }
     }
-    let physical_flags =
-        !flags.intersects(InterfaceFlags::IFF_LOOPBACK | InterfaceFlags::IFF_POINTOPOINT);
+    let physical_flags = !flags.intersects(InterfaceFlags::IFF_LOOPBACK | InterfaceFlags::IFF_POINTOPOINT);
     #[cfg(feature = "isolated-kernel-fixture")]
     let loopback = flags.contains(InterfaceFlags::IFF_LOOPBACK);
     // Point lookup only: a kernel device symlink is required, not a JSON physical label.
@@ -615,9 +599,7 @@ impl HostPermit {
     /// so it never widens what the core permit decided; it exists so one Node has exactly one
     /// transport authority value.
     pub(crate) fn adopt(policy: &dyn TransportPolicy, _: &Adoption) -> Option<Self> {
-        policy.permit().map(|native| Self {
-            native: native.clone(),
-        })
+        policy.permit().map(|native| Self { native: native.clone() })
     }
 
     /// Fixture-only admission for one unshared user/net namespace pair.
@@ -633,12 +615,7 @@ impl HostPermit {
         host_netns_inode: u64,
     ) -> Result<Self> {
         let permit = Self {
-            native: fixture::authorize_fixture(
-                spec,
-                authority,
-                host_userns_inode,
-                host_netns_inode,
-            )?,
+            native: fixture::authorize_fixture(spec, authority, host_userns_inode, host_netns_inode)?,
         };
         permit.check()?;
         Ok(permit)
@@ -734,12 +711,7 @@ impl TransportPolicy for HostPermit {
         self.native.check_outbound_source(protocol, local)
     }
 
-    fn check_accept(
-        &self,
-        protocol: Protocol,
-        local: SocketAddr,
-        remote: SocketAddr,
-    ) -> Result<u32> {
+    fn check_accept(&self, protocol: Protocol, local: SocketAddr, remote: SocketAddr) -> Result<u32> {
         self.native.check_accept(protocol, local, remote)
     }
 
@@ -747,12 +719,7 @@ impl TransportPolicy for HostPermit {
         self.native.check_discovery_endpoint(protocol, remote)
     }
 
-    fn check_discovery_peer(
-        &self,
-        protocol: Protocol,
-        peer: NodeId,
-        remote: SocketAddr,
-    ) -> Result<()> {
+    fn check_discovery_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
         self.native.check_discovery_peer(protocol, peer, remote)
     }
 
@@ -824,8 +791,7 @@ pub fn load_optional(
     actual_network: NetworkId,
     actual_local: NodeId,
 ) -> Result<Option<HostPermit>> {
-    path.map(|path| load(path, actual_network, actual_local))
-        .transpose()
+    path.map(|path| load(path, actual_network, actual_local)).transpose()
 }
 
 /// Test-only facts of the isolated fixture namespace; no production path reaches this module.
@@ -864,14 +830,8 @@ pub(crate) mod tests {
         let names = [
             (Host::new("local").unwrap(), Group::new("local").unwrap()),
             (Host::new("work").unwrap(), Group::new("work").unwrap()),
-            (
-                Host::new("node-a").unwrap(),
-                Group::new("shared-lan").unwrap(),
-            ),
-            (
-                Host::new("node-b").unwrap(),
-                Group::new("shared-lan").unwrap(),
-            ),
+            (Host::new("node-a").unwrap(), Group::new("shared-lan").unwrap()),
+            (Host::new("node-b").unwrap(), Group::new("shared-lan").unwrap()),
         ];
         let publics: Vec<_> = std::iter::once(node.identity.public())
             .chain(peers.iter().copied())
@@ -913,15 +873,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn assert_closed(node: &mut crate::Node, bound: SocketAddr, sent: (u64, u64)) {
-        assert!(
-            node.native_io
-                .native
-                .as_ref()
-                .unwrap()
-                .core()
-                .check()
-                .is_err()
-        );
+        assert!(node.native_io.native.as_ref().unwrap().core().check().is_err());
         assert_eq!(node.native_depth, 0);
         assert!(node.transports.sockets.is_empty() && node.transports.tcp.is_empty());
         assert!(node.enrollment.is_none() && node.service_plane.is_none());
@@ -932,15 +884,10 @@ pub(crate) mod tests {
                 && node.session_engine.sessions.is_empty()
                 && node.inbox.is_empty()
         );
-        assert_eq!(
-            (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
-            sent
-        );
+        assert_eq!((node.stats.udp_sent_frames, node.stats.tcp_sent_frames), sent);
         let _released_fd = std::net::UdpSocket::bind(bound).unwrap();
         assert!(node.poll(1000, 0).is_err());
-        assert!(
-            node.native_io.native.is_some() && node.enrollment.is_none() && node.pending.is_empty()
-        );
+        assert!(node.native_io.native.is_some() && node.enrollment.is_none() && node.pending.is_empty());
     }
 
     pub(super) fn encode(bytes: &[u8]) -> String {
@@ -968,11 +915,7 @@ pub(crate) mod tests {
     ///
     /// Tests that exercise an identity binding need a permit addressed to some *other* node, which
     /// by construction never matches the host this test runs on.
-    pub(crate) fn synthetic(
-        value: &Value,
-        network: NetworkId,
-        local: NodeId,
-    ) -> Result<HostPermit> {
+    pub(crate) fn synthetic(value: &Value, network: NetworkId, local: NodeId) -> Result<HostPermit> {
         let text = toml_edit::ser::to_string(value).map_err(|_| Error::Invalid("NATIVE_JSON"))?;
         let spec = authorized_spec(text.as_bytes(), network, local)?;
         Ok(HostPermit {
@@ -981,13 +924,9 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn fixture() -> (Value, Value, NodeId) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let local = bee_core::identity::node_id(&[7; 32]);
-        let hosts =
-            json!([{"name":"local", "public_key":encode(&[7;32]), "network_group":"local"}]);
+        let hosts = json!([{"name":"local", "public_key":encode(&[7;32]), "network_group":"local"}]);
         let subject = json!({
             "local_node_id": encode(&local),
             "interfaces": [{"name":"eth0", "index":2, "addresses":["192.0.2.1"]}],
@@ -1003,10 +942,7 @@ pub(crate) mod tests {
         object.insert("network_id".into(), json!(encode(&[4; 6])));
         object.insert("source_manifest_sha256".into(), json!(encode(&[1; 32])));
         object.insert("review_sha256".into(), json!(encode(&[2; 32])));
-        object.insert(
-            "operator_authorization_sha256".into(),
-            json!(encode(&[3; 32])),
-        );
+        object.insert("operator_authorization_sha256".into(), json!(encode(&[3; 32])));
         object.insert("created_at".into(), json!(now - 1));
         object.insert("expires_at".into(), json!(now + 300));
         object.insert("hosts".into(), hosts);
@@ -1045,9 +981,7 @@ pub(crate) mod tests {
         // A missing file is a refusal, and an absent path is not an error at all.
         assert!(load(Path::new("/nonexistent-host-permit"), network, local).is_err());
         assert!(load_optional(None, network, local).unwrap().is_none());
-        assert!(
-            load_optional(Some(Path::new("/nonexistent-host-permit")), network, local).is_err()
-        );
+        assert!(load_optional(Some(Path::new("/nonexistent-host-permit")), network, local).is_err());
     }
 
     #[test]
@@ -1151,10 +1085,7 @@ pub(crate) mod tests {
             let mut narrowed = permit.clone();
             narrowed[field] = value;
             let narrowed = spec(&narrowed).unwrap();
-            assert!(
-                NativePermit::authorize(narrowed.clone(), &declared).is_ok(),
-                "{field}"
-            );
+            assert!(NativePermit::authorize(narrowed.clone(), &declared).is_ok(), "{field}");
         }
         for (field, value) in [
             ("max_connections", json!(3)),
@@ -1173,10 +1104,7 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(declared.network_id, [4; 6]);
-        assert_eq!(
-            declared.local_node_id,
-            bee_core::identity::node_id(&[7; 32])
-        );
+        assert_eq!(declared.local_node_id, bee_core::identity::node_id(&[7; 32]));
         let _ = local;
     }
 
@@ -1289,10 +1217,7 @@ pub(crate) mod tests {
             let result = node.maintain(1000, 0);
             assert!(result.is_err());
             assert!(node.transports.sockets.is_empty());
-            assert!(
-                node.enrollment.is_some(),
-                "outer call still owns this metadata"
-            );
+            assert!(node.enrollment.is_some(), "outer call still owns this metadata");
             assert_eq!(node.pending.len(), 1, "local retry must not be reinserted");
             result
         });
@@ -1301,11 +1226,7 @@ pub(crate) mod tests {
         assert!(node.native_io.native.is_some());
         assert!(node.enrollment.is_none() && node.service_plane.is_none());
         assert!(node.pending.is_empty() && node.responses.is_empty());
-        assert!(
-            node.transports.neighbors.is_empty()
-                && node.path_runtime.routes.is_empty()
-                && node.inbox.is_empty()
-        );
+        assert!(node.transports.neighbors.is_empty() && node.path_runtime.routes.is_empty() && node.inbox.is_empty());
         let _freed_fd = std::net::UdpSocket::bind(bound).unwrap();
         assert!(node.poll(1000, 0).is_err());
         assert!(node.native_io.native.is_some() && node.pending.is_empty());
@@ -1336,10 +1257,7 @@ pub(crate) mod tests {
                 });
             }));
             let payload = unwind.unwrap_err();
-            assert_eq!(
-                payload.downcast_ref::<&str>(),
-                Some(&"synthetic native unwind")
-            );
+            assert_eq!(payload.downcast_ref::<&str>(), Some(&"synthetic native unwind"));
         });
         assert_closed(node, bound, sent);
     }
@@ -1382,10 +1300,7 @@ pub(crate) mod tests {
             let mut changed = permit_text.clone();
             changed.insert_str(
                 offset,
-                &format!(
-                    "{duplicate}{}",
-                    if section.is_empty() { "\n" } else { ", " }
-                ),
+                &format!("{duplicate}{}", if section.is_empty() { "\n" } else { ", " }),
             );
             assert!(
                 parse::<RawPermit>(changed.as_bytes()).is_err(),
@@ -1423,10 +1338,7 @@ pub(crate) mod tests {
         ] {
             let mut changed = permit.clone();
             *changed.pointer_mut(pointer).unwrap() = replacement;
-            assert!(
-                spec(&changed).is_err(),
-                "accepted non-string enum at {pointer}"
-            );
+            assert!(spec(&changed).is_err(), "accepted non-string enum at {pointer}");
         }
     }
 
@@ -1441,12 +1353,7 @@ pub(crate) mod tests {
         assert!(parse::<RawPermit>(permit.to_string().as_bytes()).is_err());
         assert!(parse::<RawPermit>(&[0xff]).is_err());
         assert!(parse::<RawPermit>(&vec![b' '; MAX_JSON + 1]).is_err());
-        for invalid in [
-            "0".repeat(64),
-            "A".repeat(64),
-            "1".repeat(63),
-            "g".repeat(64),
-        ] {
+        for invalid in ["0".repeat(64), "A".repeat(64), "1".repeat(63), "g".repeat(64)] {
             assert!(hex::<32>(&invalid).is_err());
         }
     }
@@ -1491,10 +1398,7 @@ pub(crate) mod tests {
         for link_local in ["fe80::1", "fe80::a00:27ff:fe12:3456"] {
             let address = link_local.parse::<IpAddr>().unwrap();
             observed.addresses.insert(address);
-            assert!(
-                check_observed(&interface, &observed).is_ok(),
-                "{link_local}"
-            );
+            assert!(check_observed(&interface, &observed).is_ok(), "{link_local}");
         }
         // Any other address the operator never declared is drift: the device no longer matches the
         // declaration that authorizes it, and the refusal names that predicate.
@@ -1534,10 +1438,7 @@ pub(crate) mod tests {
         let lo = Interface {
             name: "lo".into(),
             index: 1,
-            addresses: vec![
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(Ipv6Addr::LOCALHOST),
-            ],
+            addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
         };
         let kernel = kernel(&lo).expect("loopback exists on every Linux host");
         assert_eq!(kernel.index, 1);
@@ -1548,10 +1449,7 @@ pub(crate) mod tests {
         // production predicate every build shares.
         #[cfg(feature = "isolated-kernel-fixture")]
         assert!(kernel.loopback);
-        assert!(
-            !kernel.physical,
-            "a virtual link must never report a device symlink"
-        );
+        assert!(!kernel.physical, "a virtual link must never report a device symlink");
         // `observe` refuses loopback by name for the production policy, so this predicate is
         // checked directly: the device class is the first thing that makes a virtual interface
         // ineligible.
@@ -1597,15 +1495,7 @@ pub(crate) mod tests {
         let netns = std::fs::metadata("/proc/self/ns/net").unwrap().ino();
         // The current (host) namespaces can never become the isolated pair.
         for (host_userns, host_netns) in [(userns, netns), (0, netns), (userns, 0)] {
-            assert!(
-                HostPermit::isolated_fixture(
-                    declaration.clone(),
-                    &declaration,
-                    host_userns,
-                    host_netns
-                )
-                .is_err()
-            );
+            assert!(HostPermit::isolated_fixture(declaration.clone(), &declaration, host_userns, host_netns).is_err());
         }
         // Even with distinct anchors the host uid map and capabilities fail the fixture checks.
         assert!(
@@ -1627,10 +1517,7 @@ pub(crate) mod tests {
             let path = std::env::temp_dir().join(format!(
                 "mesh-permit-{}-{}-{}",
                 std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos(),
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir(&path).unwrap();
@@ -1686,10 +1573,7 @@ pub(crate) mod tests {
         // the shared property rather than one host's kernel layout.
         let refused = load(&path, [4; 6], local);
         assert!(
-            matches!(
-                &refused,
-                Err(Error::Invalid("NATIVE_OS_INDEX" | "NATIVE_OS_ADDRESS"))
-            ),
+            matches!(&refused, Err(Error::Invalid("NATIVE_OS_INDEX" | "NATIVE_OS_ADDRESS"))),
             "unexpected refusal: {:?}",
             refused.as_ref().err()
         );

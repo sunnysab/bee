@@ -4,9 +4,7 @@ use crate::permit::{HostPermit, fixture_build_authority};
 use bee_core::{
     Error, Result,
     identity::{Identity, network_id},
-    native::{
-        Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Protocol, Source, Spec,
-    },
+    native::{Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, Protocol, Source, Spec},
 };
 use mainline::{DatagramIo, Dht, Id};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -15,9 +13,7 @@ use std::time::{Duration, Instant};
 
 fn anchor(name: &str) -> Result<u64> {
     let value = std::env::var(name).map_err(|_| Error::Invalid("NATIVE_TEST_ANCHOR"))?;
-    let value = value
-        .parse::<u64>()
-        .map_err(|_| Error::Invalid("NATIVE_TEST_ANCHOR"))?;
+    let value = value.parse::<u64>().map_err(|_| Error::Invalid("NATIVE_TEST_ANCHOR"))?;
     if value == 0 {
         return Err(Error::Invalid("NATIVE_TEST_ANCHOR"));
     }
@@ -29,11 +25,7 @@ fn fixture(control_objects_per_second: u16) -> Result<(Spec, HostPermit, [Identi
     if !build.public_dht {
         return Err(Error::Invalid("NATIVE_TEST_DHT_ROLE"));
     }
-    let identities = [
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ];
+    let identities = [Identity::generate()?, Identity::generate()?, Identity::generate()?];
     let hosts = [
         Host::new("local").unwrap(),
         Host::new("work").unwrap(),
@@ -168,9 +160,7 @@ fn owned_native_dht_budget_recovers_after_refill() -> Result<()> {
         Err(Error::Dht(bee_core::DhtError::NativeIoRetry))
     ));
     assert!(!status.fatal());
-    clone
-        .core()
-        .charge_bytes(spec.limits.max_bytes_per_second as usize)?;
+    clone.core().charge_bytes(spec.limits.max_bytes_per_second as usize)?;
     let bytes_depleted_at = Instant::now();
     let recovered_epoch = status.sample()?;
     std::thread::sleep(Duration::from_secs(1).saturating_sub(bytes_depleted_at.elapsed()));
@@ -192,9 +182,7 @@ fn server(local: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> Result<Dht> {
         .bind_address(*local.ip())
         .port(local.port())
         .bootstrap(bootstrap);
-    builder
-        .build()
-        .map_err(|_| Error::Invalid("NATIVE_TEST_SERVER"))
+    builder.build().map_err(|_| Error::Invalid("NATIVE_TEST_SERVER"))
 }
 fn client(local: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> Result<Dht> {
     let mut builder = Dht::builder();
@@ -203,9 +191,7 @@ fn client(local: SocketAddrV4, bootstrap: &[SocketAddrV4]) -> Result<Dht> {
         .bind_address(*local.ip())
         .port(local.port())
         .bootstrap(bootstrap);
-    builder
-        .build()
-        .map_err(|_| Error::Invalid("NATIVE_TEST_ANNOUNCER"))
+    builder.build().map_err(|_| Error::Invalid("NATIVE_TEST_ANNOUNCER"))
 }
 fn shutdown(dht: &Dht) -> Result<()> {
     dht.shutdown_timeout(Duration::from_secs(2))
@@ -235,12 +221,7 @@ fn owned_native_dht_lookup_filters_poison_and_releases_socket() -> Result<()> {
         .try_announce_peer(Id::from(key), Some(47819))
         .map_err(|_| Error::Invalid("NATIVE_TEST_POISON_ANNOUNCE"))?;
     let source: SocketAddrV4 = "11.0.0.1:47821".parse().unwrap();
-    let backend = super::DhtBackend::open_native_guarded(
-        permit.clone(),
-        source,
-        &bootstrap,
-        Arc::new(|| true),
-    )?;
+    let backend = super::DhtBackend::open_native_guarded(permit.clone(), source, &bootstrap, Arc::new(|| true))?;
     let found = backend.lookup(key)?;
     let (raw, zero, private, accepted) = backend
         .test_lookup_observation()
@@ -266,14 +247,10 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     use super::{Scratch, protected_key, protected_seeds};
     use crate::Node;
     use crate::connectivity::{DiscoverySeeds, test_fixtures::member_ticket};
-    use bee_core::management::{
-        Action, AddMember, DhtMode, Op, OperationClaims, PERMANENT, SetConnectivityPolicy,
-    };
+    use bee_core::management::{Action, AddMember, DhtMode, Op, OperationClaims, PERMANENT, SetConnectivityPolicy};
 
     const WALL: u64 = 1000;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     let (spec, permit, [own, seed, _]) = fixture(32)?;
     let (own_id, seed_id) = (own.id(), seed.id());
@@ -356,11 +333,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     loop {
         let now = started.elapsed().as_millis() as u64;
         node.poll(WALL + now / 1000, now)?;
-        if node.management_ready()
-            && node
-                .management_state()
-                .is_some_and(|state| state.head().0 == 3)
-        {
+        if node.management_ready() && node.management_state().is_some_and(|state| state.head().0 == 3) {
             break;
         }
         assert!(Instant::now() < deadline, "management readiness deadline");
@@ -370,9 +343,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     let wall = WALL + now / 1000;
     let state = node.authorized_config()?;
     assert!(state.member(&own_id, wall).is_some() && state.member(&seed_id, wall).is_some());
-    let policy = state
-        .connectivity_policy(&own_id, wall)
-        .expect("committed policy");
+    let policy = state.connectivity_policy(&own_id, wall).expect("committed policy");
     assert!(!policy.mapping_allow && policy.dht_allow == DhtMode::Lookup);
     println!("management ready=true committed=3");
 
@@ -401,11 +372,7 @@ fn owned_native_node_worker_uses_healthy_management_and_cleans_up() -> Result<()
     let snapshot = loop {
         let now = started.elapsed().as_millis() as u64;
         node.poll(WALL + now / 1000, now)?;
-        if let Some((generation, snapshot)) = node
-            .discovery
-            .as_ref()
-            .and_then(|worker| worker.test_snapshot())
-        {
+        if let Some((generation, snapshot)) = node.discovery.as_ref().and_then(|worker| worker.test_snapshot()) {
             assert_eq!(snapshot.sequence, 1);
             assert_eq!(snapshot.generation, generation);
             break snapshot;

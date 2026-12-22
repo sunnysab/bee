@@ -89,9 +89,7 @@ impl Fixture {
             }),
         )
         .unwrap();
-        state
-            .accept(state.prepare(op, &root, wall).unwrap())
-            .unwrap();
+        state.accept(state.prepare(op, &root, wall).unwrap()).unwrap();
         store.commit(state).unwrap();
         Self {
             dir,
@@ -164,9 +162,7 @@ impl Fixture {
         )
         .unwrap();
         let id = op.id().unwrap();
-        state
-            .accept(state.prepare(op, &self.root, wall).unwrap())
-            .unwrap();
+        state.accept(state.prepare(op, &self.root, wall).unwrap()).unwrap();
         store.commit(state).unwrap();
         id
     }
@@ -291,9 +287,7 @@ fn initialize_old_at(f: &Fixture, identity: &Identity, wall: u64) -> Published {
         &f.root,
     )
     .unwrap();
-    ticket
-        .verify(f.context.network, &f.context.authorities, wall)
-        .unwrap();
+    ticket.verify(f.context.network, &f.context.authorities, wall).unwrap();
 
     // First construction at the final canonical path, using the same initializers as persist.
     // The signed governance state comes from the independent current root, not an old backup.
@@ -313,17 +307,9 @@ fn initialize_old_at(f: &Fixture, identity: &Identity, wall: u64) -> Published {
         true,
     )
     .unwrap();
-    authorization
-        .remember(ticket.clone(), true, true, false)
-        .unwrap();
+    authorization.remember(ticket.clone(), true, true, false).unwrap();
     published.management.initialize = true;
-    management::initialize_rejoin(
-        &published.management,
-        f.context.network,
-        identity.id(),
-        f.state(),
-    )
-    .unwrap();
+    management::initialize_rejoin(&published.management, f.context.network, identity.id(), f.state()).unwrap();
     bee_local_config::service_store::initialize_rejoin(
         &target.join("service"),
         f.context.network,
@@ -348,10 +334,7 @@ fn initialize_old_at(f: &Fixture, identity: &Identity, wall: u64) -> Published {
     identity.write_private(&mut key).unwrap();
     key.sync_all().unwrap();
     File::open(&target).unwrap().sync_all().unwrap();
-    File::open(target.parent().unwrap())
-        .unwrap()
-        .sync_all()
-        .unwrap();
+    File::open(target.parent().unwrap()).unwrap().sync_all().unwrap();
     published.management.initialize = false;
     published
 }
@@ -436,10 +419,7 @@ fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
         assert_eq!(metadata.nlink(), 1);
         assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());
         assert_eq!(metadata.mode() & 0o7777, 0o600);
-        entries.insert(
-            relative,
-            OldEntry::read(&path, &std::fs::read(&path).unwrap()),
-        );
+        entries.insert(relative, OldEntry::read(&path, &std::fs::read(&path).unwrap()));
     }
     entries
 }
@@ -448,9 +428,8 @@ fn old_fingerprint(directory: &Path) -> BTreeMap<PathBuf, OldEntry> {
 async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_resources() {
     use bee_core::{
         management::{
-            ALLOCATE_ADDRESSES, Access, AddressClaimKind, DhtMode, Effect, GrantCapability,
-            PUBLISH_SERVICES, PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy,
-            SetIpPool, principal_id,
+            ALLOCATE_ADDRESSES, Access, AddressClaimKind, DhtMode, Effect, GrantCapability, PUBLISH_SERVICES, PoolKind,
+            PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy, SetIpPool, principal_id,
         },
         service::registry::{Definition, Delegate, Instance, service_id},
     };
@@ -601,10 +580,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     assert_eq!(current.head().0, old_state.head().0 + 1);
     assert_ne!(current.head().1, old_state.head().1);
     assert_ne!(current.digest().unwrap(), old_state.digest().unwrap());
-    assert_ne!(
-        hash(&std::fs::read(&root_path).unwrap()),
-        hash(&root_before)
-    );
+    assert_ne!(hash(&std::fs::read(&root_path).unwrap()), hash(&root_before));
 
     // Only independently supplied context, including the public old NodeID, enters this session.
     let session = Session::begin(f.context.clone()).unwrap();
@@ -612,14 +588,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     let new_principal = principal_id(&session.public_for_test());
     assert_ne!(new_id, old_id);
     assert_ne!(new_id, f.root.id());
-    let bundle = issue(
-        session.request(),
-        f.ticket(&session),
-        f.config(),
-        &f.root,
-        WALL,
-    )
-    .unwrap();
+    let bundle = issue(session.request(), f.ticket(&session), f.config(), &f.root, WALL).unwrap();
     let proof = Proof::decode(&bundle[6..6 + PROOF_LEN], f.root.public()).unwrap();
     let durable = f.state();
     assert_eq!(durable.head().0, current.head().0 + 2);
@@ -677,22 +646,13 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     assert!(state.member(&new_id, WALL).is_some());
     assert_eq!(state.rules(), current.rules());
     assert_eq!(state.rule(&rule).unwrap().subject, old_id);
-    assert_eq!(
-        state.acl(&old_id, &service.try_into().unwrap(), WALL),
-        Access::Allow
-    );
-    assert_eq!(
-        state.acl(&new_id, &service.try_into().unwrap(), WALL),
-        Access::Absent
-    );
+    assert_eq!(state.acl(&old_id, &service.try_into().unwrap(), WALL), Access::Allow);
+    assert_eq!(state.acl(&new_id, &service.try_into().unwrap(), WALL), Access::Absent);
     for (op, grant) in [(publish_op, publish_grant), (allocate_op, allocate_grant)] {
         assert_eq!(state.capability(&op, WALL), Some(&grant));
         assert!(state.permits(old_principal, grant.mask, grant.scope, WALL));
         assert!(!state.permits(new_principal, grant.mask, grant.scope, WALL));
-        assert_eq!(
-            state.capability_for(new_principal, grant.mask, grant.scope, WALL),
-            None
-        );
+        assert_eq!(state.capability_for(new_principal, grant.mask, grant.scope, WALL), None);
     }
     assert_eq!(state.pools(), current.pools());
     assert_eq!(state.claims(), current.claims());
@@ -711,10 +671,7 @@ async fn fresh_rejoin_leaves_a_complete_stale_old_directory_and_inherits_no_reso
     assert!(resources.healthy);
     assert!(!resources.unavailable);
     assert!(!resources.pending);
-    assert_eq!(
-        hash(&std::fs::read(&root_path).unwrap()),
-        hash(&root_issued)
-    );
+    assert_eq!(hash(&std::fs::read(&root_path).unwrap()), hash(&root_issued));
     assert_eq!(f.state().head(), proof.head);
     assert_eq!(f.state().digest().unwrap(), proof.digest);
     assert_eq!(old_fingerprint(&old_directory), frozen);
@@ -755,9 +712,7 @@ fn naturally_expired_member_history_prevents_reissuing_the_same_request() {
         }),
     )
     .unwrap();
-    state
-        .accept(state.prepare(op, &f.root, WALL).unwrap())
-        .unwrap();
+    state.accept(state.prepare(op, &f.root, WALL).unwrap()).unwrap();
     store.commit(state).unwrap();
     drop(store);
 
@@ -787,9 +742,7 @@ async fn published_bundle_reopens_management_and_service_without_governance_upda
     let f = Fixture::new();
     let (session, bundle) = f.attempt();
     let proof = Proof::decode(&bundle[6..6 + PROOF_LEN], f.root.public()).unwrap();
-    let published = session
-        .complete(&bundle, WALL, &f.dir.join("published"))
-        .unwrap();
+    let published = session.complete(&bundle, WALL, &f.dir.join("published")).unwrap();
     assert!(!published.management.initialize);
     let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
     let management_file = published.management.state_file.clone();
@@ -803,10 +756,7 @@ async fn published_bundle_reopens_management_and_service_without_governance_upda
     let mut node = open(published);
     assert_eq!(node.id(), owner);
     assert_eq!(node.management_state().unwrap().head(), proof.head);
-    assert_eq!(
-        node.management_state().unwrap().digest().unwrap(),
-        proof.digest
-    );
+    assert_eq!(node.management_state().unwrap().digest().unwrap(), proof.digest);
     assert!(node.management_ready());
     let resources = node.service_resources().unwrap();
     assert!(resources.healthy);
@@ -823,9 +773,7 @@ fn publish_with_failed_final_sync(session: Session, bundle: &[u8], target: &Path
     assert!(matches!(
         session.complete_with_checkpoint(bundle, WALL, target, |at, _| {
             if at == "published_sync" {
-                return Err(Error::Io(std::io::Error::from(
-                    std::io::ErrorKind::PermissionDenied,
-                )));
+                return Err(Error::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
             }
             Ok(())
         }),
@@ -846,9 +794,7 @@ async fn uncertain_publication_can_reopen_complete_existing_only_state() {
     let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
     publish_with_failed_final_sync(session, &bundle, &target);
     assert_eq!(
-        bee_local_config::identity::load(&target.join("identity"))
-            .unwrap()
-            .id(),
+        bee_local_config::identity::load(&target.join("identity")).unwrap().id(),
         owner
     );
     let published = existing_published(&f, &target, owner);
@@ -856,10 +802,7 @@ async fn uncertain_publication_can_reopen_complete_existing_only_state() {
     let mut node = open(published);
     assert_eq!(node.id(), owner);
     assert_eq!(node.management_state().unwrap().head(), proof.head);
-    assert_eq!(
-        node.management_state().unwrap().digest().unwrap(),
-        proof.digest
-    );
+    assert_eq!(node.management_state().unwrap().digest().unwrap(), proof.digest);
     assert!(node.management_ready());
     assert!(node.service_resources().unwrap().healthy);
     assert_eq!(std::fs::read(f.dir.join("root.state")).unwrap(), root_bytes);
@@ -871,12 +814,7 @@ async fn uncertain_publication_can_reopen_complete_existing_only_state() {
 #[test]
 fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization() {
     for publication in ["complete", "published_sync"] {
-        for defect in [
-            "ipam",
-            "service_sequence",
-            "service_state",
-            "authorization_owner",
-        ] {
+        for defect in ["ipam", "service_sequence", "service_state", "authorization_owner"] {
             let f = Fixture::new();
             let (session, bundle) = f.attempt();
             let owner = session.node_id_for_test();
@@ -889,26 +827,15 @@ fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization
             };
             assert!(!published.management.initialize);
             assert_eq!(
-                bee_local_config::identity::load(&published.identity_file)
-                    .unwrap()
-                    .id(),
+                bee_local_config::identity::load(&published.identity_file).unwrap().id(),
                 owner
             );
             let root_bytes = std::fs::read(f.dir.join("root.state")).unwrap();
             let (path, expected) = match defect {
                 "ipam" => (target.join("management.state.ipam"), "IPAM_STATE_REQUIRED"),
-                "service_sequence" => (
-                    target.join("service/service.sequence"),
-                    "SERVICE_STATE_REQUIRED",
-                ),
-                "service_state" => (
-                    target.join("service/service.state"),
-                    "SERVICE_STATE_REQUIRED",
-                ),
-                "authorization_owner" => (
-                    target.join("member.sequence.auth"),
-                    "AUTHORIZATION_STORE_CONTEXT",
-                ),
+                "service_sequence" => (target.join("service/service.sequence"), "SERVICE_STATE_REQUIRED"),
+                "service_state" => (target.join("service/service.state"), "SERVICE_STATE_REQUIRED"),
+                "authorization_owner" => (target.join("member.sequence.auth"), "AUTHORIZATION_STORE_CONTEXT"),
                 _ => unreachable!(),
             };
             let replacement = if defect == "authorization_owner" {
@@ -935,9 +862,7 @@ fn existing_only_rejoin_rejects_missing_companions_and_cross_owner_authorization
                 Err(Error::Store(bee_core::StoreError::IpamStateRequired)) if defect == "ipam" => {}
                 Err(Error::Store(bee_core::StoreError::AuthorizationStoreContext))
                     if defect == "authorization_owner" => {}
-                Err(Error::Invalid(error))
-                    if matches!(defect, "service_sequence" | "service_state") =>
-                {
+                Err(Error::Invalid(error)) if matches!(defect, "service_sequence" | "service_state") => {
                     assert_eq!(error, expected, "{publication}/{defect}");
                 }
                 Err(error) => panic!("unexpected error for {publication}/{defect}: {error:?}"),
@@ -1003,9 +928,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
             action,
         )
         .unwrap();
-        state
-            .accept(state.prepare(op, &f.root, WALL).unwrap())
-            .unwrap();
+        state.accept(state.prepare(op, &f.root, WALL).unwrap()).unwrap();
     }
     store.commit(state).unwrap();
     drop(store);
@@ -1061,9 +984,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
             action,
         )
         .unwrap();
-        state
-            .accept(state.prepare(op, &f.root, WALL).unwrap())
-            .unwrap();
+        state.accept(state.prepare(op, &f.root, WALL).unwrap()).unwrap();
     }
     store.commit(state).unwrap();
     drop(store);
@@ -1101,12 +1022,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
     drop(store);
     let mut a = open(peer);
     let mut b = open(new);
-    assert!(
-        a.management_state()
-            .unwrap()
-            .member(&new_id, WALL)
-            .is_some()
-    );
+    assert!(a.management_state().unwrap().member(&new_id, WALL).is_some());
     assert!(
         b.management_state()
             .unwrap()
@@ -1114,8 +1030,7 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
             .is_none()
     );
     let own_ticket = a.enrollment.as_ref().unwrap().own.clone();
-    b.add_bootstrap(own_ticket, a.addresses().unwrap(), WALL, 0)
-        .unwrap();
+    b.add_bootstrap(own_ticket, a.addresses().unwrap(), WALL, 0).unwrap();
     fn socket_pending(node: &Node) -> bool {
         !node.transports.tcp_only
             && node.transports.sockets.iter().any(|socket| {
@@ -1164,11 +1079,8 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
                     if node.service_pending() {
                         worked = true;
                         let result = crate::runtime::handle().block_on(async {
-                            tokio::time::timeout_at(
-                                tokio::time::Instant::from_std(deadline),
-                                node.flush_service(),
-                            )
-                            .await
+                            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), node.flush_service())
+                                .await
                         });
                         if let Ok(result) = result {
                             result.unwrap();
@@ -1196,11 +1108,9 @@ fn durable_rejoin_reopens_existing_only_and_delivers_authenticated_data() {
                     )),
                 );
                 if !worked
-                    && [&*a, &*b].iter().all(|node| {
-                        !node.service_pending()
-                            && !node.management_pending()
-                            && !socket_pending(node)
-                    })
+                    && [&*a, &*b]
+                        .iter()
+                        .all(|node| !node.service_pending() && !node.management_pending() && !socket_pending(node))
                 {
                     break;
                 }
@@ -1296,11 +1206,7 @@ fn stale_context_mutations_and_expiry_never_create_a_target() {
     bundle.push(0);
     assert!(session.complete(&bundle, WALL, &target).is_err());
     let (session, _) = f.attempt();
-    assert!(
-        session
-            .complete(&vec![0; MAX_BUNDLE + 1], WALL, &target)
-            .is_err()
-    );
+    assert!(session.complete(&vec![0; MAX_BUNDLE + 1], WALL, &target).is_err());
     assert!(!target.exists());
 }
 
@@ -1328,9 +1234,7 @@ fn every_persistence_cutoff_prevents_startup_and_disallows_directory_reuse() {
         let target = f.dir.join(stage);
         let result = session.complete_with_checkpoint(&bundle, WALL, &target, |at, path| {
             if at == stage {
-                return Err(Error::Io(std::io::Error::from(
-                    std::io::ErrorKind::PermissionDenied,
-                )));
+                return Err(Error::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
             }
             if at == "private_write" {
                 assert!(!path.join("identity").exists());
@@ -1391,14 +1295,7 @@ fn failed_validation_leaves_governance_unchanged_and_removed_identity_cannot_be_
     let bad_request = request.encode(session.identity_for_test()).unwrap();
     assert!(issue(&bad_request, f.ticket(&session), f.config(), &f.root, WALL).is_err());
     assert_eq!(std::fs::read(f.dir.join("root.state")).unwrap(), before);
-    let bundle = issue(
-        session.request(),
-        f.ticket(&session),
-        f.config(),
-        &f.root,
-        WALL,
-    )
-    .unwrap();
+    let bundle = issue(session.request(), f.ticket(&session), f.config(), &f.root, WALL).unwrap();
     let mut store = management::Store::open(
         &f.dir.join("root.state"),
         f.context.network,
@@ -1425,19 +1322,11 @@ fn failed_validation_leaves_governance_unchanged_and_removed_identity_cannot_be_
         }),
     )
     .unwrap();
-    state
-        .accept(state.prepare(op, &f.root, WALL).unwrap())
-        .unwrap();
+    state.accept(state.prepare(op, &f.root, WALL).unwrap()).unwrap();
     store.commit(state).unwrap();
     drop(store);
     assert!(matches!(
-        issue(
-            session.request(),
-            f.ticket(&session),
-            f.config(),
-            &f.root,
-            WALL
-        ),
+        issue(session.request(), f.ticket(&session), f.config(), &f.root, WALL),
         Err(Error::Rpc(RpcFailure::RejoinIdentityReused))
     ));
     drop(bundle);
@@ -1471,9 +1360,7 @@ fn root_signed_wrong_head_digest_or_membership_is_still_rejected() {
             }),
         )
         .unwrap();
-        state
-            .accept(state.prepare(op, &f.root, WALL).unwrap())
-            .unwrap();
+        state.accept(state.prepare(op, &f.root, WALL).unwrap()).unwrap();
         if field != "old_allowed" {
             let op = Op::signed(
                 &f.root,
@@ -1491,9 +1378,7 @@ fn root_signed_wrong_head_digest_or_membership_is_still_rejected() {
                 }),
             )
             .unwrap();
-            state
-                .accept(state.prepare(op, &f.root, WALL).unwrap())
-                .unwrap();
+            state.accept(state.prepare(op, &f.root, WALL).unwrap()).unwrap();
         }
         let snapshot = state.compact(&f.root).unwrap();
         let mut proof = Proof {

@@ -46,11 +46,7 @@ impl PermitAnchors {
 }
 
 pub(super) fn identities() -> Result<[Identity; 3]> {
-    Ok([
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    ])
+    Ok([Identity::generate()?, Identity::generate()?, Identity::generate()?])
 }
 
 pub(super) fn hosts(ids: &[Identity; 3]) -> Vec<HostBinding> {

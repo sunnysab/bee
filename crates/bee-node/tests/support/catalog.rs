@@ -69,14 +69,7 @@ impl Catalog {
 
     /// A DATA-only Node record with an empty endpoint set; `features` makes same-sequence
     /// records differ in content, which an ingest must reject as a sequence conflict.
-    pub fn node(
-        &self,
-        index: usize,
-        sequence: u64,
-        issued: u64,
-        ttl: u64,
-        features: u64,
-    ) -> Result<Vec<u8>> {
+    pub fn node(&self, index: usize, sequence: u64, issued: u64, ttl: u64, features: u64) -> Result<Vec<u8>> {
         let identity = self.identity(index)?;
         let expires = window(issued, ttl)?;
         // The Noise static is public certificate material, not secret state.
@@ -97,13 +90,7 @@ impl Catalog {
 
     /// One-sided public Up claim from `origin` about `neighbor`; the graph still needs the
     /// matching reverse record before any edge exists.
-    pub fn link(
-        &self,
-        origin: usize,
-        neighbor: usize,
-        sequence: u64,
-        issued: u64,
-    ) -> Result<Vec<u8>> {
+    pub fn link(&self, origin: usize, neighbor: usize, sequence: u64, issued: u64) -> Result<Vec<u8>> {
         if origin == neighbor {
             return Err(Error::Invalid("SELF_LINK"));
         }
@@ -123,9 +110,7 @@ impl Catalog {
     }
 
     fn identity(&self, index: usize) -> Result<&Identity> {
-        self.identities
-            .get(index)
-            .ok_or(Error::Invalid("BAD_INDEX"))
+        self.identities.get(index).ok_or(Error::Invalid("BAD_INDEX"))
     }
 
     fn ticket(&self, index: usize) -> Result<&[u8]> {
@@ -141,9 +126,7 @@ fn window(issued: u64, ttl: u64) -> Result<u64> {
     if !(1..=MAX_TTL).contains(&ttl) {
         return Err(Error::Invalid("BAD_TTL"));
     }
-    issued
-        .checked_add(ttl)
-        .ok_or(Error::Invalid("TTL_OVERFLOW"))
+    issued.checked_add(ttl).ok_or(Error::Invalid("TTL_OVERFLOW"))
 }
 
 /// Fixed non-zero per-index boot/instance identity so records map back to a row.
@@ -169,22 +152,12 @@ mod tests {
     #[test]
     fn ids_are_unique_and_every_index_is_bounded() {
         let (catalog, _) = fixture();
-        let ids: std::collections::BTreeSet<_> =
-            (0..SUBJECTS).map(|i| catalog.id(i).unwrap()).collect();
+        let ids: std::collections::BTreeSet<_> = (0..SUBJECTS).map(|i| catalog.id(i).unwrap()).collect();
         assert_eq!(ids.len(), SUBJECTS);
         assert!(matches!(catalog.id(SUBJECTS), Err(Error::Invalid(_))));
-        assert!(matches!(
-            catalog.node(SUBJECTS, 1, WALL, 10, 0),
-            Err(Error::Invalid(_))
-        ));
-        assert!(matches!(
-            catalog.link(SUBJECTS, 0, 1, WALL),
-            Err(Error::Invalid(_))
-        ));
-        assert!(matches!(
-            catalog.link(0, SUBJECTS, 1, WALL),
-            Err(Error::Invalid(_))
-        ));
+        assert!(matches!(catalog.node(SUBJECTS, 1, WALL, 10, 0), Err(Error::Invalid(_))));
+        assert!(matches!(catalog.link(SUBJECTS, 0, 1, WALL), Err(Error::Invalid(_))));
+        assert!(matches!(catalog.link(0, SUBJECTS, 1, WALL), Err(Error::Invalid(_))));
     }
 
     #[test]
@@ -252,10 +225,7 @@ mod tests {
         let right = catalog.node(1, 5, WALL, 20, 2).unwrap();
         assert_ne!(left, right);
         assert_eq!(left, catalog.node(1, 5, WALL, 20, 1).unwrap());
-        let (a, b) = (
-            Record::decode(&left).unwrap(),
-            Record::decode(&right).unwrap(),
-        );
+        let (a, b) = (Record::decode(&left).unwrap(), Record::decode(&right).unwrap());
         assert_eq!((a.id(), a.sequence), (b.id(), b.sequence));
         assert_ne!(a, b);
     }
@@ -264,10 +234,7 @@ mod tests {
     fn ttl_windows_outside_one_to_thirty_and_overflow_are_rejected() {
         let (catalog, _) = fixture();
         for ttl in [0, MAX_TTL + 1, u64::MAX] {
-            assert!(
-                catalog.node(0, 1, WALL, ttl, 0).is_err(),
-                "ttl {ttl} accepted"
-            );
+            assert!(catalog.node(0, 1, WALL, ttl, 0).is_err(), "ttl {ttl} accepted");
         }
         assert!(catalog.node(0, 1, WALL, MAX_TTL, 0).is_ok());
         assert!(matches!(
@@ -302,10 +269,7 @@ mod tests {
         assert_eq!(*transport, TransportKind::Udp6);
         assert_eq!(*cost, 1);
         // A self link is refused before any record exists.
-        assert!(matches!(
-            catalog.link(3, 3, 1, WALL),
-            Err(Error::Invalid("SELF_LINK"))
-        ));
+        assert!(matches!(catalog.link(3, 3, 1, WALL), Err(Error::Invalid("SELF_LINK"))));
         assert!(matches!(
             catalog.link(3, 4, 1, u64::MAX),
             Err(Error::Invalid("TTL_OVERFLOW"))

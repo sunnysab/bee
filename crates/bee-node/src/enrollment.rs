@@ -209,16 +209,7 @@ impl Node {
         access: Access,
         startup: Startup,
     ) -> Result<Self> {
-        Self::bind_member_policy_inner(
-            identity,
-            config,
-            addresses,
-            limits,
-            (wall, now),
-            access,
-            startup,
-            false,
-        )
+        Self::bind_member_policy_inner(identity, config, addresses, limits, (wall, now), access, startup, false)
     }
 
     /// Service member entry that permits an empty initial listener set for Direct UDP.
@@ -232,16 +223,7 @@ impl Node {
         access: Access,
         startup: Startup,
     ) -> Result<Self> {
-        Self::bind_member_policy_inner(
-            identity,
-            config,
-            addresses,
-            limits,
-            (wall, now),
-            access,
-            startup,
-            true,
-        )
+        Self::bind_member_policy_inner(identity, config, addresses, limits, (wall, now), access, startup, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -274,9 +256,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         if let Some(permit) = &permit {
             permit.check()?;
-            if permit.network_id() != config.ticket.claims.network
-                || permit.local_node_id() != identity.id()
-            {
+            if permit.network_id() != config.ticket.claims.network || permit.local_node_id() != identity.id() {
                 return Err(Error::Invalid("NATIVE_IDENTITY_CONTEXT"));
             }
         }
@@ -287,13 +267,8 @@ impl Node {
         config.ticket.verify(network, &config.authorities, wall)?;
         let management = bee_local_config::management_store::normalize(&config.management)?;
         let allow_create = startup.initialize;
-        let mut journal = Journal::open_member(
-            &config.sequence_file,
-            network,
-            identity.id(),
-            allow_create,
-            &management,
-        )?;
+        let mut journal =
+            Journal::open_member(&config.sequence_file, network, identity.id(), allow_create, &management)?;
         let mut authorization_path = config.sequence_file.as_os_str().to_os_string();
         authorization_path.push(".auth");
         let mut authorization = authorization::Store::open(
@@ -375,13 +350,7 @@ impl Node {
     }
 
     /// Bootstrap grants are checked against the same pinned roots, not trusted because of an IP.
-    pub fn add_bootstrap(
-        &mut self,
-        ticket: Ticket,
-        addresses: Vec<SocketAddr>,
-        wall: u64,
-        now: u64,
-    ) -> Result<NodeId> {
+    pub fn add_bootstrap(&mut self, ticket: Ticket, addresses: Vec<SocketAddr>, wall: u64, now: u64) -> Result<NodeId> {
         self.check_management_available()?;
         let id = bee_core::identity::node_id(&ticket.claims.subject);
         if self.transports.neighbors.contains_key(&id) {
@@ -398,12 +367,8 @@ impl Node {
             && id != self.id()
             && self.transports.neighbors.len() < self.limits.neighbors
             && addresses.len() <= crate::MAX_NEIGHBOR_ENDPOINTS
-            && !addresses
-                .iter()
-                .all(|a| self.peer_address_permitted(id, *a))
-            && addresses
-                .iter()
-                .all(|a| self.discovered_peer_address_permitted(id, *a))
+            && !addresses.iter().all(|a| self.peer_address_permitted(id, *a))
+            && addresses.iter().all(|a| self.discovered_peer_address_permitted(id, *a))
         {
             // A mapped bootstrap is a candidate, not an already authenticated Neighbor.
             self.seed_bootstrap(id, addresses, wall, now)?;
@@ -442,9 +407,7 @@ impl Node {
                         }
                     });
                 })?;
-            state
-                .authorization
-                .remember(ticket.clone(), true, active, false)?;
+            state.authorization.remember(ticket.clone(), true, active, false)?;
             state.members = next;
             state.wall = wall;
             Ok((changed, active))
@@ -482,27 +445,20 @@ impl Node {
             }
         }
         if active {
-            self.trust.add(
-                ticket.claims.subject,
-                ticket.claims.relay,
-                ticket.claims.data,
-            );
+            self.trust
+                .add(ticket.claims.subject, ticket.claims.relay, ticket.claims.data);
         }
         if changed && active {
-            crate::service::output::emit_level("info", || {
-                crate::service::NodeEvent::TicketAdmitted {
-                    peer: crate::management_rpc::hex(&id),
-                    revision: ticket.claims.revision,
-                }
+            crate::service::output::emit_level("info", || crate::service::NodeEvent::TicketAdmitted {
+                peer: crate::management_rpc::hex(&id),
+                revision: ticket.claims.revision,
             });
         }
         Ok(changed)
     }
 
     pub fn member_count(&self) -> Option<usize> {
-        self.enrollment
-            .as_ref()
-            .map(|state| state.members.resources())
+        self.enrollment.as_ref().map(|state| state.members.resources())
     }
 
     /// Public send APIs may run just before poll: a cached Trust is not a fresh lease.
@@ -540,10 +496,8 @@ impl Node {
         }
         let expired = state.members.expire(wall, now);
         for peer in expired {
-            crate::service::output::emit_level("info", || {
-                crate::service::NodeEvent::MemberExpired {
-                    peer: crate::management_rpc::hex(&peer),
-                }
+            crate::service::output::emit_level("info", || crate::service::NodeEvent::MemberExpired {
+                peer: crate::management_rpc::hex(&peer),
             });
             let state = self.enrollment.as_mut().expect("enabled");
             let version = state.members.ticket(&peer).map(|t| t.claims.revision);
@@ -579,9 +533,7 @@ impl Node {
                         // A newer durable revision already rejects this stale ticket.
                         std::cmp::Ordering::Greater => true,
                         // The identical ticket is compact only when the floor records its loss.
-                        std::cmp::Ordering::Equal => {
-                            row.ticket == *ticket && (row.denied || row.ticket.claims.revoked)
-                        }
+                        std::cmp::Ordering::Equal => row.ticket == *ticket && (row.denied || row.ticket.claims.revoked),
                         std::cmp::Ordering::Less => false,
                     }
             })
@@ -598,8 +550,7 @@ impl Node {
         limit: usize,
         wall: u64,
     ) -> Result<(Envelope, Option<Ticket>)> {
-        let decode =
-            || Envelope::decode_with_limit(bytes, &self.trust, wall, limit).map(|e| (e, None));
+        let decode = || Envelope::decode_with_limit(bytes, &self.trust, wall, limit).map(|e| (e, None));
         let Some(state) = self.enrollment.as_ref() else {
             return decode();
         };
@@ -633,11 +584,7 @@ impl Node {
         }
         // The temporary public-key allowlist is not committed until proof-of-possession succeeds.
         let mut staged = self.trust.clone();
-        staged.add(
-            ticket.claims.subject,
-            ticket.claims.relay,
-            ticket.claims.data,
-        );
+        staged.add(ticket.claims.subject, ticket.claims.relay, ticket.claims.data);
         let envelope = Envelope::decode_with_limit(bytes, &staged, wall, limit)?;
         Ok((envelope, Some(ticket)))
     }
@@ -693,8 +640,8 @@ mod tests {
     }
     fn prepare_pair(root: &Identity, temp: &TempDir, tickets: [&Ticket; 2]) {
         use bee_core::management::{
-            Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind,
-            PutAclRule, ReserveAddress, SetIpPool, State, node_resource,
+            Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind, PutAclRule,
+            ReserveAddress, SetIpPool, State, node_resource,
         };
         let ids = tickets.map(|ticket| bee_core::identity::node_id(&ticket.claims.subject));
         let mut actions = vec![Action::SetIpPool(SetIpPool {
@@ -765,10 +712,10 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             pump(nodes, bee_core::ipam::OBSERVE_MS);
-            if nodes.iter().all(|node| {
-                node.address_view()
-                    .is_some_and(|view| view.entries.len() == 2)
-            }) {
+            if nodes
+                .iter()
+                .all(|node| node.address_view().is_some_and(|view| view.entries.len() == 2))
+            {
                 break;
             }
             assert!(
@@ -795,13 +742,7 @@ mod tests {
         let sequence = temp.path().join("prepared");
         let config = management(&root, &sequence);
         let state = bee_core::management::State::new([7; 6], root.public(), 1).unwrap();
-        bee_local_config::management_store::initialize_rejoin(
-            &config,
-            [7; 6],
-            identity.id(),
-            state,
-        )
-        .unwrap();
+        bee_local_config::management_store::initialize_rejoin(&config, [7; 6], identity.id(), state).unwrap();
         assert!(!sequence.exists());
         let node = node(&root, identity, ticket, sequence.clone());
         assert!(sequence.exists());
@@ -897,12 +838,7 @@ mod tests {
             fn check_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
                 self.direct.check_endpoint(protocol, remote)
             }
-            fn check_peer(
-                &self,
-                protocol: Protocol,
-                peer: NodeId,
-                remote: SocketAddr,
-            ) -> Result<()> {
+            fn check_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
                 self.direct.check_peer(protocol, peer, remote)
             }
             fn check_bind(&self, protocol: Protocol, address: SocketAddr) -> Result<u32> {
@@ -911,27 +847,13 @@ mod tests {
             fn check_outbound_source(&self, protocol: Protocol, local: SocketAddr) -> Result<u32> {
                 self.direct.check_outbound_source(protocol, local)
             }
-            fn check_accept(
-                &self,
-                protocol: Protocol,
-                local: SocketAddr,
-                remote: SocketAddr,
-            ) -> Result<u32> {
+            fn check_accept(&self, protocol: Protocol, local: SocketAddr, remote: SocketAddr) -> Result<u32> {
                 self.direct.check_accept(protocol, local, remote)
             }
-            fn check_discovery_endpoint(
-                &self,
-                protocol: Protocol,
-                remote: SocketAddr,
-            ) -> Result<()> {
+            fn check_discovery_endpoint(&self, protocol: Protocol, remote: SocketAddr) -> Result<()> {
                 self.direct.check_discovery_endpoint(protocol, remote)
             }
-            fn check_discovery_peer(
-                &self,
-                protocol: Protocol,
-                peer: NodeId,
-                remote: SocketAddr,
-            ) -> Result<()> {
+            fn check_discovery_peer(&self, protocol: Protocol, peer: NodeId, remote: SocketAddr) -> Result<()> {
                 self.direct.check_discovery_peer(protocol, peer, remote)
             }
             fn check_dht_endpoint(&self, remote: std::net::SocketAddrV4) -> Result<()> {
@@ -999,21 +921,12 @@ mod tests {
         assert!(!node.mesh_paths(peer, 5000).is_empty());
         // A narrow durable fixture trigger, not natural exhaustion of the default 65,536 lease.
         // Discard the old unused reservation; never restore or reuse its sequence numbers.
-        let range = node
-            .enrollment
-            .as_mut()
-            .unwrap()
-            .journal
-            .reserve(1)
-            .unwrap();
+        let range = node.enrollment.as_mut().unwrap().journal.reserve(1).unwrap();
         node.signer = ControlSender::with_sequence_range(range).unwrap();
         node.sign_packet(
             peer,
             peer,
-            &Payload::Ack {
-                id: [1; 16],
-                stage: 1,
-            },
+            &Payload::Ack { id: [1; 16], stage: 1 },
             WALL + 5,
             5000,
             None,
@@ -1039,23 +952,15 @@ mod tests {
         );
         assert_eq!(node.resources().labels, before.labels);
         assert_eq!(node.path_runtime.source_paths, source_paths);
-        assert_eq!(
-            node.pending.keys().copied().collect::<BTreeSet<_>>(),
-            pending
-        );
+        assert_eq!(node.pending.keys().copied().collect::<BTreeSet<_>>(), pending);
         assert_eq!(node.signer.remaining(), 0);
-        assert_eq!(
-            (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
-            sent
-        );
+        assert_eq!((node.stats.udp_sent_frames, node.stats.tcp_sent_frames), sent);
         assert_eq!(node.resources().tcp_queued_frames, before.tcp_queued_frames);
         assert_eq!(node.session_epoch(peer), Some(epoch));
         // Normal poll renews from the journal without replacing the end-to-end session.
         node.poll(WALL + 5, 5025).unwrap();
         assert!(node.signer.remaining() > 0);
-        let path = node
-            .install(vec![node.id(), peer], 60, WALL + 5, 5025)
-            .unwrap();
+        let path = node.install(vec![node.id(), peer], 60, WALL + 5, 5025).unwrap();
         lab.pump(5050, 6000);
         assert!(lab.nodes[0].is_active(path, 6000));
         assert_eq!(lab.nodes[0].session_epoch(peer), Some(epoch));
@@ -1081,10 +986,7 @@ mod tests {
                 node.native_io.native.as_ref().unwrap().close();
                 let result = node.enrollment_tick(WALL + 3600, 1500);
                 assert!(result.is_err());
-                let e = node
-                    .enrollment
-                    .as_ref()
-                    .expect("expiry loop still owns metadata");
+                let e = node.enrollment.as_ref().expect("expiry loop still owns metadata");
                 for peer in &peers {
                     assert!(e.members.get(peer, WALL + 3600, 1500).is_err());
                 }
@@ -1167,19 +1069,13 @@ mod tests {
         nodes[1].poll(WALL, 0).unwrap();
         nodes[0].poll(WALL, 0).unwrap();
         let mut buffer = [0; 1200];
-        let (n, source) = nodes[1].transports.sockets[0]
-            .recv_from(&mut buffer)
-            .unwrap();
+        let (n, source) = nodes[1].transports.sockets[0].recv_from(&mut buffer).unwrap();
         let frame = bee_wire::envelope::SignedFrame::decode(&buffer[..n], 1200).unwrap();
         assert!(
             matches!(Payload::decode(1,frame.payload).unwrap(),Payload::Signal{cookie,ticket:Some(_),..} if cookie!=[0;16])
         );
         buffer[n - 1] ^= 1;
-        assert!(
-            nodes[1]
-                .datagram(source, &mut buffer[..n], WALL, 0, true)
-                .is_err()
-        );
+        assert!(nodes[1].datagram(source, &mut buffer[..n], WALL, 0, true).is_err());
         assert!(nodes[1].trust.member(&a).is_err());
         assert_eq!(nodes[1].member_count(), Some(1));
         assert_eq!(nodes[1].stats.noise_started, 0);
@@ -1217,9 +1113,7 @@ mod tests {
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let source = socket.local_addr().unwrap();
             let other = grant(&root, other.public(), 1, WALL + 60);
-            receiver
-                .add_bootstrap(other, vec![source], WALL, 0)
-                .unwrap();
+            receiver.add_bootstrap(other, vec![source], WALL, 0).unwrap();
             (source, Some(socket))
         } else {
             (address, None)
@@ -1232,17 +1126,10 @@ mod tests {
         let cookie = receiver
             .session_engine
             .cookies()
-            .retry(
-                bee_core::SessionScope::Member(network).bytes(),
-                source,
-                id,
-                WALL,
-            )
+            .retry(bee_core::SessionScope::Member(network).bytes(), source, id, WALL)
             .unwrap()
             .cookie;
-        let mut noise =
-            crate::Handshake::new_neighbor(&sender.identity, &sender.trust, r, true, id, WALL)
-                .unwrap();
+        let mut noise = crate::Handshake::new_neighbor(&sender.identity, &sender.trust, r, true, id, WALL).unwrap();
         let mut frame = sender
             .signer
             .encode(
@@ -1264,9 +1151,7 @@ mod tests {
             RejectedIntroduction::Replay => {
                 let e = Envelope::decode(&frame, &receiver.trust, WALL).unwrap();
                 assert!(receiver.replay.check(&e, &frame, WALL).unwrap());
-                receiver
-                    .datagram(source, &mut frame, WALL, 0, true)
-                    .unwrap();
+                receiver.datagram(source, &mut frame, WALL, 0, true).unwrap();
             }
             RejectedIntroduction::WrongOrigin => assert!(matches!(
                 receiver.datagram(source, &mut frame, WALL, 0, true),
@@ -1313,23 +1198,11 @@ mod tests {
         let cookie = receiver
             .session_engine
             .cookies()
-            .retry(
-                bee_core::SessionScope::Member(network).bytes(),
-                source,
-                id,
-                WALL,
-            )
+            .retry(bee_core::SessionScope::Member(network).bytes(), source, id, WALL)
             .unwrap()
             .cookie;
-        let mut noise = crate::Handshake::new_neighbor(
-            &sender.identity,
-            &sender.trust,
-            receiver.id(),
-            true,
-            id,
-            WALL,
-        )
-        .unwrap();
+        let mut noise =
+            crate::Handshake::new_neighbor(&sender.identity, &sender.trust, receiver.id(), true, id, WALL).unwrap();
         sender
             .signer
             .encode(
@@ -1363,9 +1236,7 @@ mod tests {
         match case {
             0 => {
                 let mut first = ticket_signal(sender, receiver, [0xa1; 16]);
-                receiver
-                    .datagram(source, &mut first, WALL, 0, true)
-                    .unwrap();
+                receiver.datagram(source, &mut first, WALL, 0, true).unwrap();
             }
             1 => {
                 receiver.begin_session(sender.id(), WALL, 0).unwrap();
@@ -1398,10 +1269,7 @@ mod tests {
             4 => |error| matches!(error, Error::Rpc(RpcFailure::LocalMemberRevoked)),
             _ => unreachable!(),
         };
-        assert!(
-            matches!(&result, Err(error) if expected(error)),
-            "{result:?}"
-        );
+        assert!(matches!(&result, Err(error) if expected(error)), "{result:?}");
         assert_eq!(receiver.stats.noise_started, started);
         if case == 4 {
             assert!(matches!(
@@ -1455,9 +1323,7 @@ mod tests {
         };
         let source = sender.addresses().unwrap()[0];
         let mut frame = ticket_signal(sender, receiver, [0xa3; 16]);
-        receiver
-            .datagram(source, &mut frame, WALL, 0, true)
-            .unwrap();
+        receiver.datagram(source, &mut frame, WALL, 0, true).unwrap();
         receiver.limits.noise = crate::Rate {
             burst: 1,
             per_second: 0,
@@ -1465,9 +1331,7 @@ mod tests {
         receiver.admission = crate::Admission::new(&receiver.limits);
         receiver.admission.handshake(0).unwrap();
         let started = receiver.stats.noise_started;
-        receiver
-            .datagram(source, &mut frame, WALL, 0, true)
-            .unwrap();
+        receiver.datagram(source, &mut frame, WALL, 0, true).unwrap();
         assert_eq!(receiver.stats.noise_started, started);
         assert!(matches!(
             receiver.admission.handshake(0),
@@ -1523,11 +1387,7 @@ mod tests {
         state.observe_time(projected - 1);
         assert!(state.current_now() >= projected);
         let now = state.current_now();
-        assert!(
-            nodes[receiver]
-                .check_member_lease(sender_id, now, true)
-                .is_err()
-        );
+        assert!(nodes[receiver].check_member_lease(sender_id, now, true).is_err());
         assert!(nodes[receiver].receive_ip().is_none());
         assert_eq!(nodes[receiver].resources().inbox, 0);
     }
@@ -1654,10 +1514,7 @@ mod tests {
         packet[2..4].copy_from_slice(&24u16.to_be_bytes());
         let sent = nodes[0].stats.sent_data;
         let result = nodes[0].send_packet(path, &packet, 8, None, 20_000);
-        assert!(
-            result.is_err(),
-            "a valid Path is not an unexpired membership lease"
-        );
+        assert!(result.is_err(), "a valid Path is not an unexpired membership lease");
         assert_eq!(nodes[0].stats.sent_data, sent);
         let binding = nodes[0].path_runtime.paths.route(path, 20).unwrap();
         let probe = nodes[0].session_engine.sessions[&(binding.peer, binding.epoch)]
@@ -1700,8 +1557,7 @@ mod tests {
         let temp = TempDir::new("bee-enroll");
         let sequence = temp.path().join("sequence");
         let config = management(&root, &sequence);
-        let journal =
-            Journal::open_member(&sequence, [7; 6], identity.id(), true, &config).unwrap();
+        let journal = Journal::open_member(&sequence, [7; 6], identity.id(), true, &config).unwrap();
         assert!(journal.is_pristine());
         drop(journal);
         let before = std::fs::read(&sequence).unwrap();
@@ -1741,9 +1597,7 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(Error::Store(
-                bee_core::StoreError::AuthorizationStoreRequired
-            ))
+            Err(Error::Store(bee_core::StoreError::AuthorizationStoreRequired))
         ));
         assert!(!temp.path().join("sequence.auth").exists());
         assert!(std::fs::read(&sequence).unwrap() == before);
@@ -1785,9 +1639,7 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(Error::Store(
-                bee_core::StoreError::AuthorizationStoreRequired
-            ))
+            Err(Error::Store(bee_core::StoreError::AuthorizationStoreRequired))
         ));
     }
     #[test]
@@ -1852,37 +1704,24 @@ mod tests {
             for _ in 0..4 {
                 nodes[1].poll(WALL + 1, 1000).unwrap();
                 nodes[0].poll(WALL + 1, 1000).unwrap();
-                if nodes[0].session_engine.handshakes[&renewal]
-                    .expected_epoch
-                    .is_some()
-                {
+                if nodes[0].session_engine.handshakes[&renewal].expected_epoch.is_some() {
                     break;
                 }
             }
-            assert!(
-                nodes[0].session_engine.handshakes[&renewal]
-                    .expected_epoch
-                    .is_some()
-            );
+            assert!(nodes[0].session_engine.handshakes[&renewal].expected_epoch.is_some());
             nodes[1].poll(WALL + 1, 1000).unwrap();
             let mut found_ready = false;
             let mut buffer = [0; UDP_MAX];
             loop {
-                let (length, address) = match nodes[0].transports.sockets[0].recv_from(&mut buffer)
-                {
+                let (length, address) = match nodes[0].transports.sockets[0].recv_from(&mut buffer) {
                     Ok(value) => value,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(error) => panic!("owned socket receive: {error}"),
                 };
-                let matching_ready = bee_wire::envelope::SignedFrame::decode(
-                    &buffer[..length],
-                    UDP_MAX,
-                )
-                .ok()
-                .and_then(|frame| Payload::decode(frame.header.message_type, frame.payload).ok())
-                .is_some_and(
-                    |payload| matches!(payload, Payload::SessionReady { id, .. } if id == renewal),
-                );
+                let matching_ready = bee_wire::envelope::SignedFrame::decode(&buffer[..length], UDP_MAX)
+                    .ok()
+                    .and_then(|frame| Payload::decode(frame.header.message_type, frame.payload).ok())
+                    .is_some_and(|payload| matches!(payload, Payload::SessionReady { id, .. } if id == renewal));
                 if matching_ready {
                     found_ready = true;
                 }
@@ -1896,21 +1735,14 @@ mod tests {
             if !hold_ready {
                 pump(&mut nodes, 1000);
             }
-            assert_eq!(
-                nodes[0].session_engine.handshakes.contains_key(&renewal),
-                hold_ready
-            );
+            assert_eq!(nodes[0].session_engine.handshakes.contains_key(&renewal), hold_ready);
             let validated_until = nodes[0].transports.neighbors[&relay]
                 .validated
                 .values()
                 .copied()
                 .max()
                 .unwrap();
-            let restarted_at = if expire_validation {
-                validated_until + 1
-            } else {
-                1100
-            };
+            let restarted_at = if expire_validation { validated_until + 1 } else { 1100 };
             assert!(
                 restarted_at + 18_000 < 3_600_000,
                 "validation deadline={validated_until}"
@@ -1946,16 +1778,9 @@ mod tests {
             )
             .unwrap();
             restarted
-                .add_bootstrap(
-                    original_ticket,
-                    origin_addresses,
-                    restarted_wall,
-                    restarted_at,
-                )
+                .add_bootstrap(original_ticket, origin_addresses, restarted_wall, restarted_at)
                 .unwrap();
-            restarted
-                .begin_neighbor(origin, restarted_wall, restarted_at)
-                .unwrap();
+            restarted.begin_neighbor(origin, restarted_wall, restarted_at).unwrap();
             let hop_before_challenge = nodes[0].neighbor_epoch(relay);
             let retries_before = nodes[0].stats.cookie_retries_sent;
             let validated_before = nodes[0].stats.cookies_validated;
@@ -1976,37 +1801,29 @@ mod tests {
                     for node in nodes.iter_mut() {
                         // This component owns every receive. A subsequent poll could consume a
                         // newly arrived response between the empty read and the observation.
-                        node.path_runtime
-                            .paths
-                            .observe_time(WALL + now / 1000, now / 1000);
+                        node.path_runtime.paths.observe_time(WALL + now / 1000, now / 1000);
                         node.enrollment_tick(WALL + now / 1000, now).unwrap();
                         loop {
-                            let (length, source) = match node.transports.sockets[0]
-                                .recv_from(&mut buffer)
-                            {
+                            let (length, source) = match node.transports.sockets[0].recv_from(&mut buffer) {
                                 Ok(value) => value,
                                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                                     break;
                                 }
                                 Err(error) => panic!("owned socket receive: {error}"),
                             };
-                            let response =
-                                bee_wire::envelope::SignedFrame::decode(&buffer[..length], UDP_MAX)
-                                    .ok()
-                                    .and_then(|frame| {
-                                        Payload::decode(frame.header.message_type, frame.payload)
-                                            .ok()
-                                    })
-                                    .is_some_and(|payload| {
-                                        matches!(
-                                            payload,
-                                            Payload::Signal {
-                                                mode: Mode::NeighborAuth,
-                                                step: 2,
-                                                ..
-                                            }
-                                        )
-                                    });
+                            let response = bee_wire::envelope::SignedFrame::decode(&buffer[..length], UDP_MAX)
+                                .ok()
+                                .and_then(|frame| Payload::decode(frame.header.message_type, frame.payload).ok())
+                                .is_some_and(|payload| {
+                                    matches!(
+                                        payload,
+                                        Payload::Signal {
+                                            mode: Mode::NeighborAuth,
+                                            step: 2,
+                                            ..
+                                        }
+                                    )
+                                });
                             let result = node.datagram_at_from(
                                 0,
                                 source,
@@ -2062,10 +1879,7 @@ mod tests {
                     );
                 }
             }
-            assert!(
-                responses > 0,
-                "the real NeighborAuth step2 was not observed"
-            );
+            assert!(responses > 0, "the real NeighborAuth step2 was not observed");
             assert!(nodes[0].stats.cookies_validated > validated_before);
             eprintln!(
                 "HANDSHAKE_RECOVERY held_ready={hold_ready} expired_validation={expire_validation} elapsed_ms={:?}",

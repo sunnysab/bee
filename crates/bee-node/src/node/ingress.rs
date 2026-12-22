@@ -75,14 +75,7 @@ impl Node {
         if !self.peering.dynamic_links.is_empty() && classify(bytes) == FrameKind::Data {
             self.reap_dynamic_peering_sessions(wall, now);
         }
-        self.datagram_checked(
-            socket_index,
-            address,
-            bytes,
-            wall,
-            now,
-            (context.0, context.1, None),
-        )
+        self.datagram_checked(socket_index, address, bytes, wall, now, (context.0, context.1, None))
     }
 
     pub(super) fn datagram_checked(
@@ -92,17 +85,10 @@ impl Node {
         bytes: &mut [u8],
         wall: u64,
         now: u64,
-        context: (
-            bool,
-            Option<TransportKind>,
-            Option<bee_core::session::CheckedFrame>,
-        ),
+        context: (bool, Option<TransportKind>, Option<bee_core::session::CheckedFrame>),
     ) -> Result<()> {
         #[cfg(all(test, target_os = "windows"))]
-        crate::native_io::windows_tests::fail_once(
-            self.id(),
-            crate::native_io::windows_tests::Fault::Dispatch,
-        )?;
+        crate::native_io::windows_tests::fail_once(self.id(), crate::native_io::windows_tests::Fault::Dispatch)?;
         #[cfg(target_os = "windows")]
         self.check_native_sockets()?;
         let result = self.datagram_checked_active(
@@ -130,13 +116,7 @@ impl Node {
     }
 
     /// 从已认证的跨网 peering 中继会话送入一个成员帧；伪端点必须仍处于中继授权验证期内。
-    pub(crate) fn datagram_relay_at(
-        &mut self,
-        peer: NodeId,
-        bytes: &mut [u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn datagram_relay_at(&mut self, peer: NodeId, bytes: &mut [u8], wall: u64, now: u64) -> Result<()> {
         let binding = self
             .peering
             .relay
@@ -149,10 +129,7 @@ impl Node {
             socket: binding.socket,
             tcp: false,
         };
-        if self
-            .validated_until(peer, arrival)
-            .is_none_or(|until| until <= now)
-        {
+        if self.validated_until(peer, arrival).is_none_or(|until| until <= now) {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         }
         let require_hop_auth = self.transports.require_hop_auth;
@@ -190,8 +167,8 @@ impl Node {
         let forced_arrival = forced.map(|(_, endpoint)| endpoint);
         let socket_index = forced_arrival.map_or(socket_index, |endpoint| endpoint.socket);
         let address = forced_arrival.map_or(address, |endpoint| endpoint.address);
-        let udp_arrival = forced_arrival.is_none()
-            && matches!(transport, Some(TransportKind::Udp4 | TransportKind::Udp6));
+        let udp_arrival =
+            forced_arrival.is_none() && matches!(transport, Some(TransportKind::Udp4 | TransportKind::Udp6));
         self.check_native()?;
         let kind = classify(bytes);
         // DATA 前缀只决定是否推迟扣费。控制、探测和无 HopAuth 的实验端口先扣再处理。
@@ -199,8 +176,7 @@ impl Node {
         if udp_arrival && !defer_charge {
             self.transport_policy().charge_bytes(bytes.len())?;
         }
-        let control_limit = if matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
-        {
+        let control_limit = if matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6)) {
             bee_wire::envelope::STREAM_MAX
         } else {
             UDP_MAX
@@ -224,18 +200,12 @@ impl Node {
         }
         let known = forced_peer.or_else(|| {
             if arrival.tcp {
-                self.transports
-                    .tcp
-                    .get(&(socket_index, address))
-                    .map(|edge| edge.peer)
+                self.transports.tcp.get(&(socket_index, address)).map(|edge| edge.peer)
             } else {
                 self.tuple_owner(address)
             }
         });
-        let validated = known.is_some_and(|peer| {
-            self.validated_until(peer, arrival)
-                .is_some_and(|until| until > now)
-        });
+        let validated = known.is_some_and(|peer| self.validated_until(peer, arrival).is_some_and(|until| until > now));
         #[cfg(any(target_os = "linux", windows))]
         let member_introduction = forced_arrival.is_none()
             && kind == FrameKind::Control
@@ -257,13 +227,9 @@ impl Node {
             });
         #[cfg(not(any(target_os = "linux", windows)))]
         let member_introduction = false;
-        let cookie_admission =
-            forced_arrival.is_none() && require_hop_auth && (!validated || member_introduction);
+        let cookie_admission = forced_arrival.is_none() && require_hop_auth && (!validated || member_introduction);
         if cookie_admission {
-            self.stats.unverified_input_bytes = self
-                .stats
-                .unverified_input_bytes
-                .saturating_add(bytes.len() as u64);
+            self.stats.unverified_input_bytes = self.stats.unverified_input_bytes.saturating_add(bytes.len() as u64);
         }
         if kind == FrameKind::Data {
             // 未验证地址最多触发一次受限的重绑定观察，必须先扣费再允许创建候选或发送挑战。
@@ -284,8 +250,7 @@ impl Node {
                 }
                 #[cfg(target_os = "linux")]
                 if forced_arrival.is_none() {
-                    self.native_io
-                        .check_ingress(local, address, known, transport)?;
+                    self.native_io.check_ingress(local, address, known, transport)?;
                 }
                 if forced_arrival.is_none()
                     && !arrival.tcp
@@ -302,19 +267,10 @@ impl Node {
                 }
                 let peer = known.ok_or(Error::Path(bee_core::PathError::UnknownEndpoint))?;
                 self.trust.member(&peer)?;
-                if !validated
-                    || (arrival.tcp && !self.transports.tcp[&(socket_index, address)].ready)
-                {
+                if !validated || (arrival.tcp && !self.transports.tcp[&(socket_index, address)].ready) {
                     return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
-                let admitted = self.admit_data(
-                    bytes,
-                    peer,
-                    arrival,
-                    (require_hop_auth, transport),
-                    now,
-                    checked,
-                )?;
+                let admitted = self.admit_data(bytes, peer, arrival, (require_hop_auth, transport), now, checked)?;
                 self.dispatch_data(admitted, now)
             })();
             // 地址只能定位会话。中继须通过 HopAuth 和重放检查，本地交付还须通过 E2E 验证。
@@ -336,8 +292,7 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         let dynamic_udp4 = if forced_arrival.is_none() {
-            self.native_io
-                .check_ingress(local, address, known, transport)?
+            self.native_io.check_ingress(local, address, known, transport)?
         } else {
             false
         };
@@ -349,8 +304,7 @@ impl Node {
             self.trust.member(&self.id())?;
             self.trust.member(&peer)?;
             self.path_runtime.check_neighbor_policy(peer)?;
-            self.path_runtime
-                .check_policy_family(peer, address.is_ipv6())?;
+            self.path_runtime.check_policy_family(peer, address.is_ipv6())?;
             #[cfg(any(target_os = "linux", windows))]
             self.check_member_lease(peer, now, false)?;
             let key = self
@@ -359,26 +313,23 @@ impl Node {
             let packet = bee_wire::pmtu::Packet::decode(bytes)?;
             match packet.kind() {
                 bee_wire::pmtu::Kind::Request => {
-                    let maximum = self.local_pmtu_capability(key).ok_or(Error::Transport(
-                        bee_core::TransportError::PmtuNotNegotiated,
-                    ))?;
+                    let maximum = self
+                        .local_pmtu_capability(key)
+                        .ok_or(Error::Transport(bee_core::TransportError::PmtuNotNegotiated))?;
                     if packet.measured_len() > maximum {
                         return Err(Error::Transport(bee_core::TransportError::PmtuContext));
                     }
                 }
                 bee_wire::pmtu::Kind::Ack => {
-                    self.pmtu_capability(key).ok_or(Error::Transport(
-                        bee_core::TransportError::PmtuNotNegotiated,
-                    ))?;
+                    self.pmtu_capability(key)
+                        .ok_or(Error::Transport(bee_core::TransportError::PmtuNotNegotiated))?;
                 }
             }
             let session = self
                 .session_engine
                 .hop_keys
                 .get(&(peer, key.hop_epoch))
-                .ok_or(Error::Transport(
-                    bee_core::TransportError::PmtuNotNegotiated,
-                ))?;
+                .ok_or(Error::Transport(bee_core::TransportError::PmtuNotNegotiated))?;
             if packet.epoch() != &key.hop_epoch {
                 return Err(Error::Transport(bee_core::TransportError::PmtuContext));
             }
@@ -389,8 +340,7 @@ impl Node {
             let size = packet.measured_len();
             match packet.kind() {
                 bee_wire::pmtu::Kind::Request => {
-                    let mut reply =
-                        bee_wire::pmtu::Packet::ack(nonce, size, key.hop_epoch, [0; 16])?;
+                    let mut reply = bee_wire::pmtu::Packet::ack(nonce, size, key.hop_epoch, [0; 16])?;
                     let tag = session.send.pmtu_tag(&reply[..reply.len() - 16]);
                     let offset = reply.len() - 16;
                     reply[offset..].copy_from_slice(&tag);
@@ -403,14 +353,10 @@ impl Node {
                         .pmtud
                         .get_mut(&(peer, arrival))
                         .filter(|state| state.key == key)
-                        .ok_or(Error::Transport(
-                            bee_core::TransportError::PmtuUnsolicitedAck,
-                        ))?;
+                        .ok_or(Error::Transport(bee_core::TransportError::PmtuUnsolicitedAck))?;
                     state.sync_bounds(hard, cap, now);
                     if !state.ack(nonce, size, now) {
-                        return Err(Error::Transport(
-                            bee_core::TransportError::PmtuUnsolicitedAck,
-                        ));
+                        return Err(Error::Transport(bee_core::TransportError::PmtuUnsolicitedAck));
                     }
                     return Ok(());
                 }
@@ -431,8 +377,7 @@ impl Node {
                 && require_hop_auth
                 && let Some(peer) = known
             {
-                self.native_io
-                    .check_ingress(local, address, known, transport)?;
+                self.native_io.check_ingress(local, address, known, transport)?;
                 return self.receive_multicast(peer, arrival, bytes, now);
             }
             return Err(Error::Multicast(bee_core::MulticastError::Decode(
@@ -495,9 +440,7 @@ impl Node {
                     return Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE"));
                 }
                 let expected_response = match &payload {
-                    Payload::Signal {
-                        id, mode, step: 2, ..
-                    } => {
+                    Payload::Signal { id, mode, step: 2, .. } => {
                         match self.session_engine.solicited_signal(
                             (*id, *mode, parsed.header.message_id), (known, arrival, now),
                         ) {
@@ -563,12 +506,8 @@ impl Node {
                             .encode()?;
                         // One reply per received datagram, never queued/retransmitted. Summing this
                         // inequality preserves the per-source <=3x bound without spoofable credits.
-                        if retry.len() > bytes.len().saturating_mul(3)
-                            || !self.output.take(retry.len(), now)
-                        {
-                            return Err(Error::Transport(
-                                bee_core::TransportError::AmplificationLimited,
-                            ));
+                        if retry.len() > bytes.len().saturating_mul(3) || !self.output.take(retry.len(), now) {
+                            return Err(Error::Transport(bee_core::TransportError::AmplificationLimited));
                         }
                         #[cfg(target_os = "linux")]
                         self.check_host_endpoint(address.ip())?;
@@ -584,19 +523,13 @@ impl Node {
                             if self.transports.tcp_only {
                                 return Err(Error::Invalid("UDP_BLOCKED"));
                             }
-                            if self.send_udp_checked(socket_index, None, address, &retry)?
-                                != retry.len()
-                            {
-                                return Err(Error::Transport(
-                                    bee_core::TransportError::PartialDatagram,
-                                ));
+                            if self.send_udp_checked(socket_index, None, address, &retry)? != retry.len() {
+                                return Err(Error::Transport(bee_core::TransportError::PartialDatagram));
                             }
                             self.stats.udp_sent_frames += 1;
                         }
-                        self.stats.unverified_response_bytes = self
-                            .stats
-                            .unverified_response_bytes
-                            .saturating_add(retry.len() as u64);
+                        self.stats.unverified_response_bytes =
+                            self.stats.unverified_response_bytes.saturating_add(retry.len() as u64);
                         self.stats.cookie_retries_sent += 1;
                         return Ok(());
                     }
@@ -650,16 +583,10 @@ impl Node {
                         if known.is_some_and(|known| known != claimed) {
                             return Err(Error::Invalid("WRONG_DIRECT_ORIGIN"));
                         }
-                        let permit = self
-                            .native_io
-                            .native
-                            .as_ref()
-                            .expect("dynamic native permit");
-                        permit.core().check_discovery_peer(
-                            bee_core::native::Protocol::Udp,
-                            claimed,
-                            address,
-                        )?;
+                        let permit = self.native_io.native.as_ref().expect("dynamic native permit");
+                        permit
+                            .core()
+                            .check_discovery_peer(bee_core::native::Protocol::Udp, claimed, address)?;
                         let unconfigured = permit
                             .core()
                             .check_peer(bee_core::native::Protocol::Udp, claimed, address)
@@ -670,14 +597,8 @@ impl Node {
                         if unconfigured && (initial || direct || solicited) {
                             self.check_discovery_management(claimed, wall, now)?;
                         }
-                        verified_native_direct = unconfigured
-                            && validated_native_direct(
-                                dynamic_udp4,
-                                direct,
-                                known,
-                                claimed,
-                                validated,
-                            );
+                        verified_native_direct =
+                            unconfigured && validated_native_direct(dynamic_udp4, direct, known, claimed, validated);
                         if unconfigured
                             && (initial || direct)
                             && !verified_native_direct
@@ -691,8 +612,7 @@ impl Node {
                 self.admission.signature(now)?;
                 self.stats.signature_checks += 1;
                 #[cfg(any(target_os = "linux", windows))]
-                let (envelope, member_ticket) =
-                    self.decode_member_envelope(bytes, control_limit, wall)?;
+                let (envelope, member_ticket) = self.decode_member_envelope(bytes, control_limit, wall)?;
                 #[cfg(any(target_os = "linux", windows))]
                 let introduces_member = member_ticket.is_some();
                 #[cfg(not(any(target_os = "linux", windows)))]
@@ -712,12 +632,9 @@ impl Node {
                 let service_enabled = self.service_plane.is_some();
                 #[cfg(not(target_os = "linux"))]
                 let service_enabled = false;
-                if matches!(envelope.payload, Payload::Management { .. })
-                    && self.access_gate.management_view.is_none()
+                if matches!(envelope.payload, Payload::Management { .. }) && self.access_gate.management_view.is_none()
                 {
-                    return Err(Error::Governance(
-                        bee_core::management::GovernanceError::NotEnabled,
-                    ));
+                    return Err(Error::Governance(bee_core::management::GovernanceError::NotEnabled));
                 }
                 if matches!(envelope.payload, Payload::ServiceObject { .. }) && !service_enabled {
                     return Err(Error::Rpc(RpcFailure::ServiceNotEnabled));
@@ -798,30 +715,21 @@ impl Node {
                 if let Payload::Request(request) = &envelope.payload {
                     self.check_management_hops(&request.hops, now)?;
                     if let Some(view) = &self.access_gate.management_view {
-                        let source = request
-                            .hops
-                            .first()
-                            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
-                        let target = request
-                            .hops
-                            .last()
-                            .ok_or(Error::Path(bee_core::PathError::NoPath))?;
-                        self.access_gate.check_node_acl(
-                            view,
-                            *source,
-                            *target,
-                            view.wall_at(Some(now)),
-                        )?;
+                        let source = request.hops.first().ok_or(Error::Path(bee_core::PathError::NoPath))?;
+                        let target = request.hops.last().ok_or(Error::Path(bee_core::PathError::NoPath))?;
+                        self.access_gate
+                            .check_node_acl(view, *source, *target, view.wall_at(Some(now)))?;
                         // 地址观察期内暂不确认终点请求，让发起方在同一握手中重传。
                         #[cfg(target_os = "linux")]
                         if self.native_io.host_guard.is_some()
                             && *target == self.id()
                             && self.business_ip(*target, false, wall).is_none()
                             && self.business_ip(*target, true, wall).is_none()
-                            && view.addresses.entries().iter().any(|entry| {
-                                entry.node == *target
-                                    && entry.phase == bee_core::ipam::Phase::Tentative
-                            })
+                            && view
+                                .addresses
+                                .entries()
+                                .iter()
+                                .any(|entry| entry.node == *target && entry.phase == bee_core::ipam::Phase::Tentative)
                         {
                             return Err(Error::Rpc(RpcFailure::ManagementAddressDenied));
                         }
@@ -847,38 +755,30 @@ impl Node {
                 }
                 if !self.replay.check(&envelope, bytes, wall)? {
                     let cached = self.responses.get(&(envelope.origin, envelope.id));
-                    if cached
-                        .and_then(|c| c.ready_ingress)
-                        .is_some_and(|(bound, generation)| {
-                            bound != arrival
-                                || generation.is_some_and(|generation| {
-                                    self.transports
-                                        .sockets
-                                        .get(arrival.socket)
-                                        .is_none_or(|socket| socket.generation() != generation)
-                                })
-                        })
-                    {
+                    if cached.and_then(|c| c.ready_ingress).is_some_and(|(bound, generation)| {
+                        bound != arrival
+                            || generation.is_some_and(|generation| {
+                                self.transports
+                                    .sockets
+                                    .get(arrival.socket)
+                                    .is_none_or(|socket| socket.generation() != generation)
+                            })
+                    }) {
                         return Err(Error::Invalid("READY_WRONG_TRANSPORT"));
                     }
                     let missing_ready_ack = cached.is_some_and(|c| {
                         matches!(envelope.payload, Payload::SessionReady { .. })
                             && c.ready_ingress.is_some()
                             && !c.output.iter().any(|packet| {
-                                bee_wire::envelope::SignedFrame::decode(
-                                    &packet.bytes,
-                                    bee_wire::envelope::STREAM_MAX,
-                                )
-                                .ok()
-                                .and_then(|frame| {
-                                    Payload::decode(frame.header.message_type, frame.payload).ok()
-                                })
-                                .is_some_and(|payload| {
-                                    matches!(
-                                        payload,
-                                        Payload::Ack { id, stage: 0 } if id == envelope.id
-                                    )
-                                })
+                                bee_wire::envelope::SignedFrame::decode(&packet.bytes, bee_wire::envelope::STREAM_MAX)
+                                    .ok()
+                                    .and_then(|frame| Payload::decode(frame.header.message_type, frame.payload).ok())
+                                    .is_some_and(|payload| {
+                                        matches!(
+                                            payload,
+                                            Payload::Ack { id, stage: 0 } if id == envelope.id
+                                        )
+                                    })
                             })
                     });
                     if missing_ready_ack {
@@ -946,11 +846,11 @@ impl Node {
                 if let Some(ticket) = member_ticket {
                     let admit = (|| {
                         if unconfigured_native {
-                            self.enrollment.as_ref().expect("enrolled").members.get(
-                                &self.id(),
-                                wall,
-                                now,
-                            )?;
+                            self.enrollment
+                                .as_ref()
+                                .expect("enrolled")
+                                .members
+                                .get(&self.id(), wall, now)?;
                         }
                         self.admission.handshake(now)?;
                         let prior = self.trust.members.contains_key(&peer);
@@ -989,9 +889,7 @@ impl Node {
                     && !dynamic
                     && !verified_native_direct
                     && !self.discovery_placeholder(peer)
-                    && !self.transports.neighbors[&peer]
-                        .configured
-                        .contains(&address)
+                    && !self.transports.neighbors[&peer].configured.contains(&address)
                 {
                     #[cfg(any(target_os = "linux", windows))]
                     let reintroduce = self.enrollment.is_some()
@@ -1025,20 +923,12 @@ impl Node {
                             .any(|a| a.is_ipv6() == address.is_ipv6())
                         && self.transports.neighbors[&peer].configured.len() < 2;
                     if alternative {
-                        let n = self
-                            .transports
-                            .neighbors
-                            .get_mut(&peer)
-                            .expect("known peer");
+                        let n = self.transports.neighbors.get_mut(&peer).expect("known peer");
                         n.configured.insert(address);
                         n.endpoints.insert(address);
                     } else {
                         self.mark_down(peer, wall, now);
-                        let n = self
-                            .transports
-                            .neighbors
-                            .get_mut(&peer)
-                            .expect("known peer");
+                        let n = self.transports.neighbors.get_mut(&peer).expect("known peer");
                         n.configured = BTreeSet::from([address]);
                         n.endpoints = BTreeSet::from([address]);
                     }
@@ -1061,11 +951,7 @@ impl Node {
                         self.path_runtime.routes.remove(&peer);
                     }
                     if !unconfigured_native {
-                        self.transports
-                            .neighbors
-                            .get_mut(&peer)
-                            .expect("inserted")
-                            .dynamic = true;
+                        self.transports.neighbors.get_mut(&peer).expect("inserted").dynamic = true;
                     }
                 }
                 if initial && unconfigured_native {
@@ -1211,9 +1097,7 @@ impl Node {
                             .then(|| {
                                 (
                                     arrival,
-                                    (!arrival.tcp).then(|| {
-                                        self.transports.sockets[arrival.socket].generation()
-                                    }),
+                                    (!arrival.tcp).then(|| self.transports.sockets[arrival.socket].generation()),
                                 )
                             }),
                         },
@@ -1232,18 +1116,10 @@ impl Node {
         }
     }
 
-    fn cookie_retry(
-        &mut self,
-        endpoint: Endpoint,
-        bytes: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn cookie_retry(&mut self, endpoint: Endpoint, bytes: &[u8], wall: u64, now: u64) -> Result<()> {
         let address = endpoint.address;
         let retry = bee_wire::cookie::Retry::decode(bytes)?;
-        let peer = self
-            .session_engine
-            .check_cookie_retry(&retry, endpoint, wall, now)?;
+        let peer = self.session_engine.check_cookie_retry(&retry, endpoint, wall, now)?;
         let (old_id, pending) = self.pending.iter().find(|(_, p)| {
             if p.packet.address != address || p.packet.socket != endpoint.socket || p.packet.tcp != endpoint.tcp { return false; }
             bee_wire::envelope::SignedFrame::decode(&p.packet.bytes, bee_wire::envelope::STREAM_MAX).is_ok_and(|e|
@@ -1266,9 +1142,9 @@ impl Node {
         }
         let payload = SessionEngine::cookie_retry_payload(&pending.packet.bytes, retry.cookie)?;
         // Reserve before removing the old retransmission. It is replaced, never appended.
-        let encoded =
-            self.signer
-                .encode(&self.identity, self.trust.network, next, &payload, wall)?;
+        let encoded = self
+            .signer
+            .encode(&self.identity, self.trust.network, next, &payload, wall)?;
         let id = encoded[9..25].try_into().expect("encoded header");
         let packet = Datagram {
             next,
@@ -1298,8 +1174,7 @@ impl Node {
     fn control_budget(&self, envelope: &Envelope) -> Result<()> {
         let payload = &envelope.payload;
         if let Some((path, _)) = payload.path() {
-            if !self.path_runtime.paths.contains_path(path)
-                && self.path_runtime.paths.path_count() >= self.limits.paths
+            if !self.path_runtime.paths.contains_path(path) && self.path_runtime.paths.path_count() >= self.limits.paths
             {
                 return Err(Error::Transport(bee_core::TransportError::PathLimited));
             }

@@ -119,11 +119,7 @@ pub fn service_namespace_from_name(name: &str) -> [u8; 16] {
 
 /// Derives the registry addresses for a service label, without allocating or binding them.
 pub fn derive_service_vip(network: NetworkId, owner_public: &[u8; 32], name: &str) -> ServiceVip {
-    ServiceVip::from_id(&service_id(
-        network,
-        owner_public,
-        &service_namespace_from_name(name),
-    ))
+    ServiceVip::from_id(&service_id(network, owner_public, &service_namespace_from_name(name)))
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -158,9 +154,7 @@ impl Name {
             || label.len() > 63
             || label.starts_with('-')
             || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             return Err(ZoneError::InvalidLabel);
         }
@@ -264,10 +258,7 @@ impl DnsZone {
         let alias = alias.map(|alias| self.domain.child(alias)).transpose()?;
         let canonical = alias.clone().unwrap_or_else(|| long.clone());
         let names = [Some(short), Some(long), alias];
-        let reverse = [
-            ipv4.map(reverse_ipv4).transpose()?,
-            ipv6.map(reverse_ipv6).transpose()?,
-        ];
+        let reverse = [ipv4.map(reverse_ipv4).transpose()?, ipv6.map(reverse_ipv6).transpose()?];
         if names
             .iter()
             .flatten()
@@ -280,17 +271,9 @@ impl DnsZone {
             return Err(ZoneError::HostCollision);
         }
         let index = self.hosts.len();
-        self.hosts.push(Host {
-            canonical,
-            ipv4,
-            ipv6,
-        });
-        self.forward.extend(
-            names
-                .into_iter()
-                .flatten()
-                .map(|name| (name, Owner::Host(index))),
-        );
+        self.hosts.push(Host { canonical, ipv4, ipv6 });
+        self.forward
+            .extend(names.into_iter().flatten().map(|name| (name, Owner::Host(index))));
         self.reverse
             .extend(reverse.into_iter().flatten().map(|name| (name, index)));
         Ok(())
@@ -307,14 +290,7 @@ impl DnsZone {
         priority: u16,
         weight: u16,
     ) -> Result<(), ZoneError> {
-        self.insert_service_addresses(
-            name,
-            Some(vip.ipv4),
-            Some(vip.ipv6),
-            virtual_port,
-            priority,
-            weight,
-        )
+        self.insert_service_addresses(name, Some(vip.ipv4), Some(vip.ipv6), virtual_port, priority, weight)
     }
 
     fn insert_service_addresses(
@@ -359,8 +335,7 @@ impl DnsZone {
         }
         let index = self.services.len();
         self.forward.insert(short, Owner::Service(index));
-        self.forward
-            .insert(canonical.clone(), Owner::Service(index));
+        self.forward.insert(canonical.clone(), Owner::Service(index));
         self.services.push(Service {
             canonical,
             ipv4,
@@ -415,12 +390,7 @@ impl DnsZone {
             owner = Some(target);
         }
         match self.lookup_records(owner.unwrap_or(name), kind) {
-            Ok(final_records) => records.extend(
-                final_records
-                    .into_iter()
-                    .flatten()
-                    .map(|record| (owner, record)),
-            ),
+            Ok(final_records) => records.extend(final_records.into_iter().flatten().map(|record| (owner, record))),
             // 目标不存在时仍返回已经过的别名链，NXDOMAIN 描述的是最终目标。
             Err(Rcode::NxDomain) => {
                 return Ok(Answer {
@@ -436,21 +406,12 @@ impl DnsZone {
         })
     }
 
-    fn lookup_records(
-        &self,
-        name: &Name,
-        kind: u16,
-    ) -> std::result::Result<[Option<Rdata<'_>>; 4], Rcode> {
+    fn lookup_records(&self, name: &Name, kind: u16) -> std::result::Result<[Option<Rdata<'_>>; 4], Rcode> {
         let forward = self.forward.get(name);
         let mut records = match forward {
             Some(Owner::Host(index)) => {
                 let host = &self.hosts[*index];
-                [
-                    host.ipv4.map(Rdata::A),
-                    host.ipv6.map(Rdata::Aaaa),
-                    None,
-                    None,
-                ]
+                [host.ipv4.map(Rdata::A), host.ipv6.map(Rdata::Aaaa), None, None]
             }
             Some(Owner::Service(index)) => {
                 let service = &self.services[*index];
@@ -571,11 +532,7 @@ impl DnsPublisher {
 }
 
 impl Publication {
-    fn zone(
-        &self,
-        state: &bee_core::management::State,
-        domain: &str,
-    ) -> Result<DnsZone, ZoneError> {
+    fn zone(&self, state: &bee_core::management::State, domain: &str) -> Result<DnsZone, ZoneError> {
         let mut zone = DnsZone::new(domain, DEFAULT_TTL)?;
         // 一个节点同族有多个地址时，与数据面一致，选最小的已确认地址。
         let mut addresses: BTreeMap<NodeId, (Option<Ipv4Addr>, Option<Ipv6Addr>)> = BTreeMap::new();
@@ -587,12 +544,7 @@ impl Publication {
             }
         }
         for (id, (ipv4, ipv6)) in addresses {
-            zone.insert_node(
-                id,
-                state.node_names().get(&id).map(String::as_str),
-                ipv4,
-                ipv6,
-            )?;
+            zone.insert_node(id, state.node_names().get(&id).map(String::as_str), ipv4, ipv6)?;
         }
         for (id, listen) in &self.services {
             let name = &state.service_names()[id];
@@ -672,9 +624,7 @@ impl DnsServer {
                     if attempt == DYNAMIC_BIND_ATTEMPTS {
                         return Err(io::Error::new(
                             err.kind(),
-                            format!(
-                                "DNS dynamic port binding failed after {attempt} attempts: {err}"
-                            ),
+                            format!("DNS dynamic port binding failed after {attempt} attempts: {err}"),
                         ));
                     }
                 }
@@ -687,10 +637,7 @@ impl DnsServer {
     fn start(tcp: TcpListener, udp: UdpSocket, zone: DnsZone) -> io::Result<Self> {
         let local_addr = tcp.local_addr()?;
         if udp.local_addr()? != local_addr {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "DNS_LISTEN_MISMATCH",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "DNS_LISTEN_MISMATCH"));
         }
         let handle = DnsHandle {
             local_addr,
@@ -773,8 +720,7 @@ async fn serve_tcp(stream: TcpStream, handle: DnsHandle) {
         let length = usize::from(u16::from_be_bytes(length));
         let packet = packet.get_mut(..length).ok_or(io::ErrorKind::InvalidData)?;
         read_exact(&stream, packet).await?;
-        let response = reply_to_query(&handle.snapshot(), packet, Transport::Tcp)
-            .ok_or(io::ErrorKind::InvalidData)?;
+        let response = reply_to_query(&handle.snapshot(), packet, Transport::Tcp).ok_or(io::ErrorKind::InvalidData)?;
         write_all(&stream, &(response.len() as u16).to_be_bytes()).await?;
         write_all(&stream, &response).await
     })
@@ -906,10 +852,7 @@ struct Edns {
 }
 
 fn parse_query(packet: &[u8]) -> Option<(Question, Option<Edns>)> {
-    let mut cur = Cursor {
-        bytes: packet,
-        pos: 4,
-    };
+    let mut cur = Cursor { bytes: packet, pos: 4 };
     if cur.u16()? != 1 || cur.u16()? != 0 || cur.u16()? != 0 {
         return None;
     }
@@ -1025,10 +968,7 @@ fn append_child(out: &mut Vec<u8>, name: &Name, suffix: Option<u16>) {
 }
 
 fn reply_to_query(zone: &DnsZone, packet: &[u8], transport: Transport) -> Option<Vec<u8>> {
-    if packet
-        .get(2)
-        .is_some_and(|flags| *flags & (QR >> 8) as u8 != 0)
-    {
+    if packet.get(2).is_some_and(|flags| *flags & (QR >> 8) as u8 != 0) {
         return None;
     }
     reply(zone, packet, transport)
@@ -1106,9 +1046,7 @@ fn reply(zone: &DnsZone, packet: &[u8], transport: Transport) -> Option<Vec<u8>>
                         // 大型 TCP 链按问题中的区名压缩，避免合法链超过 16 位报文长度。
                         let suffix = (matches!(transport, Transport::Tcp)
                             && out.len() + size(false) + opt_size > limit
-                            && records
-                                .first()
-                                .is_some_and(|(_, data)| matches!(data, Rdata::Cname(_))))
+                            && records.first().is_some_and(|(_, data)| matches!(data, Rdata::Cname(_))))
                         .then_some(suffix_offset);
                         if out.len() + size(suffix.is_some()) + opt_size <= limit {
                             for (owner, data) in records {

@@ -7,8 +7,7 @@ use crate::{Limits, Node};
 use bee_core::RpcFailure;
 use bee_core::management::GovernanceError;
 use bee_core::{
-    EpochId, Error, NetworkId, NodeId, PathId, Result, identity::Trust, membership::Members,
-    policy::DirectPolicy,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, identity::Trust, membership::Members, policy::DirectPolicy,
 };
 use bee_io::FrameDevice;
 use bee_local_config::journal::Journal;
@@ -41,9 +40,7 @@ struct Running {
 static RUNTIME: Mutex<Option<Running>> = Mutex::new(None);
 /// 状态锁被毒化时取回内部值继续用：一个 panic 过的临界区不该让后续调用永远失败。
 fn runtime() -> MutexGuard<'static, Option<Running>> {
-    RUNTIME
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    RUNTIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// 启动一个无 TUN 的成员。已启动时是幂等的空操作。
@@ -84,23 +81,15 @@ pub(crate) fn stop() -> Result<()> {
     if let Some(thread) = running.thread.take() {
         let _ = thread.join();
     }
-    running
-        .tun
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
+    running.tun.lock().unwrap_or_else(|error| error.into_inner()).take();
     Ok(())
 }
 
 /// 最近一次运行时失败的可读原因。
 pub(crate) fn last_error() -> Option<String> {
-    runtime().as_ref().and_then(|running| {
-        running
-            .last_error
-            .lock()
-            .ok()
-            .and_then(|value| value.clone())
-    })
+    runtime()
+        .as_ref()
+        .and_then(|running| running.last_error.lock().ok().and_then(|value| value.clone()))
 }
 
 /// 接管 JNI 传入的整数描述符并核验仍打开；失败也会释放已经交出的所有权。
@@ -123,11 +112,7 @@ pub(crate) fn take_tun_fd(raw: i32) -> Result<OwnedFd> {
 pub(crate) fn set_tun(fd: OwnedFd) -> Result<()> {
     let slot = runtime();
     let running = slot.as_ref().ok_or(Error::Invalid("RUNTIME_NOT_RUNNING"))?;
-    if running
-        .thread
-        .as_ref()
-        .is_some_and(|thread| thread.is_finished())
-    {
+    if running.thread.as_ref().is_some_and(|thread| thread.is_finished()) {
         return Err(Error::Invalid("RUNTIME_NOT_RUNNING"));
     }
     // Android TUN 是字符设备，宿主测试还使用数据报套接字。
@@ -153,10 +138,7 @@ pub(crate) fn set_tun(fd: OwnedFd) -> Result<()> {
             Error::Io(error)
         }
     })?;
-    *running
-        .tun
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(Tun::new(device));
+    *running.tun.lock().unwrap_or_else(|error| error.into_inner()) = Some(Tun::new(device));
     Ok(())
 }
 
@@ -207,10 +189,7 @@ pub(super) fn build_node(
 
     // Unlike Linux enable_management, this read-only view does not require enrollment or
     // write management.state. It still feeds the ordinary AccessGate without bypassing ACL.
-    let snapshot = config::protected(
-        &config.management.snapshot_file,
-        bee_core::management::MAX_SNAPSHOT,
-    )?;
+    let snapshot = config::protected(&config.management.snapshot_file, bee_core::management::MAX_SNAPSHOT)?;
     node.access_gate.management_view = Some(view::from_snapshot(
         view::SnapshotContext {
             network,
@@ -226,8 +205,7 @@ pub(super) fn build_node(
 
     // The durable initialization marker is created before a journal may be created;
     // subsequent starts must open an existing journal even if initialize stays true.
-    let mut journal =
-        super::sequence::open(&config.state_dir, network, node.id(), config.initialize)?;
+    let mut journal = super::sequence::open(&config.state_dir, network, node.id(), config.initialize)?;
     node.signer = bee_core::control::ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
 
     let mut peers = Vec::new();
@@ -280,13 +258,7 @@ impl MemberTarget {
 
 impl MemberPaths {
     /// 返回需要等待地址生效或路径就绪的目标。重试不能把包转投给新地址所有者。
-    fn send(
-        &mut self,
-        node: &mut Node,
-        packet: &[u8],
-        now: u64,
-        expected: Option<NodeId>,
-    ) -> Result<Option<NodeId>> {
+    fn send(&mut self, node: &mut Node, packet: &[u8], now: u64, expected: Option<NodeId>) -> Result<Option<NodeId>> {
         if now < bee_core::ipam::OBSERVE_MS {
             let peer = observing_destination(node, packet, now)?;
             return Ok(Some(peer));
@@ -332,13 +304,7 @@ impl MemberPaths {
         });
     }
 
-    fn drive(
-        node: &mut Node,
-        peer: NodeId,
-        target: &mut MemberTarget,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn drive(node: &mut Node, peer: NodeId, target: &mut MemberTarget, wall: u64, now: u64) -> Result<()> {
         let epoch = node.session_epoch(peer);
         let next = node.route_next(peer)?;
         let rekey = epoch.is_some_and(|epoch| {
@@ -361,10 +327,7 @@ impl MemberPaths {
                         && h.mode == bee_core::session::Mode::EndToEnd
                         && h.initiator
                         && h.expected_epoch.is_none()
-                        && now
-                            >= h.expires
-                                .saturating_sub(crate::HALF_OPEN_TTL_MS)
-                                .saturating_add(2_000)
+                        && now >= h.expires.saturating_sub(crate::HALF_OPEN_TTL_MS).saturating_add(2_000)
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -420,9 +383,7 @@ fn observing_destination(node: &Node, packet: &[u8], now: u64) -> Result<NodeId>
     let owner = |address| {
         entries
             .iter()
-            .find(|entry| {
-                entry.address == address && entry.phase == bee_core::ipam::Phase::Tentative
-            })
+            .find(|entry| entry.address == address && entry.phase == bee_core::ipam::Phase::Tentative)
             .map(|entry| entry.node)
     };
     let peer = owner(ip.destination()).ok_or(Error::Rpc(RpcFailure::ManagementAddressDenied))?;
@@ -471,9 +432,7 @@ impl PendingPacket {
         {
             return Ok(false);
         }
-        Ok(paths
-            .send(node, &self.packet, now, Some(self.peer))?
-            .is_none())
+        Ok(paths.send(node, &self.packet, now, Some(self.peer))?.is_none())
     }
 }
 
@@ -503,13 +462,7 @@ impl Tun {
     }
 }
 
-fn transfer_tun(
-    node: &mut Node,
-    paths: &mut MemberPaths,
-    tun: &mut Tun,
-    buffer: &mut [u8],
-    now: u64,
-) -> Result<()> {
+fn transfer_tun(node: &mut Node, paths: &mut MemberPaths, tun: &mut Tun, buffer: &mut [u8], now: u64) -> Result<()> {
     let mut bytes = tun.flush_pending(node, paths, now);
     for _ in 0..16 {
         let Some(size) = tun.device.read_frame(buffer)? else {
@@ -517,9 +470,7 @@ fn transfer_tun(
         };
         match paths.send(node, &buffer[..size], now, None) {
             Ok(None) => {}
-            Ok(Some(peer))
-                if tun.pending.len() < MAX_PENDING_PACKETS && bytes + size <= MAX_PENDING_BYTES =>
-            {
+            Ok(Some(peer)) if tun.pending.len() < MAX_PENDING_PACKETS && bytes + size <= MAX_PENDING_BYTES => {
                 tun.pending.push(PendingPacket {
                     peer,
                     epoch: node.session_epoch(peer),
@@ -528,9 +479,7 @@ fn transfer_tun(
                 });
                 bytes += size;
             }
-            Ok(Some(_)) => {
-                node.record_drop(Error::Transport(bee_core::TransportError::PathLimited))
-            }
+            Ok(Some(_)) => node.record_drop(Error::Transport(bee_core::TransportError::PathLimited)),
             Err(error) => node.record_drop(error),
         }
     }
@@ -574,8 +523,7 @@ fn run(
             node.poll(wall, now)?;
             // 序号租约用尽前续租：控制帧的序号必须严格递增，重放窗口代价是永久的。
             if node.signer.remaining() < LOW_WATER {
-                node.signer =
-                    bee_core::control::ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
+                node.signer = bee_core::control::ControlSender::with_sequence_range(journal.reserve(LEASE)?)?;
             }
             let mut device = tun.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(device) = device.as_mut() {
@@ -645,8 +593,8 @@ mod tests {
 
     fn members_exchange_packets_via_mock_tun(relayed: bool) {
         use bee_core::management::{
-            Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind,
-            PutAclRule, ReserveAddress, SetIpPool, node_resource,
+            Action, AddMember, AddressClaimKind, Effect, Op, OperationClaims, PERMANENT, PoolKind, PutAclRule,
+            ReserveAddress, SetIpPool, node_resource,
         };
         let mut nodes = if relayed {
             crate::experiment::setup_hop(3, &[(0, 1), (1, 2)], false).unwrap()
@@ -758,9 +706,7 @@ mod tests {
         let mut reply = packet;
         reply[12..16].copy_from_slice(&[10, 94, 0, 2]);
         reply[16..20].copy_from_slice(&[10, 94, 0, 1]);
-        for (source, outbound, destination, expected) in
-            [(0, &peer_a, &peer_b, packet), (1, &peer_b, &peer_a, reply)]
-        {
+        for (source, outbound, destination, expected) in [(0, &peer_a, &peer_b, packet), (1, &peer_b, &peer_a, reply)] {
             let mut delivered = false;
             outbound.send(&expected).unwrap();
             for step in 0..400u64 {
@@ -813,18 +759,8 @@ mod tests {
         };
         MemberPaths::drive(&mut nodes[0], peer, &mut target, crate::experiment::WALL, 0).unwrap();
         let path = target.path.unwrap().0;
-        assert_eq!(
-            nodes[0].path_runtime.paths.phase(path),
-            Some(bee_path::Phase::Pending)
-        );
-        MemberPaths::drive(
-            &mut nodes[0],
-            peer,
-            &mut target,
-            crate::experiment::WALL + 2,
-            2_100,
-        )
-        .unwrap();
+        assert_eq!(nodes[0].path_runtime.paths.phase(path), Some(bee_path::Phase::Pending));
+        MemberPaths::drive(&mut nodes[0], peer, &mut target, crate::experiment::WALL + 2, 2_100).unwrap();
         assert_eq!(target.path.unwrap().0, path);
         crate::experiment::pump(&mut nodes, 2_100).unwrap();
         assert!(nodes[0].is_active(path, 2_100));
@@ -841,15 +777,11 @@ mod tests {
         assert!(nodes[0].session_engine.sessions[&(peer, epoch)].needs_rekey(now / 1000));
         let address = nodes[1].addresses().unwrap()[0];
         let endpoint = nodes[0].udp_endpoint(peer, address).unwrap();
-        nodes[0]
-            .validate_transport(peer, endpoint, now + 60_000)
-            .unwrap();
+        nodes[0].validate_transport(peer, endpoint, now + 60_000).unwrap();
         let local = nodes[0].id();
         let address = nodes[0].addresses().unwrap()[0];
         let endpoint = nodes[1].udp_endpoint(local, address).unwrap();
-        nodes[1]
-            .validate_transport(local, endpoint, now + 60_000)
-            .unwrap();
+        nodes[1].validate_transport(local, endpoint, now + 60_000).unwrap();
         let mut target = MemberTarget {
             path: Some((path, epoch)),
             next_attempt: 0,
@@ -886,9 +818,7 @@ mod tests {
         assert_ne!(replacement, path);
         assert!(nodes[0].is_active(replacement, now));
         let packet = crate::experiment::ipv4(b"after rekey");
-        nodes[0]
-            .send_packet(replacement, &packet, 8, None, now)
-            .unwrap();
+        nodes[0].send_packet(replacement, &packet, 8, None, now).unwrap();
         crate::experiment::pump(&mut nodes, now).unwrap();
         assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
     }
@@ -908,13 +838,7 @@ mod tests {
         let mut nodes = crate::experiment::setup_hop(2, &[(0, 1)], false).unwrap();
         let mut paths = MemberPaths::default();
         assert!(matches!(
-            transfer_tun(
-                &mut nodes[0],
-                &mut paths,
-                &mut Tun::new(device),
-                &mut [0; 64],
-                0
-            ),
+            transfer_tun(&mut nodes[0], &mut paths, &mut Tun::new(device), &mut [0; 64], 0),
             Err(Error::Io(_))
         ));
     }
@@ -927,10 +851,7 @@ mod tests {
         let node = Node::bind(
             identity,
             trust,
-            &[
-                "127.0.0.1:0".parse().unwrap(),
-                "127.0.0.2:0".parse().unwrap(),
-            ],
+            &["127.0.0.1:0".parse().unwrap(), "127.0.0.2:0".parse().unwrap()],
         )
         .unwrap();
         let mut seen = Vec::new();

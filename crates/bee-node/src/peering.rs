@@ -80,9 +80,7 @@ pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;
 use dynamic::DynamicLink;
 #[cfg(target_os = "linux")]
 pub(crate) use dynamic::rotation::successor;
-pub use dynamic::{
-    DynamicLinkConfig, DynamicPeeringAttempt, DynamicPeeringEntry, DynamicPeeringTrust,
-};
+pub use dynamic::{DynamicLinkConfig, DynamicPeeringAttempt, DynamicPeeringEntry, DynamicPeeringTrust};
 pub(crate) use relay::RelayState;
 
 #[cfg(target_os = "linux")]
@@ -101,18 +99,13 @@ pub struct PeeringRoute {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn validate_forwarding_mtu(mtu: usize, member_fragmentation: bool) -> Result<()> {
-    let whole = usize::from(FRAME_BUDGET)
-        - bee_wire::HEADER_LEN
-        - bee_wire::TAG_LEN
-        - bee_wire::HOP_TAG_LEN;
+    let whole = usize::from(FRAME_BUDGET) - bee_wire::HEADER_LEN - bee_wire::TAG_LEN - bee_wire::HOP_TAG_LEN;
     let chunk = whole - bee_wire::fragment::HEADER_LEN;
     if mtu > bee_wire::fragment::MAX_PACKET_LEN
         || mtu.div_ceil(chunk) > bee_wire::fragment::MAX_FRAGMENTS
         || (mtu > whole && !member_fragmentation)
     {
-        return Err(Error::Transport(
-            bee_core::TransportError::PeeringMtuUnsupported,
-        ));
+        return Err(Error::Transport(bee_core::TransportError::PeeringMtuUnsupported));
     }
     Ok(())
 }
@@ -237,9 +230,7 @@ impl PeeringTraffic {
             E2ePayload::RelayFrame(bytes) => return Ok(Some(PeerPayload::Relay(bytes))),
             E2ePayload::Packet(packet) => PeerPayload::Packet(packet),
             E2ePayload::Fragment(fragment) => {
-                let Some(packet) =
-                    reassembler.insert_scoped(scope, source, epoch, fragment, now)?
-                else {
+                let Some(packet) = reassembler.insert_scoped(scope, source, epoch, fragment, now)? else {
                     return Ok(None);
                 };
                 if bee_core::peering::relay::RelayFrame::is_frame(&packet) {
@@ -252,9 +243,7 @@ impl PeeringTraffic {
                 PeerPayload::Packet(packet)
             }
             E2ePayload::Bench(_) => return Err(Error::Rpc(RpcFailure::PeeringBenchForbidden)),
-            E2ePayload::Transit(_)
-            | E2ePayload::TransitWithdrawal(_)
-            | E2ePayload::TransitQuery(_) => {
+            E2ePayload::Transit(_) | E2ePayload::TransitWithdrawal(_) | E2ePayload::TransitQuery(_) => {
                 return Err(Error::Rpc(RpcFailure::TransitWrongSession));
             }
         };
@@ -613,12 +602,7 @@ struct RemoteReady {
 
 impl RemoteReady {
     // 版本、非零 Label 和帧预算范围已由 decode_peering 校验。
-    fn verify(
-        payload: &Payload,
-        path: PathId,
-        data: &Session,
-        previous: Option<Self>,
-    ) -> Result<Self> {
+    fn verify(payload: &Payload, path: PathId, data: &Session, previous: Option<Self>) -> Result<Self> {
         let Payload::PeeringReady {
             previous_epoch,
             id,
@@ -638,11 +622,7 @@ impl RemoteReady {
             budget: frame_budget,
             fragmentation,
         };
-        if path != id
-            || data.epoch != epoch
-            || data.hash != hash
-            || previous.is_some_and(|old| old != remote)
-        {
+        if path != id || data.epoch != epoch || data.hash != hash || previous.is_some_and(|old| old != remote) {
             return Err(Error::Invalid("BAD_PEERING_READY"));
         }
         Ok(remote)
@@ -655,12 +635,7 @@ impl Peering {
         self.next_mtu_tick = self.next_mtu_tick.min(now.saturating_add(100));
     }
 
-    pub(crate) fn observe_mapping(
-        &mut self,
-        socket: usize,
-        external: SocketAddr,
-        now: u64,
-    ) -> bool {
+    pub(crate) fn observe_mapping(&mut self, socket: usize, external: SocketAddr, now: u64) -> bool {
         // STUN 只能触发重新认证，不能提供对端地址或延长当前会话。
         let Some(previous) = self.observed_external.get_mut(socket) else {
             return false;
@@ -689,10 +664,7 @@ impl Peering {
         self.rebind_dynamic_socket(socket, now);
         for peer in self.peers.values_mut() {
             if (!peer.config.endpoints.is_empty() || !peer.dns_candidates.is_empty())
-                && peer
-                    .active
-                    .as_ref()
-                    .is_some_and(|ch| ch.endpoint.socket == socket)
+                && peer.active.as_ref().is_some_and(|ch| ch.endpoint.socket == socket)
             {
                 peer.rebind_pending = true;
             }
@@ -700,11 +672,7 @@ impl Peering {
     }
 
     pub(crate) fn handshakes(&self) -> usize {
-        self.peers
-            .values()
-            .filter(|peer| peer.attempt.is_some())
-            .count()
-            + self.dynamic_handshakes()
+        self.peers.values().filter(|peer| peer.attempt.is_some()).count() + self.dynamic_handshakes()
     }
 
     pub(crate) fn sessions(&self) -> usize {
@@ -847,12 +815,7 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn gateway_advertisement(
-        &self,
-        wall: u64,
-        now: u64,
-        periodic: bool,
-    ) -> Option<Vec<[u8; 16]>> {
+    pub(crate) fn gateway_advertisement(&self, wall: u64, now: u64, periodic: bool) -> Option<Vec<[u8; 16]>> {
         if (!periodic || self.peering.peers.is_empty())
             && !self
                 .peering
@@ -886,19 +849,11 @@ impl Node {
             .values()
             .filter_map(|link| link.route.as_ref())
             .filter(|route| !routes.iter().any(|r| r.context == route.context));
-        routes
-            .iter()
-            .map(|r| (r, true))
-            .chain(pending.map(|r| (r, false)))
+        routes.iter().map(|r| (r, true)).chain(pending.map(|r| (r, false)))
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn peering_link_status(
-        &self,
-        context: PeerContextId,
-        wall: u64,
-        now: u64,
-    ) -> PeeringLinkStatus<'_> {
+    pub(crate) fn peering_link_status(&self, context: PeerContextId, wall: u64, now: u64) -> PeeringLinkStatus<'_> {
         let key = context.bytes();
         let Some(peer) = self.peering.peers.get(&key) else {
             if let Some(link) = self.peering.dynamic_links.get(&key) {
@@ -951,12 +906,7 @@ impl Node {
         })
     }
 
-    pub fn verified_gateway(
-        &self,
-        context: PeerContextId,
-        wall: u64,
-        now: u64,
-    ) -> Option<&VerifiedGateway> {
+    pub fn verified_gateway(&self, context: PeerContextId, wall: u64, now: u64) -> Option<&VerifiedGateway> {
         let (ticket, _) = self.live_local_peering(wall, now).ok()?;
         let peer = self.peering.peers.get(&context.bytes())?;
         let channel = peer
@@ -992,22 +942,15 @@ impl Node {
             fragmentation: remote_fragmentation,
             ..
         } = channel.remote_ready.expect("active peering ready");
-        let whole = usize::from(budget.min(FRAME_BUDGET))
-            - bee_wire::HEADER_LEN
-            - bee_wire::TAG_LEN
-            - bee_wire::HOP_TAG_LEN;
-        if self.transports.tun_mtu > whole && !(channel.local_fragmentation && remote_fragmentation)
-        {
-            return Err(Error::Transport(
-                bee_core::TransportError::PeeringMtuUnsupported,
-            ));
+        let whole =
+            usize::from(budget.min(FRAME_BUDGET)) - bee_wire::HEADER_LEN - bee_wire::TAG_LEN - bee_wire::HOP_TAG_LEN;
+        if self.transports.tun_mtu > whole && !(channel.local_fragmentation && remote_fragmentation) {
+            return Err(Error::Transport(bee_core::TransportError::PeeringMtuUnsupported));
         }
         // 连接跟踪只会缩短截止时间，不能把可轮换的证书期限固定到整条连接。
         // 每代证书和密钥期限由 live 逐包校验。
         let authorized_until = channel.ticket.claims.expires.min(ticket.claims.expires);
-        let forwarding_deadline = local_deadline
-            .min(channel.lease)
-            .min(channel.keepalive.deadline);
+        let forwarding_deadline = local_deadline.min(channel.lease).min(channel.keepalive.deadline);
         Ok(ForwardingSession {
             identity: ForwardingIdentity::Static(channel.continuity),
             generation: 0,
@@ -1018,13 +961,7 @@ impl Node {
         })
     }
 
-    pub(crate) fn static_ingress_epoch(
-        &self,
-        context: PeerContextId,
-        epoch: EpochId,
-        wall: u64,
-        now: u64,
-    ) -> bool {
+    pub(crate) fn static_ingress_epoch(&self, context: PeerContextId, epoch: EpochId, wall: u64, now: u64) -> bool {
         let Some(peer) = self.peering.peers.get(&context.bytes()) else {
             return false;
         };
@@ -1045,14 +982,10 @@ impl Node {
     pub fn receive_peering_ip(&mut self, wall: u64, now: u64) -> Option<Received> {
         while let Some(packet) = self.peering.inbox.pop_front() {
             let valid = match packet.scope {
-                SessionScope::Peering(context) => {
-                    self.static_ingress_epoch(context, packet.epoch, wall, now)
-                }
+                SessionScope::Peering(context) => self.static_ingress_epoch(context, packet.epoch, wall, now),
                 SessionScope::Dynamic(link) => {
                     link.remote_node == packet.peer
-                        && self
-                            .dynamic_ingress_channel(link, packet.epoch, (wall, now))
-                            .is_ok()
+                        && self.dynamic_ingress_channel(link, packet.epoch, (wall, now)).is_ok()
                 }
                 SessionScope::Member(_) => false,
             };
@@ -1065,13 +998,7 @@ impl Node {
 
     /// 只发送已通过上层授权的完整 IP 包，不选择业务路由或跨网转接。
     /// 有静态配置时沿用静态会话；仅在没有静态配置时查找动态会话。
-    pub fn send_peering_ip(
-        &mut self,
-        context: PeerContextId,
-        packet: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub fn send_peering_ip(&mut self, context: PeerContextId, packet: &[u8], wall: u64, now: u64) -> Result<()> {
         self.check_native()?;
         if !self.peering.peers.contains_key(&context.bytes()) {
             return self.send_dynamic_peering_ip(context, packet, wall, now);
@@ -1084,8 +1011,7 @@ impl Node {
                 .as_ref()
                 .filter(|c| c.live(trust, revision, wall, now))
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            let RemoteReady { label, budget, .. } =
-                channel.remote_ready.expect("active peering ready");
+            let RemoteReady { label, budget, .. } = channel.remote_ready.expect("active peering ready");
             let key = node
                 .peering_key(trust.remote().1, channel.endpoint, &channel.keys.hop)
                 .ok_or(Error::Rpc(RpcFailure::PeeringOutputUnavailable))?;
@@ -1144,11 +1070,7 @@ impl Node {
         Ok((&own.ticket, own.deadline))
     }
 
-    fn with_peering<T>(
-        &mut self,
-        context: [u8; 32],
-        f: impl FnOnce(&mut Node, &mut Peer) -> Result<T>,
-    ) -> Result<T> {
+    fn with_peering<T>(&mut self, context: [u8; 32], f: impl FnOnce(&mut Node, &mut Peer) -> Result<T>) -> Result<T> {
         let mut peer = self
             .peering
             .peers
@@ -1200,11 +1122,9 @@ impl Node {
         }
         #[cfg(target_os = "linux")]
         self.check_host_endpoint(address.ip().to_canonical())?;
-        self.native_io.transport_policy().check_peer(
-            bee_core::native::Protocol::Udp,
-            trust.remote().1,
-            address,
-        )
+        self.native_io
+            .transport_policy()
+            .check_peer(bee_core::native::Protocol::Udp, trust.remote().1, address)
     }
 
     fn peering_send(
@@ -1221,19 +1141,11 @@ impl Node {
         if bytes.len() > UDP_MAX {
             return Err(Error::Rpc(RpcFailure::PeeringOutputTooLarge));
         }
-        if matches!(classify(bytes), FrameKind::Control | FrameKind::Cookie)
-            && !self.output.take(bytes.len(), now)
-        {
+        if matches!(classify(bytes), FrameKind::Control | FrameKind::Cookie) && !self.output.take(bytes.len(), now) {
             return Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited));
         }
         self.check_peering_transport(trust, endpoint.address)?;
-        if self.send_udp_frame(
-            endpoint.socket,
-            Some(trust.remote().1),
-            endpoint.address,
-            payload,
-        )? != bytes.len()
-        {
+        if self.send_udp_frame(endpoint.socket, Some(trust.remote().1), endpoint.address, payload)? != bytes.len() {
             return Err(Error::Transport(bee_core::TransportError::PartialDatagram));
         }
         self.stats.udp_sent_frames += 1;
@@ -1242,12 +1154,7 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn refresh_gateway_candidates(
-        &mut self,
-        context: PeerContextId,
-        addresses: Vec<SocketAddr>,
-        now: u64,
-    ) {
+    pub(crate) fn refresh_gateway_candidates(&mut self, context: PeerContextId, addresses: Vec<SocketAddr>, now: u64) {
         let key = context.bytes();
         let remote = if let Some(peer) = self.peering.peers.get(&key) {
             if !peer.config.endpoints.is_empty() {
@@ -1292,11 +1199,7 @@ impl Node {
             link.refresh_dns(candidates, now);
             return;
         }
-        let peer = self
-            .peering
-            .peers
-            .get_mut(&key)
-            .expect("registered gateway");
+        let peer = self.peering.peers.get_mut(&key).expect("registered gateway");
         if candidates != peer.dns_candidates {
             if !candidates.is_empty()
                 && peer
@@ -1320,11 +1223,7 @@ impl Node {
                 .get(&address)
                 .is_none_or(|owner| *owner == context)
             && !self.peering.peers.iter().any(|(key, peer)| {
-                *key != context
-                    && peer
-                        .attempt
-                        .as_ref()
-                        .is_some_and(|a| a.endpoint.address == address)
+                *key != context && peer.attempt.as_ref().is_some_and(|a| a.endpoint.address == address)
             })
             && !self
                 .transports
@@ -1413,14 +1312,11 @@ impl Node {
             .flatten();
         let dynamic_control = matches!(bytes.get(5), Some(0x02 | 0x04 | 0x05))
             && control_key.is_some_and(|key| {
-                self.peering.dynamic_links.contains_key(key)
-                    && !self.peering.peers.contains_key(key)
+                self.peering.dynamic_links.contains_key(key) && !self.peering.peers.contains_key(key)
             });
         // 损坏的 Signal 和 Admit 也不能回落到成员协议。
         if dynamic_control
-            || (*kind == FrameKind::Control
-                && bytes.starts_with(b"CTRL")
-                && matches!(bytes.get(5), Some(0x18 | 0x19)))
+            || (*kind == FrameKind::Control && bytes.starts_with(b"CTRL") && matches!(bytes.get(5), Some(0x18 | 0x19)))
         {
             let result = self.receive_dynamic_peering(arrival, local, bytes, wall, now);
             if let (Some(key), Err(error)) = (control_key, &result) {
@@ -1433,14 +1329,7 @@ impl Node {
             && let Ok(binding) = self.path_runtime.paths.labels.get(label)
             && let SessionScope::Dynamic(link) = binding.scope
         {
-            return Some(self.dynamic_peering_data(
-                link,
-                label,
-                arrival,
-                local,
-                bytes,
-                (wall, now),
-            ));
+            return Some(self.dynamic_peering_data(link, label, arrival, local, bytes, (wall, now)));
         }
         if self.peering.peers.is_empty() {
             return None;
@@ -1448,12 +1337,8 @@ impl Node {
         let endpoint_context = (!arrival.tcp)
             .then(|| self.peering.endpoints.get(&arrival.address).copied())
             .flatten();
-        let control_context = control_key.and_then(|key| {
-            self.peering
-                .peers
-                .get_key_value(key)
-                .map(|(context, _)| *context)
-        });
+        let control_context =
+            control_key.and_then(|key| self.peering.peers.get_key_value(key).map(|(context, _)| *context));
         // Retry 不含上下文，只按正在发起的握手和完整来源匹配，不能提前登记 DATA 地址。
         let cookie_context = if *kind == FrameKind::Cookie && endpoint_context.is_none() {
             let retry = bee_wire::cookie::Retry::decode(bytes).ok()?;
@@ -1530,23 +1415,14 @@ impl Node {
         if let Some(last) = &peer.last
             && parsed.sequence <= last.sequence
         {
-            if last.bytes == bytes
-                && last.endpoint == endpoint
-                && last.id == id
-                && parsed.expires > wall
-            {
+            if last.bytes == bytes && last.endpoint == endpoint && last.id == id && parsed.expires > wall {
                 if peer.attempt.as_ref().is_some_and(|a| a.id == id) {
                     return self.flush_peering(peer, wall, now);
                 }
                 if let Some(channel) = peer.active.as_ref().filter(|c| c.id == id)
                     && let Some(confirm) = &channel.confirm
                 {
-                    return self.peering_send(
-                        &peer.config.trust,
-                        endpoint,
-                        UdpPayload::Metered(confirm),
-                        now,
-                    );
+                    return self.peering_send(&peer.config.trust, endpoint, UdpPayload::Metered(confirm), now);
                 }
                 return Ok(());
             }
@@ -1567,35 +1443,25 @@ impl Node {
             }
             self.stats.unverified_input_bytes += bytes.len() as u64;
             if *cookie == [0; 16] {
-                self.admission
-                    .retry(endpoint.address.ip(), now, &self.limits)?;
+                self.admission.retry(endpoint.address.ip(), now, &self.limits)?;
                 let retry = self
                     .session_engine
                     .cookies()
                     .retry(*parsed.network, endpoint.address, id, wall)?
                     .encode()?;
                 if retry.len() > bytes.len() {
-                    return Err(Error::Transport(
-                        bee_core::TransportError::AmplificationLimited,
-                    ));
+                    return Err(Error::Transport(bee_core::TransportError::AmplificationLimited));
                 }
-                self.peering_send(
-                    &peer.config.trust,
-                    endpoint,
-                    UdpPayload::Metered(&retry),
-                    now,
-                )?;
+                self.peering_send(&peer.config.trust, endpoint, UdpPayload::Metered(&retry), now)?;
                 self.stats.cookie_retries_sent += 1;
                 self.stats.unverified_response_bytes += retry.len() as u64;
                 return Ok(());
             }
-            if !self.session_engine.cookies().verify(
-                *parsed.network,
-                endpoint.address,
-                id,
-                cookie,
-                wall,
-            ) {
+            if !self
+                .session_engine
+                .cookies()
+                .verify(*parsed.network, endpoint.address, id, cookie, wall)
+            {
                 return Err(Error::Invalid("COOKIE_INVALID"));
             }
             self.stats.cookies_validated += 1;
@@ -1626,10 +1492,7 @@ impl Node {
             Phase::Noise(phase) => phase.ticket.as_ref(),
             Phase::Ready(channel) => Some(&channel.ticket),
         });
-        let control = peer
-            .config
-            .trust
-            .decode_control(bytes, pending_ticket, wall)?;
+        let control = peer.config.trust.decode_control(bytes, pending_ticket, wall)?;
         if step < 4 {
             self.admission.handshake(now)?;
         }
@@ -1663,9 +1526,7 @@ impl Node {
         let channel = peer
             .active
             .as_ref()
-            .filter(|ch| {
-                ch.endpoint == endpoint && ch.live(&peer.config.trust, revision, wall, now)
-            })
+            .filter(|ch| ch.endpoint == endpoint && ch.live(&peer.config.trust, revision, wall, now))
             .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
         if parsed.network != &peer.config.trust.context().bytes()
             || parsed.recipient != &self.id()
@@ -1676,31 +1537,19 @@ impl Node {
         }
         self.admission.signature(now)?;
         self.stats.signature_checks += 1;
-        let control = peer
-            .config
-            .trust
-            .decode_control(bytes, Some(&channel.ticket), wall)?;
+        let control = peer.config.trust.decode_control(bytes, Some(&channel.ticket), wall)?;
         let channel = peer.active.as_mut().expect("已检查活动会话");
-        let reply = channel.keepalive.receive(
-            control.payload(),
-            channel.id,
-            endpoint,
-            parsed.sequence,
-            now,
-        )?;
+        let reply = channel
+            .keepalive
+            .receive(control.payload(), channel.id, endpoint, parsed.sequence, now)?;
         if reply.is_none() {
             peer.control.keepalive_acked += 1;
         }
         if let Some(reply) = reply {
-            let output =
-                self.signer
-                    .encode_peering(&self.identity, &peer.config.trust, &reply, wall)?;
-            self.peering_send(
-                &peer.config.trust,
-                endpoint,
-                UdpPayload::Metered(&output),
-                now,
-            )?;
+            let output = self
+                .signer
+                .encode_peering(&self.identity, &peer.config.trust, &reply, wall)?;
+            self.peering_send(&peer.config.trust, endpoint, UdpPayload::Metered(&output), now)?;
         }
         Ok(())
     }
@@ -1712,15 +1561,10 @@ impl Node {
         channel.keepalive.next = now.saturating_add(RETRY_MS);
         let payload = Keepalive::probe(channel.id, false)?;
         let endpoint = channel.endpoint;
-        let output =
-            self.signer
-                .encode_peering(&self.identity, &peer.config.trust, &payload, wall)?;
-        self.peering_send(
-            &peer.config.trust,
-            endpoint,
-            UdpPayload::Metered(&output),
-            now,
-        )?;
+        let output = self
+            .signer
+            .encode_peering(&self.identity, &peer.config.trust, &payload, wall)?;
+        self.peering_send(&peer.config.trust, endpoint, UdpPayload::Metered(&output), now)?;
         let channel = peer.active.as_mut().expect("发送期间会话保持不变");
         channel.keepalive.next = now.saturating_add(KEEPALIVE_INTERVAL_MS);
         channel.keepalive.sent(payload, KEEPALIVE_INTERVAL_MS);
@@ -1753,9 +1597,7 @@ impl Node {
                     noise: state.write()?,
                     ticket: Some(own_ticket.encode()?),
                 };
-                let output = self
-                    .signer
-                    .encode_peering(&self.identity, trust, &reply, wall)?;
+                let output = self.signer.encode_peering(&self.identity, trust, &reply, wall)?;
                 peer.attempt = Some(Attempt {
                     initiator: false,
                     id,
@@ -1781,20 +1623,14 @@ impl Node {
                 };
                 let mut state = phase.state;
                 state.read(control, trust, wall)?;
-                let noise = if step == 2 {
-                    Some(state.write()?)
-                } else {
-                    None
-                };
+                let noise = if step == 2 { Some(state.write()?) } else { None };
                 let keys = state.finish(trust, wall, now)?;
                 peer.tickets.save(trust)?;
                 // 同一上下文至多占用两代会话，准备下一代前释放旧接收窗口。
                 if let Some(old) = peer.retiring.take() {
                     self.retire_peering_channel(trust.context(), &old, now);
                 }
-                if self.session_engine.session_count()
-                    + self.peering.sessions()
-                    + usize::from(peer.active.is_some())
+                if self.session_engine.session_count() + self.peering.sessions() + usize::from(peer.active.is_some())
                     >= self.limits.sessions
                     || self.path_runtime.paths.labels.occupied() >= self.limits.labels
                 {
@@ -1853,10 +1689,7 @@ impl Node {
                 );
                 let setup = labels
                     .authenticate(local_label, Arc::clone(&ch.keys.hop.receive))
-                    .and_then(|()| {
-                        self.signer
-                            .encode_peering(&self.identity, trust, &reply, wall)
-                    });
+                    .and_then(|()| self.signer.encode_peering(&self.identity, trust, &reply, wall));
                 attempt.output = match setup {
                     Ok(output) => output,
                     Err(error) => {
@@ -1872,8 +1705,7 @@ impl Node {
                 let Phase::Ready(ch) = &mut attempt.phase else {
                     unreachable!()
                 };
-                let remote =
-                    RemoteReady::verify(control.payload(), ch.id, &ch.keys.data, ch.remote_ready)?;
+                let remote = RemoteReady::verify(control.payload(), ch.id, &ch.keys.data, ch.remote_ready)?;
                 if !ch.live(trust, local_revision, wall, now)
                     || (!attempt.initiator && fragmentation && !ch.local_fragmentation)
                 {
@@ -1882,12 +1714,9 @@ impl Node {
                 if ch.remote_ready.is_none() {
                     let negotiated = ch.local_fragmentation && fragmentation;
                     if attempt.initiator {
-                        attempt.output = self.signer.encode_peering(
-                            &self.identity,
-                            trust,
-                            &ch.ready(negotiated),
-                            wall,
-                        )?;
+                        attempt.output =
+                            self.signer
+                                .encode_peering(&self.identity, trust, &ch.ready(negotiated), wall)?;
                     } else {
                         attempt.output.clear();
                     }
@@ -1914,12 +1743,7 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringEndpointCollision));
         }
         if !attempt.output.is_empty() {
-            self.peering_send(
-                trust,
-                attempt.endpoint,
-                UdpPayload::Metered(&attempt.output),
-                now,
-            )?;
+            self.peering_send(trust, attempt.endpoint, UdpPayload::Metered(&attempt.output), now)?;
         }
         if let Phase::Ready(ch) = &attempt.phase
             && ch.remote_ready.is_some()
@@ -1939,16 +1763,10 @@ impl Node {
             #[cfg(target_os = "linux")]
             {
                 peer.last_rejection = None;
-                crate::service::output::emit_level("info", || {
-                    crate::service::NodeEvent::PeeringHandshakeEstablished {
-                        context: crate::management_rpc::hex(&trust.context().bytes()),
-                        remote_gateway: crate::management_rpc::hex(&trust.remote().1),
-                        role: if attempt.initiator {
-                            "initiator"
-                        } else {
-                            "responder"
-                        },
-                    }
+                crate::service::output::emit_level("info", || crate::service::NodeEvent::PeeringHandshakeEstablished {
+                    context: crate::management_rpc::hex(&trust.context().bytes()),
+                    remote_gateway: crate::management_rpc::hex(&trust.remote().1),
+                    role: if attempt.initiator { "initiator" } else { "responder" },
                 });
             }
             // 只有双方签名的 READY 指向同一仍有效的旧会话，才沿用连接跟踪。
@@ -1956,9 +1774,7 @@ impl Node {
                 if !peer.rebind_pending
                     && old.live(trust, local_revision, wall, now)
                     && ch.previous_epoch == Some(old.keys.data.epoch)
-                    && ch
-                        .remote_ready
-                        .is_some_and(|r| r.previous_epoch == ch.previous_epoch)
+                    && ch.remote_ready.is_some_and(|r| r.previous_epoch == ch.previous_epoch)
                 {
                     ch.continuity = old.continuity;
                     peer.control.continuous_rekeys += 1;
@@ -1976,14 +1792,7 @@ impl Node {
         Ok(())
     }
 
-    fn peering_cookie(
-        &mut self,
-        peer: &mut Peer,
-        endpoint: Endpoint,
-        bytes: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn peering_cookie(&mut self, peer: &mut Peer, endpoint: Endpoint, bytes: &[u8], wall: u64, now: u64) -> Result<()> {
         let retry = bee_wire::cookie::Retry::decode(bytes)?;
         let attempt = peer
             .attempt
@@ -1998,30 +1807,21 @@ impl Node {
         };
         let bucket = wall / 10;
         let issued = u64::from(retry.bucket);
-        if phase.retries >= 2
-            || retry.cookie == [0; 16]
-            || (issued != bucket && issued + 1 != bucket)
-        {
+        if phase.retries >= 2 || retry.cookie == [0; 16] || (issued != bucket && issued + 1 != bucket) {
             return Err(Error::Invalid("BAD_PEERING_COOKIE_RETRY"));
         }
         let Payload::Signal { cookie, .. } = payload else {
             unreachable!()
         };
         *cookie = retry.cookie;
-        attempt.output =
-            self.signer
-                .encode_peering(&self.identity, &peer.config.trust, payload, wall)?;
+        attempt.output = self
+            .signer
+            .encode_peering(&self.identity, &peer.config.trust, payload, wall)?;
         phase.retries += 1;
         self.flush_peering(peer, wall, now)
     }
 
-    fn peering_data(
-        &mut self,
-        peer: &mut Peer,
-        endpoint: Endpoint,
-        bytes: &[u8],
-        now: u64,
-    ) -> Result<()> {
+    fn peering_data(&mut self, peer: &mut Peer, endpoint: Endpoint, bytes: &[u8], now: u64) -> Result<()> {
         if bytes.len() > bee_wire::DATA_FRAME_MAX {
             return Err(bee_core::DecodeError::OutOfRange {
                 field: "peering datagram length",
@@ -2046,12 +1846,11 @@ impl Node {
             return Err(Error::Transport(bee_core::TransportError::InboxLimited));
         }
         let trust = &peer.config.trust;
-        let (source, epoch, len) = self.path_runtime.paths.labels.receive_peering(
-            &ch.keys.gateway,
-            ch.local_label,
-            bytes,
-            now,
-        )?;
+        let (source, epoch, len) =
+            self.path_runtime
+                .paths
+                .labels
+                .receive_peering(&ch.keys.gateway, ch.local_label, bytes, now)?;
         if epoch != ch.keys.data.epoch {
             return Err(Error::Rpc(RpcFailure::PeeringEpochMismatch));
         }
@@ -2087,9 +1886,7 @@ impl Node {
     }
 
     fn peering_handshake_capacity(&self) -> Result<()> {
-        if self.session_engine.handshakes.len() + self.peering.handshakes()
-            >= self.limits.handshakes
-        {
+        if self.session_engine.handshakes.len() + self.peering.handshakes() >= self.limits.handshakes {
             return Err(Error::Rpc(RpcFailure::PeeringHandshakeResourceLimited));
         }
         Ok(())
@@ -2105,41 +1902,22 @@ impl Node {
         );
     }
 
-    fn retire_peering_epoch(
-        &mut self,
-        scope: SessionScope,
-        peer: NodeId,
-        epoch: EpochId,
-        label: u16,
-        now: u64,
-    ) {
+    fn retire_peering_epoch(&mut self, scope: SessionScope, peer: NodeId, epoch: EpochId, label: u16, now: u64) {
         let _ = self.path_runtime.paths.labels.revoke_ms(label, now);
         self.reassembler.remove_epoch(scope, peer, epoch);
-        self.peering
-            .inbox
-            .retain(|p| p.scope != scope || p.epoch != epoch);
+        self.peering.inbox.retain(|p| p.scope != scope || p.epoch != epoch);
     }
 
     fn expire_peering(&mut self, peer: &mut Peer, wall: u64, now: u64) {
         #[cfg(target_os = "linux")]
-        if peer
-            .attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.deadline <= now)
-        {
-            crate::service::output::emit_level("warn", || {
-                crate::service::NodeEvent::PeeringHandshakeFailed {
-                    context: crate::management_rpc::hex(&peer.config.trust.context().bytes()),
-                    reason: "PEERING_HANDSHAKE_TIMEOUT".to_owned(),
-                }
+        if peer.attempt.as_ref().is_some_and(|attempt| attempt.deadline <= now) {
+            crate::service::output::emit_level("warn", || crate::service::NodeEvent::PeeringHandshakeFailed {
+                context: crate::management_rpc::hex(&peer.config.trust.context().bytes()),
+                reason: "PEERING_HANDSHAKE_TIMEOUT".to_owned(),
             });
         }
         #[cfg(target_os = "linux")]
-        if peer
-            .attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.deadline <= now)
-        {
+        if peer.attempt.as_ref().is_some_and(|attempt| attempt.deadline <= now) {
             peer.last_rejection
                 .get_or_insert_with(|| "PEERING_HANDSHAKE_TIMEOUT".to_string());
         }
@@ -2152,10 +1930,7 @@ impl Node {
             revision != Some(a.local_revision)
                 || a.deadline <= now
                 || match &a.phase {
-                    Phase::Noise(phase) => phase
-                        .ticket
-                        .as_ref()
-                        .is_some_and(|t| !trust.keeps_ticket(t, wall)),
+                    Phase::Noise(phase) => phase.ticket.as_ref().is_some_and(|t| !trust.keeps_ticket(t, wall)),
                     Phase::Ready(ch) => !ch.live(trust, a.local_revision, wall, now),
                 }
         }) && let Some(Attempt {
@@ -2165,33 +1940,24 @@ impl Node {
         {
             self.retire_peering_channel(trust.context(), &ch, now);
         }
-        if peer
-            .active
-            .as_ref()
-            .is_some_and(|ch| now >= ch.keepalive.deadline)
+        if peer.active.as_ref().is_some_and(|ch| now >= ch.keepalive.deadline)
             && let Some(ch) = peer.active.take()
         {
             #[cfg(target_os = "linux")]
             {
                 let missed_count = ch.keepalive.pending.len();
                 if missed_count >= 3 && missed_count.is_multiple_of(3) {
-                    crate::service::output::emit_level("debug", || {
-                        crate::service::NodeEvent::PeeringKeepaliveMissed {
-                            context: crate::management_rpc::hex(&trust.context().bytes()),
-                            missed_count,
-                        }
+                    crate::service::output::emit_level("debug", || crate::service::NodeEvent::PeeringKeepaliveMissed {
+                        context: crate::management_rpc::hex(&trust.context().bytes()),
+                        missed_count,
                     });
                 }
-                crate::service::output::emit_level("warn", || {
-                    crate::service::NodeEvent::PeeringSessionRevoked {
-                        context: crate::management_rpc::hex(&trust.context().bytes()),
-                        reason: "PEERING_KEEPALIVE_TIMEOUT",
-                        idle_secs: Some(
-                            now.saturating_sub(
-                                ch.keepalive.deadline.saturating_sub(KEEPALIVE_TIMEOUT_MS),
-                            ) / 1000,
-                        ),
-                    }
+                crate::service::output::emit_level("warn", || crate::service::NodeEvent::PeeringSessionRevoked {
+                    context: crate::management_rpc::hex(&trust.context().bytes()),
+                    reason: "PEERING_KEEPALIVE_TIMEOUT",
+                    idle_secs: Some(
+                        now.saturating_sub(ch.keepalive.deadline.saturating_sub(KEEPALIVE_TIMEOUT_MS)) / 1000,
+                    ),
                 });
             }
             self.retire_peering_channel(trust.context(), &ch, now);
@@ -2209,9 +1975,11 @@ impl Node {
         {
             self.retire_peering_channel(trust.context(), &ch, now);
         }
-        if peer.retiring.as_ref().is_some_and(|old| {
-            peer.active.is_none() || revision.is_none_or(|r| !old.live(trust, r, wall, now))
-        }) && let Some(old) = peer.retiring.take()
+        if peer
+            .retiring
+            .as_ref()
+            .is_some_and(|old| peer.active.is_none() || revision.is_none_or(|r| !old.live(trust, r, wall, now)))
+            && let Some(old) = peer.retiring.take()
         {
             self.retire_peering_channel(trust.context(), &old, now);
         }
@@ -2276,9 +2044,7 @@ impl Node {
                 node.admission.handshake(now)?;
                 let address = endpoints[peer.endpoint_cursor];
                 peer.endpoint_cursor = (peer.endpoint_cursor + 1) % endpoints.len();
-                if peer.config.endpoints.is_empty()
-                    && !node.gateway_candidate_available(context, address)
-                {
+                if peer.config.endpoints.is_empty() && !node.gateway_candidate_available(context, address) {
                     return Err(Error::Rpc(RpcFailure::PeeringEndpointCollision));
                 }
                 let endpoint = node.peering_endpoint(address)?;
@@ -2295,9 +2061,7 @@ impl Node {
                     noise: state.write()?,
                     ticket: Some(ticket.encode()?),
                 };
-                let output = node
-                    .signer
-                    .encode_peering(&node.identity, trust, &payload, wall)?;
+                let output = node.signer.encode_peering(&node.identity, trust, &payload, wall)?;
                 peer.attempt = Some(Attempt {
                     initiator: true,
                     id,
@@ -2350,13 +2114,7 @@ mod tests {
 
     pub(super) const WALL: u64 = 10_000;
 
-    pub(super) fn bind_member(
-        dir: &Path,
-        identity: Identity,
-        ticket: &Ticket,
-        root: [u8; 32],
-        name: &str,
-    ) -> Node {
+    pub(super) fn bind_member(dir: &Path, identity: Identity, ticket: &Ticket, root: [u8; 32], name: &str) -> Node {
         let sequence_file = dir.join(name);
         let initialize = !sequence_file.with_extension("management").exists();
         let mut node = Node::bind_member(
@@ -2382,12 +2140,8 @@ mod tests {
         if !node.management_state().unwrap().claims().is_empty() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                node.management_tick(WALL, bee_core::ipam::OBSERVE_MS)
-                    .unwrap();
-                if node
-                    .address_view()
-                    .is_some_and(|view| !view.entries.is_empty())
-                {
+                node.management_tick(WALL, bee_core::ipam::OBSERVE_MS).unwrap();
+                if node.address_view().is_some_and(|view| !view.entries.is_empty()) {
                     break;
                 }
                 assert!(std::time::Instant::now() < deadline);
@@ -2398,12 +2152,7 @@ mod tests {
     }
 
     fn setup(dir: &Path) -> ([Node; 2], PeerContextId, Identity, Ticket) {
-        setup_with_roots(
-            dir,
-            Identity::generate().unwrap(),
-            Identity::generate().unwrap(),
-            None,
-        )
+        setup_with_roots(dir, Identity::generate().unwrap(), Identity::generate().unwrap(), None)
     }
 
     pub(super) fn observation_key(d: &ExportDeclaration) -> PeeringObservationKey {
@@ -2423,9 +2172,7 @@ mod tests {
         remotes: &[NodeId],
         transit: Option<bee_core::peering::transit::TransitScope>,
     ) {
-        use bee_core::management::{
-            self as gov, Action, Op, OperationClaims, PERMANENT, PeeringApproval, State,
-        };
+        use bee_core::management::{self as gov, Action, Op, OperationClaims, PERMANENT, PeeringApproval, State};
         let network = declaration.recipient;
         let mut state = State::new(network, root.public(), 1).unwrap();
         let mut apply = |action| {
@@ -2487,17 +2234,13 @@ mod tests {
         }
         if let Some(scope) = transit {
             apply(Action::PeeringApproval(
-                scope
-                    .approval(1, bee_core::management::OpId::NONE, true)
-                    .unwrap(),
+                scope.approval(1, bee_core::management::OpId::NONE, true).unwrap(),
             ));
         }
         use bee_core::firewall::{Direction, FirewallRule};
         for &(_, node) in members {
             for &remote in remotes {
-                let context =
-                    PeerContextId::derive((network, node), (declaration.publisher, remote))
-                        .unwrap();
+                let context = PeerContextId::derive((network, node), (declaration.publisher, remote)).unwrap();
                 apply(Action::PutFirewallRule(gov::PutFirewallRule {
                     rule: FirewallRule {
                         context: context.bytes(),
@@ -2628,13 +2371,7 @@ mod tests {
             if mode == 1 {
                 a.peering.peers.get_mut(&key).unwrap().next_dial = HALF_OPEN_TTL_MS;
             } else if mode == 2 {
-                b.peering
-                    .peers
-                    .get_mut(&key)
-                    .unwrap()
-                    .config
-                    .endpoints
-                    .clear();
+                b.peering.peers.get_mut(&key).unwrap().config.endpoints.clear();
                 b.peering.endpoints.clear();
                 b.peering_tick(WALL, 0);
                 assert!(b.peering.peers[&key].attempt.is_none());
@@ -2656,10 +2393,7 @@ mod tests {
             let a_channel = a_peer.active.as_ref().expect("A 会话已建立");
             let b_channel = b_peer.active.as_ref().expect("B 会话已建立");
             assert_eq!(a_channel.id, b_channel.id);
-            assert_eq!(
-                b.peering.endpoints.get(&b_channel.endpoint.address),
-                Some(&key)
-            );
+            assert_eq!(b.peering.endpoints.get(&b_channel.endpoint.address), Some(&key));
             assert_eq!(a_channel.confirm.is_some(), mode != 1);
             assert_eq!(b_channel.confirm.is_some(), mode == 1);
             assert!(a_peer.attempt.is_none());
@@ -2726,16 +2460,8 @@ mod tests {
         a.send_peering_ip(context, &ip, WALL, 90_000).unwrap();
         b.poll(WALL, 90_000).unwrap();
         assert_eq!(b.receive_peering_ip(WALL, 90_000).unwrap().packet, ip);
-        let deadline = a.peering.peers[&key]
-            .active
-            .as_ref()
-            .unwrap()
-            .keepalive
-            .deadline;
-        for now in [
-            deadline - 2 * KEEPALIVE_INTERVAL_MS,
-            deadline - KEEPALIVE_INTERVAL_MS,
-        ] {
+        let deadline = a.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline;
+        for now in [deadline - 2 * KEEPALIVE_INTERVAL_MS, deadline - KEEPALIVE_INTERVAL_MS] {
             a.peering_tick(WALL, now);
             b.peering_tick(WALL, now);
         }
@@ -2761,10 +2487,7 @@ mod tests {
         let a_peer = &a.peering.peers[&key];
         let b_peer = &b.peering.peers[&key];
         assert_ne!(a_peer.active.as_ref().unwrap().id, old_id);
-        assert_eq!(
-            a_peer.active.as_ref().unwrap().id,
-            b_peer.active.as_ref().unwrap().id
-        );
+        assert_eq!(a_peer.active.as_ref().unwrap().id, b_peer.active.as_ref().unwrap().id);
         assert!(a_peer.attempt.is_none());
         assert!(b_peer.attempt.is_none());
     }
@@ -2779,12 +2502,7 @@ mod tests {
             b.poll(WALL, 0).unwrap();
         }
         let sent = a.peering.peers[&key].control.keepalive_sent;
-        let deadline = a.peering.peers[&key]
-            .active
-            .as_ref()
-            .unwrap()
-            .keepalive
-            .deadline;
+        let deadline = a.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline;
         let output = std::mem::replace(&mut a.output, crate::Bucket::new(0, 0));
         a.peering_tick(WALL, KEEPALIVE_INTERVAL_MS);
         let channel = a.peering.peers[&key].active.as_ref().unwrap();
@@ -2794,12 +2512,7 @@ mod tests {
         assert_eq!(a.peering.peers[&key].control.keepalive_sent, sent);
         a.peering_tick(WALL, KEEPALIVE_INTERVAL_MS + RETRY_MS - 1);
         assert_eq!(
-            a.peering.peers[&key]
-                .active
-                .as_ref()
-                .unwrap()
-                .keepalive
-                .next,
+            a.peering.peers[&key].active.as_ref().unwrap().keepalive.next,
             KEEPALIVE_INTERVAL_MS + RETRY_MS
         );
         a.output = output;
@@ -2812,15 +2525,7 @@ mod tests {
         assert_eq!(channel.keepalive.pending.len(), 1);
         b.poll(WALL, retry).unwrap();
         a.poll(WALL, retry).unwrap();
-        assert!(
-            a.peering.peers[&key]
-                .active
-                .as_ref()
-                .unwrap()
-                .keepalive
-                .deadline
-                > deadline
-        );
+        assert!(a.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline > deadline);
     }
 
     #[test]
@@ -2835,58 +2540,25 @@ mod tests {
         let a_addr = a.addresses().unwrap()[0];
         let channel = a.peering.peers[&key].active.as_ref().unwrap();
         let label = channel.remote_ready.unwrap().label;
-        let frame = channel
-            .keys
-            .data
-            .encrypt(&packet(20), label, 1, 10)
-            .unwrap();
+        let frame = channel.keys.data.encrypt(&packet(20), label, 1, 10).unwrap();
         let mut corrupted = frame.clone();
         corrupted[bee_wire::HEADER_LEN] ^= 1;
-        corrupted.extend(
-            channel
-                .keys
-                .hop
-                .send
-                .tag(channel.id, 1, &corrupted)
-                .unwrap(),
-        );
-        let mut valid = channel
-            .keys
-            .data
-            .encrypt(&packet(20), label, 1, 10)
-            .unwrap();
+        corrupted.extend(channel.keys.hop.send.tag(channel.id, 1, &corrupted).unwrap());
+        let mut valid = channel.keys.data.encrypt(&packet(20), label, 1, 10).unwrap();
         valid.extend(channel.keys.hop.send.tag(channel.id, 1, &valid).unwrap());
-        let initial = b.peering.peers[&key]
-            .active
-            .as_ref()
-            .unwrap()
-            .keepalive
-            .deadline;
+        let initial = b.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline;
         let forwarding = b.peering_forwarding_session(context, WALL, 10_000).unwrap();
         assert_eq!(forwarding.expires_at_ms, initial);
-        assert!(
-            b.datagram_at(0, a_addr, &mut corrupted, WALL, 10_000, true)
-                .is_err()
-        );
+        assert!(b.datagram_at(0, a_addr, &mut corrupted, WALL, 10_000, true).is_err());
         assert_eq!(
-            b.peering.peers[&key]
-                .active
-                .as_ref()
-                .unwrap()
-                .keepalive
-                .deadline,
+            b.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline,
             initial
         );
         let mut authenticated = valid.clone();
         b.datagram_at(0, a_addr, &mut authenticated, WALL, 10_000, true)
             .unwrap();
         assert_eq!(
-            b.peering.peers[&key]
-                .active
-                .as_ref()
-                .unwrap()
-                .keepalive
-                .deadline,
+            b.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline,
             initial
         );
         assert_eq!(
@@ -2897,47 +2569,23 @@ mod tests {
         );
         b.peering_tick(WALL, 10_000);
         assert_eq!(
-            b.peering.peers[&key]
-                .active
-                .as_ref()
-                .unwrap()
-                .keepalive
-                .pending
-                .len(),
+            b.peering.peers[&key].active.as_ref().unwrap().keepalive.pending.len(),
             1
         );
         let mut replay = valid;
-        assert!(
-            b.datagram_at(0, a_addr, &mut replay, WALL, 11_000, true)
-                .is_err()
-        );
+        assert!(b.datagram_at(0, a_addr, &mut replay, WALL, 11_000, true).is_err());
         assert_eq!(
-            b.peering.peers[&key]
-                .active
-                .as_ref()
-                .unwrap()
-                .keepalive
-                .deadline,
+            b.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline,
             initial
         );
         for now in [20_000, 29_000] {
             let channel = a.peering.peers[&key].active.as_ref().unwrap();
-            let mut data = channel
-                .keys
-                .data
-                .encrypt(&packet(20), label, 1, now / 1000)
-                .unwrap();
+            let mut data = channel.keys.data.encrypt(&packet(20), label, 1, now / 1000).unwrap();
             data.extend(channel.keys.hop.send.tag(channel.id, 1, &data).unwrap());
-            b.datagram_at(0, a_addr, &mut data, WALL, now, true)
-                .unwrap();
+            b.datagram_at(0, a_addr, &mut data, WALL, now, true).unwrap();
             b.peering_tick(WALL, now);
             assert_eq!(
-                b.peering.peers[&key]
-                    .active
-                    .as_ref()
-                    .unwrap()
-                    .keepalive
-                    .deadline,
+                b.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline,
                 initial
             );
         }
@@ -3000,9 +2648,7 @@ mod tests {
             assert_ne!(current.data_epoch, previous);
             assert_eq!(current.identity, initial.identity);
             assert_eq!(
-                b.peering_forwarding_session(context, WALL, now)
-                    .unwrap()
-                    .identity,
+                b.peering_forwarding_session(context, WALL, now).unwrap().identity,
                 initial.identity
             );
             let ch = a.peering.peers[&key].active.as_ref().unwrap();
@@ -3016,18 +2662,14 @@ mod tests {
                 b.datagram_at(0, from, &mut frame, WALL, now, true),
                 Err(Error::Session(SessionError::ReplayOrTooOld))
             ));
-            b.datagram_at(0, from, &mut delayed, WALL, now, true)
-                .unwrap();
+            b.datagram_at(0, from, &mut delayed, WALL, now, true).unwrap();
             assert_eq!(b.receive_peering_ip(WALL, now).unwrap().epoch, previous);
             assert!(matches!(
                 b.datagram_at(0, from, &mut delayed, WALL, now, true),
                 Err(Error::Session(SessionError::ReplayOrTooOld))
             ));
             let end = now + HALF_OPEN_TTL_MS;
-            assert!(
-                b.datagram_at(0, from, &mut expired, WALL, end, true)
-                    .is_err()
-            );
+            assert!(b.datagram_at(0, from, &mut expired, WALL, end, true).is_err());
             assert!(b.peering.peers[&key].retiring.is_none());
             previous = current.data_epoch;
         }
@@ -3049,13 +2691,7 @@ mod tests {
         }
         a.peering_tick(WALL, KEEPALIVE_INTERVAL_MS);
         assert_eq!(
-            a.peering.peers[&key]
-                .active
-                .as_ref()
-                .unwrap()
-                .keepalive
-                .pending
-                .len(),
+            a.peering.peers[&key].active.as_ref().unwrap().keepalive.pending.len(),
             1
         );
         let channel = a.peering.peers[&key].active.as_ref().unwrap();
@@ -3080,27 +2716,16 @@ mod tests {
             .signer
             .encode_peering(&b.identity, trust, &ack([7; 16]), WALL)
             .unwrap();
-        assert!(
-            a.datagram_at(0, b_addr, &mut wrong, WALL, 10_001, true)
-                .is_err()
-        );
+        assert!(a.datagram_at(0, b_addr, &mut wrong, WALL, 10_001, true).is_err());
         let valid = b
             .signer
             .encode_peering(&b.identity, trust, &ack(challenge), WALL)
             .unwrap();
         let mut corrupted = valid.clone();
         *corrupted.last_mut().unwrap() ^= 1;
-        assert!(
-            a.datagram_at(0, b_addr, &mut corrupted, WALL, 10_001, true)
-                .is_err()
-        );
+        assert!(a.datagram_at(0, b_addr, &mut corrupted, WALL, 10_001, true).is_err());
         assert_eq!(
-            a.peering.peers[&key]
-                .active
-                .as_ref()
-                .unwrap()
-                .keepalive
-                .deadline,
+            a.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline,
             deadline
         );
         let mut newer_probe = b
@@ -3118,32 +2743,17 @@ mod tests {
                 WALL,
             )
             .unwrap();
-        a.datagram_at(0, b_addr, &mut newer_probe, WALL, 10_001, true)
-            .unwrap();
+        a.datagram_at(0, b_addr, &mut newer_probe, WALL, 10_001, true).unwrap();
         assert_eq!(a.peering.peers[&key].control.keepalive_acked, acked);
         let mut accepted = valid.clone();
-        a.datagram_at(0, b_addr, &mut accepted, WALL, 10_001, true)
-            .unwrap();
-        let refreshed = a.peering.peers[&key]
-            .active
-            .as_ref()
-            .unwrap()
-            .keepalive
-            .deadline;
+        a.datagram_at(0, b_addr, &mut accepted, WALL, 10_001, true).unwrap();
+        let refreshed = a.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline;
         assert_eq!(refreshed, 10_001 + KEEPALIVE_TIMEOUT_MS);
         let mut replay = valid;
-        assert!(
-            a.datagram_at(0, b_addr, &mut replay, WALL, 10_002, true)
-                .is_err()
-        );
+        assert!(a.datagram_at(0, b_addr, &mut replay, WALL, 10_002, true).is_err());
         assert_eq!(a.peering.peers[&key].control.keepalive_acked, acked + 1);
         assert_eq!(
-            a.peering.peers[&key]
-                .active
-                .as_ref()
-                .unwrap()
-                .keepalive
-                .deadline,
+            a.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline,
             refreshed
         );
     }
@@ -3243,17 +2853,9 @@ mod tests {
         assert!(a.peering.peers[&key].attempt.is_none());
         assert!(b.peering.peers[&key].attempt.is_none());
         let mut old_ack = old_ack;
-        assert!(
-            a.datagram_at(0, b_addr, &mut old_ack, WALL, 21_000, true)
-                .is_err()
-        );
+        assert!(a.datagram_at(0, b_addr, &mut old_ack, WALL, 21_000, true).is_err());
         assert_eq!(
-            a.peering.peers[&key]
-                .active
-                .as_ref()
-                .unwrap()
-                .keepalive
-                .deadline,
+            a.peering.peers[&key].active.as_ref().unwrap().keepalive.deadline,
             deadline
         );
     }
@@ -3279,8 +2881,7 @@ mod tests {
             &root,
         )
         .unwrap();
-        b.observe_peering_ticket(context, revoked.clone(), WALL, 0)
-            .unwrap();
+        b.observe_peering_ticket(context, revoked.clone(), WALL, 0).unwrap();
         let mut identity = Vec::new();
         b.identity.write_private(&mut identity).unwrap();
         let enrollment = b.enrollment.as_ref().unwrap();
@@ -3434,11 +3035,7 @@ mod tests {
         b.poll(WALL, 0).unwrap();
         a.poll(WALL, 0).unwrap();
         b.poll(WALL, 0).unwrap();
-        let second = &b.peering.peers[&key]
-            .attempt
-            .as_ref()
-            .expect("signed step 2")
-            .output;
+        let second = &b.peering.peers[&key].attempt.as_ref().expect("signed step 2").output;
         assert_eq!(second.len(), 703);
         assert!(SignedFrame::decode(second, UDP_MAX).is_ok());
         assert!(Envelope::decode(second, &a.trust, WALL).is_err());
@@ -3470,8 +3067,7 @@ mod tests {
             Err(Error::Invalid("BAD_PEERING_READY"))
         ));
         a.output = output;
-        a.datagram_at(0, b_addr, &mut original, WALL, 0, true)
-            .unwrap();
+        a.datagram_at(0, b_addr, &mut original, WALL, 0, true).unwrap();
         b.poll(WALL, 0).unwrap();
         assert_eq!(a.verified_gateway(context, WALL, 0).unwrap().peer(), b.id());
         assert_eq!(b.verified_gateway(context, WALL, 0).unwrap().peer(), a.id());
@@ -3498,38 +3094,18 @@ mod tests {
         let sent = &a.peering.peers[&key].traffic;
         let received = &b.peering.peers[&key].traffic;
         assert_eq!((sent.tx_packets, sent.tx_fragmented_packets), (1, 1));
-        assert_eq!(
-            (received.rx_packets, received.rx_reassembled_packets),
-            (1, 1)
-        );
+        assert_eq!((received.rx_packets, received.rx_reassembled_packets), (1, 1));
         assert!(sent.tx_frames > 1 && sent.tx_bytes > ip.len() as u64);
-        assert_eq!(
-            (sent.tx_frames, sent.tx_bytes),
-            (received.rx_frames, received.rx_bytes)
-        );
-        assert_eq!(
-            (sent.rx_frames, sent.rx_bytes),
-            (received.tx_frames, received.tx_bytes)
-        );
+        assert_eq!((sent.tx_frames, sent.tx_bytes), (received.rx_frames, received.rx_bytes));
+        assert_eq!((sent.rx_frames, sent.rx_bytes), (received.tx_frames, received.tx_bytes));
         assert!(a.path_metrics().is_empty() && b.path_metrics().is_empty());
 
         let channel = a.peering.peers[&key].active.as_ref().unwrap();
         let old_epoch = channel.keys.data.epoch;
         let old_label = channel.remote_ready.unwrap().label;
-        let mut frame = channel
-            .keys
-            .data
-            .encrypt(&packet(20), old_label, 1, 0)
-            .unwrap();
+        let mut frame = channel.keys.data.encrypt(&packet(20), old_label, 1, 0).unwrap();
         let tag = channel.keys.hop.send.tag(channel.id, 1, &frame).unwrap();
-        assert!(
-            channel
-                .keys
-                .hop
-                .receive
-                .verify(channel.id, 1, &frame, &tag)
-                .is_err()
-        );
+        assert!(channel.keys.hop.receive.verify(channel.id, 1, &frame, &tag).is_err());
         frame.extend(tag);
         let mut wrong_scope = frame.clone();
         let member_label = b
@@ -3576,10 +3152,7 @@ mod tests {
         assert_ne!(new.keys.data.epoch, old_epoch);
         assert_ne!(new.local_label, old_label);
         assert_eq!(DataHeader::decode(&frame).unwrap().label, old_label);
-        assert!(
-            b.datagram_at(0, a_addr, &mut frame, wall, now, true)
-                .is_err()
-        );
+        assert!(b.datagram_at(0, a_addr, &mut frame, wall, now, true).is_err());
         a.send_peering_ip(context, &ip, wall, now).unwrap();
         b.poll(wall, now).unwrap();
         assert_eq!(b.peering.inbox.len(), 1);
@@ -3593,8 +3166,7 @@ mod tests {
             &root,
         )
         .unwrap();
-        b.observe_peering_ticket(context, revoke, wall, now)
-            .unwrap();
+        b.observe_peering_ticket(context, revoke, wall, now).unwrap();
         assert!(b.verified_gateway(context, wall, now).is_none());
         assert!(b.receive_peering_ip(wall, now).is_none());
     }

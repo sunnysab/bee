@@ -125,9 +125,7 @@ impl Config {
             #[cfg(not(feature = "connectivity-mapping"))]
             {
                 let _ = mapping;
-                return Err(Error::Rpc(
-                    bee_core::RpcFailure::ConnectivityMappingFeatureDisabled,
-                ));
+                return Err(Error::Rpc(bee_core::RpcFailure::ConnectivityMappingFeatureDisabled));
             }
             #[cfg(feature = "connectivity-mapping")]
             {
@@ -135,9 +133,7 @@ impl Config {
                     keys(mapping, &["gateway", "interface", "source_socket"])?;
                     let gateway = match text(mapping, "gateway")? {
                         "auto" => crate::connectivity::mapping::Gateway::Auto,
-                        value => crate::connectivity::mapping::Gateway::Explicit(
-                            value.parse().map_err(|_| bad())?,
-                        ),
+                        value => crate::connectivity::mapping::Gateway::Explicit(value.parse().map_err(|_| bad())?),
                     };
                     let interface = mapping
                         .get("interface")
@@ -145,10 +141,7 @@ impl Config {
                         .transpose()?;
                     MappingGateway::Discovered { gateway, interface }
                 } else {
-                    keys(
-                        mapping,
-                        &["local_addr", "gateway_addr", "interface", "source_socket"],
-                    )?;
+                    keys(mapping, &["local_addr", "gateway_addr", "interface", "source_socket"])?;
                     let binding = portmapper::GatewayBinding {
                         local_addr: text(mapping, "local_addr")?.parse().map_err(|_| bad())?,
                         gateway_addr: text(mapping, "gateway_addr")?.parse().map_err(|_| bad())?,
@@ -167,9 +160,7 @@ impl Config {
             #[cfg(not(feature = "connectivity-dht"))]
             {
                 let _ = dht;
-                return Err(Error::Rpc(
-                    bee_core::RpcFailure::ConnectivityDhtFeatureDisabled,
-                ));
+                return Err(Error::Rpc(bee_core::RpcFailure::ConnectivityDhtFeatureDisabled));
             }
             #[cfg(feature = "connectivity-dht")]
             {
@@ -217,8 +208,7 @@ impl Config {
                     .get("seed_ids")
                     .map(|ids| {
                         let ids: Vec<crate::management_rpc::Hex<32>> =
-                            bee_local_config::toml_config::deserialize_value_text(ids)
-                                .map_err(|_| bad())?;
+                            bee_local_config::toml_config::deserialize_value_text(ids).map_err(|_| bad())?;
                         let ids: Vec<_> = ids.into_iter().map(|id| id.0).collect();
                         if seeds_file.is_none()
                             || !(1..=4).contains(&ids.len())
@@ -231,10 +221,7 @@ impl Config {
                     })
                     .transpose()?;
                 use crate::connectivity::discovery::DhtOptions;
-                let read_only = dht
-                    .get("read_only")
-                    .map(|v| v.as_bool().ok_or_else(bad))
-                    .transpose()?;
+                let read_only = dht.get("read_only").map(|v| v.as_bool().ok_or_else(bad)).transpose()?;
                 let listen_port = dht
                     .get("listen_port")
                     .map(|v| {
@@ -254,9 +241,9 @@ impl Config {
                     })
                     .transpose()?;
                 if public_ip.is_some_and(|ip| {
-                    !bee_core::transport::is_unicast_target(std::net::SocketAddr::V4(
-                        std::net::SocketAddrV4::new(ip, 1),
-                    ))
+                    !bee_core::transport::is_unicast_target(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                        ip, 1,
+                    )))
                 }) {
                     return Err(bad());
                 }
@@ -281,10 +268,7 @@ impl Config {
                     public_endpoint,
                     dynamic_seeds: seeds_file.is_none(),
                 };
-                let bootstrap = dht
-                    .get("bootstrap")
-                    .and_then(ConfigValue::as_array)
-                    .ok_or_else(bad)?;
+                let bootstrap = dht.get("bootstrap").and_then(ConfigValue::as_array).ok_or_else(bad)?;
                 if (bootstrap.is_empty() && read_only == Some(true))
                     || bootstrap.len() > crate::connectivity::dht::MAX_BOOTSTRAP
                 {
@@ -302,9 +286,7 @@ impl Config {
                     } else {
                         let (host, port) = entry.rsplit_once(':').ok_or_else(bad)?;
                         if host.is_empty()
-                            || host
-                                .bytes()
-                                .any(|b| b.is_ascii_whitespace() || b == b':' || b == 0)
+                            || host.bytes().any(|b| b.is_ascii_whitespace() || b == b':' || b == 0)
                             || !port.parse::<u16>().is_ok_and(|port| port != 0)
                             || host.parse::<std::net::IpAddr>().is_ok()
                         {
@@ -348,8 +330,7 @@ impl Config {
             && let Some(dht) = self.dht.as_ref()
             && let Some(path) = dht.seeds_file.as_ref()
         {
-            let mut seeds =
-                crate::connectivity::DiscoverySeeds::load(path, node.trust.network, node.id())?;
+            let mut seeds = crate::connectivity::DiscoverySeeds::load(path, node.trust.network, node.id())?;
             if let Some(ids) = &dht.seed_ids {
                 seeds.select(ids)?;
                 node.preflight_discovery_seeds(&seeds, clock.0, clock.1)?;
@@ -359,12 +340,7 @@ impl Config {
         Ok(())
     }
 
-    pub(super) fn take_reload(
-        &mut self,
-        candidate: &mut Self,
-        changes: ReloadFields,
-        node: &mut Node,
-    ) {
+    pub(super) fn take_reload(&mut self, candidate: &mut Self, changes: ReloadFields, node: &mut Node) {
         if changes.stun {
             for &(socket, server) in &self.stun {
                 if !candidate.stun.contains(&(socket, server)) {
@@ -402,23 +378,14 @@ impl Config {
 
     pub(super) fn start(&mut self, node: &mut Node, now: u64) -> Result<()> {
         #[cfg(feature = "connectivity-mapping")]
-        if let Some(Mapping {
-            gateway,
-            source_socket,
-        }) = self.mapping.take()
-        {
+        if let Some(Mapping { gateway, source_socket }) = self.mapping.take() {
             let handle = tokio::runtime::Handle::current();
             match gateway {
                 MappingGateway::Binding(binding) => {
                     node.enable_port_mapping_with_source(binding, source_socket, &handle)?;
                 }
                 MappingGateway::Discovered { gateway, interface } => {
-                    node.enable_direct_port_mapping_with_source(
-                        gateway,
-                        interface.as_deref(),
-                        source_socket,
-                        &handle,
-                    )?;
+                    node.enable_direct_port_mapping_with_source(gateway, interface.as_deref(), source_socket, &handle)?;
                 }
             }
         }
@@ -509,11 +476,7 @@ impl Config {
                 return;
             }
         }
-        if request
-            .cleanup
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-        {
+        if request.cleanup.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
         if let Some(cleanup) = request.cleanup.take()
@@ -591,11 +554,7 @@ pub(super) fn stop_changed(
     async move {
         let result = Ok(());
         #[cfg(feature = "connectivity-dht")]
-        let result = if let Some(dht) = dht {
-            dht.await
-        } else {
-            result
-        };
+        let result = if let Some(dht) = dht { dht.await } else { result };
         #[cfg(feature = "connectivity-mapping")]
         let result = if let Some(mapping) = mapping {
             result.and(mapping.await)
@@ -639,10 +598,7 @@ pub(super) fn status(node: &mut Node, now: u64) -> ConnectivitySummary {
             generation: snapshot.as_ref().map(|s| s.generation),
             hints_count: snapshot.as_ref().map(|s| s.hints_count),
             last_error: snapshot.as_ref().and_then(|s| s.error).map(str::to_owned),
-            last_announce_error: snapshot
-                .as_ref()
-                .and_then(|s| s.announce_error)
-                .map(str::to_owned),
+            last_announce_error: snapshot.as_ref().and_then(|s| s.announce_error).map(str::to_owned),
         })
     };
     #[cfg(not(feature = "connectivity-dht"))]
@@ -651,17 +607,15 @@ pub(super) fn status(node: &mut Node, now: u64) -> ConnectivitySummary {
         feature_available: false,
     });
     #[cfg(feature = "connectivity-mapping")]
-    let mapping = node
-        .port_mapping_observation()
-        .map(|fact| MappingObservationStatus {
-            socket: fact.socket,
-            local: fact.local,
-            external: fact.external,
-            generation: fact.generation,
-            observed_at: fact.observed_ms,
-            expires_at: fact.validation_deadline_ms,
-            public_reachability_proven: false,
-        });
+    let mapping = node.port_mapping_observation().map(|fact| MappingObservationStatus {
+        socket: fact.socket,
+        local: fact.local,
+        external: fact.external,
+        generation: fact.generation,
+        observed_at: fact.observed_ms,
+        expires_at: fact.validation_deadline_ms,
+        public_reachability_proven: false,
+    });
     #[cfg(not(feature = "connectivity-mapping"))]
     let mapping: Option<MappingObservationStatus> = None;
     crate::status::connectivity_summary(node, now, dht, mapping)
@@ -701,8 +655,7 @@ mod tests {
     fn configured_stun_refreshes_only_on_the_existing_mesh_socket() {
         let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         server.set_nonblocking(true).unwrap();
-        let value =
-            json!({"stun":[{"socket":0,"server":server.local_addr().unwrap().to_string()}]});
+        let value = json!({"stun":[{"socket":0,"server":server.local_addr().unwrap().to_string()}]});
         let mut config = Config::parse(Some(&value)).unwrap();
         let mut lab = crate::autonomy::tests::Lab::new(1);
         let node = &mut lab.nodes[0];
@@ -742,18 +695,11 @@ mod tests {
         let mut node = Node::bind(identity, trust, &binds).unwrap();
         let locals = node.addresses().unwrap();
         let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let server_address = server.local_addr().unwrap();
         let value = json!({"stun":[{"interface":"same","server":server_address.to_string()}]});
-        let interfaces = vec![
-            Some("same".into()),
-            Some("same".into()),
-            Some("other".into()),
-        ];
-        let pairs =
-            super::super::member_config::resolve_stun(Some(&value), &locals, &interfaces).unwrap();
+        let interfaces = vec![Some("same".into()), Some("same".into()), Some("other".into())];
+        let pairs = super::super::member_config::resolve_stun(Some(&value), &locals, &interfaces).unwrap();
         assert_eq!(pairs, vec![(0, server_address), (1, server_address)]);
         let mut config = Config::parse_backends(Some(&value)).unwrap();
         config.set_stun(pairs);
@@ -771,10 +717,7 @@ mod tests {
                 if source == locals[answering] {
                     let transaction: [u8; 12] = request[8..20].try_into().unwrap();
                     server
-                        .send_to(
-                            &bee_wire::stun::binding_success(&transaction, source),
-                            source,
-                        )
+                        .send_to(&bee_wire::stun::binding_success(&transaction, source), source)
                         .unwrap();
                 }
             }
@@ -784,9 +727,11 @@ mod tests {
             assert_eq!(sources, expected);
             for _ in 0..400 {
                 node.poll(1_800_000_000, now).unwrap();
-                if node.stun_observations(now).iter().any(|observation| {
-                    observation.socket == answering as u32 && observation.observed_at == now
-                }) {
+                if node
+                    .stun_observations(now)
+                    .iter()
+                    .any(|observation| observation.socket == answering as u32 && observation.observed_at == now)
+                {
                     break;
                 }
                 thread::sleep(Duration::from_millis(2));
@@ -799,11 +744,7 @@ mod tests {
                         && observation.server == server_address
                         && observation.observed_at == now)
             );
-            assert!(
-                !observations
-                    .iter()
-                    .any(|observation| observation.socket == 2)
-            );
+            assert!(!observations.iter().any(|observation| observation.socket == 2));
             if now == 0 {
                 assert_eq!(observations.len(), 1);
             } else {
@@ -835,10 +776,7 @@ mod tests {
     #[test]
     fn a_deployment_may_name_only_the_gateway_or_discover_it() {
         // The small form names a gateway and leaves the local address and device to the socket.
-        let config = Config::parse(Some(
-            &json!({"mapping":{"gateway":"192.168.1.1","interface":"eth0"}}),
-        ))
-        .unwrap();
+        let config = Config::parse(Some(&json!({"mapping":{"gateway":"192.168.1.1","interface":"eth0"}}))).unwrap();
         let mapping = config.mapping.unwrap();
         assert!(mapping.source_socket.is_none());
         match mapping.gateway {
@@ -883,12 +821,7 @@ mod tests {
             value["mapping"]["source_socket"] = json!(index);
             let mapping = Config::parse(Some(&value)).unwrap().mapping.unwrap();
             assert_eq!(mapping.source_socket, Some(index));
-            for invalid in [
-                json!(crate::MAX_BIND_ADDRESSES),
-                json!(-1),
-                json!("1"),
-                json!(null),
-            ] {
+            for invalid in [json!(crate::MAX_BIND_ADDRESSES), json!(-1), json!("1"), json!(null)] {
                 value["mapping"]["source_socket"] = invalid;
                 assert!(Config::parse(Some(&value)).is_err(), "{value}");
             }
@@ -935,10 +868,7 @@ mod tests {
         assert!(parsed.bootstrap.is_empty());
         assert_eq!(parsed.options.read_only, Some(false));
         assert_eq!(parsed.options.listen_port, Some(6881));
-        assert_eq!(
-            parsed.options.public_ip,
-            Some(std::net::Ipv4Addr::LOCALHOST)
-        );
+        assert_eq!(parsed.options.public_ip, Some(std::net::Ipv4Addr::LOCALHOST));
         for (key, bad_value) in [
             ("role", json!("client")),
             ("role", json!("server")),
@@ -951,10 +881,7 @@ mod tests {
             let mut invalid = value.clone();
             invalid["dht"][key] = bad_value;
             assert!(
-                matches!(
-                    parse(&invalid),
-                    Err(Error::Invalid("BAD_CONNECTIVITY_CONFIG"))
-                ),
+                matches!(parse(&invalid), Err(Error::Invalid("BAD_CONNECTIVITY_CONFIG"))),
                 "{invalid}"
             );
         }
@@ -975,9 +902,7 @@ mod tests {
         std::fs::DirBuilder::new().mode(0o700).create(&private)?;
         let secret = private.join("discovery");
         let node = &mut lab.nodes[0];
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
         crate::connectivity::DiscoverySecret::create(&secret, node.trust.network)?;
         let witness = std::net::UdpSocket::bind("127.0.0.1:0")?;
         let SocketAddr::V4(witness_addr) = witness.local_addr()? else {
@@ -1038,19 +963,10 @@ mod tests {
         let mut named = value.clone();
         named["dht"]["bootstrap"] = json!(["example.invalid:6881"]);
         assert_eq!(
-            Config::parse(Some(&named))
-                .unwrap()
-                .dht
-                .unwrap()
-                .bootstrap_names,
+            Config::parse(Some(&named)).unwrap().dht.unwrap().bootstrap_names,
             ["example.invalid:6881"]
         );
-        for entry in [
-            "example.invalid:0",
-            ":6881",
-            "example.invalid",
-            "[::1]:6881",
-        ] {
+        for entry in ["example.invalid:0", ":6881", "example.invalid", "[::1]:6881"] {
             named["dht"]["bootstrap"] = json!([entry]);
             assert!(Config::parse(Some(&named)).is_err(), "{entry}");
         }
@@ -1084,20 +1000,11 @@ mod tests {
         let mut indexed = value.clone();
         indexed["dht"]["source_socket"] = json!(1);
         assert_eq!(
-            Config::parse(Some(&indexed))
-                .unwrap()
-                .dht
-                .unwrap()
-                .source_socket,
+            Config::parse(Some(&indexed)).unwrap().dht.unwrap().source_socket,
             Some(1)
         );
         // Every declared index has to name one of this member's own bound sockets.
-        for invalid in [
-            json!(-1),
-            json!("0"),
-            json!(1.5),
-            json!(crate::MAX_BIND_ADDRESSES),
-        ] {
+        for invalid in [json!(-1), json!("0"), json!(1.5), json!(crate::MAX_BIND_ADDRESSES)] {
             let mut wrong = value.clone();
             wrong["dht"]["source_socket"] = invalid.clone();
             assert!(Config::parse(Some(&wrong)).is_err(), "{invalid}");
@@ -1112,9 +1019,7 @@ mod tests {
     fn unavailable_mapping_is_not_silently_ignored() {
         assert!(matches!(
             Config::parse(Some(&json!({"mapping":{}}))),
-            Err(Error::Rpc(
-                bee_core::RpcFailure::ConnectivityMappingFeatureDisabled
-            ))
+            Err(Error::Rpc(bee_core::RpcFailure::ConnectivityMappingFeatureDisabled))
         ));
     }
 
@@ -1123,9 +1028,7 @@ mod tests {
     fn unavailable_dht_is_not_silently_ignored() {
         assert!(matches!(
             Config::parse(Some(&json!({"dht":{}}))),
-            Err(Error::Rpc(
-                bee_core::RpcFailure::ConnectivityDhtFeatureDisabled
-            ))
+            Err(Error::Rpc(bee_core::RpcFailure::ConnectivityDhtFeatureDisabled))
         ));
     }
 
@@ -1193,10 +1096,7 @@ mod tests {
         std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut broken = config(&corrupt);
         let error = broken.start(&mut lab.nodes[0], 0).unwrap_err();
-        assert!(
-            matches!(error, Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH")),
-            "{error}"
-        );
+        assert!(matches!(error, Error::Invalid("BAD_DISCOVERY_SEEDS_LENGTH")), "{error}");
         assert!(!lab.nodes[0].discovery_enabled());
     }
 }

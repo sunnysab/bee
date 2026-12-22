@@ -30,9 +30,7 @@ fn responder(
     reply: impl FnOnce([u8; 12], SocketAddr) -> Vec<Vec<u8>> + Send + 'static,
 ) -> (SocketAddr, thread::JoinHandle<SocketAddr>) {
     let socket = UdpSocket::bind(bind).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let address = socket.local_addr().unwrap();
     let handle = thread::spawn(move || {
         let mut buffer = [0; 64];
@@ -66,9 +64,7 @@ fn recv_ready(socket: &UdpSocket, buffer: &mut [u8]) -> (usize, SocketAddr) {
     for _ in 0..400 {
         match socket.recv_from(buffer) {
             Ok(received) => return received,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(2))
-            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
             Err(error) => panic!("{error}"),
         }
     }
@@ -115,10 +111,7 @@ fn assert_observing_only(node: &Node) {
 fn mapping_summary_compares_target_ips_and_discards_replaced_socket_generation() {
     let mut node = fixture(&["127.0.0.1:0", "127.0.0.2:0"]);
     let local = node.addresses().unwrap()[0];
-    assert_eq!(
-        node.mapping_summaries(0)[0].state,
-        "insufficient_observations"
-    );
+    assert_eq!(node.mapping_summaries(0)[0].state, "insufficient_observations");
     for (index, bind) in ["127.0.0.1:0", "127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0"]
         .into_iter()
         .enumerate()
@@ -132,18 +125,12 @@ fn mapping_summary_compares_target_ips_and_discards_replaced_socket_generation()
             vec![wire_stun::binding_success(&transaction, external)]
         });
         node.begin_stun(0, server, 0).unwrap();
-        assert!(poll_until(&mut node, |node| node
-            .resources()
-            .stun_observations
-            == index + 1));
+        assert!(poll_until(&mut node, |node| node.resources().stun_observations == index + 1));
         handle.join().unwrap();
         let summaries = node.mapping_summaries(0);
         let summary = &summaries[0];
         assert_eq!(summary.distinct_target_endpoints, index + 1);
-        assert_eq!(
-            summary.distinct_target_ips,
-            if index < 2 { 1 } else { index }
-        );
+        assert_eq!(summary.distinct_target_ips, if index < 2 { 1 } else { index });
         assert_eq!(
             summary.state,
             match index {
@@ -165,8 +152,7 @@ fn mapping_summary_compares_target_ips_and_discards_replaced_socket_generation()
     );
     let socket = UdpSocket::bind(local).unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.replace_direct_socket(0, crate::runtime::Io::new(socket))
-        .unwrap();
+    node.replace_direct_socket(0, crate::runtime::Io::new(socket)).unwrap();
     let summary = &node.mapping_summaries(1)[0];
     assert_ne!(summary.generation, old);
     assert_eq!(summary.local, local);
@@ -262,16 +248,9 @@ fn a_transaction_belongs_to_its_socket_and_its_local_address() {
     let mapped: SocketAddr = "127.0.0.1:42000".parse().unwrap();
     let mut response = wire_stun::binding_success(&transaction, mapped);
     // The identical frame on another local socket is not this transaction.
-    assert!(
-        node.datagram_at(0, server, &mut response, WALL, 0, true)
-            .is_err()
-    );
-    assert_eq!(
-        (node.resources().stun_pending, node.stats.stun_replies),
-        (1, 0)
-    );
-    node.datagram_at(1, server, &mut response, WALL, 0, true)
-        .unwrap();
+    assert!(node.datagram_at(0, server, &mut response, WALL, 0, true).is_err());
+    assert_eq!((node.resources().stun_pending, node.stats.stun_replies), (1, 0));
+    node.datagram_at(1, server, &mut response, WALL, 0, true).unwrap();
     assert_eq!(
         node.stun_observations(0),
         vec![StunObservation {
@@ -303,10 +282,7 @@ fn wrong_source_and_malformed_bodies_never_spend_the_good_pending() {
     assert!(poll_until(&mut node, |node| {
         node.stats.drop_reasons.get(&DropReason::Other) == Some(&1)
     }));
-    assert_eq!(
-        (node.resources().stun_pending, node.stats.stun_replies),
-        (1, 0)
-    );
+    assert_eq!((node.resources().stun_pending, node.stats.stun_replies), (1, 0));
     // A correct body from the server tuple under another transaction ID is also rejected, and
     // it must not consume the pending it would otherwise have answered.
     let mut wrong_transaction = wire_stun::binding_success(&[9; 12], mapped);
@@ -314,10 +290,7 @@ fn wrong_source_and_malformed_bodies_never_spend_the_good_pending() {
         node.datagram_at(0, server, &mut wrong_transaction, WALL, 0, true)
             .is_err()
     );
-    assert_eq!(
-        (node.resources().stun_pending, node.stats.stun_rejected),
-        (1, 0)
-    );
+    assert_eq!((node.resources().stun_pending, node.stats.stun_rejected), (1, 0));
     let mut absent = good.clone();
     absent[2..4].copy_from_slice(&0u16.to_be_bytes());
     absent.truncate(wire_stun::REQUEST_LEN);
@@ -337,8 +310,7 @@ fn wrong_source_and_malformed_bodies_never_spend_the_good_pending() {
     let cases = [absent, family, zero_port, duplicated, indirect, request];
     for (index, mut frame) in cases.into_iter().enumerate() {
         assert!(
-            node.datagram_at(0, server, &mut frame, WALL, 0, true)
-                .is_err(),
+            node.datagram_at(0, server, &mut frame, WALL, 0, true).is_err(),
             "case {index}"
         );
         assert_eq!(node.resources().stun_pending, 1, "case {index}");
@@ -354,22 +326,15 @@ fn wrong_source_and_malformed_bodies_never_spend_the_good_pending() {
     assert_eq!(node.resources().stun_pending, 1);
     assert_eq!(node.stats.stun_rejected, 6);
     let mut accepted = good.clone();
-    node.datagram_at(0, server, &mut accepted, WALL, 0, true)
-        .unwrap();
+    node.datagram_at(0, server, &mut accepted, WALL, 0, true).unwrap();
     assert_eq!(node.stats.stun_replies, 1);
     let observation = node.stun_observations(0).remove(0);
     assert_eq!(observation.external_addr, mapped);
     // A repeated success neither refreshes the observation nor answers the server.
     let mut repeated = good.clone();
-    assert!(
-        node.datagram_at(0, server, &mut repeated, WALL, 0, true)
-            .is_err()
-    );
+    assert!(node.datagram_at(0, server, &mut repeated, WALL, 0, true).is_err());
     assert_eq!(node.stun_observations(0), vec![observation]);
-    assert_eq!(
-        (node.stats.stun_replies, node.resources().stun_pending),
-        (1, 0)
-    );
+    assert_eq!((node.stats.stun_replies, node.resources().stun_pending), (1, 0));
     assert_eq!(
         sink_socket.recv_from(&mut buffer).unwrap_err().kind(),
         ErrorKind::WouldBlock
@@ -402,8 +367,7 @@ fn a_bad_mapped_address_never_becomes_an_observation() {
         assert_eq!(node.resources().stun_observations, 0, "{external}");
     }
     let mut response = wire_stun::binding_success(&transaction, "127.0.0.1:43001".parse().unwrap());
-    node.datagram_at(0, server, &mut response, WALL, 0, true)
-        .unwrap();
+    node.datagram_at(0, server, &mut response, WALL, 0, true).unwrap();
     assert_eq!(node.stun_observations(0).len(), 1);
 }
 
@@ -415,15 +379,10 @@ fn a_regressing_clock_never_shortens_a_live_deadline() {
     assert!(node.stun_observations(0).is_empty());
     assert_eq!(node.resources().stun_pending, 1);
     let mut response = wire_stun::binding_success(&transaction, "127.0.0.1:43002".parse().unwrap());
-    node.datagram_at(0, server, &mut response, WALL, 0, true)
-        .unwrap();
+    node.datagram_at(0, server, &mut response, WALL, 0, true).unwrap();
     let recorded = node.stun_observations(0);
     assert_eq!(
-        (
-            recorded.len(),
-            recorded[0].observed_at,
-            recorded[0].expires_at
-        ),
+        (recorded.len(), recorded[0].observed_at, recorded[0].expires_at),
         (1, 10_000, 40_000)
     );
 }
@@ -436,10 +395,7 @@ fn missing_reply_expires_the_transaction_without_inventing_an_observation() {
     assert!(node.stun_observations(4_999).is_empty());
     assert_eq!(node.resources().stun_pending, 1);
     node.poll(WALL, 5_000).unwrap();
-    assert_eq!(
-        (node.resources().stun_pending, node.stats.stun_replies),
-        (0, 0)
-    );
+    assert_eq!((node.resources().stun_pending, node.stats.stun_replies), (0, 0));
     // A new request is not blocked by the expired transaction and has fresh credit.
     node.begin_stun(0, server, 5_000).unwrap();
     assert_eq!(node.resources().stun_pending, 1);
@@ -467,8 +423,7 @@ fn pending_observations_resource_and_request_rate_are_hard_caps() {
     // Answering one frees a table slot but not request credit.
     let mapped: SocketAddr = "127.0.0.1:44000".parse().unwrap();
     let mut response = wire_stun::binding_success(&transactions[0], mapped);
-    node.datagram_at(0, sinks[0].0, &mut response, WALL, 0, true)
-        .unwrap();
+    node.datagram_at(0, sinks[0].0, &mut response, WALL, 0, true).unwrap();
     assert_eq!(node.resources().stun_pending, 7);
     assert!(matches!(
         node.begin_stun(0, sinks[8].0, 0),
@@ -496,8 +451,7 @@ fn full_observation_table_refuses_a_ninth_server_without_evicting_a_live_one() {
         let transaction = node.begin_stun(0, *server, now).unwrap();
         let mapped = SocketAddr::from(([127, 0, 0, 1], 40_000 + index as u16));
         let mut response = wire_stun::binding_success(&transaction, mapped);
-        node.datagram_at(0, *server, &mut response, WALL, now, true)
-            .unwrap();
+        node.datagram_at(0, *server, &mut response, WALL, now, true).unwrap();
     }
     let full = node.stun_observations(7_000);
     assert_eq!(full.len(), 8);
@@ -520,11 +474,10 @@ fn full_observation_table_refuses_a_ninth_server_without_evicting_a_live_one() {
     let refreshed = node.stun_observations(8_000);
     assert_eq!(refreshed.len(), 8);
     assert_eq!(
-        refreshed.iter().find(|o| o.server == sinks[0].0).map(|o| (
-            o.external_addr,
-            o.observed_at,
-            o.expires_at
-        )),
+        refreshed
+            .iter()
+            .find(|o| o.server == sinks[0].0)
+            .map(|o| (o.external_addr, o.observed_at, o.expires_at)),
         Some(("127.0.0.1:40001".parse().unwrap(), 8_000, 38_000))
     );
     for observation in full.iter().filter(|o| o.server != sinks[0].0) {
@@ -549,12 +502,9 @@ fn a_reply_that_cannot_be_recorded_leaves_its_pending_and_the_table_intact() {
     for (index, (server, _)) in sinks.iter().take(7).enumerate() {
         let now = index as u64;
         let transaction = node.begin_stun(0, *server, now).unwrap();
-        let mut response = wire_stun::binding_success(
-            &transaction,
-            SocketAddr::from(([127, 0, 0, 1], 41_000 + index as u16)),
-        );
-        node.datagram_at(0, *server, &mut response, WALL, now, true)
-            .unwrap();
+        let mut response =
+            wire_stun::binding_success(&transaction, SocketAddr::from(([127, 0, 0, 1], 41_000 + index as u16)));
+        node.datagram_at(0, *server, &mut response, WALL, now, true).unwrap();
     }
     let seventh = node.begin_stun(0, sinks[7].0, 2_000).unwrap();
     let eighth = node.begin_stun(0, sinks[8].0, 2_000).unwrap();
@@ -609,8 +559,7 @@ fn refused_send_publishes_no_pending_and_keeps_the_previous_observation() {
     recv_ready(&sink_socket, &mut buffer);
     let mapped: SocketAddr = "127.0.0.1:45000".parse().unwrap();
     let mut response = wire_stun::binding_success(&transaction, mapped);
-    node.datagram_at(0, server, &mut response, WALL, 1_000, true)
-        .unwrap();
+    node.datagram_at(0, server, &mut response, WALL, 1_000, true).unwrap();
     let recorded = node.stun_observations(1_000);
     assert_eq!(recorded.len(), 1);
     // The transaction is published only after a complete 20-byte send, so an exhausted output
@@ -637,21 +586,13 @@ fn refused_send_publishes_no_pending_and_keeps_the_previous_observation() {
     let (v6_server, v6_sink) = sink("[::1]:0");
     let transaction = scoped.begin_stun(0, v6_server, 0).unwrap();
     let mut buffer = [0; 20];
-    assert_eq!(
-        recv_ready(&v6_sink, &mut buffer),
-        (20, scoped.addresses().unwrap()[0])
-    );
+    assert_eq!(recv_ready(&v6_sink, &mut buffer), (20, scoped.addresses().unwrap()[0]));
     let mut response = wire_stun::binding_success(&transaction, "[::1]:40000".parse().unwrap());
-    scoped
-        .datagram_at(0, v6_server, &mut response, WALL, 0, true)
-        .unwrap();
+    scoped.datagram_at(0, v6_server, &mut response, WALL, 0, true).unwrap();
     let recorded = scoped.stun_observations(0);
     assert_eq!(recorded.len(), 1);
     let unreachable: SocketAddr = "[::ffff:127.0.0.1]:9".parse().unwrap();
-    assert!(matches!(
-        scoped.begin_stun(0, unreachable, 0),
-        Err(Error::Io(_))
-    ));
+    assert!(matches!(scoped.begin_stun(0, unreachable, 0), Err(Error::Io(_))));
     assert_eq!(scoped.resources().stun_pending, 0);
     assert_eq!(scoped.stats.stun_requests, 1);
     assert_eq!(scoped.stun_observations(0), recorded);
@@ -684,10 +625,7 @@ fn a_stun_server_needs_a_unicast_shape_and_its_own_family() {
         node.begin_stun(4, "127.0.0.1:3478".parse().unwrap(), 0),
         Err(Error::Invalid("NO_SOCKET"))
     ));
-    assert_eq!(
-        (node.resources().stun_pending, node.stats.stun_requests),
-        (0, 0)
-    );
+    assert_eq!((node.resources().stun_pending, node.stats.stun_requests), (0, 0));
     assert_observing_only(&node);
 }
 
@@ -699,8 +637,7 @@ fn a_replaced_local_address_invalidates_the_old_context() {
     node.begin_stun(0, other, 0).unwrap();
     let first = node.begin_stun(1, server, 0).unwrap();
     let mut response = wire_stun::binding_success(&first, "127.0.0.1:46000".parse().unwrap());
-    node.datagram_at(1, server, &mut response, WALL, 0, true)
-        .unwrap();
+    node.datagram_at(1, server, &mut response, WALL, 0, true).unwrap();
     assert_eq!(node.stun_observations(0).len(), 1);
     // Socket 1 keeps its index but gets a new local address, exactly like a rebind.
     let socket = UdpSocket::bind("127.0.0.3:0").unwrap();
@@ -713,14 +650,10 @@ fn a_replaced_local_address_invalidates_the_old_context() {
     let second = node.begin_stun(1, server, 1).unwrap();
     assert_ne!(second, first);
     let mut response = wire_stun::binding_success(&second, "127.0.0.1:47000".parse().unwrap());
-    node.datagram_at(1, server, &mut response, WALL, 1, true)
-        .unwrap();
+    node.datagram_at(1, server, &mut response, WALL, 1, true).unwrap();
     let observations = node.stun_observations(1);
     assert_eq!(observations.len(), 1);
-    assert_eq!(
-        (observations[0].local_addr, observations[0].observed_at),
-        (rebound, 1)
-    );
+    assert_eq!((observations[0].local_addr, observations[0].observed_at), (rebound, 1));
     assert_observing_only(&node);
 }
 
@@ -733,8 +666,7 @@ fn observations_are_per_socket_and_server_and_never_a_peer() {
     for (server, now) in [(first, 0u64), (second, 1_000)] {
         let transaction = node.begin_stun(0, server, now).unwrap();
         let mut response = wire_stun::binding_success(&transaction, mapped);
-        node.datagram_at(0, server, &mut response, WALL, now, true)
-            .unwrap();
+        node.datagram_at(0, server, &mut response, WALL, now, true).unwrap();
     }
     let observations = node.stun_observations(1_000);
     assert_eq!(observations.len(), 2);
@@ -766,15 +698,9 @@ fn unknown_tuples_keep_their_original_rejection_while_a_transaction_is_open() {
         b"COOK".to_vec(),
         wire_stun::binding_request(&[7; 12]).to_vec(),
     ] {
-        assert!(
-            node.datagram_at(0, outsider, &mut frame, WALL, 0, true)
-                .is_err()
-        );
+        assert!(node.datagram_at(0, outsider, &mut frame, WALL, 0, true).is_err());
     }
-    assert_eq!(
-        (node.resources().stun_pending, node.stats.stun_replies),
-        (1, 0)
-    );
+    assert_eq!((node.resources().stun_pending, node.stats.stun_replies), (1, 0));
     assert_observing_only(&node);
 }
 
@@ -786,10 +712,7 @@ fn retransmissions_repeat_the_same_request_on_bounded_exponential_backoff() {
     let transaction = node.begin_stun(0, server, 0).unwrap();
     let request = wire_stun::binding_request(&transaction);
     let mut buffer = [0; wire_stun::REQUEST_LEN];
-    assert_eq!(
-        recv_ready(&sink_socket, &mut buffer),
-        (wire_stun::REQUEST_LEN, local)
-    );
+    assert_eq!(recv_ready(&sink_socket, &mut buffer), (wire_stun::REQUEST_LEN, local));
     assert_eq!(buffer, request);
     assert_eq!(node.stats.stun_requests, 1);
     // The first RTO is at least 500ms; the exact same bytes and transaction id follow it.
@@ -799,13 +722,7 @@ fn retransmissions_repeat_the_same_request_on_bounded_exponential_backoff() {
         sink_socket.recv_from(&mut buffer).unwrap_err().kind(),
         ErrorKind::WouldBlock
     );
-    for (now, expected) in [
-        (500u64, 2u64),
-        (1_499, 2),
-        (1_500, 3),
-        (3_499, 3),
-        (3_500, 4),
-    ] {
+    for (now, expected) in [(500u64, 2u64), (1_499, 2), (1_500, 3), (3_499, 3), (3_500, 4)] {
         let sent_before = node.stats.stun_requests;
         node.stun_tick(now).unwrap();
         assert_eq!(node.stats.stun_requests, expected, "{now}");
@@ -851,10 +768,7 @@ fn retransmission_credit_is_charged_per_successful_attempt() {
     let transaction = node.begin_stun(0, server, 0).unwrap();
     let request = wire_stun::binding_request(&transaction);
     let mut buffer = [0; wire_stun::REQUEST_LEN];
-    assert_eq!(
-        recv_ready(&sink_socket, &mut buffer),
-        (wire_stun::REQUEST_LEN, local)
-    );
+    assert_eq!(recv_ready(&sink_socket, &mut buffer), (wire_stun::REQUEST_LEN, local));
     // Pinning the output bucket to this instant stops it refilling before the due retry.
     node.output.tokens = 0;
     node.output.remainder = 0;
@@ -872,16 +786,12 @@ fn retransmission_credit_is_charged_per_successful_attempt() {
     node.output.last = 1_000;
     node.stun_tick(1_000).unwrap();
     assert_eq!(node.stats.stun_requests, 2);
-    assert_eq!(
-        recv_ready(&sink_socket, &mut buffer),
-        (wire_stun::REQUEST_LEN, local)
-    );
+    assert_eq!(recv_ready(&sink_socket, &mut buffer), (wire_stun::REQUEST_LEN, local));
     assert_eq!(buffer, request);
     assert_eq!(node.output.tokens, 0);
     let mapped: SocketAddr = "127.0.0.1:45500".parse().unwrap();
     let mut response = wire_stun::binding_success(&transaction, mapped);
-    node.datagram_at(0, server, &mut response, WALL, 1_000, true)
-        .unwrap();
+    node.datagram_at(0, server, &mut response, WALL, 1_000, true).unwrap();
     assert_eq!(
         (
             node.stats.stun_replies,
@@ -910,14 +820,10 @@ fn a_response_socket_replacement_or_cancel_stops_retransmission() {
     let (server, sink_socket) = sink("127.0.0.1:0");
     let transaction = node.begin_stun(0, server, 0).unwrap();
     let mut buffer = [0; wire_stun::REQUEST_LEN];
-    assert_eq!(
-        recv_ready(&sink_socket, &mut buffer),
-        (wire_stun::REQUEST_LEN, local)
-    );
+    assert_eq!(recv_ready(&sink_socket, &mut buffer), (wire_stun::REQUEST_LEN, local));
     let mapped: SocketAddr = "127.0.0.1:45600".parse().unwrap();
     let mut response = wire_stun::binding_success(&transaction, mapped);
-    node.datagram_at(0, server, &mut response, WALL, 0, true)
-        .unwrap();
+    node.datagram_at(0, server, &mut response, WALL, 0, true).unwrap();
     assert_eq!((node.stats.stun_requests, node.stats.stun_replies), (1, 1));
     node.stun_tick(500).unwrap();
     assert_eq!(node.stats.stun_requests, 1);
@@ -929,10 +835,7 @@ fn a_response_socket_replacement_or_cancel_stops_retransmission() {
     // retry, even though the replacement kept the exact old local address.
     let (third, third_sink) = sink("127.0.0.1:0");
     node.begin_stun(0, third, 500).unwrap();
-    assert_eq!(
-        recv_ready(&third_sink, &mut buffer),
-        (wire_stun::REQUEST_LEN, local)
-    );
+    assert_eq!(recv_ready(&third_sink, &mut buffer), (wire_stun::REQUEST_LEN, local));
     let placeholder = UdpSocket::bind("127.0.0.1:0").unwrap();
     drop(
         node.replace_direct_socket(0, crate::runtime::Io::new(placeholder))
@@ -940,8 +843,7 @@ fn a_response_socket_replacement_or_cancel_stops_retransmission() {
     );
     let socket = UdpSocket::bind(local).unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.replace_direct_socket(0, crate::runtime::Io::new(socket))
-        .unwrap();
+    node.replace_direct_socket(0, crate::runtime::Io::new(socket)).unwrap();
     node.stun_tick(1_000).unwrap();
     assert_eq!(node.stats.stun_requests, 2);
     assert_eq!(node.resources().stun_pending, 0);
@@ -952,10 +854,7 @@ fn a_response_socket_replacement_or_cancel_stops_retransmission() {
     // An explicit cancel removes a fresh pending without touching request or reply accounting.
     let (second, second_sink) = sink("127.0.0.1:0");
     node.begin_stun(0, second, 2_000).unwrap();
-    assert_eq!(
-        recv_ready(&second_sink, &mut buffer),
-        (wire_stun::REQUEST_LEN, local)
-    );
+    assert_eq!(recv_ready(&second_sink, &mut buffer), (wire_stun::REQUEST_LEN, local));
     node.cancel_stun(0, second).unwrap();
     assert_eq!(node.resources().stun_pending, 0);
     node.stun_tick(2_500).unwrap();

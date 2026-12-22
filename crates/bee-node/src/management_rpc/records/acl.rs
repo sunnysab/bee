@@ -15,10 +15,7 @@ struct FirewallRuleRecordWire {
 }
 
 impl Serialize for FirewallRuleRecord {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         FirewallRuleRecordWire {
             rule: self.rule.clone().into(),
             op: self.op,
@@ -28,9 +25,7 @@ impl Serialize for FirewallRuleRecord {
 }
 
 impl<'de> Deserialize<'de> for FirewallRuleRecord {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let record = FirewallRuleRecordWire::deserialize(deserializer)?;
         Ok(Self {
             rule: record.rule.into(),
@@ -84,10 +79,7 @@ struct PacketAclRuleWire {
 }
 
 impl Serialize for PacketAclRuleRecord {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         PacketAclRuleWire {
             rule: self.rule.rule,
             priority: self.rule.priority,
@@ -107,9 +99,7 @@ impl Serialize for PacketAclRuleRecord {
 }
 
 impl<'de> Deserialize<'de> for PacketAclRuleRecord {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let wire = PacketAclRuleWire::deserialize(deserializer)?;
         Ok(Self {
             rule: PacketFilterRule {

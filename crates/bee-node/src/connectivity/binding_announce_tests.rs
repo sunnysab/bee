@@ -13,11 +13,7 @@ use std::{
 };
 
 fn require(ok: bool, code: &'static str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::Invalid(code))
-    }
+    if ok { Ok(()) } else { Err(Error::Invalid(code)) }
 }
 
 fn ip(args: &[&str]) -> Result<String> {
@@ -30,10 +26,7 @@ fn ip(args: &[&str]) -> Result<String> {
 }
 
 fn owned_namespace() -> Result<(File, File, File)> {
-    require(
-        rustix::process::geteuid().as_raw() == 0,
-        "BINDING_FIXTURE_EUID",
-    )?;
+    require(rustix::process::geteuid().as_raw() == 0, "BINDING_FIXTURE_EUID")?;
     let rows = fs::read_to_string("/proc/self/uid_map")?
         .lines()
         .map(|row| {
@@ -113,11 +106,7 @@ impl Drop for OwnedRule {
     }
 }
 
-fn pump_live(
-    runtime: &tokio::runtime::Runtime,
-    router: &mut ObservedRouter,
-    duration: Duration,
-) -> Result<()> {
+fn pump_live(runtime: &tokio::runtime::Runtime, router: &mut ObservedRouter, duration: Duration) -> Result<()> {
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
         runtime.block_on(async { tokio::time::sleep(Duration::from_millis(2)).await });
@@ -126,11 +115,7 @@ fn pump_live(
     Ok(())
 }
 
-fn cycle_live(
-    runtime: &tokio::runtime::Runtime,
-    router: &mut ObservedRouter,
-    node: &Node,
-) -> Result<()> {
+fn cycle_live(runtime: &tokio::runtime::Runtime, router: &mut ObservedRouter, node: &Node) -> Result<()> {
     let discovery = node
         .discovery
         .as_ref()
@@ -155,10 +140,7 @@ fn wait_binding(
     loop {
         pump_live(runtime, router, Duration::from_millis(5))?;
         let state = *fence.reader.borrow();
-        require(
-            fence.reader.has_changed().is_ok(),
-            "BINDING_FIXTURE_MONITOR_CLOSED",
-        )?;
+        require(fence.reader.has_changed().is_ok(), "BINDING_FIXTURE_MONITOR_CLOSED")?;
         if accept(state) {
             return Ok(state);
         }
@@ -170,14 +152,10 @@ fn wait_binding(
 #[ignore = "requires an outer owned user/net namespace: uid_map 0->1000/1, euid0, lo up, canonical IPv4 rules"]
 fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<()> {
     let _owned = owned_namespace()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     let testnet = mainline::Testnet::builder(1).build()?;
-    let server = testnet.bootstrap[0]
-        .parse()
-        .expect("literal loopback router");
+    let server = testnet.bootstrap[0].parse().expect("literal loopback router");
     let mut router = ObservedRouter::new(server)?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let key = protected_key(&scratch, network_id(&a.public()))?;
@@ -188,12 +166,7 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
     let mut rule = OwnedRule { installed: false };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
         let answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
-        crate::connectivity::mapping::tests::announced(
-            &answer,
-            own,
-            own,
-            Some(Duration::from_secs(120)),
-        );
+        crate::connectivity::mapping::tests::announced(&answer, own, own, Some(Duration::from_secs(120)));
         node.poll(crate::experiment::WALL, 0)?;
         node.enable_discovery(
             announcing_config(&scratch, seed, vec![router.address()?]),
@@ -211,18 +184,10 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
         let original = node
             .port_mapping_observation()
             .ok_or(Error::Invalid("BINDING_FIXTURE_NO_MAPPING"))?;
-        assert_eq!(
-            original.reachable,
-            crate::connectivity::mapping::Reachability::Unknown
-        );
+        assert_eq!(original.reachable, crate::connectivity::mapping::Reachability::Unknown);
         let (entered, release) = pause_next_lookup(node);
         // Re-offer a genuine new fixture notification after pause_next_lookup's control wake.
-        crate::connectivity::mapping::tests::announced(
-            &answer,
-            own,
-            own,
-            Some(Duration::from_secs(120)),
-        );
+        crate::connectivity::mapping::tests::announced(&answer, own, own, Some(Duration::from_secs(120)));
         node.poll(crate::experiment::WALL, 0)?;
         let (reader, expected_revision) = node
             .port_mapping
@@ -293,18 +258,12 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
             .await
             .map_err(|_| Error::Invalid("BINDING_FIXTURE_HEALTH_JOIN"))?
         })?;
-        assert!(
-            found.contains(&own),
-            "the pre-event DHT record remains reachable"
-        );
+        assert!(found.contains(&own), "the pre-event DHT record remains reachable");
         rule.remove()?;
         // The unsupported rule dump may have latched MAX. Neither deletion nor fresh validation
         // may revive this reader/approval; recovery explicitly replaces the stopped SDK owner.
         cycle_live(&runtime, &mut router, node)?;
-        assert!(
-            !old.current(),
-            "kernel recovery cannot revive the old approval"
-        );
+        assert!(!old.current(), "kernel recovery cannot revive the old approval");
         assert_eq!(router.puts, puts, "recovery alone revived the old approval");
         runtime.block_on(node.disable_port_mapping())?;
         let fresh_answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
@@ -312,12 +271,7 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
             old.reader.has_changed().is_err(),
             "non-owner readers must not retain the old service"
         );
-        crate::connectivity::mapping::tests::announced(
-            &fresh_answer,
-            own,
-            own,
-            Some(Duration::from_secs(120)),
-        );
+        crate::connectivity::mapping::tests::announced(&fresh_answer, own, own, Some(Duration::from_secs(120)));
         node.poll(crate::experiment::WALL, 0)?;
         let fresh = node
             .port_mapping_observation()
@@ -345,10 +299,7 @@ fn owned_kernel_rule_invalidation_fences_frozen_node_announcements() -> Result<(
                 break;
             }
         }
-        assert!(
-            router.puts > puts,
-            "fresh mapping generation never produced a real PUT"
-        );
+        assert!(router.puts > puts, "fresh mapping generation never produced a real PUT");
         Ok(())
     }));
     // All paths, including assertion unwinding, try our one rule removal and both production stops.

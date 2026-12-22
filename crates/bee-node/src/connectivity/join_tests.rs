@@ -36,11 +36,7 @@ mod native_mapping_tests;
 #[cfg(feature = "isolated-kernel-fixture")]
 #[path = "native_peer_tests.rs"]
 mod native_peer_tests;
-#[cfg(all(
-    test,
-    feature = "connectivity-mapping",
-    feature = "isolated-kernel-fixture"
-))]
+#[cfg(all(test, feature = "connectivity-mapping", feature = "isolated-kernel-fixture"))]
 #[path = "perf_tests.rs"]
 mod perf;
 #[path = "profile_tests.rs"]
@@ -176,11 +172,7 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
         nodes[0].begin_discovered_neighbor(stranger.id(), SocketAddr::from(mesh), WALL, 0),
         Err(Error::Rpc(RpcFailure::NotAuthorized))
     ));
-    assert_eq!(
-        nodes[0].trust.members.len(),
-        2,
-        "a lookup never creates a member"
-    );
+    assert_eq!(nodes[0].trust.members.len(), 2, "a lookup never creates a member");
 
     // The identity is the pre-trusted seed from the protected credential; the address is the
     // lookup result. The attempt itself grants no send target, link or path.
@@ -192,9 +184,7 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
 
     pump(&mut nodes, 0)?;
-    let epoch = nodes[0]
-        .neighbor_epoch(b_id)
-        .ok_or(Error::Invalid("JOIN_NOT_READY"))?;
+    let epoch = nodes[0].neighbor_epoch(b_id).ok_or(Error::Invalid("JOIN_NOT_READY"))?;
     assert_eq!(nodes[1].neighbor_epoch(a_id), Some(epoch));
     assert!(
         nodes[0].transports.neighbors[&b_id].configured.is_empty(),
@@ -207,10 +197,7 @@ fn a_protected_key_and_a_private_dht_seed_exactly_one_authenticated_data_path() 
     let packet = ipv4(b"one protected key, one authenticated neighbor");
     nodes[0].send_ip(route, &packet, 8, None, 0)?;
     pump(&mut nodes, 0)?;
-    assert_eq!(
-        nodes[1].receive_ip().map(|received| received.packet),
-        Some(packet)
-    );
+    assert_eq!(nodes[1].receive_ip().map(|received| received.packet), Some(packet));
     assert!(nodes[0].transports.neighbors[&b_id].configured.is_empty());
     Ok(())
 }
@@ -220,11 +207,7 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
     let scratch = Scratch::new()?;
     let (_testnet, bootstrap) = testnet();
 
-    let (a, b, c) = (
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    );
+    let (a, b, c) = (Identity::generate()?, Identity::generate()?, Identity::generate()?);
     let network = network_id(&a.public());
     let (a_id, b_id, c_id) = (a.id(), b.id(), c.id());
     let key = protected_key(&scratch, network)?;
@@ -253,16 +236,10 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
 
     settle();
     let discovered = searcher.lookup(key)?;
-    assert!(
-        discovered.contains(&poisoned),
-        "poisoned tuple missing: {discovered:?}"
-    );
+    assert!(discovered.contains(&poisoned), "poisoned tuple missing: {discovered:?}");
     settle();
     let unrelated = searcher.lookup(OTHER_KEY)?;
-    assert!(
-        !unrelated.contains(&poisoned),
-        "an announcement leaked across keys"
-    );
+    assert!(!unrelated.contains(&poisoned), "an announcement leaked across keys");
     announcer.close()?;
     searcher.close()?;
 
@@ -275,13 +252,9 @@ fn a_poisoned_address_and_a_foreign_key_grant_no_hop_session_or_route() -> Resul
     pump(&mut world, 0)?;
     assert!(world[0].neighbor_epoch(b_id).is_none());
     assert!(world[1].neighbor_epoch(a_id).is_none());
-    assert!(
-        world[0].session_engine.hop_keys.is_empty() && world[1].session_engine.hop_keys.is_empty()
-    );
+    assert!(world[0].session_engine.hop_keys.is_empty() && world[1].session_engine.hop_keys.is_empty());
     assert_eq!(world[1].session_count(), 0);
-    assert!(
-        world[0].session_engine.sessions.is_empty() && world[1].session_engine.sessions.is_empty()
-    );
+    assert!(world[0].session_engine.sessions.is_empty() && world[1].session_engine.sessions.is_empty());
     assert!(world[0].transports.neighbors[&b_id].validated.is_empty());
     assert!(world[0].transports.neighbors[&b_id].configured.is_empty());
     assert!(!world[0].path_runtime.routes.contains_key(&b_id));
@@ -387,17 +360,10 @@ fn owned_known_peer_connects_with_discovery_off_and_unreachable_bootstrap() -> R
     let packet = ipv4(b"configured peer with discovery off and an unreachable bootstrap");
     nodes[0].send_ip(route, &packet, 8, None, 0)?;
     pump(&mut nodes, 0)?;
-    let received = nodes[1]
-        .receive_ip()
-        .ok_or(Error::Invalid("DHT_OFF_NO_DATA"))?;
+    let received = nodes[1].receive_ip().ok_or(Error::Invalid("DHT_OFF_NO_DATA"))?;
     assert_eq!(received.packet, packet);
     assert_eq!(
-        (
-            received.socket,
-            received.peer,
-            received.ingress,
-            received.epoch
-        ),
+        (received.socket, received.peer, received.ingress, received.epoch),
         (0, a_id, a_id, epoch)
     );
     assert!(nodes[1].receive_ip().is_none());

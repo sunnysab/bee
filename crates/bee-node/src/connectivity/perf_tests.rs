@@ -27,32 +27,20 @@ const PACKETS: usize = 256;
 const PAYLOAD: usize = 512;
 
 fn require(ok: bool, code: &'static str) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(Error::Invalid(code))
-    }
+    if ok { Ok(()) } else { Err(Error::Invalid(code)) }
 }
 
 /// Verify kernel facts too: an environment string alone never authorizes network IO.
 fn guard() -> Result<PathBuf> {
-    require(
-        std::env::var("BEE_PERF_ALLOW").as_deref() == Ok("owned"),
-        "PERF_OPT_IN",
-    )?;
-    let inode =
-        |name: &str| -> Result<u64> { Ok(fs::metadata(format!("/proc/self/ns/{name}"))?.ino()) };
+    require(std::env::var("BEE_PERF_ALLOW").as_deref() == Ok("owned"), "PERF_OPT_IN")?;
+    let inode = |name: &str| -> Result<u64> { Ok(fs::metadata(format!("/proc/self/ns/{name}"))?.ino()) };
     for (name, key) in [("net", "BEE_PERF_NETNS"), ("user", "BEE_PERF_USERNS")] {
         let expected = std::env::var(key).ok().and_then(|s| s.parse::<u64>().ok());
         require(expected == Some(inode(name)?), "PERF_NAMESPACE_MISMATCH")?;
     }
     let rows: Vec<Vec<u64>> = fs::read_to_string("/proc/self/uid_map")?
         .lines()
-        .map(|line| {
-            line.split_whitespace()
-                .filter_map(|s| s.parse().ok())
-                .collect()
-        })
+        .map(|line| line.split_whitespace().filter_map(|s| s.parse().ok()).collect())
         .collect();
     require(
         rows.len() == 1 && rows[0].len() == 3 && rows[0][0] == 0 && rows[0][2] == 1,
@@ -64,32 +52,24 @@ fn guard() -> Result<PathBuf> {
     require(owner >= 0, "PERF_NETNS_OWNER")?;
     // SAFETY: the successful ioctl returned a fresh descriptor owned exactly once here.
     let owner = File::from(unsafe { OwnedFd::from_raw_fd(owner) });
-    require(
-        owner.metadata()?.ino() == inode("user")?,
-        "PERF_NETNS_OWNER",
-    )?;
+    require(owner.metadata()?.ino() == inode("user")?, "PERF_NETNS_OWNER")?;
     fixture_default_route(&fs::read_to_string("/proc/net/route")?)?;
     require(
-        !fs::read_to_string("/proc/net/ipv6_route")?
-            .lines()
-            .any(|line| {
-                let fields: Vec<_> = line.split_whitespace().collect();
-                fields.first() == Some(&"00000000000000000000000000000000")
-                    && fields.get(1) == Some(&"00")
-                    && fields
-                        .get(8)
-                        .and_then(|flags| u32::from_str_radix(flags, 16).ok())
-                        .is_some_and(|flags| flags & 1 != 0)
-            }),
+        !fs::read_to_string("/proc/net/ipv6_route")?.lines().any(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            fields.first() == Some(&"00000000000000000000000000000000")
+                && fields.get(1) == Some(&"00")
+                && fields
+                    .get(8)
+                    .and_then(|flags| u32::from_str_radix(flags, 16).ok())
+                    .is_some_and(|flags| flags & 1 != 0)
+        }),
         "PERF_DEFAULT_ROUTE",
     )?;
-    let path =
-        PathBuf::from(std::env::var("BEE_PERF_INPUT").map_err(|_| Error::Invalid("PERF_INPUT"))?);
+    let path = PathBuf::from(std::env::var("BEE_PERF_INPUT").map_err(|_| Error::Invalid("PERF_INPUT"))?);
     let meta = fs::symlink_metadata(&path)?;
     require(
-        meta.is_dir()
-            && meta.mode() & 0o7777 == 0o700
-            && meta.uid() == rustix::process::geteuid().as_raw(),
+        meta.is_dir() && meta.mode() & 0o7777 == 0o700 && meta.uid() == rustix::process::geteuid().as_raw(),
         "PERF_INPUT_PERMISSIONS",
     )?;
     Ok(path)
@@ -107,9 +87,7 @@ fn fixture_default_route(routes: &str) -> Result<()> {
     let gateway = u32::from_str_radix(route[2], 16).ok();
     let flags = u32::from_str_radix(route[3], 16).ok();
     require(
-        route[0] == "veth-a"
-            && gateway == Some(u32::from_ne_bytes(GATEWAY.octets()))
-            && flags == Some(3),
+        route[0] == "veth-a" && gateway == Some(u32::from_ne_bytes(GATEWAY.octets())) && flags == Some(3),
         "PERF_DEFAULT_ROUTE",
     )
 }
@@ -203,21 +181,9 @@ fn read_identity(input: &Path, name: &str) -> Result<Identity> {
 }
 
 // The LAN bind is intentional: the existing protected member helper binds only loopback.
-fn lan_member(
-    input: &Path,
-    scratch: &Scratch,
-    root: &Identity,
-    name: &str,
-    port: u16,
-) -> Result<(Node, Ticket)> {
+fn lan_member(input: &Path, scratch: &Scratch, root: &Identity, name: &str, port: u16) -> Result<(Node, Ticket)> {
     let identity = read_identity(input, name)?;
-    let ticket = member_ticket(
-        network_id(&root.public()),
-        identity.public(),
-        root,
-        WALL,
-        WALL + 60,
-    )?;
+    let ticket = member_ticket(network_id(&root.public()), identity.public(), root, WALL, WALL + 60)?;
     let node = Node::bind_member(
         identity,
         crate::enrollment::Config {
@@ -241,10 +207,7 @@ fn lan_member(
 }
 
 fn stat_ticks(stat: &str) -> Result<(u64, u64)> {
-    let tail = stat
-        .rsplit_once(") ")
-        .ok_or(Error::Invalid("PERF_PROC_STAT"))?
-        .1;
+    let tail = stat.rsplit_once(") ").ok_or(Error::Invalid("PERF_PROC_STAT"))?.1;
     let fields: Vec<_> = tail.split_whitespace().collect();
     require(fields.len() > 12, "PERF_PROC_FIELDS")?;
     let tick = |index: usize| {
@@ -259,10 +222,7 @@ fn stat_ticks(stat: &str) -> Result<(u64, u64)> {
 fn proc_ticks_handle_spaces_and_parentheses_without_assuming_hertz() -> Result<()> {
     let sample = format!(
         "1 (odd ) name) S {}",
-        (1..=12)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(" ")
+        (1..=12).map(|n| n.to_string()).collect::<Vec<_>>().join(" ")
     );
     assert_eq!(stat_ticks(&sample)?, (11, 12));
     assert!(stat_ticks("missing delimiter").is_err());
@@ -272,10 +232,7 @@ fn proc_ticks_handle_spaces_and_parentheses_without_assuming_hertz() -> Result<(
 
 fn proc_sample() -> Result<Value> {
     let (user_ticks, system_ticks) = stat_ticks(&fs::read_to_string("/proc/self/stat")?)?;
-    let number = |text: &str| {
-        text.parse::<u64>()
-            .map_err(|_| Error::Invalid("PERF_PROC_NUMBER"))
-    };
+    let number = |text: &str| text.parse::<u64>().map_err(|_| Error::Invalid("PERF_PROC_NUMBER"));
     let status = fs::read_to_string("/proc/self/status")?;
     let memory = |key: &str| -> Result<u64> {
         let line = status
@@ -337,9 +294,7 @@ fn owned_holder() -> Result<()> {
     };
     let (_testnet, bootstrap) = testnet();
     require(
-        bootstrap
-            .iter()
-            .all(|a| a.ip().is_loopback() && a.port() != 0),
+        bootstrap.iter().all(|a| a.ip().is_loopback() && a.port() != 0),
         "PERF_DHT_NOT_LOOPBACK",
     )?;
     // Component work belongs to this holder, never to OFF's CPU/RSS/HWM sample.
@@ -395,10 +350,7 @@ fn silent_worker_requests(socket: Option<&UdpSocket>, node: &Node) -> Result<usi
     for _ in 0..32 {
         match socket.recv_from(&mut bytes) {
             Ok((size, actual)) => {
-                require(
-                    size > 0 && actual == SocketAddr::V4(source),
-                    "PERF_SILENT_SOURCE",
-                )?;
+                require(size > 0 && actual == SocketAddr::V4(source), "PERF_SILENT_SOURCE")?;
                 received += 1;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -436,8 +388,8 @@ fn run_mode(unresponsive: bool) -> Result<()> {
     let mut silent_first_request_ns = None;
     let mut data_received_ns = Vec::new();
     let mut post_lookup_data_received_ns = None;
-    let ready: Value = serde_json::from_slice(&fs::read(input.join("ready.json"))?)
-        .map_err(|_| Error::Invalid("PERF_JSON"))?;
+    let ready: Value =
+        serde_json::from_slice(&fs::read(input.join("ready.json"))?).map_err(|_| Error::Invalid("PERF_JSON"))?;
     let mut bootstrap: Vec<SocketAddrV4> = ready["bootstrap"]
         .as_array()
         .ok_or(Error::Invalid("PERF_BOOTSTRAP"))?
@@ -451,10 +403,7 @@ fn run_mode(unresponsive: bool) -> Result<()> {
         })
         .collect::<Result<_>>()?;
     require(
-        !bootstrap.is_empty()
-            && bootstrap
-                .iter()
-                .all(|a| a.ip().is_loopback() && a.port() != 0),
+        !bootstrap.is_empty() && bootstrap.iter().all(|a| a.ip().is_loopback() && a.port() != 0),
         "PERF_DHT_NOT_LOOPBACK",
     )?;
     if let Some(socket) = &silent {
@@ -463,9 +412,7 @@ fn run_mode(unresponsive: bool) -> Result<()> {
         };
         bootstrap = vec![address];
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     let root = read_identity(&input, "root")?;
     let (a, _) = lan_member(&input, &scratch, &root, "a", 47881)?;
@@ -530,9 +477,7 @@ fn run_mode(unresponsive: bool) -> Result<()> {
         measurements["connection_after"] = proc_sample()?;
         let mapping = Instant::now();
         if mode == "ON" {
-            while mapping.elapsed() < Duration::from_secs(12)
-                && nodes[0].port_mapping_observation().is_none()
-            {
+            while mapping.elapsed() < Duration::from_secs(12) && nodes[0].port_mapping_observation().is_none() {
                 runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
                 drive(&mut nodes, &runtime, start)?;
             }
@@ -551,14 +496,16 @@ fn run_mode(unresponsive: bool) -> Result<()> {
                 "PERF_MAPPING_UNEXPECTED_REACHABILITY",
             )?;
         }
-        let mapping_observation = nodes[0].port_mapping_observation().map(|observed| json!({
-            "local":observed.local.to_string(), "external":observed.external.to_string(),
-            "gateway":observed.binding.gateway_addr.to_string(), "observed_ms":observed.observed_ms,
-            "lease_ms":observed.lease.map(|lease| lease.as_millis() as u64),
-            // Upper-cased so the evidence token stays stable for existing readers; the value is
-            // the observation's own field and a new variant would surface here as a build change.
-            "reachability":format!("{:?}", observed.reachable).to_uppercase(),
-        }));
+        let mapping_observation = nodes[0].port_mapping_observation().map(|observed| {
+            json!({
+                "local":observed.local.to_string(), "external":observed.external.to_string(),
+                "gateway":observed.binding.gateway_addr.to_string(), "observed_ms":observed.observed_ms,
+                "lease_ms":observed.lease.map(|lease| lease.as_millis() as u64),
+                // Upper-cased so the evidence token stays stable for existing readers; the value is
+                // the observation's own field and a new variant would surface here as a build change.
+                "reachability":format!("{:?}", observed.reachable).to_uppercase(),
+            })
+        });
         measurements["mapping_wait_ns"] = json!(mapping_ns);
         measurements["mapping_successes"] = json!(usize::from(mapping_ok));
         measurements["mapping_failures"] = json!(usize::from(mode == "ON" && !mapping_ok));
@@ -590,16 +537,11 @@ fn run_mode(unresponsive: bool) -> Result<()> {
         let started = Instant::now();
         data_start = Some(started);
         for _ in 0..PACKETS {
-            progress.attempt(
-                nodes[0]
-                    .send_ip(route, &packet, 8, None, now(start))
-                    .is_ok(),
-            );
+            progress.attempt(nodes[0].send_ip(route, &packet, 8, None, now(start)).is_ok());
             let driven = drive(&mut nodes, &runtime, start);
             silent_requests += silent_worker_requests(silent.as_ref(), &nodes[0])?;
             if silent_requests > 0 && silent_first_request_ns.is_none() {
-                silent_first_request_ns =
-                    Some(crate::connectivity::discovery::lookup_trace_clock_ns());
+                silent_first_request_ns = Some(crate::connectivity::discovery::lookup_trace_clock_ns());
             }
             let received = nodes[1].receive_ip().is_some_and(|p| p.packet == packet);
             if unresponsive && received && silent_first_request_ns.is_some() {
@@ -624,10 +566,7 @@ fn run_mode(unresponsive: bool) -> Result<()> {
             let deadline = start + Duration::from_secs(15);
             let snapshot = loop {
                 silent_requests += silent_worker_requests(silent.as_ref(), &nodes[0])?;
-                let observed = nodes[0]
-                    .discovery
-                    .as_ref()
-                    .and_then(|worker| worker.test_snapshot());
+                let observed = nodes[0].discovery.as_ref().and_then(|worker| worker.test_snapshot());
                 check_lookup_deadline(Instant::now(), deadline)?;
                 if let Some((generation, snapshot)) = observed
                     && generation == snapshot.generation
@@ -637,8 +576,7 @@ fn run_mode(unresponsive: bool) -> Result<()> {
                 runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
                 drive(&mut nodes, &runtime, start)?;
             };
-            measurements["lookup_completion_observed_ns"] =
-                json!(start.elapsed().as_nanos() as u64);
+            measurements["lookup_completion_observed_ns"] = json!(start.elapsed().as_nanos() as u64);
             measurements["worker_lookup_batch"] = json!({
                 "generation":snapshot.generation, "sequence":snapshot.sequence,
                 "hints":snapshot.hints.len(), "error":snapshot.error,
@@ -660,8 +598,7 @@ fn run_mode(unresponsive: bool) -> Result<()> {
                         && nodes[0].is_active(route, now(start)),
                     "PERF_SILENT_BUSINESS_PATH_CHANGED",
                 )?;
-                post_lookup_data_received_ns =
-                    Some(crate::connectivity::discovery::lookup_trace_clock_ns());
+                post_lookup_data_received_ns = Some(crate::connectivity::discovery::lookup_trace_clock_ns());
             }
         }
         Ok(())

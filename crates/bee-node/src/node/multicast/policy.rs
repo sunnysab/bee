@@ -87,17 +87,13 @@ impl Node {
         if self
             .access_gate
             .pending_acl
-            .is_some_and(|(node, resource)| {
-                node == subject && (resource == group || resource == source)
-            })
+            .is_some_and(|(node, resource)| node == subject && (resource == group || resource == source))
         {
             return false;
         }
         let group = view.state.acl(&subject, &group, wall);
         let source = view.state.acl(&subject, &source, wall);
-        group != Access::Deny
-            && source != Access::Deny
-            && (group == Access::Allow || source == Access::Allow)
+        group != Access::Deny && source != Access::Deny && (group == Access::Allow || source == Access::Allow)
     }
 
     /// 仅检查当前节点能够证明的事实；远端节点还须执行自己的本机选择和订阅检查。
@@ -126,9 +122,7 @@ impl Node {
             return false;
         }
         let source_valid = match key.source {
-            IpAddr::V4(source) => {
-                !source.is_unspecified() && !source.is_multicast() && !source.is_broadcast()
-            }
+            IpAddr::V4(source) => !source.is_unspecified() && !source.is_multicast() && !source.is_broadcast(),
             IpAddr::V6(source) => !source.is_unspecified() && !source.is_multicast(),
         };
         if !source_valid {
@@ -139,10 +133,7 @@ impl Node {
             let IpAddr::V4(group) = key.group else {
                 return false;
             };
-            if !config.broadcast.contains(&group)
-                || !self.mc_valid_broadcast(group)
-                || role == MulticastRole::Relay
-            {
+            if !config.broadcast.contains(&group) || !self.mc_valid_broadcast(group) || role == MulticastRole::Relay {
                 return false;
             }
         }
@@ -166,11 +157,7 @@ impl Node {
             return false;
         }
         let wall = view.wall_at(Some(now));
-        if view
-            .addresses
-            .member_owner_at(key.source, &view.state, wall)
-            != Some(key.publisher)
-        {
+        if view.addresses.member_owner_at(key.source, &view.state, wall) != Some(key.publisher) {
             return false;
         }
         if role == MulticastRole::Subscribe
@@ -190,19 +177,11 @@ impl Node {
         let Some(view) = self.mc_view() else {
             return false;
         };
-        peer != self.id()
-            && self.mc_member(view, self.id(), now).is_some()
-            && self.mc_member(view, peer, now).is_some()
+        peer != self.id() && self.mc_member(view, self.id(), now).is_some() && self.mc_member(view, peer, now).is_some()
     }
 
     /// 发布者与接收端分别使用原始 IP 包复查地址、节点 ACL、包 ACL 和同网防火墙。
-    pub(crate) fn mc_packet_allowed(
-        &self,
-        key: &SessionKey,
-        receiver: NodeId,
-        packet: &[u8],
-        now: u64,
-    ) -> bool {
+    pub(crate) fn mc_packet_allowed(&self, key: &SessionKey, receiver: NodeId, packet: &[u8], now: u64) -> bool {
         let Some(view) = self.mc_view() else {
             return false;
         };
@@ -226,29 +205,18 @@ impl Node {
             || ip.destination() != key.group
             || ip.protocol() != 17
             || packet[if key.source.is_ipv4() { 8 } else { 7 }] == 0
-            || udp
-                .ports()
-                .is_none_or(|(_, dst)| u32::from(dst) != key.flow_tag)
+            || udp.ports().is_none_or(|(_, dst)| u32::from(dst) != key.flow_tag)
         {
             return false;
         }
-        if !self
-            .mc_member(view, key.publisher, now)
-            .is_some_and(|(data, _)| data)
-            || !self
-                .mc_member(view, receiver, now)
-                .is_some_and(|(data, _)| data)
+        if !self.mc_member(view, key.publisher, now).is_some_and(|(data, _)| data)
+            || !self.mc_member(view, receiver, now).is_some_and(|(data, _)| data)
         {
             return false;
         }
         let wall = view.wall_at(Some(now));
-        if view
-            .addresses
-            .member_owner_at(key.source, &view.state, wall)
-            != Some(key.publisher)
-            || view
-                .address_for(receiver, key.source.is_ipv6(), wall)
-                .is_none()
+        if view.addresses.member_owner_at(key.source, &view.state, wall) != Some(key.publisher)
+            || view.address_for(receiver, key.source.is_ipv6(), wall).is_none()
             || self
                 .access_gate
                 .check_node_acl(view, key.publisher, receiver, wall)
@@ -258,10 +226,7 @@ impl Node {
         }
         let outgoing = local == key.publisher;
         let peer = if outgoing { receiver } else { key.publisher };
-        if self
-            .check_packet_acl(peer, outgoing, packet, Some(now))
-            .is_err()
-        {
+        if self.check_packet_acl(peer, outgoing, packet, Some(now)).is_err() {
             return false;
         }
         let scope = SessionScope::Member(self.trust.network).bytes();
@@ -291,15 +256,7 @@ impl Node {
             Direction::RemoteToLocal
         };
         let allowed = matches!(
-            firewall::evaluate_member(
-                &mut table,
-                scope,
-                ip,
-                direction,
-                &rules,
-                authorization,
-                Instant::now(),
-            ),
+            firewall::evaluate_member(&mut table, scope, ip, direction, &rules, authorization, Instant::now(),),
             Verdict::Allow { .. }
         );
         allowed

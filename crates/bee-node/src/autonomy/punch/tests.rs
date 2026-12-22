@@ -11,11 +11,7 @@ fn peering_relays_prioritize_route_seeds_and_target_without_duplicates() {
     let ids: Vec<_> = lab.nodes.iter().map(Node::id).collect();
     let node = &mut lab.nodes[0];
     let (route, seed, target) = (ids[1], ids[2], ids[3]);
-    assert!(
-        [route, seed, target]
-            .iter()
-            .all(|id| node.live(5000).contains(id))
-    );
+    assert!([route, seed, target].iter().all(|id| node.live(5000).contains(id)));
     node.path_runtime.routes.insert(target, route);
     let seeds = &mut node.enrollment.as_mut().unwrap().autonomy.seeds;
     seeds.insert(route, Vec::new());
@@ -122,10 +118,7 @@ fn final_request_needs_the_already_installed_remote_transaction() {
         if accepted {
             result.unwrap();
         } else {
-            assert!(matches!(
-                result,
-                Err(Error::Punch(bee_core::PunchError::Unsolicited))
-            ));
+            assert!(matches!(result, Err(Error::Punch(bee_core::PunchError::Unsolicited))));
         }
     }
     let round = &receiver.enrollment.as_ref().unwrap().autonomy.punch.rounds[&origin];
@@ -168,56 +161,46 @@ fn verified_relay_request_outlives_one_rate_limited_egress_attempt() {
         .unwrap();
     let envelope = Envelope::decode(&raw, &home.trust, wall).unwrap();
     home.enrollment.as_mut().unwrap().autonomy.queue.clear();
-    crate::permit::tests::with_synthetic_native(
-        home,
-        &[sender.identity.public(), target.identity.public()],
-        |home| {
-            let remote = "192.0.2.4:49000".parse().unwrap();
-            let neighbor = home.transports.neighbors.get_mut(&recipient).unwrap();
-            neighbor.configured = BTreeSet::from([remote]);
-            neighbor.endpoints = BTreeSet::from([remote]);
-            neighbor.validated = BTreeMap::from([((0, remote), now + 5000)]);
-            let local = "192.0.2.1:49001".parse().unwrap();
-            let socket = socket_test::identity(home.transports.sockets[0].as_raw_fd());
-            socket_test::with(vec![socket], local, |spy| {
-                let permit = home.native_io.native.as_ref().unwrap().core();
-                let rate = u64::from(permit.control_objects_per_second());
-                permit.charge_control(rate as usize).unwrap();
-                let refill_at =
-                    Instant::now() + Duration::from_nanos(1_000_000_000u64.div_ceil(rate));
-                assert!(
-                    home.receive_punch(&envelope, origin, source, &raw, wall, now)
-                        .is_ok(),
-                    "a verified frame must not be discarded on temporary egress rate exhaustion"
-                );
-                assert_eq!(spy.borrow().io.sendto, 0);
-                assert!(home.relay_punch_events().any(|event| {
-                    event.message_id == envelope.id && event.outcome == "egress_rate_queued"
-                }));
-                let state = &mut home.enrollment.as_mut().unwrap().autonomy;
-                state.next_publish = 20_000;
-                state.next_entropy = 20_000;
-                // Native control credit refills on the real monotonic clock. Probing the
-                // bucket would consume the credit, and an early tick could consume the retry.
-                while let Some(remaining) = refill_at.checked_duration_since(Instant::now()) {
-                    std::thread::park_timeout(remaining);
-                }
-                home.autonomy_tick(wall, now + 150).unwrap();
-                assert_eq!(spy.borrow().io.sendto, 1);
-                assert!(
-                    home.relay_punch_events().any(
-                        |event| event.message_id == envelope.id && event.outcome == "submitted"
-                    )
-                );
-                home.autonomy_tick(wall, now + 300).unwrap();
-                assert_eq!(
-                    spy.borrow().io.sendto,
-                    1,
-                    "one successful retry, no retransmit"
-                );
-            });
-        },
-    );
+    crate::permit::tests::with_synthetic_native(home, &[sender.identity.public(), target.identity.public()], |home| {
+        let remote = "192.0.2.4:49000".parse().unwrap();
+        let neighbor = home.transports.neighbors.get_mut(&recipient).unwrap();
+        neighbor.configured = BTreeSet::from([remote]);
+        neighbor.endpoints = BTreeSet::from([remote]);
+        neighbor.validated = BTreeMap::from([((0, remote), now + 5000)]);
+        let local = "192.0.2.1:49001".parse().unwrap();
+        let socket = socket_test::identity(home.transports.sockets[0].as_raw_fd());
+        socket_test::with(vec![socket], local, |spy| {
+            let permit = home.native_io.native.as_ref().unwrap().core();
+            let rate = u64::from(permit.control_objects_per_second());
+            permit.charge_control(rate as usize).unwrap();
+            let refill_at = Instant::now() + Duration::from_nanos(1_000_000_000u64.div_ceil(rate));
+            assert!(
+                home.receive_punch(&envelope, origin, source, &raw, wall, now).is_ok(),
+                "a verified frame must not be discarded on temporary egress rate exhaustion"
+            );
+            assert_eq!(spy.borrow().io.sendto, 0);
+            assert!(
+                home.relay_punch_events()
+                    .any(|event| { event.message_id == envelope.id && event.outcome == "egress_rate_queued" })
+            );
+            let state = &mut home.enrollment.as_mut().unwrap().autonomy;
+            state.next_publish = 20_000;
+            state.next_entropy = 20_000;
+            // Native control credit refills on the real monotonic clock. Probing the
+            // bucket would consume the credit, and an early tick could consume the retry.
+            while let Some(remaining) = refill_at.checked_duration_since(Instant::now()) {
+                std::thread::park_timeout(remaining);
+            }
+            home.autonomy_tick(wall, now + 150).unwrap();
+            assert_eq!(spy.borrow().io.sendto, 1);
+            assert!(
+                home.relay_punch_events()
+                    .any(|event| event.message_id == envelope.id && event.outcome == "submitted")
+            );
+            home.autonomy_tick(wall, now + 300).unwrap();
+            assert_eq!(spy.borrow().io.sendto, 1, "one successful retry, no retransmit");
+        });
+    });
 }
 
 #[test]
@@ -270,8 +253,7 @@ fn literal_public_offer_can_reuse_only_the_same_live_socket_and_signed_body() {
                 assert!(node.bootstrap_observations(now).is_empty());
                 node.publish_record(body.clone(), wall, now).unwrap();
                 let first = node.current_local_publication(now).unwrap();
-                node.publish_record(body.clone(), wall + 1, now + 1000)
-                    .unwrap();
+                node.publish_record(body.clone(), wall + 1, now + 1000).unwrap();
                 assert!(node.current_local_publication(now + 1000).unwrap() > first);
                 assert_eq!(node.offer_reference(wall + 1, now + 1000), Some(first));
                 assert_eq!(
@@ -391,15 +373,11 @@ fn still_valid_bootstrap_offer_survives_identical_signed_refresh_only() {
     let mut sites = Sites::new();
     sites.pump(0, 6500);
     let now = pump_until(&mut sites, 6500, "signed reflected offer", |sites, now| {
-        sites.lab.nodes[1]
-            .offer_reference(1000 + now / 1000, now)
-            .is_some()
+        sites.lab.nodes[1].offer_reference(1000 + now / 1000, now).is_some()
     });
     let node = &mut sites.lab.nodes[1];
     let wall = 1000 + now / 1000;
-    let prior = node
-        .offer_reference(wall, now)
-        .expect("signed reflected offer");
+    let prior = node.offer_reference(wall, now).expect("signed reflected offer");
     let mut body = node
         .enrollment
         .as_ref()
@@ -413,18 +391,12 @@ fn still_valid_bootstrap_offer_survives_identical_signed_refresh_only() {
     node.publish_record(body.clone(), wall, now).unwrap();
     assert!(node.current_local_publication(now).unwrap() > prior);
     assert_eq!(node.offer_reference(wall, now), Some(prior));
-    let Body::Node {
-        ref mut endpoints, ..
-    } = body
-    else {
+    let Body::Node { ref mut endpoints, .. } = body else {
         unreachable!()
     };
     endpoints[0].priority = 1;
     node.publish_record(body, wall, now).unwrap();
-    assert_eq!(
-        node.offer_reference(wall, now),
-        node.current_local_publication(now)
-    );
+    assert_eq!(node.offer_reference(wall, now), node.current_local_publication(now));
     node.enrollment
         .as_mut()
         .unwrap()
@@ -455,17 +427,9 @@ fn announcement_sent_to_one_hop_cannot_release_a_different_hop_or_expired_refere
         .node_record(&origin, wall, now)
         .unwrap()
         .clone();
-    home.enrollment
-        .as_mut()
-        .unwrap()
-        .autonomy
-        .punch
-        .submissions
-        .clear();
+    home.enrollment.as_mut().unwrap().autonomy.punch.submissions.clear();
     home.note_submission(origin, old.sequence, next, (wall, now), now + 500);
-    author
-        .publish_record(old.body.clone(), wall + 1, now + 25)
-        .unwrap();
+    author.publish_record(old.body.clone(), wall + 1, now + 25).unwrap();
     let updated = author
         .enrollment
         .as_ref()
@@ -572,23 +536,10 @@ fn waiting_punch_target_and_ordinary_recipient_take_turns() {
                 now,
             )
             .unwrap();
-        messages.push(
-            Envelope::decode(&packet.bytes, &home.trust, wall)
-                .unwrap()
-                .id,
-        );
+        messages.push(Envelope::decode(&packet.bytes, &home.trust, wall).unwrap().id);
     }
     home.poll(wall, now).unwrap();
-    assert_eq!(
-        home.enrollment
-            .as_ref()
-            .unwrap()
-            .autonomy
-            .punch
-            .deferred
-            .len(),
-        2
-    );
+    assert_eq!(home.enrollment.as_ref().unwrap().autonomy.punch.deferred.len(), 2);
     let submitted = |node: &Node| {
         node.relay_punch_events()
             .filter(|event| event.outcome == "submitted" && messages.contains(&event.message_id))
@@ -610,8 +561,7 @@ fn waiting_punch_target_and_ordinary_recipient_take_turns() {
         };
         match envelope.payload {
             Payload::Autonomy { record }
-                if Record::decode(&record)
-                    .is_ok_and(|r| r.id() == origin && r.sequence == sequence) =>
+                if Record::decode(&record).is_ok_and(|r| r.id() == origin && r.sequence == sequence) =>
             {
                 wire_order.push("announcement");
             }
@@ -682,15 +632,7 @@ fn assert_relay_punch_wait(record_first: bool) {
         .unwrap();
     let deliver_record = |sender: &mut Node, home: &mut Node| {
         sender
-            .send_new(
-                relay,
-                relay,
-                &Payload::Autonomy {
-                    record: record.clone(),
-                },
-                wall,
-                now,
-            )
+            .send_new(relay, relay, &Payload::Autonomy { record: record.clone() }, wall, now)
             .unwrap();
         home.poll(wall, now).unwrap();
         assert_eq!(known(home, now), Some(sequence));
@@ -728,11 +670,7 @@ fn assert_relay_punch_wait(record_first: bool) {
                 now,
             )
             .unwrap();
-        message_ids.push(
-            Envelope::decode(&packet.bytes, &home.trust, wall)
-                .unwrap()
-                .id,
-        );
+        message_ids.push(Envelope::decode(&packet.bytes, &home.trust, wall).unwrap().id);
     }
     home.poll(wall, now).unwrap();
     let wait_reason = if record_first {
@@ -751,16 +689,7 @@ fn assert_relay_punch_wait(record_first: bool) {
             (message_ids[2], now, "punch has expired"),
         ]
     );
-    assert_eq!(
-        home.enrollment
-            .as_ref()
-            .unwrap()
-            .autonomy
-            .punch
-            .deferred
-            .len(),
-        2
-    );
+    assert_eq!(home.enrollment.as_ref().unwrap().autonomy.punch.deferred.len(), 2);
     receiver.poll(wall, now).unwrap();
     assert_eq!(known(receiver, now), Some(old));
     assert!(
@@ -777,11 +706,7 @@ fn assert_relay_punch_wait(record_first: bool) {
         socket: 0,
         address: sender.transports.sockets[0].local_addr().unwrap(),
     };
-    assert!(
-        receiver
-            .punch_candidate(origin, endpoint.address, wall, now)
-            .unwrap()
-    );
+    assert!(receiver.punch_candidate(origin, endpoint.address, wall, now).unwrap());
     let probe = sender
         .sign_packet(
             target,
@@ -833,15 +758,7 @@ fn assert_relay_punch_wait(record_first: bool) {
     }
 
     home.autonomy_tick(1006, 6000).unwrap();
-    assert!(
-        home.enrollment
-            .as_ref()
-            .unwrap()
-            .autonomy
-            .punch
-            .deferred
-            .is_empty()
-    );
+    assert!(home.enrollment.as_ref().unwrap().autonomy.punch.deferred.is_empty());
     // Inspect the original signed messages before letting the receiver process them.
     let mut observed = Vec::new();
     let mut bytes = [0; 2048];
@@ -849,8 +766,7 @@ fn assert_relay_punch_wait(record_first: bool) {
         if let Ok(e) = Envelope::decode(&bytes[..size], &receiver.trust, 1006) {
             match e.payload {
                 Payload::Autonomy { record }
-                    if Record::decode(&record)
-                        .is_ok_and(|r| r.id() == origin && r.sequence == sequence) =>
+                    if Record::decode(&record).is_ok_and(|r| r.id() == origin && r.sequence == sequence) =>
                 {
                     observed.push("announcement")
                 }
@@ -860,10 +776,7 @@ fn assert_relay_punch_wait(record_first: bool) {
                         receiver.punch_datagram(endpoint, &probe.bytes, 1006, 6000),
                         Some(Err(Error::Punch(bee_core::PunchError::Unsolicited)))
                     ));
-                    assert_eq!(
-                        receiver.direct_probe_events().last().unwrap().stage,
-                        "remote_absent"
-                    );
+                    assert_eq!(receiver.direct_probe_events().last().unwrap().stage, "remote_absent");
                     observed.push("punch has expired");
                 }
                 Payload::Punch { .. } if message_ids[1..].contains(&e.id) => {
@@ -999,15 +912,9 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         // Renew the reverse hint normally; a newer signed record preserves dial history.
         let node = &mut sites.lab.nodes[receiver];
         node.sync_punches(now);
-        node.publish_record(receiver_body.clone(), wall, now)
-            .unwrap();
+        node.publish_record(receiver_body.clone(), wall, now).unwrap();
         let state = &node.enrollment.as_ref().unwrap().autonomy;
-        let bytes = state
-            .topology
-            .node_record(&peer, wall, now)
-            .unwrap()
-            .encode()
-            .unwrap();
+        let bytes = state.topology.node_record(&peer, wall, now).unwrap().encode().unwrap();
         sites.lab.nodes[sender]
             .receive_autonomy(home, &bytes, wall, now)
             .unwrap();
@@ -1058,9 +965,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         });
         let sequences = offers.each_ref().map(|payload| {
             let Payload::Punch {
-                announcement,
-                entries,
-                ..
+                announcement, entries, ..
             } = payload
             else {
                 unreachable!()
@@ -1084,24 +989,15 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         let node = &mut sites.lab.nodes[receiver];
         let state = &node.enrollment.as_ref().unwrap().autonomy;
         let (seen, hints) = state.directory.current(&origin, now).unwrap();
-        assert!(
-            seen < current_sequence,
-            "the latest renewal is still in flight"
-        );
+        assert!(seen < current_sequence, "the latest renewal is still in flight");
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].address, offered);
         let raw = state.topology.node_record(&origin, wall, now).unwrap();
-        assert_eq!(
-            raw.sequence, seen,
-            "both sequence boundaries remain in force"
-        );
+        assert_eq!(raw.sequence, seen, "both sequence boundaries remain in force");
         assert!(raw.expires > wall);
         assert_eq!(announcements[0] <= seen, offset >= first_delivery);
         if first_delivery == 4000 && offset == first_delivery {
-            assert!(
-                announcements[0] < seen,
-                "the referenced version was skipped"
-            );
+            assert!(announcements[0] < seen, "the referenced version was skipped");
         }
         let envelope = Envelope::decode(&frames[0], &node.trust, wall).unwrap();
         let source = node.endpoint(home, now, None).unwrap();
@@ -1144,17 +1040,11 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
         round.remote = remote;
         node.flush_last_probes(1000 + ready_at / 1000, ready_at);
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
-        assert!(
-            round.pending_probe.is_some(),
-            "one-sided readiness must not send"
-        );
+        assert!(round.pending_probe.is_some(), "one-sided readiness must not send");
         assert_eq!(round.tx, 5);
     }
     let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
-    assert_eq!(
-        (round.id, round.deadline, round.requests),
-        (id, deadline, 3)
-    );
+    assert_eq!((round.id, round.deadline, round.requests), (id, deadline, 3));
     assert_eq!(round.announcement, announcements.first().copied());
     assert_eq!((round.tx, round.rx), (5, 0));
     assert!(!node.session_engine.hop_preferred.contains_key(&peer));
@@ -1175,10 +1065,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
     node.flush_last_probes(1000 + deadline / 1000, deadline);
     let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
     assert_eq!(round.tx, 5);
-    assert!(
-        round.pending_probe.is_none(),
-        "expiry discards the reserved probe"
-    );
+    assert!(round.pending_probe.is_none(), "expiry discards the reserved probe");
     assert_eq!(accepted, 3 - first_delivery / 2000);
     let node = &mut sites.lab.nodes[receiver];
     if accepted == 0 {
@@ -1257,10 +1144,7 @@ fn assert_delayed_punch_renewals(first_delivery: u64) {
     let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&origin];
     assert_eq!(round.remote, Some((id, generation)));
     assert_eq!(u64::from(round.rx), accepted);
-    assert!(
-        round.sent.is_empty(),
-        "control reception grants no dial credit"
-    );
+    assert!(round.sent.is_empty(), "control reception grants no dial credit");
     assert!(round.proved.is_empty());
     assert!(round.responses.is_empty());
     let (bytes, wall, now) = last_probe.unwrap();
@@ -1341,9 +1225,9 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
                 .node_record(&peer, 1000 + now / 1000, now)
                 .is_some_and(|record| match &record.body {
                     Body::Node { endpoints, .. } => endpoints.iter().any(|hint| {
-                        observations.iter().any(|fact| {
-                            fact.bootstrap == home && fact.external_addr == hint.address
-                        })
+                        observations
+                            .iter()
+                            .any(|fact| fact.bootstrap == home && fact.external_addr == hint.address)
                     }),
                     _ => false,
                 });
@@ -1464,21 +1348,12 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
         address: node.endpoint(home, now, None).unwrap(),
     };
     let receive = |node: &mut Node, index: usize, ingress| {
-        node.control_at(
-            &envelopes[index],
-            ingress,
-            (arrival, true),
-            &frames[index],
-            wall,
-            now,
-        )
+        node.control_at(&envelopes[index], ingress, (arrival, true), &frames[index], wall, now)
     };
     let sends = (node.stats.udp_sent_frames, node.stats.tcp_sent_frames);
     assert!(matches!(
         receive(node, 0, peer),
-        Err(Error::Punch(
-            bee_core::PunchError::RequiresAuthenticatedIngress
-        ))
+        Err(Error::Punch(bee_core::PunchError::RequiresAuthenticatedIngress))
     ));
     assert!(
         node.punch_announcement_rejections()
@@ -1498,8 +1373,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     assert_eq!(unavailable.referenced_sequence, announcement);
     assert_eq!(unavailable.directory_sequence, None);
     assert_eq!(unavailable.directory_candidates, None);
-    node.receive_autonomy(home, &publication, wall, now)
-        .unwrap();
+    node.receive_autonomy(home, &publication, wall, now).unwrap();
     let state = &node.enrollment.as_ref().unwrap().autonomy;
     let raw = state.topology.node_record(&peer, wall, now).unwrap();
     let Body::Node { endpoints, .. } = &raw.body else {
@@ -1537,24 +1411,9 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     }
     let snapshot = node.punch_announcement_rejections();
     assert_eq!(snapshot.len(), ANNOUNCEMENT_REJECTION_LIMIT);
-    assert!(
-        snapshot
-            .iter()
-            .all(|event| event.message_id == envelopes[1].id)
-    );
-    assert_eq!(
-        (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
-        sends
-    );
-    assert!(
-        !node
-            .enrollment
-            .as_ref()
-            .unwrap()
-            .autonomy
-            .punch
-            .contains(&peer)
-    );
+    assert!(snapshot.iter().all(|event| event.message_id == envelopes[1].id));
+    assert_eq!((node.stats.udp_sent_frames, node.stats.tcp_sent_frames), sends);
+    assert!(!node.enrollment.as_ref().unwrap().autonomy.punch.contains(&peer));
     assert!(!node.session_engine.hop_preferred.contains_key(&peer));
     assert!(
         !node
@@ -1564,8 +1423,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
             .any(|handshake| handshake.peer == peer)
     );
     let routes = node.path_runtime.routes.clone();
-    receive(node, 0, home)
-        .expect("a signed but locally filtered extra candidate must not veto rendezvous");
+    receive(node, 0, home).expect("a signed but locally filtered extra candidate must not veto rendezvous");
     // Signed offer membership must not authorize a probe whose actual source was filtered.
     let before = (
         node.stats.signature_checks,
@@ -1605,10 +1463,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
     let state = &node.enrollment.as_ref().unwrap().autonomy;
     let round = &state.punch.rounds[&peer];
     assert_eq!(round.remote, Some((id, generation)));
-    assert!(
-        round.sent.is_empty(),
-        "a remote proposal grants no tuple credit"
-    );
+    assert!(round.sent.is_empty(), "a remote proposal grants no tuple credit");
     assert!(round.proved.is_empty());
     assert!(round.responses.is_empty());
     let (_, hints) = state.directory.current(&peer, now).unwrap();
@@ -1624,11 +1479,7 @@ fn signed_filtered_candidate_does_not_block_remote_rendezvous_or_grant_dial_cred
             .any(|handshake| handshake.peer == peer)
     );
     assert!(node.transports.neighbors.get(&peer).is_none_or(|neighbor| {
-        !neighbor.endpoints.contains(&excluded)
-            && !neighbor
-                .validated
-                .keys()
-                .any(|(_, address)| *address == excluded)
+        !neighbor.endpoints.contains(&excluded) && !neighbor.validated.keys().any(|(_, address)| *address == excluded)
     }));
 }
 
@@ -1653,10 +1504,7 @@ fn probe_ack_frame(
             .remote_address,
     };
     let pair = node.punch_pair(endpoint).expect("local socket");
-    assert!(
-        round.sent.contains(&pair),
-        "only an actually probed pair can be proved"
-    );
+    assert!(round.sent.contains(&pair), "only an actually probed pair can be proved");
     let (announcement, _) = node
         .enrollment
         .as_ref()
@@ -1692,15 +1540,8 @@ fn deliver_probe_ack(sites: &mut Sites, victim: usize, socket: usize, now: u64) 
     let peer = sites.lab.nodes[3 - victim].id();
     let (endpoint, pair, bytes, payload) = probe_ack_frame(sites, victim, socket, now);
     let node = &mut sites.lab.nodes[victim];
-    node.punch_direct(
-        endpoint,
-        &bytes,
-        &payload,
-        1000 + now / 1000,
-        now,
-        &mut "round",
-    )
-    .unwrap();
+    node.punch_direct(endpoint, &bytes, &payload, 1000 + now / 1000, now, &mut "round")
+        .unwrap();
     let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
     assert!(round.proved.contains(&pair));
     assert_eq!(node.neighbor_epoch(peer), None);
@@ -1717,9 +1558,7 @@ fn probe_ready(sites: &Sites, victim: usize) -> bool {
         .punch
         .rounds
         .get(&peer)
-        .is_some_and(|round| {
-            round.remote.is_some() && round.sent.iter().any(|pair| pair.local_socket == 0)
-        })
+        .is_some_and(|round| round.remote.is_some() && round.sent.iter().any(|pair| pair.local_socket == 0))
 }
 
 enum DriftReplyCase {
@@ -1738,12 +1577,7 @@ fn assert_drift_reply_rejected(case: DriftReplyCase) {
         7500,
         "双方已协商轮次且普通探测已发送",
         |sites, _| {
-            let punch = &sites.lab.nodes[1]
-                .enrollment
-                .as_ref()
-                .unwrap()
-                .autonomy
-                .punch;
+            let punch = &sites.lab.nodes[1].enrollment.as_ref().unwrap().autonomy.punch;
             punch
                 .rounds
                 .get(&work)
@@ -1753,9 +1587,7 @@ fn assert_drift_reply_rejected(case: DriftReplyCase) {
     let wall = 1000 + now / 1000;
     let sender = &mut sites.lab.nodes[2];
     let tx = sender.enrollment.as_ref().unwrap().autonomy.punch.rounds[&home].id;
-    let request = sender
-        .punch_payload(home, 2, tx, None, (wall, now), 1)
-        .unwrap();
+    let request = sender.punch_payload(home, 2, tx, None, (wall, now), 1).unwrap();
     let bytes = ControlSender::default()
         .encode(&sender.identity, sender.trust.network, home, &request, wall)
         .unwrap();
@@ -1772,10 +1604,7 @@ fn assert_drift_reply_rejected(case: DriftReplyCase) {
     let punch = &receiver.enrollment.as_ref().unwrap().autonomy.punch;
     let ordinary = *punch.rounds[&work].sent.first().unwrap();
     assert_ne!(ordinary, pair);
-    receiver
-        .punch_datagram(endpoint, &bytes, wall, now)
-        .unwrap()
-        .unwrap();
+    receiver.punch_datagram(endpoint, &bytes, wall, now).unwrap().unwrap();
     let punch = &receiver.enrollment.as_ref().unwrap().autonomy.punch;
     let obs = punch.drift(work, now).unwrap();
     let (round_id, challenge) = (obs.round, obs.challenge);
@@ -1831,11 +1660,7 @@ fn assert_drift_reply_rejected(case: DriftReplyCase) {
         DriftReplyCase::WrongChallenge => {
             let mut wrong = challenge;
             wrong[0] ^= 1;
-            (
-                pair,
-                Some(wrong),
-                bee_core::PunchError::DriftChallengeMismatch,
-            )
+            (pair, Some(wrong), bee_core::PunchError::DriftChallengeMismatch)
         }
         DriftReplyCase::OtherPair => (
             ordinary,
@@ -1846,13 +1671,7 @@ fn assert_drift_reply_rejected(case: DriftReplyCase) {
     let clean = |node: &Node| {
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&work];
         assert!(!round.proved.contains(&target));
-        assert!(
-            !node
-                .session_engine
-                .handshakes
-                .values()
-                .any(|h| h.peer == work)
-        );
+        assert!(!node.session_engine.handshakes.values().any(|h| h.peer == work));
     };
     clean(receiver);
     let result = receiver.accept_punch_response(work, target, round_id, echo, wall, now + 1);
@@ -1907,16 +1726,12 @@ fn assert_proved_second_socket_starts_neighbor_authentication(lower_id: bool) {
                 round.remote,
                 &round.attempted,
                 &round.sent,
-                round
-                    .pending_probe
-                    .map(|pending| (pending.pair, pending.repeat_until)),
+                round.pending_probe.map(|pending| (pending.pair, pending.repeat_until)),
             )),
             node.punch_status(now),
             node.stats,
         );
-        if round.is_some_and(|round| {
-            round.remote.is_some() && round.sent.iter().any(|pair| pair.local_socket == 1)
-        }) {
+        if round.is_some_and(|round| round.remote.is_some() && round.sent.iter().any(|pair| pair.local_socket == 1)) {
             break;
         }
         now += 25;
@@ -1949,12 +1764,9 @@ fn higher_id_with_the_only_proof_starts_neighbor_authentication() {
 fn crossed_proofs_converge_on_one_neighbor_epoch() {
     let mut sites = Sites::new();
     sites.pump(0, 7500);
-    let now = pump_until(
-        &mut sites,
-        7500,
-        "crossed proofs on both peers",
-        |sites, _| probe_ready(sites, 1) && probe_ready(sites, 2),
-    );
+    let now = pump_until(&mut sites, 7500, "crossed proofs on both peers", |sites, _| {
+        probe_ready(sites, 1) && probe_ready(sites, 2)
+    });
     // Both endpoints have started the real handshake before either receives the other's INIT.
     for (local, remote) in [(1, 2), (2, 1)] {
         deliver_probe_ack(&mut sites, local, 0, now);
@@ -2001,12 +1813,9 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     let sender = 3 - victim;
     let peer = sites.lab.nodes[sender].id();
     let local = sites.lab.nodes[victim].id();
-    let now = pump_until(
-        &mut sites,
-        7500,
-        "authenticated validation probe",
-        |sites, _| probe_ready(sites, victim),
-    );
+    let now = pump_until(&mut sites, 7500, "authenticated validation probe", |sites, _| {
+        probe_ready(sites, victim)
+    });
     let wall = 1000 + now / 1000;
     let later = now + 25;
     let (id, remote_generation, round_sent) = {
@@ -2017,13 +1826,8 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
             .autonomy
             .punch
             .rounds[&peer];
-        assert!(
-            round.deadline > later,
-            "the round outlives every call in this test"
-        );
-        let remote = round
-            .remote
-            .expect("the rendezvous completed on both sides");
+        assert!(round.deadline > later, "the round outlives every call in this test");
+        let remote = round.remote.expect("the rendezvous completed on both sides");
         (round.id, remote.1, round.sent.clone())
     };
     let (announcement, hints) = sites.lab.nodes[victim]
@@ -2044,11 +1848,7 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     let pair = round_sent
         .iter()
         .copied()
-        .find(|sent| {
-            announced
-                .iter()
-                .any(|(address, _)| *address == sent.remote_address)
-        })
+        .find(|sent| announced.iter().any(|(address, _)| *address == sent.remote_address))
         .expect("the probed tuple is announced");
     let endpoint = pair.endpoint();
     let priority = announced
@@ -2091,26 +1891,12 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
     let trust = sites.lab.nodes[victim].trust.clone();
     let remote = &sites.lab.nodes[sender].identity;
     let handshake = [0x5a; 16];
-    let mut initiator = Handshake::new_neighbor(
-        &sites.lab.nodes[victim].identity,
-        &trust,
-        peer,
-        true,
-        handshake,
-        wall,
-    )
-    .unwrap();
-    let mut responder =
-        Handshake::new_neighbor(remote, &trust, local, false, handshake, wall).unwrap();
-    responder
-        .read(&initiator.write().unwrap(), &trust, wall)
-        .unwrap();
-    initiator
-        .read(&responder.write().unwrap(), &trust, wall)
-        .unwrap();
-    responder
-        .read(&initiator.write().unwrap(), &trust, wall)
-        .unwrap();
+    let mut initiator =
+        Handshake::new_neighbor(&sites.lab.nodes[victim].identity, &trust, peer, true, handshake, wall).unwrap();
+    let mut responder = Handshake::new_neighbor(remote, &trust, local, false, handshake, wall).unwrap();
+    responder.read(&initiator.write().unwrap(), &trust, wall).unwrap();
+    initiator.read(&responder.write().unwrap(), &trust, wall).unwrap();
+    responder.read(&initiator.write().unwrap(), &trust, wall).unwrap();
     let session = initiator.finish_neighbor().unwrap();
     let epoch = session.send.epoch();
     let node = &mut sites.lab.nodes[victim];
@@ -2217,9 +2003,7 @@ fn acknowledged_probe_on_authenticated_validation_does_not_restart_neighbor_auth
             .any(|h| h.peer == peer && h.mode == Mode::NeighborAuth)
     );
     node.session_engine.hop_preferred.remove(&peer);
-    node.session_engine
-        .hop_keys
-        .retain(|(owner, _), _| *owner != peer);
+    node.session_engine.hop_keys.retain(|(owner, _), _| *owner != peer);
     node.transports
         .neighbors
         .get_mut(&peer)
@@ -2252,9 +2036,7 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
         let node = &sites.lab.nodes[1];
         let state = &node.enrollment.as_ref().unwrap().autonomy;
         let round = state.punch.rounds.get(&peer);
-        if round.is_some_and(|round| {
-            round.deadline > now && round.announcement.is_some() && round.remote.is_some()
-        }) {
+        if round.is_some_and(|round| round.deadline > now && round.announcement.is_some() && round.remote.is_some()) {
             break;
         }
         assert!(
@@ -2322,12 +2104,7 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
     });
     let node = &mut sites.lab.nodes[1];
     let state = &node.enrollment.as_ref().unwrap().autonomy;
-    let body = state
-        .topology
-        .node_record(&node.id(), wall, now)
-        .unwrap()
-        .body
-        .clone();
+    let body = state.topology.node_record(&node.id(), wall, now).unwrap().body.clone();
     // Keep the fresh request test on the path where the prior publication cannot be cited.
     node.enrollment.as_mut().unwrap().autonomy.punch.anchor = None;
     node.publish_record(body, wall, now).unwrap();
@@ -2373,15 +2150,9 @@ fn fresh_remote_request_during_backoff_does_not_revive_old_ids_or_grant_credit()
         node.receive_punch(&fresh, home, source, &packets[1], wall, now)
             .unwrap();
     }
-    assert!(
-        node.receive_punch(&old, home, source, &packets[0], wall, now)
-            .is_err()
-    );
+    assert!(node.receive_punch(&old, home, source, &packets[0], wall, now).is_err());
     let late = Envelope::decode(&packets[2], &node.trust, wall).unwrap();
-    assert!(
-        node.receive_punch(&late, home, source, &packets[2], wall, now)
-            .is_err()
-    );
+    assert!(node.receive_punch(&late, home, source, &packets[2], wall, now).is_err());
     let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
     assert_eq!((round.id, round.deadline), (id, deadline));
     assert!(round.sent.is_empty());
@@ -2408,22 +2179,17 @@ fn candidate_set_diff_retains_unaffected_round_and_generation() {
         2
     };
     let peer = sites.lab.nodes[3 - victim].id();
-    let now = pump_until(
-        &mut sites,
-        7500,
-        "candidate diff charged round",
-        |sites, _| {
-            let node = &sites.lab.nodes[victim];
-            node.enrollment
-                .as_ref()
-                .unwrap()
-                .autonomy
-                .punch
-                .rounds
-                .get(&peer)
-                .is_some_and(|round| !round.sent.is_empty())
-        },
-    );
+    let now = pump_until(&mut sites, 7500, "candidate diff charged round", |sites, _| {
+        let node = &sites.lab.nodes[victim];
+        node.enrollment
+            .as_ref()
+            .unwrap()
+            .autonomy
+            .punch
+            .rounds
+            .get(&peer)
+            .is_some_and(|round| !round.sent.is_empty())
+    });
     let node = &mut sites.lab.nodes[victim];
     node.sync_punches(now);
     let (generation, id, deadline, tx, rx, pair) = {
@@ -2435,29 +2201,20 @@ fn candidate_set_diff_retains_unaffected_round_and_generation() {
             round.deadline,
             round.tx,
             round.rx,
-            *round
-                .sent
-                .iter()
-                .next()
-                .expect("the fixture charged one candidate"),
+            *round.sent.iter().next().expect("the fixture charged one candidate"),
         )
     };
     let unchanged = |node: &crate::Node| {
         let p = &node.enrollment.as_ref().unwrap().autonomy.punch;
         let round = &p.rounds[&peer];
         assert_eq!(p.generation, generation);
-        assert_eq!(
-            (round.id, round.deadline, round.tx, round.rx),
-            (id, deadline, tx, rx)
-        );
+        assert_eq!((round.id, round.deadline, round.tx, round.rx), (id, deadline, tx, rx));
     };
 
     // A candidate on a newly added binding is independent of the existing pair.
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     socket.set_nonblocking(true).unwrap();
-    node.transports
-        .sockets
-        .push(crate::runtime::Io::new(socket));
+    node.transports.sockets.push(crate::runtime::Io::new(socket));
     let extra_endpoint = Endpoint {
         tcp: false,
         socket: 1,
@@ -2499,12 +2256,7 @@ fn candidate_set_diff_retains_unaffected_round_and_generation() {
         assert!(!round.proved.contains(&extra));
         assert!(!round.responses.contains_key(&extra));
     }
-    node.enrollment
-        .as_mut()
-        .unwrap()
-        .autonomy
-        .directory
-        .remove(&peer);
+    node.enrollment.as_mut().unwrap().autonomy.directory.remove(&peer);
     node.sync_punches(now + 4);
     unchanged(node);
     assert!(
@@ -2526,34 +2278,25 @@ fn authenticated_phase_two_enqueues_one_deduplicated_reverse_check() {
     let sender = 3 - victim;
     let peer = sites.lab.nodes[sender].id();
     let local = sites.lab.nodes[victim].id();
-    let now = pump_until(
-        &mut sites,
-        7500,
-        "phase two sender and victim rounds",
-        |sites, _| {
-            [(victim, peer), (sender, local)]
-                .into_iter()
-                .all(|(index, other)| {
-                    sites.lab.nodes[index]
-                        .enrollment
-                        .as_ref()
-                        .unwrap()
-                        .autonomy
-                        .punch
-                        .rounds
-                        .contains_key(&other)
-                })
-        },
-    );
+    let now = pump_until(&mut sites, 7500, "phase two sender and victim rounds", |sites, _| {
+        [(victim, peer), (sender, local)].into_iter().all(|(index, other)| {
+            sites.lab.nodes[index]
+                .enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .punch
+                .rounds
+                .contains_key(&other)
+        })
+    });
     let wall = 1000 + now / 1000;
     let (id, generation, announcement, entries, endpoint) = {
         let node = &sites.lab.nodes[sender];
         let state = &node.enrollment.as_ref().unwrap().autonomy;
         let transaction = state.punch.rounds[&local].id;
         let (announcement, entries) = node.punch_entries(wall, now).unwrap();
-        let Candidate {
-            family, port, ip, ..
-        } = entries[0];
+        let Candidate { family, port, ip, .. } = entries[0];
         let address = crate::socket_address(family, port, ip).unwrap();
         (
             transaction,
@@ -2626,16 +2369,7 @@ fn authenticated_phase_two_enqueues_one_deduplicated_reverse_check() {
         node.punch_datagram(endpoint, &frames[1], wall, now),
         Some(Ok(()))
     ));
-    assert_eq!(
-        node.enrollment
-            .as_ref()
-            .unwrap()
-            .autonomy
-            .punch
-            .reverse_checks
-            .len(),
-        1
-    );
+    assert_eq!(node.enrollment.as_ref().unwrap().autonomy.punch.reverse_checks.len(), 1);
     let before = {
         let round = &node.enrollment.as_ref().unwrap().autonomy.punch.rounds[&peer];
         round.tx
@@ -2668,12 +2402,9 @@ fn phase_three_proof_survives_retryable_neighbor_auth_setup() {
         2
     };
     let peer = sites.lab.nodes[3 - victim].id();
-    let now = pump_until(
-        &mut sites,
-        7500,
-        "retryable phase three probe",
-        |sites, _| probe_ready(sites, victim),
-    );
+    let now = pump_until(&mut sites, 7500, "retryable phase three probe", |sites, _| {
+        probe_ready(sites, victim)
+    });
     let wall = 1000 + now / 1000;
     let (endpoint, pair, bytes, payload) = probe_ack_frame(&sites, victim, 0, now);
     let node = &mut sites.lab.nodes[victim];
@@ -2709,13 +2440,5 @@ fn phase_three_proof_survives_retryable_neighbor_auth_setup() {
             .any(|handshake| handshake.peer == peer && handshake.mode == Mode::NeighborAuth),
         "the separated setup is retried on a later tick"
     );
-    assert!(
-        node.enrollment
-            .as_ref()
-            .unwrap()
-            .autonomy
-            .punch
-            .auth_retries
-            .is_empty()
-    );
+    assert!(node.enrollment.as_ref().unwrap().autonomy.punch.auth_retries.is_empty());
 }

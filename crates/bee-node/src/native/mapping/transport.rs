@@ -1,13 +1,10 @@
 //! Prepared Native UDP transport. The Node scope and fixture gates remain closed.
-use super::{
-    MAX_DESCRIPTION, MemberFence, Policy, Request, Response, Token, UPNP_LEASE_SECS,
-    UpnpRequestView,
-};
+use super::{MAX_DESCRIPTION, MemberFence, Policy, Request, Response, Token, UPNP_LEASE_SECS, UpnpRequestView};
 use crate::permit::HostPermit;
 use bee_core::native::{ConnectionLease, MappingProtocol, Protocol as Transport};
 use portmapper::controlled::{
-    self, HttpRequest, InspectError, IoFuture, Method, NatPmpRequestView, NatPmpResponseView,
-    PcpRequestView, PcpResponseView, Protocol, Purpose, SoapMessage, http_with_io,
+    self, HttpRequest, InspectError, IoFuture, Method, NatPmpRequestView, NatPmpResponseView, PcpRequestView,
+    PcpResponseView, Protocol, Purpose, SoapMessage, http_with_io,
 };
 use portmapper::{BindingState, Config, GatewayBinding};
 use std::collections::BTreeMap;
@@ -51,20 +48,13 @@ fn core_error(error: bee_core::Error) -> io::Error {
 /// plain socket error, so only the caller whose capability the budget refused retires anything.
 enum Received {
     /// Charged once at the real datagram length; `source` is decoded when the address fits.
-    Charged {
-        read: usize,
-        source: Option<SocketAddrV4>,
-    },
+    Charged { read: usize, source: Option<SocketAddrV4> },
     /// The packet is already consumed; the shared budget refused this one attempt.
     Rejected(bee_core::Error),
 }
 
 // The outer adapter must establish HostPermit, FD, member, binding and peer authority first.
-fn receive(
-    permit: &bee_core::native::NativePermit,
-    socket: &UdpSocket,
-    bytes: &mut [u8],
-) -> io::Result<Received> {
+fn receive(permit: &bee_core::native::NativePermit, socket: &UdpSocket, bytes: &mut [u8]) -> io::Result<Received> {
     permit.check().map_err(core_error)?;
     // SAFETY: zero initializes writable sockaddr_in storage for recvfrom.
     let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
@@ -99,11 +89,7 @@ fn receive(
     Ok(Received::Charged { read, source })
 }
 // Quota exhaustion is local to an I/O owner; other capability failures remain shared revocations.
-fn reject_budget(
-    permit: &bee_core::native::NativePermit,
-    failed: &AtomicBool,
-    error: bee_core::Error,
-) -> io::Error {
+fn reject_budget(permit: &bee_core::native::NativePermit, failed: &AtomicBool, error: bee_core::Error) -> io::Error {
     if matches!(
         &error,
         bee_core::Error::Transport(bee_core::TransportError::NativeRateLimited)
@@ -235,10 +221,7 @@ impl HttpAttempt {
     /// Whether a same-scope scan of exactly this port is fresh enough for a grant or delete gate.
     fn fresh_proof(&self, external: u16, now: Instant) -> bool {
         self.proof.is_some_and(|(port, at)| {
-            port == external
-                && now
-                    .checked_duration_since(at)
-                    .is_some_and(|age| age <= UPNP_PROOF_TTL)
+            port == external && now.checked_duration_since(at).is_some_and(|age| age <= UPNP_PROOF_TTL)
         })
     }
 
@@ -274,10 +257,7 @@ fn entry(message: &SoapMessage) -> Option<Entry> {
         _ => return None,
     };
     Some(Entry {
-        remote_host: text(message, "NewRemoteHost")
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
+        remote_host: text(message, "NewRemoteHost").unwrap_or_default().trim().to_owned(),
         external: number("NewExternalPort")?,
         protocol: text(message, "NewProtocol")?.trim().to_owned(),
         internal_port: number("NewInternalPort")?,
@@ -342,14 +322,7 @@ fn action_header(headers: &[(String, String)]) -> Option<&str> {
     headers
         .iter()
         .find(|header| header.0.eq_ignore_ascii_case("soapaction"))
-        .map(|(_, value)| {
-            value
-                .trim()
-                .trim_matches('"')
-                .rsplit('#')
-                .next()
-                .unwrap_or("")
-        })
+        .map(|(_, value)| value.trim().trim_matches('"').rsplit('#').next().unwrap_or(""))
 }
 
 /// A tombstone may be minted only while the registry has room; prune restores room over time.
@@ -367,12 +340,7 @@ fn permit_budget(permit: &crate::permit::HostPermit) -> bee_core::Result<Duratio
     Ok(permit.core().remaining()?.unwrap_or(Duration::MAX))
 }
 
-fn http_deadline(
-    now: Instant,
-    purpose: Purpose,
-    budget: Duration,
-    fence: Option<MemberFence>,
-) -> Option<Instant> {
+fn http_deadline(now: Instant, purpose: Purpose, budget: Duration, fence: Option<MemberFence>) -> Option<Instant> {
     let limit = match purpose {
         Purpose::Live => Duration::from_secs(HTTP_TIMEOUT_SECS),
         Purpose::Cleanup { .. } => Duration::from_secs(UPNP_CLEANUP_SECS),
@@ -457,12 +425,7 @@ fn management_current(ready: bool, version: u64, expected: u64) -> bool {
     expected != u64::MAX && ready && version == expected
 }
 
-fn management_allowed(
-    view: &crate::ManagementView,
-    member: MemberFence,
-    node: bee_core::NodeId,
-    version: u64,
-) -> bool {
+fn management_allowed(view: &crate::ManagementView, member: MemberFence, node: bee_core::NodeId, version: u64) -> bool {
     let now = Instant::now();
     view.active()
         && member.current_at(now)
@@ -486,12 +449,7 @@ struct Visible {
 }
 
 impl Visible {
-    fn matches_origin(
-        self,
-        scope: Option<u64>,
-        protocol: Protocol,
-        external: SocketAddrV4,
-    ) -> bool {
+    fn matches_origin(self, scope: Option<u64>, protocol: Protocol, external: SocketAddrV4) -> bool {
         scope == Some(self.token.socket) && self.protocol == protocol && self.external == external
     }
 }
@@ -595,9 +553,9 @@ impl State {
         self.http_scopes.retain(|scope, attempt| {
             // Only this attempt's own UPnP record can extend its window; another protocol's
             // record on the same number says nothing about this attempt.
-            let record = records.iter().find(|record| {
-                matches!(record.request, Request::Upnp(_)) && record.token.socket == *scope
-            });
+            let record = records
+                .iter()
+                .find(|record| matches!(record.request, Request::Upnp(_)) && record.token.socket == *scope);
             let deadline = match record {
                 Some(record) => record.expires.max(attempt.minted + window),
                 None => attempt.minted + window,
@@ -607,9 +565,7 @@ impl State {
             }
             // Only this attempt's UPnP record goes with it; another protocol never shared the
             // number and must never lose its cleanup right to an HTTP scope expiry.
-            records.retain(|record| {
-                !(matches!(record.request, Request::Upnp(_)) && record.token.socket == *scope)
-            });
+            records.retain(|record| !(matches!(record.request, Request::Upnp(_)) && record.token.socket == *scope));
             false
         });
         self.policy.prune(now);
@@ -699,9 +655,7 @@ struct Inner {
 }
 impl Inner {
     fn state(&self) -> io::Result<MutexGuard<'_, State>> {
-        self.state
-            .lock()
-            .map_err(|_| deny("NATIVE_MAPPING_POISONED"))
+        self.state.lock().map_err(|_| deny("NATIVE_MAPPING_POISONED"))
     }
     fn management_current(&self, state: &mut State) -> bool {
         let ready = self.ready.load(Ordering::Acquire);
@@ -715,10 +669,7 @@ impl Inner {
         management_current(ready, version, state.management_version)
     }
     fn visible_current(&self, state: &mut State, fact: Visible) -> bool {
-        if !state.owns_fact(fact, Instant::now())
-            || !self.management_current(state)
-            || self.observed_mesh().is_err()
-        {
+        if !state.owns_fact(fact, Instant::now()) || !self.management_current(state) || self.observed_mesh().is_err() {
             return false;
         }
         state.owns_fact(fact, Instant::now()) && self.management_current(state)
@@ -736,26 +687,18 @@ impl Inner {
         }
     }
     fn observed_mesh(&self) -> io::Result<()> {
-        self.permit
-            .check_socket_namespace(&self.observer)
-            .map_err(core_error)?;
-        let actual =
-            super::super::check_udp_socket(&self.permit, &self.observer).map_err(core_error)?;
+        self.permit.check_socket_namespace(&self.observer).map_err(core_error)?;
+        let actual = super::super::check_udp_socket(&self.permit, &self.observer).map_err(core_error)?;
         if actual != SocketAddr::V4(self.mesh) {
             self.permit.close();
             return Err(deny("NATIVE_MAPPING_MESH_CHANGED"));
         }
-        self.permit
-            .core()
-            .mapping_for_mesh(self.mesh)
-            .map_err(core_error)?;
+        self.permit.core().mapping_for_mesh(self.mesh).map_err(core_error)?;
         Ok(())
     }
     fn socket(&self, socket: &UdpSocket, protocol: Protocol, connected: bool) -> io::Result<()> {
         self.observed_mesh()?;
-        self.permit
-            .check_socket_namespace(socket)
-            .map_err(core_error)?;
+        self.permit.check_socket_namespace(socket).map_err(core_error)?;
         let target = self.target_for(protocol);
         self.permit
             .core()
@@ -775,9 +718,7 @@ impl Inner {
             self.permit.close();
             return Err(deny("NATIVE_MAPPING_SOCKET_CHANGED"));
         }
-        if let Err(error) =
-            super::super::check_device(socket.as_raw_fd(), &self.device, self.interface)
-        {
+        if let Err(error) = super::super::check_device(socket.as_raw_fd(), &self.device, self.interface) {
             self.permit.close();
             return Err(core_error(error));
         }
@@ -796,12 +737,7 @@ impl Inner {
     /// Revalidates the TCP attempt boundary: permit, namespace, exact target, device, descriptor
     /// flags and the declared mesh address. The observer carries the `HostPermit` namespace
     /// verdict, and the actual TCP descriptor is compared against it by kernel cookie.
-    fn http_boundary(
-        &self,
-        fd: BorrowedFd<'_>,
-        local: SocketAddr,
-        target: SocketAddr,
-    ) -> io::Result<()> {
+    fn http_boundary(&self, fd: BorrowedFd<'_>, local: SocketAddr, target: SocketAddr) -> io::Result<()> {
         self.observed_mesh()?;
         // `observed_mesh` just proved this observer socket's namespace through `HostPermit`. The
         // actual TCP descriptor is compared with it and with a fresh socket, so a foreign or
@@ -824,8 +760,7 @@ impl Inner {
             self.permit.close();
             return Err(deny("NATIVE_MAPPING_SOCKET_CHANGED"));
         }
-        if let Err(error) = super::super::check_device(fd.as_raw_fd(), &self.device, self.interface)
-        {
+        if let Err(error) = super::super::check_device(fd.as_raw_fd(), &self.device, self.interface) {
             self.permit.close();
             return Err(core_error(error));
         }
@@ -988,11 +923,7 @@ impl HttpStream {
 }
 
 impl AsyncRead for HttpStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
             this.check()?;
@@ -1000,11 +931,7 @@ impl AsyncRead for HttpStream {
             match this.stream.try_read(buffer.initialize_unfilled()) {
                 Ok(read) => {
                     if let Err(error) = this.inner.permit.core().charge_bytes(read) {
-                        return Poll::Ready(Err(reject_budget(
-                            this.inner.permit.core(),
-                            &this.failed,
-                            error,
-                        )));
+                        return Poll::Ready(Err(reject_budget(this.inner.permit.core(), &this.failed, error)));
                     }
                     buffer.advance(read);
                     return Poll::Ready(Ok(()));
@@ -1021,11 +948,7 @@ impl AsyncRead for HttpStream {
 }
 
 impl AsyncWrite for HttpStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         loop {
             this.check()?;
@@ -1044,11 +967,7 @@ impl AsyncWrite for HttpStream {
                 Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 Ok(Err(error)) => return Poll::Ready(Err(error)),
                 Err(error) => {
-                    return Poll::Ready(Err(reject_budget(
-                        this.inner.permit.core(),
-                        &this.failed,
-                        error,
-                    )));
+                    return Poll::Ready(Err(reject_budget(this.inner.permit.core(), &this.failed, error)));
                 }
             }
         }
@@ -1127,9 +1046,7 @@ impl Factory {
         };
         let mut state = self.inner.state().ok()?;
         let fact = state.visible?;
-        if !fact.matches_origin(scope, protocol, external)
-            || !self.inner.visible_current(&mut state, fact)
-        {
+        if !fact.matches_origin(scope, protocol, external) || !self.inner.visible_current(&mut state, fact) {
             return None;
         }
         Some(MappingFence {
@@ -1212,11 +1129,7 @@ impl Factory {
         state.binding = Some(binding);
         Ok(())
     }
-    pub(crate) fn confirm_member(
-        &self,
-        member: MemberFence,
-        view: &crate::ManagementView,
-    ) -> io::Result<()> {
+    pub(crate) fn confirm_member(&self, member: MemberFence, view: &crate::ManagementView) -> io::Result<()> {
         let mut state = self.inner.state()?;
         let now = Instant::now();
         let version = self.inner.version.load(Ordering::Acquire);
@@ -1317,11 +1230,7 @@ impl controlled::Factory for Factory {
         self.inner
             .permit
             .core()
-            .check_mapping_target(
-                protocol_grant,
-                Transport::Udp,
-                self.inner.target_for(protocol),
-            )
+            .check_mapping_target(protocol_grant, Transport::Udp, self.inner.target_for(protocol))
             .map_err(core_error)?;
         let now = Instant::now();
         match purpose {
@@ -1339,10 +1248,7 @@ impl controlled::Factory for Factory {
             }
             Purpose::Cleanup { .. } => {
                 let request = cleanup_request(protocol, purpose, *self.inner.mesh.ip())?;
-                if !state
-                    .policy
-                    .cleanup_with_scope(purpose, request, now, scope)
-                {
+                if !state.policy.cleanup_with_scope(purpose, request, now, scope) {
                     return Err(deny("NATIVE_MAPPING_OWNER_UNKNOWN"));
                 }
             }
@@ -1353,15 +1259,9 @@ impl controlled::Factory for Factory {
             socket: state.serial(true)?,
             operation: 0,
         };
-        let connection = self
-            .inner
-            .permit
-            .core()
-            .acquire_connection()
-            .map_err(core_error)?;
+        let connection = self.inner.permit.core().acquire_connection().map_err(core_error)?;
         let socket = UdpSocket::from(bee_platform::udp::udp_fd(false)?);
-        super::super::set_device(socket.as_raw_fd(), &self.inner.device, self.inner.interface)
-            .map_err(core_error)?;
+        super::super::set_device(socket.as_raw_fd(), &self.inner.device, self.inner.interface).map_err(core_error)?;
         let local = SocketAddr::from(SocketAddrV4::new(*self.inner.mesh.ip(), 0));
         socket2::SockRef::from(&socket).bind(&local.into())?;
         self.inner.socket(&socket, protocol, false)?;
@@ -1371,13 +1271,10 @@ impl controlled::Factory for Factory {
         }
         #[cfg(all(test, feature = "isolated-kernel-fixture"))]
         {
-            let cookie =
-                bee_platform::udp::namespace_cookie(socket.as_fd()).map_err(
-                    |error| match error {
-                        bee_core::Error::Io(io) => io,
-                        _ => deny("NATIVE_MAPPING_SOCKET_COOKIE"),
-                    },
-                )?;
+            let cookie = bee_platform::udp::namespace_cookie(socket.as_fd()).map_err(|error| match error {
+                bee_core::Error::Io(io) => io,
+                _ => deny("NATIVE_MAPPING_SOCKET_COOKIE"),
+            })?;
             // Metadata only: the preceding production checks validate device/index and namespace.
             eprintln!(
                 "native_mapping_control scope={} origin={scope:?} protocol={protocol:?} live={} local={} gateway={} checked_device_index={} namespace_cookie={cookie}",
@@ -1408,11 +1305,7 @@ impl controlled::Factory for Factory {
     /// rebuild on that port. The three results stay distinct: `Ok(Some)` is the only usable scope,
     /// `Ok(None)` says this factory found no confirmed anchor, and `Err` is a refusal that must
     /// never be read as "no anchor".
-    fn http_mapping_scope(
-        &self,
-        binding: &GatewayBinding,
-        expected_external: Option<u16>,
-    ) -> io::Result<Option<u64>> {
+    fn http_mapping_scope(&self, binding: &GatewayBinding, expected_external: Option<u16>) -> io::Result<Option<u64>> {
         if binding != &self.inner.binding {
             return Err(deny("NATIVE_MAPPING_BINDING_MISMATCH"));
         }
@@ -1480,8 +1373,7 @@ impl controlled::Factory for Factory {
             // body itself produced. Every early return and `?` keeps its exact meaning, so nothing
             // is retried, reclassified or rewritten, and the future is still cancelled by dropping.
             #[cfg(all(test, feature = "isolated-kernel-fixture"))]
-            let (method, destination, live) =
-                (request.method, request.target, purpose == Purpose::Live);
+            let (method, destination, live) = (request.method, request.target, purpose == Purpose::Live);
             #[cfg(all(test, feature = "isolated-kernel-fixture"))]
             eprintln!(
                 "native_mapping_http begin live={live} method={method:?} \
@@ -1503,10 +1395,7 @@ impl controlled::Factory for Factory {
                     let scope = match request.method {
                         // Discovery never belongs to a mapping attempt.
                         Method::Get => {
-                            if scope.is_some()
-                                || !request.body.is_empty()
-                                || !request.headers.is_empty()
-                            {
+                            if scope.is_some() || !request.body.is_empty() || !request.headers.is_empty() {
                                 return Err(deny("NATIVE_MAPPING_SCOPE_DENIED"));
                             }
                             None
@@ -1546,14 +1435,7 @@ impl controlled::Factory for Factory {
                         None => HttpPlan::Discovery,
                         Some(scope) => {
                             let binding_state = state.binding();
-                            self.plan_http(
-                                &mut state,
-                                purpose,
-                                scope,
-                                binding_state,
-                                &request,
-                                now,
-                            )?
+                            self.plan_http(&mut state, purpose, scope, binding_state, &request, now)?
                         }
                     };
                     // A revoked or expired permit is reported as such: collapsing it into a
@@ -1571,35 +1453,19 @@ impl controlled::Factory for Factory {
                         _ => None,
                     },
                 );
-                self.inner
-                    .permit
-                    .core()
-                    .charge_control(1)
-                    .map_err(core_error)?;
-                let _connection = self
-                    .inner
-                    .permit
-                    .core()
-                    .acquire_connection()
-                    .map_err(core_error)?;
+                self.inner.permit.core().charge_control(1).map_err(core_error)?;
+                let _connection = self.inner.permit.core().acquire_connection().map_err(core_error)?;
                 let socket = tokio::net::TcpSocket::new_v4()?;
                 self.inner.describe(socket.as_fd())?;
-                super::super::set_device(
-                    socket.as_raw_fd(),
-                    &self.inner.device,
-                    self.inner.interface,
-                )
-                .map_err(core_error)?;
+                super::super::set_device(socket.as_raw_fd(), &self.inner.device, self.inner.interface)
+                    .map_err(core_error)?;
                 socket.bind(std::net::SocketAddr::from((*self.inner.mesh.ip(), 0)))?;
                 let local = socket.local_addr()?;
                 self.inner.http_boundary(socket.as_fd(), local, target)?;
                 // The connect shares the same absolute deadline as every later byte.
-                let stream = tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
-                    socket.connect(target),
-                )
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                let stream = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), socket.connect(target))
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
                 if let HttpPlan::Add { scope } = plan {
                     // The mapping may already be written from here on, so its window starts now.
                     let mut state = self.inner.state()?;
@@ -1616,12 +1482,7 @@ impl controlled::Factory for Factory {
                     identity,
                     failed: AtomicBool::new(false),
                 };
-                let bytes = http_with_io(
-                    &mut stream,
-                    request,
-                    tokio::time::Instant::from_std(deadline),
-                )
-                .await?;
+                let bytes = http_with_io(&mut stream, request, tokio::time::Instant::from_std(deadline)).await?;
                 // A reply is only a claim until the same socket boundary still holds; a whole body
                 // may leave a retired peer, which only completion may accept.
                 stream.check_completed()?;
@@ -1661,29 +1522,23 @@ impl controlled::Factory for Factory {
                 match plan {
                     HttpPlan::Discovery => {}
                     HttpPlan::Address { scope } => {
-                        if let Ok(message) = controlled::inspect_soap_response(
-                            &bytes,
-                            "GetExternalIPAddressResponse",
-                        ) {
+                        if let Ok(message) = controlled::inspect_soap_response(&bytes, "GetExternalIPAddressResponse") {
                             let address = message
                                 .field("NewExternalIPAddress")
                                 .ok()
                                 .flatten()
                                 .and_then(|value| value.trim().parse::<Ipv4Addr>().ok())
                                 .filter(|address| unicast(*address));
-                            if let (Some(address), Some(attempt)) =
-                                (address, state.http_scopes.get_mut(&scope))
-                            {
+                            if let (Some(address), Some(attempt)) = (address, state.http_scopes.get_mut(&scope)) {
                                 // Only this scope learns the address; the vendor never supplies it.
                                 attempt.external_ip = Some(address);
                             }
                         }
                     }
                     HttpPlan::Scan { scope } => {
-                        if let Ok(message) = controlled::inspect_soap_response(
-                            &bytes,
-                            "GetGenericPortMappingEntryResponse",
-                        ) && let Some(seen) = entry(&message)
+                        if let Ok(message) =
+                            controlled::inspect_soap_response(&bytes, "GetGenericPortMappingEntryResponse")
+                            && let Some(seen) = entry(&message)
                         {
                             if let Some(attempt) = state.http_scopes.get_mut(&scope) {
                                 attempt.observe(&seen, *self.inner.mesh.ip(), now);
@@ -1716,16 +1571,12 @@ impl controlled::Factory for Factory {
                                         .and_then(|value| value.trim().parse::<u16>().ok())
                                         .filter(|port| *port != 0),
                                 };
-                                if let (Some(port), Some(attempt)) =
-                                    (granted, state.http_scopes.get_mut(&scope))
-                                {
+                                if let (Some(port), Some(attempt)) = (granted, state.http_scopes.get_mut(&scope)) {
                                     // The post-Add scan still has to prove this exact port.
                                     attempt.granted = Some((port, now));
                                 }
                             }
-                            Err(controlled::SoapError::Fault(code))
-                                if SOAP_REFUSALS.contains(&code) =>
-                            {
+                            Err(controlled::SoapError::Fault(code)) if SOAP_REFUSALS.contains(&code) => {
                                 // A parsed refusal releases the pending record for a retry.
                                 state.policy.upnp_refuse(scope);
                             }
@@ -1733,8 +1584,7 @@ impl controlled::Factory for Factory {
                         }
                     }
                     HttpPlan::Delete { scope } => {
-                        match controlled::inspect_soap_response(&bytes, "DeletePortMappingResponse")
-                        {
+                        match controlled::inspect_soap_response(&bytes, "DeletePortMappingResponse") {
                             // 714 is the race where the entry vanished after our own scan proved it.
                             Ok(_) | Err(controlled::SoapError::Fault(714)) => {
                                 state.policy.upnp_deleted(scope);
@@ -1791,17 +1641,14 @@ impl Factory {
                 .count()
                 != 1
             || !request.headers.iter().any(|header| {
-                header.0.eq_ignore_ascii_case("content-type")
-                    && header.1.eq_ignore_ascii_case("text/xml")
+                header.0.eq_ignore_ascii_case("content-type") && header.1.eq_ignore_ascii_case("text/xml")
             })
         {
             return Err(deny("NATIVE_MAPPING_SOAP_DENIED"));
         }
-        let action =
-            action_header(&request.headers).ok_or_else(|| deny("NATIVE_MAPPING_SOAP_DENIED"))?;
+        let action = action_header(&request.headers).ok_or_else(|| deny("NATIVE_MAPPING_SOAP_DENIED"))?;
         // The decoded body decides the action; the header cannot name a different one.
-        let body = controlled::inspect_soap_request(&request.body)
-            .map_err(|_| deny("NATIVE_MAPPING_SOAP_DENIED"))?;
+        let body = controlled::inspect_soap_request(&request.body).map_err(|_| deny("NATIVE_MAPPING_SOAP_DENIED"))?;
         if body.action() != action {
             return Err(deny("NATIVE_MAPPING_SOAP_DENIED"));
         }
@@ -1817,15 +1664,10 @@ impl Factory {
                     Ok(HttpPlan::Scan { scope })
                 }
                 "AddPortMapping" | "AddAnyPortMapping" => {
-                    let facts =
-                        add_facts(&body, mesh).ok_or_else(|| deny("NATIVE_MAPPING_SOAP_DENIED"))?;
+                    let facts = add_facts(&body, mesh).ok_or_else(|| deny("NATIVE_MAPPING_SOAP_DENIED"))?;
                     let requested = match action {
                         // AddPortMapping must name the port it maps; AddAnyPortMapping may not.
-                        "AddPortMapping" => Some(
-                            facts
-                                .requested
-                                .ok_or_else(|| deny("NATIVE_MAPPING_SOAP_DENIED"))?,
-                        ),
+                        "AddPortMapping" => Some(facts.requested.ok_or_else(|| deny("NATIVE_MAPPING_SOAP_DENIED"))?),
                         _ => None,
                     };
                     let Some(binding_state) = binding else {
@@ -1887,10 +1729,8 @@ impl Factory {
                 }
                 // `Purpose` is only an upper bound of the record; the body names the tuple.
                 "DeletePortMapping" => {
-                    let external =
-                        delete_tuple(&body).ok_or_else(|| deny("NATIVE_MAPPING_CLEANUP_DENIED"))?;
-                    if external != external_port || internal_port != mesh.port() || nonce.is_some()
-                    {
+                    let external = delete_tuple(&body).ok_or_else(|| deny("NATIVE_MAPPING_CLEANUP_DENIED"))?;
+                    if external != external_port || internal_port != mesh.port() || nonce.is_some() {
                         return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
                     }
                     if !state.policy.upnp_cleanable(scope, external, now) {
@@ -1919,13 +1759,10 @@ impl Datagram {
         Ok(())
     }
     fn current(&self, state: &mut State, connected: bool) -> io::Result<()> {
-        self.inner
-            .socket(self.socket.get_ref(), self.protocol, connected)?;
+        self.inner.socket(self.socket.get_ref(), self.protocol, connected)?;
         if self.purpose == Purpose::Live
             && (!state.allowed
-                || !state
-                    .policy
-                    .current(self.context, state.binding(), Instant::now())
+                || !state.policy.current(self.context, state.binding(), Instant::now())
                 || !self.inner.management_current(state))
         {
             return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
@@ -1946,10 +1783,7 @@ impl Datagram {
             .checked_add(duration.min(permit_budget(&self.inner.permit).map_err(core_error)?))
             .ok_or_else(|| deny("NATIVE_MAPPING_DEADLINE"))?;
         if self.purpose == Purpose::Live {
-            let member = state
-                .policy
-                .fence
-                .ok_or_else(|| deny("NATIVE_MAPPING_NOT_CURRENT"))?;
+            let member = state.policy.fence.ok_or_else(|| deny("NATIVE_MAPPING_NOT_CURRENT"))?;
             deadline = deadline.min(member.deadline);
             if let Some(management_limit) = member.management_deadline {
                 deadline = deadline.min(management_limit);
@@ -1961,21 +1795,16 @@ impl Datagram {
         let mut state = self.inner.state()?;
         self.retired()?;
         self.current(&mut state, true)?;
-        let mut phase = self
-            .phase
-            .lock()
-            .map_err(|_| deny("NATIVE_MAPPING_POISONED"))?;
+        let mut phase = self.phase.lock().map_err(|_| deny("NATIVE_MAPPING_POISONED"))?;
         let request = checked_request(self.protocol, bytes)?;
         let mut new_token = None;
         let mut retry = None;
         let next = if self.purpose != Purpose::Live {
             check_scope(self.purpose, self.cleanup_scope)?;
-            if !state.policy.cleanup_with_scope(
-                self.purpose,
-                request,
-                Instant::now(),
-                self.cleanup_scope,
-            ) {
+            if !state
+                .policy
+                .cleanup_with_scope(self.purpose, request, Instant::now(), self.cleanup_scope)
+            {
                 return Err(deny("NATIVE_MAPPING_CLEANUP_DENIED"));
             }
             if let Some(scope) = self.cleanup_scope {
@@ -1985,76 +1814,61 @@ impl Datagram {
         } else {
             match request {
                 Request::Pcp(PcpRequestView::Announce { client_ip })
-                    if client_ip == *self.inner.mesh.ip()
-                        && matches!(*phase, Phase::Idle | Phase::Announce) =>
+                    if client_ip == *self.inner.mesh.ip() && matches!(*phase, Phase::Idle | Phase::Announce) =>
                 {
                     Phase::Announce
                 }
                 Request::Pmp(NatPmpRequestView::ExternalAddress)
                     if matches!(
                         *phase,
-                        Phase::Idle
-                            | Phase::Address { .. }
-                            | Phase::Map {
-                                confirmed: true,
-                                ..
-                            }
+                        Phase::Idle | Phase::Address { .. } | Phase::Map { confirmed: true, .. }
                     ) =>
                 {
                     let mapping = match *phase {
-                        Phase::Map {
-                            token,
-                            confirmed: true,
-                        } => Some(token),
+                        Phase::Map { token, confirmed: true } => Some(token),
                         Phase::Address { mapping } => mapping,
                         _ => None,
                     };
                     Phase::Address { mapping }
                 }
-                Request::Pcp(PcpRequestView::Map { .. })
-                | Request::Pmp(NatPmpRequestView::Map { .. }) => match *phase {
-                    Phase::Idle => {
-                        let operation = state.serial(false)?;
-                        let binding = state.binding();
-                        let token = state
-                            .policy
-                            .begin_exchange(
-                                self.context.socket,
-                                operation,
-                                request,
-                                bytes,
-                                binding,
-                                Instant::now(),
-                            )
-                            .ok_or_else(|| deny("NATIVE_MAPPING_REQUEST_DENIED"))?;
-                        new_token = Some(token);
+                Request::Pcp(PcpRequestView::Map { .. }) | Request::Pmp(NatPmpRequestView::Map { .. }) => {
+                    match *phase {
+                        Phase::Idle => {
+                            let operation = state.serial(false)?;
+                            let binding = state.binding();
+                            let token = state
+                                .policy
+                                .begin_exchange(self.context.socket, operation, request, bytes, binding, Instant::now())
+                                .ok_or_else(|| deny("NATIVE_MAPPING_REQUEST_DENIED"))?;
+                            new_token = Some(token);
+                            Phase::Map {
+                                token,
+                                confirmed: false,
+                            }
+                        }
                         Phase::Map {
                             token,
                             confirmed: false,
+                        } => {
+                            let record = state
+                                .policy
+                                .records
+                                .iter()
+                                .find(|record| record.token == token)
+                                .ok_or_else(|| deny("NATIVE_MAPPING_EXCHANGE_MISSING"))?;
+                            if record.wire.as_deref() != Some(bytes)
+                                || record.sent_at.is_none()
+                                || record.superseded
+                                || Instant::now() >= record.expires
+                            {
+                                return Err(deny("NATIVE_MAPPING_RETRY_DENIED"));
+                            }
+                            retry = Some(token);
+                            *phase
                         }
+                        _ => return Err(deny("NATIVE_MAPPING_NEW_EXCHANGE_REQUIRES_NEW_SOCKET")),
                     }
-                    Phase::Map {
-                        token,
-                        confirmed: false,
-                    } => {
-                        let record = state
-                            .policy
-                            .records
-                            .iter()
-                            .find(|record| record.token == token)
-                            .ok_or_else(|| deny("NATIVE_MAPPING_EXCHANGE_MISSING"))?;
-                        if record.wire.as_deref() != Some(bytes)
-                            || record.sent_at.is_none()
-                            || record.superseded
-                            || Instant::now() >= record.expires
-                        {
-                            return Err(deny("NATIVE_MAPPING_RETRY_DENIED"));
-                        }
-                        retry = Some(token);
-                        *phase
-                    }
-                    _ => return Err(deny("NATIVE_MAPPING_NEW_EXCHANGE_REQUIRES_NEW_SOCKET")),
-                },
+                }
                 _ => return Err(deny("NATIVE_MAPPING_REQUEST_DENIED")),
             }
         };
@@ -2093,9 +1907,7 @@ impl Datagram {
         };
         if self.purpose == Purpose::Live
             && (!eligible
-                || !state
-                    .policy
-                    .current(self.context, state.binding(), Instant::now())
+                || !state.policy.current(self.context, state.binding(), Instant::now())
                 || !self.inner.management_current(&mut state))
         {
             return Err(deny("NATIVE_MAPPING_NOT_CURRENT"));
@@ -2136,12 +1948,7 @@ impl Datagram {
         let mut state = self.inner.state()?;
         self.retired()?;
         self.current(&mut state, false)?;
-        let (read, source) = receive_scoped(
-            self.inner.permit.core(),
-            self.socket.get_ref(),
-            &self.failed,
-            bytes,
-        )?;
+        let (read, source) = receive_scoped(self.inner.permit.core(), self.socket.get_ref(), &self.failed, bytes)?;
         let source = source.ok_or_else(|| deny("NATIVE_MAPPING_REPLY_SOURCE_OR_LENGTH"))?;
         if read > bytes.len() || *source.ip() != self.inner.binding.gateway_addr {
             return Err(deny("NATIVE_MAPPING_REPLY_SOURCE_OR_LENGTH"));
@@ -2155,19 +1962,11 @@ impl Datagram {
         if self.purpose != Purpose::Live {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let mut phase = self
-            .phase
-            .lock()
-            .map_err(|_| deny("NATIVE_MAPPING_POISONED"))?;
+        let mut phase = self.phase.lock().map_err(|_| deny("NATIVE_MAPPING_POISONED"))?;
         if matches!(*phase, Phase::Idle) {
             return Err(deny("NATIVE_MAPPING_NO_REQUEST"));
         }
-        let (read, source) = receive_scoped(
-            self.inner.permit.core(),
-            self.socket.get_ref(),
-            &self.failed,
-            bytes,
-        )?;
+        let (read, source) = receive_scoped(self.inner.permit.core(), self.socket.get_ref(), &self.failed, bytes)?;
         if read > bytes.len() || source.map(SocketAddr::V4) != Some(self.inner.target()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2188,20 +1987,13 @@ impl Datagram {
                 return Ok(read);
             }
             Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "NATIVE_MAPPING_BAD_REPLY",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "NATIVE_MAPPING_BAD_REPLY"));
             }
-            Ok(Response::Pcp(PcpResponseView::Announce { .. }))
-                if matches!(*phase, Phase::Announce) => {}
+            Ok(Response::Pcp(PcpResponseView::Announce { .. })) if matches!(*phase, Phase::Announce) => {}
             Ok(Response::Pmp(NatPmpResponseView::PublicAddress { ip, .. }))
                 if matches!(*phase, Phase::Address { .. }) =>
             {
-                if let Phase::Address {
-                    mapping: Some(token),
-                } = *phase
-                {
+                if let Phase::Address { mapping: Some(token) } = *phase {
                     let port = state
                         .policy
                         .records
@@ -2228,10 +2020,7 @@ impl Datagram {
                     return Err(deny("NATIVE_MAPPING_UNEXPECTED_REPLY"));
                 };
                 let binding = state.binding();
-                if !state
-                    .policy
-                    .confirm(token, response, binding, Instant::now())
-                {
+                if !state.policy.confirm(token, response, binding, Instant::now()) {
                     return Err(deny("NATIVE_MAPPING_UNCONFIRMED_REPLY"));
                 }
                 if let Response::Pcp(PcpResponseView::Map {
@@ -2249,10 +2038,7 @@ impl Datagram {
                         return Err(deny("NATIVE_MAPPING_UNCONFIRMED_REPLY"));
                     }
                 }
-                *phase = Phase::Map {
-                    token,
-                    confirmed: true,
-                };
+                *phase = Phase::Map { token, confirmed: true };
             }
         }
         self.current(&mut state, true)?;
@@ -2351,8 +2137,7 @@ mod tests {
     // Pure Core metadata, not a HostPermit or Native FD/fixture authorization.
     fn metadata_budget(bytes: u64, control: u16) -> bee_core::native::NativePermit {
         use bee_core::native::{
-            Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, NativePermit, Pins,
-            Source, Spec,
+            Endpoint, Group, Host, HostBinding, Interface, Limits, Listener, NativePermit, Pins, Source, Spec,
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2407,9 +2192,7 @@ mod tests {
 
     fn local_pair() -> (UdpSocket, UdpSocket) {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
-        receiver
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
+        receiver.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.connect(receiver.local_addr().unwrap()).unwrap();
         (receiver, sender)
@@ -2428,18 +2211,12 @@ mod tests {
         sender.send(&[9]).unwrap();
         let mut buffer = [0; 8];
         assert!(receive_scoped(&budget, &receiver, &failed, &mut buffer).is_err());
-        assert!(
-            budget.check().is_ok(),
-            "a rate limit is not a shared revocation"
-        );
+        assert!(budget.check().is_ok(), "a rate limit is not a shared revocation");
         assert!(budget.acquire_connection().is_ok());
         assert!(failed.load(Ordering::Acquire));
         assert!(receive_scoped(&budget, &receiver, &failed, &mut buffer).is_err());
         assert_eq!(receiver.recv(&mut buffer).unwrap(), 1);
-        assert_eq!(
-            buffer[0], 9,
-            "the retired socket must leave the next packet queued"
-        );
+        assert_eq!(buffer[0], 9, "the retired socket must leave the next packet queued");
     }
 
     #[test]
@@ -2493,10 +2270,7 @@ mod tests {
         let mut buffer = [0; 16];
         let (read, source) = receive_scoped(&budget, &receiver, &failed, &mut buffer).unwrap();
         assert_eq!(read, 8);
-        assert_eq!(
-            source.map(SocketAddr::V4),
-            Some(sender.local_addr().unwrap())
-        );
+        assert_eq!(source.map(SocketAddr::V4), Some(sender.local_addr().unwrap()));
         assert!(!failed.load(Ordering::Acquire));
         assert!(budget.charge_datagram(25).is_err());
         budget.charge_datagram(24).unwrap();
@@ -2564,10 +2338,7 @@ mod tests {
             checked_request(Protocol::UpnpSsdp, &[0, 0]).unwrap(),
             Request::Upnp(UpnpRequestView::Search)
         );
-        assert_eq!(
-            mapping_protocol(Protocol::UpnpSsdp).unwrap(),
-            MappingProtocol::Upnp
-        );
+        assert_eq!(mapping_protocol(Protocol::UpnpSsdp).unwrap(), MappingProtocol::Upnp);
         let ip = Ipv4Addr::new(11, 0, 0, 1);
         assert!(cleanup_request(Protocol::NatPmp, Purpose::Live, ip).is_err());
         let pcp = Purpose::Cleanup {
@@ -2739,10 +2510,7 @@ mod tests {
         let first = state.policy.begin(1, 1, request, binding, now).unwrap();
         assert!(state.policy.full_sent(first, binding, now));
         assert!(state.policy.confirm(first, reply, binding, now));
-        assert!(
-            state.visible.is_none(),
-            "PMP MAP ACK alone has no external IP"
-        );
+        assert!(state.visible.is_none(), "PMP MAP ACK alone has no external IP");
         let fact = Visible {
             token: first,
             protocol: Protocol::NatPmp,
@@ -2757,10 +2525,7 @@ mod tests {
             "a new complete send retires the old publication"
         );
         assert!(state.policy.confirm(second, reply, binding, now));
-        let next = Visible {
-            token: second,
-            ..fact
-        };
+        let next = Visible { token: second, ..fact };
         assert_ne!(next.token, fact.token);
         assert!(state.show(next, now));
         assert!(
@@ -2779,18 +2544,12 @@ mod tests {
             inner: Weak::new(),
             fact: next,
         };
-        assert!(
-            !gone.current(),
-            "a reader cannot keep a dropped owner alive"
-        );
+        assert!(!gone.current(), "a reader cannot keep a dropped owner alive");
         let old = MappingFence {
             inner: Weak::new(),
             fact,
         };
-        assert_ne!(
-            old, gone,
-            "same tuple with a new scope is not the old fingerprint"
-        );
+        assert_ne!(old, gone, "same tuple with a new scope is not the old fingerprint");
         assert_eq!(gone, gone.clone());
     }
 
@@ -2909,9 +2668,7 @@ mod tests {
         // A re-authorization advances the epoch; the record and its facts still anchor a renewal.
         state.policy.revoke();
         assert!(state.policy.refresh(fence_at(now), 1, true, now));
-        let expect = state
-            .anchor(49_152, now)
-            .expect("a confirmed record anchors");
+        let expect = state.anchor(49_152, now).expect("a confirmed record anchors");
         assert_eq!(expect.description, "pm-0123456789abcdef");
         assert_eq!(expect.internal_port, 47817);
         assert_eq!(expect.internal_client, Ipv4Addr::new(11, 0, 0, 1));
@@ -2944,10 +2701,7 @@ mod tests {
             state.anchor(49_152, now).is_none(),
             "a superseded owner is not an anchor"
         );
-        assert!(
-            state.anchor(49_153, now).is_none(),
-            "the newer scope has no facts yet"
-        );
+        assert!(state.anchor(49_153, now).is_none(), "the newer scope has no facts yet");
     }
 
     #[test]
@@ -2956,18 +2710,12 @@ mod tests {
         let (mut state, _sender) = state_at(now);
         for _ in 0..HTTP_SCOPE_CAP {
             let scope = state.mint().unwrap();
-            assert!(
-                scope_room(state.http_scopes.len()),
-                "the registry still has room"
-            );
+            assert!(scope_room(state.http_scopes.len()), "the registry still has room");
             state.http_scopes.insert(scope, add_attempt(now));
         }
         assert!(!scope_room(state.http_scopes.len()), "the registry is full");
         // Nothing is evicted early; the first window reopening is what restores room.
-        state.prune(
-            now + Duration::from_secs(u64::from(super::super::UPNP_LEASE_SECS))
-                - Duration::from_millis(1),
-        );
+        state.prune(now + Duration::from_secs(u64::from(super::super::UPNP_LEASE_SECS)) - Duration::from_millis(1));
         assert!(!scope_room(state.http_scopes.len()));
         state.prune(now + Duration::from_secs(u64::from(super::super::UPNP_LEASE_SECS)));
         assert!(state.http_scopes.is_empty() && scope_room(state.http_scopes.len()));
@@ -3063,10 +2811,7 @@ mod tests {
             external: 49_152,
         });
         attempt.observe(&scanned("pm-0123456789abcdef"), mesh, now);
-        assert!(
-            attempt.proof.is_some(),
-            "an anchored prescan proves the old tuple"
-        );
+        assert!(attempt.proof.is_some(), "an anchored prescan proves the old tuple");
         state.http_scopes.insert(scope, attempt);
         // That proof predates the Add response, so it cannot grant.
         state.publish(scope, Purpose::Live, now);
@@ -3074,25 +2819,19 @@ mod tests {
         let granted_at = now + Duration::from_secs(1);
         state.http_scopes.get_mut(&scope).unwrap().granted = Some((49_152, granted_at));
         state.publish(scope, Purpose::Live, granted_at);
-        assert!(
-            state.visible.is_none(),
-            "the prescan proof predates the Add response"
-        );
+        assert!(state.visible.is_none(), "the prescan proof predates the Add response");
         // The post-Add scan proves it again; now the fact may be published.
         let proven = granted_at + Duration::from_secs(1);
-        state.http_scopes.get_mut(&scope).unwrap().observe(
-            &scanned("pm-0123456789abcdef"),
-            mesh,
-            proven,
-        );
+        state
+            .http_scopes
+            .get_mut(&scope)
+            .unwrap()
+            .observe(&scanned("pm-0123456789abcdef"), mesh, proven);
         state.publish(scope, Purpose::Live, proven);
         let fact = state.visible.expect("a proven grant publishes");
         assert_eq!(fact.token.socket, scope);
         assert_eq!(fact.protocol, Protocol::UpnpSsdp);
-        assert_eq!(
-            fact.external,
-            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 49_152)
-        );
+        assert_eq!(fact.external, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 49_152));
         assert!(state.owns_fact(fact, proven));
         assert!(fact.matches_origin(Some(scope), Protocol::UpnpSsdp, fact.external));
         // A mismatching scan never becomes a proof.
@@ -3140,16 +2879,13 @@ mod tests {
         let granted_at = now + Duration::from_secs(1);
         state.http_scopes.get_mut(&scope).unwrap().granted = Some((49_152, granted_at));
         let proven = granted_at + Duration::from_secs(1);
-        state.http_scopes.get_mut(&scope).unwrap().observe(
-            &scanned("pm-0123456789abcdef"),
-            mesh,
-            proven,
-        );
+        state
+            .http_scopes
+            .get_mut(&scope)
+            .unwrap()
+            .observe(&scanned("pm-0123456789abcdef"), mesh, proven);
         state.publish(scope, Purpose::Live, proven);
-        assert!(
-            state.visible.is_some(),
-            "the post-Add scan grants a proven entry"
-        );
+        assert!(state.visible.is_some(), "the post-Add scan grants a proven entry");
     }
 
     #[test]
@@ -3176,11 +2912,7 @@ mod tests {
         state.http_scopes.insert(scope, attempt);
         state.publish(scope, Purpose::Live, now + Duration::from_secs(6));
         assert!(state.visible.is_none(), "a stale proof may not grant");
-        assert!(
-            !state
-                .policy
-                .upnp_cleanable(scope, 49_152, now + Duration::from_secs(6))
-        );
+        assert!(!state.policy.upnp_cleanable(scope, 49_152, now + Duration::from_secs(6)));
     }
 
     #[test]
@@ -3194,8 +2926,7 @@ mod tests {
             ("NewLeaseDuration", "60"),
             ("NewPortMappingDescription", "pm-a&amp;b"),
         ];
-        let facts =
-            add_facts(&soap("AddPortMapping", &add), mesh).expect("the mesh tuple is accepted");
+        let facts = add_facts(&soap("AddPortMapping", &add), mesh).expect("the mesh tuple is accepted");
         assert_eq!(facts.internal_port, 47817);
         assert_eq!(facts.requested, Some(49_152));
         assert_eq!(facts.description, "pm-a&b");
@@ -3232,10 +2963,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(add_facts(&soap("AddPortMapping", &missing), mesh).is_none());
         // A repeated argument is ambiguous, so the whole request is refused.
-        let repeated = soap(
-            "AddPortMapping",
-            &[("NewProtocol", "UDP"), ("NewProtocol", "UDP")],
-        );
+        let repeated = soap("AddPortMapping", &[("NewProtocol", "UDP"), ("NewProtocol", "UDP")]);
         assert!(add_facts(&repeated, mesh).is_none());
 
         // Deletion reads only the body tuple and never requires the Add-only arguments.
@@ -3244,15 +2972,9 @@ mod tests {
             ("NewProtocol", "UDP"),
             ("NewRemoteHost", ""),
         ];
-        assert_eq!(
-            delete_tuple(&soap("DeletePortMapping", &delete)),
-            Some(49_152)
-        );
+        assert_eq!(delete_tuple(&soap("DeletePortMapping", &delete)), Some(49_152));
         let minimal = [("NewExternalPort", "49152"), ("NewProtocol", "UDP")];
-        assert_eq!(
-            delete_tuple(&soap("DeletePortMapping", &minimal)),
-            Some(49_152)
-        );
+        assert_eq!(delete_tuple(&soap("DeletePortMapping", &minimal)), Some(49_152));
         let remote = [
             ("NewExternalPort", "49152"),
             ("NewProtocol", "UDP"),
@@ -3292,8 +3014,8 @@ mod tests {
             Err(controlled::SoapError::Fault(718))
         );
         let reply = br#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:AddAnyPortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewReservedPort>49152</NewReservedPort></u:AddAnyPortMappingResponse></s:Body></s:Envelope>"#;
-        let message = controlled::inspect_soap_response(reply, "AddAnyPortMappingResponse")
-            .expect("the named action is decoded");
+        let message =
+            controlled::inspect_soap_response(reply, "AddAnyPortMappingResponse").expect("the named action is decoded");
         assert_eq!(message.action(), "AddAnyPortMappingResponse");
         assert_eq!(message.field("NewReservedPort").unwrap(), Some("49152"));
         // Two Body actions, or an action the caller did not name, are refusals.
@@ -3307,10 +3029,7 @@ mod tests {
             Err(controlled::SoapError::Invalid)
         );
         // The shared bounded parser keeps its size limit.
-        let oversized = format!(
-            "<Envelope><Body><A>{}</A></Body></Envelope>",
-            "x".repeat(1024 * 1024)
-        );
+        let oversized = format!("<Envelope><Body><A>{}</A></Body></Envelope>", "x".repeat(1024 * 1024));
         assert_eq!(
             controlled::inspect_soap_request(oversized.as_bytes()),
             Err(controlled::SoapError::Invalid)
@@ -3337,12 +3056,7 @@ mod tests {
         );
         // Live is bounded by 5s, the permit and both member deadlines.
         assert_eq!(
-            http_deadline(
-                now,
-                Purpose::Live,
-                Duration::from_secs(10),
-                Some(fence_at(now))
-            ),
+            http_deadline(now, Purpose::Live, Duration::from_secs(10), Some(fence_at(now))),
             Some(now + Duration::from_secs(5))
         );
         let tight = MemberFence {
@@ -3355,10 +3069,7 @@ mod tests {
             Some(now + Duration::from_secs(2))
         );
         // Live without a verified member floor has no deadline to offer.
-        assert_eq!(
-            http_deadline(now, Purpose::Live, Duration::from_secs(10), None),
-            None
-        );
+        assert_eq!(http_deadline(now, Purpose::Live, Duration::from_secs(10), None), None);
     }
 
     #[test]
@@ -3492,28 +3203,15 @@ mod tests {
             .await
             .expect("a complete Content-Length reply is a codec success")
         });
-        assert_eq!(
-            bytes,
-            body.as_bytes(),
-            "the whole declared body must arrive"
-        );
-        assert_eq!(
-            Sha256::digest(bytes.as_slice()),
-            Sha256::digest(body.as_bytes())
-        );
+        assert_eq!(bytes, body.as_bytes(), "the whole declared body must arrive");
+        assert_eq!(Sha256::digest(bytes.as_slice()), Sha256::digest(body.as_bytes()));
         server.join().unwrap();
         let retired_by_codec = match observer.peer_addr() {
             Ok(peer) => {
-                assert_eq!(
-                    peer, target,
-                    "an open peer must still be the declared target"
-                );
+                assert_eq!(peer, target, "an open peer must still be the declared target");
                 // The codec left the write half open, so this test performs the real SHUT_WR.
                 // SAFETY: the descriptor belongs to `observer` and shutdown takes no pointers.
-                assert_eq!(
-                    unsafe { libc::shutdown(observer.as_raw_fd(), libc::SHUT_WR) },
-                    0
-                );
+                assert_eq!(unsafe { libc::shutdown(observer.as_raw_fd(), libc::SHUT_WR) }, 0);
                 false
             }
             // The codec already retired the peer: record it, never fabricate a second shutdown.
@@ -3577,11 +3275,7 @@ mod tests {
             .expect("a complete Content-Length reply is a codec success")
         });
         assert_eq!(bytes, body.as_bytes());
-        assert_eq!(
-            observer.peer_addr().unwrap(),
-            target,
-            "an open peer stays readable"
-        );
+        assert_eq!(observer.peer_addr().unwrap(), target, "an open peer stays readable");
         assert_eq!(socket_cookie(observer.as_raw_fd()), cookie);
         assert_ne!(observer.local_addr().unwrap().port(), 0);
         release.send(()).unwrap();
@@ -3592,8 +3286,9 @@ mod tests {
     // into a success.
     #[test]
     fn codec_a_truncated_body_is_a_codec_error() {
-        let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 64\r\nConnection: close\r\n\r\npartial"
-            .to_vec();
+        let response =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 64\r\nConnection: close\r\n\r\npartial"
+                .to_vec();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let target = listener.local_addr().unwrap();
         let server = serve_one(listener, response, None);
@@ -3632,17 +3327,11 @@ mod tests {
         let socket = std::net::TcpStream::from(fd);
         let local = socket.local_addr().unwrap();
         assert_ne!(local.port(), 0);
-        assert_eq!(
-            socket.peer_addr().unwrap_err().raw_os_error(),
-            Some(libc::ENOTCONN)
-        );
+        assert_eq!(socket.peer_addr().unwrap_err().raw_os_error(), Some(libc::ENOTCONN));
         // A connected socket in the same process is a different socket, so it has its own cookie.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (_, connected) = loopback_client(listener.local_addr().unwrap());
-        assert_ne!(
-            socket_cookie(socket.as_raw_fd()),
-            socket_cookie(connected.as_raw_fd())
-        );
+        assert_ne!(socket_cookie(socket.as_raw_fd()), socket_cookie(connected.as_raw_fd()));
         let error = block_on(async move {
             let mut stream = tokio::net::TcpStream::from_std(socket).unwrap();
             http_with_io(
@@ -3707,15 +3396,8 @@ mod tests {
                 tokio::time::Instant::now() + Duration::from_secs(2),
             ))
             .expect("a complete Content-Length reply is a codec success");
-        assert_eq!(
-            bytes,
-            body.as_bytes(),
-            "the whole declared body must arrive"
-        );
-        assert_eq!(
-            Sha256::digest(bytes.as_slice()),
-            Sha256::digest(body.as_bytes())
-        );
+        assert_eq!(bytes, body.as_bytes(), "the whole declared body must arrive");
+        assert_eq!(Sha256::digest(bytes.as_slice()), Sha256::digest(body.as_bytes()));
         server.join().unwrap();
         // Read the real peer state first: the codec may already have retired the peer, and only
         // when it did not does this test write the FIN itself.
@@ -3734,10 +3416,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             // SAFETY: the descriptor belongs to `observer` and shutdown takes no pointers.
-            assert_eq!(
-                unsafe { libc::shutdown(observer.as_raw_fd(), libc::SHUT_WR) },
-                0
-            );
+            assert_eq!(unsafe { libc::shutdown(observer.as_raw_fd(), libc::SHUT_WR) }, 0);
         }
         // Live must keep reporting the retired peer; completion may accept exactly it.
         let deadline = Instant::now() + Duration::from_secs(1);

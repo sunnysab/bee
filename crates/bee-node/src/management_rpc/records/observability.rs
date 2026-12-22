@@ -56,11 +56,7 @@ pub struct ObservabilityNodeRecord {
     pub ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_forwarding_ready: Option<bool>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "optional_decimal_text"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "optional_decimal_text")]
     pub kernel_route_version: Option<u64>,
     pub business_materialized: Option<bool>,
     pub source: ObservabilityNodeSource,
@@ -255,15 +251,9 @@ pub struct ObservabilityRoutingRecord {
     pub routing: Option<RoutingObservation>,
 }
 
-fn routing_advertisement(
-    advertisement: &bee_core::routing::RouteAdvertisement,
-) -> RoutingAdvertisementRecord {
+fn routing_advertisement(advertisement: &bee_core::routing::RouteAdvertisement) -> RoutingAdvertisementRecord {
     RoutingAdvertisementRecord {
-        prefix: format!(
-            "{}/{}",
-            advertisement.prefix.addr(),
-            advertisement.prefix.prefix_len()
-        ),
+        prefix: format!("{}/{}", advertisement.prefix.addr(), advertisement.prefix.prefix_len()),
         group: advertisement.group.as_str().to_owned(),
         advertiser: advertisement.advertiser,
         mode: match advertisement.mode {
@@ -298,9 +288,7 @@ impl From<bee_core::routing::Observation> for RoutingObservation {
                     advertisement: routing_advertisement(&route.advertisement),
                     status: match route.status {
                         bee_core::routing::RouteStatus::Active => RoutingRouteStatus::Active,
-                        bee_core::routing::RouteStatus::ConflictSuppressed => {
-                            RoutingRouteStatus::ConflictSuppressed
-                        }
+                        bee_core::routing::RouteStatus::ConflictSuppressed => RoutingRouteStatus::ConflictSuppressed,
                     },
                     standbys: route.standbys.clone(),
                 })
@@ -309,27 +297,15 @@ impl From<bee_core::routing::Observation> for RoutingObservation {
                 .conflicts
                 .iter()
                 .map(|conflict| RoutingConflictRecord {
-                    prefix: format!(
-                        "{}/{}",
-                        conflict.prefix.addr(),
-                        conflict.prefix.prefix_len()
-                    ),
-                    groups: conflict
-                        .groups
-                        .iter()
-                        .map(|group| group.as_str().to_owned())
-                        .collect(),
+                    prefix: format!("{}/{}", conflict.prefix.addr(), conflict.prefix.prefix_len()),
+                    groups: conflict.groups.iter().map(|group| group.as_str().to_owned()).collect(),
                 })
                 .collect(),
             expiries: view
                 .expiries
                 .iter()
                 .map(|(advertisement, expires)| RoutingExpiryRecord {
-                    prefix: format!(
-                        "{}/{}",
-                        advertisement.prefix.addr(),
-                        advertisement.prefix.prefix_len()
-                    ),
+                    prefix: format!("{}/{}", advertisement.prefix.addr(), advertisement.prefix.prefix_len()),
                     group: advertisement.group.as_str().to_owned(),
                     advertiser: advertisement.advertiser,
                     expires: *expires,

@@ -13,12 +13,7 @@ pub struct Plan {
 }
 impl Node {
     /// 当前服务策略只识别本网主体；跨网来源只能交付给未设限的端口。
-    pub(crate) fn service_external_tcp_allowed(
-        &mut self,
-        port: u16,
-        wall: u64,
-        now: u64,
-    ) -> Result<bool> {
+    pub(crate) fn service_external_tcp_allowed(&mut self, port: u16, wall: u64, now: u64) -> Result<bool> {
         let own = self.id();
         let Some(plane) = &mut self.service_plane else {
             return Ok(true);
@@ -28,13 +23,7 @@ impl Node {
     }
 
     /// Enforces retained local Service port restrictions at the authenticated member leaf.
-    pub fn service_tcp_allowed(
-        &mut self,
-        peer: NodeId,
-        port: u16,
-        wall: u64,
-        now: u64,
-    ) -> Result<bool> {
+    pub fn service_tcp_allowed(&mut self, peer: NodeId, port: u16, wall: u64, now: u64) -> Result<bool> {
         self.check_member_lease(peer, now, true)?;
         let own = self.id();
         let e = self
@@ -48,20 +37,11 @@ impl Node {
         p.advance(wall, now)?;
         for service in p.registry.endpoint_restrictions(own, port) {
             let resource = service.try_into()?;
-            if self
-                .access_gate
-                .management_view
-                .as_ref()
-                .is_some_and(|view| {
-                    !view.ready.load(std::sync::atomic::Ordering::Acquire)
-                        || !self
-                            .access_gate
-                            .service_resource_allowed(view, peer, resource, wall)
-                        || !self
-                            .access_gate
-                            .service_resource_allowed(view, own, resource, wall)
-                })
-            {
+            if self.access_gate.management_view.as_ref().is_some_and(|view| {
+                !view.ready.load(std::sync::atomic::Ordering::Acquire)
+                    || !self.access_gate.service_resource_allowed(view, peer, resource, wall)
+                    || !self.access_gate.service_resource_allowed(view, own, resource, wall)
+            }) {
                 return Ok(false);
             }
             if !p
@@ -91,13 +71,7 @@ impl Node {
         }
         Ok(true)
     }
-    pub fn service_proxy_plan(
-        &mut self,
-        service: [u8; 16],
-        ipv6: bool,
-        wall: u64,
-        now: u64,
-    ) -> Result<Plan> {
+    pub fn service_proxy_plan(&mut self, service: [u8; 16], ipv6: bool, wall: u64, now: u64) -> Result<Plan> {
         self.service_proxy_plan_with_targets(service, ipv6, wall, now)
             .map(|(plan, _)| plan)
     }
@@ -160,20 +134,12 @@ impl Node {
                 continue;
             }
 
-            if self
-                .access_gate
-                .management_view
-                .as_ref()
-                .is_some_and(|view| {
-                    !view.ready.load(std::sync::atomic::Ordering::Acquire)
-                        || !self.access_gate.service_resource_allowed(
-                            view,
-                            candidate.target,
-                            resource,
-                            wall,
-                        )
-                })
-            {
+            if self.access_gate.management_view.as_ref().is_some_and(|view| {
+                !view.ready.load(std::sync::atomic::Ordering::Acquire)
+                    || !self
+                        .access_gate
+                        .service_resource_allowed(view, candidate.target, resource, wall)
+            }) {
                 continue;
             }
             let Some(address) = self

@@ -14,9 +14,7 @@ use crate::{
 use bee_core::RpcFailure;
 use bee_core::{
     identity::{Identity, Trust, network_id},
-    management::{
-        Action, AddMember, DhtMode, Op, OperationClaims, PERMANENT, SetConnectivityPolicy, State,
-    },
+    management::{Action, AddMember, DhtMode, Op, OperationClaims, PERMANENT, SetConnectivityPolicy, State},
 };
 use portmapper::MappingInfo;
 use std::{
@@ -58,8 +56,7 @@ pub(crate) fn binding(local: Ipv4Addr) -> GatewayBinding {
 /// The view `enable_management` publishes, built from a root-signed state.
 fn view(node: &Node, state: State, ready: bool, wall: u64) -> ManagementView {
     let mut addresses =
-        bee_core::ipam::State::new(node.trust.network, node.id(), [1; 16].try_into().unwrap())
-            .expect("ipam state");
+        bee_core::ipam::State::new(node.trust.network, node.id(), [1; 16].try_into().unwrap()).expect("ipam state");
     // The mapping gate never reads the address projection; only the view needs one.
     let _ = addresses.tick(&state, wall, 0);
     ManagementView {
@@ -116,34 +113,21 @@ fn policy_state(node: &Node, mapping_allow: bool, member_expires: u64, with_poli
     state
 }
 
-fn managed(
-    binds: &[SocketAddr],
-    mapping_allow: bool,
-    member_expires: u64,
-    with_policy: bool,
-) -> Node {
+fn managed(binds: &[SocketAddr], mapping_allow: bool, member_expires: u64, with_policy: bool) -> Node {
     let mut node = lab(binds);
     authorize(&mut node, mapping_allow, member_expires, with_policy, WALL);
     node
 }
 
 /// Publishes the state `enable_management` would publish for this Node.
-pub(crate) fn authorize(
-    node: &mut Node,
-    mapping_allow: bool,
-    member_expires: u64,
-    with_policy: bool,
-    wall: u64,
-) {
+pub(crate) fn authorize(node: &mut Node, mapping_allow: bool, member_expires: u64, with_policy: bool, wall: u64) {
     let state = policy_state(node, mapping_allow, member_expires, with_policy);
     let view = view(node, state, true, wall);
     node.access_gate.management_view = Some(view);
 }
 
 fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Poll<F::Output> {
-    future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
+    future.as_mut().poll(&mut Context::from_waker(Waker::noop()))
 }
 
 #[test]
@@ -171,9 +155,7 @@ fn only_the_actual_socket_port_is_mapped_and_lost_authority_withdraws_it() {
     );
     assert!(matches!(
         node.enable_port_mapping(binding(*local.ip()), &handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::AlreadyActive
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::AlreadyActive))
     ));
 
     // An authorized poll keeps the slot and still publishes nothing.
@@ -185,10 +167,7 @@ fn only_the_actual_socket_port_is_mapped_and_lost_authority_withdraws_it() {
     node.revoke_member(id, WALL, 0);
     node.poll(WALL, 1_000).expect("poll");
     let state = node.port_mapping.as_ref().expect("state");
-    assert!(
-        !state.published && state.disabled,
-        "no authority, no publication"
-    );
+    assert!(!state.published && state.disabled, "no authority, no publication");
     assert!(
         state.generation > 1,
         "the withdrawn generation cannot be read as current"
@@ -220,20 +199,13 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
 
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::new(127, 0, 0, 9)), &handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::BindingMismatch
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::BindingMismatch))
     ));
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::UNSPECIFIED), &handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::BindingMismatch
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::BindingMismatch))
     ));
-    assert!(
-        node.port_mapping.is_none(),
-        "a refused binding leaves no client"
-    );
+    assert!(node.port_mapping.is_none(), "a refused binding leaves no client");
 
     // Two IPv4 sockets are ambiguous: the port is refused, never guessed.
     let mut dual = lab(&[
@@ -242,45 +214,29 @@ fn the_binding_must_be_the_actual_egress_of_one_ipv4_socket() {
     ]);
     assert!(matches!(
         dual.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::SocketAmbiguous
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::SocketAmbiguous))
     ));
     assert!(dual.port_mapping.is_none());
     // A refused enable is one API attempt and no backend task or accepted enable.
     let refused = dual.statistics_snapshot(WALL, 0);
-    assert_eq!(
-        refused.counters[Counter::PortMappingEnableAttempts as usize],
-        1
-    );
-    assert_eq!(
-        refused.counters[Counter::PortMappingEnableAccepted as usize],
-        0
-    );
+    assert_eq!(refused.counters[Counter::PortMappingEnableAttempts as usize], 1);
+    assert_eq!(refused.counters[Counter::PortMappingEnableAccepted as usize], 0);
     assert_eq!(refused.counters[Counter::PortMappingAttempts as usize], 0);
     assert_eq!(refused.counters[Counter::PortMappingSuccess as usize], 0);
-    assert_eq!(
-        refused.mapping_failures[MappingFailure::Binding as usize],
-        1
-    );
+    assert_eq!(refused.mapping_failures[MappingFailure::Binding as usize], 1);
 }
 
 #[test]
 fn mapping_selects_the_named_ipv4_socket_from_two_binds() {
     let runtime = test_runtime();
-    let mut node = lab(&[
-        "127.0.0.1:0".parse().unwrap(),
-        "127.0.0.2:0".parse().unwrap(),
-    ]);
+    let mut node = lab(&["127.0.0.1:0".parse().unwrap(), "127.0.0.2:0".parse().unwrap()]);
     let SocketAddr::V4(selected) = node.addresses().unwrap()[1] else {
         unreachable!()
     };
     let handle = runtime.handle();
     assert!(matches!(
         node.enable_port_mapping_with_source(binding(*selected.ip()), Some(0), handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::BindingMismatch
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::BindingMismatch))
     ));
     node.enable_port_mapping_with_source(binding(*selected.ip()), Some(1), handle)
         .unwrap();
@@ -342,56 +298,32 @@ fn a_mapping_needs_its_own_hop_auth_and_udp_carrier() {
     node.transports.require_hop_auth = false;
     assert!(matches!(
         node.port_mapping_scope(None),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::RequiresHopAuth
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::RequiresHopAuth))
     ));
     node.transports.require_hop_auth = true;
     node.transports.tcp_only = true;
     assert!(matches!(
         node.port_mapping_scope(None),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::TcpOnlyUnsupported
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::TcpOnlyUnsupported))
     ));
 }
 
 #[test]
 fn a_node_without_a_permit_still_requests_the_mapping_directly() {
     let runtime = test_runtime();
-    let mut node = managed(
-        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
-        true,
-        PERMANENT,
-        true,
-    );
-    assert!(
-        node.access_gate
-            .management_view
-            .as_ref()
-            .expect("managed")
-            .active()
-    );
-    assert!(matches!(
-        node.port_mapping_policy(WALL),
-        Ok(Policy::Allow { .. })
-    ));
+    let mut node = managed(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))], true, PERMANENT, true);
+    assert!(node.access_gate.management_view.as_ref().expect("managed").active());
+    assert!(matches!(node.port_mapping_policy(WALL), Ok(Policy::Allow { .. })));
     // The declared durable policy is what decides; the client itself is created here and the
     // backend answers (or does not) on its own schedule.
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
         .expect("an allowed policy creates the slot");
     assert!(node.port_mapping.is_some());
     let snapshot = node.statistics_snapshot(WALL, 0);
-    assert_eq!(
-        snapshot.counters[Counter::PortMappingEnableAttempts as usize],
-        1
-    );
+    assert_eq!(snapshot.counters[Counter::PortMappingEnableAttempts as usize], 1);
     // The enable itself is accepted, because the only authority it needed was the declared
     // durable policy; whether the gateway answers is a separate, later question.
-    assert_eq!(
-        snapshot.counters[Counter::PortMappingEnableAccepted as usize],
-        1
-    );
+    assert_eq!(snapshot.counters[Counter::PortMappingEnableAccepted as usize], 1);
     assert_eq!(snapshot.counters[Counter::PortMappingAttempts as usize], 0);
 }
 
@@ -403,9 +335,7 @@ fn a_tcp_only_or_non_member_node_is_refused() {
     node.require_tcp();
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::TcpOnlyUnsupported
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::TcpOnlyUnsupported))
     ));
     assert!(node.port_mapping.is_none());
 
@@ -414,8 +344,7 @@ fn a_tcp_only_or_non_member_node_is_refused() {
     let id = node.id();
     node.revoke_member(id, WALL, 0);
     assert!(
-        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
-            .is_err(),
+        node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle).is_err(),
         "a Node that is not a current Trust member is refused"
     );
     assert!(node.port_mapping.is_none());
@@ -429,9 +358,7 @@ fn a_new_enable_never_reuses_the_previous_generation() {
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
         .expect("enabled");
     let first = node.port_mapping.as_ref().expect("state").generation;
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
     // A confirmed stop is only freed by the next tick, so the slot still owns the client here.
     assert!(node.port_mapping.is_some());
     node.poll(WALL, 0).expect("poll");
@@ -444,9 +371,7 @@ fn a_new_enable_never_reuses_the_previous_generation() {
         second > first,
         "a reused generation would let an old observation pass as current"
     );
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
 }
 
 #[test]
@@ -460,9 +385,7 @@ fn disable_without_a_runtime_reports_an_error_instead_of_panicking() {
     let mut closing = Box::pin(node.disable_port_mapping());
     assert!(matches!(
         poll_once(&mut closing),
-        Poll::Ready(Err(Error::PortMapping(
-            bee_core::PortMappingError::NoRuntime
-        )))
+        Poll::Ready(Err(Error::PortMapping(bee_core::PortMappingError::NoRuntime)))
     ));
     drop(closing);
     let state = node.port_mapping.as_ref().expect("the owner stays");
@@ -475,13 +398,8 @@ fn disable_without_a_runtime_reports_an_error_instead_of_panicking() {
         "an unconfirmed stop must not be reaped"
     );
     node.poll(WALL, 0).expect("poll");
-    assert!(
-        node.port_mapping.is_some(),
-        "an unconfirmed stop keeps the owner"
-    );
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    assert!(node.port_mapping.is_some(), "an unconfirmed stop keeps the owner");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
     node.poll(WALL, 1_000).expect("poll");
     assert!(node.port_mapping.is_none(), "the confirmed stop is reaped");
 }
@@ -504,37 +422,25 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
         view.routes_required = true;
         view.routes_version = 0;
     }
-    assert!(
-        node.management_ready(),
-        "the configuration is still confirmed"
-    );
+    assert!(node.management_ready(), "the configuration is still confirmed");
     node.poll(WALL, 0).expect("poll");
     {
         let state = node.port_mapping.as_ref().expect("state");
         assert!(!state.published, "nothing unconfirmed is published");
         assert!(!state.disabled, "a pending window is not a permanent stop");
-        assert_eq!(
-            state.generation, 2,
-            "the withdrawn generation cannot be reused"
-        );
+        assert_eq!(state.generation, 2, "the withdrawn generation cannot be reused");
     }
     assert!(node.port_mapping_observation().is_none());
     assert!(
         matches!(
             node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-            Err(Error::PortMapping(
-                bee_core::PortMappingError::AlreadyActive
-            ))
+            Err(Error::PortMapping(bee_core::PortMappingError::AlreadyActive))
         ),
         "a suspended slot is active, not a cleanup candidate"
     );
 
     // The same confirmed allow is projected again: publication resumes without touching the lease.
-    node.access_gate
-        .management_view
-        .as_mut()
-        .expect("view")
-        .routes_version = 1;
+    node.access_gate.management_view.as_mut().expect("view").routes_version = 1;
     node.poll(WALL, 1_000).expect("poll");
     {
         let state = node.port_mapping.as_ref().expect("state");
@@ -559,9 +465,7 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     assert!(
         matches!(
             node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-            Err(Error::PortMapping(
-                bee_core::PortMappingError::CleanupPending
-            ))
+            Err(Error::PortMapping(bee_core::PortMappingError::CleanupPending))
         ),
         "a stopped client is never revived"
     );
@@ -578,51 +482,35 @@ fn a_suspended_publication_resumes_while_a_confirmed_deny_is_final() {
     assert!(node.port_mapping_observation().is_none());
 
     let withdrawn = node.port_mapping.as_ref().expect("state").generation;
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle)
         .expect("an explicit new start after cleanup");
     assert!(node.port_mapping.as_ref().expect("state").generation > withdrawn);
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped again");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped again");
 }
 
 #[test]
 fn a_confirmed_mapping_stop_does_not_hide_the_policy_denial() {
     let runtime = test_runtime();
     let handle = runtime.handle();
-    let mut node = managed(
-        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
-        true,
-        PERMANENT,
-        true,
-    );
+    let mut node = managed(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))], true, PERMANENT, true);
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), handle)
         .expect("confirmed allow starts the real client");
     authorize(&mut node, false, PERMANENT, true, WALL);
     node.poll(WALL, 0).expect("deny withdraws the mapping");
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::CleanupPending
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::CleanupPending))
     ));
 
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("confirmed stop");
+    runtime.block_on(node.disable_port_mapping()).expect("confirmed stop");
     node.poll(WALL, 1).expect("reap the confirmed stop");
     assert!(node.port_mapping.is_none());
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), handle),
         Err(Error::Rpc(RpcFailure::PortMappingPolicyDenied))
     ));
-    assert!(
-        node.port_mapping.is_none(),
-        "a denied restart creates no client"
-    );
+    assert!(node.port_mapping.is_none(), "a denied restart creates no client");
 }
 
 #[test]
@@ -635,9 +523,7 @@ fn an_absent_or_expired_policy_is_refused() {
     let mut node = managed(&binds, true, PERMANENT, false);
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::PolicyUnknown
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::PolicyUnknown))
     ));
     assert!(node.port_mapping.is_none());
 
@@ -648,9 +534,7 @@ fn an_absent_or_expired_policy_is_refused() {
     node.access_gate.management_view = Some(view);
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), &handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::PolicyUnknown
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::PolicyUnknown))
     ));
     assert!(node.port_mapping.is_none());
 }
@@ -691,10 +575,7 @@ fn a_pending_stop_never_owns_the_node_out_of_its_business_path() {
     // The backend stops on its own; the confirmed stop is freed by the next tick.
     runtime.block_on(closing).expect("the service stops");
     nodes[0].poll(WALL, 1_000).expect("poll");
-    assert!(
-        nodes[0].port_mapping.is_none(),
-        "the confirmed stop is reaped"
-    );
+    assert!(nodes[0].port_mapping.is_none(), "the confirmed stop is reaped");
     let frames = nodes[0]
         .send_ip(link, &packet, 8, Some(false), 1_000)
         .expect("business continues after the cleanup");
@@ -715,13 +596,8 @@ fn a_pending_stop_never_owns_the_node_out_of_its_business_path() {
         .expect("enabled again");
     let cancelled = nodes[0].disable_port_mapping();
     drop(cancelled);
-    nodes[0]
-        .poll(WALL, 2_000)
-        .expect("poll after a cancelled stop");
-    assert!(
-        nodes[0].port_mapping.is_some(),
-        "an unconfirmed stop keeps the owner"
-    );
+    nodes[0].poll(WALL, 2_000).expect("poll after a cancelled stop");
+    assert!(nodes[0].port_mapping.is_some(), "an unconfirmed stop keeps the owner");
     runtime
         .block_on(nodes[0].disable_port_mapping())
         .expect("the retry stops the service");
@@ -731,10 +607,7 @@ fn a_pending_stop_never_owns_the_node_out_of_its_business_path() {
 
 /// Replaces the slot's backend watcher with one this test drives, so an answer and its timing are
 /// injected instead of awaited from a real gateway.
-pub(crate) fn injected_watch(
-    node: &mut Node,
-    runtime: &tokio::runtime::Runtime,
-) -> watch::Sender<MappingSnapshot> {
+pub(crate) fn injected_watch(node: &mut Node, runtime: &tokio::runtime::Runtime) -> watch::Sender<MappingSnapshot> {
     let reader = node
         .port_mapping
         .as_ref()
@@ -772,10 +645,7 @@ pub(crate) fn injected_lab_watch(node: &mut Node) -> watch::Sender<MappingSnapsh
     let state = node.port_mapping.as_mut().expect("enabled slot");
     assert!(state.client.is_some());
     let revision = 1;
-    state.test_binding_state = Some(portmapper::BindingState {
-        revision,
-        valid: true,
-    });
+    state.test_binding_state = Some(portmapper::BindingState { revision, valid: true });
     replace_mapping_watch(node, revision)
 }
 
@@ -825,10 +695,7 @@ pub(crate) fn announced(
     lease: Option<Duration>,
 ) {
     answer.send_modify(|snapshot| {
-        snapshot.info_sequence = snapshot
-            .info_sequence
-            .checked_add(1)
-            .expect("fixture sequence");
+        snapshot.info_sequence = snapshot.info_sequence.checked_add(1).expect("fixture sequence");
         snapshot.failure = None;
         snapshot.info = Some(MappingInfo {
             protocol: MappingProtocol::Pcp,
@@ -842,9 +709,7 @@ pub(crate) fn announced(
 }
 
 /// One enabled slot on the Node's only IPv4 socket, with a watcher this test drives.
-fn mapped(
-    runtime: &tokio::runtime::Runtime,
-) -> (Node, SocketAddrV4, watch::Sender<MappingSnapshot>) {
+fn mapped(runtime: &tokio::runtime::Runtime) -> (Node, SocketAddrV4, watch::Sender<MappingSnapshot>) {
     let mut node = lab(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
     let SocketAddr::V4(local) = node.addresses().expect("addresses")[0] else {
         panic!("an IPv4 socket was bound");
@@ -880,10 +745,7 @@ fn resume_wake_mechanism_discards_only_the_suspended_watch() {
     );
     announced(&answer, local, external, Some(Duration::from_secs(10)));
     state.wake_native_client();
-    assert!(
-        state.info.has_changed().unwrap(),
-        "a later watch must remain unread"
-    );
+    assert!(state.info.has_changed().unwrap(), "a later watch must remain unread");
     runtime.block_on(node.disable_port_mapping()).unwrap();
 }
 
@@ -893,10 +755,7 @@ fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
     for tcp in [true, false] {
         let mut nodes = setup_hop(2, &[(0, 1)], false).expect("authorized neighbors");
         let ids = [nodes[0].id(), nodes[1].id()];
-        let addresses = [
-            nodes[0].addresses().unwrap()[0],
-            nodes[1].addresses().unwrap()[0],
-        ];
+        let addresses = [nodes[0].addresses().unwrap()[0], nodes[1].addresses().unwrap()[0]];
         let SocketAddr::V4(local) = addresses[0] else {
             panic!("an IPv4 socket was bound");
         };
@@ -912,9 +771,7 @@ fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
             Some(Duration::from_secs(60)),
         );
         nodes[0].poll(WALL, 0).unwrap();
-        let before = nodes[0]
-            .port_mapping_observation()
-            .expect("current mapping");
+        let before = nodes[0].port_mapping_observation().expect("current mapping");
         assert_eq!(before.socket, 0);
         assert_eq!(before.reachable, Reachability::Unknown);
         assert_eq!(
@@ -928,16 +785,9 @@ fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
 
         if tcp {
             let (client, server) = crate::stream::lab_pair(0).unwrap();
-            nodes[0]
-                .attach_tcp(ids[1], 0, addresses[1], client, WALL, 0)
-                .unwrap();
-            nodes[1]
-                .attach_tcp(ids[0], 0, addresses[0], server, WALL, 0)
-                .unwrap();
-            let udp_epochs = [
-                nodes[0].neighbor_epoch(ids[1]),
-                nodes[1].neighbor_epoch(ids[0]),
-            ];
+            nodes[0].attach_tcp(ids[1], 0, addresses[1], client, WALL, 0).unwrap();
+            nodes[1].attach_tcp(ids[0], 0, addresses[0], server, WALL, 0).unwrap();
+            let udp_epochs = [nodes[0].neighbor_epoch(ids[1]), nodes[1].neighbor_epoch(ids[0])];
             let tcp_before = nodes[0].stats.tcp_received_frames;
             let tcp_ready = |nodes: &[Node]| {
                 (0..2).all(|i| {
@@ -948,9 +798,7 @@ fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
                         .is_some_and(|edge| edge.peer == ids[1 - i] && edge.ready && edge.until > 0)
                 })
             };
-            nodes[1]
-                .begin_tcp_neighbor(ids[0], 0, addresses[0], WALL, 0)
-                .unwrap();
+            nodes[1].begin_tcp_neighbor(ids[0], 0, addresses[0], WALL, 0).unwrap();
             for _ in 0..100 {
                 pump(&mut nodes, 0).unwrap();
                 // Authenticating a second carrier must not rotate the live UDP epochs.
@@ -974,8 +822,7 @@ fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
             for _ in 0..100 {
                 pump(&mut nodes, 0).unwrap();
                 let epoch = nodes[0].neighbor_epoch(ids[1]);
-                if epoch.is_some() && epoch != old_epoch && epoch == nodes[1].neighbor_epoch(ids[0])
-                {
+                if epoch.is_some() && epoch != old_epoch && epoch == nodes[1].neighbor_epoch(ids[0]) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -984,9 +831,7 @@ fn mapping_inbound_proof_requires_real_udp_neighbor_auth() {
             assert!(epoch.is_some() && epoch != old_epoch);
             assert_eq!(epoch, nodes[1].neighbor_epoch(ids[0]));
         }
-        let after = nodes[0]
-            .port_mapping_observation()
-            .expect("mapping remains current");
+        let after = nodes[0].port_mapping_observation().expect("mapping remains current");
         assert_eq!(
             after.reachable,
             if tcp {
@@ -1081,14 +926,8 @@ fn sdk_mapping_deltas_do_not_depend_on_watch_notifications() {
     let runtime = test_runtime();
     let (mut node, local, answer) = mapped(&runtime);
     let before = node.statistics_snapshot(WALL, 0);
-    assert_eq!(
-        before.counters[Counter::PortMappingEnableAttempts as usize],
-        1
-    );
-    assert_eq!(
-        before.counters[Counter::PortMappingEnableAccepted as usize],
-        1
-    );
+    assert_eq!(before.counters[Counter::PortMappingEnableAttempts as usize], 1);
+    assert_eq!(before.counters[Counter::PortMappingEnableAccepted as usize], 1);
     assert_eq!(before.counters[Counter::PortMappingAttempts as usize], 0);
     assert_eq!(before.counters[Counter::PortMappingSuccess as usize], 0);
     bump_mapping_metrics(&node, 3, 1, 2);
@@ -1112,27 +951,16 @@ fn sdk_mapping_deltas_do_not_depend_on_watch_notifications() {
     announced(&answer, local, external, Some(Duration::from_secs(10)));
     node.poll(WALL, 3).unwrap();
     let watch_only = node.statistics_snapshot(WALL, 3);
-    assert_eq!(
-        watch_only.counters[Counter::PortMappingAttempts as usize],
-        5
-    );
+    assert_eq!(watch_only.counters[Counter::PortMappingAttempts as usize], 5);
     assert_eq!(watch_only.counters[Counter::PortMappingSuccess as usize], 1);
-    assert_eq!(
-        watch_only.counters[Counter::PortMappingRenewSuccess as usize],
-        4
-    );
+    assert_eq!(watch_only.counters[Counter::PortMappingRenewSuccess as usize], 4);
     runtime.block_on(node.disable_port_mapping()).unwrap();
 }
 
 #[test]
 fn sdk_mapping_deltas_discard_suspended_and_resume_windows() {
     let runtime = test_runtime();
-    let mut node = managed(
-        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
-        true,
-        PERMANENT,
-        true,
-    );
+    let mut node = managed(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))], true, PERMANENT, true);
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
         .unwrap();
     let _answer = injected_watch(&mut node, &runtime);
@@ -1147,19 +975,12 @@ fn sdk_mapping_deltas_discard_suspended_and_resume_windows() {
     bump_mapping_metrics(&node, 2, 1, 1);
     node.poll(WALL, 200).unwrap();
     bump_mapping_metrics(&node, 2, 1, 1);
-    node.access_gate
-        .management_view
-        .as_mut()
-        .unwrap()
-        .routes_version = 1;
+    node.access_gate.management_view.as_mut().unwrap().routes_version = 1;
     node.poll(WALL, 300).unwrap();
     let resumed = node.statistics_snapshot(WALL, 300);
     assert_eq!(resumed.counters[Counter::PortMappingAttempts as usize], 1);
     assert_eq!(resumed.counters[Counter::PortMappingSuccess as usize], 1);
-    assert_eq!(
-        resumed.counters[Counter::PortMappingRenewSuccess as usize],
-        0
-    );
+    assert_eq!(resumed.counters[Counter::PortMappingRenewSuccess as usize], 0);
     bump_mapping_metrics(&node, 1, 0, 1);
     node.poll(WALL, 400).unwrap();
     let after = node.statistics_snapshot(WALL, 400);
@@ -1185,10 +1006,7 @@ fn sdk_mapping_deltas_rebase_on_actual_statistics_switches() {
     let sample = node.statistics_snapshot(WALL, 1);
     assert_eq!(sample.counters[Counter::PortMappingAttempts as usize], 2);
     assert_eq!(sample.counters[Counter::PortMappingSuccess as usize], 1);
-    assert_eq!(
-        sample.counters[Counter::PortMappingRenewSuccess as usize],
-        1
-    );
+    assert_eq!(sample.counters[Counter::PortMappingRenewSuccess as usize], 1);
     node.set_statistics_enabled(false);
     bump_mapping_metrics(&node, 2, 1, 1);
     node.poll(WALL, 2).unwrap();
@@ -1216,10 +1034,7 @@ fn registry_switch_without_node_poll_does_not_replay_mapping_deltas() {
     let resumed = node.statistics_snapshot(WALL, 1);
     assert_eq!(resumed.counters[Counter::PortMappingAttempts as usize], 1);
     assert_eq!(resumed.counters[Counter::PortMappingSuccess as usize], 1);
-    assert_eq!(
-        resumed.counters[Counter::PortMappingRenewSuccess as usize],
-        0
-    );
+    assert_eq!(resumed.counters[Counter::PortMappingRenewSuccess as usize], 0);
     bump_mapping_metrics(&node, 1, 0, 1);
     registry.set_enabled(true); // A no-op cannot erase this authorized window.
     node.poll(WALL, 2).unwrap();
@@ -1266,9 +1081,7 @@ fn native_stop_leaves_lab_mapping_unchanged() {
     assert_eq!(after.generation, before.generation);
     assert_eq!(after.external, before.external);
     assert_eq!(after.validation_deadline_ms, before.validation_deadline_ms);
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
 }
 
 #[test]
@@ -1307,13 +1120,9 @@ fn an_unknown_lease_expires_at_its_bound_and_a_poll_never_revives_it() {
     assert_eq!(after.generation, first.generation + 1);
     assert!(matches!(
         node.enable_port_mapping(binding(*local.ip()), &handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::AlreadyActive
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::AlreadyActive))
     ));
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
 }
 
 #[test]
@@ -1333,10 +1142,7 @@ fn a_new_watch_value_renews_a_known_lease_and_a_poll_does_not() {
     let counters = node.statistics_snapshot(WALL, 0);
     assert_eq!(counters.counters[Counter::PortMappingAttempts as usize], 1);
     assert_eq!(counters.counters[Counter::PortMappingSuccess as usize], 1);
-    assert_eq!(
-        counters.counters[Counter::PortMappingRenewSuccess as usize],
-        0
-    );
+    assert_eq!(counters.counters[Counter::PortMappingRenewSuccess as usize], 0);
     assert_eq!(counters.gauges[Gauge::PortMappingActive as usize], 1);
     assert_eq!(
         counters.gauges[Gauge::PortMappingVerified as usize],
@@ -1373,9 +1179,7 @@ fn a_new_watch_value_renews_a_known_lease_and_a_poll_does_not() {
     assert!(node.port_mapping_observation().is_none());
     let state = node.port_mapping.as_ref().expect("still owned");
     assert!(state.published);
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
 }
 
 #[test]
@@ -1397,10 +1201,7 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
     });
     node.poll(WALL, 500).unwrap();
     let after_failure = node.port_mapping_observation().unwrap();
-    assert_eq!(
-        after_failure.validation_deadline_ms,
-        first.validation_deadline_ms
-    );
+    assert_eq!(after_failure.validation_deadline_ms, first.validation_deadline_ms);
     assert_eq!(after_failure.observed_ms, first.observed_ms);
     assert_eq!(after_failure.generation, first.generation);
     assert_eq!(node.stats.control_errors, errors + 2);
@@ -1434,10 +1235,7 @@ fn failure_notifications_do_not_renew_and_coalesced_failures_are_counted() {
     assert_eq!(stats.counters[Counter::PortMappingRenewSuccess as usize], 1);
     assert_eq!(stats.mapping_failures[MappingFailure::Timeout as usize], 2);
     assert_eq!(stats.mapping_failures[MappingFailure::Refused as usize], 2);
-    assert_eq!(
-        stats.mapping_failures[MappingFailure::Unsupported as usize],
-        1
-    );
+    assert_eq!(stats.mapping_failures[MappingFailure::Unsupported as usize], 1);
     node.poll(WALL, 700).unwrap();
     assert_eq!(node.stats.control_errors, errors + 5);
     assert_eq!(node.stats.drop_reasons.get(&DropReason::Other), Some(&3));
@@ -1463,12 +1261,7 @@ fn suspended_success_is_not_revived_by_a_later_failure_notification() {
     use portmapper::MappingFailureKind;
 
     let runtime = test_runtime();
-    let mut node = managed(
-        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
-        true,
-        PERMANENT,
-        true,
-    );
+    let mut node = managed(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))], true, PERMANENT, true);
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
         .unwrap();
     let local = node.port_mapping.as_ref().unwrap().local;
@@ -1487,11 +1280,7 @@ fn suspended_success_is_not_revived_by_a_later_failure_notification() {
     });
     node.poll(WALL, 200).unwrap();
     assert!(node.port_mapping_observation().is_none());
-    node.access_gate
-        .management_view
-        .as_mut()
-        .unwrap()
-        .routes_version = 1;
+    node.access_gate.management_view.as_mut().unwrap().routes_version = 1;
     node.poll(WALL, 300).unwrap();
     let errors = node.stats.control_errors;
     answer.send_modify(|snapshot| {
@@ -1502,11 +1291,7 @@ fn suspended_success_is_not_revived_by_a_later_failure_notification() {
     assert!(node.port_mapping_observation().is_none());
     assert_eq!(node.stats.control_errors, errors + 1);
     assert_eq!(
-        node.stats
-            .drop_reasons
-            .get(&DropReason::Expired)
-            .copied()
-            .unwrap_or(0),
+        node.stats.drop_reasons.get(&DropReason::Expired).copied().unwrap_or(0),
         0,
         "拒绝不得被记为超时: {:?}",
         node.stats.drop_reasons
@@ -1520,12 +1305,7 @@ fn resume_discards_a_success_and_failure_arriving_after_the_last_pending_tick() 
     use portmapper::MappingFailureKind;
 
     let runtime = test_runtime();
-    let mut node = managed(
-        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
-        true,
-        PERMANENT,
-        true,
-    );
+    let mut node = managed(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))], true, PERMANENT, true);
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
         .unwrap();
     let local = node.port_mapping.as_ref().unwrap().local;
@@ -1549,21 +1329,13 @@ fn resume_discards_a_success_and_failure_arriving_after_the_last_pending_tick() 
         snapshot.failure = Some(MappingFailureKind::Timeout);
         snapshot.failure_counts.timeout += 1;
     });
-    node.access_gate
-        .management_view
-        .as_mut()
-        .unwrap()
-        .routes_version = 1;
+    node.access_gate.management_view.as_mut().unwrap().routes_version = 1;
     node.poll(WALL, 200).unwrap();
     assert!(node.port_mapping.as_ref().unwrap().published);
     assert!(node.port_mapping_observation().is_none());
     assert_eq!(node.stats.control_errors, errors);
     assert_eq!(
-        node.stats
-            .drop_reasons
-            .get(&DropReason::Expired)
-            .copied()
-            .unwrap_or(0),
+        node.stats.drop_reasons.get(&DropReason::Expired).copied().unwrap_or(0),
         0,
         "未发布的超时不得被记为丢弃: {:?}",
         node.stats.drop_reasons
@@ -1583,11 +1355,7 @@ fn resume_discards_a_success_and_failure_arriving_after_the_last_pending_tick() 
 }
 
 /// Drive a real bound portmapper against one isolated loopback gateway while relay DATA stays live.
-fn real_gateway_failure_preserves_relay_data(
-    gateway: Ipv4Addr,
-    result_code: Option<u16>,
-    reason: DropReason,
-) {
+fn real_gateway_failure_preserves_relay_data(gateway: Ipv4Addr, result_code: Option<u16>, reason: DropReason) {
     use bee_wire::DataHeader;
     use std::time::Instant;
     use tokio::net::UdpSocket;
@@ -1603,15 +1371,10 @@ fn real_gateway_failure_preserves_relay_data(
     assert!(nodes[0].is_active(link, 0));
     let first_packet = ipv4(b"before gateway failure");
     let forwarded_before = nodes[1].stats.forwarded;
-    let first_frame = nodes[0]
-        .send_ip(link, &first_packet, 8, Some(false), 0)
-        .unwrap();
+    let first_frame = nodes[0].send_ip(link, &first_packet, 8, Some(false), 0).unwrap();
     pump(&mut nodes, 0).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, first_packet);
-    assert!(
-        nodes[1].stats.forwarded > forwarded_before,
-        "real relay forwarded DATA"
-    );
+    assert!(nodes[1].stats.forwarded > forwarded_before, "real relay forwarded DATA");
     let forwarded = nodes[1].stats.forwarded;
     let SocketAddr::V4(local) = nodes[0].addresses().unwrap()[0] else {
         panic!("an IPv4 socket was bound");
@@ -1628,10 +1391,7 @@ fn real_gateway_failure_preserves_relay_data(
     let router = runtime.spawn(async move {
         let mut buffer = [0u8; 1100];
         loop {
-            let (length, peer) = socket
-                .recv_from(&mut buffer)
-                .await
-                .expect("gateway receives");
+            let (length, peer) = socket.recv_from(&mut buffer).await.expect("gateway receives");
             assert_eq!(peer.ip(), std::net::IpAddr::V4(*local.ip()));
             match &buffer[..length] {
                 [2, 0, ..] => {
@@ -1650,10 +1410,7 @@ fn real_gateway_failure_preserves_relay_data(
                         let mut response = [0u8; 12];
                         response[1] = 0x80;
                         response[8..12].copy_from_slice(&[203, 0, 113, 7]);
-                        socket
-                            .send_to(&response, peer)
-                            .await
-                            .expect("address response");
+                        socket.send_to(&response, peer).await.expect("address response");
                     }
                 }
                 [0, 1, ..] if length == 12 => {
@@ -1677,14 +1434,7 @@ fn real_gateway_failure_preserves_relay_data(
         .enable_port_mapping(selected_binding, runtime.handle())
         .expect("real bound client");
     let deadline = Instant::now() + Duration::from_secs(8);
-    while nodes[0]
-        .stats
-        .drop_reasons
-        .get(&reason)
-        .copied()
-        .unwrap_or(0)
-        == 0
-    {
+    while nodes[0].stats.drop_reasons.get(&reason).copied().unwrap_or(0) == 0 {
         assert!(
             Instant::now() < deadline,
             "{gateway}: expected {}, last drop: {:?}",
@@ -1693,14 +1443,9 @@ fn real_gateway_failure_preserves_relay_data(
         );
         assert!(!router.is_finished(), "gateway task ended before diagnosis");
         runtime.block_on(async { tokio::time::sleep(Duration::from_millis(10)).await });
-        nodes[0]
-            .poll(WALL, 0)
-            .expect("mapping failure does not fail poll");
+        nodes[0].poll(WALL, 0).expect("mapping failure does not fail poll");
     }
-    assert!(
-        pcp_requests.load(Ordering::Relaxed) > 0,
-        "real PCP probe reached stub"
-    );
+    assert!(pcp_requests.load(Ordering::Relaxed) > 0, "real PCP probe reached stub");
     assert!(
         address_requests.load(Ordering::Relaxed) > 0,
         "real NAT-PMP probe reached stub"
@@ -1725,14 +1470,7 @@ fn real_gateway_failure_preserves_relay_data(
         );
     }
     assert!(nodes[0].port_mapping_observation().is_none());
-    assert!(
-        nodes[0]
-            .port_mapping
-            .as_ref()
-            .unwrap()
-            .observation
-            .is_none()
-    );
+    assert!(nodes[0].port_mapping.as_ref().unwrap().observation.is_none());
     let failures = nodes[0].stats.drop_reasons[&reason];
     runtime
         .block_on(nodes[0].disable_port_mapping())
@@ -1746,9 +1484,7 @@ fn real_gateway_failure_preserves_relay_data(
     assert!(nodes[0].port_mapping.is_none());
     assert!(nodes[0].port_mapping_observation().is_none());
     let second_packet = ipv4(b"after gateway failure");
-    let second_frame = nodes[0]
-        .send_ip(link, &second_packet, 8, Some(false), 0)
-        .unwrap();
+    let second_frame = nodes[0].send_ip(link, &second_packet, 8, Some(false), 0).unwrap();
     pump(&mut nodes, 0).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, second_packet);
     let first = DataHeader::decode(&first_frame).unwrap();
@@ -1758,10 +1494,7 @@ fn real_gateway_failure_preserves_relay_data(
     assert_eq!(nodes[0].session_epoch(target), Some(session_epoch));
     assert_eq!(nodes[0].neighbor_epoch(relay), Some(hop_epoch));
     assert!(nodes[0].is_active(link, 0));
-    assert!(
-        nodes[1].stats.forwarded > forwarded,
-        "relay forwarded the second DATA"
-    );
+    assert!(nodes[1].stats.forwarded > forwarded, "relay forwarded the second DATA");
     println!(
         r#"{{"reason":"{}","gateway":"{}","local_port":{},"count":{},"relay_forwarded":{}}}"#,
         reason.name(),
@@ -1783,11 +1516,7 @@ fn real_gateway_failures_preserve_relay_data() {
         (213, None, DropReason::Expired),
     ];
     for (host, result_code, reason) in cases {
-        real_gateway_failure_preserves_relay_data(
-            Ipv4Addr::new(127, 0, 0, host),
-            result_code,
-            reason,
-        );
+        real_gateway_failure_preserves_relay_data(Ipv4Addr::new(127, 0, 0, host), result_code, reason);
     }
 }
 
@@ -1820,10 +1549,7 @@ fn an_expired_observation_does_not_touch_a_healthy_session() {
     // Only the answer expires: the slot, its client, the Session and its Counter stay untouched.
     nodes[0].poll(WALL, 1_000).expect("poll");
     assert!(nodes[0].port_mapping_observation().is_none());
-    let state = nodes[0]
-        .port_mapping
-        .as_ref()
-        .expect("the client stays owned");
+    let state = nodes[0].port_mapping.as_ref().expect("the client stays owned");
     assert!(state.published && !state.disabled);
     assert_eq!(state.generation, generation + 1);
     let packet = ipv4(b"business after an expired observation");
@@ -1832,22 +1558,10 @@ fn an_expired_observation_does_not_touch_a_healthy_session() {
         .expect("still sends");
     assert!(!frames.is_empty());
     pump(&mut nodes, 1_000).expect("pump");
-    assert_eq!(
-        nodes[1]
-            .receive_ip()
-            .expect("the peer receives data")
-            .packet,
-        packet
-    );
-    assert_eq!(
-        nodes[0].session_epoch(peer),
-        epoch,
-        "the Session is untouched"
-    );
+    assert_eq!(nodes[1].receive_ip().expect("the peer receives data").packet, packet);
+    assert_eq!(nodes[0].session_epoch(peer), epoch, "the Session is untouched");
     assert_eq!(nodes[0].session_count(), 1);
-    runtime
-        .block_on(nodes[0].disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(nodes[0].disable_port_mapping()).expect("stopped");
 }
 
 #[test]
@@ -1881,11 +1595,7 @@ fn a_value_that_waited_out_a_suspension_is_never_published_on_resume() {
     assert!(node.port_mapping_observation().is_none());
 
     // Resuming publishes nothing of its own: the value that waited is not a fresh lease.
-    node.access_gate
-        .management_view
-        .as_mut()
-        .expect("view")
-        .routes_version = 1;
+    node.access_gate.management_view.as_mut().expect("view").routes_version = 1;
     node.poll(WALL, 2_100).expect("poll");
     assert!(node.port_mapping.as_ref().expect("state").published);
     assert!(
@@ -1896,17 +1606,13 @@ fn a_value_that_waited_out_a_suspension_is_never_published_on_resume() {
     // Only a notification after the resume publishes, bounded by the previous read plus its lease.
     announced(&answer, local, external, Some(Duration::from_millis(2_000)));
     node.poll(WALL, 2_600).expect("poll");
-    let resumed = node
-        .port_mapping_observation()
-        .expect("a new answer publishes");
+    let resumed = node.port_mapping_observation().expect("a new answer publishes");
     assert_eq!(resumed.observed_ms, 2_600);
     assert_eq!(resumed.validation_deadline_ms, 4_100);
     assert!(resumed.validation_deadline_ms <= 2_600 + 2_000);
     let slot = node.port_mapping.as_ref().expect("state").generation;
     assert_eq!(resumed.generation, slot);
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
 }
 
 #[test]
@@ -1930,9 +1636,7 @@ fn an_expiry_and_a_new_value_in_one_tick_keep_the_new_generation() {
     assert_eq!(next.generation, first.generation + 1);
     assert_eq!(next.observed_ms, 2_000);
     assert_eq!(next.validation_deadline_ms, 3_500);
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
 }
 
 #[test]
@@ -1957,9 +1661,7 @@ fn a_closed_backend_watch_never_revives_the_last_answer() {
     assert!(node.port_mapping_observation().is_none());
     let state = node.port_mapping.as_ref().expect("still owned");
     assert!(state.published && !state.disabled);
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
 }
 
 #[test]
@@ -1985,9 +1687,7 @@ fn a_known_lease_that_waited_past_its_bound_before_the_first_tick_is_refused() {
     let observed = node.port_mapping_observation().expect("a new answer");
     assert_eq!(observed.observed_ms, 5_500);
     assert_eq!(observed.validation_deadline_ms, 7_000);
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
 }
 
 #[test]
@@ -2004,9 +1704,7 @@ fn an_unknown_lease_that_waited_past_the_conservative_window_is_refused() {
     );
     let state = node.port_mapping.as_ref().expect("still owned");
     assert!(state.published && !state.disabled);
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
 }
 
 #[test]
@@ -2034,9 +1732,7 @@ fn an_enable_on_a_long_polled_node_still_publishes_a_new_answer() {
     let observed = node.port_mapping_observation().expect("a new answer");
     assert_eq!(observed.observed_ms, 60_500);
     assert_eq!(observed.validation_deadline_ms, 62_000);
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
 }
 
 /// Exercise the real Client lifecycle fence without pretending this is an OS event injection.
@@ -2075,33 +1771,15 @@ fn sdk_mapping_deltas_discard_a_binding_revision_window() {
     bump_mapping_metrics(&node, 3, 1, 2);
     node.poll(WALL, 100).unwrap(); // The new revision withdraws and rebases before returning.
     let boundary = node.statistics_snapshot(WALL, 100);
-    assert_eq!(
-        boundary.counters[Counter::PortMappingAttempts as usize],
-        attempts
-    );
-    assert_eq!(
-        boundary.counters[Counter::PortMappingSuccess as usize],
-        creates
-    );
-    assert_eq!(
-        boundary.counters[Counter::PortMappingRenewSuccess as usize],
-        renewals
-    );
+    assert_eq!(boundary.counters[Counter::PortMappingAttempts as usize], attempts);
+    assert_eq!(boundary.counters[Counter::PortMappingSuccess as usize], creates);
+    assert_eq!(boundary.counters[Counter::PortMappingRenewSuccess as usize], renewals);
     bump_mapping_metrics(&node, 1, 0, 1);
     node.poll(WALL, 200).unwrap();
     let after = node.statistics_snapshot(WALL, 200);
-    assert_eq!(
-        after.counters[Counter::PortMappingAttempts as usize],
-        attempts + 1
-    );
-    assert_eq!(
-        after.counters[Counter::PortMappingSuccess as usize],
-        creates
-    );
-    assert_eq!(
-        after.counters[Counter::PortMappingRenewSuccess as usize],
-        renewals + 1
-    );
+    assert_eq!(after.counters[Counter::PortMappingAttempts as usize], attempts + 1);
+    assert_eq!(after.counters[Counter::PortMappingSuccess as usize], creates);
+    assert_eq!(after.counters[Counter::PortMappingRenewSuccess as usize], renewals + 1);
     runtime.block_on(node.disable_port_mapping()).unwrap();
 }
 
@@ -2157,12 +1835,7 @@ fn an_old_epoch_some_cannot_be_dated_as_a_new_lease() {
 #[test]
 fn an_event_withdrawal_tick_still_discards_answers_during_policy_suspension() {
     let runtime = test_runtime();
-    let mut node = managed(
-        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
-        true,
-        PERMANENT,
-        true,
-    );
+    let mut node = managed(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))], true, PERMANENT, true);
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
         .unwrap();
     let local = node.port_mapping.as_ref().unwrap().local;
@@ -2182,11 +1855,7 @@ fn an_event_withdrawal_tick_still_discards_answers_during_policy_suspension() {
     announced(&answer, local, external, None);
     node.poll(WALL, 100).unwrap();
     assert!(!node.port_mapping.as_ref().unwrap().published);
-    node.access_gate
-        .management_view
-        .as_mut()
-        .unwrap()
-        .routes_version = 1;
+    node.access_gate.management_view.as_mut().unwrap().routes_version = 1;
     node.poll(WALL, 200).unwrap();
     assert!(
         node.port_mapping_observation().is_none(),
@@ -2217,21 +1886,14 @@ fn generation_exhaustion_on_expiry_cannot_publish_a_waiting_answer() {
     runtime.block_on(node.disable_port_mapping()).unwrap();
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle()),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::GenerationExhausted
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::GenerationExhausted))
     ));
 }
 
 #[test]
 fn generation_exhaustion_during_pending_never_resumes_publication() {
     let runtime = test_runtime();
-    let mut node = managed(
-        &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
-        true,
-        PERMANENT,
-        true,
-    );
+    let mut node = managed(&[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))], true, PERMANENT, true);
     node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle())
         .unwrap();
     let local = node.port_mapping.as_ref().unwrap().local;
@@ -2246,11 +1908,7 @@ fn generation_exhaustion_during_pending_never_resumes_publication() {
     node.poll(WALL, 1).unwrap();
     assert!(node.port_mapping.as_ref().unwrap().disabled);
     assert_eq!(node.port_mapping_serial, u64::MAX);
-    node.access_gate
-        .management_view
-        .as_mut()
-        .unwrap()
-        .routes_version = 1;
+    node.access_gate.management_view.as_mut().unwrap().routes_version = 1;
     announced(&answer, local, external, None);
     node.poll(WALL, 2).unwrap();
     assert!(node.port_mapping_observation().is_none());
@@ -2270,9 +1928,7 @@ fn generation_overflow_is_terminal_and_an_old_cleanup_ack_cannot_free_a_new_slot
     runtime.block_on(node.disable_port_mapping()).unwrap();
     assert!(matches!(
         node.enable_port_mapping(binding(Ipv4Addr::LOCALHOST), runtime.handle()),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::GenerationExhausted
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::GenerationExhausted))
     ));
 
     let (mut node, _, _) = mapped(&runtime);
@@ -2348,10 +2004,7 @@ fn owned_mapping_enable_disable_cycles_return_the_process_sockets_to_baseline() 
             );
         };
         assert_eq!(answer.socket, 0, "cycle {cycle}: another socket was mapped");
-        assert_eq!(
-            answer.local, local,
-            "cycle {cycle}: the answer names another tuple"
-        );
+        assert_eq!(answer.local, local, "cycle {cycle}: the answer names another tuple");
         assert_ne!(answer.external.port(), 0, "cycle {cycle}");
 
         runtime
@@ -2365,10 +2018,7 @@ fn owned_mapping_enable_disable_cycles_return_the_process_sockets_to_baseline() 
             "cycle {cycle}: sockets {leaked:?} outlived the released lease; baseline {baseline:?}, now {after:?}"
         );
         // The gateway lease is released, read from the slot's own fields instead of a timer.
-        let state = node
-            .port_mapping
-            .as_ref()
-            .expect("the stopped slot is still owned");
+        let state = node.port_mapping.as_ref().expect("the stopped slot is still owned");
         assert!(
             state.disabled && !state.published,
             "cycle {cycle}: publication survived the release"
@@ -2383,18 +2033,11 @@ fn owned_mapping_enable_disable_cycles_return_the_process_sockets_to_baseline() 
         );
     }
     // The last cycle is included: nothing may survive it either.
-    assert_eq!(
-        process_sockets(),
-        baseline,
-        "the last cycle left sockets behind"
-    );
+    assert_eq!(process_sockets(), baseline, "the last cycle left sockets behind");
     // The confirmed stop is reaped by the ordinary tick, not by a private reset, and that reaping
     // is the only thing left that may release the final client.
     node.poll(WALL, now + 1).expect("poll");
-    assert!(
-        node.port_mapping.is_none(),
-        "a confirmed stop was not reaped"
-    );
+    assert!(node.port_mapping.is_none(), "a confirmed stop was not reaped");
     assert_eq!(
         process_sockets(),
         baseline,

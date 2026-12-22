@@ -53,9 +53,7 @@ struct State {
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 
 fn state() -> MutexGuard<'static, State> {
-    STATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// 记录失败原因并返回错误码。
@@ -104,16 +102,10 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeStart<'
     env.with_env(|env| -> jni::errors::Result<jint> {
         Ok(guard(E_INTERNAL, || {
             let Some(path) = read_string(env, &config_path) else {
-                return fail(
-                    E_INVALID_ARGUMENT,
-                    "nativeStart：configPath 为空或不是合法字符串",
-                );
+                return fail(E_INVALID_ARGUMENT, "nativeStart：configPath 为空或不是合法字符串");
             };
             if path.is_empty() {
-                return fail(
-                    E_INVALID_ARGUMENT,
-                    "nativeStart：configPath 为空或不是合法字符串",
-                );
+                return fail(E_INVALID_ARGUMENT, "nativeStart：configPath 为空或不是合法字符串");
             }
             match crate::android::start(std::path::Path::new(&path), |fd| {
                 protect(env, state().protect.as_ref(), fd)
@@ -186,12 +178,7 @@ fn protect(env: &mut Env<'_>, callback: Option<&Global<JObject<'static>>>, fd: j
     let Some(callback) = callback else {
         return false;
     };
-    match env.call_method(
-        callback,
-        jni_str!("protect"),
-        jni_sig!("(I)Z"),
-        &[JValue::Int(fd)],
-    ) {
+    match env.call_method(callback, jni_str!("protect"), jni_sig!("(I)Z"), &[JValue::Int(fd)]) {
         Ok(value) => value.z().unwrap_or(false),
         Err(_) => {
             env.exception_clear();
@@ -232,9 +219,7 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeProtect
 /// 记录代次水位。外层 socket 已经由 `VpnService.protect` 保护，网络切换后内核会重选
 /// 源地址；这里不重建任何状态，只推进水位以拒绝迟到的回调。
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeOnNetworkChanged<
-    'local,
->(
+pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeOnNetworkChanged<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
     generation: jlong,
@@ -255,9 +240,7 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeOnNetwo
 ///
 /// 注册 `VpnService` 一侧的 `protect(int): Boolean`；传 `null` 撤销。
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeRegisterProtectCallback<
-    'local,
->(
+pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeRegisterProtectCallback<'local>(
     mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
     callback: JObject<'local>,
@@ -275,10 +258,7 @@ pub extern "system" fn Java_io_github_sunnysab_apiary_NativeBridge_nativeRegiste
                 }
                 Err(_) => {
                     env.exception_clear();
-                    fail(
-                        E_INTERNAL,
-                        "nativeRegisterProtectCallback：无法持有回调的全局引用",
-                    )
+                    fail(E_INTERNAL, "nativeRegisterProtectCallback：无法持有回调的全局引用")
                 }
             }
         }))

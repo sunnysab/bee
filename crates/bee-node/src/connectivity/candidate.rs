@@ -23,25 +23,19 @@ impl Node {
         self.native_operation(|node| node.admit_discovered_neighbor(peer, address, wall, now))
     }
 
-    fn admit_discovered_neighbor(
-        &mut self,
-        peer: NodeId,
-        address: SocketAddr,
-        wall: u64,
-        now: u64,
-    ) -> Result<PathId> {
+    fn admit_discovered_neighbor(&mut self, peer: NodeId, address: SocketAddr, wall: u64, now: u64) -> Result<PathId> {
         self.check_native()?;
         // A discovered address always enters through an authenticated handshake, so a Node that
         // skips HopAuth has no durable identity to bind the result to and stays out entirely.
         if !self.transports.require_hop_auth {
-            return Err(Error::Discovery(
-                bee_core::DiscoveryError::NeighborUnsupported,
-            ));
+            return Err(Error::Discovery(bee_core::DiscoveryError::NeighborUnsupported));
         }
         // Only a declared dynamic-peer role may admit an address no operator pinned in advance.
-        let declared_peer_role = self.native_io.native.as_ref().is_some_and(|permit| {
-            permit.core().discovery_peers() || permit.core().isolated_dht_role()
-        });
+        let declared_peer_role = self
+            .native_io
+            .native
+            .as_ref()
+            .is_some_and(|permit| permit.core().discovery_peers() || permit.core().isolated_dht_role());
         if self.native_io.native.is_some() {
             self.check_native_sockets()?;
             self.check_member_lease(peer, now, false)?;
@@ -51,9 +45,7 @@ impl Node {
             }
             self.check_discovery_management(peer, wall, now)?;
             if !declared_peer_role {
-                return Err(Error::Discovery(
-                    bee_core::DiscoveryError::NeighborUnsupported,
-                ));
+                return Err(Error::Discovery(bee_core::DiscoveryError::NeighborUnsupported));
             }
         }
         // The identity, not the address, is what the caller may assert.
@@ -86,14 +78,7 @@ impl Node {
             return Err(Error::Discovery(bee_core::DiscoveryError::CrossPeer));
         }
         let (created, known) = self.reserve_discovery_tuple(peer, address)?;
-        let result = self.begin_handshake_at_active(
-            peer,
-            Mode::NeighborAuth,
-            wall,
-            now,
-            Some(address),
-            None,
-        );
+        let result = self.begin_handshake_at_active(peer, Mode::NeighborAuth, wall, now, Some(address), None);
         if result.is_err() {
             // A refused attempt leaves neither its untrusted tuple nor its placeholder behind.
             if !known && let Some(neighbor) = self.transports.neighbors.get_mut(&peer) {

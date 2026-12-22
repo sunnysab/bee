@@ -126,9 +126,10 @@ impl SessionEngine {
             .copied()
             .filter(|(peer, epoch)| {
                 // Split keys are staged before mutual READY; keep confirmed retired epochs.
-                !self.handshakes.values().any(|h| {
-                    h.mode == Mode::EndToEnd && h.peer == *peer && h.expected_epoch == Some(*epoch)
-                })
+                !self
+                    .handshakes
+                    .values()
+                    .any(|h| h.mode == Mode::EndToEnd && h.peer == *peer && h.expected_epoch == Some(*epoch))
             })
             .collect()
     }
@@ -152,10 +153,7 @@ impl SessionEngine {
             .iter()
             .filter(|(_, h)| {
                 // Discovery owns NeighborAuth retry accounting.
-                h.mode == Mode::EndToEnd
-                    && h.initiator
-                    && h.expected_epoch.is_none()
-                    && now >= h.expires
+                h.mode == Mode::EndToEnd && h.initiator && h.expected_epoch.is_none() && now >= h.expires
             })
             .map(|(id, _)| *id)
             .collect();
@@ -282,10 +280,7 @@ pub(super) struct CommitEffects {
 }
 
 impl SessionEngine {
-    pub(super) fn accept_signal(
-        &mut self,
-        input: SignalInput<'_>,
-    ) -> std::result::Result<Accepted, Failure> {
+    pub(super) fn accept_signal(&mut self, input: SignalInput<'_>) -> std::result::Result<Accepted, Failure> {
         let SignalInput {
             envelope: e,
             identity,
@@ -297,11 +292,7 @@ impl SessionEngine {
             limits,
         } = input;
         let Payload::Signal {
-            id,
-            mode,
-            step,
-            noise,
-            ..
+            id, mode, step, noise, ..
         } = &e.payload
         else {
             return Err(Error::from(DecodeError::InvalidValue {
@@ -323,13 +314,7 @@ impl SessionEngine {
                 if self.cached_initial(e, address, now) {
                     return Ok(accepted);
                 }
-                self.check_signal_resources(
-                    e.origin,
-                    *mode,
-                    address.is_some_and(|a| a.tcp),
-                    *id,
-                    limits,
-                )?;
+                self.check_signal_resources(e.origin, *mode, address.is_some_and(|a| a.tcp), *id, limits)?;
                 let constructor = match mode {
                     Mode::EndToEnd => Handshake::new,
                     Mode::NeighborAuth => Handshake::new_neighbor,
@@ -372,10 +357,7 @@ impl SessionEngine {
                 );
             }
             2 | 3 => {
-                let h = self
-                    .handshakes
-                    .get(id)
-                    .ok_or(Error::Invalid("UNKNOWN_HANDSHAKE"))?;
+                let h = self.handshakes.get(id).ok_or(Error::Invalid("UNKNOWN_HANDSHAKE"))?;
                 if h.peer != e.origin
                     || h.initiator != (*step == 2)
                     || h.mode != *mode
@@ -385,9 +367,7 @@ impl SessionEngine {
                     return Err(Error::Invalid("BAD_HANDSHAKE_ROLE_OR_MODE").into());
                 }
                 match &h.state {
-                    Some(HandshakeProgress::Reply(reply))
-                        if reply.request == e.id && reply.request_noise == *noise =>
-                    {
+                    Some(HandshakeProgress::Reply(reply)) if reply.request == e.id && reply.request_noise == *noise => {
                         return Ok(accepted);
                     }
                     Some(HandshakeProgress::Noise(_) | HandshakeProgress::Initial(_)) => {}
@@ -401,11 +381,7 @@ impl SessionEngine {
                     HandshakeProgress::Reply(_) => unreachable!("checked Noise state"),
                 };
                 state.read(noise, trust, wall)?;
-                let outgoing = if *step == 2 {
-                    Some(state.write()?)
-                } else {
-                    None
-                };
+                let outgoing = if *step == 2 { Some(state.write()?) } else { None };
                 let (keys, epoch, hash) = match mode {
                     Mode::EndToEnd => {
                         let session = state.finish(now / 1000)?;
@@ -458,10 +434,7 @@ impl SessionEngine {
         Ok(accepted)
     }
 
-    pub(super) fn prepare_signal(
-        &self,
-        accepted: Accepted,
-    ) -> std::result::Result<Prepared, Failure> {
+    pub(super) fn prepare_signal(&self, accepted: Accepted) -> std::result::Result<Prepared, Failure> {
         let h = self
             .handshakes
             .get(&accepted.id)
@@ -538,8 +511,7 @@ impl SessionEngine {
                 return Err(Error::Invalid("HOP_KEY_RESOURCE_LIMITED"));
             }
         }
-        let fragmentation =
-            h.mode == Mode::EndToEnd && self.fragmentation_enabled && *fragmentation;
+        let fragmentation = h.mode == Mode::EndToEnd && self.fragmentation_enabled && *fragmentation;
         let bench = h.mode == Mode::EndToEnd && bench;
         if h.mode == Mode::EndToEnd {
             session
@@ -580,10 +552,7 @@ impl SessionEngine {
         match prepared.commit {
             Commit::Initial => {}
             Commit::Noise => {
-                let h = self
-                    .handshakes
-                    .get_mut(&prepared.id)
-                    .expect("prepared handshake");
+                let h = self.handshakes.get_mut(&prepared.id).expect("prepared handshake");
                 let Some(HandshakeProgress::Reply(reply)) = h.state.take() else {
                     unreachable!("prepared Noise reply");
                 };
@@ -607,10 +576,7 @@ impl SessionEngine {
                 pmtu,
                 ..
             } => {
-                let mut h = self
-                    .handshakes
-                    .remove(&prepared.id)
-                    .expect("prepared handshake");
+                let mut h = self.handshakes.remove(&prepared.id).expect("prepared handshake");
                 match prepared.mode {
                     Mode::EndToEnd => {
                         let session = self
@@ -629,10 +595,8 @@ impl SessionEngine {
                         self.preferred.insert(prepared.peer, epoch);
                         #[cfg(target_os = "linux")]
                         if first_session {
-                            crate::service::output::emit_level("info", || {
-                                crate::service::NodeEvent::SessionReady {
-                                    peer: crate::management_rpc::hex(&prepared.peer),
-                                }
+                            crate::service::output::emit_level("info", || crate::service::NodeEvent::SessionReady {
+                                peer: crate::management_rpc::hex(&prepared.peer),
                             });
                         }
                     }
@@ -655,12 +619,7 @@ impl SessionEngine {
         effects
     }
 
-    pub(super) fn send_failed(
-        &mut self,
-        prepared: Prepared,
-        error: Error,
-        delivery: Option<PathId>,
-    ) -> Failure {
+    pub(super) fn send_failed(&mut self, prepared: Prepared, error: Error, delivery: Option<PathId>) -> Failure {
         let retry = match prepared.commit {
             Commit::Initial => {
                 self.discard_handshake(prepared.id);
@@ -695,9 +654,7 @@ impl HalfOpen {
     fn matches_address(&self, address: Option<Endpoint>) -> bool {
         self.mode != Mode::NeighborAuth
             || address.is_none_or(|a| {
-                a.socket == self.socket
-                    && a.tcp == self.tcp
-                    && self.address.is_none_or(|remote| a.address == remote)
+                a.socket == self.socket && a.tcp == self.tcp && self.address.is_none_or(|remote| a.address == remote)
             })
     }
 }
@@ -719,10 +676,7 @@ pub(super) struct InitialContext {
 }
 
 impl SessionEngine {
-    pub(super) fn initial_conflicts(
-        &self,
-        context: InitialContext,
-    ) -> (BTreeSet<PathId>, Result<()>) {
+    pub(super) fn initial_conflicts(&self, context: InitialContext) -> (BTreeSet<PathId>, Result<()>) {
         let InitialContext {
             local,
             peer,
@@ -735,9 +689,7 @@ impl SessionEngine {
         } = context;
         let mut discard = BTreeSet::new();
         let result = (|| {
-            let initial = |h: &HalfOpen| {
-                h.peer == peer && h.mode == mode && h.initiator && h.expected_epoch.is_none()
-            };
+            let initial = |h: &HalfOpen| h.peer == peer && h.mode == mode && h.initiator && h.expected_epoch.is_none();
             if member && mode == Mode::EndToEnd {
                 let crossed: BTreeSet<_> = self
                     .handshakes
@@ -763,9 +715,7 @@ impl SessionEngine {
                         self.handshakes
                             .iter()
                             .filter(|(_, h)| {
-                                initial(h)
-                                    && h.tcp == tcp
-                                    && ((h.cookie_retries == 0 && !live_tuple) || peer < local)
+                                initial(h) && h.tcp == tcp && ((h.cookie_retries == 0 && !live_tuple) || peer < local)
                             })
                             .map(|(id, _)| *id),
                     );
@@ -865,11 +815,7 @@ impl SessionEngine {
             }
         }
         self.sessions.retain(|key, _| needed.contains(key));
-        hop_needed.extend(
-            self.hop_preferred
-                .iter()
-                .map(|(peer, epoch)| (*peer, *epoch)),
-        );
+        hop_needed.extend(self.hop_preferred.iter().map(|(peer, epoch)| (*peer, *epoch)));
         self.hop_keys.retain(|key, _| hop_needed.contains(key));
         self.pmtu_bindings
             .retain(|key, _| self.hop_keys.contains_key(&(key.peer, key.hop_epoch)));
@@ -886,8 +832,7 @@ impl SessionEngine {
     ) -> Result<NodeId> {
         let bucket = wall / 10;
         if retry.cookie == [0; 16]
-            || (u64::from(retry.bucket) != bucket
-                && u64::from(retry.bucket).checked_add(1) != Some(bucket))
+            || (u64::from(retry.bucket) != bucket && u64::from(retry.bucket).checked_add(1) != Some(bucket))
         {
             return Err(Error::Invalid("STALE_COOKIE_RETRY"));
         }
@@ -983,8 +928,7 @@ impl SessionEngine {
     }
 
     pub(super) fn check_peer_capacity(&self, peer: NodeId, limits: &Limits) -> Result<()> {
-        if self.handshakes.values().filter(|h| h.peer == peer).count() >= limits.handshakes_per_peer
-        {
+        if self.handshakes.values().filter(|h| h.peer == peer).count() >= limits.handshakes_per_peer {
             return Err(Error::Invalid("PEER_HANDSHAKE_RESOURCE_LIMITED"));
         }
         Ok(())
@@ -1028,9 +972,7 @@ impl SessionEngine {
         match &h.state {
             // A retry of this exact response remains solicited after SIGNAL1 delivery retires.
             Some(HandshakeProgress::Reply(reply))
-                if reply.request == request
-                    && h.socket == arrival.socket
-                    && h.address == Some(arrival.address) =>
+                if reply.request == request && h.socket == arrival.socket && h.address == Some(arrival.address) =>
             {
                 ResponseAdmission::Cached
             }
@@ -1050,8 +992,7 @@ impl SessionEngine {
 impl SessionEngine {
     pub(super) fn cookie_retry_payload(bytes: &[u8], value: [u8; 16]) -> Result<Payload> {
         // Locally generated bytes need framing, not another Ed25519 verification.
-        let parsed =
-            bee_wire::envelope::SignedFrame::decode(bytes, bee_wire::envelope::STREAM_MAX)?;
+        let parsed = bee_wire::envelope::SignedFrame::decode(bytes, bee_wire::envelope::STREAM_MAX)?;
         let mut payload = Payload::decode(1, parsed.payload)?;
         let Payload::Signal { cookie, .. } = &mut payload else {
             return Err(DecodeError::InvalidValue {

@@ -142,8 +142,7 @@ impl SendQueue {
         self.packets.len()
     }
     fn fits(&self, capacity: usize) -> bool {
-        self.packets.len() < MAX_QUEUED_PACKETS
-            && self.retained.saturating_add(capacity) <= MAX_QUEUED_BYTES
+        self.packets.len() < MAX_QUEUED_PACKETS && self.retained.saturating_add(capacity) <= MAX_QUEUED_BYTES
     }
     /// Leave room for one maximum-sized TUN packet before reading another one.
     fn can_read(&self) -> bool {
@@ -265,22 +264,13 @@ fn select_gateway_facts<'a>(
             if entry.link.remote_role != bee_core::peering::Role::Gateway
                 || now >= entry.expires_at_ms
                 || entry.needs_rekey
-                || !entry
-                    .import_prefixes
-                    .iter()
-                    .any(|p| p.contains(destination))
+                || !entry.import_prefixes.iter().any(|p| p.contains(destination))
             {
                 return None;
             }
-            let scope =
-                bee_core::peering::effective_scope(entry.local_scope, entry.remote_scope).ok()?;
+            let scope = bee_core::peering::effective_scope(entry.local_scope, entry.remote_scope).ok()?;
             let direction = &scope.publisher_to_recipient;
-            if direction.sources.is_empty()
-                || !direction
-                    .destinations
-                    .iter()
-                    .any(|p| p.contains(destination))
-            {
+            if direction.sources.is_empty() || !direction.destinations.iter().any(|p| p.contains(destination)) {
                 return None;
             }
             let candidate = GatewayCandidate {
@@ -308,11 +298,7 @@ fn select_gateway_facts<'a>(
 }
 
 /// Next hop for one destination: exact members and routed subnets come from the same table.
-fn routed_peer(
-    node: &Node,
-    addresses: &BTreeMap<IpAddr, NodeId>,
-    destination: IpAddr,
-) -> Option<NodeId> {
+fn routed_peer(node: &Node, addresses: &BTreeMap<IpAddr, NodeId>, destination: IpAddr) -> Option<NodeId> {
     if !addresses.contains_key(&destination)
         && let Some(route) = node.peering_import(destination)
     {
@@ -347,23 +333,16 @@ fn member_source(
 ) -> Option<MemberSource> {
     let ordinary_allowed = if let Some(owner) = addresses.get(&source) {
         *owner == ingress
-    } else if let Some(allowed) =
-        node.peering_member_authorizes_remote(ingress, destination, source, now)
-    {
+    } else if let Some(allowed) = node.peering_member_authorizes_remote(ingress, destination, source, now) {
         return allowed.then_some(MemberSource::Peering);
     } else {
         node.routing_authorizes_ingress(ingress, source, destination, now)
     };
-    (ordinary_allowed && node.check_member_lease(ingress, now, true).is_ok())
-        .then_some(MemberSource::SameNetwork)
+    (ordinary_allowed && node.check_member_lease(ingress, now, true).is_ok()).then_some(MemberSource::SameNetwork)
 }
 
 /// 本机交付和已有的 LAN 出口都使用 TUN，只有本机交付受本机服务 ACL 约束。
-fn inbound(
-    destination: IpAddr,
-    local: bool,
-    published: Option<bee_core::routing::CidrPrefix>,
-) -> ForwardTo {
+fn inbound(destination: IpAddr, local: bool, published: Option<bee_core::routing::CidrPrefix>) -> ForwardTo {
     if local {
         return ForwardTo::Tun;
     }
@@ -411,10 +390,8 @@ pub struct Bridge {
     waiting_bytes: usize,
     forwarding: Forwarding,
     membership: bee_core::multicast::membership::MembershipTable,
-    effective_membership: BTreeMap<
-        bee_core::multicast::membership::MembershipKey,
-        bee_core::multicast::membership::FilterState,
-    >,
+    effective_membership:
+        BTreeMap<bee_core::multicast::membership::MembershipKey, bee_core::multicast::membership::FilterState>,
     membership_denials: BTreeMap<bee_core::multicast::membership::MembershipKey, &'static str>,
     interface_locals: Vec<IpAddr>,
     membership_dirty: bool,
@@ -511,12 +488,7 @@ impl Bridge {
         let mut effective = BTreeMap::new();
         let mut denials = BTreeMap::new();
         for (key, application) in raw {
-            match node.effective_multicast_subscription(
-                &self.local_multicast,
-                key.group,
-                &application,
-                now,
-            ) {
+            match node.effective_multicast_subscription(&self.local_multicast, key.group, &application, now) {
                 Ok(result) if result.subscribed() => {
                     effective.insert(key, result);
                 }
@@ -560,12 +532,7 @@ impl Bridge {
         if !application.subscribed() {
             return Ok(None);
         }
-        let effective = node.effective_multicast_subscription(
-            &self.local_multicast,
-            key.group,
-            &application,
-            now,
-        )?;
+        let effective = node.effective_multicast_subscription(&self.local_multicast, key.group, &application, now)?;
         Ok(effective.subscribed().then_some(effective))
     }
 
@@ -583,35 +550,20 @@ impl Bridge {
         if !application.subscribed() {
             return Ok(false);
         }
-        let effective =
-            node.effective_multicast_subscription(&self.local_multicast, group, &application, now)?;
+        let effective = node.effective_multicast_subscription(&self.local_multicast, group, &application, now)?;
         if !effective.subscribed() || !effective.accepts(source) {
             return Ok(false);
         }
-        node.multicast_subscription_source_allowed(
-            &self.local_multicast,
-            group,
-            &application,
-            source,
-            now,
-        )
+        node.multicast_subscription_source_allowed(&self.local_multicast, group, &application, source, now)
     }
 
-    fn handle_membership_report(
-        &mut self,
-        node: &mut Node,
-        packet: &[u8],
-        local: &[IpAddr],
-        now: u64,
-    ) {
+    fn handle_membership_report(&mut self, node: &mut Node, packet: &[u8], local: &[IpAddr], now: u64) {
         self.stats.membership_controls += 1;
         if self.host.is_none() {
             return;
         }
         let interface = 0u32;
-        let context = bee_core::multicast::membership::MembershipContext {
-            local_addresses: local,
-        };
+        let context = bee_core::multicast::membership::MembershipContext { local_addresses: local };
         let result = bee_core::multicast::membership::parse_membership_report(packet, &context)
             .and_then(|report| self.membership.apply_report(interface, &report));
         match result {
@@ -630,10 +582,7 @@ impl Bridge {
         }
     }
 
-    pub(crate) fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         let Some(host) = &mut self.host else {
             return std::task::Poll::Pending;
         };
@@ -661,10 +610,7 @@ impl Bridge {
         self.stats.aggregate_queue.pending = self.queue.len();
         self.stats.queued_packets = self.queue.len() + self.waiting.len();
         self.stats.queued_retained_bytes = self.queue.retained + self.waiting_bytes;
-        self.stats.queue_peak_bytes = self
-            .stats
-            .queue_peak_bytes
-            .max(self.stats.queued_retained_bytes);
+        self.stats.queue_peak_bytes = self.stats.queue_peak_bytes.max(self.stats.queued_retained_bytes);
     }
     fn is_pacing(error: &Error) -> bool {
         matches!(error, Error::Io(error) if error.kind() == std::io::ErrorKind::WouldBlock
@@ -688,13 +634,7 @@ impl Bridge {
         queued_ok
     }
     /// Bounded FIFO retry. Every head is re-authorized against the current state before sending.
-    fn flush(
-        &mut self,
-        node: &mut Node,
-        addresses: &BTreeMap<IpAddr, NodeId>,
-        local: &[IpAddr],
-        now: u64,
-    ) {
+    fn flush(&mut self, node: &mut Node, addresses: &BTreeMap<IpAddr, NodeId>, local: &[IpAddr], now: u64) {
         let removed = self.queue.discard_stale(|queued| {
             let flow_matches = ip_flow(&queued.packet).is_ok_and(|flow| flow == queued.flow);
             queued.live(Facts {
@@ -750,12 +690,7 @@ impl Bridge {
                     self.stats.aggregate_queue.sent(queued.queued_at, now);
                     // A retained packet may leave long after it was queued; the return window
                     // starts at the actual send, not at the earlier enqueue.
-                    node.routing_note_egress(
-                        queued.peer,
-                        queued.flow.source,
-                        queued.flow.destination,
-                        now,
-                    );
+                    node.routing_note_egress(queued.peer, queued.flow.source, queued.flow.destination, now);
                 }
                 Err(error) if Self::is_pacing(&error) => {
                     self.stats.paced += 1;
@@ -892,8 +827,7 @@ impl Bridge {
             }
         }
         self.delivery_pending = node.peering.inbox_len() > 0
-            || (!node.inbox.is_empty()
-                && (peering || self.host.as_ref().is_none_or(|host| !host.write_blocked)));
+            || (!node.inbox.is_empty() && (peering || self.host.as_ref().is_none_or(|host| !host.write_blocked)));
         Ok(())
     }
 
@@ -942,10 +876,7 @@ impl Bridge {
             return;
         }
         for _ in 0..self.waiting.len() {
-            let mut queued = self
-                .waiting
-                .pop_front()
-                .expect("bounded by initial queue length");
+            let mut queued = self.waiting.pop_front().expect("bounded by initial queue length");
             let peer = queued.peer;
             let flow = queued.flow;
             let epoch = node.session_epoch(peer);
@@ -955,12 +886,8 @@ impl Bridge {
                     local.contains(&flow.source)
                         && routed_peer(node, addresses, flow.destination) == Some(peer)
                         && (addresses.get(&flow.destination) == Some(&peer)
-                            || node.peering_member_authorizes_remote(
-                                peer,
-                                flow.source,
-                                flow.destination,
-                                now,
-                            ) == Some(true))
+                            || node.peering_member_authorizes_remote(peer, flow.source, flow.destination, now)
+                                == Some(true))
                 }
                 WaitingSource::Peering(_) => addresses.get(&flow.destination) == Some(&peer),
             };
@@ -1053,10 +980,8 @@ impl Bridge {
                     } else if node.multicast_enabled()
                         && local.contains(&view.source())
                         && packet[if destination.is_ipv4() { 8 } else { 7 }] > 0
-                        && flow::from_view(*view).is_ok_and(|flow| {
-                            flow.protocol == 17
-                                && Some(flow.destination_port) == self.multicast_port
-                        })
+                        && flow::from_view(*view)
+                            .is_ok_and(|flow| flow.protocol == 17 && Some(flow.destination_port) == self.multicast_port)
                     {
                         self.flush_member_batch(node, &mut batch, now)?;
                         if let Err(error) = node.multicast_publish(&packet, clock.0, now) {
@@ -1086,8 +1011,7 @@ impl Bridge {
                     .is_some_and(|route| route.local_gateway == node.id())
             {
                 self.flush_member_batch(node, &mut batch, now)?;
-                if let Err(error) = self.local_peering(node, LocalIngress::Tun, flow, packet, clock)
-                {
+                if let Err(error) = self.local_peering(node, LocalIngress::Tun, flow, packet, clock) {
                     self.stats.dropped += 1;
                     node.record_drop(error);
                 }
@@ -1113,16 +1037,9 @@ impl Bridge {
                 && local.contains(&flow.source)
                 && !node.mesh_path_ready(peer, now)
                 && (addresses.get(&flow.destination) == Some(&peer)
-                    || node.peering_member_authorizes_remote(
-                        peer,
-                        flow.source,
-                        flow.destination,
-                        now,
-                    ) == Some(true))
+                    || node.peering_member_authorizes_remote(peer, flow.source, flow.destination, now) == Some(true))
             {
-                if let Err(error) =
-                    self.wait_for_path(node, peer, flow, WaitingSource::Tun(packet), now)
-                {
+                if let Err(error) = self.wait_for_path(node, peer, flow, WaitingSource::Tun(packet), now) {
                     self.stats.dropped += 1;
                     node.record_drop(error);
                 }
@@ -1205,8 +1122,7 @@ impl Bridge {
             return Ok(());
         }
         if node.crypto.parallel(batch.len())
-            && batch.iter().map(|(_, _, p)| p.len()).sum::<usize>()
-                >= crate::crypto::MIN_BATCH_BYTES
+            && batch.iter().map(|(_, _, p)| p.len()).sum::<usize>() >= crate::crypto::MIN_BATCH_BYTES
         {
             let host = self.host.as_mut().expect("host mode");
             let results = host.send_cpu.submit(|| node.send_mesh_batch(batch, now))?;
@@ -1222,11 +1138,7 @@ impl Bridge {
         Ok(())
     }
 
-    fn note_member_send(
-        stats: &mut Stats,
-        node: &mut Node,
-        result: Result<bee_path::manager::Selected>,
-    ) {
+    fn note_member_send(stats: &mut Stats, node: &mut Node, result: Result<bee_path::manager::Selected>) {
         match result {
             Ok(_) => stats.sent += 1,
             Err(error) => {
@@ -1257,12 +1169,7 @@ impl Bridge {
         }
     }
 
-    fn deliver_multicast(
-        &mut self,
-        node: &mut Node,
-        addresses: &BTreeMap<IpAddr, NodeId>,
-        now: u64,
-    ) {
+    fn deliver_multicast(&mut self, node: &mut Node, addresses: &BTreeMap<IpAddr, NodeId>, now: u64) {
         if !node.multicast_enabled() {
             return;
         }
@@ -1278,9 +1185,7 @@ impl Bridge {
                     && view.destination() == key.group
                     && packet[if key.group.is_ipv4() { 8 } else { 7 }] > 0
                     && flow::from_view(view).is_ok_and(|flow| {
-                        flow.protocol == 17
-                            && key.protocol == 17
-                            && Some(flow.destination_port) == self.multicast_port
+                        flow.protocol == 17 && key.protocol == 17 && Some(flow.destination_port) == self.multicast_port
                     })
             });
             let broadcast = node.multicast_broadcast(key.group);
@@ -1292,9 +1197,7 @@ impl Bridge {
                 || addresses.get(&key.source) != Some(&key.publisher)
                 || node.check_member_lease(key.publisher, now, true).is_err()
                 || !subscribed
-                || node
-                    .check_packet_acl(key.publisher, false, &packet, Some(now))
-                    .is_err()
+                || node.check_packet_acl(key.publisher, false, &packet, Some(now)).is_err()
             {
                 self.stats.dropped += 1;
                 continue;
@@ -1365,14 +1268,7 @@ impl Bridge {
             };
             // 网关收下「目的在自己发布前缀内」的包，交给内核转发到真实内网；
             // 客户端只收自己的地址。
-            let Some(source) = member_source(
-                node,
-                addresses,
-                received.peer,
-                flow.source,
-                flow.destination,
-                now,
-            ) else {
+            let Some(source) = member_source(node, addresses, received.peer, flow.source, flow.destination, now) else {
                 self.stats.dropped += 1;
                 continue;
             };
@@ -1533,9 +1429,7 @@ mod tests {
         lab.pump(6_000, 6_000);
         assert!(lab.nodes[1].receive_ip().is_none());
 
-        let context =
-            bee_core::PeerContextId::derive((lab.nodes[1].trust.network, b1), ([8; 6], [9; 32]))
-                .unwrap();
+        let context = bee_core::PeerContextId::derive((lab.nodes[1].trust.network, b1), ([8; 6], [9; 32])).unwrap();
         lab.nodes[1]
             .configure_peering_routes(vec![PeeringRoute {
                 context,
@@ -1563,14 +1457,7 @@ mod tests {
             Some(MemberSource::Peering)
         );
         assert_eq!(
-            member_source(
-                node,
-                &addresses,
-                other,
-                flow.source,
-                flow.destination,
-                6_000
-            ),
+            member_source(node, &addresses, other, flow.source, flow.destination, 6_000),
             None
         );
         assert_eq!(
@@ -1585,21 +1472,11 @@ mod tests {
             None
         );
         assert_eq!(
-            member_source(
-                node,
-                &addresses,
-                b1,
-                flow.source,
-                "10.0.0.3".parse().unwrap(),
-                6_000,
-            ),
+            member_source(node, &addresses, b1, flow.source, "10.0.0.3".parse().unwrap(), 6_000,),
             None
         );
         assert_eq!(routed_peer(node, &addresses, flow.source), Some(b1));
-        assert_eq!(
-            routed_peer(node, &addresses, "10.0.0.3".parse().unwrap()),
-            Some(other)
-        );
+        assert_eq!(routed_peer(node, &addresses, "10.0.0.3".parse().unwrap()), Some(other));
     }
 
     /// The service ACL belongs to this host's own endpoints. A forwarded packet's destination
@@ -1611,8 +1488,7 @@ mod tests {
     /// depending on the management gate having been consulted first.
     #[test]
     fn only_a_delivered_destination_is_gated_by_the_service_acl() {
-        let published =
-            bee_core::routing::CidrPrefix::new("10.20.0.0".parse().unwrap(), 24).unwrap();
+        let published = bee_core::routing::CidrPrefix::new("10.20.0.0".parse().unwrap(), 24).unwrap();
         let host: IpAddr = "10.20.0.5".parse().unwrap();
         // Our own address: delivered, gated.
         assert_eq!(inbound(host, true, None), ForwardTo::Tun);
@@ -1625,10 +1501,7 @@ mod tests {
         assert_eq!(inbound(host, false, Some(published)), ForwardTo::Lan);
         assert!(!inbound(host, false, Some(published)).service_gated());
         // Neither our address nor a published prefix: refused.
-        assert_eq!(
-            inbound("8.8.8.8".parse().unwrap(), false, None),
-            ForwardTo::Refused
-        );
+        assert_eq!(inbound("8.8.8.8".parse().unwrap(), false, None), ForwardTo::Refused);
         assert!(!inbound(host, false, None).service_gated());
         // The network and broadcast addresses of the published prefix are refused here, on this
         // function's own authority.
@@ -1690,25 +1563,17 @@ mod tests {
         // The filter runs on the plan's set. Filtering the empty set a non-gateway starts with
         // dropped every masqueraded prefix while `forward` stayed true: a gateway that told the
         // helper to NAT nothing.
-        let cidr = |address: &str, len: u8| {
-            bee_core::routing::CidrPrefix::new(address.parse().unwrap(), len).unwrap()
-        };
+        let cidr = |address: &str, len: u8| bee_core::routing::CidrPrefix::new(address.parse().unwrap(), len).unwrap();
         let plan = bee_core::routing::RoutingPlan {
             routes: BTreeSet::new(),
-            masquerade: [cidr("0.0.0.0", 0), cidr("10.20.0.0", 24)]
-                .into_iter()
-                .collect(),
+            masquerade: [cidr("0.0.0.0", 0), cidr("10.20.0.0", 24)].into_iter().collect(),
             forward: true,
         };
         let mut filtered = plan.masquerade.clone();
         filtered.retain(|prefix: &bee_core::routing::CidrPrefix| {
             prefix.is_default() || !local.iter().any(|own| prefix.contains(*own))
         });
-        assert_eq!(
-            filtered.len(),
-            2,
-            "both prefixes survive the overlay-space filter"
-        );
+        assert_eq!(filtered.len(), 2, "both prefixes survive the overlay-space filter");
         assert!(filtered.contains(&cidr("0.0.0.0", 0)));
     }
 
@@ -1781,10 +1646,7 @@ mod tests {
             p[6] = flag;
             assert!(ip_flow(&p).is_err());
         }
-        for (v4, protocols) in [
-            (true, &[0, 58, 255][..]),
-            (false, &[0, 1, 43, 44, 60, 255][..]),
-        ] {
+        for (v4, protocols) in [(true, &[0, 58, 255][..]), (false, &[0, 1, 43, 44, 60, 255][..])] {
             for &protocol in protocols {
                 assert!(ip_flow(&member_packet(v4, protocol, &[0; 8])).is_err());
             }
@@ -1833,14 +1695,7 @@ mod tests {
         let f = tcp_flow(&p).unwrap();
         assert_eq!(f.source_port, 1234);
         assert_eq!(f.destination_port, 443);
-        for (index, value) in [
-            (0, 0x46),
-            (6, 0x20),
-            (7, 1),
-            (9, 17),
-            (32, 0x40),
-            (32, 0xf0),
-        ] {
+        for (index, value) in [(0, 0x46), (6, 0x20), (7, 1), (9, 17), (32, 0x40), (32, 0xf0)] {
             let mut bad = p.clone();
             bad[index] = value;
             assert!(tcp_flow(&bad).is_err());
@@ -1902,14 +1757,7 @@ mod tests {
     }
 
     fn entry(packet: Vec<u8>) -> Queued {
-        Queued::new(
-            [1; 32],
-            tcp_flow(&self::packet()).unwrap(),
-            Some([2; 16]),
-            4,
-            packet,
-            0,
-        )
+        Queued::new([1; 32], tcp_flow(&self::packet()).unwrap(), Some([2; 16]), 4, packet, 0)
     }
     #[test]
     fn only_pre_encryption_pacing_can_retain_a_packet_for_retry() {
@@ -1918,9 +1766,7 @@ mod tests {
             std::io::ErrorKind::WouldBlock,
             "AGGREGATE_PACING",
         ))));
-        assert!(!Bridge::is_pacing(&Error::Io(
-            std::io::ErrorKind::WouldBlock.into()
-        )));
+        assert!(!Bridge::is_pacing(&Error::Io(std::io::ErrorKind::WouldBlock.into())));
         assert!(!Bridge::is_pacing(&Error::Io(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
             "STREAM_BACKPRESSURE"
@@ -2000,14 +1846,7 @@ mod tests {
     fn changed_epoch_lost_eligibility_or_mapping_makes_a_queued_packet_stale() {
         let local: IpAddr = "172.29.1.1".parse().unwrap();
         let peer = [3; 32];
-        let queued = Queued::new(
-            peer,
-            tcp_flow(&packet()).unwrap(),
-            Some([9; 16]),
-            4,
-            packet(),
-            0,
-        );
+        let queued = Queued::new(peer, tcp_flow(&packet()).unwrap(), Some([9; 16]), 4, packet(), 0);
         let local = &[local, "fd42:6::1".parse().unwrap()];
         let facts = |epoch: Option<EpochId>,
                      routing: u64,
@@ -2151,16 +1990,12 @@ mod peering_gateway_tests {
             .is_none()
         );
         entry.import_prefixes = &[];
-        assert!(
-            select_gateway_facts([entry].into_iter(), "10.2.0.1".parse().unwrap(), 1000).is_none()
-        );
+        assert!(select_gateway_facts([entry].into_iter(), "10.2.0.1".parse().unwrap(), 1000).is_none());
         let mut narrowed = scope.clone();
         narrowed.publisher_to_recipient.destinations.clear();
         let mut entry = facts(&scope, 4, "192.0.2.1:1234");
         entry.remote_scope = &narrowed;
-        assert!(
-            select_gateway_facts([entry].into_iter(), "10.2.0.1".parse().unwrap(), 1000).is_none()
-        );
+        assert!(select_gateway_facts([entry].into_iter(), "10.2.0.1".parse().unwrap(), 1000).is_none());
     }
 
     #[test]
@@ -2205,14 +2040,8 @@ mod peering_gateway_tests {
     fn peering_gateway_session_expiry_and_rekey() {
         let scope = scope();
         let dst = "10.2.0.1".parse().unwrap();
-        assert!(
-            select_gateway_facts([facts(&scope, 4, "192.0.2.1:1234")].into_iter(), dst, 4999)
-                .is_some()
-        );
-        assert!(
-            select_gateway_facts([facts(&scope, 4, "192.0.2.1:1234")].into_iter(), dst, 5000)
-                .is_none()
-        );
+        assert!(select_gateway_facts([facts(&scope, 4, "192.0.2.1:1234")].into_iter(), dst, 4999).is_some());
+        assert!(select_gateway_facts([facts(&scope, 4, "192.0.2.1:1234")].into_iter(), dst, 5000).is_none());
         let mut entry = facts(&scope, 4, "192.0.2.1:1234");
         entry.needs_rekey = true;
         assert!(select_gateway_facts([entry].into_iter(), dst, 1000).is_none());

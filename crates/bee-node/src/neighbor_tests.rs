@@ -71,15 +71,8 @@ fn withheld_session_ready_keeps_the_new_epoch_out_of_path_admission() {
                     continue;
                 }
             }
-            node.datagram_at_from(
-                0,
-                source,
-                wire,
-                WALL + 1,
-                1000,
-                (true, Some(TransportKind::Udp4)),
-            )
-            .unwrap();
+            node.datagram_at_from(0, source, wire, WALL + 1, 1000, (true, Some(TransportKind::Udp4)))
+                .unwrap();
         }
     }
     let (source, mut ready) = held.expect("final SessionReady reached the receiver socket");
@@ -90,9 +83,7 @@ fn withheld_session_ready_keeps_the_new_epoch_out_of_path_admission() {
     assert_eq!(nodes[0].neighbor_epoch(b), Some(hop));
 
     let rejected = nodes[0].install(vec![a, b], 60, WALL + 1, 1000).unwrap();
-    let (size, from) = nodes[1].transports.sockets[0]
-        .recv_from(&mut bytes)
-        .unwrap();
+    let (size, from) = nodes[1].transports.sockets[0].recv_from(&mut bytes).unwrap();
     let frame = SignedFrame::decode(&bytes[..size], crate::UDP_MAX).unwrap();
     assert!(matches!(
         Payload::decode(frame.header.message_type, frame.payload).unwrap(),
@@ -113,22 +104,13 @@ fn withheld_session_ready_keeps_the_new_epoch_out_of_path_admission() {
     assert!(!nodes[0].is_active(rejected, 1000));
 
     nodes[1]
-        .datagram_at_from(
-            0,
-            source,
-            &mut ready,
-            WALL + 1,
-            1000,
-            (true, Some(TransportKind::Udp4)),
-        )
+        .datagram_at_from(0, source, &mut ready, WALL + 1, 1000, (true, Some(TransportKind::Udp4)))
         .unwrap();
     assert_eq!(nodes[1].session_epoch(a), Some(fresh));
     for (from, to) in [(0, 1), (1, 0)] {
         let installed = path(&mut nodes, &[from, to], 1000).unwrap();
         let packet = ipv4(&[0x42; 512]);
-        nodes[from]
-            .send_ip(installed, &packet, 8, None, 1000)
-            .unwrap();
+        nodes[from].send_ip(installed, &packet, 8, None, 1000).unwrap();
         pump(&mut nodes, 1000).unwrap();
         let received = nodes[to].receive_ip().unwrap();
         assert_eq!(received.packet, packet);
@@ -147,10 +129,7 @@ fn configured_neighbor_budget_rejects_1201_and_1452_without_allocating() {
         let before = nodes[0].stats.udp_sent_frames;
         let result = nodes[0].install_with_budget(hops, 60, frame_budget, WALL, 0);
         assert!(
-            matches!(
-                result,
-                Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
-            ),
+            matches!(result, Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))),
             "{frame_budget}: {result:?}"
         );
         assert_eq!(nodes[0].resources().paths, 0, "{frame_budget}");
@@ -162,11 +141,7 @@ fn configured_neighbor_budget_rejects_1201_and_1452_without_allocating() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
     session(&mut nodes, 0, 1, 0).unwrap();
     let hops = vec![nodes[0].id(), nodes[1].id()];
-    assert!(
-        nodes[0]
-            .install_with_budget(hops, 60, 1200, WALL, 0)
-            .is_ok()
-    );
+    assert!(nodes[0].install_with_budget(hops, 60, 1200, WALL, 0).is_ok());
 }
 
 /// A satisfied budget check is not an authorization: an unauthorized path stays uninstalled.
@@ -211,10 +186,7 @@ fn missing_next_neighbor_outranks_an_undersized_previous_one() {
     // Both Neighbors exist, so the undersized carrier is the only remaining fault.
     let result = nodes[1].check_path_budget(&request(hops.clone(), 1452), 0);
     assert!(
-        matches!(
-            result,
-            Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
-        ),
+        matches!(result, Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))),
         "actual: {result:?}"
     );
     let result = nodes[1].check_path_budget(&request(hops, 1200), 0);

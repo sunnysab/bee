@@ -3,8 +3,8 @@
 use super::*;
 use bee_core::identity::Identity;
 use bee_core::management::{
-    Action, AddMember, DiagnosticKind, Effect, OperationClaims, PERMANENT, PacketAddrMatch,
-    PacketFilterRule, PacketProto,
+    Action, AddMember, DiagnosticKind, Effect, OperationClaims, PERMANENT, PacketAddrMatch, PacketFilterRule,
+    PacketProto,
 };
 
 const NET: NetworkId = [0x7a; 6];
@@ -120,30 +120,16 @@ fn packet_rule_survives_record_and_snapshot_sync() {
     let empty = State::new(NET, root.public(), EPOCH).unwrap();
     let mut sync = Sync::new(NET, EPOCH).unwrap();
     let received = sync
-        .receive(
-            PEER_A,
-            &packet(Message::Record(commit)),
-            &empty,
-            NOW,
-            0,
-            true,
-        )
+        .receive(PEER_A, &packet(Message::Record(commit)), &empty, NOW, 0, true)
         .unwrap()
         .candidate
         .unwrap();
     assert_eq!(received.packet_rule(&rule.rule).unwrap().0, rule);
     let snapshot = source.compact(&root).unwrap();
     let mut sync = Sync::new(NET, EPOCH).unwrap();
-    let received = receive_snapshot(
-        &mut sync,
-        &empty,
-        PEER_A,
-        snapshot_id(&snapshot),
-        &snapshot,
-        NOW,
-    )
-    .unwrap()
-    .unwrap();
+    let received = receive_snapshot(&mut sync, &empty, PEER_A, snapshot_id(&snapshot), &snapshot, NOW)
+        .unwrap()
+        .unwrap();
     assert_eq!(received.packet_rule(&rule.rule).unwrap().0, rule);
     assert_eq!(received.digest().unwrap(), source.digest().unwrap());
 }
@@ -160,14 +146,7 @@ fn verified_root_conflicts_and_author_isolation_reach_the_durable_candidate() {
     checkpoint[end..].copy_from_slice(&root.sign(&input));
     let mut sync = Sync::new(NET, EPOCH).unwrap();
     let effects = sync
-        .receive(
-            PEER_A,
-            &packet(Message::Checkpoint(checkpoint)),
-            &state,
-            NOW,
-            0,
-            true,
-        )
+        .receive(PEER_A, &packet(Message::Checkpoint(checkpoint)), &state, NOW, 0, true)
         .unwrap();
     assert!(effects.candidate.unwrap().is_unavailable());
 
@@ -175,14 +154,7 @@ fn verified_root_conflicts_and_author_isolation_reach_the_durable_candidate() {
     let commit = Commit::signed(&root, conflicting, 2, state.head().1, NOW).unwrap();
     let mut sync = Sync::new(NET, EPOCH).unwrap();
     let effects = sync
-        .receive(
-            PEER_A,
-            &packet(Message::Record(commit)),
-            &state,
-            NOW,
-            0,
-            true,
-        )
+        .receive(PEER_A, &packet(Message::Record(commit)), &state, NOW, 0, true)
         .unwrap();
     let candidate = effects
         .candidate
@@ -197,9 +169,7 @@ fn verified_root_conflicts_and_author_isolation_reach_the_durable_candidate() {
     let next = Op::signed(&root, claims(2), add_member([56; 32])).unwrap();
     assert!(matches!(
         restored.prepare(next, &root, NOW),
-        Err(Error::Governance(
-            bee_core::management::GovernanceError::AuthorIsolated
-        ))
+        Err(Error::Governance(bee_core::management::GovernanceError::AuthorIsolated))
     ));
 }
 
@@ -213,14 +183,11 @@ fn a_stalled_snapshot_releases_its_slot_for_another_peer() {
         length: snapshot.len() as u32,
     });
     let mut sync = Sync::new(NET, EPOCH).unwrap();
-    sync.receive(PEER_A, &message, &state, NOW, 0, true)
-        .unwrap();
+    sync.receive(PEER_A, &message, &state, NOW, 0, true).unwrap();
     assert!(sync.transfer.is_some());
     sync.tick(&[], &state, 10_001, true).unwrap();
     assert!(sync.transfer.is_none());
-    let effects = sync
-        .receive(PEER_B, &message, &state, NOW, 10_002, true)
-        .unwrap();
+    let effects = sync.receive(PEER_B, &message, &state, NOW, 10_002, true).unwrap();
     assert!(!effects.outbound.is_empty());
     assert!(effects.outbound.iter().all(|(peer, _)| *peer == PEER_B));
 }
@@ -253,10 +220,7 @@ fn packet_roundtrips_and_rejects_bad_lengths() {
             id: [3; 32],
             length: MAX_SNAPSHOT as u32,
         },
-        Message::SnapshotFetch {
-            id: [3; 32],
-            index: 1,
-        },
+        Message::SnapshotFetch { id: [3; 32], index: 1 },
         Message::SnapshotChunk {
             id: [3; 32],
             index: 1,
@@ -279,14 +243,7 @@ fn packet_roundtrips_and_rejects_bad_lengths() {
         .encode()
         .is_err()
     );
-    assert!(
-        Message::SnapshotManifest {
-            id: [0; 32],
-            length: 1,
-        }
-        .encode()
-        .is_err()
-    );
+    assert!(Message::SnapshotManifest { id: [0; 32], length: 1 }.encode().is_err());
     let mut truncated = packet(Message::Ack {
         head: (0, bee_core::management::CommitId::EMPTY),
     });
@@ -320,23 +277,17 @@ fn out_of_order_records_fill_gaps_and_duplicates_are_idempotent() {
     let mut sync = Sync::new(NET, EPOCH).unwrap();
     for index in [1usize, 2, 3] {
         let record = packet(Message::Record(commits[index].clone()));
-        let effects = sync
-            .receive(PEER_A, &record, &state, NOW, NOW, true)
-            .unwrap();
+        let effects = sync.receive(PEER_A, &record, &state, NOW, NOW, true).unwrap();
         assert!(effects.candidate.is_none());
     }
     assert_eq!(sync.resources(), (3, 0));
     let first = packet(Message::Record(commits[0].clone()));
-    let effects = sync
-        .receive(PEER_A, &first, &state, NOW, NOW, true)
-        .unwrap();
+    let effects = sync.receive(PEER_A, &first, &state, NOW, NOW, true).unwrap();
     let candidate = effects.candidate.expect("contiguous tail advances");
     assert_eq!(candidate.head().0, 4);
     state = candidate;
     let duplicate = packet(Message::Record(commits[1].clone()));
-    let effects = sync
-        .receive(PEER_A, &duplicate, &state, NOW, NOW, true)
-        .unwrap();
+    let effects = sync.receive(PEER_A, &duplicate, &state, NOW, NOW, true).unwrap();
     assert!(effects.candidate.is_none());
     assert_eq!(state.head().0, 4);
 }
@@ -351,9 +302,7 @@ fn fake_progress_only_triggers_a_bounded_fetch() {
         head: (100, bee_core::management::CommitId::from_bytes([9; 32])),
         digest: [7; 32],
     });
-    let effects = sync
-        .receive(PEER_A, &hello, &state, NOW, NOW, true)
-        .unwrap();
+    let effects = sync.receive(PEER_A, &hello, &state, NOW, NOW, true).unwrap();
     assert!(effects.candidate.is_none());
     assert_eq!(effects.outbound.len(), 1);
     let Packet {
@@ -389,8 +338,7 @@ fn pending_store_duplicate_is_retired_against_the_durable_head() {
         .unwrap()
         .candidate
         .unwrap();
-    sync.receive(PEER_B, &record, &state, NOW, 1, false)
-        .unwrap();
+    sync.receive(PEER_B, &record, &state, NOW, 1, false).unwrap();
     assert_eq!(sync.resources().0, 1);
     let effects = sync.tick(&[], &published, 2, true).unwrap();
     assert!(effects.candidate.is_none());
@@ -417,15 +365,8 @@ fn pending_store_conflicting_seal_is_not_lost_after_publish() {
         .unwrap();
     let alternate = Op::signed(&root, claims(1), add_member([0xfe; 32])).unwrap();
     let fork = state.prepare(alternate, &root, NOW).unwrap();
-    sync.receive(
-        PEER_B,
-        &packet(Message::Record(fork)),
-        &state,
-        NOW,
-        1,
-        false,
-    )
-    .unwrap();
+    sync.receive(PEER_B, &packet(Message::Record(fork)), &state, NOW, 1, false)
+        .unwrap();
     // Busy storage must not expire a verified seal before the durable head can classify it.
     sync.tick(&[], &state, 60_001, false).unwrap();
     assert_eq!(sync.resources().0, 1);
@@ -447,19 +388,12 @@ fn busy_host_buffers_without_publishing() {
     let mut sync = Sync::new(NET, EPOCH).unwrap();
     for commit in commits.iter().take(3) {
         let record = packet(Message::Record(commit.clone()));
-        let effects = sync
-            .receive(PEER_A, &record, &state, NOW, NOW, false)
-            .unwrap();
+        let effects = sync.receive(PEER_A, &record, &state, NOW, NOW, false).unwrap();
         assert!(effects.candidate.is_none());
         assert!(effects.outbound.is_empty());
     }
     assert_eq!(sync.resources().0, 3);
-    assert!(
-        sync.tick(&[], &state, NOW, false)
-            .unwrap()
-            .outbound
-            .is_empty()
-    );
+    assert!(sync.tick(&[], &state, NOW, false).unwrap().outbound.is_empty());
     let effects = sync.tick(&[PEER_A], &state, NOW, true).unwrap();
     assert_eq!(effects.outbound.len(), 1);
     assert_eq!(effects.outbound[0].0, PEER_A);
@@ -472,8 +406,7 @@ fn busy_host_buffers_without_publishing() {
     // Independent records from one Peer stay inside the per-Peer waiting bound.
     for commit in commits.iter().skip(5).take(30) {
         let record = packet(Message::Record(commit.clone()));
-        sync.receive(PEER_A, &record, &state, NOW, NOW, false)
-            .unwrap();
+        sync.receive(PEER_A, &record, &state, NOW, NOW, false).unwrap();
     }
     let (records, bytes) = sync.resources();
     assert_eq!(records, MAX_PER_PEER);
@@ -486,16 +419,9 @@ fn signed_snapshot_completes_and_rejects_tampering_and_old_floors() {
     let current = snapshot_bytes(&root, 3);
     let mut state = State::new(NET, root.public(), EPOCH).unwrap();
     let mut sync = Sync::new(NET, EPOCH).unwrap();
-    let candidate = receive_snapshot(
-        &mut sync,
-        &state,
-        PEER_A,
-        snapshot_id(&current),
-        &current,
-        NOW,
-    )
-    .unwrap()
-    .expect("a complete signed snapshot installs");
+    let candidate = receive_snapshot(&mut sync, &state, PEER_A, snapshot_id(&current), &current, NOW)
+        .unwrap()
+        .expect("a complete signed snapshot installs");
     assert_eq!(candidate.head().0, 3);
     state = candidate;
 
@@ -505,16 +431,9 @@ fn signed_snapshot_completes_and_rejects_tampering_and_old_floors() {
     tampered[last] ^= 0x80;
     let mut sync = Sync::new(NET, EPOCH).unwrap();
     assert!(
-        receive_snapshot(
-            &mut sync,
-            &state,
-            PEER_A,
-            snapshot_id(&current),
-            &tampered,
-            NOW
-        )
-        .unwrap()
-        .is_none()
+        receive_snapshot(&mut sync, &state, PEER_A, snapshot_id(&current), &tampered, NOW)
+            .unwrap()
+            .is_none()
     );
     assert_eq!(sync.resources().1, 0);
 
@@ -523,16 +442,9 @@ fn signed_snapshot_completes_and_rejects_tampering_and_old_floors() {
     forged[100] ^= 1;
     let mut sync = Sync::new(NET, EPOCH).unwrap();
     assert!(
-        receive_snapshot(
-            &mut sync,
-            &state,
-            PEER_A,
-            snapshot_id(&forged),
-            &forged,
-            NOW
-        )
-        .unwrap()
-        .is_none()
+        receive_snapshot(&mut sync, &state, PEER_A, snapshot_id(&forged), &forged, NOW)
+            .unwrap()
+            .is_none()
     );
 
     // A valid but older snapshot may never erase the local floor.
@@ -560,9 +472,7 @@ fn relayed_seals_verify_and_a_digest_claim_never_disables() {
     assert_eq!(first.head().1, commits[0].id().unwrap());
     state = first;
     // The same inner seal only changed its outer sender.
-    let relayed = sync
-        .receive(PEER_B, &record, &state, NOW, NOW, true)
-        .unwrap();
+    let relayed = sync.receive(PEER_B, &record, &state, NOW, NOW, true).unwrap();
     assert!(relayed.candidate.is_none());
 
     let hello = packet(Message::Hello {
@@ -570,22 +480,13 @@ fn relayed_seals_verify_and_a_digest_claim_never_disables() {
         head: state.head(),
         digest: [0xee; 32],
     });
-    let effects = sync
-        .receive(PEER_B, &hello, &state, NOW, NOW, true)
-        .unwrap();
+    let effects = sync.receive(PEER_B, &hello, &state, NOW, NOW, true).unwrap();
     assert!(effects.candidate.is_none());
     assert!(!state.is_unavailable());
 
     let checkpoint = state.signed_checkpoint(&root).unwrap();
     let effects = sync
-        .receive(
-            PEER_B,
-            &packet(Message::Checkpoint(checkpoint)),
-            &state,
-            NOW,
-            NOW,
-            true,
-        )
+        .receive(PEER_B, &packet(Message::Checkpoint(checkpoint)), &state, NOW, NOW, true)
         .unwrap();
     assert!(effects.candidate.is_none());
 

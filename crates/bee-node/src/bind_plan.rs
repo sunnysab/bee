@@ -85,10 +85,7 @@ pub(crate) struct ResolvedBinds {
 
 impl ResolvedBinds {
     pub(crate) fn addresses(&self) -> Vec<SocketAddr> {
-        self.candidates
-            .iter()
-            .map(|candidate| candidate.address)
-            .collect()
+        self.candidates.iter().map(|candidate| candidate.address).collect()
     }
 
     pub(crate) fn interfaces(&self) -> Vec<Option<String>> {
@@ -110,12 +107,7 @@ fn usable(address: &Address) -> bool {
         && !ip.is_multicast()
         && !ip.is_loopback()
         && match ip {
-            IpAddr::V4(ip) => {
-                !ip.is_link_local()
-                    && !ip.is_broadcast()
-                    && ip.octets()[0] != 0
-                    && ip.octets()[0] < 224
-            }
+            IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast() && ip.octets()[0] != 0 && ip.octets()[0] < 224,
             IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
         }
 }
@@ -228,10 +220,7 @@ pub(crate) fn resolve(plan: &BindPlan, interfaces: &[InterfaceInfo]) -> Result<R
                     || interfaces.iter().any(|interface| {
                         interface.up
                             && !interface.loopback
-                            && interface
-                                .addresses
-                                .iter()
-                                .any(|current| current.ip == address.ip())
+                            && interface.addresses.iter().any(|current| current.ip == address.ip())
                     });
                 if !present {
                     waits.push((Some(index), BindWait::AddressUnavailable));
@@ -240,8 +229,7 @@ pub(crate) fn resolve(plan: &BindPlan, interfaces: &[InterfaceInfo]) -> Result<R
                 }
             }
             BindDeclaration::Interface { name, port } => {
-                let Some(interface) = interfaces.iter().find(|interface| &interface.name == name)
-                else {
+                let Some(interface) = interfaces.iter().find(|interface| &interface.name == name) else {
                     waits.push((Some(index), BindWait::InterfaceNotFound));
                     continue;
                 };
@@ -376,11 +364,7 @@ mod tests {
                 BindDeclaration::Address("10.0.0.1:42".parse().unwrap()),
             ],
         );
-        let interfaces = [interface(
-            "dual",
-            &["fd20::5", "10.0.0.1", "10.0.0.3"],
-            true,
-        )];
+        let interfaces = [interface("dual", &["fd20::5", "10.0.0.1", "10.0.0.3"], true)];
         let resolved = resolve(&plan, &interfaces).unwrap();
         assert_eq!(
             resolved.candidates,

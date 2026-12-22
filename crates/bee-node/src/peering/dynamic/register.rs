@@ -13,11 +13,7 @@ impl Node {
         }
     }
 
-    pub(crate) fn dynamic_link_id(
-        &self,
-        grant: &MemberGrant,
-        trust: &DynamicPeeringTrust,
-    ) -> Result<PeerLinkId> {
+    pub(crate) fn dynamic_link_id(&self, grant: &MemberGrant, trust: &DynamicPeeringTrust) -> Result<PeerLinkId> {
         let expected = &trust.expected;
         let local_root = trust.declaration.recipient_root;
         let remote_root = trust.declaration.publisher_root;
@@ -30,12 +26,7 @@ impl Node {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
         Ok(PeerLinkId {
-            pair: NetworkPairId::derive(
-                self.trust.network,
-                &local_root,
-                expected.publisher,
-                &remote_root,
-            )?,
+            pair: NetworkPairId::derive(self.trust.network, &local_root, expected.publisher, &remote_root)?,
             local_root,
             remote_root,
             local_network: self.trust.network,
@@ -53,10 +44,7 @@ impl Node {
     }
 
     /// 全部候选通过校验后再注册，避免配置顺序决定哪条链路先占用路由。
-    pub(crate) fn register_dynamic_links(
-        &mut self,
-        configs: Vec<DynamicLinkConfig>,
-    ) -> Result<Vec<PeerContextId>> {
+    pub(crate) fn register_dynamic_links(&mut self, configs: Vec<DynamicLinkConfig>) -> Result<Vec<PeerContextId>> {
         if configs.is_empty() {
             return Ok(Vec::new());
         }
@@ -82,11 +70,10 @@ impl Node {
                 return Err(Error::Rpc(RpcFailure::PeeringContextCollision));
             }
             if transit_grants.len() > 16
-                || transit_grants.iter().enumerate().any(|(i, grant)| {
-                    transit_grants[..i]
-                        .iter()
-                        .any(|prior| prior.same_authorization(grant))
-                })
+                || transit_grants
+                    .iter()
+                    .enumerate()
+                    .any(|(i, grant)| transit_grants[..i].iter().any(|prior| prior.same_authorization(grant)))
             {
                 return Err(Error::Invalid("PEERING_BAD_TRANSIT_GRANT"));
             }
@@ -100,14 +87,8 @@ impl Node {
                     .access_gate
                     .management_view
                     .as_ref()
-                    .ok_or(Error::Governance(
-                        bee_core::management::GovernanceError::NotEnabled,
-                    ))?;
-                declaration.verify_for_network(
-                    id.local_network,
-                    id.remote_network,
-                    view.wall_at(None),
-                )?;
+                    .ok_or(Error::Governance(bee_core::management::GovernanceError::NotEnabled))?;
+                declaration.verify_for_network(id.local_network, id.remote_network, view.wall_at(None))?;
                 let digest = peering_content_digest(&declaration.encode()?);
                 Some((declaration, digest))
             } else {
@@ -311,9 +292,7 @@ impl Node {
         {
             attempt.trust = registered.handshake_trust(&grant, wall, now)?.clone();
         }
-        attempt
-            .state
-            .read(&payload, &grant, &attempt.trust.expected, wall)?;
+        attempt.state.read(&payload, &grant, &attempt.trust.expected, wall)?;
         let admit = if link.local_role == Role::Member {
             Some(Payload::PeeringAdmit {
                 instance: Box::new(attempt.instance.encode()?),
@@ -369,18 +348,13 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn local_peering_grant(
-        &self,
-        purpose: GrantPurpose,
-    ) -> Result<(PeerContextId, &MemberGrant)> {
+    pub(crate) fn local_peering_grant(&self, purpose: GrantPurpose) -> Result<(PeerContextId, &MemberGrant)> {
         let mut matches = self
             .peering
             .dynamic_links
             .values()
             .filter(|link| link.route.is_some() && link.local_grant.purpose == purpose);
-        let link = matches
-            .next()
-            .ok_or(Error::Invalid("BAD_PEERING_CONTEXT"))?;
+        let link = matches.next().ok_or(Error::Invalid("BAD_PEERING_CONTEXT"))?;
         if matches.next().is_some() {
             return Err(Error::Invalid("BAD_PEERING_CONTEXT"));
         }
@@ -388,11 +362,7 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn replace_local_peering_grant(
-        &mut self,
-        context: PeerContextId,
-        grant: MemberGrant,
-    ) -> Result<()> {
+    pub(crate) fn replace_local_peering_grant(&mut self, context: PeerContextId, grant: MemberGrant) -> Result<()> {
         let link = self
             .peering
             .dynamic_links

@@ -144,11 +144,7 @@ pub(super) fn first_start(directory: &Path) -> Result<Option<(u64, u64)>> {
 /// 保持原样。比对不一致或删除失败都保留原错误，只在 stderr 多写一行原因，不吞掉失败本身。
 /// 标记已经不存在说明没有东西被留下，不报告。已经落下部分状态时重跑会被 `Plane::open` 的开头
 /// 检查拒绝，这是 fail-closed。
-pub(super) fn rollback_first_start(
-    directory: &Path,
-    marker: Option<(u64, u64)>,
-    error: Error,
-) -> Error {
+pub(super) fn rollback_first_start(directory: &Path, marker: Option<(u64, u64)>, error: Error) -> Error {
     let Some(created) = marker else {
         return error;
     };

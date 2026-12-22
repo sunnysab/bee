@@ -42,9 +42,7 @@ fn dht_client(bootstrap: &[SocketAddrV4]) -> Result<DhtBackend> {
 
 #[cfg(feature = "connectivity-mapping")]
 fn runtime() -> Result<tokio::runtime::Runtime> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     Ok(runtime)
 }
 
@@ -57,9 +55,7 @@ fn poll_until(deadline: Instant, mut ready: impl FnMut() -> Result<bool>) -> Res
         if ready()? {
             return Ok(true);
         }
-        std::thread::sleep(
-            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
-        );
+        std::thread::sleep(Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())));
     }
     Ok(false)
 }
@@ -101,12 +97,7 @@ impl Cycle {
         Ok(cycle.expect("queued tracked cycle"))
     }
 
-    fn wait(
-        self,
-        node: &mut Node,
-        deadline: Instant,
-        mut drive_io: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+    fn wait(self, node: &mut Node, deadline: Instant, mut drive_io: impl FnMut() -> Result<()>) -> Result<()> {
         let discovery = node.discovery.as_mut().expect("worker");
         if !poll_until(deadline, || {
             drive_io()?;
@@ -114,13 +105,10 @@ impl Cycle {
         })? {
             return Err(Error::Invalid("DISCOVERY_CYCLE_TIMEOUT"));
         }
-        if !super::lock(&discovery.results)
-            .as_ref()
-            .is_some_and(|batch| {
-                batch.sequence.max(batch.retained_sequence) > self.before
-                    && matches!(batch.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
-            })
-        {
+        if !super::lock(&discovery.results).as_ref().is_some_and(|batch| {
+            batch.sequence.max(batch.retained_sequence) > self.before
+                && matches!(batch.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
+        }) {
             return Err(Error::Invalid("DISCOVERY_CYCLE_NO_LOOKUP"));
         }
         Ok(())
@@ -183,10 +171,7 @@ fn binding_fence_requires_live_matching_nonterminal_revision() {
         revision: 12,
         valid: true,
     });
-    assert!(
-        !fence.current(),
-        "kernel recovery cannot revive an old approval"
-    );
+    assert!(!fence.current(), "kernel recovery cannot revive an old approval");
     let fresh = super::BindingFence {
         reader: fence.reader.clone(),
         expected_revision: 12,
@@ -260,14 +245,8 @@ fn only_the_strict_announce_mode_permits_an_announcement() {
     assert!(managed_announce_allows(None));
     let announce = Some((true, Some(DhtMode::Announce)));
     assert!(managed_announce_allows(announce));
-    assert!(!managed_announce_allows(Some((
-        true,
-        Some(DhtMode::Lookup)
-    ))));
-    assert!(!managed_announce_allows(Some((
-        false,
-        Some(DhtMode::Announce)
-    ))));
+    assert!(!managed_announce_allows(Some((true, Some(DhtMode::Lookup)))));
+    assert!(!managed_announce_allows(Some((false, Some(DhtMode::Announce)))));
 }
 
 #[cfg(feature = "connectivity-mapping")]
@@ -339,10 +318,7 @@ fn an_approved_tuple_is_announced_under_the_queried_key() -> Result<()> {
     // The Node's own real bound mesh socket is the tuple a mapping answer would externalise.
     let own = mesh_addr(&nodes[0])?;
     let runtime = runtime()?;
-    nodes[0].enable_discovery(
-        announcing_config(&scratch, b_id, bootstrap.clone()),
-        runtime.handle(),
-    )?;
+    nodes[0].enable_discovery(announcing_config(&scratch, b_id, bootstrap.clone()), runtime.handle())?;
     nodes[0]
         .discovery
         .as_mut()
@@ -379,31 +355,22 @@ fn an_approved_tuple_is_announced_under_the_queried_key() -> Result<()> {
 
 #[cfg(feature = "connectivity-mapping")]
 #[test]
-fn changed_mapping_republishes_before_the_periodic_lookup_and_allows_cold_discovery() -> Result<()>
-{
+fn changed_mapping_republishes_before_the_periodic_lookup_and_allows_cold_discovery() -> Result<()> {
     let scratch = Scratch::new()?;
     let routers = mainline::Testnet::builder(2).build()?;
-    let bootstrap: Vec<_> = routers
-        .bootstrap
-        .iter()
-        .map(|addr| addr.parse().unwrap())
-        .collect();
+    let bootstrap: Vec<_> = routers.bootstrap.iter().map(|addr| addr.parse().unwrap()).collect();
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     // 让发布者在同时发起时有优先权；误拨本机旧地址会妨碍处理对端的握手。
     let (a, b) = if a.id() > b.id() { (a, b) } else { (b, a) };
     let reader = Scratch::new()?;
-    DiscoverySecret::create(&scratch.record(), network_id(&a.public()))?
-        .copy_to(&reader.record())?;
+    DiscoverySecret::create(&scratch.record(), network_id(&a.public()))?.copy_to(&reader.record())?;
     let (a_id, b_id) = (a.id(), b.id());
     let runtime = runtime()?;
     let mut nodes = pair(a, b)?;
     let mesh = mesh_addr(&nodes[1])?;
     let previous = std::net::UdpSocket::bind("127.0.0.1:0")?;
     let old = SocketAddrV4::new(Ipv4Addr::LOCALHOST, previous.local_addr()?.port());
-    nodes[1].enable_discovery(
-        announcing_config(&scratch, a_id, bootstrap.clone()),
-        runtime.handle(),
-    )?;
+    nodes[1].enable_discovery(announcing_config(&scratch, a_id, bootstrap.clone()), runtime.handle())?;
     let published = |node: &mut Node, count: u64| {
         poll_until(Instant::now() + CYCLE_TIMEOUT, || {
             let stats = node.statistics_snapshot(crate::experiment::WALL, 0);
@@ -470,10 +437,7 @@ fn no_forbidden_approval_is_ever_announced() -> Result<()> {
     let hint = mesh_addr(&nodes[1])?;
     let foreign: SocketAddrV4 = "127.0.0.2:41000".parse().expect("literal tuple");
     let runtime = runtime()?;
-    nodes[0].enable_discovery(
-        announcing_config(&scratch, b_id, bootstrap.clone()),
-        runtime.handle(),
-    )?;
+    nodes[0].enable_discovery(announcing_config(&scratch, b_id, bootstrap.clone()), runtime.handle())?;
 
     let deadline = Instant::now() + Duration::from_secs(30);
     // A generation this worker never had and an already expired approval are each refused on their
@@ -529,14 +493,8 @@ fn no_forbidden_approval_is_ever_announced() -> Result<()> {
     );
     let searcher = dht_client(&bootstrap)?;
     let seen = searcher.lookup(key)?;
-    assert!(
-        seen.contains(&hint),
-        "the published hint never arrived: {seen:?}"
-    );
-    assert!(
-        !seen.contains(&own),
-        "a forbidden approval was announced: {seen:?}"
-    );
+    assert!(seen.contains(&hint), "the published hint never arrived: {seen:?}");
+    assert!(!seen.contains(&own), "a forbidden approval was announced: {seen:?}");
     assert!(
         !seen.contains(&foreign),
         "a foreign-WAN approval was announced: {seen:?}"
@@ -561,10 +519,7 @@ fn the_rotated_out_key_announces_from_the_same_cycle() -> Result<()> {
     let mut nodes = pair(a, b)?;
     let own = mesh_addr(&nodes[0])?;
     let runtime = runtime()?;
-    nodes[0].enable_discovery(
-        announcing_config(&scratch, b_id, bootstrap.clone()),
-        runtime.handle(),
-    )?;
+    nodes[0].enable_discovery(announcing_config(&scratch, b_id, bootstrap.clone()), runtime.handle())?;
     // One rotation keeps the previous key in memory only; both keys share the single cycle.
     nodes[0].rotate_discovery_secret(60_000)?;
     nodes[0]
@@ -603,10 +558,7 @@ fn an_expired_rotation_window_is_never_announced() -> Result<()> {
     let mut nodes = pair(a, b)?;
     let own = mesh_addr(&nodes[0])?;
     let runtime = runtime()?;
-    nodes[0].enable_discovery(
-        announcing_config(&scratch, b_id, bootstrap.clone()),
-        runtime.handle(),
-    )?;
+    nodes[0].enable_discovery(announcing_config(&scratch, b_id, bootstrap.clone()), runtime.handle())?;
     // Model a window already closed when the worker applies the rotation. The previous key
     // exists, but even the first odd cycle must fall back to the current key.
     nodes[0].rotate_discovery_secret(0)?;
@@ -632,20 +584,12 @@ fn an_expired_rotation_window_is_never_announced() -> Result<()> {
     assert!(sent, "the approved worker never completed a PUT");
     let cleanup = nodes[0].stop_discovery();
     runtime.block_on(cleanup.wait())?;
-    let current = *DiscoverySecret::load(&scratch.record(), network)?
-        .current()?
-        .as_bytes();
-    assert!(
-        current != rotated_out,
-        "the worker did not rotate the discovery key"
-    );
+    let current = *DiscoverySecret::load(&scratch.record(), network)?.current()?.as_bytes();
+    assert!(current != rotated_out, "the worker did not rotate the discovery key");
 
     let searcher = dht_client(&bootstrap)?;
     let announced = poll_until(deadline, || Ok(searcher.lookup(current)?.contains(&own)))?;
-    assert!(
-        announced,
-        "the current key never received the approved tuple"
-    );
+    assert!(announced, "the current key never received the approved tuple");
     let seen = searcher.lookup(rotated_out)?;
     assert!(
         !seen.contains(&own),
@@ -675,9 +619,7 @@ fn refresh_worker_clock(discovery: &Discovery) -> Result<()> {
     let previous = discovery.worker_clock().expect("initial sample");
     let deadline = Instant::now() + Duration::from_secs(3);
     // Don't send the wakeup in the same millisecond as the last sample.
-    assert!(poll_until(deadline, || Ok(
-        discovery.now_for_test() > previous
-    ))?);
+    assert!(poll_until(deadline, || Ok(discovery.now_for_test() > previous))?);
     assert!(discovery.control.try_send(super::Command::Revoke).is_ok());
     assert!(
         poll_until(deadline, || Ok(discovery.worker_clock() > Some(previous)))?,
@@ -712,10 +654,7 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
         let mut nodes = pair(a, b)?;
         let own = mesh_addr(&nodes[0])?;
         let runtime = runtime()?;
-        nodes[0].enable_discovery(
-            announcing_config(&scratch, b_id, bootstrap.clone()),
-            runtime.handle(),
-        )?;
+        nodes[0].enable_discovery(announcing_config(&scratch, b_id, bootstrap.clone()), runtime.handle())?;
         one_cycle(&mut nodes[0])?;
         let (entered, release) = pause_next_lookup(&nodes[0]);
         let fact = candidate(own, 0, 200);
@@ -769,10 +708,7 @@ fn frozen_and_slow_node_clocks_never_renew_a_queued_mapping_fact() -> Result<()>
             discovery.allow();
             discovery.approve(0, Some(fact), &mut window);
             assert!(window.as_ref().expect("fact survives generations").expires <= first);
-            assert!(
-                discovery.approved.is_none(),
-                "an expired fact revived after withdrawal"
-            );
+            assert!(discovery.approved.is_none(), "an expired fact revived after withdrawal");
         }
         runtime.block_on(nodes[0].disable_discovery())?;
         searcher.close()?;
@@ -863,15 +799,11 @@ impl ObservedRouter {
 #[test]
 fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Result<()> {
     // 提前返回或断言失败时，节点须在运行时等待阻塞线程前析构并通知发现线程停止。
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     // One real SDK server: all candidates use this observer, never a second bootstrap route.
     let testnet = mainline::Testnet::builder(1).build()?;
-    let server = testnet.bootstrap[0]
-        .parse()
-        .expect("literal loopback router");
+    let server = testnet.bootstrap[0].parse().expect("literal loopback router");
     let mut router = ObservedRouter::new(server)?;
     let bootstrap = vec![router.address()?];
     let (a, b) = (Identity::generate()?, Identity::generate()?);
@@ -881,10 +813,7 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
     let node = &mut nodes[0];
     let own = mesh_addr(node)?;
     let answer = crate::connectivity::mapping::injected_discovery_watch(node, &runtime)?;
-    node.enable_discovery(
-        announcing_config(&scratch, b_id, bootstrap.clone()),
-        runtime.handle(),
-    )?;
+    node.enable_discovery(announcing_config(&scratch, b_id, bootstrap.clone()), runtime.handle())?;
     router.cycle(node)?;
     refresh_worker_clock(node.discovery.as_ref().expect("worker"))?;
     let revision = answer.borrow().revision;
@@ -919,10 +848,7 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
         .expect("production conversion")
         .expires;
     assert!(node.discovery.as_ref().expect("worker").approved.is_some());
-    assert!(
-        Instant::now() < first,
-        "the first finite window must be live"
-    );
+    assert!(Instant::now() < first, "the first finite window must be live");
     assert!(poll_until(Instant::now() + CYCLE_TIMEOUT, || {
         router.pump()?;
         Ok(Instant::now() >= first)
@@ -932,10 +858,7 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
 
     let cleanup = node.stop_discovery();
     runtime.block_on(cleanup.wait())?;
-    node.enable_discovery(
-        announcing_config(&scratch, b_id, bootstrap),
-        runtime.handle(),
-    )?;
+    node.enable_discovery(announcing_config(&scratch, b_id, bootstrap), runtime.handle())?;
     let deadline = Instant::now() + CYCLE_TIMEOUT;
     router.cycle_until(node, deadline)?;
     let before = router.puts;
@@ -945,30 +868,15 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
         node.port_mapping_tick(0);
         node.discovery_tick(crate::experiment::WALL, 0)?;
         assert!(node.discovery.as_ref().expect("worker").approved.is_none());
-        assert!(
-            node.discovery_announcement_window
-                .as_ref()
-                .expect("retained")
-                .expires
-                <= first
-        );
+        assert!(node.discovery_announcement_window.as_ref().expect("retained").expires <= first);
         router.cycle_until(node, deadline)?;
     }
     let retained = node.port_mapping_observation().expect("unchanged mapping");
     assert_eq!(retained.generation, original.generation);
     assert_eq!(retained.observed_ms, original.observed_ms);
-    assert_eq!(
-        retained.validation_deadline_ms,
-        original.validation_deadline_ms
-    );
-    assert_eq!(
-        router.puts, before,
-        "an expired fact produced a new wire PUT"
-    );
-    assert!(
-        router.requests > requests,
-        "lookup must still run through the observer"
-    );
+    assert_eq!(retained.validation_deadline_ms, original.validation_deadline_ms);
+    assert_eq!(router.puts, before, "an expired fact produced a new wire PUT");
+    assert!(router.requests > requests, "lookup must still run through the observer");
 
     // Even at the same logical time and external port, a real notification is a new fact.
     answer.send_replace(notification(10_000));
@@ -979,13 +887,7 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
     assert_eq!(renewed.observed_ms, original.observed_ms);
     assert_eq!(renewed.external, original.external);
     assert!(node.discovery.as_ref().expect("worker").approved.is_some());
-    assert!(
-        node.discovery_announcement_window
-            .as_ref()
-            .expect("new fact")
-            .expires
-            > first
-    );
+    assert!(node.discovery_announcement_window.as_ref().expect("new fact").expires > first);
     let deadline = Instant::now() + Duration::from_secs(8);
     let put = poll_until(deadline, || {
         router.cycle_until(node, deadline)?;
@@ -1000,14 +902,10 @@ fn a_frozen_mapping_deadline_survives_production_stop_cleanup_and_enable() -> Re
 #[cfg(feature = "connectivity-mapping")]
 #[test]
 fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     let testnet = mainline::Testnet::builder(1).build()?;
-    let server = testnet.bootstrap[0]
-        .parse()
-        .expect("literal loopback router");
+    let server = testnet.bootstrap[0].parse().expect("literal loopback router");
     let mut router = ObservedRouter::new(server)?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let _key = protected_key(&scratch, network_id(&a.public()))?;
@@ -1022,21 +920,12 @@ fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> R
     )?;
     router.cycle(node)?;
     let (entered, release) = pause_next_lookup(node);
-    crate::connectivity::mapping::tests::announced(
-        &answer,
-        own,
-        own,
-        Some(Duration::from_secs(30)),
-    );
+    crate::connectivity::mapping::tests::announced(&answer, own, own, Some(Duration::from_secs(30)));
     node.poll(crate::experiment::WALL, 0)?;
     let discovery = node.discovery.as_ref().expect("worker");
     let approved = discovery.approved.expect("production approval");
     let epoch = discovery.permit_epoch.load(super::Ordering::Acquire);
-    let expires = node
-        .discovery_announcement_window
-        .as_ref()
-        .expect("window")
-        .expires;
+    let expires = node.discovery_announcement_window.as_ref().expect("window").expires;
     let deadline = Instant::now() + CYCLE_TIMEOUT;
     let cycle = Cycle::start_until(node, deadline)?;
     entered
@@ -1045,28 +934,18 @@ fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> R
     let discovery = node.discovery.as_ref().expect("worker");
     let sample = discovery.worker_clock();
     // Hold a known sample behind real time once, then exercise ordinary dense host polling.
-    assert!(poll_until(deadline, || Ok(
-        Some(discovery.now_for_test()) > sample
-    ))?);
+    assert!(poll_until(deadline, || Ok(Some(discovery.now_for_test()) > sample))?);
     for _ in 0..128 {
         node.poll(crate::experiment::WALL, 0)?;
         let discovery = node.discovery.as_ref().expect("worker");
-        assert_eq!(
-            discovery.worker_clock(),
-            sample,
-            "lookup must remain parked"
-        );
+        assert_eq!(discovery.worker_clock(), sample, "lookup must remain parked");
         assert!(
             discovery.approved == Some(approved),
             "one fact changed its approval deadline"
         );
         assert_eq!(discovery.permit_epoch.load(super::Ordering::Acquire), epoch);
         assert!(
-            node.discovery_announcement_window
-                .as_ref()
-                .expect("window")
-                .expires
-                == expires,
+            node.discovery_announcement_window.as_ref().expect("window").expires == expires,
             "one fact changed its absolute window"
         );
     }
@@ -1094,14 +973,10 @@ fn dense_production_polls_keep_one_mapping_permit_and_dispatch_a_real_put() -> R
 #[cfg(feature = "connectivity-mapping")]
 #[test]
 fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = Scratch::new()?;
     let testnet = mainline::Testnet::builder(1).build()?;
-    let server = testnet.bootstrap[0]
-        .parse()
-        .expect("literal loopback router");
+    let server = testnet.bootstrap[0].parse().expect("literal loopback router");
     let mut router = ObservedRouter::new(server)?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let _key = protected_key(&scratch, network_id(&a.public()))?;
@@ -1116,12 +991,7 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
     )?;
     router.cycle(node)?;
     let (entered, release) = pause_next_lookup(node);
-    crate::connectivity::mapping::tests::announced(
-        &answer,
-        own,
-        own,
-        Some(Duration::from_secs(30)),
-    );
+    crate::connectivity::mapping::tests::announced(&answer, own, own, Some(Duration::from_secs(30)));
     node.poll(crate::experiment::WALL, 0)?;
     let discovery = node.discovery.as_ref().expect("worker");
     assert!(discovery.approved.is_some());
@@ -1143,11 +1013,7 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
         true,
         crate::experiment::WALL,
     );
-    let view = node
-        .access_gate
-        .management_view
-        .as_mut()
-        .expect("signed view");
+    let view = node.access_gate.management_view.as_mut().expect("signed view");
     view.routes_required = true;
     view.routes_version = 0;
     assert!(node.management_ready());
@@ -1170,19 +1036,14 @@ fn pending_mapping_revokes_the_inflight_permit_before_suspension_starts() -> Res
             crate::connectivity::mapping::tests::binding(*own.ip()),
             runtime.handle()
         ),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::AlreadyActive
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::AlreadyActive))
     ));
     assert!(node.discovery.as_ref().expect("worker").approved.is_none());
     assert!(node.discovery.as_ref().expect("worker").is_allowed());
     release.send(()).expect("lookup still parked");
     cycle.wait(node, deadline, || router.pump())?;
     router.cycle_until(node, deadline)?;
-    assert_eq!(
-        router.puts, puts,
-        "a suspended mapping dispatched a new PUT"
-    );
+    assert_eq!(router.puts, puts, "a suspended mapping dispatched a new PUT");
     assert!(router.requests > 0, "lookup must still use the real SDK");
     runtime.block_on(node.disable_discovery())?;
     runtime.block_on(node.disable_port_mapping())?;
@@ -1201,22 +1062,16 @@ fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<(
         let runtime = runtime()?;
         let mut nodes = pair(a, b)?;
         let own = mesh_addr(&nodes[0])?;
-        nodes[0].enable_discovery(
-            announcing_config(&scratch, b_id, bootstrap.clone()),
-            runtime.handle(),
-        )?;
+        nodes[0].enable_discovery(announcing_config(&scratch, b_id, bootstrap.clone()), runtime.handle())?;
         // Wait for the startup lookup without scheduling another cycle. If the worker drains a
         // cycle command at the end of startup, the next pause can catch that leftover work
         // before the worker has consumed the approval and the intended cycle command.
         let discovery = nodes[0].discovery.as_ref().expect("worker");
         assert!(
             poll_until(Instant::now() + CYCLE_TIMEOUT, || {
-                Ok(super::lock(&discovery.results)
-                    .as_ref()
-                    .is_some_and(|snapshot| {
-                        snapshot.sequence > 0
-                            && matches!(snapshot.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
-                    }))
+                Ok(super::lock(&discovery.results).as_ref().is_some_and(|snapshot| {
+                    snapshot.sequence > 0 && matches!(snapshot.error, None | Some("DISCOVERY_LOOKUP_EMPTY"))
+                }))
             })?,
             "startup lookup did not complete"
         );
@@ -1254,16 +1109,12 @@ fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<(
                 Err(super::TrySendError::Full(_))
             ));
             if action == "replace" {
-                let changed =
-                    SocketAddrV4::new(*own.ip(), if own.port() == 41000 { 41001 } else { 41000 });
+                let changed = SocketAddrV4::new(*own.ip(), if own.port() == 41000 { 41001 } else { 41000 });
                 discovery.approve(1, Some(candidate(changed, 1, 60_000)), &mut window);
             } else if action == "revoke" {
                 discovery.approve(1, None, &mut window);
             }
-            assert!(
-                discovery.is_allowed(),
-                "announcement changes must not stop lookup"
-            );
+            assert!(discovery.is_allowed(), "announcement changes must not stop lookup");
         }
         if action == "disable_mapping" {
             // The synchronous prefix must fence announcement even if its cleanup is never polled.
@@ -1278,15 +1129,7 @@ fn a_full_eight_item_queue_cannot_keep_a_revoked_or_replaced_tuple() -> Result<(
             !searcher.lookup(key)?.contains(&own),
             "the old tuple reached the testnet"
         );
-        assert!(
-            nodes[0]
-                .discovery
-                .as_ref()
-                .expect("worker")
-                .test_batches()
-                .unwrap_or(0)
-                >= 3
-        );
+        assert!(nodes[0].discovery.as_ref().expect("worker").test_batches().unwrap_or(0) >= 3);
         runtime.block_on(nodes[0].disable_discovery())?;
         searcher.close()?;
     }

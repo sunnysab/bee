@@ -9,9 +9,7 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
     let route = experiment::path(&mut nodes, &[0, 1], 0).unwrap();
     let replacement = UdpSocket::bind("127.0.0.1:0").unwrap();
     replacement.set_nonblocking(true).unwrap();
-    let _old = nodes[0]
-        .replace_direct_socket(0, replacement.into())
-        .unwrap();
+    let _old = nodes[0].replace_direct_socket(0, replacement.into()).unwrap();
     let address = nodes[0].addresses().unwrap()[0];
     nodes[0]
         .send_ip(route, &experiment::ipv4(&[1; 880]), 8, None, 1000)
@@ -37,15 +35,8 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
         )
         .unwrap()
         .cookie;
-    let mut handshake = Handshake::new_neighbor(
-        &nodes[0].identity,
-        &nodes[0].trust,
-        target,
-        true,
-        hid,
-        WALL + 1,
-    )
-    .unwrap();
+    let mut handshake =
+        Handshake::new_neighbor(&nodes[0].identity, &nodes[0].trust, target, true, hid, WALL + 1).unwrap();
     let signal = Payload::Signal {
         ticket: None,
         mode: Mode::NeighborAuth,
@@ -55,13 +46,7 @@ fn a_candidate_cannot_promote_itself_with_cookie_and_noise_one() {
         noise: handshake.write().unwrap(),
     };
     let bytes = ControlSender::default()
-        .encode(
-            &nodes[0].identity,
-            nodes[0].trust.network,
-            target,
-            &signal,
-            WALL + 1,
-        )
+        .encode(&nodes[0].identity, nodes[0].trust.network, target, &signal, WALL + 1)
         .unwrap();
     let before = nodes[1].stats.noise_started;
     nodes[0].transports.sockets[0]
@@ -103,9 +88,7 @@ fn uninstalled_labels_cannot_allocate_active_label_rate_state() {
     let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
     let baseline = nodes[1].label_rates.len();
     for _ in 0..16 {
-        attacker
-            .send_to(&bytes, nodes[1].addresses().unwrap()[0])
-            .unwrap();
+        attacker.send_to(&bytes, nodes[1].addresses().unwrap()[0]).unwrap();
     }
     nodes[1].poll(WALL + 1, 1000).unwrap();
     assert_eq!(nodes[1].label_rates.len(), baseline);

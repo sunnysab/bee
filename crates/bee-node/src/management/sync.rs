@@ -6,9 +6,7 @@
 //! is never proof that this node holds the same content.
 
 use bee_core::ipam::CLAIM_LEN;
-use bee_core::management::{
-    Commit, CommitId, MAX_COMMIT, MAX_OP, MAX_SNAPSHOT, Op, State, snapshot_id,
-};
+use bee_core::management::{Commit, CommitId, MAX_COMMIT, MAX_OP, MAX_SNAPSHOT, Op, State, snapshot_id};
 use bee_core::peering::transit::{TRANSIT_GRANT_BYTES, TransitGrant};
 use bee_core::peering::{GrantPurpose, MEMBER_GRANT_MAX_BYTES, MemberGrant};
 use bee_core::{DecodeError, Error, NetworkId, NodeId, Result};
@@ -214,23 +212,13 @@ impl Message {
             Self::Ack { head } => point(&mut out, *head)?,
             Self::Checkpoint(bytes) => {
                 if bytes.len() != CHECKPOINT_LEN {
-                    return Err(DecodeError::length(
-                        "management checkpoint",
-                        CHECKPOINT_LEN,
-                        bytes.len(),
-                    )
-                    .into());
+                    return Err(DecodeError::length("management checkpoint", CHECKPOINT_LEN, bytes.len()).into());
                 }
                 blob(&mut out, bytes, CHECKPOINT_LEN)?;
             }
             Self::AddressClaim(bytes) => {
                 if bytes.len() != CLAIM_LEN {
-                    return Err(DecodeError::length(
-                        "management address claim",
-                        CLAIM_LEN,
-                        bytes.len(),
-                    )
-                    .into());
+                    return Err(DecodeError::length("management address claim", CLAIM_LEN, bytes.len()).into());
                 }
                 blob(&mut out, bytes, CLAIM_LEN)?;
             }
@@ -298,24 +286,14 @@ impl Message {
             6 => {
                 let bytes = r.bytes(CHECKPOINT_LEN)?;
                 if bytes.len() != CHECKPOINT_LEN {
-                    return Err(DecodeError::length(
-                        "management checkpoint",
-                        CHECKPOINT_LEN,
-                        bytes.len(),
-                    )
-                    .into());
+                    return Err(DecodeError::length("management checkpoint", CHECKPOINT_LEN, bytes.len()).into());
                 }
                 Self::Checkpoint(bytes.to_vec())
             }
             7 => {
                 let bytes = r.bytes(CLAIM_LEN)?;
                 if bytes.len() != CLAIM_LEN {
-                    return Err(DecodeError::length(
-                        "management address claim",
-                        CLAIM_LEN,
-                        bytes.len(),
-                    )
-                    .into());
+                    return Err(DecodeError::length("management address claim", CLAIM_LEN, bytes.len()).into());
                 }
                 Self::AddressClaim(bytes.to_vec())
             }
@@ -699,9 +677,10 @@ impl Sync {
     /// `(pending records, snapshot staging bytes)`; both are part of the reserved RAM budget.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn resources(&self) -> (usize, usize) {
-        let staged = self.transfer.as_ref().map_or(0, |transfer| {
-            transfer.chunks.iter().flatten().map(Vec::len).sum()
-        });
+        let staged = self
+            .transfer
+            .as_ref()
+            .map_or(0, |transfer| transfer.chunks.iter().flatten().map(Vec::len).sum());
         (self.waiting.len(), staged)
     }
 
@@ -730,14 +709,10 @@ impl Sync {
     ) -> Result<Effects> {
         let packet = Packet::decode(packet)?;
         if packet.network != self.network {
-            return Err(Error::ManagementState(
-                bee_core::ManagementStateError::NetworkMismatch,
-            ));
+            return Err(Error::ManagementState(bee_core::ManagementStateError::NetworkMismatch));
         }
         if packet.epoch != self.epoch {
-            return Err(Error::ManagementState(
-                bee_core::ManagementStateError::EpochMismatch,
-            ));
+            return Err(Error::ManagementState(bee_core::ManagementStateError::EpochMismatch));
         }
         self.expire_transfer(state, now);
         match packet.message {
@@ -831,18 +806,12 @@ impl Sync {
                 let length = length as usize;
                 if !can_commit
                     || state.is_unavailable()
-                    || self
-                        .snapshot_cooldowns
-                        .get(&peer)
-                        .is_some_and(|until| now < *until)
+                    || self.snapshot_cooldowns.get(&peer).is_some_and(|until| now < *until)
                 {
                     return Ok(Effects::default());
                 }
                 let base = match self.snapshot_hints.get(&peer) {
-                    Some(hint)
-                        if now.saturating_sub(hint.at) < SNAPSHOT_HINT_TTL
-                            && hint.base.0 > state.head().0 =>
-                    {
+                    Some(hint) if now.saturating_sub(hint.at) < SNAPSHOT_HINT_TTL && hint.base.0 > state.head().0 => {
                         Some(hint.base)
                     }
                     // A tiny complete offer can be verified in one request batch. The
@@ -906,11 +875,7 @@ impl Sync {
                     return Ok(Effects::default());
                 }
                 if transfer.chunks[index].is_none() {
-                    if !transfer
-                        .sent
-                        .iter()
-                        .any(|(requested, _)| *requested as usize == index)
-                    {
+                    if !transfer.sent.iter().any(|(requested, _)| *requested as usize == index) {
                         return Ok(Effects::default());
                     }
                     transfer.chunks[index] = Some(bytes);
@@ -926,13 +891,7 @@ impl Sync {
         }
     }
 
-    pub fn tick(
-        &mut self,
-        peers: &[NodeId],
-        state: &State,
-        now: u64,
-        can_commit: bool,
-    ) -> Result<Effects> {
+    pub fn tick(&mut self, peers: &[NodeId], state: &State, now: u64, can_commit: bool) -> Result<Effects> {
         let mut effects = Effects::default();
         let due = self
             .last_hello
@@ -979,9 +938,7 @@ impl Sync {
             let requests = self.request_snapshot(now)?;
             let room = MAX_OUTBOUND.saturating_sub(effects.outbound.len());
             // A request dropped by the outbound cap is retried after the in-flight timeout.
-            effects
-                .outbound
-                .extend(requests.outbound.into_iter().take(room));
+            effects.outbound.extend(requests.outbound.into_iter().take(room));
         }
         if can_commit {
             effects.candidate = self.drain(state)?;
@@ -989,14 +946,7 @@ impl Sync {
         Ok(effects)
     }
 
-    fn record(
-        &mut self,
-        peer: NodeId,
-        commit: Commit,
-        state: &State,
-        now: u64,
-        can_commit: bool,
-    ) -> Result<Effects> {
+    fn record(&mut self, peer: NodeId, commit: Commit, state: &State, now: u64, can_commit: bool) -> Result<Effects> {
         // Full root and author signature first: only a verified record may occupy a slot.
         commit.verify(&state.root(), state.network(), state.epoch())?;
         let seq = commit.seq;
@@ -1033,12 +983,7 @@ impl Sync {
         let len = commit.encode()?.len();
         if self.waiting.len() >= MAX_WAITING
             || self.waiting_bytes + len > MAX_WAITING_BYTES
-            || self
-                .waiting
-                .values()
-                .filter(|item| item.peer == peer)
-                .count()
-                >= MAX_PER_PEER
+            || self.waiting.values().filter(|item| item.peer == peer).count() >= MAX_PER_PEER
         {
             return Ok(Effects::default());
         }
@@ -1118,9 +1063,7 @@ impl Sync {
     fn checkpoint_id(&mut self, bytes: &[u8]) -> [u8; 32] {
         // State exposes only verified signed checkpoint bytes. The trailer binds the
         // full image even if compaction changes it without changing base or head.
-        let signature = bytes[bytes.len() - 64..]
-            .try_into()
-            .expect("signature trailer");
+        let signature = bytes[bytes.len() - 64..].try_into().expect("signature trailer");
         if let Some(cached) = &self.checkpoint_id
             && cached.length == bytes.len()
             && cached.signature == signature
@@ -1178,9 +1121,7 @@ impl Sync {
                 if candidate.is_unavailable()
                     || matches!(
                         error,
-                        Error::Governance(
-                            bee_core::management::GovernanceError::AuthorEquivocation
-                        )
+                        Error::Governance(bee_core::management::GovernanceError::AuthorEquivocation)
                     )
                 {
                     self.remove(next);
@@ -1206,8 +1147,7 @@ impl Sync {
         {
             self.snapshot_hints.remove(&oldest);
         }
-        self.snapshot_hints
-            .insert(peer, SnapshotHint { base, at: now });
+        self.snapshot_hints.insert(peer, SnapshotHint { base, at: now });
     }
 
     fn snapshot_failed(&mut self, peer: NodeId, now: u64) {
@@ -1336,9 +1276,7 @@ impl Sync {
 
     fn expire_chunks(&mut self, now: u64) {
         if let Some(transfer) = self.transfer.as_mut() {
-            transfer
-                .sent
-                .retain(|(_, at)| now.saturating_sub(*at) < CHUNK_TIMEOUT);
+            transfer.sent.retain(|(_, at)| now.saturating_sub(*at) < CHUNK_TIMEOUT);
         }
     }
 
@@ -1402,9 +1340,8 @@ mod snapshot_admission_tests {
             length: MAX_SNAPSHOT as u32,
         });
         let mut sync = Sync::new(network, 1).unwrap();
-        let receive = |sync: &mut Sync, peer, packet: &[u8], now| {
-            sync.receive(peer, packet, &state, 0, now, true).unwrap()
-        };
+        let receive =
+            |sync: &mut Sync, peer, packet: &[u8], now| sync.receive(peer, packet, &state, 0, now, true).unwrap();
         receive(&mut sync, slow, &hello, 0);
         assert!(!receive(&mut sync, slow, &manifest, 0).outbound.is_empty());
 

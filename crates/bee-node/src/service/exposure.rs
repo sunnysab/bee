@@ -34,11 +34,8 @@ impl Table {
         self.clock = self.clock.max(now);
         for group in self.entries.values_mut() {
             for slot in group.values_mut() {
-                slot.expired |= self.clock >= slot.deadline
-                    || slot
-                        .rows
-                        .iter()
-                        .any(|r| self.wall >= r.record.claims.expires);
+                slot.expired |=
+                    self.clock >= slot.deadline || slot.rows.iter().any(|r| self.wall >= r.record.claims.expires);
             }
         }
     }
@@ -71,13 +68,7 @@ impl Table {
             }
             group.remove(&largest);
         }
-        let deadline = now.saturating_add(
-            row.record
-                .claims
-                .expires
-                .saturating_sub(wall)
-                .saturating_mul(1000),
-        );
+        let deadline = now.saturating_add(row.record.claims.expires.saturating_sub(wall).saturating_mul(1000));
         let slot = group.entry(origin).or_insert(Slot {
             sequence: 0,
             rows: Vec::new(),
@@ -88,11 +79,7 @@ impl Table {
             return Err(Error::Invalid("STALE_SEQUENCE"));
         }
         if sequence == slot.sequence {
-            if slot
-                .rows
-                .iter()
-                .any(|r| r.record.id().is_ok_and(|known| known == id))
-            {
+            if slot.rows.iter().any(|r| r.record.id().is_ok_and(|known| known == id)) {
                 return Ok(Apply::Duplicate);
             }
             slot.expired |= row.expired;
@@ -106,13 +93,11 @@ impl Table {
             slot.expired = row.expired || wall >= row.record.claims.expires;
             slot.rows = vec![row];
         }
-        Ok(
-            if group.len() > 1 || group.values().any(|s| s.rows.len() > 1) {
-                Apply::Conflict
-            } else {
-                Apply::Inserted
-            },
-        )
+        Ok(if group.len() > 1 || group.values().any(|s| s.rows.len() > 1) {
+            Apply::Conflict
+        } else {
+            Apply::Inserted
+        })
     }
     pub(super) fn accept(&mut self, r: Record, m: &Members, wall: u64, now: u64) -> Result<Apply> {
         self.tick(wall, now);
@@ -140,9 +125,7 @@ impl Table {
         }
         let ticket = m
             .ticket(&node_id(&r.origin))
-            .ok_or(Error::Service(
-                bee_core::ServiceError::ServiceMemberProofRequired,
-            ))?
+            .ok_or(Error::Service(bee_core::ServiceError::ServiceMemberProofRequired))?
             .clone();
         self.put(
             store::Row {
@@ -155,22 +138,17 @@ impl Table {
             self.clock,
         )
     }
-    pub(super) fn restore(
-        network: [u8; 6],
-        rows: Vec<store::Row>,
-        m: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<Self> {
+    pub(super) fn restore(network: [u8; 6], rows: Vec<store::Row>, m: &Members, wall: u64, now: u64) -> Result<Self> {
         if rows.len() > MAX_IDS * 4 {
             return Err(Error::Rpc(RpcFailure::ExposureRestoreCapacity));
         }
         let mut table = Self::new(network);
         for row in rows {
             row.record.verify_signature(network)?;
-            let t = row.ticket.as_ref().ok_or(Error::Service(
-                bee_core::ServiceError::ServiceMemberProofRequired,
-            ))?;
+            let t = row
+                .ticket
+                .as_ref()
+                .ok_or(Error::Service(bee_core::ServiceError::ServiceMemberProofRequired))?;
             m.verify_historical_ticket(t, row.record.claims.issued)?;
             if row.historical
                 || row.record.claims.kind != Kind::ExposureLease
@@ -196,18 +174,9 @@ impl Table {
         table.tick(wall, now);
         Ok(table)
     }
-    fn resolve(
-        &mut self,
-        id: [u8; 16],
-        m: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<(Record, Lease, u64)> {
+    fn resolve(&mut self, id: [u8; 16], m: &Members, wall: u64, now: u64) -> Result<(Record, Lease, u64)> {
         self.tick(wall, now);
-        let group = self
-            .entries
-            .get(&id)
-            .ok_or(Error::Rpc(RpcFailure::ExposureUnknown))?;
+        let group = self.entries.get(&id).ok_or(Error::Rpc(RpcFailure::ExposureUnknown))?;
         if group.len() != 1 {
             return Err(Error::Rpc(RpcFailure::ExposureConflict));
         }
@@ -232,10 +201,7 @@ impl Table {
     /// 索引行在接收或恢复时已验签并按时间校验；这里不重新验签、不推进时钟、不写入。缺失、
     /// 过期和多个 origin 或记录造成的歧义分别失败，绝不替换成别的服务。
     pub(super) fn lease_service(&self, id: [u8; 16], wall: u64) -> Result<[u8; 16]> {
-        let group = self
-            .entries
-            .get(&id)
-            .ok_or(Error::Rpc(RpcFailure::ExposureUnknown))?;
+        let group = self.entries.get(&id).ok_or(Error::Rpc(RpcFailure::ExposureUnknown))?;
         if group.len() != 1 {
             return Err(Error::Rpc(RpcFailure::ExposureConflict));
         }
@@ -261,13 +227,7 @@ pub struct Plan {
     pub expires: u64,
 }
 impl Plane {
-    pub(super) fn accept_exposure(
-        &mut self,
-        r: Record,
-        m: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<Apply> {
+    pub(super) fn accept_exposure(&mut self, r: Record, m: &Members, wall: u64, now: u64) -> Result<Apply> {
         let lease = Lease::decode_body(&r.body)?;
         if self.guests.exposure_retired(lease.id) {
             return Err(Error::Rpc(RpcFailure::ExposureRetired));
@@ -294,10 +254,8 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<[u8; 32]> {
-        self.service_write(wall, now, |node| {
-            node.submit_exposure_lease(lease, expires, wall, now)
-        })
-        .await
+        self.service_write(wall, now, |node| node.submit_exposure_lease(lease, expires, wall, now))
+            .await
     }
 
     pub(crate) fn submit_exposure_lease(
@@ -370,12 +328,8 @@ impl Node {
                 action: 1,
                 direction: 4,
             };
-            if p.policy.authorize(external, &e.members, wall, now)
-                != Decision::Allow(tuple.1.policy_head)
-            {
-                return Err(Error::Service(
-                    bee_core::ServiceError::ExposurePolicyNotCurrent,
-                ));
+            if p.policy.authorize(external, &e.members, wall, now) != Decision::Allow(tuple.1.policy_head) {
+                return Err(Error::Service(bee_core::ServiceError::ExposurePolicyNotCurrent));
             }
             let admin = Key {
                 resource_kind: 3,
@@ -496,15 +450,9 @@ mod tests {
         let mut table = Table::new(net);
         let l = lease(1);
         let r = signed(&a, net, &l, 1);
-        assert_eq!(
-            table.accept(r.clone(), &m, WALL, 0).unwrap(),
-            Apply::Inserted
-        );
+        assert_eq!(table.accept(r.clone(), &m, WALL, 0).unwrap(), Apply::Inserted);
         assert!(table.resolve(l.id, &m, WALL, 0).is_ok());
-        assert_eq!(
-            table.accept(r.clone(), &m, WALL + 5, 5000).unwrap(),
-            Apply::Duplicate
-        );
+        assert_eq!(table.accept(r.clone(), &m, WALL + 5, 5000).unwrap(), Apply::Duplicate);
         table.tick(WALL + 21, 21_000);
         assert!(table.resolve(l.id, &m, WALL, 22_000).is_err());
         let mut restored = Table::restore(net, table.snapshot(), &m, WALL, 22_000).unwrap();
@@ -537,8 +485,8 @@ mod tests {
     #[test]
     fn exposure_uses_managed_proxy_backends_without_bypassing_receive_policy() {
         use bee_core::management::{
-            Action, AddMember, AddressClaimKind, GrantCapability, Op, PERMANENT, PoolKind,
-            PutAclRule, ReserveAddress, SetIpPool,
+            Action, AddMember, AddressClaimKind, GrantCapability, Op, PERMANENT, PoolKind, PutAclRule, ReserveAddress,
+            SetIpPool,
         };
         use bee_core::service::{
             policy::Effect,
@@ -708,20 +656,12 @@ mod tests {
             assert_eq!(plan.backends, [backend]);
         }
 
-        node.access_gate
-            .management_view
-            .as_mut()
-            .unwrap()
-            .routes_version = 0;
+        node.access_gate.management_view.as_mut().unwrap().routes_version = 0;
         assert!(matches!(
             node.exposure_plan(lease(1).id, wall, now),
             Err(Error::Service(bee_core::ServiceError::ExposureNoBackend))
         ));
-        node.access_gate
-            .management_view
-            .as_mut()
-            .unwrap()
-            .routes_version = 1;
+        node.access_gate.management_view.as_mut().unwrap().routes_version = 1;
         rt.block_on(node.publish_policy(
             Event {
                 key: Key {
@@ -741,9 +681,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            node.service_proxy_plan(service, false, wall, now)
-                .unwrap()
-                .backends,
+            node.service_proxy_plan(service, false, wall, now).unwrap().backends,
             ["10.42.0.9:8080".parse::<SocketAddr>().unwrap()]
         );
         assert!(matches!(
@@ -761,17 +699,9 @@ mod tests {
         assert!(table.accept(bad, &m, WALL, 0).is_err());
         let mut other = net;
         other[0] ^= 1;
-        assert!(
-            table
-                .accept(signed(&a, other, &lease(1), 1), &m, WALL, 0)
-                .is_err()
-        );
+        assert!(table.accept(signed(&a, other, &lease(1), 1), &m, WALL, 0).is_err());
         let outsider = Identity::generate().unwrap();
-        assert!(
-            table
-                .accept(signed(&outsider, net, &lease(1), 1), &m, WALL, 0)
-                .is_err()
-        );
+        assert!(table.accept(signed(&outsider, net, &lease(1), 1), &m, WALL, 0).is_err());
         let good = signed(&a, net, &lease(1), 1);
         let bad = Record::signed(
             &a,
@@ -785,16 +715,10 @@ mod tests {
         assert!(table.accept(bad, &m, WALL, 0).is_err());
         assert!(table.snapshot().is_empty());
         for id in 1..=16 {
-            table
-                .accept(signed(&a, net, &lease(id), 1), &m, WALL, 0)
-                .unwrap();
+            table.accept(signed(&a, net, &lease(id), 1), &m, WALL, 0).unwrap();
         }
         let before = table.snapshot();
-        assert!(
-            table
-                .accept(signed(&a, net, &lease(17), 1), &m, WALL, 0)
-                .is_err()
-        );
+        assert!(table.accept(signed(&a, net, &lease(17), 1), &m, WALL, 0).is_err());
         assert_eq!(before, table.snapshot());
         assert_eq!(table.entries.len(), 16);
     }

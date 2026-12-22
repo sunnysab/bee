@@ -3,10 +3,7 @@ use crate::Node;
 use bee_core::{
     Error, NodeId, Result,
     control::Payload,
-    routing::{
-        CidrPrefix, Config, ForwardingDecision, Observation, PeerHealth, Routes, RoutingNextHop,
-        RoutingPlan,
-    },
+    routing::{CidrPrefix, Config, ForwardingDecision, Observation, PeerHealth, Routes, RoutingNextHop, RoutingPlan},
 };
 use bee_platform::floors::FloorStore;
 use std::{collections::BTreeMap, net::IpAddr};
@@ -16,12 +13,7 @@ impl Node {
     ///
     /// `store` is opened by the caller only when the declaration can actually record a version
     /// floor, so a node without a `[routing]` declaration never creates a state file.
-    pub(crate) fn enable_routing(
-        &mut self,
-        config: Config,
-        store: Option<FloorStore>,
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn enable_routing(&mut self, config: Config, store: Option<FloorStore>, now: u64) -> Result<()> {
         if self.routing.is_some() {
             return Err(Error::Invalid("ROUTE_ALREADY_ENABLED"));
         }
@@ -54,15 +46,7 @@ impl Node {
             for peer in &targets {
                 // Route advertisements are per-neighbour unicast: a flooding carrier would let
                 // a third party relay bytes this node never signed for that recipient.
-                let result = self.send_new(
-                    *peer,
-                    *peer,
-                    &Payload::Route {
-                        record: record.clone(),
-                    },
-                    wall,
-                    now,
-                );
+                let result = self.send_new(*peer, *peer, &Payload::Route { record: record.clone() }, wall, now);
                 if result.is_err() {
                     self.stats.control_errors += 1;
                 }
@@ -114,17 +98,8 @@ impl Node {
     }
 
     /// Receive one signed advertisement from a direct neighbour.
-    pub(crate) fn receive_route_record(
-        &mut self,
-        _ingress: NodeId,
-        record: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
-        let routing = self
-            .routing
-            .as_mut()
-            .ok_or(Error::Invalid("ROUTING_NOT_ENABLED"))?;
+    pub(crate) fn receive_route_record(&mut self, _ingress: NodeId, record: &[u8], wall: u64, now: u64) -> Result<()> {
+        let routing = self.routing.as_mut().ok_or(Error::Invalid("ROUTING_NOT_ENABLED"))?;
         routing.receive(record, &self.trust, wall, now)?;
         self.routing_observe(now);
         if let Some(routing) = self.routing.as_mut() {
@@ -152,20 +127,12 @@ impl Node {
     }
 
     /// Record one packet sent through a subnet or an exit default so its return is expected.
-    pub(crate) fn routing_note_egress(
-        &mut self,
-        next: NodeId,
-        source: IpAddr,
-        destination: IpAddr,
-        now: u64,
-    ) {
+    pub(crate) fn routing_note_egress(&mut self, next: NodeId, source: IpAddr, destination: IpAddr, now: u64) {
         let Some(routing) = self.routing.as_mut() else {
             return;
         };
         match routing.lookup(destination) {
-            ForwardingDecision::Subnet(ad) | ForwardingDecision::ExitNode(ad)
-                if ad.advertiser == next =>
-            {
+            ForwardingDecision::Subnet(ad) | ForwardingDecision::ExitNode(ad) if ad.advertiser == next => {
                 routing.note_return(source, destination, next, now);
             }
             _ => {}
@@ -290,8 +257,7 @@ impl Node {
 
     /// Persist the version floors this receiver must not forget across a restart.
     pub(crate) fn persist_routing_floors(&mut self) -> Result<()> {
-        let (Some(routing), Some(store)) = (self.routing.as_mut(), self.routing_store.as_ref())
-        else {
+        let (Some(routing), Some(store)) = (self.routing.as_mut(), self.routing_store.as_ref()) else {
             return Ok(());
         };
         if !routing.take_dirty() || routing.floors().next().is_none() {
@@ -305,12 +271,8 @@ pub(crate) fn packet_addresses(packet: &[u8]) -> Result<(IpAddr, IpAddr)> {
     bee_core::session::validate_ip(packet)?;
     Ok(if packet[0] >> 4 == 4 {
         (
-            IpAddr::V4(std::net::Ipv4Addr::new(
-                packet[12], packet[13], packet[14], packet[15],
-            )),
-            IpAddr::V4(std::net::Ipv4Addr::new(
-                packet[16], packet[17], packet[18], packet[19],
-            )),
+            IpAddr::V4(std::net::Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15])),
+            IpAddr::V4(std::net::Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19])),
         )
     } else {
         (

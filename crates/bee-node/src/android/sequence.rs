@@ -8,12 +8,7 @@ use std::{
     path::Path,
 };
 
-pub(super) fn open(
-    directory: &Path,
-    network: NetworkId,
-    owner: NodeId,
-    initialize: bool,
-) -> Result<Journal> {
+pub(super) fn open(directory: &Path, network: NetworkId, owner: NodeId, initialize: bool) -> Result<Journal> {
     let marker = directory.join(".initialized");
     let mut options = OpenOptions::new();
     options

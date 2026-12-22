@@ -5,9 +5,9 @@ use super::{
     DiscoverySecret,
     dht::DhtBackend,
     discovery::{
-        ATTEMPT_RETENTION_MS, Admission, Attempt, Config, HINT_TTL_MS, MAX_CONTAINER,
-        MAX_POLL_HINTS, MAX_POLL_SEEDS, MAX_PREFIXES, PREFIX_RETENTION_MS, Prefix, Snapshot,
-        batch_valid, managed_policy_allows, own_tuple, policy_allows,
+        ATTEMPT_RETENTION_MS, Admission, Attempt, Config, HINT_TTL_MS, MAX_CONTAINER, MAX_POLL_HINTS, MAX_POLL_SEEDS,
+        MAX_PREFIXES, PREFIX_RETENTION_MS, Prefix, Snapshot, batch_valid, managed_policy_allows, own_tuple,
+        policy_allows,
     },
 };
 use crate::{
@@ -77,13 +77,7 @@ pub(super) fn pair(a: Identity, b: Identity) -> Result<Vec<Node>> {
     trust.add(b.public(), true, true);
     [a, b]
         .into_iter()
-        .map(|identity| {
-            Node::bind(
-                identity,
-                trust.clone(),
-                &[SocketAddr::from(([127, 0, 0, 1], 0))],
-            )
-        })
+        .map(|identity| Node::bind(identity, trust.clone(), &[SocketAddr::from(([127, 0, 0, 1], 0))]))
         .collect()
 }
 
@@ -134,9 +128,7 @@ fn fill_past_hint_ttl_and_refuse(
         let address = address_at(index);
         let batch = snapshot(index as u64 + 1, 1, &[&address]);
         assert_eq!(
-            admission
-                .poll(&batch, &seeds, 1, index as u64 * 2_000)
-                .len(),
+            admission.poll(&batch, &seeds, 1, index as u64 * 2_000).len(),
             1,
             "failed to fill slot {index} with {address}"
         );
@@ -252,11 +244,7 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
         let picked = admission.poll(&replay, &seeds, 1, step * 2_000);
         widest = widest.max(picked.len());
         accepted += picked.len();
-        assert!(
-            picked
-                .iter()
-                .all(|(peer, hint)| *peer == seed && *hint == address)
-        );
+        assert!(picked.iter().all(|(peer, hint)| *peer == seed && *hint == address));
     }
     // The existing per-pair bound is three attempts; every later poll is refused by rate limiting.
     assert_eq!(accepted, 3);
@@ -264,10 +252,7 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
     assert_eq!(admission.attempts.len(), 1, "one pair, not 64 records");
     assert!(admission.attempts.len() <= MAX_CONTAINER);
     assert_eq!(
-        admission
-            .attempts
-            .get(&(seed, address))
-            .map(|attempt| attempt.count),
+        admission.attempts.get(&(seed, address)).map(|attempt| attempt.count),
         Some(3)
     );
 
@@ -282,15 +267,10 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
     let SocketAddr::V4(silent_address) = silent.local_addr()? else {
         return Err(Error::Invalid("DISCOVERY_TEST_NOT_IPV4"));
     };
-    let mut nodes = vec![Node::bind(
-        own,
-        trust,
-        &[SocketAddr::from(([127, 0, 0, 1], 0))],
-    )?];
+    let mut nodes = vec![Node::bind(own, trust, &[SocketAddr::from(([127, 0, 0, 1], 0))])?];
     let (mut started, mut refused) = (0, 0);
     for _ in 0..64 {
-        let attempt =
-            nodes[0].begin_discovered_neighbor(forged_id, SocketAddr::V4(silent_address), WALL, 0);
+        let attempt = nodes[0].begin_discovered_neighbor(forged_id, SocketAddr::V4(silent_address), WALL, 0);
         match attempt {
             Ok(_) => started += 1,
             Err(Error::Invalid("HOP_HANDSHAKE_BUSY")) => refused += 1,
@@ -311,9 +291,7 @@ fn sixty_four_duplicate_hints_keep_the_candidate_container_bounded() -> Result<(
     pump(&mut nodes, 0)?;
     assert!(nodes[0].neighbor_epoch(forged_id).is_none());
     assert!(nodes[0].endpoint(forged_id, 0, None).is_err());
-    assert!(
-        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
-    );
+    assert!(nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty());
     assert!(!nodes[0].path_runtime.routes.contains_key(&forged_id));
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
@@ -326,9 +304,7 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
     // repeated. `Admission` pairs an address with an already trusted seed and an address carries no
     // identity at all, so the distinct axis that reaches the table is the (address, port) pair; the
     // identity axis is the seed set, which production caps at `MAX_POLL_SEEDS`.
-    let seeds: Vec<[u8; 32]> = (0..MAX_POLL_SEEDS as u8)
-        .map(|index| [0x40 + index; 32])
-        .collect();
+    let seeds: Vec<[u8; 32]> = (0..MAX_POLL_SEEDS as u8).map(|index| [0x40 + index; 32]).collect();
     // Four addresses per /24 across `MAX_PREFIXES` private /24s, all with distinct ports.
     let candidates: Vec<SocketAddrV4> = (0..64u8)
         .map(|index| {
@@ -364,12 +340,7 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
     assert!(widest <= MAX_POLL_HINTS);
     assert!(admission.attempts.len() <= MAX_CONTAINER);
     assert!(admission.prefixes.len() <= MAX_PREFIXES);
-    assert!(
-        admission
-            .attempts
-            .values()
-            .all(|attempt| attempt.count <= 3)
-    );
+    assert!(admission.attempts.values().all(|attempt| attempt.count <= 3));
     // The aggregate work stays bounded by the container size times the per-pair attempt cap: 64
     // distinct candidates cannot multiply into one retryable record each.
     assert!(
@@ -398,11 +369,7 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
         dials.push((peer.id(), address));
     }
     let mut node = Node::bind(own, trust, &[SocketAddr::from(([127, 0, 0, 1], 0))])?;
-    assert_eq!(
-        silent.len(),
-        dials.len(),
-        "every candidate keeps its silent socket"
-    );
+    assert_eq!(silent.len(), dials.len(), "every candidate keeps its silent socket");
     let (mut started, mut refused) = (0, 0);
     for (peer, address) in &dials {
         match node.begin_discovered_neighbor(*peer, *address, WALL, 0) {
@@ -412,10 +379,7 @@ fn sixty_four_distinct_unknown_candidates_stay_bounded_and_unauthorized() -> Res
             Err(error) => return Err(error),
         }
     }
-    assert!(
-        started >= 1 && refused >= 1,
-        "{started} started, {refused} refused"
-    );
+    assert!(started >= 1 && refused >= 1, "{started} started, {refused} refused");
     assert_eq!(started + refused, 64);
     assert!(started <= node.limits.handshakes);
     assert!(node.transports.neighbors.len() <= node.limits.neighbors);
@@ -444,11 +408,7 @@ fn an_expired_batch_is_dropped_after_the_local_ttl() {
     let batch = snapshot(100, 3, &["127.0.0.10:1"]);
     assert_eq!(admission.poll(&batch, &seeds, 3, 40_000).len(), 1);
     // The first observation started the short TTL, and a repeat never extends it.
-    assert!(
-        admission
-            .poll(&batch, &seeds, 3, 40_000 + HINT_TTL_MS)
-            .is_empty()
-    );
+    assert!(admission.poll(&batch, &seeds, 3, 40_000 + HINT_TTL_MS).is_empty());
 }
 
 #[test]
@@ -544,31 +504,19 @@ fn stale_attempts_and_prefixes_are_swept_but_active_pairs_survive() {
     for address in [inflight, authenticated, backoff] {
         let octets = address.ip().octets();
         assert!(admission.attempts.contains_key(&(seed, address)));
-        assert!(
-            admission
-                .prefixes
-                .contains_key(&[octets[0], octets[1], octets[2]])
-        );
+        assert!(admission.prefixes.contains_key(&[octets[0], octets[1], octets[2]]));
     }
     assert_eq!(admission.attempts.len(), 3);
     assert_eq!(admission.prefixes.len(), 3);
 
     // Once each protected pair really ends, the same bounded sweep releases it.
-    admission
-        .attempts
-        .get_mut(&(seed, inflight))
-        .unwrap()
-        .inflight = None;
+    admission.attempts.get_mut(&(seed, inflight)).unwrap().inflight = None;
     admission
         .attempts
         .get_mut(&(seed, authenticated))
         .unwrap()
         .authenticated = Some((1, 0, [2; 16], ATTEMPT_RETENTION_MS + 2));
-    admission
-        .attempts
-        .get_mut(&(seed, backoff))
-        .unwrap()
-        .failure = Some((1, ATTEMPT_RETENTION_MS + 2));
+    admission.attempts.get_mut(&(seed, backoff)).unwrap().failure = Some((1, ATTEMPT_RETENTION_MS + 2));
     admission.sweep(ATTEMPT_RETENTION_MS + 3);
     assert!(admission.attempts.is_empty());
     assert!(admission.prefixes.is_empty());
@@ -684,11 +632,7 @@ fn stale_tables_sweep_back_to_their_hard_capacity_and_live_records_hold_the_cap(
     // Before retention both tables are genuinely full: the new prefix and pair are refused and no
     // bound is exceeded by the refusal path.
     let fresh = snapshot(1, 8, &["10.99.0.1:1"]);
-    assert!(
-        admission
-            .poll(&fresh, &[seed], 8, ATTEMPT_RETENTION_MS - 1)
-            .is_empty()
-    );
+    assert!(admission.poll(&fresh, &[seed], 8, ATTEMPT_RETENTION_MS - 1).is_empty());
     assert_eq!(admission.attempts.len(), MAX_CONTAINER);
     assert_eq!(admission.prefixes.len(), MAX_PREFIXES);
 
@@ -696,9 +640,7 @@ fn stale_tables_sweep_back_to_their_hard_capacity_and_live_records_hold_the_cap(
     // live record keeps its slot, and the freed capacity admits exactly one new pair.
     let recovered = snapshot(2, 8, &["10.99.0.1:1"]);
     assert_eq!(
-        admission
-            .poll(&recovered, &[seed], 8, ATTEMPT_RETENTION_MS + 1)
-            .len(),
+        admission.poll(&recovered, &[seed], 8, ATTEMPT_RETENTION_MS + 1).len(),
         1
     );
     assert_eq!(admission.attempts.len(), 2);
@@ -742,11 +684,7 @@ fn a_persistent_batch_rotates_its_cursor_so_the_tail_is_reached() {
     all.dedup();
     assert_eq!(all.len(), 8);
     // The first local observation started the TTL, and a replay never extends it.
-    assert!(
-        admission
-            .poll(&batch, &seeds, 5, 2_000 + HINT_TTL_MS)
-            .is_empty()
-    );
+    assert!(admission.poll(&batch, &seeds, 5, 2_000 + HINT_TTL_MS).is_empty());
 }
 
 #[test]
@@ -768,9 +706,7 @@ fn a_cancelled_wait_keeps_the_owner_and_can_be_retried() -> Result<()> {
     let _key = protected_key(&scratch, network)?;
     let mut nodes = pair(a, b)?;
     // The bounded wait needs a time driver.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let handle = runtime.handle().clone();
     nodes[0].enable_discovery(
         Config {
@@ -809,9 +745,7 @@ fn poll_until(timeout: Duration, mut ready: impl FnMut() -> Result<bool>) -> Res
         if ready()? {
             return Ok(true);
         }
-        std::thread::sleep(
-            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
-        );
+        std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
     }
     Ok(false)
 }
@@ -848,9 +782,7 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
     // The feature never announces; this fixture publishes B's real mesh tuple itself.
     announce_fixture(&bootstrap, key, mesh)?;
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let handle = runtime.handle().clone();
     nodes[0].enable_discovery(
         Config {
@@ -899,10 +831,7 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
     let packet = ipv4(b"one background lookup, one authenticated neighbor");
     nodes[0].send_ip(route, &packet, 8, None, 0)?;
     pump(&mut nodes, 0)?;
-    assert_eq!(
-        nodes[1].receive_ip().map(|received| received.packet),
-        Some(packet)
-    );
+    assert_eq!(nodes[1].receive_ip().map(|received| received.packet), Some(packet));
 
     let socket = nodes[0]
         .discovery_local_addr()
@@ -916,9 +845,7 @@ fn a_background_lookup_authenticates_the_seed_and_releases_its_port() -> Result<
     nodes[0].discovery_tick(WALL, 0)?;
     assert!(poll_until(Duration::from_secs(5), || {
         let current = nodes[0].statistics_snapshot(WALL, 0);
-        Ok(nodes[0]
-            .discovery_local_addr()
-            .is_some_and(|addr| *addr.ip() == local)
+        Ok(nodes[0].discovery_local_addr().is_some_and(|addr| *addr.ip() == local)
             && current.counters[crate::telemetry::Counter::DhtLookupAttempts as usize] > attempts)
     })?);
     assert!(std::net::UdpSocket::bind(SocketAddr::V4(socket)).is_ok());
@@ -979,9 +906,7 @@ fn directly_requested_dynamic_neighbor_and_path_are_not_dht_attributed() -> Resu
 
 #[test]
 fn a_missing_or_foreign_secret_never_authorizes_a_lookup() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let handle = runtime.handle().clone();
     let (_testnet, bootstrap) = testnet();
 
@@ -1009,9 +934,7 @@ fn a_missing_or_foreign_secret_never_authorizes_a_lookup() -> Result<()> {
         )?;
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline
-            && !nodes[0].stats.drop_reasons.contains_key(&DropReason::Other)
-        {
+        while Instant::now() < deadline && !nodes[0].stats.drop_reasons.contains_key(&DropReason::Other) {
             std::thread::sleep(Duration::from_millis(100));
             pump(&mut nodes, 0)?;
         }
@@ -1044,9 +967,7 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
     let searched_key = protected_key(&searched, network)?;
     assert!(announced_key != searched_key);
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let handle = runtime.handle().clone();
     nodes[0].enable_discovery(
         Config {
@@ -1081,9 +1002,7 @@ fn a_foreign_key_seeds_no_neighbor_and_grants_nothing() -> Result<()> {
 
 #[test]
 fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let handle = runtime.handle().clone();
     let scratch = Scratch::new()?;
     let (_testnet, bootstrap) = testnet();
@@ -1122,11 +1041,7 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
     many.extend(bootstrap.iter().copied());
     many.extend(bootstrap.iter().copied());
     assert!(many.len() > 8);
-    assert!(
-        nodes[0]
-            .enable_discovery(config(vec![b_id], many), &handle)
-            .is_err()
-    );
+    assert!(nodes[0].enable_discovery(config(vec![b_id], many), &handle).is_err());
     assert!(!nodes[0].discovery_enabled());
     // A rotation without a worker is an error, not a silent no-op.
     assert!(nodes[0].rotate_discovery_secret(1_000).is_err());
@@ -1137,10 +1052,7 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
     trust.add(lab_id.public(), true, true);
     trust.add(nodes[1].identity.public(), true, true);
     let mut lab = Node::bind_trusted_lab(lab_id, trust, &[SocketAddr::from(([127, 0, 0, 1], 0))])?;
-    assert!(
-        lab.enable_discovery(config(vec![b_id], bootstrap), &handle)
-            .is_err()
-    );
+    assert!(lab.enable_discovery(config(vec![b_id], bootstrap), &handle).is_err());
     assert!(!lab.discovery_enabled());
     Ok(())
 }
@@ -1152,9 +1064,7 @@ fn an_unsupported_scope_and_a_bad_config_are_refused() -> Result<()> {
 /// or path, and that tuple is not a discovery entry.
 #[test]
 fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let scratch = Scratch::new()?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let (a_id, b_id) = (a.id(), b.id());
@@ -1171,10 +1081,7 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
     let before = ipv4(b"known peer before the unresolvable name");
     nodes[0].send_ip(route, &before, 8, None, 0)?;
     pump(&mut nodes, 0)?;
-    assert_eq!(
-        nodes[1].receive_ip().map(|received| received.packet),
-        Some(before)
-    );
+    assert_eq!(nodes[1].receive_ip().map(|received| received.packet), Some(before));
 
     let config = Config {
         secret: scratch.record(),
@@ -1188,8 +1095,7 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
     nodes[0].enable_discovery(config, runtime.handle())?;
     assert!(nodes[0].discovery_enabled());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && !nodes[0].stats.drop_reasons.contains_key(&DropReason::Other)
-    {
+    while Instant::now() < deadline && !nodes[0].stats.drop_reasons.contains_key(&DropReason::Other) {
         std::thread::sleep(Duration::from_millis(10));
         pump(&mut nodes, 0)?;
     }
@@ -1202,10 +1108,7 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
     let after = ipv4(b"known peer after the unresolvable name");
     nodes[0].send_ip(route, &after, 8, None, 0)?;
     pump(&mut nodes, 0)?;
-    assert_eq!(
-        nodes[1].receive_ip().map(|received| received.packet),
-        Some(after)
-    );
+    assert_eq!(nodes[1].receive_ip().map(|received| received.packet), Some(after));
     assert!(
         nodes[0].transports.neighbors[&b_id]
             .validated
@@ -1219,9 +1122,7 @@ fn unresolvable_bootstrap_name_is_explicit_and_leaves_a_known_peer_intact() -> R
 /// is refused before any worker exists, so a wildcard or group name cannot become an entry.
 #[test]
 fn a_bootstrap_name_without_a_dialable_shape_is_refused_before_any_worker() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let scratch = Scratch::new()?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let b_id = b.id();
@@ -1273,9 +1174,7 @@ fn require_neighbor(nodes: &[Node], local: bee_core::NodeId, peer: bee_core::Nod
 #[cfg(not(feature = "connectivity-mapping"))]
 #[test]
 fn announce_without_mapping_is_unsupported_but_lookup_remains_available() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let scratch = Scratch::new()?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let b_id = b.id();

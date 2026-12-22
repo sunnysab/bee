@@ -5,8 +5,7 @@ use bee_core::RpcFailure;
 use bee_core::{
     Error, Result,
     peering::transit::{
-        TransitExpectation, TransitGrant, TransitQuery, TransitScope, TransitWithdrawal,
-        VerifiedTransitGrant,
+        TransitExpectation, TransitGrant, TransitQuery, TransitScope, TransitWithdrawal, VerifiedTransitGrant,
     },
 };
 
@@ -19,11 +18,7 @@ enum Outbound {
 impl DynamicLink {
     pub(crate) fn transit_status(&self, wall: u64) -> Option<PeeringTransitStatus> {
         let expires = self.transit_grants.iter().map(|g| g.expires).min()?;
-        let expired = self
-            .transit_grants
-            .iter()
-            .filter(|g| g.expires <= wall)
-            .count();
+        let expired = self.transit_grants.iter().filter(|g| g.expires <= wall).count();
         let pending = self
             .governance
             .transit_pending
@@ -45,10 +40,7 @@ impl DynamicLink {
         })
     }
 
-    pub(crate) fn install_remote_withdrawal(
-        &mut self,
-        withdrawal: TransitWithdrawal,
-    ) -> Result<()> {
+    pub(crate) fn install_remote_withdrawal(&mut self, withdrawal: TransitWithdrawal) -> Result<()> {
         let mut found = false;
         for index in 0..self.transit_grants.len() {
             let grant = &self.transit_grants[index];
@@ -65,9 +57,7 @@ impl DynamicLink {
             }
             self.remember_withdrawal(index, withdrawal.clone());
         }
-        found
-            .then_some(())
-            .ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))
+        found.then_some(()).ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))
     }
 
     fn remember_withdrawal(&mut self, index: usize, withdrawal: TransitWithdrawal) {
@@ -78,9 +68,7 @@ impl DynamicLink {
             .get(&index)
             .is_none_or(|old| !old.from_root() && withdrawal.from_root())
         {
-            self.governance
-                .transit_withdrawals
-                .insert(index, withdrawal);
+            self.governance.transit_withdrawals.insert(index, withdrawal);
             self.governance.transit_dirty = true;
         }
     }
@@ -113,14 +101,8 @@ impl Node {
             }
         }
         for (key, index, withdrawal) in due {
-            let link = self
-                .peering
-                .dynamic_links
-                .get_mut(&key)
-                .expect("已登记链路");
-            link.governance
-                .transit_withdrawals
-                .insert(index, withdrawal);
+            let link = self.peering.dynamic_links.get_mut(&key).expect("已登记链路");
+            link.governance.transit_withdrawals.insert(index, withdrawal);
             link.governance.transit_pending.insert(index);
             if let Err(error) = self.send_transit_frame(key, Outbound::Configured(index), now) {
                 self.record_drop(error);
@@ -129,41 +111,28 @@ impl Node {
     }
 
     // 对端配置中的代发链路可以离线。只通过同一网络对、同一声明和受众的其他会话查询。
-    fn remote_transit_slots(
-        &self,
-        key: [u8; 32],
-    ) -> impl Iterator<Item = ([u8; 32], usize, &VerifiedTransitGrant)> {
+    fn remote_transit_slots(&self, key: [u8; 32]) -> impl Iterator<Item = ([u8; 32], usize, &VerifiedTransitGrant)> {
         let source = &self.peering.dynamic_links[&key];
         let expected = &source.active.as_ref().expect("活动通道").trust.expected;
         self.peering
             .dynamic_links
             .iter()
             .filter(move |(other, link)| {
-                **other != key
-                    && link.id.pair == source.id.pair
-                    && link.id.remote_root == source.id.remote_root
+                **other != key && link.id.pair == source.id.pair && link.id.remote_root == source.id.remote_root
             })
             .flat_map(move |(&other, link)| {
-                link.transit_grants
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(i, grant)| {
-                        (grant.issuer == link.id.remote_root
-                            && grant.node_id() == link.id.remote_node
-                            && grant.scope.pair == link.id.pair
-                            && grant.scope.declaration == expected.declaration
-                            && grant.scope.audience == expected.audience)
-                            .then_some((other, i, grant))
-                    })
+                link.transit_grants.iter().enumerate().filter_map(move |(i, grant)| {
+                    (grant.issuer == link.id.remote_root
+                        && grant.node_id() == link.id.remote_node
+                        && grant.scope.pair == link.id.pair
+                        && grant.scope.declaration == expected.declaration
+                        && grant.scope.audience == expected.audience)
+                        .then_some((other, i, grant))
+                })
             })
     }
 
-    pub(super) fn query_transit_revocations(
-        &mut self,
-        key: [u8; 32],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn query_transit_revocations(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
         let queries: std::collections::BTreeSet<_> = self
             .remote_transit_slots(key)
             .filter(|(other, i, grant)| {
@@ -180,12 +149,7 @@ impl Node {
         }
         // 每次保活最多查询一条链路的许可容量，轮换起点避免长期遗漏后面的地址对。
         let start = ((now / super::KEEPALIVE_INTERVAL_MS * 16) % queries.len() as u64) as usize;
-        for query in queries
-            .iter()
-            .cycle()
-            .skip(start)
-            .take(queries.len().min(16))
-        {
+        for query in queries.iter().cycle().skip(start).take(queries.len().min(16)) {
             self.send_transit_frame(key, Outbound::Query(*query), now)?;
         }
         Ok(())
@@ -202,9 +166,7 @@ impl Node {
         let entry = self.peering.dynamic_links[&key]
             .active
             .as_ref()
-            .filter(|entry| {
-                entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now)
-            })
+            .filter(|entry| entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now))
             .ok_or(Error::Rpc(RpcFailure::PeeringWrongOrigin))?;
         if let Some(notice) = self.answer_transit_query(query, entry.local_grant.declaration) {
             self.send_transit_frame(key, Outbound::Notice(notice), now)?;
@@ -221,9 +183,11 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let link = &self.peering.dynamic_links[&key];
-        if !link.active.as_ref().is_some_and(|entry| {
-            entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now)
-        }) {
+        if !link
+            .active
+            .as_ref()
+            .is_some_and(|entry| entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now))
+        {
             return Err(Error::Rpc(RpcFailure::PeeringWrongOrigin));
         }
         if withdrawal.from_root() {
@@ -231,9 +195,7 @@ impl Node {
                 .remote_transit_slots(key)
                 .filter(|(_, _, grant)| withdrawal.matches(grant))
                 .peekable();
-            let (_, _, grant) = matches
-                .peek()
-                .ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))?;
+            let (_, _, grant) = matches.peek().ok_or(Error::Rpc(RpcFailure::TransitScopeDenied))?;
             // 同一组候选已核对同一治理根，签名绑定整个批准版本，不依赖特定持有人。
             withdrawal.verify(grant)?;
             let slots: Vec<_> = matches.map(|(other, i, _)| (other, i)).collect();
@@ -246,19 +208,10 @@ impl Node {
             }
             return Ok(());
         }
-        let own_ack = link
-            .governance
-            .transit_withdrawals
-            .iter()
-            .find_map(|(&index, sent)| {
-                (sent == &withdrawal && link.transit_grants[index].node_id() == link.id.local_node)
-                    .then_some(index)
-            });
-        let link = self
-            .peering
-            .dynamic_links
-            .get_mut(&key)
-            .expect("已登记链路");
+        let own_ack = link.governance.transit_withdrawals.iter().find_map(|(&index, sent)| {
+            (sent == &withdrawal && link.transit_grants[index].node_id() == link.id.local_node).then_some(index)
+        });
+        let link = self.peering.dynamic_links.get_mut(&key).expect("已登记链路");
         if let Some(index) = own_ack {
             link.governance.transit_pending.remove(&index);
             return Ok(());
@@ -267,12 +220,7 @@ impl Node {
         self.send_transit_frame(key, Outbound::Notice(withdrawal), now)
     }
 
-    pub(super) fn send_transit_updates(
-        &mut self,
-        key: [u8; 32],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn send_transit_updates(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
         let link = &self.peering.dynamic_links[&key];
         if link.governance.transit_pending.is_empty() {
             return Ok(());
@@ -298,57 +246,29 @@ impl Node {
 
     fn send_transit_frame(&mut self, key: [u8; 32], message: Outbound, now: u64) -> Result<()> {
         let link = &self.peering.dynamic_links[&key];
-        let entry = link
-            .active
-            .as_ref()
-            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-        let remote = entry
-            .remote_ready
-            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+        let entry = link.active.as_ref().ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+        let remote = entry.remote_ready.ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
         let path = self
             .peering_key(link.id.remote_node, entry.endpoint, &entry.session.hop)
             .ok_or(Error::Rpc(RpcFailure::PeeringOutputUnavailable))?;
         let data = &entry.session.data;
         let mut frame = match message {
             Outbound::Configured(index) => match link.governance.transit_withdrawals.get(&index) {
-                Some(notice) => {
-                    data.encrypt_transit_withdrawal(notice, remote.label, now / 1000)?
-                }
-                None => {
-                    data.encrypt_transit(&link.transit_grants[index], remote.label, now / 1000)?
-                }
+                Some(notice) => data.encrypt_transit_withdrawal(notice, remote.label, now / 1000)?,
+                None => data.encrypt_transit(&link.transit_grants[index], remote.label, now / 1000)?,
             },
-            Outbound::Query(query) => {
-                data.encrypt_transit_query(query, remote.label, now / 1000)?
-            }
-            Outbound::Notice(notice) => {
-                data.encrypt_transit_withdrawal(&notice, remote.label, now / 1000)?
-            }
+            Outbound::Query(query) => data.encrypt_transit_query(query, remote.label, now / 1000)?,
+            Outbound::Notice(notice) => data.encrypt_transit_withdrawal(&notice, remote.label, now / 1000)?,
         };
-        frame.extend(
-            entry
-                .session
-                .hop
-                .send
-                .tag(entry.instance.handshake_id, 1, &frame)?,
-        );
+        frame.extend(entry.session.hop.send.tag(entry.instance.handshake_id, 1, &frame)?);
         if frame.len() > self.peering_budget(path, remote.budget, now)? {
             return Err(Error::Rpc(RpcFailure::PeeringOutputTooLarge));
         }
         if !self.output.take(frame.len(), now) {
             return Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited));
         }
-        self.send_peering_frame(
-            path,
-            crate::native_io::UdpPayload::AuthenticatedData(&frame),
-            now,
-        )?;
-        let traffic = &mut self
-            .peering
-            .dynamic_links
-            .get_mut(&key)
-            .expect("active link")
-            .traffic;
+        self.send_peering_frame(path, crate::native_io::UdpPayload::AuthenticatedData(&frame), now)?;
+        let traffic = &mut self.peering.dynamic_links.get_mut(&key).expect("active link").traffic;
         traffic.tx_frames += 1;
         traffic.tx_bytes += frame.len() as u64;
         self.stats.wire_sent_data += 1;
@@ -367,9 +287,7 @@ impl Node {
         let entry = link
             .active
             .as_ref()
-            .filter(|entry| {
-                entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now)
-            })
+            .filter(|entry| entry.local_label == label && self.live_dynamic_forwarding(entry, wall, now))
             .ok_or(Error::Rpc(RpcFailure::PeeringWrongOrigin))?;
         let index = link
             .transit_grants
@@ -393,9 +311,7 @@ impl Node {
                 .remove(&index);
             return Ok(());
         }
-        if current != &grant
-            && (grant.expires <= current.expires || grant.not_before < current.not_before)
-        {
+        if current != &grant && (grant.expires <= current.expires || grant.not_before < current.not_before) {
             return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
         }
         let scope = TransitScope::for_declaration(
@@ -419,11 +335,7 @@ impl Node {
             wall,
         )?;
         if current != grant.original() {
-            let link = self
-                .peering
-                .dynamic_links
-                .get_mut(&key)
-                .expect("active link");
+            let link = self.peering.dynamic_links.get_mut(&key).expect("active link");
             link.transit_grants[index] = grant;
             link.governance.transit_dirty = true;
         }
@@ -438,17 +350,10 @@ impl Node {
         grant: TransitGrant,
         wall: u64,
     ) -> Result<()> {
-        let Some(current) = config
-            .transit_grants
-            .iter_mut()
-            .find(|g| g.same_authorization(&grant))
-        else {
+        let Some(current) = config.transit_grants.iter_mut().find(|g| g.same_authorization(&grant)) else {
             return Ok(());
         };
-        if grant.expires <= wall
-            || grant.expires <= current.expires
-            || grant.not_before < current.not_before
-        {
+        if grant.expires <= wall || grant.expires <= current.expires || grant.not_before < current.not_before {
             return Ok(());
         }
         let id = self.dynamic_link_id(&config.local_grant, &config.trust)?;
@@ -474,12 +379,8 @@ impl Node {
                 current.ticket_revision,
             )
         };
-        let scope = TransitScope::for_declaration(
-            declaration,
-            audience,
-            current.scope.source,
-            current.scope.destination,
-        )?;
+        let scope =
+            TransitScope::for_declaration(declaration, audience, current.scope.source, current.scope.destination)?;
         let revision = if local {
             scope.approved_revision(self.authorized_config()?).ok()
         } else {

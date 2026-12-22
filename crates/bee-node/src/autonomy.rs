@@ -153,10 +153,7 @@ pub(crate) struct State {
 impl State {
     fn observe_local_node(&mut self, event: NodeGossipEvent) {
         let history = &mut self.local_node_gossip;
-        if let Some(index) = history
-            .iter()
-            .position(|prior| prior.neighbor == event.neighbor)
-        {
+        if let Some(index) = history.iter().position(|prior| prior.neighbor == event.neighbor) {
             if event.stage == "queued" && history[index].sequence == event.sequence {
                 return;
             }
@@ -295,10 +292,7 @@ fn endpoint_hint(address: SocketAddr, priority: u16) -> EndpointHint {
 fn bound_endpoint_hints(addresses: impl IntoIterator<Item = SocketAddr>) -> Vec<EndpointHint> {
     let mut endpoints = Vec::new();
     for address in addresses.into_iter().filter(|a| !a.ip().is_unspecified()) {
-        if endpoints
-            .iter()
-            .any(|hint: &EndpointHint| hint.address == address)
-        {
+        if endpoints.iter().any(|hint: &EndpointHint| hint.address == address) {
             continue;
         }
         let hint = endpoint_hint(address, 1);
@@ -334,9 +328,10 @@ fn append_observed_hints(
                 bound.priority == 1
                     && !primary.contains(&Some(bound.address))
                     && (bound.transport == hint.transport
-                        || endpoints.iter().enumerate().any(|(other_index, other)| {
-                            other_index != index && other.transport == bound.transport
-                        }))
+                        || endpoints
+                            .iter()
+                            .enumerate()
+                            .any(|(other_index, other)| other_index != index && other.transport == bound.transport))
             }) else {
                 continue;
             };
@@ -373,9 +368,7 @@ fn member_record_key(body: &Body, origin: NodeId) -> Result<Key> {
         Body::Node { .. } => Ok(Key::Node(origin)),
         Body::Gateways { .. } => Ok(Key::Gateways(origin)),
         Body::Link {
-            neighbor,
-            transport,
-            ..
+            neighbor, transport, ..
         } => Ok(Key::Link(origin, *neighbor, *transport)),
         Body::CrossLink { .. } => Err(bee_core::DecodeError::InvalidValue {
             field: "topology record kind",

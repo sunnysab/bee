@@ -1,17 +1,12 @@
 use super::*;
-use bee_core::native::{
-    Endpoint, Group, Host, HostBinding, Interface, Limits, Pins, Protocol, Spec,
-};
+use bee_core::native::{Endpoint, Group, Host, HostBinding, Interface, Limits, Pins, Protocol, Spec};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) fn permit() -> NativePermit {
     permit_with_control_rate(1)
 }
 fn permit_with_control_rate(rate: u16) -> NativePermit {
-    let wall = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let spec = Spec {
         network_id: [1; 6],
         local_node_id: bee_core::identity::node_id(&[2; 32]),
@@ -58,10 +53,7 @@ fn native_gossip_leaves_shared_control_capacity_for_auth_paths_and_probes() {
         let mut state = State::new_native([1; 6], permit).unwrap();
         let gossip = usize::from(rate / 16);
         assert!(state.output.take(gossip, 0));
-        assert!(
-            !state.output.take(1, 0),
-            "background burst consumed hard quota {rate}"
-        );
+        assert!(!state.output.take(1, 0), "background burst consumed hard quota {rate}");
         assert!(!state.output.take(1, 499));
         if rate == 32 {
             assert!(state.output.take(1, 500));

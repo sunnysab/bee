@@ -2,9 +2,7 @@
 
 use super::*;
 use bee_core::IpamError;
-use bee_core::management::{
-    ALLOCATE_OWN_ADDRESS, GrantCapability, PoolKind, Scope, SetIpPool, principal_id,
-};
+use bee_core::management::{ALLOCATE_OWN_ADDRESS, GrantCapability, PoolKind, Scope, SetIpPool, principal_id};
 use ipam::{OBSERVE_MS, Phase};
 
 const FAVORITE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 42);
@@ -39,16 +37,10 @@ fn setup(count: usize, dual_stack: bool) -> Lab {
     }
     for (index, action) in actions.into_iter().enumerate() {
         let op = op(&root, index as u64 + 1, action, vec![]);
-        state
-            .accept(state.prepare(op, &root, WALL).unwrap())
-            .unwrap();
+        state.accept(state.prepare(op, &root, WALL).unwrap()).unwrap();
     }
     for node in &mut lab.nodes {
-        node.management_plane
-            .as_mut()
-            .unwrap()
-            .persist(state.clone())
-            .unwrap();
+        node.management_plane.as_mut().unwrap().persist(state.clone()).unwrap();
         flush(node, &[], 0);
     }
     lab
@@ -67,10 +59,7 @@ fn flush(node: &mut Node, peers: &[NodeId], now: u64) {
     with_plane(node, now, |plane, _| {
         while plane.busy {
             plane.tick(peers, WALL, now).unwrap();
-            assert!(
-                Instant::now() < deadline,
-                "IPAM persistence did not complete"
-            );
+            assert!(Instant::now() < deadline, "IPAM persistence did not complete");
             std::thread::yield_now();
         }
     });
@@ -126,18 +115,8 @@ fn automatic_dual_stack_uses_authorized_pools_and_preferences() {
         ..AutoClaimPolicy::default()
     })
     .unwrap();
-    assert!(matches!(
-        auto(node, 0),
-        Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"))
-    ));
-    assert!(
-        node.management_plane
-            .as_ref()
-            .unwrap()
-            .addresses
-            .entries()
-            .is_empty()
-    );
+    assert!(matches!(auto(node, 0), Err(Error::Invalid("MANAGEMENT_OUT_OF_POOL"))));
+    assert!(node.management_plane.as_ref().unwrap().addresses.entries().is_empty());
 
     node.set_auto_claim_policy(AutoClaimPolicy {
         prefer_v4: Some(FAVORITE),
@@ -162,10 +141,7 @@ fn automatic_dual_stack_uses_authorized_pools_and_preferences() {
     );
     node.management_tick(WALL, OBSERVE_MS).unwrap();
     flush(node, &[], OBSERVE_MS);
-    assert_eq!(
-        view(node),
-        [(IpAddr::V4(FAVORITE), id), (IpAddr::V6(FAVORITE6), id)]
-    );
+    assert_eq!(view(node), [(IpAddr::V4(FAVORITE), id), (IpAddr::V6(FAVORITE6), id)]);
 
     node.set_auto_claim_policy(AutoClaimPolicy {
         enabled: false,
@@ -186,10 +162,7 @@ fn preferred_partition(strict_loser: bool) {
     let (winner_id, loser_id) = (winner.id(), loser.id());
     let favorite = IpAddr::V4(FAVORITE);
     let mut wires = Vec::new();
-    for (node, peer, strict_preferred) in [
-        (&mut *winner, loser_id, true),
-        (&mut *loser, winner_id, strict_loser),
-    ] {
+    for (node, peer, strict_preferred) in [(&mut *winner, loser_id, true), (&mut *loser, winner_id, strict_loser)] {
         let id = node.id();
         node.set_auto_claim_policy(AutoClaimPolicy {
             prefer_v4: Some(FAVORITE),
@@ -222,12 +195,8 @@ fn preferred_partition(strict_loser: bool) {
             })
             .unwrap();
     });
-    winner
-        .receive_management(loser_id, &wires[1], WALL, merged)
-        .unwrap();
-    loser
-        .receive_management(winner_id, &wires[0], WALL, merged)
-        .unwrap();
+    winner.receive_management(loser_id, &wires[1], WALL, merged).unwrap();
+    loser.receive_management(winner_id, &wires[0], WALL, merged).unwrap();
     assert!(winner.address_view().is_none());
     assert!(loser.address_view().is_none());
     flush(winner, &[loser_id], merged);
@@ -268,9 +237,7 @@ fn preferred_partition(strict_loser: bool) {
         assert_eq!(claim.generation, 2);
         flush(loser, &[winner_id], merged);
         let frame = claim_on_wire(loser, winner_id, claim);
-        winner
-            .receive_management(loser_id, &frame, WALL, merged)
-            .unwrap();
+        winner.receive_management(loser_id, &frame, WALL, merged).unwrap();
         flush(winner, &[loser_id], merged);
         Some(claim.address)
     };

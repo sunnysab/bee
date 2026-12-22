@@ -10,10 +10,7 @@ impl Node {
     ///
     /// The depth counter is the re-entrancy floor: a nested call never clears metadata an outer
     /// call still owns, and a panic unwinds through the same decrement so the depth cannot leak.
-    pub(crate) fn native_operation<T>(
-        &mut self,
-        operation: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
+    pub(crate) fn native_operation<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.native_depth += 1;
         #[cfg(target_os = "windows")]
         let mut operation_started = false;
@@ -26,9 +23,7 @@ impl Node {
                 #[cfg(not(target_os = "windows"))]
                 let authority = self.transport_policy().check_alive();
                 if let Err(error) = authority {
-                    if !cfg!(target_os = "windows")
-                        || !matches!(error, Error::Rpc(RpcFailure::WindowsTokenQuery))
-                    {
+                    if !cfg!(target_os = "windows") || !matches!(error, Error::Rpc(RpcFailure::WindowsTokenQuery)) {
                         self.clear_closed_native();
                     }
                     return Err(error);
@@ -57,8 +52,7 @@ impl Node {
         let permission = self.check_native();
         if self.native_depth == 0
             && permission.is_err()
-            && (!cfg!(target_os = "windows")
-                || !matches!(permission, Err(Error::Rpc(RpcFailure::WindowsTokenQuery))))
+            && (!cfg!(target_os = "windows") || !matches!(permission, Err(Error::Rpc(RpcFailure::WindowsTokenQuery))))
         {
             self.clear_closed_native();
         }
@@ -103,8 +97,7 @@ impl Node {
     pub(crate) fn check_native_sockets(&mut self) -> Result<()> {
         self.check_native()?;
         #[cfg(target_os = "windows")]
-        self.native_io
-            .upgrade_direct_interfaces(&mut self.transports)?;
+        self.native_io.upgrade_direct_interfaces(&mut self.transports)?;
         #[cfg(target_os = "windows")]
         if self.native_io.native.is_none() {
             for (socket, ready) in self
@@ -140,11 +133,9 @@ impl Node {
         self.log_lost_paths(before, "native_closed");
         #[cfg(target_os = "linux")]
         for peer in self.session_engine.preferred.keys() {
-            crate::service::output::emit_level("warn", || {
-                crate::service::NodeEvent::SessionDropped {
-                    peer: crate::management_rpc::hex(peer),
-                    reason: "native_closed",
-                }
+            crate::service::output::emit_level("warn", || crate::service::NodeEvent::SessionDropped {
+                peer: crate::management_rpc::hex(peer),
+                reason: "native_closed",
             });
         }
         self.label_rates.clear();
@@ -160,9 +151,7 @@ impl Node {
         self.session_engine.hop_preferred.clear();
         self.session_engine.preferred.clear();
         for peer in self.transports.neighbors.keys().copied() {
-            self.transports
-                .rebindings
-                .invalidate_peer(self.trust.network, peer);
+            self.transports.rebindings.invalidate_peer(self.trust.network, peer);
         }
         self.transports.neighbors.clear();
         self.transports.pmtu_egress.clear();

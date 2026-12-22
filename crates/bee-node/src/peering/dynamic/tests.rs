@@ -6,11 +6,7 @@ use bee_core::{identity::Identity, peering::AddressScope};
 use bee_wire::{FrameKind, classify};
 use std::path::Path;
 
-fn dynamic_grant(
-    subject: &Identity,
-    issuer: &Identity,
-    declaration: &ExportDeclaration,
-) -> MemberGrant {
+fn dynamic_grant(subject: &Identity, issuer: &Identity, declaration: &ExportDeclaration) -> MemberGrant {
     MemberGrant {
         publisher: declaration.publisher,
         recipient: declaration.recipient,
@@ -115,42 +111,18 @@ fn dynamic_pair(dir: &Path, expires: u64) -> (DynamicSide, DynamicSide, Identity
     let b_root = Identity::generate().unwrap();
     let a_pin = a_root.public();
     let b_pin = b_root.public();
-    let local = declaration(
-        &a_root,
-        &b_root,
-        &issuer,
-        GrantPurpose::PublisherToRecipient,
-        expires,
-    );
-    let remote = declaration(
-        &b_root,
-        &a_root,
-        &issuer,
-        GrantPurpose::RecipientToPublisher,
-        expires,
-    );
+    let local = declaration(&a_root, &b_root, &issuer, GrantPurpose::PublisherToRecipient, expires);
+    let remote = declaration(&b_root, &a_root, &issuer, GrantPurpose::RecipientToPublisher, expires);
     let ([mut a, mut b], _, _, _) = setup_with_roots(dir, a_root, b_root, Some([&local, &remote]));
     let a_grant = dynamic_grant(&a.identity, &issuer, &local);
     let b_grant = dynamic_grant(&b.identity, &issuer, &remote);
     let a_observed = observed(&a, &remote);
     let b_observed = observed(&b, &local);
     let a_trust = a
-        .authorize_dynamic_peering(
-            dynamic_expectation(&b_grant),
-            b_pin,
-            remote,
-            &a_observed,
-            WALL,
-        )
+        .authorize_dynamic_peering(dynamic_expectation(&b_grant), b_pin, remote, &a_observed, WALL)
         .unwrap();
     let b_trust = b
-        .authorize_dynamic_peering(
-            dynamic_expectation(&a_grant),
-            a_pin,
-            local,
-            &b_observed,
-            WALL,
-        )
+        .authorize_dynamic_peering(dynamic_expectation(&a_grant), a_pin, local, &b_observed, WALL)
         .unwrap();
     (
         DynamicSide {
@@ -225,18 +197,11 @@ fn peering_dynamic_delegated_issuer_bounds_both_sessions() {
     let dir = TempDir::new("bee-delegated");
     let (mut a, mut b, _) = registered_until(dir.path(), WALL + 12);
     for node in [&mut a, &mut b] {
-        let entry = node
-            .dynamic_peering_sessions(None, None, WALL, 1)
-            .next()
-            .unwrap();
+        let entry = node.dynamic_peering_sessions(None, None, WALL, 1).next().unwrap();
         assert_eq!(entry.session.grant.expires, WALL + 200);
         assert_eq!(entry.credential_expires, WALL + 12);
         assert_eq!(entry.expires_at_ms, 12_001);
-        assert_eq!(
-            node.dynamic_peering_sessions(None, None, WALL - 1, 12_001)
-                .count(),
-            0
-        );
+        assert_eq!(node.dynamic_peering_sessions(None, None, WALL - 1, 12_001).count(), 0);
     }
 }
 
@@ -255,12 +220,7 @@ fn peering_dynamic_initiator_sends_and_completes_handshake() {
     let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
     assert_eq!(source, a.addresses().unwrap()[0]);
     let frame = SignedFrame::decode(&buffer[..n], UDP_MAX).unwrap();
-    bee_core::identity::verify_signature(
-        frame.origin_public,
-        &frame.signature_input(),
-        frame.signature,
-    )
-    .unwrap();
+    bee_core::identity::verify_signature(frame.origin_public, &frame.signature_input(), frame.signature).unwrap();
     let first = Payload::decode_peering(frame.header.message_type, frame.payload).unwrap();
     let (instance, grant) = match &first {
         Payload::PeeringSignal {
@@ -306,12 +266,7 @@ fn peering_dynamic_initiator_sends_and_completes_handshake() {
     )
     .unwrap();
     responder
-        .read(
-            &first,
-            &local_grant,
-            &dynamic_expectation(&local_grant),
-            WALL,
-        )
+        .read(&first, &local_grant, &dynamic_expectation(&local_grant), WALL)
         .unwrap();
     let response = Payload::PeeringSignal {
         instance: Box::new(remote_instance.encode().unwrap()),
@@ -331,21 +286,12 @@ fn peering_dynamic_initiator_sends_and_completes_handshake() {
     let frame = SignedFrame::decode(&buffer[..n], UDP_MAX).unwrap();
     let admit = Payload::decode_peering(frame.header.message_type, frame.payload).unwrap();
     responder
-        .read(
-            &admit,
-            &local_grant,
-            &dynamic_expectation(&local_grant),
-            WALL,
-        )
+        .read(&admit, &local_grant, &dynamic_expectation(&local_grant), WALL)
         .unwrap();
     let other = responder.finish(WALL, 1).unwrap();
     let ready = peering_ready(instance.handshake_id, &other.data, 0x8005, true, None);
-    let mut bytes = b
-        .encode_dynamic(remote_instance.link, &ready, WALL)
-        .unwrap()
-        .to_vec();
-    a.datagram_at(0, b_address, &mut bytes, WALL, 1, true)
-        .unwrap();
+    let mut bytes = b.encode_dynamic(remote_instance.link, &ready, WALL).unwrap().to_vec();
+    a.datagram_at(0, b_address, &mut bytes, WALL, 1, true).unwrap();
     let session = &a.peering.dynamic_session(context).unwrap().session;
     assert_eq!(session.data.hash, other.data.hash);
     assert_eq!(session.hop.hash, other.hop.hash);
@@ -364,17 +310,7 @@ fn peering_dynamic_fixture(dir: &Path) -> (Node, Node, MemberGrant, DynamicPeeri
     (a, b, grant, trust, issuer)
 }
 
-fn fixture_until(
-    dir: &Path,
-    expires: u64,
-) -> (
-    Node,
-    Node,
-    MemberGrant,
-    DynamicPeeringTrust,
-    Identity,
-    [Peer; 2],
-) {
+fn fixture_until(dir: &Path, expires: u64) -> (Node, Node, MemberGrant, DynamicPeeringTrust, Identity, [Peer; 2]) {
     let (left, mut right, issuer) = dynamic_pair(dir, expires);
     right
         .node
@@ -400,8 +336,7 @@ fn datagram(node: &Node) -> (SocketAddr, Vec<u8>) {
 
 fn deliver(node: &mut Node, now: u64) -> Vec<u8> {
     let (source, mut bytes) = datagram(node);
-    node.datagram_at(0, source, &mut bytes, WALL, now, true)
-        .unwrap();
+    node.datagram_at(0, source, &mut bytes, WALL, now, true).unwrap();
     bytes
 }
 
@@ -430,9 +365,7 @@ fn rekey_session(node: &mut Node, old: PeerLinkId, id: PeerLinkId) {
     let entry = link.active.as_mut().unwrap();
     entry.instance.link = id;
     entry.session.link = id;
-    node.peering
-        .dynamic_links
-        .insert(id.context().unwrap().bytes(), link);
+    node.peering.dynamic_links.insert(id.context().unwrap().bytes(), link);
 }
 
 fn peering_dynamic_first(
@@ -442,14 +375,7 @@ fn peering_dynamic_first(
     remote: &DynamicPeeringTrust,
 ) -> (DynamicPeeringAttempt, Vec<u8>, SocketAddr) {
     let attempt = a
-        .start_dynamic_peering(
-            [2; 6],
-            local,
-            remote.clone(),
-            b.addresses().unwrap()[0],
-            WALL,
-            0,
-        )
+        .start_dynamic_peering([2; 6], local, remote.clone(), b.addresses().unwrap()[0], WALL, 0)
         .unwrap();
     let mut buffer = [0; UDP_MAX];
     let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
@@ -483,9 +409,7 @@ fn registration_rejects_static_and_dynamic_context_collisions() {
         a.node.register_dynamic_link(config),
         Err(Error::Rpc(RpcFailure::PeeringContextCollision))
     ));
-    b.node
-        .register_dynamic_link(link_config(&b, vec![]))
-        .unwrap();
+    b.node.register_dynamic_link(link_config(&b, vec![])).unwrap();
     assert!(matches!(
         b.node.register_dynamic_link(link_config(&b, vec![])),
         Err(Error::Rpc(RpcFailure::PeeringContextCollision))
@@ -500,12 +424,7 @@ fn registration_checks_all_direct_routes_before_installing_any_link() {
     let other = Identity::generate().unwrap().public();
     let second = CidrPrefix::new([10, 2, 0, 2].into(), 32).unwrap();
     for (exports, imports, endpoint, expected) in [
-        (
-            prefixes(),
-            import_prefixes(),
-            None,
-            "BAD_PEERING_ROUTE_PREFIX",
-        ),
+        (prefixes(), import_prefixes(), None, "BAD_PEERING_ROUTE_PREFIX"),
         (prefixes(), prefixes(), None, "BAD_PEERING_ROUTE_PREFIX"),
         (
             [prefixes(), prefixes()].concat(),
@@ -513,12 +432,7 @@ fn registration_checks_all_direct_routes_before_installing_any_link() {
             None,
             "BAD_PEERING_ROUTE_PREFIX",
         ),
-        (
-            prefixes(),
-            vec![second, second],
-            None,
-            "BAD_PEERING_ROUTE_PREFIX",
-        ),
+        (prefixes(), vec![second, second], None, "BAD_PEERING_ROUTE_PREFIX"),
         (
             prefixes(),
             vec![second],
@@ -527,10 +441,7 @@ fn registration_checks_all_direct_routes_before_installing_any_link() {
         ),
     ] {
         let first = link_config(&a, vec![]);
-        let mut next = link_config(
-            &a,
-            endpoint.map(|ip| ip.parse().unwrap()).into_iter().collect(),
-        );
+        let mut next = link_config(&a, endpoint.map(|ip| ip.parse().unwrap()).into_iter().collect());
         next.trust.expected.subject = other;
         next.export_prefixes = exports;
         next.import_prefixes = imports;
@@ -556,13 +467,7 @@ fn registration_checks_all_direct_routes_before_installing_any_link() {
     let mut next = link_config(&a, vec![]);
     next.trust.expected.subject = other;
     next.import_prefixes = vec![second];
-    assert_eq!(
-        a.node
-            .register_dynamic_links(vec![first, next])
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(a.node.register_dynamic_links(vec![first, next]).unwrap().len(), 2);
     assert!(a.node.peering_routes().is_empty());
     // 两条直连共用本机地址，各自的备用路由也应能同时安装。
     let gateway = [43; 32];
@@ -570,11 +475,8 @@ fn registration_checks_all_direct_routes_before_installing_any_link() {
         .node
         .configured_dynamic_routes()
         .map(|(link, direct)| PeeringRoute {
-            context: PeerContextId::derive(
-                (link.local_network, gateway),
-                (link.remote_network, link.remote_node),
-            )
-            .unwrap(),
+            context: PeerContextId::derive((link.local_network, gateway), (link.remote_network, link.remote_node))
+                .unwrap(),
             local_gateway: gateway,
             ..direct.clone()
         })
@@ -593,20 +495,9 @@ fn static_reservation_can_register_during_ipam_observation_but_cannot_publish() 
     let view = side.node.access_gate.management_view.as_mut().unwrap();
     let stored = view.addresses.encode_store().unwrap();
     view.addresses = Arc::new(
-        bee_core::ipam::State::decode_store(
-            &stored,
-            &view.state,
-            owner,
-            view.addresses.realm(),
-            WALL,
-            0,
-        )
-        .unwrap(),
+        bee_core::ipam::State::decode_store(&stored, &view.state, owner, view.addresses.realm(), WALL, 0).unwrap(),
     );
-    assert_eq!(
-        view.addresses.entries()[0].phase,
-        bee_core::ipam::Phase::Tentative
-    );
+    assert_eq!(view.addresses.entries()[0].phase, bee_core::ipam::Phase::Tentative);
     let context = side
         .node
         .register_dynamic_link(link_config(&side, peer.node.addresses().unwrap()))
@@ -615,9 +506,7 @@ fn static_reservation_can_register_during_ipam_observation_but_cannot_publish() 
         side.node.dynamic_candidate_route(context.bytes()),
         Err(Error::Rpc(RpcFailure::PeeringExportNotLocal))
     ));
-    peer.node
-        .register_dynamic_link(link_config(&peer, vec![]))
-        .unwrap();
+    peer.node.register_dynamic_link(link_config(&peer, vec![])).unwrap();
     side.node.peering_dynamic_tick(WALL, 0).unwrap();
     deliver(&mut peer.node, 0);
     let (source, mut reply) = datagram(&side.node);
@@ -631,12 +520,7 @@ fn static_reservation_can_register_during_ipam_observation_but_cannot_publish() 
     Arc::make_mut(&mut view.addresses)
         .tick(&view.state, WALL, bee_core::ipam::OBSERVE_MS)
         .unwrap();
-    assert!(
-        side.node
-            .dynamic_candidate_route(context.bytes())
-            .unwrap()
-            .is_some()
-    );
+    assert!(side.node.dynamic_candidate_route(context.bytes()).unwrap().is_some());
     // 地址确认后，接收方重发的同一握手回复应能完成原会话。
     let now = bee_core::ipam::OBSERVE_MS;
     peer.node.peering_dynamic_tick(WALL, now).unwrap();
@@ -690,16 +574,11 @@ fn multiple_links_keep_independent_roles_attempts_and_sessions() {
         a.poll(WALL, now).unwrap();
         b.poll(WALL, now).unwrap();
     }
-    let mut replacement = a.peering.dynamic_links[&dormant.bytes()]
-        .local_grant
-        .clone();
+    let mut replacement = a.peering.dynamic_links[&dormant.bytes()].local_grant.clone();
     replacement.sequence += 1;
-    a.replace_local_peering_grant(dormant, replacement.clone())
-        .unwrap();
+    a.replace_local_peering_grant(dormant, replacement.clone()).unwrap();
     assert_ne!(
-        a.peering.dynamic_links[&context.bytes()]
-            .local_grant
-            .sequence,
+        a.peering.dynamic_links[&context.bytes()].local_grant.sequence,
         replacement.sequence
     );
     let idle = &a.peering.dynamic_links[&dormant.bytes()];
@@ -710,10 +589,7 @@ fn multiple_links_keep_independent_roles_attempts_and_sessions() {
     assert_eq!(a.peering.dynamic_sessions().count(), 1);
     for node in [&a, &b] {
         assert_eq!(node.peering_routes()[0].context, context);
-        assert_eq!(
-            node.peering.dynamic_session(context).unwrap().local_label,
-            0x8000
-        );
+        assert_eq!(node.peering.dynamic_session(context).unwrap().local_label, 0x8000);
     }
     a.send_peering_ip(context, &packet(20), WALL, 4).unwrap();
     b.poll(WALL, 4).unwrap();
@@ -864,8 +740,7 @@ fn two_links(dir: &TempDir) -> TwoLinks {
             }
             node.register_dynamic_link(DynamicLinkConfig {
                 transit_grants,
-                local_declaration: (octet == 2 && own.subject == grant.subject)
-                    .then(|| Arc::new(local.clone())),
+                local_declaration: (octet == 2 && own.subject == grant.subject).then(|| Arc::new(local.clone())),
                 local_grant: own.clone(),
                 trust,
                 endpoints,
@@ -954,10 +829,10 @@ fn peering_relay_requires_bilateral_approval_and_counts_each_link() {
         }
         node.submit_config(op, WALL, now).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !node.authorized_config().is_ok_and(|s| {
-            s.peering_relay(&key)
-                .is_some_and(|e| e.relay.enabled == enabled)
-        }) {
+        while !node
+            .authorized_config()
+            .is_ok_and(|s| s.peering_relay(&key).is_some_and(|e| e.relay.enabled == enabled))
+        {
             node.management_tick(WALL, now).unwrap();
             assert!(std::time::Instant::now() < deadline);
         }
@@ -1043,21 +918,13 @@ fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
         ..
     } = two_links(&dir);
     for (i, context) in contexts.iter().enumerate() {
-        let route = gateway
-            .peering_import([10, 1, 0, (i + 1) as u8].into())
-            .unwrap();
+        let route = gateway.peering_import([10, 1, 0, (i + 1) as u8].into()).unwrap();
         assert_eq!(route.context, *context);
         assert_eq!(route.export_prefixes, import_prefixes());
     }
     let transit = |context, src: [u8; 4], dst: [u8; 4], wall| {
         let session = gateway.peering.dynamic_session(context).unwrap();
-        gateway.transit_authorizes(
-            context,
-            &session.session.grant,
-            src.into(),
-            dst.into(),
-            wall,
-        )
+        gateway.transit_authorizes(context, &session.session.grant, src.into(), dst.into(), wall)
     };
     let source = [10, 1, 0, 1];
     let destination = [10, 2, 0, 1];
@@ -1066,9 +933,7 @@ fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
     assert!(transit(contexts[1], [10, 1, 2, 1], destination, WALL).is_err());
     assert!(transit(contexts[1], source, [10, 2, 0, 2], WALL).is_err());
     assert!(transit(contexts[1], source, destination, WALL + 60).is_err());
-    let can_forward = |now| {
-        c.peering_gateway_member_shape(contexts[1], a.id(), source.into(), destination.into(), now)
-    };
+    let can_forward = |now| c.peering_gateway_member_shape(contexts[1], a.id(), source.into(), destination.into(), now);
     assert!(can_forward(5));
     let view = c.access_gate.management_view.as_ref().unwrap();
     let deadline = view.now + (WALL + 60 - view.wall) * 1000;
@@ -1090,18 +955,11 @@ fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
     ));
     // 无论安装顺序如何，回程优先使用地址持有人的直连。
     gateway.peering.routes.reverse();
-    assert_eq!(
-        gateway.peering_import(source.into()).unwrap().context,
-        contexts[0]
-    );
+    assert_eq!(gateway.peering_import(source.into()).unwrap().context, contexts[0]);
     let mut labels = Vec::new();
     for (member, context) in [&mut a, &mut c].into_iter().zip(contexts.iter().copied()) {
         let member_label = member.peering.dynamic_session(context).unwrap().local_label;
-        let gateway_label = gateway
-            .peering
-            .dynamic_session(context)
-            .unwrap()
-            .local_label;
+        let gateway_label = gateway.peering.dynamic_session(context).unwrap().local_label;
         assert_eq!(member_label, DYNAMIC_FIRST_LABEL);
         labels.push(gateway_label);
         let exchange = |sender: &mut Node, receiver: &mut Node, label: u16| {
@@ -1109,9 +967,7 @@ fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
             sender.send_peering_ip(context, &ip, WALL, 5).unwrap();
             let (source, mut bytes) = datagram(receiver);
             assert_eq!(bee_wire::hop_fields(&bytes).unwrap(), (1, label));
-            receiver
-                .datagram_at(0, source, &mut bytes, WALL, 5, true)
-                .unwrap();
+            receiver.datagram_at(0, source, &mut bytes, WALL, 5, true).unwrap();
             let data = receiver.receive_peering_ip(WALL, 5).unwrap();
             assert_eq!(data.peer, sender.id());
             assert_eq!(data.packet, ip);
@@ -1183,11 +1039,7 @@ fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
     assert!(only_link(&c).governance.transit_pending.is_empty());
     assert_eq!(only_link(&c).transit_status(WALL).unwrap().pending_ack, 0);
     assert!(c.receive_peering_ip(WALL, 11).is_none());
-    let label = gateway
-        .peering
-        .dynamic_session(fallback)
-        .unwrap()
-        .local_label;
+    let label = gateway.peering.dynamic_session(fallback).unwrap().local_label;
     assert!(matches!(
         gateway.receive_transit_update(fallback.bytes(), label, prior, WALL, 11),
         Err(Error::Rpc(RpcFailure::PeeringStaleGrant))
@@ -1230,10 +1082,7 @@ fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
     assert!(
         ready.is_some(),
         "mesh={:?}, routes={:?}, retry={retry}",
-        (
-            a.mesh_path_ready(c.id(), retry),
-            c.mesh_path_ready(a.id(), retry)
-        ),
+        (a.mesh_path_ready(c.id(), retry), c.mesh_path_ready(a.id(), retry)),
         a.peering_routes().len()
     );
     let start = ready.unwrap() + 1;
@@ -1285,15 +1134,8 @@ fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
     )
     .unwrap();
     let now = retry + 10;
-    let forwarded = |relay: &Node| {
-        relay.peering_gateway_member_shape(
-            contexts[1],
-            a.id(),
-            source.into(),
-            destination.into(),
-            now,
-        )
-    };
+    let forwarded =
+        |relay: &Node| relay.peering_gateway_member_shape(contexts[1], a.id(), source.into(), destination.into(), now);
     assert!(forwarded(&c));
     assert_eq!(c.gateway_advertisement(wall, now, false).unwrap().len(), 1);
     let query = bee_core::peering::transit::TransitQuery::for_grant(&renewed);
@@ -1311,23 +1153,13 @@ fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
     }
     assert!(c.peering_forwarding_session(contexts[1], wall, now).is_ok());
     assert!(!forwarded(&c));
-    assert!(
-        c.gateway_advertisement(wall, now, false)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(c.gateway_advertisement(wall, now, false).unwrap().is_empty());
     // 接收方没有本网治理视图，停用前后只改变代发权限，直连和会话都保留。
     let gateway = &mut receiver.node;
     let can_import = |node: &Node| {
         let entry = node.peering.dynamic_session(fallback).unwrap();
-        node.transit_authorizes(
-            fallback,
-            &entry.session.grant,
-            source.into(),
-            destination.into(),
-            wall,
-        )
-        .is_ok()
+        node.transit_authorizes(fallback, &entry.session.grant, source.into(), destination.into(), wall)
+            .is_ok()
     };
     assert!(can_import(gateway));
     c.withdraw_revoked_transit(wall, now);
@@ -1360,11 +1192,7 @@ fn two_dynamic_links_use_independent_receive_labels_for_bidirectional_data() {
     );
     c.poll(wall, now + 2).unwrap();
     assert!(only_link(&c).governance.transit_pending.is_empty());
-    assert!(
-        gateway
-            .peering_forwarding_session(fallback, wall, now + 2)
-            .is_ok()
-    );
+    assert!(gateway.peering_forwarding_session(fallback, wall, now + 2).is_ok());
     assert!(c.answer_transit_query(query, [0; 32]).is_none());
     let proof = c.answer_transit_query(query, scope.declaration).unwrap();
     assert!(proof.from_root());
@@ -1427,9 +1255,7 @@ fn exchange_over_tun(
             (&mut *sender, &mut *receiver)
         };
         from.tun.send(&packet).unwrap();
-        from.bridge
-            .test_tun_io(&mut from.node, (wall, now))
-            .unwrap();
+        from.bridge.test_tun_io(&mut from.node, (wall, now)).unwrap();
         if let Some(node) = relay.as_deref_mut() {
             node.poll(wall, now).unwrap();
             bridge.pump(node, wall, now).unwrap();
@@ -1438,9 +1264,7 @@ fn exchange_over_tun(
         if relayed && reply {
             to.bridge.test_tun_io(&mut to.node, (wall, now)).unwrap();
         } else {
-            to.bridge
-                .test_peering_receive(&mut to.node, (wall, now))
-                .unwrap();
+            to.bridge.test_peering_receive(&mut to.node, (wall, now)).unwrap();
         }
         let size = to.tun.recv(&mut received).unwrap();
         assert_eq!(&received[12..size], &packet[12..]);
@@ -1455,14 +1279,8 @@ fn pending_pair(dir: &Path) -> (Node, Node, PeerContextId) {
 
 fn pending_with_issuer(dir: &Path) -> (Node, Node, PeerContextId, Identity) {
     let (mut a, mut b, local, trust, issuer) = peering_dynamic_fixture(dir);
-    a.configure_dynamic_peering_initiator(
-        local,
-        trust,
-        b.addresses().unwrap(),
-        prefixes(),
-        import_prefixes(),
-    )
-    .unwrap();
+    a.configure_dynamic_peering_initiator(local, trust, b.addresses().unwrap(), prefixes(), import_prefixes())
+        .unwrap();
     let context = only_link(&a).id.context().unwrap();
     start_handshake(&mut a, &mut b, 0);
     (a, b, context, issuer)
@@ -1482,8 +1300,7 @@ fn receive_down(node: &mut Node, now: u64) {
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
         Err(error) => panic!("读取跨网控制帧失败：{error}"),
     };
-    if !peek[..len].starts_with(b"CTRL") || peek.get(5) != Some(&bee_wire::control::CROSS_LINK_CODE)
-    {
+    if !peek[..len].starts_with(b"CTRL") || peek.get(5) != Some(&bee_wire::control::CROSS_LINK_CODE) {
         return;
     }
     let frame = SignedFrame::decode(&peek[..len], UDP_MAX).unwrap();
@@ -1519,10 +1336,7 @@ fn receive_down(node: &mut Node, now: u64) {
         );
     } else if !matches_session {
         assert!(
-            matches!(
-                &result,
-                Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated))
-            ),
+            matches!(&result, Err(Error::Rpc(RpcFailure::PeeringIngressNotAuthenticated))),
             "{result:?}"
         );
     } else {
@@ -1543,13 +1357,9 @@ fn maintain_dynamic_pair(a: &mut Node, b: &mut Node, start: u64, end: u64) {
         let exchange = |sender: &mut Node, receiver: &mut Node| {
             sender.peering_dynamic_tick(wall, now).unwrap();
             let (source, mut probe) = datagram(receiver);
-            receiver
-                .datagram_at(0, source, &mut probe, wall, now, true)
-                .unwrap();
+            receiver.datagram_at(0, source, &mut probe, wall, now, true).unwrap();
             let (source, mut ack) = datagram(sender);
-            sender
-                .datagram_at(0, source, &mut ack, wall, now, true)
-                .unwrap();
+            sender.datagram_at(0, source, &mut ack, wall, now, true).unwrap();
         };
         exchange(a, b);
         exchange(b, a);
@@ -1602,10 +1412,7 @@ fn dynamic_status_tracks_both_roles_before_and_after_route_installation() {
         assert_eq!(declaration["auto_renew"], false);
         assert!(declaration["local_declaration_expires"].is_null());
         assert_eq!(declaration["local_expires"], link.local_grant.expires);
-        assert_eq!(
-            declaration["remote_expires"],
-            link.trust.declaration.expires
-        );
+        assert_eq!(declaration["remote_expires"], link.trust.declaration.expires);
     }
     finish_handshake(&mut a, &mut b, 2);
     a.send_peering_ip(context, &packet(20), WALL, 3).unwrap();
@@ -1658,10 +1465,7 @@ fn cross_link_autonomy_exchanges_bilateral_records_and_withdraws() {
         let (source, mut bytes) = datagram(receiver);
         assert_eq!(source, sender.addresses().unwrap()[0]);
         let frame = SignedFrame::decode(&bytes, UDP_MAX).unwrap();
-        assert_eq!(
-            frame.header.message_type,
-            bee_wire::control::CROSS_LINK_CODE
-        );
+        assert_eq!(frame.header.message_type, bee_wire::control::CROSS_LINK_CODE);
         assert_eq!(frame.header.hop_limit, 1);
         assert_eq!(*frame.recipient, receiver.id());
         let payload = bee_wire::control::decode_cross_link(frame.payload).unwrap();
@@ -1669,9 +1473,7 @@ fn cross_link_autonomy_exchanges_bilateral_records_and_withdraws() {
         assert_eq!(record.id(), sender.id());
         record.verify_origin(sender.trust.network, WALL).unwrap();
         assert!(matches!(record.body, Body::CrossLink { up: true, .. }));
-        receiver
-            .datagram_at(0, source, &mut bytes, WALL, now, true)
-            .unwrap();
+        receiver.datagram_at(0, source, &mut bytes, WALL, now, true).unwrap();
     };
     deliver_record(&a, &mut b, 4);
     deliver_record(&b, &mut a, 4);
@@ -1700,16 +1502,14 @@ fn cross_link_autonomy_exchanges_bilateral_records_and_withdraws() {
     start_handshake(&mut a, &mut b, 1000);
     deliver(&mut a, 1002);
     let (ready_source, mut ready) = datagram(&b);
-    b.datagram_at(0, ready_source, &mut ready, WALL, 1002, true)
-        .unwrap();
+    b.datagram_at(0, ready_source, &mut ready, WALL, 1002, true).unwrap();
     assert_eq!(graph(&b, 1002).edges.len(), 1);
     let (down_source, mut down) = datagram(&b);
     let frame = SignedFrame::decode(&down, UDP_MAX).unwrap();
     let payload = bee_wire::control::decode_cross_link(frame.payload).unwrap();
     let record = Record::decode(payload.record).unwrap();
     assert!(matches!(record.body, Body::CrossLink { up: false, proof, .. } if proof == old.proof));
-    b.datagram_at(0, down_source, &mut down, WALL, 1002, true)
-        .unwrap();
+    b.datagram_at(0, down_source, &mut down, WALL, 1002, true).unwrap();
     assert!(graph(&b, 1002).edges.is_empty());
 
     b.peering_dynamic_tick(WALL, 1002).unwrap();
@@ -1753,8 +1553,7 @@ fn cross_link_replacement_does_not_send_down_for_invalid_old_session() {
     let (source, mut ready) = datagram(&b);
     let frame = SignedFrame::decode(&ready, UDP_MAX).unwrap();
     assert_eq!(frame.header.message_type, 0x02);
-    b.datagram_at(0, source, &mut ready, WALL, 1002, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut ready, WALL, 1002, true).unwrap();
     assert!(matches!(
         b.transports.sockets[0].peek_from(&mut [0; UDP_MAX]),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
@@ -1771,10 +1570,7 @@ fn cross_link_facts_require_ready_and_both_real_boot_ids() {
     let left = a.cross_link_sessions(WALL, 2)[0];
     let right = b.cross_link_sessions(WALL, 2)[0];
     assert_eq!((left.local, left.peer), (right.peer, right.local));
-    assert_eq!(
-        (left.local_boot, left.peer_boot),
-        (right.peer_boot, right.local_boot)
-    );
+    assert_eq!((left.local_boot, left.peer_boot), (right.peer_boot, right.local_boot));
     assert_ne!(left.local_boot, [0; 16]);
     assert_ne!(left.peer_boot, [0; 16]);
     assert_eq!(
@@ -1820,10 +1616,7 @@ fn cross_link_frame_is_bound_to_ready_source_and_generation() {
     let (source, frame) = datagram(&a);
     assert_eq!(classify(&frame), FrameKind::Control);
     let signed = SignedFrame::decode(&frame, UDP_MAX).expect("跨网帧的签名信封");
-    assert_eq!(
-        signed.header.message_type,
-        bee_wire::control::CROSS_LINK_CODE
-    );
+    assert_eq!(signed.header.message_type, bee_wire::control::CROSS_LINK_CODE);
     let payload = bee_wire::control::decode_cross_link(signed.payload).expect("跨网帧的专用载荷");
     let sent_instance = only_link(&b).active.as_ref().unwrap().instance;
     assert_eq!(
@@ -1837,18 +1630,13 @@ fn cross_link_frame_is_bound_to_ready_source_and_generation() {
         address: source,
         tcp: false,
     };
-    let wrong_socket = Endpoint {
-        socket: 1,
-        ..endpoint
-    };
+    let wrong_socket = Endpoint { socket: 1, ..endpoint };
     assert!(
         a.receive_dynamic_cross_link(wrong_socket, local, &frame, WALL, 3)
             .is_err()
     );
     let mut wrong_address = endpoint;
-    wrong_address
-        .address
-        .set_port(source.port().wrapping_add(1));
+    wrong_address.address.set_port(source.port().wrapping_add(1));
     assert!(
         a.receive_dynamic_cross_link(wrong_address, local, &frame, WALL, 3)
             .is_err()
@@ -1869,10 +1657,7 @@ fn cross_link_frame_is_bound_to_ready_source_and_generation() {
                 WALL,
             )
             .unwrap();
-        assert!(
-            a.receive_dynamic_cross_link(endpoint, local, &bad, WALL, 3)
-                .is_err()
-        );
+        assert!(a.receive_dynamic_cross_link(endpoint, local, &bad, WALL, 3).is_err());
     }
     let queued = a.autonomy_resources().unwrap().queued_objects;
     let result = a.peering_datagram(endpoint, local, &FrameKind::Control, &frame, (WALL, 3));
@@ -1903,10 +1688,7 @@ fn cross_link_after_ready_activates_gateway_for_first_and_replacement_sessions()
             renew_grants(&mut a, &mut b, &issuer);
             start_handshake(&mut a, &mut b, now - 2);
         }
-        let old_proof = only_link(&b)
-            .active
-            .as_ref()
-            .map(|entry| entry.session.proof());
+        let old_proof = only_link(&b).active.as_ref().map(|entry| entry.session.proof());
         deliver(&mut a, now);
         let fact = a.cross_link_sessions(WALL, now)[0];
         let sequence = a.next_record_sequence().unwrap();
@@ -1939,60 +1721,36 @@ fn cross_link_after_ready_activates_gateway_for_first_and_replacement_sessions()
             let payload = bee_wire::control::decode_cross_link(frame.payload).unwrap();
             let record = Record::decode(payload.record).unwrap();
             assert!(matches!(record.body, Body::CrossLink { up: false, .. }));
-            b.datagram_at(0, source, &mut down, WALL, now, true)
-                .unwrap();
+            b.datagram_at(0, source, &mut down, WALL, now, true).unwrap();
         }
         let (frame_source, mut frame) = datagram(&b);
 
-        assert!(
-            b.datagram_at(0, frame_source, &mut frame, WALL, now, true)
-                .is_err()
-        );
+        assert!(b.datagram_at(0, frame_source, &mut frame, WALL, now, true).is_err());
         assert!(pending(&b).remote_ready.is_none());
         assert_eq!(
-            only_link(&b)
-                .active
-                .as_ref()
-                .map(|entry| entry.session.proof()),
+            only_link(&b).active.as_ref().map(|entry| entry.session.proof()),
             old_proof
         );
 
-        b.datagram_at(0, ready_source, &mut ready, WALL, now, true)
-            .unwrap();
+        b.datagram_at(0, ready_source, &mut ready, WALL, now, true).unwrap();
         assert!(pending(&b).remote_ready.is_some());
         assert_eq!(
-            only_link(&b)
-                .active
-                .as_ref()
-                .map(|entry| entry.session.proof()),
+            only_link(&b).active.as_ref().map(|entry| entry.session.proof()),
             old_proof
         );
         let mut forged = frame.clone();
         *forged.last_mut().unwrap() ^= 1;
-        assert!(
-            b.datagram_at(0, frame_source, &mut forged, WALL, now, true)
-                .is_err()
-        );
+        assert!(b.datagram_at(0, frame_source, &mut forged, WALL, now, true).is_err());
         let mut wrong_source = frame_source;
         wrong_source.set_port(frame_source.port().wrapping_add(1));
-        assert!(
-            b.datagram_at(0, wrong_source, &mut frame, WALL, now, true)
-                .is_err()
-        );
+        assert!(b.datagram_at(0, wrong_source, &mut frame, WALL, now, true).is_err());
         assert!(pending(&b).remote_ready.is_some());
         assert_eq!(
-            only_link(&b)
-                .active
-                .as_ref()
-                .map(|entry| entry.session.proof()),
+            only_link(&b).active.as_ref().map(|entry| entry.session.proof()),
             old_proof
         );
-        b.datagram_at(0, frame_source, &mut frame, WALL, now, true)
-            .unwrap();
-        assert_eq!(
-            only_link(&b).active.as_ref().unwrap().session.proof(),
-            fact.proof
-        );
+        b.datagram_at(0, frame_source, &mut frame, WALL, now, true).unwrap();
+        assert_eq!(only_link(&b).active.as_ref().unwrap().session.proof(), fact.proof);
         assert!(only_link(&b).attempt.is_none());
     }
 }
@@ -2026,10 +1784,7 @@ fn dynamic_ready_requires_both_peer_confirmation_and_successful_local_send() {
         Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited))
     ));
     assert!(a.peering.dynamic_session(context).is_none());
-    assert_eq!(
-        mapping(&a, 2)["last_rejection"],
-        "The peering output is rate limited"
-    );
+    assert_eq!(mapping(&a, 2)["last_rejection"], "The peering output is rate limited");
     let confirm = pending(&a).flight.output();
     a.output = output;
     a.peering_dynamic_tick(WALL, 2 + RETRY_MS).unwrap();
@@ -2038,53 +1793,38 @@ fn dynamic_ready_requires_both_peer_confirmation_and_successful_local_send() {
     assert_eq!(deliver(&mut b, 502), confirm.as_ref());
     b.peering_dynamic_tick(WALL, 502).unwrap();
     assert!(b.peering.dynamic_session(context).is_some());
-    a.send_peering_ip(context, &packet(1400), WALL, 503)
-        .unwrap();
+    a.send_peering_ip(context, &packet(1400), WALL, 503).unwrap();
     b.poll(WALL, 503).unwrap();
-    assert_eq!(
-        b.receive_peering_ip(WALL, 503).unwrap().packet,
-        packet(1400)
-    );
+    assert_eq!(b.receive_peering_ip(WALL, 503).unwrap().packet, packet(1400));
 }
 
 #[test]
 fn dynamic_retransmits_identical_signed_frames_and_freezes_ready() {
     let dir = TempDir::new("bee-dynamic-ready-replay");
     let (mut a, mut b, local, trust, _) = peering_dynamic_fixture(dir.path());
-    a.configure_dynamic_peering_initiator(
-        local,
-        trust,
-        b.addresses().unwrap(),
-        prefixes(),
-        import_prefixes(),
-    )
-    .unwrap();
+    a.configure_dynamic_peering_initiator(local, trust, b.addresses().unwrap(), prefixes(), import_prefixes())
+        .unwrap();
     a.peering_dynamic_tick(WALL, 0).unwrap();
     let mut first = deliver(&mut b, 0);
     let mut second = deliver(&mut a, 1);
     let mut admit = deliver(&mut b, 2);
     let (address_b, mut ready) = datagram(&a);
     let address_a = a.addresses().unwrap()[0];
-    b.datagram_at(0, address_a, &mut first, WALL, 3, true)
-        .unwrap();
+    b.datagram_at(0, address_a, &mut first, WALL, 3, true).unwrap();
     assert_eq!(datagram(&a).1, second);
-    a.datagram_at(0, address_b, &mut second, WALL, 4, true)
-        .unwrap();
+    a.datagram_at(0, address_b, &mut second, WALL, 4, true).unwrap();
     assert_eq!(datagram(&b).1, admit);
-    b.datagram_at(0, address_a, &mut admit, WALL, 5, true)
-        .unwrap();
+    b.datagram_at(0, address_a, &mut admit, WALL, 5, true).unwrap();
     assert_eq!(datagram(&a).1, ready);
     assert_eq!(pending(&a).flight.deadline_ms, 3000);
     assert_eq!(pending(&b).flight.deadline_ms, HALF_OPEN_TTL_MS);
-    a.datagram_at(0, address_b, &mut ready, WALL, 6, true)
-        .unwrap();
+    a.datagram_at(0, address_b, &mut ready, WALL, 6, true).unwrap();
     let (_, confirm) = datagram(&b); // 丢弃最终 READY，网关按原期限重发。
     b.peering_dynamic_tick(WALL, 502).unwrap();
     assert_eq!(deliver(&mut a, 503), ready);
     assert_eq!(deliver(&mut b, 504), confirm);
     b.peering_dynamic_tick(WALL, 504).unwrap();
-    a.datagram_at(0, address_b, &mut ready, WALL, 505, true)
-        .unwrap();
+    a.datagram_at(0, address_b, &mut ready, WALL, 505, true).unwrap();
     assert_eq!(deliver(&mut b, 506), confirm);
     for node in [&a, &b] {
         assert_eq!(node.path_runtime.paths.labels.occupied(), 1);
@@ -2112,10 +1852,7 @@ fn dynamic_retransmits_identical_signed_frames_and_freezes_ready() {
             3 => *fragmentation = !*fragmentation,
             _ => *frame_budget -= 1,
         }
-        let mut signed = b
-            .encode_dynamic(only_link(&b).id, &changed, WALL)
-            .unwrap()
-            .to_vec();
+        let mut signed = b.encode_dynamic(only_link(&b).id, &changed, WALL).unwrap().to_vec();
         assert!(matches!(
             a.datagram_at(0, address_b, &mut signed, WALL, 507, true),
             Err(Error::Invalid("BAD_PEERING_READY"))
@@ -2216,8 +1953,7 @@ impl TcpSide {
                 .cast::<libc::sock_extended_err>()
                 .read_unaligned();
             error.ee_errno == libc::ECONNREFUSED as u32
-                && (error.ee_origin, error.ee_type, error.ee_code)
-                    == (libc::SO_EE_ORIGIN_ICMP, 3, 3)
+                && (error.ee_origin, error.ee_type, error.ee_code) == (libc::SO_EE_ORIGIN_ICMP, 3, 3)
         };
         if !refusal {
             return false;
@@ -2233,12 +1969,8 @@ impl TcpSide {
                 .link
                 .context()
                 .is_ok_and(|context| frame.network == &context.bytes())
-            || bee_core::identity::verify_signature(
-                frame.origin_public,
-                &frame.signature_input(),
-                frame.signature,
-            )
-            .is_err()
+            || bee_core::identity::verify_signature(frame.origin_public, &frame.signature_input(), frame.signature)
+                .is_err()
         {
             return false;
         }
@@ -2259,8 +1991,7 @@ impl TcpSide {
 
     fn transmit(&mut self, receiver: &mut Self, bytes: &[u8], now: u64) -> Result<()> {
         let clock = (WALL + now / 1000, now);
-        self.bridge
-            .test_peering_send(&mut self.node, bytes, clock)?;
+        self.bridge.test_peering_send(&mut self.node, bytes, clock)?;
         let mut buffer = [0; UDP_MAX];
         let socket = &receiver.node.transports.sockets[0];
         let received = match socket.recv_from(&mut buffer) {
@@ -2283,12 +2014,8 @@ impl TcpSide {
             );
         });
         let mut frame = buffer[..len].to_vec();
-        receiver
-            .node
-            .datagram_at(0, source, &mut frame, clock.0, now, true)?;
-        receiver
-            .bridge
-            .test_peering_receive(&mut receiver.node, clock)?;
+        receiver.node.datagram_at(0, source, &mut frame, clock.0, now, true)?;
+        receiver.bridge.test_peering_receive(&mut receiver.node, clock)?;
         let mut buf = [0; 1500];
         let n = receiver.tun.recv(&mut buf)?;
         assert_eq!(&buf[..n], bytes);
@@ -2342,10 +2069,7 @@ fn tcp_survives_noise_replacement_and_original_grant_expiry() {
     start_handshake(&mut a.node, &mut b.node, 2000);
     finish_handshake(&mut a.node, &mut b.node, 2002);
     let new = only_link(&a.node).active.as_ref().unwrap();
-    assert_eq!(
-        only_link(&b.node).active.as_ref().unwrap().endpoint.address,
-        address
-    );
+    assert_eq!(only_link(&b.node).active.as_ref().unwrap().endpoint.address, address);
     assert_ne!(new.local_label, label);
     assert_ne!(new.session.data.epoch, session.data_epoch);
     assert_eq!(session.identity, new.forwarding().identity);
@@ -2355,12 +2079,8 @@ fn tcp_survives_noise_replacement_and_original_grant_expiry() {
         if i == 1 {
             maintain_dynamic_pair(&mut a.node, &mut b.node, 2002 + KEEPALIVE_INTERVAL_MS, now);
         }
-        a.transmit(
-            &mut b,
-            &tcp(0x18, 14 + i as u32 * 256, 51, &[i as u8; 256]),
-            now,
-        )
-        .unwrap();
+        a.transmit(&mut b, &tcp(0x18, 14 + i as u32 * 256, 51, &[i as u8; 256]), now)
+            .unwrap();
     }
 }
 
@@ -2374,11 +2094,7 @@ fn tcp_rejects_changed_authorization_or_interrupted_renewal() {
         match change {
             "declaration" => {
                 // 模拟首代已经批准另一份声明，保持下一代实际握手与信任配置一致。
-                let previous = &mut only_link_mut(&mut a.node)
-                    .active
-                    .as_mut()
-                    .unwrap()
-                    .local_grant;
+                let previous = &mut only_link_mut(&mut a.node).active.as_mut().unwrap().local_grant;
                 previous.declaration[0] ^= 1;
                 *previous = previous.clone().sign(&issuer).unwrap();
             }
@@ -2420,20 +2136,8 @@ fn rotation_preserves_packets_and_limits_the_previous_approval() {
     let root = Identity::generate().unwrap();
     let other = Identity::generate().unwrap();
     let issuer = Identity::generate().unwrap();
-    let local = declaration(
-        &root,
-        &other,
-        &issuer,
-        GrantPurpose::PublisherToRecipient,
-        WALL + 900,
-    );
-    let remote = declaration(
-        &other,
-        &root,
-        &issuer,
-        GrantPurpose::RecipientToPublisher,
-        WALL + 900,
-    );
+    let local = declaration(&root, &other, &issuer, GrantPurpose::PublisherToRecipient, WALL + 900);
+    let remote = declaration(&other, &root, &issuer, GrantPurpose::RecipientToPublisher, WALL + 900);
     let next = ExportDeclaration {
         version: 2,
         expires: WALL + 1800,
@@ -2441,8 +2145,7 @@ fn rotation_preserves_packets_and_limits_the_previous_approval() {
     }
     .sign(&other)
     .unwrap();
-    let ([mut a, mut b], context, root, _) =
-        setup_with_roots(dir.path(), root, other, Some([&local, &remote]));
+    let ([mut a, mut b], context, root, _) = setup_with_roots(dir.path(), root, other, Some([&local, &remote]));
     a.peering.peers.clear();
     b.peering.peers.clear();
     let mut left = dynamic_grant(&a.identity, &issuer, &local);
@@ -2556,9 +2259,7 @@ fn rotation_preserves_packets_and_limits_the_previous_approval() {
     }
     assert_eq!(only_link(&a).rotation_status(WALL, 6).phase, "pending");
     assert!(a.refresh_import(context, WALL).is_err());
-    store
-        .clear_denial(key, a.authorized_config().unwrap())
-        .unwrap();
+    store.clear_denial(key, a.authorized_config().unwrap()).unwrap();
     store.save(&obs).unwrap();
     a.refresh_import(context, WALL).unwrap();
     let link = only_link(&a);
@@ -2570,10 +2271,7 @@ fn rotation_preserves_packets_and_limits_the_previous_approval() {
     }
     let published = a.access_gate.management_view.as_ref().unwrap();
     let deadline = published.now + (WALL + 360 - published.wall) * 1000;
-    assert!(
-        old.check_live_approval(&a, WALL + 359, deadline - 1)
-            .is_ok()
-    );
+    assert!(old.check_live_approval(&a, WALL + 359, deadline - 1).is_ok());
     assert!(old.check_live_approval(&a, WALL + 360, 7).is_err());
     assert!(old.check_live_approval(&a, WALL, deadline).is_err());
     send(&mut b, &mut a, 8);
@@ -2586,18 +2284,13 @@ fn rotation_preserves_packets_and_limits_the_previous_approval() {
     send(&mut a, &mut b, 12);
     finish_handshake(&mut a, &mut b, 13);
     send(&mut b, &mut a, 14);
-    assert_eq!(
-        only_link(&a).active.as_ref().unwrap().forwarding().identity,
-        identity
-    );
+    assert_eq!(only_link(&a).active.as_ref().unwrap().forwarding().identity, identity);
     assert!(only_link(&a).handshake_trust(&right, WALL, 15).is_err());
     a.reap_dynamic_peering_sessions(WALL, 11_000);
     assert!(old.check_live_approval(&a, WALL, 11_002).is_err());
     // 旧凭据本身仍在有效期内，退役后由当前委派明确拒绝。
     right.verify_signature_at(WALL + 11).unwrap();
-    let trust = only_link(&a)
-        .handshake_trust(&right, WALL + 11, 11_002)
-        .unwrap();
+    let trust = only_link(&a).handshake_trust(&right, WALL + 11, 11_002).unwrap();
     assert!(bee_core::peering::verify_for_network(&right, &trust.expected, WALL + 11).is_err());
     send(&mut a, &mut b, 11_003);
 }
@@ -2644,19 +2337,10 @@ fn renewal_delivers_every_packet_across_ready_and_uses_the_decrypting_grant() {
     // 最终 READY 和新 DATA 进入同一轮 UDP 读取，直到这一批处理完才执行 tick。
     a.send_peering_ip(context, &ip(3), WALL, 2005).unwrap();
     let ready = deliver(&mut b, 2005);
-    assert_eq!(
-        SignedFrame::decode(&ready, UDP_MAX)
-            .unwrap()
-            .header
-            .message_type,
-        0x02
-    );
+    assert_eq!(SignedFrame::decode(&ready, UDP_MAX).unwrap().header.message_type, 0x02);
     let down = deliver(&mut b, 2005);
     let frame = SignedFrame::decode(&down, UDP_MAX).unwrap();
-    assert_eq!(
-        frame.header.message_type,
-        bee_wire::control::CROSS_LINK_CODE
-    );
+    assert_eq!(frame.header.message_type, bee_wire::control::CROSS_LINK_CODE);
     let payload = bee_wire::control::decode_cross_link(frame.payload).unwrap();
     let record = bee_core::topology::Record::decode(payload.record).unwrap();
     assert!(matches!(
@@ -2678,8 +2362,7 @@ fn renewal_delivers_every_packet_across_ready_and_uses_the_decrypting_grant() {
         new.forwarding()
     );
     let now = 2005 + HALF_OPEN_TTL_MS - 1;
-    b.datagram_at(0, source, &mut late, WALL, now, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut late, WALL, now, true).unwrap();
     for (n, epoch) in [(1, old_epoch), (3, new_epoch), (2, old_epoch)] {
         let received = b.receive_peering_ip(WALL, now).unwrap();
         assert_eq!(received.packet, ip(n));
@@ -2725,24 +2408,15 @@ fn retiring_deadline_rejects_late_data_and_removes_only_its_inbox_and_fragments(
         LabelState::Active
     );
     assert_eq!(b.peering.inbox.len(), 2);
-    assert!(
-        b.dynamic_ingress_session(id, epoch, (WALL, deadline))
-            .is_err()
-    );
-    assert!(
-        b.datagram_at(0, source, &mut late, WALL, deadline, true)
-            .is_err()
-    );
+    assert!(b.dynamic_ingress_session(id, epoch, (WALL, deadline)).is_err());
+    assert!(b.datagram_at(0, source, &mut late, WALL, deadline, true).is_err());
     assert_eq!(
         b.path_runtime.paths.labels.get(label).unwrap().state,
         LabelState::Draining
     );
     assert_eq!(b.reassembler.resources(), (0, 0));
     assert_eq!(b.peering.inbox.len(), 1);
-    assert_eq!(
-        b.receive_peering_ip(WALL, deadline).unwrap().packet,
-        packet(40)
-    );
+    assert_eq!(b.receive_peering_ip(WALL, deadline).unwrap().packet, packet(40));
     assert!(b.trust.is_external(&a.id()));
     assert_eq!(b.peering_routes().len(), 1);
 }
@@ -2755,17 +2429,13 @@ fn repeated_renewals_hold_two_receive_channels_and_release_quarantined_slots() {
     for round in 1..=3 {
         let now = round * 2000;
         let old = b.peering.dynamic_session(context).unwrap().local_label;
-        a.send_peering_ip(context, &packet(20), WALL, now - 1)
-            .unwrap();
+        a.send_peering_ip(context, &packet(20), WALL, now - 1).unwrap();
         deliver(&mut b, now - 1);
         renew_grants(&mut a, &mut b, &issuer);
         start_handshake(&mut a, &mut b, now);
         assert_eq!(b.peering.sessions(), if round == 1 { 2 } else { 3 });
         finish_handshake(&mut a, &mut b, now + 2);
-        assert_eq!(
-            only_link(&b).retiring.as_ref().unwrap().channel.local_label,
-            old
-        );
+        assert_eq!(only_link(&b).retiring.as_ref().unwrap().channel.local_label, old);
         assert_eq!(b.peering.inbox.len(), 1);
         for node in [&a, &b] {
             assert_eq!(node.peering.sessions(), 2);
@@ -2773,10 +2443,7 @@ fn repeated_renewals_hold_two_receive_channels_and_release_quarantined_slots() {
             let labels = &node.path_runtime.paths.labels;
             assert_eq!(labels.occupied(), round as usize + 1);
             assert_eq!(
-                labels
-                    .bindings()
-                    .filter(|(_, b)| b.state == LabelState::Active)
-                    .count(),
+                labels.bindings().filter(|(_, b)| b.state == LabelState::Active).count(),
                 2
             );
         }
@@ -2810,12 +2477,7 @@ fn changed_route_rejects_replacement_before_final_ready() {
     assert_eq!(a.peering.dynamic_session(context).unwrap().instance, old);
     assert!(only_link(&a).retiring.is_none());
     assert_eq!(
-        a.path_runtime
-            .paths
-            .labels
-            .get(pending(&a).local_label)
-            .unwrap()
-            .state,
+        a.path_runtime.paths.labels.get(pending(&a).local_label).unwrap().state,
         LabelState::Pending
     );
     a.peering.routes[0].local_gateway = a.id();
@@ -2869,11 +2531,7 @@ fn file_renewal_pins_authorization_and_preserves_active_session_on_failure() {
     assert_eq!(only_link(&a).local_grant, next);
     assert_eq!(only_link(&a).next_attempt_ms, 0);
     assert_eq!(
-        a.peering
-            .dynamic_session(context)
-            .unwrap()
-            .local_grant
-            .sequence,
+        a.peering.dynamic_session(context).unwrap().local_grant.sequence,
         old.sequence
     );
 }
@@ -3005,13 +2663,7 @@ fn peering_dynamic_initiator_rejects_wrong_direction() {
         Err(Error::Invalid("BAD_PEERING_CONTEXT"))
     ));
     assert!(matches!(
-        a.configure_dynamic_peering_initiator(
-            local,
-            remote.clone(),
-            vec![],
-            prefixes(),
-            prefixes(),
-        ),
+        a.configure_dynamic_peering_initiator(local, remote.clone(), vec![], prefixes(), prefixes(),),
         Err(Error::Invalid("BAD_PEERING_CONTEXT"))
     ));
 }
@@ -3039,8 +2691,7 @@ fn receiver_punches_from_mesh_socket_without_stun_or_peer_state() {
     let (source, mut request) = datagram(&a);
     assert_eq!(source, b_addr);
     assert!(is_binding_request(&request));
-    a.datagram_at(0, source, &mut request, WALL, 0, true)
-        .unwrap();
+    a.datagram_at(0, source, &mut request, WALL, 0, true).unwrap();
     for node in [&mut a, &mut b] {
         assert!(only_link(node).attempt.is_none());
         assert!(only_link(node).active.is_none());
@@ -3076,30 +2727,22 @@ fn receiver_punches_from_mesh_socket_without_stun_or_peer_state() {
     let sent = b.stats.udp_sent_frames;
     b.datagram_at(0, alternate_addr, &mut request, WALL, 7000, true)
         .unwrap();
-    b.peering_dynamic_tick(WALL, 6002 + KEEPALIVE_INTERVAL_MS - 1)
-        .unwrap();
+    b.peering_dynamic_tick(WALL, 6002 + KEEPALIVE_INTERVAL_MS - 1).unwrap();
     let entry = b.peering.dynamic_session(context).unwrap();
     assert_eq!(entry.instance, instance);
     assert_eq!(entry.endpoint, pinned);
     assert_eq!(entry.last_active_ms, 6002);
     assert_eq!(b.stats.udp_sent_frames, sent);
-    b.peering_dynamic_tick(WALL, 6002 + KEEPALIVE_INTERVAL_MS)
-        .unwrap();
+    b.peering_dynamic_tick(WALL, 6002 + KEEPALIVE_INTERVAL_MS).unwrap();
     let (source, keepalive) = datagram(&a);
     assert_eq!(source, b_addr);
     assert_eq!(
-        SignedFrame::decode(&keepalive, UDP_MAX)
-            .unwrap()
-            .header
-            .message_type,
+        SignedFrame::decode(&keepalive, UDP_MAX).unwrap().header.message_type,
         0x04
     );
     assert_eq!(b.stats.udp_sent_frames, sent + 1);
     assert_eq!(b.stats.stun_requests, 0);
-    assert_eq!(
-        b.peering.dynamic_session(context).unwrap().last_active_ms,
-        6002
-    );
+    assert_eq!(b.peering.dynamic_session(context).unwrap().last_active_ms, 6002);
 }
 
 #[test]
@@ -3138,8 +2781,7 @@ fn consistent_stun_change_restarts_the_initiator_with_a_passive_gateway() {
     let dir = TempDir::new("bee-dynamic-stun-change");
     let (mut a, mut b, context) = pending_pair(dir.path());
     assert!(only_link(&b).endpoints.is_empty());
-    let servers =
-        ["127.0.0.1:0", "127.0.0.2:0"].map(|address| std::net::UdpSocket::bind(address).unwrap());
+    let servers = ["127.0.0.1:0", "127.0.0.2:0"].map(|address| std::net::UdpSocket::bind(address).unwrap());
     let observe = |node: &mut Node, index: usize, ip: &str, now: u64| {
         let source = servers[index].local_addr().unwrap();
         let tx = node.begin_stun(0, source, now).unwrap();
@@ -3183,14 +2825,7 @@ fn outgoing_data_does_not_defer_authenticated_keepalive_and_output_denial_is_rat
     deliver(&mut b, due);
     let mut ack = deliver(&mut a, due);
     let deadline = due + super::super::KEEPALIVE_TIMEOUT_MS;
-    assert_eq!(
-        a.peering
-            .dynamic_session(context)
-            .unwrap()
-            .keepalive
-            .deadline,
-        deadline
-    );
+    assert_eq!(a.peering.dynamic_session(context).unwrap().keepalive.deadline, deadline);
     assert!(
         a.datagram_at(0, b.addresses().unwrap()[0], &mut ack, WALL, due + 1, true)
             .is_err()
@@ -3205,29 +2840,17 @@ fn outgoing_data_does_not_defer_authenticated_keepalive_and_output_denial_is_rat
     let source = a.addresses().unwrap()[0];
     let mut probe = |blocked| {
         let payload = Keepalive::probe(instance.handshake_id, blocked).unwrap();
-        a.encode_dynamic(instance.link, &payload, WALL)
-            .unwrap()
-            .to_vec()
+        a.encode_dynamic(instance.link, &payload, WALL).unwrap().to_vec()
     };
     let mut blocked = probe(true);
     let mut recovered = probe(false);
-    b.datagram_at(0, source, &mut blocked, WALL, due, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut blocked, WALL, due, true).unwrap();
     let entry = b.peering.dynamic_session(context).unwrap();
     assert!(entry.remote_mtu_blocked);
     assert!(!entry.deprioritized());
-    b.datagram_at(0, source, &mut recovered, WALL, due, true)
-        .unwrap();
-    assert!(
-        b.datagram_at(0, source, &mut blocked, WALL, due, true)
-            .is_err()
-    );
-    assert!(
-        !b.peering
-            .dynamic_session(context)
-            .unwrap()
-            .remote_mtu_blocked
-    );
+    b.datagram_at(0, source, &mut recovered, WALL, due, true).unwrap();
+    assert!(b.datagram_at(0, source, &mut blocked, WALL, due, true).is_err());
+    assert!(!b.peering.dynamic_session(context).unwrap().remote_mtu_blocked);
     b.output = crate::Bucket::new(1, 1);
     assert!(matches!(
         b.peering_dynamic_tick(WALL, due),
@@ -3238,10 +2861,7 @@ fn outgoing_data_does_not_defer_authenticated_keepalive_and_output_denial_is_rat
         only_link(&b).active.as_ref().unwrap().keepalive.next,
         due + KEEPALIVE_INTERVAL_MS
     );
-    assert_eq!(
-        b.peering.dynamic_session(context).unwrap().last_active_ms,
-        5000
-    );
+    assert_eq!(b.peering.dynamic_session(context).unwrap().last_active_ms, 5000);
     a.reap_dynamic_peering_sessions(WALL, deadline - 1);
     assert!(a.peering.dynamic_session(context).is_some());
     a.reap_dynamic_peering_sessions(WALL, deadline);
@@ -3299,14 +2919,11 @@ fn peering_dynamic_automatically_registers_both_sessions() {
     a.peering_dynamic_tick(WALL, 0).unwrap();
     let mut buffer = [0; UDP_MAX];
     let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
-    b.datagram_at(0, source, &mut buffer[..n], WALL, 0, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut buffer[..n], WALL, 0, true).unwrap();
     let (n, source) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
-    a.datagram_at(0, source, &mut buffer[..n], WALL, 1, true)
-        .unwrap();
+    a.datagram_at(0, source, &mut buffer[..n], WALL, 1, true).unwrap();
     let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
-    b.datagram_at(0, source, &mut buffer[..n], WALL, 1, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut buffer[..n], WALL, 1, true).unwrap();
     exchange_ready(&mut a, &mut b, 1);
     b.peering_dynamic_tick(WALL, 1).unwrap();
     let first = a.peering.dynamic_sessions().next().unwrap();
@@ -3336,10 +2953,7 @@ fn peering_dynamic_automatically_registers_both_sessions() {
     let target = replacement.local_addr().unwrap();
     a.refresh_gateway_candidates(context, vec![target], 3);
     a.peering_dynamic_tick(WALL, 3).unwrap();
-    assert_eq!(
-        only_link(&a).attempt.as_ref().unwrap().endpoint().address,
-        target
-    );
+    assert_eq!(only_link(&a).attempt.as_ref().unwrap().endpoint().address, target);
     a.refresh_gateway_candidates(context, vec![], 4);
     a.peering_dynamic_tick(WALL, HALF_OPEN_TTL_MS + 4).unwrap();
     assert!(only_link(&a).attempt.is_none());
@@ -3349,9 +2963,7 @@ fn peering_dynamic_automatically_registers_both_sessions() {
     // 握手确认可能先于 DATA 排队，由正常轮询处理整批数据报。
     b.poll(WALL, HALF_OPEN_TTL_MS + 5).unwrap();
     assert_eq!(
-        b.receive_peering_ip(WALL, HALF_OPEN_TTL_MS + 5)
-            .unwrap()
-            .packet,
+        b.receive_peering_ip(WALL, HALF_OPEN_TTL_MS + 5).unwrap().packet,
         packet(20)
     );
 }
@@ -3444,20 +3056,14 @@ fn peering_dynamic_opposite_roles_collide_without_displacing_live_session() {
         export_prefixes: prefixes(),
         import_prefixes: import_prefixes(),
     };
-    std::mem::swap(
-        &mut config.local_grant.purpose,
-        &mut config.trust.expected.purpose,
-    );
+    std::mem::swap(&mut config.local_grant.purpose, &mut config.trust.expected.purpose);
     assert!(matches!(
         b.register_dynamic_link(config),
         Err(Error::Rpc(RpcFailure::PeeringContextCollision))
     ));
     b.reap_dynamic_peering_sessions(WALL, 2);
     assert_eq!(b.peering.dynamic_sessions().count(), 1);
-    assert_eq!(
-        b.peering.dynamic_session(context).unwrap().instance.link,
-        live
-    );
+    assert_eq!(b.peering.dynamic_session(context).unwrap().instance.link, live);
     b.peering_forwarding_session(context, WALL, 2).unwrap();
     assert_eq!(b.peering_routes()[0].context, context);
     b.reap_dynamic_peering_sessions(WALL + 200, 3);
@@ -3484,14 +3090,10 @@ fn peering_renewal_preserves_the_grant_sent_in_the_handshake() {
     a.finish_dynamic_peering(attempt, source_b, &buffer[..n], WALL, 1)
         .unwrap();
     let (n, source_a) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
-    b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true)
-        .unwrap();
+    b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true).unwrap();
     exchange_ready(&mut a, &mut b, 1);
     b.take_dynamic_peering_session(WALL, 1).unwrap().unwrap();
-    let entry = b
-        .dynamic_peering_sessions(None, None, WALL, 1)
-        .next()
-        .unwrap();
+    let entry = b.dynamic_peering_sessions(None, None, WALL, 1).next().unwrap();
     assert_eq!(entry.credential_expires, WALL + 50);
     assert_eq!(entry.expires_at_ms, 50_001);
 }
@@ -3508,8 +3110,7 @@ fn peering_unknown_source_completes_dynamic_handshake_with_initiator() {
     a.finish_dynamic_peering(attempt, source_b, &buffer[..n], WALL, 1)
         .unwrap();
     let (n, source_a) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
-    b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true)
-        .unwrap();
+    b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true).unwrap();
     exchange_ready(&mut a, &mut b, 1);
     let session = &only_link(&a).active.as_ref().unwrap().session;
     let other = b.take_dynamic_peering_session(WALL, 1).unwrap().unwrap();
@@ -3523,29 +3124,15 @@ fn peering_unknown_source_completes_dynamic_handshake_with_initiator() {
     assert!(a.trust.is_external(&b_id));
     assert!(b.trust.is_external(&a_id));
     assert!(a.trust.external(&a_id).is_err());
-    let entries: Vec<_> = a
-        .dynamic_peering_sessions(Some([2; 6]), Some(b_id), WALL, 1)
-        .collect();
+    let entries: Vec<_> = a.dynamic_peering_sessions(Some([2; 6]), Some(b_id), WALL, 1).collect();
     assert_eq!(entries.len(), 1);
     let link = entries[0].instance.link;
     assert_eq!(entries[0].credential_expires, WALL + 200);
     assert_eq!(entries[0].established_at_ms, 1);
     assert_eq!(entries[0].expires_at_ms, 200_001);
-    assert_eq!(
-        b.dynamic_peering_sessions(Some([1; 6]), Some(a_id), WALL, 1)
-            .count(),
-        1
-    );
-    assert_eq!(
-        a.dynamic_peering_sessions(Some([9; 6]), None, WALL, 1)
-            .count(),
-        0
-    );
-    assert_eq!(
-        a.dynamic_peering_sessions(None, Some([9; 32]), WALL, 1)
-            .count(),
-        0
-    );
+    assert_eq!(b.dynamic_peering_sessions(Some([1; 6]), Some(a_id), WALL, 1).count(), 1);
+    assert_eq!(a.dynamic_peering_sessions(Some([9; 6]), None, WALL, 1).count(), 0);
+    assert_eq!(a.dynamic_peering_sessions(None, Some([9; 32]), WALL, 1).count(), 0);
     assert!(a.dynamic_peering_session_mut(link, WALL, 2).is_some());
     assert_eq!(
         a.dynamic_peering_sessions(None, None, WALL, 2)
@@ -3554,11 +3141,7 @@ fn peering_unknown_source_completes_dynamic_handshake_with_initiator() {
             .last_active_ms,
         2
     );
-    assert_eq!(
-        a.dynamic_peering_sessions(None, None, WALL - 5, 200_001)
-            .count(),
-        0
-    );
+    assert_eq!(a.dynamic_peering_sessions(None, None, WALL - 5, 200_001).count(), 0);
     assert!(a.trust.external(&b_id).is_err());
     assert!(!a.trust.is_external(&b_id));
     b.peering.peers.clear();
@@ -3576,24 +3159,18 @@ fn peering_dynamic_registered(dir: &Path) -> (Node, Node, SocketAddr) {
 fn registered_until(dir: &Path, expires: u64) -> (Node, Node, SocketAddr) {
     let (mut a, mut b, local, remote, _, [left, right]) = fixture_until(dir, expires);
     let (attempt, mut first, source_a) = peering_dynamic_first(&mut a, &b, local, &remote);
-    b.datagram_at(0, source_a, &mut first, WALL, 0, true)
-        .unwrap();
+    b.datagram_at(0, source_a, &mut first, WALL, 0, true).unwrap();
     let mut buffer = [0; UDP_MAX];
     let (n, source_b) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
     a.finish_dynamic_peering(attempt, source_b, &buffer[..n], WALL, 1)
         .unwrap();
     let (n, source_a) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
-    b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true)
-        .unwrap();
+    b.datagram_at(0, source_a, &mut buffer[..n], WALL, 1, true).unwrap();
     exchange_ready(&mut a, &mut b, 1);
     b.take_dynamic_peering_session(WALL, 1).unwrap().unwrap();
     // 构造旧的静态优先场景；正常注册已禁止静态和动态链路共用 context。
-    a.peering
-        .peers
-        .insert(left.config.trust.context().bytes(), left);
-    b.peering
-        .peers
-        .insert(right.config.trust.context().bytes(), right);
+    a.peering.peers.insert(left.config.trust.context().bytes(), left);
+    b.peering.peers.insert(right.config.trust.context().bytes(), right);
     (a, b, source_a)
 }
 
@@ -3608,8 +3185,7 @@ fn peering_external_survives_until_last_session_closes() {
     a.finish_dynamic_peering(attempt, source, &buffer[..n], WALL, 1)
         .unwrap();
     let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
-    b.datagram_at(0, source, &mut buffer[..n], WALL, 1, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut buffer[..n], WALL, 1, true).unwrap();
     exchange_ready(&mut a, &mut b, 1);
     b.take_dynamic_peering_session(WALL, 1).unwrap();
     let original = only_link(&a).id;
@@ -3619,16 +3195,13 @@ fn peering_external_survives_until_last_session_closes() {
     };
     rekey_session(&mut a, original, second);
     let (attempt, mut first, source) = peering_dynamic_first(&mut a, &b, local, &remote);
-    b.datagram_at(0, source, &mut first, WALL, 2_000, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut first, WALL, 2_000, true).unwrap();
     let (n, source) = a.transports.sockets[0].recv_from(&mut buffer).unwrap();
     a.finish_dynamic_peering(attempt, source, &buffer[..n], WALL, 2_001)
         .unwrap();
     deliver(&mut b, 2_001);
     exchange_ready(&mut a, &mut b, 2_001);
-    b.take_dynamic_peering_session(WALL, 2_001)
-        .unwrap()
-        .unwrap();
+    b.take_dynamic_peering_session(WALL, 2_001).unwrap().unwrap();
     assert!(a.close_dynamic_peering_session(original));
     assert!(a.trust.is_external(&b.id()));
     a.reap_dynamic_peering_sessions(WALL + 200, 2_002);
@@ -3646,8 +3219,7 @@ fn peering_rejects_mismatched_external_identity_before_registration() {
     a.finish_dynamic_peering(attempt, source, &buffer[..n], WALL, 1)
         .unwrap();
     let (n, source) = b.transports.sockets[0].recv_from(&mut buffer).unwrap();
-    b.datagram_at(0, source, &mut buffer[..n], WALL, 1, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut buffer[..n], WALL, 1, true).unwrap();
     exchange_ready(&mut a, &mut b, 1);
     let subject = b.identity.public();
     let Some(DynamicAttempt::Pending(entry)) = &mut only_link_mut(&mut b).attempt else {
@@ -3682,10 +3254,7 @@ fn peering_dynamic_forwarding_session_requires_live_registration_and_prefers_sta
     node.peering.peers.remove(&context.bytes()).unwrap();
     node.peering.own = None;
     peer.peering.peers.remove(&context.bytes()).unwrap();
-    assert_eq!(
-        node.peering_forwarding_session(context, WALL, 1).unwrap(),
-        expected
-    );
+    assert_eq!(node.peering_forwarding_session(context, WALL, 1).unwrap(), expected);
     maintain_dynamic_pair(&mut peer, &mut node, 1 + KEEPALIVE_INTERVAL_MS, deadline);
     assert_eq!(
         node.peering_forwarding_session(context, expiry - 1, deadline - 1)
@@ -3721,11 +3290,7 @@ fn peering_dynamic_ingress_requires_exact_granted_source_and_route() {
         let mut ip = packet(20);
         ip[12..16].copy_from_slice(&src);
         ip[16..20].copy_from_slice(&dst);
-        let mut frame = a_entry
-            .session
-            .data
-            .encrypt(&ip, local_label, 1, 1)
-            .unwrap();
+        let mut frame = a_entry.session.data.encrypt(&ip, local_label, 1, 1).unwrap();
         frame.extend(
             a_entry
                 .session
@@ -3734,8 +3299,7 @@ fn peering_dynamic_ingress_requires_exact_granted_source_and_route() {
                 .tag(a_entry.instance.handshake_id, 1, &frame)
                 .unwrap(),
         );
-        node.datagram_at(0, source_a, &mut frame, WALL, 2, true)
-            .unwrap();
+        node.datagram_at(0, source_a, &mut frame, WALL, 2, true).unwrap();
         let received = node.receive_peering_ip(WALL, 2).unwrap();
         Bridge::peering_test_ingress(node, received, (WALL, 2))
     };
@@ -3844,9 +3408,7 @@ fn peering_dynamic_send_data_and_receiver_decrypts() {
         assert_eq!(entry.local_label, 0x8000);
         sender.send_peering_ip(context, ip, WALL, now).unwrap();
         let mut frame = [0; bee_wire::DATA_FRAME_MAX];
-        let (n, source) = receiver.transports.sockets[0]
-            .recv_from(&mut frame)
-            .unwrap();
+        let (n, source) = receiver.transports.sockets[0].recv_from(&mut frame).unwrap();
         assert_eq!(source, sender.addresses().unwrap()[0]);
         assert_eq!(classify(&frame[..n]), FrameKind::Data);
         assert_eq!(bee_wire::hop_fields(&frame[..n]).unwrap(), (1, 0x8000));
@@ -3863,38 +3425,26 @@ fn peering_dynamic_send_data_and_receiver_decrypts() {
 
     // 仅发送方确认的当前出口可用大帧，接收方向不继承这个预算。
     a.transports.pmtu_socket_ready[0] = Some(a.transports.sockets[0].generation());
-    for (now, size) in [
-        (1000, bee_wire::DATA_FRAME_MIN),
-        (1001, bee_wire::DATA_FRAME_MAX),
-    ] {
+    for (now, size) in [(1000, bee_wire::DATA_FRAME_MIN), (1001, bee_wire::DATA_FRAME_MAX)] {
         a.poll_peering_mtu(WALL, now);
         let status = a.peering_mtu_status(context, now).unwrap();
         assert_eq!(status.base.socket, 0);
         assert_eq!(status.frame_budget, Some(bee_wire::DATA_FRAME_MIN));
-        assert_eq!(
-            status.base.probe_size_bytes,
-            Some(u16::try_from(size).unwrap())
-        );
+        assert_eq!(status.base.probe_size_bytes, Some(u16::try_from(size).unwrap()));
         assert_eq!(status.base.probe_count, 0);
         assert_eq!(status.base.last_event, "sent");
         let mut request = [0; bee_wire::DATA_FRAME_MAX];
         let (len, source) = b.transports.sockets[0].recv_from(&mut request).unwrap();
         assert_eq!(len, size);
-        b.datagram_at(0, source, &mut request[..len], WALL, now, true)
-            .unwrap();
+        b.datagram_at(0, source, &mut request[..len], WALL, now, true).unwrap();
         let (source, mut ack) = datagram(&a);
         let mut invalid = ack.clone();
         *invalid.last_mut().unwrap() ^= 1;
-        assert!(
-            a.datagram_at(0, source, &mut invalid, WALL, now, true)
-                .is_err()
-        );
+        assert!(a.datagram_at(0, source, &mut invalid, WALL, now, true).is_err());
         a.datagram_at(0, source, &mut ack, WALL, now, true).unwrap();
         assert!(matches!(
             a.datagram_at(0, source, &mut ack, WALL, now, true),
-            Err(Error::Transport(
-                bee_core::TransportError::PmtuUnsolicitedAck
-            ))
+            Err(Error::Transport(bee_core::TransportError::PmtuUnsolicitedAck))
         ));
     }
     exchange(&mut a, &mut b, &packet(1280), 2001);
@@ -3935,20 +3485,11 @@ fn peering_dynamic_data_registers_label_and_delivers() {
     let b_entry = b.peering.dynamic_sessions().next().unwrap();
     assert!(a_entry.local_label >= 0x8000 && b_entry.local_label >= 0x8000);
     assert_eq!(
-        b.path_runtime
-            .paths
-            .labels
-            .get(b_entry.local_label)
-            .unwrap()
-            .scope,
+        b.path_runtime.paths.labels.get(b_entry.local_label).unwrap().scope,
         SessionScope::Dynamic(b_entry.instance.link)
     );
     let ip = packet(20);
-    let mut frame = a_entry
-        .session
-        .data
-        .encrypt(&ip, b_entry.local_label, 1, 1)
-        .unwrap();
+    let mut frame = a_entry.session.data.encrypt(&ip, b_entry.local_label, 1, 1).unwrap();
     frame.extend(
         a_entry
             .session
@@ -3958,27 +3499,15 @@ fn peering_dynamic_data_registers_label_and_delivers() {
             .unwrap(),
     );
     let scope = SessionScope::Dynamic(b_entry.instance.link);
-    b.datagram_at(0, source_a, &mut frame, WALL, 2, true)
-        .unwrap();
+    b.datagram_at(0, source_a, &mut frame, WALL, 2, true).unwrap();
     assert_eq!(b.peering.inbox.front().unwrap().scope, scope);
     let received = b.receive_peering_ip(WALL, 2).unwrap();
     assert_eq!(received.scope, scope);
     assert_eq!(received.packet, ip);
-    assert!(
-        b.datagram_at(0, source_a, &mut frame, WALL, 2, true)
-            .is_err()
-    );
+    assert!(b.datagram_at(0, source_a, &mut frame, WALL, 2, true).is_err());
 
     // 同时存在动态会话时，静态跨网 DATA 仍由静态会话处理。
-    let context = a
-        .peering
-        .peers
-        .values()
-        .next()
-        .unwrap()
-        .config
-        .trust
-        .context();
+    let context = a.peering.peers.values().next().unwrap().config.trust.context();
     b.peering.endpoints.insert(source_a, context.bytes());
     for _ in 0..6 {
         a.poll(WALL, 2).unwrap();
@@ -4008,9 +3537,7 @@ fn peering_dynamic_data_registers_label_and_delivers() {
         .unwrap();
     nodes[1].peering.dynamic_links.insert(key, link);
     let member_ip = crate::experiment::ipv4(b"member data with dynamic session");
-    nodes[0]
-        .send_ip(path, &member_ip, 8, Some(false), 0)
-        .unwrap();
+    nodes[0].send_ip(path, &member_ip, 8, Some(false), 0).unwrap();
     crate::experiment::pump(&mut nodes, 0).unwrap();
     assert_eq!(nodes[1].receive_ip().unwrap().packet, member_ip);
     assert_eq!(nodes[1].peering.dynamic_sessions().count(), 1);
@@ -4036,18 +3563,14 @@ fn peering_dynamic_session_capacity_and_duplicate_key() {
         let link = attempt.instance.link;
         let mut buf = [0; UDP_MAX];
         let (n, source) = b.transports.sockets[0].recv_from(&mut buf).unwrap();
-        b.datagram_at(0, source, &mut buf[..n], WALL, now, true)
-            .unwrap();
+        b.datagram_at(0, source, &mut buf[..n], WALL, now, true).unwrap();
         let (n, source) = a.transports.sockets[0].recv_from(&mut buf).unwrap();
         a.finish_dynamic_peering(attempt, source, &buf[..n], WALL, now + 1)
             .unwrap();
         let (n, source) = b.transports.sockets[0].recv_from(&mut buf).unwrap();
-        b.datagram_at(0, source, &mut buf[..n], WALL, now + 1, true)
-            .unwrap();
+        b.datagram_at(0, source, &mut buf[..n], WALL, now + 1, true).unwrap();
         exchange_ready(&mut a, &mut b, now + 1);
-        b.take_dynamic_peering_session(WALL, now + 1)
-            .unwrap()
-            .unwrap();
+        b.take_dynamic_peering_session(WALL, now + 1).unwrap().unwrap();
         receive_down(&mut a, now + 1);
         let id = PeerLinkId {
             remote_node: [i as u8 + 1; 32],
@@ -4077,8 +3600,7 @@ fn peering_dynamic_session_capacity_and_duplicate_key() {
     let real_link = attempt.instance.link;
     let mut buf = [0; UDP_MAX];
     let (n, source) = b.transports.sockets[0].recv_from(&mut buf).unwrap();
-    b.datagram_at(0, source, &mut buf[..n], WALL, now, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut buf[..n], WALL, now, true).unwrap();
     let (n, source) = a.transports.sockets[0].recv_from(&mut buf).unwrap();
     assert!(matches!(
         a.finish_dynamic_peering(attempt, source, &buf[..n], WALL, now + 1),
@@ -4090,25 +3612,16 @@ fn peering_dynamic_session_capacity_and_duplicate_key() {
     rekey_session(&mut a, existing, real_link);
     let now = now + 2_000;
     let attempt = a
-        .start_dynamic_peering(
-            [2; 6],
-            local,
-            remote.clone(),
-            b.addresses().unwrap()[0],
-            WALL,
-            now,
-        )
+        .start_dynamic_peering([2; 6], local, remote.clone(), b.addresses().unwrap()[0], WALL, now)
         .unwrap();
     let (n, source) = b.transports.sockets[0].recv_from(&mut buf).unwrap();
-    b.datagram_at(0, source, &mut buf[..n], WALL, now, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut buf[..n], WALL, now, true).unwrap();
     let (n, source) = a.transports.sockets[0].recv_from(&mut buf).unwrap();
     a.finish_dynamic_peering(attempt, source, &buf[..n], WALL, now + 1)
         .unwrap();
     assert_eq!(a.peering.dynamic_sessions().count(), DYNAMIC_SESSION_LIMIT);
     let (n, source) = b.transports.sockets[0].recv_from(&mut buf).unwrap();
-    b.datagram_at(0, source, &mut buf[..n], WALL, now + 1, true)
-        .unwrap();
+    b.datagram_at(0, source, &mut buf[..n], WALL, now + 1, true).unwrap();
     exchange_ready(&mut a, &mut b, now + 1);
     receive_down(&mut b, now + 1);
     assert!(b.close_dynamic_peering_session(only_link(&b).id));
@@ -4161,10 +3674,7 @@ fn peering_rejects_grant_network_mismatch() {
         .encode_context(&a.identity, *parsed.network, b.id(), &payload, WALL)
         .unwrap();
     forged[6] = 1;
-    assert!(
-        b.datagram_at(0, source, &mut forged, WALL, 0, true)
-            .is_err()
-    );
+    assert!(b.datagram_at(0, source, &mut forged, WALL, 0, true).is_err());
     assert!(only_link(&b).attempt.is_none());
 }
 
@@ -4181,24 +3691,12 @@ fn peering_invalid_frames_never_fall_back_to_member_protocol() {
     };
     let local_address = b.addresses().unwrap()[0];
     assert!(matches!(
-        b.peering_datagram(
-            endpoint,
-            local_address,
-            &classify(&first),
-            &first,
-            (WALL, 0)
-        ),
+        b.peering_datagram(endpoint, local_address, &classify(&first), &first, (WALL, 0)),
         Some(Err(_))
     ));
     b.peering.dynamic_links.clear();
     assert!(matches!(
-        b.peering_datagram(
-            endpoint,
-            local_address,
-            &classify(&first),
-            &first,
-            (WALL, 0)
-        ),
+        b.peering_datagram(endpoint, local_address, &classify(&first), &first, (WALL, 0)),
         Some(Err(Error::Rpc(RpcFailure::PeeringNotConfigured)))
     ));
 }

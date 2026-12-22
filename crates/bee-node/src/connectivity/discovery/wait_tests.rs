@@ -21,19 +21,13 @@ fn stun_public_endpoint_is_corroborated_and_socket_fenced() -> Result<()> {
     let (mut discovery, _) = diagnostic_fixture();
     discovery.announce = true;
     discovery.public_endpoint = Some("8.8.8.8:4000".parse().unwrap());
-    assert!(
-        node.discovery_observed_announcement(&discovery, 0)
-            .is_none()
-    );
+    assert!(node.discovery_observed_announcement(&discovery, 0).is_none());
     node.begin_stun(0, server.local_addr()?, 0)?;
     let mut request = [0u8; 64];
     let (_, peer) = server.recv_from(&mut request)?;
     let transaction = request[8..20].try_into().unwrap();
     let external = "8.8.8.8:4999".parse().unwrap();
-    server.send_to(
-        &bee_wire::stun::binding_success(&transaction, external),
-        peer,
-    )?;
+    server.send_to(&bee_wire::stun::binding_success(&transaction, external), peer)?;
     for _ in 0..100 {
         node.poll(WALL, 0)?;
         if !node.stun_observations(0).is_empty() {
@@ -148,10 +142,7 @@ fn consistent_stun_requires_distinct_servers_and_local_port() -> Result<()> {
     let external = SocketAddr::new("8.8.8.8".parse().unwrap(), local.port());
     let (mut discovery, _) = diagnostic_fixture();
     discovery.announce = true;
-    for (index, bind) in ["127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0"]
-        .into_iter()
-        .enumerate()
-    {
+    for (index, bind) in ["127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0"].into_iter().enumerate() {
         let server = UdpSocket::bind(bind)?;
         server.set_read_timeout(Some(Duration::from_secs(2)))?;
         node.begin_stun(0, server.local_addr()?, 0)?;
@@ -211,10 +202,7 @@ fn resolved_addresses_stop_at_the_unique_limit() -> Result<()> {
     let duplicate = addresses[0];
     Config::append_resolved(&mut addresses, duplicate)?;
     assert!(matches!(
-        Config::append_resolved(
-            &mut addresses,
-            SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 1), 6881),
-        ),
+        Config::append_resolved(&mut addresses, SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 1), 6881),),
         Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"))
     ));
     assert_eq!(addresses.len(), MAX_BOOTSTRAP);
@@ -237,8 +225,7 @@ fn native_discovery_uses_the_named_mesh_socket_before_requiring_a_member_fence()
         socket.set_nonblocking(true).unwrap();
         node.transports.sockets.push(Io::new(socket));
     }
-    let mesh: [SocketAddrV4; 2] =
-        ["192.0.2.10:49000", "192.0.2.11:49000"].map(|a| a.parse().unwrap());
+    let mesh: [SocketAddrV4; 2] = ["192.0.2.10:49000", "192.0.2.11:49000"].map(|a| a.parse().unwrap());
     let dht = mesh.map(|a| SocketAddrV4::new(*a.ip(), 49001));
     let entries = std::array::from_fn::<_, 2, _>(|i| {
         (
@@ -269,8 +256,7 @@ fn native_discovery_uses_the_named_mesh_socket_before_requiring_a_member_fence()
             socket_test::with_entries(entries, |_| {
                 let permit = node.native_io.native.as_ref().unwrap();
                 for index in 0..2 {
-                    let (local, source) =
-                        node.discovery_native_source(permit, Some(index)).unwrap();
+                    let (local, source) = node.discovery_native_source(permit, Some(index)).unwrap();
                     assert_eq!((local, source), (*mesh[index].ip(), dht[index]));
                 }
                 let config = |source_socket| Config {
@@ -316,9 +302,7 @@ fn native_discovery_uses_the_named_mesh_socket_before_requiring_a_member_fence()
 
 #[test]
 fn node_stop_during_guarded_open_closes_unpublished_actor_without_probe() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let scratch = crate::connectivity::discovery_tests::Scratch::new()?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let seed = b.id();
@@ -379,14 +363,10 @@ fn node_stop_during_guarded_open_closes_unpublished_actor_without_probe() -> Res
         0
     );
     assert!(nodes[0].transports.neighbors.is_empty() && nodes[0].path_runtime.routes.is_empty());
-    assert!(
-        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
-    );
+    assert!(nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty());
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     let mut packet = [0; 2048];
-    let error = witness
-        .recv_from(&mut packet)
-        .expect_err("no bootstrap probe");
+    let error = witness.recv_from(&mut packet).expect_err("no bootstrap probe");
     assert!(matches!(
         error.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
@@ -412,18 +392,14 @@ fn mechanism_withdraw_allow_during_resolution_never_opens_an_actor() {
     assert!(task.join().expect("worker did not panic"));
     assert!(lock(&discovery.backend).is_none());
     assert_eq!(
-        lock(&discovery.results)
-            .as_ref()
-            .and_then(|snapshot| snapshot.error),
+        lock(&discovery.results).as_ref().and_then(|snapshot| snapshot.error),
         Some("DISCOVERY_START_REVOKED")
     );
 }
 
 // Mechanism-only lifecycle fixtures; real management policy coverage remains unchanged.
 fn failed_worker_node() -> Result<(tokio::runtime::Runtime, Vec<Node>, NodeId)> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let seed = b.id();
     let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
@@ -456,9 +432,7 @@ fn failure_config(seed: NodeId) -> Config {
 
 #[test]
 fn finished_panic_with_busy_waiter_keeps_cleanup_until_sealed() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let task = runtime.spawn(async { panic!("worker panic") });
     let completion = Completion::new(Arc::new(Outcome::default()), task);
     let results = Arc::new(Mutex::new(Some(Snapshot {
@@ -491,11 +465,7 @@ fn finished_panic_with_busy_waiter_keeps_cleanup_until_sealed() -> Result<()> {
     assert!(!cleanup.seal());
     nodes[0].reap_discovery();
     assert!(Arc::ptr_eq(
-        &nodes[0]
-            .discovery_cleanup
-            .as_ref()
-            .expect("retained")
-            .completion,
+        &nodes[0].discovery_cleanup.as_ref().expect("retained").completion,
         &completion
     ));
     assert_eq!(completion.outcome.get(), Outcome::UNKNOWN);
@@ -526,17 +496,11 @@ fn finished_panic_with_busy_waiter_keeps_cleanup_until_sealed() -> Result<()> {
 fn finished_failure_stop_reports_once_without_poll() -> Result<()> {
     let (runtime, mut nodes, _) = failed_worker_node()?;
     let cleanup = nodes[0].stop_discovery();
-    assert_eq!(
-        nodes[0].stats.drop_reasons.get(&DropReason::Other),
-        Some(&1)
-    );
+    assert_eq!(nodes[0].stats.drop_reasons.get(&DropReason::Other), Some(&1));
     runtime.block_on(cleanup.wait())?;
     nodes[0].reap_discovery();
     nodes[0].stop_discovery();
-    assert_eq!(
-        nodes[0].stats.drop_reasons.get(&DropReason::Other),
-        Some(&1)
-    );
+    assert_eq!(nodes[0].stats.drop_reasons.get(&DropReason::Other), Some(&1));
     Ok(())
 }
 
@@ -549,10 +513,7 @@ fn finished_failure_enable_reaps_and_restarts_without_poll() -> Result<()> {
         &previous,
         &nodes[0].discovery.as_ref().expect("new worker").completion
     ));
-    assert_eq!(
-        nodes[0].stats.drop_reasons.get(&DropReason::Other),
-        Some(&1)
-    );
+    assert_eq!(nodes[0].stats.drop_reasons.get(&DropReason::Other), Some(&1));
     let cleanup = nodes[0].stop_discovery();
     runtime.block_on(cleanup.wait())?;
     Ok(())
@@ -579,19 +540,14 @@ fn finished_failure_busy_results_survive_stop_until_reap() -> Result<()> {
     drop(guard);
     nodes[0].reap_discovery();
     nodes[0].reap_discovery();
-    assert_eq!(
-        nodes[0].stats.drop_reasons.get(&DropReason::Other),
-        Some(&1)
-    );
+    assert_eq!(nodes[0].stats.drop_reasons.get(&DropReason::Other), Some(&1));
     Ok(())
 }
 
 #[test]
 fn node_reclaims_revoked_resolution_and_can_restart() -> Result<()> {
     let _serial = lock(&RESOLVER_TEST);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let seed = b.id();
     let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
@@ -608,9 +564,7 @@ fn node_reclaims_revoked_resolution_and_can_restart() -> Result<()> {
     let (release, gate) = mpsc::channel();
     *lock(&RESOLVER_PAUSE) = Some((entered, gate));
     nodes[0].enable_discovery(config(), runtime.handle())?;
-    observed
-        .recv_timeout(Duration::from_secs(2))
-        .expect("resolver entered");
+    observed.recv_timeout(Duration::from_secs(2)).expect("resolver entered");
     let discovery = nodes[0].discovery.as_mut().expect("worker");
     discovery.withdraw();
     discovery.allow();
@@ -642,9 +596,7 @@ fn node_reclaims_revoked_resolution_and_can_restart() -> Result<()> {
 #[test]
 fn blocked_resolution_does_not_block_node_or_allow_a_second_worker() -> Result<()> {
     let _serial = lock(&RESOLVER_TEST);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let (a_id, seed) = (a.id(), b.id());
     let mut nodes = crate::connectivity::discovery_tests::pair(a, b)?;
@@ -682,10 +634,7 @@ fn blocked_resolution_does_not_block_node_or_allow_a_second_worker() -> Result<(
     let packet = ipv4(b"authorized data while resolution is paused");
     nodes[0].send_ip(route, &packet, 8, None, 0)?;
     pump(&mut nodes, 0)?;
-    assert_eq!(
-        nodes[1].receive_ip().map(|received| received.packet),
-        Some(packet)
-    );
+    assert_eq!(nodes[1].receive_ip().map(|received| received.packet), Some(packet));
     let cleanup = nodes[0].stop_discovery();
     let second_cleanup = nodes[0].stop_discovery();
     assert!(Arc::ptr_eq(&cleanup.completion, &second_cleanup.completion));
@@ -978,14 +927,8 @@ fn discovery_pair_backoff_is_bounded_and_generation_fenced() {
         hints: vec![other],
         ..batch.clone()
     };
-    assert_eq!(
-        admission.poll(&alternate, &[peer], 1, 11_000),
-        vec![(peer, other)]
-    );
-    assert_eq!(
-        admission.poll(&batch, &[peer], 1, 15_000),
-        vec![(peer, address)]
-    );
+    assert_eq!(admission.poll(&alternate, &[peer], 1, 11_000), vec![(peer, other)]);
+    assert_eq!(admission.poll(&batch, &[peer], 1, 15_000), vec![(peer, address)]);
     admission.started(peer, address, old, 1);
     admission.started(peer, address, id, 1);
     admission.finished(peer, address, old, 1, true, 15_001);
@@ -994,10 +937,7 @@ fn discovery_pair_backoff_is_bounded_and_generation_fenced() {
     admission.finished(peer, address, id, 1, false, 15_001);
     assert!(admission.attempts[&(peer, address)].inflight.is_none());
     assert!(admission.attempts[&(peer, address)].failure.is_none());
-    assert_eq!(
-        admission.poll(&batch, &[peer], 1, 17_000),
-        vec![(peer, address)]
-    );
+    assert_eq!(admission.poll(&batch, &[peer], 1, 17_000), vec![(peer, address)]);
     admission.started(peer, address, id, 1);
     assert!(!admission.exhausted(&batch, &[peer]));
     let stale_generation = Snapshot {
@@ -1014,9 +954,7 @@ fn discovery_pair_backoff_is_bounded_and_generation_fenced() {
     // No insertion on a feedback callback, even after the table reaches capacity.
     for index in 0..MAX_CONTAINER - admission.attempts.len() {
         let endpoint = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, index as u8 + 1), 1);
-        admission
-            .attempts
-            .insert((peer, endpoint), Attempt::default());
+        admission.attempts.insert((peer, endpoint), Attempt::default());
     }
     let length = admission.attempts.len();
     admission.finished(peer, "127.0.2.1:2".parse().unwrap(), id, 1, true, 20_000);
@@ -1082,15 +1020,10 @@ fn discovery_started_silent_neighbor_timeout_updates_only_its_pair() -> Result<(
     );
     nodes[0].maintain(WALL + expiry / 1000, expiry)?;
     let entry = &nodes[0].discovery.as_ref().unwrap().admission.attempts[&(seed, address)];
-    assert_eq!(
-        entry.failure,
-        Some((1, expiry.saturating_add(FAILURE_BACKOFF_MS)))
-    );
+    assert_eq!(entry.failure, Some((1, expiry.saturating_add(FAILURE_BACKOFF_MS))));
     assert!(entry.inflight.is_none());
     assert!(nodes[0].neighbor_epoch(seed).is_none());
-    assert!(
-        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
-    );
+    assert!(nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty());
     assert!(!nodes[0].path_runtime.routes.contains_key(&seed));
     let admission = &mut nodes[0].discovery.as_mut().unwrap().admission;
     assert!(admission.poll(&batch, &[seed], 1, expiry + 1).is_empty());
@@ -1207,15 +1140,7 @@ fn unrelated_neighbor_handshake_blocks_peer_selection_without_spending_credit() 
     });
     nodes[0].discovery = Some(discovery);
     nodes[0].poll(WALL + 2, 2_000)?;
-    assert!(
-        nodes[0]
-            .discovery
-            .as_ref()
-            .unwrap()
-            .admission
-            .attempts
-            .is_empty()
-    );
+    assert!(nodes[0].discovery.as_ref().unwrap().admission.attempts.is_empty());
     nodes[0].session_engine.handshakes.remove(&id);
     nodes[0].poll(WALL + 4, 4_000)?;
     let admission = &nodes[0].discovery.as_ref().unwrap().admission;
@@ -1272,8 +1197,7 @@ fn discovered_neighbor_ready_clears_its_exact_inflight_association() -> Result<(
     session(&mut nodes, 0, 1, 0)?;
     let route = path(&mut nodes, &[0, 1], 0)?;
     assert_eq!(
-        nodes[0].statistics_snapshot(WALL, 0).counters
-            [crate::telemetry::Counter::CandidateToPathSuccess as usize],
+        nodes[0].statistics_snapshot(WALL, 0).counters[crate::telemetry::Counter::CandidateToPathSuccess as usize],
         1
     );
     let transport = nodes[0].path_transport(route, false, 0)?;
@@ -1283,10 +1207,7 @@ fn discovered_neighbor_ready_clears_its_exact_inflight_association() -> Result<(
     assert!(nodes[0].discovery_path_proven(peer, endpoint, epoch, true, 0));
     assert!(!nodes[0].discovery_path_proven(
         peer,
-        (
-            endpoint.0,
-            SocketAddr::from(([127, 0, 0, 2], b_addr.port()))
-        ),
+        (endpoint.0, SocketAddr::from(([127, 0, 0, 2], b_addr.port()))),
         epoch,
         true,
         0
@@ -1372,8 +1293,7 @@ fn path_ready_requires_the_actual_discovery_udp_arrival() -> Result<()> {
                 match nodes[0].transports.sockets[0].recv_from(&mut buffer) {
                     Ok((size, address)) => {
                         let bytes = &buffer[..size];
-                        if let Ok(frame) =
-                            bee_wire::envelope::SignedFrame::decode(bytes, crate::UDP_MAX)
+                        if let Ok(frame) = bee_wire::envelope::SignedFrame::decode(bytes, crate::UDP_MAX)
                             && matches!(Payload::decode(frame.header.message_type, frame.payload),
                                 Ok(Payload::Ready { path: id, .. }) if id == path)
                         {
@@ -1413,14 +1333,7 @@ fn path_ready_requires_the_actual_discovery_udp_arrival() -> Result<()> {
             // dispatch as TCP must not borrow the proof of the same logical UDP tuple.
             assert!(
                 nodes[0]
-                    .datagram_at_from(
-                        socket,
-                        address,
-                        &mut ready,
-                        WALL,
-                        0,
-                        (true, Some(transport))
-                    )
+                    .datagram_at_from(socket, address, &mut ready, WALL, 0, (true, Some(transport)))
                     .is_err()
             );
             let (left, _right) = crate::stream::lab_pair(0)?;
@@ -1430,14 +1343,7 @@ fn path_ready_requires_the_actual_discovery_udp_arrival() -> Result<()> {
             nodes[0].transports.tcp.insert((socket, address), edge);
         }
         let duplicate = ready.clone();
-        nodes[0].datagram_at_from(
-            socket,
-            address,
-            &mut ready,
-            WALL,
-            0,
-            (true, Some(transport)),
-        )?;
+        nodes[0].datagram_at_from(socket, address, &mut ready, WALL, 0, (true, Some(transport)))?;
         assert!(nodes[0].is_active(path, 0));
         if case != 3 {
             assert_eq!(
@@ -1446,22 +1352,13 @@ fn path_ready_requires_the_actual_discovery_udp_arrival() -> Result<()> {
             );
         }
         assert_eq!(
-            nodes[0].statistics_snapshot(WALL, 0).counters
-                [Counter::CandidateToPathSuccess as usize],
+            nodes[0].statistics_snapshot(WALL, 0).counters[Counter::CandidateToPathSuccess as usize],
             u64::from(case == 0)
         );
         let mut duplicate = duplicate;
-        let _ = nodes[0].datagram_at_from(
-            socket,
-            address,
-            &mut duplicate,
-            WALL,
-            0,
-            (true, Some(transport)),
-        );
+        let _ = nodes[0].datagram_at_from(socket, address, &mut duplicate, WALL, 0, (true, Some(transport)));
         assert_eq!(
-            nodes[0].statistics_snapshot(WALL, 0).counters
-                [Counter::CandidateToPathSuccess as usize],
+            nodes[0].statistics_snapshot(WALL, 0).counters[Counter::CandidateToPathSuccess as usize],
             u64::from(case == 0)
         );
     }
@@ -1486,10 +1383,7 @@ fn ready_attribution_requires_the_exact_live_pair_generation_and_arrival() -> Re
             hints: vec![address],
             ..Snapshot::default()
         };
-        assert_eq!(
-            discovery.admission.poll(&batch, &[peer], 1, 0),
-            vec![(peer, address)]
-        );
+        assert_eq!(discovery.admission.poll(&batch, &[peer], 1, 0), vec![(peer, address)]);
         discovery.admission.started(peer, address, id, 1);
         discovery
             .admission
@@ -1522,8 +1416,7 @@ fn ready_attribution_requires_the_exact_live_pair_generation_and_arrival() -> Re
             0,
         );
         assert_eq!(
-            nodes[0].statistics_snapshot(WALL, 0).counters
-                [Counter::DiscoveryCandidatesAuthenticated as usize],
+            nodes[0].statistics_snapshot(WALL, 0).counters[Counter::DiscoveryCandidatesAuthenticated as usize],
             0
         );
         drop(nodes[0].discovery.take());
@@ -1547,8 +1440,7 @@ fn ready_attribution_requires_the_exact_live_pair_generation_and_arrival() -> Re
     nodes[0].discovery_neighbor_ready(peer, endpoint, id, epoch, (Some(endpoint), true), 0);
     nodes[0].discovery_neighbor_ready(peer, endpoint, id, epoch, (Some(endpoint), true), 0);
     assert_eq!(
-        nodes[0].statistics_snapshot(WALL, 0).counters
-            [Counter::DiscoveryCandidatesAuthenticated as usize],
+        nodes[0].statistics_snapshot(WALL, 0).counters[Counter::DiscoveryCandidatesAuthenticated as usize],
         1
     );
     Ok(())
@@ -1570,10 +1462,7 @@ fn non_discovery_and_cancelled_dials_do_not_report_remote_failure() -> Result<()
         hints: vec![address],
         ..Snapshot::default()
     };
-    assert_eq!(
-        discovery.admission.poll(&batch, &[peer], 1, 0),
-        vec![(peer, address)]
-    );
+    assert_eq!(discovery.admission.poll(&batch, &[peer], 1, 0), vec![(peer, address)]);
     nodes[0].discovery = Some(discovery);
     // Same tuple, but this dial did not come from the discovery worker's dispatch.
     let id = nodes[0].begin_discovered_neighbor(peer, address.into(), WALL, 0)?;
@@ -1619,10 +1508,7 @@ fn discovery_feedback_does_not_revoke_healthy_data_path() -> Result<()> {
         ..Snapshot::default()
     };
     let (mut discovery, _worker) = diagnostic_fixture();
-    assert_eq!(
-        discovery.admission.poll(&batch, &[peer], 1, 0),
-        vec![(peer, address)]
-    );
+    assert_eq!(discovery.admission.poll(&batch, &[peer], 1, 0), vec![(peer, address)]);
     let id = [3u8; 16];
     discovery.admission.started(peer, address, id, 1);
     nodes[0].discovery = Some(discovery);
@@ -1633,11 +1519,7 @@ fn discovery_feedback_does_not_revoke_healthy_data_path() -> Result<()> {
     let packet = ipv4(b"healthy path survives endpoint feedback");
     nodes[0].send_ip(route, &packet, 8, None, 1)?;
     pump(&mut nodes, 1)?;
-    assert!(
-        nodes[1]
-            .receive_ip()
-            .is_some_and(|received| received.packet == packet)
-    );
+    assert!(nodes[1].receive_ip().is_some_and(|received| received.packet == packet));
     Ok(())
 }
 
@@ -1655,8 +1537,7 @@ fn timeout_metric_distinguishes_responder_and_initiator_half_open() -> Result<()
     let expires = handshake.expires;
     nodes[0].maintain(WALL + expires / 1000, expires)?;
     assert_eq!(
-        nodes[0].statistics_snapshot(WALL, expires).counters
-            [crate::telemetry::Counter::DialTimeouts as usize],
+        nodes[0].statistics_snapshot(WALL, expires).counters[crate::telemetry::Counter::DialTimeouts as usize],
         0
     );
     let now = expires + 1;
@@ -1664,8 +1545,7 @@ fn timeout_metric_distinguishes_responder_and_initiator_half_open() -> Result<()
     let expires = nodes[0].session_engine.handshakes[&id].expires;
     nodes[0].maintain(WALL + expires / 1000, expires)?;
     assert_eq!(
-        nodes[0].statistics_snapshot(WALL, expires).counters
-            [crate::telemetry::Counter::DialTimeouts as usize],
+        nodes[0].statistics_snapshot(WALL, expires).counters[crate::telemetry::Counter::DialTimeouts as usize],
         1
     );
     Ok(())
@@ -1778,36 +1658,22 @@ fn stopped_worker_releases_only_its_unconsumed_cycle() {
         };
         let handle = discovery.test_tracked_cycle().expect("queued");
         let other_handle = other.test_tracked_cycle().expect("queued");
-        assert!(
-            matches!(worker.control.try_recv(), Ok(Command::TrackedCycle(id)) if id == handle.id)
-        );
-        assert_eq!(
-            discovery.test_announce_result(handle.clone(), approval),
-            None
-        );
+        assert!(matches!(worker.control.try_recv(), Ok(Command::TrackedCycle(id)) if id == handle.id));
+        assert_eq!(discovery.test_announce_result(handle.clone(), approval), None);
         assert_eq!(discovery.test_pending, Some(handle.id));
         discovery.completion.outcome.set(outcome);
-        assert_eq!(
-            discovery.test_announce_result(handle.clone(), approval),
-            None
-        );
+        assert_eq!(discovery.test_announce_result(handle.clone(), approval), None);
         assert_eq!(discovery.test_pending, Some(handle.id));
         assert_eq!(discovery.test_announce_result(other_handle, approval), None);
         assert_eq!(discovery.test_pending, Some(handle.id));
         let slot = Arc::clone(&discovery.test_announce);
         let guard = lock(&slot);
-        assert_eq!(
-            discovery.test_announce_result(handle.clone(), approval),
-            None
-        );
+        assert_eq!(discovery.test_announce_result(handle.clone(), approval), None);
         assert_eq!(discovery.test_pending, Some(handle.id));
         drop(guard);
         let completion = Arc::clone(&discovery.completion);
         let guard = completion.worker.try_lock().expect("worker lock");
-        assert_eq!(
-            discovery.test_announce_result(handle.clone(), approval),
-            None
-        );
+        assert_eq!(discovery.test_announce_result(handle.clone(), approval), None);
         drop(guard);
         release.send(()).expect("release worker");
         runtime.block_on(async {
@@ -1853,10 +1719,7 @@ fn unattempted_cycle_is_stale_after_authorization_changes() {
             approval: None,
             outcome: TestAnnounceOutcome::NotAttempted,
         };
-        assert_eq!(
-            discovery.test_announce_stale_reason(&handle, &result, approval),
-            None
-        );
+        assert_eq!(discovery.test_announce_stale_reason(&handle, &result, approval), None);
         match change {
             0 => {
                 discovery.generation.fetch_add(1, Ordering::AcqRel);
@@ -2089,14 +1952,8 @@ fn tracked_cycle_handles_belong_to_one_worker() {
             outcome: TestAnnounceOutcome::Succeeded,
         });
     }
-    assert_eq!(
-        first.test_announce_result(second_handle.clone(), approval),
-        None
-    );
-    assert_eq!(
-        second.test_announce_result(first_handle.clone(), approval),
-        None
-    );
+    assert_eq!(first.test_announce_result(second_handle.clone(), approval), None);
+    assert_eq!(second.test_announce_result(first_handle.clone(), approval), None);
     assert_eq!(
         first.test_announce_result(first_handle.clone(), approval),
         Some(TestAnnounceOutcome::Succeeded)
@@ -2130,10 +1987,7 @@ fn lookup_results_preserve_fresh_hints_and_report_errors_without_stale_revival()
     assert_eq!(announced.observed, retained.observed);
     assert_eq!(announced.error, None);
     assert_eq!(announced.announce_error, Some("DISCOVERY_ANNOUNCE_FAILED"));
-    assert_eq!(
-        discovery.take(1),
-        Some((Some("DISCOVERY_ANNOUNCE_FAILED"), Vec::new()))
-    );
+    assert_eq!(discovery.take(1), Some((Some("DISCOVERY_ANNOUNCE_FAILED"), Vec::new())));
     assert!(discovery.take(2).is_none());
     worker.publish_announce(1, None);
     assert!(discovery.take(HINT_TTL_MS).is_none());
@@ -2146,10 +2000,7 @@ fn lookup_results_preserve_fresh_hints_and_report_errors_without_stale_revival()
     // A valid new result clears the slot error, but an empty result cannot revive it later.
     worker.lookup_result(1, Ok(vec![hint]));
     assert!(discovery.take(HINT_TTL_MS + 1).is_none());
-    assert_eq!(
-        lock(&worker.results).as_ref().expect("published").error,
-        None
-    );
+    assert_eq!(lock(&worker.results).as_ref().expect("published").error, None);
     worker.lookup_result(1, Err("DISCOVERY_LOOKUP_CANCELLED"));
     worker.publish_announce(1, Some("DISCOVERY_ANNOUNCE_FAILED"));
     assert_eq!(
@@ -2164,17 +2015,8 @@ fn lookup_results_preserve_fresh_hints_and_report_errors_without_stale_revival()
     worker.publish_at(0, Vec::new(), Some("DISCOVERY_LOOKUP_EMPTY"));
     worker.publish_announce(1, Some("DISCOVERY_ANNOUNCE_FAILED"));
     assert!(discovery.take(HINT_TTL_MS + 4).is_none());
-    assert_eq!(
-        lock(&worker.results)
-            .as_ref()
-            .expect("stale")
-            .announce_error,
-        None
-    );
-    assert_eq!(
-        lock(&worker.results).as_ref().expect("stale").observed,
-        None
-    );
+    assert_eq!(lock(&worker.results).as_ref().expect("stale").announce_error, None);
+    assert_eq!(lock(&worker.results).as_ref().expect("stale").observed, None);
 }
 
 #[test]
@@ -2184,10 +2026,7 @@ fn a_delayed_first_observation_keeps_hints_until_the_node_deadline_without_renew
     let seed = [3; 32];
     discovery.seeds.push(seed);
     worker.lookup_result(1, Ok(vec![hint]));
-    assert_eq!(
-        lock(&worker.results).as_ref().expect("unobserved").observed,
-        None
-    );
+    assert_eq!(lock(&worker.results).as_ref().expect("unobserved").observed, None);
     assert_eq!(discovery.take(50_000), Some((None, vec![(seed, hint)])));
     assert!(discovery.take(50_001).is_none());
     // The next lookup completed empty; no worker time is compared with the Node's 50s.
@@ -2227,13 +2066,7 @@ fn a_delayed_first_observation_keeps_hints_until_the_node_deadline_without_renew
         discovery.take(50_004 + HINT_TTL_MS),
         Some((Some("DISCOVERY_LOOKUP_EMPTY"), Vec::new()))
     );
-    assert!(
-        lock(&worker.results)
-            .as_ref()
-            .expect("latest")
-            .hints
-            .is_empty()
-    );
+    assert!(lock(&worker.results).as_ref().expect("latest").hints.is_empty());
 }
 
 #[test]
@@ -2247,10 +2080,7 @@ fn empty_publication_and_first_observation_share_one_linearization_boundary() {
         if node_first {
             assert_eq!(discovery.take(50_000), Some((None, vec![(seed, hint)])));
             assert_eq!(
-                lock(&discovery.results)
-                    .as_ref()
-                    .expect("observed")
-                    .observed,
+                lock(&discovery.results).as_ref().expect("observed").observed,
                 Some((50_000, false))
             );
         }
@@ -2296,11 +2126,7 @@ fn empty_publication_and_first_observation_share_one_linearization_boundary() {
 
 #[test]
 fn a_refused_candidate_reports_the_existing_reason_once_per_batch() -> Result<()> {
-    let (a, b, c) = (
-        Identity::generate()?,
-        Identity::generate()?,
-        Identity::generate()?,
-    );
+    let (a, b, c) = (Identity::generate()?, Identity::generate()?, Identity::generate()?);
     let mut trust = Trust::new(network_id(&a.public()));
     for identity in [&a, &b, &c] {
         trust.add(identity.public(), true, true);
@@ -2322,8 +2148,7 @@ fn a_refused_candidate_reports_the_existing_reason_once_per_batch() -> Result<()
     assert_eq!(node.stats.drop_reasons.get(&DropReason::Other), Some(&1));
     // The counter follows every real refusal, not the once-per-batch diagnosis above.
     assert!(
-        node.statistics_snapshot(WALL, 0).counters
-            [crate::telemetry::Counter::DiscoveryCandidatesRejected as usize]
+        node.statistics_snapshot(WALL, 0).counters[crate::telemetry::Counter::DiscoveryCandidatesRejected as usize]
             >= 1
     );
     assert!(node.session_engine.handshakes.is_empty());
@@ -2332,8 +2157,7 @@ fn a_refused_candidate_reports_the_existing_reason_once_per_batch() -> Result<()
 }
 
 #[test]
-fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_recover() -> Result<()>
-{
+fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_recover() -> Result<()> {
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let (a_id, b_id) = (a.id(), b.id());
     let mut trust = Trust::new(network_id(&a.public()));
@@ -2364,10 +2188,7 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
         assert_eq!(handshake.peer, b_id);
         assert_eq!(handshake.address, Some(silent_address.into()));
         assert_eq!(handshake.expires, started_at + 10_000);
-        assert!(
-            started_ids.insert(id),
-            "each attempt starts a new handshake"
-        );
+        assert!(started_ids.insert(id), "each attempt starts a new handshake");
         assert_eq!(
             node.discovery.as_ref().unwrap().admission.attempts[&(b_id, silent_address)].count,
             (attempt + 1) as u8
@@ -2380,10 +2201,7 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
                 "pending dial must not be replaced"
             );
             let admission = &node.discovery.as_ref().unwrap().admission;
-            assert_eq!(
-                admission.attempts[&(b_id, silent_address)].count,
-                (attempt + 1) as u8
-            );
+            assert_eq!(admission.attempts[&(b_id, silent_address)].count, (attempt + 1) as u8);
             assert!(!admission.exhausted(
                 &Snapshot {
                     sequence: 1,
@@ -2394,21 +2212,13 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
                 &[b_id]
             ));
             assert_eq!(
-                node.stats
-                    .drop_reasons
-                    .get(&DropReason::Other)
-                    .copied()
-                    .unwrap_or(0),
+                node.stats.drop_reasons.get(&DropReason::Other).copied().unwrap_or(0),
                 0,
                 "重试期间不得报出准入耗尽或其他 Other 类丢弃: {:?}",
                 node.stats.drop_reasons
             );
             assert_eq!(
-                node.stats
-                    .drop_reasons
-                    .get(&DropReason::Capacity)
-                    .copied()
-                    .unwrap_or(0),
+                node.stats.drop_reasons.get(&DropReason::Capacity).copied().unwrap_or(0),
                 0,
                 "待处理的拨号不得报出 HOP_HANDSHAKE_BUSY: {:?}",
                 node.stats.drop_reasons
@@ -2429,11 +2239,7 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
                     "backoff must prevent a new dial"
                 );
                 assert_eq!(
-                    node.stats
-                        .drop_reasons
-                        .get(&DropReason::Other)
-                        .copied()
-                        .unwrap_or(0),
+                    node.stats.drop_reasons.get(&DropReason::Other).copied().unwrap_or(0),
                     0,
                     "避退期间不得报出准入耗尽: {:?}",
                     node.stats.drop_reasons
@@ -2480,9 +2286,7 @@ fn admission_exhaustion_is_once_not_a_failed_pending_handshake_and_new_hints_rec
 
 #[test]
 fn an_expired_wait_budget_keeps_the_owner_and_never_reports_success() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     // A blocking task that cannot finish until the test releases it.
     let (release, gate) = mpsc::channel::<()>();
     let outcome = Arc::new(Outcome::default());
@@ -2504,12 +2308,7 @@ fn an_expired_wait_budget_keeps_the_owner_and_never_reports_success() -> Result<
         Err(Error::Discovery(bee_core::DiscoveryError::CloseTimeout))
     ));
     // The owner is kept: the handle is still in its slot and the task really is unfinished.
-    assert!(
-        completion
-            .worker
-            .try_lock()
-            .is_ok_and(|slot| slot.is_some())
-    );
+    assert!(completion.worker.try_lock().is_ok_and(|slot| slot.is_some()));
     assert!(!cleanup.is_finished());
 
     // A business Node keeps polling with that ticket parked in its slot.
@@ -2551,12 +2350,7 @@ fn an_expired_wait_budget_keeps_the_owner_and_never_reports_success() -> Result<
     assert!(!node.discovery_cleanup_pending());
     assert!(node.stats.drop_reasons.contains_key(&DropReason::Expired));
     // Nothing is left behind: the real join consumed the handle and no thread survives it.
-    assert!(
-        completion
-            .worker
-            .try_lock()
-            .is_ok_and(|slot| slot.is_none())
-    );
+    assert!(completion.worker.try_lock().is_ok_and(|slot| slot.is_none()));
     Ok(())
 }
 
@@ -2566,20 +2360,12 @@ fn a_cancellation_the_node_cannot_deliver_is_kept_for_the_worker() {
     // The slot is briefly borrowed by another reader: the request must be recorded, not lost.
     let busy = lock(&discovery.backend);
     discovery.request_stop();
-    assert!(
-        discovery
-            .stop_requested
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
+    assert!(discovery.stop_requested.load(std::sync::atomic::Ordering::Acquire));
     drop(busy);
     // The worker's own turn is the delivery point. This fixture has no actor to cancel, so the
     // request is settled instead of being retried forever.
     worker.deliver_stop();
-    assert!(
-        !discovery
-            .stop_requested
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
+    assert!(!discovery.stop_requested.load(std::sync::atomic::Ordering::Acquire));
 }
 
 #[test]

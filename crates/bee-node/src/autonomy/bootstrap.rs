@@ -16,9 +16,7 @@ impl Node {
             .into_iter()
             .filter(|o| o.expires_at > now)
             .map(|o| o.external_addr);
-        let mapped = self
-            .local_mapping_fingerprint(now)
-            .map(|m| SocketAddr::V4(m.external));
+        let mapped = self.local_mapping_fingerprint(now).map(|m| SocketAddr::V4(m.external));
         // These are signed hints, never dial targets or reachability proofs.
         let reflected = self.bootstrap_observations(now);
         append_observed_hints(
@@ -41,11 +39,7 @@ impl Node {
             .enrollment
             .as_mut()
             .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
-        let expires = e
-            .members
-            .get(&peer, wall, now)?
-            .expires
-            .min(wall.saturating_add(30));
+        let expires = e.members.get(&peer, wall, now)?.expires.min(wall.saturating_add(30));
         e.autonomy.directory.update(
             HintUpdate {
                 peer,
@@ -59,9 +53,7 @@ impl Node {
                         let rank = self
                             .transports
                             .udp_endpoint(peer, address)
-                            .map_or(2, |endpoint| {
-                                self.path_runtime.endpoint_family_rank(endpoint)
-                            });
+                            .map_or(2, |endpoint| self.path_runtime.endpoint_family_rank(endpoint));
                         endpoint_hint(address, u16::from(rank))
                     })
                     .collect(),
@@ -118,13 +110,8 @@ impl Node {
             if !declared.insert(id) {
                 return Err(Error::Invalid("BOOTSTRAP_ALREADY_CONFIGURED"));
             }
-            let (_, active) = state.preflight_member_ticket(
-                ticket,
-                &mut members,
-                self.trust.members.contains_key(&id),
-                wall,
-                now,
-            )?;
+            let (_, active) =
+                state.preflight_member_ticket(ticket, &mut members, self.trust.members.contains_key(&id), wall, now)?;
             if !active {
                 return Err(Error::Invalid("INACTIVE_BOOTSTRAP_TICKET"));
             }
@@ -134,8 +121,7 @@ impl Node {
             for address in addresses {
                 let direct = self.peer_address_permitted(id, *address);
                 #[cfg(all(target_os = "linux", feature = "connectivity"))]
-                let dynamic = self.native_io.native.is_some()
-                    && self.discovered_peer_address_permitted(id, *address);
+                let dynamic = self.native_io.native.is_some() && self.discovered_peer_address_permitted(id, *address);
                 #[cfg(not(all(target_os = "linux", feature = "connectivity")))]
                 let dynamic = false;
                 if own.contains(address)
@@ -167,11 +153,7 @@ impl Node {
             // New pins are installed before a removed pin is withdrawn, so a tuple that any
             // Neighbor still owns is a temporary overlap the current table cannot hold.
             for (peer, neighbor) in &self.transports.neighbors {
-                if *peer != id
-                    && addresses
-                        .iter()
-                        .any(|address| neighbor.endpoints.contains(address))
-                {
+                if *peer != id && addresses.iter().any(|address| neighbor.endpoints.contains(address)) {
                     return Err(Error::Rpc(RpcFailure::RestartRequired));
                 }
             }
@@ -221,9 +203,7 @@ impl Node {
         {
             // Complete Neighbor evidence: length and set must both match the declaration.
             return neighbor.configured.len() == addresses.len()
-                && addresses
-                    .iter()
-                    .all(|address| neighbor.configured.contains(address));
+                && addresses.iter().all(|address| neighbor.configured.contains(address));
         }
         // Without complete evidence, only the two retained addresses are provable.
         addresses.len() == 2
@@ -246,11 +226,7 @@ impl Node {
         // Admission persists before the transport policy is re-read; refuse a closed policy now.
         self.check_native()?;
         let (removals, additions) = {
-            let state = &self
-                .enrollment
-                .as_ref()
-                .expect("validated membership")
-                .autonomy;
+            let state = &self.enrollment.as_ref().expect("validated membership").autonomy;
             let mut declared = BTreeSet::new();
             let mut additions = Vec::new();
             for (ticket, addresses) in pins {
@@ -274,16 +250,10 @@ impl Node {
         }
         // Withdraw only the pins the new declaration removed.
         for peer in removals {
-            let autonomy = &mut self
-                .enrollment
-                .as_mut()
-                .expect("validated membership")
-                .autonomy;
+            let autonomy = &mut self.enrollment.as_mut().expect("validated membership").autonomy;
             autonomy.bootstrap.remove(&peer);
             autonomy.seeds.remove(&peer);
-            autonomy
-                .reflections
-                .retain(|(bootstrap, _), _| *bootstrap != peer);
+            autonomy.reflections.retain(|(bootstrap, _), _| *bootstrap != peer);
             autonomy.request_refresh();
             self.withdraw_topology(peer);
             self.mark_down(peer, wall, now);

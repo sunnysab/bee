@@ -77,17 +77,12 @@ fn check_bound(
     let flags = rustix::fs::fcntl_getfl(fd)?;
     let descriptor_flags = rustix::io::fcntl_getfd(fd)?;
     require(
-        flags.contains(rustix::fs::OFlags::NONBLOCK)
-            && descriptor_flags.contains(rustix::io::FdFlags::CLOEXEC),
+        flags.contains(rustix::fs::OFlags::NONBLOCK) && descriptor_flags.contains(rustix::io::FdFlags::CLOEXEC),
         "NATIVE_SOCKET_FLAGS",
     )
     .map_err(denied)?;
     if local.is_ipv6() {
-        require(
-            socket2::SockRef::from(&fd).only_v6()?,
-            "NATIVE_SOCKET_V6ONLY",
-        )
-        .map_err(denied)?;
+        require(socket2::SockRef::from(&fd).only_v6()?, "NATIVE_SOCKET_V6ONLY").map_err(denied)?;
     }
     Ok(())
 }
@@ -175,10 +170,7 @@ impl GuardedTcp {
         };
         check_cancel().map_err(|failure| settle(&permit, failure))?;
         permit.check().map_err(denied)?;
-        permit
-            .core()
-            .check_peer(Protocol::Tcp, peer, remote)
-            .map_err(denied)?;
+        permit.core().check_peer(Protocol::Tcp, peer, remote).map_err(denied)?;
         let lease = permit.core().acquire_connection().map_err(denied)?;
         let socket = Io::from(TcpStream::from(bind(&permit, local, true)?));
         let check_local = || {
@@ -206,12 +198,8 @@ impl GuardedTcp {
                         .core()
                         .check_peer(Protocol::Tcp, peer, remote)
                         .map_err(|error| Failure::Revoked(denied(error)))?;
-                    let timeout =
-                        connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
-                    let mut poll = [rustix::event::PollFd::new(
-                        &*socket,
-                        rustix::event::PollFlags::OUT,
-                    )];
+                    let timeout = connect_wait(deadline, Instant::now()).map_err(Failure::Carrier)?;
+                    let mut poll = [rustix::event::PollFd::new(&*socket, rustix::event::PollFlags::OUT)];
                     let timeout = rustix::event::Timespec {
                         tv_sec: 0,
                         tv_nsec: (timeout * 1_000_000) as _,
@@ -252,21 +240,14 @@ impl GuardedTcp {
     }
     pub(crate) fn check(&mut self) -> io::Result<()> {
         if self.socket.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "NATIVE_SOCKET_CLOSED",
-            ));
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "NATIVE_SOCKET_CLOSED"));
         }
         let result = (|| {
-            self.permit
-                .check()
-                .map_err(|error| Failure::Revoked(denied(error)))?;
-            let socket = self.socket.as_ref().ok_or_else(|| {
-                Failure::Carrier(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "NATIVE_SOCKET_CLOSED",
-                ))
-            })?;
+            self.permit.check().map_err(|error| Failure::Revoked(denied(error)))?;
+            let socket = self
+                .socket
+                .as_ref()
+                .ok_or_else(|| Failure::Carrier(io::Error::new(io::ErrorKind::NotConnected, "NATIVE_SOCKET_CLOSED")))?;
             check_bound(
                 &self.permit,
                 socket.as_fd(),
@@ -277,10 +258,7 @@ impl GuardedTcp {
             .map_err(Failure::Revoked)?;
             peer_boundary(socket, self.remote)?;
             match self.peer {
-                Some(peer) => self
-                    .permit
-                    .core()
-                    .check_peer(Protocol::Tcp, peer, self.remote),
+                Some(peer) => self.permit.core().check_peer(Protocol::Tcp, peer, self.remote),
                 None => self
                     .permit
                     .core()
@@ -332,18 +310,13 @@ impl GuardedTcp {
     /// facts, so an ordinary FIN keeps the reverse direction and the capability.
     pub(crate) fn shutdown_write(&mut self) -> io::Result<()> {
         self.check()?;
-        self.socket
-            .as_ref()
-            .expect("checked socket")
-            .shutdown(Shutdown::Write)
+        self.socket.as_ref().expect("checked socket").shutdown(Shutdown::Write)
     }
     fn finish<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
-        if result.as_ref().is_err_and(|error| {
-            !matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            )
-        }) {
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted))
+        {
             self.close();
         }
         result
@@ -352,12 +325,7 @@ impl GuardedTcp {
         self.check()?;
         let result = self.socket.as_mut().expect("checked socket").read(bytes);
         let result = match result {
-            Ok(n) => self
-                .permit
-                .core()
-                .charge_bytes(n)
-                .map_err(denied)
-                .map(|()| n),
+            Ok(n) => self.permit.core().charge_bytes(n).map_err(denied).map(|()| n),
             Err(error) => Err(error),
         };
         if close_on_eof && matches!(result, Ok(0)) && !bytes.is_empty() {
@@ -382,10 +350,7 @@ impl Write for GuardedTcp {
         // Reserve the full attempt under the shared lock, then refund only what the single
         // nonblocking syscall proves it left unsent; repeated WouldBlock costs no budget.
         let (permit, socket) = (&self.permit, self.socket.as_mut().expect("checked socket"));
-        let result = match permit
-            .core()
-            .with_write_budget(bytes.len(), || socket.write(bytes))
-        {
+        let result = match permit.core().with_write_budget(bytes.len(), || socket.write(bytes)) {
             Ok(result) => result,
             Err(error) => Err(denied(error)),
         };
@@ -427,23 +392,15 @@ impl GuardedListener {
     }
     fn check(&mut self) -> io::Result<()> {
         if self.socket.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "NATIVE_LISTENER_CLOSED",
-            ));
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "NATIVE_LISTENER_CLOSED"));
         }
         let result = (|| {
             self.permit.check().map_err(denied)?;
-            let socket = self.socket.as_ref().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "NATIVE_LISTENER_CLOSED")
-            })?;
-            check_bound(
-                &self.permit,
-                socket.as_fd(),
-                socket.local_addr()?,
-                self.local,
-                false,
-            )
+            let socket = self
+                .socket
+                .as_ref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "NATIVE_LISTENER_CLOSED"))?;
+            check_bound(&self.permit, socket.as_fd(), socket.local_addr()?, self.local, false)
         })();
         if result.is_err() {
             self.permit.close();
@@ -457,16 +414,17 @@ impl GuardedListener {
     pub(crate) fn accept(&mut self) -> io::Result<GuardedTcp> {
         self.check()?;
         let lease = inbound_lease(&self.permit)?;
-        let descriptor = self.socket.as_ref().expect("checked listener").try_io(
-            Interest::READABLE,
-            |listener| {
+        let descriptor = self
+            .socket
+            .as_ref()
+            .expect("checked listener")
+            .try_io(Interest::READABLE, |listener| {
                 rustix::net::accept_with(
                     listener,
                     rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
                 )
                 .map_err(Into::into)
-            },
-        )?;
+            })?;
         let socket = TcpStream::from(descriptor);
         let remote = socket
             .peer_addr()
@@ -496,10 +454,7 @@ impl GuardedListener {
         if let Err(error) = self.check() {
             return Poll::Ready(Err(error));
         }
-        self.socket
-            .as_mut()
-            .expect("checked listener")
-            .poll_read_ready(cx)
+        self.socket.as_mut().expect("checked listener").poll_read_ready(cx)
     }
 }
 
@@ -535,9 +490,7 @@ mod tests {
             let permit = node.native_io.native.as_ref().unwrap().clone();
             let mut socket = TcpStream::from(tcp_fd(false).unwrap());
             let core = permit.core();
-            let result = core
-                .with_write_budget(1024, || socket.write(&[0; 1024]))
-                .unwrap();
+            let result = core.with_write_budget(1024, || socket.write(&[0; 1024])).unwrap();
             assert!(result.is_err(), "an unconnected socket cannot send");
             // Nothing was sent, so the whole reservation came back (1024 bytes/second here).
             core.charge_bytes(1024).unwrap();
@@ -553,10 +506,7 @@ mod tests {
         assert!(peer_boundary(&client, address).is_ok());
         // A different peer address is a guard failure, never an ordinary carrier end.
         let other: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        assert!(matches!(
-            peer_boundary(&client, other),
-            Err(Failure::Revoked(_))
-        ));
+        assert!(matches!(peer_boundary(&client, other), Err(Failure::Revoked(_))));
     }
     #[test]
     fn loopback_reset_only_ends_its_own_carrier() {
@@ -706,10 +656,7 @@ mod tests {
             shared.lock().unwrap().close();
             // The second handle sees the closed socket and the released slot at once.
             let mut other = other.lock().unwrap();
-            assert_eq!(
-                other.read(&mut [0; 1]).unwrap_err().kind(),
-                io::ErrorKind::NotConnected
-            );
+            assert_eq!(other.read(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::NotConnected);
             assert!(other.socket.is_none() && other.lease.is_none());
             let _released = permit.core().acquire_connection().unwrap();
             assert!(permit.check().is_ok());
@@ -776,10 +723,7 @@ mod tests {
             let permit = node.native_io.native.as_ref().unwrap().clone();
             let first = inbound_lease(&permit).unwrap();
             let second = inbound_lease(&permit).unwrap();
-            assert_eq!(
-                inbound_lease(&permit).err().unwrap().kind(),
-                io::ErrorKind::WouldBlock
-            );
+            assert_eq!(inbound_lease(&permit).err().unwrap().kind(), io::ErrorKind::WouldBlock);
             assert!(permit.check().is_ok());
             drop(first);
             let _available = inbound_lease(&permit).unwrap();
@@ -848,10 +792,7 @@ mod tests {
         let start = Instant::now();
         let deadline = start + Duration::from_secs(3);
         assert_eq!(connect_wait(deadline, start).unwrap(), 25);
-        assert_eq!(
-            connect_wait(deadline, deadline - Duration::from_millis(7)).unwrap(),
-            7
-        );
+        assert_eq!(connect_wait(deadline, deadline - Duration::from_millis(7)).unwrap(), 7);
         assert_eq!(
             connect_wait(deadline, deadline).unwrap_err().kind(),
             io::ErrorKind::TimedOut

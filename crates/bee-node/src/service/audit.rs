@@ -19,9 +19,7 @@
 //! 进程内另外保留最近 4096 条已持久记录，按序号升序供 `audit.list` 的只读摘要窗口使用：
 //! 启动校验时解析出的记录直接播种，追加在写入并同步成功后才进入。该窗口不读磁盘、
 //! 不轮转、不保存快照，也不参与日志校验。
-pub(super) use crate::management_rpc::{
-    AuditMethod as Method, AuditOutcome as Outcome, AuditReason as Reason,
-};
+pub(super) use crate::management_rpc::{AuditMethod as Method, AuditOutcome as Outcome, AuditReason as Reason};
 use bee_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -118,9 +116,7 @@ impl Record {
         match self.outcome {
             Outcome::Attempt => self.attempt.is_none() && self.reason.is_none(),
             Outcome::Succeeded => self.attempt.is_some() && self.reason.is_none(),
-            Outcome::Failed | Outcome::Cancelled | Outcome::Unknown => {
-                self.attempt.is_some() && self.reason.is_some()
-            }
+            Outcome::Failed | Outcome::Cancelled | Outcome::Unknown => self.attempt.is_some() && self.reason.is_some(),
         }
     }
 }
@@ -163,12 +159,7 @@ impl Audit {
         rotate_segments: Option<usize>,
     ) -> Result<Self> {
         let name = directory_name.as_bytes();
-        if name.is_empty()
-            || name == b"."
-            || name == b".."
-            || name.contains(&b'/')
-            || name.contains(&0)
-        {
+        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) {
             return Err(INVALID);
         }
         if rotate_segments.is_some_and(|cap| !(2..=MAX_SEGMENTS).contains(&cap)) {
@@ -182,8 +173,7 @@ impl Audit {
         if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
             return Err(UNSAFE);
         }
-        let directory =
-            PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(directory_name);
+        let directory = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(directory_name);
         let created_directory = match fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {
                 parent.sync_all()?;
@@ -253,16 +243,10 @@ impl Audit {
             1
         } else {
             let mut prefix = Vec::new();
-            (&mut file)
-                .take((MAX_LINE + 1) as u64)
-                .read_to_end(&mut prefix)?;
+            (&mut file).take((MAX_LINE + 1) as u64).read_to_end(&mut prefix)?;
             file.seek(SeekFrom::Start(0))?;
-            let end = prefix
-                .iter()
-                .position(|&byte| byte == b'\n')
-                .ok_or(CORRUPT)?;
-            let context: SegmentContext =
-                serde_json::from_slice(&prefix[..end]).map_err(|_| CORRUPT)?;
+            let end = prefix.iter().position(|&byte| byte == b'\n').ok_or(CORRUPT)?;
+            let context: SegmentContext = serde_json::from_slice(&prefix[..end]).map_err(|_| CORRUPT)?;
             if context.v != 2
                 || context.network != network
                 || context.node != node
@@ -339,15 +323,9 @@ impl Audit {
         let (outcome, attempt, reason) = match event.terminal {
             None => (Outcome::Attempt, None, None),
             Some(Terminal::Succeeded { attempt }) => (Outcome::Succeeded, Some(attempt), None),
-            Some(Terminal::Failed { attempt, reason }) => {
-                (Outcome::Failed, Some(attempt), Some(reason))
-            }
-            Some(Terminal::Cancelled { attempt, reason }) => {
-                (Outcome::Cancelled, Some(attempt), Some(reason))
-            }
-            Some(Terminal::Unknown { attempt, reason }) => {
-                (Outcome::Unknown, Some(attempt), Some(reason))
-            }
+            Some(Terminal::Failed { attempt, reason }) => (Outcome::Failed, Some(attempt), Some(reason)),
+            Some(Terminal::Cancelled { attempt, reason }) => (Outcome::Cancelled, Some(attempt), Some(reason)),
+            Some(Terminal::Unknown { attempt, reason }) => (Outcome::Unknown, Some(attempt), Some(reason)),
         };
         let record = Record {
             seq,
@@ -371,9 +349,7 @@ impl Audit {
                 let path = format!("/proc/self/fd/{}/{}", self.dir.as_raw_fd(), FILE);
                 match fs::symlink_metadata(path) {
                     Ok(named)
-                        if valid_file(&named)
-                            && named.dev() == metadata.dev()
-                            && named.ino() == metadata.ino() =>
+                        if valid_file(&named) && named.dev() == metadata.dev() && named.ino() == metadata.ino() =>
                     {
                         metadata.len()
                     }
@@ -400,9 +376,7 @@ impl Audit {
             0
         };
         if self.written + line.len() as u64 + reserve > MAX_FILE {
-            if record.outcome != Outcome::Attempt
-                || self.rotate_segments.is_none_or(|cap| self.segment >= cap)
-            {
+            if record.outcome != Outcome::Attempt || self.rotate_segments.is_none_or(|cap| self.segment >= cap) {
                 return Err(FULL);
             }
             if let Err(error) = self.rotate() {
@@ -410,10 +384,7 @@ impl Audit {
                 return Err(error);
             }
         }
-        let result = self
-            .file
-            .write_all(&line)
-            .and_then(|()| self.file.sync_all());
+        let result = self.file.write_all(&line).and_then(|()| self.file.sync_all());
         if let Err(error) = result {
             self.failed = true;
             return Err(error.into());
@@ -460,10 +431,7 @@ impl Audit {
         if line.len() > MAX_LINE {
             return Err(CORRUPT);
         }
-        let result = self
-            .file
-            .write_all(&line)
-            .and_then(|()| self.file.sync_all());
+        let result = self.file.write_all(&line).and_then(|()| self.file.sync_all());
         match result {
             Ok(()) => {
                 self.written = line.len() as u64;
@@ -480,12 +448,7 @@ impl Audit {
         self.file.sync_all()?;
         let source = CString::new(FILE).map_err(|_| CORRUPT)?;
         let destination = CString::new(segment_name(self.segment)).map_err(|_| CORRUPT)?;
-        bee_platform::fs::rename_noreplace(
-            self.dir.as_raw_fd(),
-            &source,
-            self.dir.as_raw_fd(),
-            &destination,
-        )?;
+        bee_platform::fs::rename_noreplace(self.dir.as_raw_fd(), &source, self.dir.as_raw_fd(), &destination)?;
         self.dir.sync_all()?;
         let path = PathBuf::from(format!("/proc/self/fd/{}/{}", self.dir.as_raw_fd(), FILE));
         self.file = OpenOptions::new()
@@ -578,9 +541,9 @@ impl Audit {
             Outcome::Attempt => true,
             Outcome::Succeeded | Outcome::Failed | Outcome::Cancelled | Outcome::Unknown => {
                 record.attempt.is_some_and(|attempt| {
-                    self.open.get(&attempt).is_some_and(|open| {
-                        open.principal == record.principal && open.method == record.method
-                    })
+                    self.open
+                        .get(&attempt)
+                        .is_some_and(|open| open.principal == record.principal && open.method == record.method)
                 })
             }
         }
@@ -618,7 +581,5 @@ fn valid_file(metadata: &fs::Metadata) -> bool {
 }
 
 fn valid_dir(metadata: &fs::Metadata) -> bool {
-    metadata.is_dir()
-        && metadata.uid() == rustix::process::geteuid().as_raw()
-        && metadata.mode() & 0o7777 == 0o700
+    metadata.is_dir() && metadata.uid() == rustix::process::geteuid().as_raw() && metadata.mode() & 0o7777 == 0o700
 }

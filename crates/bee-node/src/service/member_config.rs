@@ -10,9 +10,7 @@ use bee_core::{
     identity::{Identity, node_id},
     membership::{TICKET_LEN, Ticket},
     network_config::{PacketAclSpec, sort_packets},
-    path_policy::{
-        CompiledPathPolicy, PathFamily, PathPolicy, PathRule, PolicyAuthority, RoutePolicy,
-    },
+    path_policy::{CompiledPathPolicy, PathFamily, PathPolicy, PathRule, PolicyAuthority, RoutePolicy},
     policy::{DirectPolicy, TransportPolicy},
 };
 use bee_local_config::identity;
@@ -66,18 +64,11 @@ fn diagnostic(code: &'static str, location: &str) -> Error {
 }
 
 fn key_path(parent: &str, key: &str) -> String {
-    if !key.is_empty()
-        && key.len() <= 64
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if !key.is_empty() && key.len() <= 64 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         format!("{parent}.{key}")
     } else {
         // 限制长度并转义控制字符。路径只包含键名，永远不包含字段值。
-        let name: String = key
-            .chars()
-            .take(64)
-            .flat_map(char::escape_default)
-            .collect();
+        let name: String = key.chars().take(64).flat_map(char::escape_default).collect();
         format!("{parent}[\"{name}\"]")
     }
 }
@@ -142,11 +133,7 @@ impl<'a> Field<'a> {
         diagnostic(code, &self.path)
     }
     fn invalid(&self) -> Error {
-        diagnostic_with_reason(
-            "BAD_SERVICE_CONFIG_OR_COMMAND",
-            &self.path,
-            "invalid or missing value",
-        )
+        diagnostic_with_reason("BAD_SERVICE_CONFIG_OR_COMMAND", &self.path, "invalid or missing value")
     }
     fn keys(&self, allowed: &[&str]) -> Result<()> {
         let object = self.value.as_object().ok_or_else(|| self.invalid())?;
@@ -266,9 +253,7 @@ fn connectivity_fields(connectivity: &Field<'_>) -> Result<()> {
         } else {
             mapping.keys(&["local_addr", "gateway_addr", "interface", "source_socket"])?;
             mapping.child("local_addr").parse::<std::net::Ipv4Addr>()?;
-            mapping
-                .child("gateway_addr")
-                .parse::<std::net::Ipv4Addr>()?;
+            mapping.child("gateway_addr").parse::<std::net::Ipv4Addr>()?;
             mapping.child("interface").text()?;
         }
         if let Some(socket) = mapping.optional("source_socket")
@@ -410,10 +395,7 @@ fn resolve_stun_with_interfaces(
 ) -> Result<Vec<(usize, SocketAddr)>> {
     let mut pairs = Vec::new();
     if interfaces.len() != binds.len() {
-        return Err(diagnostic(
-            "BAD_SERVICE_CONFIG_OR_COMMAND",
-            "$.connectivity",
-        ));
+        return Err(diagnostic("BAD_SERVICE_CONFIG_OR_COMMAND", "$.connectivity"));
     }
     for StunEntry {
         entry,
@@ -431,12 +413,9 @@ fn resolve_stun_with_interfaces(
                     if local.is_ipv6() != server.is_ipv6() || local.ip().is_unspecified() {
                         return false;
                     }
-                    let mut owners = physical.iter().filter(|interface| {
-                        interface
-                            .addresses
-                            .iter()
-                            .any(|address| address.ip == local.ip())
-                    });
+                    let mut owners = physical
+                        .iter()
+                        .filter(|interface| interface.addresses.iter().any(|address| address.ip == local.ip()));
                     let Some(owner) = owners.next() else {
                         return false;
                     };
@@ -445,8 +424,7 @@ fn resolve_stun_with_interfaces(
                         && owner.up
                         && matches!(
                             owner.kind,
-                            bee_interface::InterfaceKind::Wired
-                                | bee_interface::InterfaceKind::Wireless
+                            bee_interface::InterfaceKind::Wired | bee_interface::InterfaceKind::Wireless
                         )
                 })
                 .map(|(index, _)| index)
@@ -459,10 +437,7 @@ fn resolve_stun_with_interfaces(
                 vec![index]
             }
             StunSource::Interface(name, interface) => {
-                if !interfaces
-                    .iter()
-                    .any(|source| source.as_deref() == Some(name))
-                {
+                if !interfaces.iter().any(|source| source.as_deref() == Some(name)) {
                     return Err(interface.error("STUN_INTERFACE_NOT_BOUND"));
                 }
                 let matched: Vec<_> = binds
@@ -526,10 +501,7 @@ const LIMIT_FIELDS: [&str; 12] = [
     "max_connections",
 ];
 
-pub(super) fn limits_config(
-    value: Option<&ConfigValue>,
-    base: &crate::Limits,
-) -> Result<crate::Limits> {
+pub(super) fn limits_config(value: Option<&ConfigValue>, base: &crate::Limits) -> Result<crate::Limits> {
     let Some(value) = value else {
         return Ok(base.clone());
     };
@@ -546,9 +518,7 @@ pub(super) fn limits_config(
         let count = usize::try_from(item.number()?).map_err(|_| item.invalid())?;
         match key {
             "neighbors" => limits.neighbors = count,
-            "max_connections" => {
-                limits.max_connections = count.try_into().map_err(|_| item.invalid())?
-            }
+            "max_connections" => limits.max_connections = count.try_into().map_err(|_| item.invalid())?,
             "handshakes" => limits.handshakes = count,
             "sessions" => limits.sessions = count,
             "pending" => limits.pending = count,
@@ -588,23 +558,17 @@ pub(super) fn parse_egress(value: Option<&ConfigValue>) -> Result<Option<EgressC
     let relay = match field.optional("relay_limit_bps") {
         None => 0,
         Some(relay) => {
-            let value = relay
-                .number()
-                .map_err(|_| relay.error("BAD_EGRESS_RELAY_LIMIT"))?;
+            let value = relay.number().map_err(|_| relay.error("BAD_EGRESS_RELAY_LIMIT"))?;
             if value > limit {
                 return Err(relay.error("BAD_EGRESS_RELAY_LIMIT"));
             }
             value
         }
     };
-    EgressConfig::new(limit, relay)
-        .map(Some)
-        .map_err(|error| match error {
-            Error::Transport(bee_core::TransportError::BadEgressLimit) => {
-                diagnostic("BAD_EGRESS_LIMIT", "$.egress")
-            }
-            _ => diagnostic("BAD_EGRESS_RELAY_LIMIT", "$.egress"),
-        })
+    EgressConfig::new(limit, relay).map(Some).map_err(|error| match error {
+        Error::Transport(bee_core::TransportError::BadEgressLimit) => diagnostic("BAD_EGRESS_LIMIT", "$.egress"),
+        _ => diagnostic("BAD_EGRESS_RELAY_LIMIT", "$.egress"),
+    })
 }
 pub(super) fn parse_multicast(
     value: Option<&ConfigValue>,
@@ -612,9 +576,7 @@ pub(super) fn parse_multicast(
     bee_core::multicast::authorization::LocalMulticastSelection,
     Option<crate::node::multicast::Config>,
 )> {
-    use bee_core::multicast::authorization::{
-        LocalMulticastSelection, MAX_LOCAL_GROUPS_PER_ROLE, MulticastRole,
-    };
+    use bee_core::multicast::authorization::{LocalMulticastSelection, MAX_LOCAL_GROUPS_PER_ROLE, MulticastRole};
     use bee_core::multicast::membership::is_business_multicast_group;
     let Some(value) = value else {
         return Ok((LocalMulticastSelection::default(), None));
@@ -633,11 +595,7 @@ pub(super) fn parse_multicast(
         "broadcast",
     ])?;
     let mut selection = LocalMulticastSelection::default();
-    for role in [
-        MulticastRole::Publish,
-        MulticastRole::Subscribe,
-        MulticastRole::Relay,
-    ] {
+    for role in [MulticastRole::Publish, MulticastRole::Subscribe, MulticastRole::Relay] {
         let Some(list) = field.optional(role.name()) else {
             continue;
         };
@@ -735,10 +693,7 @@ pub(super) fn parse_path_mode(value: Option<&ConfigValue>) -> Result<ScheduleMod
     }
 }
 
-pub(super) fn parse_aggregate(
-    value: Option<&ConfigValue>,
-    mode: ScheduleMode,
-) -> Result<Option<AggregateConfig>> {
+pub(super) fn parse_aggregate(value: Option<&ConfigValue>, mode: ScheduleMode) -> Result<Option<AggregateConfig>> {
     let Some(value) = value else {
         return if mode == ScheduleMode::Aggregate {
             Err(DecodeError::InvalidValue {
@@ -800,14 +755,7 @@ fn management_config(
         field: "$.management",
         reason: "required",
     })?;
-    value.keys(&[
-        "state_file",
-        "root",
-        "epoch",
-        "realm",
-        "signer_file",
-        "initialize",
-    ])?;
+    value.keys(&["state_file", "root", "epoch", "realm", "signer_file", "initialize"])?;
     let config = bee_local_config::management_store::Config {
         state_file: value.child("state_file").absolute_path()?,
         governance_public: value.child("root").decode()?,
@@ -925,10 +873,7 @@ fn dynamic_peering_links(field: Field<'_>, network: NetworkId) -> Result<Vec<Dyn
         .collect()
 }
 
-fn dynamic_peering_config(
-    field: Field<'_>,
-    local_network: NetworkId,
-) -> Result<DynamicPeeringSpec> {
+fn dynamic_peering_config(field: Field<'_>, local_network: NetworkId) -> Result<DynamicPeeringSpec> {
     use bee_core::{
         management::{MAX_PEERING_OBSERVATIONS_BYTES, PeeringObservationStore},
         peering::{EXPORT_DECLARATION_MAX_BYTES, ExportDeclaration, GrantExpectation, MemberGrant},
@@ -954,8 +899,8 @@ fn dynamic_peering_config(
     }
     let expectation_field = field.child("expectation_file");
     let expectation_bytes = protected(Path::new(expectation_field.text()?), 1024)?;
-    let expectation = GrantExpectation::decode(&expectation_bytes)
-        .map_err(|_| expectation_field.error("PEERING_BAD_EXPECTATION"))?;
+    let expectation =
+        GrantExpectation::decode(&expectation_bytes).map_err(|_| expectation_field.error("PEERING_BAD_EXPECTATION"))?;
     if expectation.publisher != remote_network || expectation.recipient != local_network {
         return Err(expectation_field.error("PEERING_EXPECTATION_DIRECTION"));
     }
@@ -978,8 +923,7 @@ fn dynamic_peering_config(
     let grant_field = field.child("grant_file");
     let grant_file = PathBuf::from(grant_field.text()?);
     let grant_bytes = protected(&grant_file, 1024)?;
-    let grant =
-        MemberGrant::decode(&grant_bytes).map_err(|_| grant_field.error("PEERING_BAD_GRANT"))?;
+    let grant = MemberGrant::decode(&grant_bytes).map_err(|_| grant_field.error("PEERING_BAD_GRANT"))?;
     if grant.publisher != local_network || grant.recipient != remote_network {
         return Err(grant_field.error("PEERING_GRANT_DIRECTION"));
     }
@@ -988,10 +932,7 @@ fn dynamic_peering_config(
             .array(0..=16)?
             .into_iter()
             .map(|item| {
-                let bytes = protected(
-                    Path::new(item.text()?),
-                    bee_core::peering::transit::TRANSIT_GRANT_BYTES,
-                )?;
+                let bytes = protected(Path::new(item.text()?), bee_core::peering::transit::TRANSIT_GRANT_BYTES)?;
                 bee_core::peering::transit::TransitGrant::decode(&bytes)
                     .map_err(|_| item.error("PEERING_BAD_TRANSIT_GRANT"))
             })
@@ -1004,9 +945,7 @@ fn dynamic_peering_config(
             .into_iter()
             .map(|item| {
                 let address = item.parse::<SocketAddr>()?;
-                if !bee_core::transport::is_unicast_target(address)
-                    || address.ip().to_canonical() != address.ip()
-                {
+                if !bee_core::transport::is_unicast_target(address) || address.ip().to_canonical() != address.ip() {
                     return Err(item.invalid());
                 }
                 Ok(address)
@@ -1020,10 +959,7 @@ fn dynamic_peering_config(
         .find(|(index, address)| endpoints[..*index].contains(address))
         .map(|(_, address)| *address)
     {
-        return Err(diagnostic(
-            "PEERING_ENDPOINT_COLLISION",
-            &duplicate.to_string(),
-        ));
+        return Err(diagnostic("PEERING_ENDPOINT_COLLISION", &duplicate.to_string()));
     }
     let dns_endpoint = match field.optional("dns_endpoint") {
         Some(name) if endpoints.is_empty() => Some(gateway_dns_endpoint(name)?),
@@ -1052,9 +988,7 @@ fn dynamic_peering_config(
     let import_prefixes = read_prefixes("import_prefixes")?;
     // 每个族都要有对侧前缀，否则该族的路由装不上。
     if [4u8, 6].into_iter().any(|family| {
-        let has = |list: &[bee_core::routing::CidrPrefix]| {
-            list.iter().any(|p| p.addr().is_ipv4() == (family == 4))
-        };
+        let has = |list: &[bee_core::routing::CidrPrefix]| list.iter().any(|p| p.addr().is_ipv4() == (family == 4));
         has(&export_prefixes) != has(&import_prefixes)
     }) {
         return Err(field.error("PEERING_PREFIX_FAMILY_MISMATCH"));
@@ -1092,10 +1026,7 @@ fn dynamic_peering_config(
 }
 
 fn gateway_dns_endpoint(field: Field<'_>) -> Result<(String, u16)> {
-    let (host, port) = field
-        .text()?
-        .rsplit_once(':')
-        .ok_or_else(|| field.invalid())?;
+    let (host, port) = field.text()?.rsplit_once(':').ok_or_else(|| field.invalid())?;
     let name = host.strip_suffix('.').unwrap_or(host);
     if name.len() > 253
         || !name.contains('.')
@@ -1107,9 +1038,7 @@ fn gateway_dns_endpoint(field: Field<'_>) -> Result<(String, u16)> {
             !(1..=63).contains(&label.len())
                 || label.starts_with('-')
                 || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
         || !port.bytes().all(|b| b.is_ascii_digit())
     {
@@ -1183,8 +1112,7 @@ fn peering_config(
                 pair.keys(&["local_gateway", "remote_gateway"])?;
                 let near = pair.child("local_gateway").decode()?;
                 let far = pair.child("remote_gateway").decode()?;
-                let key = PeerContextId::derive((local.0, near), (remote.0, far))
-                    .map_err(|_| pair.invalid())?;
+                let key = PeerContextId::derive((local.0, near), (remote.0, far)).map_err(|_| pair.invalid())?;
                 if !local_ids.insert(near) || !remote_ids.insert(far) || !contexts.insert(key) {
                     return Err(pair.error("PEERING_CONTEXT_COLLISION"));
                 }
@@ -1193,17 +1121,14 @@ fn peering_config(
         }
         let gateway = if local_gateway == local.1 {
             let pin = item.child("remote_authority");
-            let trust =
-                PeeringTrust::new(pair_local, remote, pin.decode()?).map_err(|_| pin.invalid())?;
+            let trust = PeeringTrust::new(pair_local, remote, pin.decode()?).map_err(|_| pin.invalid())?;
             let endpoints = item
                 .child("endpoints")
                 .array(0..=crate::MAX_BIND_ADDRESSES)?
                 .into_iter()
                 .map(|field| {
                     let address = field.parse::<SocketAddr>()?;
-                    if !bee_core::transport::is_unicast_target(address)
-                        || address.ip().to_canonical() != address.ip()
-                    {
+                    if !bee_core::transport::is_unicast_target(address) || address.ip().to_canonical() != address.ip() {
                         return Err(field.invalid());
                     }
                     if !binds.iter().any(|bind| bind.is_ipv6() == address.is_ipv6()) {
@@ -1254,25 +1179,19 @@ fn peering_config(
                         || prefix.to_string() != field.text()?
                         || prefixes.iter().any(|(other, _, owner, other_import)| {
                             other.overlaps(&prefix)
-                                && !(other == &prefix
-                                    && *owner != context
-                                    && !import
-                                    && !other_import)
+                                && !(other == &prefix && *owner != context && !import && !other_import)
                         })
                         || routing.is_some_and(|routing| {
-                            routing
-                                .accept
-                                .blocked_prefixes
-                                .iter()
-                                .any(|p| p.overlaps(&prefix))
+                            routing.accept.blocked_prefixes.iter().any(|p| p.overlaps(&prefix))
                                 || routing
                                     .grants
                                     .iter()
                                     .any(|g| !g.prefix.is_default() && g.prefix.overlaps(&prefix))
                                 || (import
-                                    && routing.publish.iter().any(|p| {
-                                        !p.prefix.is_default() && p.prefix.overlaps(&prefix)
-                                    }))
+                                    && routing
+                                        .publish
+                                        .iter()
+                                        .any(|p| !p.prefix.is_default() && p.prefix.overlaps(&prefix)))
                         })
                     {
                         return Err(field.error("PEERING_PREFIX_INVALID_OR_OVERLAPPING"));
@@ -1315,10 +1234,7 @@ fn peering_config(
         if addresses.iter().any(|&address| prefix.contains(address)) {
             return Err(field.error("PEERING_UNDERLAY_PREFIX_CONFLICT"));
         }
-        if let Some((_, endpoint)) = endpoints
-            .iter()
-            .find(|(address, _)| prefix.contains(address.ip()))
-        {
+        if let Some((_, endpoint)) = endpoints.iter().find(|(address, _)| prefix.contains(address.ip())) {
             return Err(diagnostic(
                 "PEERING_UNDERLAY_PREFIX_CONFLICT",
                 &format!("{}, {}", field.path, endpoint.path),
@@ -1354,9 +1270,9 @@ fn routing_config(value: Field<'_>) -> Result<bee_core::routing::Config> {
     };
     if let Some(field) = value.optional("accepted_groups") {
         for item in field.array(1..=64)? {
-            accept.accepted_groups.insert(
-                bee_core::routing::AdvertiseGroup::new(item.text()?).map_err(|_| item.invalid())?,
-            );
+            accept
+                .accepted_groups
+                .insert(bee_core::routing::AdvertiseGroup::new(item.text()?).map_err(|_| item.invalid())?);
         }
     }
     if let Some(field) = value.optional("blocked_prefixes") {
@@ -1399,14 +1315,7 @@ fn routing_config(value: Field<'_>) -> Result<bee_core::routing::Config> {
                 .array(0..=32)?
                 .iter()
                 .map(|item| {
-                    item.keys(&[
-                        "prefix",
-                        "group",
-                        "mode",
-                        "metric",
-                        "masquerade",
-                        "ttl_secs",
-                    ])?;
+                    item.keys(&["prefix", "group", "mode", "metric", "masquerade", "ttl_secs"])?;
                     let mode = match item.child("mode").text()? {
                         "failover" => bee_core::routing::AdvertiseMode::Failover,
                         "exclusive" => bee_core::routing::AdvertiseMode::Exclusive,
@@ -1419,9 +1328,7 @@ fn routing_config(value: Field<'_>) -> Result<bee_core::routing::Config> {
                         mode,
                         metric: item
                             .optional("metric")
-                            .map(|field| {
-                                u16::try_from(field.number()?).map_err(|_| field.invalid())
-                            })
+                            .map(|field| u16::try_from(field.number()?).map_err(|_| field.invalid()))
                             .transpose()?
                             .unwrap_or(0),
                         masquerade: item
@@ -1450,17 +1357,9 @@ fn routing_config(value: Field<'_>) -> Result<bee_core::routing::Config> {
     Ok(config)
 }
 
-fn auto_claim_config(
-    value: Option<Field<'_>>,
-) -> Result<Option<crate::management::AutoClaimPolicy>> {
+fn auto_claim_config(value: Option<Field<'_>>) -> Result<Option<crate::management::AutoClaimPolicy>> {
     let Some(value) = value else { return Ok(None) };
-    value.keys(&[
-        "enabled",
-        "prefer_v4",
-        "prefer_v6",
-        "strict_preferred",
-        "auto_pin",
-    ])?;
+    value.keys(&["enabled", "prefer_v4", "prefer_v6", "strict_preferred", "auto_pin"])?;
     let mut policy = crate::management::AutoClaimPolicy::default();
     if let Some(field) = value.optional("enabled") {
         policy.enabled = field.flag()?;
@@ -1576,10 +1475,7 @@ fn interface_policies(
                 .as_str()
                 .and_then(bind::FamilyPreference::parse)
                 .ok_or_else(|| diagnostic("BAD_INTERFACE_POLICY", &path))?;
-            if !expanded
-                .iter()
-                .any(|interface| interface.as_deref() == Some(name))
-            {
+            if !expanded.iter().any(|interface| interface.as_deref() == Some(name)) {
                 return Err(diagnostic("UNUSED_INTERFACE_POLICY", &path));
             }
             Ok((name.clone(), preference))
@@ -1647,20 +1543,14 @@ fn path_policy_config(
             let peers = values
                 .into_iter()
                 .map(|peer| {
-                    let id = peer
-                        .decode::<32>()
-                        .map_err(|_| peer.error("BAD_PATH_PEER"))?;
+                    let id = peer.decode::<32>().map_err(|_| peer.error("BAD_PATH_PEER"))?;
                     if id == local {
                         return Err(peer.error("SELF_POLICY_PEER"));
                     }
                     Ok(id)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            policy.rules.push(PathRule {
-                peers,
-                route,
-                family,
-            });
+            policy.rules.push(PathRule { peers, route, family });
         }
     }
     let compiled = policy.compile().map_err(|error| match error {
@@ -1681,10 +1571,7 @@ struct ExpandedBinds {
     candidates: Vec<bind_plan::BindCandidate>,
 }
 
-fn parse_bind_plan(
-    cfg: &Field<'_>,
-    listen_port: u16,
-) -> Result<(bind_plan::BindPlan, Vec<String>)> {
+fn parse_bind_plan(cfg: &Field<'_>, listen_port: u16) -> Result<(bind_plan::BindPlan, Vec<String>)> {
     let automatic = cfg
         .optional("bind")
         .is_none_or(|field| field.value.as_array().is_some_and(|items| items.is_empty()));
@@ -1702,8 +1589,7 @@ fn parse_bind_plan(
     for field in &fields {
         match bind_declaration(field.text()?, listen_port).ok_or_else(|| field.invalid())? {
             bind_plan::BindDeclaration::Address(address) => {
-                if literals.contains(&address) || !bee_core::transport::is_unicast_ip(address.ip())
-                {
+                if literals.contains(&address) || !bee_core::transport::is_unicast_ip(address.ip()) {
                     return Err(field.error("BAD_BIND_ADDRESSES"));
                 }
                 literals.push(address);
@@ -1730,9 +1616,7 @@ fn resolve_binds(
     // Literal addresses also wait for the interface snapshot to report them as present.
     let table = lookup()?;
     let resolved = bind_plan::resolve(&plan, &table).map_err(|error| match error {
-        Error::Invalid(code @ ("TOO_MANY_BIND_ADDRESSES" | "TOO_MANY_BIND_INTERFACES"))
-            if !plan.automatic =>
-        {
+        Error::Invalid(code @ ("TOO_MANY_BIND_ADDRESSES" | "TOO_MANY_BIND_INTERFACES")) if !plan.automatic => {
             cfg.child("bind").error(code)
         }
         other => other,
@@ -1740,10 +1624,7 @@ fn resolve_binds(
     Ok((plan, origins, resolved))
 }
 
-fn expand_resolved(
-    declaration_origins: Vec<String>,
-    resolved: bind_plan::ResolvedBinds,
-) -> ExpandedBinds {
+fn expand_resolved(declaration_origins: Vec<String>, resolved: bind_plan::ResolvedBinds) -> ExpandedBinds {
     let origins = resolved
         .candidates
         .iter()
@@ -1785,10 +1666,7 @@ fn expand_binds(
     Ok(expand_resolved(declaration_origins, resolved))
 }
 
-fn permit_binds(
-    expanded: &mut ExpandedBinds,
-    mut check: impl FnMut(SocketAddr) -> Result<()>,
-) -> Result<()> {
+fn permit_binds(expanded: &mut ExpandedBinds, mut check: impl FnMut(SocketAddr) -> Result<()>) -> Result<()> {
     let mut index = 0;
     while index < expanded.addresses.len() {
         let address = expanded.addresses[index];
@@ -1800,9 +1678,7 @@ fn permit_binds(
             expanded.addresses.remove(index);
             expanded.interfaces.remove(index);
             expanded.origins.remove(index);
-            expanded
-                .candidates
-                .retain(|candidate| candidate.address != address);
+            expanded.candidates.retain(|candidate| candidate.address != address);
         } else {
             index += 1;
         }
@@ -1841,14 +1717,13 @@ fn local_options(cfg: &Field<'_>) -> Result<(Option<PathBuf>, Vec<LocalPacketAcl
     let mut ids = BTreeSet::new();
     if let Some(packet_acl) = cfg.optional("packet_acl") {
         for field in packet_acl.array(0..=usize::MAX)? {
-            let spec: LocalPacketAclSpec =
-                deserialize_value_text(field.value).map_err(|error| {
-                    if network_config::unknown_field(&error) {
-                        field.error("UNKNOWN_MEMBER_CONFIG_FIELD")
-                    } else {
-                        field.error("BAD_PACKET_ACL_SPEC")
-                    }
-                })?;
+            let spec: LocalPacketAclSpec = deserialize_value_text(field.value).map_err(|error| {
+                if network_config::unknown_field(&error) {
+                    field.error("UNKNOWN_MEMBER_CONFIG_FIELD")
+                } else {
+                    field.error("BAD_PACKET_ACL_SPEC")
+                }
+            })?;
             if !ids.insert(spec.rule) {
                 return Err(field.error("DUPLICATE_MEMBER_PACKET_ACL_RULE"));
             }
@@ -1888,11 +1763,7 @@ pub(super) fn hot_options(
     wall: u64,
     reload_bootstraps: bool,
     bind_interfaces: &[Option<String>],
-) -> Result<(
-    Vec<LocalPacketAclSpec>,
-    connectivity::Config,
-    Option<Bootstraps>,
-)> {
+) -> Result<(Vec<LocalPacketAclSpec>, connectivity::Config, Option<Bootstraps>)> {
     let cfg = Field {
         value,
         path: "$".into(),
@@ -1930,11 +1801,7 @@ pub(super) fn hot_options(
     Ok((acl, connectivity, pins))
 }
 
-fn bootstrap_limits(
-    relay: bool,
-    endpoint: bool,
-    neighbors: usize,
-) -> Option<(bee_platform::dco::Mode, usize)> {
+fn bootstrap_limits(relay: bool, endpoint: bool, neighbors: usize) -> Option<(bee_platform::dco::Mode, usize)> {
     if relay {
         Some((bee_platform::dco::Mode::Relay, neighbors))
     } else {
@@ -1949,8 +1816,7 @@ fn compatible_endpoint_pins(pins: &Bootstraps, binds: &[SocketAddr]) -> bool {
     let peers = pins.iter().filter(|(ticket, _)| ticket.claims.data).count();
     (1..=crate::Node::MAX_KERNEL_ENDPOINTS).contains(&peers)
         && pins.iter().all(|(ticket, endpoints)| {
-            (ticket.claims.data || ticket.claims.relay)
-                && bee_platform::dco::compatible_neighbor(*local, endpoints)
+            (ticket.claims.data || ticket.claims.relay) && bee_platform::dco::compatible_neighbor(*local, endpoints)
         })
 }
 
@@ -1976,10 +1842,7 @@ fn bootstraps(
         let ticket_file = bootstrap.child("ticket_file");
         let ticket = ticket_file.ticket()?;
         let mut endpoints = Vec::new();
-        for field in bootstrap
-            .child("endpoints")
-            .array(1..=MAX_NEIGHBOR_ENDPOINTS)?
-        {
+        for field in bootstrap.child("endpoints").array(1..=MAX_NEIGHBOR_ENDPOINTS)? {
             let address = field.parse::<SocketAddr>()?;
             if !bee_core::transport::is_unicast_target(address) {
                 return Err(field.error("BAD_OR_DUPLICATE_ENDPOINT"));
@@ -2101,11 +1964,7 @@ pub(super) struct Config {
 }
 
 impl Config {
-    pub(super) fn load(
-        path: &Path,
-        permit_path: Option<&Path>,
-        mode: runtime::Mode,
-    ) -> Result<Self> {
+    pub(super) fn load(path: &Path, permit_path: Option<&Path>, mode: runtime::Mode) -> Result<Self> {
         let source = Source::load(path)?;
         let value = &source.value;
         let removed: Vec<_> = ["duration_seconds", "business_pid", "business_inode"]
@@ -2114,10 +1973,7 @@ impl Config {
             .map(|key| key_path("$", key))
             .collect();
         if !removed.is_empty() {
-            return Err(diagnostic(
-                "REMOVED_MEMBER_CONFIG_FIELDS",
-                &removed.join(", "),
-            ));
+            return Err(diagnostic("REMOVED_MEMBER_CONFIG_FIELDS", &removed.join(", ")));
         }
         let cfg = Field {
             value,
@@ -2169,9 +2025,7 @@ impl Config {
             "peering_grants",
         ])?;
         let log_level = match cfg.optional("log_level") {
-            Some(field) => {
-                super::output::log_level(field.text()?).ok_or_else(|| field.invalid())?
-            }
+            Some(field) => super::output::log_level(field.text()?).ok_or_else(|| field.invalid())?,
             None => 1,
         };
         if mode == runtime::Mode::Userspace
@@ -2186,20 +2040,17 @@ impl Config {
         let dns = dns_config(cfg.optional("dns"))?;
         let native = permit_path.is_some();
         // 保留 TCP 在非原生入口、以及可选后端缺少 feature 时的明确拒绝。
-        let tcp =
-            transport::Config::parse(value.get("tcp"), native).map_err(|error| match error {
-                Error::Invalid(
-                    "BAD_SERVICE_CONFIG_OR_COMMAND" | "SERVICE_TCP_CONFIG_OR_CONTEXT",
-                ) => {
-                    let field = cfg.child("tcp");
-                    tcp_fields(&field)
-                        .err()
-                        .unwrap_or_else(|| field.error("SERVICE_TCP_CONFIG_OR_CONTEXT"))
-                }
-                _ => error,
-            })?;
-        let mut connectivity = connectivity::Config::parse_backends(value.get("connectivity"))
-            .map_err(|error| match error {
+        let tcp = transport::Config::parse(value.get("tcp"), native).map_err(|error| match error {
+            Error::Invalid("BAD_SERVICE_CONFIG_OR_COMMAND" | "SERVICE_TCP_CONFIG_OR_CONTEXT") => {
+                let field = cfg.child("tcp");
+                tcp_fields(&field)
+                    .err()
+                    .unwrap_or_else(|| field.error("SERVICE_TCP_CONFIG_OR_CONTEXT"))
+            }
+            _ => error,
+        })?;
+        let mut connectivity =
+            connectivity::Config::parse_backends(value.get("connectivity")).map_err(|error| match error {
                 Error::Invalid("BAD_CONNECTIVITY_CONFIG") => {
                     let field = cfg.child("connectivity");
                     connectivity_fields(&field)
@@ -2209,9 +2060,7 @@ impl Config {
                 _ => error,
             })?;
         let stun_entries = parse_stun(&cfg.child("connectivity"))?;
-        let control_socket = cfg
-            .child("control_socket")
-            .socket_path("UNSAFE_CONTROL_SOCKET")?;
+        let control_socket = cfg.child("control_socket").socket_path("UNSAFE_CONTROL_SOCKET")?;
         let (admin_socket, packet_acl) = local_options(&cfg)?;
         let admin_public = match (admin_socket.as_ref(), cfg.optional("admin_public_key")) {
             (Some(_), Some(field)) => {
@@ -2296,9 +2145,7 @@ impl Config {
                     .error("GATEWAY_REQUIRES_HOST_MODE"));
             }
             if exposure_enabled {
-                return Err(cfg
-                    .child("exposure_enabled")
-                    .error("EXPOSURE_REQUIRES_HOST_MODE"));
+                return Err(cfg.child("exposure_enabled").error("EXPOSURE_REQUIRES_HOST_MODE"));
             }
         }
         let identity = identity::load(&cfg.child("identity_file").file_path()?)?;
@@ -2364,11 +2211,7 @@ impl Config {
                     let id = runtime::decode::<32>(key).map_err(|_| entry.invalid())?;
                     let name = value
                         .as_str()
-                        .filter(|name| {
-                            !name.is_empty()
-                                && name.len() <= 128
-                                && !name.chars().any(char::is_control)
-                        })
+                        .filter(|name| !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control))
                         .ok_or_else(|| entry.invalid())?;
                     Ok((id, name.to_owned()))
                 })
@@ -2427,8 +2270,7 @@ impl Config {
             .map(|field| field.backend())
             .transpose()?
             .filter(|backend| {
-                *backend != crate::dco::Preference::Userspace
-                    || (ticket.claims.relay && !ticket.claims.data)
+                *backend != crate::dco::Preference::Userspace || (ticket.claims.relay && !ticket.claims.data)
             });
         let endpoint_backend = cfg
             .optional("kernel_endpoint")
@@ -2459,14 +2301,9 @@ impl Config {
                 || routing.is_some()
                 || (path_mode != ScheduleMode::Failover
                     && !(kernel_endpoint && path_mode == ScheduleMode::FlowBalance))
-                || [
-                    "connectivity",
-                    "peering",
-                    "peering_dynamic",
-                    "peering_grants",
-                ]
-                .iter()
-                .any(|field| value.get(field).is_some()))
+                || ["connectivity", "peering", "peering_dynamic", "peering_grants"]
+                    .iter()
+                    .any(|field| value.get(field).is_some()))
         {
             let field = if kernel_endpoint {
                 "$.kernel_endpoint"
@@ -2483,16 +2320,11 @@ impl Config {
                     (network, local),
                     routing.as_ref(),
                     &binds,
-                    bootstraps
-                        .iter()
-                        .flat_map(|(_, endpoints)| endpoints.iter().copied()),
+                    bootstraps.iter().flat_map(|(_, endpoints)| endpoints.iter().copied()),
                     tcp.as_ref(),
                     permit.as_ref(),
                 )?;
-                let gateways = mappings
-                    .iter()
-                    .filter(|mapping| mapping.gateway.is_some())
-                    .count();
+                let gateways = mappings.iter().filter(|mapping| mapping.gateway.is_some()).count();
                 if gateways != 0 && !ticket.claims.data {
                     return Err(Error::Rpc(RpcFailure::PeeringLocalTicketDenied));
                 }
@@ -2503,10 +2335,7 @@ impl Config {
             })
             .transpose()?
             .unwrap_or_default();
-        let peering_grants = cfg
-            .optional("peering_grants")
-            .map(peering_grant_config)
-            .transpose()?;
+        let peering_grants = cfg.optional("peering_grants").map(peering_grant_config).transpose()?;
         let peering_dynamic = cfg
             .optional("peering_dynamic")
             .map(|field| dynamic_peering_links(field, network))
@@ -2526,9 +2355,7 @@ impl Config {
                     if address.port() == 0 {
                         return Err(Error::Invalid("SERVICE_GUEST_PORT_ZERO"));
                     }
-                    permit
-                        .core()
-                        .check_bind(bee_core::native::Protocol::Tcp, address)?;
+                    permit.core().check_bind(bee_core::native::Protocol::Tcp, address)?;
                 } else if !address.ip().is_loopback() {
                     return Err(field.error("BAD_GUEST_BIND"));
                 }
@@ -2607,9 +2434,7 @@ impl Config {
             path_mode,
             dataplane: relay_backend
                 .map(|backend| (bee_platform::dco::Mode::Relay, backend))
-                .or_else(|| {
-                    endpoint_backend.map(|backend| (bee_platform::dco::Mode::Endpoint, backend))
-                }),
+                .or_else(|| endpoint_backend.map(|backend| (bee_platform::dco::Mode::Endpoint, backend))),
             aggregate,
             egress,
             multicast,
@@ -2643,9 +2468,7 @@ pub(crate) fn fixture_value(value: serde_json::Value) -> ConfigValue {
             }
         }
         serde_json::Value::String(value) => ConfigValue::String(value),
-        serde_json::Value::Array(values) => {
-            ConfigValue::Array(values.into_iter().map(fixture_value).collect())
-        }
+        serde_json::Value::Array(values) => ConfigValue::Array(values.into_iter().map(fixture_value).collect()),
         serde_json::Value::Object(values) => ConfigValue::Table(
             values
                 .into_iter()
@@ -2708,7 +2531,8 @@ mod routing_tests {
         assert_eq!(accepted[0].remote, ([4; 6], [2; 32]));
         assert!(accepted[0].gateway.is_none());
         let mut paired = mapping.clone();
-        paired[0]["alternatives"] = serde_json::json!([{"local_gateway":"06".repeat(32), "remote_gateway":"07".repeat(32)}]);
+        paired[0]["alternatives"] =
+            serde_json::json!([{"local_gateway":"06".repeat(32), "remote_gateway":"07".repeat(32)}]);
         assert_eq!(parse(&paired).unwrap()[0].alternatives[0].0, [6; 32]);
         paired[0]["alternatives"][0]["local_gateway"] = serde_json::json!("01".repeat(32));
         assert!(parse(&paired).is_err());
@@ -2786,10 +2610,15 @@ mod routing_tests {
     #[test]
     fn peering_prefix_reports_tcp_and_peering_underlay_conflicts() {
         let mut value = gateway_mapping();
-        let tcp = transport::Config::parse(Some(&serde_json::json!({
-            "listen": ["10.9.0.9:1234"],
-            "dial": [{"peer": "01".repeat(32), "source": "10.10.0.10:1234", "endpoint": "10.11.0.11:1234"}],
-        })), false).unwrap().unwrap();
+        let tcp = transport::Config::parse(
+            Some(&serde_json::json!({
+                "listen": ["10.9.0.9:1234"],
+                "dial": [{"peer": "01".repeat(32), "source": "10.10.0.10:1234", "endpoint": "10.11.0.11:1234"}],
+            })),
+            false,
+        )
+        .unwrap()
+        .unwrap();
         let parse = |value: &Value, tcp| {
             peering_config(
                 Field {
@@ -2817,7 +2646,11 @@ mod routing_tests {
         }
         value[0]["import_prefixes"][1] = serde_json::json!("192.0.2.16/28");
         let error = parse(&value, Some(&tcp)).unwrap_err().to_string();
-        assert!(error.contains("PEERING_UNDERLAY_PREFIX_CONFLICT: $.peering[0].import_prefixes[1], $.peering[0].endpoints[0]"));
+        assert!(
+            error.contains(
+                "PEERING_UNDERLAY_PREFIX_CONFLICT: $.peering[0].import_prefixes[1], $.peering[0].endpoints[0]"
+            )
+        );
     }
 
     #[test]
@@ -2881,9 +2714,7 @@ mod routing_tests {
             Err(Error::Rpc(RpcFailure::RestartRequired))
         ));
         // 白名单字段仍然可热重载，说明拒绝来自字段表而不是整个 patch 被拒。
-        let patch =
-            crate::management_rpc::ConfigPatch::from_value(serde_json::json!({"packet_acl": []}))
-                .unwrap();
+        let patch = crate::management_rpc::ConfigPatch::from_value(serde_json::json!({"packet_acl": []})).unwrap();
         assert!(crate::service::reload::flatten(&patch).is_ok());
     }
 
@@ -3045,10 +2876,7 @@ mod routing_tests {
         .unwrap();
         assert_eq!(links.len(), 2);
         assert!(links[0].endpoints.is_empty());
-        assert_eq!(
-            links[1].endpoints,
-            ["127.0.0.1:47000".parse::<SocketAddr>().unwrap()]
-        );
+        assert_eq!(links[1].endpoints, ["127.0.0.1:47000".parse::<SocketAddr>().unwrap()]);
 
         for key in ["remote_root", "declaration_file", "observations_file"] {
             let mut incomplete = value.clone();
@@ -3060,9 +2888,7 @@ mod routing_tests {
                 },
                 recipient,
             );
-            assert!(
-                matches!(result, Err(Error::Io(e)) if e.to_string().contains("PEERING_DELEGATION_REQUIRED"))
-            );
+            assert!(matches!(result, Err(Error::Io(e)) if e.to_string().contains("PEERING_DELEGATION_REQUIRED")));
         }
 
         // 方向相反的两份材料不能拼在一起。
@@ -3151,8 +2977,7 @@ mod tests {
 
     #[test]
     fn peer_policy_parsing_compiles_exact_constraints() {
-        let parse =
-            |value: &Value| path_policy_options(&serde_json::json!({"path_policy":value}), [0; 32]);
+        let parse = |value: &Value| path_policy_options(&serde_json::json!({"path_policy":value}), [0; 32]);
         assert!(
             path_policy_options(&serde_json::json!({}), [0; 32])
                 .unwrap()
@@ -3173,8 +2998,7 @@ mod tests {
                 let value = serde_json::json!({"rules":[{"peers":["01".repeat(32)],"route":route,"family":family}]});
                 let (policy, governance) = parse(&value).unwrap();
                 assert_eq!(governance, PolicyAuthority::Advisory);
-                let (_, actual_route, actual_family) =
-                    policy.as_ref().unwrap().rule_for(&[1; 32]).unwrap();
+                let (_, actual_route, actual_family) = policy.as_ref().unwrap().rule_for(&[1; 32]).unwrap();
                 assert_eq!((actual_route, actual_family), (expected, constraint));
             }
         }
@@ -3183,42 +3007,24 @@ mod tests {
             ("advisory", PolicyAuthority::Advisory),
             ("guarded", PolicyAuthority::Guarded),
         ] {
-            assert_eq!(
-                parse(&serde_json::json!({"governance":label})).unwrap().1,
-                expected
-            );
+            assert_eq!(parse(&serde_json::json!({"governance":label})).unwrap().1, expected);
         }
-        let rule =
-            serde_json::json!({"peers":["01".repeat(32)], "route":"prefer_direct", "family":"any"});
+        let rule = serde_json::json!({"peers":["01".repeat(32)], "route":"prefer_direct", "family":"any"});
         for (value, code) in [
-            (
-                serde_json::json!({"governance":"auto"}),
-                "BAD_PATH_GOVERNANCE",
-            ),
+            (serde_json::json!({"governance":"auto"}), "BAD_PATH_GOVERNANCE"),
             (
                 serde_json::json!({"rules":[rule.clone(),rule.clone()]}),
                 "duplicate peer",
             ),
-            (
-                serde_json::json!({"unknown":true}),
-                "UNKNOWN_MEMBER_CONFIG_FIELD",
-            ),
+            (serde_json::json!({"unknown":true}), "UNKNOWN_MEMBER_CONFIG_FIELD"),
         ] {
             assert!(parse(&value).unwrap_err().to_string().contains(code));
         }
         for (key, bad, code) in [
             ("route", serde_json::json!("auto"), "BAD_PATH_ROUTE"),
-            (
-                "family",
-                serde_json::json!("prefer_ipv4"),
-                "BAD_PATH_FAMILY",
-            ),
+            ("family", serde_json::json!("prefer_ipv4"), "BAD_PATH_FAMILY"),
             ("peers", serde_json::json!([]), "BAD_PATH_PEERS"),
-            (
-                "peers",
-                serde_json::json!(["00".repeat(32)]),
-                "SELF_POLICY_PEER",
-            ),
+            ("peers", serde_json::json!(["00".repeat(32)]), "SELF_POLICY_PEER"),
             ("peers", serde_json::json!(["x"]), "BAD_PATH_PEER"),
         ] {
             let mut invalid = rule.clone();
@@ -3230,9 +3036,7 @@ mod tests {
                     .contains(code)
             );
         }
-        let peers: Vec<String> = (1u8..=129)
-            .map(|n| bee_core::encoding::hex(&[n; 32]))
-            .collect();
+        let peers: Vec<String> = (1u8..=129).map(|n| bee_core::encoding::hex(&[n; 32])).collect();
         let mut oversized = rule;
         oversized["peers"] = serde_json::json!(peers);
         assert!(
@@ -3289,9 +3093,7 @@ mod tests {
     #[test]
     fn interfaces_expand_stably_and_reject_empty_or_missing() {
         assert_eq!(
-            expand(&serde_json::json!({"bind":["v4"]}))
-                .unwrap()
-                .addresses,
+            expand(&serde_json::json!({"bind":["v4"]})).unwrap().addresses,
             vec!["10.0.0.2:51830".parse::<SocketAddr>().unwrap()]
         );
         assert_eq!(
@@ -3301,9 +3103,7 @@ mod tests {
             vec!["10.0.0.2:42".parse::<SocketAddr>().unwrap()]
         );
         assert_eq!(
-            expand(&serde_json::json!({"bind":["dual:42"]}))
-                .unwrap()
-                .addresses,
+            expand(&serde_json::json!({"bind":["dual:42"]})).unwrap().addresses,
             vec![
                 "10.0.0.1:42".parse::<SocketAddr>().unwrap(),
                 "10.0.0.3:42".parse().unwrap(),
@@ -3327,12 +3127,7 @@ mod tests {
         ] {
             let expanded = expand(&serde_json::json!({"bind":entries})).unwrap();
             assert_eq!(expanded.addresses.len(), 3);
-            assert!(
-                expanded
-                    .interfaces
-                    .iter()
-                    .all(|name| name.as_deref() == Some("dual"))
-            );
+            assert!(expanded.interfaces.iter().all(|name| name.as_deref() == Some("dual")));
         }
         for entries in [
             serde_json::json!(["v4", "v4", "v4", "v4", "v4"]),
@@ -3349,10 +3144,7 @@ mod tests {
             "10.0.0.1",
             "fd00::1",
         ] {
-            assert!(
-                expand(&serde_json::json!({"bind":[invalid]})).is_err(),
-                "{invalid}"
-            );
+            assert!(expand(&serde_json::json!({"bind":[invalid]})).is_err(), "{invalid}");
         }
     }
 
@@ -3379,10 +3171,12 @@ mod tests {
             )
         };
         let server: SocketAddr = "127.0.0.1:3478".parse().unwrap();
-        assert_eq!(resolve(&serde_json::json!({"stun":[{"interface":"tailscale0","server":server.to_string()}]})).unwrap(), vec![(0, server), (1, server)]);
         assert_eq!(
-            resolve(&serde_json::json!({"stun":[{"socket":3,"server":server.to_string()}]}))
-                .unwrap(),
+            resolve(&serde_json::json!({"stun":[{"interface":"tailscale0","server":server.to_string()}]})).unwrap(),
+            vec![(0, server), (1, server)]
+        );
+        assert_eq!(
+            resolve(&serde_json::json!({"stun":[{"socket":3,"server":server.to_string()}]})).unwrap(),
             vec![(3, server)]
         );
         for entries in [
@@ -3428,15 +3222,12 @@ mod tests {
             Some("tailscale0".into()),
             None,
         ];
-        let value =
-            serde_json::json!({"stun":[{"server":"192.0.2.1:3478"}, {"server":"192.0.2.2:3478"}]});
+        let value = serde_json::json!({"stun":[{"server":"192.0.2.1:3478"}, {"server":"192.0.2.2:3478"}]});
         let field = Field {
             value: &value,
             path: "$.connectivity".into(),
         };
-        let pairs =
-            resolve_stun_with_interfaces(parse_stun(&field).unwrap(), &binds, &names, &snapshot)
-                .unwrap();
+        let pairs = resolve_stun_with_interfaces(parse_stun(&field).unwrap(), &binds, &names, &snapshot).unwrap();
         assert_eq!(
             pairs.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
             vec![0, 1, 3, 0, 1, 3]
@@ -3449,26 +3240,18 @@ mod tests {
             path: "$.connectivity".into(),
         };
         assert_eq!(
-            resolve_stun_with_interfaces(
-                parse_stun(&ipv6_field).unwrap(),
-                &ipv6_binds,
-                &ipv6_names,
-                &snapshot
-            )
-            .unwrap()[0]
+            resolve_stun_with_interfaces(parse_stun(&ipv6_field).unwrap(), &ipv6_binds, &ipv6_names, &snapshot)
+                .unwrap()[0]
                 .0,
             0
         );
-        let virtual_value =
-            serde_json::json!({"stun":[{"interface":"tailscale0", "server":"192.0.2.1:3478"}]});
+        let virtual_value = serde_json::json!({"stun":[{"interface":"tailscale0", "server":"192.0.2.1:3478"}]});
         let field = Field {
             value: &virtual_value,
             path: "$.connectivity".into(),
         };
         assert_eq!(
-            resolve_stun_with_interfaces(parse_stun(&field).unwrap(), &binds, &names, &snapshot)
-                .unwrap()[0]
-                .0,
+            resolve_stun_with_interfaces(parse_stun(&field).unwrap(), &binds, &names, &snapshot).unwrap()[0].0,
             2
         );
         let many = vec!["10.0.0.1:1".parse().unwrap(); 9];
@@ -3477,10 +3260,7 @@ mod tests {
             value: &value,
             path: "$.connectivity".into(),
         };
-        assert!(
-            resolve_stun_with_interfaces(parse_stun(&auto).unwrap(), &many, &many_names, &snapshot)
-                .is_err()
-        );
+        assert!(resolve_stun_with_interfaces(parse_stun(&auto).unwrap(), &many, &many_names, &snapshot).is_err());
     }
 
     #[test]
@@ -3651,12 +3431,7 @@ mod tests {
                 name
             );
         }
-        for name in [
-            "".to_owned(),
-            "é".to_owned(),
-            "a b".to_owned(),
-            "x".repeat(129),
-        ] {
+        for name in ["".to_owned(), "é".to_owned(), "a b".to_owned(), "x".repeat(129)] {
             let value = serde_json::json!(name);
             let error = alias_config(Some(Field {
                 value: &value,
@@ -3724,18 +3499,9 @@ mod tests {
                 valid.clone() + "device = '/hidden'\n",
                 "UNKNOWN_MEMBER_CONFIG_FIELD: $.packet_acl[1]",
             ),
-            (
-                valid.clone() + "priority = 3\n",
-                "DUPLICATE_MEMBER_CONFIG_KEY",
-            ),
-            (
-                valid.clone() + &text(1, 3),
-                "DUPLICATE_MEMBER_PACKET_ACL_RULE",
-            ),
-            (
-                valid.replace("'10.0.0.0/8'", "'10.0.0.1/8'"),
-                "BAD_PACKET_ACL_SPEC",
-            ),
+            (valid.clone() + "priority = 3\n", "DUPLICATE_MEMBER_CONFIG_KEY"),
+            (valid.clone() + &text(1, 3), "DUPLICATE_MEMBER_PACKET_ACL_RULE"),
+            (valid.replace("'10.0.0.0/8'", "'10.0.0.1/8'"), "BAD_PACKET_ACL_SPEC"),
             (valid.replace("'udp'", "'any'"), "BAD_PACKET_ACL_SPEC"),
             (
                 "admin_socket='/a'\nadmin_socket='/b'\n".into(),
@@ -3743,10 +3509,7 @@ mod tests {
             ),
         ] {
             let error = parse(&invalid).unwrap_err().to_string();
-            assert!(
-                error.contains(expected) && !error.contains("hidden"),
-                "{error}"
-            );
+            assert!(error.contains(expected) && !error.contains("hidden"), "{error}");
         }
     }
 
@@ -3780,20 +3543,14 @@ mod tests {
             path: "$.connectivity".into(),
         };
         let error = connectivity_fields(&field).unwrap_err().to_string();
-        assert!(
-            error.ends_with("$.connectivity.mapping.interface"),
-            "{error}"
-        );
+        assert!(error.ends_with("$.connectivity.mapping.interface"), "{error}");
         assert!(!error.contains("UNKNOWN_MEMBER_CONFIG_FIELD"), "{error}");
     }
 
     #[test]
     fn toml_rejects_json_duplicate_conflicts_and_nonfinite_values() {
         for (bytes, expected) in [
-            (
-                &br#"{"state_dir":"/var/lib/bee"}"#[..],
-                "BAD_MEMBER_CONFIG_TOML",
-            ),
+            (&br#"{"state_dir":"/var/lib/bee"}"#[..], "BAD_MEMBER_CONFIG_TOML"),
             (
                 &b"state_dir = '/var/lib/bee'\nstate_dir = '/var/lib/bee-alt'\n"[..],
                 "DUPLICATE_MEMBER_CONFIG_KEY",
@@ -3816,17 +3573,12 @@ mod tests {
 
     #[test]
     fn duplicate_toml_key_keeps_the_exact_diagnostic() {
-        let error = parse_toml(b"state_dir = '/var/lib/bee'\nstate_dir = '/var/lib/bee-alt'\n")
-            .unwrap_err();
+        let error = parse_toml(b"state_dir = '/var/lib/bee'\nstate_dir = '/var/lib/bee-alt'\n").unwrap_err();
         assert_eq!(error.to_string(), "I/O: DUPLICATE_MEMBER_CONFIG_KEY: $");
         let Error::Io(source) = error else {
             panic!("expected invalid data")
         };
-        let diagnostic = source
-            .get_ref()
-            .unwrap()
-            .downcast_ref::<MemberDiagnostic>()
-            .unwrap();
+        let diagnostic = source.get_ref().unwrap().downcast_ref::<MemberDiagnostic>().unwrap();
         assert_eq!(diagnostic.path, "$");
         assert_eq!(diagnostic.reason, "duplicate key");
     }
@@ -3843,13 +3595,9 @@ mod tests {
         assert_eq!(declared.neighbors, 8);
         assert_eq!(declared.max_connections, 4096);
         // The transport policy built for a permit-less member receives that same ceiling.
-        assert_eq!(
-            policy_limits(declared.max_connections).max_connections,
-            4096
-        );
+        assert_eq!(policy_limits(declared.max_connections).max_connections, 4096);
         // A declaration that names only the connection bound leaves the neighbor table alone.
-        let connections =
-            limits_config(Some(&serde_json::json!({"max_connections": 1})), &base).unwrap();
+        let connections = limits_config(Some(&serde_json::json!({"max_connections": 1})), &base).unwrap();
         assert_eq!(connections.neighbors, base.neighbors);
         assert_eq!(connections.max_connections, 1);
         // Each field is refused above its own ceiling, in the one validator that owns both.
@@ -3873,9 +3621,8 @@ mod tests {
     #[test]
     fn toml_dht_accepts_symmetric_peers_and_strict_read_only_flags() {
         let check = |bootstrap: &str, options: &str| {
-            let text = format!(
-                "[connectivity.dht]\nsecret_file = '/tmp/discovery'\nbootstrap = {bootstrap}\n{options}"
-            );
+            let text =
+                format!("[connectivity.dht]\nsecret_file = '/tmp/discovery'\nbootstrap = {bootstrap}\n{options}");
             let (_, value) = parse_toml(text.as_bytes())?;
             let connectivity = Field {
                 value: &value["connectivity"],
@@ -3886,26 +3633,18 @@ mod tests {
             Ok::<(), Error>(())
         };
         check("[]", "").unwrap();
-        check(
-            "[]",
-            "read_only = false\nlisten_port = 6881\npublic_ip = '127.0.0.1'",
-        )
-        .unwrap();
+        check("[]", "read_only = false\nlisten_port = 6881\npublic_ip = '127.0.0.1'").unwrap();
         check("['127.0.0.1:6881']", "read_only = true").unwrap();
         assert!(check("[]", "read_only = true").is_err());
         for options in ["role = 'client'", "role = 'server'"] {
-            let error = check("['127.0.0.1:6881']", options)
-                .unwrap_err()
-                .to_string();
+            let error = check("['127.0.0.1:6881']", options).unwrap_err().to_string();
             assert!(
                 error.contains("UNKNOWN_MEMBER_CONFIG_FIELD: $.connectivity.dht.role"),
                 "{error}"
             );
         }
         for options in ["read_only = 'true'", "read_only = 1", "read_only = []"] {
-            let error = check("['127.0.0.1:6881']", options)
-                .unwrap_err()
-                .to_string();
+            let error = check("['127.0.0.1:6881']", options).unwrap_err().to_string();
             assert!(
                 error.contains("BAD_SERVICE_CONFIG_OR_COMMAND: $.connectivity.dht.read_only"),
                 "{error}"
@@ -3960,8 +3699,7 @@ mod tests {
         ));
         crate::service::fixture::create(&path, 2).unwrap();
         let temp = Temp(path);
-        let public: Value =
-            serde_json::from_slice(&std::fs::read(temp.0.join("public.json")).unwrap()).unwrap();
+        let public: Value = serde_json::from_slice(&std::fs::read(temp.0.join("public.json")).unwrap()).unwrap();
         let member = &public["members"][0];
         let value = &member["management"];
         let (management, _) = management_config(
@@ -3983,10 +3721,7 @@ mod tests {
             crate::Node::bind_member(
                 identity::load(Path::new(member["identity_file"].as_str().unwrap())).unwrap(),
                 enrollment::Config {
-                    ticket: Ticket::decode(
-                        &std::fs::read(member["ticket_file"].as_str().unwrap()).unwrap(),
-                    )
-                    .unwrap(),
+                    ticket: Ticket::decode(&std::fs::read(member["ticket_file"].as_str().unwrap()).unwrap()).unwrap(),
                     authorities: vec![authority],
                     sequence_file: temp.0.join(name),
                     management,
@@ -3999,10 +3734,7 @@ mod tests {
         };
         let node = bind(management.clone(), "fresh.sequence").unwrap();
         assert!(node.management_ready());
-        assert_eq!(
-            node.management_state().unwrap().root(),
-            management.governance_public
-        );
+        assert_eq!(node.management_state().unwrap().root(), management.governance_public);
         drop(node);
         let missing = bee_local_config::management_store::Config {
             state_file: temp.0.join("missing.state"),

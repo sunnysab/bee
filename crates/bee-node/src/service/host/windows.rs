@@ -66,22 +66,12 @@ fn gateway_allowed(node: &Node, gateway: NodeId, now: u64) -> bool {
     let own = node.id();
     let wall = view.wall_at(Some(now));
     node.check_member_lease(gateway, now, true).is_ok()
-        && node
-            .access_gate
-            .check_node_acl(view, own, gateway, wall)
-            .is_ok()
-        && node
-            .access_gate
-            .check_node_acl(view, gateway, own, wall)
-            .is_ok()
+        && node.access_gate.check_node_acl(view, own, gateway, wall).is_ok()
+        && node.access_gate.check_node_acl(view, gateway, own, wall).is_ok()
 }
 
 impl Host {
-    pub async fn prepare(
-        network: bee_core::NetworkId,
-        member: NodeId,
-        state_dir: &Path,
-    ) -> Result<TunnelIdentity> {
+    pub async fn prepare(network: bee_core::NetworkId, member: NodeId, state_dir: &Path) -> Result<TunnelIdentity> {
         // 网络与成员共同标识一个本机实例。重建适配器后仍能匹配原来的接口规则。
         use sha2::{Digest, Sha256};
         let digest = Sha256::new()
@@ -90,11 +80,7 @@ impl Host {
             .chain_update(member)
             .finalize();
         let slot_file = state_dir.join("windows-adapter");
-        Ok(TunnelIdentity::prepare(
-            *digest.first_chunk::<16>().expect("SHA-256 digest"),
-            Some(&slot_file),
-        )
-        .await?)
+        Ok(TunnelIdentity::prepare(*digest.first_chunk::<16>().expect("SHA-256 digest"), Some(&slot_file)).await?)
     }
 
     pub fn open(node: &mut Node, identity: TunnelIdentity) -> Result<Self> {
@@ -140,21 +126,12 @@ impl Host {
     }
 
     fn discard_waiting(&mut self, node: &mut Node) {
-        node.record_drop_count(
-            Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"),
-            self.waiting.len() as u64,
-        );
+        node.record_drop_count(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"), self.waiting.len() as u64);
         self.waiting.clear();
         self.waiting_bytes = 0;
     }
 
-    fn materialize(
-        &mut self,
-        node: &mut Node,
-        mut plan: AddressPlan,
-        view_version: u64,
-        now: u64,
-    ) -> Result<bool> {
+    fn materialize(&mut self, node: &mut Node, mut plan: AddressPlan, view_version: u64, now: u64) -> Result<bool> {
         if self.plan.version == 0 || self.plan != plan {
             self.discard_waiting(node);
             plan.version = self
@@ -176,11 +153,9 @@ impl Host {
                 .inspect_err(|_| node.withdraw_address_forwarding())?;
             self.next_check = now.saturating_add(if self.applied.is_some() { 1_000 } else { 50 });
             if self.applied.is_none() && now >= self.dad_deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Windows address duplicate detection timed out",
-                )
-                .into());
+                return Err(
+                    io::Error::new(io::ErrorKind::TimedOut, "Windows address duplicate detection timed out").into(),
+                );
             }
         }
         let applied = self
@@ -198,10 +173,7 @@ impl Host {
         let Some(view) = node.address_view() else {
             self.discard_waiting(node);
             node.withdraw_address_forwarding();
-            if self.applied.is_some()
-                || !self.plan.addresses.is_empty()
-                || !self.plan.routes.is_empty()
-            {
+            if self.applied.is_some() || !self.plan.addresses.is_empty() || !self.plan.routes.is_empty() {
                 self.applied = None;
                 self.device.fence()?;
                 self.plan.version = self
@@ -236,9 +208,7 @@ impl Host {
         }
         let mut plan = AddressPlan::new(
             self.plan.version,
-            peers
-                .iter()
-                .filter_map(|(&ip, &peer)| (own == peer).then_some(ip)),
+            peers.iter().filter_map(|(&ip, &peer)| (own == peer).then_some(ip)),
             [],
         );
         let ipv4 = plan.addresses.iter().any(IpAddr::is_ipv4);
@@ -253,9 +223,11 @@ impl Host {
                 continue;
             }
             for prefix in &route.import_prefixes {
-                if plan.addresses.iter().any(|&local| {
-                    local.is_ipv4() == prefix.addr().is_ipv4() && route.exports(local)
-                }) && !peers.keys().any(|&address| prefix.contains(address))
+                if plan
+                    .addresses
+                    .iter()
+                    .any(|&local| local.is_ipv4() == prefix.addr().is_ipv4() && route.exports(local))
+                    && !peers.keys().any(|&address| prefix.contains(address))
                 {
                     plan.routes.insert(*prefix);
                 }
@@ -275,9 +247,8 @@ impl Host {
                 };
                 let result = (|| {
                     let flow = ip_flow(&packet)?;
-                    let peer =
-                        member_peer(node, &self.plan, &peers, flow.source, flow.destination, now)
-                            .ok_or(Error::Invalid("WINDOWS_HOST_DESTINATION"))?;
+                    let peer = member_peer(node, &self.plan, &peers, flow.source, flow.destination, now)
+                        .ok_or(Error::Invalid("WINDOWS_HOST_DESTINATION"))?;
                     if packet.len() > MTU || !self.plan.addresses.contains(&flow.source) {
                         return Err(Error::Invalid("WINDOWS_HOST_SOURCE_OR_MTU"));
                     }
@@ -310,13 +281,7 @@ impl Host {
         Ok(())
     }
 
-    fn flush_waiting(
-        &mut self,
-        node: &mut Node,
-        peers: &BTreeMap<IpAddr, NodeId>,
-        view_version: u64,
-        now: u64,
-    ) {
+    fn flush_waiting(&mut self, node: &mut Node, peers: &BTreeMap<IpAddr, NodeId>, view_version: u64, now: u64) {
         self.waiting_bytes = 0;
         self.waiting.retain_mut(|queued| {
             let peer = queued.peer;
@@ -328,8 +293,7 @@ impl Host {
             }
             if queued.view_version != view_version
                 || !self.plan.addresses.contains(&flow.source)
-                || member_peer(node, &self.plan, peers, flow.source, flow.destination, now)
-                    != Some(peer)
+                || member_peer(node, &self.plan, peers, flow.source, flow.destination, now) != Some(peer)
                 || !node.mesh_target_registered(peer)
                 || node.is_aggregate_flow(flow)
                 || queued.epoch.is_some() && queued.epoch != epoch
@@ -354,20 +318,14 @@ impl Host {
         });
     }
 
-    fn deliver(
-        &mut self,
-        node: &mut Node,
-        peers: &BTreeMap<IpAddr, NodeId>,
-        now: u64,
-    ) -> Result<()> {
+    fn deliver(&mut self, node: &mut Node, peers: &BTreeMap<IpAddr, NodeId>, now: u64) -> Result<()> {
         for _ in 0..BATCH {
             let Some(received) = node.receive_ip_if(|_| true) else {
                 break;
             };
             let valid = received.packet.len() <= MTU
                 && ip_flow(&received.packet).is_ok_and(|flow| {
-                    member_peer(node, &self.plan, peers, flow.destination, flow.source, now)
-                        == Some(received.peer)
+                    member_peer(node, &self.plan, peers, flow.destination, flow.source, now) == Some(received.peer)
                         && self.plan.addresses.contains(&flow.destination)
                 });
             if !valid {

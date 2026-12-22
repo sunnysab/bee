@@ -27,8 +27,7 @@ impl Fixture {
         let ai = bee_local_config::identity::create(&a.0.join("identity"))?;
         let bi = bee_local_config::identity::create(&b.0.join("identity"))?;
         let network = network_id(&root.public());
-        let ticket =
-            |identity: &Identity| member_ticket(network, identity.public(), &root, WALL, WALL + 60);
+        let ticket = |identity: &Identity| member_ticket(network, identity.public(), &root, WALL, WALL + 60);
         let at = ticket(&ai)?;
         let bt = ticket(&bi)?;
         for (dir, ticket) in [(&a, &at), (&b, &bt)] {
@@ -51,18 +50,8 @@ impl Fixture {
         for (dir, owner) in [(&a, ai.id()), (&b, bi.id())] {
             test_fixtures::management_config(&state, owner, dir.0.join("management"))?;
         }
-        drop(DiscoverySeeds::create(
-            &a.0.join("seeds"),
-            network,
-            ai.id(),
-            &[bt],
-        )?);
-        drop(DiscoverySeeds::create(
-            &b.0.join("seeds"),
-            network,
-            bi.id(),
-            &[at],
-        )?);
+        drop(DiscoverySeeds::create(&a.0.join("seeds"), network, ai.id(), &[bt])?);
+        drop(DiscoverySeeds::create(&b.0.join("seeds"), network, bi.id(), &[at])?);
         let key = protected_key(&a, network)?;
         std::fs::copy(a.record(), b.record())?;
         std::fs::set_permissions(b.record(), std::fs::Permissions::from_mode(0o600))?;
@@ -86,11 +75,7 @@ impl Fixture {
         }
     }
     fn profile(&self, alias: &str, bootstrap: Vec<SocketAddrV4>) -> NetworkProfile {
-        let (dir, host) = if alias == "a" {
-            (&self.a, 2)
-        } else {
-            (&self.b, 3)
-        };
+        let (dir, host) = if alias == "a" { (&self.a, 2) } else { (&self.b, 3) };
         NetworkProfile {
             alias: alias.into(),
             identity_file: dir.0.join("identity"),
@@ -113,10 +98,7 @@ impl Fixture {
         }
     }
     fn profiles(&self, bootstrap: Vec<SocketAddrV4>) -> Vec<NetworkProfile> {
-        vec![
-            self.profile("a", bootstrap.clone()),
-            self.profile("b", bootstrap),
-        ]
+        vec![self.profile("a", bootstrap.clone()), self.profile("b", bootstrap)]
     }
 }
 
@@ -151,9 +133,7 @@ fn selects_exact_bounded_aliases_and_rejects_bad_sets() -> Result<()> {
 #[test]
 fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
     // The runtime outlives every Node, including on error or unwind.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let f = Fixture::new()?;
     let (_testnet, bootstrap) = testnet();
     let b = NetworkProfile::select("b", f.profiles(bootstrap.clone()))?.start(
@@ -169,12 +149,7 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
     let _wan = announcer.lookup(f.key)?;
     announcer.announce(f.key, mesh)?;
     announcer.close()?;
-    let a = NetworkProfile::select("a", f.profiles(bootstrap))?.start(
-        runtime.handle(),
-        f.management("a"),
-        WALL,
-        0,
-    )?;
+    let a = NetworkProfile::select("a", f.profiles(bootstrap))?.start(runtime.handle(), f.management("a"), WALL, 0)?;
     assert_eq!(a.id(), f.a_id);
     let mut nodes = vec![a, b];
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -185,10 +160,7 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(nodes[0].neighbor_epoch(f.b_id).is_some());
-    assert_eq!(
-        nodes[0].neighbor_epoch(f.b_id),
-        nodes[1].neighbor_epoch(f.a_id)
-    );
+    assert_eq!(nodes[0].neighbor_epoch(f.b_id), nodes[1].neighbor_epoch(f.a_id));
     assert!(nodes[1].stats.cookie_retries_sent > 0 && nodes[1].stats.cookies_validated > 0);
     assert!(nodes[1].stats.signature_checks > 0 && nodes[1].stats.noise_started > 0);
     assert!(nodes[0].transports.neighbors[&f.b_id].configured.is_empty());
@@ -198,24 +170,17 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
     let packet = ipv4(b"local profile to authenticated DATA");
     nodes[0].send_ip(route, &packet, 8, None, now)?;
     pump(&mut nodes, now)?;
-    assert_eq!(
-        nodes[1].receive_ip().map(|received| received.packet),
-        Some(packet)
-    );
+    assert_eq!(nodes[1].receive_ip().map(|received| received.packet), Some(packet));
     for node in &mut nodes {
         let dht = node.discovery_local_addr();
         let cleanup = node.stop_discovery();
         runtime.block_on(cleanup.wait())?;
         if let Some(addr) = dht {
-            std::net::UdpSocket::bind(addr).unwrap_or_else(|error| {
-                panic!("发现线程退出后无法重新绑定 DHT 地址 {addr}: {error}")
-            });
+            std::net::UdpSocket::bind(addr)
+                .unwrap_or_else(|error| panic!("发现线程退出后无法重新绑定 DHT 地址 {addr}: {error}"));
         }
     }
-    let sockets: Vec<_> = nodes
-        .iter()
-        .map(|node| node.addresses().unwrap()[0])
-        .collect();
+    let sockets: Vec<_> = nodes.iter().map(|node| node.addresses().unwrap()[0]).collect();
     drop(nodes);
     for address in sockets {
         std::net::UdpSocket::bind(address)
@@ -226,9 +191,7 @@ fn profiles_start_real_workers_and_authenticate_data() -> Result<()> {
 
 #[test]
 fn invalid_credentials_and_seed_context_fail_before_worker() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let f = Fixture::new()?;
     for case in 0..7 {
         let mut p = f.profile("a", vec![]);
@@ -311,18 +274,11 @@ fn invalid_credentials_and_seed_context_fail_before_worker() -> Result<()> {
 
 #[test]
 fn bad_secret_reports_asynchronously_and_cleans_up() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let f = Fixture::new()?;
     let mut p = f.profile("a", vec![]);
     p.discovery.secret = f.a.0.join("missing-secret");
-    let mut node = NetworkProfile::select("a", vec![p])?.start(
-        runtime.handle(),
-        f.management("a"),
-        WALL,
-        0,
-    )?;
+    let mut node = NetworkProfile::select("a", vec![p])?.start(runtime.handle(), f.management("a"), WALL, 0)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && !node.stats.drop_reasons.contains_key(&DropReason::Other) {
         node.poll(WALL, 0)?;

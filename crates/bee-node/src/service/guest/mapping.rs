@@ -20,12 +20,7 @@ pub(super) fn proxy(
         ..Default::default()
     };
     let proxy = tun::in_owned_namespace(pid, inode, move || {
-        Ok(tcp::Proxy::start_owned(
-            TcpListener::bind(listen)?,
-            limits,
-            pid,
-            inode,
-        )?)
+        Ok(tcp::Proxy::start_owned(TcpListener::bind(listen)?, limits, pid, inode)?)
     })?;
     proxy.authorize(vec![backend], Instant::now() + Duration::from_millis(500))?;
     Ok(proxy)
@@ -48,8 +43,6 @@ pub(super) fn proxy_current(
 
 pub(super) fn renew(proxy: &tcp::Proxy, backend: SocketAddr) -> Result<()> {
     let until = Instant::now() + Duration::from_millis(500);
-    proxy
-        .renew(until)
-        .or_else(|_| proxy.authorize(vec![backend], until))?;
+    proxy.renew(until).or_else(|_| proxy.authorize(vec![backend], until))?;
     Ok(())
 }

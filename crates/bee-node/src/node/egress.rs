@@ -81,9 +81,9 @@ pub(super) enum FrameContext {
 impl FrameContext {
     pub(super) fn endpoint(self) -> Endpoint {
         match self {
-            Self::SourcePath { endpoint, .. }
-            | Self::Relay { endpoint, .. }
-            | Self::Control { endpoint, .. } => endpoint,
+            Self::SourcePath { endpoint, .. } | Self::Relay { endpoint, .. } | Self::Control { endpoint, .. } => {
+                endpoint
+            }
             #[cfg(target_os = "linux")]
             Self::Multicast { endpoint, .. } => endpoint,
         }
@@ -194,9 +194,7 @@ impl Default for Egress {
 
 impl Egress {
     fn owner_pending(&self, owner: OwnerKey) -> bool {
-        self.owners
-            .get(&owner)
-            .is_some_and(|queue| !queue.frames.is_empty())
+        self.owners.get(&owner).is_some_and(|queue| !queue.frames.is_empty())
     }
 
     fn data_pending(&self) -> bool {
@@ -227,9 +225,7 @@ impl Egress {
         }
         if !self.owners.contains_key(&owner) && self.owners.len() >= MAX_QUEUE_OWNERS {
             self.budget.note_queue_full();
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressQueueOwnerLimited,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::EgressQueueOwnerLimited));
         }
         if self.owners.get(&owner).is_some_and(|queue| {
             queue.frames.len() >= MAX_OWNER_ITEMS
@@ -237,17 +233,12 @@ impl Egress {
                     && queue
                         .frames
                         .iter()
-                        .filter(|frame| {
-                            frame.context.next() == context.next()
-                                && frame.context.endpoint() == endpoint
-                        })
+                        .filter(|frame| frame.context.next() == context.next() && frame.context.endpoint() == endpoint)
                         .count()
                         >= MAX_MULTICAST_CHILD_ITEMS)
         }) {
             self.budget.note_queue_full();
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressOwnerQueueFull,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::EgressOwnerQueueFull));
         }
         let cost = bytes.len().saturating_add(if endpoint.address.is_ipv6() {
             WIRE_IPV6_OVERHEAD
@@ -328,11 +319,7 @@ impl Egress {
     }
 
     fn frame(&self, owner: OwnerKey, seq: u64) -> Option<&QueuedFrame> {
-        self.owners
-            .get(&owner)?
-            .frames
-            .iter()
-            .find(|frame| frame.seq == seq)
+        self.owners.get(&owner)?.frames.iter().find(|frame| frame.seq == seq)
     }
 
     fn contains(&self, owner: OwnerKey, seq: u64) -> bool {
@@ -414,12 +401,7 @@ impl Egress {
         }
     }
 
-    fn try_class(
-        &mut self,
-        class: EgressClass,
-        now: u64,
-        blocked: &[(NodeId, Endpoint)],
-    ) -> Option<Candidate> {
+    fn try_class(&mut self, class: EgressClass, now: u64, blocked: &[(NodeId, Endpoint)]) -> Option<Candidate> {
         let idx = match class {
             EgressClass::Control => 0,
             EgressClass::Local => 1,
@@ -433,10 +415,11 @@ impl Egress {
                 attempts -= 1;
                 continue;
             };
-            let Some(front) = queue.frames.iter().find(|frame| {
-                !owner.multicast
-                    || !blocked.contains(&(frame.context.next(), frame.context.endpoint()))
-            }) else {
+            let Some(front) = queue
+                .frames
+                .iter()
+                .find(|frame| !owner.multicast || !blocked.contains(&(frame.context.next(), frame.context.endpoint())))
+            else {
                 if queue.frames.is_empty() {
                     self.owners.remove(&owner);
                     self.active[idx].pop_front();
@@ -542,9 +525,10 @@ impl Egress {
             return false;
         }
         self.owners.iter().any(|(owner, queue)| {
-            queue.frames.front().is_some_and(|frame| {
-                frame.expires_at > now && self.budget.check(owner.class, frame.wire_cost, now)
-            })
+            queue
+                .frames
+                .front()
+                .is_some_and(|frame| frame.expires_at > now && self.budget.check(owner.class, frame.wire_cost, now))
         })
     }
 
@@ -578,15 +562,11 @@ impl Node {
     pub fn configure_egress(&mut self, config: Option<EgressConfig>) -> Result<()> {
         self.check_native()?;
         if config.is_some() && (self.transports.tcp_only || !self.transports.tcp.is_empty()) {
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressUnsupportedBackend,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::EgressUnsupportedBackend));
         }
         #[cfg(any(target_os = "linux", windows))]
         if config.is_some() && self.aggregate_config().is_some() {
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressUnsupportedBackend,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::EgressUnsupportedBackend));
         }
         self.egress.clear();
         self.egress.budget.configure(config);
@@ -611,9 +591,7 @@ impl Node {
 
     pub(crate) fn egress_delay(&self, now: u64) -> Option<std::time::Duration> {
         let due = self.egress.next_wake(now)?;
-        Some(std::time::Duration::from_millis(
-            due.saturating_sub(now).max(1),
-        ))
+        Some(std::time::Duration::from_millis(due.saturating_sub(now).max(1)))
     }
 
     pub(super) fn management_view_version(&self) -> Option<u64> {
@@ -643,12 +621,8 @@ impl Node {
                 management_version,
                 acl_epoch,
             } => {
-                if acl_epoch != self.packet_acl_epoch
-                    || management_version != self.management_view_version()
-                {
-                    return Err(Error::Transport(
-                        bee_core::TransportError::EgressPolicyChanged,
-                    ));
+                if acl_epoch != self.packet_acl_epoch || management_version != self.management_view_version() {
+                    return Err(Error::Transport(bee_core::TransportError::EgressPolicyChanged));
                 }
                 let active = self.path_runtime.paths.route(path, now / 1000)?;
                 if active.generation != route.generation
@@ -658,9 +632,7 @@ impl Node {
                     || active.label != route.label
                     || active.mode != route.mode
                 {
-                    return Err(Error::Transport(
-                        bee_core::TransportError::EgressPathChanged,
-                    ));
+                    return Err(Error::Transport(bee_core::TransportError::EgressPathChanged));
                 }
                 if frame_len > usize::from(active.frame_budget) {
                     return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
@@ -668,11 +640,8 @@ impl Node {
                 #[cfg(any(target_os = "linux", windows))]
                 self.check_member_lease(route.peer, now, true)?;
                 self.check_management_access(route.peer, true, Some(now))?;
-                self.path_runtime.path_policy_family(
-                    path,
-                    Some(endpoint.address.is_ipv6()),
-                    self.id(),
-                )?;
+                self.path_runtime
+                    .path_policy_family(path, Some(endpoint.address.is_ipv6()), self.id())?;
                 if let Some(hops) = self.path_runtime.paths.hops(path) {
                     self.check_management_hops(hops, now)?;
                     self.path_runtime.check_path_policy_hops(hops, self.id())?;
@@ -680,18 +649,11 @@ impl Node {
                 if !self.trust.member(&route.peer)?.data || !self.trust.member(&self.id())?.data {
                     return Err(Error::Rpc(RpcFailure::DataDenied));
                 }
-                if !self
-                    .session_engine
-                    .sessions
-                    .contains_key(&(route.peer, route.epoch))
-                {
+                if !self.session_engine.sessions.contains_key(&(route.peer, route.epoch)) {
                     return Err(Error::Path(bee_core::PathError::NoSession));
                 }
                 if let IngressMode::HopAuth { epoch } = route.mode
-                    && !self
-                        .session_engine
-                        .hop_keys
-                        .contains_key(&(route.next, epoch))
+                    && !self.session_engine.hop_keys.contains_key(&(route.next, epoch))
                 {
                     return Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled));
                 }
@@ -710,11 +672,7 @@ impl Node {
                 endpoint,
             } => {
                 if !self.path_runtime.policy.allow_relay
-                    || !self
-                        .path_runtime
-                        .policy
-                        .live_neighbors
-                        .contains(&context.next())
+                    || !self.path_runtime.policy.live_neighbors.contains(&context.next())
                 {
                     return Err(Error::Path(bee_core::PathError::NetworkDenied));
                 }
@@ -742,11 +700,8 @@ impl Node {
                 ) {
                     return Err(Error::Path(bee_core::PathError::PathNotActive));
                 }
-                self.path_runtime.path_policy_family(
-                    path,
-                    Some(endpoint.address.is_ipv6()),
-                    self.id(),
-                )?;
+                self.path_runtime
+                    .path_policy_family(path, Some(endpoint.address.is_ipv6()), self.id())?;
                 if let Some(hops) = self.path_runtime.paths.hops(path) {
                     self.check_management_hops(hops, now)?;
                 }
@@ -767,11 +722,7 @@ impl Node {
                 Ok(())
             }
             #[cfg(target_os = "linux")]
-            FrameContext::Multicast {
-                next,
-                endpoint,
-                guard,
-            } => {
+            FrameContext::Multicast { next, endpoint, guard } => {
                 self.validate_multicast_send(guard, next, endpoint, frame, now)?;
                 if frame_len > self.outbound_budget(next, endpoint, now)? {
                     return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
@@ -780,9 +731,7 @@ impl Node {
             }
             FrameContext::Control { next, .. } => {
                 #[cfg(target_os = "linux")]
-                if frame.starts_with(b"CTRL")
-                    && frame.get(5) == Some(&bee_wire::control::multicast::MESSAGE_TYPE)
-                {
+                if frame.starts_with(b"CTRL") && frame.get(5) == Some(&bee_wire::control::multicast::MESSAGE_TYPE) {
                     self.validate_multicast_control(next, frame, now)?;
                 }
                 self.trust.member(&self.id())?;
@@ -797,9 +746,7 @@ impl Node {
                 if !neighbor.endpoints.contains(&endpoint.address) {
                     return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
                 }
-                if self.transports.udp_local(endpoint.socket)?.is_ipv6()
-                    != endpoint.address.is_ipv6()
-                {
+                if self.transports.udp_local(endpoint.socket)?.is_ipv6() != endpoint.address.is_ipv6() {
                     return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
                 }
                 Ok(())
@@ -819,10 +766,7 @@ impl Node {
             if !self.egress.contains(owner, seq) {
                 continue;
             }
-            if context
-                .expires_wall()
-                .is_some_and(|expires| wall >= expires)
-            {
+            if context.expires_wall().is_some_and(|expires| wall >= expires) {
                 if self.egress.remove_seq(owner, seq) {
                     expired += 1;
                 }
@@ -876,11 +820,7 @@ impl Node {
                 self.egress.budget.note_expired(1);
                 continue;
             }
-            if frame
-                .context
-                .expires_wall()
-                .is_some_and(|expires| wall >= expires)
-            {
+            if frame.context.expires_wall().is_some_and(|expires| wall >= expires) {
                 self.egress.budget.note_expired(1);
                 continue;
             }
@@ -964,15 +904,11 @@ impl Node {
             return Err(Error::Transport(bee_core::TransportError::EgressUdpOnly));
         }
         if context.endpoint() != endpoint {
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressContextMismatch,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::EgressContextMismatch));
         }
         let class = context.class();
         if class == EgressClass::Relay && self.egress.budget.relay_limit() == Some(0) {
-            return Err(Error::Transport(
-                bee_core::TransportError::EgressRelayDisabled,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::EgressRelayDisabled));
         }
         let owner = context.owner(self.id());
         let cost = bytes.len().saturating_add(if endpoint.address.is_ipv6() {
@@ -980,8 +916,7 @@ impl Node {
         } else {
             WIRE_IPV4_OVERHEAD
         });
-        let ordered = self.egress.owner_pending(owner)
-            || (class != EgressClass::Control && self.egress.data_pending());
+        let ordered = self.egress.owner_pending(owner) || (class != EgressClass::Control && self.egress.data_pending());
         if !ordered && self.egress.budget.check(class, cost, now) {
             return Ok(false);
         }

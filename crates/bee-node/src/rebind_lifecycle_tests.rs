@@ -21,11 +21,7 @@ const AT: u64 = 1_000;
 const AFTER: u64 = 32_000;
 
 fn ensure(condition: bool, reason: &'static str) -> Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(Error::Invalid(reason))
-    }
+    if condition { Ok(()) } else { Err(Error::Invalid(reason)) }
 }
 
 fn total(nodes: &[Node], f: impl Fn(&Node) -> u64) -> u64 {
@@ -153,14 +149,8 @@ fn rb03_old_source_replay() {
             "COUNTER_RESTARTED",
         )?;
         nodes[1].poll(WALL + AT / 1000, AT)?;
-        ensure(
-            nodes[1].stats.rebind_commits == 0,
-            "COMMITTED_WITHOUT_CHALLENGE",
-        )?;
-        ensure(
-            nodes[1].resources().rebind_probes == 1,
-            "NO_CHALLENGE_QUEUED",
-        )?;
+        ensure(nodes[1].stats.rebind_commits == 0, "COMMITTED_WITHOUT_CHALLENGE")?;
+        ensure(nodes[1].resources().rebind_probes == 1, "NO_CHALLENGE_QUEUED")?;
         ensure(
             nodes[1].endpoint(source, AT, None)? == old_address,
             "OLD_TUPLE_LOST_BEFORE_COMMIT",
@@ -168,10 +158,7 @@ fn rb03_old_source_replay() {
         nodes[0].poll(WALL + AT / 1000, AT)?;
         nodes[1].poll(WALL + AT / 1000, AT)?;
         experiment::pump(&mut nodes, AT)?;
-        ensure(
-            nodes[1].stats.rebind_commits == 1,
-            "MIGRATION_NOT_COMMITTED",
-        )?;
+        ensure(nodes[1].stats.rebind_commits == 1, "MIGRATION_NOT_COMMITTED")?;
         ensure(
             nodes[1].endpoint(source, AT, None)? == new_address,
             "NEW_TUPLE_NOT_PUBLISHED",
@@ -208,14 +195,8 @@ fn rb03_old_source_replay() {
             "REPLAY_NOT_REJECTED_AS_A_REPLAY",
         )?;
         experiment::pump(&mut nodes, AT)?;
-        ensure(
-            nodes[1].stats.forwarded == forwarded,
-            "REPLAYED_OLD_TUPLE_FORWARDED",
-        )?;
-        ensure(
-            nodes[2].stats.delivered == delivered,
-            "REPLAYED_OLD_TUPLE_DELIVERED",
-        )?;
+        ensure(nodes[1].stats.forwarded == forwarded, "REPLAYED_OLD_TUPLE_FORWARDED")?;
+        ensure(nodes[2].stats.delivered == delivered, "REPLAYED_OLD_TUPLE_DELIVERED")?;
         ensure(
             nodes[1].resources().rebind_candidates == candidates,
             "REPLAY_CREATED_A_CANDIDATE",
@@ -232,10 +213,7 @@ fn rb03_old_source_replay() {
             nodes[1].stats.rebind_probes == challenged,
             "REPLAY_TRIGGERED_A_CHALLENGE",
         )?;
-        ensure(
-            nodes[1].stats.rebind_commits == 1,
-            "REPLAY_COMMITTED_A_TRANSPORT",
-        )?;
+        ensure(nodes[1].stats.rebind_commits == 1, "REPLAY_COMMITTED_A_TRANSPORT")?;
         ensure(
             nodes[1].endpoint(source, AT, None)? == new_address,
             "OLD_TUPLE_BECAME_THE_ENDPOINT",
@@ -267,21 +245,14 @@ fn rb03_old_source_replay() {
             nodes[2].receive_ip().is_some_and(|p| p.packet == next),
             "FRESH_TUPLE_STOPPED_WORKING",
         )?;
-        ensure(
-            nodes[1].stats.forwarded == forwarded + 1,
-            "FORWARD_COUNT_MISMATCH",
-        )?;
+        ensure(nodes[1].stats.forwarded == forwarded + 1, "FORWARD_COUNT_MISMATCH")?;
 
         // Session, Epoch, Hop epoch and Label stay where they were: no handshake, no new path.
         ensure(
-            nodes[0].session_epoch(sink) == Some(epoch)
-                && nodes[2].session_epoch(source) == Some(epoch),
+            nodes[0].session_epoch(sink) == Some(epoch) && nodes[2].session_epoch(source) == Some(epoch),
             "SESSION_EPOCH_CHANGED",
         )?;
-        ensure(
-            nodes[0].neighbor_epoch(relay) == Some(hop),
-            "HOP_EPOCH_CHANGED",
-        )?;
+        ensure(nodes[0].neighbor_epoch(relay) == Some(hop), "HOP_EPOCH_CHANGED")?;
         ensure(
             nodes[0].path_runtime.paths.route(forward, AT / 1000)?.label == label,
             "LABEL_CHANGED",
@@ -337,22 +308,13 @@ fn rb05_timeout_preserves_old_path() {
         nodes[0].send_ip(forward, &experiment::ipv4(&[0x5a; 880]), 8, None, AT)?;
         nodes[1].poll(WALL + AT / 1000, AT)?;
         ensure(nodes[1].stats.rebind_candidates == 1, "NO_CANDIDATE")?;
-        ensure(
-            nodes[1].resources().rebind_probes == 1,
-            "NO_CHALLENGE_QUEUED",
-        )?;
-        ensure(
-            nodes[1].stats.rebind_commits == 0,
-            "UNANSWERED_CHALLENGE_COMMITTED",
-        )?;
+        ensure(nodes[1].resources().rebind_probes == 1, "NO_CHALLENGE_QUEUED")?;
+        ensure(nodes[1].stats.rebind_commits == 0, "UNANSWERED_CHALLENGE_COMMITTED")?;
         ensure(
             nodes[1].endpoint(source, AT, None)? == old_address,
             "OLD_TUPLE_LOST_BEFORE_COMMIT",
         )?;
-        ensure(
-            drain(&nodes[0].transports.sockets[0]) >= 1,
-            "CHALLENGE_NOT_WITHHELD",
-        )?;
+        ensure(drain(&nodes[0].transports.sockets[0]) >= 1, "CHALLENGE_NOT_WITHHELD")?;
 
         // Before any commit the old tuple is still the validated transport. The runtime already
         // emits from the new socket, so its bytes are taken off R's queue and re-sent once from
@@ -372,18 +334,9 @@ fn rb05_timeout_preserves_old_path() {
         // polled, so nothing can answer the withheld challenge.
         let forwarded = nodes[1].stats.forwarded;
         nodes[1].poll(WALL + AFTER / 1000, AFTER)?;
-        ensure(
-            nodes[1].resources().rebind_candidates == 0,
-            "CANDIDATE_NOT_REAPED",
-        )?;
-        ensure(
-            nodes[1].resources().rebind_probes == 0,
-            "CHALLENGE_CACHE_NOT_REAPED",
-        )?;
-        ensure(
-            nodes[1].stats.rebind_commits == 0,
-            "EXPIRED_CHALLENGE_COMMITTED",
-        )?;
+        ensure(nodes[1].resources().rebind_candidates == 0, "CANDIDATE_NOT_REAPED")?;
+        ensure(nodes[1].resources().rebind_probes == 0, "CHALLENGE_CACHE_NOT_REAPED")?;
+        ensure(nodes[1].stats.rebind_commits == 0, "EXPIRED_CHALLENGE_COMMITTED")?;
         ensure(
             nodes[1].endpoint(source, AFTER, None)? == old_address,
             "OLD_TUPLE_NOT_SELECTED_AFTER_EXPIRY",
@@ -391,9 +344,7 @@ fn rb05_timeout_preserves_old_path() {
         // The churned tuple leaves no unvalidated entry behind, and the original tuple keeps a
         // live deadline, so the old endpoint is still a usable receive tuple.
         ensure(
-            !nodes[1].transports.neighbors[&source]
-                .endpoints
-                .contains(&new_address),
+            !nodes[1].transports.neighbors[&source].endpoints.contains(&new_address),
             "CHURNED_ENDPOINT_RETAINED",
         )?;
         ensure(
@@ -404,10 +355,7 @@ fn rb05_timeout_preserves_old_path() {
         // The old path still carries fresh business DATA after the challenge window closed.
         let late = experiment::ipv4(b"mesh RB05 old tuple still forwards after expiry");
         let wire = nodes[0].send_ip(forward, &late, 8, None, AFTER)?;
-        ensure(
-            DataHeader::decode(&wire)?.counter == counter + 1,
-            "COUNTER_RESET",
-        )?;
+        ensure(DataHeader::decode(&wire)?.counter == counter + 1, "COUNTER_RESET")?;
         steal(&nodes[1].transports.sockets[0], &wire)?;
         old_socket.send_to(&wire, relay_address)?;
         nodes[1].poll(WALL + AFTER / 1000, AFTER)?;
@@ -416,28 +364,16 @@ fn rb05_timeout_preserves_old_path() {
             nodes[2].receive_ip().is_some_and(|p| p.packet == late),
             "OLD_TUPLE_DEAD_AFTER_EXPIRY",
         )?;
-        ensure(
-            nodes[1].stats.forwarded == forwarded + 1,
-            "FORWARD_COUNT_MISMATCH",
-        )?;
+        ensure(nodes[1].stats.forwarded == forwarded + 1, "FORWARD_COUNT_MISMATCH")?;
 
         // No re-handshake, no Counter reset and no Label change on the surviving path.
         ensure(
-            nodes[0].session_epoch(sink) == Some(epoch)
-                && nodes[2].session_epoch(source) == Some(epoch),
+            nodes[0].session_epoch(sink) == Some(epoch) && nodes[2].session_epoch(source) == Some(epoch),
             "SESSION_EPOCH_CHANGED",
         )?;
+        ensure(nodes[0].neighbor_epoch(relay) == Some(hop), "HOP_EPOCH_CHANGED")?;
         ensure(
-            nodes[0].neighbor_epoch(relay) == Some(hop),
-            "HOP_EPOCH_CHANGED",
-        )?;
-        ensure(
-            nodes[0]
-                .path_runtime
-                .paths
-                .route(forward, AFTER / 1000)?
-                .label
-                == label,
+            nodes[0].path_runtime.paths.route(forward, AFTER / 1000)?.label == label,
             "LABEL_CHANGED",
         )?;
         ensure(

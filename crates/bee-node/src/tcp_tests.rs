@@ -78,9 +78,7 @@ fn one_failed_tcp_tuple_keeps_the_other_verified_udp_family_alive() {
         TransportKind::Udp4
     );
     let packet = ipv4(b"a failed TCP tuple does not erase the other UDP family");
-    let frame = nodes[0]
-        .send_ip(survivor, &packet, 8, Some(true), 0)
-        .unwrap();
+    let frame = nodes[0].send_ip(survivor, &packet, 8, Some(true), 0).unwrap();
     assert_eq!(DataHeader::decode(&frame).unwrap().counter, 0);
     nodes[1].poll(WALL, 0).unwrap();
     assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
@@ -146,10 +144,7 @@ fn drain(node: &Node) -> Vec<Vec<u8>> {
 fn aborts(frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     frames
         .into_iter()
-        .filter(|frame| {
-            SignedFrame::decode(frame.as_slice(), UDP_MAX)
-                .is_ok_and(|f| f.header.message_type == 10)
-        })
+        .filter(|frame| SignedFrame::decode(frame.as_slice(), UDP_MAX).is_ok_and(|f| f.header.message_type == 10))
         .collect()
 }
 
@@ -168,14 +163,7 @@ fn abort_for(frames: Vec<Vec<u8>>, trust: &Trust, path: PathId) -> Vec<u8> {
 }
 
 /// Hands one exact frame to a node through its real datagram entry, without a socket.
-fn deliver(
-    nodes: &mut [Node],
-    at: usize,
-    from: usize,
-    bytes: &[u8],
-    wall: u64,
-    now: u64,
-) -> Result<()> {
+fn deliver(nodes: &mut [Node], at: usize, from: usize, bytes: &[u8], wall: u64, now: u64) -> Result<()> {
     let address = nodes[from].addresses()?[0];
     let mut buffer = bytes.to_vec();
     nodes[at].datagram(address, &mut buffer, wall, now, true)
@@ -194,12 +182,8 @@ fn replace(nodes: &mut [Node], a: usize, b: usize, now: u64) {
     let a_addr = nodes[a].addresses().unwrap()[0];
     let b_addr = nodes[b].addresses().unwrap()[0];
     let (left, right) = stream::lab_pair(now).unwrap();
-    nodes[a]
-        .attach_tcp(ids[b], 0, b_addr, left, WALL, now)
-        .unwrap();
-    nodes[b]
-        .attach_tcp(ids[a], 0, a_addr, right, WALL, now)
-        .unwrap();
+    nodes[a].attach_tcp(ids[b], 0, b_addr, left, WALL, now).unwrap();
+    nodes[b].attach_tcp(ids[a], 0, a_addr, right, WALL, now).unwrap();
 }
 
 /// A-R-B with one end-to-end session and both directed paths ACTIVE.
@@ -208,10 +192,7 @@ fn connected() -> (Vec<Node>, PathId, PathId) {
     // Only A-R uses TCP. The other relay leg remains real UDP, including ABORT traffic.
     replace(&mut nodes, 0, 1, 0);
     let (a, r) = (nodes[0].id(), nodes[1].id());
-    let (a_addr, r_addr) = (
-        nodes[0].addresses().unwrap()[0],
-        nodes[1].addresses().unwrap()[0],
-    );
+    let (a_addr, r_addr) = (nodes[0].addresses().unwrap()[0], nodes[1].addresses().unwrap()[0]);
     nodes[0].begin_neighbor(r, WALL, 0).unwrap();
     settle(&mut nodes, 0);
     nodes[0].withdraw_endpoint(
@@ -294,9 +275,7 @@ fn abort_signed_at_protocol_time_zero_is_only_valid_at_time_zero() {
     let ids = ids(&nodes);
     let a_addr = nodes[0].addresses().unwrap()[0];
     let (r_side, _client) = stream::lab_pair(100).unwrap();
-    nodes[1]
-        .attach_tcp(ids[0], 0, a_addr, r_side, 0, 100)
-        .unwrap();
+    nodes[1].attach_tcp(ids[0], 0, a_addr, r_side, 0, 100).unwrap();
     let found = aborts(drain(&nodes[2]));
     assert!(!found.is_empty(), "the surviving leg must be notified");
     for frame in &found {
@@ -305,9 +284,7 @@ fn abort_signed_at_protocol_time_zero_is_only_valid_at_time_zero() {
         // The same bytes are already expired for every fixture that shares WALL.
         assert!(matches!(
             Envelope::decode(frame.as_slice(), &nodes[2].trust, WALL),
-            Err(Error::ControlState(
-                bee_core::ControlStateError::ExpiredOrBadSequence
-            ))
+            Err(Error::ControlState(bee_core::ControlStateError::ExpiredOrBadSequence))
         ));
     }
 }
@@ -318,17 +295,13 @@ fn abort_at_the_shared_wall_verifies_and_keeps_expiry_and_signature_rules() {
     let ids = ids(&nodes);
     let a_addr = nodes[0].addresses().unwrap()[0];
     let (r_side, _client) = stream::lab_pair(100).unwrap();
-    nodes[1]
-        .attach_tcp(ids[0], 0, a_addr, r_side, WALL, 100)
-        .unwrap();
+    nodes[1].attach_tcp(ids[0], 0, a_addr, r_side, WALL, 100).unwrap();
     let abort = abort_for(aborts(drain(&nodes[2])), &nodes[2].trust, forward);
     assert!(Envelope::decode(abort.as_slice(), &nodes[2].trust, WALL + 1).is_ok());
     // The signed 60s lifetime is still enforced, exactly as before.
     assert!(matches!(
         Envelope::decode(abort.as_slice(), &nodes[2].trust, WALL + 301),
-        Err(Error::ControlState(
-            bee_core::ControlStateError::ExpiredOrBadSequence
-        ))
+        Err(Error::ControlState(bee_core::ControlStateError::ExpiredOrBadSequence))
     ));
     let mut tampered = abort;
     let last = tampered.len() - 1;
@@ -484,13 +457,7 @@ fn repeated_replacement_cleans_only_the_replaced_edge_and_stays_bounded() {
     assert!(!stale.is_empty());
     replace(&mut nodes, 1, 0, 100);
     assert!(stale.iter().all(|id| !nodes[0].pending.contains_key(id)));
-    assert!(
-        nodes[0]
-            .session_engine
-            .handshakes
-            .values()
-            .all(|h| h.peer != r)
-    );
+    assert!(nodes[0].session_engine.handshakes.values().all(|h| h.peer != r));
     assert!(nodes[0].challenges.values().all(|c| c.peer != r));
     assert!(nodes[0].neighbor_epoch(r).is_none());
     assert!(!nodes[0].is_active(replaced, 100));
@@ -500,33 +467,21 @@ fn repeated_replacement_cleans_only_the_replaced_edge_and_stays_bounded() {
         replace(&mut nodes, 1, 0, now);
         let resources = nodes[0].resources();
         assert_eq!(resources.tcp_connections, 1);
-        assert!(
-            nodes[0]
-                .session_engine
-                .handshakes
-                .values()
-                .all(|h| h.peer != r)
-        );
+        assert!(nodes[0].session_engine.handshakes.values().all(|h| h.peer != r));
         assert!(nodes[0].challenges.values().all(|c| c.peer != r));
         assert!(nodes[0].pending.values().all(|p| p.packet.next != r));
         assert_eq!(nodes[0].session_count(), 1);
         assert_eq!(nodes[0].session_epoch(b), Some(epoch));
-        assert!(
-            nodes[0]
-                .session_engine
-                .sessions
-                .keys()
-                .all(|(peer, _)| *peer == b)
-        );
+        assert!(nodes[0].session_engine.sessions.keys().all(|(peer, _)| *peer == b));
         assert!(!nodes[0].is_active(replaced, now));
     }
     // No cached answer of the replaced edge is republished on the new connection either.
-    assert!(nodes[0].responses.values().all(|cached| {
-        cached
-            .output
-            .iter()
-            .all(|packet| packet.next != r || !packet.tcp)
-    }));
+    assert!(
+        nodes[0]
+            .responses
+            .values()
+            .all(|cached| { cached.output.iter().all(|packet| packet.next != r || !packet.tcp) })
+    );
     // The unrelated R-B adjacency keeps its epoch and validated tuple.
     assert_eq!(nodes[1].neighbor_epoch(b), unrelated);
     assert!(nodes[1].links(300).contains_key(&b));
@@ -571,30 +526,21 @@ fn idle_disconnect_and_reconnect_leave_no_queued_frame_on_the_next_stream() {
     // Reconnect with fresh streams that are not already past their own idle deadline.
     replace(&mut nodes, 1, 0, expired + 900);
     assert_eq!(nodes[0].resources().tcp_connections, 1);
+    assert!(nodes[0].session_engine.handshakes.values().all(|h| h.peer != r));
+    assert!(nodes[0].pending.values().all(|p| p.packet.next != r));
     assert!(
         nodes[0]
-            .session_engine
-            .handshakes
+            .responses
             .values()
-            .all(|h| h.peer != r)
+            .all(|cached| { cached.output.iter().all(|packet| packet.next != r || !packet.tcp) })
     );
-    assert!(nodes[0].pending.values().all(|p| p.packet.next != r));
-    assert!(nodes[0].responses.values().all(|cached| {
-        cached
-            .output
-            .iter()
-            .all(|packet| packet.next != r || !packet.tcp)
-    }));
 
     nodes[0].begin_neighbor(r, WALL, expired + 1_000).unwrap();
     settle(&mut nodes, expired + 1_000);
     assert!(nodes[0].neighbor_epoch(r).is_some());
     let restored = path(&mut nodes, &[0, 1, 2], expired + 1_000).unwrap();
     assert_eq!(
-        nodes[0]
-            .path_transport(restored, false, expired + 1_000)
-            .unwrap()
-            .kind,
+        nodes[0].path_transport(restored, false, expired + 1_000).unwrap().kind,
         TransportKind::Tcp6
     );
     assert_eq!(nodes[0].session_epoch(b), Some(epoch));

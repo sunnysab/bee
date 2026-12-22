@@ -20,10 +20,7 @@ fn current_ready_views_match_actual_both_family_sends_and_do_not_own_counters() 
     let before = nodes[0].resources();
     let stats = (nodes[0].stats.sent_data, nodes[0].stats.signature_checks);
     for _ in 0..8 {
-        for (id, ipv6, kind) in [
-            (v4, false, TransportKind::Udp4),
-            (v6, true, TransportKind::Udp6),
-        ] {
+        for (id, ipv6, kind) in [(v4, false, TransportKind::Udp4), (v6, true, TransportKind::Udp6)] {
             let view = nodes[0].path_transport(id, ipv6, 0).unwrap();
             assert_eq!((view.peer, view.epoch, view.kind), (peer, epoch, kind));
             assert_eq!(view.hop_epoch, nodes[0].neighbor_epoch(peer).unwrap());
@@ -50,10 +47,7 @@ fn current_ready_views_match_actual_both_family_sends_and_do_not_own_counters() 
             after.pending
         )
     );
-    assert_eq!(
-        stats,
-        (nodes[0].stats.sent_data, nodes[0].stats.signature_checks)
-    );
+    assert_eq!(stats, (nodes[0].stats.sent_data, nodes[0].stats.signature_checks));
     for (counter, (id, ipv6)) in [(v4, false), (v6, true)].into_iter().enumerate() {
         let view = nodes[0].path_transport(id, ipv6, 0).unwrap();
         let packet = ipv4(b"actual transport differs from inner IP");
@@ -62,10 +56,7 @@ fn current_ready_views_match_actual_both_family_sends_and_do_not_own_counters() 
         assert_eq!((header.counter, header.label), (counter as u64, view.label));
         pump(&mut nodes, 0).unwrap();
         let received = nodes[1].receive_ip().unwrap();
-        assert_eq!(
-            nodes[1].addresses().unwrap()[received.socket].is_ipv6(),
-            ipv6
-        );
+        assert_eq!(nodes[1].addresses().unwrap()[received.socket].is_ipv6(), ipv6);
         assert_eq!(received.packet, packet);
         assert_eq!(received.epoch, epoch);
     }
@@ -82,10 +73,7 @@ fn view_expires_at_the_actual_tuple_not_a_configured_address_hint() {
         .unwrap()
         .validated
         .insert((view.socket, view.remote_addr), 1000);
-    assert_eq!(
-        nodes[0].path_transport(id, false, 0).unwrap().expires_at,
-        1000
-    );
+    assert_eq!(nodes[0].path_transport(id, false, 0).unwrap().expires_at, 1000);
     assert!(nodes[0].path_transport(id, false, 1000).is_err());
     assert!(nodes[0].path_transport(id, true, 1000).is_ok());
 }
@@ -115,9 +103,7 @@ fn rekey_rejects_stale_epoch_views_and_new_paths_use_current_epoch_on_both_famil
     let epoch = nodes[0].session_epoch(peer).unwrap();
     let old_hop = nodes[0].path_transport(old, false, 0).unwrap().hop_epoch;
     let address = nodes[1].addresses().unwrap()[1];
-    nodes[0]
-        .begin_neighbor_on(peer, 1, address, WALL, 0)
-        .unwrap();
+    nodes[0].begin_neighbor_on(peer, 1, address, WALL, 0).unwrap();
     pump(&mut nodes, 0).unwrap();
     assert_ne!(nodes[0].neighbor_epoch(peer), Some(old_hop));
     assert!(matches!(
@@ -144,9 +130,7 @@ fn management_views_do_not_upgrade_explicit_trusted_lab_paths() {
     }
     let mut nodes: Vec<_> = identities
         .into_iter()
-        .map(|identity| {
-            Node::bind_trusted_lab(identity, trust.clone(), &[([127, 0, 0, 1], 0).into()]).unwrap()
-        })
+        .map(|identity| Node::bind_trusted_lab(identity, trust.clone(), &[([127, 0, 0, 1], 0).into()]).unwrap())
         .collect();
     let addresses = [nodes[0].addresses().unwrap(), nodes[1].addresses().unwrap()];
     let ids = [nodes[0].id(), nodes[1].id()];
@@ -172,21 +156,10 @@ fn the_view_uses_absolute_lease_time_at_a_nonzero_uptime() {
     let path = nodes[0].install(vec![a, b], 10, WALL + 10, 10_000).unwrap();
     pump(&mut nodes, 10_000).unwrap();
     assert_eq!(
-        nodes[0]
-            .path_runtime
-            .paths
-            .route(path, 10)
-            .unwrap()
-            .lease_deadline_secs,
+        nodes[0].path_runtime.paths.route(path, 10).unwrap().lease_deadline_secs,
         20
     );
-    assert_eq!(
-        nodes[0]
-            .path_transport(path, false, 10_000)
-            .unwrap()
-            .expires_at,
-        20_000
-    );
+    assert_eq!(nodes[0].path_transport(path, false, 10_000).unwrap().expires_at, 20_000);
     assert!(nodes[0].path_transport(path, false, 19_999).is_ok());
     assert!(nodes[0].path_transport(path, false, 20_000).is_err());
 }

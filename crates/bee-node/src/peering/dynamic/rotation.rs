@@ -44,11 +44,7 @@ pub(crate) fn successor(
     wall: u64,
 ) -> Result<ExportDeclaration> {
     let a = &approval.approval;
-    if !a.enabled
-        || a.generation != previous.generation
-        || a.version <= previous.version
-        || a.limits != a.digest
-    {
+    if !a.enabled || a.generation != previous.generation || a.version <= previous.version || a.limits != a.digest {
         return Err(DENIED);
     }
     let bytes = crate::fs::read_protected(file, EXPORT_DECLARATION_MAX_BYTES)?;
@@ -106,12 +102,10 @@ impl Peering {
                 direction: expected.purpose,
             };
             if approval.approval.expected_op != trust.approval_op
-                || !old.peering_approval(&key).is_some_and(|a| {
-                    a.op == trust.approval_op && a.approval.limits == expected.declaration
-                })
-                || !files
-                    .observations()
-                    .is_ok_and(|store| store.permits(observation, old))
+                || !old
+                    .peering_approval(&key)
+                    .is_some_and(|a| a.op == trust.approval_op && a.approval.limits == expected.declaration)
+                || !files.observations().is_ok_and(|store| store.permits(observation, old))
                 || successor(&files.declaration, &trust.declaration, approval, wall).is_err()
             {
                 continue;
@@ -142,10 +136,7 @@ impl DynamicPeeringTrust {
         let expected = self.expected;
         let Ok(context) = PeerContextId::derive(
             (node.trust.network, node.id()),
-            (
-                expected.publisher,
-                bee_core::identity::node_id(&expected.subject),
-            ),
+            (expected.publisher, bee_core::identity::node_id(&expected.subject)),
         ) else {
             return false;
         };
@@ -169,12 +160,7 @@ impl DynamicPeeringTrust {
 }
 
 impl DynamicLink {
-    pub(crate) fn watch_import(
-        &mut self,
-        declaration: PathBuf,
-        observations: PathBuf,
-        expectation: PathBuf,
-    ) {
+    pub(crate) fn watch_import(&mut self, declaration: PathBuf, observations: PathBuf, expectation: PathBuf) {
         self.governance.rotation.files = Some(ImportFiles {
             declaration,
             observations,
@@ -186,12 +172,7 @@ impl DynamicLink {
         self.governance.rotation.local_change = Some((previous, next));
     }
 
-    pub(super) fn handshake_trust(
-        &self,
-        grant: &MemberGrant,
-        wall: u64,
-        now: u64,
-    ) -> Result<&DynamicPeeringTrust> {
+    pub(super) fn handshake_trust(&self, grant: &MemberGrant, wall: u64, now: u64) -> Result<&DynamicPeeringTrust> {
         if grant.declaration == self.trust.expected.declaration {
             return Ok(&self.trust);
         }
@@ -226,51 +207,30 @@ impl DynamicLink {
             // 待观察文件更新时也锁定截止时间，墙钟回拨不恢复旧权限。
             window.deadline_ms = 0;
         }
-        if self
-            .governance
-            .rotation
-            .window
-            .as_ref()
-            .is_some_and(|window| {
-                self.trust.approval_op == window.next_op
-                    && (!window.open(wall, now)
-                        || (self
-                            .active
-                            .as_ref()
-                            .is_some_and(|entry| entry.trust.approval_op == window.next_op)
-                            && self.retiring.is_none()))
-            })
-        {
+        if self.governance.rotation.window.as_ref().is_some_and(|window| {
+            self.trust.approval_op == window.next_op
+                && (!window.open(wall, now)
+                    || (self
+                        .active
+                        .as_ref()
+                        .is_some_and(|entry| entry.trust.approval_op == window.next_op)
+                        && self.retiring.is_none()))
+        }) {
             self.governance.rotation.window = None;
         }
     }
 
-    pub(super) fn rotated_grants(
-        &self,
-        old: &DynamicPeeringEntry,
-        new: &DynamicPeeringEntry,
-    ) -> (bool, bool) {
-        let local = self.governance.rotation.local_change
-            == Some((old.local_grant.declaration, new.local_grant.declaration));
-        let remote = self
-            .governance
-            .rotation
-            .window
-            .as_ref()
-            .is_some_and(|window| {
-                window.previous.approval_op == old.trust.approval_op
-                    && window.next_op == new.trust.approval_op
-            });
+    pub(super) fn rotated_grants(&self, old: &DynamicPeeringEntry, new: &DynamicPeeringEntry) -> (bool, bool) {
+        let local =
+            self.governance.rotation.local_change == Some((old.local_grant.declaration, new.local_grant.declaration));
+        let remote = self.governance.rotation.window.as_ref().is_some_and(|window| {
+            window.previous.approval_op == old.trust.approval_op && window.next_op == new.trust.approval_op
+        });
         (local, remote)
     }
 
     pub(crate) fn rotation_status(&self, wall: u64, now: u64) -> PeeringDeclarationStatus {
-        let window = self
-            .governance
-            .rotation
-            .window
-            .as_ref()
-            .filter(|w| w.open(wall, now));
+        let window = self.governance.rotation.window.as_ref().filter(|w| w.open(wall, now));
         let phase = match window {
             Some(w) if self.trust.approval_op == w.previous.approval_op => "pending",
             Some(_) => "dual_open",
@@ -285,11 +245,7 @@ impl DynamicLink {
             remote_expires: self.trust.declaration.expires,
             auto_renew: self.governance.renewal.is_some(),
             local_version: self.local_grant.version,
-            local_declaration_expires: self
-                .governance
-                .renewal
-                .as_ref()
-                .map(|r| r.declaration_expires()),
+            local_declaration_expires: self.governance.renewal.as_ref().map(|r| r.declaration_expires()),
             local_sequence: self.local_grant.sequence,
             local_expires: self.local_grant.expires,
             session_local_version: session.map(|s| s.local_grant.version),
@@ -319,8 +275,7 @@ impl Node {
             return Err(DENIED);
         }
         let observations = files.observations()?;
-        let expected =
-            GrantExpectation::decode(&crate::fs::read_protected(&files.expectation, 1024)?)?;
+        let expected = GrantExpectation::decode(&crate::fs::read_protected(&files.expectation, 1024)?)?;
         if expected
             != (GrantExpectation {
                 version: approval.approval.version,
@@ -338,11 +293,7 @@ impl Node {
             &observations,
             wall,
         )?;
-        self.peering
-            .dynamic_links
-            .get_mut(&key)
-            .expect("registered link")
-            .trust = trust;
+        self.peering.dynamic_links.get_mut(&key).expect("registered link").trust = trust;
         Ok(())
     }
 }

@@ -4,9 +4,8 @@ use super::*;
 use bee_core::RpcFailure;
 use bee_core::{
     management::{
-        ALLOCATE_ADDRESSES, Access, AddressClaimKind, DhtMode, Effect, GrantCapability,
-        PUBLISH_SERVICES, PoolKind, PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy,
-        SetIpPool, principal_id,
+        ALLOCATE_ADDRESSES, Access, AddressClaimKind, DhtMode, Effect, GrantCapability, PUBLISH_SERVICES, PoolKind,
+        PutAclRule, ReserveAddress, Scope, SetConnectivityPolicy, SetIpPool, principal_id,
     },
     service::registry::{Definition, Delegate, Instance, service_id},
 };
@@ -24,18 +23,10 @@ use std::{
 type PhaseResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PREFIX: &str = "BEE_REJOIN_EVENT ";
 const METADATA_LIMIT: usize = 64 * 1024;
-const CASES: [Case; 4] = [
-    Case::StaleS0,
-    Case::MissingIpam,
-    Case::CorruptManagement,
-    Case::Mixed,
-];
+const CASES: [Case; 4] = [Case::StaleS0, Case::MissingIpam, Case::CorruptManagement, Case::Mixed];
 
 fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "INVALID_REJOIN_RECOVERY_PROTOCOL",
-    )
+    io::Error::new(io::ErrorKind::InvalidData, "INVALID_REJOIN_RECOVERY_PROTOCOL")
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -112,9 +103,7 @@ impl Namespaces {
         self.user != host.user && self.net != host.net && self.mnt != host.mnt
     }
     fn matches(&self, parent: &Self, role: Role) -> bool {
-        self.user == parent.user
-            && self.net == parent.net
-            && (self.mnt == parent.mnt) == (role == Role::Producer)
+        self.user == parent.user && self.net == parent.net && (self.mnt == parent.mnt) == (role == Role::Producer)
     }
 }
 
@@ -168,20 +157,14 @@ impl Job {
 
 fn check_before(now: u64, deadline: u64) -> io::Result<()> {
     if now >= deadline {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "REJOIN_RECOVERY_DEADLINE",
-        ))
+        Err(io::Error::new(io::ErrorKind::TimedOut, "REJOIN_RECOVERY_DEADLINE"))
     } else {
         Ok(())
     }
 }
 
 fn monotonic_ns() -> io::Result<u64> {
-    let mut value = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
+    let mut value = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: value is writable for one timespec; CLOCK_MONOTONIC takes no other pointers.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut value) } != 0 {
         return Err(io::Error::last_os_error());
@@ -249,10 +232,7 @@ fn ancestors(path: &Path) -> io::Result<()> {
     // Inspect only named ancestors, never enumerate their contents.
     for ancestor in path.ancestors() {
         let metadata = fs::symlink_metadata(ancestor)?;
-        if !metadata.is_dir()
-            || ![root_uid, uid()].contains(&metadata.uid())
-            || metadata.mode() & 0o022 != 0
-        {
+        if !metadata.is_dir() || ![root_uid, uid()].contains(&metadata.uid()) || metadata.mode() & 0o022 != 0 {
             return Err(invalid());
         }
     }
@@ -284,10 +264,7 @@ fn private_shape(path: &Path) -> io::Result<()> {
     let run = parts[0].as_os_str().to_str().ok_or_else(invalid)?;
     if run.is_empty()
         || run.len() > 80
-        || !run
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !run.bytes().next().is_some_and(|byte| byte.is_ascii_alphanumeric())
         || !run
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
@@ -386,9 +363,7 @@ fn read_protected(path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
         return Err(invalid());
     }
     let mut bytes = Vec::new();
-    (&mut file)
-        .take(maximum as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    (&mut file).take(maximum as u64 + 1).read_to_end(&mut bytes)?;
     let after = file.metadata()?;
     if bytes.len() as u64 != metadata.len()
         || bytes.len() > maximum
@@ -433,13 +408,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> PhaseResult<()> {
 
 use bee_core::encoding::hex;
 
-fn event(
-    job: &Job,
-    clock: &Clock,
-    name: &str,
-    case: Option<Case>,
-    fields: Value,
-) -> PhaseResult<()> {
+fn event(job: &Job, clock: &Clock, name: &str, case: Option<Case>, fields: Value) -> PhaseResult<()> {
     job.check()?;
     clock.wall()?;
     let mut value = fields.as_object().ok_or_else(invalid)?.clone();
@@ -476,15 +445,9 @@ fn command(job: &Job) -> PhaseResult<Command> {
     let mut line = Vec::new();
     loop {
         job.check()?;
-        let remaining = job
-            .deadline()
-            .checked_sub(monotonic_ns()?)
-            .ok_or_else(invalid)?;
+        let remaining = job.deadline().checked_sub(monotonic_ns()?).ok_or_else(invalid)?;
         let stdin = io::stdin();
-        let mut events = [rustix::event::PollFd::new(
-            &stdin,
-            rustix::event::PollFlags::IN,
-        )];
+        let mut events = [rustix::event::PollFd::new(&stdin, rustix::event::PollFlags::IN)];
         let timeout = std::time::Duration::from_nanos(remaining.min(1_000_000_000))
             .try_into()
             .unwrap();
@@ -689,11 +652,7 @@ fn inspect_old(mut node: Node, facts: &Facts, clock: &Clock, publish: bool) -> P
 fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
     job.check()?;
     let old_identity = Identity::generate()?;
-    let f = Fixture::retained_at(
-        job.private.join("fixture"),
-        old_identity.id(),
-        clock.wall()?,
-    );
+    let f = Fixture::retained_at(job.private.join("fixture"), old_identity.id(), clock.wall()?);
     assert_ne!(f.root.id(), old_identity.id());
     let namespace = [0x51; 16];
     let service = service_id(f.context.network, &old_identity.public(), &namespace);
@@ -775,10 +734,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
     let node = load_at(old, clock.wall()?, clock.now()?)?;
     facts.s0_head = inspect_old(node, &facts, clock, true)?;
     assert_eq!(facts.s0_head, facts.s1_head);
-    assert_eq!(
-        &fs::read(f.dir.join("old/member.sequence"))?[..6],
-        b"SEQJ\0\x02"
-    );
+    assert_eq!(&fs::read(f.dir.join("old/member.sequence"))?[..6], b"SEQJ\0\x02");
     let s0 = old_fingerprint(&f.dir.join("old"));
     let root_metadata = fs::symlink_metadata(f.dir.join("root.state"))?;
     let old_management = &s0[Path::new("management.state")];
@@ -827,13 +783,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
     facts.validate()?;
     write_json(&f.dir.join("facts.json"), &facts)?;
     let frozen = old_fingerprint(&f.dir.join("old"));
-    event(
-        job,
-        clock,
-        "old_s1_closed",
-        None,
-        json!({"head": facts.s1_head}),
-    )?;
+    event(job, clock, "old_s1_closed", None, json!({"head": facts.s1_head}))?;
     if !matches!(command(job)?, Command::Frozen {}) {
         return Err(invalid().into());
     }
@@ -845,10 +795,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         if !matches!(command(job)?, Command::Issue { case: requested } if requested == case) {
             return Err(invalid().into());
         }
-        assert_eq!(
-            hash(&read_protected(&root_path, 17 * 1024 * 1024)?),
-            root_hash
-        );
+        assert_eq!(hash(&read_protected(&root_path, 17 * 1024 * 1024)?), root_hash);
         assert_eq!(old_fingerprint(&f.dir.join("old")), frozen);
         let exchange = job.exchange(case);
         directory(&exchange)?;
@@ -878,10 +825,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         clock.wall()?;
         job.check()?;
         let state = f.state();
-        assert_eq!(
-            state.head().0,
-            before.head().0 + 1 + u64::from(old_was_valid)
-        );
+        assert_eq!(state.head().0, before.head().0 + 1 + u64::from(old_was_valid));
         assert_eq!(old_was_valid, case == Case::StaleS0);
         let proof = Proof::decode(&bundle[6..6 + PROOF_LEN], f.root.public())?;
         assert_eq!(state.head(), proof.head);
@@ -912,10 +856,7 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         if !matches!(command(job)?, Command::CaseDone { case: finished } if finished == case) {
             return Err(invalid().into());
         }
-        assert_eq!(
-            hash(&read_protected(&root_path, 17 * 1024 * 1024)?),
-            root_hash
-        );
+        assert_eq!(hash(&read_protected(&root_path, 17 * 1024 * 1024)?), root_hash);
         assert_eq!(old_fingerprint(&f.dir.join("old")), frozen);
         event(job, clock, "case_accepted", Some(case), json!({}))?;
     }
@@ -923,23 +864,14 @@ fn producer(job: &Job, clock: &Clock) -> PhaseResult<()> {
         return Err(invalid().into());
     }
     assert_eq!(old_fingerprint(&f.dir.join("old")), frozen);
-    assert_eq!(
-        hash(&read_protected(&root_path, 17 * 1024 * 1024)?),
-        root_hash
-    );
+    assert_eq!(hash(&read_protected(&root_path, 17 * 1024 * 1024)?), root_hash);
     clock.wall()?;
     event(job, clock, "stopped", None, json!({}))?;
     drop(f);
     Ok(())
 }
 
-fn verify_new(
-    mut node: Node,
-    facts: &Facts,
-    proof: &Proof,
-    new_id: NodeId,
-    clock: &Clock,
-) -> PhaseResult<()> {
+fn verify_new(mut node: Node, facts: &Facts, proof: &Proof, new_id: NodeId, clock: &Clock) -> PhaseResult<()> {
     let (observed, service_closed, management_closed) = crate::runtime::handle().block_on(async {
         let observed: PhaseResult<_> = async {
             let state = node.authorized_config()?.clone();
@@ -972,18 +904,7 @@ fn verify_new(
     drop(node);
     service_closed?;
     management_closed?;
-    let (
-        owner,
-        ready,
-        state,
-        initial_count,
-        publication,
-        count,
-        candidates,
-        addresses,
-        own,
-        resources,
-    ) = observed?;
+    let (owner, ready, state, initial_count, publication, count, candidates, addresses, own, resources) = observed?;
     let wall = clock.wall()?;
     assert_eq!(owner, new_id);
     assert!(ready);
@@ -993,19 +914,13 @@ fn verify_new(
     assert!(state.has_member_history(&facts.context.old_node));
     assert!(state.member(&new_id, wall).is_some());
     assert_eq!(state.rules().len(), 1);
-    let rule = state
-        .rule(&facts.rule.try_into().unwrap())
-        .ok_or_else(invalid)?;
+    let rule = state.rule(&facts.rule.try_into().unwrap()).ok_or_else(invalid)?;
     assert_eq!(rule.subject, facts.context.old_node);
     assert_eq!(rule.resource.as_bytes(), &facts.service);
     assert_eq!(rule.effect, Effect::Allow);
     assert_eq!(rule.valid_until, u64::MAX);
     assert_eq!(
-        state.acl(
-            &facts.context.old_node,
-            &facts.service.try_into().unwrap(),
-            wall
-        ),
+        state.acl(&facts.context.old_node, &facts.service.try_into().unwrap(), wall),
         Access::Allow
     );
     assert_eq!(
@@ -1079,10 +994,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
     let case = job.case.ok_or_else(invalid)?;
     let fixture = job.private.join("fixture");
     directory(&fixture)?;
-    let facts: Facts = serde_json::from_slice(&read_protected(
-        &fixture.join("facts.json"),
-        METADATA_LIMIT,
-    )?)?;
+    let facts: Facts = serde_json::from_slice(&read_protected(&fixture.join("facts.json"), METADATA_LIMIT)?)?;
     facts.validate()?;
     let context = facts.context.context();
     let old = fixture.join("old");
@@ -1103,12 +1015,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
             let expected: fn(&Error) -> bool = if case == Case::MissingIpam {
                 |error| matches!(error, Error::Store(bee_core::StoreError::IpamStateRequired))
             } else {
-                |error| {
-                    matches!(
-                        error,
-                        Error::Store(bee_core::StoreError::ManagementRecoveryRequired)
-                    )
-                }
+                |error| matches!(error, Error::Store(bee_core::StoreError::ManagementRecoveryRequired))
             };
             let outcome = load_at(
                 existing_context_published(&context, &old, context.old_node),
@@ -1119,12 +1026,11 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
                 Err(ref error) if expected(error) => {}
                 Err(_) => return Err(io::Error::other("UNEXPECTED_OLD_LOAD_ERROR").into()),
                 Ok(mut node) => {
-                    let (service_closed, management_closed) =
-                        crate::runtime::handle().block_on(async {
-                            let service_closed = node.shutdown_service().await;
-                            let management_closed = node.shutdown_management().await;
-                            (service_closed, management_closed)
-                        });
+                    let (service_closed, management_closed) = crate::runtime::handle().block_on(async {
+                        let service_closed = node.shutdown_service().await;
+                        let management_closed = node.shutdown_management().await;
+                        (service_closed, management_closed)
+                    });
                     drop(node);
                     service_closed?;
                     management_closed?;
@@ -1166,10 +1072,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
     let exchange = job.exchange(case);
     directory(&exchange)?;
     write_new(&exchange.join("request.bin"), session.request())?;
-    assert_eq!(
-        hash(&read_protected(&root_path, 17 * 1024 * 1024)?),
-        root_before_issue
-    );
+    assert_eq!(hash(&read_protected(&root_path, 17 * 1024 * 1024)?), root_before_issue);
     event(
         job,
         clock,
@@ -1181,10 +1084,7 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
         return Err(invalid().into());
     }
     let root_issued = hash(&read_protected(&root_path, 17 * 1024 * 1024)?);
-    let issued: Issued = serde_json::from_slice(&read_protected(
-        &exchange.join("issued.json"),
-        METADATA_LIMIT,
-    )?)?;
+    let issued: Issued = serde_json::from_slice(&read_protected(&exchange.join("issued.json"), METADATA_LIMIT)?)?;
     let bundle = read_protected(&exchange.join("bundle.bin"), MAX_BUNDLE)?;
     assert_eq!(issued.case, case);
     assert_eq!(issued.request_sha256, request_hash);
@@ -1214,20 +1114,14 @@ fn case_worker(job: &Job, clock: &Clock) -> PhaseResult<()> {
     let node = load_at(published, clock.wall()?, clock.now()?)?;
     verify_new(node, &facts, &proof, new_id, clock)?;
     job.check()?;
-    assert_eq!(
-        hash(&read_protected(&root_path, 17 * 1024 * 1024)?),
-        root_issued
-    );
+    assert_eq!(hash(&read_protected(&root_path, 17 * 1024 * 1024)?), root_issued);
     if case == Case::MissingIpam {
         absent(&old.join("management.state.ipam"))?;
     }
     let result = json!({"case": case, "head": issued.head, "new_node": new_id,
         "experiment_executed": true, "old_verdict": case.verdict()});
     write_json(
-        &job.private
-            .join("cases")
-            .join(case.name())
-            .join("worker-result.json"),
+        &job.private.join("cases").join(case.name()).join("worker-result.json"),
         &result,
     )?;
     event(
@@ -1269,10 +1163,7 @@ fn selfchecks() -> PhaseResult<()> {
         net: 2,
         mnt: 3,
     };
-    let child = Namespaces {
-        mnt: 4,
-        ..ns.clone()
-    };
+    let child = Namespaces { mnt: 4, ..ns.clone() };
     assert!(ns.matches(&ns, Role::Producer));
     assert!(!ns.matches(&ns, Role::Case));
     assert!(child.matches(&ns, Role::Case));
@@ -1287,10 +1178,7 @@ fn selfchecks() -> PhaseResult<()> {
         user: 1,
         ..host.clone()
     }));
-    assert!(!ns.isolated_from(&Namespaces {
-        net: 2,
-        ..host.clone()
-    }));
+    assert!(!ns.isolated_from(&Namespaces { net: 2, ..host.clone() }));
     assert!(!ns.isolated_from(&Namespaces { mnt: 3, ..host }));
     assert!(check_before(99, 100).is_ok());
     assert!(check_before(100, 100).is_err());
@@ -1311,15 +1199,10 @@ fn selfchecks() -> PhaseResult<()> {
     for (wire, expected) in [
         (r#"{"op":"advance"}"#, Command::Advance {}),
         (r#"{"op":"frozen"}"#, Command::Frozen {}),
-        (
-            r#"{"op":"issue","case":"mixed"}"#,
-            Command::Issue { case: Case::Mixed },
-        ),
+        (r#"{"op":"issue","case":"mixed"}"#, Command::Issue { case: Case::Mixed }),
         (
             r#"{"op":"case_done","case":"stale_s0"}"#,
-            Command::CaseDone {
-                case: Case::StaleS0,
-            },
+            Command::CaseDone { case: Case::StaleS0 },
         ),
         (r#"{"op":"bundle_ready"}"#, Command::BundleReady {}),
         (r#"{"op":"stop"}"#, Command::Stop {}),
@@ -1335,10 +1218,7 @@ fn selfchecks() -> PhaseResult<()> {
         r#"{"op":0}"#,
         r#"["advance"]"#,
     ] {
-        assert!(
-            decode_object::<Command>(value.as_bytes()).is_err(),
-            "{value}"
-        );
+        assert!(decode_object::<Command>(value.as_bytes()).is_err(), "{value}");
     }
     let job = json!({"role":"producer", "private":private, "case":null,
         "parent_ns":ns, "work_end_ns":100, "cleanup_end_ns":115, "case_end_ns":null});
@@ -1383,9 +1263,7 @@ fn owned_rejoin_helper() -> PhaseResult<()> {
     };
     // Reject the initial user namespace before opening even the caller-selected job file.
     let mut mapping = Vec::new();
-    File::open("/proc/self/uid_map")?
-        .take(4097)
-        .read_to_end(&mut mapping)?;
+    File::open("/proc/self/uid_map")?.take(4097).read_to_end(&mut mapping)?;
     if mapping.len() > 4096 {
         return Err(invalid().into());
     }

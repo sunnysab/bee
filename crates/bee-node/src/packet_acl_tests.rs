@@ -51,13 +51,9 @@ fn local_policy_denies_real_tx_and_rx_for_tcp_udp_and_icmp() {
     session(&mut nodes, 0, 1, 0).unwrap();
     let path = path(&mut nodes, &[0, 1], 0).unwrap();
     let bucket = DropReason::PacketAclDenied as usize;
-    for (index, (number, proto)) in [
-        (6, PacketProto::Tcp),
-        (17, PacketProto::Udp),
-        (1, PacketProto::Icmp),
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, (number, proto)) in [(6, PacketProto::Tcp), (17, PacketProto::Udp), (1, PacketProto::Icmp)]
+        .into_iter()
+        .enumerate()
     {
         let bytes = packet(number);
         nodes[0].set_local_packet_acl(vec![rule(proto)]);
@@ -65,19 +61,13 @@ fn local_policy_denies_real_tx_and_rx_for_tcp_udp_and_icmp() {
             nodes[0].send_packet(path, &bytes, 8, None, 0),
             Err(Error::Rpc(RpcFailure::PacketAclDenied))
         ));
-        assert_eq!(
-            nodes[0].statistics_snapshot(WALL, 0).drops[bucket],
-            index as u64 + 1
-        );
+        assert_eq!(nodes[0].statistics_snapshot(WALL, 0).drops[bucket], index as u64 + 1);
         nodes[0].set_local_packet_acl(vec![]);
         nodes[1].set_local_packet_acl(vec![rule(proto)]);
         nodes[0].send_packet(path, &bytes, 8, None, 0).unwrap();
         pump(&mut nodes, 0).unwrap();
         assert!(nodes[1].receive_ip().is_none());
-        assert_eq!(
-            nodes[1].statistics_snapshot(WALL, 0).drops[bucket],
-            index as u64 + 1
-        );
+        assert_eq!(nodes[1].statistics_snapshot(WALL, 0).drops[bucket], index as u64 + 1);
         nodes[1].set_local_packet_acl(vec![]);
         nodes[0].send_packet(path, &bytes, 8, None, 0).unwrap();
         pump(&mut nodes, 0).unwrap();

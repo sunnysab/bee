@@ -18,8 +18,8 @@
 //! never accumulates a backlog.
 
 use crate::telemetry::{
-    BOUNDS_US, CLAIM_STATES, Counter, DropReason, Gauge, HistogramKind, LookupSize, MappingFailure,
-    Registry, Snapshot, TransportSnapshot,
+    BOUNDS_US, CLAIM_STATES, Counter, DropReason, Gauge, HistogramKind, LookupSize, MappingFailure, Registry, Snapshot,
+    TransportSnapshot,
 };
 use opentelemetry::{KeyValue, metrics::MeterProvider};
 use opentelemetry_otlp::{MetricExporter, RetryPolicy, WithExportConfig, WithHttpConfig};
@@ -74,9 +74,7 @@ impl Exporter {
             .with_retry_policy(RetryPolicy::disabled())
             .build()
             .map_err(|_| bee_core::Error::Invalid("OTEL_BUILD_FAILED"))?;
-        let reader = PeriodicReader::builder(exporter)
-            .with_interval(EXPORT_INTERVAL)
-            .build();
+        let reader = PeriodicReader::builder(exporter).with_interval(EXPORT_INTERVAL).build();
         let resource = Resource::builder_empty()
             .with_service_name(SERVICE_NAME)
             .with_attribute(KeyValue::new("component", COMPONENT))
@@ -113,10 +111,7 @@ impl Exporter {
             .with_callback(move |observer| {
                 let snapshot = drops.snapshot();
                 for (index, reason) in DropReason::ALL.iter().enumerate() {
-                    observer.observe(
-                        snapshot.drops[index],
-                        &[KeyValue::new("reason", reason.name())],
-                    );
+                    observer.observe(snapshot.drops[index], &[KeyValue::new("reason", reason.name())]);
                 }
             })
             .build();
@@ -139,10 +134,7 @@ impl Exporter {
             .with_callback(move |observer| {
                 let snapshot = lookups.snapshot();
                 for (index, size) in LookupSize::ALL.iter().enumerate() {
-                    observer.observe(
-                        snapshot.lookup_results[index],
-                        &[KeyValue::new("bucket", size.name())],
-                    );
+                    observer.observe(snapshot.lookup_results[index], &[KeyValue::new("bucket", size.name())]);
                 }
             })
             .build();
@@ -285,9 +277,9 @@ pub(crate) fn endpoint_url(endpoint: &str) -> bee_core::Result<String> {
         .strip_prefix("http://")
         .ok_or(bee_core::Error::Invalid("OTEL_BAD_ENDPOINT"))?;
     let rejected = endpoint.len() > ENDPOINT_MAX
-        || endpoint.bytes().any(|byte| {
-            byte.is_ascii_control() || byte == b' ' || byte == b'@' || byte == b'?' || byte == b'#'
-        });
+        || endpoint
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ' || byte == b'@' || byte == b'?' || byte == b'#');
     if rejected {
         return Err(bee_core::Error::Invalid("OTEL_BAD_ENDPOINT"));
     }

@@ -32,12 +32,9 @@ impl Node {
 
     #[cfg(windows)]
     pub(crate) fn peering_import(&self, remote: IpAddr) -> Option<&PeeringRoute> {
-        self.peering_routes().iter().find(|route| {
-            route
-                .import_prefixes
-                .iter()
-                .any(|prefix| prefix.contains(remote))
-        })
+        self.peering_routes()
+            .iter()
+            .find(|route| route.import_prefixes.iter().any(|prefix| prefix.contains(remote)))
     }
 
     #[cfg(windows)]
@@ -55,11 +52,7 @@ impl Node {
         now: u64,
     ) -> bool {
         let own = self.id();
-        let local_owner = if route.local_gateway == own {
-            peer
-        } else {
-            own
-        };
+        let local_owner = if route.local_gateway == own { peer } else { own };
         peer != own
             && (route.local_gateway == own || self.member_gateway(route) == Some(peer))
             && route.exports(local)
@@ -90,10 +83,7 @@ impl Node {
         };
         let own = self.id();
         // 网关出站的跨网形状只由已认证 peering 入口发送，不能用于普通本机发包。
-        if let Some(route) = self
-            .peering_import(local)
-            .filter(|route| route.local_gateway == own)
-        {
+        if let Some(route) = self.peering_import(local).filter(|route| route.local_gateway == own) {
             return Some(!outgoing && self.peering_member_shape(route, peer, remote, local, now));
         }
         self.peering_member_authorizes_remote(peer, local, remote, now)
@@ -107,40 +97,27 @@ impl Node {
         remote: IpAddr,
         now: u64,
     ) -> Option<bool> {
-        self.peering_import(remote).map(|route| {
-            route.local_gateway != self.id()
-                && self.peering_member_shape(route, peer, local, remote, now)
+        self.peering_import(remote)
+            .map(|route| route.local_gateway != self.id() && self.peering_member_shape(route, peer, local, remote, now))
+    }
+
+    pub(crate) fn peering_is_member_address(&self, address: IpAddr, owner: NodeId, now: u64) -> bool {
+        self.access_gate.management_view.as_ref().is_some_and(|view| {
+            view.active()
+                && view
+                    .addresses
+                    .member_owner_at(address, &view.state, view.wall_at(Some(now)))
+                    == Some(owner)
         })
     }
 
-    pub(crate) fn peering_is_member_address(
-        &self,
-        address: IpAddr,
-        owner: NodeId,
-        now: u64,
-    ) -> bool {
-        self.access_gate
-            .management_view
-            .as_ref()
-            .is_some_and(|view| {
-                view.active()
-                    && view
-                        .addresses
-                        .member_owner_at(address, &view.state, view.wall_at(Some(now)))
-                        == Some(owner)
-            })
-    }
-
     pub(crate) fn peering_is_external(&self, address: IpAddr, now: u64) -> bool {
-        self.access_gate
-            .management_view
-            .as_ref()
-            .is_some_and(|view| {
-                view.active()
-                    && view
-                        .addresses
-                        .owner_at(address, &view.state, view.wall_at(Some(now)))
-                        .is_none()
-            })
+        self.access_gate.management_view.as_ref().is_some_and(|view| {
+            view.active()
+                && view
+                    .addresses
+                    .owner_at(address, &view.state, view.wall_at(Some(now)))
+                    .is_none()
+        })
     }
 }

@@ -35,14 +35,7 @@ fn reply(lab: &mut Lab, source: usize, target: usize, mismatch: bool) {
     let address = lab.nodes[target].addresses().unwrap()[0];
     let endpoint = lab.nodes[source].udp_endpoint(target_id, address).unwrap();
     let packet = lab.nodes[source]
-        .sign_packet(
-            target_id,
-            target_id,
-            &payload,
-            WALL + 1,
-            1000,
-            Some(endpoint),
-        )
+        .sign_packet(target_id, target_id, &payload, WALL + 1, 1000, Some(endpoint))
         .unwrap();
     lab.nodes[source].transmit(&packet, 1000).unwrap();
     lab.nodes[target].poll(WALL + 1, 1100).unwrap();
@@ -78,20 +71,14 @@ fn a_translating_bootstrap_udp_path_publishes_the_actual_observed_socket() {
         .directory
         .remove(&home);
     let ticket = lab.nodes[0].enrollment.as_ref().unwrap().own.clone();
-    lab.nodes[1]
-        .add_bootstrap(ticket, vec![external], WALL, 0)
-        .unwrap();
+    lab.nodes[1].add_bootstrap(ticket, vec![external], WALL, 0).unwrap();
     let mut buffer = [0; 1200];
     for now in (0..=6500).step_by(25) {
         for _ in 0..4 {
             for _ in 0..64 {
                 match proxy.recv_from(&mut buffer) {
                     Ok((length, source)) if source == home_addr || source == client_addr => {
-                        let target = if source == home_addr {
-                            client_addr
-                        } else {
-                            home_addr
-                        };
+                        let target = if source == home_addr { client_addr } else { home_addr };
                         proxy.send_to(&buffer[..length], target).unwrap();
                     }
                     Ok(_) => panic!("unexpected proxy peer"),
@@ -120,14 +107,8 @@ fn a_translating_bootstrap_udp_path_publishes_the_actual_observed_socket() {
     assert!(records.iter().any(|record| record.id() == client
         && matches!(&record.body, Body::Node { endpoints, .. } if endpoints.iter().any(|hint| hint.address == external))));
     let endpoints = lab.nodes[1].local_node_endpoints(6500).unwrap();
-    let reflected = endpoints
-        .iter()
-        .find(|hint| hint.address == external)
-        .unwrap();
-    let bound = endpoints
-        .iter()
-        .find(|hint| hint.address == client_addr)
-        .unwrap();
+    let reflected = endpoints.iter().find(|hint| hint.address == external).unwrap();
+    let bound = endpoints.iter().find(|hint| hint.address == client_addr).unwrap();
     assert!(
         reflected.priority < bound.priority,
         "authenticated reflection must precede the bind candidate"
@@ -153,10 +134,7 @@ fn a_reflected_private_wan_is_kept_only_by_a_loopback_lab() {
     let loopback = [SocketAddr::from(([127, 0, 0, 1], 47817u16))];
     let production = [SocketAddr::from(([192, 0, 2, 10], 47817u16))];
     // A loopback lab keeps the honest answer its own translator reported.
-    assert!(!reflected_observation_refused(
-        "127.0.0.2".parse().unwrap(),
-        &loopback
-    ));
+    assert!(!reflected_observation_refused("127.0.0.2".parse().unwrap(), &loopback));
     // A production host refuses every special-use block a hostile member could name ...
     for denied in [
         "127.0.0.2",
@@ -173,10 +151,7 @@ fn a_reflected_private_wan_is_kept_only_by_a_loopback_lab() {
         );
     }
     // ... and keeps the ordinary public WAN.
-    assert!(!reflected_observation_refused(
-        "8.8.8.8".parse().unwrap(),
-        &production
-    ));
+    assert!(!reflected_observation_refused("8.8.8.8".parse().unwrap(), &production));
 }
 
 #[test]
@@ -202,9 +177,7 @@ fn bootstrap_revocation_withdraws_its_reflected_hint_and_queued_publication() {
     claims.data = false;
     claims.relay = false;
     let ticket = bee_core::membership::Ticket::sign(claims, &lab.root).unwrap();
-    lab.nodes[1]
-        .admit_member_ticket(ticket, WALL + 2, 2000)
-        .unwrap();
+    lab.nodes[1].admit_member_ticket(ticket, WALL + 2, 2000).unwrap();
     assert!(!advertised(&mut lab, 1, 2000));
     assert!(lab.nodes[1].current_local_publication(2000).is_none());
 }
@@ -279,23 +252,13 @@ fn native_dynamic_bootstrap_stays_metadata_until_authenticated_discovery() {
                 );
                 assert_eq!(node.path_runtime.routes.contains_key(&peer), direct);
                 if accepted {
-                    assert!(
-                        node.enrollment
-                            .as_ref()
-                            .unwrap()
-                            .autonomy
-                            .bootstrap
-                            .contains(&peer)
-                    );
+                    assert!(node.enrollment.as_ref().unwrap().autonomy.bootstrap.contains(&peer));
                     // A repeated pin is either the same configuration again or another candidate
                     // for a peer that is still only a candidate; neither may create a second
                     // Neighbor or spend a datagram.
                     let repeated = node.add_bootstrap(ticket, vec![remote], WALL, 0);
                     if direct {
-                        assert!(matches!(
-                            repeated,
-                            Err(Error::Invalid("BOOTSTRAP_ALREADY_CONFIGURED"))
-                        ));
+                        assert!(matches!(repeated, Err(Error::Invalid("BOOTSTRAP_ALREADY_CONFIGURED"))));
                     } else {
                         // A dynamic candidate is not a Neighbor yet, so a repeated pin is either the
                         // same configuration again or one more candidate, and neither spends a

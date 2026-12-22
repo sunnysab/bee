@@ -9,13 +9,7 @@ impl Node {
         self.begin_handshake(peer, Mode::NeighborAuth, wall, now)
     }
     /// Explicitly validate another locally configured transport tuple; this creates a new Hop epoch.
-    pub fn begin_neighbor_at(
-        &mut self,
-        peer: NodeId,
-        address: SocketAddr,
-        wall: u64,
-        now: u64,
-    ) -> Result<PathId> {
+    pub fn begin_neighbor_at(&mut self, peer: NodeId, address: SocketAddr, wall: u64, now: u64) -> Result<PathId> {
         self.begin_handshake_at(peer, Mode::NeighborAuth, wall, now, Some(address), None)
     }
     /// Select the actual local socket for an explicitly configured direct Neighbor.
@@ -27,14 +21,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<PathId> {
-        self.begin_handshake_at(
-            peer,
-            Mode::NeighborAuth,
-            wall,
-            now,
-            Some(address),
-            Some(socket),
-        )
+        self.begin_handshake_at(peer, Mode::NeighborAuth, wall, now, Some(address), Some(socket))
     }
     fn begin_handshake(&mut self, peer: NodeId, mode: Mode, wall: u64, now: u64) -> Result<PathId> {
         self.begin_handshake_at(peer, mode, wall, now, None, None)
@@ -48,9 +35,7 @@ impl Node {
         address: Option<SocketAddr>,
         socket: Option<usize>,
     ) -> Result<PathId> {
-        self.native_operation(|node| {
-            node.begin_handshake_at_active(peer, mode, wall, now, address, socket)
-        })
+        self.native_operation(|node| node.begin_handshake_at_active(peer, mode, wall, now, address, socket))
     }
 
     pub(crate) fn begin_handshake_at_active(
@@ -97,8 +82,7 @@ impl Node {
         if mode == Mode::NeighborAuth {
             self.path_runtime.check_neighbor_policy(peer)?;
             if let Some(address) = address {
-                self.path_runtime
-                    .check_policy_family(peer, address.is_ipv6())?;
+                self.path_runtime.check_policy_family(peer, address.is_ipv6())?;
             }
         }
         #[cfg(any(target_os = "linux", windows))]
@@ -133,8 +117,7 @@ impl Node {
                 Err(error) => return Err(error),
             },
         };
-        self.session_engine
-            .check_peer_capacity(peer, &self.limits)?;
+        self.session_engine.check_peer_capacity(peer, &self.limits)?;
         let mut target = self.udp_endpoint(next, address)?;
         if let Some(socket) = socket {
             if self
@@ -150,46 +133,29 @@ impl Node {
             }
             target.socket = socket;
         }
-        let tcp_edge = self
-            .transports
-            .tcp
-            .get(&(target.socket, address))
-            .filter(|edge| {
-                edge.peer == next
-                    && (mode != Mode::NeighborAuth
-                        || edge.allows_signal1(tcp::SignalRole::Initiator))
-            });
+        let tcp_edge = self.transports.tcp.get(&(target.socket, address)).filter(|edge| {
+            edge.peer == next && (mode != Mode::NeighborAuth || edge.allows_signal1(tcp::SignalRole::Initiator))
+        });
         target.tcp = tcp.unwrap_or_else(|| {
             tcp_edge.is_some_and(|edge| {
                 self.transports.tcp_only
-                    || (socket.is_none()
-                        && (mode == Mode::NeighborAuth || edge.ready && edge.until > now))
+                    || (socket.is_none() && (mode == Mode::NeighborAuth || edge.ready && edge.until > now))
             })
         });
         if target.tcp && tcp_edge.is_none() {
             return Err(Error::Invalid("TCP_PEER_MISMATCH"));
         }
-        self.session_engine
-            .check_neighbor_busy(peer, mode, target.tcp)?;
+        self.session_engine.check_neighbor_busy(peer, mode, target.tcp)?;
         #[cfg(any(target_os = "linux", windows))]
         let ticket = if mode == Mode::NeighborAuth {
-            self.enrollment
-                .as_ref()
-                .map(|state| state.own.encode())
-                .transpose()?
+            self.enrollment.as_ref().map(|state| state.own.encode()).transpose()?
         } else {
             None
         };
         #[cfg(not(any(target_os = "linux", windows)))]
         let ticket: Option<Vec<u8>> = None;
-        let (id, mut half_open, payload) = SessionEngine::begin_signal(
-            &self.identity,
-            &self.trust,
-            (peer, mode),
-            (wall, now),
-            target,
-            ticket,
-        )?;
+        let (id, mut half_open, payload) =
+            SessionEngine::begin_signal(&self.identity, &self.trust, (peer, mode), (wall, now), target, ticket)?;
         if mode == Mode::NeighborAuth && !target.tcp {
             half_open.udp_generation = self
                 .transports
@@ -282,9 +248,7 @@ impl Node {
     ) -> Result<(Datagram, session_engine::Prepared)> {
         let announce_pmtu = prepared.mode() == Mode::NeighborAuth
             && matches!(prepared.reply(), Some(Payload::SessionReady { .. }))
-            && address.is_some_and(|endpoint| {
-                !endpoint.tcp && self.transports.pmtu_platform_ready(endpoint.socket)
-            });
+            && address.is_some_and(|endpoint| !endpoint.tcp && self.transports.pmtu_platform_ready(endpoint.socket));
         let packet = match self.sign_packet_with(
             next,
             peer,
@@ -300,28 +264,20 @@ impl Node {
             }
         };
         #[cfg(all(test, target_os = "windows"))]
-        let sent = crate::native_io::windows_tests::fail_once(
-            self.id(),
-            crate::native_io::windows_tests::Fault::Reply,
-        )
-        .and_then(|()| self.transmit(&packet, now));
+        let sent = crate::native_io::windows_tests::fail_once(self.id(), crate::native_io::windows_tests::Fault::Reply)
+            .and_then(|()| self.transmit(&packet, now));
         #[cfg(not(all(test, target_os = "windows")))]
         let sent = self.transmit(&packet, now);
         if let Err(error) = sent {
             let message = packet.bytes[9..25].try_into().expect("signed header");
-            let failure = self
-                .session_engine
-                .send_failed(prepared, error, Some(message));
+            let failure = self.session_engine.send_failed(prepared, error, Some(message));
             return Err(self.session_failure(failure));
         }
         if announce_pmtu
             && let Some(Payload::SessionReady { id, .. }) = prepared.reply()
             && let Some(handshake) = self.session_engine.handshakes.get_mut(id)
         {
-            let signed = bee_wire::envelope::SignedFrame::decode(
-                &packet.bytes,
-                bee_wire::envelope::STREAM_MAX,
-            )?;
+            let signed = bee_wire::envelope::SignedFrame::decode(&packet.bytes, bee_wire::envelope::STREAM_MAX)?;
             handshake.local_pmtu = bee_wire::control::session_ready_pmtu(signed.payload)?;
         }
         Ok((packet, prepared))
@@ -418,18 +374,16 @@ impl Node {
                                         .is_some_and(|until| *until > now)
                                 })
                             }));
-                    let (discard, result) =
-                        self.session_engine
-                            .initial_conflicts(session_engine::InitialContext {
-                                local: self.id(),
-                                peer: e.origin,
-                                mode: *mode,
-                                tcp: address.is_some_and(|a| a.tcp),
-                                member,
-                                introduction_proven,
-                                placeholder: self.discovery_placeholder(e.origin),
-                                live_tuple: self.live(now).contains(&e.origin),
-                            });
+                    let (discard, result) = self.session_engine.initial_conflicts(session_engine::InitialContext {
+                        local: self.id(),
+                        peer: e.origin,
+                        mode: *mode,
+                        tcp: address.is_some_and(|a| a.tcp),
+                        member,
+                        introduction_proven,
+                        placeholder: self.discovery_placeholder(e.origin),
+                        live_tuple: self.live(now).contains(&e.origin),
+                    });
                     self.discard_initial_handshakes(&discard);
                     if let Err(error) = result {
                         if noise_precharged {
@@ -511,44 +465,32 @@ impl Node {
                 } else {
                     None
                 };
-                let (packet, prepared) = self.send_session_reply(
-                    prepared,
-                    (next, e.origin),
-                    target,
-                    announce,
-                    (wall, now),
-                )?;
+                let (packet, prepared) =
+                    self.send_session_reply(prepared, (next, e.origin), target, announce, (wall, now))?;
                 self.session_engine.sent(prepared, false);
                 Ok(vec![packet])
             }
             Payload::SessionReady { id, .. } => {
-                let mut prepared =
-                    self.session_engine
-                        .prepare_ready(session_engine::ReadyInput {
-                            envelope: e,
-                            address,
-                            now,
-                            bench: peer_bench && self.bench_announce(),
-                            pmtu: if address.is_some_and(|endpoint| {
-                                !endpoint.tcp
-                                    && self.transports.pmtu_platform_ready(endpoint.socket)
-                            }) {
-                                peer_pmtu
-                            } else {
-                                None
-                            },
-                            max_sessions: limits.sessions,
-                        })?;
+                let mut prepared = self.session_engine.prepare_ready(session_engine::ReadyInput {
+                    envelope: e,
+                    address,
+                    now,
+                    bench: peer_bench && self.bench_announce(),
+                    pmtu: if address
+                        .is_some_and(|endpoint| !endpoint.tcp && self.transports.pmtu_platform_ready(endpoint.socket))
+                    {
+                        peer_pmtu
+                    } else {
+                        None
+                    },
+                    max_sessions: limits.sessions,
+                })?;
                 let mode = prepared.mode();
                 if let Err(error) = self.authorize_session(mode, e.origin, address) {
                     let failure = self.session_engine.authorization_failed(*id, error);
                     return Err(self.session_failure(failure));
                 }
-                let publish_route = self
-                    .transports
-                    .neighbors
-                    .get(&e.origin)
-                    .is_some_and(|n| n.dynamic)
+                let publish_route = self.transports.neighbors.get(&e.origin).is_some_and(|n| n.dynamic)
                     && !self.path_runtime.routes.contains_key(&e.origin);
                 if publish_route && self.path_runtime.routes.len() >= 4096 {
                     return Err(Error::Path(bee_core::PathError::ResourceLimited));
@@ -582,11 +524,7 @@ impl Node {
                     } else {
                         self.route_next(e.origin)?
                     };
-                    let target = if mode == Mode::NeighborAuth {
-                        address
-                    } else {
-                        None
-                    };
+                    let target = if mode == Mode::NeighborAuth { address } else { None };
                     let (packet, ready) = self.send_session_reply(
                         prepared,
                         (next, e.origin),
@@ -609,9 +547,8 @@ impl Node {
                 if mode == Mode::NeighborAuth
                     && let Payload::SessionReady { epoch, .. } = &e.payload
                     && let Some(maximum) = peer_pmtu
-                    && let Some(endpoint) = address.filter(|endpoint| {
-                        !endpoint.tcp && self.transports.pmtu_platform_ready(endpoint.socket)
-                    })
+                    && let Some(endpoint) =
+                        address.filter(|endpoint| !endpoint.tcp && self.transports.pmtu_platform_ready(endpoint.socket))
                     && let Some(socket) = self.transports.sockets.get(endpoint.socket)
                 {
                     let key = PmtuKey {
@@ -662,10 +599,7 @@ impl Node {
                             (h.socket, remote),
                             *id,
                             *epoch,
-                            (
-                                address.map(|endpoint| (endpoint.socket, endpoint.address)),
-                                udp_arrival,
-                            ),
+                            (address.map(|endpoint| (endpoint.socket, endpoint.address)), udp_arrival),
                             now,
                         );
                     }

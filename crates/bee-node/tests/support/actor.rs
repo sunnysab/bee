@@ -17,10 +17,7 @@ use std::{
 };
 
 pub(super) fn wall() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 pub(super) fn emit(value: Value) {
     println!("DURABLE_ACTOR {value}");
@@ -45,9 +42,7 @@ pub(super) fn actor_probe(packet: &[u8]) -> Option<u32> {
 }
 pub(super) fn command_line(reader: &mut impl BufRead) -> Option<String> {
     let mut line = String::new();
-    let read = std::io::Read::take(reader, 4097)
-        .read_line(&mut line)
-        .unwrap();
+    let read = std::io::Read::take(reader, 4097).read_line(&mut line).unwrap();
     if read == 0 {
         return None;
     }
@@ -76,9 +71,7 @@ fn trace_line(snapshot: &Value) -> String {
 }
 fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
     let resources = n.resources();
-    let graph = n
-        .mesh_topology(wall, now)
-        .expect("membership enrollment enabled");
+    let graph = n.mesh_topology(wall, now).expect("membership enrollment enabled");
     let nodes: Vec<_> = graph
         .nodes
         .values()
@@ -126,11 +119,7 @@ fn snapshot(n: &Node, role: &str, peer: NodeId, wall: u64, now: u64) -> Value {
     })
 }
 
-fn management(
-    dir: &std::path::Path,
-    name: &str,
-    root: [u8; 32],
-) -> bee_local_config::management_store::Config {
+fn management(dir: &std::path::Path, name: &str, root: [u8; 32]) -> bee_local_config::management_store::Config {
     let state_file = dir.join(format!("{name}.management"));
     // A restart binds the same governance store the first process created, so
     // creation is only requested while the file is still absent.
@@ -144,12 +133,7 @@ fn management(
     }
 }
 
-pub(super) fn prepare_management(
-    dir: &Path,
-    root: &Identity,
-    identities: [Identity; 2],
-    wall: u64,
-) {
+pub(super) fn prepare_management(dir: &Path, root: &Identity, identities: [Identity; 2], wall: u64) {
     use bee_core::management::{self as gov, Action, Op, OperationClaims, PERMANENT, State};
 
     // Minimal durable counterpart of autonomy::tests::Lab::management_state:
@@ -217,11 +201,7 @@ pub(super) fn prepare_management(
             }));
         }
     }
-    for ((role, identity), state) in ["a", "b"]
-        .into_iter()
-        .zip(identities)
-        .zip([state.clone(), state])
-    {
+    for ((role, identity), state) in ["a", "b"].into_iter().zip(identities).zip([state.clone(), state]) {
         let owner = identity.id();
         // Production SDK first startup also accepts empty governance with a valid ticket.
         // Successful binding does not authorize communication: governance still fails closed
@@ -297,23 +277,13 @@ pub(super) fn run() {
     if let Ok(config) = std::env::var("BEE_TEST_BOOTSTRAPS") {
         let seeds: Vec<(String, String)> = serde_json::from_str(&config).unwrap();
         for (seed, address) in seeds {
-            n.add_bootstrap(
-                ticket(&dir, &seed),
-                vec![address.parse().unwrap()],
-                wall(),
-                0,
-            )
-            .expect("bootstrap failed");
+            n.add_bootstrap(ticket(&dir, &seed), vec![address.parse().unwrap()], wall(), 0)
+                .expect("bootstrap failed");
         }
     } else if role == "b" {
         n.add_bootstrap(
             other,
-            vec![
-                std::env::var("BEE_TEST_DURABLE_BOOTSTRAP")
-                    .unwrap()
-                    .parse()
-                    .unwrap(),
-            ],
+            vec![std::env::var("BEE_TEST_DURABLE_BOOTSTRAP").unwrap().parse().unwrap()],
             wall(),
             0,
         )
@@ -438,9 +408,7 @@ pub(super) fn run() {
             packet[2..4].copy_from_slice(&24u16.to_be_bytes());
             packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
             packet[16..20].copy_from_slice(&[10, 0, 0, 1]);
-            let probe = completed_probes
-                .checked_add(1)
-                .expect("bounded actor probe count");
+            let probe = completed_probes.checked_add(1).expect("bounded actor probe count");
             packet[20..24].copy_from_slice(&probe.to_be_bytes());
             let flow = FlowKey {
                 source: "10.0.0.2".parse().unwrap(),
@@ -459,9 +427,7 @@ pub(super) fn run() {
                     send = false;
                 }
                 // These readiness errors precede encryption; this is the application's next attempt.
-                Err(bee_core::Error::Path(
-                    bee_core::PathError::NoValidatedPath | bee_core::PathError::NoSession,
-                )) => {}
+                Err(bee_core::Error::Path(bee_core::PathError::NoValidatedPath | bee_core::PathError::NoSession)) => {}
                 Err(error) => panic!("business send failed: {error}"),
             }
         }
@@ -471,9 +437,7 @@ pub(super) fn run() {
             );
         }
         if attempt.is_some_and(|until| now >= until) {
-            emit(
-                json!({"event":"attempt","sessions":n.session_count(),"hops":n.resources().hop_epochs}),
-            );
+            emit(json!({"event":"attempt","sessions":n.session_count(),"hops":n.resources().hop_epochs}));
             attempt = None;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -495,10 +459,7 @@ fn diagnostics_snapshot_is_bounded_and_contains_only_public_state() {
         std::process::id(),
         hex(&bee_core::random::<8>().unwrap())
     ));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&directory)
-        .unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
     let directory = Temp(directory);
     let authority = Identity::generate().unwrap();
     let identity = Identity::generate().unwrap();
@@ -533,12 +494,7 @@ fn diagnostics_snapshot_is_bounded_and_contains_only_public_state() {
     .unwrap();
     node.poll(now, 0).unwrap();
     let mut value = snapshot(&node, "b", node.id(), now, 0);
-    let keys: std::collections::BTreeSet<_> = value
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
+    let keys: std::collections::BTreeSet<_> = value.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
         keys,
         [

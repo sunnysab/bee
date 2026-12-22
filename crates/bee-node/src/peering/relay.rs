@@ -51,9 +51,7 @@ pub(crate) struct RelayState {
 impl RelayState {
     pub(crate) fn synthetic_for(&self, peer: NodeId, endpoint: Endpoint) -> bool {
         self.peers.get(&peer).is_some_and(|binding| {
-            !endpoint.tcp
-                && binding.socket == endpoint.socket
-                && binding.synthetic == endpoint.address
+            !endpoint.tcp && binding.socket == endpoint.socket && binding.synthetic == endpoint.address
         })
     }
 }
@@ -142,23 +140,13 @@ impl Node {
                     .validated_until(relay, entry.endpoint)
                     .unwrap_or(u64::MAX),
             );
-            return Some((
-                key,
-                entry.endpoint.socket,
-                entry.credential_expires,
-                deadline,
-            ));
+            return Some((key, entry.endpoint.socket, entry.credential_expires, deadline));
         }
         None
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    fn relay_synthetic_address(
-        &self,
-        peer: NodeId,
-        ipv6: bool,
-        previous: Option<SocketAddr>,
-    ) -> SocketAddr {
+    fn relay_synthetic_address(&self, peer: NodeId, ipv6: bool, previous: Option<SocketAddr>) -> SocketAddr {
         let occupied = |address: SocketAddr| {
             self.transports
                 .neighbors
@@ -179,9 +167,7 @@ impl Node {
         }
         let base = u16::from_be_bytes([peer[0], peer[1]]);
         for offset in 0..2048u16 {
-            let port = 39000u16
-                .saturating_add((base.wrapping_add(offset)) % 24000)
-                .max(1024);
+            let port = 39000u16.saturating_add((base.wrapping_add(offset)) % 24000).max(1024);
             let address = if ipv6 {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)
             } else {
@@ -243,12 +229,7 @@ impl Node {
         } = attach;
         let local = self.transports.udp_local(socket)?;
         let ipv6 = local.is_ipv6();
-        let previous = self
-            .peering
-            .relay
-            .peers
-            .get(&peer)
-            .map(|binding| binding.synthetic);
+        let previous = self.peering.relay.peers.get(&peer).map(|binding| binding.synthetic);
         let synthetic = self.relay_synthetic_address(peer, ipv6, previous);
         let until = now
             .saturating_add(RELAY_VALID_MS)
@@ -275,8 +256,7 @@ impl Node {
             neighbor.configured.insert(synthetic);
             neighbor.validated.insert((socket, synthetic), until);
         } else {
-            self.transports
-                .insert_neighbor(peer, vec![synthetic], &self.limits);
+            self.transports.insert_neighbor(peer, vec![synthetic], &self.limits);
             if let Some(neighbor) = self.transports.neighbors.get_mut(&peer) {
                 neighbor.validated.insert((socket, synthetic), until);
             }
@@ -300,8 +280,7 @@ impl Node {
         self.clock_wall = wall;
         self.check_management_available()?;
         let approvals = self.peering.relay_approvals(self, wall, now);
-        let mut desired: BTreeMap<NodeId, (PeeringRelay, [u8; 32], usize, u64, u64)> =
-            BTreeMap::new();
+        let mut desired: BTreeMap<NodeId, (PeeringRelay, [u8; 32], usize, u64, u64)> = BTreeMap::new();
         for approval in approvals {
             if approval.relay == self.id()
                 || approval.remote_network == self.trust.network
@@ -312,13 +291,9 @@ impl Node {
             if self.check_member_lease(self.id(), now, true).is_err() {
                 continue;
             }
-            let Some((key, socket, expires, deadline)) = self.relay_dynamic_link(
-                approval.relay,
-                approval.remote_network,
-                approval.remote_root,
-                wall,
-                now,
-            ) else {
+            let Some((key, socket, expires, deadline)) =
+                self.relay_dynamic_link(approval.relay, approval.remote_network, approval.remote_root, wall, now)
+            else {
                 continue;
             };
             for peer in &approval.nodes {
@@ -368,13 +343,14 @@ impl Node {
                 // 续期伪端点的本地验证期限；授权或中继会话到期前会自动失效。
                 if let Some(binding) = self.peering.relay.peers.get(&peer) {
                     let synthetic = binding.synthetic;
-                    let until = now.saturating_add(RELAY_VALID_MS).min(deadline).min(
-                        if expires == PERMANENT {
+                    let until = now
+                        .saturating_add(RELAY_VALID_MS)
+                        .min(deadline)
+                        .min(if expires == PERMANENT {
                             u64::MAX
                         } else {
                             now.saturating_add(expires.saturating_sub(wall).saturating_mul(1000))
-                        },
-                    );
+                        });
                     if let Some(neighbor) = self.transports.neighbors.get_mut(&peer) {
                         neighbor.endpoints.insert(synthetic);
                         neighbor.configured.insert(synthetic);
@@ -401,11 +377,7 @@ impl Node {
         Ok(())
     }
 
-    pub(crate) fn peering_relay_status(
-        &self,
-        wall: u64,
-        now: u64,
-    ) -> crate::status::PeeringRelayStatus {
+    pub(crate) fn peering_relay_status(&self, wall: u64, now: u64) -> crate::status::PeeringRelayStatus {
         let configured = self.peering.relay_approvals(self, wall, now).len();
         let peers = self
             .peering
@@ -481,19 +453,11 @@ impl Node {
                     now,
                 )
                 .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
-            let context = PeerContextId::derive(
-                (self.trust.network, self.id()),
-                (binding.remote_network, binding.relay),
-            )?;
+            let context =
+                PeerContextId::derive((self.trust.network, self.id()), (binding.remote_network, binding.relay))?;
             // 发送前再次确认中继会话当前仍有效。
             let live = self
-                .relay_dynamic_link(
-                    binding.relay,
-                    binding.remote_network,
-                    binding.remote_root,
-                    wall,
-                    now,
-                )
+                .relay_dynamic_link(binding.relay, binding.remote_network, binding.remote_root, wall, now)
                 .is_some();
             if !live || !approval.allows(&next) {
                 return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
@@ -545,9 +509,7 @@ impl Node {
             .filter(|link| link.id == link_id)
             .and_then(|link| link.active.as_ref())
             .is_some_and(|entry| {
-                entry.endpoint.socket == socket
-                    && !entry.endpoint.tcp
-                    && self.live_dynamic_forwarding(entry, wall, now)
+                entry.endpoint.socket == socket && !entry.endpoint.tcp && self.live_dynamic_forwarding(entry, wall, now)
             });
         if !active {
             self.peering.relay.rejected_frames += 1;
@@ -591,11 +553,7 @@ impl Node {
                     {
                         return None;
                     }
-                    PeerContextId::derive(
-                        (self.trust.network, self.id()),
-                        (remote_network, frame.target),
-                    )
-                    .ok()
+                    PeerContextId::derive((self.trust.network, self.id()), (remote_network, frame.target)).ok()
                 })
                 .ok_or_else(|| {
                     self.peering.relay.rejected_frames += 1;
@@ -627,18 +585,12 @@ impl Node {
                 self.peering.relay.rejected_frames += 1;
                 Error::Rpc(RpcFailure::PeeringRelayDenied)
             })?;
-        let binding = self
-            .peering
-            .relay
-            .peers
-            .get(&frame.source)
-            .cloned()
-            .filter(|binding| {
-                binding.relay == remote
-                    && binding.remote_network == remote_network
-                    && binding.remote_root == remote_root
-                    && binding.link_context == context_key
-            });
+        let binding = self.peering.relay.peers.get(&frame.source).cloned().filter(|binding| {
+            binding.relay == remote
+                && binding.remote_network == remote_network
+                && binding.remote_root == remote_root
+                && binding.link_context == context_key
+        });
         let binding = match binding {
             Some(binding) => binding,
             None => {
@@ -661,14 +613,14 @@ impl Node {
                     .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?
             }
         };
-        let until =
-            now.saturating_add(RELAY_VALID_MS)
-                .min(deadline.1)
-                .min(if deadline.0 == PERMANENT {
-                    u64::MAX
-                } else {
-                    now.saturating_add(deadline.0.saturating_sub(wall).saturating_mul(1000))
-                });
+        let until = now
+            .saturating_add(RELAY_VALID_MS)
+            .min(deadline.1)
+            .min(if deadline.0 == PERMANENT {
+                u64::MAX
+            } else {
+                now.saturating_add(deadline.0.saturating_sub(wall).saturating_mul(1000))
+            });
         if until <= now {
             self.peering.relay.rejected_frames += 1;
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
@@ -676,9 +628,7 @@ impl Node {
         if let Some(neighbor) = self.transports.neighbors.get_mut(&frame.source) {
             neighbor.endpoints.insert(binding.synthetic);
             neighbor.configured.insert(binding.synthetic);
-            neighbor
-                .validated
-                .insert((binding.socket, binding.synthetic), until);
+            neighbor.validated.insert((binding.socket, binding.synthetic), until);
         } else {
             self.peering.relay.rejected_frames += 1;
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));

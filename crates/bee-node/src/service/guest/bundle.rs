@@ -41,19 +41,14 @@ fn number(value: &ConfigValue, key: &str) -> Result<u64> {
 pub(super) fn bytes(value: &str, max: usize) -> Result<Vec<u8>> {
     if value.len() > max * 2
         || !value.len().is_multiple_of(2)
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err(bad());
     }
     bee_core::encoding::decode_vec(value.as_bytes()).ok_or_else(bad)
 }
 fn list<'a>(value: &'a ConfigValue, key: &str, max: usize) -> Result<&'a [ConfigValue]> {
-    let v = value
-        .get(key)
-        .and_then(ConfigValue::as_array)
-        .ok_or_else(bad)?;
+    let v = value.get(key).and_then(ConfigValue::as_array).ok_or_else(bad)?;
     if v.is_empty() || v.len() > max {
         return Err(bad());
     }
@@ -158,22 +153,13 @@ impl Proof {
             rows.push(policy::Snapshot {
                 record,
                 ticket: Ticket::decode(&bytes(text(value, "ticket")?, TICKET_LEN)?)?,
-                expired: value
-                    .get("expired")
-                    .and_then(ConfigValue::as_bool)
-                    .ok_or_else(bad)?,
-                historical: value
-                    .get("historical")
-                    .and_then(ConfigValue::as_bool)
-                    .ok_or_else(bad)?,
+                expired: value.get("expired").and_then(ConfigValue::as_bool).ok_or_else(bad)?,
+                historical: value.get("historical").and_then(ConfigValue::as_bool).ok_or_else(bad)?,
             });
         }
         // Reject unrelated directory facts even when the bundle has valid signatures.
         let mut required = BTreeSet::new();
-        let mut pending = vec![
-            descriptor.guest_epoch,
-            descriptor.capabilities[index].policy_head,
-        ];
+        let mut pending = vec![descriptor.guest_epoch, descriptor.capabilities[index].policy_head];
         while let Some(id) = pending.pop() {
             if required.insert(id) {
                 let row = rows
@@ -184,19 +170,12 @@ impl Proof {
             }
         }
         if required != policy_ids {
-            return Err(Error::Guest(
-                bee_core::GuestError::UnrelatedPolicyDisclosure,
-            ));
+            return Err(Error::Guest(bee_core::GuestError::UnrelatedPolicyDisclosure));
         }
-        let mut used = BTreeSet::from([
-            node_id(&grant.origin),
-            descriptor.capabilities[index].member,
-        ]);
+        let mut used = BTreeSet::from([node_id(&grant.origin), descriptor.capabilities[index].member]);
         used.extend(rows.iter().map(|r| node_id(&r.record.origin)));
         if used != ids {
-            return Err(Error::Guest(
-                bee_core::GuestError::UnrelatedMemberDisclosure,
-            ));
+            return Err(Error::Guest(bee_core::GuestError::UnrelatedMemberDisclosure));
         }
         let mut policy = policy::State::restore(network, rows, false, &members, wall, now)?;
         let mut guests = Guests::new(network)?;
@@ -215,28 +194,24 @@ impl Proof {
         })
     }
     pub fn context(&mut self, wall: u64, now: u64) -> Result<VerifiedGuestContext> {
-        let mut context = GuestVerifier::new(&mut self.guests, &self.members, &mut self.policy)
-            .authorize(self.grant.id()?, self.index, self.local, wall, now)?;
+        let mut context = GuestVerifier::new(&mut self.guests, &self.members, &mut self.policy).authorize(
+            self.grant.id()?,
+            self.index,
+            self.local,
+            wall,
+            now,
+        )?;
         // Only after this context was authorized: the hint selects addresses, it never grants.
         if let Some((ipv4, ipv6)) = self.addresses {
             context.set_remote_guest_addresses(ipv4, ipv6)?;
         }
         Ok(context)
     }
-    pub fn admit_consent(
-        &mut self,
-        record: Record,
-        local: [u8; 16],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
-        if record.claims.kind != Kind::GuestConsent
-            || Consent::decode_body(&record.body)?.local_service != local
-        {
+    pub fn admit_consent(&mut self, record: Record, local: [u8; 16], wall: u64, now: u64) -> Result<()> {
+        if record.claims.kind != Kind::GuestConsent || Consent::decode_body(&record.body)?.local_service != local {
             return Err(bad());
         }
-        self.guests
-            .accept(record.clone(), &self.members, wall, now)?;
+        self.guests.accept(record.clone(), &self.members, wall, now)?;
         self.local = Some(local);
         self.consent = Some(record);
         self.context(wall, now)?;
@@ -253,13 +228,7 @@ impl Proof {
 }
 impl Node {
     /// Exports only a selected cap's signed authorization closure, never the ordinary directory.
-    pub fn guest_bundle(
-        &mut self,
-        grant: [u8; 32],
-        index: usize,
-        wall: u64,
-        now: u64,
-    ) -> Result<GuestBundle> {
+    pub fn guest_bundle(&mut self, grant: [u8; 32], index: usize, wall: u64, now: u64) -> Result<GuestBundle> {
         self.guest_capability(grant, index, wall, now)?;
         // Before the immutable plane borrow: a managed Member persists its own ACTIVE pair here.
         let addresses = self.guest_address_pair(grant, index, wall, now)?;
@@ -275,10 +244,7 @@ impl Node {
         if plane.guests.unavailable() || plane.policy.unavailable() {
             return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
-        plane
-            .guests
-            .grant_record(grant)
-            .map(|(_, descriptor)| descriptor)
+        plane.guests.grant_record(grant).map(|(_, descriptor)| descriptor)
     }
 
     pub(in crate::service) fn guest_bundle_read(
@@ -320,10 +286,7 @@ impl Node {
         let members = &self.enrollment.as_ref().ok_or_else(bad)?.members;
         let (record, descriptor) = plane.guests.grant_record(grant)?;
         let mut selected = BTreeMap::new();
-        let mut pending = vec![
-            descriptor.guest_epoch,
-            descriptor.capabilities[index].policy_head,
-        ];
+        let mut pending = vec![descriptor.guest_epoch, descriptor.capabilities[index].policy_head];
         while let Some(id) = pending.pop() {
             if selected.contains_key(&id) {
                 continue;
@@ -335,10 +298,7 @@ impl Node {
             pending.extend(Event::decode_body(&row.record.body)?.parents);
             selected.insert(id, row);
         }
-        let mut needed = BTreeSet::from([
-            node_id(&record.origin),
-            descriptor.capabilities[index].member,
-        ]);
+        let mut needed = BTreeSet::from([node_id(&record.origin), descriptor.capabilities[index].member]);
         needed.extend(selected.values().map(|r| node_id(&r.record.origin)));
         if needed.len() > MAX_TICKETS {
             return Err(Error::Rpc(RpcFailure::GuestProofResourceLimit));
@@ -367,9 +327,7 @@ impl Node {
             policies,
             guest_addresses: addresses.map(|(ipv4, ipv6)| GuestBundleAddresses { ipv4, ipv6 }),
         };
-        if serde_json::to_vec(&bundle).map_err(|_| bad())?.len()
-            > bee_wire::guest::refresh::MAX_BUNDLE
-        {
+        if serde_json::to_vec(&bundle).map_err(|_| bad())?.len() > bee_wire::guest::refresh::MAX_BUNDLE {
             return Err(Error::Rpc(RpcFailure::GuestProofResourceLimit));
         }
         Ok(bundle)

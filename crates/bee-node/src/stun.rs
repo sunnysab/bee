@@ -48,11 +48,7 @@ impl Node {
                 let generation = io.generation();
                 let mut samples: Vec<_> = stun
                     .iter()
-                    .filter(|s| {
-                        s.socket as usize == socket
-                            && s.generation == generation
-                            && s.local_addr == local
-                    })
+                    .filter(|s| s.socket as usize == socket && s.generation == generation && s.local_addr == local)
                     .map(|s| MappingSample {
                         source: "stun",
                         observer: None,
@@ -65,11 +61,7 @@ impl Node {
                 samples.extend(
                     reflection
                         .iter()
-                        .filter(|s| {
-                            s.socket == socket
-                                && s.generation == generation
-                                && s.local_addr == local
-                        })
+                        .filter(|s| s.socket == socket && s.generation == generation && s.local_addr == local)
                         .map(|s| MappingSample {
                             source: "bootstrap",
                             observer: Some(s.bootstrap),
@@ -166,9 +158,7 @@ impl Transaction {
         for _ in 1..self.attempts {
             delay = delay.saturating_mul(2);
         }
-        self.retransmit_at = now
-            .saturating_add(delay.min(MAX_RTO_MS))
-            .min(self.expires_at);
+        self.retransmit_at = now.saturating_add(delay.min(MAX_RTO_MS)).min(self.expires_at);
     }
 }
 
@@ -212,15 +202,11 @@ impl Collector {
     }
 
     /// 只采用与当前 socket 及其本地地址相符、仍有效的公网 IPv4 观察。
-    pub(super) fn has_public_v4_mapping(
-        &self,
-        socket: usize,
-        generation: u64,
-        local: SocketAddr,
-        now: u64,
-    ) -> bool {
+    pub(super) fn has_public_v4_mapping(&self, socket: usize, generation: u64, local: SocketAddr, now: u64) -> bool {
         self.observations.values().any(|fact| {
-            fact.socket as usize == socket && fact.generation == generation && fact.local_addr == local
+            fact.socket as usize == socket
+                && fact.generation == generation
+                && fact.local_addr == local
                 && fact.expires_at > now.max(self.now)
                 && matches!(fact.external_addr, SocketAddr::V4(addr) if bee_core::native::public_dht_target(addr))
         })
@@ -233,12 +219,10 @@ impl Collector {
         let live = |socket: u32, generation: u64, local: &SocketAddr| {
             locals.get(socket as usize).copied().flatten() == Some((generation, *local))
         };
-        self.pending.retain(|key, pending| {
-            pending.expires_at > now && live(key.socket, key.generation, &pending.local_addr)
-        });
+        self.pending
+            .retain(|key, pending| pending.expires_at > now && live(key.socket, key.generation, &pending.local_addr));
         self.observations.retain(|(socket, _), observation| {
-            observation.expires_at > now
-                && live(*socket, observation.generation, &observation.local_addr)
+            observation.expires_at > now && live(*socket, observation.generation, &observation.local_addr)
         });
     }
 
@@ -331,12 +315,7 @@ impl Collector {
 impl Node {
     /// 只从配置指定的已绑定套接字发起观测；事务的超时、重传和限流仍由 STUN 层管理。
     #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn poll_stun_servers(
-        &mut self,
-        servers: &[(usize, SocketAddr)],
-        next: &mut u64,
-        now: u64,
-    ) {
+    pub(crate) fn poll_stun_servers(&mut self, servers: &[(usize, SocketAddr)], next: &mut u64, now: u64) {
         if now < *next {
             return;
         }
@@ -363,11 +342,7 @@ impl Node {
         self.native_operation(|node| node.begin_stun_active(socket, server, now))
     }
 
-    pub(crate) fn validate_stun_target(
-        &self,
-        socket: usize,
-        server: SocketAddr,
-    ) -> Result<SocketAddr> {
+    pub(crate) fn validate_stun_target(&self, socket: usize, server: SocketAddr) -> Result<SocketAddr> {
         if self.transports.tcp_only {
             return Err(Error::Invalid("UDP_BLOCKED"));
         }
@@ -420,8 +395,7 @@ impl Node {
         // Refuse a probe that could never be recorded: capacity is re-checked under `&mut self`
         // when a reply arrives, so this is only an early, non-evicting answer.
         if self.stun.pending.len() >= MAX_PENDING
-            || (!self.stun.observations.contains_key(&key)
-                && self.stun.observations.len() >= MAX_OBSERVATIONS)
+            || (!self.stun.observations.contains_key(&key) && self.stun.observations.len() >= MAX_OBSERVATIONS)
         {
             return Err(Error::Transport(bee_core::TransportError::StunLimited));
         }
@@ -485,10 +459,7 @@ impl Node {
     /// is unsolicited and no retransmission is sent. `NO_SOCKET` keeps the same index checks as
     /// `begin_stun` without proving that the socket ever had a transaction.
     pub fn cancel_stun(&mut self, socket: usize, server: SocketAddr) -> Result<()> {
-        self.transports
-            .sockets
-            .get(socket)
-            .ok_or(Error::Invalid("NO_SOCKET"))?;
+        self.transports.sockets.get(socket).ok_or(Error::Invalid("NO_SOCKET"))?;
         self.stun
             .pending
             .retain(|key, _| key.socket != socket as u32 || key.server != server);
@@ -535,9 +506,7 @@ impl Node {
         for key in due {
             // Rate and output credit are spent before the send, exactly like the initial request.
             // If either is exhausted the pending stays due and a later tick is the retry.
-            if !self.stun.requests.can_take(1, now)
-                || !self.output.can_take(wire_stun::REQUEST_LEN, now)
-            {
+            if !self.stun.requests.can_take(1, now) || !self.output.can_take(wire_stun::REQUEST_LEN, now) {
                 continue;
             }
             self.stun.requests.take(1, now);
@@ -551,8 +520,7 @@ impl Node {
             match sent {
                 Ok(sent) if sent == request.len() => self.stats.stun_requests += 1,
                 Ok(_) => {
-                    first_error
-                        .get_or_insert(Error::Transport(bee_core::TransportError::PartialDatagram));
+                    first_error.get_or_insert(Error::Transport(bee_core::TransportError::PartialDatagram));
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -581,23 +549,14 @@ impl Node {
                 if !self.transports.udp_available(index) {
                     return None;
                 }
-                socket
-                    .local_addr()
-                    .ok()
-                    .map(|local| (socket.generation(), local))
+                socket.local_addr().ok().map(|local| (socket.generation(), local))
             })
             .collect()
     }
 
     /// Optional STUN dispatch for one already-admitted datagram. `None` means "not mine": the
     /// original Cookie/DATA/Control handling stays the only owner of every other frame.
-    pub(crate) fn stun_at(
-        &mut self,
-        socket: usize,
-        source: SocketAddr,
-        bytes: &[u8],
-        now: u64,
-    ) -> Option<Result<()>> {
+    pub(crate) fn stun_at(&mut self, socket: usize, source: SocketAddr, bytes: &[u8], now: u64) -> Option<Result<()>> {
         // Cheapest gate first: only a reply from a server this socket is waiting on may cost a
         // `local_addr` read or reach the strict parser.
         if !self
@@ -635,14 +594,12 @@ impl Node {
         Some(match self.stun.accept(matched, bytes, now, native) {
             Ok(()) => {
                 self.stats.stun_replies += 1;
-                if let Some(external) =
-                    consistent_mapping(self.stun.observations.values().filter(|fact| {
-                        fact.socket as usize == socket
-                            && fact.generation == generation
-                            && fact.local_addr == local
-                            && fact.expires_at > self.stun.now
-                    }))
-                    && self.peering.observe_mapping(socket, external, now)
+                if let Some(external) = consistent_mapping(self.stun.observations.values().filter(|fact| {
+                    fact.socket as usize == socket
+                        && fact.generation == generation
+                        && fact.local_addr == local
+                        && fact.expires_at > self.stun.now
+                })) && self.peering.observe_mapping(socket, external, now)
                 {
                     self.transports
                         .peering_mtu

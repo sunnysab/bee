@@ -22,10 +22,7 @@ fn prefix(text: &str) -> Result<CidrPrefix> {
         address.parse().map_err(|_| invalid())?,
         len.parse().map_err(|_| invalid())?,
     )?;
-    if prefix.to_string() != text
-        || !prefix.routable()
-        || !bee_platform::tun::private_prefix(prefix)
-    {
+    if prefix.to_string() != text || !prefix.routable() || !bee_platform::tun::private_prefix(prefix) {
         return Err(invalid());
     }
     Ok(prefix)
@@ -64,15 +61,12 @@ impl Node {
                     .map(|text| {
                         let p = prefix(text)?;
                         if prefixes.iter().any(|(other, owner, other_import)| {
-                            other.overlaps(&p)
-                                && !(*other == p && *owner != context && !import && !other_import)
+                            other.overlaps(&p) && !(*other == p && *owner != context && !import && !other_import)
                         }) {
                             return Err(Error::Invalid("PEERING_PREFIX_INVALID_OR_OVERLAPPING"));
                         }
                         if underlay.iter().any(|&ip| p.contains(ip)) {
-                            return Err(Error::Rpc(
-                                bee_core::RpcFailure::PeeringUnderlayPrefixConflict,
-                            ));
+                            return Err(Error::Rpc(bee_core::RpcFailure::PeeringUnderlayPrefixConflict));
                         }
                         prefixes.push((p, context, import));
                         Ok(p)

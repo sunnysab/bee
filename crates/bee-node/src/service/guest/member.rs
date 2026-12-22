@@ -62,10 +62,7 @@ impl Member {
             networks: BTreeMap::new(),
         })
     }
-    pub(crate) fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         if !self.reading {
             return std::task::Poll::Pending;
         }
@@ -110,8 +107,7 @@ impl Member {
             if let Entry::Vacant(entry) = self.networks.entry(key) {
                 let mut endpoints = node.host_endpoints()?;
                 endpoints.extend(self.host.endpoints());
-                match Network::open_current(self.device, binding.mapping, &self.policy, &endpoints)
-                {
+                match Network::open_current(self.device, binding.mapping, &self.policy, &endpoints) {
                     Ok(network) => {
                         entry.insert(network);
                     }
@@ -189,12 +185,7 @@ impl Member {
                 match self.proxies.entry(key) {
                     Entry::Occupied(entry) => renew_proxy(entry, backend),
                     Entry::Vacant(entry) => {
-                        let proxy = mapping::proxy_current(
-                            listen,
-                            backend,
-                            binding.connections,
-                            binding.rate,
-                        )?;
+                        let proxy = mapping::proxy_current(listen, backend, binding.connections, binding.rate)?;
                         entry.insert(proxy);
                     }
                 }
@@ -242,16 +233,12 @@ impl Member {
                     proxies: self
                         .proxies
                         .keys()
-                        .filter(|(grant, index, _)| {
-                            *grant == binding.grant && *index == binding.index
-                        })
+                        .filter(|(grant, index, _)| *grant == binding.grant && *index == binding.index)
                         .count(),
                     healthy_backends: self
                         .proxies
                         .iter()
-                        .filter(|((grant, index, _), _)| {
-                            *grant == binding.grant && *index == binding.index
-                        })
+                        .filter(|((grant, index, _), _)| *grant == binding.grant && *index == binding.index)
                         .map(|(_, proxy)| proxy.stats().healthy_backends)
                         .sum(),
                 })
@@ -338,9 +325,7 @@ mod tests {
             match TcpListener::bind(address) {
                 Ok(listener) => break listener,
                 // Only a still-closing descriptor is retried; every other fault fails here.
-                Err(error)
-                    if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline =>
-                {
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
                     thread::sleep(REBIND_STEP);
                 }
                 Err(error) => {
@@ -373,10 +358,7 @@ mod tests {
         renew_proxy(entry, backend_addr);
 
         assert!(std::ptr::eq(original, &proxies[&key]));
-        assert_eq!(
-            TcpListener::bind(address).unwrap_err().kind(),
-            io::ErrorKind::AddrInUse
-        );
+        assert_eq!(TcpListener::bind(address).unwrap_err().kind(), io::ErrorKind::AddrInUse);
         Ok(())
     }
 

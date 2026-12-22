@@ -12,11 +12,7 @@ pub(crate) const WALL: u64 = 1_800_000_000;
 #[cfg(target_os = "linux")]
 pub mod performance;
 fn ensure(condition: bool, reason: &'static str) -> Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(Error::Invalid(reason))
-    }
+    if condition { Ok(()) } else { Err(Error::Invalid(reason)) }
 }
 pub(crate) fn pump(nodes: &mut [Node], now: u64) -> Result<()> {
     for _ in 0..16 {
@@ -32,12 +28,7 @@ fn setup(count: usize, edges: &[(usize, usize)], dual: bool) -> Result<Vec<Node>
 pub(crate) fn setup_hop(count: usize, edges: &[(usize, usize)], dual: bool) -> Result<Vec<Node>> {
     setup_mode(count, edges, dual, true)
 }
-fn setup_mode(
-    count: usize,
-    edges: &[(usize, usize)],
-    dual: bool,
-    hop_auth: bool,
-) -> Result<Vec<Node>> {
+fn setup_mode(count: usize, edges: &[(usize, usize)], dual: bool, hop_auth: bool) -> Result<Vec<Node>> {
     let mut identities = Vec::new();
     for _ in 0..count {
         identities.push(Identity::generate()?);
@@ -52,11 +43,7 @@ fn setup_mode(
         if dual {
             binds.push(SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], 0)));
         }
-        let constructor = if hop_auth {
-            Node::bind
-        } else {
-            Node::bind_trusted_lab
-        };
+        let constructor = if hop_auth { Node::bind } else { Node::bind_trusted_lab };
         nodes.push(constructor(id, trust.clone(), &binds)?);
     }
     let addresses: Vec<_> = nodes.iter().map(Node::addresses).collect::<Result<_>>()?;
@@ -115,8 +102,7 @@ fn setup_mode(
         for &(a, b) in edges {
             ensure(
                 nodes[a].neighbor_epoch(nodes[b].id()).is_some()
-                    && nodes[a].neighbor_epoch(nodes[b].id())
-                        == nodes[b].neighbor_epoch(nodes[a].id()),
+                    && nodes[a].neighbor_epoch(nodes[b].id()) == nodes[b].neighbor_epoch(nodes[a].id()),
                 "NEIGHBOR_SETUP_FAILED",
             )?;
         }
@@ -128,8 +114,7 @@ pub(crate) fn session(nodes: &mut [Node], a: usize, b: usize, now: u64) -> Resul
     nodes[a].begin_session(peer, WALL + now / 1000, now)?;
     pump(nodes, now)?;
     ensure(
-        nodes[a].session_epoch(peer).is_some()
-            && nodes[a].session_epoch(peer) == nodes[b].session_epoch(nodes[a].id()),
+        nodes[a].session_epoch(peer).is_some() && nodes[a].session_epoch(peer) == nodes[b].session_epoch(nodes[a].id()),
         "SESSION_EXPERIMENT_FAILED",
     )
 }
@@ -137,10 +122,7 @@ pub(crate) fn path(nodes: &mut [Node], chain: &[usize], now: u64) -> Result<Path
     let hops = chain.iter().map(|i| nodes[*i].id()).collect();
     let source = chain[0];
     let id = nodes[source].install(hops, 60, WALL + now / 1000, now)?;
-    ensure(
-        !nodes[source].is_active(id, now),
-        "PATH_ACTIVE_BEFORE_READY",
-    )?;
+    ensure(!nodes[source].is_active(id, now), "PATH_ACTIVE_BEFORE_READY")?;
     pump(nodes, now)?;
     ensure(nodes[source].is_active(id, now), "PATH_INSTALL_FAILED")?;
     Ok(id)
@@ -210,13 +192,11 @@ pub fn run(name: &str) -> Report {
                 let a = nodes[0].send_ip(forward, &packet, 1, Some(false), 0)?;
                 let b = nodes[0].send_ip(second, &packet, 1, Some(true), 0)?;
                 ensure(
-                    bee_wire::DataHeader::decode(&a)?.counter + 1
-                        == bee_wire::DataHeader::decode(&b)?.counter,
+                    bee_wire::DataHeader::decode(&a)?.counter + 1 == bee_wire::DataHeader::decode(&b)?.counter,
                     "PATH_COUNTERS_NOT_SHARED",
                 )?;
                 ensure(
-                    bee_wire::DataHeader::decode(&a)?.label
-                        != bee_wire::DataHeader::decode(&b)?.label,
+                    bee_wire::DataHeader::decode(&a)?.label != bee_wire::DataHeader::decode(&b)?.label,
                     "LOCAL_LABEL_COLLISION",
                 )?;
                 pump(&mut nodes, 0)?;
@@ -243,10 +223,7 @@ pub fn run(name: &str) -> Report {
                 nodes[0].transmit_bytes(relay, target, &forged, 0)?;
                 nodes[0].transmit_bytes(relay, target, &first, 0)?;
                 pump(&mut nodes, 0)?;
-                ensure(
-                    nodes[1].stats.forwarded == baseline,
-                    "INVALID_HOP_DATA_FORWARDED",
-                )?;
+                ensure(nodes[1].stats.forwarded == baseline, "INVALID_HOP_DATA_FORWARDED")?;
                 ensure(
                     nodes[1].stats.wire_sent_data == wire_baseline,
                     "INVALID_HOP_DATA_TRANSMITTED",
@@ -273,10 +250,7 @@ pub fn run(name: &str) -> Report {
                 )?;
                 nodes[0].send_ip(forward, &packet, 2, None, 0)?;
                 pump(&mut nodes, 0)?;
-                ensure(
-                    nodes[last].receive_ip().is_some(),
-                    "FORGED_HOP_COUNTER_POISONED_WINDOW",
-                )?;
+                ensure(nodes[last].receive_ip().is_some(), "FORGED_HOP_COUNTER_POISONED_WINDOW")?;
                 nodes[0].send_ip(forward, &packet, 1, None, 0)?;
                 pump(&mut nodes, 0)?;
                 ensure(nodes[last].receive_ip().is_none(), "HOP_TTL_NOT_ENFORCED")?;
@@ -284,36 +258,23 @@ pub fn run(name: &str) -> Report {
             "hop_rekey" => {
                 let peer = nodes[1].id();
                 let own = nodes[0].id();
-                let old = nodes[0]
-                    .neighbor_epoch(peer)
-                    .ok_or(Error::Invalid("NO_HOP_EPOCH"))?;
-                let retired_send =
-                    std::sync::Arc::downgrade(&nodes[0].session_engine.hop_keys[&(peer, old)].send);
-                let retired_receive = std::sync::Arc::downgrade(
-                    &nodes[1].session_engine.hop_keys[&(own, old)].receive,
-                );
+                let old = nodes[0].neighbor_epoch(peer).ok_or(Error::Invalid("NO_HOP_EPOCH"))?;
+                let retired_send = std::sync::Arc::downgrade(&nodes[0].session_engine.hop_keys[&(peer, old)].send);
+                let retired_receive = std::sync::Arc::downgrade(&nodes[1].session_engine.hop_keys[&(own, old)].receive);
                 let e2e = nodes[0].session_epoch(peer);
                 nodes[0].begin_neighbor(peer, WALL + 1, 1000)?;
                 pump(&mut nodes, 1000)?;
-                ensure(
-                    nodes[0].neighbor_epoch(peer) != Some(old),
-                    "HOP_EPOCH_REUSED",
-                )?;
-                ensure(
-                    nodes[0].session_epoch(peer) == e2e,
-                    "HOP_REKEY_REPLACED_E2E",
-                )?;
+                ensure(nodes[0].neighbor_epoch(peer) != Some(old), "HOP_EPOCH_REUSED")?;
+                ensure(nodes[0].session_epoch(peer) == e2e, "HOP_REKEY_REPLACED_E2E")?;
                 let new = path(&mut nodes, &[0, 1], 1000)?;
                 let before = nodes[0].send_ip(forward, &packet, 1, None, 1000)?;
                 let after = nodes[0].send_ip(new, &packet, 1, None, 1000)?;
                 ensure(
-                    bee_wire::DataHeader::decode(&before)?.counter + 1
-                        == bee_wire::DataHeader::decode(&after)?.counter,
+                    bee_wire::DataHeader::decode(&before)?.counter + 1 == bee_wire::DataHeader::decode(&after)?.counter,
                     "HOP_REKEY_RESET_COUNTER",
                 )?;
                 ensure(
-                    bee_wire::DataHeader::decode(&before)?.label
-                        != bee_wire::DataHeader::decode(&after)?.label,
+                    bee_wire::DataHeader::decode(&before)?.label != bee_wire::DataHeader::decode(&after)?.label,
                     "HOP_REKEY_REUSED_LABEL",
                 )?;
                 pump(&mut nodes, 1000)?;
@@ -352,10 +313,7 @@ pub fn run(name: &str) -> Report {
                 )?;
                 nodes[0].release(forward, WALL + 1, 1_000)?;
                 pump(&mut nodes, 1_000)?;
-                ensure(
-                    !nodes[0].is_active(forward, 1_000),
-                    "RELEASED_SOURCE_STILL_ACTIVE",
-                )?;
+                ensure(!nodes[0].is_active(forward, 1_000), "RELEASED_SOURCE_STILL_ACTIVE")?;
             }
             "failover" => {
                 let backup = path(&mut nodes, &[0, 2, 3], 0)?;
@@ -363,10 +321,7 @@ pub fn run(name: &str) -> Report {
                 nodes[0].mark_down(dead, WALL + 1, 1000);
                 nodes[0].last_maintenance = None;
                 nodes[0].poll(WALL + 1, 1_000)?;
-                ensure(
-                    !nodes[0].is_active(forward, 1_000),
-                    "DEAD_PATH_STILL_ACTIVE",
-                )?;
+                ensure(!nodes[0].is_active(forward, 1_000), "DEAD_PATH_STILL_ACTIVE")?;
                 nodes[0].send_ip(backup, &packet, 2, None, 1_000)?;
                 pump(&mut nodes, 1_000)?;
                 ensure(nodes[3].receive_ip().is_some(), "BACKUP_SWITCH_FAILED")?;
@@ -385,10 +340,7 @@ pub fn run(name: &str) -> Report {
                 pump(&mut nodes, 0)?;
                 nodes[0].send_ip(forward, &packet, 1, None, 0)?;
                 pump(&mut nodes, 0)?;
-                ensure(
-                    nodes[1].receive_ip().is_some(),
-                    "FORGED_COUNTER_POISONED_REPLAY",
-                )?;
+                ensure(nodes[1].receive_ip().is_some(), "FORGED_COUNTER_POISONED_REPLAY")?;
                 // Drop a real UDP PATH_REQUEST, then let the sender retry the same signed bytes.
                 let hops = vec![nodes[0].id(), nodes[1].id()];
                 let retry_path = nodes[0].install(hops, 60, WALL, 0)?;
@@ -439,9 +391,7 @@ fn report(name: &str, nodes: &[Node], outcome: Result<()>) -> Report {
         for (label, binding) in node.path_runtime.paths.labels.bindings() {
             let (action, egress, epoch) = match binding.action {
                 bee_core::label::Action::Forward { label, .. } => ("forward", Some(label), None),
-                bee_core::label::Action::Deliver { epoch, .. } => {
-                    ("deliver", None, Some(hex(&epoch)))
-                }
+                bee_core::label::Action::Deliver { epoch, .. } => ("deliver", None, Some(hex(&epoch))),
             };
             paths.push(serde_json::json!({
                 "node": role,
@@ -519,11 +469,7 @@ mod tests {
         }
         nodes[0].begin_session(target, WALL, 0).unwrap();
         pump(&mut nodes, 0).unwrap();
-        assert!(
-            nodes
-                .iter()
-                .any(|n| n.stats.last_drop == Some(DropReason::Expired))
-        );
+        assert!(nodes.iter().any(|n| n.stats.last_drop == Some(DropReason::Expired)));
         assert!(nodes[0].session_epoch(target).is_none());
         assert!(nodes.iter().map(|n| n.stats.control_errors).sum::<u64>() < 10);
     }
@@ -550,27 +496,13 @@ mod tests {
         let network = nodes[0].trust.network;
         let bytes = {
             let node = &mut nodes[0];
-            node.signer
-                .encode(&node.identity, network, to, &p, WALL)
-                .unwrap()
+            node.signer.encode(&node.identity, network, to, &p, WALL).unwrap()
         };
-        nodes[1]
-            .transports
-            .neighbors
-            .get_mut(&from)
-            .unwrap()
-            .output
-            .tokens = 0;
+        nodes[1].transports.neighbors.get_mut(&from).unwrap().output.tokens = 0;
         nodes[0].transmit_bytes(to, address, &bytes, 0).unwrap();
         pump(&mut nodes, 0).unwrap();
         assert!(!nodes[1].candidates.contains_key(&candidate_id));
-        nodes[1]
-            .transports
-            .neighbors
-            .get_mut(&from)
-            .unwrap()
-            .output
-            .tokens = 1 << 20;
+        nodes[1].transports.neighbors.get_mut(&from).unwrap().output.tokens = 1 << 20;
         nodes[0].transmit_bytes(to, address, &bytes, 0).unwrap();
         pump(&mut nodes, 0).unwrap();
         assert!(nodes[1].candidates.contains_key(&candidate_id));
@@ -586,9 +518,7 @@ mod tests {
         let relayed = nodes[1].stats.forwarded;
         let relay_id = nodes[1].id();
         let address = nodes[1].addresses().unwrap()[0];
-        nodes[3]
-            .transmit_bytes(relay_id, address, &frame, 0)
-            .unwrap();
+        nodes[3].transmit_bytes(relay_id, address, &frame, 0).unwrap();
         pump(&mut nodes, 0).unwrap();
         assert_eq!(nodes[1].stats.forwarded, relayed);
         assert_eq!(nodes[1].stats.last_drop, Some(DropReason::Unauthorized));
@@ -599,9 +529,7 @@ mod tests {
         let mut nodes = setup(2, &[(0, 1)], false).unwrap();
         let outsider = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         outsider.set_nonblocking(true).unwrap();
-        outsider
-            .send_to(&[0x11; 28], nodes[0].addresses().unwrap()[0])
-            .unwrap();
+        outsider.send_to(&[0x11; 28], nodes[0].addresses().unwrap()[0]).unwrap();
         pump(&mut nodes, 0).unwrap();
         assert_eq!(nodes[0].stats.last_drop, Some(DropReason::Other));
         assert!(outsider.recv_from(&mut [0; 1200]).is_err());
@@ -711,9 +639,7 @@ mod control_v02_tests {
         nodes[1].poll(WALL, 0).unwrap();
         nodes[0].poll(WALL, 0).unwrap();
         nodes[1].poll(WALL, 0).unwrap();
-        let epoch = nodes[0].session_engine.handshakes[&id]
-            .expected_epoch
-            .unwrap();
+        let epoch = nodes[0].session_engine.handshakes[&id].expected_epoch.unwrap();
         assert!(nodes[0].session_epoch(peer).is_none());
         assert!(nodes[1].session_epoch(nodes[0].id()).is_none());
         let bad = Envelope {
@@ -738,10 +664,7 @@ mod control_v02_tests {
         pump(&mut nodes, 0).unwrap();
         assert_eq!(nodes[0].session_epoch(peer), Some(epoch));
         assert_eq!(nodes[1].session_epoch(nodes[0].id()), Some(epoch));
-        assert!(
-            nodes[0].session_engine.handshakes.is_empty()
-                && nodes[1].session_engine.handshakes.is_empty()
-        );
+        assert!(nodes[0].session_engine.handshakes.is_empty() && nodes[1].session_engine.handshakes.is_empty());
     }
 
     #[test]
@@ -751,9 +674,7 @@ mod control_v02_tests {
         let id = nodes[0].begin_session(peer, WALL, 0).unwrap();
         nodes[1].poll(WALL, 0).unwrap();
         nodes[0].poll(WALL, 0).unwrap();
-        let epoch = nodes[0].session_engine.handshakes[&id]
-            .expected_epoch
-            .unwrap();
+        let epoch = nodes[0].session_engine.handshakes[&id].expected_epoch.unwrap();
         let hash = nodes[0].session_engine.sessions[&(peer, epoch)].hash;
         let packet = nodes[0].pending.values().next().unwrap().packet.clone();
         for n in 0..nodes[0].limits.pending {
@@ -828,11 +749,7 @@ mod control_v02_tests {
                 entries: vec![first, second],
             },
         };
-        assert!(
-            nodes[1]
-                .control(&envelope, source, address, &[], WALL, 0)
-                .is_err()
-        );
+        assert!(nodes[1].control(&envelope, source, address, &[], WALL, 0).is_err());
         assert!(nodes[1].candidates.is_empty());
     }
 
@@ -858,9 +775,7 @@ mod control_v02_tests {
                 mtu_blocked: false,
             },
         };
-        let responses = nodes[1]
-            .control(&request, source, address, &[], WALL, 0)
-            .unwrap();
+        let responses = nodes[1].control(&request, source, address, &[], WALL, 0).unwrap();
         let response = Envelope::decode(&responses[0].bytes, &nodes[0].trust, WALL).unwrap();
         let (family, port, ip) = crate::address_fields(address);
         assert_eq!(
@@ -967,10 +882,7 @@ mod neighbor_tests {
             nodes[1].control(&envelope, a, address, &[], WALL, 0),
             Err(Error::Invalid("NEIGHBOR_NOT_DIRECT"))
         ));
-        assert!(
-            nodes[1].session_engine.handshakes.is_empty()
-                && nodes[1].session_engine.hop_keys.is_empty()
-        );
+        assert!(nodes[1].session_engine.handshakes.is_empty() && nodes[1].session_engine.hop_keys.is_empty());
     }
 
     #[test]
@@ -1027,10 +939,7 @@ mod hop_runtime_tests {
             .unwrap();
         pump(&mut nodes, 0).unwrap();
         assert!(nodes[1].receive_ip().is_none());
-        assert_eq!(
-            nodes[1].stats.drop_reasons.get(&DropReason::Unauthorized),
-            Some(&1)
-        );
+        assert_eq!(nodes[1].stats.drop_reasons.get(&DropReason::Unauthorized), Some(&1));
         nodes[0]
             .send_ip(trusted_path, &ipv4(b"trusted"), 1, Some(true), 0)
             .unwrap();
@@ -1039,18 +948,12 @@ mod hop_runtime_tests {
         let mut secure = setup_hop(2, &[(0, 1)], false).unwrap();
         session(&mut secure, 0, 1, 0).unwrap();
         let route = path(&mut secure, &[0, 1], 0).unwrap();
-        let wire = secure[0]
-            .send_ip(route, &ipv4(b"bound tuple"), 1, None, 0)
-            .unwrap();
+        let wire = secure[0].send_ip(route, &ipv4(b"bound tuple"), 1, None, 0).unwrap();
         // Remove the real datagram so the changed-tuple attempt is the first copy seen.
-        secure[1].transports.sockets[0]
-            .recv_from(&mut [0; 1200])
-            .unwrap();
+        secure[1].transports.sockets[0].recv_from(&mut [0; 1200]).unwrap();
         let outsider = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         outsider.set_nonblocking(true).unwrap();
-        outsider
-            .send_to(&wire, secure[1].addresses().unwrap()[0])
-            .unwrap();
+        outsider.send_to(&wire, secure[1].addresses().unwrap()[0]).unwrap();
         pump(&mut secure, 0).unwrap();
         assert!(secure[1].receive_ip().is_none());
         assert_eq!(secure[1].stats.last_drop, Some(DropReason::Other));
@@ -1164,13 +1067,7 @@ mod retiring_epoch_tests {
         session(&mut nodes, 0, 1, 0).unwrap();
         let route = path(&mut nodes, &[0, 1], 0).unwrap();
         let label = nodes[0].path_runtime.paths.route(route, 0).unwrap().label;
-        let deadline = nodes[1]
-            .path_runtime
-            .paths
-            .labels
-            .get(label)
-            .unwrap()
-            .lease_until;
+        let deadline = nodes[1].path_runtime.paths.labels.get(label).unwrap().lease_until;
         let peer = nodes[1].id();
         nodes[0].begin_neighbor(peer, WALL + 1, 1000).unwrap();
         pump(&mut nodes, 1000).unwrap();
@@ -1189,13 +1086,7 @@ mod retiring_epoch_tests {
             .unwrap();
         pump(&mut nodes, 1000).unwrap();
         assert_eq!(
-            nodes[1]
-                .path_runtime
-                .paths
-                .labels
-                .get(label)
-                .unwrap()
-                .lease_until,
+            nodes[1].path_runtime.paths.labels.get(label).unwrap().lease_until,
             deadline
         );
         assert!(

@@ -1,9 +1,7 @@
 //! Mapping ownership facts and private prepared transport; metadata is not I/O authority.
 mod transport;
 use super::member::MemberFence;
-use portmapper::controlled::{
-    NatPmpRequestView, NatPmpResponseView, PcpRequestView, PcpResponseView, Purpose,
-};
+use portmapper::controlled::{NatPmpRequestView, NatPmpResponseView, PcpRequestView, PcpResponseView, Purpose};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 pub(crate) use transport::{Factory, MappingFence};
@@ -134,9 +132,7 @@ impl Policy {
                             (Some(_), None) => true,
                             _ => false,
                         };
-                    if (!self.live || !old.current_at(now) || extends || binding_changed)
-                        && !self.invalidate()
-                    {
+                    if (!self.live || !old.current_at(now) || extends || binding_changed) && !self.invalidate() {
                         return false;
                     }
                     merged
@@ -304,10 +300,8 @@ impl Policy {
             return false;
         };
         let record = self.records[index].clone();
-        let confirmable = self.current(token, binding, now)
-            && record.sent_at.is_none()
-            && !record.superseded
-            && now < record.expires;
+        let confirmable =
+            self.current(token, binding, now) && record.sent_at.is_none() && !record.superseded && now < record.expires;
         let request = record.request;
         let lease = match request {
             Request::Pcp(PcpRequestView::Map { lifetime, .. })
@@ -334,8 +328,7 @@ impl Policy {
     }
 
     fn failed_before_send(&mut self, token: Token) {
-        self.records
-            .retain(|r| r.token != token || r.sent_at.is_some());
+        self.records.retain(|r| r.token != token || r.sent_at.is_some());
     }
 
     // UPnP owns one attempt per host-minted scope. `scope` is a correlation label, not authority:
@@ -370,13 +363,8 @@ impl Policy {
             || internal_port != self.mesh_port
             || requested == Some(0)
             || !self.current(token, binding, now)
-            || self
-                .records
-                .iter()
-                .any(|record| record.token.socket == token.socket)
-            || self
-                .last_operation
-                .is_some_and(|last| token.operation <= last)
+            || self.records.iter().any(|record| record.token.socket == token.socket)
+            || self.last_operation.is_some_and(|last| token.operation <= last)
         {
             return false;
         }
@@ -404,9 +392,11 @@ impl Policy {
 
     /// Marks the earliest possible send; the window starts here and is never moved forward.
     fn upnp_sent(&mut self, scope: u64, now: Instant) -> bool {
-        let Some(index) = self.records.iter().position(|record| {
-            matches!(record.request, Request::Upnp(_)) && record.token.socket == scope
-        }) else {
+        let Some(index) = self
+            .records
+            .iter()
+            .position(|record| matches!(record.request, Request::Upnp(_)) && record.token.socket == scope)
+        else {
             return false;
         };
         if self.records[index].sent_at.is_some() {
@@ -426,9 +416,7 @@ impl Policy {
     fn upnp_refuse(&mut self, scope: u64) -> bool {
         let before = self.records.len();
         self.records.retain(|record| {
-            !(matches!(record.request, Request::Upnp(_))
-                && record.token.socket == scope
-                && record.external.is_none())
+            !(matches!(record.request, Request::Upnp(_)) && record.token.socket == scope && record.external.is_none())
         });
         self.records.len() != before
     }
@@ -438,9 +426,11 @@ impl Policy {
         if external == 0 || self.terminal || !self.live {
             return false;
         }
-        let Some(index) = self.records.iter().position(|record| {
-            matches!(record.request, Request::Upnp(_)) && record.token.socket == scope
-        }) else {
+        let Some(index) = self
+            .records
+            .iter()
+            .position(|record| matches!(record.request, Request::Upnp(_)) && record.token.socket == scope)
+        else {
             return false;
         };
         let record = &self.records[index];
@@ -494,9 +484,8 @@ impl Policy {
     /// Removes the owned UPnP record after a 200, or after the `714` race-defence reply.
     fn upnp_deleted(&mut self, scope: u64) -> bool {
         let before = self.records.len();
-        self.records.retain(|record| {
-            !(matches!(record.request, Request::Upnp(_)) && record.token.socket == scope)
-        });
+        self.records
+            .retain(|record| !(matches!(record.request, Request::Upnp(_)) && record.token.socket == scope));
         self.records.len() != before
     }
 
@@ -519,22 +508,12 @@ impl Policy {
             })
     }
 
-    fn confirm(
-        &mut self,
-        token: Token,
-        response: Response,
-        binding: Option<(u64, bool)>,
-        now: Instant,
-    ) -> bool {
+    fn confirm(&mut self, token: Token, response: Response, binding: Option<(u64, bool)>, now: Instant) -> bool {
         if !self.current(token, binding, now) {
             return false;
         }
         let Some(record) = self.records.iter_mut().find(|r| {
-            r.token == token
-                && r.sent_at.is_some()
-                && !r.superseded
-                && r.external.is_none()
-                && now < r.expires
+            r.token == token && r.sent_at.is_some() && !r.superseded && r.external.is_none() && now < r.expires
         }) else {
             return false;
         };
@@ -595,13 +574,7 @@ impl Policy {
         self.cleanup_with_scope(purpose, request, now, None)
     }
 
-    fn cleanup_with_scope(
-        &mut self,
-        purpose: Purpose,
-        request: Request,
-        now: Instant,
-        scope: Option<u64>,
-    ) -> bool {
+    fn cleanup_with_scope(&mut self, purpose: Purpose, request: Request, now: Instant, scope: Option<u64>) -> bool {
         if self.terminal {
             return false;
         }
@@ -651,12 +624,7 @@ impl Policy {
                         suggested_external_port,
                         lifetime,
                     }),
-                ) => {
-                    nonce.is_none()
-                        && port == internal_port
-                        && suggested_external_port == 0
-                        && lifetime == 0
-                }
+                ) => nonce.is_none() && port == internal_port && suggested_external_port == 0 && lifetime == 0,
                 // UPnP deletion is decided by `upnp_cleanable` plus a fresh same-scope proof, not
                 // by a `Purpose` tuple: see `Policy::upnp_cleanable`.
                 _ => false,
@@ -748,13 +716,7 @@ mod tests {
         }
     }
     // One UPnP attempt on the mesh tuple, through the same binding every other case uses.
-    fn upnp_begin(
-        p: &mut Policy,
-        scope: u64,
-        operation: u64,
-        requested: Option<u16>,
-        now: Instant,
-    ) -> bool {
+    fn upnp_begin(p: &mut Policy, scope: u64, operation: u64, requested: Option<u16>, now: Instant) -> bool {
         let token = upnp_token(p, scope, operation);
         p.upnp_begin(
             token,
@@ -869,20 +831,8 @@ mod tests {
             internal_port,
             requested,
         };
-        assert!(!p.upnp_begin(
-            upnp_token(&p, 7, 1),
-            view(47816, None),
-            description,
-            binding,
-            now
-        ));
-        assert!(!p.upnp_begin(
-            upnp_token(&p, 0, 1),
-            view(47817, None),
-            description,
-            binding,
-            now
-        ));
+        assert!(!p.upnp_begin(upnp_token(&p, 7, 1), view(47816, None), description, binding, now));
+        assert!(!p.upnp_begin(upnp_token(&p, 0, 1), view(47817, None), description, binding, now));
         assert!(!p.upnp_begin(
             upnp_token(&p, u64::MAX, 1),
             view(47817, None),
@@ -890,21 +840,9 @@ mod tests {
             binding,
             now
         ));
-        assert!(!p.upnp_begin(
-            upnp_token(&p, 7, 1),
-            view(47817, Some(0)),
-            description,
-            binding,
-            now
-        ));
+        assert!(!p.upnp_begin(upnp_token(&p, 7, 1), view(47817, Some(0)), description, binding, now));
         assert!(!p.upnp_begin(upnp_token(&p, 7, 1), view(47817, None), "", binding, now));
-        assert!(!p.upnp_begin(
-            upnp_token(&p, 7, 1),
-            view(47817, None),
-            &"x".repeat(65),
-            binding,
-            now
-        ));
+        assert!(!p.upnp_begin(upnp_token(&p, 7, 1), view(47817, None), &"x".repeat(65), binding, now));
         // The token's binding, epoch and the observed binding must all be current, not inherited.
         let stale = Token {
             binding: 2,
@@ -923,13 +861,7 @@ mod tests {
             Some((1, false)),
             now
         ));
-        assert!(!p.upnp_begin(
-            upnp_token(&p, 7, 1),
-            view(47817, None),
-            description,
-            None,
-            now
-        ));
+        assert!(!p.upnp_begin(upnp_token(&p, 7, 1), view(47817, None), description, None, now));
         assert!(upnp_begin(&mut p, 7, 1, None, now));
         assert!(!upnp_begin(&mut p, 7, 2, None, now));
         assert!(!upnp_begin(&mut p, 8, 1, None, now));
@@ -1167,10 +1099,7 @@ mod tests {
         assert!(p.confirm(new, pmp_ack(4243, 60), binding, now));
         let old_allowed_after_confirm = p.cleanup(purpose(None, 4242), pmp(0, 0), now);
         let new_allowed = p.cleanup(purpose(None, 4243), pmp(0, 0), now);
-        assert!(
-            !old_allowed_while_pending,
-            "old owner survived an unknown new MAP"
-        );
+        assert!(!old_allowed_while_pending, "old owner survived an unknown new MAP");
         assert!(
             !old_allowed_after_confirm,
             "old owner survived the new MAP acknowledgement"
@@ -1270,11 +1199,7 @@ mod tests {
         p.revoke();
         // This event models a complete send observed after revocation, not network I/O.
         let _ = p.full_sent(next, binding, now + Duration::from_millis(1));
-        assert!(!p.cleanup(
-            purpose(None, 4242),
-            pmp(0, 0),
-            now + Duration::from_millis(1)
-        ));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), now + Duration::from_millis(1)));
     }
 
     #[test]
@@ -1289,23 +1214,9 @@ mod tests {
         assert!(p.cleanup(purpose(None, 4243), pmp(0, 0), now));
         // A complete send is observed after B even though A's reservation was superseded.
         let _ = p.full_sent(a, binding, now + Duration::from_millis(1));
-        assert!(!p.confirm(
-            a,
-            pmp_ack(4242, 60),
-            binding,
-            now + Duration::from_millis(1)
-        ));
-        assert!(!p.confirm(
-            b,
-            pmp_ack(4243, 60),
-            binding,
-            now + Duration::from_millis(1)
-        ));
-        assert!(!p.cleanup(
-            purpose(None, 4243),
-            pmp(0, 0),
-            now + Duration::from_millis(1)
-        ));
+        assert!(!p.confirm(a, pmp_ack(4242, 60), binding, now + Duration::from_millis(1)));
+        assert!(!p.confirm(b, pmp_ack(4243, 60), binding, now + Duration::from_millis(1)));
+        assert!(!p.cleanup(purpose(None, 4243), pmp(0, 0), now + Duration::from_millis(1)));
     }
 
     #[test]
@@ -1355,11 +1266,7 @@ mod tests {
         assert!(p.cleanup(purpose(None, 4242), pmp(0, 0), now));
         assert!(!p.full_sent(token, b, now + Duration::from_millis(1)));
         assert!(!p.confirm(token, pmp_ack(4242, 60), b, now + Duration::from_millis(1)));
-        assert!(!p.cleanup(
-            purpose(None, 4242),
-            pmp(0, 0),
-            now + Duration::from_millis(1)
-        ));
+        assert!(!p.cleanup(purpose(None, 4242), pmp(0, 0), now + Duration::from_millis(1)));
     }
 
     #[test]
@@ -1445,10 +1352,7 @@ mod tests {
         assert!(nat_pmp_response(&[0, 129, 0, 1]).is_err());
         assert!(nat_pmp_response(&[0, 129]).is_err());
         for i in 0..CAPACITY {
-            assert!(
-                p.begin(i as u64, i as u64 + 2, pmp(60, 0), b, now)
-                    .is_some()
-            );
+            assert!(p.begin(i as u64, i as u64 + 2, pmp(60, 0), b, now).is_some());
         }
         assert!(p.begin(100, 100, pmp(60, 0), b, now).is_none());
         p.poison();

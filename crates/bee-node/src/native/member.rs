@@ -16,10 +16,7 @@ pub(crate) struct MemberFence {
 
 impl MemberFence {
     pub(crate) fn current_at(&self, now: Instant) -> bool {
-        now < self.deadline
-            && self
-                .management_deadline
-                .is_none_or(|deadline| now < deadline)
+        now < self.deadline && self.management_deadline.is_none_or(|deadline| now < deadline)
     }
 
     pub(crate) fn wall_at(&self, now: Instant) -> u64 {
@@ -31,8 +28,7 @@ impl MemberFence {
     pub(crate) fn merge(self, next: Self, at: Instant) -> Result<Self> {
         if next.revision < self.revision
             || next.management_head.0 < self.management_head.0
-            || (next.management_head.0 == self.management_head.0
-                && next.management_head.1 != self.management_head.1)
+            || (next.management_head.0 == self.management_head.0 && next.management_head.1 != self.management_head.1)
         {
             return Err(Error::Rpc(RpcFailure::NotAuthorized));
         }
@@ -72,8 +68,7 @@ pub(crate) struct MemberAnchor {
 impl MemberAnchor {
     fn observe(&mut self, wall: u64, at: Instant) -> u64 {
         if let Some((previous, sampled)) = self.clock {
-            let projected =
-                previous.saturating_add(at.saturating_duration_since(sampled).as_secs());
+            let projected = previous.saturating_add(at.saturating_duration_since(sampled).as_secs());
             if wall <= projected {
                 return projected;
             }
@@ -85,14 +80,10 @@ impl MemberAnchor {
 
 impl Node {
     pub(crate) fn native_member_now(&self, now: u64) -> u64 {
-        self.access_gate
-            .management_view
-            .as_ref()
-            .map_or(now, |view| {
-                let elapsed =
-                    u64::try_from(view.observed.elapsed().as_millis()).unwrap_or(u64::MAX);
-                now.max(view.now.saturating_add(elapsed))
-            })
+        self.access_gate.management_view.as_ref().map_or(now, |view| {
+            let elapsed = u64::try_from(view.observed.elapsed().as_millis()).unwrap_or(u64::MAX);
+            now.max(view.now.saturating_add(elapsed))
+        })
     }
 
     pub(crate) fn native_member_fence(&self, now: u64, wall: u64) -> Result<MemberFence> {
@@ -108,13 +99,9 @@ impl Node {
             .as_ref()
             .map_or(wall, |view| wall.max(view.wall_at(Some(now))));
         let wall = anchor.observe(wall, sampled);
-        let view = self
-            .access_gate
-            .management_view
-            .as_ref()
-            .ok_or(Error::Governance(
-                bee_core::management::GovernanceError::ViewUnavailable,
-            ))?;
+        let view = self.access_gate.management_view.as_ref().ok_or(Error::Governance(
+            bee_core::management::GovernanceError::ViewUnavailable,
+        ))?;
         let management_member = view
             .active()
             .then(|| view.state.member(&self.id(), wall))
@@ -156,9 +143,7 @@ impl Node {
             .saturating_mul(1000)
             .saturating_sub(999);
         let deadline = sampled
-            .checked_add(Duration::from_millis(
-                remaining.saturating_sub(1).min(wall_remaining),
-            ))
+            .checked_add(Duration::from_millis(remaining.saturating_sub(1).min(wall_remaining)))
             .unwrap_or(sampled);
         let (anchor_wall, anchor_sampled) = anchor.clock.expect("clock observed");
         let next = MemberFence {
@@ -232,15 +217,7 @@ mod tests {
             .unwrap();
         assert_eq!(renewed.deadline, old.deadline);
         assert_eq!(renewed.management_deadline, None);
-        let ticket = old
-            .merge(
-                MemberFence {
-                    revision: 2,
-                    ..next
-                },
-                at,
-            )
-            .unwrap();
+        let ticket = old.merge(MemberFence { revision: 2, ..next }, at).unwrap();
         assert_eq!(ticket.deadline, next.deadline);
         assert_eq!(ticket.management_deadline, old.management_deadline);
         assert!(!old.current_at(old.management_deadline.unwrap()));

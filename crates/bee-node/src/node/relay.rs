@@ -70,8 +70,7 @@ impl Node {
     }
 
     pub fn kernel_relay_active(&self) -> bool {
-        self.relay_binding()
-            .is_some_and(|binding| binding.key().is_some())
+        self.relay_binding().is_some_and(|binding| binding.key().is_some())
     }
 
     pub(super) fn relay_binding(&self) -> Option<&Binding> {
@@ -122,10 +121,7 @@ impl Node {
     }
 
     pub fn set_relay_backend(&mut self, backend: RelayBackend, wall: u64, now: u64) -> Result<()> {
-        let relay = self
-            .relay
-            .as_ref()
-            .ok_or(Error::Invalid("NOT_DEDICATED_RELAY"))?;
+        let relay = self.relay.as_ref().ok_or(Error::Invalid("NOT_DEDICATED_RELAY"))?;
         if relay.backend == backend {
             return Ok(());
         }
@@ -163,24 +159,9 @@ impl Node {
                         return Err(error.into());
                     }
                 };
-                let active = self
-                    .relay
-                    .as_mut()
-                    .expect("专用中继")
-                    .active
-                    .take()
-                    .expect("已绑定");
-                if let Err(error) = self
-                    .path_runtime
-                    .paths
-                    .labels
-                    .resume_relay(routes, &windows, now)
-                {
-                    self.retire_relay_paths(
-                        active.routes.into_iter().map(|route| route.path),
-                        wall,
-                        now,
-                    );
+                let active = self.relay.as_mut().expect("专用中继").active.take().expect("已绑定");
+                if let Err(error) = self.path_runtime.paths.labels.resume_relay(routes, &windows, now) {
+                    self.retire_relay_paths(active.routes.into_iter().map(|route| route.path), wall, now);
                     return Err(error);
                 }
             }
@@ -273,8 +254,7 @@ impl Node {
                     return Err(Error::Invalid("MANAGEMENT_PATH_ROLE_DENIED"));
                 }
                 let governance = grant.expires.saturating_sub(wall).saturating_mul(1000);
-                deadline = deadline
-                    .min(now.saturating_add(remaining.min(governance).saturating_sub(1000)));
+                deadline = deadline.min(now.saturating_add(remaining.min(governance).saturating_sub(1000)));
             }
         }
         Ok(deadline)
@@ -284,12 +264,7 @@ impl Node {
         self.retain_kernel_paths(wall, now, |hops| !hops.contains(&peer))
     }
 
-    pub(crate) fn retain_kernel_paths(
-        &mut self,
-        wall: u64,
-        now: u64,
-        keep: impl Fn(&[NodeId]) -> bool,
-    ) -> Result<()> {
+    pub(crate) fn retain_kernel_paths(&mut self, wall: u64, now: u64, keep: impl Fn(&[NodeId]) -> bool) -> Result<()> {
         let Some(active) = self.relay.as_ref().and_then(|relay| relay.active.as_ref()) else {
             return Ok(());
         };
@@ -319,12 +294,7 @@ impl Node {
         Ok(())
     }
 
-    fn relay_routes(
-        &self,
-        now: u64,
-        retained: Option<&[u16]>,
-        routes: &mut Vec<Route>,
-    ) -> Result<Option<(u32, u64)>> {
+    fn relay_routes(&self, now: u64, retained: Option<&[u16]>, routes: &mut Vec<Route>) -> Result<Option<(u32, u64)>> {
         let runtime = &self.path_runtime;
         if self.transports.neighbors.len() < 2
             || !runtime.policy.allow_relay
@@ -337,9 +307,7 @@ impl Node {
         let mut deadline = now.saturating_add(3000);
         let mut key_deadline_ms = u64::MAX;
         for (label, binding) in runtime.paths.labels.bindings() {
-            if binding.state != State::Active
-                || retained.is_some_and(|labels| labels.binary_search(&label).is_err())
-            {
+            if binding.state != State::Active || retained.is_some_and(|labels| labels.binary_search(&label).is_err()) {
                 continue;
             }
             let Action::Forward {
@@ -350,23 +318,15 @@ impl Node {
             else {
                 return Err(Error::Invalid("DCO_NOT_RELAY"));
             };
-            let IngressMode::HopAuth {
-                epoch: receive_epoch,
-            } = binding.mode
-            else {
+            let IngressMode::HopAuth { epoch: receive_epoch } = binding.mode else {
                 return Err(Error::Invalid("DCO_HOP_AUTH_REQUIRED"));
             };
             let ingress = binding.ingress;
             let path = binding.path;
             let generation = binding.generation;
-            let hops = runtime
-                .paths
-                .hops(path)
-                .ok_or(Error::Invalid("UNKNOWN_PATH"))?;
+            let hops = runtime.paths.hops(path).ok_or(Error::Invalid("UNKNOWN_PATH"))?;
             if binding.scope != SessionScope::Member(self.trust.network)
-                || !hops
-                    .windows(3)
-                    .any(|window| window == [ingress, self.id(), next])
+                || !hops.windows(3).any(|window| window == [ingress, self.id(), next])
                 || self.neighbor_epoch(ingress) != Some(receive_epoch)
                 || self.neighbor_epoch(next) != Some(send_epoch)
                 || !runtime.policy.live_neighbors.contains(&next)
@@ -408,12 +368,7 @@ impl Node {
         Ok((!routes.is_empty() && seconds > 0).then_some((seconds, key_deadline_ms)))
     }
 
-    pub(super) fn sync_kernel_relay(
-        &mut self,
-        wall: u64,
-        now: u64,
-        retained: Option<&[u16]>,
-    ) -> Result<()> {
+    pub(super) fn sync_kernel_relay(&mut self, wall: u64, now: u64, retained: Option<&[u16]>) -> Result<()> {
         let mut routes = std::mem::take(&mut self.relay.as_mut().expect("专用中继").candidates);
         let (seconds, key_deadline_ms) = match self.relay_routes(now, retained, &mut routes) {
             Ok(Some(ready)) => ready,
@@ -451,9 +406,7 @@ impl Node {
                 return Ok(());
             }
             for route in &routes {
-                if let Ok(index) = active
-                    .routes
-                    .binary_search_by_key(&route.label, |old| old.label)
+                if let Ok(index) = active.routes.binary_search_by_key(&route.label, |old| old.label)
                     && active.routes[index] != *route
                 {
                     return self.stop_kernel_relay(wall, now);

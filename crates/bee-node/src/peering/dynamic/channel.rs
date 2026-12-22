@@ -2,12 +2,7 @@
 use super::*;
 
 impl Node {
-    pub(super) fn activate_dynamic_channel(
-        &mut self,
-        key: [u8; 32],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn activate_dynamic_channel(&mut self, key: [u8; 32], wall: u64, now: u64) -> Result<()> {
         let link = &self.peering.dynamic_links[&key];
         let Some(DynamicAttempt::Pending(entry)) = &link.attempt else {
             return Err(Error::Rpc(RpcFailure::UnknownPeeringHandshake));
@@ -24,9 +19,7 @@ impl Node {
         let renewal = link
             .active
             .as_ref()
-            .filter(|old| {
-                self.live_dynamic_forwarding(old, wall, now) && entry.continues(old, link)
-            })
+            .filter(|old| self.live_dynamic_forwarding(old, wall, now) && entry.continues(old, link))
             .map(|old| {
                 let generation = old
                     .generation
@@ -53,10 +46,7 @@ impl Node {
             self.send_dynamic_peering(endpoint, id, &output, now)?;
         }
         // 最后一个可失败的步骤。只有完成双方 READY 后才开放新 Label。
-        self.path_runtime
-            .paths
-            .labels
-            .activate_ms(label, path, 1, now)?;
+        self.path_runtime.paths.labels.activate_ms(label, path, 1, now)?;
         #[cfg(target_os = "linux")]
         if let Some(fact) = previous_fact {
             let sent = self.publish_cross_link_down(&fact, wall, now);
@@ -73,17 +63,12 @@ impl Node {
             entry.check_pending(self, wall, now)?;
             if entry.local_label != label
                 || entry.instance.handshake_id != path
-                || !self
-                    .path_runtime
-                    .paths
-                    .labels
-                    .get(label)
-                    .is_ok_and(|binding| {
-                        binding.state == LabelState::Active
-                            && binding.scope == SessionScope::Dynamic(entry.instance.link)
-                            && binding.path == path
-                            && now < binding.lease_until_ms()
-                    })
+                || !self.path_runtime.paths.labels.get(label).is_ok_and(|binding| {
+                    binding.state == LabelState::Active
+                        && binding.scope == SessionScope::Dynamic(entry.instance.link)
+                        && binding.path == path
+                        && now < binding.lease_until_ms()
+                })
             {
                 return Err(Error::Rpc(RpcFailure::PeeringNotReady));
             }
@@ -121,16 +106,14 @@ impl Node {
                     }
                 }
             }
-            crate::service::output::emit_level("info", || {
-                crate::service::NodeEvent::PeeringHandshakeEstablished {
-                    context: crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
-                    remote_gateway: crate::management_rpc::hex(&id.remote_node),
-                    role: if id.local_role == Role::Member {
-                        "initiator"
-                    } else {
-                        "responder"
-                    },
-                }
+            crate::service::output::emit_level("info", || crate::service::NodeEvent::PeeringHandshakeEstablished {
+                context: crate::management_rpc::hex(&SessionScope::Dynamic(id).bytes()),
+                remote_gateway: crate::management_rpc::hex(&id.remote_node),
+                role: if id.local_role == Role::Member {
+                    "initiator"
+                } else {
+                    "responder"
+                },
             });
         }
         link.last_rejection = None;
@@ -176,12 +159,7 @@ impl Node {
         let Some(route) = &link.route else {
             return Ok(None);
         };
-        if let Some(installed) = self
-            .peering
-            .routes
-            .iter()
-            .find(|r| r.context == route.context)
-        {
+        if let Some(installed) = self.peering.routes.iter().find(|r| r.context == route.context) {
             if installed != route {
                 return Err(Error::Invalid("BAD_PEERING_ROUTE"));
             }
@@ -217,46 +195,33 @@ impl Node {
                     return Some("PEERING_HANDSHAKE_TIMEOUT");
                 }
                 match attempt {
-                    DynamicAttempt::Noise(a) => (wall
-                        >= a.grant.expires.min(a.trust.declaration.expires))
-                    .then_some("PEERING_GRANT_EXPIRED"),
-                    DynamicAttempt::Pending(entry) => entry
-                        .expired(wall, now)
-                        .then_some("PEERING_SESSION_EXPIRED"),
+                    DynamicAttempt::Noise(a) => {
+                        (wall >= a.grant.expires.min(a.trust.declaration.expires)).then_some("PEERING_GRANT_EXPIRED")
+                    }
+                    DynamicAttempt::Pending(entry) => entry.expired(wall, now).then_some("PEERING_SESSION_EXPIRED"),
                 }
             }) {
                 #[cfg(target_os = "linux")]
-                crate::service::output::emit_level("warn", || {
-                    crate::service::NodeEvent::PeeringHandshakeFailed {
-                        context: crate::management_rpc::hex(
-                            &SessionScope::Dynamic(link.id).bytes(),
-                        ),
-                        reason: reason.to_owned(),
-                    }
+                crate::service::output::emit_level("warn", || crate::service::NodeEvent::PeeringHandshakeFailed {
+                    context: crate::management_rpc::hex(&SessionScope::Dynamic(link.id).bytes()),
+                    reason: reason.to_owned(),
                 });
-                link.last_rejection
-                    .get_or_insert_with(|| reason.to_string());
+                link.last_rejection.get_or_insert_with(|| reason.to_string());
                 if let Some(DynamicAttempt::Pending(entry)) = link.attempt.take() {
                     retired.push(*entry);
                 }
                 link.schedule_retry(now);
             }
             let was_live = link.has_channel();
-            if link
-                .active
-                .as_ref()
-                .is_some_and(|entry| entry.expired(wall, now))
-            {
+            if link.active.as_ref().is_some_and(|entry| entry.expired(wall, now)) {
                 let entry = link.active.take().expect("expired session");
                 if now >= entry.keepalive.deadline {
                     link.last_rejection = Some("PEERING_KEEPALIVE_TIMEOUT".to_string());
                     #[cfg(target_os = "linux")]
-                    crate::service::output::emit_level("warn", || {
-                        crate::service::NodeEvent::PeeringSessionRevoked {
-                            context: crate::management_rpc::hex(&key),
-                            reason: "PEERING_KEEPALIVE_TIMEOUT",
-                            idle_secs: None,
-                        }
+                    crate::service::output::emit_level("warn", || crate::service::NodeEvent::PeeringSessionRevoked {
+                        context: crate::management_rpc::hex(&key),
+                        reason: "PEERING_KEEPALIVE_TIMEOUT",
+                        idle_secs: None,
                     });
                 }
                 retired.push(entry);
@@ -273,8 +238,7 @@ impl Node {
             }
             #[cfg(target_os = "linux")]
             link.retire_rotation(wall, now);
-            if !link.has_channel() && (was_live || (link.route.is_none() && link.attempt.is_none()))
-            {
+            if !link.has_channel() && (was_live || (link.route.is_none() && link.attempt.is_none())) {
                 unused.push((key, link.id));
             }
         }
@@ -323,9 +287,7 @@ impl Node {
             .dynamic_links
             .iter()
             .filter(|(k, link)| {
-                **k != key
-                    && (link.has_channel()
-                        || matches!(link.attempt, Some(DynamicAttempt::Pending(_))))
+                **k != key && (link.has_channel() || matches!(link.attempt, Some(DynamicAttempt::Pending(_))))
             })
             .count();
         if occupied >= DYNAMIC_SESSION_LIMIT {
@@ -377,8 +339,7 @@ impl Node {
                 .max(trust.declaration.not_before)
                 .max(session.certificate_not_before()),
             credential_expires,
-            expires_at_ms: now
-                .saturating_add(credential_expires.saturating_sub(wall).saturating_mul(1000)),
+            expires_at_ms: now.saturating_add(credential_expires.saturating_sub(wall).saturating_mul(1000)),
             trust,
             session,
         };
@@ -400,11 +361,7 @@ impl Node {
         Ok(entry)
     }
 
-    pub(super) fn prepare_dynamic_label(
-        &mut self,
-        entry: &mut DynamicPeeringEntry,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn prepare_dynamic_label(&mut self, entry: &mut DynamicPeeringEntry, now: u64) -> Result<()> {
         let link = entry.instance.link;
         let path = entry.instance.handshake_id;
         let hop = &entry.session.hop.receive;

@@ -15,10 +15,7 @@ fn disabled_statistics_preserve_delivery_session_and_counter() {
     let packet = ipv4(b"statistics cannot disable security accounting");
     for counter in 0..2 {
         let frame = nodes[0].send_ip(id, &packet, 8, Some(false), 0).unwrap();
-        assert_eq!(
-            bee_wire::DataHeader::decode(&frame).unwrap().counter,
-            counter
-        );
+        assert_eq!(bee_wire::DataHeader::decode(&frame).unwrap().counter, counter);
         pump(&mut nodes, 0).unwrap();
         assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
     }
@@ -104,9 +101,7 @@ fn stalled_collector_does_not_stop_real_udp_delivery() {
                     drop(connection);
                     return;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(1))
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
                 Err(error) => panic!("{error}"),
             }
         }
@@ -115,8 +110,7 @@ fn stalled_collector_does_not_stop_real_udp_delivery() {
     let mut nodes = setup_hop(2, &[(0, 1)], false).unwrap();
     session(&mut nodes, 0, 1, 0).unwrap();
     let id = path(&mut nodes, &[0, 1], 0).unwrap();
-    let mut exporter =
-        super::otel::Exporter::start(nodes[0].statistics_registry(), &endpoint).unwrap();
+    let mut exporter = super::otel::Exporter::start(nodes[0].statistics_registry(), &endpoint).unwrap();
     let export = thread::spawn(move || {
         assert!(exporter.flush().is_err());
         let _ = exporter.shutdown();
@@ -125,10 +119,7 @@ fn stalled_collector_does_not_stop_real_udp_delivery() {
     let packet = ipv4(b"collector stalls, DATA remains usable");
     for counter in 0..64 {
         let frame = nodes[0].send_ip(id, &packet, 8, Some(false), 0).unwrap();
-        assert_eq!(
-            bee_wire::DataHeader::decode(&frame).unwrap().counter,
-            counter
-        );
+        assert_eq!(bee_wire::DataHeader::decode(&frame).unwrap().counter, counter);
         pump(&mut nodes, 0).unwrap();
         assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
     }
@@ -148,11 +139,7 @@ fn stalled_collector_does_not_stop_real_udp_delivery() {
 
 /// A refused Collector must not reach the mapping slot either: the exporter only ever reads a
 /// snapshot, while the mapping tick writes into the same registry with one relaxed atomic add.
-#[cfg(all(
-    target_os = "linux",
-    feature = "otel",
-    feature = "connectivity-mapping"
-))]
+#[cfg(all(target_os = "linux", feature = "otel", feature = "connectivity-mapping"))]
 #[test]
 fn a_failed_collector_does_not_stop_port_mapping() {
     use crate::connectivity::mapping::tests::{
@@ -176,10 +163,7 @@ fn a_failed_collector_does_not_stop_port_mapping() {
     bump_mapping_metrics(&node, 1, 1, 0);
     announced(&answer, local, external, lease);
     node.poll(WALL, 0).expect("poll");
-    assert_eq!(
-        node.port_mapping_observation().expect("published").external,
-        external
-    );
+    assert_eq!(node.port_mapping_observation().expect("published").external, external);
 
     // Bind and immediately drop, so the Collector port refuses instead of answering.
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -195,23 +179,13 @@ fn a_failed_collector_does_not_stop_port_mapping() {
     bump_mapping_metrics(&node, 1, 0, 1);
     announced(&answer, local, external, lease);
     node.poll(WALL, 1_600).expect("poll");
-    assert_eq!(
-        node.port_mapping_observation()
-            .expect("renewed")
-            .observed_ms,
-        1_600
-    );
+    assert_eq!(node.port_mapping_observation().expect("renewed").observed_ms, 1_600);
     let snapshot = node.statistics_snapshot(WALL, 1_600);
     assert_eq!(snapshot.counters[Counter::PortMappingAttempts as usize], 2);
     assert_eq!(snapshot.counters[Counter::PortMappingSuccess as usize], 1);
-    assert_eq!(
-        snapshot.counters[Counter::PortMappingRenewSuccess as usize],
-        1
-    );
+    assert_eq!(snapshot.counters[Counter::PortMappingRenewSuccess as usize], 1);
     assert_eq!(snapshot.gauges[Gauge::PortMappingActive as usize], 1);
     assert_eq!(snapshot.gauges[Gauge::PortMappingVerified as usize], 0);
-    runtime
-        .block_on(node.disable_port_mapping())
-        .expect("stopped");
+    runtime.block_on(node.disable_port_mapping()).expect("stopped");
     let _ = exporter.shutdown();
 }

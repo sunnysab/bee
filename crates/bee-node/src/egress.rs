@@ -24,9 +24,7 @@ impl EgressConfig {
             return Err(Error::Transport(bee_core::TransportError::BadEgressLimit));
         }
         if relay_limit_bps > limit_bps {
-            return Err(Error::Transport(
-                bee_core::TransportError::BadEgressRelayLimit,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::BadEgressRelayLimit));
         }
         Ok(Self {
             limit_bps,
@@ -36,9 +34,7 @@ impl EgressConfig {
 
     /// 控制面有独立上限，优先发送但不得挤占全部出口；缺省约 10%，封顶 1 Mbps。
     pub fn control_bps(self) -> u64 {
-        (self.limit_bps / 10)
-            .clamp(1, MAX_CONTROL_BPS)
-            .min(self.limit_bps)
+        (self.limit_bps / 10).clamp(1, MAX_CONTROL_BPS).min(self.limit_bps)
     }
 }
 
@@ -67,10 +63,7 @@ impl Meter {
             self.window_start_ms = now_ms;
             self.window_bytes = 0;
         }
-        self.window_bytes = self
-            .window_bytes
-            .saturating_add(bytes as u128)
-            .min(MAX_METER_BYTES);
+        self.window_bytes = self.window_bytes.saturating_add(bytes as u128).min(MAX_METER_BYTES);
         self.last_ms = now_ms;
     }
 
@@ -150,11 +143,7 @@ impl RateGate {
         let needed = next.saturating_sub(self.burst_units);
         let per_ms = u128::from(self.rate_bps).saturating_mul(1_000);
         let ms = needed.div_ceil(per_ms);
-        Some(
-            u64::try_from(ms)
-                .unwrap_or(u64::MAX)
-                .max(now_ms.saturating_add(1)),
-        )
+        Some(u64::try_from(ms).unwrap_or(u64::MAX).max(now_ms.saturating_add(1)))
     }
 }
 
@@ -285,12 +274,7 @@ impl EgressBudget {
         self.stats.sent_bytes = self.stats.sent_bytes.saturating_add(wire_bytes as u64);
     }
 
-    pub(crate) fn wake_for(
-        &self,
-        class: EgressClass,
-        wire_bytes: usize,
-        now_ms: u64,
-    ) -> Option<u64> {
+    pub(crate) fn wake_for(&self, class: EgressClass, wire_bytes: usize, now_ms: u64) -> Option<u64> {
         self.config?;
         let bytes = wire_bytes as u64;
         let wake = self.total.wake_ms(now_ms, bytes)?;

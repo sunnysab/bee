@@ -1,8 +1,5 @@
 //! One real private DHT batch, followed through ordinary discovery and silent NeighborAuth.
-use super::{
-    Config, FAILURE_BACKOFF_MS, MAX_CONTAINER, MAX_POLL_HINTS, MAX_POLL_SEEDS, MAX_PREFIXES,
-    Snapshot,
-};
+use super::{Config, FAILURE_BACKOFF_MS, MAX_CONTAINER, MAX_POLL_HINTS, MAX_POLL_SEEDS, MAX_PREFIXES, Snapshot};
 use crate::{
     Node, REBIND_MAX_ENDPOINTS,
     connectivity::{
@@ -30,10 +27,7 @@ fn assert_batch(node: &Node, expected: &Snapshot) {
         (current.generation, current.sequence),
         (expected.generation, expected.sequence)
     );
-    assert_eq!(
-        discovery.generation.load(Ordering::Acquire),
-        expected.generation
-    );
+    assert_eq!(discovery.generation.load(Ordering::Acquire), expected.generation);
 }
 
 fn await_batch(node: &Node) -> Snapshot {
@@ -56,9 +50,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     let network = network_id(&a.public());
     let key = protected_key(&scratch, network)?;
     let seed = b.id();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let mut nodes = pair(a, b)?;
     let own = mesh_addr(&nodes[0])?;
     let sockets: Vec<_> = (0..16)
@@ -125,12 +117,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     assert!(snapshot.sequence > 0);
     assert_eq!(
         snapshot.generation,
-        nodes[0]
-            .discovery
-            .as_ref()
-            .unwrap()
-            .generation
-            .load(Ordering::Acquire)
+        nodes[0].discovery.as_ref().unwrap().generation.load(Ordering::Acquire)
     );
 
     // One seed can own only one in-flight NeighborAuth regardless of batch size.
@@ -155,11 +142,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
         assert_eq!(started[0].0, seed);
         assert_eq!(started[0].3, snapshot.generation);
         assert!(candidates.contains(&started[0].1));
-        (
-            started[0].1,
-            started[0].2,
-            discovery.admission.attempts.len(),
-        )
+        (started[0].1, started[0].2, discovery.admission.attempts.len())
     };
     assert!(nodes[0].session_engine.handshakes.contains_key(&id));
     for now in [start + 2_000, start + 4_000] {
@@ -196,13 +179,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     let discovery = nodes[0].discovery.as_ref().unwrap();
     assert!(discovery.admission.attempts.len() <= MAX_CONTAINER);
     assert!(discovery.admission.prefixes.len() <= MAX_PREFIXES);
-    assert!(
-        discovery
-            .admission
-            .attempts
-            .values()
-            .all(|attempt| attempt.count <= 3)
-    );
+    assert!(discovery.admission.attempts.values().all(|attempt| attempt.count <= 3));
     assert!(nodes[0].session_engine.handshakes.len() <= nodes[0].limits.handshakes);
     assert!(nodes[0].session_engine.handshakes.len() <= MAX_POLL_HINTS.min(MAX_POLL_SEEDS));
     assert!(
@@ -219,9 +196,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     }
     assert!(nodes[0].neighbor_epoch(seed).is_none());
     assert!(nodes[0].session_epoch(seed).is_none());
-    assert!(
-        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
-    );
+    assert!(nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty());
     assert!(nodes[0].path_runtime.routes.is_empty());
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
@@ -250,9 +225,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     );
     assert!(nodes[0].neighbor_epoch(seed).is_none());
     assert!(nodes[0].session_epoch(seed).is_none());
-    assert!(
-        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
-    );
+    assert!(nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty());
     assert!(nodes[0].path_runtime.routes.is_empty());
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
@@ -289,10 +262,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
         if let Some(snapshot) = snapshot {
             break snapshot;
         }
-        assert!(
-            Instant::now() < deadline,
-            "own worker did not publish a batch"
-        );
+        assert!(Instant::now() < deadline, "own worker did not publish a batch");
         std::thread::sleep(Duration::from_millis(100));
     };
     eprintln!(
@@ -304,12 +274,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     assert!(own_snapshot.sequence > 0);
     assert_eq!(
         own_snapshot.generation,
-        nodes[0]
-            .discovery
-            .as_ref()
-            .unwrap()
-            .generation
-            .load(Ordering::Acquire)
+        nodes[0].discovery.as_ref().unwrap().generation.load(Ordering::Acquire)
     );
     nodes[0].poll(WALL, 40_000)?;
     let discovery = nodes[0].discovery.as_ref().unwrap();
@@ -335,9 +300,7 @@ fn private_dht_batch_stays_bounded_and_unauthorized() -> Result<()> {
     assert!(!nodes[0].transports.neighbors.contains_key(&seed));
     assert!(nodes[0].neighbor_epoch(seed).is_none());
     assert!(nodes[0].session_epoch(seed).is_none());
-    assert!(
-        nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty()
-    );
+    assert!(nodes[0].session_engine.sessions.is_empty() && nodes[0].session_engine.hop_keys.is_empty());
     assert!(nodes[0].path_runtime.routes.is_empty());
     assert_eq!(nodes[0].path_runtime.paths.path_count(), 0);
     assert_eq!(nodes[0].trust.members.len(), 2);
@@ -369,9 +332,7 @@ fn single_silent_hint_enforces_backoff_and_batch_ttl() -> Result<()> {
     let (a, b) = (Identity::generate()?, Identity::generate()?);
     let key = protected_key(&scratch, network_id(&a.public()))?;
     let seed = b.id();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let mut nodes = pair(a, b)?;
     let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     let SocketAddr::V4(address) = silent.local_addr()? else {
@@ -505,10 +466,7 @@ fn zero_port_is_filtered_from_actual_backend_lookup() -> Result<()> {
     status
         .recv()
         .map_err(|_| Error::Invalid("ZERO_PORT_RAW_STATUS_FAILED"))?;
-    assert!(
-        raw_zero > 0,
-        "raw SDK lookup did not receive loopback port zero"
-    );
+    assert!(raw_zero > 0, "raw SDK lookup did not receive loopback port zero");
     raw.shutdown_timeout(Duration::from_secs(2))
         .map_err(|_| Error::Invalid("ZERO_PORT_RAW_CLOSE_FAILED"))?;
     // This fixture alone owns this loopback address. Other concurrent DHT fixtures prefer
@@ -525,8 +483,8 @@ fn zero_port_is_filtered_from_actual_backend_lookup() -> Result<()> {
     let local = backend.local_addr();
     backend.close()?;
     assert_eq!(*local.ip(), backend_ip);
-    let rebound = UdpSocket::bind(local)
-        .unwrap_or_else(|error| panic!("closed fixture DHT {local} cannot be rebound: {error}"));
+    let rebound =
+        UdpSocket::bind(local).unwrap_or_else(|error| panic!("closed fixture DHT {local} cannot be rebound: {error}"));
     drop(rebound);
     eprintln!(
         "{{\"zeroPort\":{{\"sdkZero\":{raw_zero},\"backendRaw\":{raw_count},\"backendZero\":{zero_count},\"accepted\":{accepted}}},\"cleanup\":true}}"
@@ -570,10 +528,7 @@ fn isolated_private_hint_is_filtered_by_loopback_backend() -> Result<()> {
     status
         .recv()
         .map_err(|_| Error::Invalid("PRIVATE_HINT_RAW_STATUS_FAILED"))?;
-    assert!(
-        raw_matches > 0,
-        "raw SDK lookup did not receive the private tuple"
-    );
+    assert!(raw_matches > 0, "raw SDK lookup did not receive the private tuple");
     raw.shutdown_timeout(Duration::from_secs(2))
         .map_err(|_| Error::Invalid("PRIVATE_HINT_RAW_CLOSE_FAILED"))?;
 

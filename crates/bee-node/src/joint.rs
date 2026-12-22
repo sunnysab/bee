@@ -18,8 +18,7 @@ use bee_core::{
     identity::{Identity, network_id, node_id},
     membership::{Ticket, TicketClaims},
     native::{
-        Endpoint, Group, Host, HostBinding, Interface, Limits as NativeLimits, Listener, Pins,
-        Protocol, Source, Spec,
+        Endpoint, Group, Host, HostBinding, Interface, Limits as NativeLimits, Listener, Pins, Protocol, Source, Spec,
     },
 };
 use bee_local_config::journal::Journal;
@@ -238,11 +237,7 @@ fn open_fds() -> Result<Vec<RawFd>> {
     let mut fds = Vec::new();
     for entry in fs::read_dir("/proc/thread-self/fd").map_err(|_| invalid("FD_LIST"))? {
         let entry = entry.map_err(|_| invalid("FD_LIST"))?;
-        if let Some(fd) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<RawFd>().ok())
-        {
+        if let Some(fd) = entry.file_name().to_str().and_then(|n| n.parse::<RawFd>().ok()) {
             fds.push(fd);
         }
     }
@@ -314,10 +309,7 @@ fn claim_inherited(channel: RawFd) -> Result<Value> {
 fn nsfs_fd(fd: RawFd, code: &'static str) -> Result<u64> {
     let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: filesystem is writable storage; fstatfs does not retain the pointer.
-    require(
-        unsafe { libc::fstatfs(fd, filesystem.as_mut_ptr()) } == 0,
-        code,
-    )?;
+    require(unsafe { libc::fstatfs(fd, filesystem.as_mut_ptr()) } == 0, code)?;
     // SAFETY: a zero return initialized the structure.
     let filesystem = unsafe { filesystem.assume_init() };
     require(filesystem.f_type == NSFS_MAGIC, code)?;
@@ -371,11 +363,7 @@ fn uid_map() -> Result<u32> {
         .and_then(|value| value.parse::<u32>().ok())
         .ok_or(invalid("UIDMAP"))?;
     require(
-        lines.next().is_none()
-            && fields.len() == 3
-            && fields[0] == "0"
-            && fields[2] == "1"
-            && host != 0,
+        lines.next().is_none() && fields.len() == 3 && fields[0] == "0" && fields[2] == "1" && host != 0,
         "UIDMAP",
     )?;
     Ok(host)
@@ -464,13 +452,7 @@ fn capset(keep: u64) -> Result<()> {
         },
     ];
     // SAFETY: header and data are live and correctly sized for capset(2); no pointer escapes.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_capset,
-            std::ptr::from_mut(&mut header),
-            data.as_mut_ptr(),
-        )
-    };
+    let rc = unsafe { libc::syscall(libc::SYS_capset, std::ptr::from_mut(&mut header), data.as_mut_ptr()) };
     require(rc == 0, "CAPSET")
 }
 /// Clears every bounding bit outside `keep`. `PR_CAPBSET_DROP` needs CAP_SETPCAP in the task's own
@@ -497,16 +479,7 @@ fn drop_bounding(keep: u64) -> Result<()> {
     // The only bit that can still be present is CAP_SETPCAP, and it goes last.
     if keep & CAP_SETPCAP == 0 && caps()?[3] & CAP_SETPCAP != 0 {
         // SAFETY: PR_CAPBSET_DROP takes integer arguments only.
-        if unsafe {
-            libc::prctl(
-                libc::PR_CAPBSET_DROP,
-                CAP_SETPCAP_INDEX as libc::c_ulong,
-                0,
-                0,
-                0,
-            )
-        } != 0
-        {
+        if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, CAP_SETPCAP_INDEX as libc::c_ulong, 0, 0, 0) } != 0 {
             return Err(blocked("BLOCKED_BOUNDING_SET"));
         }
     }
@@ -542,10 +515,7 @@ fn restrict(keep: u64) -> Result<()> {
     )?;
     // Effective, permitted, inheritable and ambient are exactly as specified, with NNP = 1.
     let after = caps()?;
-    require(
-        after[..4] == [0, keep, keep, keep] && after[4] == 0,
-        "CAP_READBACK",
-    )?;
+    require(after[..4] == [0, keep, keep, keep] && after[4] == 0, "CAP_READBACK")?;
     require(nnp()? == 1, "NO_NEW_PRIVS_READBACK")?;
     // The bounding set must also be exactly `keep`; a kernel that refused the drop is reported as
     // blocked by `drop_bounding` above, so reaching here means it really is reduced.
@@ -600,16 +570,12 @@ fn loopback() -> Result<Loopback> {
         }
     }
     require(
-        addresses.iter().all(|ip| {
-            *ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || *ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
-        }),
+        addresses
+            .iter()
+            .all(|ip| *ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || *ip == IpAddr::V6(Ipv6Addr::LOCALHOST)),
         "ISOLATED_LOOPBACK_ADDRESSES",
     )?;
-    Ok(Loopback {
-        index,
-        addresses,
-        up,
-    })
+    Ok(Loopback { index, addresses, up })
 }
 
 /// The kernel's `struct ifreq` for SIOCGIFFLAGS/SIOCSIFFLAGS: name first, then `ifr_ifru`, whose
@@ -644,13 +610,7 @@ fn lo_flags() -> Result<DeviceFlags> {
     let mut data = DeviceFlags::named("lo")?;
     // SAFETY: SIOCGIFFLAGS reads this live ifreq image and writes only its flags field.
     require(
-        unsafe {
-            libc::ioctl(
-                fd.as_raw_fd(),
-                libc::SIOCGIFFLAGS,
-                std::ptr::from_mut(&mut data),
-            )
-        } == 0,
+        unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCGIFFLAGS, std::ptr::from_mut(&mut data)) } == 0,
         "LO_GET_FLAGS",
     )?;
     Ok(data)
@@ -662,19 +622,10 @@ fn set_lo_up() -> Result<()> {
     data.flags |= libc::IFF_UP as libc::c_short;
     // SAFETY: SIOCSIFFLAGS reads this live ifreq image; flags sit at the documented offset.
     require(
-        unsafe {
-            libc::ioctl(
-                fd.as_raw_fd(),
-                libc::SIOCSIFFLAGS,
-                std::ptr::from_mut(&mut data),
-            )
-        } == 0,
+        unsafe { libc::ioctl(fd.as_raw_fd(), libc::SIOCSIFFLAGS, std::ptr::from_mut(&mut data)) } == 0,
         "LO_SET_FLAGS",
     )?;
-    require(
-        lo_flags()?.flags & libc::IFF_UP as libc::c_short != 0,
-        "LO_UP_READBACK",
-    )
+    require(lo_flags()?.flags & libc::IFF_UP as libc::c_short != 0, "LO_UP_READBACK")
 }
 
 // ---------------------------------------------------------------- socket facts
@@ -749,15 +700,7 @@ fn option_i32(fd: RawFd, level: i32, option: i32) -> Result<i32> {
     let mut length = size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: value and length describe the whole writable option buffer of this borrowed FD.
     require(
-        unsafe {
-            libc::getsockopt(
-                fd,
-                level,
-                option,
-                std::ptr::from_mut(&mut value).cast(),
-                &mut length,
-            )
-        } == 0
+        unsafe { libc::getsockopt(fd, level, option, std::ptr::from_mut(&mut value).cast(), &mut length) } == 0
             && length as usize == size_of::<libc::c_int>(),
         "SOCKET_OPTION",
     )?;
@@ -798,21 +741,14 @@ fn socket_name(fd: RawFd) -> Result<SocketAddr> {
 fn socket_fact(fd: RawFd) -> Result<SocketFact> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: stat is writable storage; fstat does not retain the pointer.
-    require(
-        unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0,
-        "SOCKET_STAT",
-    )?;
+    require(unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0, "SOCKET_STAT")?;
     // SAFETY: a zero return initialized the structure.
     let stat = unsafe { stat.assume_init() };
     let tuple = socket_name(fd)?;
     require(
         option_i32(fd, libc::SOL_SOCKET, libc::SO_TYPE)? == libc::SOCK_DGRAM
             && option_i32(fd, libc::SOL_SOCKET, libc::SO_DOMAIN)?
-                == if tuple.is_ipv6() {
-                    libc::AF_INET6
-                } else {
-                    libc::AF_INET
-                },
+                == if tuple.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET },
         "SOCKET_TYPE",
     )?;
     let v6only = if tuple.is_ipv6() {
@@ -825,10 +761,7 @@ fn socket_fact(fd: RawFd) -> Result<SocketFact> {
     // SAFETY: F_GETFD has no pointer or third argument.
     let descriptor = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     require(
-        flags >= 0
-            && descriptor >= 0
-            && flags & libc::O_NONBLOCK != 0
-            && descriptor & libc::FD_CLOEXEC != 0,
+        flags >= 0 && descriptor >= 0 && flags & libc::O_NONBLOCK != 0 && descriptor & libc::FD_CLOEXEC != 0,
         "SOCKET_FLAGS",
     )?;
     Ok(SocketFact {
@@ -939,10 +872,7 @@ fn scm_send(socket: RawFd, fd: RawFd, payload: &[u8]) -> Result<()> {
                 kind: libc::SCM_RIGHTS,
             },
         );
-        std::ptr::write_unaligned(
-            space.as_mut_ptr().cast::<u8>().add(HEADER).cast::<RawFd>(),
-            fd,
-        );
+        std::ptr::write_unaligned(space.as_mut_ptr().cast::<u8>().add(HEADER).cast::<RawFd>(), fd);
     }
     // SAFETY: an all-zero msghdr is valid storage; every field is set before use.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -952,8 +882,7 @@ fn scm_send(socket: RawFd, fd: RawFd, payload: &[u8]) -> Result<()> {
     msg.msg_controllen = control_space(size_of::<RawFd>());
     // SAFETY: iov, control buffer and the descriptor are live for the whole call.
     require(
-        unsafe { libc::sendmsg(socket, std::ptr::from_ref(&msg), libc::MSG_NOSIGNAL) }
-            == payload.len() as isize,
+        unsafe { libc::sendmsg(socket, std::ptr::from_ref(&msg), libc::MSG_NOSIGNAL) } == payload.len() as isize,
         "SCM_SEND",
     )
 }
@@ -975,8 +904,7 @@ fn scm_recv(socket: RawFd, payload: &mut [u8]) -> Result<Option<RawFd>> {
     msg.msg_control = space.as_mut_ptr().cast();
     msg.msg_controllen = space.len() * size_of::<u64>();
     // SAFETY: iov and control buffer are live for the call; MSG_CMSG_CLOEXEC is the only flag.
-    let received =
-        unsafe { libc::recvmsg(socket, std::ptr::from_mut(&mut msg), libc::MSG_CMSG_CLOEXEC) };
+    let received = unsafe { libc::recvmsg(socket, std::ptr::from_mut(&mut msg), libc::MSG_CMSG_CLOEXEC) };
     if received < 0 {
         return Err(invalid("SCM_RECV"));
     }
@@ -990,9 +918,7 @@ fn scm_recv(socket: RawFd, payload: &mut [u8]) -> Result<Option<RawFd>> {
     let mut offset = 0usize;
     while offset + HEADER <= written {
         // SAFETY: the range was bounds-checked against the bytes the kernel reported written.
-        let control = unsafe {
-            std::ptr::read_unaligned(space.as_ptr().cast::<u8>().add(offset).cast::<Control>())
-        };
+        let control = unsafe { std::ptr::read_unaligned(space.as_ptr().cast::<u8>().add(offset).cast::<Control>()) };
         if control.len < HEADER || offset + control.len > written {
             malformed = true;
             break;
@@ -1038,28 +964,16 @@ fn scm_recv(socket: RawFd, payload: &mut [u8]) -> Result<Option<RawFd>> {
 fn message_send(socket: RawFd, payload: &[u8]) -> Result<()> {
     // SAFETY: payload is readable for its whole length and the descriptor stays borrowed.
     require(
-        unsafe {
-            libc::send(
-                socket,
-                payload.as_ptr().cast(),
-                payload.len(),
-                libc::MSG_NOSIGNAL,
-            )
-        } == payload.len() as isize,
+        unsafe { libc::send(socket, payload.as_ptr().cast(), payload.len(), libc::MSG_NOSIGNAL) }
+            == payload.len() as isize,
         "MESSAGE_SEND",
     )
 }
 fn message_recv(socket: RawFd, payload: &mut [u8]) -> Result<()> {
     // SAFETY: payload is writable for its whole length and the descriptor stays borrowed.
     require(
-        unsafe {
-            libc::recv(
-                socket,
-                payload.as_mut_ptr().cast(),
-                payload.len(),
-                libc::MSG_TRUNC,
-            )
-        } == payload.len() as isize,
+        unsafe { libc::recv(socket, payload.as_mut_ptr().cast(), payload.len(), libc::MSG_TRUNC) }
+            == payload.len() as isize,
         "MESSAGE_RECV",
     )
 }
@@ -1091,10 +1005,7 @@ fn set_cloexec(fd: RawFd, close: bool) -> Result<()> {
         current & !libc::FD_CLOEXEC
     };
     // SAFETY: F_SETFD writes only the descriptor flag of this live FD.
-    require(
-        unsafe { libc::fcntl(fd, libc::F_SETFD, desired) } == 0,
-        "CLOEXEC_SET",
-    )
+    require(unsafe { libc::fcntl(fd, libc::F_SETFD, desired) } == 0, "CLOEXEC_SET")
 }
 struct AckFact {
     rc: i32,
@@ -1185,18 +1096,10 @@ impl Context {
             initialize: true,
         }
     }
-    fn node(
-        &self,
-        role: usize,
-        identity: Identity,
-        ticket: Ticket,
-        wall: u64,
-        now: u64,
-    ) -> Result<Node> {
+    fn node(&self, role: usize, identity: Identity, ticket: Ticket, wall: u64, now: u64) -> Result<Node> {
         let subject = self.spec(role);
         let authority = subject.clone();
-        let permit =
-            HostPermit::isolated_fixture(subject, &authority, self.host_userns, self.host_netns)?;
+        let permit = HostPermit::isolated_fixture(subject, &authority, self.host_userns, self.host_netns)?;
         let config = enrollment::Config {
             ticket,
             authorities: vec![self.root],
@@ -1236,11 +1139,7 @@ fn packet(family: Family, payload: &[u8]) -> Vec<u8> {
     }
 }
 /// Real polling loop: each round samples one real wall/monotonic pair for every Node.
-fn drive(
-    nodes: &mut [Node],
-    clock: &Clock,
-    mut done: impl FnMut(&[Node], u64) -> bool,
-) -> Result<u64> {
+fn drive(nodes: &mut [Node], clock: &Clock, mut done: impl FnMut(&[Node], u64) -> bool) -> Result<u64> {
     loop {
         let (wall, now) = match clock.now() {
             Ok(now) => now,
@@ -1341,8 +1240,7 @@ fn coordinator(args: &[String], start: Instant) -> Result<()> {
 
     fs::create_dir(&work).map_err(|_| invalid("WORK_DIR"))?;
     let mut work_guard = WorkDirectory(Some(work.clone()));
-    fs::set_permissions(&work, fs::Permissions::from_mode(0o700))
-        .map_err(|_| invalid("WORK_DIR"))?;
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).map_err(|_| invalid("WORK_DIR"))?;
     let limit = libc::rlimit {
         rlim_cur: FD_LIMIT,
         rlim_max: FD_LIMIT,
@@ -1374,10 +1272,9 @@ fn coordinator(args: &[String], start: Instant) -> Result<()> {
     let fixture_sealed = seal_pass_list(fixture_end.as_raw_fd())?;
     let fixture_pass = inherited_table(&[fixture_end.as_raw_fd()], &fixture_sealed)?;
     let mut children = Children(Vec::with_capacity(2));
-    children.0.push(spawn(
-        &exe,
-        &child_args("fixture", fixture_end.as_raw_fd()),
-    )?);
+    children
+        .0
+        .push(spawn(&exe, &child_args("fixture", fixture_end.as_raw_fd()))?);
     set_cloexec(fixture_end.as_raw_fd(), true)?;
     set_cloexec(actor_end.as_raw_fd(), false)?;
     let actor_sealed = seal_pass_list(actor_end.as_raw_fd())?;
@@ -1502,10 +1399,7 @@ impl Drop for Children {
 }
 
 fn spawn(exe: &Path, args: &[String]) -> Result<Child> {
-    Command::new(exe)
-        .args(args)
-        .spawn()
-        .map_err(|_| invalid("SPAWN"))
+    Command::new(exe).args(args).spawn().map_err(|_| invalid("SPAWN"))
 }
 /// Recorded immediately before one `spawn`: which open descriptors the child will actually receive.
 /// This is a read of the real flags, not a restatement of the rule, and a failing query is an error.
@@ -1744,11 +1638,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         .iter()
         .map(|role| bee_local_config::identity::create(&work.join(format!("identity-{role}"))))
         .collect::<Result<Vec<_>>>()?;
-    let keys = [
-        identities[0].public(),
-        identities[1].public(),
-        identities[2].public(),
-    ];
+    let keys = [identities[0].public(), identities[1].public(), identities[2].public()];
     require(
         keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2],
         "IDENTITY_COLLISION",
@@ -1810,9 +1700,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
     }
     let ids = [nodes[0].id(), nodes[1].id(), nodes[2].id()];
     require(
-        ids.iter()
-            .zip(keys.iter())
-            .all(|(id, key)| *id == node_id(key)),
+        ids.iter().zip(keys.iter()).all(|(id, key)| *id == node_id(key)),
         "IDENTITY_CONTEXT",
     )?;
 
@@ -1826,12 +1714,8 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         }
     }
     for (source, peer) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
-        let admitted = nodes[source].add_bootstrap(
-            tickets[peer].clone(),
-            vec![family.socket(PORTS[peer])],
-            wall,
-            now,
-        )?;
+        let admitted =
+            nodes[source].add_bootstrap(tickets[peer].clone(), vec![family.socket(PORTS[peer])], wall, now)?;
         require(admitted == ids[peer], "BOOTSTRAP")?;
     }
     // A reaches B through R, and B answers through R; R already knows both direct hops.
@@ -1909,15 +1793,18 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         "stage":"sessions_ready_paths_begin", "monotonic_ms":clock.elapsed_ms()})
     );
     let relayed = nodes[0].install(vec![ids[0], ids[1], ids[2]], 60, wall, now)?;
-    let old_path = nodes[0].pending.values().find_map(|pending| {
-        let envelope = bee_core::control::Envelope::decode(&pending.packet.bytes, &nodes[1].trust, wall).ok()?;
-        (pending.packet.next == ids[1] && pending.packet.address == family.socket(PORTS[1])
-            && matches!(&envelope.payload, bee_core::control::Payload::Request(request) if request.path == relayed))
+    let old_path = nodes[0]
+        .pending
+        .values()
+        .find_map(|pending| {
+            let envelope = bee_core::control::Envelope::decode(&pending.packet.bytes, &nodes[1].trust, wall).ok()?;
+            (pending.packet.next == ids[1]
+                && pending.packet.address == family.socket(PORTS[1])
+                && matches!(&envelope.payload, bee_core::control::Payload::Request(request) if request.path == relayed))
             .then(|| (pending.packet.clone(), envelope))
-    }).ok_or(invalid("SIGNED_PATH_NOT_CAPTURED"))?;
-    drive(&mut nodes, &clock, |nodes, now| {
-        nodes[0].is_active(relayed, now)
-    })?;
+        })
+        .ok_or(invalid("SIGNED_PATH_NOT_CAPTURED"))?;
+    drive(&mut nodes, &clock, |nodes, now| nodes[0].is_active(relayed, now))?;
     let (wall, now) = clock.now()?;
     let inspector = nodes[0].install(vec![ids[0], ids[1]], 60, wall, now)?;
     drive(&mut nodes, &clock, |nodes, now| {
@@ -1925,12 +1812,18 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
     })?;
 
     let (wall, now) = clock.now()?;
-    let old_ready = nodes[2].responses.values().flat_map(|cached| &cached.output).find_map(|packet| {
-        let envelope = bee_core::control::Envelope::decode(&packet.bytes, &nodes[1].trust, wall).ok()?;
-        (packet.next == ids[1] && packet.address == family.socket(PORTS[1])
-            && matches!(&envelope.payload, bee_core::control::Payload::Ready { path, .. } if *path == relayed))
+    let old_ready = nodes[2]
+        .responses
+        .values()
+        .flat_map(|cached| &cached.output)
+        .find_map(|packet| {
+            let envelope = bee_core::control::Envelope::decode(&packet.bytes, &nodes[1].trust, wall).ok()?;
+            (packet.next == ids[1]
+                && packet.address == family.socket(PORTS[1])
+                && matches!(&envelope.payload, bee_core::control::Payload::Ready { path, .. } if *path == relayed))
             .then(|| (packet.clone(), envelope))
-    }).ok_or(invalid("SIGNED_READY_NOT_CAPTURED"))?;
+        })
+        .ok_or(invalid("SIGNED_READY_NOT_CAPTURED"))?;
     // Envelope::decode verifies through Trust::verify, not just wire deserialization.
     for saved in [&old_path, &old_ready] {
         let mut altered = saved.0.bytes.clone();
@@ -1940,9 +1833,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
             "BAD_CONTROL_SIGNATURE_ACCEPTED",
         )?;
     }
-    let generation = nodes[0]
-        .path_transport(relayed, family.is_v6(), now)?
-        .generation;
+    let generation = nodes[0].path_transport(relayed, family.is_v6(), now)?.generation;
     require(
         old_path.1.payload.path() == Some((relayed, generation))
             && old_ready.1.payload.path() == Some((relayed, generation)),
@@ -1952,9 +1843,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         .responses
         .values()
         .flat_map(|cached| &cached.output)
-        .filter_map(|packet| {
-            bee_wire::envelope::SignedFrame::decode(&packet.bytes, bee_core::control::UDP_MAX).ok()
-        })
+        .filter_map(|packet| bee_wire::envelope::SignedFrame::decode(&packet.bytes, bee_core::control::UDP_MAX).ok())
         .filter(|frame| *frame.origin_public == keys[1])
         .map(|frame| frame.sequence)
         .max()
@@ -1970,16 +1859,13 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         inspector_packet.len() + relayed_packet.len() <= BUSINESS_LIMIT,
         "BUSINESS_LIMIT",
     )?;
-    let inspector_frame =
-        nodes[0].send_ip(inspector, &inspector_packet, 8, Some(family.is_v6()), now)?;
+    let inspector_frame = nodes[0].send_ip(inspector, &inspector_packet, 8, Some(family.is_v6()), now)?;
     let now = drive(&mut nodes, &clock, |nodes, _| !nodes[1].inbox.is_empty())?;
     nodes[0].send_ip(relayed, &relayed_packet, 8, Some(family.is_v6()), now)?;
     drive(&mut nodes, &clock, |nodes, _| !nodes[2].inbox.is_empty())?;
     let delivered = nodes[2].receive_ip().ok_or(invalid("RELAY_DELIVERY"))?;
     require(
-        delivered.packet == relayed_packet
-            && delivered.peer == ids[0]
-            && delivered.ingress == ids[1],
+        delivered.packet == relayed_packet && delivered.peer == ids[0] && delivered.ingress == ids[1],
         "RELAY_CONTEXT",
     )?;
     require(
@@ -2030,26 +1916,15 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         "INSPECTOR_EMPTY",
     )?;
     let fact = {
-        let socket = nodes[1]
-            .transports
-            .sockets
-            .first()
-            .ok_or(invalid("NO_SOCKET"))?;
+        let socket = nodes[1].transports.sockets.first().ok_or(invalid("NO_SOCKET"))?;
         let fact = socket_fact(socket.as_raw_fd())?;
         require(
-            fact.tuple == family.socket(PORTS[1])
-                && fact.device.is_lo()
-                && fact.v6only == u8::from(family.is_v6()),
+            fact.tuple == family.socket(PORTS[1]) && fact.device.is_lo() && fact.v6only == u8::from(family.is_v6()),
             "FAULT_SOCKET",
         )?;
         fact
     };
-    let witness = nodes[1]
-        .native_io
-        .native
-        .as_ref()
-        .ok_or(invalid("NO_NATIVE"))?
-        .clone();
+    let witness = nodes[1].native_io.native.as_ref().ok_or(invalid("NO_NATIVE"))?.clone();
     println!(
         "{}",
         json!({
@@ -2128,32 +2003,20 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
 
     // The production failure chain, entered through the public Node API only.
     let (wall, now) = clock.now()?;
-    let failed = nodes[1]
-        .poll(wall, now)
-        .err()
-        .ok_or(invalid("POLL_ACCEPTED"))?;
+    let failed = nodes[1].poll(wall, now).err().ok_or(invalid("POLL_ACCEPTED"))?;
     // Immediately after the refusal: no diagnostic file open may reuse the freed number.
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: stat is writable storage; a closed descriptor fails before writing anything.
     let gone = unsafe { libc::fstat(fact.fd, stat.as_mut_ptr()) };
     let gone_errno = std::io::Error::last_os_error().raw_os_error();
     require(
-        matches!(
-            failed,
-            Error::Transport(bee_core::TransportError::PolicyClosed)
-        ),
+        matches!(failed, Error::Transport(bee_core::TransportError::PolicyClosed)),
         "POLL_ERROR",
     )?;
     require(witness.check().is_err(), "WITNESS_STILL_OPEN")?;
+    require(gone != 0 && gone_errno == Some(libc::EBADF), "SDK_FD_STILL_OPEN")?;
     require(
-        gone != 0 && gone_errno == Some(libc::EBADF),
-        "SDK_FD_STILL_OPEN",
-    )?;
-    require(
-        nodes[1]
-            .addresses()
-            .map_err(|_| invalid("ADDRESSES"))?
-            .is_empty(),
+        nodes[1].addresses().map_err(|_| invalid("ADDRESSES"))?.is_empty(),
         "ADDRESSES",
     )?;
     require(nodes[1].member_count().is_none(), "MEMBERSHIP")?;
@@ -2161,26 +2024,18 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         nodes[1].mesh_controller_resources().is_none() && nodes[1].inbox.is_empty(),
         "METADATA",
     )?;
-    require(
-        nodes[1].path_runtime.paths.active_count() == 0,
-        "PATH_STILL_ACTIVE",
-    )?;
+    require(nodes[1].path_runtime.paths.active_count() == 0, "PATH_STILL_ACTIVE")?;
     require(
         active_labels.iter().all(|(label, path, generation)| {
-            nodes[1]
-                .path_runtime
-                .paths
-                .labels
-                .bindings()
-                .any(|(actual, binding)| {
-                    actual == *label
-                        && binding.path == *path
-                        && binding.generation == *generation
-                        && matches!(
-                            binding.state,
-                            bee_core::label::State::Draining | bee_core::label::State::Quarantine
-                        )
-                })
+            nodes[1].path_runtime.paths.labels.bindings().any(|(actual, binding)| {
+                actual == *label
+                    && binding.path == *path
+                    && binding.generation == *generation
+                    && matches!(
+                        binding.state,
+                        bee_core::label::State::Draining | bee_core::label::State::Quarantine
+                    )
+            })
         }),
         "LABEL_RETIREMENT",
     )?;
@@ -2215,27 +2070,16 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         let mut late = saved.0.bytes.clone();
         let denied = nodes[1]
             .native_operation(|node| {
-                node.datagram_at_from(
-                    0,
-                    family.socket(PORTS[source]),
-                    &mut late,
-                    wall,
-                    now,
-                    (true, None),
-                )
+                node.datagram_at_from(0, family.socket(PORTS[source]), &mut late, wall, now, (true, None))
             })
             .err()
             .ok_or(invalid("LATE_CONTROL_ACCEPTED"))?;
         require(
-            matches!(
-                denied,
-                Error::Transport(bee_core::TransportError::PolicyClosed)
-            ),
+            matches!(denied, Error::Transport(bee_core::TransportError::PolicyClosed)),
             "LATE_CONTROL_ERROR",
         )?;
         require(
-            resources_json(&nodes[1].resources()) == stable_resources
-                && nodes[1].stats.udp_sent_frames == sent_before,
+            resources_json(&nodes[1].resources()) == stable_resources && nodes[1].stats.udp_sent_frames == sent_before,
             "LATE_CONTROL_REVIVED",
         )?;
     }
@@ -2244,10 +2088,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         .err()
         .ok_or(invalid("SEND_AFTER_RETIREMENT"))?;
     require(
-        matches!(
-            refused,
-            Error::Transport(bee_core::TransportError::PolicyClosed)
-        ),
+        matches!(refused, Error::Transport(bee_core::TransportError::PolicyClosed)),
         "SEND_ERROR",
     )?;
     let (_, now) = clock.now()?;
@@ -2258,12 +2099,8 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
     let journal_path = context.work.join(format!("journal-{}", ROLES[1]));
     let before_journal = fs::read(&journal_path)?;
     let management = context.management(1);
-    let range =
-        Journal::open_member(&journal_path, network, ids[1], false, &management)?.reserve(1)?;
-    require(
-        range.start > last_signed_sequence,
-        "JOURNAL_SEQUENCE_REUSED",
-    )?;
+    let range = Journal::open_member(&journal_path, network, ids[1], false, &management)?.reserve(1)?;
+    require(range.start > last_signed_sequence, "JOURNAL_SEQUENCE_REUSED")?;
     let after_journal = fs::read(&journal_path)?;
     drop(Journal::open_member(
         &journal_path,
@@ -2272,10 +2109,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
         false,
         &management,
     )?);
-    require(
-        before_journal != after_journal,
-        "JOURNAL_GENERATION_UNCHANGED",
-    )?;
+    require(before_journal != after_journal, "JOURNAL_GENERATION_UNCHANGED")?;
     let rebuilt = Node::bind_native_member(
         bee_local_config::identity::load(&context.work.join("identity-R"))?,
         enrollment::Config {
@@ -2293,10 +2127,7 @@ fn actor(args: &[String], start: Instant) -> Result<()> {
     .err()
     .ok_or(invalid("CLOSED_CAP_REBUILD_ACCEPTED"))?;
     require(
-        matches!(
-            rebuilt,
-            Error::Transport(bee_core::TransportError::PolicyClosed)
-        ),
+        matches!(rebuilt, Error::Transport(bee_core::TransportError::PolicyClosed)),
         "CLOSED_CAP_REBUILD_ERROR",
     )?;
     require(
@@ -2373,20 +2204,8 @@ mod tests {
 
     #[test]
     fn arguments_are_strict_numbers_and_family_codes() {
-        for text in [
-            "",
-            "+1",
-            "-1",
-            " 1",
-            "1 ",
-            "0x1",
-            "1e3",
-            "9999999999999999999999",
-        ] {
-            assert!(
-                matches!(number(text), Err(Error::Invalid("NUMBER_ARGUMENT"))),
-                "{text}"
-            );
+        for text in ["", "+1", "-1", " 1", "1 ", "0x1", "1e3", "9999999999999999999999"] {
+            assert!(matches!(number(text), Err(Error::Invalid("NUMBER_ARGUMENT"))), "{text}");
         }
         assert_eq!(number("0").ok(), Some(0));
         assert_eq!(number("4294967296").ok(), Some(4294967296));
@@ -2546,9 +2365,7 @@ mod tests {
     fn blocked_codes_are_the_only_blocked_outcome() {
         assert!(is_blocked(&blocked("BLOCKED_ACTOR")));
         assert!(!is_blocked(&invalid("CHILD_FAILED")));
-        assert!(!is_blocked(&Error::Io(std::io::Error::from_raw_os_error(
-            libc::EPERM
-        ))));
+        assert!(!is_blocked(&Error::Io(std::io::Error::from_raw_os_error(libc::EPERM))));
         assert_eq!(
             describe(&Error::Io(std::io::Error::from_raw_os_error(libc::EPERM))),
             json!({"code": "IO", "errno": libc::EPERM})
@@ -2670,18 +2487,13 @@ mod tests {
         // Re-running finds nothing left to seal, so the table is stable before the `exec`.
         assert!(seal_pass_list(left.as_raw_fd()).unwrap().is_empty());
         // A descriptor number outside the accepted range is refused outright.
-        assert!(matches!(
-            seal_pass_list(0),
-            Err(Error::Invalid("CHANNEL_FD"))
-        ));
+        assert!(matches!(seal_pass_list(0), Err(Error::Invalid("CHANNEL_FD"))));
         set_cloexec(left.as_raw_fd(), true).unwrap();
         drop((left, right, leaked));
     }
     #[test]
     fn sealing_fixture_does_not_change_another_callers_descriptor_flags() {
-        if in_subprocess(
-            "joint::tests::sealing_fixture_does_not_change_another_callers_descriptor_flags",
-        ) {
+        if in_subprocess("joint::tests::sealing_fixture_does_not_change_another_callers_descriptor_flags") {
             return;
         }
         let unrelated = fs::File::open("/proc/thread-self/status").unwrap();
@@ -2695,9 +2507,7 @@ mod tests {
 
     #[test]
     fn truncated_payloads_and_oversized_ack_are_rejected_without_fd_leaks() {
-        if in_subprocess(
-            "joint::tests::truncated_payloads_and_oversized_ack_are_rejected_without_fd_leaks",
-        ) {
+        if in_subprocess("joint::tests::truncated_payloads_and_oversized_ack_are_rejected_without_fd_leaks") {
             return;
         }
         let (left, right) = channel().unwrap();
@@ -2729,12 +2539,8 @@ mod tests {
     fn concurrent_relay_and_inspector_session_sequence_works_in_normal_lab() {
         let mut nodes = crate::experiment::setup_hop(3, &[(0, 1), (1, 2)], false).unwrap();
         let ids = [nodes[0].id(), nodes[1].id(), nodes[2].id()];
-        nodes[0]
-            .begin_session(ids[2], crate::experiment::WALL, 0)
-            .unwrap();
-        nodes[0]
-            .begin_session(ids[1], crate::experiment::WALL, 0)
-            .unwrap();
+        nodes[0].begin_session(ids[2], crate::experiment::WALL, 0).unwrap();
+        nodes[0].begin_session(ids[1], crate::experiment::WALL, 0).unwrap();
         crate::experiment::pump(&mut nodes, 0).unwrap();
         assert!(nodes[0].session_epoch(ids[2]).is_some());
         assert!(nodes[2].session_epoch(ids[0]).is_some());

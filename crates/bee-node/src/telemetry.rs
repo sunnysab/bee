@@ -141,14 +141,10 @@ impl DropReason {
             return Self::Expired;
         }
         match code {
-            "BAD_HOP_MAC" | "BAD_HOP_TAG_LENGTH" | "HOP_AUTH_FAILED" | "HOP_AUTH_NOT_INSTALLED" => {
-                Self::HopAuth
+            "BAD_HOP_MAC" | "BAD_HOP_TAG_LENGTH" | "HOP_AUTH_FAILED" | "HOP_AUTH_NOT_INSTALLED" => Self::HopAuth,
+            "BAD_DATA" | "BAD_CONTROL_PAYLOAD" | "BAD_HOP_FRAME_LENGTH" | "BAD_INGRESS_LABEL" | "INVALID_LABEL" => {
+                Self::Malformed
             }
-            "BAD_DATA"
-            | "BAD_CONTROL_PAYLOAD"
-            | "BAD_HOP_FRAME_LENGTH"
-            | "BAD_INGRESS_LABEL"
-            | "INVALID_LABEL" => Self::Malformed,
             "IO_ERROR" | "UNEXPECTED_TCP_CARRIER" => Self::Transport,
             "PACKET_ACL_DENIED" => Self::PacketAclDenied,
             "MANAGEMENT_QUEUED_ACCESS_REJECTED" => Self::Unauthorized,
@@ -165,12 +161,7 @@ impl DropReason {
             {
                 Self::Unauthorized
             }
-            _ if ["MALFORMED", "BAD_FRAME"]
-                .iter()
-                .any(|prefix| code.starts_with(prefix)) =>
-            {
-                Self::Malformed
-            }
+            _ if ["MALFORMED", "BAD_FRAME"].iter().any(|prefix| code.starts_with(prefix)) => Self::Malformed,
             _ if code.starts_with("NO_VALIDATED_TRANSPORT") => Self::Transport,
             _ => Self::Other,
         }
@@ -182,9 +173,8 @@ impl DropReason {
     /// string classifier; domain variants are matched directly. No peer-controlled string is kept.
     pub fn from_error(error: &bee_core::Error) -> Self {
         use bee_core::{
-            ControlStateError, DhtError, DiscoveryError, Error, LabelError, MulticastError,
-            PathError, RebindError, ReservationFailure, ServiceRuntimeError, SessionError,
-            TransportError,
+            ControlStateError, DhtError, DiscoveryError, Error, LabelError, MulticastError, PathError, RebindError,
+            ReservationFailure, ServiceRuntimeError, SessionError, TransportError,
         };
         match error {
             Error::Invalid(code) => Self::classify(code),
@@ -196,19 +186,15 @@ impl DropReason {
                 | bee_core::FragmentError::Conflict
                 | bee_core::FragmentError::TooManyFragments,
             ) => Self::Malformed,
-            Error::Fragment(bee_core::FragmentError::ReassemblyLimitExceeded { .. }) => {
-                Self::Capacity
-            }
+            Error::Fragment(bee_core::FragmentError::ReassemblyLimitExceeded { .. }) => Self::Capacity,
             Error::Noise(_) => Self::Unauthorized,
             Error::Io(_) => Self::Transport,
             Error::Session(SessionError::ReplayOrTooOld) => Self::Replay,
             Error::ControlState(ControlStateError::ExpiredOrBadSequence) => Self::Replay,
-            Error::Label(LabelError::HopAuthNotInstalled | LabelError::HopKeyMismatch) => {
-                Self::HopAuth
+            Error::Label(LabelError::HopAuthNotInstalled | LabelError::HopKeyMismatch) => Self::HopAuth,
+            Error::Label(LabelError::TtlExpired | LabelError::LeaseExpired | LabelError::StaleOrExpired) => {
+                Self::Expired
             }
-            Error::Label(
-                LabelError::TtlExpired | LabelError::LeaseExpired | LabelError::StaleOrExpired,
-            ) => Self::Expired,
             Error::Label(
                 LabelError::IngressForbidden
                 | LabelError::TrustedIngressForbidden
@@ -239,11 +225,9 @@ impl DropReason {
                 | TransportError::PathMtuCapacity,
             ) => Self::Capacity,
             Error::Transport(_) => Self::Transport,
-            Error::Path(
-                PathError::ResourceLimited
-                | PathError::FlowResourceLimited
-                | PathError::SourcePathLimit,
-            ) => Self::Capacity,
+            Error::Path(PathError::ResourceLimited | PathError::FlowResourceLimited | PathError::SourcePathLimit) => {
+                Self::Capacity
+            }
             Error::Path(
                 PathError::Expired
                 | PathError::StaleGeneration
@@ -304,9 +288,7 @@ impl DropReason {
                 ) => Self::Expired,
                 MulticastError::Capacity
                 | MulticastError::Exhausted
-                | MulticastError::Reservation(
-                    ReservationFailure::Capacity | ReservationFailure::Limit,
-                )
+                | MulticastError::Reservation(ReservationFailure::Capacity | ReservationFailure::Limit)
                 | MulticastError::Lease(
                     bee_core::multicast::lease::LeaseError::LeaseLimitReached { .. }
                     | bee_core::multicast::lease::LeaseError::SourceLimitReached { .. }
@@ -512,16 +494,11 @@ mod counters_serde {
     use super::Counter;
     use serde::Deserialize;
 
-    pub fn serialize<S: serde::Serializer>(
-        counters: &[u64; Counter::COUNT],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: serde::Serializer>(counters: &[u64; Counter::COUNT], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(counters)
     }
 
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<[u64; Counter::COUNT], D::Error> {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[u64; Counter::COUNT], D::Error> {
         let values = Vec::<u64>::deserialize(deserializer)?;
         let len = values.len();
         values
@@ -638,12 +615,10 @@ impl Registry {
             } else {
                 ((revision + 1) << 1) | u64::from(enabled)
             };
-            match self.collection_state.compare_exchange_weak(
-                state,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self
+                .collection_state
+                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => return,
                 Err(actual) => state = actual,
             }
@@ -803,9 +778,7 @@ impl Registry {
             counters: std::array::from_fn(|i| self.counters[i].load(Ordering::Relaxed)),
             gauges: std::array::from_fn(|i| self.gauges[i].load(Ordering::Relaxed)),
             drops: std::array::from_fn(|i| self.drops[i].load(Ordering::Relaxed)),
-            mapping_failures: std::array::from_fn(|i| {
-                self.mapping_failures[i].load(Ordering::Relaxed)
-            }),
+            mapping_failures: std::array::from_fn(|i| self.mapping_failures[i].load(Ordering::Relaxed)),
             lookup_results: std::array::from_fn(|i| self.lookup_results[i].load(Ordering::Relaxed)),
             claims: std::array::from_fn(|i| self.claims[i].load(Ordering::Relaxed)),
             histograms: std::array::from_fn(|i| self.histograms[i].snapshot()),
@@ -942,9 +915,7 @@ mod switch_tests {
         registry.set_enabled(true);
         assert!(registry.enabled());
         assert_ne!(registry.collection_state(), initial);
-        registry
-            .collection_state
-            .store(u64::MAX - 2, Ordering::Release);
+        registry.collection_state.store(u64::MAX - 2, Ordering::Release);
         registry.set_enabled(false);
         assert_eq!(registry.collection_state(), u64::MAX - 1);
         registry.set_enabled(true);

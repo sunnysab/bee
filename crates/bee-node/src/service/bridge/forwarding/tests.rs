@@ -124,13 +124,8 @@ fn seed_network(
             epoch: 1,
             initialize: true,
         };
-        bee_local_config::management_store::initialize_rejoin(
-            &management,
-            network,
-            identity.id(),
-            state.clone(),
-        )
-        .unwrap();
+        bee_local_config::management_store::initialize_rejoin(&management, network, identity.id(), state.clone())
+            .unwrap();
         management.initialize = false;
         let ticket = Ticket::sign(
             TicketClaims {
@@ -206,9 +201,7 @@ impl Lab {
                 export_prefixes: vec![prefix(net)],
                 import_prefixes: vec![prefix(3 - net)],
             };
-            gateway
-                .configure_peering_routes(vec![route.clone()])
-                .unwrap();
+            gateway.configure_peering_routes(vec![route.clone()]).unwrap();
             leaf.configure_peering_routes(vec![route]).unwrap();
             leaf.add_bootstrap(
                 gateway.enrollment.as_ref().unwrap().own.clone(),
@@ -230,15 +223,12 @@ impl Lab {
         for now in (0..20_000).step_by(50) {
             lab.poll(now);
             if lab.gateways.iter().zip(&lab.leaves).all(|(gateway, leaf)| {
-                gateway
-                    .verified_gateway(context, WALL + now / 1000, now)
-                    .is_some()
+                gateway.verified_gateway(context, WALL + now / 1000, now).is_some()
                     && !gateway.mesh_paths(leaf.id(), now).is_empty()
                     && !leaf.mesh_paths(gateway.id(), now).is_empty()
-                    && [gateway, leaf].into_iter().all(|node| {
-                        node.address_view()
-                            .is_some_and(|view| view.entries.len() == 2)
-                    })
+                    && [gateway, leaf]
+                        .into_iter()
+                        .all(|node| node.address_view().is_some_and(|view| view.entries.len() == 2))
             }) {
                 return (lab, now);
             }
@@ -361,10 +351,7 @@ fn peering_rejects_unauthorized_shapes_and_sends_time_exceeded() {
     forged[15] = 8;
     let forged = lab.send(0, &forged, now + 50);
     assert!(
-        matches!(
-            forged,
-            Err(Error::Rpc(bee_core::RpcFailure::ManagementAddressDenied))
-        ),
+        matches!(forged, Err(Error::Rpc(bee_core::RpcFailure::ManagementAddressDenied))),
         "{forged:?}"
     );
 }
@@ -384,9 +371,7 @@ fn peering_mtu_requires_member_fragmentation_at_the_default_floor() {
             export_prefixes: vec![prefix(1)],
             import_prefixes: vec![prefix(2)],
         }]),
-        Err(Error::Transport(
-            bee_core::TransportError::PeeringMtuUnsupported
-        ))
+        Err(Error::Transport(bee_core::TransportError::PeeringMtuUnsupported))
     ));
 }
 
@@ -417,12 +402,7 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
     .unwrap();
     assert_eq!(error.len(), bee_platform::tun::MTU);
     assert_eq!(error[40..42], [3, 0]);
-    let quote = hop::quoted_error(
-        PacketView::parse(&error).unwrap(),
-        &error,
-        bee_platform::tun::MTU,
-    )
-    .unwrap();
+    let quote = hop::quoted_error(PacketView::parse(&error).unwrap(), &error, bee_platform::tun::MTU).unwrap();
     assert_eq!(quote, packet);
     packet.resize(1428, 0);
     packet[7] = 64;
@@ -439,23 +419,11 @@ fn ipv6_hop_limit_updates_and_time_exceeded_quotes_the_original() {
     assert_eq!(feedback[40..42], [2, 0]);
     assert_eq!(&feedback[44..48], &1280u32.to_be_bytes());
     assert_eq!(
-        hop::quoted_error(
-            PacketView::parse(&feedback).unwrap(),
-            &feedback,
-            bee_platform::tun::MTU
-        )
-        .unwrap(),
+        hop::quoted_error(PacketView::parse(&feedback).unwrap(), &feedback, bee_platform::tun::MTU).unwrap(),
         packet
     );
     error[42] ^= 1;
-    assert!(
-        hop::quoted_error(
-            PacketView::parse(&error).unwrap(),
-            &error,
-            bee_platform::tun::MTU,
-        )
-        .is_none()
-    );
+    assert!(hop::quoted_error(PacketView::parse(&error).unwrap(), &error, bee_platform::tun::MTU,).is_none());
 }
 
 impl Bridge {
@@ -473,26 +441,11 @@ impl Bridge {
         self.read_tun(node, &local, &addresses, clock)
     }
 
-    pub(crate) fn test_peering_send(
-        &mut self,
-        node: &mut Node,
-        packet: &[u8],
-        clock: (u64, u64),
-    ) -> Result<()> {
-        self.local_peering(
-            node,
-            LocalIngress::Tun,
-            ip_flow(packet)?,
-            packet.to_vec(),
-            clock,
-        )
+    pub(crate) fn test_peering_send(&mut self, node: &mut Node, packet: &[u8], clock: (u64, u64)) -> Result<()> {
+        self.local_peering(node, LocalIngress::Tun, ip_flow(packet)?, packet.to_vec(), clock)
     }
 
-    pub(crate) fn test_peering_receive(
-        &mut self,
-        node: &mut Node,
-        clock: (u64, u64),
-    ) -> Result<()> {
+    pub(crate) fn test_peering_receive(&mut self, node: &mut Node, clock: (u64, u64)) -> Result<()> {
         let addresses = node
             .address_view()
             .unwrap()
@@ -510,18 +463,11 @@ fn static_forwarding_epoch_change_invalidates_a_reply() {
     let (mut lab, now) = Lab::new();
     let node = &lab.gateways[0];
     let clock = (WALL + now / 1000, now);
-    let mut session = node
-        .peering_forwarding_session(lab.context, clock.0, now)
-        .unwrap();
-    assert_eq!(
-        session.identity,
-        ForwardingIdentity::Static(session.data_epoch)
-    );
+    let mut session = node.peering_forwarding_session(lab.context, clock.0, now).unwrap();
+    assert_eq!(session.identity, ForwardingIdentity::Static(session.data_epoch));
     let table = &mut lab.bridges[0].forwarding;
     let instant = Instant::now();
-    let (ct, rules, auth) = table
-        .policy(node, lab.context, session, instant, clock)
-        .unwrap();
+    let (ct, rules, auth) = table.policy(node, lab.context, session, instant, clock).unwrap();
     assert!(auth.dynamic_lease.is_none());
     let request = udp(1, 2, (30000, 8443), 8, 28);
     let Verdict::Allow { change, .. } = ct.evaluate(
@@ -537,9 +483,7 @@ fn static_forwarding_epoch_change_invalidates_a_reply() {
     change.commit();
     session.data_epoch[0] ^= 1;
     session.identity = ForwardingIdentity::Static(session.data_epoch);
-    let (ct, rules, next) = table
-        .policy(node, lab.context, session, instant, clock)
-        .unwrap();
+    let (ct, rules, next) = table.policy(node, lab.context, session, instant, clock).unwrap();
     assert_eq!(next.version, auth.version + 1);
     let reply = udp(2, 1, (8443, 30000), 8, 28);
     assert!(matches!(

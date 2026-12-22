@@ -51,12 +51,8 @@ impl Node {
             }
             #[cfg(any(target_os = "linux", windows))]
             Payload::Punch { .. } => {
-                if !self.live(now).contains(&ingress)
-                    || !self.session_engine.hop_preferred.contains_key(&ingress)
-                {
-                    return Err(Error::Punch(
-                        bee_core::PunchError::RequiresAuthenticatedIngress,
-                    ));
+                if !self.live(now).contains(&ingress) || !self.session_engine.hop_preferred.contains_key(&ingress) {
+                    return Err(Error::Punch(bee_core::PunchError::RequiresAuthenticatedIngress));
                 }
                 let result = self.receive_punch(e, ingress, address, raw, wall, now);
                 if e.recipient != self.id()
@@ -70,9 +66,7 @@ impl Node {
             Payload::Management { message } => {
                 if e.origin != ingress
                     || e.recipient != self.id()
-                    || !self
-                        .validated_until(ingress, endpoint)
-                        .is_some_and(|until| until > now)
+                    || !self.validated_until(ingress, endpoint).is_some_and(|until| until > now)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
                     return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
@@ -84,9 +78,7 @@ impl Node {
             Payload::Autonomy { record } => {
                 if e.origin != ingress
                     || e.recipient != self.id()
-                    || !self
-                        .validated_until(ingress, endpoint)
-                        .is_some_and(|until| until > now)
+                    || !self.validated_until(ingress, endpoint).is_some_and(|until| until > now)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
                     return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
@@ -98,9 +90,7 @@ impl Node {
             Payload::Route { record } => {
                 if e.origin != ingress
                     || e.recipient != self.id()
-                    || !self
-                        .validated_until(ingress, endpoint)
-                        .is_some_and(|until| until > now)
+                    || !self.validated_until(ingress, endpoint).is_some_and(|until| until > now)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
                     return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
@@ -115,20 +105,12 @@ impl Node {
             } => {
                 if e.origin != ingress
                     || e.recipient != self.id()
-                    || !self
-                        .validated_until(ingress, endpoint)
-                        .is_some_and(|until| until > now)
+                    || !self.validated_until(ingress, endpoint).is_some_and(|until| until > now)
                     || !self.session_engine.hop_preferred.contains_key(&ingress)
                 {
                     return Err(Error::Rpc(bee_core::RpcFailure::NotAuthorized));
                 }
-                self.receive_service_record(
-                    ingress,
-                    record,
-                    historical_ticket.as_deref(),
-                    wall,
-                    now,
-                )?;
+                self.receive_service_record(ingress, record, historical_ticket.as_deref(), wall, now)?;
                 Ok(Vec::new())
             }
             Payload::Ack { id, .. } => {
@@ -239,10 +221,7 @@ impl Node {
                 if !endpoint.tcp {
                     self.rebind_ack_mismatch(ingress, endpoint, &e.payload, now);
                 }
-                let c = self
-                    .challenges
-                    .get(id)
-                    .ok_or(Error::Invalid("UNSOLICITED_PROBE_ACK"))?;
+                let c = self.challenges.get(id).ok_or(Error::Invalid("UNSOLICITED_PROBE_ACK"))?;
                 if e.recipient != self.id()
                     || e.origin != ingress
                     || c.peer != ingress
@@ -273,9 +252,7 @@ impl Node {
                 if let Some(sent_at) = sent_at {
                     #[cfg(any(target_os = "linux", windows))]
                     if let Some(enrollment) = &mut self.enrollment {
-                        enrollment
-                            .controller
-                            .confirm_direct(ingress, endpoint, sent_at);
+                        enrollment.controller.confirm_direct(ingress, endpoint, sent_at);
                     }
                     let rtt_us = (!retransmitted)
                         .then(|| now.checked_sub(sent_at))
@@ -308,10 +285,7 @@ impl Node {
                             reason: "only UDP candidates are supported",
                         }));
                     }
-                    if !self.transports.neighbors[&ingress]
-                        .endpoints
-                        .contains(&candidate)
-                    {
+                    if !self.transports.neighbors[&ingress].endpoints.contains(&candidate) {
                         return Err(Error::Path(bee_core::PathError::UnknownEndpoint));
                     }
                     staged.push(((ingress, entry.id), (candidate, e.expires)));
@@ -327,12 +301,9 @@ impl Node {
                 Ok(Vec::new())
             }
             Payload::Signal {
-                mode: Mode::Peering,
-                ..
+                mode: Mode::Peering, ..
             }
-            | Payload::PeeringReady { .. } => {
-                Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE"))
-            }
+            | Payload::PeeringReady { .. } => Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE")),
             Payload::Signal { .. } | Payload::SessionReady { .. } => {
                 let neighbor_mode = matches!(
                     &e.payload,
@@ -360,9 +331,7 @@ impl Node {
                     && e.bench_supported_with_limit(raw, self.control_carrier_limit(endpoint))?;
                 let peer_pmtu = admitted.peer_pmtu();
                 if !neighbor_mode && peer_pmtu.is_some() {
-                    return Err(Error::Transport(
-                        bee_core::TransportError::PmtuReadyRequiresNeighbor,
-                    ));
+                    return Err(Error::Transport(bee_core::TransportError::PmtuReadyRequiresNeighbor));
                 }
                 #[cfg(target_os = "linux")]
                 let capability = if self.multicast.is_some()
@@ -370,12 +339,8 @@ impl Node {
                     && udp_arrival
                     && let Payload::SessionReady { epoch, .. } = &e.payload
                 {
-                    let signed =
-                        bee_wire::envelope::SignedFrame::decode(raw, bee_wire::envelope::UDP_MAX)?;
-                    Some((
-                        *epoch,
-                        bee_wire::control::session_ready_multicast(signed.payload)?,
-                    ))
+                    let signed = bee_wire::envelope::SignedFrame::decode(raw, bee_wire::envelope::UDP_MAX)?;
+                    Some((*epoch, bee_wire::control::session_ready_multicast(signed.payload)?))
                 } else {
                     None
                 };
@@ -426,11 +391,7 @@ impl Node {
                 let Some(index) = hops.iter().position(|hop| *hop == self.id()) else {
                     return Ok(Vec::new());
                 };
-                let Some(upstream) = index
-                    .checked_sub(1)
-                    .and_then(|index| hops.get(index))
-                    .copied()
-                else {
+                let Some(upstream) = index.checked_sub(1).and_then(|index| hops.get(index)).copied() else {
                     return Ok(Vec::new());
                 };
                 let local_egress = hops
@@ -439,13 +400,11 @@ impl Node {
                     .filter(|budget| *budget >= bee_wire::DATA_FRAME_MIN)
                     .map(|budget| Capacity::Bytes(budget.min(bee_wire::DATA_FRAME_MAX) as u16))
                     .unwrap_or(Capacity::Unusable);
-                let Some(report) = self.path_runtime.paths.relay_report(
-                    *path,
-                    *generation,
-                    local_egress,
-                    *reference,
-                    now,
-                ) else {
+                let Some(report) =
+                    self.path_runtime
+                        .paths
+                        .relay_report(*path, *generation, local_egress, *reference, now)
+                else {
                     return Ok(Vec::new());
                 };
                 let decreased = self.path_runtime.paths.needs_async_relay_report(report);
@@ -474,29 +433,20 @@ impl Node {
             p if p.path().is_some() => {
                 if let Payload::Request(request) = p {
                     self.check_path_budget(request, now)?;
-                    self.path_runtime.hops_policy_family(
-                        &request.hops,
-                        Some(address.is_ipv6()),
-                        self.id(),
-                    )?;
+                    self.path_runtime
+                        .hops_policy_family(&request.hops, Some(address.is_ipv6()), self.id())?;
                 }
                 if !matches!(p, Payload::Release { .. } | Payload::Abort { .. })
-                    && let Some(hops) = p
-                        .path()
-                        .and_then(|(path, _)| self.path_runtime.paths.hops(path))
+                    && let Some(hops) = p.path().and_then(|(path, _)| self.path_runtime.paths.hops(path))
                 {
                     self.path_runtime.check_path_policy_hops(hops, self.id())?;
-                    self.path_runtime.hops_policy_family(
-                        hops,
-                        Some(address.is_ipv6()),
-                        self.id(),
-                    )?;
+                    self.path_runtime
+                        .hops_policy_family(hops, Some(address.is_ipv6()), self.id())?;
                 }
                 // The source-side READY is the one transition that makes a path usable.
                 let established = match p {
                     Payload::Ready { path, .. }
-                        if self.path_runtime.paths.phase(*path)
-                            == Some(bee_path::Phase::Pending) =>
+                        if self.path_runtime.paths.phase(*path) == Some(bee_path::Phase::Pending) =>
                     {
                         Some(*path)
                     }
@@ -511,10 +461,7 @@ impl Node {
                 if let Payload::Commit { path, generation } = p
                     && activated
                 {
-                    let budget = self
-                        .path_runtime
-                        .paths
-                        .signed_frame_budget(*path, *generation)?;
+                    let budget = self.path_runtime.paths.signed_frame_budget(*path, *generation)?;
                     if usize::from(budget) > bee_wire::DATA_FRAME_MIN
                         && let Some(next) = self.path_runtime.paths.hops(*path).and_then(|hops| {
                             hops.iter()
@@ -535,10 +482,7 @@ impl Node {
                 };
                 #[cfg(target_os = "linux")]
                 let before = self.active_source_paths();
-                let mut effects = self
-                    .path_runtime
-                    .paths
-                    .handle_ms(e, ingress, now, &access)?;
+                let mut effects = self.path_runtime.paths.handle_ms(e, ingress, now, &access)?;
                 #[cfg(target_os = "linux")]
                 self.log_lost_paths(before, "remote_control");
                 let established = established.and_then(|path| {
@@ -559,62 +503,41 @@ impl Node {
                 if let Some((path, route)) = established {
                     let transport = self
                         .path_transport_ready(path, endpoint.address.is_ipv6(), now)
-                        .or_else(|_| {
-                            self.path_transport_ready(path, !endpoint.address.is_ipv6(), now)
-                        })
+                        .or_else(|_| self.path_transport_ready(path, !endpoint.address.is_ipv6(), now))
                         .ok();
-                    crate::service::output::emit_level("info", || {
-                        crate::service::NodeEvent::PathEstablished {
-                            peer: crate::management_rpc::hex(&route.peer),
-                            path_id: crate::management_rpc::hex(&path),
-                            kind: transport.as_ref().map(|transport| transport.kind.name()),
-                            local: transport.as_ref().map(|t| t.local_addr.to_string()),
-                            remote: transport.as_ref().map(|t| t.remote_addr.to_string()),
-                        }
+                    crate::service::output::emit_level("info", || crate::service::NodeEvent::PathEstablished {
+                        peer: crate::management_rpc::hex(&route.peer),
+                        path_id: crate::management_rpc::hex(&path),
+                        kind: transport.as_ref().map(|transport| transport.kind.name()),
+                        local: transport.as_ref().map(|t| t.local_addr.to_string()),
+                        remote: transport.as_ref().map(|t| t.remote_addr.to_string()),
                     });
                 }
                 if established.is_some_and(|(_, route)| route.next == route.peer) {
-                    self.telemetry
-                        .add(crate::telemetry::Counter::DirectSuccess, 1);
+                    self.telemetry.add(crate::telemetry::Counter::DirectSuccess, 1);
                 }
                 #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
                 if let Some((_, route)) = established
                     && route.next == ingress
-                    && self
-                        .trust
-                        .member(&self.id())
-                        .is_ok_and(|member| member.data)
-                    && self
-                        .trust
-                        .member(&route.peer)
-                        .is_ok_and(|member| member.data)
+                    && self.trust.member(&self.id()).is_ok_and(|member| member.data)
+                    && self.trust.member(&route.peer).is_ok_and(|member| member.data)
                     && self
                         .trust
                         .member(&route.next)
                         .is_ok_and(|member| route.next == route.peer || member.relay)
-                    && self
-                        .session_engine
-                        .sessions
-                        .contains_key(&(route.peer, route.epoch))
+                    && self.session_engine.sessions.contains_key(&(route.peer, route.epoch))
                     && let IngressMode::HopAuth { epoch } = route.mode
-                    && self.discovery_path_proven(
-                        ingress,
-                        (endpoint.socket, endpoint.address),
-                        epoch,
-                        udp_arrival,
-                        now,
-                    )
+                    && self.discovery_path_proven(ingress, (endpoint.socket, endpoint.address), epoch, udp_arrival, now)
                 {
-                    self.telemetry
-                        .add(crate::telemetry::Counter::CandidateToPathSuccess, 1);
+                    self.telemetry.add(crate::telemetry::Counter::CandidateToPathSuccess, 1);
                 }
                 let report = match p {
                     Payload::Commit { path, generation } if activated => {
                         self.path_mtu_terminal_report(*path, *generation, e.id)
                     }
-                    Payload::Refresh {
-                        path, generation, ..
-                    } => self.path_mtu_terminal_report(*path, *generation, e.id),
+                    Payload::Refresh { path, generation, .. } => {
+                        self.path_mtu_terminal_report(*path, *generation, e.id)
+                    }
                     _ => None,
                 };
                 if let Some(effect) = report {
@@ -627,21 +550,14 @@ impl Node {
         }
     }
 
-    fn path_mtu_terminal_report(
-        &self,
-        path: PathId,
-        generation: u32,
-        reference: [u8; 16],
-    ) -> Option<Effect> {
+    fn path_mtu_terminal_report(&self, path: PathId, generation: u32, reference: [u8; 16]) -> Option<Effect> {
         let hops = self.path_runtime.paths.hops(path)?;
         let index = hops.iter().position(|hop| *hop == self.id())?;
         let upstream = *hops.get(index.checked_sub(1)?)?;
-        let report = self.path_runtime.paths.terminal_report(
-            path,
-            generation,
-            bee_wire::DATA_FRAME_MAX as u16,
-            reference,
-        )?;
+        let report =
+            self.path_runtime
+                .paths
+                .terminal_report(path, generation, bee_wire::DATA_FRAME_MAX as u16, reference)?;
         Some(path_mtu_effect(upstream, report))
     }
 }

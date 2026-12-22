@@ -254,17 +254,13 @@ impl Owned {
     }
 
     fn confirmed(&self) -> Result<()> {
-        require(
-            inode_of(THREAD_NETNS)? == self.client_inode,
-            "NETWORK_NS_RESTORE",
-        )
+        require(inode_of(THREAD_NETNS)? == self.client_inode, "NETWORK_NS_RESTORE")
     }
 }
 
 impl Ns {
     fn open(key: &str, client: u64, userns: u64) -> Result<Self> {
-        let path =
-            PathBuf::from(std::env::var(key).map_err(|_| Error::Invalid("NETWORK_NS_PATH"))?);
+        let path = PathBuf::from(std::env::var(key).map_err(|_| Error::Invalid("NETWORK_NS_PATH"))?);
         let file = File::open(&path)?;
         let inode = file.metadata()?.ino();
         // SAFETY: NS_GET_USERNS takes a live netns fd, no pointer, and returns a new owned fd.
@@ -286,13 +282,7 @@ fn member_at(
     addresses: &[SocketAddr],
 ) -> Result<(Node, Ticket)> {
     let identity = read_identity(input, name)?;
-    let ticket = member_ticket(
-        network_id(&root.public()),
-        identity.public(),
-        root,
-        WALL,
-        WALL + 60,
-    )?;
+    let ticket = member_ticket(network_id(&root.public()), identity.public(), root, WALL, WALL + 60)?;
     let node = Node::bind_member(
         identity,
         Config {
@@ -395,11 +385,7 @@ fn advance(base: u64, start: Instant) -> u64 {
     base + start.elapsed().as_millis() as u64
 }
 
-fn wait_observation(
-    nodes: &mut [Node],
-    runtime: &tokio::runtime::Runtime,
-    now: &mut u64,
-) -> Result<()> {
+fn wait_observation(nodes: &mut [Node], runtime: &tokio::runtime::Runtime, now: &mut u64) -> Result<()> {
     let start = Instant::now();
     let base = *now;
     let deadline = start + OBSERVATION_WAIT;
@@ -472,17 +458,12 @@ fn worker_attempt(outcome: Option<&TestAnnounceOutcome>) -> (&'static str, &str)
 /// an error. The SDK reports both for a router that never answers and for one that answers without
 /// a peer, so neither code proves the cause. Every other exit (open, secret, cancel, busy) is a
 /// different failure and may never be counted as this case's pass.
-const RENDEZVOUS_UNAVAILABLE_CODES: [&str; 2] =
-    ["DISCOVERY_LOOKUP_EMPTY", "DISCOVERY_LOOKUP_FAILED"];
+const RENDEZVOUS_UNAVAILABLE_CODES: [&str; 2] = ["DISCOVERY_LOOKUP_EMPTY", "DISCOVERY_LOOKUP_FAILED"];
 
 /// A JOIN that failed explicitly: one no-result discovery code, no peer state on either end and no
 /// mapping tuple. Silence alone is a timeout rather than a failure, and a code next to a live
 /// artifact is a connection, so neither of them can satisfy this.
-fn join_failed_without_any_path(
-    code: Option<&str>,
-    artifacts: &[(&str, usize)],
-    mapped: bool,
-) -> bool {
+fn join_failed_without_any_path(code: Option<&str>, artifacts: &[(&str, usize)], mapped: bool) -> bool {
     code.is_some_and(|code| RENDEZVOUS_UNAVAILABLE_CODES.contains(&code))
         && artifacts.iter().all(|(_, count)| *count == 0)
         && !mapped
@@ -495,9 +476,7 @@ fn join_failed_without_any_path(
 /// Node already recorded in its own stats.
 fn discovery_diagnostics(node: &Node) -> Value {
     let observation = node.port_mapping_observation();
-    let external = observation
-        .as_ref()
-        .map(|observation| observation.external.to_string());
+    let external = observation.as_ref().map(|observation| observation.external.to_string());
     let reachability_unknown = observation
         .as_ref()
         .is_some_and(|observation| observation.reachable == Reachability::Unknown);
@@ -513,12 +492,11 @@ fn discovery_diagnostics(node: &Node) -> Value {
         });
     };
     let (approved, queued, clock, lookup, announce, wan, batch) = discovery.test_status();
-    let observed = batch.map(|(generation, sequence, hints, attempted)| {
-        json!([generation, sequence, hints, attempted])
-    });
+    let observed =
+        batch.map(|(generation, sequence, hints, attempted)| json!([generation, sequence, hints, attempted]));
     // The same batch also lands in the Node's own stats, so both real exits are read, not inferred.
-    let reported = announce == Some("DISCOVERY_ANNOUNCE_FAILED")
-        || node.stats.drop_reasons.contains_key(&DropReason::Other);
+    let reported =
+        announce == Some("DISCOVERY_ANNOUNCE_FAILED") || node.stats.drop_reasons.contains_key(&DropReason::Other);
     json!({
         "enabled": true,
         "mapping": mapping,
@@ -567,9 +545,7 @@ fn owned_network_owner() -> Result<()> {
 fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Result<()> {
     let input = guard()?;
     let owned = Owned::new()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     let root = read_identity(&input, "root")?;
     run_case("double-nat", || {
@@ -626,10 +602,7 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
         }
         if !hops_ready(hop_epochs(&nodes)) {
             // The fixed code cannot say which direction is missing, so the fact is printed with it.
-            println!(
-                "NETWORK_DIAG {}",
-                hop_diagnostics(hop_epochs(&nodes), &nodes)
-            );
+            println!("NETWORK_DIAG {}", hop_diagnostics(hop_epochs(&nodes), &nodes));
         }
         require(hops_ready(hop_epochs(&nodes)), "NETWORK_HOP_NOT_READY")?;
         session(&mut nodes, 0, 2, now)?;
@@ -716,10 +689,7 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
                 })
             );
         }
-        require(
-            witness_epoch.is_none(),
-            "NETWORK_CLIENT_WITNESS_NEIGHBOR_EPOCH",
-        )?;
+        require(witness_epoch.is_none(), "NETWORK_CLIENT_WITNESS_NEIGHBOR_EPOCH")?;
         require(!witness_entry, "NETWORK_CLIENT_WITNESS_NEIGHBOR_ENTRY")?;
         require(witness_hops == 0, "NETWORK_CLIENT_WITNESS_HOP_KEY")?;
         // Positive control: the authenticated relay relation that carried DATA before the mapping
@@ -753,8 +723,7 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
             "NETWORK_EPOCH_RESET",
         )?;
         require(
-            bee_wire::DataHeader::decode(&after)?.counter
-                > bee_wire::DataHeader::decode(&baseline)?.counter,
+            bee_wire::DataHeader::decode(&after)?.counter > bee_wire::DataHeader::decode(&baseline)?.counter,
             "NETWORK_COUNTER_RESET",
         )?;
         require(
@@ -799,9 +768,7 @@ fn owned_double_nat_witness_challenge_fails_while_relay_data_continues() -> Resu
 fn owned_single_nat_witness_confirms_the_mapping_is_reachable() -> Result<()> {
     let input = guard()?;
     let owned = Owned::new()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     let root = read_identity(&input, "root")?;
     run_case("single-nat-witness", || {
@@ -848,9 +815,8 @@ fn owned_single_nat_witness_confirms_the_mapping_is_reachable() -> Result<()> {
         let base = now;
         let start = Instant::now();
         let deadline = start + OBSERVATION_WAIT;
-        let hop_ready = |nodes: &[Node]| {
-            nodes[0].neighbor_epoch(w_id).is_some() && nodes[1].neighbor_epoch(a_id).is_some()
-        };
+        let hop_ready =
+            |nodes: &[Node]| nodes[0].neighbor_epoch(w_id).is_some() && nodes[1].neighbor_epoch(a_id).is_some();
         while Instant::now() < deadline && !hop_ready(&nodes) {
             now = advance(base, start);
             pump(&mut nodes, now)?;
@@ -880,9 +846,7 @@ fn owned_single_nat_witness_confirms_the_mapping_is_reachable() -> Result<()> {
         nodes[1].send_ip(route, &packet, 8, None, now)?;
         pump(&mut nodes, now)?;
         require(
-            nodes[0]
-                .receive_ip()
-                .is_some_and(|received| received.packet == packet),
+            nodes[0].receive_ip().is_some_and(|received| received.packet == packet),
             "NETWORK_INBOUND_DATA",
         )?;
         let after = nodes[0]
@@ -971,10 +935,7 @@ impl UdpBlock {
     fn install() -> Result<Self> {
         let table = format!("bee_d5_udp_{}", std::process::id());
         nft(&["add", "table", "inet", table.as_str()])?;
-        let block = Self {
-            table,
-            active: true,
-        };
+        let block = Self { table, active: true };
         nft(&[
             "add",
             "chain",
@@ -1102,10 +1063,7 @@ fn require_code(result: Result<()>, expected: &str, code: &'static str) -> Resul
     match result {
         Err(Error::Invalid(actual)) if actual == expected => Ok(()),
         Err(Error::Invalid(actual)) => {
-            println!(
-                "NETWORK_DIAG {}",
-                json!({"expected": expected, "actual": actual})
-            );
+            println!("NETWORK_DIAG {}", json!({"expected": expected, "actual": actual}));
             Err(Error::Invalid(code))
         }
         Err(error) => Err(error),
@@ -1126,37 +1084,22 @@ fn require_code(result: Result<()>, expected: &str, code: &'static str) -> Resul
 #[ignore = "requires owned client namespace with nft"]
 fn owned_udp_block_reports_existing_codes_and_tcp_carries_data() -> Result<()> {
     let _input = guard()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     run_case("udp-block", || {
         let baseline = nft_ruleset()?;
         let block = UdpBlock::install()?;
         let udp_block_evidence = block.prove_udp_is_dropped()?;
-        println!(
-            "NETWORK_DIAG {}",
-            json!({"udp_block_evidence": udp_block_evidence})
-        );
+        println!("NETWORK_DIAG {}", json!({"udp_block_evidence": udp_block_evidence}));
 
-        let identities = [
-            Identity::generate()?,
-            Identity::generate()?,
-            Identity::generate()?,
-        ];
+        let identities = [Identity::generate()?, Identity::generate()?, Identity::generate()?];
         let mut trust = Trust::new(network_id(&identities[0].public()));
         for identity in &identities {
             trust.add(identity.public(), true, true);
         }
         let mut nodes = identities
             .into_iter()
-            .map(|identity| {
-                Node::bind(
-                    identity,
-                    trust.clone(),
-                    &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
-                )
-            })
+            .map(|identity| Node::bind(identity, trust.clone(), &[SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]))
             .collect::<Result<Vec<_>>>()?;
         let ids = [nodes[0].id(), nodes[1].id(), nodes[2].id()];
         let addresses = [
@@ -1192,9 +1135,7 @@ fn owned_udp_block_reports_existing_codes_and_tcp_carries_data() -> Result<()> {
             "NETWORK_UDP_BLOCK_DISCOVERY_NOT_EXPLICIT",
         )?;
         require_code(
-            nodes[0]
-                .begin_stun(0, addr(Ipv4Addr::LOCALHOST, 3478), 0)
-                .map(drop),
+            nodes[0].begin_stun(0, addr(Ipv4Addr::LOCALHOST, 3478), 0).map(drop),
             "UDP_BLOCKED",
             "NETWORK_UDP_BLOCK_STUN_NOT_EXPLICIT",
         )?;
@@ -1230,15 +1171,10 @@ fn owned_udp_block_reports_existing_codes_and_tcp_carries_data() -> Result<()> {
             pump(&mut nodes, 0)?;
             std::thread::sleep(Duration::from_millis(1));
         }
-        let delivered = nodes[2]
-            .receive_ip()
-            .is_some_and(|received| received.packet == packet);
+        let delivered = nodes[2].receive_ip().is_some_and(|received| received.packet == packet);
         let tcp_used = nodes[0].path_transport(route, false, 0)?.kind == TransportKind::Tcp6;
         let relay_sessions = nodes[1].session_count();
-        let udp_frames = nodes
-            .iter()
-            .map(|node| node.stats.udp_sent_frames)
-            .sum::<u64>();
+        let udp_frames = nodes.iter().map(|node| node.stats.udp_sent_frames).sum::<u64>();
         require(delivered, "NETWORK_UDP_BLOCK_TCP_DATA")?;
         require(tcp_used, "NETWORK_UDP_BLOCK_TCP_NOT_USED")?;
         require(relay_sessions == 0, "NETWORK_UDP_BLOCK_RELAY_HAS_SESSION")?;
@@ -1287,17 +1223,11 @@ fn tcp_recovery_attach(nodes: &mut [Node], a: usize, b: usize, now: u64) -> Resu
 #[ignore = "requires owned client namespace with nft and a private DHT testnet"]
 fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
     let _input = guard()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     run_case("tcp-dht-recovery", || {
         let baseline = nft_ruleset()?;
-        let identities = [
-            Identity::generate()?,
-            Identity::generate()?,
-            Identity::generate()?,
-        ];
+        let identities = [Identity::generate()?, Identity::generate()?, Identity::generate()?];
         let mut trust = Trust::new(network_id(&identities[0].public()));
         for identity in &identities {
             trust.add(identity.public(), true, true);
@@ -1374,10 +1304,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                 nodes[1].neighbor_epoch(ids[2]),
                 nodes[2].neighbor_epoch(ids[1]),
             ];
-            require(
-                session_epoch.is_some() && hops_ready(hops),
-                "NETWORK_TCP_EPOCHS",
-            )?;
+            require(session_epoch.is_some() && hops_ready(hops), "NETWORK_TCP_EPOCHS")?;
             let first_packet = ipv4(b"TCP before DHT failure");
             let first = nodes[0].send_ip(route, &first_packet, 8, None, 0)?;
             tcp_recovery_settle(&mut nodes, 0)?;
@@ -1391,10 +1318,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                 "NETWORK_TCP_BASELINE_DATA",
             )?;
             let forwarded = nodes[1].stats.forwarded;
-            let udp_frames: Vec<_> = nodes
-                .iter()
-                .map(|node| node.stats.udp_sent_frames)
-                .collect();
+            let udp_frames: Vec<_> = nodes.iter().map(|node| node.stats.udp_sent_frames).collect();
             nodes[0].enable_discovery(
                 DiscoveryConfig {
                     secret: scratch.record(),
@@ -1411,10 +1335,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
             let mut next_keepalive = Instant::now() + Duration::from_secs(1);
             let deadline = Instant::now() + DISCOVERY_WAIT;
             let first_batch = loop {
-                require(
-                    Instant::now() < deadline,
-                    "NETWORK_DHT_INITIAL_RESPONSE_TIMEOUT",
-                )?;
+                require(Instant::now() < deadline, "NETWORK_DHT_INITIAL_RESPONSE_TIMEOUT")?;
                 let now = start.elapsed().as_millis() as u64;
                 pump(&mut nodes, now)?;
                 if Instant::now() >= next_keepalive {
@@ -1422,9 +1343,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                     nodes[0].send_ip(route, &packet, 8, None, now)?;
                     tcp_recovery_settle(&mut nodes, now)?;
                     require(
-                        nodes[2]
-                            .receive_ip()
-                            .is_some_and(|received| received.packet == packet),
+                        nodes[2].receive_ip().is_some_and(|received| received.packet == packet),
                         "NETWORK_TCP_KEEPALIVE_DATA",
                     )?;
                     next_keepalive = Instant::now() + Duration::from_secs(1);
@@ -1455,10 +1374,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
             discovery.test_cycle();
             let deadline = Instant::now() + DISCOVERY_WAIT;
             let (failed_batch, lookup_error) = loop {
-                require(
-                    Instant::now() < deadline,
-                    "NETWORK_DHT_FAILURE_NOT_OBSERVED",
-                )?;
+                require(Instant::now() < deadline, "NETWORK_DHT_FAILURE_NOT_OBSERVED")?;
                 let now = start.elapsed().as_millis() as u64;
                 pump(&mut nodes, now)?;
                 if Instant::now() >= next_keepalive {
@@ -1466,9 +1382,7 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                     nodes[0].send_ip(route, &packet, 8, None, now)?;
                     tcp_recovery_settle(&mut nodes, now)?;
                     require(
-                        nodes[2]
-                            .receive_ip()
-                            .is_some_and(|received| received.packet == packet),
+                        nodes[2].receive_ip().is_some_and(|received| received.packet == packet),
                         "NETWORK_TCP_KEEPALIVE_DATA",
                     )?;
                     next_keepalive = Instant::now() + Duration::from_secs(1);
@@ -1529,15 +1443,10 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                         nodes[1].neighbor_epoch(ids[2]),
                         nodes[2].neighbor_epoch(ids[1]),
                     ] == hops
-                    && bee_wire::DataHeader::decode(&second)?.counter
-                        > bee_wire::DataHeader::decode(&first)?.counter
+                    && bee_wire::DataHeader::decode(&second)?.counter > bee_wire::DataHeader::decode(&first)?.counter
                     && nodes[1].session_count() == 0
                     && nodes[1].stats.forwarded > forwarded
-                    && nodes
-                        .iter()
-                        .map(|node| node.stats.udp_sent_frames)
-                        .collect::<Vec<_>>()
-                        == udp_frames,
+                    && nodes.iter().map(|node| node.stats.udp_sent_frames).collect::<Vec<_>>() == udp_frames,
                 "NETWORK_TCP_PRESERVATION_FAILED",
             )?;
             let disconnects_before = nodes[0].stats.tcp_disconnects;
@@ -1563,18 +1472,13 @@ fn owned_tcp_dht_failure_preserves_and_restores_data() -> Result<()> {
                 nodes[2]
                     .receive_ip()
                     .is_some_and(|received| received.packet == third_packet)
-                    && nodes[0].path_transport(restored, false, reconnect_at)?.kind
-                        == TransportKind::Tcp6
+                    && nodes[0].path_transport(restored, false, reconnect_at)?.kind == TransportKind::Tcp6
                     && nodes[0].neighbor_epoch(ids[1]).is_some()
                     && nodes[0].neighbor_epoch(ids[1]) == nodes[1].neighbor_epoch(ids[0])
                     && nodes[0].stats.signature_checks > signatures_before_reconnect
                     && nodes[1].stats.forwarded > forwarded_before_reconnect
                     && nodes[1].session_count() == 0
-                    && nodes
-                        .iter()
-                        .map(|node| node.stats.udp_sent_frames)
-                        .collect::<Vec<_>>()
-                        == udp_frames,
+                    && nodes.iter().map(|node| node.stats.udp_sent_frames).collect::<Vec<_>>() == udp_frames,
                 "NETWORK_TCP_RECONNECT_DATA",
             )?;
             facts = json!({
@@ -1703,9 +1607,7 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                 "verdict_error": error.to_string(), "cleanup_errors": []}));
             }
         };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let initial = runtime
             .block_on(runtime.spawn_blocking(|| ()))
             .map_err(|_| Error::Invalid("LIFECYCLE_WARMUP_FAILED"))
@@ -1796,9 +1698,7 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                     .as_ref()
                     .ok_or(Error::Invalid("LIFECYCLE_DISCOVERY_MISSING"))?;
                 let status = discovery.test_status();
-                let batch = status
-                    .6
-                    .ok_or(Error::Invalid("LIFECYCLE_BATCH_NOT_OBSERVED"))?;
+                let batch = status.6.ok_or(Error::Invalid("LIFECYCLE_BATCH_NOT_OBSERVED"))?;
                 row["discovery_lookup_error"] = json!(status.3);
                 row["discovery_generation"] = json!(batch.0);
                 row["discovery_batch"] = json!(batch.1);
@@ -1824,9 +1724,7 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                 row["active_thread_details"] = json!(active_threads);
                 row["active_sockets"] = json!(active_sockets.len());
                 require(
-                    dht_local.ip() == &CLIENT
-                        && dht_local.port() != 0
-                        && dht_local.port() != PORT_A,
+                    dht_local.ip() == &CLIENT && dht_local.port() != 0 && dht_local.port() != PORT_A,
                     "LIFECYCLE_DHT_SOCKET_INVALID",
                 )?;
 
@@ -1865,10 +1763,7 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                             false
                         }
                     };
-                    require(
-                        first_pending && second_pending,
-                        "LIFECYCLE_MAPPING_NOT_PENDING",
-                    )?;
+                    require(first_pending && second_pending, "LIFECYCLE_MAPPING_NOT_PENDING")?;
                     let mut wait = Box::pin(cleanup.wait());
                     match wait.as_mut().poll(&mut cx) {
                         Poll::Pending => "PENDING",
@@ -1933,10 +1828,8 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                     row["threads"] = json!(threads.len());
                     row["thread_details"] = json!(threads);
                     row["sockets"] = json!(sockets.len());
-                    row["extra_socket_inodes"] =
-                        json!(sockets.difference(&baseline_sockets).collect::<Vec<_>>());
-                    row["missing_socket_inodes"] =
-                        json!(baseline_sockets.difference(&sockets).collect::<Vec<_>>());
+                    row["extra_socket_inodes"] = json!(sockets.difference(&baseline_sockets).collect::<Vec<_>>());
+                    row["missing_socket_inodes"] = json!(baseline_sockets.difference(&sockets).collect::<Vec<_>>());
                     if sockets == baseline_sockets
                         && fds == baseline_fds
                         && (cycle == 0 || threads.len() == baseline_threads)
@@ -1951,10 +1844,7 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                         row["completed"] = json!(true);
                         break;
                     }
-                    require(
-                        Instant::now() < stable_deadline,
-                        "LIFECYCLE_RESOURCES_NOT_BASELINE",
-                    )?;
+                    require(Instant::now() < stable_deadline, "LIFECYCLE_RESOURCES_NOT_BASELINE")?;
                     std::thread::yield_now();
                     runtime.block_on(tokio::task::yield_now());
                 }
@@ -1972,9 +1862,7 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
             if remaining.is_zero() {
                 cleanup_errors.push("LIFECYCLE_CLEANUP_DEADLINE".to_string());
             } else {
-                match runtime
-                    .block_on(async { tokio::time::timeout(remaining, mapping_cleanup).await })
-                {
+                match runtime.block_on(async { tokio::time::timeout(remaining, mapping_cleanup).await }) {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => cleanup_errors.push(error.to_string()),
                     Err(_) => cleanup_errors.push("LIFECYCLE_MAPPING_CLEANUP_TIMEOUT".to_string()),
@@ -1983,14 +1871,10 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
                 if remaining.is_zero() {
                     cleanup_errors.push("LIFECYCLE_DISCOVERY_CLEANUP_DEADLINE".to_string());
                 } else {
-                    match runtime.block_on(async {
-                        tokio::time::timeout(remaining, discovery_cleanup.wait()).await
-                    }) {
+                    match runtime.block_on(async { tokio::time::timeout(remaining, discovery_cleanup.wait()).await }) {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => cleanup_errors.push(error.to_string()),
-                        Err(_) => {
-                            cleanup_errors.push("LIFECYCLE_DISCOVERY_CLEANUP_TIMEOUT".to_string())
-                        }
+                        Err(_) => cleanup_errors.push("LIFECYCLE_DISCOVERY_CLEANUP_TIMEOUT".to_string()),
                     }
                 }
             }
@@ -2073,9 +1957,7 @@ fn owned_mapping_discovery_cycles_release_resources() -> Result<()> {
 fn owned_refused_mapping_leaves_relay_data_intact() -> Result<()> {
     let input = guard()?;
     let owned = Owned::new()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     let root = read_identity(&input, "root")?;
     run_case("refused-mapping", || {
@@ -2094,9 +1976,8 @@ fn owned_refused_mapping_leaves_relay_data_intact() -> Result<()> {
         nodes[1].admit_member_ticket(a_ticket, WALL, 0)?;
         // The NAT'd client is the only side that can start: the relay answers the tuple it receives.
         nodes[0].begin_neighbor(r_id, WALL, 0)?;
-        let hops_ready = |nodes: &[Node]| {
-            nodes[0].neighbor_epoch(r_id).is_some() && nodes[1].neighbor_epoch(a_id).is_some()
-        };
+        let hops_ready =
+            |nodes: &[Node]| nodes[0].neighbor_epoch(r_id).is_some() && nodes[1].neighbor_epoch(a_id).is_some();
         // Real kernel hops answer asynchronously, so the wait owns the clock it pumps forward.
         let mut now = 0u64;
         let start = Instant::now();
@@ -2128,9 +2009,7 @@ fn owned_refused_mapping_leaves_relay_data_intact() -> Result<()> {
         let first = ipv4(b"relay before refused mapping");
         let baseline = nodes[0].send_ip(route, &first, 8, None, now)?;
         pump(&mut nodes, now)?;
-        let before_delivered = nodes[1]
-            .receive_ip()
-            .is_some_and(|received| received.packet == first);
+        let before_delivered = nodes[1].receive_ip().is_some_and(|received| received.packet == first);
         require(before_delivered, "NETWORK_RELAY_DATA")?;
 
         // The binding keeps the real default gateway, so the kernel binding validates, and no daemon
@@ -2143,10 +2022,7 @@ fn owned_refused_mapping_leaves_relay_data_intact() -> Result<()> {
         if let Err(error) = nodes[0].enable_port_mapping(binding, runtime.handle()) {
             // The binding-error half is legacy evidence, not this case: an enable that fails anyway
             // is printed with its own code instead of being read as a timeout.
-            println!(
-                "NETWORK_DIAG {}",
-                json!({"enable_error": error.to_string()})
-            );
+            println!("NETWORK_DIAG {}", json!({"enable_error": error.to_string()}));
             return Err(error);
         }
         // One monotonic clock again: the refusal wait only moves the Node clock forward.
@@ -2181,9 +2057,7 @@ fn owned_refused_mapping_leaves_relay_data_intact() -> Result<()> {
         let second = ipv4(b"relay after refused mapping");
         let after = nodes[0].send_ip(route, &second, 8, None, now)?;
         pump(&mut nodes, now)?;
-        let delivered = nodes[1]
-            .receive_ip()
-            .is_some_and(|received| received.packet == second);
+        let delivered = nodes[1].receive_ip().is_some_and(|received| received.packet == second);
         require(delivered, "NETWORK_RELAY_DATA_AFTER_REFUSAL")?;
         let transport = nodes[0].path_transport(route, false, now)?;
         let transport_unchanged = transport.kind == TransportKind::Udp4
@@ -2193,8 +2067,8 @@ fn owned_refused_mapping_leaves_relay_data_intact() -> Result<()> {
             && transport.epoch == before.epoch;
         let session_epoch_unchanged = nodes[0].session_epoch(r_id) == epoch;
         let hop_epoch_unchanged = nodes[0].neighbor_epoch(r_id) == hop;
-        let counter_advanced = bee_wire::DataHeader::decode(&after)?.counter
-            > bee_wire::DataHeader::decode(&baseline)?.counter;
+        let counter_advanced =
+            bee_wire::DataHeader::decode(&after)?.counter > bee_wire::DataHeader::decode(&baseline)?.counter;
         require(transport_unchanged, "NETWORK_RELAY_CONTEXT_RESET")?;
         require(session_epoch_unchanged, "NETWORK_SESSION_EPOCH_RESET")?;
         require(hop_epoch_unchanged, "NETWORK_HOP_EPOCH_RESET")?;
@@ -2202,8 +2076,7 @@ fn owned_refused_mapping_leaves_relay_data_intact() -> Result<()> {
 
         runtime.block_on(nodes[0].disable_port_mapping())?;
         pump(&mut nodes, now)?;
-        let cleaned =
-            nodes[0].port_mapping_observation().is_none() && nodes[0].port_mapping.is_none();
+        let cleaned = nodes[0].port_mapping_observation().is_none() && nodes[0].port_mapping.is_none();
         require(cleaned, "NETWORK_MAPPING_CLEANUP")?;
         Ok(json!({
             "relay_tuple": relay.to_string(),
@@ -2231,9 +2104,7 @@ fn owned_refused_mapping_leaves_relay_data_intact() -> Result<()> {
 fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Result<()> {
     let input = guard()?;
     let owned = Owned::new()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     let root = read_identity(&input, "root")?;
     run_case("dht-wan-mismatch", || {
@@ -2361,8 +2232,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
                 now = advance(base, start);
                 pump(&mut nodes, now)?;
                 require(Instant::now() < deadline, "NETWORK_DISCOVERY_NO_APPROVAL")?;
-                if let Some(approval) = nodes[0].discovery.as_ref().and_then(|d| d.test_approval())
-                {
+                if let Some(approval) = nodes[0].discovery.as_ref().and_then(|d| d.test_approval()) {
                     require(
                         approval.external == observation.external,
                         "NETWORK_DISCOVERY_WRONG_APPROVAL",
@@ -2376,11 +2246,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
                 .as_ref()
                 .and_then(|discovery| discovery.test_batches())
                 .unwrap_or(0);
-            let handle = nodes[0]
-                .discovery
-                .as_mut()
-                .expect("enabled")
-                .test_tracked_cycle()?;
+            let handle = nodes[0].discovery.as_mut().expect("enabled").test_tracked_cycle()?;
             let mut cycle_ready = false;
             while Instant::now() < deadline {
                 now = advance(base, start);
@@ -2400,13 +2266,8 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
                     .discovery
                     .as_ref()
                     .and_then(|discovery| discovery.test_batches());
-                cycle_ready = tracked_cycle_ready(
-                    Instant::now(),
-                    deadline,
-                    worker_outcome.as_ref(),
-                    previous,
-                    sequence,
-                );
+                cycle_ready =
+                    tracked_cycle_ready(Instant::now(), deadline, worker_outcome.as_ref(), previous, sequence);
                 if cycle_ready {
                     break;
                 }
@@ -2465,10 +2326,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
 
         // Only a real mismatch proves that the backend learned a WAN different from the mapping; an
         // unknown WAN is still a refusal, but it is not this case's fact and must not pass.
-        let refusal = facts["announce_refusal"]
-            .as_str()
-            .unwrap_or("NONE")
-            .to_string();
+        let refusal = facts["announce_refusal"].as_str().unwrap_or("NONE").to_string();
         let teardown_error = facts["teardown_errors"]
             .get(0)
             .and_then(Value::as_str)
@@ -2533,9 +2391,7 @@ fn owned_second_egress_dht_wan_refuses_the_mapped_tuple_before_any_put() -> Resu
 fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> {
     let input = guard()?;
     let owned = Owned::new()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     let root = read_identity(&input, "root")?;
     run_case("hard-nat-no-rendezvous", || {
@@ -2552,8 +2408,7 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
         let (a_id, b_id) = (nodes[0].id(), nodes[1].id());
         // A missing record would make this case a setup failure instead of the fact it measures.
         let _key = super::super::protected_key(&scratch, nodes[0].trust.network)?;
-        let seeds_path =
-            super::super::protected_seeds::seed_file(&scratch, &nodes[0], &[b_ticket])?;
+        let seeds_path = super::super::protected_seeds::seed_file(&scratch, &nodes[0], &[b_ticket])?;
         let seeds = DiscoverySeeds::load(&seeds_path, nodes[0].trust.network, a_id)?;
         // The one bootstrap entry is a client-LAN address no host of this run binds.
         let rendezvous = SocketAddrV4::new(RENDEZVOUS, PORT_RENDEZVOUS);
@@ -2578,14 +2433,8 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
         let diagnostics = discovery_diagnostics(&nodes[0]);
         let code = diagnostics["lookup_error"].as_str().map(str::to_owned);
         let artifacts = [
-            (
-                "neighbor_epoch",
-                usize::from(nodes[0].neighbor_epoch(b_id).is_some()),
-            ),
-            (
-                "session_epoch",
-                usize::from(nodes[0].session_epoch(b_id).is_some()),
-            ),
+            ("neighbor_epoch", usize::from(nodes[0].neighbor_epoch(b_id).is_some())),
+            ("session_epoch", usize::from(nodes[0].session_epoch(b_id).is_some())),
             ("neighbors", nodes[0].transports.neighbors.len()),
             ("sessions", nodes[0].session_engine.sessions.len()),
             ("hop_keys", nodes[0].session_engine.hop_keys.len()),
@@ -2602,8 +2451,7 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
         ];
         // No mapping was ever requested, so nothing was punched open and no tuple exists that a
         // direct attempt could have been reported against.
-        let mapped =
-            nodes[0].port_mapping.is_some() || nodes[0].port_mapping_observation().is_some();
+        let mapped = nodes[0].port_mapping.is_some() || nodes[0].port_mapping_observation().is_some();
         let cleanup = nodes[0].stop_discovery();
         let mut teardown_errors: Vec<String> = Vec::new();
         if let Err(error) = runtime.block_on(cleanup.wait()) {
@@ -2643,9 +2491,7 @@ fn owned_hard_nat_without_reachable_rendezvous_fails_explicitly() -> Result<()> 
 fn owned_ipv6_transport_stays_active_across_a_real_mapping_cycle() -> Result<()> {
     let input = guard()?;
     let owned = Owned::new()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     let root = read_identity(&input, "root")?;
     run_case("ipv6-active", || {
@@ -2675,10 +2521,7 @@ fn owned_ipv6_transport_stays_active_across_a_real_mapping_cycle() -> Result<()>
         let hop = nodes[0]
             .neighbor_epoch(b_id)
             .ok_or(Error::Invalid("NETWORK_IPV6_HOP"))?;
-        require(
-            nodes[1].neighbor_epoch(a_id) == Some(hop),
-            "NETWORK_IPV6_HOP",
-        )?;
+        require(nodes[1].neighbor_epoch(a_id) == Some(hop), "NETWORK_IPV6_HOP")?;
         session(&mut nodes, 0, 1, 0)?;
         let route = path(&mut nodes, &[0, 1], 0)?;
         let ready = nodes[0].path_transport(route, true, 0)?;
@@ -2731,8 +2574,7 @@ fn owned_ipv6_transport_stays_active_across_a_real_mapping_cycle() -> Result<()>
         )?;
 
         // The IPv6 transport, its Hop/Session epoch and the path all survive the mapping cycle.
-        let second =
-            nodes[0].send_ip(route, &ipv6(b"ULA DATA after mapping"), 8, Some(true), now)?;
+        let second = nodes[0].send_ip(route, &ipv6(b"ULA DATA after mapping"), 8, Some(true), now)?;
         pump(&mut nodes, now)?;
         require(
             nodes[1]
@@ -2751,8 +2593,7 @@ fn owned_ipv6_transport_stays_active_across_a_real_mapping_cycle() -> Result<()>
             "NETWORK_IPV6_CONTEXT_RESET",
         )?;
         require(
-            bee_wire::DataHeader::decode(&second)?.counter
-                > bee_wire::DataHeader::decode(&first)?.counter,
+            bee_wire::DataHeader::decode(&second)?.counter > bee_wire::DataHeader::decode(&first)?.counter,
             "NETWORK_COUNTER_RESET",
         )?;
         Ok(json!({
@@ -2792,13 +2633,7 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
         let (a, a_ticket) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
         let a_id = a.id();
         // The admitted control of this case: root-signed, exactly like every other member here.
-        let (member, member_ticket) = member_at(
-            &input,
-            &scratch,
-            &root,
-            "witness",
-            &[addr(CLIENT, PORT_MEMBER)],
-        )?;
+        let (member, member_ticket) = member_at(&input, &scratch, &root, "witness", &[addr(CLIENT, PORT_MEMBER)])?;
         let member_id = member.id();
         // The unauthorized peer holds no authority ticket at all; only its own Trust names A, which
         // is what lets it address the socket and never what authorizes it there.
@@ -2884,13 +2719,7 @@ fn owned_unauthenticated_ingress_to_the_bound_socket_is_rejected() -> Result<()>
             .count();
         let paths = nodes[0].path_runtime.paths.path_count();
         require(
-            !neighbor_epoch
-                && !session_epoch
-                && !neighbor
-                && !route
-                && hops == 0
-                && sessions == 0
-                && paths == 0,
+            !neighbor_epoch && !session_epoch && !neighbor && !route && hops == 0 && sessions == 0 && paths == 0,
             "NETWORK_UNAUTHORIZED_GRANTED",
         )?;
 
@@ -3044,10 +2873,7 @@ fn a_negative_case_verdict_is_failed_and_keeps_its_evidence() -> Result<()> {
         ),
     );
     assert_eq!(unknown["status"], "FAILED");
-    assert_eq!(
-        unknown["error"],
-        "NETWORK_DHT_WAN_NOT_PROVEN:DHT_WAN_UNKNOWN"
-    );
+    assert_eq!(unknown["error"], "NETWORK_DHT_WAN_NOT_PROVEN:DHT_WAN_UNKNOWN");
     assert_eq!(unknown["evidence"]["announce_refusal"], "DHT_WAN_UNKNOWN");
     assert!(unknown["evidence"]["observed_wan_ip"].is_null());
     let mismatch = case_record(
@@ -3059,17 +2885,12 @@ fn a_negative_case_verdict_is_failed_and_keeps_its_evidence() -> Result<()> {
     // drops its evidence, and never readable as a proven mismatch.
     let unproven = case_record(
         "dht-wan-mismatch",
-        &Ok(
-            json!({"verdict": false, "refusal_cause": REFUSAL_PROVEN_CAUSE_UNPROVEN,
+        &Ok(json!({"verdict": false, "refusal_cause": REFUSAL_PROVEN_CAUSE_UNPROVEN,
             "verdict_error": "NETWORK_REFUSAL_CAUSE_UNPROVEN:DHT_WAN_UNKNOWN",
-            "announce_refusal": "DHT_WAN_UNKNOWN", "observed_wan_ip": null}),
-        ),
+            "announce_refusal": "DHT_WAN_UNKNOWN", "observed_wan_ip": null})),
     );
     assert_eq!(unproven["status"], REFUSAL_CAUSE_UNPROVEN_STATUS);
-    assert_eq!(
-        unproven["error"],
-        "NETWORK_REFUSAL_CAUSE_UNPROVEN:DHT_WAN_UNKNOWN"
-    );
+    assert_eq!(unproven["error"], "NETWORK_REFUSAL_CAUSE_UNPROVEN:DHT_WAN_UNKNOWN");
     assert_eq!(unproven["evidence"]["announce_refusal"], "DHT_WAN_UNKNOWN");
     assert_eq!(unproven["evidence"]["verdict"], false);
     assert_eq!(unproven["kernel_counters_status"], "NOT_OBSERVED");
@@ -3094,17 +2915,10 @@ fn tracked_outcome_is_decidable_only_before_deadline() {
     let deadline = Instant::now();
     let refusal = TestAnnounceOutcome::Refused("DHT_WAN_MISMATCH");
     assert_eq!(
-        before_deadline(
-            deadline - Duration::from_nanos(1),
-            deadline,
-            Some(refusal.clone())
-        ),
+        before_deadline(deadline - Duration::from_nanos(1), deadline, Some(refusal.clone())),
         Some(refusal.clone())
     );
-    assert_eq!(
-        before_deadline(deadline, deadline, Some(refusal.clone())),
-        None
-    );
+    assert_eq!(before_deadline(deadline, deadline, Some(refusal.clone())), None);
     assert_eq!(
         before_deadline(deadline + Duration::from_nanos(1), deadline, Some(refusal)),
         None
@@ -3116,28 +2930,10 @@ fn tracked_cycle_requires_refusal_and_a_new_batch_before_deadline() {
     let deadline = Instant::now();
     let timely = deadline - Duration::from_nanos(1);
     let refusal = TestAnnounceOutcome::Refused("DHT_WAN_MISMATCH");
-    assert!(!tracked_cycle_ready(
-        timely,
-        deadline,
-        Some(&refusal),
-        4,
-        Some(4)
-    ));
+    assert!(!tracked_cycle_ready(timely, deadline, Some(&refusal), 4, Some(4)));
     assert!(!tracked_cycle_ready(timely, deadline, None, 4, Some(5)));
-    assert!(tracked_cycle_ready(
-        timely,
-        deadline,
-        Some(&refusal),
-        4,
-        Some(5)
-    ));
-    assert!(!tracked_cycle_ready(
-        deadline,
-        deadline,
-        Some(&refusal),
-        4,
-        Some(5)
-    ));
+    assert!(tracked_cycle_ready(timely, deadline, Some(&refusal), 4, Some(5)));
+    assert!(!tracked_cycle_ready(deadline, deadline, Some(&refusal), 4, Some(5)));
     assert!(!tracked_cycle_ready(
         deadline + Duration::from_nanos(1),
         deadline,
@@ -3169,10 +2965,7 @@ fn only_a_correlated_refusal_proves_a_cycle_outcome() {
     );
     for code in ["DHT_BUSY", "DHT_CANCELLED", "DHT_WAN_MISMATCH"] {
         let outcome = TestAnnounceOutcome::Failed(code.into());
-        assert_eq!(
-            worker_attempt(Some(&outcome)),
-            (WORKER_ATTEMPT_FAILED, code)
-        );
+        assert_eq!(worker_attempt(Some(&outcome)), (WORKER_ATTEMPT_FAILED, code));
     }
 }
 
@@ -3247,9 +3040,7 @@ fn a_wait_only_moves_the_node_clock_forward() {
 /// injected after the ordinary enable gates, as every mapping fixture does: no daemon is driven.
 #[test]
 fn restart_without_a_release_requests_a_new_generation() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     let mut file = OpenOptions::new()
         .write(true)
@@ -3387,10 +3178,7 @@ fn restart_parent_guard() -> Result<bool> {
         return Err(std::io::Error::last_os_error().into());
     }
     // Linux tracks the creating parent thread; recheck after installation to close the race.
-    require(
-        unsafe { libc::getppid() } == expected,
-        "RESTART_PARENT_CHANGED",
-    )?;
+    require(unsafe { libc::getppid() } == expected, "RESTART_PARENT_CHANGED")?;
     Ok(true)
 }
 
@@ -3453,12 +3241,8 @@ fn udp_sockets_on(port: u16) -> Option<Vec<String>> {
 fn owned_sigkill_child_holds_a_mapping_until_killed() -> Result<()> {
     restart_parent_guard()?;
     let input = guard()?;
-    let report = PathBuf::from(
-        std::env::var(SIGKILL_REPORT).map_err(|_| Error::Invalid("SIGKILL_REPORT_UNSET"))?,
-    );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let report = PathBuf::from(std::env::var(SIGKILL_REPORT).map_err(|_| Error::Invalid("SIGKILL_REPORT_UNSET"))?);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     let root = read_identity(&input, "root")?;
     run_case("sigkill-child", || {
@@ -3486,10 +3270,9 @@ fn owned_sigkill_child_holds_a_mapping_until_killed() -> Result<()> {
                 ("observed_ms", observation.observed_ms.to_string()),
                 (
                     "lease_ms",
-                    observation.lease.map_or_else(
-                        || "unknown".to_string(),
-                        |lease| lease.as_millis().to_string(),
-                    ),
+                    observation
+                        .lease
+                        .map_or_else(|| "unknown".to_string(), |lease| lease.as_millis().to_string()),
                 ),
             ],
         )?;
@@ -3556,11 +3339,8 @@ fn udp_inodes_on(port: u16) -> Option<Vec<String>> {
                 let fields: Vec<_> = line.split_whitespace().collect();
                 let local = *fields.get(1)?;
                 let inode = *fields.get(9)?;
-                (local
-                    .split_once(':')
-                    .and_then(|(_, p)| u16::from_str_radix(p, 16).ok())
-                    == Some(port))
-                .then(|| inode.to_string())
+                (local.split_once(':').and_then(|(_, p)| u16::from_str_radix(p, 16).ok()) == Some(port))
+                    .then(|| inode.to_string())
             })
             .collect(),
     )
@@ -3569,23 +3349,16 @@ fn udp_inodes_on(port: u16) -> Option<Vec<String>> {
 fn owned_signal_restart(sigterm: bool) -> Result<()> {
     let guarded = restart_parent_guard()?;
     let input = guard()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let scratch = super::super::Scratch::new()?;
     let root = read_identity(&input, "root")?;
     // One more caller-owned 0700 directory under `TMPDIR` for the report, removed with the case.
     let reports = super::super::Scratch::new()?;
     let report = reports.0.join("sigkill-report");
-    run_case(
-        if sigterm {
-            "sigterm-restart"
-        } else {
-            "sigkill-restart"
-        },
-        || {
-            let mut command = Command::new(std::env::current_exe()?);
-            command.args([
+    run_case(if sigterm { "sigterm-restart" } else { "sigkill-restart" }, || {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
                 "--exact",
                 "connectivity::join_tests::perf::network::owned_sigkill_child_holds_a_mapping_until_killed",
                 "--ignored",
@@ -3593,199 +3366,184 @@ fn owned_signal_restart(sigterm: bool) -> Result<()> {
                 "--test-threads=1",
             ])
             .env(SIGKILL_REPORT, &report);
-            if guarded {
-                command.env(RESTART_PARENT_PID, std::process::id().to_string());
-            }
-            let mut child = RestartChild(command.spawn()?, false);
-            let pid = child.0.id();
-            // Bounded poll of a file the child publishes once and then only holds: no open wait.
-            let deadline = Instant::now() + SIGKILL_CHILD_WAIT;
-            let mut published = None;
-            while Instant::now() < deadline && published.is_none() {
-                published = fs::read_to_string(&report).ok();
-                if published.is_none() {
-                    // A child that died before publishing can never publish: stop on the real exit.
-                    if child.0.try_wait()?.is_some() {
-                        child.1 = true;
-                        return Err(Error::Invalid("SIGKILL_CHILD_EXITED_WITHOUT_A_REPORT"));
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+        if guarded {
+            command.env(RESTART_PARENT_PID, std::process::id().to_string());
+        }
+        let mut child = RestartChild(command.spawn()?, false);
+        let pid = child.0.id();
+        // Bounded poll of a file the child publishes once and then only holds: no open wait.
+        let deadline = Instant::now() + SIGKILL_CHILD_WAIT;
+        let mut published = None;
+        while Instant::now() < deadline && published.is_none() {
+            published = fs::read_to_string(&report).ok();
+            if published.is_none() {
+                // A child that died before publishing can never publish: stop on the real exit.
+                if child.0.try_wait()?.is_some() {
+                    child.1 = true;
+                    return Err(Error::Invalid("SIGKILL_CHILD_EXITED_WITHOUT_A_REPORT"));
                 }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            let Some(published) = published else {
-                // A child that failed before publishing emitted its own record on this stdout.
-                child.0.kill()?;
-                child.0.wait()?;
-                child.1 = true;
-                return Err(Error::Invalid("SIGKILL_CHILD_NO_REPORT"));
-            };
-            let reported_pid = sigkill_field(&published, "pid").and_then(|pid| pid.parse().ok());
-            let child_external = sigkill_field(&published, "external")
-                .ok_or(Error::Invalid("SIGKILL_CHILD_REPORT_EXTERNAL"))?;
-            require(reported_pid == Some(pid), "SIGKILL_CHILD_REPORT_PID")?;
-            if std::env::var_os("BEE_RESTART_FAULT_HOLD").is_some() {
-                println!("NETWORK_RESTART_FAULT_READY {{\"child_pid\":{pid}}}");
-                std::io::stdout().flush()?;
-                loop {
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-            }
-            let sockets_held = udp_sockets_on(PORT_A);
-            let inodes_held = if sigterm { udp_inodes_on(PORT_A) } else { None };
-            let signal = if sigterm {
-                libc::SIGTERM
-            } else {
-                libc::SIGKILL
-            };
-            if sigterm {
-                require(
-                    pid > 0 && pid <= libc::pid_t::MAX as u32,
-                    "SIGTERM_CHILD_PID_INVALID",
-                )?;
-                // SAFETY: the positive PID comes from our live owned Child, never from its report.
-                if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-            } else {
-                child.0.kill()?;
-            }
-            let status = if sigterm {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    if let Some(status) = child.0.try_wait()? {
-                        break status;
-                    }
-                    require(Instant::now() < deadline, "SIGTERM_CHILD_DID_NOT_EXIT")?;
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            } else {
-                child.0.wait()?
-            };
+        }
+        let Some(published) = published else {
+            // A child that failed before publishing emitted its own record on this stdout.
+            child.0.kill()?;
+            child.0.wait()?;
             child.1 = true;
-            let sockets_after = udp_sockets_on(PORT_A);
-            let inodes_after = if sigterm { udp_inodes_on(PORT_A) } else { None };
-            // A signaled status and an ESRCH probe after wait prove termination and reaping.
-            let signaled = status.signal() == Some(signal);
-            // SAFETY: signal 0 sends nothing; it only asks the kernel whether this pid still exists.
-            let reaped = unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            require(signaled && reaped, "SIGKILL_CHILD_SURVIVED")?;
-            let socket_table = match (&sockets_held, &sockets_after) {
-                (Some(held), Some(after)) => {
-                    require(
-                        !held.is_empty() && after.is_empty(),
-                        "SIGKILL_CHILD_SOCKET_SURVIVED",
-                    )?;
-                    "MEASURED"
-                }
-                _ => "NOT_MEASURED",
-            };
-
-            if sigterm {
-                require(
-                    socket_table == "MEASURED",
-                    "SIGTERM_SOCKET_TABLE_UNAVAILABLE",
-                )?;
-                let held = inodes_held
-                    .as_ref()
-                    .ok_or(Error::Invalid("SIGTERM_INODES_UNAVAILABLE"))?;
-                let after = inodes_after
-                    .as_ref()
-                    .ok_or(Error::Invalid("SIGTERM_INODES_UNAVAILABLE"))?;
-                require(
-                    !held.is_empty() && held.iter().all(|inode| !after.contains(inode)),
-                    "SIGTERM_CHILD_INODE_SURVIVED",
-                )?;
-                require(
-                    sigkill_field(&published, "local")
-                        == Some(SocketAddrV4::new(CLIENT, PORT_A).to_string().as_str())
-                        && sigkill_field(&published, "generation") == Some("1"),
-                    "SIGTERM_CHILD_MAPPING_UNEXPECTED",
-                )?;
+            return Err(Error::Invalid("SIGKILL_CHILD_NO_REPORT"));
+        };
+        let reported_pid = sigkill_field(&published, "pid").and_then(|pid| pid.parse().ok());
+        let child_external =
+            sigkill_field(&published, "external").ok_or(Error::Invalid("SIGKILL_CHILD_REPORT_EXTERNAL"))?;
+        require(reported_pid == Some(pid), "SIGKILL_CHILD_REPORT_PID")?;
+        if std::env::var_os("BEE_RESTART_FAULT_HOLD").is_some() {
+            println!("NETWORK_RESTART_FAULT_READY {{\"child_pid\":{pid}}}");
+            std::io::stdout().flush()?;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
             }
+        }
+        let sockets_held = udp_sockets_on(PORT_A);
+        let inodes_held = if sigterm { udp_inodes_on(PORT_A) } else { None };
+        let signal = if sigterm { libc::SIGTERM } else { libc::SIGKILL };
+        if sigterm {
+            require(pid > 0 && pid <= libc::pid_t::MAX as u32, "SIGTERM_CHILD_PID_INVALID")?;
+            // SAFETY: the positive PID comes from our live owned Child, never from its report.
+            if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        } else {
+            child.0.kill()?;
+        }
+        let status = if sigterm {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = child.0.try_wait()? {
+                    break status;
+                }
+                require(Instant::now() < deadline, "SIGTERM_CHILD_DID_NOT_EXIT")?;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        } else {
+            child.0.wait()?
+        };
+        child.1 = true;
+        let sockets_after = udp_sockets_on(PORT_A);
+        let inodes_after = if sigterm { udp_inodes_on(PORT_A) } else { None };
+        // A signaled status and an ESRCH probe after wait prove termination and reaping.
+        let signaled = status.signal() == Some(signal);
+        // SAFETY: signal 0 sends nothing; it only asks the kernel whether this pid still exists.
+        let reaped = unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        require(signaled && reaped, "SIGKILL_CHILD_SURVIVED")?;
+        let socket_table = match (&sockets_held, &sockets_after) {
+            (Some(held), Some(after)) => {
+                require(!held.is_empty() && after.is_empty(), "SIGKILL_CHILD_SOCKET_SURVIVED")?;
+                "MEASURED"
+            }
+            _ => "NOT_MEASURED",
+        };
 
-            // The restarted owner is the same identity and the same internal tuple: nothing of the
-            // dead process may be readable here before its own enable.
-            let (mut node, _) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
-            let before = node.statistics_snapshot(WALL, 0);
+        if sigterm {
+            require(socket_table == "MEASURED", "SIGTERM_SOCKET_TABLE_UNAVAILABLE")?;
+            let held = inodes_held
+                .as_ref()
+                .ok_or(Error::Invalid("SIGTERM_INODES_UNAVAILABLE"))?;
+            let after = inodes_after
+                .as_ref()
+                .ok_or(Error::Invalid("SIGTERM_INODES_UNAVAILABLE"))?;
             require(
-                node.port_mapping.is_none()
-                    && node.port_mapping_observation().is_none()
-                    && node.port_mapping_serial == 0
-                    && before.counters[Counter::PortMappingAttempts as usize] == 0,
-                "SIGKILL_RESTART_READ_THE_DEAD_OWNER",
+                !held.is_empty() && held.iter().all(|inode| !after.contains(inode)),
+                "SIGTERM_CHILD_INODE_SURVIVED",
             )?;
-            node.enable_port_mapping(
-                GatewayBinding {
-                    local_addr: CLIENT,
-                    gateway_addr: GATEWAY,
-                    interface: "veth-a".to_string(),
-                },
-                runtime.handle(),
-            )?;
-            let mut now = 0u64;
-            wait_observation(std::slice::from_mut(&mut node), &runtime, &mut now)?;
-            let observation = node
-                .port_mapping_observation()
-                .ok_or(Error::Invalid("SIGKILL_RESTART_NO_OBSERVATION"))?;
-            let snapshot = node.statistics_snapshot(WALL, now);
-            let renewals = snapshot.counters[Counter::PortMappingRenewSuccess as usize];
             require(
-                observation.generation == 1
+                sigkill_field(&published, "local") == Some(SocketAddrV4::new(CLIENT, PORT_A).to_string().as_str())
+                    && sigkill_field(&published, "generation") == Some("1"),
+                "SIGTERM_CHILD_MAPPING_UNEXPECTED",
+            )?;
+        }
+
+        // The restarted owner is the same identity and the same internal tuple: nothing of the
+        // dead process may be readable here before its own enable.
+        let (mut node, _) = member_at(&input, &scratch, &root, "a", &[addr(CLIENT, PORT_A)])?;
+        let before = node.statistics_snapshot(WALL, 0);
+        require(
+            node.port_mapping.is_none()
+                && node.port_mapping_observation().is_none()
+                && node.port_mapping_serial == 0
+                && before.counters[Counter::PortMappingAttempts as usize] == 0,
+            "SIGKILL_RESTART_READ_THE_DEAD_OWNER",
+        )?;
+        node.enable_port_mapping(
+            GatewayBinding {
+                local_addr: CLIENT,
+                gateway_addr: GATEWAY,
+                interface: "veth-a".to_string(),
+            },
+            runtime.handle(),
+        )?;
+        let mut now = 0u64;
+        wait_observation(std::slice::from_mut(&mut node), &runtime, &mut now)?;
+        let observation = node
+            .port_mapping_observation()
+            .ok_or(Error::Invalid("SIGKILL_RESTART_NO_OBSERVATION"))?;
+        let snapshot = node.statistics_snapshot(WALL, now);
+        let renewals = snapshot.counters[Counter::PortMappingRenewSuccess as usize];
+        require(
+            observation.generation == 1
                 && node.port_mapping_serial == 1
                 && snapshot.counters[Counter::PortMappingAttempts as usize] == 1
                 && snapshot.counters[Counter::PortMappingSuccess as usize] == 1
                 // A renewal would mean this process re-read an earlier lease instead of asking.
                 && renewals == 0,
-                "SIGKILL_RESTART_DID_NOT_REQUEST_A_NEW_GENERATION",
-            )?;
-            require(
-                observation.local == SocketAddrV4::new(CLIENT, PORT_A) && observation.socket == 0,
-                "SIGKILL_RESTART_MAPPING_NOT_ITS_OWN",
-            )?;
-            // Measured, never assumed: the gateway may hand back the very tuple the dead owner held.
-            let external_is_new = observation.external.to_string() != child_external;
-            let gateway_lease = if external_is_new {
-                "NEW"
-            } else {
-                "REUSED_SAME_INTERNAL_TUPLE"
-            };
-            let evidence = json!({
-                "child_pid": pid,
-                "child_local": sigkill_field(&published, "local"),
-                "child_external": child_external,
-                "child_generation": sigkill_field(&published, "generation"),
-                "child_observed_ms": sigkill_field(&published, "observed_ms"),
-                "child_lease_ms": sigkill_field(&published, "lease_ms"),
-                "child_exit_signaled": signaled,
-                "child_exit_signal": status.signal(),
-                "requested_signal": signal,
-                "signal_mode": if sigterm { "DEFAULT_SIGTERM" } else { "SIGKILL" },
-                "child_socket_inodes_while_held": inodes_held,
-                "child_socket_inodes_after_exit": inodes_after,
-                "child_exit_status": status.to_string(),
-                "child_pid_reaped_esrch": reaped,
-                "child_sockets_while_held": sockets_held,
-                "child_sockets_after_kill": sockets_after,
-                "socket_table_status": socket_table,
-                "restarted_external": observation.external.to_string(),
-                "restarted_generation": observation.generation,
-                "restarted_serial": node.port_mapping_serial,
-                "restarted_attempts": snapshot.counters[Counter::PortMappingAttempts as usize],
-                "restarted_success": snapshot.counters[Counter::PortMappingSuccess as usize],
-                "restarted_renewals": renewals,
-                "external_is_new": external_is_new,
-                "gateway_lease": gateway_lease,
-                "gateway_log_evidence": "NOT_CAPTURED",
-                "gateway_log_evidence_reason": "THE_DAEMON_SYSLOG_PATH_IS_NOT_PASSED_TO_THE_CASE",
-                "dead_owner_slot_readable_after_restart": false,
-                "release_requested_before_kill": false,
-                "old_gateway_lease": "replaced_by_the_gateway_on_the_same_internal_tuple",
-            });
-            runtime.block_on(node.disable_port_mapping())?;
-            Ok(evidence)
-        },
-    )
+            "SIGKILL_RESTART_DID_NOT_REQUEST_A_NEW_GENERATION",
+        )?;
+        require(
+            observation.local == SocketAddrV4::new(CLIENT, PORT_A) && observation.socket == 0,
+            "SIGKILL_RESTART_MAPPING_NOT_ITS_OWN",
+        )?;
+        // Measured, never assumed: the gateway may hand back the very tuple the dead owner held.
+        let external_is_new = observation.external.to_string() != child_external;
+        let gateway_lease = if external_is_new {
+            "NEW"
+        } else {
+            "REUSED_SAME_INTERNAL_TUPLE"
+        };
+        let evidence = json!({
+            "child_pid": pid,
+            "child_local": sigkill_field(&published, "local"),
+            "child_external": child_external,
+            "child_generation": sigkill_field(&published, "generation"),
+            "child_observed_ms": sigkill_field(&published, "observed_ms"),
+            "child_lease_ms": sigkill_field(&published, "lease_ms"),
+            "child_exit_signaled": signaled,
+            "child_exit_signal": status.signal(),
+            "requested_signal": signal,
+            "signal_mode": if sigterm { "DEFAULT_SIGTERM" } else { "SIGKILL" },
+            "child_socket_inodes_while_held": inodes_held,
+            "child_socket_inodes_after_exit": inodes_after,
+            "child_exit_status": status.to_string(),
+            "child_pid_reaped_esrch": reaped,
+            "child_sockets_while_held": sockets_held,
+            "child_sockets_after_kill": sockets_after,
+            "socket_table_status": socket_table,
+            "restarted_external": observation.external.to_string(),
+            "restarted_generation": observation.generation,
+            "restarted_serial": node.port_mapping_serial,
+            "restarted_attempts": snapshot.counters[Counter::PortMappingAttempts as usize],
+            "restarted_success": snapshot.counters[Counter::PortMappingSuccess as usize],
+            "restarted_renewals": renewals,
+            "external_is_new": external_is_new,
+            "gateway_lease": gateway_lease,
+            "gateway_log_evidence": "NOT_CAPTURED",
+            "gateway_log_evidence_reason": "THE_DAEMON_SYSLOG_PATH_IS_NOT_PASSED_TO_THE_CASE",
+            "dead_owner_slot_readable_after_restart": false,
+            "release_requested_before_kill": false,
+            "old_gateway_lease": "replaced_by_the_gateway_on_the_same_internal_tuple",
+        });
+        runtime.block_on(node.disable_port_mapping())?;
+        Ok(evidence)
+    })
 }
 
 #[test]
@@ -3797,9 +3555,6 @@ fn a_transport_family_without_a_local_socket_is_refused() -> Result<()> {
         family_index(&[false], true),
         Err(Error::Invalid("NO_SOCKET_FAMILY"))
     ));
-    assert_eq!(
-        families(&[addr(CLIENT, 1), addr6(ULA_A, 1)]),
-        vec![false, true]
-    );
+    assert_eq!(families(&[addr(CLIENT, 1), addr6(ULA_A, 1)]), vec![false, true]);
     Ok(())
 }

@@ -29,13 +29,9 @@ fn bind_member(
     identity: Identity,
     state: &bee_core::management::State,
 ) -> Result<(Node, Ticket)> {
-    let management = test_fixtures::management_config(
-        state,
-        identity.id(),
-        scratch.0.join(format!("{name}.management")),
-    )?;
-    let ticket =
-        test_fixtures::member_ticket(state.network(), identity.public(), root, WALL, WALL + 60)?;
+    let management =
+        test_fixtures::management_config(state, identity.id(), scratch.0.join(format!("{name}.management")))?;
+    let ticket = test_fixtures::member_ticket(state.network(), identity.public(), root, WALL, WALL + 60)?;
     let node = Node::bind_member(
         identity,
         crate::enrollment::Config {
@@ -54,19 +50,9 @@ fn bind_member(
 
 /// One member whose ticket claims an explicit `NetworkId`: two deployments can share that raw id
 /// (and therefore the protected secret and its 20-byte key) while pinning different authorities.
-fn member_of_network(
-    root: &Identity,
-    network: NetworkId,
-    scratch: &Scratch,
-    name: &str,
-) -> Result<(Node, Ticket)> {
+fn member_of_network(root: &Identity, network: NetworkId, scratch: &Scratch, name: &str) -> Result<(Node, Ticket)> {
     let identity = Identity::generate()?;
-    let state = test_fixtures::management_state(
-        root,
-        network,
-        &[(identity.id(), Ipv4Addr::new(10, 0, 0, 1))],
-        false,
-    )?;
+    let state = test_fixtures::management_state(root, network, &[(identity.id(), Ipv4Addr::new(10, 0, 0, 1))], false)?;
     bind_member(root, scratch, name, Limits::default(), identity, &state)
 }
 
@@ -87,14 +73,11 @@ pub(super) fn members(
         .map(|(identity, (_, _, address))| (identity.id(), Ipv4Addr::new(10, 0, 0, *address)))
         .chain(additional.iter().copied())
         .collect();
-    let state =
-        test_fixtures::management_state(root, network_id(&root.public()), &governed, publish)?;
+    let state = test_fixtures::management_state(root, network_id(&root.public()), &governed, publish)?;
     identities
         .into_iter()
         .zip(bindings)
-        .map(|(identity, (scratch, name, _))| {
-            bind_member(root, scratch, name, Limits::default(), identity, &state)
-        })
+        .map(|(identity, (scratch, name, _))| bind_member(root, scratch, name, Limits::default(), identity, &state))
         .collect()
 }
 
@@ -112,12 +95,7 @@ pub(super) fn config(scratch: &Scratch, bootstrap: Vec<SocketAddrV4>) -> Config 
 
 pub(super) fn seed_file(scratch: &Scratch, node: &Node, tickets: &[Ticket]) -> Result<PathBuf> {
     let path = scratch.0.join("seeds");
-    drop(DiscoverySeeds::create(
-        &path,
-        node.trust.network,
-        node.id(),
-        tickets,
-    )?);
+    drop(DiscoverySeeds::create(&path, node.trust.network, node.id(), tickets)?);
     Ok(path)
 }
 
@@ -132,10 +110,7 @@ fn protected_seed_files_reject_context_corruption_duplicates_and_unsafe_files() 
     let path = seed_file(&scratch, &node, std::slice::from_ref(&ticket))?;
     let bytes = std::fs::read(&path)?;
     assert_eq!(bytes.len(), 43 + TICKET_LEN + 32);
-    assert_eq!(
-        std::fs::metadata(&path)?.permissions().mode() & 0o7777,
-        0o600
-    );
+    assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o7777, 0o600);
     let loaded = DiscoverySeeds::load(&path, network, owner)?;
     assert!(DiscoverySeeds::load(&path, network, owner).is_err());
     assert!(DiscoverySeeds::create(&path, network, owner, std::slice::from_ref(&ticket)).is_err());
@@ -148,15 +123,10 @@ fn protected_seed_files_reject_context_corruption_duplicates_and_unsafe_files() 
     assert!(DiscoverySeeds::create(&missing, network, owner, &[]).is_err());
     assert!(DiscoverySeeds::create(&missing, network, owner, &[own]).is_err());
     assert!(DiscoverySeeds::create(&missing, network, owner, &vec![ticket.clone(); 5]).is_err());
-    assert!(
-        DiscoverySeeds::create(&missing, network, owner, &[ticket.clone(), ticket.clone()])
-            .is_err()
-    );
+    assert!(DiscoverySeeds::create(&missing, network, owner, &[ticket.clone(), ticket.clone()]).is_err());
     let mut foreign = ticket.claims.clone();
     foreign.network = [8; 6];
-    assert!(
-        DiscoverySeeds::create(&missing, network, owner, &[Ticket::sign(foreign, &root)?]).is_err()
-    );
+    assert!(DiscoverySeeds::create(&missing, network, owner, &[Ticket::sign(foreign, &root)?]).is_err());
     let mut four = vec![ticket.clone()];
     for _ in 0..3 {
         let mut claims = ticket.claims.clone();
@@ -211,9 +181,7 @@ fn protected_seed_files_reject_context_corruption_duplicates_and_unsafe_files() 
 
 #[test]
 fn protected_seed_batch_preflights_every_ticket_before_admission() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let scratch = Scratch::new()?;
     let root = Identity::generate()?;
     let (mut nodes, tickets): (Vec<_>, Vec<_>) = members(
@@ -249,22 +217,11 @@ fn protected_seed_batch_preflights_every_ticket_before_admission() -> Result<()>
             }
         }
         let path = scratch.0.join(format!("batch-{case}"));
-        drop(DiscoverySeeds::create(
-            &path,
-            network,
-            owner,
-            &[good.clone(), bad],
-        )?);
+        drop(DiscoverySeeds::create(&path, network, owner, &[good.clone(), bad])?);
         let loaded = DiscoverySeeds::load(&path, network, owner)?;
         assert!(
-            node.enable_discovery_with_seeds(
-                loaded,
-                config(&scratch, Vec::new()),
-                runtime.handle(),
-                WALL,
-                0
-            )
-            .is_err()
+            node.enable_discovery_with_seeds(loaded, config(&scratch, Vec::new()), runtime.handle(), WALL, 0)
+                .is_err()
         );
         assert!(
             node.trust
@@ -284,13 +241,7 @@ fn protected_seed_batch_preflights_every_ticket_before_admission() -> Result<()>
     let (mut other_host, _) = member(&root, &scratch, "other-host")?;
     assert!(
         other_host
-            .enable_discovery_with_seeds(
-                loaded,
-                config(&scratch, Vec::new()),
-                runtime.handle(),
-                WALL,
-                0
-            )
+            .enable_discovery_with_seeds(loaded, config(&scratch, Vec::new()), runtime.handle(), WALL, 0)
             .is_err()
     );
     assert_eq!(other_host.member_count(), Some(1));
@@ -299,9 +250,7 @@ fn protected_seed_batch_preflights_every_ticket_before_admission() -> Result<()>
 
 #[test]
 fn protected_seed_start_validation_precedes_admission() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     for case in 0..3 {
         let scratch = Scratch::new()?;
         let root = Identity::generate()?;
@@ -321,26 +270,16 @@ fn protected_seed_start_validation_precedes_admission() -> Result<()> {
                 |error| matches!(error, Error::Invalid("DISCOVERY_SECRET_PATH"))
             }
             1 => {
-                options
-                    .bootstrap
-                    .push(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+                options.bootstrap.push(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
                 |error| matches!(error, Error::Invalid("DISCOVERY_BOOTSTRAP_PORT"))
             }
             _ => {
                 node.require_tcp();
-                |error| {
-                    matches!(
-                        error,
-                        Error::Discovery(bee_core::DiscoveryError::Unsupported)
-                    )
-                }
+                |error| matches!(error, Error::Discovery(bee_core::DiscoveryError::Unsupported))
             }
         };
         let result = node.enable_discovery_with_seeds(seeds, options, runtime.handle(), WALL, 0);
-        assert!(
-            matches!(&result, Err(error) if expected(error)),
-            "{result:?}"
-        );
+        assert!(matches!(&result, Err(error) if expected(error)), "{result:?}");
         assert!(node.trust.member(&remote).is_err());
         assert_eq!(node.member_count(), Some(1));
         assert!(!node.discovery_enabled());
@@ -355,9 +294,7 @@ fn protected_seed_start_validation_precedes_admission() -> Result<()> {
 
 #[test]
 fn protected_seed_tickets_do_not_grant_managed_membership() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let scratch = Scratch::new()?;
     let root = Identity::generate()?;
     let (mut node, _) = member(&root, &scratch, "a")?;
@@ -368,14 +305,8 @@ fn protected_seed_tickets_do_not_grant_managed_membership() -> Result<()> {
     assert!(node.authorized_config()?.member(&remote, WALL).is_none());
     let loaded = DiscoverySeeds::load(&path_on_disk, node.trust.network, node.id())?;
     assert!(
-        node.enable_discovery_with_seeds(
-            loaded,
-            config(&scratch, Vec::new()),
-            runtime.handle(),
-            WALL,
-            0,
-        )
-        .is_err()
+        node.enable_discovery_with_seeds(loaded, config(&scratch, Vec::new()), runtime.handle(), WALL, 0,)
+            .is_err()
     );
     assert!(node.trust.member(&remote).is_err());
     assert_eq!(node.member_count(), Some(1));
@@ -392,10 +323,9 @@ fn protected_seed_tickets_do_not_grant_managed_membership() -> Result<()> {
 fn protected_seed_load_then_worker_lookup_authenticates_real_udp_and_data() -> Result<()> {
     let scratch = Scratch::new()?;
     let root = Identity::generate()?;
-    let (mut nodes, tickets): (Vec<_>, Vec<_>) =
-        members(&root, &[(&scratch, "a", 1), (&scratch, "b", 2)], &[], false)?
-            .into_iter()
-            .unzip();
+    let (mut nodes, tickets): (Vec<_>, Vec<_>) = members(&root, &[(&scratch, "a", 1), (&scratch, "b", 2)], &[], false)?
+        .into_iter()
+        .unzip();
     let (a_id, b_id) = (nodes[0].id(), nodes[1].id());
     let ticket = tickets[1].clone();
     assert_eq!(nodes[0].member_count(), Some(1));
@@ -409,9 +339,7 @@ fn protected_seed_load_then_worker_lookup_authenticates_real_udp_and_data() -> R
     let _wan = announcer.lookup(key)?;
     announcer.announce(key, mesh)?;
     announcer.close()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let loaded = DiscoverySeeds::load(&path_on_disk, nodes[0].trust.network, a_id)?;
     let mut options = config(&scratch, bootstrap);
     options.seeds = vec![a_id]; // Replaced, not merged; caller-owned options otherwise stay intact.
@@ -423,10 +351,7 @@ fn protected_seed_load_then_worker_lookup_authenticates_real_udp_and_data() -> R
         std::thread::sleep(Duration::from_millis(200));
         pump(&mut nodes, 0)?;
     }
-    assert!(
-        nodes[0].neighbor_epoch(b_id).is_some(),
-        "seed did not authenticate"
-    );
+    assert!(nodes[0].neighbor_epoch(b_id).is_some(), "seed did not authenticate");
     assert_eq!(nodes[0].neighbor_epoch(b_id), nodes[1].neighbor_epoch(a_id));
     assert!(nodes[1].stats.cookie_retries_sent > 0);
     assert!(nodes[1].stats.signature_checks > 0 && nodes[1].stats.noise_started > 0);
@@ -437,11 +362,7 @@ fn protected_seed_load_then_worker_lookup_authenticates_real_udp_and_data() -> R
     let packet = ipv4(b"protected ticket file to real worker to authenticated DATA");
     nodes[0].send_ip(route, &packet, 8, None, now)?;
     pump(&mut nodes, now)?;
-    assert!(
-        nodes[1]
-            .receive_ip()
-            .is_some_and(|received| received.packet == packet)
-    );
+    assert!(nodes[1].receive_ip().is_some_and(|received| received.packet == packet));
     assert!(nodes[0].authorized_config()?.member(&b_id, WALL).is_some());
     assert!(nodes[1].authorized_config()?.member(&a_id, WALL).is_some());
     runtime.block_on(nodes[0].disable_discovery())?;
@@ -469,17 +390,9 @@ fn protected_seed_same_key_stranger_and_wrong_key_grant_no_channel() -> Result<(
         let _wan = announcer.lookup(announced_key)?;
         announcer.announce(announced_key, mesh)?;
         announcer.close()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
         let loaded = DiscoverySeeds::load(&path_on_disk, nodes[0].trust.network, a_id)?;
-        nodes[0].enable_discovery_with_seeds(
-            loaded,
-            config(&scratch, bootstrap),
-            runtime.handle(),
-            WALL,
-            0,
-        )?;
+        nodes[0].enable_discovery_with_seeds(loaded, config(&scratch, bootstrap), runtime.handle(), WALL, 0)?;
         let deadline = Instant::now() + Duration::from_secs(if wrong_key { 6 } else { 25 });
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(200));
@@ -528,11 +441,7 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     let offline_id = offline.id();
     let (mut nodes, tickets): (Vec<_>, Vec<_>) = members(
         &root,
-        &[
-            (&scratch, "a", 1),
-            (&scratch, "relay", 3),
-            (&scratch, "b", 2),
-        ],
+        &[(&scratch, "a", 1), (&scratch, "relay", 3), (&scratch, "b", 2)],
         &[(offline_id, Ipv4Addr::new(10, 0, 0, 4))],
         false,
     )?
@@ -565,18 +474,11 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     let packet = ipv4(b"bad discovery file leaves authenticated relay traffic running");
     nodes[0].send_ip(route, &packet, 8, None, now)?;
     pump(&mut nodes, now)?;
-    assert!(
-        nodes[2]
-            .receive_ip()
-            .is_some_and(|received| received.packet == packet)
-    );
+    assert!(nodes[2].receive_ip().is_some_and(|received| received.packet == packet));
     assert!(nodes[1].stats.forwarded > forwarded);
     assert_eq!(nodes[1].session_count(), 0);
     assert_eq!(nodes[0].session_epoch(b_id), epoch);
-    assert_eq!(
-        nodes[0].transports.neighbors[&relay_id].configured,
-        configured
-    );
+    assert_eq!(nodes[0].transports.neighbors[&relay_id].configured, configured);
 
     // A separate, lawful seed has never run a Node and has no announced mesh endpoint.
     let mut claims = tickets[1].claims.clone();
@@ -591,18 +493,10 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     )?);
     let _key = protected_key(&scratch, nodes[0].trust.network)?;
     let (_testnet, bootstrap) = testnet();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let loaded = DiscoverySeeds::load(&file, nodes[0].trust.network, a_id)?;
     let started = Instant::now();
-    nodes[0].enable_discovery_with_seeds(
-        loaded,
-        config(&scratch, bootstrap),
-        runtime.handle(),
-        WALL,
-        now,
-    )?;
+    nodes[0].enable_discovery_with_seeds(loaded, config(&scratch, bootstrap), runtime.handle(), WALL, now)?;
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "startup waited for discovery"
@@ -614,20 +508,13 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     ));
     // Stop waiting at the first completed lookup, well before the next 60-second period.
     let deadline = Instant::now() + Duration::from_secs(25);
-    while Instant::now() < deadline && !nodes[0].stats.drop_reasons.contains_key(&DropReason::Other)
-    {
+    while Instant::now() < deadline && !nodes[0].stats.drop_reasons.contains_key(&DropReason::Other) {
         std::thread::sleep(Duration::from_millis(100));
         pump(&mut nodes, now)?;
     }
-    assert_eq!(
-        nodes[0].stats.drop_reasons.get(&DropReason::Other),
-        Some(&1)
-    );
+    assert_eq!(nodes[0].stats.drop_reasons.get(&DropReason::Other), Some(&1));
     pump(&mut nodes, now)?;
-    assert_eq!(
-        nodes[0].stats.drop_reasons.get(&DropReason::Other),
-        Some(&1)
-    );
+    assert_eq!(nodes[0].stats.drop_reasons.get(&DropReason::Other), Some(&1));
     assert!(nodes[0].neighbor_epoch(offline_id).is_none());
     assert!(!nodes[0].transports.neighbors.contains_key(&offline_id));
     assert!(matches!(
@@ -647,18 +534,11 @@ fn bad_seed_file_and_empty_lookup_preserve_bootstrap_relay_session_and_counter()
     let forwarded = nodes[1].stats.forwarded;
     nodes[0].send_ip(route, &packet, 8, None, now)?;
     pump(&mut nodes, now)?;
-    assert!(
-        nodes[2]
-            .receive_ip()
-            .is_some_and(|received| received.packet == packet)
-    );
+    assert!(nodes[2].receive_ip().is_some_and(|received| received.packet == packet));
     assert!(nodes[1].stats.forwarded > forwarded);
     assert_eq!(nodes[1].session_count(), 0);
     assert_eq!(nodes[0].session_epoch(b_id), epoch);
-    assert_eq!(
-        nodes[0].transports.neighbors[&relay_id].configured,
-        configured
-    );
+    assert_eq!(nodes[0].transports.neighbors[&relay_id].configured, configured);
     let probe = nodes[0]
         .session_engine
         .sessions
@@ -727,9 +607,7 @@ fn one_discovery_key_shared_by_two_memberships_authorizes_neither_side() -> Resu
 
 #[test]
 fn a_network_name_without_ticket_seed_or_secret_starts_no_discovery() -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let scratch = Scratch::new()?;
     let authority = Identity::generate()?;
     let network = network_id(&authority.public());
@@ -809,16 +687,10 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     )?
     .into_iter()
     .unzip();
-    let (a_ticket, relay_ticket, b_ticket) =
-        (tickets[1].clone(), tickets[2].clone(), tickets[3].clone());
+    let (a_ticket, relay_ticket, b_ticket) = (tickets[1].clone(), tickets[2].clone(), tickets[3].clone());
     // The stranger is ticketed by a second authority while claiming the same raw NetworkId: both
     // sides derive one discovery key, and neither side's Trust holds the other.
-    let (stranger, _) = member_of_network(
-        &other,
-        nodes[0].trust.network,
-        &stranger_scratch,
-        "stranger",
-    )?;
+    let (stranger, _) = member_of_network(&other, nodes[0].trust.network, &stranger_scratch, "stranger")?;
     let (owner_id, a_id, relay_id, b_id, stranger_id) = (
         nodes[0].id(),
         nodes[1].id(),
@@ -841,19 +713,12 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
             state.claims(),
             state.member(&owner_id, WALL),
             state.member(&stranger_id, WALL),
-            state.acl(
-                &owner_id,
-                &bee_core::management::node_resource(&owner_id),
-                WALL,
-            ),
+            state.acl(&owner_id, &bee_core::management::node_resource(&owner_id), WALL),
         )
     };
     let authorized = fingerprint(nodes[0].authorized_config()?);
     // Members of this deployment with a Relay in the middle: the chain the stranger must not join.
-    for (upstream, downstream, ticket) in [
-        (1usize, 2usize, relay_ticket.clone()),
-        (2, 3, b_ticket.clone()),
-    ] {
+    for (upstream, downstream, ticket) in [(1usize, 2usize, relay_ticket.clone()), (2, 3, b_ticket.clone())] {
         let address = nodes[downstream].addresses()?;
         let peer = nodes[upstream].add_bootstrap(ticket, address, WALL, 0)?;
         nodes[upstream].begin_neighbor(peer, WALL, 0)?;
@@ -873,11 +738,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     let packet = ipv4(b"member DATA before the stranger's attempts");
     nodes[1].send_ip(route, &packet, 8, None, now)?;
     pump(&mut nodes, now)?;
-    assert!(
-        nodes[3]
-            .receive_ip()
-            .is_some_and(|received| received.packet == packet)
-    );
+    assert!(nodes[3].receive_ip().is_some_and(|received| received.packet == packet));
     let forwarded = nodes[2].stats.forwarded;
     assert!(forwarded > 0, "the member's DATA reached the Relay");
     // A real management frame: the product's own codec, this deployment's NetworkId/Epoch and the
@@ -939,10 +800,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     assert_eq!(nodes[0].trust.members.len(), 1);
     assert!(
         !nodes[0].transports.neighbors.contains_key(&stranger_id)
-            && !nodes[0]
-                .session_engine
-                .hop_preferred
-                .contains_key(&stranger_id)
+            && !nodes[0].session_engine.hop_preferred.contains_key(&stranger_id)
             && nodes[0].session_epoch(stranger_id).is_none()
             && !nodes[0].path_runtime.routes.contains_key(&stranger_id)
             && nodes[0].path_runtime.paths.path_count() == 0
@@ -981,21 +839,14 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
         mac_drops + 1,
         "the guessed Label had no Hop key for this ingress"
     );
-    assert!(
-        nodes[3].receive_ip().is_none(),
-        "no business DATA reached the far end"
-    );
+    assert!(nodes[3].receive_ip().is_none(), "no business DATA reached the far end");
     assert_eq!(nodes[2].path_runtime.paths.path_count(), relay_paths);
     assert_eq!(nodes[2].session_count(), relay_sessions);
     assert!(
         !nodes[2].transports.neighbors.contains_key(&stranger_id)
             && !nodes[2].path_runtime.routes.contains_key(&stranger_id)
             && nodes[2].session_epoch(stranger_id).is_none()
-            && nodes[2]
-                .session_engine
-                .hop_keys
-                .keys()
-                .all(|key| key.0 != stranger_id)
+            && nodes[2].session_engine.hop_keys.keys().all(|key| key.0 != stranger_id)
     );
     // The unauthorized side keeps no Session or Neighbor right inside its own Node either.
     let a_addresses = nodes[1].addresses()?;
@@ -1008,11 +859,7 @@ fn owned_unauthenticated_same_key_peer_gets_no_management_relay_or_data_rights()
     let after = ipv4(b"member DATA after the refused same-key peer");
     nodes[1].send_ip(route, &after, 8, None, now)?;
     pump(&mut nodes, now)?;
-    assert!(
-        nodes[3]
-            .receive_ip()
-            .is_some_and(|received| received.packet == after)
-    );
+    assert!(nodes[3].receive_ip().is_some_and(|received| received.packet == after));
     assert!(
         nodes[2].stats.forwarded > forwarded,
         "the Relay still carries member DATA"

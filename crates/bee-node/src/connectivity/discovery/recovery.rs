@@ -35,14 +35,12 @@ impl Recovery {
 
     pub(super) fn log_dial(&self, peer: NodeId, remote: SocketAddrV4, now: u64, result: &str) {
         if let Some(start) = self.neighbors.get(&peer).and_then(|n| n.lost_at) {
-            crate::service::output::emit_level("info", || {
-                crate::service::NodeEvent::DiscoveryRecoveryDial {
-                    source: "dht",
-                    result: result.to_owned(),
-                    peer: crate::management_rpc::hex(&peer),
-                    remote,
-                    elapsed_ms: now.saturating_sub(start),
-                }
+            crate::service::output::emit_level("info", || crate::service::NodeEvent::DiscoveryRecoveryDial {
+                source: "dht",
+                result: result.to_owned(),
+                peer: crate::management_rpc::hex(&peer),
+                remote,
+                elapsed_ms: now.saturating_sub(start),
             });
         }
     }
@@ -59,13 +57,7 @@ impl Recovery {
         HINT_ATTEMPTS + u8::from(recent)
     }
 
-    pub(super) fn observe(
-        &mut self,
-        node: &Node,
-        seeds: &[NodeId],
-        control: &SyncSender<Command>,
-        now: u64,
-    ) {
+    pub(super) fn observe(&mut self, node: &Node, seeds: &[NodeId], control: &SyncSender<Command>, now: u64) {
         self.neighbors.retain(|peer, _| seeds.contains(peer));
         let mut recovering = false;
         let mut due = false;
@@ -98,11 +90,9 @@ impl Recovery {
             };
             let start = *neighbor.lost_at.get_or_insert_with(|| {
                 neighbor.next = 0;
-                crate::service::output::emit_level("warn", || {
-                    crate::service::NodeEvent::DiscoveryNeighborLost {
-                        peer: crate::management_rpc::hex(&peer),
-                        previous_udp: neighbor.last_udp,
-                    }
+                crate::service::output::emit_level("warn", || crate::service::NodeEvent::DiscoveryNeighborLost {
+                    peer: crate::management_rpc::hex(&peer),
+                    previous_udp: neighbor.last_udp,
                 });
                 now
             });

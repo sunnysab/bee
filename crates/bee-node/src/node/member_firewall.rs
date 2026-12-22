@@ -34,13 +34,9 @@ fn failure(reason: DenyReason) -> RpcFailure {
     match reason {
         DenyReason::InvalidScope => RpcFailure::MemberFirewallInvalidScope,
         DenyReason::AuthorizationExpired => RpcFailure::MemberFirewallAuthorizationExpired,
-        DenyReason::UntrackablePacket | DenyReason::UnexpectedPacket => {
-            RpcFailure::MemberFirewallInvalidPacket
-        }
+        DenyReason::UntrackablePacket | DenyReason::UnexpectedPacket => RpcFailure::MemberFirewallInvalidPacket,
         DenyReason::InvalidRules => RpcFailure::MemberFirewallInvalidRules,
-        DenyReason::RuleDenied | DenyReason::NoMatchingRule => {
-            RpcFailure::MemberFirewallPolicyDenied
-        }
+        DenyReason::RuleDenied | DenyReason::NoMatchingRule => RpcFailure::MemberFirewallPolicyDenied,
         DenyReason::Capacity => RpcFailure::MemberFirewallCapacity,
     }
 }
@@ -59,13 +55,7 @@ impl Node {
     }
 
     /// 先前的地址归属检查已确认这是合法的本网、跨网或 LAN 包。后两类由各自的转发策略处理。
-    pub(super) fn member_packet(
-        &self,
-        peer: NodeId,
-        outgoing: bool,
-        bytes: &[u8],
-        now: Option<u64>,
-    ) -> Result<bool> {
+    pub(super) fn member_packet(&self, peer: NodeId, outgoing: bool, bytes: &[u8], now: Option<u64>) -> Result<bool> {
         if self.access_gate.management_view.is_none() {
             return Ok(false);
         }
@@ -158,9 +148,7 @@ impl Node {
         now: Option<u64>,
         write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        if !self.member_firewall_configured()
-            || !self.member_packet(packet.peer, false, &packet.packet, now)?
-        {
+        if !self.member_firewall_configured() || !self.member_packet(packet.peer, false, &packet.packet, now)? {
             return write();
         }
         self.member_transfer(&packet.packet, Direction::RemoteToLocal, now, |_| {
@@ -168,12 +156,7 @@ impl Node {
         })
     }
 
-    pub(super) fn queued_member_write(
-        &mut self,
-        queued: &QueuedPacket,
-        complete: bool,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn queued_member_write(&mut self, queued: &QueuedPacket, complete: bool, now: u64) -> Result<()> {
         let peer = queued.route.peer;
         let path = &self.path_runtime.paths;
         let current = path.route(queued.path, now / 1000)?;
@@ -192,16 +175,9 @@ impl Node {
         #[cfg(any(target_os = "linux", windows))]
         self.check_member_lease(peer, now, true)?;
         self.check_management_access(peer, true, Some(now))?;
-        self.access_gate.check_management_packet(
-            self.id(),
-            peer,
-            true,
-            &queued.bytes,
-            Some(now),
-        )?;
+        self.access_gate
+            .check_management_packet(self.id(), peer, true, &queued.bytes, Some(now))?;
         self.check_packet_acl(peer, true, &queued.bytes, Some(now))?;
-        self.member_transfer(&queued.bytes, Direction::LocalToRemote, Some(now), |_| {
-            Ok(complete)
-        })
+        self.member_transfer(&queued.bytes, Direction::LocalToRemote, Some(now), |_| Ok(complete))
     }
 }

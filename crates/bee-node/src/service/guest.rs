@@ -57,13 +57,7 @@ impl Plane {
         }
         Ok(leases.into_values().collect())
     }
-    pub(super) fn accept_guest(
-        &mut self,
-        r: Record,
-        m: &Members,
-        wall: u64,
-        now: u64,
-    ) -> Result<Apply> {
+    pub(super) fn accept_guest(&mut self, r: Record, m: &Members, wall: u64, now: u64) -> Result<Apply> {
         let mut guests = self.guests.clone();
         let result = guests.accept(r, m, wall, now)?;
         if result != Apply::Duplicate {
@@ -76,13 +70,7 @@ impl Plane {
     }
     /// Narrows the caller's expiry to every capability ceiling. Missing management authorization is
     /// an error and never a clamp: a clamp must not create eligibility.
-    fn guest_lease(
-        &self,
-        identity: &Identity,
-        grant: &Grant,
-        expires: u64,
-        wall: u64,
-    ) -> Result<u64> {
+    fn guest_lease(&self, identity: &Identity, grant: &Grant, expires: u64, wall: u64) -> Result<u64> {
         let Some(management) = &self.management else {
             return Ok(expires);
         };
@@ -162,11 +150,7 @@ impl Node {
     ///
     /// 只读：不推进时钟、不写入、不预留或分配地址、不导出凭证材料，也不判定会话、可用性、
     /// 当前成员或策略条件。撤销只取已存在的签名撤销记录，过期只取声明期限和已保存的过期标记。
-    pub(crate) fn guest_grant_status(
-        &self,
-        resource: [u8; 16],
-        wall: u64,
-    ) -> Result<Vec<GrantStatus>> {
+    pub(crate) fn guest_grant_status(&self, resource: [u8; 16], wall: u64) -> Result<Vec<GrantStatus>> {
         self.service_store_healthy()?;
         let plane = self
             .service_plane
@@ -199,8 +183,7 @@ impl Node {
             if row.record.claims.kind != Kind::GuestGrant {
                 continue;
             }
-            let grant = Grant::decode_body(&row.record.body, row.record.claims.network)
-                .map_err(unreadable)?;
+            let grant = Grant::decode_body(&row.record.body, row.record.claims.network).map_err(unreadable)?;
             // 只取该资源的服务资源能力项；其他资源、凭证和计数都不出现在结果里。
             if !grant
                 .capabilities
@@ -211,15 +194,9 @@ impl Node {
             }
             let object_id = row.record.id().map_err(unreadable_id)?;
             let (revocation, revoked_by) = if let Some(by) = revoked_grants.get(&object_id) {
-                (
-                    Some(crate::management_rpc::GuestRevocationTarget::Grant),
-                    Some(*by),
-                )
+                (Some(crate::management_rpc::GuestRevocationTarget::Grant), Some(*by))
             } else if let Some(by) = revoked_guests.get(&grant.guest_id) {
-                (
-                    Some(crate::management_rpc::GuestRevocationTarget::Guest),
-                    Some(*by),
-                )
+                (Some(crate::management_rpc::GuestRevocationTarget::Guest), Some(*by))
             } else {
                 (None, None)
             };
@@ -235,26 +212,12 @@ impl Node {
     }
 
     /// Issues a bounded Guest descriptor after current ACL/epoch validation; no session is admitted.
-    pub async fn publish_guest_grant(
-        &mut self,
-        grant: Grant,
-        expires: u64,
-        wall: u64,
-        now: u64,
-    ) -> Result<[u8; 32]> {
-        self.service_write(wall, now, |node| {
-            node.submit_guest_grant(grant, expires, wall, now)
-        })
-        .await
+    pub async fn publish_guest_grant(&mut self, grant: Grant, expires: u64, wall: u64, now: u64) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| node.submit_guest_grant(grant, expires, wall, now))
+            .await
     }
 
-    pub(crate) fn submit_guest_grant(
-        &mut self,
-        grant: Grant,
-        expires: u64,
-        wall: u64,
-        now: u64,
-    ) -> Result<[u8; 32]> {
+    pub(crate) fn submit_guest_grant(&mut self, grant: Grant, expires: u64, wall: u64, now: u64) -> Result<[u8; 32]> {
         self.check_member_lease(self.id(), now, false)?;
         let peers = self.service_peers(wall, now);
         let e = self
@@ -272,24 +235,12 @@ impl Node {
     }
     /// Retiring a Grant, Guest identity or Exposure identity needs the matching management scope;
     /// without a management limit any current FullMember keeps the legacy behaviour.
-    pub async fn publish_guest_revocation(
-        &mut self,
-        revoke: Revocation,
-        wall: u64,
-        now: u64,
-    ) -> Result<[u8; 32]> {
-        self.service_write(wall, now, |node| {
-            node.submit_guest_revocation(revoke, wall, now)
-        })
-        .await
+    pub async fn publish_guest_revocation(&mut self, revoke: Revocation, wall: u64, now: u64) -> Result<[u8; 32]> {
+        self.service_write(wall, now, |node| node.submit_guest_revocation(revoke, wall, now))
+            .await
     }
 
-    pub(crate) fn submit_guest_revocation(
-        &mut self,
-        revoke: Revocation,
-        wall: u64,
-        now: u64,
-    ) -> Result<[u8; 32]> {
+    pub(crate) fn submit_guest_revocation(&mut self, revoke: Revocation, wall: u64, now: u64) -> Result<[u8; 32]> {
         if !matches!(revoke.target_kind, 1..=3) {
             return Err(Error::Guest(bee_core::GuestError::NotGuestRevocation));
         }
@@ -342,13 +293,7 @@ impl Node {
             .collect()
     }
     /// Public capability metadata check; transport PoP, actual tuple and local mapping still required.
-    pub fn guest_capability(
-        &mut self,
-        id: [u8; 32],
-        index: usize,
-        wall: u64,
-        now: u64,
-    ) -> Result<Capability> {
+    pub fn guest_capability(&mut self, id: [u8; 32], index: usize, wall: u64, now: u64) -> Result<Capability> {
         self.check_member_lease(self.id(), now, false)?;
         let e = self
             .enrollment
@@ -359,7 +304,6 @@ impl Node {
             .as_mut()
             .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
         p.advance(wall, now)?;
-        p.guests
-            .capability(id, index, &e.members, &mut p.policy, wall, now)
+        p.guests.capability(id, index, &e.members, &mut p.policy, wall, now)
     }
 }

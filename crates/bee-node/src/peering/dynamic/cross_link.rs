@@ -4,12 +4,7 @@ use crate::peering::FRAME_BUDGET;
 
 impl Node {
     #[cfg(target_os = "linux")]
-    pub(super) fn live_dynamic_cross_link(
-        &self,
-        entry: &DynamicPeeringEntry,
-        wall: u64,
-        now: u64,
-    ) -> bool {
+    pub(super) fn live_dynamic_cross_link(&self, entry: &DynamicPeeringEntry, wall: u64, now: u64) -> bool {
         entry.remote_ready.is_some()
             && entry.session.local_boot().is_some()
             && entry.session.peer_boot().is_some()
@@ -24,10 +19,7 @@ impl Node {
                 .is_some_and(|enrollment| enrollment.members.get(&self.id(), wall, now).is_ok())
             && self.check_member_lease(self.id(), now, true).is_ok()
             && self.live_dynamic_forwarding(entry, wall, now)
-            && entry
-                .trust
-                .check_grant(self, &entry.session.grant, wall, now)
-                .is_ok()
+            && entry.trust.check_grant(self, &entry.session.grant, wall, now).is_ok()
             && self
                 .transports
                 .udp_local(entry.endpoint.socket)
@@ -44,10 +36,7 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn dynamic_cross_link_fact(
-        &self,
-        entry: &DynamicPeeringEntry,
-    ) -> Option<CrossLinkSession> {
+    pub(super) fn dynamic_cross_link_fact(&self, entry: &DynamicPeeringEntry) -> Option<CrossLinkSession> {
         let local_boot = entry.session.local_boot()?;
         let peer_boot = entry.session.peer_boot()?;
         // pair 已对排序后的完整网络根公钥作域分离哈希；截短值仅标识这一对根，不授予权限。
@@ -110,8 +99,7 @@ impl Node {
             .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
         let endpoint = entry.endpoint;
         let instance = entry.instance;
-        let budget =
-            usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget)).min(UDP_MAX);
+        let budget = usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget)).min(UDP_MAX);
         let frame = self.signer.encode_cross_link(
             &self.identity,
             instance.link.context()?.bytes(),
@@ -124,9 +112,7 @@ impl Node {
             wall,
         )?;
         if frame.len() > budget {
-            return Err(Error::Transport(
-                bee_core::TransportError::PeeringMtuExceeded,
-            ));
+            return Err(Error::Transport(bee_core::TransportError::PeeringMtuExceeded));
         }
         self.send_dynamic_peering(endpoint, instance.link, &frame, now)
     }
@@ -166,8 +152,7 @@ impl Node {
                 unreachable!()
             };
             entry.check_pending(self, wall, now)?;
-            let budget = usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget))
-                .min(UDP_MAX);
+            let budget = usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget)).min(UDP_MAX);
             if bytes.len() > budget {
                 return Err(bee_core::DecodeError::OutOfRange {
                     field: "peering datagram length",
@@ -201,8 +186,7 @@ impl Node {
             .as_ref()
             .filter(|entry| self.live_dynamic_cross_link(entry, wall, now))
             .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-        let budget =
-            usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget)).min(UDP_MAX);
+        let budget = usize::from(FRAME_BUDGET.min(entry.remote_ready.expect("ready").budget)).min(UDP_MAX);
         if bytes.len() > budget
             || endpoint != entry.endpoint
             || payload.handshake != entry.instance.handshake_id

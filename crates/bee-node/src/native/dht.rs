@@ -21,11 +21,9 @@ impl IoStatus {
         self.fatal.load(Ordering::Acquire) || self.failures.load(Ordering::Acquire) == u64::MAX
     }
     fn retry(&self) {
-        let _ = self
-            .failures
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                Some(value.saturating_add(1))
-            });
+        let _ = self.failures.try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            Some(value.saturating_add(1))
+        });
     }
     pub(crate) fn sample(&self) -> Result<u64> {
         if self.fatal() {
@@ -81,10 +79,8 @@ fn classify_core(error: &Error) -> FailureKind {
 }
 
 fn recoverable_os(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-    ) || error.raw_os_error() == Some(libc::ENOBUFS)
+    matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+        || error.raw_os_error() == Some(libc::ENOBUFS)
 }
 
 fn denied(_: Error) -> io::Error {
@@ -101,10 +97,7 @@ fn datagram_address(
         || length as usize != std::mem::size_of_val(address)
         || address.sin_family as i32 != libc::AF_INET
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "NATIVE_DHT_DATAGRAM",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "NATIVE_DHT_DATAGRAM"));
     }
     Ok(SocketAddrV4::new(
         Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()),
@@ -113,11 +106,7 @@ fn datagram_address(
 }
 
 impl NativeDhtIo {
-    pub(crate) fn new(
-        permit: HostPermit,
-        local: SocketAddrV4,
-        status: Arc<IoStatus>,
-    ) -> Result<Self> {
+    pub(crate) fn new(permit: HostPermit, local: SocketAddrV4, status: Arc<IoStatus>) -> Result<Self> {
         permit.check()?;
         if !(permit.core().public_dht() || permit.core().isolated_dht_role())
             || local.port() == 0
@@ -125,9 +114,7 @@ impl NativeDhtIo {
         {
             return Err(Error::Invalid("NATIVE_DHT_SOURCE_DENIED"));
         }
-        permit
-            .core()
-            .check_outbound_source(Protocol::Udp, local.into())?;
+        permit.core().check_outbound_source(Protocol::Udp, local.into())?;
         permit.core().check_bind(Protocol::Udp, local.into())?;
         let lease = permit.core().acquire_connection()?;
         let socket = super::bind_udp(&permit, local.into())?;
@@ -166,13 +153,9 @@ impl NativeDhtIo {
 
     fn check_local(&self) -> io::Result<SocketAddr> {
         if self.status.sample().is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "NATIVE_DHT_FAILED",
-            ));
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "NATIVE_DHT_FAILED"));
         }
-        let actual =
-            super::check_udp_socket(&self.permit, &self.socket).map_err(|e| self.fatal(e))?;
+        let actual = super::check_udp_socket(&self.permit, &self.socket).map_err(|e| self.fatal(e))?;
         if actual != SocketAddr::V4(self.local) {
             self.permit.close();
             self.status.fatal.store(true, Ordering::Release);
@@ -217,10 +200,7 @@ impl mainline::DatagramIo for NativeDhtIo {
         })?;
         if sent != bytes.len() {
             self.status.retry();
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "NATIVE_DHT_PARTIAL_SEND",
-            ));
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "NATIVE_DHT_PARTIAL_SEND"));
         }
         Ok(sent)
     }
@@ -323,9 +303,7 @@ mod tests {
             assert_eq!(classify_core(&error), FailureKind::Target);
         }
         assert_eq!(
-            classify_core(&Error::Transport(
-                bee_core::TransportError::NativeRateLimited
-            )),
+            classify_core(&Error::Transport(bee_core::TransportError::NativeRateLimited)),
             FailureKind::Retry
         );
         assert_eq!(

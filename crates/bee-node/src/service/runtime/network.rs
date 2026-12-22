@@ -54,11 +54,7 @@ impl Bindings<'_> {
                 continue;
             }
             #[cfg(feature = "connectivity-mapping")]
-            if node
-                .port_mapping
-                .as_ref()
-                .is_some_and(|map| map.pins_source(index))
-            {
+            if node.port_mapping.as_ref().is_some_and(|map| map.pins_source(index)) {
                 stale = true;
                 continue;
             }
@@ -81,9 +77,9 @@ impl Bindings<'_> {
         if self.names.iter().any(Option::is_some) {
             node.set_bind_stale(stale);
         }
-        let changed =
-            node.transports
-                .refresh_udp_links(interfaces, self.addresses, self.names, now);
+        let changed = node
+            .transports
+            .refresh_udp_links(interfaces, self.addresses, self.names, now);
         #[cfg(feature = "connectivity-dht")]
         if !replaced.is_empty() {
             node.refresh_discovery_source();
@@ -117,8 +113,7 @@ fn replace_socket(
         .then_some(socket.generation());
     node.replace_direct_socket(index, socket)?;
     node.transports.pmtu_socket_ready[index] = ready;
-    node.transports
-        .forget_udp_pmtu(|key| key.endpoint.socket == index);
+    node.transports.forget_udp_pmtu(|key| key.endpoint.socket == index);
     node.transports
         .peering_mtu
         .retain(|key, _| key.endpoint.socket != index);
@@ -178,11 +173,7 @@ impl DynamicBindings {
 
     /// Visible listener addresses in stable slot order.
     pub(super) fn addresses(&self) -> Vec<Endpoint> {
-        self.records
-            .iter()
-            .flatten()
-            .map(|record| record.address)
-            .collect()
+        self.records.iter().flatten().map(|record| record.address).collect()
     }
 
     pub(super) fn names(&self) -> Vec<Option<String>> {
@@ -217,11 +208,7 @@ impl DynamicBindings {
             .map(|(declaration, wait)| (*declaration, wait.code().to_owned()))
             .collect();
         for ((declaration, address), failure) in &self.failures {
-            if !self
-                .records
-                .iter()
-                .flatten()
-                .any(|record| record.address == *address)
+            if !self.records.iter().flatten().any(|record| record.address == *address)
                 && !waiting.iter().any(|(existing, _)| existing == declaration)
             {
                 waiting.push((*declaration, failure.reason.clone()));
@@ -238,10 +225,7 @@ impl DynamicBindings {
             state: state.to_owned(),
             waiting: waiting
                 .into_iter()
-                .map(|(declaration, reason)| TransportWaitResponse {
-                    declaration,
-                    reason,
-                })
+                .map(|(declaration, reason)| TransportWaitResponse { declaration, reason })
                 .collect(),
         });
     }
@@ -299,10 +283,7 @@ impl DynamicBindings {
                             .any(|address| address.ip == candidate.address.ip())
                 })
             {
-                waits.push((
-                    candidate.declaration,
-                    bind_plan::BindWait::AddressUnavailable,
-                ));
+                waits.push((candidate.declaration, bind_plan::BindWait::AddressUnavailable));
                 continue;
             }
             desired.push(candidate);
@@ -374,9 +355,7 @@ impl DynamicBindings {
         let retained: BTreeSet<usize> = desired_slot.iter().flatten().copied().collect();
         let mut retire = BTreeSet::new();
         for (slot, record) in records.iter().enumerate() {
-            if record.is_some()
-                && (!retained.contains(&slot) || !kept.get(slot).copied().unwrap_or(false))
-            {
+            if record.is_some() && (!retained.contains(&slot) || !kept.get(slot).copied().unwrap_or(false)) {
                 retire.insert(slot);
             }
         }
@@ -414,11 +393,7 @@ impl DynamicBindings {
                 continue;
             }
             let key = (candidate.declaration, candidate.address);
-            if self
-                .failures
-                .get(&key)
-                .is_some_and(|failure| now < failure.next_at)
-            {
+            if self.failures.get(&key).is_some_and(|failure| now < failure.next_at) {
                 continue;
             }
             let link = candidate
@@ -460,21 +435,14 @@ impl DynamicBindings {
 
         self.records = records;
         self.waits = waits;
-        let addresses: Vec<_> = self
-            .records
-            .iter()
-            .flatten()
-            .map(|record| record.address)
-            .collect();
+        let addresses: Vec<_> = self.records.iter().flatten().map(|record| record.address).collect();
         let names: Vec<_> = self
             .records
             .iter()
             .flatten()
             .map(|record| record.interface.clone())
             .collect();
-        let links_changed = node
-            .transports
-            .refresh_udp_links(interfaces, &addresses, &names, now);
+        let links_changed = node.transports.refresh_udp_links(interfaces, &addresses, &names, now);
         if self.has_interface_declaration() {
             node.set_bind_stale(!self.waits.is_empty() || !self.failures.is_empty());
         }
@@ -490,9 +458,7 @@ fn install_binding(
     link: Option<&(u32, String)>,
     now: u64,
 ) -> bee_core::Result<()> {
-    if node.transports.tuple_owner(candidate.address).is_some()
-        || node.peering.occupies(candidate.address)
-    {
+    if node.transports.tuple_owner(candidate.address).is_some() || node.peering.occupies(candidate.address) {
         return Err(bee_core::Error::Rpc(bee_core::RpcFailure::SelfEndpointHint));
     }
     node.transport_policy()
@@ -591,10 +557,8 @@ impl Changes {
 }
 
 fn watch_error(error: io::Error) {
-    crate::service::output::emit_level("warn", || {
-        crate::service::NodeEvent::RouteWatchUnavailable {
-            error: error.to_string(),
-        }
+    crate::service::output::emit_level("warn", || crate::service::NodeEvent::RouteWatchUnavailable {
+        error: error.to_string(),
     });
 }
 
@@ -648,9 +612,7 @@ mod tests {
         let mut node = empty_node();
         let plan = bind_plan::BindPlan::automatic(
             false,
-            vec![bind_plan::BindDeclaration::Address(
-                "127.0.0.1:0".parse().unwrap(),
-            )],
+            vec![bind_plan::BindDeclaration::Address("127.0.0.1:0".parse().unwrap())],
         );
         let mut bindings = DynamicBindings::new(plan, &[], Vec::new());
         assert!(bindings.refresh(&mut node, &bind::Interfaces::new(), true, 0, 0));
@@ -658,10 +620,7 @@ mod tests {
         assert_eq!(node.transport_status.as_ref().unwrap().state, "available");
         let generation = node.transports.sockets.get(0).unwrap().generation();
         assert!(!bindings.refresh(&mut node, &bind::Interfaces::new(), true, 0, 1000));
-        assert_eq!(
-            node.transports.sockets.get(0).unwrap().generation(),
-            generation
-        );
+        assert_eq!(node.transports.sockets.get(0).unwrap().generation(), generation);
     }
 
     #[test]
@@ -669,9 +628,7 @@ mod tests {
         let mut node = empty_node();
         let plan = bind_plan::BindPlan::automatic(
             false,
-            vec![bind_plan::BindDeclaration::Address(
-                "192.0.2.1:9".parse().unwrap(),
-            )],
+            vec![bind_plan::BindDeclaration::Address("192.0.2.1:9".parse().unwrap())],
         );
         let mut bindings = DynamicBindings::new(plan, &[], Vec::new());
         assert!(!bindings.refresh(&mut node, &bind::Interfaces::new(), true, 0, 0));

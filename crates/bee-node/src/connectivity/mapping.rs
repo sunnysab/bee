@@ -11,8 +11,7 @@ use crate::Node;
 use bee_core::RpcFailure;
 use bee_core::{Error, Result};
 use portmapper::{
-    Client, Config, GatewayBinding, GatewayRoute, MappingFailureCounts, MappingProtocol,
-    MappingSnapshot,
+    Client, Config, GatewayBinding, GatewayRoute, MappingFailureCounts, MappingProtocol, MappingSnapshot,
 };
 use std::{
     future::Future,
@@ -48,10 +47,7 @@ mod owner_deadline_tests {
         assert_eq!(owner_deadline(100, 500, Duration::from_millis(20)), 120);
         assert_eq!(owner_deadline(100, 110, Duration::from_millis(20)), 110);
         assert_eq!(owner_deadline(100, 500, Duration::from_nanos(1)), 100);
-        assert_eq!(
-            owner_deadline(u64::MAX - 5, u64::MAX, Duration::from_secs(1)),
-            u64::MAX
-        );
+        assert_eq!(owner_deadline(u64::MAX - 5, u64::MAX, Duration::from_secs(1)), u64::MAX);
         assert_eq!(owner_deadline(5, 123, Duration::MAX), 123);
     }
 }
@@ -195,16 +191,11 @@ impl PortMapping {
 
     /// Non-owner reader paired with the revision of this slot's accepted mapping snapshot.
     #[cfg(feature = "connectivity-dht")]
-    pub(super) fn announcement_binding(
-        &self,
-    ) -> Option<(tokio::sync::watch::Receiver<portmapper::BindingState>, u64)> {
+    pub(super) fn announcement_binding(&self) -> Option<(tokio::sync::watch::Receiver<portmapper::BindingState>, u64)> {
         if !self.published || self.observation.is_none() || !self.binding_current() {
             return None;
         }
-        Some((
-            self.client.as_ref()?.watch_binding_state(),
-            self.binding_revision,
-        ))
+        Some((self.client.as_ref()?.watch_binding_state(), self.binding_revision))
     }
 
     #[cfg(target_os = "linux")]
@@ -240,11 +231,7 @@ impl PortMapping {
     fn advance(&mut self) -> bool {
         // The proof belongs to the generation that received it, never to the next one.
         self.verified.store(false, Ordering::Release);
-        match self
-            .generation
-            .checked_add(1)
-            .filter(|next| *next != u64::MAX)
-        {
+        match self.generation.checked_add(1).filter(|next| *next != u64::MAX) {
             Some(next) => {
                 self.generation = next;
                 true
@@ -301,12 +288,7 @@ impl PortMapping {
 
     #[cfg(target_os = "linux")]
     fn wake_native_client(&mut self) {
-        let valid = self
-            .client
-            .as_ref()
-            .expect("owned client")
-            .binding_state()
-            .valid;
+        let valid = self.client.as_ref().expect("owned client").binding_state().valid;
         if !self.published || !valid {
             if !self.published {
                 self.discard();
@@ -370,8 +352,7 @@ impl PortMapping {
         let after = client.binding_state();
         let collection_after = registry.collection_state();
         let previous = std::mem::replace(&mut self.seen_sdk_counts, latest);
-        let previous_collection =
-            std::mem::replace(&mut self.seen_collection_state, collection_after);
+        let previous_collection = std::mem::replace(&mut self.seen_collection_state, collection_after);
         if collection_before != collection_after
             || collection_after != previous_collection
             || collection_after & 1 == 0
@@ -421,12 +402,7 @@ impl PortMapping {
     /// its generation can be read as current again. Only a new success sequence is a new fact:
     /// re-reading the same value neither republishes nor extends anything. A renewal retaining the
     /// same external port can still be a new observation; task metrics are sampled separately.
-    fn refresh(
-        &mut self,
-        metrics: &crate::telemetry::Registry,
-        now: u64,
-        since: u64,
-    ) -> MappingFailureCounts {
+    fn refresh(&mut self, metrics: &crate::telemetry::Registry, now: u64, since: u64) -> MappingFailureCounts {
         if !self.binding_current() {
             self.observation = None;
             #[cfg(target_os = "linux")]
@@ -467,18 +443,9 @@ impl PortMapping {
             return MappingFailureCounts::default();
         }
         let counts = MappingFailureCounts {
-            timeout: latest
-                .failure_counts
-                .timeout
-                .saturating_sub(previous.timeout),
-            refused: latest
-                .failure_counts
-                .refused
-                .saturating_sub(previous.refused),
-            unsupported: latest
-                .failure_counts
-                .unsupported
-                .saturating_sub(previous.unsupported),
+            timeout: latest.failure_counts.timeout.saturating_sub(previous.timeout),
+            refused: latest.failure_counts.refused.saturating_sub(previous.refused),
+            unsupported: latest.failure_counts.unsupported.saturating_sub(previous.unsupported),
             other: latest.failure_counts.other.saturating_sub(previous.other),
         };
         if latest.info.is_some() && !new_success {
@@ -500,11 +467,8 @@ impl PortMapping {
                 let deadline = since.saturating_add(ttl);
                 #[cfg(target_os = "linux")]
                 let deadline = if let Some(factory) = &self.native {
-                    let Some(owner) = factory.mapping_fence(
-                        Some(info.protocol),
-                        info.external,
-                        latest.mapping_scope,
-                    ) else {
+                    let Some(owner) = factory.mapping_fence(Some(info.protocol), info.external, latest.mapping_scope)
+                    else {
                         self.observation = None;
                         return counts;
                     };
@@ -563,14 +527,7 @@ impl Node {
         self.native_io.native.as_ref()?;
         let state = self.port_mapping.as_ref()?;
         state.native.as_ref()?;
-        Some(
-            state
-                .client
-                .as_ref()?
-                .watch_mapping_snapshot()
-                .borrow()
-                .clone(),
-        )
+        Some(state.client.as_ref()?.watch_mapping_snapshot().borrow().clone())
     }
 
     /// Requests UDP port mapping for this Node's single actual IPv4 socket.
@@ -589,11 +546,7 @@ impl Node {
     /// Only the out-of-band client is created here; nothing is awaited and no thread is started. The
     /// slot inherits this Node's latest logical time, so a value that waited out the enable is bounded
     /// by that earlier time instead of being dated as fresh by the first tick.
-    pub fn enable_port_mapping(
-        &mut self,
-        binding: GatewayBinding,
-        handle: &tokio::runtime::Handle,
-    ) -> Result<()> {
+    pub fn enable_port_mapping(&mut self, binding: GatewayBinding, handle: &tokio::runtime::Handle) -> Result<()> {
         self.enable_port_mapping_with_source(binding, None, handle)
     }
 
@@ -604,9 +557,7 @@ impl Node {
         source_socket: Option<usize>,
         handle: &tokio::runtime::Handle,
     ) -> Result<()> {
-        self.track_mapping_enable(|node| {
-            node.enable_port_mapping_gated(binding, source_socket, None, handle)
-        })
+        self.track_mapping_enable(|node| node.enable_port_mapping_gated(binding, source_socket, None, handle))
     }
 
     fn track_mapping_enable(&mut self, enable: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
@@ -617,15 +568,9 @@ impl Node {
             Ok(()) => self
                 .telemetry
                 .add(crate::telemetry::Counter::PortMappingEnableAccepted, 1),
-            Err(error)
-                if matches!(
-                    error,
-                    Error::Invalid(_) | Error::PortMapping(_) | Error::Rpc(_)
-                ) =>
-            {
-                self.telemetry
-                    .record_mapping_class(crate::telemetry::MappingFailure::from_error(error), 1)
-            }
+            Err(error) if matches!(error, Error::Invalid(_) | Error::PortMapping(_) | Error::Rpc(_)) => self
+                .telemetry
+                .record_mapping_class(crate::telemetry::MappingFailure::from_error(error), 1),
             Err(_) => self
                 .telemetry
                 .record_mapping_class(crate::telemetry::MappingFailure::Other, 1),
@@ -665,9 +610,7 @@ impl Node {
             Policy::Allow { member_expires } => member_expires,
             // No confirmed authority, so no new lease may be requested for a candidate.
             Policy::Pending { .. } => {
-                return Err(Error::PortMapping(
-                    bee_core::PortMappingError::PolicyPending,
-                ));
+                return Err(Error::PortMapping(bee_core::PortMappingError::PolicyPending));
             }
         };
         let (socket, local) = self.port_mapping_socket(&binding, source_socket)?;
@@ -678,9 +621,7 @@ impl Node {
             .filter(|generation| *generation != u64::MAX)
         else {
             self.port_mapping_serial = u64::MAX;
-            return Err(Error::PortMapping(
-                bee_core::PortMappingError::GenerationExhausted,
-            ));
+            return Err(Error::PortMapping(bee_core::PortMappingError::GenerationExhausted));
         };
         let route = match gateway {
             Some(Gateway::Explicit(_)) => GatewayRoute::Pinned,
@@ -695,9 +636,7 @@ impl Node {
                 .as_ref()
                 .is_none_or(|view| !view.active())
             {
-                return Err(Error::PortMapping(
-                    bee_core::PortMappingError::PolicyUnavailable,
-                ));
+                return Err(Error::PortMapping(bee_core::PortMappingError::PolicyUnavailable));
             }
             let view = self.access_gate.management_view.as_ref().expect("checked");
             let member = self.native_member_fence(0, 0)?;
@@ -713,12 +652,9 @@ impl Node {
         };
         #[cfg(target_os = "linux")]
         let client = match &native {
-            Some((factory, config)) => Client::new_bound_controlled_with_route(
-                config.clone(),
-                binding.clone(),
-                factory.clone(),
-                route,
-            ),
+            Some((factory, config)) => {
+                Client::new_bound_controlled_with_route(config.clone(), binding.clone(), factory.clone(), route)
+            }
             None => Client::new_bound_with_route(Config::default(), binding.clone(), route),
         };
         #[cfg(not(target_os = "linux"))]
@@ -952,10 +888,7 @@ impl Node {
             return;
         };
         if state.disabled {
-            self.port_mapping
-                .as_mut()
-                .expect("checked")
-                .rebaseline_sdk_metrics();
+            self.port_mapping.as_mut().expect("checked").rebaseline_sdk_metrics();
             return;
         }
         #[cfg(feature = "connectivity-dht")]
@@ -984,10 +917,7 @@ impl Node {
             return;
         }
         #[cfg(target_os = "linux")]
-        if let Some(factory) = self
-            .port_mapping
-            .as_ref()
-            .and_then(|state| state.native.clone())
+        if let Some(factory) = self.port_mapping.as_ref().and_then(|state| state.native.clone())
             && let Ok(Policy::Allow { member_expires }) = self.port_mapping_policy(now)
         {
             let confirmation = self.native_member_fence(now, 0).and_then(|member| {
@@ -995,9 +925,7 @@ impl Node {
                     .access_gate
                     .management_view
                     .as_ref()
-                    .ok_or(Error::PortMapping(
-                        bee_core::PortMappingError::PolicyUnavailable,
-                    ))?;
+                    .ok_or(Error::PortMapping(bee_core::PortMappingError::PolicyUnavailable))?;
                 factory.confirm_member(member, view).map_err(Error::from)
             });
             if confirmation.is_err() {
@@ -1038,17 +966,12 @@ impl Node {
             // Keep the previous time bound: a new-epoch Some may already be waiting in the watch.
             let stopped = state.disabled;
             let confirmed = state.confirmed;
-            if stopped
-                || self.port_mapping_scope(Some(socket)).is_err()
-                || self.trust.member(&self.id()).is_err()
-            {
+            if stopped || self.port_mapping_scope(Some(socket)).is_err() || self.trust.member(&self.id()).is_err() {
                 self.port_mapping_stop();
             } else {
                 match self.port_mapping_policy(now) {
                     Ok(Policy::Allow { .. }) => {}
-                    Ok(Policy::Pending { wall })
-                        if confirmed.is_some_and(|expires| wall < expires) =>
-                    {
+                    Ok(Policy::Pending { wall }) if confirmed.is_some_and(|expires| wall < expires) => {
                         let state = self.port_mapping.as_mut().expect("checked");
                         state.suspend();
                         state.discard();
@@ -1148,21 +1071,13 @@ impl Node {
     /// `now` from the same domain and covers a Node that was configured before it ever polled; a Node
     /// that never polled starts at zero, the beginning of its own domain. This is never a wall clock.
     fn port_mapping_epoch(&self) -> u64 {
-        let view = self
-            .access_gate
-            .management_view
-            .as_ref()
-            .map_or(0, |view| view.now);
+        let view = self.access_gate.management_view.as_ref().map_or(0, |view| view.now);
         self.port_mapping_polled_at.max(view)
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn port_mapping_suspend_native(&mut self) {
-        if self
-            .port_mapping
-            .as_ref()
-            .is_none_or(|state| state.native.is_none())
-        {
+        if self.port_mapping.as_ref().is_none_or(|state| state.native.is_none()) {
             return;
         }
         #[cfg(feature = "connectivity-dht")]
@@ -1213,14 +1128,10 @@ impl Node {
             }
         }
         if !self.transports.require_hop_auth {
-            return Err(Error::PortMapping(
-                bee_core::PortMappingError::RequiresHopAuth,
-            ));
+            return Err(Error::PortMapping(bee_core::PortMappingError::RequiresHopAuth));
         }
         if self.transports.tcp_only {
-            return Err(Error::PortMapping(
-                bee_core::PortMappingError::TcpOnlyUnsupported,
-            ));
+            return Err(Error::PortMapping(bee_core::PortMappingError::TcpOnlyUnsupported));
         }
         Ok(())
     }
@@ -1239,26 +1150,20 @@ impl Node {
             .access_gate
             .management_view
             .as_ref()
-            .ok_or(Error::PortMapping(
-                bee_core::PortMappingError::PolicyUnavailable,
-            ))?;
+            .ok_or(Error::PortMapping(bee_core::PortMappingError::PolicyUnavailable))?;
         // Never a wall-clock zero fallback: an expired member would then still read as active.
         let wall = view.wall_at(Some(now));
         // A pending projection must never hide a deny in the last durable state.
         let state = &view.state;
         if state.is_unavailable() {
-            return Err(Error::PortMapping(
-                bee_core::PortMappingError::PolicyUnavailable,
-            ));
+            return Err(Error::PortMapping(bee_core::PortMappingError::PolicyUnavailable));
         }
-        let member = state.member(&self.id(), wall).ok_or(Error::PortMapping(
-            bee_core::PortMappingError::PolicyUnknown,
-        ))?;
+        let member = state
+            .member(&self.id(), wall)
+            .ok_or(Error::PortMapping(bee_core::PortMappingError::PolicyUnknown))?;
         let policy = state
             .connectivity_policy(&self.id(), wall)
-            .ok_or(Error::PortMapping(
-                bee_core::PortMappingError::PolicyUnknown,
-            ))?;
+            .ok_or(Error::PortMapping(bee_core::PortMappingError::PolicyUnknown))?;
         if !policy.mapping_allow {
             return Err(Error::Rpc(RpcFailure::PortMappingPolicyDenied));
         }
@@ -1266,9 +1171,7 @@ impl Node {
             if self.management_ready() || self.management_pending() {
                 return Ok(Policy::Pending { wall });
             }
-            return Err(Error::PortMapping(
-                bee_core::PortMappingError::PolicyUnavailable,
-            ));
+            return Err(Error::PortMapping(bee_core::PortMappingError::PolicyUnavailable));
         }
         self.authorized_config()
             .map_err(|_| Error::PortMapping(bee_core::PortMappingError::PolicyUnavailable))?;
@@ -1279,10 +1182,7 @@ impl Node {
 
     /// 清理旧绑定和等待网关期间也要观察撤权。写入尚未确认时继续等待。
     pub(crate) fn mapping_rebind_allowed(&self, now: u64) -> Result<bool> {
-        Ok(matches!(
-            self.port_mapping_policy(now)?,
-            Policy::Allow { .. }
-        ))
+        Ok(matches!(self.port_mapping_policy(now)?, Policy::Allow { .. }))
     }
 
     /// The selected socket's address must be the binding's own egress.
@@ -1292,24 +1192,17 @@ impl Node {
         source_socket: Option<usize>,
     ) -> Result<(usize, SocketAddrV4)> {
         if binding.local_addr.is_unspecified() || binding.interface.is_empty() {
-            return Err(Error::PortMapping(
-                bee_core::PortMappingError::BindingMismatch,
-            ));
+            return Err(Error::PortMapping(bee_core::PortMappingError::BindingMismatch));
         }
         let (index, local) = self.port_mapping_candidate(source_socket)?;
         if *local.ip() != binding.local_addr {
-            return Err(Error::PortMapping(
-                bee_core::PortMappingError::BindingMismatch,
-            ));
+            return Err(Error::PortMapping(bee_core::PortMappingError::BindingMismatch));
         }
         Ok((index, local))
     }
 
     /// Select an actual, concrete IPv4 socket, never a wildcard or an unbound FD.
-    fn port_mapping_candidate(
-        &self,
-        source_socket: Option<usize>,
-    ) -> Result<(usize, SocketAddrV4)> {
+    fn port_mapping_candidate(&self, source_socket: Option<usize>) -> Result<(usize, SocketAddrV4)> {
         let eligible = |local: SocketAddrV4| local.port() != 0 && !local.ip().is_unspecified();
         let bad_port = || Error::Invalid("PORT_MAPPING_BAD_PORT");
         if let Some(index) = source_socket {
@@ -1318,9 +1211,7 @@ impl Node {
             let SocketAddr::V4(local) = socket.local_addr()? else {
                 return Err(bad_source());
             };
-            return eligible(local)
-                .then_some((index, local))
-                .ok_or_else(bad_port);
+            return eligible(local).then_some((index, local)).ok_or_else(bad_port);
         }
         let mut found = None;
         for (index, socket) in self.transports.sockets.slots() {
@@ -1328,9 +1219,7 @@ impl Node {
                 && eligible(local)
                 && found.replace((index, local)).is_some()
             {
-                return Err(Error::PortMapping(
-                    bee_core::PortMappingError::SocketAmbiguous,
-                ));
+                return Err(Error::PortMapping(bee_core::PortMappingError::SocketAmbiguous));
             }
         }
         found.ok_or_else(bad_port)
@@ -1359,9 +1248,7 @@ pub(super) fn injected_discovery_watch(
             SocketAddr::V4(address) => Some(*address.ip()),
             SocketAddr::V6(_) => None,
         })
-        .ok_or(Error::PortMapping(
-            bee_core::PortMappingError::SocketAmbiguous,
-        ))?;
+        .ok_or(Error::PortMapping(bee_core::PortMappingError::SocketAmbiguous))?;
     node.enable_port_mapping(
         GatewayBinding {
             local_addr,

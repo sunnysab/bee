@@ -19,8 +19,7 @@ impl RetiringProxies {
     }
     fn retire(&mut self, proxy: crate::service::tcp::Proxy) {
         proxy.cancel();
-        self.tasks
-            .push(tokio::spawn(async move { proxy.close_async().await }));
+        self.tasks.push(tokio::spawn(async move { proxy.close_async().await }));
     }
     pub(super) async fn reap(&mut self, all: bool) -> Result<()> {
         let mut result = Ok(());
@@ -29,11 +28,7 @@ impl RetiringProxies {
             if all || task.is_finished() {
                 match task.await {
                     Ok(closed) => result = result.and(closed.map_err(Error::from)),
-                    Err(_) => {
-                        result = Err(Error::ServiceRuntime(
-                            bee_core::ServiceRuntimeError::ProxyCleanupFailed,
-                        ))
-                    }
+                    Err(_) => result = Err(Error::ServiceRuntime(bee_core::ServiceRuntimeError::ProxyCleanupFailed)),
                 }
             } else {
                 self.tasks.push(task);
@@ -84,12 +79,7 @@ pub(super) fn dns_listeners<'a>(
     })
 }
 
-pub(super) fn maintain_proxies(
-    node: &mut Node,
-    proxies: &mut BTreeMap<[u8; 16], ManagedProxy>,
-    wall: u64,
-    now: u64,
-) {
+pub(super) fn maintain_proxies(node: &mut Node, proxies: &mut BTreeMap<[u8; 16], ManagedProxy>, wall: u64, now: u64) {
     for (service, managed) in proxies {
         match node.service_proxy_plan(*service, managed.family6, wall, now) {
             Ok(plan) if !plan.backends.is_empty() => {
@@ -153,35 +143,19 @@ impl<'a> Running<'a> {
             return Err(Error::Rpc(RpcFailure::ServiceProxyResourceOrDuplicate));
         }
         let plan = node.service_proxy_plan(service, family6, wall, now)?;
-        if self
-            .proxies
-            .values()
-            .any(|managed| managed.plan.listen == plan.listen)
-        {
+        if self.proxies.values().any(|managed| managed.plan.listen == plan.listen) {
             return Err(Error::Rpc(RpcFailure::VipConflict));
         }
         let listen = plan.listen;
-        let proxy = crate::service::tcp::Proxy::start(
-            TcpListener::bind(listen)?,
-            crate::service::tcp::Limits::default(),
-        )?;
+        let proxy =
+            crate::service::tcp::Proxy::start(TcpListener::bind(listen)?, crate::service::tcp::Limits::default())?;
         if !plan.backends.is_empty()
-            && let Err(error) = proxy.authorize(
-                plan.backends.clone(),
-                Instant::now() + Duration::from_secs(2),
-            )
+            && let Err(error) = proxy.authorize(plan.backends.clone(), Instant::now() + Duration::from_secs(2))
         {
             self.retiring.retire(proxy);
             return Err(error.into());
         }
-        self.proxies.insert(
-            service,
-            ManagedProxy {
-                family6,
-                proxy,
-                plan,
-            },
-        );
+        self.proxies.insert(service, ManagedProxy { family6, proxy, plan });
         Ok(listen)
     }
 
@@ -210,14 +184,10 @@ impl<'a> Running<'a> {
         now: u64,
     ) -> Result<SocketAddr> {
         if !self.host_io {
-            return Err(Error::Service(
-                bee_core::ServiceError::ExposureRequiresHostMode,
-            ));
+            return Err(Error::Service(bee_core::ServiceError::ExposureRequiresHostMode));
         }
         if self.exposures.len() >= 16 || self.retiring.full() || self.exposures.contains_key(&id) {
-            return Err(Error::Service(
-                bee_core::ServiceError::ExposureResourceOrDuplicate,
-            ));
+            return Err(Error::Service(bee_core::ServiceError::ExposureResourceOrDuplicate));
         }
         let plan = node.exposure_plan(id, wall, now)?;
         if scope.is_some_and(|scope| scope != plan.lease.service) {
@@ -228,9 +198,7 @@ impl<'a> Running<'a> {
             .values()
             .any(|exposure| exposure.plan.lease.listen == plan.lease.listen)
         {
-            return Err(Error::Service(
-                bee_core::ServiceError::ExposureListenConflict,
-            ));
+            return Err(Error::Service(bee_core::ServiceError::ExposureListenConflict));
         }
         let proxy = exposure_proxy(node, &plan)?;
         let deadline = match exposure_deadline(&plan, now) {
@@ -374,10 +342,7 @@ pub(super) fn pause_proxies(
     }
 }
 
-pub(super) fn exposure_proxy(
-    node: &Node,
-    plan: &crate::service::exposure::Plan,
-) -> Result<crate::service::tcp::Proxy> {
+pub(super) fn exposure_proxy(node: &Node, plan: &crate::service::exposure::Plan) -> Result<crate::service::tcp::Proxy> {
     let limits = crate::service::tcp::Limits {
         max_connections: usize::from(plan.lease.connection_limit),
         bytes_per_second: u64::from(plan.lease.rate),
@@ -386,15 +351,10 @@ pub(super) fn exposure_proxy(
     };
     if let Some(permit) = &node.native_io.native {
         if permit.network_id() != node.trust.network || permit.local_node_id() != node.id() {
-            return Err(Error::Service(
-                bee_core::ServiceError::ExposureNativeContextMismatch,
-            ));
+            return Err(Error::Service(bee_core::ServiceError::ExposureNativeContextMismatch));
         }
-        let listener =
-            crate::native::tcp::GuardedListener::bind(permit.clone(), plan.lease.listen)?;
-        return Ok(crate::service::tcp::Proxy::start_native_host(
-            listener, limits,
-        )?);
+        let listener = crate::native::tcp::GuardedListener::bind(permit.clone(), plan.lease.listen)?;
+        return Ok(crate::service::tcp::Proxy::start_native_host(listener, limits)?);
     }
     if !plan.lease.listen.ip().is_loopback() {
         return Err(Error::Service(

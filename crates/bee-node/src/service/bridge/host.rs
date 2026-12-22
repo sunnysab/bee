@@ -38,15 +38,8 @@ fn host_prefix(address: IpAddr) -> bee_core::routing::CidrPrefix {
     bee_core::routing::CidrPrefix::new(address, len).expect("host length fits the family")
 }
 
-fn route_conflicts(
-    prefix: bee_core::routing::CidrPrefix,
-    local: &[IpAddr],
-    endpoints: &BTreeSet<IpAddr>,
-) -> bool {
-    local
-        .iter()
-        .chain(endpoints)
-        .any(|address| prefix.contains(*address))
+fn route_conflicts(prefix: bee_core::routing::CidrPrefix, local: &[IpAddr], endpoints: &BTreeSet<IpAddr>) -> bool {
+    local.iter().chain(endpoints).any(|address| prefix.contains(*address))
 }
 
 fn confirm_host_routes(node: &mut Node, verified: bool, address: u64, kernel: u64) -> Result<bool> {
@@ -96,9 +89,7 @@ impl HostIo {
         if !self.check_pending {
             return Poll::Pending;
         }
-        self.check
-            .as_mut()
-            .map_or(Poll::Pending, |check| check.poll_ready(cx))
+        self.check.as_mut().map_or(Poll::Pending, |check| check.poll_ready(cx))
     }
 
     /// The address view disappeared: stop accepting new business traffic, fence installed routes,
@@ -256,13 +247,7 @@ impl HostIo {
                 .map(host_prefix)
                 .chain(desired.routes.iter().copied())
                 .chain(desired.peering_routes.iter().copied())
-                .chain(
-                    desired
-                        .masquerade
-                        .iter()
-                        .copied()
-                        .filter(|prefix| !prefix.is_default()),
-                )
+                .chain(desired.masquerade.iter().copied().filter(|prefix| !prefix.is_default()))
                 .collect();
             node.protect_host_routes(protected.clone(), true)?;
             self.routes
@@ -300,19 +285,13 @@ impl HostIo {
         let Some(check) = &mut self.check else {
             return Ok(());
         };
-        if self
-            .check_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if self.check_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             self.verified = false;
             node.withdraw_address_forwarding();
             return Err(Error::Host(HostError::CheckDeadline));
         }
         match check.try_recv() {
-            HostCheckEvent::Ready {
-                generation,
-                verified,
-            } => {
+            HostCheckEvent::Ready { generation, verified } => {
                 self.check_pending = false;
                 self.check_deadline = None;
                 if generation == self.check_generation {
@@ -384,13 +363,10 @@ mod tests {
             )
             .unwrap();
         crate::runtime::handle().block_on(async {
-            tokio::time::timeout_at(
-                deadline.into(),
-                std::future::poll_fn(|cx| host.poll_check_ready(cx)),
-            )
-            .await
-            .expect("路由检查未唤醒主循环")
-            .unwrap();
+            tokio::time::timeout_at(deadline.into(), std::future::poll_fn(|cx| host.poll_check_ready(cx)))
+                .await
+                .expect("路由检查未唤醒主循环")
+                .unwrap();
         });
         assert!(host.check_pending);
         host.poll_host_check(node).unwrap();
@@ -458,10 +434,7 @@ mod tests {
                 Err(error) => break error,
             }
         };
-        assert!(matches!(
-            error,
-            Error::Host(bee_core::HostError::EndpointConflict)
-        ));
+        assert!(matches!(error, Error::Host(bee_core::HostError::EndpointConflict)));
         assert!(!host.verified);
         assert!(!node.managed_business_ready());
         assert!(node.kernel_route_version().is_none());

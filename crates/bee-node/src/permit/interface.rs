@@ -20,8 +20,7 @@ fn request(name: &str) -> libc::ifreq {
 }
 
 fn index(fd: &OwnedFd, name: &str, expected: u32) -> Result<u32> {
-    let value = rustix::net::netdevice::name_to_index(fd, name)
-        .map_err(|_| Error::Invalid("NATIVE_OS_INDEX"))?;
+    let value = rustix::net::netdevice::name_to_index(fd, name).map_err(|_| Error::Invalid("NATIVE_OS_INDEX"))?;
     require(value != 0 && value == expected, "NATIVE_OS_INDEX")?;
     Ok(value)
 }
@@ -48,20 +47,14 @@ fn ifconf_returned(returned: i32, capacity: usize) -> Result<usize> {
     let step = std::mem::size_of::<libc::ifreq>();
     let returned = usize::try_from(returned).map_err(|_| Error::Invalid(ADDRESSES))?;
     require(
-        returned % step == 0
-            && capacity
-                .checked_sub(returned)
-                .is_some_and(|left| left >= step),
+        returned % step == 0 && capacity.checked_sub(returned).is_some_and(|left| left >= step),
         ADDRESSES,
     )?;
     Ok(returned / step)
 }
 
 fn entry_name(name: &[libc::c_char]) -> Result<Vec<u8>> {
-    let end = name
-        .iter()
-        .position(|&c| c == 0)
-        .ok_or(Error::Invalid(ADDRESSES))?;
+    let end = name.iter().position(|&c| c == 0).ok_or(Error::Invalid(ADDRESSES))?;
     require(end != 0, ADDRESSES)?;
     Ok(name[..end].iter().map(|&c| c as u8).collect())
 }
@@ -77,9 +70,7 @@ fn ipv4(fd: &OwnedFd, name: &str, addresses: &mut BTreeSet<IpAddr>) -> Result<()
     let capacity = ifconf_size(conf.ifc_len)?;
     let step = std::mem::size_of::<libc::ifreq>();
     // SAFETY: all-zero is a valid initial Linux ifreq, including its union.
-    let mut entries: Vec<libc::ifreq> = (0..capacity / step)
-        .map(|_| unsafe { std::mem::zeroed() })
-        .collect();
+    let mut entries: Vec<libc::ifreq> = (0..capacity / step).map(|_| unsafe { std::mem::zeroed() }).collect();
     conf.ifc_len = capacity as libc::c_int;
     conf.ifc_ifcu.ifcu_buf = entries.as_mut_ptr().cast();
     // SAFETY: conf points to capacity bytes of writable, aligned ifreq storage for this call.
@@ -115,12 +106,7 @@ fn hex_number(value: &[u8], max_digits: usize) -> Result<u32> {
     u32::from_str_radix(text, 16).map_err(|_| Error::Invalid(ADDRESSES))
 }
 
-fn parse_ipv6(
-    bytes: &[u8],
-    name: &str,
-    index: u32,
-    addresses: &mut BTreeSet<IpAddr>,
-) -> Result<()> {
+fn parse_ipv6(bytes: &[u8], name: &str, index: u32, addresses: &mut BTreeSet<IpAddr>) -> Result<()> {
     require(
         bytes.len() <= LIMIT && (bytes.is_empty() || bytes.last() == Some(&b'\n')),
         ADDRESSES,
@@ -135,8 +121,7 @@ fn parse_ipv6(
             .collect();
         require(fields.len() == 6 && fields[0].len() == 32, ADDRESSES)?;
         let text = std::str::from_utf8(fields[0]).map_err(|_| Error::Invalid(ADDRESSES))?;
-        let octets =
-            bee_core::encoding::decode_mixed::<16>(text).ok_or(Error::Invalid(ADDRESSES))?;
+        let octets = bee_core::encoding::decode_mixed::<16>(text).ok_or(Error::Invalid(ADDRESSES))?;
         let observed_index = hex_number(fields[1], 8)?;
         let prefix = hex_number(fields[2], 2)?;
         let scope = hex_number(fields[3], 2)?;
@@ -236,22 +221,12 @@ mod tests {
     fn missing_ipv6_is_unknown_and_other_read_errors_are_refused() {
         use std::io::{Cursor, ErrorKind};
         let mut addresses = BTreeSet::new();
-        let missing: std::io::Result<Cursor<&[u8]>> =
-            Err(std::io::Error::from(ErrorKind::NotFound));
+        let missing: std::io::Result<Cursor<&[u8]>> = Err(std::io::Error::from(ErrorKind::NotFound));
         assert!(!read_ipv6(missing, "lo", 1, &mut addresses).unwrap());
-        let denied: std::io::Result<Cursor<&[u8]>> =
-            Err(std::io::Error::from(ErrorKind::PermissionDenied));
+        let denied: std::io::Result<Cursor<&[u8]>> = Err(std::io::Error::from(ErrorKind::PermissionDenied));
         assert!(read_ipv6(denied, "lo", 1, &mut addresses).is_err());
         assert!(read_ipv6(Ok(Cursor::new(&b""[..])), "lo", 1, &mut addresses).unwrap());
-        assert!(
-            read_ipv6(
-                Ok(Cursor::new(vec![b'x'; LIMIT + 1])),
-                "lo",
-                1,
-                &mut addresses
-            )
-            .is_err()
-        );
+        assert!(read_ipv6(Ok(Cursor::new(vec![b'x'; LIMIT + 1])), "lo", 1, &mut addresses).is_err());
     }
 
     #[test]
@@ -328,10 +303,7 @@ mod tests {
             let before = std::fs::metadata("/proc/thread-self/ns/net").unwrap().ino();
             // SAFETY: only this dedicated test thread changes its network namespace.
             assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
-            assert_ne!(
-                std::fs::metadata("/proc/thread-self/ns/net").unwrap().ino(),
-                before
-            );
+            assert_ne!(std::fs::metadata("/proc/thread-self/ns/net").unwrap().ino(), before);
             let ip = |args: &[&str]| {
                 let result = Command::new("ip").args(args).output().unwrap();
                 assert!(
@@ -385,15 +357,7 @@ mod tests {
                 "dev",
                 "probe0",
             ]);
-            ip(&[
-                "-6",
-                "address",
-                "add",
-                "2001:db8::10/64",
-                "dev",
-                "probe0",
-                "nodad",
-            ]);
+            ip(&["-6", "address", "add", "2001:db8::10/64", "dev", "probe0", "nodad"]);
             ip(&[
                 "-6",
                 "address",
@@ -420,9 +384,7 @@ mod tests {
                 "nodad",
             ]);
             let declared = interface("probe0");
-            ip(&[
-                "link", "add", "state0", "type", "veth", "peer", "name", "state1",
-            ]);
+            ip(&["link", "add", "state0", "type", "veth", "peer", "name", "state1"]);
             ip(&["-6", "address", "add", "2001:db8:1::40/64", "dev", "state0"]);
             ip(&[
                 "-6",
@@ -448,28 +410,13 @@ mod tests {
                     .unwrap()
                     .split_whitespace()
                     .collect();
-                assert_ne!(
-                    u32::from_str_radix(fields[4], 16).unwrap() & required_flag,
-                    0
-                );
+                assert_ne!(u32::from_str_radix(fields[4], 16).unwrap() & required_flag, 0);
             }
             let states = compare(&interface("state0"));
-            assert!(
-                states
-                    .addresses
-                    .contains(&"2001:db8:1::40".parse().unwrap())
-            );
-            assert!(
-                states
-                    .addresses
-                    .contains(&"2001:db8:1::20".parse().unwrap())
-            );
+            assert!(states.addresses.contains(&"2001:db8:1::40".parse().unwrap()));
+            assert!(states.addresses.contains(&"2001:db8:1::20".parse().unwrap()));
             let actual = compare(&declared);
-            assert!(
-                !actual
-                    .addresses
-                    .contains(&"192.0.2.11".parse::<IpAddr>().unwrap())
-            );
+            assert!(!actual.addresses.contains(&"192.0.2.11".parse::<IpAddr>().unwrap()));
             assert!(actual.addresses.contains(&"192.0.2.20".parse().unwrap()));
             assert!(actual.addresses.contains(&"2001:db8::21".parse().unwrap()));
             let socket = std::net::UdpSocket::bind("192.0.2.10:0").unwrap();
@@ -477,16 +424,8 @@ mod tests {
             ip(&["address", "del", "192.0.2.10/24", "dev", "probe0"]);
             ip(&["-6", "address", "del", "2001:db8::10/64", "dev", "probe0"]);
             let after = compare(&declared);
-            assert!(
-                !after
-                    .addresses
-                    .contains(&"192.0.2.10".parse::<IpAddr>().unwrap())
-            );
-            assert!(
-                !after
-                    .addresses
-                    .contains(&"2001:db8::10".parse::<IpAddr>().unwrap())
-            );
+            assert!(!after.addresses.contains(&"192.0.2.10".parse::<IpAddr>().unwrap()));
+            assert!(!after.addresses.contains(&"2001:db8::10".parse::<IpAddr>().unwrap()));
             assert!(
                 kernel(&Interface {
                     index: declared.index + 1,
@@ -520,11 +459,7 @@ mod tests {
             ip(&["address", "add", "203.0.113.7/24", "dev", "probe0"]);
             let other = compare(&interface("probe0"));
             assert!(other.addresses.contains(&"203.0.113.7".parse().unwrap()));
-            assert!(
-                !other
-                    .addresses
-                    .contains(&"192.0.2.20".parse::<IpAddr>().unwrap())
-            );
+            assert!(!other.addresses.contains(&"192.0.2.20".parse::<IpAddr>().unwrap()));
             assert!(bee_platform::udp::check_socket_namespace(&socket).is_err());
         })
         .join()

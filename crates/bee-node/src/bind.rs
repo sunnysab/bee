@@ -85,12 +85,7 @@ pub(crate) fn select(
         if !selected {
             continue;
         }
-        let mut addresses: Vec<_> = interface
-            .addresses
-            .iter()
-            .filter(|a| usable(a))
-            .map(|a| a.ip)
-            .collect();
+        let mut addresses: Vec<_> = interface.addresses.iter().filter(|a| usable(a)).map(|a| a.ip).collect();
         addresses.sort_unstable();
         addresses.dedup();
         if addresses.is_empty() {
@@ -150,8 +145,7 @@ pub(crate) fn udp_link(
             if usable(addr)
                 && let Some(mtu) = link.mtu.filter(|&mtu| mtu != 0)
             {
-                let limit =
-                    bee_core::packetizer::udp_payload_limit(mtu as usize, ip.is_ipv6()) as u16;
+                let limit = bee_core::packetizer::udp_payload_limit(mtu as usize, ip.is_ipv6()) as u16;
                 result.frame_limit = Some(result.frame_limit.map_or(limit, |old| old.min(limit)));
             }
         }
@@ -182,14 +176,13 @@ pub(crate) fn member_tun_mtu(
                 return None;
             }
             // 指定地址出现在其他接口时，原来源无法确认。
-            if interfaces.iter().any(|interface| {
-                &interface.name != name
-                    && interface.addresses.iter().any(|address| address.ip == ip)
-            }) {
+            if interfaces
+                .iter()
+                .any(|interface| &interface.name != name && interface.addresses.iter().any(|address| address.ip == ip))
+            {
                 return None;
             }
-            let Some(interface) = interfaces.iter().find(|interface| &interface.name == name)
-            else {
+            let Some(interface) = interfaces.iter().find(|interface| &interface.name == name) else {
                 continue;
             };
             if !permitted(interface)
@@ -213,8 +206,7 @@ pub(crate) fn member_tun_mtu(
             {
                 continue;
             }
-            if interface.name == tun_name || interface.name == "bee-guest0" || !permitted(interface)
-            {
+            if interface.name == tun_name || interface.name == "bee-guest0" || !permitted(interface) {
                 return None;
             }
             let mtu = usize::try_from(interface.mtu.filter(|mtu| *mtu != 0)?).ok()?;
@@ -325,10 +317,8 @@ mod tests {
             );
         }
         // 硬禁止档：显式声明也覆盖不了。
-        let hard: [fn(&mut InterfaceInfo); 2] = [
-            |interface| interface.up = false,
-            |interface| interface.loopback = true,
-        ];
+        let hard: [fn(&mut InterfaceInfo); 2] =
+            [|interface| interface.up = false, |interface| interface.loopback = true];
         for mutate in hard {
             let mut interface = wired("eth0", &["10.0.0.1"]);
             mutate(&mut interface);
@@ -434,12 +424,7 @@ mod tests {
         other.mtu = Some(1000);
         let mut tun = device("bee0", InterfaceKind::Tunnel, Medium::None, &["10.0.2.1"]);
         tun.mtu = Some(500);
-        let mut guest = device(
-            "bee-guest0",
-            InterfaceKind::Tunnel,
-            Medium::None,
-            &["10.0.3.1"],
-        );
+        let mut guest = device("bee-guest0", InterfaceKind::Tunnel, Medium::None, &["10.0.3.1"]);
         guest.mtu = Some(600);
         let mut outer = device("vpn0", InterfaceKind::Tunnel, Medium::None, &["10.0.4.1"]);
         outer.mtu = Some(1300);
@@ -448,10 +433,7 @@ mod tests {
         let v6 = ["[fd00::1]:51830".parse().unwrap()];
         let named = [Some("eth0".to_owned())];
         let literal = [None];
-        assert_eq!(
-            udp_link(&interfaces, v4[0], Some("eth0")).frame_limit,
-            Some(1472)
-        );
+        assert_eq!(udp_link(&interfaces, v4[0], Some("eth0")).frame_limit, Some(1472));
         assert_eq!(udp_link(&interfaces, v6[0], None).frame_limit, Some(1452));
         let wrong_link = udp_link(&interfaces, v4[0], Some("eth1"));
         assert_eq!(wrong_link.frame_limit, None);
@@ -459,63 +441,29 @@ mod tests {
         let mut changed = interfaces.clone();
         changed[0].mtu = None;
         assert!(!udp_link(&changed, v6[0], None).unavailable);
-        changed[0]
-            .addresses
-            .retain(|address| address.ip != v6[0].ip());
+        changed[0].addresses.retain(|address| address.ip != v6[0].ip());
         assert!(udp_link(&changed, v6[0], None).unavailable);
         assert!(!udp_link(&changed, v4[0], None).unavailable);
         let v4_mtu = member_tun_mtu(&interfaces, &v4, &named, "bee0").unwrap();
         let v6_mtu = member_tun_mtu(&interfaces, &v6, &named, "bee0").unwrap();
+        assert_eq!(v4_mtu, bee_core::packetizer::inner_ip_mtu([(1500, false)]).unwrap());
+        assert_eq!(v6_mtu, bee_core::packetizer::inner_ip_mtu([(1500, true)]).unwrap());
+        assert_eq!(member_tun_mtu(&interfaces, &v4, &literal, "bee0"), Some(v4_mtu));
+        assert_eq!(member_tun_mtu(&interfaces, &v4, &[Some("eth1".into())], "bee0"), None);
         assert_eq!(
-            v4_mtu,
-            bee_core::packetizer::inner_ip_mtu([(1500, false)]).unwrap()
-        );
-        assert_eq!(
-            v6_mtu,
-            bee_core::packetizer::inner_ip_mtu([(1500, true)]).unwrap()
-        );
-        assert_eq!(
-            member_tun_mtu(&interfaces, &v4, &literal, "bee0"),
-            Some(v4_mtu)
-        );
-        assert_eq!(
-            member_tun_mtu(&interfaces, &v4, &[Some("eth1".into())], "bee0"),
+            member_tun_mtu(&interfaces, &["0.0.0.0:51830".parse().unwrap()], &literal, "bee0"),
             None
         );
         assert_eq!(
-            member_tun_mtu(
-                &interfaces,
-                &["0.0.0.0:51830".parse().unwrap()],
-                &literal,
-                "bee0"
-            ),
+            member_tun_mtu(&interfaces, &["10.0.2.1:51830".parse().unwrap()], &literal, "bee0"),
             None
         );
         assert_eq!(
-            member_tun_mtu(
-                &interfaces,
-                &["10.0.2.1:51830".parse().unwrap()],
-                &literal,
-                "bee0"
-            ),
+            member_tun_mtu(&interfaces, &["10.0.3.1:51830".parse().unwrap()], &literal, "bee0"),
             None
         );
         assert_eq!(
-            member_tun_mtu(
-                &interfaces,
-                &["10.0.3.1:51830".parse().unwrap()],
-                &literal,
-                "bee0"
-            ),
-            None
-        );
-        assert_eq!(
-            member_tun_mtu(
-                &interfaces,
-                &["10.0.4.1:51830".parse().unwrap()],
-                &literal,
-                "bee0"
-            ),
+            member_tun_mtu(&interfaces, &["10.0.4.1:51830".parse().unwrap()], &literal, "bee0"),
             bee_core::packetizer::inner_ip_mtu([(1300, false)])
         );
     }
@@ -526,11 +474,9 @@ mod tests {
         interface.kind = InterfaceKind::Bridge { has_uplink: false };
         let binds = ["10.0.0.1:51830".parse().unwrap()];
         let names = [Some("vmbr0".to_owned())];
-        let initial =
-            member_tun_mtu(std::slice::from_ref(&interface), &binds, &names, "bee0").unwrap();
+        let initial = member_tun_mtu(std::slice::from_ref(&interface), &binds, &names, "bee0").unwrap();
         interface.mtu = Some(1400);
-        let changed =
-            member_tun_mtu(std::slice::from_ref(&interface), &binds, &names, "bee0").unwrap();
+        let changed = member_tun_mtu(std::slice::from_ref(&interface), &binds, &names, "bee0").unwrap();
         assert!(changed < initial);
         interface.mtu = None;
         assert_eq!(
@@ -551,10 +497,7 @@ mod tests {
 
         assert!(std::env::var_os("BEE_LAB_OWNED_NETNS_OPT_IN").is_some());
         let pid: u32 = std::env::var("BEE_LAB_NETNS_PID").unwrap().parse().unwrap();
-        let inode: u64 = std::env::var("BEE_LAB_NETNS_INODE")
-            .unwrap()
-            .parse()
-            .unwrap();
+        let inode: u64 = std::env::var("BEE_LAB_NETNS_INODE").unwrap().parse().unwrap();
         bee_platform::tun::in_owned_namespace(pid, inode, || {
             const DUMMY: &str = "beemtutest0";
             const TUN: &str = "bee-mtu-test0";
@@ -562,16 +505,8 @@ mod tests {
             let dummy = interfaces.iter().find(|entry| entry.name == DUMMY).unwrap();
             assert_eq!(dummy.mtu, Some(1500));
             let selected = select(&interfaces, Some(DUMMY), 0)?;
-            let v4 = selected
-                .iter()
-                .find(|(_, address)| address.is_ipv4())
-                .unwrap()
-                .1;
-            let v6 = selected
-                .iter()
-                .find(|(_, address)| address.is_ipv6())
-                .unwrap()
-                .1;
+            let v4 = selected.iter().find(|(_, address)| address.is_ipv4()).unwrap().1;
+            let v6 = selected.iter().find(|(_, address)| address.is_ipv6()).unwrap().1;
             // 只绑定固定 dummy 上发现的地址，不自动选择其他接口。
             let socket4 = UdpSocket::bind(v4)?;
             let socket6 = UdpSocket::bind(v6)?;
@@ -581,13 +516,8 @@ mod tests {
             let mtu4 = member_tun_mtu(&interfaces, &binds4, &names, TUN).unwrap();
             let mtu6 = member_tun_mtu(&interfaces, &binds6, &names, TUN).unwrap();
             assert!(mtu6 < mtu4);
-            let file = bee_platform::tun::create_exclusive_with_mtu(
-                TUN,
-                false,
-                mtu4.max(bee_platform::tun::MTU),
-            )?;
-            let index = rustix::net::netdevice::name_to_index(&socket4, TUN)
-                .map_err(std::io::Error::from)?;
+            let file = bee_platform::tun::create_exclusive_with_mtu(TUN, false, mtu4.max(bee_platform::tun::MTU))?;
+            let index = rustix::net::netdevice::name_to_index(&socket4, TUN).map_err(std::io::Error::from)?;
             assert_ne!(index, 0);
             let mut tun = bee_platform::tun::Tun::from_owned_file(file, TUN, index, false)?;
             assert_eq!(tun.mtu(), mtu4.max(bee_platform::tun::MTU));
@@ -609,41 +539,27 @@ mod tests {
     fn member_mtu_recalculates_when_named_bind_disappears_and_returns() {
         let v4 = wired("eth0", &["10.0.0.1"]);
         let v6 = wired("eth1", &["fd00::1"]);
-        let binds = [
-            "10.0.0.1:51830".parse().unwrap(),
-            "[fd00::1]:51830".parse().unwrap(),
-        ];
+        let binds = ["10.0.0.1:51830".parse().unwrap(), "[fd00::1]:51830".parse().unwrap()];
         let names = [Some("eth0".to_owned()), Some("eth1".to_owned())];
         let both = member_tun_mtu(&[v4.clone(), v6.clone()], &binds, &names, "bee0").unwrap();
         let ipv4 = member_tun_mtu(std::slice::from_ref(&v4), &binds, &names, "bee0").unwrap();
-        assert_eq!(
-            ipv4,
-            bee_core::packetizer::inner_ip_mtu([(1500, false)]).unwrap()
-        );
+        assert_eq!(ipv4, bee_core::packetizer::inner_ip_mtu([(1500, false)]).unwrap());
         assert!(both < ipv4);
         let mut down = v6.clone();
         down.up = false;
-        assert_eq!(
-            member_tun_mtu(&[v4.clone(), down], &binds, &names, "bee0"),
-            Some(ipv4)
-        );
+        assert_eq!(member_tun_mtu(&[v4.clone(), down], &binds, &names, "bee0"), Some(ipv4));
         let mut removed = v6.clone();
         removed.addresses.clear();
         assert_eq!(
             member_tun_mtu(&[v4.clone(), removed], &binds, &names, "bee0"),
             Some(ipv4)
         );
-        assert_eq!(
-            member_tun_mtu(&[v4, v6], &binds, &names, "bee0"),
-            Some(both)
-        );
+        assert_eq!(member_tun_mtu(&[v4, v6], &binds, &names, "bee0"), Some(both));
     }
 
     #[test]
     fn limits_are_errors_not_truncation() {
-        let table: Vec<_> = (0..5)
-            .map(|n| wired(&format!("eth{n}"), &["10.0.0.1"]))
-            .collect();
+        let table: Vec<_> = (0..5).map(|n| wired(&format!("eth{n}"), &["10.0.0.1"])).collect();
         assert!(matches!(
             select(&table, None, 42),
             Err(Error::Invalid("TOO_MANY_BIND_INTERFACES"))

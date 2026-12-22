@@ -86,9 +86,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     ));
     lab.nodes[0].attach_management_signer(root).unwrap();
     for operation in operations {
-        lab.nodes[0]
-            .submit_config(operation, WALL + 1, 1500)
-            .unwrap();
+        lab.nodes[0].submit_config(operation, WALL + 1, 1500).unwrap();
     }
     let started = Instant::now();
     drive(&mut lab, started, &[0, 1], |lab, _| {
@@ -114,9 +112,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     };
     assert!(matches!(
         lab.nodes[1].enable_port_mapping(binding(*other.ip()), &handle),
-        Err(Error::PortMapping(
-            bee_core::PortMappingError::PolicyUnknown
-        ))
+        Err(Error::PortMapping(bee_core::PortMappingError::PolicyUnknown))
     ));
     assert!(lab.nodes[1].port_mapping.is_none());
 
@@ -133,13 +129,9 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
         }),
     );
     let at = 1500 + started.elapsed().as_millis() as u64;
-    lab.nodes[0]
-        .submit_config(unrelated, WALL + at / 1000, at)
-        .unwrap();
+    lab.nodes[0].submit_config(unrelated, WALL + at / 1000, at).unwrap();
     // One poll hands the proposal to the real disk worker and the plane is busy from then on.
-    drive(&mut lab, started, &[0, 1], |lab, _| {
-        lab.nodes[0].management_pending()
-    });
+    drive(&mut lab, started, &[0, 1], |lab, _| lab.nodes[0].management_pending());
     assert!(
         !lab.nodes[0].management_ready(),
         "an unconfirmed commit is not projected"
@@ -149,9 +141,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     assert!(
         matches!(
             lab.nodes[0].enable_port_mapping(binding(*local.ip()), &handle),
-            Err(Error::PortMapping(
-                bee_core::PortMappingError::AlreadyActive
-            ))
+            Err(Error::PortMapping(bee_core::PortMappingError::AlreadyActive))
         ),
         "an ordinary commit in flight suspends the slot, it never stops it"
     );
@@ -165,9 +155,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     assert!(
         matches!(
             lab.nodes[0].enable_port_mapping(binding(*local.ip()), &handle),
-            Err(Error::PortMapping(
-                bee_core::PortMappingError::AlreadyActive
-            ))
+            Err(Error::PortMapping(bee_core::PortMappingError::AlreadyActive))
         ),
         "the same confirmation must not turn the slot into a cleanup candidate"
     );
@@ -175,9 +163,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     // The real narrow: only the connectivity policy changes, no member is revoked.
     let deny = signed(&lab, 6, policy(ids[0], false));
     let at = 1500 + started.elapsed().as_millis() as u64;
-    lab.nodes[0]
-        .submit_config(deny, WALL + at / 1000, at)
-        .unwrap();
+    lab.nodes[0].submit_config(deny, WALL + at / 1000, at).unwrap();
     drive(&mut lab, started, &[0, 1], |lab, _| {
         lab.nodes
             .iter()
@@ -187,9 +173,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     drive(&mut lab, started, &[0, 1], |lab, _| {
         matches!(
             lab.nodes[0].enable_port_mapping(binding(*local.ip()), &handle),
-            Err(Error::PortMapping(
-                bee_core::PortMappingError::CleanupPending
-            ))
+            Err(Error::PortMapping(bee_core::PortMappingError::CleanupPending))
         )
     });
     assert!(lab.nodes[0].port_mapping_observation().is_none());
@@ -201,9 +185,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     // A later confirmed allow cannot revive the stopped client.
     let allow = signed(&lab, 7, policy(ids[0], true));
     let at = 1500 + started.elapsed().as_millis() as u64;
-    lab.nodes[0]
-        .submit_config(allow, WALL + at / 1000, at)
-        .unwrap();
+    lab.nodes[0].submit_config(allow, WALL + at / 1000, at).unwrap();
     drive(&mut lab, started, &[0, 1], |lab, _| {
         lab.nodes
             .iter()
@@ -220,9 +202,7 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
     assert!(
         matches!(
             lab.nodes[0].enable_port_mapping(binding(*local.ip()), &handle),
-            Err(Error::PortMapping(
-                bee_core::PortMappingError::CleanupPending
-            ))
+            Err(Error::PortMapping(bee_core::PortMappingError::CleanupPending))
         ),
         "a later confirmed allow must not revive a stopped client"
     );
@@ -233,17 +213,12 @@ fn real_plane_mapping_suspends_for_an_unrelated_commit_and_a_confirmed_deny_is_f
         .expect("the service stops");
     let now = 1500 + started.elapsed().as_millis() as u64;
     lab.nodes[0].poll(WALL + now / 1000, now).unwrap();
-    assert!(
-        lab.nodes[0].port_mapping.is_none(),
-        "a confirmed stop is reaped"
-    );
+    assert!(lab.nodes[0].port_mapping.is_none(), "a confirmed stop is reaped");
 
     // Re-read the durable gate after cleanup: a fresh deny must refuse before allocating a slot.
     let deny = signed(&lab, 8, policy(ids[0], false));
     let at = 1500 + started.elapsed().as_millis() as u64;
-    lab.nodes[0]
-        .submit_config(deny, WALL + at / 1000, at)
-        .unwrap();
+    lab.nodes[0].submit_config(deny, WALL + at / 1000, at).unwrap();
     drive(&mut lab, started, &[0, 1], |lab, _| {
         lab.nodes
             .iter()
@@ -295,9 +270,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     lab.nodes[0].attach_management_signer(root).unwrap();
     let mut operations = operations.into_iter();
     for operation in operations.by_ref().take(5) {
-        lab.nodes[0]
-            .submit_config(operation, WALL + 1, 1500)
-            .unwrap();
+        lab.nodes[0].submit_config(operation, WALL + 1, 1500).unwrap();
     }
     let started = Instant::now();
     let at = drive(&mut lab, started, &[0, 1], |lab, _| {
@@ -307,9 +280,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     });
     // Address reservations require the pool to be durably committed, not merely queued.
     for operation in operations {
-        lab.nodes[0]
-            .submit_config(operation, WALL + at / 1000, at)
-            .unwrap();
+        lab.nodes[0].submit_config(operation, WALL + at / 1000, at).unwrap();
     }
     let mut now = drive(&mut lab, started, &[0, 1], |lab, _| {
         lab.nodes.iter().all(|node| {
@@ -345,9 +316,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     let session = lab.nodes[0].session_epoch(ids[1]).expect("session");
     let hop = lab.nodes[0].neighbor_epoch(ids[1]).expect("hop");
     let bytes = packet();
-    lab.nodes[0]
-        .send_packet(path, &bytes, 8, Some(false), now)
-        .unwrap();
+    lab.nodes[0].send_packet(path, &bytes, 8, Some(false), now).unwrap();
     now = drive(&mut lab, started, &[0, 1], |lab, _| {
         lab.nodes[1]
             .receive_ip()
@@ -366,12 +335,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
         .enable_port_mapping(binding(*a_mesh.ip()), runtime.handle())
         .unwrap();
     let answer = crate::connectivity::mapping::tests::injected_watch(&mut lab.nodes[0], &runtime);
-    crate::connectivity::mapping::tests::announced(
-        &answer,
-        a_mesh,
-        a_mesh,
-        Some(Duration::from_secs(120)),
-    );
+    crate::connectivity::mapping::tests::announced(&answer, a_mesh, a_mesh, Some(Duration::from_secs(120)));
     lab.nodes[0].poll(WALL + now / 1000, now).unwrap();
     assert_eq!(
         lab.nodes[0]
@@ -397,9 +361,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     let publisher = DhtBackend::open(Ipv4Addr::LOCALHOST, &bootstrap).expect("publisher backend");
     let _ = publisher.lookup(key).expect("publisher learns its WAN");
     assert_ne!(publisher.local_addr().port(), b_mesh.port());
-    publisher
-        .announce(key, b_mesh)
-        .expect("announce B's real mesh tuple");
+    publisher.announce(key, b_mesh).expect("announce B's real mesh tuple");
     publisher.close().expect("publisher closes");
 
     // Local announcement opt-ins are deliberately on. The committed management Lookup mode is therefore
@@ -420,9 +382,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
         .unwrap();
 
     // DATA remains live while the real worker owns and queries its DHT actor.
-    lab.nodes[0]
-        .send_packet(path, &bytes, 8, Some(false), now)
-        .unwrap();
+    lab.nodes[0].send_packet(path, &bytes, 8, Some(false), now).unwrap();
     now = drive(&mut lab, started, &[0, 1], |lab, _| {
         lab.nodes[1]
             .receive_ip()
@@ -452,10 +412,7 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
         if seen.contains(&b_mesh) {
             break seen;
         }
-        assert!(
-            Instant::now() < deadline,
-            "B's announced mesh tuple was not returned"
-        );
+        assert!(Instant::now() < deadline, "B's announced mesh tuple was not returned");
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(seen.contains(&b_mesh));
@@ -463,18 +420,14 @@ fn managed_lookup_finds_a_real_testnet_candidate_without_announcing_or_disturbin
     verifier.close().expect("verifier closes");
 
     let cleanup = lab.nodes[0].stop_discovery();
-    runtime
-        .block_on(cleanup.wait())
-        .expect("discovery worker closes");
+    runtime.block_on(cleanup.wait()).expect("discovery worker closes");
     assert!(cleanup.is_finished());
     now = drive(&mut lab, started, &[0, 1], |lab, _| {
         !lab.nodes[0].discovery_enabled() && !lab.nodes[0].discovery_cleanup_pending()
     });
 
     // Confirmed discovery shutdown does not replace the existing Session, hop or Path.
-    lab.nodes[0]
-        .send_packet(path, &bytes, 8, Some(false), now)
-        .unwrap();
+    lab.nodes[0].send_packet(path, &bytes, 8, Some(false), now).unwrap();
     now = drive(&mut lab, started, &[0, 1], |lab, _| {
         lab.nodes[1]
             .receive_ip()

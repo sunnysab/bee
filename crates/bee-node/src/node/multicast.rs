@@ -8,8 +8,8 @@ mod policy;
 
 use super::{Bucket, Endpoint, Node};
 use crate::member_status::{
-    MulticastParticipantStatus, MulticastParticipantTreeStatus, MulticastPeerStatus,
-    MulticastSourceStatus, MulticastSourceTreeStatus, MulticastStatus,
+    MulticastParticipantStatus, MulticastParticipantTreeStatus, MulticastPeerStatus, MulticastSourceStatus,
+    MulticastSourceTreeStatus, MulticastStatus,
 };
 use bee_core::{
     DecodeError, EpochId, Error, MulticastError, NodeId, Result,
@@ -45,10 +45,7 @@ const INSTALL_TIMEOUT: u64 = 6_000;
 const BROADCAST_BPS: u64 = 64_000;
 
 pub(super) fn protocol_error(field: &'static str, reason: &'static str) -> Error {
-    Error::Multicast(MulticastError::Decode(DecodeError::InvalidValue {
-        field,
-        reason,
-    }))
+    Error::Multicast(MulticastError::Decode(DecodeError::InvalidValue { field, reason }))
 }
 
 pub(super) fn reservation_error(error: ReservationError) -> Error {
@@ -122,10 +119,7 @@ struct Stats {
 // 按配置速率给每棵树至多 50 ms 的突发量；只约束该树，不替代物理出口计量。
 fn rate_bucket(bps: u64) -> Bucket {
     let bytes = bps.div_ceil(8);
-    Bucket::new(
-        (bytes / 20).clamp(bee_wire::DATA_FRAME_MAX as u64, 65536),
-        bytes,
-    )
+    Bucket::new((bytes / 20).clamp(bee_wire::DATA_FRAME_MAX as u64, 65536), bytes)
 }
 
 struct BroadcastBudget {
@@ -219,9 +213,7 @@ impl State {
             .peers
             .get(&peer)
             .ok_or(Error::Multicast(MulticastError::CapabilityRequired))?;
-        if node.session_engine.hop_preferred.get(&peer) != Some(&cap.epoch)
-            || !node.mc_peer_allowed(peer, now)
-        {
+        if node.session_engine.hop_preferred.get(&peer) != Some(&cap.epoch) || !node.mc_peer_allowed(peer, now) {
             return Err(Error::Multicast(MulticastError::NeighborUnavailable));
         }
         let ep = node.ready_data_endpoint(peer, now, None)?;
@@ -229,13 +221,11 @@ impl State {
             return Err(Error::Multicast(MulticastError::UdpRequired));
         }
         node.path_runtime.check_neighbor_policy(peer)?;
-        node.path_runtime
-            .check_policy_family(peer, ep.address.is_ipv6())?;
+        node.path_runtime.check_policy_family(peer, ep.address.is_ipv6())?;
         Ok((
             ep,
             cap,
-            node.outbound_budget(peer, ep, now)?
-                .min(bee_wire::DATA_FRAME_MAX) as u16,
+            node.outbound_budget(peer, ep, now)?.min(bee_wire::DATA_FRAME_MAX) as u16,
         ))
     }
     fn wants(&self, node: &Node, k: SessionKey, now: u64) -> bool {
@@ -253,30 +243,20 @@ impl State {
             && (if k.publisher == node.id() {
                 k.instance == self.boot
             } else {
-                self.peers
-                    .get(&k.publisher)
-                    .is_some_and(|p| p.boot == k.instance)
+                self.peers.get(&k.publisher).is_some_and(|p| p.boot == k.instance)
             })
             && node.mc_allowed(&self.config, &k, k.publisher, Role::Publish, now)
     }
-    fn check_control(
-        &self,
-        node: &Node,
-        k: SessionKey,
-        peer: NodeId,
-        message: &Message,
-        now: u64,
-    ) -> Result<()> {
+    fn check_control(&self, node: &Node, k: SessionKey, peer: NodeId, message: &Message, now: u64) -> Result<()> {
         self.link(node, peer, now)?;
-        if !self.allowed(node, k, now)
-            && !matches!(message, Message::Retire { .. } | Message::Withdraw(_))
-        {
+        if !self.allowed(node, k, now) && !matches!(message, Message::Retire { .. } | Message::Withdraw(_)) {
             return Err(Error::Multicast(MulticastError::Unauthorized));
         }
         if let Message::Key { version, .. } = message
-            && !self.sources.get(&k).is_some_and(|s| {
-                s.key_allowed(peer, *version, now) && s.subscribed(node, &self.config, k, peer, now)
-            })
+            && !self
+                .sources
+                .get(&k)
+                .is_some_and(|s| s.key_allowed(peer, *version, now) && s.subscribed(node, &self.config, k, peer, now))
         {
             return Err(Error::Multicast(MulticastError::Revoked));
         }
@@ -296,20 +276,13 @@ impl Node {
         {
             return Err(Error::Multicast(MulticastError::UnsupportedBackend));
         }
-        if config
-            .broadcast
-            .iter()
-            .any(|&addr| !self.mc_valid_broadcast(addr))
-        {
+        if config.broadcast.iter().any(|&addr| !self.mc_valid_broadcast(addr)) {
             return Err(protocol_error(
                 "multicast config",
                 "broadcast address is outside a member pool",
             ));
         }
-        if config.local.publish.len() + config.broadcast.len() > MAX_FLOWS
-            || config.rate_bps == 0
-            || config.port == 0
-        {
+        if config.local.publish.len() + config.broadcast.len() > MAX_FLOWS || config.rate_bps == 0 || config.port == 0 {
             return Err(protocol_error(
                 "multicast config",
                 "flow count, rate, or port out of range",
@@ -342,12 +315,7 @@ impl Node {
     pub(crate) fn multicast_broadcast(&self, group: IpAddr) -> bool {
         matches!(group,IpAddr::V4(v) if self.multicast.as_ref().is_some_and(|m| m.config.broadcast.contains(&v)) && self.mc_valid_broadcast(v))
     }
-    pub(super) fn multicast_neighbor(
-        &mut self,
-        peer: NodeId,
-        epoch: EpochId,
-        boot: Option<EpochId>,
-    ) {
+    pub(super) fn multicast_neighbor(&mut self, peer: NodeId, epoch: EpochId, boot: Option<EpochId>) {
         let Some(m) = self.multicast.as_mut() else {
             return;
         };
@@ -359,8 +327,7 @@ impl Node {
         {
             m.participants.retain(|k, _| k.publisher != peer);
             m.labels.retain(|_, (k, _, _)| k.publisher != peer);
-            m.reservations
-                .retire_instance(self.trust.network, peer, old.boot);
+            m.reservations.retire_instance(self.trust.network, peer, old.boot);
             for source in m.sources.values_mut() {
                 source.restart(peer, old.boot, boot);
             }
@@ -372,11 +339,7 @@ impl Node {
         }
         m.next_tick = 0;
     }
-    pub(crate) fn multicast_membership(
-        &mut self,
-        groups: &BTreeMap<MembershipKey, FilterState>,
-        now: u64,
-    ) {
+    pub(crate) fn multicast_membership(&mut self, groups: &BTreeMap<MembershipKey, FilterState>, now: u64) {
         if let Some(m) = self.multicast.as_mut()
             && &m.groups != groups
         {
@@ -408,12 +371,7 @@ impl Node {
             }
         }
     }
-    pub(super) fn validate_multicast_control(
-        &self,
-        next: NodeId,
-        bytes: &[u8],
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn validate_multicast_control(&self, next: NodeId, bytes: &[u8], now: u64) -> Result<()> {
         let signed = bee_wire::envelope::SignedFrame::decode(bytes, bee_wire::envelope::UDP_MAX)?;
         let c = Control::decode(signed.payload)?;
         self.multicast
@@ -421,13 +379,7 @@ impl Node {
             .ok_or(Error::Multicast(MulticastError::Disabled))?
             .check_control(self, session_key(self, &c), next, &c.message, now)
     }
-    pub(super) fn receive_multicast_control(
-        &mut self,
-        e: &Envelope,
-        c: &Control,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn receive_multicast_control(&mut self, e: &Envelope, c: &Control, wall: u64, now: u64) -> Result<()> {
         let key = session_key(self, c);
         let mut m = self
             .multicast
@@ -438,9 +390,7 @@ impl Node {
         if result.is_err() {
             m.stats.denied += 1;
             let reason = match &result {
-                Err(Error::Multicast(MulticastError::Reservation(_))) => {
-                    bee_wire::control::multicast::REJECT_CAPACITY
-                }
+                Err(Error::Multicast(MulticastError::Reservation(_))) => bee_wire::control::multicast::REJECT_CAPACITY,
                 _ => bee_wire::control::multicast::REJECT_GENERIC,
             };
             if matches!(
@@ -492,11 +442,7 @@ impl Node {
             })
             .collect();
         let sources = m.sources.iter().map(|(k, s)| s.status(k, now)).collect();
-        let plans = m
-            .participants
-            .iter()
-            .map(|(k, p)| p.status(k, now))
-            .collect();
+        let plans = m.participants.iter().map(|(k, p)| p.status(k, now)).collect();
         let stats = &m.stats;
         Some(MulticastStatus {
             enabled: true,

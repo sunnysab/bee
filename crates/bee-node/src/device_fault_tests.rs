@@ -28,10 +28,8 @@ impl Fixture {
             .pending
             .values()
             .find_map(|p| {
-                let e =
-                    Envelope::decode(&p.packet.bytes, &nodes[0].trust, experiment::WALL).ok()?;
-                matches!(e.payload, Payload::Request(ref r) if r.path == first)
-                    .then(|| p.packet.bytes.clone())
+                let e = Envelope::decode(&p.packet.bytes, &nodes[0].trust, experiment::WALL).ok()?;
+                matches!(e.payload, Payload::Request(ref r) if r.path == first).then(|| p.packet.bytes.clone())
             })
             .expect("real signed PATH_REQUEST");
         experiment::pump(&mut nodes, 0).unwrap();
@@ -42,8 +40,7 @@ impl Fixture {
             .flat_map(|cached| &cached.output)
             .find_map(|p| {
                 let e = Envelope::decode(&p.bytes, &nodes[0].trust, experiment::WALL).ok()?;
-                matches!(e.payload, Payload::Ready { path, .. } if path == first)
-                    .then(|| p.bytes.clone())
+                matches!(e.payload, Payload::Ready { path, .. } if path == first).then(|| p.bytes.clone())
             })
             .expect("real signed PATH_READY");
         let second = experiment::path(&mut nodes, &[0, 2, 3], 0).unwrap();
@@ -64,10 +61,7 @@ impl Fixture {
             assert!(!node.session_engine.hop_keys.is_empty());
             assert!(node.session_engine.handshakes.is_empty());
         }
-        assert!(
-            !nodes[0].session_engine.sessions.is_empty()
-                && !nodes[3].session_engine.sessions.is_empty()
-        );
+        assert!(!nodes[0].session_engine.sessions.is_empty() && !nodes[3].session_engine.sessions.is_empty());
         assert!(
             nodes[1].session_engine.sessions.is_empty(),
             "transit must not own E2E keys"
@@ -140,10 +134,7 @@ fn synthetic<T>(
             observer = Rc::downgrade(&state);
             assert!(node.native_io.native.as_ref().unwrap().check().is_ok());
             for socket in &node.transports.sockets {
-                assert!(
-                    native::check_udp_socket(node.native_io.native.as_ref().unwrap(), socket)
-                        .is_ok()
-                );
+                assert!(native::check_udp_socket(node.native_io.native.as_ref().unwrap(), socket).is_ok());
             }
             operation(node, state)
         });
@@ -177,13 +168,7 @@ fn pending_refresh(node: &mut Node, path: PathId, wall: u64, now: u64) {
     assert!(!node.pending.is_empty());
 }
 
-fn positive(
-    node: &mut Node,
-    state: &Rc<RefCell<State>>,
-    path: PathId,
-    now: u64,
-    packet: &[u8],
-) -> Vec<u8> {
+fn positive(node: &mut Node, state: &Rc<RefCell<State>>, path: PathId, now: u64, packet: &[u8]) -> Vec<u8> {
     let route = node.path_runtime.paths.route(path, now / 1000).unwrap();
     let frame = node.send_ip(path, packet, 2, None, now).unwrap();
     let remote = node.endpoint(route.next, now, None).unwrap();
@@ -224,9 +209,7 @@ fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u6
     assert!(node.enrollment.is_none() && node.service_plane.is_none());
     assert!(node.pending.is_empty() && node.responses.is_empty());
     assert!(node.session_engine.sessions.is_empty() && node.session_engine.hop_keys.is_empty());
-    assert!(
-        node.session_engine.preferred.is_empty() && node.session_engine.hop_preferred.is_empty()
-    );
+    assert!(node.session_engine.preferred.is_empty() && node.session_engine.hop_preferred.is_empty());
     assert!(node.transports.neighbors.is_empty() && node.path_runtime.routes.is_empty());
     assert!(node.session_engine.handshakes.is_empty() && node.challenges.is_empty());
     assert!(node.inbox.is_empty() && node.path_runtime.source_paths.is_empty());
@@ -241,10 +224,7 @@ fn retired(node: &mut Node, fds: &[(i32, (u64, u64))], paths: &[PathId], now: u6
     );
     for path in paths {
         if node.path_runtime.paths.contains_path(*path) {
-            assert_eq!(
-                node.path_runtime.paths.phase(*path),
-                Some(bee_path::Phase::Dead)
-            );
+            assert_eq!(node.path_runtime.paths.phase(*path), Some(bee_path::Phase::Dead));
             assert!(node.path_runtime.paths.route(*path, now / 1000).is_err());
         }
         assert!(!node.is_active(*path, now));
@@ -295,10 +275,7 @@ fn assert_retired_descriptor(fd: i32, retired: (u64, u64)) {
             "a reused FD must not own the retired socket inode"
         );
     } else {
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EBADF)
-        );
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
     }
 }
 
@@ -308,10 +285,7 @@ fn a_retired_descriptor_is_checked_with_one_kernel_observation() {
     let fd = socket.as_raw_fd();
     let identity = socket_test::identity(fd);
     let target = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
-    assert_eq!(
-        target,
-        std::path::PathBuf::from(format!("socket:[{}]", identity.1))
-    );
+    assert_eq!(target, std::path::PathBuf::from(format!("socket:[{}]", identity.1)));
     drop(socket);
     // The exact object was present at read_link and is now closed. Other threads may already
     // have reused the number; either a different identity or EBADF is a valid retired state.
@@ -329,18 +303,8 @@ fn fds(node: &Node) -> Vec<(i32, (u64, u64))> {
         .map(|s| (s.as_raw_fd(), socket_test::identity(s.as_raw_fd())))
         .collect()
 }
-fn evidence(
-    case: &str,
-    before: Value,
-    control: Io,
-    state: &State,
-    after: Value,
-    decision: &str,
-) -> Value {
-    assert!(
-        state.consumed > 0,
-        "fault must be consumed, not an unrelated rejection"
-    );
+fn evidence(case: &str, before: Value, control: Io, state: &State, after: Value, decision: &str) -> Value {
+    assert!(state.consumed > 0, "fault must be consumed, not an unrelated rejection");
     assert_eq!(state.io, Io::default(), "no syscall boundary after fault");
     json!({
         "case_id": case, "before": before,
@@ -503,11 +467,7 @@ fn cached_inbox_and_kernel_queue_do_not_bypass_device_check() {
             &experiment::ipv4(b"memory syscall positive control"),
         );
         let remote = node
-            .endpoint(
-                node.path_runtime.paths.route(paths[0], 0).unwrap().next,
-                0,
-                None,
-            )
+            .endpoint(node.path_runtime.paths.route(paths[0], 0).unwrap().next, 0, None)
             .unwrap();
         state.borrow_mut().queue.push_back((frame, remote));
         let control = state.borrow().io;
@@ -651,8 +611,7 @@ fn late_ready_request_generation_and_reopened_journal_cannot_revive() {
         .flat_map(|node| node.responses.values())
         .flat_map(|cached| &cached.output)
         .find_map(|packet| {
-            let envelope =
-                Envelope::decode(&packet.bytes, &f.nodes[0].trust, experiment::WALL).ok()?;
+            let envelope = Envelope::decode(&packet.bytes, &f.nodes[0].trust, experiment::WALL).ok()?;
             (envelope.origin == source
                 && matches!(envelope.payload,
                 Payload::SessionReady { epoch: ready_epoch, .. } if ready_epoch == epoch))
@@ -676,8 +635,7 @@ fn late_ready_request_generation_and_reopened_journal_cannot_revive() {
             experiment::WALL,
         )
         .unwrap();
-    let newer_ready =
-        Envelope::decode(&newer_ready_bytes, &target.trust, experiment::WALL).unwrap();
+    let newer_ready = Envelope::decode(&newer_ready_bytes, &target.trust, experiment::WALL).unwrap();
     let publics = [
         f.nodes[1].identity.public(),
         f.nodes[2].identity.public(),
@@ -775,10 +733,7 @@ fn late_ready_request_generation_and_reopened_journal_cannot_revive() {
                 .is_err()
         );
         assert!(
-            !node
-                .replay
-                .check(&old_ready, &f.ready, experiment::WALL)
-                .unwrap(),
+            !node.replay.check(&old_ready, &f.ready, experiment::WALL).unwrap(),
             "device retirement must retain control replay"
         );
         assert!(
@@ -834,8 +789,7 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
     use crate::install_fault::{self, Stage};
 
     let start = Instant::now();
-    let mut f =
-        Fixture::with_source(|node| node.path_runtime.paths.enable_churn_policy(32).unwrap());
+    let mut f = Fixture::with_source(|node| node.path_runtime.paths.enable_churn_policy(32).unwrap());
     let publics = [
         f.nodes[1].identity.public(),
         f.nodes[2].identity.public(),
@@ -864,24 +818,15 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
             Stage::RequestSigned,
             move |node, path| {
                 let path = path.expect("real Installer path");
-                assert_eq!(
-                    node.path_runtime.paths.phase(path),
-                    Some(bee_path::Phase::Pending)
-                );
-                assert!(
-                    node.signer.remaining() < remaining,
-                    "REQUEST consumed its sequence"
-                );
+                assert_eq!(node.path_runtime.paths.phase(path), Some(bee_path::Phase::Pending));
+                assert!(node.signer.remaining() < remaining, "REQUEST consumed its sequence");
                 // sign_packet already called observe_sent and queued the signed REQUEST.
                 let requests: Vec<_> = node
                     .pending
                     .values()
                     .filter_map(|pending| {
-                        let e =
-                            Envelope::decode(&pending.packet.bytes, &node.trust, experiment::WALL)
-                                .unwrap();
-                        matches!(&e.payload, Payload::Request(request) if request.path == path)
-                            .then_some(e)
+                        let e = Envelope::decode(&pending.packet.bytes, &node.trust, experiment::WALL).unwrap();
+                        matches!(&e.payload, Payload::Request(request) if request.path == path).then_some(e)
                     })
                     .collect();
                 assert_eq!(requests.len(), 1);
@@ -899,10 +844,7 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
                 node.native_operation(|node| {
                     let result = node.install(hops, 60, experiment::WALL, 0);
                     assert!(
-                        matches!(
-                            &result,
-                            Err(Error::Transport(bee_core::TransportError::PolicyClosed))
-                        ),
+                        matches!(&result, Err(Error::Transport(bee_core::TransportError::PolicyClosed))),
                         "{result:?}"
                     );
                     assert_eq!(node.native_depth, 1);
@@ -911,18 +853,10 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
                         !node.session_engine.sessions.is_empty(),
                         "outer operation still owns cleanup"
                     );
-                    let path = captured
-                        .borrow()
-                        .expect("REQUEST signed checkpoint reached")
-                        .0;
-                    assert_eq!(
-                        node.path_runtime.paths.phase(path),
-                        Some(bee_path::Phase::Draining)
-                    );
+                    let path = captured.borrow().expect("REQUEST signed checkpoint reached").0;
+                    assert_eq!(node.path_runtime.paths.phase(path), Some(bee_path::Phase::Draining));
                     assert!(node.pending.values().all(|pending| {
-                        let e =
-                            Envelope::decode(&pending.packet.bytes, &node.trust, experiment::WALL)
-                                .unwrap();
+                        let e = Envelope::decode(&pending.packet.bytes, &node.trust, experiment::WALL).unwrap();
                         !matches!(e.payload, Payload::Request(request) if request.path == path)
                     }));
                     result
@@ -930,10 +864,7 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
             },
         );
         assert!(
-            matches!(
-                result,
-                Err(Error::Transport(bee_core::TransportError::PolicyClosed))
-            ),
+            matches!(result, Err(Error::Transport(bee_core::TransportError::PolicyClosed))),
             "{result:?}"
         );
         let (failed, sequence, expires) = captured.borrow().expect("real signed REQUEST captured");
@@ -941,19 +872,13 @@ fn device_name_fault_after_request_signing_retires_the_failed_install() {
             node.signer.remaining() < remaining,
             "retirement cannot refund the signed sequence"
         );
-        assert_eq!(
-            (node.stats.udp_sent_frames, node.stats.tcp_sent_frames),
-            sent
-        );
+        assert_eq!((node.stats.udp_sent_frames, node.stats.tcp_sent_frames), sent);
         assert_eq!(state.borrow().injection_attempts, 1);
         assert!(state.borrow().consumed > 0);
         assert_eq!(state.borrow().io, Io::default());
         let all_paths = [paths[0], paths[1], paths[2], failed];
         retired(node, &descriptors, &all_paths, 0);
-        assert_eq!(
-            node.path_runtime.paths.phase(failed),
-            Some(bee_path::Phase::Dead)
-        );
+        assert_eq!(node.path_runtime.paths.phase(failed), Some(bee_path::Phase::Dead));
         assert!(
             node.path_runtime
                 .paths
@@ -1063,10 +988,7 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
         lab.nodes.iter().map(|node| &node.stats).collect::<Vec<_>>(),
     );
     let ready_ms = start.elapsed().as_millis();
-    let publics = [
-        lab.nodes[0].identity.public(),
-        lab.nodes[2].identity.public(),
-    ];
+    let publics = [lab.nodes[0].identity.public(), lab.nodes[2].identity.public()];
     let node = &mut lab.nodes[1];
     let paths = node.mesh_paths(b, 10_000);
     assert_eq!(paths.len(), 2, "real managed primary and standby READY");
@@ -1111,12 +1033,8 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
                 10_000,
             )
             .unwrap();
-        let primary_counter = bee_wire::DataHeader::decode(&primary_frame)
-            .unwrap()
-            .counter;
-        let standby_counter = bee_wire::DataHeader::decode(&standby_frame)
-            .unwrap()
-            .counter;
+        let primary_counter = bee_wire::DataHeader::decode(&primary_frame).unwrap().counter;
+        let standby_counter = bee_wire::DataHeader::decode(&standby_frame).unwrap().counter;
         assert_eq!(
             primary_counter.checked_add(1),
             Some(standby_counter),
@@ -1131,10 +1049,7 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
             let _: Result<()> = node.native_operation(|node| {
                 assert!(node.disconnect_mesh(b, 1010, 10_000).is_err());
                 assert_eq!(node.native_depth, 1);
-                assert!(
-                    node.enrollment.is_some(),
-                    "nested metadata cleanup is deferred"
-                );
+                assert!(node.enrollment.is_some(), "nested metadata cleanup is deferred");
                 assert!(node.transports.sockets.is_empty());
                 panic!("device fault outer unwind");
             });
@@ -1161,14 +1076,8 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
                 assert!(shared_ref.check().is_err());
                 let mut node = locked_ref.lock().unwrap();
                 assert!(
-                    node.send_ip(
-                        paths_ref[0],
-                        &experiment::ipv4(b"concurrent send"),
-                        2,
-                        None,
-                        10_000
-                    )
-                    .is_err()
+                    node.send_ip(paths_ref[0], &experiment::ipv4(b"concurrent send"), 2, None, 10_000)
+                        .is_err()
                 );
             });
             barrier.wait();
@@ -1177,14 +1086,8 @@ fn repeated_fault_concurrent_io_standby_disconnect_and_unwind_cleanup() {
             first.join().unwrap();
         });
         assert!(
-            node.send_ip(
-                paths[1],
-                &experiment::ipv4(b"no standby escape"),
-                2,
-                None,
-                10_000
-            )
-            .is_err()
+            node.send_ip(paths[1], &experiment::ipv4(b"no standby escape"), 2, None, 10_000)
+                .is_err()
         );
         assert!(shared.check().is_err());
         state.borrow_mut().inject(Fault::Index);

@@ -71,11 +71,7 @@ pub(super) fn pump_until<const N: usize>(
                             .filter(|peer| peer.id() != node.id())
                             .map(|peer| {
                                 let id = peer.id();
-                                (
-                                    id,
-                                    node.punch_relay(id, now),
-                                    state.directory.attempted(&id),
-                                )
+                                (id, node.punch_relay(id, now), state.directory.attempted(&id))
                             })
                             .collect::<Vec<_>>(),
                         node.bootstrap_observations(now).len(),
@@ -120,12 +116,7 @@ impl<const N: usize> Sites<N> {
             node.transports.sockets[0] = Io::new(socket);
             node.transports.neighbors.remove(&home);
             node.path_runtime.routes.remove(&home);
-            node.enrollment
-                .as_mut()
-                .unwrap()
-                .autonomy
-                .directory
-                .remove(&home);
+            node.enrollment.as_mut().unwrap().autonomy.directory.remove(&home);
             let start = starts_at[index];
             node.add_bootstrap(
                 ticket.clone(),
@@ -160,10 +151,7 @@ impl<const N: usize> Sites<N> {
         socket.set_nonblocking(true).unwrap();
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port()));
         self.direct_internal[site] = address;
-        self.lab.nodes[site + 1]
-            .transports
-            .sockets
-            .push(Io::new(socket));
+        self.lab.nodes[site + 1].transports.sockets.push(Io::new(socket));
         address
     }
 
@@ -171,11 +159,7 @@ impl<const N: usize> Sites<N> {
         self.translate_with(now, |_, _, _| true)
     }
 
-    fn translate_with(
-        &mut self,
-        now: u64,
-        mut deliver: impl FnMut(usize, SocketAddr, &[u8]) -> bool,
-    ) -> bool {
+    fn translate_with(&mut self, now: u64, mut deliver: impl FnMut(usize, SocketAddr, &[u8]) -> bool) -> bool {
         let mut home = self.lab.nodes[0].addresses().unwrap()[0];
         home.set_ip("127.0.0.1".parse().unwrap());
         let mut bytes = [0; 2048];
@@ -212,9 +196,7 @@ impl<const N: usize> Sites<N> {
                     forwarded = true;
                     self.gateway_sent[gateway] += 1;
                 } else if source == self.internal[gateway] {
-                    self.gateways[gateway]
-                        .send_to(&bytes[..length], home)
-                        .unwrap();
+                    self.gateways[gateway].send_to(&bytes[..length], home).unwrap();
                     forwarded = true;
                     self.gateway_sent[gateway] += 1;
                 } else if let Some(sender) = cross {
@@ -230,9 +212,7 @@ impl<const N: usize> Sites<N> {
                         } else {
                             &self.gateways[sender]
                         };
-                        source
-                            .send_to(&bytes[..length], self.direct_internal[gateway])
-                            .unwrap();
+                        source.send_to(&bytes[..length], self.direct_internal[gateway]).unwrap();
                         forwarded = true;
                         if !self.dependent {
                             self.gateway_sent[sender] += 1;
@@ -264,17 +244,18 @@ impl<const N: usize> Sites<N> {
                         continue;
                     }
                     // Peek before polling: even an invalid or dropped datagram is real work.
-                    let pending = node.transports.sockets.iter().any(|socket| {
-                        match socket.peek_from(&mut [0; 1]) {
+                    let pending = node
+                        .transports
+                        .sockets
+                        .iter()
+                        .any(|socket| match socket.peek_from(&mut [0; 1]) {
                             Ok(_) => true,
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
                             Err(error) => panic!("fixture peek: {error}"),
-                        }
-                    });
+                        });
                     let sent = (node.stats.udp_sent_frames, node.stats.stun_requests);
                     node.poll(WALL + now / 1000, now).unwrap();
-                    worked |=
-                        pending || (node.stats.udp_sent_frames, node.stats.stun_requests) != sent;
+                    worked |= pending || (node.stats.udp_sent_frames, node.stats.stun_requests) != sent;
                 }
                 if (!progress && !worked) || std::time::Instant::now() >= deadline {
                     break;
@@ -297,13 +278,7 @@ impl<const N: usize> Sites<N> {
         }) {
             let peer = self.lab.nodes[target].id();
             assert!(matches!(
-                self.lab.nodes[source].send_mesh(
-                    peer,
-                    FLOW,
-                    &Lab::ipv4(source, target, b"demand"),
-                    8,
-                    now
-                ),
+                self.lab.nodes[source].send_mesh(peer, FLOW, &Lab::ipv4(source, target, b"demand"), 8, now),
                 Err(bee_core::Error::Path(bee_core::PathError::NoSession))
             ));
         }
@@ -323,11 +298,7 @@ impl<const N: usize> Sites<N> {
                         .map(|node| (
                             node.id(),
                             node.live(now),
-                            node.session_engine
-                                .hop_preferred
-                                .keys()
-                                .copied()
-                                .collect::<Vec<_>>(),
+                            node.session_engine.hop_preferred.keys().copied().collect::<Vec<_>>(),
                             node.stats.drop_reasons.clone(),
                             node.punch_status(now)
                                 .into_iter()
@@ -343,9 +314,7 @@ impl<const N: usize> Sites<N> {
             .find(|view| view.path == selected.path)
             .unwrap();
         self.pump(now, now + 500);
-        let received = self.lab.nodes[target]
-            .receive_ip()
-            .expect("member DATA did not arrive");
+        let received = self.lab.nodes[target].receive_ip().expect("member DATA did not arrive");
         assert_eq!(received.packet, packet);
         assert!(self.lab.nodes[target].receive_ip().is_none());
         view
@@ -412,11 +381,7 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
         let hop = |peer| if direct { peer } else { relay };
         let send = |node: &mut crate::Node, peer, packet: &[u8], now| {
             let path = node.send_mesh(peer, FLOW, packet, 8, now).unwrap().path;
-            let view = node
-                .mesh_path_views(now)
-                .into_iter()
-                .find(|v| v.path == path)
-                .unwrap();
+            let view = node.mesh_path_views(now).into_iter().find(|v| v.path == path).unwrap();
             assert_eq!((view.peer, view.next_hop), (peer, hop(peer)));
         };
         let mut response_time = None;
@@ -558,16 +523,11 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
             ];
             if manual_attempts < 3
                 && manual_start.is_none_or(|start| now >= start + manual_attempts * 2000)
-                && [(1, b, addresses[0]), (2, a, addresses[1])].iter().all(
-                    |&(index, peer, address)| {
-                        sites.lab.nodes[index].manual_punch_ready(
-                            peer,
-                            address,
-                            WALL + now / 1000,
-                            now,
-                        )
-                    },
-                )
+                && [(1, b, addresses[0]), (2, a, addresses[1])]
+                    .iter()
+                    .all(|&(index, peer, address)| {
+                        sites.lab.nodes[index].manual_punch_ready(peer, address, WALL + now / 1000, now)
+                    })
             {
                 manual_start.get_or_insert(now);
                 for (index, peer, address) in [(1, b, addresses[0]), (2, a, addresses[1])] {
@@ -598,9 +558,7 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                 && requests == 3
                 && probes == 3
                 && acknowledged
-                && (!reciprocal
-                    || !hold_last
-                    || (last_reverse.is_some() && response_time.is_some()))
+                && (!reciprocal || !hold_last || (last_reverse.is_some() && response_time.is_some()))
                 && (!direct
                     || (sites.lab.nodes[1].neighbor_epoch(b).is_some()
                         && sites.lab.nodes[2].neighbor_epoch(a).is_some()))
@@ -635,8 +593,7 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                 "matching relay acknowledgement"
             } else if probes != 3 {
                 "third probe"
-            } else if reciprocal && hold_last && (last_reverse.is_none() || response_time.is_none())
-            {
+            } else if reciprocal && hold_last && (last_reverse.is_none() || response_time.is_none()) {
                 "reciprocal probe and response"
             } else if !sent_packet {
                 "direct or relay path"
@@ -654,9 +611,7 @@ fn third_probe_after_matching_relay_ack_enables_a_direct_echo() {
                 Some((count, ..)) if count >= 3 && requests < 3 => {
                     "third request submitted or attempted but not observed: send failure or packet loss"
                 }
-                Some((count, ..)) if count < 3 => {
-                    "fewer than three punch requests: candidate credit or round timing"
-                }
+                Some((count, ..)) if count < 3 => "fewer than three punch requests: candidate credit or round timing",
                 Some((count, ..)) if count >= 3 && probes < 3 => {
                     "three punch requests attempted but later probe stage incomplete"
                 }
@@ -788,13 +743,15 @@ fn active_punch_reaches_ready_on_the_second_same_family_binding() {
                 if index != 0 && now < sites.starts_at[index - 1] {
                     continue;
                 }
-                let pending = node.transports.sockets.iter().any(|socket| {
-                    match socket.peek_from(&mut [0; 1]) {
+                let pending = node
+                    .transports
+                    .sockets
+                    .iter()
+                    .any(|socket| match socket.peek_from(&mut [0; 1]) {
                         Ok(_) => true,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
                         Err(error) => panic!("fixture peek: {error}"),
-                    }
-                });
+                    });
                 let sent = (node.stats.udp_sent_frames, node.stats.stun_requests);
                 node.poll(WALL + now / 1000, now).unwrap();
                 worked |= pending || (node.stats.udp_sent_frames, node.stats.stun_requests) != sent;
@@ -851,9 +808,7 @@ fn active_punch_reaches_ready_on_the_second_same_family_binding() {
         "each local socket uses a separate Directory credit"
     );
 
-    let selected = sites.lab.nodes[1]
-        .ready_endpoint(b, 14_000, Some(false))
-        .unwrap();
+    let selected = sites.lab.nodes[1].ready_endpoint(b, 14_000, Some(false)).unwrap();
     assert_eq!((selected.socket, selected.address), (2, remote));
     let epoch = sites.lab.nodes[1]
         .neighbor_epoch(b)
@@ -884,11 +839,7 @@ fn target_dependent_source_tuples_do_not_become_direct_and_relay_stays_usable() 
                 .hop_preferred
                 .contains_key(&sites.lab.nodes[3 - index].id())
         );
-        assert!(
-            node.punch_status(41_000)
-                .iter()
-                .all(|status| status.state != "direct")
-        );
+        assert!(node.punch_status(41_000).iter().all(|status| status.state != "direct"));
         assert!(node.autonomy_resources().unwrap().punch_peers <= 2);
     }
 }
@@ -906,17 +857,9 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
     let sender = 3 - victim;
     let peer = sites.lab.nodes[sender].id();
     let recipient = sites.lab.nodes[victim].id();
-    let mut now = pump_until(
-        &mut sites,
-        7500,
-        "forged probe ACK victim round",
-        |sites, now| {
-            sites.lab.nodes[victim]
-                .punch_status(now)
-                .iter()
-                .any(|s| s.peer == peer)
-        },
-    );
+    let mut now = pump_until(&mut sites, 7500, "forged probe ACK victim round", |sites, now| {
+        sites.lab.nodes[victim].punch_status(now).iter().any(|s| s.peer == peer)
+    });
     let wall = WALL + now / 1000;
     let status = sites.lab.nodes[victim]
         .punch_status(now)
@@ -954,10 +897,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
     for fault in 0..8 {
         let mut payload = good.clone();
         if let Payload::Punch {
-            id,
-            expires,
-            entries,
-            ..
+            id, expires, entries, ..
         } = &mut payload
         {
             match fault {
@@ -970,21 +910,9 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         let node = &sites.lab.nodes[sender];
         let mut bytes = ControlSender::default()
             .encode(
-                if fault == 6 {
-                    &stranger
-                } else {
-                    &node.identity
-                },
-                if fault == 3 {
-                    [0xff; 6]
-                } else {
-                    node.trust.network
-                },
-                if fault == 4 {
-                    sites.lab.nodes[0].id()
-                } else {
-                    recipient
-                },
+                if fault == 6 { &stranger } else { &node.identity },
+                if fault == 3 { [0xff; 6] } else { node.trust.network },
+                if fault == 4 { sites.lab.nodes[0].id() } else { recipient },
                 &payload,
                 WALL + now / 1000,
             )
@@ -1021,10 +949,7 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         now += 25;
         sites.pump(now, now);
         let node = &sites.lab.nodes[victim];
-        assert!(
-            !node.session_engine.hop_preferred.contains_key(&peer),
-            "fault {fault}"
-        );
+        assert!(!node.session_engine.hop_preferred.contains_key(&peer), "fault {fault}");
         assert!(
             !node
                 .session_engine
@@ -1068,26 +993,13 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
             WALL + now / 1000,
             now
         ),
-        Some(Err(bee_core::Error::Punch(
-            bee_core::PunchError::Unsolicited
-        )))
+        Some(Err(bee_core::Error::Punch(bee_core::PunchError::Unsolicited)))
     ));
     assert_eq!(node.stats.signature_checks, checked);
-    assert!(
-        !node
-            .session_engine
-            .handshakes
-            .values()
-            .any(|h| h.peer == peer)
-    );
+    assert!(!node.session_engine.handshakes.values().any(|h| h.peer == peer));
     // Revocation and replacement cancel the original transaction; a late valid signature cannot revive it.
     sites.lab.nodes[victim].revoke_member(peer, WALL + now / 1000, now);
-    assert!(
-        sites.lab.nodes[victim]
-            .punch_status(now)
-            .iter()
-            .all(|s| s.peer != peer)
-    );
+    assert!(sites.lab.nodes[victim].punch_status(now).iter().all(|s| s.peer != peer));
     let bytes = ControlSender::default()
         .encode(
             &sites.lab.nodes[sender].identity,
@@ -1102,18 +1014,8 @@ fn forged_or_unannounced_probe_acks_cannot_enter_neighbor_authentication() {
         .unwrap();
     now += 25;
     sites.pump(now, now);
-    assert!(
-        sites.lab.nodes[victim]
-            .punch_status(now)
-            .iter()
-            .all(|s| s.peer != peer)
-    );
-    assert!(
-        !sites.lab.nodes[victim]
-            .session_engine
-            .hop_preferred
-            .contains_key(&peer)
-    );
+    assert!(sites.lab.nodes[victim].punch_status(now).iter().all(|s| s.peer != peer));
+    assert!(!sites.lab.nodes[victim].session_engine.hop_preferred.contains_key(&peer));
 }
 
 #[test]
@@ -1179,27 +1081,14 @@ fn replacing_the_socket_cancels_active_transactions_even_at_the_same_local_tuple
     let node = &mut sites.lab.nodes[1];
     let before = node.punch_status(now);
     assert!(!before.is_empty());
-    let old_punch_generation = node
-        .enrollment
-        .as_ref()
-        .unwrap()
-        .autonomy
-        .punch
-        .generation();
+    let old_punch_generation = node.enrollment.as_ref().unwrap().autonomy.punch.generation();
     let detached = node.transports.sockets.pop().unwrap();
-    assert!(
-        node.punch_status(now)
-            .iter()
-            .all(|s| s.candidates.is_empty())
-    );
+    assert!(node.punch_status(now).iter().all(|s| s.candidates.is_empty()));
     node.transports.sockets.push(detached);
     let local = node.transports.sockets[0].local_addr().unwrap();
     let old_generation = node.transports.sockets[0].generation();
     let placeholder = UdpSocket::bind("127.0.0.1:0").unwrap();
-    drop(std::mem::replace(
-        &mut node.transports.sockets[0],
-        Io::new(placeholder),
-    ));
+    drop(std::mem::replace(&mut node.transports.sockets[0], Io::new(placeholder)));
     let socket = UdpSocket::bind(local).unwrap();
     socket.set_nonblocking(true).unwrap();
     node.transports.sockets[0] = Io::new(socket);
@@ -1207,13 +1096,7 @@ fn replacing_the_socket_cancels_active_transactions_even_at_the_same_local_tuple
     node.sync_punches(now);
     assert!(node.punch_status(now).is_empty());
     assert!(
-        node.enrollment
-            .as_ref()
-            .unwrap()
-            .autonomy
-            .punch
-            .generation()
-            > old_punch_generation,
+        node.enrollment.as_ref().unwrap().autonomy.punch.generation() > old_punch_generation,
         "a socket replacement is an explicit invalidating restart"
     );
     assert_eq!(node.autonomy_resources().unwrap().punch_peers, 0);
@@ -1226,31 +1109,20 @@ fn home_restart_reestablishes_relay_then_direct_without_old_punch_transactions()
     sites.pump(0, 6500);
     sites.demand(6500, 1);
     sites.pump(6500, 7500);
-    let now = pump_until(
-        &mut sites,
-        7500,
-        "both rounds before home restart",
-        |sites, now| {
-            sites.lab.nodes[1..]
-                .iter()
-                .all(|node| !node.punch_status(now).is_empty())
-        },
-    );
+    let now = pump_until(&mut sites, 7500, "both rounds before home restart", |sites, now| {
+        sites.lab.nodes[1..]
+            .iter()
+            .all(|node| !node.punch_status(now).is_empty())
+    });
     let shift = now - 7500;
-    let old: Vec<_> = sites.lab.nodes[1..]
-        .iter()
-        .map(|n| n.punch_status(now))
-        .collect();
+    let old: Vec<_> = sites.lab.nodes[1..].iter().map(|n| n.punch_status(now)).collect();
     assert!(old.iter().all(|rows| !rows.is_empty()));
     let mut home = sites.lab.nodes.remove(0);
     let mut address = home.addresses().unwrap()[0];
     address.set_ip("127.0.0.1".parse().unwrap());
     let ticket = home.enrollment.as_ref().unwrap().own.clone();
     let management = home.enrollment.as_ref().unwrap().management_config.clone();
-    let identity = std::mem::replace(
-        &mut home.identity,
-        bee_core::identity::Identity::generate().unwrap(),
-    );
+    let identity = std::mem::replace(&mut home.identity, bee_core::identity::Identity::generate().unwrap());
     let limits = home.limits.clone();
     drop(home);
     let mut home = crate::Node::bind_member(
@@ -1280,23 +1152,15 @@ fn home_restart_reestablishes_relay_then_direct_without_old_punch_transactions()
     sites.direct = true;
     sites.pump(41_000 + shift, 80_000 + shift);
     let before = sites.lab.nodes[0].stats.wire_sent_data;
-    assert_eq!(
-        sites.business(1, 2, 80_000 + shift).next_hop,
-        sites.lab.nodes[2].id()
-    );
-    assert_eq!(
-        sites.business(2, 1, 80_500 + shift).next_hop,
-        sites.lab.nodes[1].id()
-    );
+    assert_eq!(sites.business(1, 2, 80_000 + shift).next_hop, sites.lab.nodes[2].id());
+    assert_eq!(sites.business(2, 1, 80_500 + shift).next_hop, sites.lab.nodes[1].id());
     assert_eq!(sites.lab.nodes[0].stats.wire_sent_data, before);
     for (index, previous) in old.iter().enumerate() {
         assert!(
             sites.lab.nodes[index + 1]
                 .punch_status(81_000 + shift)
                 .iter()
-                .all(|current| previous
-                    .iter()
-                    .all(|old| old.transaction != current.transaction))
+                .all(|current| previous.iter().all(|old| old.transaction != current.transaction))
         );
     }
 }
@@ -1308,23 +1172,14 @@ fn bootstrap_only_members_punch_and_upgrade_from_relay_without_manual_paths() {
     let a = sites.lab.nodes[1].id();
     let b = sites.lab.nodes[2].id();
     sites.pump(0, 6500);
-    let now = pump_until(
-        &mut sites,
-        6500,
-        "both reflected gateway observations",
-        |sites, now| {
-            sites
-                .gateways
+    let now = pump_until(&mut sites, 6500, "both reflected gateway observations", |sites, now| {
+        sites.gateways.iter().zip(&sites.lab.nodes[1..]).all(|(gateway, node)| {
+            let external = gateway.local_addr().unwrap();
+            node.bootstrap_observations(now)
                 .iter()
-                .zip(&sites.lab.nodes[1..])
-                .all(|(gateway, node)| {
-                    let external = gateway.local_addr().unwrap();
-                    node.bootstrap_observations(now)
-                        .iter()
-                        .any(|fact| fact.external_addr == external)
-                })
-        },
-    );
+                .any(|fact| fact.external_addr == external)
+        })
+    });
     let shift = now - 6500;
     for index in 0..2 {
         let external = sites.gateways[index].local_addr().unwrap();
@@ -1359,13 +1214,7 @@ fn bootstrap_only_members_punch_and_upgrade_from_relay_without_manual_paths() {
     assert!(sites.outbound_until[0][1] > 0 && sites.outbound_until[1][0] > 0);
     assert_eq!(sites.dropped, 2);
     assert_eq!(sites.lab.nodes[0].session_count(), 0);
-    assert!(
-        sites
-            .lab
-            .nodes
-            .iter()
-            .all(|node| node.resources().paths <= 8)
-    );
+    assert!(sites.lab.nodes.iter().all(|node| node.resources().paths <= 8));
 
     sites.direct = false;
     sites.outbound_until = [[0; 2]; 2];
@@ -1412,8 +1261,7 @@ fn all_leaves_learn_reflected_peers_within_the_discovery_window_at_native_gossip
     let deadline = discovery_start + 20_000;
     sites.pump(0, deadline);
     let home = &sites.lab.nodes[0].enrollment.as_ref().unwrap().autonomy;
-    for (receiver, (node, &(_, external))) in sites.lab.nodes[1..].iter().zip(&targets).enumerate()
-    {
+    for (receiver, (node, &(_, external))) in sites.lab.nodes[1..].iter().zip(&targets).enumerate() {
         assert!(
             node.bootstrap_observations(deadline)
                 .iter()
@@ -1428,9 +1276,9 @@ fn all_leaves_learn_reflected_peers_within_the_discovery_window_at_native_gossip
             }
             let known = state.directory.current(&peer, deadline);
             assert!(
-                known.as_ref().is_some_and(|(_, hints)| {
-                    hints.iter().any(|hint| hint.address == external)
-                }),
+                known
+                    .as_ref()
+                    .is_some_and(|(_, hints)| { hints.iter().any(|hint| hint.address == external) }),
                 "leaf {receiver} did not learn leaf {sender}'s reflected tuple; candidate {known:?}; home candidate {:?}",
                 home.directory.current(&peer, deadline),
             );
@@ -1566,11 +1414,7 @@ fn late_bootstrap_leaf_has_bilateral_direct_paths_within_twenty_seconds() {
                 continue;
             }
             for &peer in &ids {
-                if node
-                    .trust
-                    .members
-                    .get(&peer)
-                    .is_some_and(|member| member.data)
+                if node.trust.members.get(&peer).is_some_and(|member| member.data)
                     && peer != node.id()
                     && !node.mesh_target_registered(peer)
                 {
@@ -1600,9 +1444,7 @@ fn late_bootstrap_leaf_has_bilateral_direct_paths_within_twenty_seconds() {
             forward.peer == campus.id()
                 && forward.next_hop == campus.id()
                 && campus_paths.iter().any(|reverse| {
-                    reverse.peer == home.id()
-                        && reverse.next_hop == home.id()
-                        && forward.epoch == reverse.epoch
+                    reverse.peer == home.id() && reverse.next_hop == home.id() && forward.epoch == reverse.epoch
                 })
         }),
         "no same-epoch bilateral direct path by {deadline}: {}",
@@ -1617,8 +1459,7 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
 
     for drop_final_request in [false, true] {
         let open_at = [6000, 6800];
-        let mut ids: [_; 3] =
-            std::array::from_fn(|_| bee_core::identity::Identity::generate().unwrap());
+        let mut ids: [_; 3] = std::array::from_fn(|_| bee_core::identity::Identity::generate().unwrap());
         ids.sort_unstable_by_key(|identity| bee_core::identity::node_id(&identity.public()));
         let lab = Lab::with_identities_and_bindings(ids, true, crate::Limits::default(), |_| {
             vec!["127.0.0.1:0".parse().unwrap()]
@@ -1631,10 +1472,7 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
         home.set_ip(Ipv4Addr::LOCALHOST.into());
         let internal = sites.internal;
         let peers = [sites.lab.nodes[1].id(), sites.lab.nodes[2].id()];
-        let external = sites
-            .gateways
-            .each_ref()
-            .map(|sock| sock.local_addr().unwrap());
+        let external = sites.gateways.each_ref().map(|sock| sock.local_addr().unwrap());
         let mut held = [None, None];
         let mut probes = [Vec::new(), Vec::new()];
         let mut requests = [Vec::new(), Vec::new()];
@@ -1665,22 +1503,33 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
                     sites.rejected,
                     sites.dropped,
                     held.each_ref().map(|packet| packet.as_ref().map(Vec::len)),
-                    sites.lab.nodes.iter().map(|node| (
-                        node.id(),
-                        node.mesh_path_views($now),
-                        peers.map(|peer| (
-                            peer,
-                            node.neighbor_epoch(peer),
-                            node.diagnostic_punch_round(peer),
-                            node.diagnostic_punch_sent(peer),
-                        )),
-                        node.session_engine.handshakes.values()
-                            .map(|handshake| handshake.peer).collect::<Vec<_>>(),
-                        node.punch_status($now),
-                        &node.stats,
-                        node.transports.sockets.iter()
-                            .map(|socket| socket.peek_from(&mut [0; 1])).collect::<Vec<_>>(),
-                    )).collect::<Vec<_>>()
+                    sites
+                        .lab
+                        .nodes
+                        .iter()
+                        .map(|node| (
+                            node.id(),
+                            node.mesh_path_views($now),
+                            peers.map(|peer| (
+                                peer,
+                                node.neighbor_epoch(peer),
+                                node.diagnostic_punch_round(peer),
+                                node.diagnostic_punch_sent(peer),
+                            )),
+                            node.session_engine
+                                .handshakes
+                                .values()
+                                .map(|handshake| handshake.peer)
+                                .collect::<Vec<_>>(),
+                            node.punch_status($now),
+                            &node.stats,
+                            node.transports
+                                .sockets
+                                .iter()
+                                .map(|socket| socket.peek_from(&mut [0; 1]))
+                                .collect::<Vec<_>>(),
+                        ))
+                        .collect::<Vec<_>>()
                 )
             };
         }
@@ -1696,8 +1545,7 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
                     let Ok(frame) = SignedFrame::decode(raw, 2048) else {
                         return true;
                     };
-                    let Ok(payload) = Payload::decode(frame.header.message_type, frame.payload)
-                    else {
+                    let Ok(payload) = Payload::decode(frame.header.message_type, frame.payload) else {
                         return true;
                     };
                     if let Payload::Autonomy { record } = &payload
@@ -1729,17 +1577,18 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
                     if idx != 0 && now < sites.starts_at[idx - 1] {
                         continue;
                     }
-                    let pending = node.transports.sockets.iter().any(|socket| {
-                        match socket.peek_from(&mut [0; 1]) {
+                    let pending = node
+                        .transports
+                        .sockets
+                        .iter()
+                        .any(|socket| match socket.peek_from(&mut [0; 1]) {
                             Ok(_) => true,
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
                             Err(error) => panic!("fixture peek: {error}"),
-                        }
-                    });
+                        });
                     let sent = (node.stats.udp_sent_frames, node.stats.stun_requests);
                     node.poll(WALL + now / 1000, now).unwrap();
-                    worked |=
-                        pending || (node.stats.udp_sent_frames, node.stats.stun_requests) != sent;
+                    worked |= pending || (node.stats.udp_sent_frames, node.stats.stun_requests) != sent;
                     if idx != 0 {
                         let peer = peers[2 - idx];
                         let state = &node.enrollment.as_ref().unwrap().autonomy;
@@ -1767,9 +1616,7 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
                                 attempted,
                                 publication,
                                 relay,
-                                hints.map(|(_, hints)| {
-                                    hints.iter().map(|hint| hint.address).collect::<Vec<_>>()
-                                }),
+                                hints.map(|(_, hints)| hints.iter().map(|hint| hint.address).collect::<Vec<_>>()),
                             ));
                         }
                         if node.diagnostic_punch_ready(peer) {
@@ -1803,29 +1650,15 @@ fn signed_final_request_aligns_only_the_already_charged_repeat_probes() {
         for (direct_probes, control) in probes.iter().zip(&requests) {
             assert_eq!(direct_probes.len(), 3, "{}", diagnostics!(20_000));
             assert_eq!(control.len(), 3, "{}", diagnostics!(20_000));
-            assert_eq!(
-                control[2].1,
-                PUNCH_FINAL_REQUEST,
-                "{}",
-                diagnostics!(20_000)
-            );
+            assert_eq!(control[2].1, PUNCH_FINAL_REQUEST, "{}", diagnostics!(20_000));
         }
         assert_eq!(direct, !drop_final_request, "{}", diagnostics!(20_000));
         if drop_final_request {
             for (direct_probes, control) in probes.iter().zip(&requests) {
-                assert_eq!(
-                    direct_probes[2] - control[2].0,
-                    2000,
-                    "{}",
-                    diagnostics!(20_000)
-                );
+                assert_eq!(direct_probes[2] - control[2].0, 2000, "{}", diagnostics!(20_000));
             }
         } else {
-            assert!(
-                probes[0][2].abs_diff(probes[1][2]) <= 25,
-                "{}",
-                diagnostics!(20_000)
-            );
+            assert!(probes[0][2].abs_diff(probes[1][2]) <= 25, "{}", diagnostics!(20_000));
         }
     }
 }
@@ -1868,11 +1701,7 @@ fn staggered_four_members_complete_direct_echoes_within_the_native_gossip_budget
             }
             for &peer in &ids {
                 if peer != node.id()
-                    && node
-                        .trust
-                        .members
-                        .get(&peer)
-                        .is_some_and(|member| member.data)
+                    && node.trust.members.get(&peer).is_some_and(|member| member.data)
                     && !node.mesh_target_registered(peer)
                 {
                     node.connect_mesh(peer).unwrap();
@@ -1972,12 +1801,7 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
     let started = std::time::Instant::now();
     // Bound the test's wall time, not the simulated echo interval.
     let wall_deadline = started + std::time::Duration::from_secs(30);
-    let send = |sites: &mut Sites<3>,
-                from: usize,
-                to: usize,
-                packet: &[u8],
-                now: u64,
-                wave_round| {
+    let send = |sites: &mut Sites<3>, from: usize, to: usize, packet: &[u8], now: u64, wave_round| {
         let peer = sites.lab.nodes[to].id();
         let selected = sites.lab.nodes[from]
             .send_mesh(peer, FLOW, packet, 8, now)
@@ -1997,9 +1821,7 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
                     four_member_diagnostics(sites, now, started, "echo", Some(wave_round))
                 )
             });
-        if (view.peer, view.next_hop, view.kind)
-            != (peer, peer, bee_core::transport::TransportKind::Udp4)
-        {
+        if (view.peer, view.next_hop, view.kind) != (peer, peer, bee_core::transport::TransportKind::Udp4) {
             let source = &sites.lab.nodes[from];
             let wall = WALL + now / 1000;
             let state = source.enrollment.as_ref().unwrap();
@@ -2017,14 +1839,7 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
                         ..
                     } = &record.body
                     {
-                        Some((
-                            record.id(),
-                            *neighbor,
-                            *transport,
-                            record.sequence,
-                            *cost,
-                            *up,
-                        ))
+                        Some((record.id(), *neighbor, *transport, record.sequence, *cost, *up))
                     } else {
                         None
                     }
@@ -2049,11 +1864,7 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
                             (label, binding.generation, binding.ingress, action)
                         })
                         .collect();
-                    (
-                        node.id(),
-                        node.path_runtime.paths.hops(selected.path),
-                        labels,
-                    )
+                    (node.id(), node.path_runtime.paths.hops(selected.path), labels)
                 })
                 .collect();
             eprintln!(
@@ -2075,13 +1886,8 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
     let mut now = deadline;
     for (wave, legs) in waves.into_iter().enumerate() {
         for round in 0..4 {
-            let frames = legs.map(|(from, to)| {
-                Lab::ipv4(
-                    from,
-                    to,
-                    &[(wave * 64 + round * 16 + from * 4 + to) as u8; 512],
-                )
-            });
+            let frames =
+                legs.map(|(from, to)| Lab::ipv4(from, to, &[(wave * 64 + round * 16 + from * 4 + to) as u8; 512]));
             let before = sites
                 .lab
                 .nodes
@@ -2095,50 +1901,26 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
             assert!(
                 std::time::Instant::now() < wall_deadline,
                 "echo wall-clock deadline exceeded: {}",
-                four_member_diagnostics(
-                    sites,
-                    now + 25,
-                    started,
-                    "echo requests",
-                    Some((wave, round))
-                )
+                four_member_diagnostics(sites, now + 25, started, "echo requests", Some((wave, round)))
             );
             for ((from, to), frame) in legs.into_iter().zip(&frames) {
                 let sender = sites.lab.nodes[from].id();
                 let packet = sites.lab.nodes[to].receive_ip().unwrap_or_else(|| {
                     panic!(
                         "missing direct request {from}->{to}: {}",
-                        four_member_diagnostics(
-                            sites,
-                            now + 25,
-                            started,
-                            "echo requests",
-                            Some((wave, round))
-                        )
+                        four_member_diagnostics(sites, now + 25, started, "echo requests", Some((wave, round)))
                     )
                 });
                 assert_eq!(
                     (packet.peer, packet.ingress, &packet.packet),
                     (sender, sender, frame),
                     "{}",
-                    four_member_diagnostics(
-                        sites,
-                        now + 25,
-                        started,
-                        "echo requests",
-                        Some((wave, round))
-                    )
+                    four_member_diagnostics(sites, now + 25, started, "echo requests", Some((wave, round)))
                 );
                 assert!(
                     sites.lab.nodes[to].receive_ip().is_none(),
                     "{}",
-                    four_member_diagnostics(
-                        sites,
-                        now + 25,
-                        started,
-                        "echo requests",
-                        Some((wave, round))
-                    )
+                    four_member_diagnostics(sites, now + 25, started, "echo requests", Some((wave, round)))
                 );
                 let reply = Lab::ipv4(to, from, &packet.packet[20..]);
                 send(sites, to, from, &reply, now + 25, (wave, round));
@@ -2147,50 +1929,26 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
             assert!(
                 std::time::Instant::now() < wall_deadline,
                 "echo wall-clock deadline exceeded: {}",
-                four_member_diagnostics(
-                    sites,
-                    now + 50,
-                    started,
-                    "echo replies",
-                    Some((wave, round))
-                )
+                four_member_diagnostics(sites, now + 50, started, "echo replies", Some((wave, round)))
             );
             for ((from, to), frame) in legs.into_iter().zip(&frames) {
                 let responder = sites.lab.nodes[to].id();
                 let packet = sites.lab.nodes[from].receive_ip().unwrap_or_else(|| {
                     panic!(
                         "missing direct echo {to}->{from}: {}",
-                        four_member_diagnostics(
-                            sites,
-                            now + 50,
-                            started,
-                            "echo replies",
-                            Some((wave, round))
-                        )
+                        four_member_diagnostics(sites, now + 50, started, "echo replies", Some((wave, round)))
                     )
                 });
                 assert_eq!(
                     (packet.peer, packet.ingress, &packet.packet),
                     (responder, responder, &Lab::ipv4(to, from, &frame[20..])),
                     "{}",
-                    four_member_diagnostics(
-                        sites,
-                        now + 50,
-                        started,
-                        "echo replies",
-                        Some((wave, round))
-                    )
+                    four_member_diagnostics(sites, now + 50, started, "echo replies", Some((wave, round)))
                 );
                 assert!(
                     sites.lab.nodes[from].receive_ip().is_none(),
                     "{}",
-                    four_member_diagnostics(
-                        sites,
-                        now + 50,
-                        started,
-                        "echo replies",
-                        Some((wave, round))
-                    )
+                    four_member_diagnostics(sites, now + 50, started, "echo replies", Some((wave, round)))
                 );
                 exchanges += 1;
             }
@@ -2204,13 +1962,7 @@ fn check_local_exact_echoes(sites: &mut Sites<3>, deadline: u64) {
                     node.stats.wire_sent_data - before[index],
                     sends,
                     "no transit DATA: {}",
-                    four_member_diagnostics(
-                        sites,
-                        now + 50,
-                        started,
-                        "echo replies",
-                        Some((wave, round))
-                    )
+                    four_member_diagnostics(sites, now + 50, started, "echo replies", Some((wave, round)))
                 );
             }
             now += 75;
@@ -2229,12 +1981,9 @@ fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
     let mut identities = std::array::from_fn(|_| bee_core::identity::Identity::generate().unwrap());
     identities.sort_unstable_by_key(|id| bee_core::identity::node_id(&id.public()));
     let [home, second, first, third] = identities;
-    let lab = Lab::with_identities_and_bindings(
-        [home, first, second, third],
-        true,
-        crate::Limits::default(),
-        |_| vec!["127.0.0.1:0".parse().unwrap()],
-    );
+    let lab = Lab::with_identities_and_bindings([home, first, second, third], true, crate::Limits::default(), |_| {
+        vec!["127.0.0.1:0".parse().unwrap()]
+    });
     let mut sites = Sites::<3>::with_lab(lab, [0, 250, 500]);
     sites.direct = true;
     sites.pump(0, 6500);
@@ -2243,16 +1992,12 @@ fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
         6500,
         "all four-member gateway observations",
         |sites, now| {
-            sites
-                .gateways
-                .iter()
-                .zip(&sites.lab.nodes[1..])
-                .all(|(gateway, node)| {
-                    let external = gateway.local_addr().unwrap();
-                    node.bootstrap_observations(now)
-                        .iter()
-                        .any(|fact| fact.external_addr == external)
-                })
+            sites.gateways.iter().zip(&sites.lab.nodes[1..]).all(|(gateway, node)| {
+                let external = gateway.local_addr().unwrap();
+                node.bootstrap_observations(now)
+                    .iter()
+                    .any(|fact| fact.external_addr == external)
+            })
         },
     );
     let shift = now - 6500;
@@ -2269,16 +2014,8 @@ fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
 
     let home = sites.lab.nodes[0].id();
     let members: Vec<_> = sites.lab.nodes.iter().map(|node| node.id()).collect();
-    let endpoints = sites
-        .gateways
-        .each_ref()
-        .map(|gateway| gateway.local_addr().unwrap());
-    let before: Vec<_> = sites
-        .lab
-        .nodes
-        .iter()
-        .map(|node| node.stats.wire_sent_data)
-        .collect();
+    let endpoints = sites.gateways.each_ref().map(|gateway| gateway.local_addr().unwrap());
+    let before: Vec<_> = sites.lab.nodes.iter().map(|node| node.stats.wire_sent_data).collect();
     for round in 0..4 {
         let now = 40_000 + shift + u64::from(round) * 500;
         let mut expected: [_; 4] = std::array::from_fn(|_| Vec::new());
@@ -2286,30 +2023,18 @@ fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
         for (target, incoming) in expected.iter_mut().enumerate() {
             let peer = sites.lab.nodes[target].id();
             for source in (0..4).filter(|&source| source != target) {
-                let packet = Lab::ipv4(
-                    source,
-                    target,
-                    &[round * 16 + (source * 4 + target) as u8; 512],
-                );
+                let packet = Lab::ipv4(source, target, &[round * 16 + (source * 4 + target) as u8; 512]);
                 let node = &mut sites.lab.nodes[source];
                 let selected = node
                     .send_mesh(peer, FLOW, &packet, 8, now)
                     .unwrap_or_else(|error| panic!("round {round}, {source}->{target}: {error:?}"));
                 let views = node.mesh_path_views(now);
-                let view = views
-                    .iter()
-                    .find(|view| view.path == selected.path)
-                    .unwrap();
+                let view = views.iter().find(|view| view.path == selected.path).unwrap();
                 if view.next_hop != peer {
                     let graph = node.mesh_topology(WALL + now / 1000, now).unwrap();
                     let plans = bee_path::routing::Planner::new(graph.network)
                         .unwrap()
-                        .plan(
-                            &graph,
-                            node.id(),
-                            peer,
-                            bee_path::routing::PlanConstraints::default(),
-                        )
+                        .plan(&graph, node.id(), peer, bee_path::routing::PlanConstraints::default())
                         .unwrap();
                     panic!(
                         "round {round}, {source}->{target}, home {home:?}, members {members:?}, plans {plans:?}, paths {views:?}, punches {:?}, drops {:?}",
@@ -2328,11 +2053,9 @@ fn four_members_exchange_concurrent_data_on_all_direct_pairs() {
             }
         }
         sites.pump(now, now + 500);
-        for ((node, mut expected), before) in sites.lab.nodes.iter_mut().zip(expected).zip(&before)
-        {
+        for ((node, mut expected), before) in sites.lab.nodes.iter_mut().zip(expected).zip(&before) {
             let mut actual: Vec<_> =
-                std::iter::from_fn(|| node.receive_ip().map(|r| (r.peer, r.ingress, r.packet)))
-                    .collect();
+                std::iter::from_fn(|| node.receive_ip().map(|r| (r.peer, r.ingress, r.packet))).collect();
             expected.sort_unstable();
             actual.sort_unstable();
             assert_eq!(actual, expected, "round {round}, recipient {:?}", node.id());

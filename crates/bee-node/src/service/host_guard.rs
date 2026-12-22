@@ -26,12 +26,7 @@ impl Node {
     }
 
     pub(crate) fn check_host_routes(&self) -> Result<()> {
-        if self
-            .native_io
-            .host_guard
-            .as_ref()
-            .is_some_and(Guard::failed)
-        {
+        if self.native_io.host_guard.as_ref().is_some_and(Guard::failed) {
             Err(Error::Host(bee_core::HostError::UnderlayRouteConflict))
         } else {
             Ok(())
@@ -62,18 +57,8 @@ impl Node {
         }
         endpoints.extend(self.peering.endpoint_ips());
         endpoints.extend(self.candidates.values().map(|(address, _)| address.ip()));
-        endpoints.extend(
-            self.transports
-                .rebind_tuples
-                .keys()
-                .map(|(_, address)| address.ip()),
-        );
-        endpoints.extend(
-            self.transports
-                .rebind_selected
-                .values()
-                .map(|address| address.ip()),
-        );
+        endpoints.extend(self.transports.rebind_tuples.keys().map(|(_, address)| address.ip()));
+        endpoints.extend(self.transports.rebind_selected.values().map(|address| address.ip()));
         if endpoints.len() > 512 {
             return Err(Error::Host(bee_core::HostError::EndpointsTooLarge));
         }
@@ -81,11 +66,7 @@ impl Node {
     }
 
     /// While materialization is pending, both old and requested destinations remain protected.
-    pub(crate) fn protect_host_routes(
-        &mut self,
-        routes: BTreeSet<CidrPrefix>,
-        pending: bool,
-    ) -> Result<()> {
+    pub(crate) fn protect_host_routes(&mut self, routes: BTreeSet<CidrPrefix>, pending: bool) -> Result<()> {
         let endpoints = self.host_endpoints()?;
         let guard = self
             .native_io

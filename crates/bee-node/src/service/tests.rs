@@ -20,15 +20,10 @@ fn configured(count: usize) -> Lab {
 }
 
 fn configured_with_data(count: usize, seed_data: bool) -> Lab {
-    Lab::with_prepared_management(
-        count,
-        seed_data,
-        crate::Limits::default(),
-        |root, identities, dir| {
-            let state = service_management_state(root, identities, seed_data, []);
-            Lab::management_configs(root, identities, dir, &state)
-        },
-    )
+    Lab::with_prepared_management(count, seed_data, crate::Limits::default(), |root, identities, dir| {
+        let state = service_management_state(root, identities, seed_data, []);
+        Lab::management_configs(root, identities, dir, &state)
+    })
 }
 
 fn service_management_state(
@@ -92,13 +87,7 @@ fn enable(mut lab: Lab) -> Lab {
     lab.pump(1000, 2000);
     lab
 }
-fn saturation_record(
-    node: &Node,
-    kind: Kind,
-    sequence: u64,
-    expires: u64,
-    body: Vec<u8>,
-) -> Record {
+fn saturation_record(node: &Node, kind: Kind, sequence: u64, expires: u64, body: Vec<u8>) -> Record {
     let ticket = &node.enrollment.as_ref().unwrap().own;
     Record::signed(
         &node.identity,
@@ -133,18 +122,12 @@ fn pump_until(
     }
     panic!(
         "timed out at {end}ms waiting for {waiting_for}; service resources: {:?}",
-        lab.nodes
-            .iter()
-            .map(Node::service_resources)
-            .collect::<Vec<_>>()
+        lab.nodes.iter().map(Node::service_resources).collect::<Vec<_>>()
     );
 }
 
 #[track_caller]
-fn publish_definition_and_wait(
-    lab: &mut Lab,
-    definition: bee_core::service::registry::Definition,
-) -> ([u8; 32], u64) {
+fn publish_definition_and_wait(lab: &mut Lab, definition: bee_core::service::registry::Definition) -> ([u8; 32], u64) {
     let service = definition.service;
     let id = crate::runtime::handle()
         .block_on(lab.nodes[0].publish_service_definition(definition, WALL + 600, WALL + 2, 2000))
@@ -169,9 +152,7 @@ fn publish_definition_and_wait(
 }
 
 fn reopen_service(node: &mut Node, dir: &Path, wall: u64, now: u64) {
-    crate::runtime::handle()
-        .block_on(node.shutdown_service())
-        .unwrap();
+    crate::runtime::handle().block_on(node.shutdown_service()).unwrap();
     drop(node.service_plane.take());
     node.enable_service_plane(dir, false, wall, now).unwrap();
 }
@@ -200,33 +181,17 @@ fn paused_service_commit_never_blocks_packet_poll_or_publishes_permission() {
         Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
     ));
     let address = node.addresses().unwrap()[0];
-    let sender = std::net::UdpSocket::bind(if address.is_ipv6() {
-        "[::1]:0"
-    } else {
-        "127.0.0.1:0"
-    })
-    .unwrap();
+    let sender = std::net::UdpSocket::bind(if address.is_ipv6() { "[::1]:0" } else { "127.0.0.1:0" }).unwrap();
     let dropped = node.stats.dropped;
-    sender
-        .send_to(b"invalid packet while disk is paused", address)
-        .unwrap();
+    sender.send_to(b"invalid packet while disk is paused", address).unwrap();
     // The latch is still held: a synchronous disk wait here would never return.
     node.poll(WALL + 2, 2000).unwrap();
     assert!(node.stats.dropped > dropped);
     assert_eq!(node.service_plane.as_ref().unwrap().policy.len(), before);
     assert!(node.service_plane.as_ref().unwrap().queue.is_empty());
-    node.service_plane
-        .as_ref()
-        .unwrap()
-        .store
-        .release_for_test();
-    crate::runtime::handle()
-        .block_on(node.flush_service())
-        .unwrap();
-    assert_eq!(
-        member_policy(node, WALL + 2, 2000).unwrap(),
-        Decision::Allow(id)
-    );
+    node.service_plane.as_ref().unwrap().store.release_for_test();
+    crate::runtime::handle().block_on(node.flush_service()).unwrap();
+    assert_eq!(member_policy(node, WALL + 2, 2000).unwrap(), Decision::Allow(id));
 }
 
 #[test]
@@ -247,41 +212,20 @@ fn expiry_lookahead_keeps_steady_ticks_cheap_without_delaying_durable_expiry() {
         ))
         .unwrap();
 
-    assert_eq!(
-        member_policy(node, wall, 2100).unwrap(),
-        Decision::Allow(id)
-    );
+    assert_eq!(member_policy(node, wall, 2100).unwrap(), Decision::Allow(id));
     let through = node.service_plane.as_ref().unwrap().checked_expiry_through;
     assert!(through.is_some_and(|(_, deadline)| deadline >= 2200));
-    assert_eq!(
-        member_policy(node, wall, 2200).unwrap(),
-        Decision::Allow(id)
-    );
-    assert_eq!(
-        node.service_plane.as_ref().unwrap().checked_expiry_through,
-        through
-    );
+    assert_eq!(member_policy(node, wall, 2200).unwrap(), Decision::Allow(id));
+    assert_eq!(node.service_plane.as_ref().unwrap().checked_expiry_through, through);
     // Lookahead crosses expiry here, but no speculative expiry is published.
-    assert_eq!(
-        member_policy(node, wall, 2900).unwrap(),
-        Decision::Allow(id)
-    );
+    assert_eq!(member_policy(node, wall, 2900).unwrap(), Decision::Allow(id));
 
     node.service_plane.as_ref().unwrap().store.pause_for_test();
     // The monotonic deadline is observed despite the unchanged wall clock.
     let result = member_policy(node, wall, 3000);
-    node.service_plane
-        .as_ref()
-        .unwrap()
-        .store
-        .release_for_test();
-    assert!(matches!(
-        result,
-        Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
-    ));
-    crate::runtime::handle()
-        .block_on(node.flush_service())
-        .unwrap();
+    node.service_plane.as_ref().unwrap().store.release_for_test();
+    assert!(matches!(result, Err(Error::Rpc(RpcFailure::ServiceCommitBusy))));
+    crate::runtime::handle().block_on(node.flush_service()).unwrap();
     assert_eq!(member_policy(node, wall, 2200).unwrap(), Decision::Expired);
     assert!(node.service_plane.as_ref().unwrap().store.rows().unwrap()[0].expired);
 }
@@ -337,11 +281,7 @@ fn records_received_during_commit_are_bounded_and_revalidated_before_publication
         member_policy(node, WALL + 2, 2000),
         Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
     ));
-    node.service_plane
-        .as_ref()
-        .unwrap()
-        .store
-        .release_for_test();
+    node.service_plane.as_ref().unwrap().store.release_for_test();
     lab.pump(2000, 2500);
     assert_eq!(
         member_policy(&mut lab.nodes[1], WALL + 2, 2500).unwrap(),
@@ -370,16 +310,9 @@ fn independent_members_administer_and_converge_over_authenticated_udp() {
             2000,
         ))
         .unwrap();
-    let now = pump_until(
-        &mut lab,
-        2000,
-        3000,
-        "remote policy allow",
-        |lab, wall, now| {
-            member_policy(&mut lab.nodes[1], wall, now)
-                .is_ok_and(|decision| decision == Decision::Allow(allow))
-        },
-    );
+    let now = pump_until(&mut lab, 2000, 3000, "remote policy allow", |lab, wall, now| {
+        member_policy(&mut lab.nodes[1], wall, now).is_ok_and(|decision| decision == Decision::Allow(allow))
+    });
     let deny = crate::runtime::handle()
         .block_on(lab.nodes[1].publish_policy(
             Event {
@@ -405,10 +338,7 @@ fn independent_members_administer_and_converge_over_authenticated_udp() {
         },
     );
     for n in &mut lab.nodes {
-        assert_eq!(
-            member_policy(n, WALL + now / 1000, now).unwrap(),
-            Decision::Denied
-        );
+        assert_eq!(member_policy(n, WALL + now / 1000, now).unwrap(), Decision::Denied);
         assert!(n.service_resources().unwrap().sent > 0);
     }
 }
@@ -446,10 +376,7 @@ fn guest_signed_identical_policy_is_rejected_without_admission_or_saved_rows() {
         lab.nodes[1].receive_service_record(ingress, &raw, None, WALL + 2, 2000),
         Err(Error::Rpc(RpcFailure::ManagementServiceUnauthorized))
     ));
-    assert_eq!(
-        lab.nodes[1].service_resources().unwrap().policy_events,
-        before
-    );
+    assert_eq!(lab.nodes[1].service_resources().unwrap().policy_events, before);
     assert_eq!(lab.nodes[1].trust.members.len(), member_count);
     assert!(!lab.nodes[1].trust.members.contains_key(&guest.id()));
 }
@@ -481,12 +408,7 @@ fn filesystem_reopen_preserves_deny_and_burns_unused_sequence_lease() {
         .record
         .claims
         .sequence;
-    reopen_service(
-        &mut lab.nodes[0],
-        &lab.dir.join("service-0"),
-        WALL + 2,
-        2000,
-    );
+    reopen_service(&mut lab.nodes[0], &lab.dir.join("service-0"), WALL + 2, 2000);
     assert_eq!(
         member_policy(&mut lab.nodes[0], WALL + 2, 2000).unwrap(),
         Decision::Denied
@@ -543,13 +465,7 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
             Kind::Policy,
             sequence,
             expires,
-            Event {
-                key,
-                effect,
-                parents,
-            }
-            .encode_body()
-            .unwrap(),
+            Event { key, effect, parents }.encode_body().unwrap(),
         )
     };
     let allow = event(specific, 1, Effect::Allow, vec![], u64::MAX);
@@ -559,10 +475,7 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
     let members = &node.enrollment.as_ref().unwrap().members;
     let mut policy = policy::State::new(node.trust.network).unwrap();
     for r in [allow.clone(), group] {
-        assert_eq!(
-            policy.accept(r, members, wall, now).unwrap(),
-            Apply::Inserted
-        );
+        assert_eq!(policy.accept(r, members, wall, now).unwrap(), Apply::Inserted);
     }
     // Seed the global limit through typed admission in one disk generation to keep this
     // test bounded. The overflow follows the normal service admission and commit path.
@@ -572,10 +485,7 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
             ..key()
         };
         let r = event(filler, i as u64 + 3, Effect::Deny, vec![], u64::MAX);
-        assert_eq!(
-            policy.accept(r, members, wall, now).unwrap(),
-            Apply::Inserted
-        );
+        assert_eq!(policy.accept(r, members, wall, now).unwrap(), Apply::Inserted);
     }
     let revoke = event(
         specific,
@@ -585,11 +495,7 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
         wall + 1,
     );
     let revoke_id = revoke.id().unwrap();
-    node.service_plane
-        .as_mut()
-        .unwrap()
-        .persist(policy)
-        .unwrap();
+    node.service_plane.as_mut().unwrap().persist(policy).unwrap();
     let rt = crate::runtime::handle();
     rt.block_on(node.flush_service()).unwrap();
     assert_eq!(
@@ -602,28 +508,16 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
         Err(Error::Rpc(RpcFailure::PolicyUnavailable))
     ));
     rt.block_on(node.flush_service()).unwrap();
-    assert_eq!(
-        node.service_policy(specific, wall, now).unwrap(),
-        Decision::Denied
-    );
+    assert_eq!(node.service_policy(specific, wall, now).unwrap(), Decision::Denied);
     reopen_service(node, &dir, wall, now);
     let plane = node.service_plane.as_ref().unwrap();
     let rows = plane.store.rows().unwrap();
     assert_eq!(rows.len(), MAX_EVENTS);
     assert!(!rows.iter().any(|row| row.record == allow));
     assert!(rows.iter().any(|row| row.record == revoke));
-    assert_eq!(
-        node.policy_frontier(specific, wall, now).unwrap(),
-        vec![revoke_id]
-    );
-    assert_eq!(
-        node.service_policy(specific, wall, now).unwrap(),
-        Decision::Denied
-    );
-    assert_eq!(
-        member_policy(node, wall, now).unwrap(),
-        Decision::Allow(group_id)
-    );
+    assert_eq!(node.policy_frontier(specific, wall, now).unwrap(), vec![revoke_id]);
+    assert_eq!(node.service_policy(specific, wall, now).unwrap(), Decision::Denied);
+    assert_eq!(member_policy(node, wall, now).unwrap(), Decision::Allow(group_id));
 
     // Persist observed expiry, then restart with a rolled-back clock. A negative still
     // denies and the discarded Allow cannot regain a slot at saturation.
@@ -645,14 +539,8 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
         Err(Error::Rpc(RpcFailure::PolicyUnavailable))
     ));
     rt.block_on(node.flush_service()).unwrap();
-    assert_eq!(
-        node.service_policy(specific, wall, now).unwrap(),
-        Decision::Denied
-    );
-    assert_eq!(
-        member_policy(node, wall, now).unwrap(),
-        Decision::Allow(group_id)
-    );
+    assert_eq!(node.service_policy(specific, wall, now).unwrap(), Decision::Denied);
+    assert_eq!(member_policy(node, wall, now).unwrap(), Decision::Allow(group_id));
     assert!(!node.service_resources().unwrap().unavailable);
 }
 
@@ -660,14 +548,8 @@ fn saturated_policy_persists_a_signed_negative_without_falling_back_to_group_all
 fn state_pairing_requires_explicit_initialization_without_reset() {
     let mut lab = configured(1);
     let dir = lab.dir.join("service");
-    assert!(
-        lab.nodes[0]
-            .enable_service_plane(&dir, false, WALL, 0)
-            .is_err()
-    );
-    lab.nodes[0]
-        .enable_service_plane(&dir, true, WALL, 0)
-        .unwrap();
+    assert!(lab.nodes[0].enable_service_plane(&dir, false, WALL, 0).is_err());
+    lab.nodes[0].enable_service_plane(&dir, true, WALL, 0).unwrap();
     crate::runtime::handle()
         .block_on(lab.nodes[0].shutdown_service())
         .unwrap();
@@ -708,9 +590,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
     drop(file);
     let ticket = node.enrollment.as_ref().unwrap().own.clone();
     let management = node.enrollment.as_ref().unwrap().management_config.clone();
-    crate::runtime::handle()
-        .block_on(node.shutdown_service())
-        .unwrap();
+    crate::runtime::handle().block_on(node.shutdown_service()).unwrap();
     drop(node.service_plane.take());
     // Rebind the same member without reusing the old Node's service memory reservation.
     lab.nodes.clear();
@@ -733,14 +613,8 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
     let node = &mut lab.nodes[0];
 
     let snapshots = [
-        (
-            "service.state",
-            std::fs::read(dir.join("service.state")).unwrap(),
-        ),
-        (
-            "service.sequence",
-            std::fs::read(dir.join("service.sequence")).unwrap(),
-        ),
+        ("service.state", std::fs::read(dir.join("service.state")).unwrap()),
+        ("service.sequence", std::fs::read(dir.join("service.sequence")).unwrap()),
     ];
     assert_eq!(snapshots[1].1.len(), 140);
     for (case, missing) in [
@@ -813,9 +687,7 @@ fn node_recovery_rejects_every_missing_state_pair_without_recreating_files() {
     assert!(sequence >= original_lease_end);
     assert_eq!(member_policy(node, WALL, 0).unwrap(), Decision::Denied);
     assert!(node.service_resources().unwrap().healthy);
-    crate::runtime::handle()
-        .block_on(node.shutdown_service())
-        .unwrap();
+    crate::runtime::handle().block_on(node.shutdown_service()).unwrap();
     drop(node.service_plane.take());
 }
 
@@ -826,9 +698,7 @@ fn poisoned_service_state_preserves_member_traffic() {
     lab.nodes[0].connect_mesh(peer).unwrap();
     lab.pump(0, 1000);
     let dir = lab.dir.join("service-poison");
-    lab.nodes[0]
-        .enable_service_plane(&dir, true, WALL + 1, 1000)
-        .unwrap();
+    lab.nodes[0].enable_service_plane(&dir, true, WALL + 1, 1000).unwrap();
     lab.pump(1000, 6000);
     assert!(!lab.nodes[0].mesh_paths(peer, 6000).is_empty());
     lab.nodes[0]
@@ -864,9 +734,7 @@ fn poisoned_service_state_preserves_member_traffic() {
         destination_port: 80,
         protocol: 17,
     };
-    lab.nodes[0]
-        .send_mesh(peer, flow, &packet, 8, 6000)
-        .unwrap();
+    lab.nodes[0].send_mesh(peer, flow, &packet, 8, 6000).unwrap();
     lab.pump(6000, 6200);
     let received = lab.nodes[1].receive_ip().unwrap();
     assert_eq!(received.packet, packet);
@@ -874,9 +742,7 @@ fn poisoned_service_state_preserves_member_traffic() {
     assert!(!lab.nodes[0].service_resources().unwrap().healthy);
 }
 
-fn guest_policies(
-    resources: impl IntoIterator<Item = [u8; 16]>,
-) -> impl Iterator<Item = bee_core::management::Action> {
+fn guest_policies(resources: impl IntoIterator<Item = [u8; 16]>) -> impl Iterator<Item = bee_core::management::Action> {
     resources.into_iter().map(|resource| {
         bee_core::management::Action::SetGuestPolicy(bee_core::management::SetGuestPolicy {
             resource: resource.try_into().unwrap(),
@@ -1012,17 +878,8 @@ fn member_grants_and_revocations_converge_and_survive_disk_reopen() {
     for node in &mut lab.nodes {
         assert!(node.guest_capability(id, 0, WALL + 4, 4500).is_err());
     }
-    reopen_service(
-        &mut lab.nodes[1],
-        &lab.dir.join("service-1"),
-        WALL + 4,
-        4500,
-    );
-    assert!(
-        lab.nodes[1]
-            .guest_capability(id, 0, WALL + 4, 4500)
-            .is_err()
-    );
+    reopen_service(&mut lab.nodes[1], &lab.dir.join("service-1"), WALL + 4, 4500);
+    assert!(lab.nodes[1].guest_capability(id, 0, WALL + 4, 4500).is_err());
     let mut renewed = grant;
     renewed.nonce = [0x78; 16];
     let id2 = crate::runtime::handle()
@@ -1061,14 +918,7 @@ fn a_current_witness_republishes_revocation_after_original_issuer_retires() {
     lab.pump(1000, 2000);
     let target = [0x81; 32];
     crate::runtime::handle()
-        .block_on(lab.nodes[1].publish_guest_revocation(
-            Revocation {
-                target_kind: 1,
-                target,
-            },
-            WALL + 2,
-            2000,
-        ))
+        .block_on(lab.nodes[1].publish_guest_revocation(Revocation { target_kind: 1, target }, WALL + 2, 2000))
         .unwrap();
     lab.pump(2000, 3000);
     let original_issuer = lab.nodes[1].id();
@@ -1088,9 +938,7 @@ fn a_current_witness_republishes_revocation_after_original_issuer_retires() {
     claims.relay = false;
     claims.data = false;
     let revoked = Ticket::sign(claims, &lab.root).unwrap();
-    lab.nodes[0]
-        .publish_member_ticket(revoked, WALL + 3, 3000)
-        .unwrap();
+    lab.nodes[0].publish_member_ticket(revoked, WALL + 3, 3000).unwrap();
     drop(lab.nodes.remove(1));
     lab.pump(3000, 4500);
     lab.nodes[1]
@@ -1116,8 +964,7 @@ fn a_current_witness_republishes_revocation_after_original_issuer_retires() {
             .iter()
             .any(|r| r.record.origin == witness
                 && r.record.claims.kind == Kind::Revocation
-                && Revocation::decode_body(&r.record.body)
-                    .is_ok_and(|v| v.target_kind == 1 && v.target == target))
+                && Revocation::decode_body(&r.record.body).is_ok_and(|v| v.target_kind == 1 && v.target == target))
     );
 }
 
@@ -1137,21 +984,9 @@ fn empty_grant_is_rejected_before_persist_or_conflicting_with_a_valid_grant() {
         byte_budget: 1,
         capabilities: vec![],
     };
-    let before = lab.nodes[0]
-        .service_plane
-        .as_ref()
-        .unwrap()
-        .store
-        .rows()
-        .unwrap()
-        .len();
+    let before = lab.nodes[0].service_plane.as_ref().unwrap().store.rows().unwrap().len();
     assert!(matches!(
-        crate::runtime::handle().block_on(lab.nodes[0].publish_guest_grant(
-            empty,
-            WALL + 60,
-            WALL + 2,
-            2000
-        )),
+        crate::runtime::handle().block_on(lab.nodes[0].publish_guest_grant(empty, WALL + 60, WALL + 2, 2000)),
         Err(Error::Grant(bee_core::GrantError::Decode(
             bee_core::DecodeError::OutOfRange {
                 field: "capability count",
@@ -1160,14 +995,7 @@ fn empty_grant_is_rejected_before_persist_or_conflicting_with_a_valid_grant() {
         )))
     ));
     assert_eq!(
-        lab.nodes[0]
-            .service_plane
-            .as_ref()
-            .unwrap()
-            .store
-            .rows()
-            .unwrap()
-            .len(),
+        lab.nodes[0].service_plane.as_ref().unwrap().store.rows().unwrap().len(),
         before
     );
 }
@@ -1178,9 +1006,7 @@ fn global_unavailable_closes_frontier_queries_and_is_reported_even_without_polic
     let rows = p.store.rows().unwrap().to_vec();
     p.store.submit(rows, true).unwrap();
     crate::runtime::handle().block_on(async {
-        std::future::poll_fn(|cx| p.store.poll_ready(cx))
-            .await
-            .unwrap();
+        std::future::poll_fn(|cx| p.store.poll_ready(cx)).await.unwrap();
         p.store.poll().unwrap();
     });
     assert!(lab.nodes[0].service_resources().unwrap().unavailable);
@@ -1207,10 +1033,7 @@ fn an_expired_negative_remains_denied_and_the_witness_preserves_its_effect() {
         .unwrap();
     lab.pump(2000, 4500);
     for node in &mut lab.nodes {
-        assert_eq!(
-            member_policy(node, WALL + 4, 4500).unwrap(),
-            Decision::Denied
-        );
+        assert_eq!(member_policy(node, WALL + 4, 4500).unwrap(), Decision::Denied);
     }
     let p = lab.nodes[0].service_plane.as_ref().unwrap();
     let heads = p.policy.frontier(
@@ -1308,18 +1131,13 @@ fn concurrent_member_branches_and_actual_udp_replay_stay_denied_until_explicit_m
         .unwrap();
     lab.pump(3750, 4750);
     for n in &mut lab.nodes {
-        assert_eq!(
-            member_policy(n, WALL + 4, 4750).unwrap(),
-            Decision::Allow(merged)
-        );
+        assert_eq!(member_policy(n, WALL + 4, 4750).unwrap(), Decision::Allow(merged));
     }
 }
 
 #[test]
 fn saturated_registry_persists_anchored_revocation_and_endpoint_floor_across_restart() {
-    use bee_core::service::registry::{
-        self, Definition, Delegate, Instance, MAX_TOMBSTONES, service_id,
-    };
+    use bee_core::service::registry::{self, Definition, Delegate, Instance, MAX_TOMBSTONES, service_id};
 
     let mut lab = enabled();
     let dir = lab.dir.join("service-1");
@@ -1350,25 +1168,14 @@ fn saturated_registry_persists_anchored_revocation_and_endpoint_floor_across_res
             Kind::Revocation,
             sequence,
             u64::MAX,
-            Revocation {
-                target_kind,
-                target,
-            }
-            .encode_body()
-            .unwrap(),
+            Revocation { target_kind, target }.encode_body().unwrap(),
         )
     };
     // Admit signed, sequentially superseded definitions so there are enough historical
     // tombstones to hit the real limit without thousands of individual disk commits.
     for i in 0..MAX_TOMBSTONES {
         let seq = 2 * i as u64 + 1;
-        let r = saturation_record(
-            node,
-            Kind::ServiceDefinition,
-            seq,
-            wall + 600,
-            filler.clone(),
-        );
+        let r = saturation_record(node, Kind::ServiceDefinition, seq, wall + 600, filler.clone());
         let id = r.id().unwrap();
         assert_eq!(
             registry.accept(r, members, wall, now).unwrap(),
@@ -1437,10 +1244,7 @@ fn saturated_registry_persists_anchored_revocation_and_endpoint_floor_across_res
         .unwrap();
     let rt = crate::runtime::handle();
     rt.block_on(node.flush_service()).unwrap();
-    assert_eq!(
-        node.service_candidates(service, wall, now).unwrap().len(),
-        2
-    );
+    assert_eq!(node.service_candidates(service, wall, now).unwrap().len(), 2);
 
     assert!(matches!(
         node.receive_service_record(target, &revoke.encode().unwrap(), None, wall, now),
@@ -1449,25 +1253,12 @@ fn saturated_registry_persists_anchored_revocation_and_endpoint_floor_across_res
     rt.block_on(node.flush_service()).unwrap();
     reopen_service(node, &dir, wall, now);
     let plane = node.service_plane.as_ref().unwrap();
-    assert!(
-        plane
-            .store
-            .rows()
-            .unwrap()
-            .iter()
-            .any(|row| row.record == revoke)
-    );
+    assert!(plane.store.rows().unwrap().iter().any(|row| row.record == revoke));
     assert_eq!(plane.registry.tombstone_count(), MAX_TOMBSTONES);
     assert!(plane.registry.is_revoked(5, &revoked_id));
-    assert_eq!(
-        plane.registry.endpoint_services(target, 8080),
-        vec![service]
-    );
+    assert_eq!(plane.registry.endpoint_services(target, 8080), vec![service]);
     let candidates = node.service_candidates(service, wall, now).unwrap();
-    assert_eq!(
-        candidates.iter().map(|c| c.port).collect::<Vec<_>>(),
-        vec![8081]
-    );
+    assert_eq!(candidates.iter().map(|c| c.port).collect::<Vec<_>>(), vec![8081]);
     assert!(matches!(
         node.receive_service_record(target, &revoked.encode().unwrap(), None, wall, now),
         Err(Error::Service(bee_core::ServiceError::Revoked))
@@ -1485,11 +1276,7 @@ fn saturated_registry_persists_anchored_revocation_and_endpoint_floor_across_res
         node.receive_service_record(target, &stale.encode().unwrap(), None, wall, now),
         Err(Error::Service(bee_core::ServiceError::StaleSequence))
     ));
-    assert!(
-        node.service_candidates(service, wall, now)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(node.service_candidates(service, wall, now).unwrap().is_empty());
     assert!(!node.service_resources().unwrap().unavailable);
 }
 
@@ -1546,17 +1333,10 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
     }
     lab.pump(now, 5000);
     for node in &mut lab.nodes {
-        assert_eq!(
-            node.service_candidates(service, WALL + 5, 5000)
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(node.service_candidates(service, WALL + 5, 5000).unwrap().len(), 2);
     }
     // Stop one explicit publication intent: leases expire, not an inferred global health verdict.
-    lab.nodes[1]
-        .stop_service_publication(service, [1; 16])
-        .unwrap();
+    lab.nodes[1].stop_service_publication(service, [1; 16]).unwrap();
     lab.pump(5000, 40_000);
     let survivor = lab.nodes[2].id();
     for node in &mut lab.nodes {
@@ -1582,19 +1362,9 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
         .unwrap();
     lab.pump(40_000, 45_000);
     for node in &mut lab.nodes {
-        assert_eq!(
-            node.service_candidates(service, WALL + 45, 45_000)
-                .unwrap()
-                .len(),
-            2
-        );
+        assert_eq!(node.service_candidates(service, WALL + 45, 45_000).unwrap().len(), 2);
     }
-    reopen_service(
-        &mut lab.nodes[0],
-        &lab.dir.join("service-1"),
-        WALL + 45,
-        45_000,
-    );
+    reopen_service(&mut lab.nodes[0], &lab.dir.join("service-1"), WALL + 45, 45_000);
     assert_eq!(
         lab.nodes[0]
             .service_candidates(service, WALL + 45, 45_000)
@@ -1602,14 +1372,7 @@ fn signed_registry_two_backends_expire_renew_reopen_and_outlive_bootstrap() {
             .len(),
         2
     );
-    assert!(
-        lab.nodes[0]
-            .service_plane
-            .as_ref()
-            .unwrap()
-            .local_instances
-            .is_empty()
-    );
+    assert!(lab.nodes[0].service_plane.as_ref().unwrap().local_instances.is_empty());
 }
 
 #[test]
@@ -1652,20 +1415,9 @@ fn owner_withdrawal_stops_backend_auto_renew_instead_of_resurrecting_it() {
         .unwrap();
     lab.pump(3500, 25_000);
     for node in &mut lab.nodes {
-        assert!(
-            node.service_candidates(service, WALL + 25, 25_000)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(node.service_candidates(service, WALL + 25, 25_000).unwrap().is_empty());
     }
-    assert!(
-        lab.nodes[1]
-            .service_plane
-            .as_ref()
-            .unwrap()
-            .local_instances
-            .is_empty()
-    );
+    assert!(lab.nodes[1].service_plane.as_ref().unwrap().local_instances.is_empty());
 }
 
 #[test]
@@ -1673,11 +1425,7 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
     use bee_core::service::registry::{Definition, Delegate, Instance, service_id};
     let mut lab = enabled();
     let namespace = [0x64; 16];
-    let service = service_id(
-        lab.nodes[0].trust.network,
-        &lab.nodes[0].identity.public(),
-        &namespace,
-    );
+    let service = service_id(lab.nodes[0].trust.network, &lab.nodes[0].identity.public(), &namespace);
     let target = lab.nodes[1].id();
     let (definition, now) = publish_definition_and_wait(
         &mut lab,
@@ -1724,20 +1472,9 @@ fn removing_a_delegate_cancels_only_its_intent_without_blocking_control_propagat
         ))
         .unwrap();
     lab.pump(3500, 15_000);
-    assert!(
-        lab.nodes[1]
-            .service_plane
-            .as_ref()
-            .unwrap()
-            .local_instances
-            .is_empty()
-    );
+    assert!(lab.nodes[1].service_plane.as_ref().unwrap().local_instances.is_empty());
     for node in &mut lab.nodes {
-        assert!(
-            node.service_candidates(service, WALL + 15, 15_000)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(node.service_candidates(service, WALL + 15, 15_000).unwrap().is_empty());
     }
     assert_eq!(
         lab.nodes[1]
@@ -1757,22 +1494,13 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
     lab.pump(0, 1000);
     for i in 0..3 {
         lab.nodes[i]
-            .enable_service_plane(
-                &lab.dir.join(format!("service-rx-{i}")),
-                true,
-                WALL + 1,
-                1000,
-            )
+            .enable_service_plane(&lab.dir.join(format!("service-rx-{i}")), true, WALL + 1, 1000)
             .unwrap();
     }
     lab.pump(1000, 2000);
     let (source, target) = (lab.nodes[1].id(), lab.nodes[2].id());
     let namespace = [0x7b; 16];
-    let service = service_id(
-        lab.nodes[0].trust.network,
-        &lab.nodes[0].identity.public(),
-        &namespace,
-    );
+    let service = service_id(lab.nodes[0].trust.network, &lab.nodes[0].identity.public(), &namespace);
     let (definition, now) = publish_definition_and_wait(
         &mut lab,
         Definition {
@@ -1806,16 +1534,8 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
         ))
         .unwrap();
     lab.pump(now, 3000);
-    assert!(
-        lab.nodes[2]
-            .service_tcp_allowed(source, 8080, WALL + 3, 3000)
-            .unwrap()
-    );
-    assert!(
-        lab.nodes[2]
-            .service_tcp_allowed(source, 22, WALL + 3, 3000)
-            .unwrap()
-    );
+    assert!(lab.nodes[2].service_tcp_allowed(source, 8080, WALL + 3, 3000).unwrap());
+    assert!(lab.nodes[2].service_tcp_allowed(source, 22, WALL + 3, 3000).unwrap());
     assert_eq!(
         lab.nodes[1]
             .service_proxy_plan(service, false, WALL + 3, 3000)
@@ -1845,11 +1565,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
         ))
         .unwrap();
     lab.pump(3000, 3500);
-    assert!(
-        !lab.nodes[2]
-            .service_tcp_allowed(source, 8080, WALL + 3, 3500)
-            .unwrap()
-    );
+    assert!(!lab.nodes[2].service_tcp_allowed(source, 8080, WALL + 3, 3500).unwrap());
     assert!(
         lab.nodes[1]
             .service_proxy_plan(service, false, WALL + 3, 3500)
@@ -1857,11 +1573,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
             .backends
             .is_empty()
     );
-    assert!(
-        lab.nodes[2]
-            .service_tcp_allowed(source, 22, WALL + 3, 3500)
-            .unwrap()
-    );
+    assert!(lab.nodes[2].service_tcp_allowed(source, 22, WALL + 3, 3500).unwrap());
     crate::runtime::handle()
         .block_on(lab.nodes[0].publish_policy(
             Event {
@@ -1893,11 +1605,7 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
         ))
         .unwrap();
     lab.pump(4000, 4500);
-    assert!(
-        !lab.nodes[2]
-            .service_tcp_allowed(source, 8080, WALL + 4, 4500)
-            .unwrap()
-    );
+    assert!(!lab.nodes[2].service_tcp_allowed(source, 8080, WALL + 4, 4500).unwrap());
     crate::runtime::handle()
         .block_on(lab.nodes[0].publish_policy(
             Event {
@@ -1911,25 +1619,15 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
         ))
         .unwrap();
     lab.pump(4500, 5000);
-    assert!(
-        lab.nodes[2]
-            .service_tcp_allowed(source, 8080, WALL + 5, 5000)
-            .unwrap()
-    );
-    lab.nodes[2]
-        .stop_service_publication(service, [2; 16])
-        .unwrap();
+    assert!(lab.nodes[2].service_tcp_allowed(source, 8080, WALL + 5, 5000).unwrap());
+    lab.nodes[2].stop_service_publication(service, [2; 16]).unwrap();
     lab.pump(5000, 40_000);
     assert!(
         !lab.nodes[2]
             .service_tcp_allowed(source, 8080, WALL + 40, 40_000)
             .unwrap()
     );
-    assert!(
-        lab.nodes[2]
-            .service_tcp_allowed(source, 22, WALL + 40, 40_000)
-            .unwrap()
-    );
+    assert!(lab.nodes[2].service_tcp_allowed(source, 22, WALL + 40, 40_000).unwrap());
     crate::runtime::handle()
         .block_on(lab.nodes[2].publish_service_instance(
             Instance {
@@ -1957,15 +1655,8 @@ fn authenticated_member_leaf_enforces_connect_receive_and_expired_service_ports(
     );
     let node = &mut lab.nodes[2];
     reopen_service(node, &lab.dir.join("service-rx-2"), WALL + 41, 41_000);
-    assert!(
-        !node
-            .service_tcp_allowed(source, 8080, WALL + 41, 41_000)
-            .unwrap()
-    );
-    assert!(
-        node.service_tcp_allowed(source, 8081, WALL + 41, 41_000)
-            .unwrap()
-    );
+    assert!(!node.service_tcp_allowed(source, 8080, WALL + 41, 41_000).unwrap());
+    assert!(node.service_tcp_allowed(source, 8081, WALL + 41, 41_000).unwrap());
 }
 
 #[test]
@@ -1979,23 +1670,14 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
     lab.pump(0, 1000);
     for i in 0..3 {
         lab.nodes[i]
-            .enable_service_plane(
-                &lab.dir.join(format!("service-exposure-{i}")),
-                true,
-                WALL + 1,
-                1000,
-            )
+            .enable_service_plane(&lab.dir.join(format!("service-exposure-{i}")), true, WALL + 1, 1000)
             .unwrap();
     }
     lab.pump(1000, 2000);
     let target = lab.nodes[2].id();
     let issuer = lab.nodes[0].id();
     let namespace = [0x68; 16];
-    let service = service_id(
-        lab.nodes[0].trust.network,
-        &lab.nodes[0].identity.public(),
-        &namespace,
-    );
+    let service = service_id(lab.nodes[0].trust.network, &lab.nodes[0].identity.public(), &namespace);
     let definition = crate::runtime::handle()
         .block_on(lab.nodes[0].publish_service_definition(
             Definition {
@@ -2042,11 +1724,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         .block_on(lab.nodes[0].publish_exposure_lease(lease.clone(), WALL + 30, WALL + 3, 3000))
         .unwrap();
     lab.pump(3000, 3500);
-    assert!(
-        lab.nodes[1]
-            .exposure_plan(lease.id, WALL + 3, 3500)
-            .is_err()
-    );
+    assert!(lab.nodes[1].exposure_plan(lease.id, WALL + 3, 3500).is_err());
     let external = Key {
         resource_kind: 1,
         resource: service,
@@ -2073,25 +1751,16 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         .block_on(lab.nodes[0].publish_exposure_lease(lease.clone(), WALL + 30, WALL + 4, 4000))
         .unwrap();
     lab.pump(4000, 4500);
-    let plan = lab.nodes[1]
-        .exposure_plan(lease.id, WALL + 4, 4500)
-        .unwrap();
+    let plan = lab.nodes[1].exposure_plan(lease.id, WALL + 4, 4500).unwrap();
     assert_eq!(plan.object, object);
     assert_eq!(plan.backends.len(), 1);
     // Local backends use the business namespace directly, never a self Mesh path.
     for ipv6 in [false, true] {
-        let plan = lab.nodes[2]
-            .service_proxy_plan(service, ipv6, WALL + 4, 4500)
-            .unwrap();
+        let plan = lab.nodes[2].service_proxy_plan(service, ipv6, WALL + 4, 4500).unwrap();
         let address = lab.nodes[2].business_ip(target, ipv6, WALL + 4).unwrap();
-        assert_eq!(
-            plan.backends,
-            vec![std::net::SocketAddr::new(address, 8080)]
-        );
+        assert_eq!(plan.backends, vec![std::net::SocketAddr::new(address, 8080)]);
     }
-    let local = lab.nodes[2]
-        .exposure_plan(lease.id, WALL + 4, 4500)
-        .unwrap();
+    let local = lab.nodes[2].exposure_plan(lease.id, WALL + 4, 4500).unwrap();
     assert_eq!(local.backends, plan.backends);
     assert!(matches!(
         lab.nodes[2].connect_mesh(target),
@@ -2110,11 +1779,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         ))
         .unwrap();
     lab.pump(4500, 5000);
-    assert!(
-        lab.nodes[1]
-            .exposure_plan(lease.id, WALL + 5, 5000)
-            .is_err()
-    );
+    assert!(lab.nodes[1].exposure_plan(lease.id, WALL + 5, 5000).is_err());
     let node = &mut lab.nodes[1];
     reopen_service(node, &lab.dir.join("service-exposure-1"), WALL + 5, 5000);
     assert!(node.exposure_plan(lease.id, WALL + 5, 5000).is_err());
@@ -2145,11 +1810,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         ))
         .unwrap();
     lab.pump(5500, 6000);
-    assert!(
-        lab.nodes[1]
-            .exposure_plan(lease.id, WALL + 6, 6000)
-            .is_err()
-    );
+    assert!(lab.nodes[1].exposure_plan(lease.id, WALL + 6, 6000).is_err());
     crate::runtime::handle()
         .block_on(lab.nodes[0].publish_policy(
             Event {
@@ -2185,11 +1846,7 @@ fn exposure_requires_exact_external_policy_and_any_member_can_revoke_after_resta
         ))
         .unwrap();
     lab.pump(6500, 7000);
-    assert!(
-        lab.nodes[1]
-            .exposure_plan(lease.id, WALL + 7, 7000)
-            .is_err()
-    );
+    assert!(lab.nodes[1].exposure_plan(lease.id, WALL + 7, 7000).is_err());
 }
 
 #[test]
@@ -2266,13 +1923,8 @@ fn dedicated_guest_cookie_precedes_records_crypto_and_membership_changes() {
     .unwrap();
     let members = lab.nodes[1].member_count();
     let noise = lab.nodes[1].stats.noise_started;
-    let retry = match lab.nodes[1]
-        .guest_initial(peer, &frame, WALL + 1, 1000)
-        .unwrap()
-    {
-        super::guest_admission::Initial::Retry(bytes) => {
-            bee_wire::cookie::Retry::decode(&bytes).unwrap()
-        }
+    let retry = match lab.nodes[1].guest_initial(peer, &frame, WALL + 1, 1000).unwrap() {
+        super::guest_admission::Initial::Retry(bytes) => bee_wire::cookie::Retry::decode(&bytes).unwrap(),
         _ => panic!("unverified initial admitted"),
     };
     assert!(
@@ -2300,11 +1952,7 @@ fn dedicated_guest_cookie_precedes_records_crypto_and_membership_changes() {
         ([6; 16], 2),
     )
     .unwrap();
-    assert!(
-        lab.nodes[1]
-            .guest_initial(peer, &frame, WALL + 1, 1000)
-            .is_err()
-    );
+    assert!(lab.nodes[1].guest_initial(peer, &frame, WALL + 1, 1000).is_err());
     assert!(
         lab.nodes[1]
             .service_plane
@@ -2332,46 +1980,28 @@ fn guest_carrier_fixture_with_guest(
     prepare_addresses: bool,
 ) -> (Lab, Identity, [u8; 32], Key) {
     use bee_core::management::{Action, PoolKind, SetIpPool};
-    let lab = Lab::with_prepared_management(
-        3,
-        false,
-        crate::Limits::default(),
-        |root, identities, dir| {
-            let resource = bee_core::service::registry::service_id(
-                [7; 6],
-                &identities[0].public(),
-                &[0x91; 16],
-            );
-            let pools = [([0xa3; 16], "10.0.1.0", 24), ([0xa4; 16], "fd00:1::", 64)]
-                .into_iter()
-                .map(|(pool, address, prefix_len)| {
-                    Action::SetIpPool(SetIpPool {
-                        pool: pool.try_into().unwrap(),
-                        realm: [1; 16].try_into().unwrap(),
-                        address: address.parse().unwrap(),
-                        prefix_len,
-                        kind: PoolKind::Guest,
-                        lease_secs: 3600,
-                    })
-                });
-            let resources = std::iter::once(resource).chain(extra_resources.iter().copied());
-            let state = service_management_state(
-                root,
-                identities,
-                false,
-                guest_policies(resources).chain(pools),
-            );
-            Lab::management_configs(root, identities, dir, &state)
-        },
-    );
+    let lab = Lab::with_prepared_management(3, false, crate::Limits::default(), |root, identities, dir| {
+        let resource = bee_core::service::registry::service_id([7; 6], &identities[0].public(), &[0x91; 16]);
+        let pools = [([0xa3; 16], "10.0.1.0", 24), ([0xa4; 16], "fd00:1::", 64)]
+            .into_iter()
+            .map(|(pool, address, prefix_len)| {
+                Action::SetIpPool(SetIpPool {
+                    pool: pool.try_into().unwrap(),
+                    realm: [1; 16].try_into().unwrap(),
+                    address: address.parse().unwrap(),
+                    prefix_len,
+                    kind: PoolKind::Guest,
+                    lease_secs: 3600,
+                })
+            });
+        let resources = std::iter::once(resource).chain(extra_resources.iter().copied());
+        let state = service_management_state(root, identities, false, guest_policies(resources).chain(pools));
+        Lab::management_configs(root, identities, dir, &state)
+    });
     guest_carrier_from_lab(lab, guest, prepare_addresses)
 }
 
-fn guest_carrier_from_lab(
-    mut lab: Lab,
-    guest: Identity,
-    prepare_addresses: bool,
-) -> (Lab, Identity, [u8; 32], Key) {
+fn guest_carrier_from_lab(mut lab: Lab, guest: Identity, prepare_addresses: bool) -> (Lab, Identity, [u8; 32], Key) {
     use bee_core::service::{
         grant::{Capability, Grant, guest_id},
         registry::{Definition, Delegate, Instance, service_id},
@@ -2488,17 +2118,9 @@ fn guest_carrier_from_lab(
         .unwrap();
     lab.pump(1100, 1250);
     let now = if prepare_addresses {
-        pump_until(
-            &mut lab,
-            1250,
-            3500,
-            "active guest address pair",
-            |lab, wall, now| {
-                lab.nodes[1]
-                    .prepare_guest_addresses(id, 0, wall, now)
-                    .unwrap()
-            },
-        )
+        pump_until(&mut lab, 1250, 3500, "active guest address pair", |lab, wall, now| {
+            lab.nodes[1].prepare_guest_addresses(id, 0, wall, now).unwrap()
+        })
     } else {
         1250
     };
@@ -2508,11 +2130,7 @@ fn guest_carrier_from_lab(
 #[test]
 fn data_member_outside_the_grant_cannot_be_guest_endpoint() {
     let (mut lab, _, grant, _) = guest_carrier_fixture();
-    assert!(
-        lab.nodes[1]
-            .guest_context(grant, 0, None, WALL + 3, 3500)
-            .is_ok()
-    );
+    assert!(lab.nodes[1].guest_context(grant, 0, None, WALL + 3, 3500).is_ok());
     let node = &mut lab.nodes[2];
     assert!(node.trust.member(&node.id()).unwrap().data);
     assert!(node.guest_capability(grant, 0, WALL + 3, 3500).is_ok());
@@ -2532,13 +2150,11 @@ fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
     let (mut lab, guest, grant, _) = guest_carrier_fixture();
     let net = lab.nodes[1].trust.network;
     let roots = lab.nodes[1].enrollment.as_ref().unwrap().roots.clone();
-    let bundle =
-        serde_json::to_value(lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap()).unwrap();
+    let bundle = serde_json::to_value(lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap()).unwrap();
     assert_eq!(bundle["policies"].as_array().unwrap().len(), 2);
     assert_eq!(bundle["tickets"].as_array().unwrap().len(), 2);
     let config = super::member_config::fixture_value(bundle.clone());
-    let mut proof =
-        Proof::read(&config, net, roots.clone(), guest.public(), WALL + 3, 3500).unwrap();
+    let mut proof = Proof::read(&config, net, roots.clone(), guest.public(), WALL + 3, 3500).unwrap();
     assert!(proof.context(WALL + 3, 3500).is_ok());
     assert!(
         Proof::read(
@@ -2590,9 +2206,7 @@ fn guest_bundle_is_pinned_minimal_and_excludes_unrelated_directory_facts() {
             WALL + 3,
             3500
         ),
-        Err(Error::Guest(
-            bee_core::GuestError::UnrelatedPolicyDisclosure
-        ))
+        Err(Error::Guest(bee_core::GuestError::UnrelatedPolicyDisclosure))
     ));
 }
 #[test]
@@ -2614,16 +2228,14 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     let roots = lab.nodes[1].enrollment.as_ref().unwrap().roots.clone();
     let original_members = lab.nodes[1].trust.members.len();
     let original_sessions = lab.nodes[1].session_count();
-    let bundle =
-        serde_json::to_value(lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap()).unwrap();
+    let bundle = serde_json::to_value(lab.nodes[1].guest_bundle(grant, 0, WALL + 3, 3500).unwrap()).unwrap();
     let bundle = super::member_config::fixture_value(bundle);
     let mut proof = Proof::read(&bundle, net, roots, guest.public(), WALL + 3, 3500).unwrap();
     let ctx = proof.context(WALL + 3, 3500).unwrap();
     let mapping = Mapping::new(&ctx).unwrap();
     let budget = lab.dir.join("guest-carrier.bytes");
     let mut host = Host::bind("127.0.0.1:0".parse().unwrap(), &budget, net, owner, true).unwrap();
-    let socket =
-        TcpStream::connect_timeout(&host.address().unwrap(), Duration::from_secs(2)).unwrap();
+    let socket = TcpStream::connect_timeout(&host.address().unwrap(), Duration::from_secs(2)).unwrap();
     let mut io = crate::stream::Framed::guest(socket, 3500).unwrap();
     let mut sender = ControlSender::default();
     let mut labels = Labels::default();
@@ -2632,8 +2244,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
         sender: &mut sender,
         labels: &mut labels,
     };
-    let mut link =
-        Link::initiate(&mut env, &ctx, proof.admission().unwrap(), WALL + 3, 3500).unwrap();
+    let mut link = Link::initiate(&mut env, &ctx, proof.admission().unwrap(), WALL + 3, 3500).unwrap();
     let mut now = 3500;
     let mut saw_retry = false;
     for _ in 0..300 {
@@ -2648,12 +2259,9 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
                 bee_wire::FrameKind::Cookie => {
                     saw_retry = true;
                     let retry = bee_wire::cookie::Retry::decode(&frame).unwrap();
-                    link.apply_retry(&mut env, &ctx, retry.cookie, wall, now)
-                        .unwrap();
+                    link.apply_retry(&mut env, &ctx, retry.cookie, wall, now).unwrap();
                 }
-                bee_wire::FrameKind::Control => link
-                    .handle_control(&mut env, &ctx, &frame, wall, now)
-                    .unwrap(),
+                bee_wire::FrameKind::Control => link.handle_control(&mut env, &ctx, &frame, wall, now).unwrap(),
                 _ => panic!("unexpected initial frame"),
             }
         }
@@ -2686,10 +2294,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
         Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into())
     })
     .unwrap();
-    assert_eq!(
-        rejected, 4,
-        "refused sockets cannot cause an unbounded accept loop"
-    );
+    assert_eq!(rejected, 4, "refused sockets cannot cause an unbounded accept loop");
     assert_eq!(host.address().unwrap(), listen);
     assert_eq!(host.bindings().len(), 1);
     let after_labels: Vec<_> = lab.nodes[1]
@@ -2761,18 +2366,14 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     member_fin[20..22].copy_from_slice(&8080u16.to_be_bytes());
     member_fin[22..24].copy_from_slice(&50000u16.to_be_bytes());
     member_fin[33] = 0x11;
-    host.send_ip(&mut lab.nodes[1], &member_fin, wall, now)
-        .unwrap();
+    host.send_ip(&mut lab.nodes[1], &member_fin, wall, now).unwrap();
     host.poll(&mut lab.nodes[1], wall, now).unwrap();
     for frame in io.poll(now).unwrap() {
         if bee_wire::classify(&frame) == bee_wire::FrameKind::Data {
             link.handle_data(&mut env, &ctx, &frame, wall, now).unwrap();
         }
     }
-    assert_eq!(
-        link.take_received(&mut env, &ctx, wall, now).unwrap(),
-        Some(member_fin)
-    );
+    assert_eq!(link.take_received(&mut env, &ctx, wall, now).unwrap(), Some(member_fin));
     let mut data_fin = syn.clone();
     data_fin.extend([7; 20]);
     data_fin[2..4].copy_from_slice(&60u16.to_be_bytes());
@@ -2809,10 +2410,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     queued_ack[28..32].copy_from_slice(&1u32.to_be_bytes());
     queued_ack[33] = 0x10;
     for _ in 0..31 {
-        assert!(
-            link.send_ip(&mut env, &ctx, &queued_ack, wall, now)
-                .unwrap()
-        );
+        assert!(link.send_ip(&mut env, &ctx, &queued_ack, wall, now).unwrap());
         for frame in link.drain_outgoing(&mut env, &ctx, wall, now).unwrap() {
             io.enqueue(&frame).unwrap();
         }
@@ -2827,11 +2425,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
     }
     io.poll(now).unwrap();
     host.poll(&mut lab.nodes[1], wall, now).unwrap();
-    assert_eq!(
-        host.total_flows(),
-        1,
-        "Full delivery queue cannot commit a new tuple"
-    );
+    assert_eq!(host.total_flows(), 1, "Full delivery queue cannot commit a new tuple");
     host.deliver(|_| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into()))
         .unwrap();
     let mut delivered = Vec::new();
@@ -2863,10 +2457,7 @@ fn actual_guest_tcp_carrier_cookie_noise_ready_data_budget_and_independent_revok
             link.handle_data(&mut env, &ctx, &frame, wall, now).unwrap();
         }
     }
-    assert_eq!(
-        link.take_received(&mut env, &ctx, wall, now).unwrap(),
-        Some(ack)
-    );
+    assert_eq!(link.take_received(&mut env, &ctx, wall, now).unwrap(), Some(ack));
     assert_eq!(host.total_flows(), 1);
     assert_eq!(host.bindings().len(), 1);
     crate::runtime::handle()
@@ -2906,11 +2497,7 @@ fn granted_guest_signed_ordinary_udp_admin_gossip_route_and_path_controls_never_
     let target = lab.nodes[1].id();
     let before = lab.nodes[1].resources();
     let peers = lab.nodes[1].trust.members.len();
-    assert!(
-        lab.nodes[1]
-            .guest_capability(grant, 0, WALL + 3, 3500)
-            .is_ok()
-    );
+    assert!(lab.nodes[1].guest_capability(grant, 0, WALL + 3, 3500).is_ok());
     let event = Record::signed(
         &guest,
         RecordClaims {
@@ -2980,17 +2567,13 @@ fn granted_guest_signed_ordinary_udp_admin_gossip_route_and_path_controls_never_
     for payload in frames {
         let recipient = if matches!(
             payload,
-            Payload::NodeAnnounce { .. }
-                | Payload::LinkAnnounce { .. }
-                | Payload::ServiceAnnounce { .. }
+            Payload::NodeAnnounce { .. } | Payload::LinkAnnounce { .. } | Payload::ServiceAnnounce { .. }
         ) {
             [0; 32]
         } else {
             target
         };
-        let frame = sender
-            .encode(&guest, net, recipient, &payload, WALL + 3)
-            .unwrap();
+        let frame = sender.encode(&guest, net, recipient, &payload, WALL + 3).unwrap();
         socket.send_to(&frame, endpoint).unwrap();
     }
     lab.nodes[1].poll(WALL + 3, 3500).unwrap();
@@ -3026,34 +2609,16 @@ fn signed_foreign_network_ticket_service_and_guest_grant_stay_domain_isolated() 
     let roots = lab.nodes[0].enrollment.as_ref().unwrap().roots.clone();
     assert!(ticket.verify(net, &roots, WALL + 3).is_ok());
     assert!(ticket.verify(foreign, &roots, WALL + 3).is_err());
-    let before_registry = lab.nodes[1]
-        .service_plane
-        .as_ref()
-        .unwrap()
-        .registry
-        .snapshot();
-    let before_guests = lab.nodes[1]
-        .service_plane
-        .as_ref()
-        .unwrap()
-        .guests
-        .snapshot();
-    let before_policy = lab.nodes[1]
-        .service_plane
-        .as_ref()
-        .unwrap()
-        .policy
-        .snapshot();
+    let before_registry = lab.nodes[1].service_plane.as_ref().unwrap().registry.snapshot();
+    let before_guests = lab.nodes[1].service_plane.as_ref().unwrap().guests.snapshot();
+    let before_policy = lab.nodes[1].service_plane.as_ref().unwrap().policy.snapshot();
     let namespace = [0xef; 16];
     let service = service_id(foreign, &lab.nodes[0].identity.public(), &namespace);
     let definition = Definition {
         service,
         namespace,
         virtual_port: 8443,
-        delegates: vec![Delegate {
-            node: peer,
-            port: 8080,
-        }],
+        delegates: vec![Delegate { node: peer, port: 8080 }],
     };
     let descriptor = Grant {
         guest_public: guest.public(),
@@ -3074,16 +2639,8 @@ fn signed_foreign_network_ticket_service_and_guest_grant_stay_domain_isolated() 
         }],
     };
     for (sequence, kind, body) in [
-        (
-            700,
-            Kind::ServiceDefinition,
-            definition.encode_body().unwrap(),
-        ),
-        (
-            701,
-            Kind::GuestGrant,
-            descriptor.encode_body(foreign).unwrap(),
-        ),
+        (700, Kind::ServiceDefinition, definition.encode_body().unwrap()),
+        (701, Kind::GuestGrant, descriptor.encode_body(foreign).unwrap()),
     ] {
         let record = Record::signed(
             &lab.nodes[0].identity,
@@ -3119,11 +2676,7 @@ fn signed_foreign_network_ticket_service_and_guest_grant_stay_domain_isolated() 
     assert_eq!(plane.registry.snapshot(), before_registry);
     assert_eq!(plane.guests.snapshot(), before_guests);
     assert_eq!(plane.policy.snapshot(), before_policy);
-    assert!(
-        lab.nodes[1]
-            .guest_capability(grant, 0, WALL + 4, 4000)
-            .is_ok()
-    );
+    assert!(lab.nodes[1].guest_capability(grant, 0, WALL + 4, 4000).is_ok());
     assert_eq!(lab.nodes[1].trust.members.len(), 3);
 }
 
@@ -3131,9 +2684,7 @@ fn signed_foreign_network_ticket_service_and_guest_grant_stay_domain_isolated() 
 fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reopen() {
     use super::guest_admission::Initial;
     use bee_core::control::{ControlSender, Payload, SessionMode};
-    use bee_core::service::grant::{
-        Capability, Consent, Grant, Revocation, guest_id, guest_service_id,
-    };
+    use bee_core::service::grant::{Capability, Consent, Grant, Revocation, guest_id, guest_service_id};
     let guest = Identity::generate().unwrap();
     let net = [7; 6];
     let local = [0x73; 16];
@@ -3200,11 +2751,7 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         3750,
         6500,
         "active reverse guest address pair",
-        |lab, wall, now| {
-            lab.nodes[1]
-                .prepare_guest_addresses(grant, 1, wall, now)
-                .unwrap()
-        },
+        |lab, wall, now| lab.nodes[1].prepare_guest_addresses(grant, 1, wall, now).unwrap(),
     );
     let wall = WALL + now / 1000;
     let grant_bytes = lab.nodes[1]
@@ -3220,11 +2767,9 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
         .encode()
         .unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let _client = std::net::TcpStream::connect_timeout(
-        &listener.local_addr().unwrap(),
-        std::time::Duration::from_secs(1),
-    )
-    .unwrap();
+    let _client =
+        std::net::TcpStream::connect_timeout(&listener.local_addr().unwrap(), std::time::Duration::from_secs(1))
+            .unwrap();
     let (_server, peer) = listener.accept().unwrap();
     let consent = |sequence, revision, nonce| {
         Record::signed(
@@ -3288,29 +2833,14 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
     };
     for record in [&first, &second] {
         let bytes = frame(record, retry.cookie);
-        let before = lab.nodes[1]
-            .service_plane
-            .as_ref()
-            .unwrap()
-            .guests
-            .snapshot();
+        let before = lab.nodes[1].service_plane.as_ref().unwrap().guests.snapshot();
         let signatures = lab.nodes[1].stats.signature_checks;
-        let Initial::Accepted(accepted) =
-            lab.nodes[1].guest_initial(peer, &bytes, wall, now).unwrap()
-        else {
+        let Initial::Accepted(accepted) = lab.nodes[1].guest_initial(peer, &bytes, wall, now).unwrap() else {
             panic!("validated Cookie should stage metadata")
         };
         assert_eq!(accepted.context.consent_id(), Some(record.id().unwrap()));
         assert_eq!(lab.nodes[1].stats.signature_checks - signatures, 3);
-        assert_eq!(
-            lab.nodes[1]
-                .service_plane
-                .as_ref()
-                .unwrap()
-                .guests
-                .snapshot(),
-            before
-        );
+        assert_eq!(lab.nodes[1].service_plane.as_ref().unwrap().guests.snapshot(), before);
         // A correctly signed S3 with a broken Noise transcript cannot publish this staged
         // Consent. Only the successful carrier path passes the Noise proof to activation.
         let admission = accepted.initial.admission().clone();
@@ -3320,14 +2850,9 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
             sender: &mut member_node.signer,
             labels: &mut member_node.path_runtime.paths.labels,
         };
-        let mut link = bee_core::service::link::Link::accept_verified(
-            &mut env,
-            &accepted.context,
-            accepted.initial,
-            wall,
-            now,
-        )
-        .unwrap();
+        let mut link =
+            bee_core::service::link::Link::accept_verified(&mut env, &accepted.context, accepted.initial, wall, now)
+                .unwrap();
         let failure = bee_core::service::guest_control::encode(
             &guest,
             net,
@@ -3350,34 +2875,20 @@ fn guest_cookie_admission_retains_consent_nonce_floor_across_service_store_reope
                 .is_err()
         );
         assert!(!link.neighbor_authenticated());
-        assert_eq!(
-            member_node
-                .service_plane
-                .as_ref()
-                .unwrap()
-                .guests
-                .snapshot(),
-            before
-        );
+        assert_eq!(member_node.service_plane.as_ref().unwrap().guests.snapshot(), before);
         // Independently exercise the commit/restart boundary. The real TCP carrier test
         // drives activation after the successful Noise exchange.
         let _ = member_node.authorize_guest_initial(&admission, wall, now, true);
-        crate::runtime::handle()
-            .block_on(lab.nodes[1].flush_service())
-            .unwrap();
+        crate::runtime::handle().block_on(lab.nodes[1].flush_service()).unwrap();
     }
     assert!(matches!(
         lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
-        Err(Error::Guest(
-            bee_core::GuestError::ConsentRevisionConflictOrStale
-        ))
+        Err(Error::Guest(bee_core::GuestError::ConsentRevisionConflictOrStale))
     ));
     reopen_service(&mut lab.nodes[1], &lab.dir.join("service-1"), wall, now);
     assert!(matches!(
         lab.nodes[1].guest_initial(peer, &frame(&first, retry.cookie), wall, now),
-        Err(Error::Guest(
-            bee_core::GuestError::ConsentRevisionConflictOrStale
-        ))
+        Err(Error::Guest(bee_core::GuestError::ConsentRevisionConflictOrStale))
     ));
     assert_eq!(
         lab.nodes[1]

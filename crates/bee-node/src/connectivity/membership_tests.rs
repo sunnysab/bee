@@ -1,7 +1,7 @@
 //! Actorless regression tests for the shared Native participation decision.
 use super::{
-    MemberFence, batch_valid, lock, managed_policy_allows, member_fence_current,
-    native_participation_allows, wait_tests::diagnostic_fixture,
+    MemberFence, batch_valid, lock, managed_policy_allows, member_fence_current, native_participation_allows,
+    wait_tests::diagnostic_fixture,
 };
 use crate::connectivity::{management_config, test_fixtures::member_ticket};
 use bee_core::RpcFailure;
@@ -29,9 +29,7 @@ fn member() -> Result<(Identity, Identity, Members, Ticket)> {
 #[test]
 fn native_member_fence_expires_with_management_member_before_enrollment_ticket() -> Result<()> {
     use crate::{Node, enrollment};
-    use bee_core::management::{
-        Action, AddMember, Op, OperationClaims, PERMANENT, SetConnectivityPolicy,
-    };
+    use bee_core::management::{Action, AddMember, Op, OperationClaims, PERMANENT, SetConnectivityPolicy};
     use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
 
     struct Scratch(PathBuf);
@@ -122,10 +120,7 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
             {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "management commit was not published"
-            );
+            assert!(Instant::now() < deadline, "management commit was not published");
             std::thread::yield_now();
         }
     }
@@ -189,26 +184,16 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         node.poll(WALL + 3, 3000)?;
-        if node.management_ready()
-            && node
-                .management_state()
-                .is_some_and(|state| state.head().0 == 3)
-        {
+        if node.management_ready() && node.management_state().is_some_and(|state| state.head().0 == 3) {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "renewed management commit was not published"
-        );
+        assert!(Instant::now() < deadline, "renewed management commit was not published");
         std::thread::yield_now();
     }
     let view = node.access_gate.management_view.as_ref().unwrap();
     assert!(view.active());
     assert_eq!(view.state.member(&id, WALL + 3).unwrap().expires, WALL + 60);
-    assert_eq!(
-        node.discovery_gate(3000),
-        Some((true, Some(DhtMode::Lookup)))
-    );
+    assert_eq!(node.discovery_gate(3000), Some((true, Some(DhtMode::Lookup))));
     let renewed = node.native_member_fence(3000, WALL + 3)?;
     assert_eq!(snapshot.revision, 1);
     assert_eq!(renewed.revision, snapshot.revision);
@@ -242,16 +227,11 @@ fn native_member_fence_expires_with_management_member_before_enrollment_ticket()
     assert_eq!(retained.revision, ticket_renewed.revision);
     assert_eq!(retained.deadline, ticket_renewed.deadline);
     assert_eq!(retained.management_head, ticket_renewed.management_head);
-    assert_eq!(
-        retained.management_deadline,
-        ticket_renewed.management_deadline
-    );
+    assert_eq!(retained.management_deadline, ticket_renewed.management_deadline);
     let after_stale = node.native_member_fence(3000, WALL + 3)?;
     assert_eq!(after_stale.revision, ticket_renewed.revision);
     assert!(after_stale.deadline <= ticket_renewed.deadline);
-    assert!(
-        after_stale.management_deadline.unwrap() <= ticket_renewed.management_deadline.unwrap()
-    );
+    assert!(after_stale.management_deadline.unwrap() <= ticket_renewed.management_deadline.unwrap());
 
     let guard = node.native_member_anchor.lock().unwrap();
     assert!(node.native_member_fence(3000, WALL + 3).is_err());
@@ -272,8 +252,8 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
     use bee_core::{
         ipam,
         management::{
-            Action, AddMember, AddressClaimKind, Op, OperationClaims, PERMANENT, PoolKind,
-            ReserveAddress, SetConnectivityPolicy, SetIpPool,
+            Action, AddMember, AddressClaimKind, Op, OperationClaims, PERMANENT, PoolKind, ReserveAddress,
+            SetConnectivityPolicy, SetIpPool,
         },
     };
     use std::{
@@ -378,10 +358,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
                 {
                     break;
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "management commit was not published"
-                );
+                assert!(Instant::now() < deadline, "management commit was not published");
                 std::thread::yield_now();
             }
         }
@@ -431,23 +408,14 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
         // Completions precede resources, so this tick cannot accept the write it enqueues.
         node.management_tick(wall, now)?;
         let view = node.access_gate.management_view.as_ref().unwrap();
-        assert!(
-            view.state.head() == head,
-            "IPAM must not change the management head"
-        );
+        assert!(view.state.head() == head, "IPAM must not change the management head");
         assert!(!view.active());
         assert!(!view.ready.load(Ordering::Acquire));
         assert!(!node.management_ready());
         assert_eq!(view.addresses.revision(), revision);
-        assert_eq!(
-            node.discovery_gate(now),
-            Some((false, Some(DhtMode::Lookup)))
-        );
+        assert_eq!(node.discovery_gate(now), Some((false, Some(DhtMode::Lookup))));
         let discovery = node.discovery.as_ref().unwrap();
-        assert_eq!(
-            discovery.generation.load(Ordering::Acquire),
-            handle.generation
-        );
+        assert_eq!(discovery.generation.load(Ordering::Acquire), handle.generation);
         assert_eq!(
             discovery.test_announce_stale_reason(&handle, &original, unused_approval),
             None
@@ -455,10 +423,7 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
 
         node.discovery_tick(wall, now)?;
         let discovery = node.discovery.as_mut().unwrap();
-        assert_eq!(
-            discovery.generation.load(Ordering::Acquire),
-            handle.generation + 1
-        );
+        assert_eq!(discovery.generation.load(Ordering::Acquire), handle.generation + 1);
         assert!(!discovery.allowed.load(Ordering::Acquire));
         assert_eq!(discovery.permit_epoch.load(Ordering::Acquire), handle.epoch);
         let raw = lock(&discovery.test_announce)
@@ -490,22 +455,13 @@ fn ipam_materialization_stales_unapproved_cycle_at_same_management_head() -> Res
         }
         let view = node.access_gate.management_view.as_ref().unwrap();
         assert!(view.active());
-        assert!(
-            view.state.head() == head,
-            "IPAM must not change the management head"
-        );
+        assert!(view.state.head() == head, "IPAM must not change the management head");
         assert_eq!(view.now, now);
         assert!(view.addresses.revision() > revision);
         assert_eq!(view.addresses.entries().len(), 1);
         assert_eq!(view.addresses.entries()[0].phase, ipam::Phase::Active);
-        assert_eq!(
-            view.address_for(id, false, wall),
-            Some("10.0.0.2".parse().unwrap())
-        );
-        assert_eq!(
-            node.discovery_gate(now),
-            Some((true, Some(DhtMode::Lookup)))
-        );
+        assert_eq!(view.address_for(id, false, wall), Some("10.0.0.2".parse().unwrap()));
+        assert_eq!(node.discovery_gate(now), Some((true, Some(DhtMode::Lookup))));
         Ok(())
     }));
     let _cleanup = node.stop_discovery();
@@ -564,10 +520,7 @@ fn native_participation_fails_closed_on_authorization_store_error() {
         unhealthy
     ));
     assert!(!native_participation_allows(None, Ok(())));
-    assert!(!native_participation_allows(
-        Some((true, Some(DhtMode::Off))),
-        Ok(())
-    ));
+    assert!(!native_participation_allows(Some((true, Some(DhtMode::Off))), Ok(())));
     assert!(!native_participation_allows(
         Some((false, Some(DhtMode::Lookup))),
         Ok(())
@@ -624,17 +577,11 @@ fn member_fence_renewal_withdraws_expired_generation_and_never_revives_hints() {
     assert_eq!(discovery.permit_epoch.load(Ordering::Acquire), epoch + 1);
     assert!(discovery.approved.is_none());
     assert!(!member_fence_current(&discovery.member));
-    let renewed = MemberFence {
-        revision: 2,
-        ..same
-    };
+    let renewed = MemberFence { revision: 2, ..same };
     assert!(discovery.refresh_member(renewed));
     discovery.allow();
     assert!(member_fence_current(&discovery.member));
-    assert!(!batch_valid(
-        generation,
-        discovery.generation.load(Ordering::Acquire)
-    ));
+    assert!(!batch_valid(generation, discovery.generation.load(Ordering::Acquire)));
 }
 
 #[test]
@@ -734,22 +681,10 @@ fn refresh_crossing_old_deadline_must_retire_old_generation_and_guard() {
             !expired && crossed,
             "the old deadline must pass after the current check"
         );
-        let (
-            refreshed,
-            withdrawn,
-            generation,
-            new_generation,
-            epoch,
-            new_epoch,
-            approval_gone,
-            old_guard,
-            old_hints,
-        ) = result.expect("refresh did not finish");
+        let (refreshed, withdrawn, generation, new_generation, epoch, new_epoch, approval_gone, old_guard, old_hints) =
+            result.expect("refresh did not finish");
         assert!(refreshed);
-        assert!(
-            withdrawn,
-            "renewal crossed the old deadline without withdrawal"
-        );
+        assert!(withdrawn, "renewal crossed the old deadline without withdrawal");
         assert_eq!(new_generation, generation + 1);
         assert_eq!(new_epoch, epoch + 1);
         assert!(approval_gone);
@@ -780,8 +715,7 @@ fn guard_rechecks_generation_after_member_sample() {
     let (done_tx, done_rx) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         super::GUARD_PAUSE.with(|slot| *slot.borrow_mut() = Some((entered_tx, release_rx)));
-        let result =
-            super::member_generation_current(&member, &generation, expected, &allowed, &stopping);
+        let result = super::member_generation_current(&member, &generation, expected, &allowed, &stopping);
         let _ = done_tx.send(result);
     });
     let entered = entered_rx.recv_timeout(Duration::from_secs(5));
@@ -882,16 +816,10 @@ fn refresh_management_renewal_with_same_ticket_withdraws_before_recovery() {
     assert_eq!(discovery.generation.load(Ordering::Acquire), generation + 1);
     assert_eq!(discovery.permit_epoch.load(Ordering::Acquire), epoch + 1);
     assert!(discovery.approved.is_none());
-    assert!(!batch_valid(
-        generation,
-        discovery.generation.load(Ordering::Acquire)
-    ));
+    assert!(!batch_valid(generation, discovery.generation.load(Ordering::Acquire)));
     assert_eq!(lock(&member).deadline, original.deadline);
     assert_eq!(lock(&member).management_head, renewed.management_head);
-    assert_eq!(
-        lock(&member).management_deadline,
-        renewed.management_deadline
-    );
+    assert_eq!(lock(&member).management_deadline, renewed.management_deadline);
     discovery.allow();
     assert!(member_fence_current(&discovery.member));
 }

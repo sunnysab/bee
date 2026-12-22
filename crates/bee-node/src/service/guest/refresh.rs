@@ -28,10 +28,9 @@ pub(in crate::service::guest) fn answer(
     node.service_store_healthy()?;
     node.check_member_lease(node.id(), now, false)?;
     let plane = node.service_plane.as_ref().ok_or_else(bad)?;
-    let (current, revoked) =
-        plane
-            .guests
-            .credential_head(query.grant, usize::from(query.index), guest, node.id())?;
+    let (current, revoked) = plane
+        .guests
+        .credential_head(query.grant, usize::from(query.index), guest, node.id())?;
     let (grant, _) = plane.guests.grant_record(current)?;
     let version = credential_version(grant);
     if let Some(revoked) = revoked {
@@ -54,23 +53,15 @@ pub(in crate::service::guest) fn answer(
     // A refresh is only offered by a managed receiver with its own confirmed cap pair.
     let bundle = node.guest_bundle_read(current, usize::from(query.index), wall, now, true)?;
     if bundle.guest_addresses.is_none() {
-        return Err(Error::Rpc(
-            bee_core::RpcFailure::ManagementGuestAddressPending,
-        ));
+        return Err(Error::Rpc(bee_core::RpcFailure::ManagementGuestAddressPending));
     }
-    let expires = wall
-        .saturating_add(refresh::LIFETIME)
-        .min(grant.claims.expires);
+    let expires = wall.saturating_add(refresh::LIFETIME).min(grant.claims.expires);
     let bytes = serde_json::to_vec(&bundle).map_err(|_| bad())?;
     let digest = refresh::digest(&bytes);
     let unchanged = digest == query.known;
     Ok((
         Reply {
-            status: if unchanged {
-                Status::Unchanged
-            } else {
-                Status::Current
-            },
+            status: if unchanged { Status::Unchanged } else { Status::Current },
             issued: wall,
             expires,
             version,
@@ -105,14 +96,7 @@ pub(in crate::service::guest) async fn fetch(
         index: scope.index,
         known,
     };
-    let (mut channel, request) = handshake.query(
-        identity,
-        scope.network,
-        scope.pin,
-        &challenge,
-        query,
-        wall()?,
-    )?;
+    let (mut channel, request) = handshake.query(identity, scope.network, scope.pin, &challenge, query, wall()?)?;
     io.charge_control()?;
     io.enqueue(&request)?;
     let frame = next_frame(&mut io, &mut frames, start).await?;
@@ -139,11 +123,7 @@ pub(in crate::service::guest) async fn fetch(
     })
 }
 
-async fn next_frame(
-    io: &mut Carrier,
-    frames: &mut VecDeque<Vec<u8>>,
-    start: Instant,
-) -> Result<Vec<u8>> {
+async fn next_frame(io: &mut Carrier, frames: &mut VecDeque<Vec<u8>>, start: Instant) -> Result<Vec<u8>> {
     loop {
         if let Some(frame) = frames.pop_front() {
             return Ok(frame);
@@ -182,11 +162,7 @@ pub(in crate::service::guest) struct Floor {
 impl Floor {
     /// The running Guest owns the sequence journal lock, so only that process can replace this
     /// adjacent file. Missing or mismatched state is not a new floor after initialization.
-    pub(in crate::service::guest) fn open(
-        sequence: &Path,
-        scope: Scope,
-        initialize: bool,
-    ) -> Result<Self> {
+    pub(in crate::service::guest) fn open(sequence: &Path, scope: Scope, initialize: bool) -> Result<Self> {
         let mut path = sequence.as_os_str().to_os_string();
         path.push(format!(".credential-{}", scope.index));
         let path = PathBuf::from(path);
@@ -240,11 +216,7 @@ impl Floor {
         self.withdrawal == Withdrawal::Guest
     }
 
-    pub(in crate::service::guest) fn accept(
-        &mut self,
-        reply: Reply,
-        grant: [u8; 32],
-    ) -> Result<()> {
+    pub(in crate::service::guest) fn accept(&mut self, reply: Reply, grant: [u8; 32]) -> Result<()> {
         let withdrawal = match reply.status {
             Status::Revoked => Withdrawal::Grant,
             Status::GuestRevoked => Withdrawal::Guest,
@@ -270,10 +242,7 @@ impl Floor {
             self.withdrawal = withdrawal;
             self.version = self.version.max(reply.version);
         }
-        if reply.version != self.version
-            || reply.issued != self.issued
-            || withdrawal != Withdrawal::None
-        {
+        if reply.version != self.version || reply.issued != self.issued || withdrawal != Withdrawal::None {
             let version = self.version.max(reply.version);
             self.persist(version, reply.issued, reply.digest, grant, withdrawal)?;
             self.version = version;
@@ -361,12 +330,10 @@ mod tests {
                 let mut frames = VecDeque::new();
                 let hello = next_frame(&mut server, &mut frames, start).await?;
                 let now = wall()?;
-                let (handshake, challenge) =
-                    Handshake::respond(&member, scope.network, &hello, now)?;
+                let (handshake, challenge) = Handshake::respond(&member, scope.network, &hello, now)?;
                 server.enqueue(&challenge)?;
                 let request = next_frame(&mut server, &mut frames, start).await?;
-                let (mut channel, held_key, query) =
-                    handshake.accept(scope.network, &request, now)?;
+                let (mut channel, held_key, query) = handshake.accept(scope.network, &request, now)?;
                 assert_eq!(held_key, scope.guest);
                 assert_eq!((query.grant, query.index), (scope.grant, scope.index));
                 let reply = Reply {
@@ -388,10 +355,7 @@ mod tests {
                 Ok::<_, Error>(())
             };
             let (update, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::try_join!(
-                    fetch(Carrier::Lab(client), &guest, scope, [0; 32], start, 0),
-                    answer
-                )
+                tokio::try_join!(fetch(Carrier::Lab(client), &guest, scope, [0; 32], start, 0), answer)
             })
             .await
             .unwrap()
@@ -441,17 +405,7 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(
-            floor
-                .accept(
-                    Reply {
-                        issued: 109,
-                        ..current
-                    },
-                    scope.grant
-                )
-                .is_err()
-        );
+        assert!(floor.accept(Reply { issued: 109, ..current }, scope.grant).is_err());
         assert!(
             floor
                 .accept(
@@ -463,17 +417,7 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(
-            floor
-                .accept(
-                    Reply {
-                        issued: 111,
-                        ..current
-                    },
-                    [55; 32]
-                )
-                .is_err()
-        );
+        assert!(floor.accept(Reply { issued: 111, ..current }, [55; 32]).is_err());
         floor
             .accept(
                 Reply {

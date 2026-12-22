@@ -43,11 +43,7 @@ fn scope(
         resource_kind: cap.resource_kind,
         resource: cap.resource,
         subject_kind: if cap.direction == 2 { 1 } else { 2 },
-        subject: if cap.direction == 2 {
-            own
-        } else {
-            context.guest_id()
-        },
+        subject: if cap.direction == 2 { own } else { context.guest_id() },
         action: 3,
         direction: cap.direction,
     };
@@ -87,36 +83,19 @@ impl Node {
             wall,
             now,
         )?;
-        scope(
-            &mut p.registry,
-            &mut p.policy,
-            &e.members,
-            own,
-            &context,
-            wall,
-            now,
-        )?;
+        scope(&mut p.registry, &mut p.policy, &e.members, own, &context, wall, now)?;
         // A managed Member binds the verified IPAM pair here; an unmanaged Node is a no-op.
         self.bind_guest_address_context(&mut context, wall, now)?;
         Ok(context)
     }
     /// The caller supplies the observed reliable socket tuple, not a signed endpoint hint.
     /// Cookie and hierarchical work budgets precede crypto allocation and persistent publication.
-    pub fn guest_initial(
-        &mut self,
-        peer: SocketAddr,
-        frame: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<Initial> {
+    pub fn guest_initial(&mut self, peer: SocketAddr, frame: &[u8], wall: u64, now: u64) -> Result<Initial> {
         self.check_member_lease(self.id(), now, true)?;
         if self.service_plane.is_none() {
             return Err(Error::Rpc(RpcFailure::ServiceNotEnabled));
         }
-        self.stats.unverified_input_bytes = self
-            .stats
-            .unverified_input_bytes
-            .saturating_add(frame.len() as u64);
+        self.stats.unverified_input_bytes = self.stats.unverified_input_bytes.saturating_add(frame.len() as u64);
         let parsed = bee_wire::envelope::SignedFrame::decode(frame, guest_control::FRAME_MAX)?;
         if parsed.header.message_type != 1
             || *parsed.network != bee_core::SessionScope::Member(self.trust.network).bytes()
@@ -154,9 +133,7 @@ impl Node {
                 .encode()?
                 .to_vec();
             if retry.len() > frame.len().saturating_mul(3) {
-                return Err(Error::Transport(
-                    bee_core::TransportError::AmplificationLimited,
-                ));
+                return Err(Error::Transport(bee_core::TransportError::AmplificationLimited));
             }
             self.stats.cookie_retries_sent += 1;
             self.stats.unverified_response_bytes += retry.len() as u64;
@@ -222,14 +199,7 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
         }
         let index = usize::from(admission.cap_index);
-        let cap = guests.capability(
-            admission.grant_id,
-            index,
-            &e.members,
-            &mut policy,
-            wall,
-            now,
-        )?;
+        let cap = guests.capability(admission.grant_id, index, &e.members, &mut policy, wall, now)?;
         let local = match (cap.direction, admission.consent.as_ref()) {
             (2, None) => None,
             (3, Some(bytes)) => {
@@ -238,8 +208,7 @@ impl Node {
                     return Err(Error::Invalid("NOT_GUEST_CONSENT"));
                 }
                 let consent = Consent::decode_body(&record.body)?;
-                if guests.accept_if(record, &e.members, wall, now, charge)? == Apply::CapacityDenied
-                {
+                if guests.accept_if(record, &e.members, wall, now, charge)? == Apply::CapacityDenied {
                     return Err(Error::Rpc(RpcFailure::GuestStateUnavailable));
                 }
                 Some(consent.local_service)
@@ -255,18 +224,9 @@ impl Node {
             wall,
             now,
         )?;
-        scope(
-            &mut p.registry,
-            &mut policy,
-            &e.members,
-            own,
-            &context,
-            wall,
-            now,
-        )?;
+        scope(&mut p.registry, &mut policy, &e.members, own, &context, wall, now)?;
         if publish {
-            if policy.snapshot() != p.policy.snapshot() || guests.snapshot() != p.guests.snapshot()
-            {
+            if policy.snapshot() != p.policy.snapshot() || guests.snapshot() != p.guests.snapshot() {
                 p.persist_all(policy, guests)?;
             }
             p.store.ensure_healthy()?;

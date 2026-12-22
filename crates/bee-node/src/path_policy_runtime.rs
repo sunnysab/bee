@@ -1,7 +1,5 @@
 use super::Endpoint;
-use bee_core::path_policy::{
-    CompiledPathPolicy, Effective, PathFamily, PolicyAuthority, RoutePolicy,
-};
+use bee_core::path_policy::{CompiledPathPolicy, Effective, PathFamily, PolicyAuthority, RoutePolicy};
 use bee_core::{Error, NodeId, PathId, Result, control::Payload, label::RelayPolicy};
 use bee_path::Installer;
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,8 +68,7 @@ impl PathPolicyRuntime {
                 .unwrap_or_default();
             u8::from(matches!(
                 (preferred, endpoint.address.is_ipv6()),
-                (super::bind::FamilyPreference::PreferIpv4, true)
-                    | (super::bind::FamilyPreference::PreferIpv6, false)
+                (super::bind::FamilyPreference::PreferIpv4, true) | (super::bind::FamilyPreference::PreferIpv6, false)
             ))
         }
         #[cfg(not(target_os = "linux"))]
@@ -94,9 +91,7 @@ impl PathPolicyRuntime {
     pub(super) fn check_policy_distance(&self, peer: NodeId, distance: usize) -> Result<()> {
         match self.effective_path_rule(peer) {
             Some(Effective::Conflict) => Err(Error::Path(bee_core::PathError::PolicyConflict)),
-            Some(Effective::Rule { route, .. })
-                if !bee_core::path_policy::allows_hop_count(route, distance) =>
-            {
+            Some(Effective::Rule { route, .. }) if !bee_core::path_policy::allows_hop_count(route, distance) => {
                 Err(Error::Path(match route {
                     RoutePolicy::RelayOnly => bee_core::PathError::PolicyNoRelayPath,
                     _ => bee_core::PathError::PolicyDirectOnly,
@@ -150,10 +145,7 @@ impl PathPolicyRuntime {
         if self.local.is_empty() && self.governed.is_empty() {
             return Ok(requested);
         }
-        let hops = self
-            .paths
-            .hops(path)
-            .ok_or(Error::Invalid("UNKNOWN_PATH"))?;
+        let hops = self.paths.hops(path).ok_or(Error::Invalid("UNKNOWN_PATH"))?;
         self.hops_policy_family(hops, requested, local)
     }
 
@@ -184,11 +176,7 @@ impl PathPolicyRuntime {
         Ok(required)
     }
 
-    pub(super) fn forward_control_family(
-        &self,
-        bytes: &[u8],
-        local: NodeId,
-    ) -> Result<Option<bool>> {
+    pub(super) fn forward_control_family(&self, bytes: &[u8], local: NodeId) -> Result<Option<bool>> {
         if self.local.is_empty() && self.governed.is_empty() {
             return Ok(None);
         }
@@ -197,11 +185,7 @@ impl PathPolicyRuntime {
         self.policy_control_family(&payload, local)
     }
 
-    pub(super) fn policy_control_family(
-        &self,
-        payload: &Payload,
-        local: NodeId,
-    ) -> Result<Option<bool>> {
+    pub(super) fn policy_control_family(&self, payload: &Payload, local: NodeId) -> Result<Option<bool>> {
         if matches!(payload, Payload::Release { .. } | Payload::Abort { .. }) {
             return Ok(None);
         }

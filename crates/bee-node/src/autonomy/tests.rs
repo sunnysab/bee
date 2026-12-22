@@ -5,8 +5,7 @@ use std::path::PathBuf;
 const WALL: u64 = 1000;
 #[test]
 fn publishes_three_and_four_bound_endpoints_in_bind_order() {
-    let binds =
-        ["127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0", "[::1]:0"].map(|text| text.parse().unwrap());
+    let binds = ["127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0", "[::1]:0"].map(|text| text.parse().unwrap());
     for count in 3..=4 {
         let mut lab = Lab::with_bindings(1, true, Limits::default(), |_| binds[..count].to_vec());
         let node = &mut lab.nodes[0];
@@ -40,15 +39,9 @@ fn publishes_three_and_four_bound_endpoints_in_bind_order() {
 
 #[test]
 fn four_binds_leave_signed_slots_for_external_observations() {
-    let bound = ["127.0.0.1:1", "127.0.0.2:2", "127.0.0.3:3", "[::1]:4"]
+    let bound = ["127.0.0.1:1", "127.0.0.2:2", "127.0.0.3:3", "[::1]:4"].map(|address| address.parse().unwrap());
+    let [stun, mapped, reflected, extra] = ["198.51.100.1:1", "198.51.100.2:2", "198.51.100.3:3", "198.51.100.4:4"]
         .map(|address| address.parse().unwrap());
-    let [stun, mapped, reflected, extra] = [
-        "198.51.100.1:1",
-        "198.51.100.2:2",
-        "198.51.100.3:3",
-        "198.51.100.4:4",
-    ]
-    .map(|address| address.parse().unwrap());
     let mut endpoints = bound_endpoint_hints(bound);
     append_observed_hints(
         &mut endpoints,
@@ -85,9 +78,7 @@ fn bind_rejects_duplicate_socket_addresses_before_opening_any() {
 fn publishes_distinct_live_stun_observations_from_both_bound_sockets() {
     use bee_wire::stun::binding_success;
     let mut lab = Lab::with_bindings(1, true, Limits::default(), |_| {
-        ["127.0.0.1:0", "127.0.0.2:0"]
-            .map(|a| a.parse().unwrap())
-            .to_vec()
+        ["127.0.0.1:0", "127.0.0.2:0"].map(|a| a.parse().unwrap()).to_vec()
     });
     let node = &mut lab.nodes[0];
     let bound = node.addresses().unwrap();
@@ -205,9 +196,7 @@ fn cross_link_receive_and_local_withdrawal() {
     node.receive_cross_link(&session, &incoming.encode().unwrap(), WALL, 0)
         .unwrap();
     let topology = &mut node.enrollment.as_mut().unwrap().autonomy.topology;
-    topology
-        .insert_cross_link(local.clone(), &session, WALL, 0)
-        .unwrap();
+    topology.insert_cross_link(local.clone(), &session, WALL, 0).unwrap();
     assert_eq!(topology.cross_adjacency(WALL, 0).edges.len(), 1);
     assert!(matches!(
         node.publish_cross_link_down(&session, WALL, 0),
@@ -228,12 +217,7 @@ fn cross_link_receive_and_local_withdrawal() {
     let state = &mut node.enrollment.as_mut().unwrap().autonomy;
     assert!(state.cross_links.is_empty());
     assert!(state.topology.cross_adjacency(WALL, 0).edges.is_empty());
-    assert!(
-        !state
-            .topology
-            .insert_cross_link(local, &session, WALL, 0)
-            .unwrap()
-    );
+    assert!(!state.topology.insert_cross_link(local, &session, WALL, 0).unwrap());
 }
 
 #[test]
@@ -277,11 +261,7 @@ fn cross_link_flood_reaches_member_without_peering_session() {
         .receive_cross_link(&session, &incoming.encode().unwrap(), WALL + 5, 5000)
         .unwrap();
     // 本测试没有真实 peering 会话，单播失败，但签名记录仍进入本网泛洪。
-    assert!(
-        gateway
-            .publish_cross_link(&session, true, WALL + 5, 5000)
-            .is_err()
-    );
+    assert!(gateway.publish_cross_link(&session, true, WALL + 5, 5000).is_err());
     assert_eq!(
         gateway
             .enrollment
@@ -296,15 +276,7 @@ fn cross_link_flood_reaches_member_without_peering_session() {
     );
     lab.pump(5025, 6000);
     let state = &lab.nodes[1].enrollment.as_ref().unwrap();
-    assert_eq!(
-        state
-            .autonomy
-            .topology
-            .cross_adjacency(WALL + 6, 6000)
-            .edges
-            .len(),
-        1
-    );
+    assert_eq!(state.autonomy.topology.cross_adjacency(WALL + 6, 6000).edges.len(), 1);
     assert!(state.members.get(&remote.id(), WALL + 6, 6000).is_err());
     assert!(
         !state
@@ -326,14 +298,7 @@ fn link_cost_changes_publish_once_and_retry_after_failure() {
     let now = 5000;
     let endpoint = node.ready_data_endpoint(peer, now, Some(false)).unwrap();
     let key = (peer, endpoint.kind());
-    assert!(
-        node.enrollment
-            .as_ref()
-            .unwrap()
-            .autonomy
-            .links
-            .contains_key(&key)
-    );
+    assert!(node.enrollment.as_ref().unwrap().autonomy.links.contains_key(&key));
     node.enrollment.as_mut().unwrap().autonomy.queue.clear();
     node.transports
         .neighbors
@@ -389,16 +354,10 @@ fn link_cost_changes_publish_once_and_retry_after_failure() {
     let expires = node.enrollment.as_ref().unwrap().own.claims.expires;
     node.enrollment.as_mut().unwrap().own.claims.expires = wall;
     assert!(node.publish_links(false, wall, now).is_err());
-    assert_eq!(
-        node.enrollment.as_ref().unwrap().autonomy.links[&key].2,
-        506
-    );
+    assert_eq!(node.enrollment.as_ref().unwrap().autonomy.links[&key].2, 506);
     node.enrollment.as_mut().unwrap().own.claims.expires = expires;
     node.publish_links(false, wall, now).unwrap();
-    assert_eq!(
-        node.enrollment.as_ref().unwrap().autonomy.links[&key].2,
-        705
-    );
+    assert_eq!(node.enrollment.as_ref().unwrap().autonomy.links[&key].2, 705);
 }
 
 #[test]
@@ -457,11 +416,7 @@ impl Lab {
         count: usize,
         seed: bool,
         limits: Limits,
-        prepare: impl FnOnce(
-            &Identity,
-            &[Identity],
-            &std::path::Path,
-        ) -> Vec<bee_local_config::management_store::Config>,
+        prepare: impl FnOnce(&Identity, &[Identity], &std::path::Path) -> Vec<bee_local_config::management_store::Config>,
     ) -> Self {
         Self::with_prepared_bindings(
             (0..count).map(|_| Identity::generate().unwrap()).collect(),
@@ -478,12 +433,7 @@ impl Lab {
     fn with_families(count: usize, relay_data: bool, dual: bool) -> Self {
         Self::with_families_and_limits(count, relay_data, dual, Limits::default())
     }
-    fn with_families_and_limits(
-        count: usize,
-        relay_data: bool,
-        dual: bool,
-        limits: Limits,
-    ) -> Self {
+    fn with_families_and_limits(count: usize, relay_data: bool, dual: bool, limits: Limits) -> Self {
         let addresses = if dual {
             vec!["127.0.0.1:0".parse().unwrap(), "[::1]:0".parse().unwrap()]
         } else {
@@ -550,9 +500,7 @@ impl Lab {
             let commit = state.prepare(op, root, WALL).unwrap();
             state.accept(commit).unwrap();
         };
-        for (pool, address, prefix_len) in
-            [([0xa1; 16], "10.0.0.0", 24), ([0xa2; 16], "fd00::", 64)]
-        {
+        for (pool, address, prefix_len) in [([0xa1; 16], "10.0.0.0", 24), ([0xa2; 16], "fd00::", 64)] {
             apply(Action::SetIpPool(gov::SetIpPool {
                 pool: pool.try_into().unwrap(),
                 realm: [1; 16].try_into().unwrap(),
@@ -635,13 +583,8 @@ impl Lab {
                     realm: [1; 16].try_into().unwrap(),
                     initialize: true,
                 };
-                bee_local_config::management_store::initialize_rejoin(
-                    &config,
-                    [7; 6],
-                    identity.id(),
-                    state.clone(),
-                )
-                .unwrap();
+                bee_local_config::management_store::initialize_rejoin(&config, [7; 6], identity.id(), state.clone())
+                    .unwrap();
                 config.initialize = false;
                 config
             })
@@ -653,11 +596,7 @@ impl Lab {
         relay_data: bool,
         limits: Limits,
         addresses: impl Fn(usize) -> Vec<SocketAddr>,
-        prepare: impl FnOnce(
-            &Identity,
-            &[Identity],
-            &std::path::Path,
-        ) -> Vec<bee_local_config::management_store::Config>,
+        prepare: impl FnOnce(&Identity, &[Identity], &std::path::Path) -> Vec<bee_local_config::management_store::Config>,
     ) -> Self {
         let root = Identity::generate().unwrap();
         let n = u64::from_be_bytes(bee_core::random().unwrap());
@@ -733,8 +672,7 @@ impl Lab {
                                 break false;
                             }
                             // Peeking clears the ICMP error; data can still be queued behind it.
-                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
                             Err(error) => panic!("lab socket peek: {error}"),
                         }
                     }
@@ -772,11 +710,7 @@ impl Lab {
                     if n.service_pending() {
                         worked = true;
                         let result = crate::runtime::handle().block_on(async {
-                            tokio::time::timeout_at(
-                                tokio::time::Instant::from_std(deadline),
-                                n.flush_service(),
-                            )
-                            .await
+                            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), n.flush_service()).await
                         });
                         if let Ok(result) = result {
                             result.unwrap();
@@ -784,14 +718,10 @@ impl Lab {
                     }
                     // Drain signed management/IPAM publication just like service commits;
                     // otherwise the next simulated tick can race the real disk worker.
-                    while self.nodes[index].management_pending()
-                        && std::time::Instant::now() < deadline
-                    {
+                    while self.nodes[index].management_pending() && std::time::Instant::now() < deadline {
                         worked = true;
                         std::thread::sleep(std::time::Duration::from_millis(1));
-                        self.nodes[index]
-                            .management_tick(WALL + now / 1000, now)
-                            .unwrap();
+                        self.nodes[index].management_tick(WALL + now / 1000, now).unwrap();
                     }
                     if std::time::Instant::now() >= deadline {
                         break;
@@ -815,9 +745,10 @@ impl Lab {
                         .collect::<Vec<_>>()
                 );
                 if !worked
-                    && !self.nodes.iter().any(|node| {
-                        node.service_pending() || node.management_pending() || socket_pending(node)
-                    })
+                    && !self
+                        .nodes
+                        .iter()
+                        .any(|node| node.service_pending() || node.management_pending() || socket_pending(node))
                 {
                     break;
                 }
@@ -825,9 +756,7 @@ impl Lab {
         }
         let elapsed = started.elapsed();
         if elapsed > std::time::Duration::from_secs(15) {
-            eprintln!(
-                "lab pump {start}..={end}: elapsed {elapsed:?}, ticks {ticks}, rounds {rounds}, wall limit 30s"
-            );
+            eprintln!("lab pump {start}..={end}: elapsed {elapsed:?}, ticks {ticks}, rounds {rounds}, wall limit 30s");
         }
     }
 }
@@ -854,25 +783,11 @@ fn non_expiring_ticket_flood_keeps_a_bounded_queue_without_deadline_overflow() {
     let peer = lab.nodes[1].id();
     let node = &mut lab.nodes[0];
     node.enrollment.as_mut().unwrap().autonomy.queue.clear();
-    node.flood(
-        Key::Ticket(peer),
-        vec![1],
-        u64::MAX,
-        FloodSource::Local,
-        WALL + 1,
-        1000,
-    );
+    node.flood(Key::Ticket(peer), vec![1], u64::MAX, FloodSource::Local, WALL + 1, 1000);
     let queue = &node.enrollment.as_ref().unwrap().autonomy.queue;
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0].deadline, u64::MAX);
-    node.flood(
-        Key::Ticket(peer),
-        vec![2],
-        u64::MAX,
-        FloodSource::Local,
-        WALL + 1,
-        1000,
-    );
+    node.flood(Key::Ticket(peer), vec![2], u64::MAX, FloodSource::Local, WALL + 1, 1000);
     let queue = &node.enrollment.as_ref().unwrap().autonomy.queue;
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0].bytes, [2]);
@@ -943,10 +858,7 @@ fn new_signed_announcement_overtakes_cached_repairs_without_more_gossip_slots() 
             .node_record(&id, WALL + 7, 7000)
             .unwrap()
             .sequence;
-        assert_eq!(
-            observed, sequence,
-            "latest signed announcement missed a recipient"
-        );
+        assert_eq!(observed, sequence, "latest signed announcement missed a recipient");
         let sent = relay
             .node_gossip_events()
             .find(|event| {
@@ -991,10 +903,7 @@ fn refreshing_local_announcement_does_not_starve_pending_neighbors() {
         relay.announce_to_neighbor(peer, WALL + 5, 5000);
     }
     assert_eq!(
-        relay
-            .local_node_gossip_pending()
-            .copied()
-            .collect::<Vec<_>>(),
+        relay.local_node_gossip_pending().copied().collect::<Vec<_>>(),
         [first, second]
     );
     for now in [5000, 6000, 7000] {
@@ -1008,10 +917,7 @@ fn refreshing_local_announcement_does_not_starve_pending_neighbors() {
         node.poll(WALL + 7, 7000).unwrap();
         assert!(
             node.node_gossip_events().any(|event| {
-                event.stage == "received"
-                    && event.origin == own
-                    && event.sequence > original
-                    && event.error.is_none()
+                event.stage == "received" && event.origin == own && event.sequence > original && event.error.is_none()
             }),
             "neighbor {:?} missed every newly signed version",
             node.id()
@@ -1042,19 +948,14 @@ fn refreshing_a_signed_link_does_not_starve_pending_neighbors() {
     let before = state.sent;
     for (now, target) in [5000, 6000, 7000].into_iter().zip(targets) {
         let wall = WALL + now / 1000;
-        origin
-            .publish_record(prior.body.clone(), wall, now)
-            .unwrap();
+        origin.publish_record(prior.body.clone(), wall, now).unwrap();
         let state = &origin.enrollment.as_ref().unwrap().autonomy;
         assert_eq!(state.queue.len(), 1);
         assert!(state.queue[0].key == key);
         assert_eq!(state.queue[0].targets.front(), Some(&target));
         origin.autonomy_tick(wall, now).unwrap();
     }
-    assert_eq!(
-        origin.enrollment.as_ref().unwrap().autonomy.sent,
-        before + 3
-    );
+    assert_eq!(origin.enrollment.as_ref().unwrap().autonomy.sent, before + 3);
     for recipient in recipients {
         recipient.poll(WALL + 7, 7000).unwrap();
         assert!(
@@ -1157,10 +1058,7 @@ fn restarted_peer_uses_one_link_slot_for_its_authenticated_link() {
     );
     home.publish_links(false, wall, now).unwrap();
     let state = &home.enrollment.as_ref().unwrap().autonomy;
-    assert_eq!(
-        state.first_links.get(&(peer, TransportKind::Udp4)),
-        Some(&epoch)
-    );
+    assert_eq!(state.first_links.get(&(peer, TransportKind::Udp4)), Some(&epoch));
     home.flood(
         Key::Ticket(other),
         ticket.encode().unwrap(),
@@ -1178,24 +1076,8 @@ fn restarted_peer_uses_one_link_slot_for_its_authenticated_link() {
     assert_eq!(state.sent, before + 1);
     assert!(!state.prefer_first_link && !state.prefer_repair);
     assert!(state.first_links.is_empty());
-    assert_eq!(
-        state
-            .queue
-            .iter()
-            .find(|f| f.key == direct)
-            .unwrap()
-            .targets,
-        [other]
-    );
-    assert_eq!(
-        state
-            .queue
-            .iter()
-            .find(|f| f.key == repair)
-            .unwrap()
-            .targets,
-        [peer]
-    );
+    assert_eq!(state.queue.iter().find(|f| f.key == direct).unwrap().targets, [other]);
+    assert_eq!(state.queue.iter().find(|f| f.key == repair).unwrap().targets, [peer]);
 }
 
 #[test]
@@ -1253,12 +1135,7 @@ fn own_node_and_forwarded_nodes_both_get_fresh_announcement_turns() {
     state.prefer_node = true;
     state.prefer_own_node = true;
     let before = state.sent;
-    let body = state
-        .topology
-        .node_record(&own, wall, now)
-        .unwrap()
-        .body
-        .clone();
+    let body = state.topology.node_record(&own, wall, now).unwrap().body.clone();
     let link = state
         .topology
         .records(wall, now)
@@ -1332,9 +1209,7 @@ fn own_node_and_forwarded_nodes_both_get_fresh_announcement_turns() {
         .expect("the forwarded Node backlog consumed every fresh Node turn");
     assert!(
         home.node_gossip_events()
-            .any(|event| event.stage == "udp_sent"
-                && event.origin != own
-                && event.at_ms > refreshed.at_ms)
+            .any(|event| event.stage == "udp_sent" && event.origin != own && event.at_ms > refreshed.at_ms)
     );
     let peer = [work, campus, workstation]
         .into_iter()
@@ -1370,12 +1245,7 @@ fn own_announcement_status_distinguishes_a_pending_target_from_a_udp_send() {
     state.manual_punch_peers.insert(destination);
     state.next_publish = 10_000;
     state.next_entropy = 10_000;
-    let body = state
-        .topology
-        .node_record(&own, wall, now)
-        .unwrap()
-        .body
-        .clone();
+    let body = state.topology.node_record(&own, wall, now).unwrap().body.clone();
     node.publish_record(body.clone(), wall, now).unwrap();
     let sequence = node.current_local_publication(now).unwrap();
     assert!(node.local_node_gossip_pending().eq([&destination]));
@@ -1389,16 +1259,14 @@ fn own_announcement_status_distinguishes_a_pending_target_from_a_udp_send() {
 
     node.autonomy_tick(wall, now).unwrap();
     assert_eq!(node.local_node_gossip_pending().count(), 0);
-    let sent = node
-        .local_node_gossip_events(Some(sequence))
-        .next()
-        .unwrap();
+    let sent = node.local_node_gossip_events(Some(sequence)).next().unwrap();
     assert_eq!((sent.neighbor, sent.stage), (destination, "udp_sent"));
     assert!(sent.message_id.is_some());
     peer.poll(wall, now).unwrap();
-    assert!(peer.node_gossip_events().any(|event| {
-        event.stage == "received" && event.message_id == sent.message_id && event.error.is_none()
-    }));
+    assert!(
+        peer.node_gossip_events()
+            .any(|event| { event.stage == "received" && event.message_id == sent.message_id && event.error.is_none() })
+    );
 
     // The fixture marks a live address with no matching socket family. No packet is sent.
     let neighbor = node.transports.neighbors.get_mut(&destination).unwrap();
@@ -1475,17 +1343,8 @@ fn native_dynamic_peer_does_not_consume_an_attempt_before_a_public_offer() {
                 Some((peer, address)),
                 "the first attempt is still available"
             );
-            let mut body = e
-                .autonomy
-                .topology
-                .node_record(&own, wall, now)
-                .unwrap()
-                .body
-                .clone();
-            let Body::Node {
-                ref mut endpoints, ..
-            } = body
-            else {
+            let mut body = e.autonomy.topology.node_record(&own, wall, now).unwrap().body.clone();
+            let Body::Node { ref mut endpoints, .. } = body else {
                 unreachable!()
             };
             endpoints.push(EndpointHint {
@@ -1568,10 +1427,7 @@ fn native_dial_failure_stops_discovery_without_reinserting_work() {
             assert_eq!(e.autonomy.dials, dials);
             assert_eq!(node.signer.remaining(), remaining - 1);
             assert_eq!(
-                node.pending
-                    .keys()
-                    .copied()
-                    .collect::<std::collections::BTreeSet<_>>(),
+                node.pending.keys().copied().collect::<std::collections::BTreeSet<_>>(),
                 pending
             );
             assert!(
@@ -1613,16 +1469,8 @@ fn native_flood_send_failure_stops_with_remaining_targets_owned_by_outer_operati
         let result = node.native_operation(|node| {
             let result = node.autonomy_tick(WALL + 1, 1000);
             assert!(result.is_err());
-            assert_eq!(
-                node.stats.control_errors,
-                errors + 1,
-                "flood send error branch"
-            );
-            let state = &node
-                .enrollment
-                .as_ref()
-                .expect("deferred metadata")
-                .autonomy;
+            assert_eq!(node.stats.control_errors, errors + 1, "flood send error branch");
+            let state = &node.enrollment.as_ref().expect("deferred metadata").autonomy;
             assert_eq!(state.sent, before);
             assert_eq!(state.queue.len(), 1);
             assert_eq!(state.queue[0].targets.len(), 1, "only one send attempted");
@@ -1670,13 +1518,7 @@ fn bootstrap_only_nodes_discover_peers_and_confirm_real_bilateral_links_without_
 fn dualstack_bootstrap_dead_first_ipv4_pin_still_validates_the_live_ipv6_pin() {
     let mut lab = Lab::dual(2);
     let root = lab.nodes[0].id();
-    let pinned = lab.nodes[1]
-        .enrollment
-        .as_ref()
-        .expect("enabled")
-        .autonomy
-        .seeds[&root]
-        .clone();
+    let pinned = lab.nodes[1].enrollment.as_ref().expect("enabled").autonomy.seeds[&root].clone();
     assert!(
         pinned.iter().any(SocketAddr::is_ipv4) && pinned.iter().any(SocketAddr::is_ipv6),
         "fixture pins both families, actual {pinned:?}"
@@ -1689,17 +1531,11 @@ fn dualstack_bootstrap_dead_first_ipv4_pin_still_validates_the_live_ipv6_pin() {
         .iter()
         .position(|socket| socket.local_addr().is_ok_and(|local| local.is_ipv4()))
         .expect("dual-stack lab binds one IPv4 socket per node");
-    let dead_v4 = lab.nodes[0]
-        .transports
-        .sockets
-        .remove(index)
-        .expect("IPv4 socket");
+    let dead_v4 = lab.nodes[0].transports.sockets.remove(index).expect("IPv4 socket");
     let end = 19_500;
     lab.pump(0, 0);
     assert!(lab.nodes[1].session_engine.handshakes.values().any(|h| {
-        h.mode == Mode::NeighborAuth
-            && h.peer == root
-            && h.address.is_some_and(|address| address.is_ipv4())
+        h.mode == Mode::NeighborAuth && h.peer == root && h.address.is_some_and(|address| address.is_ipv4())
     }));
     lab.pump(25, end);
     let leaf = &lab.nodes[1];
@@ -1769,13 +1605,7 @@ fn failed_bootstrap_dial_records_the_error_without_granting_new_attempts() {
     assert_eq!(leaf.stats.last_drop, Some(DropReason::Other));
     assert_eq!(leaf.stats.drop_reasons.get(&DropReason::Other), Some(&1));
     assert_eq!(leaf.enrollment.as_ref().unwrap().autonomy.dials, 1);
-    assert!(
-        !leaf
-            .session_engine
-            .handshakes
-            .values()
-            .any(|h| h.peer == root)
-    );
+    assert!(!leaf.session_engine.handshakes.values().any(|h| h.peer == root));
 }
 
 #[test]
@@ -1804,9 +1634,7 @@ fn cached_records_repair_a_lost_initial_node_flood_without_a_new_signed_version(
                     .is_some_and(|r| r.id() == b && matches!(r.body, Body::Node { .. }));
                 if discard {
                     dropped += 1;
-                } else if let Err(error) =
-                    a.datagram(src, &mut buf[..len], WALL + now / 1000, now, true)
-                {
+                } else if let Err(error) = a.datagram(src, &mut buf[..len], WALL + now / 1000, now, true) {
                     a.record_drop(error);
                 }
             }
@@ -1873,25 +1701,14 @@ fn authority_revocation_is_relayed_and_old_records_cannot_restore_the_subject() 
     let b = lab.nodes[2].id();
     let old = lab.nodes[2].enrollment.as_ref().unwrap().own.clone();
     let revoke = grant(&lab.root, old.claims.subject, 2, true);
-    lab.nodes[0]
-        .publish_member_ticket(revoke, WALL + 3, 3000)
-        .unwrap();
+    lab.nodes[0].publish_member_ticket(revoke, WALL + 3, 3000).unwrap();
     lab.pump(3025, 6500);
     for n in &lab.nodes[..2] {
         assert!(n.trust.member(&b).is_err(), "stats={:?}", n.stats);
-        assert!(
-            !n.mesh_topology(WALL + 6, 6500)
-                .unwrap()
-                .nodes
-                .contains_key(&b)
-        );
+        assert!(!n.mesh_topology(WALL + 6, 6500).unwrap().nodes.contains_key(&b));
         assert!(n.neighbor_epoch(b).is_none());
     }
-    assert!(
-        lab.nodes[1]
-            .admit_member_ticket(old, WALL + 6, 6500)
-            .is_err()
-    );
+    assert!(lab.nodes[1].admit_member_ticket(old, WALL + 6, 6500).is_err());
     assert!(lab.nodes[2].session_engine.hop_preferred.is_empty());
 }
 #[test]
@@ -1901,21 +1718,12 @@ fn unpossessed_authority_grants_are_only_relay_material_not_membership() {
     let identity = Identity::generate().unwrap();
     let id = identity.id();
     let t = grant(&lab.root, identity.public(), 1, false);
-    lab.nodes[0]
-        .publish_member_ticket(t, WALL + 1, 1500)
-        .unwrap();
+    lab.nodes[0].publish_member_ticket(t, WALL + 1, 1500).unwrap();
     lab.pump(1525, 2500);
     for n in &lab.nodes {
         assert!(n.trust.member(&id).is_err());
         assert!(n.enrollment.as_ref().unwrap().members.ticket(&id).is_none());
-        assert!(
-            n.enrollment
-                .as_ref()
-                .unwrap()
-                .autonomy
-                .tickets
-                .contains_key(&id)
-        );
+        assert!(n.enrollment.as_ref().unwrap().autonomy.tickets.contains_key(&id));
     }
 }
 #[test]
@@ -1989,9 +1797,7 @@ fn cached_revision_five_prevents_intermediate_revision_three_from_rolling_back_a
     claims.revision = 5;
     claims.relay = false;
     let latest = Ticket::sign(claims.clone(), &lab.root).unwrap();
-    lab.nodes[0]
-        .publish_member_ticket(latest, WALL + 2, 2000)
-        .unwrap();
+    lab.nodes[0].publish_member_ticket(latest, WALL + 2, 2000).unwrap();
     claims.revision = 3;
     claims.relay = true;
     let intermediate = Ticket::sign(claims, &lab.root).unwrap();
@@ -2060,15 +1866,7 @@ fn stale_signed_boot_record_cannot_retire_the_current_boot_before_replay_rejecti
     if let Body::Node { boot, .. } = &mut body {
         *boot = [19; 16];
     }
-    let fresh = Record::sign(
-        body,
-        &lab.nodes[2].identity,
-        [7; 6],
-        100_000,
-        WALL + 2,
-        WALL + 22,
-    )
-    .unwrap();
+    let fresh = Record::sign(body, &lab.nodes[2].identity, [7; 6], 100_000, WALL + 2, WALL + 22).unwrap();
     lab.nodes[0]
         .receive_autonomy(ingress, &fresh.encode().unwrap(), WALL + 2, 2000)
         .unwrap();
@@ -2201,33 +1999,29 @@ fn expired_pinned_bootstrap_waits_for_retained_attempt_history_before_reseeding(
         .unwrap();
     assert_eq!(sequence, 1);
     assert_eq!(hints[0].address, address);
-    assert_eq!(
-        (node.stats.udp_sent_frames, node.signer.remaining()),
-        before
-    );
+    assert_eq!((node.stats.udp_sent_frames, node.signer.remaining()), before);
 }
 
 #[test]
 fn colliding_private_tuple_is_not_identity_and_never_becomes_a_local_dial_target() {
     let stranger = Identity::generate().unwrap();
-    let mut lab =
-        Lab::with_prepared_management(2, true, Limits::default(), |root, identities, dir| {
-            let state = Lab::management_state(
-                root,
-                identities,
-                true,
-                [bee_core::management::Action::AddMember(
-                    bee_core::management::AddMember {
-                        group: None,
-                        node: stranger.id(),
-                        expires: bee_core::management::PERMANENT,
-                        relay: true,
-                        data: true,
-                    },
-                )],
-            );
-            Lab::management_configs(root, identities, dir, &state)
-        });
+    let mut lab = Lab::with_prepared_management(2, true, Limits::default(), |root, identities, dir| {
+        let state = Lab::management_state(
+            root,
+            identities,
+            true,
+            [bee_core::management::Action::AddMember(
+                bee_core::management::AddMember {
+                    group: None,
+                    node: stranger.id(),
+                    expires: bee_core::management::PERMANENT,
+                    relay: true,
+                    data: true,
+                },
+            )],
+        );
+        Lab::management_configs(root, identities, dir, &state)
+    });
     lab.pump(0, 1000);
     let ingress = lab.nodes[1].id();
     let ticket = grant(&lab.root, stranger.public(), 1, false);

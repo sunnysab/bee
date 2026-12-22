@@ -55,19 +55,12 @@ impl Node {
                         .get(fact.socket)
                         .and_then(|s| s.local_addr().ok())
                         == Some(fact.local_addr)
-                    && !self
-                        .transports
-                        .tcp
-                        .contains_key(&(fact.socket, fact.server))
-                    && self
-                        .transports
-                        .neighbors
-                        .get(&fact.bootstrap)
-                        .is_some_and(|n| {
-                            n.validated
-                                .get(&(fact.socket, fact.server))
-                                .is_some_and(|until| *until > now)
-                        })
+                    && !self.transports.tcp.contains_key(&(fact.socket, fact.server))
+                    && self.transports.neighbors.get(&fact.bootstrap).is_some_and(|n| {
+                        n.validated
+                            .get(&(fact.socket, fact.server))
+                            .is_some_and(|until| *until > now)
+                    })
             })
             .cloned()
             .collect()
@@ -105,10 +98,7 @@ impl Node {
     ) {
         if self.check_native().is_err()
             || self.check_member_lease(bootstrap, now, false).is_err()
-            || self
-                .transports
-                .tcp
-                .contains_key(&(endpoint.socket, endpoint.address))
+            || self.transports.tcp.contains_key(&(endpoint.socket, endpoint.address))
         {
             return;
         }
@@ -147,9 +137,7 @@ impl Node {
             e.autonomy.reflections.remove(&key);
             return;
         }
-        if !e.autonomy.reflections.contains_key(&key)
-            && e.autonomy.reflections.len() >= MAX_OBSERVATIONS
-        {
+        if !e.autonomy.reflections.contains_key(&key) && e.autonomy.reflections.len() >= MAX_OBSERVATIONS {
             return;
         }
         e.autonomy.reflections.insert(
@@ -186,9 +174,7 @@ pub(crate) fn reflected_observation_refused(ip: std::net::IpAddr, local: &[Socke
         return false;
     }
     match ip {
-        std::net::IpAddr::V4(ip) => {
-            !bee_core::native::public_dht_target(std::net::SocketAddrV4::new(ip, 1))
-        }
+        std::net::IpAddr::V4(ip) => !bee_core::native::public_dht_target(std::net::SocketAddrV4::new(ip, 1)),
         std::net::IpAddr::V6(_) => true,
     }
 }

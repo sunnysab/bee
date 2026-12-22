@@ -25,21 +25,17 @@ fn read(path: &str, code: &'static str) -> Result<String> {
 fn namespace(file: &std::fs::File, code: &'static str) -> Result<u64> {
     let info = rustix::fs::fstatfs(file).map_err(|_| invalid(code))?;
     let metadata = file.metadata().map_err(|_| invalid(code))?;
-    require(
-        info.f_type as u64 == NSFS_MAGIC && metadata.ino() != 0,
-        code,
-    )?;
+    require(info.f_type as u64 == NSFS_MAGIC && metadata.ino() != 0, code)?;
     Ok(metadata.ino())
 }
 fn inode(name: &str) -> Result<u64> {
-    let file = std::fs::File::open(format!("/proc/thread-self/ns/{name}"))
-        .map_err(|_| invalid("NATIVE_FIXTURE_NAMESPACE"))?;
+    let file =
+        std::fs::File::open(format!("/proc/thread-self/ns/{name}")).map_err(|_| invalid("NATIVE_FIXTURE_NAMESPACE"))?;
     namespace(&file, "NATIVE_FIXTURE_NAMESPACE")
 }
 /// Owning user namespace of the current net namespace, resolved by the kernel.
 fn owner_userns() -> Result<u64> {
-    let file = std::fs::File::open("/proc/thread-self/ns/net")
-        .map_err(|_| invalid("NATIVE_FIXTURE_OWNER"))?;
+    let file = std::fs::File::open("/proc/thread-self/ns/net").map_err(|_| invalid("NATIVE_FIXTURE_OWNER"))?;
     // SAFETY: the descriptor is a live netns reference; NS_GET_USERNS returns a new owned fd
     // or -1 and takes no pointer arguments.
     let owned = unsafe { libc::ioctl(file.as_raw_fd(), NS_GET_USERNS) };
@@ -60,11 +56,7 @@ fn uid_map() -> Result<u32> {
         .and_then(|value| value.parse::<u32>().ok())
         .ok_or(invalid("NATIVE_FIXTURE_UIDMAP"))?;
     require(
-        lines.next().is_none()
-            && fields.len() == 3
-            && fields[0] == "0"
-            && fields[2] == "1"
-            && host != 0,
+        lines.next().is_none() && fields.len() == 3 && fields[0] == "0" && fields[2] == "1" && host != 0,
         "NATIVE_FIXTURE_UIDMAP",
     )?;
     Ok(host)
@@ -77,26 +69,19 @@ fn unprivileged() -> Result<()> {
             .lines()
             .find(|line| line.starts_with(key))
             .ok_or(invalid("NATIVE_FIXTURE_ACTOR"))?;
-        require(
-            line[key.len()..].trim() == ZERO_CAPS,
-            "NATIVE_FIXTURE_ACTOR",
-        )?;
+        require(line[key.len()..].trim() == ZERO_CAPS, "NATIVE_FIXTURE_ACTOR")?;
     }
     // SAFETY: PR_GET_NO_NEW_PRIVS takes no pointer arguments and does not modify state.
     require(
         unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1,
         "NATIVE_FIXTURE_ACTOR",
     )?;
-    require(
-        rustix::process::geteuid().as_raw() == 0,
-        "NATIVE_FIXTURE_ACTOR",
-    )
+    require(rustix::process::geteuid().as_raw() == 0, "NATIVE_FIXTURE_ACTOR")
 }
 fn allowed_address(ip: IpAddr, discovery: bool, mapping: bool) -> bool {
     ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
         || ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
-        || ((discovery || mapping)
-            && matches!(ip, IpAddr::V4(v) if matches!(v.octets(), [11, 0, 0, 1..=3])))
+        || ((discovery || mapping) && matches!(ip, IpAddr::V4(v) if matches!(v.octets(), [11, 0, 0, 1..=3])))
         || (discovery && ip == IpAddr::V4(Ipv4Addr::new(10, 231, 0, 2)))
 }
 /// Only `lo` as the kernel reports it; the loopback flag and addresses are real facts.
@@ -105,12 +90,7 @@ fn check_interface(declared: &Interface, discovery: bool, mapping: bool) -> Resu
     let actual = kernel(declared)?;
     check_interface_facts(declared, &actual, discovery, mapping)
 }
-fn check_interface_facts(
-    declared: &Interface,
-    actual: &Kernel,
-    discovery: bool,
-    mapping: bool,
-) -> Result<()> {
+fn check_interface_facts(declared: &Interface, actual: &Kernel, discovery: bool, mapping: bool) -> Result<()> {
     require(
         actual.ipv6_complete
             && actual.loopback
@@ -148,8 +128,7 @@ fn only_loopback() -> Result<()> {
     )?;
     // SAFETY: the first name is NUL-terminated and another entry follows it.
     require(
-        unsafe { CStr::from_ptr(first.if_name) } == c"lo"
-            && unsafe { (*names.add(1)).if_index } == 0,
+        unsafe { CStr::from_ptr(first.if_name) } == c"lo" && unsafe { (*names.add(1)).if_index } == 0,
         "NATIVE_FIXTURE_INTERFACE_SET",
     )
 }
@@ -245,11 +224,7 @@ fn security_proc_paths_follow_the_executing_thread() {
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
         let stat = read("/proc/thread-self/stat", "NATIVE_FIXTURE_ACTOR").unwrap();
         assert_eq!(
-            stat.split_whitespace()
-                .next()
-                .unwrap()
-                .parse::<libc::c_long>()
-                .unwrap(),
+            stat.split_whitespace().next().unwrap().parse::<libc::c_long>().unwrap(),
             tid
         );
         assert_ne!(tid, unsafe { libc::getpid() } as libc::c_long);

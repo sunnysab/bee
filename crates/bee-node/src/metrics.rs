@@ -49,10 +49,8 @@ impl ProbeMetrics {
                 });
             }
         }
-        self.loss_ppm = Some(
-            ((self.probe_sent - self.probe_received) as u128 * 1_000_000 / self.probe_sent as u128)
-                as u32,
-        );
+        self.loss_ppm =
+            Some(((self.probe_sent - self.probe_received) as u128 * 1_000_000 / self.probe_sent as u128) as u32);
     }
 }
 

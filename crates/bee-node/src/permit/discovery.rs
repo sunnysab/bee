@@ -26,10 +26,7 @@ pub(super) mod routes {
         Ok(u16::from_ne_bytes(bytes))
     }
     fn aligned(length: usize) -> Result<usize> {
-        length
-            .checked_add(3)
-            .map(|n| n & !3)
-            .ok_or(Error::Invalid(ERROR))
+        length.checked_add(3).map(|n| n & !3).ok_or(Error::Invalid(ERROR))
     }
     fn attributes(mut bytes: &[u8]) -> Result<Vec<(u16, &[u8])>> {
         let mut out = Vec::new();
@@ -41,10 +38,7 @@ pub(super) mod routes {
             let len = half(&bytes[..2])? as usize;
             let kind = half(&bytes[2..4])?;
             let padded = aligned(len)?;
-            if len < 4
-                || padded > bytes.len()
-                || !seen.insert(kind)
-                || bytes[len..padded].iter().any(|byte| *byte != 0)
+            if len < 4 || padded > bytes.len() || !seen.insert(kind) || bytes[len..padded].iter().any(|byte| *byte != 0)
             {
                 return bad();
             }
@@ -108,8 +102,7 @@ pub(super) mod routes {
                 4 => oif = Some(word(value)?),
                 7 if family == libc::AF_INET as u8
                     && matches!(value, [127, 0, 0, 1] | [11, 0, 0, 1..=3] | [10, 231, 0, 2]) => {}
-                7 if family == libc::AF_INET6 as u8
-                    && value == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] => {}
+                7 if family == libc::AF_INET6 as u8 && value == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] => {}
                 6 if word(value)? == 0 => {}
                 12 if value.len() == 32 => {}
                 15 if word(value)? == 255 => {}
@@ -125,8 +118,7 @@ pub(super) mod routes {
             (kind == 2
                 && scope == 254
                 && ((prefix == 8 && dst == [127, 0, 0, 0])
-                    || (prefix == 32
-                        && matches!(dst, [127, 0, 0, 1] | [11, 0, 0, 1..=3] | [10, 231, 0, 2]))))
+                    || (prefix == 32 && matches!(dst, [127, 0, 0, 1] | [11, 0, 0, 1..=3] | [10, 231, 0, 2]))))
                 || (kind == 3 && scope == 253 && prefix == 32 && dst == [127, 255, 255, 255])
         } else {
             kind == 2
@@ -146,14 +138,7 @@ pub(super) mod routes {
         messages: usize,
     }
 
-    fn dump(
-        fd: BorrowedFd<'_>,
-        family: u8,
-        rules: bool,
-        seq: u32,
-        lo: u32,
-        budget: &mut DumpBudget,
-    ) -> Result<()> {
+    fn dump(fd: BorrowedFd<'_>, family: u8, rules: bool, seq: u32, lo: u32, budget: &mut DumpBudget) -> Result<()> {
         let mut request = [0u8; 28];
         request[..4].copy_from_slice(&28u32.to_ne_bytes());
         request[4..6].copy_from_slice(&(if rules { GET_RULE } else { GET_ROUTE }).to_ne_bytes());
@@ -230,12 +215,8 @@ pub(super) mod routes {
                 return bad();
             }
             let received = received as usize;
-            budget.bytes = budget
-                .bytes
-                .checked_add(received)
-                .ok_or(Error::Invalid(ERROR))?;
-            if budget.bytes > LIMIT || received > buffer.len() || Instant::now() >= budget.deadline
-            {
+            budget.bytes = budget.bytes.checked_add(received).ok_or(Error::Invalid(ERROR))?;
+            if budget.bytes > LIMIT || received > buffer.len() || Instant::now() >= budget.deadline {
                 return bad();
             }
             let mut bytes = &buffer[..received];
@@ -257,9 +238,7 @@ pub(super) mod routes {
                 let kind = half(&bytes[4..6])?;
                 let body = &bytes[16..len];
                 if kind == 3 {
-                    if padded != bytes.len()
-                        || !(body.is_empty() || (body.len() == 4 && word(body)? == 0))
-                    {
+                    if padded != bytes.len() || !(body.is_empty() || (body.len() == 4 && word(body)? == 0)) {
                         return bad();
                     }
                     let expected: BTreeSet<_> = if family == libc::AF_INET as u8 {
@@ -305,8 +284,7 @@ pub(super) mod routes {
         .map_err(|_| Error::Invalid(ERROR))?;
         // Resolve in the calling thread's namespace using an INET control socket, as libc did.
         let control = bee_platform::udp::udp_fd(false).map_err(|_| Error::Invalid(ERROR))?;
-        let lo = rustix::net::netdevice::name_to_index(&control, "lo")
-            .map_err(|_| Error::Invalid(ERROR))?;
+        let lo = rustix::net::netdevice::name_to_index(&control, "lo").map_err(|_| Error::Invalid(ERROR))?;
         drop(control);
         if lo == 0 {
             return bad();
@@ -391,11 +369,7 @@ pub(super) mod routes {
             assert!(route(&other_table, family, 1).is_err());
             let family6 = libc::AF_INET6 as u8;
             let mut route6 = vec![family6, 128, 0, 0, 255, 2, 0, 2, 0, 0, 0, 0];
-            attr(
-                &mut route6,
-                1,
-                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            );
+            attr(&mut route6, 1, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
             attr(&mut route6, 4, &1u32.to_ne_bytes());
             attr(&mut route6, 6, &0u32.to_ne_bytes());
             attr(&mut route6, 20, &[0]);
@@ -414,9 +388,7 @@ pub(super) mod routes {
             assert_ne!(fields[1].parse::<u32>().unwrap(), 0);
             assert_eq!(fields[2], "1");
             let interfaces = bee_interface::enumerate().unwrap();
-            assert!(
-                matches!(interfaces.as_slice(), [interface] if interface.name == "lo" && interface.index != 0)
-            );
+            assert!(matches!(interfaces.as_slice(), [interface] if interface.name == "lo" && interface.index != 0));
         }
 
         #[test]
@@ -430,10 +402,7 @@ pub(super) mod routes {
         #[ignore = "requires an owned user and network namespace with only loopback and unexpected routing"]
         fn owned_namespace_unexpected_routing_is_rejected() {
             assert_owned_loopback_namespace();
-            assert!(matches!(
-                check(),
-                Err(Error::Invalid("NATIVE_FIXTURE_ROUTES"))
-            ));
+            assert!(matches!(check(), Err(Error::Invalid("NATIVE_FIXTURE_ROUTES"))));
         }
     }
 }

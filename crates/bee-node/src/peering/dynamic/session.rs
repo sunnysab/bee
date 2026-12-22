@@ -3,11 +3,7 @@ use super::*;
 
 impl Node {
     /// 登记已收到最终 READY 的接收方会话，容量不足时保留待登记会话。
-    pub fn take_dynamic_peering_session(
-        &mut self,
-        wall: u64,
-        now: u64,
-    ) -> Result<Option<&DynamicPeeringSession>> {
+    pub fn take_dynamic_peering_session(&mut self, wall: u64, now: u64) -> Result<Option<&DynamicPeeringSession>> {
         self.reap_dynamic_peering_sessions(wall, now);
         let Some((&key, _)) = self.peering.dynamic_links.iter().find(|(_, link)| {
             link.id.local_role == Role::Gateway
@@ -57,12 +53,7 @@ impl Node {
             return None;
         }
         entry.trust.check_live_approval(self, wall, now).ok()?;
-        let entry = self
-            .peering
-            .dynamic_links
-            .get_mut(&context.bytes())?
-            .active
-            .as_mut()?;
+        let entry = self.peering.dynamic_links.get_mut(&context.bytes())?.active.as_mut()?;
         entry.last_active_ms = entry.last_active_ms.max(now);
         Some(&mut entry.session)
     }
@@ -103,16 +94,14 @@ impl Node {
     }
 
     pub(super) fn release_dynamic_peering_link(&mut self, key: [u8; 32], link: PeerLinkId) {
-        if self.peering.dynamic_links[&key].route.is_none()
-            && self.peering.dynamic_links[&key].attempt.is_none()
-        {
+        if self.peering.dynamic_links[&key].route.is_none() && self.peering.dynamic_links[&key].attempt.is_none() {
             self.peering.dynamic_links.remove(&key);
         }
         #[cfg(target_os = "linux")]
         if !self.peering.peers.contains_key(&key) {
-            self.peering.routes.retain(|route| {
-                route.context.bytes() != key || route.local_gateway != link.local_node
-            });
+            self.peering
+                .routes
+                .retain(|route| route.context.bytes() != key || route.local_gateway != link.local_node);
             self.peering.update_failover_probes();
         }
         let node = link.remote_node;

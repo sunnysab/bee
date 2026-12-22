@@ -19,14 +19,10 @@ pub(super) struct TicketStore {
 
 fn open_or_create(directory: &ProtectedDir, name: &OsStr) -> io::Result<File> {
     match directory.open_file(name, true) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match directory.create_file(name) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    directory.open_file(name, true)
-                }
-                result => result,
-            }
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match directory.create_file(name) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => directory.open_file(name, true),
+            result => result,
+        },
         result => result,
     }
 }
@@ -35,19 +31,17 @@ impl TicketStore {
     pub(super) fn open(path: &Path, trust: &mut PeeringTrust) -> Result<Self> {
         let directory = ProtectedDir::open(path)?;
         let name = ticket_name(trust);
-        let lock =
-            open_or_create(&directory, OsStr::new(&format!("{name}.lock"))).map_err(|error| {
-                use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
-                if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
-                    Error::Rpc(bee_core::RpcFailure::PeeringTicketStoreLocked)
-                } else {
-                    error.into()
-                }
-            })?;
+        let lock = open_or_create(&directory, OsStr::new(&format!("{name}.lock"))).map_err(|error| {
+            use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+            if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) {
+                Error::Rpc(bee_core::RpcFailure::PeeringTicketStoreLocked)
+            } else {
+                error.into()
+            }
+        })?;
         lock.try_lock()
             .map_err(|_| Error::Rpc(bee_core::RpcFailure::PeeringTicketStoreLocked))?;
-        let saved_revision = match directory.open_file(OsStr::new(&format!("{name}.ticket")), false)
-        {
+        let saved_revision = match directory.open_file(OsStr::new(&format!("{name}.ticket")), false) {
             Ok(file) => Some(load_ticket(file, trust)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -65,9 +59,7 @@ impl TicketStore {
 
     pub(super) fn save(&mut self, trust: &PeeringTrust) -> Result<()> {
         if self.failed {
-            return Err(Error::Rpc(
-                bee_core::RpcFailure::PeeringTicketStoreReopenRequired,
-            ));
+            return Err(Error::Rpc(bee_core::RpcFailure::PeeringTicketStoreReopenRequired));
         }
         let Some(ticket) = trust.known_ticket() else {
             return Ok(());
@@ -128,8 +120,7 @@ mod tests {
         let root = Identity::generate().unwrap();
         let local = Identity::generate().unwrap();
         let remote = Identity::generate().unwrap();
-        let pin =
-            PeeringTrust::new(([1; 6], local.id()), ([2; 6], remote.id()), root.public()).unwrap();
+        let pin = PeeringTrust::new(([1; 6], local.id()), ([2; 6], remote.id()), root.public()).unwrap();
         let ticket = |revision| {
             Ticket::sign(
                 TicketClaims {

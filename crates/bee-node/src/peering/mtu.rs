@@ -18,12 +18,7 @@ struct Path<'a> {
 }
 
 impl Node {
-    pub(super) fn peering_key(
-        &self,
-        peer: NodeId,
-        endpoint: Endpoint,
-        hop: &NeighborSession,
-    ) -> Option<PmtuKey> {
+    pub(super) fn peering_key(&self, peer: NodeId, endpoint: Endpoint, hop: &NeighborSession) -> Option<PmtuKey> {
         if endpoint.tcp || self.transports.tcp_only {
             return None;
         }
@@ -36,10 +31,7 @@ impl Node {
     }
 
     fn peering_paths(&self, wall: u64, now: u64) -> impl Iterator<Item = Path<'_>> {
-        let revision = self
-            .live_local_peering(wall, now)
-            .ok()
-            .map(|(t, _)| t.claims.revision);
+        let revision = self.live_local_peering(wall, now).ok().map(|(t, _)| t.claims.revision);
         let gateways = self.peering.peers.values().filter_map(move |peer| {
             let ch = peer.active.as_ref()?;
             if !ch.live(&peer.config.trust, revision?, wall, now) || peer.rebind_pending {
@@ -90,29 +82,24 @@ impl Node {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn peering_mtu_status(
-        &self,
-        context: bee_core::PeerContextId,
-        now: u64,
-    ) -> Option<PeeringPmtuStatus> {
-        let (peer, endpoint, hop, ceiling) =
-            if let Some(peer) = self.peering.peers.get(&context.bytes()) {
-                let ch = peer.active.as_ref()?;
-                (
-                    peer.config.trust.remote().1,
-                    ch.endpoint,
-                    &ch.keys.hop,
-                    ch.remote_ready?.budget,
-                )
-            } else {
-                let ch = self.peering.dynamic_session(context)?;
-                (
-                    ch.instance.link.remote_node,
-                    ch.endpoint,
-                    &ch.session.hop,
-                    ch.remote_ready?.budget,
-                )
-            };
+    pub(crate) fn peering_mtu_status(&self, context: bee_core::PeerContextId, now: u64) -> Option<PeeringPmtuStatus> {
+        let (peer, endpoint, hop, ceiling) = if let Some(peer) = self.peering.peers.get(&context.bytes()) {
+            let ch = peer.active.as_ref()?;
+            (
+                peer.config.trust.remote().1,
+                ch.endpoint,
+                &ch.keys.hop,
+                ch.remote_ready?.budget,
+            )
+        } else {
+            let ch = self.peering.dynamic_session(context)?;
+            (
+                ch.instance.link.remote_node,
+                ch.endpoint,
+                &ch.session.hop,
+                ch.remote_ready?.budget,
+            )
+        };
         let key = self.peering_key(peer, endpoint, hop)?;
         let path = self.transports.peering_mtu.get(&key);
         let observed_cap = path
@@ -134,12 +121,7 @@ impl Node {
         })
     }
 
-    pub(super) fn send_peering_frame(
-        &mut self,
-        key: PmtuKey,
-        payload: UdpPayload<'_>,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn send_peering_frame(&mut self, key: PmtuKey, payload: UdpPayload<'_>, now: u64) -> Result<()> {
         let endpoint = key.endpoint;
         let bytes = payload.bytes();
         let sent = self.send_udp_frame(endpoint.socket, Some(key.peer), endpoint.address, payload);
@@ -169,25 +151,16 @@ impl Node {
         self.peering.next_mtu_tick = now.saturating_add(1_000);
         let active: BTreeMap<_, _> = self
             .peering_paths(wall, now)
-            .filter(|p| {
-                p.ceiling > FRAME_BUDGET
-                    && self.transports.pmtu_platform_ready(p.key.endpoint.socket)
-            })
+            .filter(|p| p.ceiling > FRAME_BUDGET && self.transports.pmtu_platform_ready(p.key.endpoint.socket))
             .map(|p| (p.key, (p.ceiling, p.hop.send.clone())))
             .collect();
-        self.transports
-            .peering_mtu
-            .retain(|key, _| active.contains_key(key));
+        self.transports.peering_mtu.retain(|key, _| active.contains_key(key));
         for (key, (cap, send)) in active {
             let cap = cap.min(self.transports.link_limit(key.endpoint.socket));
-            let state = self
-                .transports
-                .peering_mtu
-                .entry(key)
-                .or_insert_with(|| PeeringMtu {
-                    discovery: Dplpmtud::new(key, cap, now),
-                    limit: None,
-                });
+            let state = self.transports.peering_mtu.entry(key).or_insert_with(|| PeeringMtu {
+                discovery: Dplpmtud::new(key, cap, now),
+                limit: None,
+            });
             let cap = state.cap(now);
             let Some((size, purpose)) = state.discovery.intent(now, cap) else {
                 continue;
@@ -235,12 +208,10 @@ impl Node {
             .find(|path| path.key.endpoint == arrival && &path.key.hop_epoch == packet.epoch())?;
         let key = path.key;
         #[cfg(target_os = "linux")]
-        if let Err(error) = self.native_io.check_ingress(
-            local,
-            arrival.address,
-            Some(key.peer),
-            Some(arrival.kind()),
-        ) {
+        if let Err(error) = self
+            .native_io
+            .check_ingress(local, arrival.address, Some(key.peer), Some(arrival.kind()))
+        {
             return Some(Err(error));
         }
         #[cfg(not(target_os = "linux"))]
@@ -248,11 +219,7 @@ impl Node {
         if let Err(error) = self
             .transport_policy()
             .check_peer(bee_core::native::Protocol::Udp, key.peer, arrival.address)
-            .and_then(|()| {
-                path.hop
-                    .receive
-                    .verify_pmtu(packet.authenticated_bytes(), packet.mac())
-            })
+            .and_then(|()| path.hop.receive.verify_pmtu(packet.authenticated_bytes(), packet.mac()))
         {
             return Some(Err(error));
         }
@@ -271,18 +238,12 @@ impl Node {
             }
             Kind::Ack => {
                 let Some(state) = self.transports.peering_mtu.get_mut(&key) else {
-                    return Some(Err(Error::Transport(
-                        bee_core::TransportError::PmtuUnsolicitedAck,
-                    )));
+                    return Some(Err(Error::Transport(bee_core::TransportError::PmtuUnsolicitedAck)));
                 };
                 let discovery = &mut state.discovery;
-                let base = discovery
-                    .pending
-                    .is_some_and(|p| p.purpose == PmtuPurpose::Base);
+                let base = discovery.pending.is_some_and(|p| p.purpose == PmtuPurpose::Base);
                 if !discovery.ack(nonce, size, now) {
-                    return Some(Err(Error::Transport(
-                        bee_core::TransportError::PmtuUnsolicitedAck,
-                    )));
+                    return Some(Err(Error::Transport(bee_core::TransportError::PmtuUnsolicitedAck)));
                 }
                 if base {
                     discovery.next_at = now;

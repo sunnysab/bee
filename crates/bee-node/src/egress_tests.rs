@@ -47,14 +47,8 @@ fn declare(nodes: &mut [Node], a: usize, b: usize, v6: bool, mtu: usize) -> Resu
 /// Only the tuple table changes and it happens before any Path exists.
 fn prefer_family(nodes: &mut [Node], a: usize, b: usize, v6: bool) {
     let peer = nodes[b].id();
-    let neighbor = nodes[a]
-        .transports
-        .neighbors
-        .get_mut(&peer)
-        .expect("configured");
-    neighbor
-        .validated
-        .retain(|(_, address), _| address.is_ipv6() == v6);
+    let neighbor = nodes[a].transports.neighbors.get_mut(&peer).expect("configured");
+    neighbor.validated.retain(|(_, address), _| address.is_ipv6() == v6);
 }
 
 /// Installs under an explicit proposal and reports the Path only if it really became ACTIVE.
@@ -105,9 +99,7 @@ fn only_a_declared_ipv4_seat_cannot_authorize_1472() {
     assert!(propose(&mut nodes, &[0, 1, 2], 1472, 0).is_none());
     let p = propose(&mut nodes, &[0, 1, 2], 1200, 10).unwrap();
     let packet = ip(1280, true);
-    let frames = nodes[0]
-        .send_packet(p, &packet, 8, Some(false), 10)
-        .unwrap();
+    let frames = nodes[0].send_packet(p, &packet, 8, Some(false), 10).unwrap();
     assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1200, 192]);
     pump(&mut nodes, 10).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
@@ -133,9 +125,7 @@ fn both_declared_families_cap_the_whole_chain_at_1452() {
     assert!(propose(&mut nodes, &[0, 1, 2], 1472, 17_000).is_none());
     let p = propose(&mut nodes, &[0, 1, 2], 1452, 17_010).unwrap();
     let packet = ip(1408, true);
-    let frames = nodes[0]
-        .send_packet(p, &packet, 8, Some(true), 17_010)
-        .unwrap();
+    let frames = nodes[0].send_packet(p, &packet, 8, Some(true), 17_010).unwrap();
     assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1452]);
     pump(&mut nodes, 17_010).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
@@ -160,9 +150,7 @@ fn an_undeclared_seat_never_inherits_a_sibling_authorization() {
     assert!(propose(&mut nodes, &[0, 1, 2], 1452, 0).is_none());
     let p = propose(&mut nodes, &[0, 1, 2], 1200, 10).unwrap();
     let packet = ip(1280, true);
-    let frames = nodes[0]
-        .send_packet(p, &packet, 8, Some(false), 10)
-        .unwrap();
+    let frames = nodes[0].send_packet(p, &packet, 8, Some(false), 10).unwrap();
     assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1200, 192]);
     pump(&mut nodes, 10).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
@@ -178,34 +166,14 @@ fn a_family_mismatch_is_refused_and_declarations_freeze_with_the_first_path() {
     let v4_remote = *addresses.iter().find(|address| address.is_ipv4()).unwrap();
     let v6_remote = *addresses.iter().find(|address| address.is_ipv6()).unwrap();
     // The socket decides the family; a peer address of the other family is never authorized.
-    assert!(
-        nodes[0]
-            .set_transport_mtu(peer, v4_socket, v6_remote, 1500)
-            .is_err()
-    );
-    assert!(
-        nodes[0]
-            .set_transport_mtu(peer, v6_socket, v4_remote, 1500)
-            .is_err()
-    );
-    assert!(
-        nodes[0]
-            .set_transport_mtu(peer, v4_socket, v4_remote, 1500)
-            .is_ok()
-    );
-    assert!(
-        nodes[0]
-            .set_transport_mtu(peer, v6_socket, v6_remote, 1500)
-            .is_ok()
-    );
+    assert!(nodes[0].set_transport_mtu(peer, v4_socket, v6_remote, 1500).is_err());
+    assert!(nodes[0].set_transport_mtu(peer, v6_socket, v4_remote, 1500).is_err());
+    assert!(nodes[0].set_transport_mtu(peer, v4_socket, v4_remote, 1500).is_ok());
+    assert!(nodes[0].set_transport_mtu(peer, v6_socket, v6_remote, 1500).is_ok());
     session(&mut nodes, 0, 1, 0).unwrap();
     assert!(path(&mut nodes, &[0, 1], 0).is_ok());
     // An installed Path freezes every declared seat.
-    assert!(
-        nodes[0]
-            .set_transport_mtu(peer, v4_socket, v4_remote, 1280)
-            .is_err()
-    );
+    assert!(nodes[0].set_transport_mtu(peer, v4_socket, v4_remote, 1280).is_err());
 }
 
 #[test]
@@ -220,16 +188,10 @@ fn the_send_guard_admits_an_exact_budget_frame_and_refuses_one_more_byte() {
     let frames = wire(&nodes[0], p, &ip(1428, false), 1472, 1_010);
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].len(), 1472);
-    let before = (
-        nodes[0].stats.udp_sent_frames,
-        nodes[0].stats.wire_sent_data,
-    );
+    let before = (nodes[0].stats.udp_sent_frames, nodes[0].stats.wire_sent_data);
     emit(&mut nodes, 0, p, &frames[0], 1_010).unwrap();
     assert_eq!(
-        (
-            nodes[0].stats.udp_sent_frames,
-            nodes[0].stats.wire_sent_data
-        ),
+        (nodes[0].stats.udp_sent_frames, nodes[0].stats.wire_sent_data),
         (before.0 + 1, before.1 + 1)
     );
     pump(&mut nodes, 1_010).unwrap();
@@ -242,10 +204,7 @@ fn the_send_guard_admits_an_exact_budget_frame_and_refuses_one_more_byte() {
         Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
     ));
     assert_eq!(
-        (
-            nodes[0].stats.udp_sent_frames,
-            nodes[0].stats.wire_sent_data
-        ),
+        (nodes[0].stats.udp_sent_frames, nodes[0].stats.wire_sent_data),
         (before.0 + 1, before.1 + 1)
     );
     pump(&mut nodes, 1_020).unwrap();
@@ -268,9 +227,7 @@ fn a_relay_budgets_the_ipv6_seat_it_actually_forwards_on() {
     prefer_family(&mut nodes, 2, 1, true);
     let first_peer = nodes[1].id();
     let first_remote = nodes[1].addresses().unwrap()[socket_of(&nodes[1], false)];
-    nodes[0]
-        .begin_neighbor_at(first_peer, first_remote, WALL, 0)
-        .unwrap();
+    nodes[0].begin_neighbor_at(first_peer, first_remote, WALL, 0).unwrap();
     pump(&mut nodes, 0).unwrap();
     session(&mut nodes, 0, 2, 0).unwrap();
     pump(&mut nodes, 16_000).unwrap();
@@ -278,26 +235,12 @@ fn a_relay_budgets_the_ipv6_seat_it_actually_forwards_on() {
     let ingress = nodes[0]
         .ready_data_endpoint(nodes[1].id(), 17_000, Some(false))
         .unwrap();
-    let egress = nodes[1]
-        .ready_data_endpoint(nodes[2].id(), 17_000, Some(true))
-        .unwrap();
-    assert_eq!(
-        nodes[0]
-            .outbound_budget(nodes[1].id(), ingress, 17_000)
-            .unwrap(),
-        1472
-    );
-    assert_eq!(
-        nodes[1]
-            .outbound_budget(nodes[2].id(), egress, 17_000)
-            .unwrap(),
-        1452
-    );
+    let egress = nodes[1].ready_data_endpoint(nodes[2].id(), 17_000, Some(true)).unwrap();
+    assert_eq!(nodes[0].outbound_budget(nodes[1].id(), ingress, 17_000).unwrap(), 1472);
+    assert_eq!(nodes[1].outbound_budget(nodes[2].id(), egress, 17_000).unwrap(), 1452);
     let p = propose(&mut nodes, &[0, 1, 2], 1452, 17_000).unwrap();
     let packet = ip(1408, false);
-    let frames = nodes[0]
-        .send_packet(p, &packet, 8, Some(false), 17_010)
-        .unwrap();
+    let frames = nodes[0].send_packet(p, &packet, 8, Some(false), 17_010).unwrap();
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].len(), 1452);
     pump(&mut nodes, 17_010).unwrap();
@@ -310,18 +253,13 @@ fn a_relay_budgets_the_ipv6_seat_it_actually_forwards_on() {
     assert_eq!(over[0].len(), 1453);
     emit(&mut nodes, 0, p, &over[0], 17_020).unwrap();
     pump(&mut nodes, 17_020).unwrap();
-    assert_eq!(
-        nodes[1].stats.drop_reasons.get(&DropReason::Transport),
-        Some(&1)
-    );
+    assert_eq!(nodes[1].stats.drop_reasons.get(&DropReason::Transport), Some(&1));
     assert_eq!(nodes[1].stats.forwarded, 1);
     assert_eq!(nodes[1].stats.wire_sent_data, 1);
     assert!(nodes[2].receive_ip().is_none());
     // The rejected frame never reaches the end-to-end Session, Counter or Label.
     let next = ip(1000, false);
-    nodes[0]
-        .send_packet(p, &next, 8, Some(false), 17_030)
-        .unwrap();
+    nodes[0].send_packet(p, &next, 8, Some(false), 17_030).unwrap();
     pump(&mut nodes, 17_030).unwrap();
     assert_eq!(nodes[2].receive_ip().unwrap().packet, next);
 }
@@ -355,10 +293,7 @@ fn signed_budget_limits_destination_and_relay_without_consuming_replay() {
         oversized.extend(tag);
         emit(&mut nodes, 0, path, &oversized, 1_001).unwrap();
         pump(&mut nodes, 1_001).unwrap();
-        assert_eq!(
-            nodes[1].stats.drop_reasons.get(&DropReason::Transport),
-            Some(&1)
-        );
+        assert_eq!(nodes[1].stats.drop_reasons.get(&DropReason::Transport), Some(&1));
         assert_eq!(nodes[1].stats.forwarded, 0);
         assert!(nodes[target].receive_ip().is_none());
 
@@ -390,9 +325,7 @@ fn an_inner_ipv6_1280_fragments_over_an_ipv6_1280_underlay() {
     pump(&mut nodes, 17_000).unwrap();
     let p = propose(&mut nodes, &[0, 1], 1232, 17_000).unwrap();
     let packet = ip(1280, true);
-    let frames = nodes[0]
-        .send_packet(p, &packet, 8, Some(true), 17_010)
-        .unwrap();
+    let frames = nodes[0].send_packet(p, &packet, 8, Some(true), 17_010).unwrap();
     // 1232 - 44 = 1188 payload ceiling: 1176 + 104 chunk bytes, whole frames 1232B and 160B.
     assert_eq!(frames.iter().map(Vec::len).collect::<Vec<_>>(), [1232, 160]);
     pump(&mut nodes, 17_010).unwrap();
@@ -410,13 +343,7 @@ fn authenticated_rebinding_does_not_inherit_the_old_tuples_large_mtu() {
     let ab = propose(&mut nodes, &[0, 1], 1452, 1_000).unwrap();
     let ba = propose(&mut nodes, &[1, 0], 1452, 1_000).unwrap();
     let packet = ip(1280, true);
-    assert_eq!(
-        nodes[0]
-            .send_packet(ab, &packet, 8, None, 1_000)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(nodes[0].send_packet(ab, &packet, 8, None, 1_000).unwrap().len(), 1);
     pump(&mut nodes, 1_000).unwrap();
     assert_eq!(nodes[1].receive_ip().unwrap().packet, packet);
     let source = nodes[0].id();
@@ -426,13 +353,9 @@ fn authenticated_rebinding_does_not_inherit_the_old_tuples_large_mtu() {
     replacement.set_nonblocking(true).unwrap();
     let address = replacement.local_addr().unwrap();
     assert_ne!(address, old.local_addr().unwrap());
-    nodes[0]
-        .replace_direct_socket(0, replacement.into())
-        .unwrap();
+    nodes[0].replace_direct_socket(0, replacement.into()).unwrap();
     // A conservative authenticated trigger can pay for the reachability challenge.
-    nodes[0]
-        .send_ip(ab, &ip(900, false), 8, None, 2_000)
-        .unwrap();
+    nodes[0].send_ip(ab, &ip(900, false), 8, None, 2_000).unwrap();
     pump(&mut nodes, 2_000).unwrap();
     assert_eq!(nodes[1].stats.rebind_commits, 1);
     assert_eq!(nodes[1].endpoint(source, 2_000, None).unwrap(), address);

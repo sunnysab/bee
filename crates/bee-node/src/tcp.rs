@@ -45,18 +45,12 @@ impl Edge {
 
     /// Direction only governs the first handshake, not reauthentication of a READY carrier.
     pub(crate) fn allows_signal1(&self, local_role: SignalRole) -> bool {
-        self.ready
-            || self
-                .initial_signal_role
-                .is_none_or(|role| role == local_role)
+        self.ready || self.initial_signal_role.is_none_or(|role| role == local_role)
     }
 }
 
 impl Carrier {
-    pub(crate) fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
         match self {
             Self::Lab(frames) => frames.poll_ready(cx),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -107,11 +101,7 @@ impl Carrier {
             Self::Native { frames, .. } => frames.poll_tracked(now, written),
         }
     }
-    pub(crate) fn enqueue_local_publication(
-        &mut self,
-        sequence: u64,
-        frame: &[u8],
-    ) -> io::Result<()> {
+    pub(crate) fn enqueue_local_publication(&mut self, sequence: u64, frame: &[u8]) -> io::Result<()> {
         match self {
             Self::Lab(frames) => frames.enqueue_local_publication(sequence, frame),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -237,10 +227,7 @@ fn charge_control(permit: &crate::permit::HostPermit) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn require_native_context(
-    node: Option<&crate::permit::HostPermit>,
-    carrier: &crate::permit::HostPermit,
-) -> Result<()> {
+fn require_native_context(node: Option<&crate::permit::HostPermit>, carrier: &crate::permit::HostPermit) -> Result<()> {
     let node = node.ok_or(Error::Invalid("TCP_NATIVE_CONTEXT_REQUIRED"))?;
     if !node.shares_state(carrier) {
         return Err(Error::Invalid("TCP_NATIVE_CAPABILITY_MISMATCH"));
@@ -332,8 +319,7 @@ impl Node {
         // Two different refusals, each with its own code: an unusable address *shape* is a
         // malformed carrier, while a well-shaped tuple the policy does not admit is a policy
         // decision. Collapsing them would report a policy refusal as a bad address.
-        if !is_unicast_target(address) || !is_unicast_target(tuple.0) || !is_unicast_target(tuple.1)
-        {
+        if !is_unicast_target(address) || !is_unicast_target(tuple.0) || !is_unicast_target(tuple.1) {
             return Err(Error::Decode(bee_core::DecodeError::InvalidValue {
                 field: "TCP carrier tuple",
                 reason: "addresses must be unicast targets",
@@ -355,12 +341,8 @@ impl Node {
         // table's carrier cap and the transport policy's declared connection ceiling. The latter
         // is the number `DirectPolicy` advertises, so it has to be enforced where carriers are
         // actually attached instead of only being declared.
-        let ceiling = (self.limits.neighbors * 2).min(usize::from(
-            self.transport_policy().limits().max_connections,
-        ));
-        if !self.transports.tcp.contains_key(&(socket, address))
-            && self.transports.tcp.len() >= ceiling
-        {
+        let ceiling = (self.limits.neighbors * 2).min(usize::from(self.transport_policy().limits().max_connections));
+        if !self.transports.tcp.contains_key(&(socket, address)) && self.transports.tcp.len() >= ceiling {
             return Err(Error::Transport(bee_core::TransportError::TcpLimited));
         }
         self.install_tcp(peer, socket, address, Carrier::Lab(transport), wall, now);
@@ -384,11 +366,7 @@ impl Node {
             node.trust.member(&node.id())?;
             node.trust.member(&peer)?;
             node.check_member_lease(peer, now, false)?;
-            let permit = node
-                .native_io
-                .native
-                .as_ref()
-                .expect("checked native context");
+            let permit = node.native_io.native.as_ref().expect("checked native context");
             permit.core().check_identity(peer)?;
             if !node
                 .transports
@@ -408,11 +386,7 @@ impl Node {
             let remote = transport.peer_addr()?;
             node.check_host_endpoint(local.ip())?;
             node.check_host_endpoint(remote.ip())?;
-            let permit = node
-                .native_io
-                .native
-                .as_ref()
-                .expect("checked native context");
+            let permit = node.native_io.native.as_ref().expect("checked native context");
             validate_native_tuple(
                 permit,
                 peer,
@@ -452,16 +426,16 @@ impl Node {
         remote: SocketAddr,
         now: u64,
     ) -> io::Result<crate::stream::NativeTcpFrames> {
-        let permit = self.native_io.native.as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "TCP_NATIVE_CONTEXT_REQUIRED",
-            )
-        })?;
-        let udp =
-            self.transports.sockets.get(socket).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "TCP_BOOTSTRAP_MISMATCH")
-            })?;
+        let permit = self
+            .native_io
+            .native
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "TCP_NATIVE_CONTEXT_REQUIRED"))?;
+        let udp = self
+            .transports
+            .sockets
+            .get(socket)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TCP_BOOTSTRAP_MISMATCH"))?;
         crate::stream::native_client(permit, udp, local, peer, remote, now).await
     }
 
@@ -472,16 +446,16 @@ impl Node {
         socket: usize,
         local: SocketAddr,
     ) -> io::Result<crate::stream::NativeTcpListener> {
-        let permit = self.native_io.native.as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "TCP_NATIVE_CONTEXT_REQUIRED",
-            )
-        })?;
-        let udp =
-            self.transports.sockets.get(socket).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "TCP_BOOTSTRAP_MISMATCH")
-            })?;
+        let permit = self
+            .native_io
+            .native
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "TCP_NATIVE_CONTEXT_REQUIRED"))?;
+        let udp = self
+            .transports
+            .sockets
+            .get(socket)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "TCP_BOOTSTRAP_MISMATCH"))?;
         crate::stream::native_listener(permit, udp, local)
     }
 
@@ -542,11 +516,8 @@ impl Node {
                     policy.check_accept(bee_core::native::Protocol::Tcp, local, remote)?;
                 }
             }
-            let ceiling =
-                (node.limits.neighbors * 2).min(usize::from(policy.limits().max_connections));
-            if !node.transports.tcp.contains_key(&(socket, address))
-                && node.transports.tcp.len() >= ceiling
-            {
+            let ceiling = (node.limits.neighbors * 2).min(usize::from(policy.limits().max_connections));
+            if !node.transports.tcp.contains_key(&(socket, address)) && node.transports.tcp.len() >= ceiling {
                 return Err(Error::Transport(bee_core::TransportError::TcpLimited));
             }
             node.install_tcp(
@@ -591,12 +562,7 @@ impl Node {
     /// from the old stream. UDP and other streams on the same peer are independent.
     pub(super) fn retire_tcp(&mut self, peer: NodeId, endpoint: crate::Endpoint) -> bool {
         let key = (endpoint.socket, endpoint.address);
-        if self
-            .transports
-            .tcp
-            .get(&key)
-            .is_none_or(|edge| edge.peer != peer)
-        {
+        if self.transports.tcp.get(&key).is_none_or(|edge| edge.peer != peer) {
             return false;
         }
         self.transports.tcp.remove(&key);
@@ -608,24 +574,14 @@ impl Node {
                 && h.socket == endpoint.socket
                 && h.address == Some(endpoint.address))
         });
-        self.challenges.retain(|_, c| {
-            !(c.peer == peer
-                && c.tcp
-                && c.socket == endpoint.socket
-                && c.address == endpoint.address)
-        });
+        self.challenges
+            .retain(|_, c| !(c.peer == peer && c.tcp && c.socket == endpoint.socket && c.address == endpoint.address));
         let owned = |packet: &crate::Datagram| {
-            packet.next == peer
-                && packet.tcp
-                && packet.socket == endpoint.socket
-                && packet.address == endpoint.address
+            packet.next == peer && packet.tcp && packet.socket == endpoint.socket && packet.address == endpoint.address
         };
         self.pending.retain(|_, p| !owned(&p.packet));
-        self.responses.retain(|_, cached| {
-            cached
-                .ready_ingress
-                .is_none_or(|(ingress, _)| ingress != endpoint)
-        });
+        self.responses
+            .retain(|_, cached| cached.ready_ingress.is_none_or(|(ingress, _)| ingress != endpoint));
         for cached in self.responses.values_mut() {
             cached.output.retain(|packet| !owned(packet));
         }
@@ -648,15 +604,9 @@ mod native_tests {
             while charge_control(permit).is_ok() {
                 charged += 1;
             }
-            assert!(
-                charged > 0,
-                "the synthetic permit has a finite control budget"
-            );
+            assert!(charged > 0, "the synthetic permit has a finite control budget");
             assert!(charge_control(permit).is_err());
-            assert!(
-                permit.check().is_ok(),
-                "budget exhaustion is not a revocation"
-            );
+            assert!(permit.check().is_ok(), "budget exhaustion is not a revocation");
         });
     }
 
@@ -685,26 +635,12 @@ mod native_tests {
             let local: SocketAddr = "192.0.2.1:49001".parse().unwrap();
             let remote: SocketAddr = "192.0.2.2:49001".parse().unwrap();
             assert!(matches!(
-                validate_native_tuple(
-                    permit,
-                    node.id(),
-                    logical,
-                    local,
-                    (local, remote),
-                    Some([0; 32])
-                ),
+                validate_native_tuple(permit, node.id(), logical, local, (local, remote), Some([0; 32])),
                 Err(Error::Invalid("TCP_PEER_MISMATCH"))
             ));
             // A UDP-only authorization grants neither an active TCP source nor a listener.
             assert!(matches!(
-                validate_native_tuple(
-                    permit,
-                    node.id(),
-                    logical,
-                    local,
-                    (local, remote),
-                    Some(node.id())
-                ),
+                validate_native_tuple(permit, node.id(), logical, local, (local, remote), Some(node.id())),
                 Err(Error::Rpc(bee_core::RpcFailure::PermissionDenied))
             ));
             assert!(matches!(

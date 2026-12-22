@@ -175,10 +175,7 @@ impl Config {
                 let pause = lock(&RESOLVER_PAUSE).take().expect("resolver test hook");
                 let _ = pause.0.send(());
                 let _ = pause.1.recv_timeout(Duration::from_secs(10));
-                Self::append_resolved(
-                    &mut bootstrap,
-                    SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881),
-                )?;
+                Self::append_resolved(&mut bootstrap, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881))?;
                 continue;
             }
             let mut ipv4 = name
@@ -226,28 +223,16 @@ impl Config {
         if self.secret.as_os_str().is_empty() {
             return Err(Error::Invalid("DISCOVERY_SECRET_PATH"));
         }
-        if self
-            .options
-            .public_endpoint
-            .is_some_and(|endpoint| !unicast(endpoint))
-        {
+        if self.options.public_endpoint.is_some_and(|endpoint| !unicast(endpoint)) {
             return Err(Error::Dht(bee_core::DhtError::AnnounceNotPermitted));
         }
         if self.seeds.len() > MAX_POLL_SEEDS {
             return Err(Error::Invalid("DISCOVERY_SEED_LIMIT"));
         }
-        if self
-            .bootstrap
-            .len()
-            .saturating_add(self.bootstrap_names.len())
-            > MAX_BOOTSTRAP
-        {
+        if self.bootstrap.len().saturating_add(self.bootstrap_names.len()) > MAX_BOOTSTRAP {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
         }
-        if self.bootstrap.is_empty()
-            && self.bootstrap_names.is_empty()
-            && self.options.read_only == Some(true)
-        {
+        if self.bootstrap.is_empty() && self.bootstrap_names.is_empty() && self.options.read_only == Some(true) {
             return Err(Error::Invalid("DHT_BOOTSTRAP_LIMIT"));
         }
         for address in &self.bootstrap {
@@ -474,13 +459,9 @@ impl BindingFence {
         #[cfg(target_os = "linux")]
         let current = current && self.native.as_ref().is_none_or(|fence| fence.current());
         current
-            && self
-                .socket
-                .as_ref()
-                .is_none_or(|socket| socket.upgrade().is_some())
+            && self.socket.as_ref().is_none_or(|socket| socket.upgrade().is_some())
             && self.policy.as_ref().is_none_or(|policy| {
-                policy.ready.load(Ordering::Acquire)
-                    && policy.version.load(Ordering::Acquire) == policy.expected
+                policy.ready.load(Ordering::Acquire) && policy.version.load(Ordering::Acquire) == policy.expected
             })
     }
 
@@ -559,12 +540,8 @@ impl Candidate {
     fn newer_than(&self, previous: &Self) -> bool {
         #[cfg(feature = "connectivity-mapping")]
         {
-            let from_observation = |candidate: &Self| {
-                candidate
-                    .binding
-                    .as_ref()
-                    .is_some_and(|fence| fence._source.is_some())
-            };
+            let from_observation =
+                |candidate: &Self| candidate.binding.as_ref().is_some_and(|fence| fence._source.is_some());
             let observed = from_observation(self);
             let previous_observed = from_observation(previous);
             if observed != previous_observed {
@@ -671,9 +648,7 @@ impl Attempt {
     /// A live dial, an unexpired authentication or a pending backoff is never swept for age.
     fn active(&self, now: u64) -> bool {
         self.inflight.is_some()
-            || self
-                .authenticated
-                .is_some_and(|(_, _, _, until)| until > now)
+            || self.authenticated.is_some_and(|(_, _, _, until)| until > now)
             || self.failure.is_some_and(|(_, until)| until > now)
     }
 
@@ -740,26 +715,17 @@ impl Admission {
     /// attempt still names it, and a regressed clock never shortens a record's lifetime.
     pub(super) fn sweep(&mut self, now: u64) {
         let now = self.observe(now);
-        self.attempts.retain(|_, attempt| {
-            attempt.active(now) || now.saturating_sub(attempt.last) < ATTEMPT_RETENTION_MS
-        });
+        self.attempts
+            .retain(|_, attempt| attempt.active(now) || now.saturating_sub(attempt.last) < ATTEMPT_RETENTION_MS);
         let attempts = &self.attempts;
         self.prefixes.retain(|prefix, entry| {
             now.saturating_sub(entry.last) < PREFIX_RETENTION_MS
-                || attempts
-                    .keys()
-                    .any(|(_, address)| prefix_of(*address) == *prefix)
+                || attempts.keys().any(|(_, address)| prefix_of(*address) == *prefix)
         });
     }
 
     /// Associate only an actually started discovery dial with its existing bounded pair.
-    pub(super) fn started(
-        &mut self,
-        peer: NodeId,
-        address: SocketAddrV4,
-        id: PathId,
-        generation: u64,
-    ) {
+    pub(super) fn started(&mut self, peer: NodeId, address: SocketAddrV4, id: PathId, generation: u64) {
         if let Some(entry) = self.attempts.get_mut(&(peer, address)) {
             entry.inflight = Some((id, generation));
             entry.inflight_socket = None;
@@ -776,9 +742,7 @@ impl Admission {
         let now = self.observe(now);
         let key = (peer, address);
         let empty = match self.attempts.get_mut(&key) {
-            Some(entry)
-                if entry.inflight.is_none() && entry.authenticated.is_none() && entry.count > 0 =>
-            {
+            Some(entry) if entry.inflight.is_none() && entry.authenticated.is_none() && entry.count > 0 => {
                 entry.count -= 1;
                 entry.touch(now);
                 entry.count == 0 && !entry.active(now)
@@ -790,10 +754,7 @@ impl Admission {
         }
         self.attempts.remove(&key);
         let prefix = prefix_of(address);
-        let orphan = !self
-            .attempts
-            .keys()
-            .any(|(_, other)| prefix_of(*other) == prefix);
+        let orphan = !self.attempts.keys().any(|(_, other)| prefix_of(*other) == prefix);
         if orphan {
             self.prefixes.remove(&prefix);
         }
@@ -842,8 +803,7 @@ impl Admission {
                     let known = entry.map_or(0, |entry| entry.count);
                     known >= self.recovery.limit(seed, *address, self.clock)
                         || (known == 0 && self.attempts.len() >= MAX_CONTAINER)
-                        || (!self.prefixes.contains_key(&prefix_of(*address))
-                            && self.prefixes.len() >= MAX_PREFIXES)
+                        || (!self.prefixes.contains_key(&prefix_of(*address)) && self.prefixes.len() >= MAX_PREFIXES)
                 })
             })
     }
@@ -853,13 +813,7 @@ impl Admission {
     /// A stale generation, an expired batch or a refused budget yields nothing: the caller then
     /// only keeps its ordinary heuristics. Seed pairing happens here because an address carries no
     /// identity at all.
-    pub(super) fn poll(
-        &mut self,
-        snapshot: &Snapshot,
-        seeds: &[NodeId],
-        generation: u64,
-        now: u64,
-    ) -> DialAttempts {
+    pub(super) fn poll(&mut self, snapshot: &Snapshot, seeds: &[NodeId], generation: u64, now: u64) -> DialAttempts {
         let now = self.observe(now);
         self.sweep(now);
         if snapshot.generation != generation {
@@ -937,10 +891,7 @@ impl Admission {
                     continue;
                 }
                 self.budget.take(1, now);
-                let entry = self
-                    .prefixes
-                    .entry(prefix)
-                    .or_insert_with(|| Prefix::new(now));
+                let entry = self.prefixes.entry(prefix).or_insert_with(|| Prefix::new(now));
                 entry.bucket.take(1, now);
                 entry.touch(now);
                 let entry = self.attempts.entry(key).or_default();
@@ -973,11 +924,9 @@ thread_local! {
 }
 
 fn member_fence_current(member: &Option<Arc<Mutex<MemberFence>>>) -> bool {
-    member.as_ref().is_none_or(|member| {
-        member
-            .try_lock()
-            .is_ok_and(|fence| fence.current_at(Instant::now()))
-    })
+    member
+        .as_ref()
+        .is_none_or(|member| member.try_lock().is_ok_and(|fence| fence.current_at(Instant::now())))
 }
 
 fn member_generation_current(
@@ -1187,8 +1136,7 @@ impl DiscoveryCleanup {
             return Err(Error::Discovery(bee_core::DiscoveryError::WaitNoTimer));
         }
         let deadline = tokio::time::Instant::now() + budget;
-        let mut slot = match tokio::time::timeout_at(deadline, self.completion.worker.lock()).await
-        {
+        let mut slot = match tokio::time::timeout_at(deadline, self.completion.worker.lock()).await {
             Ok(slot) => slot,
             Err(_) => {
                 close_trace("cleanup.wait.lock", started.elapsed());
@@ -1468,10 +1416,7 @@ impl Discovery {
         self.revoke();
         self.request_stop();
         #[cfg(all(test, feature = "connectivity-mapping"))]
-        eprintln!(
-            "discovery_withdraw caller={}",
-            std::panic::Location::caller()
-        );
+        eprintln!("discovery_withdraw caller={}", std::panic::Location::caller());
     }
 
     /// Signal every part of the worker; never waits and never joins.
@@ -1496,12 +1441,7 @@ impl Discovery {
     }
 
     /// The Node retains the first absolute window even across worker stop and reconstruction.
-    fn approve(
-        &mut self,
-        now: u64,
-        candidate: Option<Candidate>,
-        window: &mut Option<AnnouncementWindow>,
-    ) {
+    fn approve(&mut self, now: u64, candidate: Option<Candidate>, window: &mut Option<AnnouncementWindow>) {
         let Some(candidate) = candidate else {
             self.revoke();
             return;
@@ -1509,13 +1449,9 @@ impl Discovery {
         let at = Instant::now();
         // Overflow denies instead of inventing an unlimited window; time zero remains valid.
         let converted = at
-            .checked_add(Duration::from_millis(
-                candidate.deadline.saturating_sub(now),
-            ))
+            .checked_add(Duration::from_millis(candidate.deadline.saturating_sub(now)))
             .unwrap_or(at);
-        let new_fact = window
-            .as_ref()
-            .is_none_or(|old| !old.fact.same_fact(&candidate));
+        let new_fact = window.as_ref().is_none_or(|old| !old.fact.same_fact(&candidate));
         let expires = match window.as_ref() {
             Some(old) if old.fact.same_fact(&candidate) => old.expires.min(converted),
             Some(old) if !candidate.newer_than(&old.fact) => {
@@ -1534,20 +1470,15 @@ impl Discovery {
         };
         // Both owners share this exact origin; re-projecting with an old sample would repeatedly
         // subtract its lag and replace the permit even though the mapping fact never changed.
-        let expires = u64::try_from(expires.saturating_duration_since(self.started).as_millis())
-            .unwrap_or(u64::MAX);
+        let expires = u64::try_from(expires.saturating_duration_since(self.started).as_millis()).unwrap_or(u64::MAX);
         if let Some(window) = window.as_mut() {
-            window.expires = window.expires.min(
-                self.started
-                    .checked_add(Duration::from_millis(expires))
-                    .unwrap_or(at),
-            );
+            window.expires = window
+                .expires
+                .min(self.started.checked_add(Duration::from_millis(expires)).unwrap_or(at));
         }
         if now >= candidate.deadline
             || sample >= expires
-            || window
-                .as_ref()
-                .is_some_and(|window| Instant::now() >= window.expires)
+            || window.as_ref().is_some_and(|window| Instant::now() >= window.expires)
         {
             self.revoke();
             return;
@@ -1614,11 +1545,7 @@ impl Discovery {
         self.take_available(now, &seeds)
     }
 
-    fn take_available(
-        &mut self,
-        now: u64,
-        seeds: &[NodeId],
-    ) -> Option<(Option<&'static str>, DialAttempts)> {
+    fn take_available(&mut self, now: u64, seeds: &[NodeId]) -> Option<(Option<&'static str>, DialAttempts)> {
         if !self.is_allowed() {
             return None;
         }
@@ -1637,9 +1564,7 @@ impl Discovery {
         }
         // Select hints and mark their observation under the same guard used by publication.
         let mut hints = self.admission.poll(snapshot, seeds, generation, now);
-        let observed = snapshot
-            .observed
-            .get_or_insert((self.admission.received_at, false));
+        let observed = snapshot.observed.get_or_insert((self.admission.received_at, false));
         observed.1 |= now.saturating_sub(observed.0) >= HINT_TTL_MS;
         let expired = observed.1;
         if expired {
@@ -1670,10 +1595,7 @@ impl Discovery {
     #[cfg(all(test, feature = "isolated-kernel-fixture"))]
     pub(super) fn test_snapshot(&self) -> Option<(u64, Snapshot)> {
         let slot = self.results.try_lock().ok()?;
-        Some((
-            self.generation.load(Ordering::Acquire),
-            slot.as_ref()?.clone(),
-        ))
+        Some((self.generation.load(Ordering::Acquire), slot.as_ref()?.clone()))
     }
 
     fn local_addr(&self) -> Option<SocketAddrV4> {
@@ -1708,12 +1630,7 @@ impl Discovery {
     /// Offer the approval a mapping answer would produce. `generation` is explicit so a stale one
     /// can be exercised; the worker starts at generation 1. The binding here is synthetic too:
     /// production Node/kernel fixtures must capture the real SDK reader instead.
-    fn test_approve(
-        &mut self,
-        external: SocketAddrV4,
-        generation: Option<u64>,
-        lease_ms: u64,
-    ) -> Result<()> {
+    fn test_approve(&mut self, external: SocketAddrV4, generation: Option<u64>, lease_ms: u64) -> Result<()> {
         let generation = generation.unwrap_or_else(|| self.generation.load(Ordering::Acquire));
         let expires = self.worker_clock().unwrap_or(0).saturating_add(lease_ms);
         self.permit_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1731,9 +1648,7 @@ impl Discovery {
             }))
             .map_err(|error| match error {
                 TrySendError::Full(_) => Error::Discovery(bee_core::DiscoveryError::QueueFull),
-                TrySendError::Disconnected(_) => {
-                    Error::Discovery(bee_core::DiscoveryError::WorkerGone)
-                }
+                TrySendError::Disconnected(_) => Error::Discovery(bee_core::DiscoveryError::WorkerGone),
             })?;
         self.queued = true;
         Ok(())
@@ -1772,9 +1687,7 @@ impl Discovery {
             .try_send(Command::TrackedCycle(id))
             .map_err(|error| match error {
                 TrySendError::Full(_) => Error::Discovery(bee_core::DiscoveryError::QueueFull),
-                TrySendError::Disconnected(_) => {
-                    Error::Discovery(bee_core::DiscoveryError::WorkerGone)
-                }
+                TrySendError::Disconnected(_) => Error::Discovery(bee_core::DiscoveryError::WorkerGone),
             })?;
         self.test_next_id = id;
         self.test_pending = Some(id);
@@ -1878,10 +1791,7 @@ impl Discovery {
             Some("result_approval_mismatch")
         } else if self.test_approval() != Some(approval) {
             Some("visible_approval_mismatch")
-        } else if handle
-            .expires
-            .is_none_or(|expires| self.now_for_test() >= expires)
-        {
+        } else if handle.expires.is_none_or(|expires| self.now_for_test() >= expires) {
             Some("approval_expired")
         } else if !handle.binding.as_ref().is_some_and(BindingFence::current) {
             Some("binding_not_current")
@@ -1917,8 +1827,7 @@ impl Discovery {
     pub(super) fn test_status(&self) -> TestDiscoveryStatus {
         let (lookup, announce, observed_batch) = match self.results.try_lock() {
             Ok(slot) => slot.as_ref().map_or((None, None, None), |snapshot| {
-                let observed_batch = (snapshot.generation
-                    == self.generation.load(Ordering::Acquire)
+                let observed_batch = (snapshot.generation == self.generation.load(Ordering::Acquire)
                     && snapshot.sequence == self.admission.seen
                     && snapshot.observed.is_some_and(|(_, expired)| !expired))
                 .then(|| {
@@ -2075,11 +1984,7 @@ impl Worker {
         self.finish_test_cycle();
         let reaped = timed("worker.close", || self.close());
         let clean = clean && reaped;
-        self.outcome.set(if clean {
-            Outcome::CLEAN
-        } else {
-            Outcome::DIRTY
-        });
+        self.outcome.set(if clean { Outcome::CLEAN } else { Outcome::DIRTY });
         clean
     }
 
@@ -2156,9 +2061,7 @@ impl Worker {
                     || !self.allowed.load(Ordering::Acquire)
                     || !batch_valid(generation, self.generation.load(Ordering::Acquire))
                 {
-                    if !self.stopping.load(Ordering::Acquire)
-                        && source != self.local.load(Ordering::Acquire)
-                    {
+                    if !self.stopping.load(Ordering::Acquire) && source != self.local.load(Ordering::Acquire) {
                         // 换址期间的解析结果不能用于新监听，等策略重新允许后从原始配置解析。
                         resolution = Some(names);
                         continue;
@@ -2179,20 +2082,16 @@ impl Worker {
                         let code = match error {
                             Error::Invalid(code) => code,
                             Error::Rpc(failure) => failure.reason(),
-                            Error::Dht(bee_core::DhtError::BootstrapUnresolved) => {
-                                "DHT_BOOTSTRAP_UNRESOLVED"
-                            }
+                            Error::Dht(bee_core::DhtError::BootstrapUnresolved) => "DHT_BOOTSTRAP_UNRESOLVED",
                             Error::Dht(_) => "DHT_BOOTSTRAP_FAILED",
                             _ => "DISCOVERY_BOOTSTRAP_FAILED",
                         };
-                        self.telemetry
-                            .add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
+                        self.telemetry.add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
                         self.publish_at(generation, Vec::new(), Some(code));
                         return self.close();
                     }
                     Err(_) => {
-                        self.telemetry
-                            .add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
+                        self.telemetry.add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
                         self.publish_at(generation, Vec::new(), Some("DHT_BOOTSTRAP_UNRESOLVED"));
                         return self.close();
                     }
@@ -2239,26 +2138,12 @@ impl Worker {
                 let current = Arc::clone(&self.generation);
                 let allowed = Arc::clone(&self.allowed);
                 let stopping = Arc::clone(&self.stopping);
-                let member = self
-                    .native
-                    .as_ref()
-                    .map(|native| Arc::clone(&native.member));
+                let member = self.native.as_ref().map(|native| Arc::clone(&native.member));
                 let guard = Arc::new(move || {
-                    member_generation_current(
-                        &member,
-                        &current,
-                        open_generation,
-                        &allowed,
-                        &stopping,
-                    )
+                    member_generation_current(&member, &current, open_generation, &allowed, &stopping)
                 });
                 let opened = if let Some(native) = &self.native {
-                    DhtBackend::open_native_guarded(
-                        native.permit.clone(),
-                        native.source,
-                        &self.bootstrap,
-                        guard,
-                    )
+                    DhtBackend::open_native_guarded(native.permit.clone(), native.source, &self.bootstrap, guard)
                 } else {
                     DhtBackend::open_configured_guarded(
                         Ipv4Addr::from_bits(self.local.load(Ordering::Acquire)),
@@ -2276,10 +2161,7 @@ impl Worker {
                         if self.stopping.load(Ordering::Acquire)
                             || !self.allowed.load(Ordering::Acquire)
                             || !self.member_current()
-                            || !batch_valid(
-                                open_generation,
-                                self.generation.load(Ordering::Acquire),
-                            )
+                            || !batch_valid(open_generation, self.generation.load(Ordering::Acquire))
                         {
                             drop(slot);
                             if !self.close_backend(backend) {
@@ -2300,8 +2182,7 @@ impl Worker {
                         self.finish_test_cycle();
                         // A DHT actor that neither binds nor reaches a bootstrap router is one
                         // failed bootstrap round, reported and retried after `RETRY_MS`.
-                        self.telemetry
-                            .add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
+                        self.telemetry.add(crate::telemetry::Counter::DhtBootstrapFailures, 1);
                         self.publish(Vec::new(), Some("DISCOVERY_DHT_OPEN_FAILED"));
                         match self.wait(RETRY_MS) {
                             Woke::Stop | Woke::Gone => return self.close(),
@@ -2374,12 +2255,7 @@ impl Worker {
             // A rotation queued during lookup takes precedence over publishing its old key.
             if let Some(overlap) = pending_rotate.take() {
                 let rotated_at = self.now();
-                if secret
-                    .as_mut()
-                    .expect("loaded")
-                    .rotate(rotated_at, overlap)
-                    .is_err()
-                {
+                if secret.as_mut().expect("loaded").rotate(rotated_at, overlap).is_err() {
                     self.publish(Vec::new(), Some("DISCOVERY_ROTATE_FAILED"));
                 } else {
                     self.rotation_deadline = Some(rotated_at.saturating_add(overlap));
@@ -2471,11 +2347,7 @@ impl Worker {
                 Some((approval, outcome)) => (Some(approval), outcome),
                 None => (None, TestAnnounceOutcome::NotAttempted),
             };
-            *lock(&self.test_announce) = Some(TestAnnounceResult {
-                id,
-                approval,
-                outcome,
-            });
+            *lock(&self.test_announce) = Some(TestAnnounceResult { id, approval, outcome });
         }
     }
 
@@ -2488,8 +2360,7 @@ impl Worker {
             return;
         };
         // One query really handed to the actor.
-        self.telemetry
-            .add(crate::telemetry::Counter::DhtLookupAttempts, 1);
+        self.telemetry.add(crate::telemetry::Counter::DhtLookupAttempts, 1);
         #[cfg(all(test, feature = "isolated-kernel-fixture"))]
         let started_ns = lookup_trace_clock_ns();
         let result = backend.lookup(key);
@@ -2535,9 +2406,7 @@ impl Worker {
         };
         // A query that overlapped a withdrawal, a restore or any other generation change is void:
         // its addresses must not be re-stamped with the newer generation.
-        if !batch_valid(generation, self.generation.load(Ordering::Acquire))
-            || !self.member_current()
-        {
+        if !batch_valid(generation, self.generation.load(Ordering::Acquire)) || !self.member_current() {
             #[cfg(all(test, feature = "isolated-kernel-fixture"))]
             {
                 trace.discarded = true;
@@ -2563,11 +2432,7 @@ impl Worker {
         }
     }
 
-    fn lookup_result(
-        &mut self,
-        generation: u64,
-        found: std::result::Result<Vec<SocketAddrV4>, &'static str>,
-    ) -> bool {
+    fn lookup_result(&mut self, generation: u64, found: std::result::Result<Vec<SocketAddrV4>, &'static str>) -> bool {
         match found {
             Ok(hints) if hints.is_empty() => {
                 // Observation cannot interleave between the retention check and replacement.
@@ -2618,9 +2483,7 @@ impl Worker {
     /// announces nothing.
     /// Returns false while the announcement is still pending.
     fn announce(&mut self, secret: &DiscoverySecret, generation: u64, key: CycleKey) -> bool {
-        if generation != self.generation.load(Ordering::Acquire)
-            || self.stopping.load(Ordering::Acquire)
-        {
+        if generation != self.generation.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             return true;
         }
         let Some(approval) = self.approval.clone() else {
@@ -2642,9 +2505,7 @@ impl Worker {
             Ok(current) => !key.rotated && *current.as_bytes() == key.bytes,
             Err(_) => return true,
         };
-        if !is_current_key
-            && !matches!(secret.previous(now), Ok(Some(previous)) if *previous.as_bytes() == key.bytes)
-        {
+        if !is_current_key && !matches!(secret.previous(now), Ok(Some(previous)) if *previous.as_bytes() == key.bytes) {
             // A retry may cross a rotation: never treat the old key as current afterwards.
             return true;
         }
@@ -2657,10 +2518,7 @@ impl Worker {
         let allowed = Arc::clone(&self.allowed);
         let stopping = Arc::clone(&self.stopping);
         let started = self.started;
-        let member = self
-            .native
-            .as_ref()
-            .map(|native| Arc::clone(&native.member));
+        let member = self.native.as_ref().map(|native| Arc::clone(&native.member));
         let expires = if !is_current_key {
             approval.expires.min(self.rotation_deadline.unwrap_or(0))
         } else {
@@ -2692,17 +2550,11 @@ impl Worker {
                 && !stopping.load(Ordering::Acquire)
                 && current.load(Ordering::Acquire) == approval.generation
         });
-        self.telemetry
-            .add(crate::telemetry::Counter::DhtAnnounceAttempts, 1);
+        self.telemetry.add(crate::telemetry::Counter::DhtAnnounceAttempts, 1);
         // The approval was captured from this Node's own mapping slot for its own bound socket,
         // so the external tuple *is* the mesh-socket WAN observation. Passing it explicitly keeps
         // a public announcement from relying on the DHT's untrusted KRPC majority vote.
-        let outcome = backend.announce_with(
-            key.bytes,
-            approval.external,
-            Some(*approval.external.ip()),
-            Some(guard),
-        );
+        let outcome = backend.announce_with(key.bytes, approval.external, Some(*approval.external.ip()), Some(guard));
         let busy = matches!(outcome, Err(Error::Dht(bee_core::DhtError::Busy)));
         #[cfg(all(test, feature = "connectivity-mapping"))]
         if self.test_cycle_id.is_some() {
@@ -2710,19 +2562,18 @@ impl Worker {
                 test_approval,
                 match &outcome {
                     Ok(()) => TestAnnounceOutcome::Succeeded,
-                    Err(Error::Dht(
-                        code @ (bee_core::DhtError::WanMismatch | bee_core::DhtError::WanUnknown),
-                    )) => TestAnnounceOutcome::Refused(match code {
-                        bee_core::DhtError::WanMismatch => "DHT_WAN_MISMATCH",
-                        _ => "DHT_WAN_UNKNOWN",
-                    }),
+                    Err(Error::Dht(code @ (bee_core::DhtError::WanMismatch | bee_core::DhtError::WanUnknown))) => {
+                        TestAnnounceOutcome::Refused(match code {
+                            bee_core::DhtError::WanMismatch => "DHT_WAN_MISMATCH",
+                            _ => "DHT_WAN_UNKNOWN",
+                        })
+                    }
                     Err(error) => TestAnnounceOutcome::Failed(error.to_string()),
                 },
             ));
         }
         if outcome.is_ok() {
-            self.telemetry
-                .add(crate::telemetry::Counter::DhtAnnounceSuccess, 1);
+            self.telemetry.add(crate::telemetry::Counter::DhtAnnounceSuccess, 1);
         }
         // A record that really left this Node stays counted even if the generation moved meanwhile;
         // an already published BEP5 record cannot be retracted, and claiming otherwise would lie.
@@ -2748,12 +2599,7 @@ impl Worker {
     }
 
     /// Publish for one explicit generation.
-    fn publish_at(
-        &mut self,
-        generation: u64,
-        hints: Vec<SocketAddrV4>,
-        error: Option<&'static str>,
-    ) {
+    fn publish_at(&mut self, generation: u64, hints: Vec<SocketAddrV4>, error: Option<&'static str>) {
         self.sequence = self.sequence.wrapping_add(1);
         let snapshot = Snapshot {
             sequence: self.sequence,
@@ -2884,8 +2730,7 @@ pub(super) fn own_tuple(own: &[SocketAddr], address: SocketAddrV4) -> bool {
 }
 
 fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
-    slot.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Node {
@@ -2908,13 +2753,7 @@ impl Node {
         let mut ids = Vec::with_capacity(seeds.tickets().len());
         for ticket in seeds.tickets() {
             let id = bee_core::identity::node_id(&ticket.claims.subject);
-            state.preflight_member_ticket(
-                ticket,
-                &mut staged,
-                self.trust.members.contains_key(&id),
-                wall,
-                now,
-            )?;
+            state.preflight_member_ticket(ticket, &mut staged, self.trust.members.contains_key(&id), wall, now)?;
             staged.get(&id, wall, now)?;
             ids.push(id);
         }
@@ -2975,11 +2814,7 @@ impl Node {
     /// `Config::announce` only opts in the local side: the worker publishes nothing unless the host
     /// captures a fresh mapping answer of this Node's own socket and the committed policy is
     /// strictly `DhtMode::Announce`.
-    pub fn enable_discovery(
-        &mut self,
-        config: Config,
-        runtime: &tokio::runtime::Handle,
-    ) -> Result<()> {
+    pub fn enable_discovery(&mut self, config: Config, runtime: &tokio::runtime::Handle) -> Result<()> {
         self.reap_discovery();
         let (local, config, native) = self.validate_discovery_start(config, &self.trust)?;
         let network = self.trust.network;
@@ -3043,10 +2878,7 @@ impl Node {
         let at = if native.is_some() {
             self.native_member_now(0)
         } else {
-            self.access_gate
-                .management_view
-                .as_ref()
-                .map_or(0, |view| view.now)
+            self.access_gate.management_view.as_ref().map_or(0, |view| view.now)
         };
         if !self.discovery_permitted(at)
             || (native.is_some()
@@ -3073,14 +2905,11 @@ impl Node {
             return cleanup.clone();
         }
         let Some(mut discovery) = self.discovery.take() else {
-            return self
-                .discovery_cleanup
-                .clone()
-                .unwrap_or_else(|| DiscoveryCleanup {
-                    completion: Completion::done(),
-                    results: None,
-                    reported: None,
-                });
+            return self.discovery_cleanup.clone().unwrap_or_else(|| DiscoveryCleanup {
+                completion: Completion::done(),
+                results: None,
+                reported: None,
+            });
         };
         discovery.stop();
         let cleanup = DiscoveryCleanup {
@@ -3182,9 +3011,7 @@ impl Node {
     pub(crate) fn discovery_announce_enabled(&self) -> bool {
         #[cfg(feature = "connectivity-mapping")]
         {
-            self.discovery
-                .as_ref()
-                .is_some_and(|discovery| discovery.announce)
+            self.discovery.as_ref().is_some_and(|discovery| discovery.announce)
         }
         #[cfg(not(feature = "connectivity-mapping"))]
         {
@@ -3233,9 +3060,7 @@ impl Node {
             .try_send(Command::Rotate(overlap_ms))
             .map_err(|error| match error {
                 TrySendError::Full(_) => Error::Discovery(bee_core::DiscoveryError::QueueFull),
-                TrySendError::Disconnected(_) => {
-                    Error::Discovery(bee_core::DiscoveryError::WorkerGone)
-                }
+                TrySendError::Disconnected(_) => Error::Discovery(bee_core::DiscoveryError::WorkerGone),
             })
     }
 
@@ -3263,9 +3088,7 @@ impl Node {
                 .try_send(Command::ReplaceSeeds(seeds.clone()))
                 .map_err(|error| match error {
                     TrySendError::Full(_) => Error::Discovery(bee_core::DiscoveryError::QueueFull),
-                    TrySendError::Disconnected(_) => {
-                        Error::Discovery(bee_core::DiscoveryError::WorkerGone)
-                    }
+                    TrySendError::Disconnected(_) => Error::Discovery(bee_core::DiscoveryError::WorkerGone),
                 })?;
             discovery.seeds = seeds;
         }
@@ -3297,11 +3120,7 @@ impl Node {
         } else {
             self.discovery_permitted(now)
         };
-        if self
-            .discovery
-            .as_ref()
-            .is_some_and(|discovery| discovery.dynamic_seeds)
-        {
+        if self.discovery.as_ref().is_some_and(|discovery| discovery.dynamic_seeds) {
             // A full queue leaves the previous set in place and retries on the next tick.
             let _ = self.refresh_discovery_seeds();
         }
@@ -3334,24 +3153,18 @@ impl Node {
             for ((peer, address), attempt) in &mut discovery.admission.attempts {
                 if let Some((id, started_generation)) = attempt.inflight {
                     let current = started_generation == generation
-                        && self
-                            .session_engine
-                            .handshakes
-                            .get(&id)
-                            .is_some_and(|handshake| {
-                                handshake.mode == bee_core::session::Mode::NeighborAuth
-                                    && handshake.initiator
-                                    && handshake.peer == *peer
-                                    && handshake.address == Some(SocketAddr::V4(*address))
-                            });
+                        && self.session_engine.handshakes.get(&id).is_some_and(|handshake| {
+                            handshake.mode == bee_core::session::Mode::NeighborAuth
+                                && handshake.initiator
+                                && handshake.peer == *peer
+                                && handshake.address == Some(SocketAddr::V4(*address))
+                        });
                     if !current {
                         attempt.inflight = None;
                         attempt.inflight_socket = None;
                     }
                 }
-                if let Some((authenticated_generation, socket, epoch, until)) =
-                    attempt.authenticated
-                {
+                if let Some((authenticated_generation, socket, epoch, until)) = attempt.authenticated {
                     let valid = authenticated_generation == generation
                         && until > now
                         && self.neighbor_epoch(*peer) == Some(epoch)
@@ -3374,21 +3187,17 @@ impl Node {
                 .copied()
                 .filter(|peer| {
                     !self.session_engine.handshakes.values().any(|handshake| {
-                        handshake.mode == bee_core::session::Mode::NeighborAuth
-                            && handshake.peer == *peer
+                        handshake.mode == bee_core::session::Mode::NeighborAuth && handshake.peer == *peer
                     })
                 })
                 .collect();
             if let Some((error, hints)) = discovery.take_available(now, &available) {
-                let healthy = discovery.seeds.iter().any(|seed| {
-                    self.neighbor_epoch(*seed).is_some() && self.endpoint(*seed, now, None).is_ok()
-                });
+                let healthy = discovery
+                    .seeds
+                    .iter()
+                    .any(|seed| self.neighbor_epoch(*seed).is_some() && self.endpoint(*seed, now, None).is_ok());
                 if let Some(code) = error
-                    && !(healthy
-                        && matches!(
-                            code,
-                            "DISCOVERY_LOOKUP_EMPTY" | "DISCOVERY_ADMISSION_EXHAUSTED"
-                        ))
+                    && !(healthy && matches!(code, "DISCOVERY_LOOKUP_EMPTY" | "DISCOVERY_ADMISSION_EXHAUSTED"))
                 {
                     self.stats.control_errors += 1;
                     self.record_drop_code(code, 1);
@@ -3412,43 +3221,26 @@ impl Node {
                                     }
                                     continue;
                                 }
-                                match self.begin_discovered_neighbor(
-                                    seed,
-                                    SocketAddr::V4(address),
-                                    wall,
-                                    now,
-                                ) {
+                                match self.begin_discovered_neighbor(seed, SocketAddr::V4(address), wall, now) {
                                     Ok(id) => {
-                                        let generation =
-                                            discovery.generation.load(Ordering::Acquire);
-                                        if let Some(handshake) =
-                                            self.session_engine.handshakes.get(&id)
+                                        let generation = discovery.generation.load(Ordering::Acquire);
+                                        if let Some(handshake) = self.session_engine.handshakes.get(&id)
                                             && handshake.initiator
-                                            && handshake.mode
-                                                == bee_core::session::Mode::NeighborAuth
+                                            && handshake.mode == bee_core::session::Mode::NeighborAuth
                                             && handshake.peer == seed
                                             && handshake.address == Some(SocketAddr::V4(address))
                                         {
-                                            discovery
-                                                .admission
-                                                .started(seed, address, id, generation);
-                                            discovery
-                                                .admission
-                                                .recovery
-                                                .log_dial(seed, address, now, "started");
-                                            if let Some(attempt) = discovery
-                                                .admission
-                                                .attempts
-                                                .get_mut(&(seed, address))
+                                            discovery.admission.started(seed, address, id, generation);
+                                            discovery.admission.recovery.log_dial(seed, address, now, "started");
+                                            if let Some(attempt) =
+                                                discovery.admission.attempts.get_mut(&(seed, address))
                                             {
                                                 attempt.inflight_socket = Some(handshake.socket);
                                             }
                                         }
                                     }
                                     Err(Error::Invalid("HOP_HANDSHAKE_BUSY"))
-                                    | Err(Error::Discovery(
-                                        bee_core::DiscoveryError::AlreadyActive,
-                                    )) => {
+                                    | Err(Error::Discovery(bee_core::DiscoveryError::AlreadyActive)) => {
                                         // No new dial started, so the reserved admission attempt is
                                         // returned instead of spending one of the three tries.
                                         discovery.admission.refund(seed, address, now);
@@ -3456,10 +3248,8 @@ impl Node {
                                     Err(error) => {
                                         // A published pair the Node really refused, counted once
                                         // per attempt while the diagnosis below stays deduplicated.
-                                        self.telemetry.add(
-                                            crate::telemetry::Counter::DiscoveryCandidatesRejected,
-                                            1,
-                                        );
+                                        self.telemetry
+                                            .add(crate::telemetry::Counter::DiscoveryCandidatesRejected, 1);
                                         if discovery.report() {
                                             self.stats.control_errors += 1;
                                             self.record_drop(error);
@@ -3541,19 +3331,15 @@ impl Node {
             return;
         }
         let (arrival, udp_arrival) = arrival;
-        let authenticated =
-            udp_arrival && attempt.inflight_socket == Some(endpoint.0) && arrival == Some(endpoint);
+        let authenticated = udp_arrival && attempt.inflight_socket == Some(endpoint.0) && arrival == Some(endpoint);
         attempt.inflight = None;
         attempt.inflight_socket = None;
         attempt.failure = None;
         attempt.touch(now);
         if authenticated {
-            attempt.authenticated =
-                validated_until.map(|until| (generation, endpoint.0, epoch, until));
-            self.telemetry.add(
-                crate::telemetry::Counter::DiscoveryCandidatesAuthenticated,
-                1,
-            );
+            attempt.authenticated = validated_until.map(|until| (generation, endpoint.0, epoch, until));
+            self.telemetry
+                .add(crate::telemetry::Counter::DiscoveryCandidatesAuthenticated, 1);
         }
     }
 
@@ -3601,10 +3387,7 @@ impl Node {
             .get(&(peer, address))
             .and_then(|attempt| attempt.authenticated)
             .is_some_and(|(owner_generation, socket, owner_epoch, until)| {
-                owner_generation == generation
-                    && socket == endpoint.0
-                    && owner_epoch == epoch
-                    && until > now
+                owner_generation == generation && socket == endpoint.0 && owner_epoch == epoch && until > now
             })
     }
 
@@ -3686,9 +3469,7 @@ impl Node {
         let mut found = None;
         for address in self.addresses()? {
             if let SocketAddr::V4(address) = address
-                && found
-                    .replace(*address.ip())
-                    .is_some_and(|old| old != *address.ip())
+                && found.replace(*address.ip()).is_some_and(|old| old != *address.ip())
             {
                 return Err(Error::Invalid("DISCOVERY_LOCAL_IPV4"));
             }
@@ -3718,16 +3499,12 @@ impl Node {
             == Some(SocketAddr::V4(observation.local));
         let policy = self.discovery_gate(now);
         // A policy record never outlives its member term, so neither does an approval.
-        let member = self
-            .access_gate
-            .management_view
-            .as_ref()
-            .is_none_or(|view| {
-                let at = view.wall_at(Some(now));
-                view.state
-                    .member(&self.id(), at)
-                    .is_some_and(|member| at < member.expires)
-            });
+        let member = self.access_gate.management_view.as_ref().is_none_or(|view| {
+            let at = view.wall_at(Some(now));
+            view.state
+                .member(&self.id(), at)
+                .is_some_and(|member| at < member.expires)
+        });
         let gate = AnnounceGate {
             enabled: discovery.announce,
             policy,
@@ -3744,29 +3521,27 @@ impl Node {
             None
         };
         let deadline = self.discovery_member_deadline(now, observation.validation_deadline_ms)?;
-        announce_candidate(gate, Some((observation.external, deadline)), now).map(|external| {
-            Candidate {
-                mapping_generation: observation.generation,
-                observed_ms: observation.observed_ms,
-                revision,
-                socket: observation.socket,
-                local: observation.local,
-                external,
-                deadline,
-                binding: Some(BindingFence {
-                    reader,
-                    expected_revision,
-                    #[cfg(target_os = "linux")]
-                    native,
-                    _source: None,
-                    socket: self
-                        .transports
-                        .sockets
-                        .get(observation.socket)
-                        .map(|socket| socket.lifetime()),
-                    policy: self.discovery_policy_fence(),
-                }),
-            }
+        announce_candidate(gate, Some((observation.external, deadline)), now).map(|external| Candidate {
+            mapping_generation: observation.generation,
+            observed_ms: observation.observed_ms,
+            revision,
+            socket: observation.socket,
+            local: observation.local,
+            external,
+            deadline,
+            binding: Some(BindingFence {
+                reader,
+                expected_revision,
+                #[cfg(target_os = "linux")]
+                native,
+                _source: None,
+                socket: self
+                    .transports
+                    .sockets
+                    .get(observation.socket)
+                    .map(|socket| socket.lifetime()),
+                policy: self.discovery_policy_fence(),
+            }),
         })
     }
 
@@ -3787,8 +3562,7 @@ impl Node {
                 .saturating_sub(wall)
                 .saturating_mul(1000)
                 .saturating_sub(999);
-            deadline =
-                deadline.min(now.saturating_add(remaining.saturating_sub(1).min(wall_remaining)));
+            deadline = deadline.min(now.saturating_add(remaining.saturating_sub(1).min(wall_remaining)));
         }
         if let Some(view) = &self.access_gate.management_view {
             let at = view.wall_at(Some(now));
@@ -3805,27 +3579,18 @@ impl Node {
 
     #[cfg(feature = "connectivity-mapping")]
     fn discovery_policy_fence(&self) -> Option<PolicyFence> {
-        self.access_gate
-            .management_view
-            .as_ref()
-            .map(|view| PolicyFence {
-                ready: Arc::clone(&view.ready),
-                version: Arc::clone(&view.version),
-                expected: view.version.load(Ordering::Acquire),
-            })
+        self.access_gate.management_view.as_ref().map(|view| PolicyFence {
+            ready: Arc::clone(&view.ready),
+            version: Arc::clone(&view.version),
+            expected: view.version.load(Ordering::Acquire),
+        })
     }
 
     /// Construct a short-lived mesh-side observation; it never relies on KRPC votes.
     #[cfg(feature = "connectivity-mapping")]
-    fn discovery_observed_announcement(
-        &mut self,
-        discovery: &Discovery,
-        now: u64,
-    ) -> Option<Candidate> {
+    fn discovery_observed_announcement(&mut self, discovery: &Discovery, now: u64) -> Option<Candidate> {
         // Native policy has not declared this external tuple; do not widen its authority.
-        if self.native_io.native.is_some()
-            || !discovery.announce
-            || !managed_announce_allows(self.discovery_gate(now))
+        if self.native_io.native.is_some() || !discovery.announce || !managed_announce_allows(self.discovery_gate(now))
         {
             return None;
         }
@@ -3965,9 +3730,7 @@ impl Node {
     }
 
     fn discovery_permitted(&self, now: u64) -> bool {
-        if self.trust.member(&self.id()).is_err()
-            || self.check_member_lease(self.id(), now, false).is_err()
-        {
+        if self.trust.member(&self.id()).is_err() || self.check_member_lease(self.id(), now, false).is_err() {
             return false;
         }
         if self.native_io.native.is_some() {
@@ -3981,19 +3744,15 @@ impl Node {
 }
 
 /// Tuple or hop withdrawal invalidates provenance before a new transport is published.
-pub(crate) fn forget_transport(
-    discovery: &mut Option<Discovery>,
-    peer: Option<NodeId>,
-    socket: Option<usize>,
-) {
+pub(crate) fn forget_transport(discovery: &mut Option<Discovery>, peer: Option<NodeId>, socket: Option<usize>) {
     let Some(discovery) = discovery.as_mut() else {
         return;
     };
     for ((owner, _), attempt) in &mut discovery.admission.attempts {
         if peer.is_none_or(|peer| *owner == peer)
-            && attempt.authenticated.is_some_and(|(_, old_socket, _, _)| {
-                socket.is_none_or(|socket| socket == old_socket)
-            })
+            && attempt
+                .authenticated
+                .is_some_and(|(_, old_socket, _, _)| socket.is_none_or(|socket| socket == old_socket))
         {
             attempt.authenticated = None;
         }
@@ -4018,9 +3777,7 @@ mod rebind_proof_tests {
 
     #[test]
     fn successful_rebind_revokes_pmtu_and_discovery_source_proofs_together() -> Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
         let scratch = Scratch::new()?;
         let mut nodes = experiment::setup_hop(2, &[(0, 1)], true)?;
         experiment::session(&mut nodes, 0, 1, 0)?;
@@ -4043,17 +3800,13 @@ mod rebind_proof_tests {
             },
             runtime.handle(),
         )?;
-        let epoch = nodes[1]
-            .neighbor_epoch(source)
-            .expect("authenticated neighbor");
+        let epoch = nodes[1].neighbor_epoch(source).expect("authenticated neighbor");
         let endpoint = nodes[1].ready_data_endpoint(source, 0, Some(false))?;
         let sibling = nodes[1].ready_data_endpoint(source, 0, Some(true))?;
         let sibling_key = nodes[1]
             .udp_pmtu_key(source, sibling, 0)
             .expect("validated sibling UDP tuple");
-        let key = nodes[1]
-            .udp_pmtu_key(source, endpoint, 0)
-            .expect("validated UDP tuple");
+        let key = nodes[1].udp_pmtu_key(source, endpoint, 0).expect("validated UDP tuple");
         nodes[1].transports.pmtu_egress.insert(
             (source, endpoint),
             PmtuLimit {
@@ -4100,25 +3853,17 @@ mod rebind_proof_tests {
         nodes[1].poll(experiment::WALL + 1, 1_000)?;
 
         assert_eq!(nodes[1].stats.rebind_commits, 1);
-        assert!(
-            !nodes[1]
-                .transports
-                .pmtu_egress
-                .contains_key(&(source, endpoint))
-        );
+        assert!(!nodes[1].transports.pmtu_egress.contains_key(&(source, endpoint)));
+        assert!(nodes[1].transports.pmtu_sent.iter().all(|sent| sent.key != key));
         assert!(
             nodes[1]
                 .transports
                 .pmtu_sent
                 .iter()
-                .all(|sent| sent.key != key)
+                .any(|sent| { sent.key == sibling_key && sent.quote == [0x5a; crate::native::PMTU_QUOTE_LEN] })
         );
-        assert!(nodes[1].transports.pmtu_sent.iter().any(|sent| {
-            sent.key == sibling_key && sent.quote == [0x5a; crate::native::PMTU_QUOTE_LEN]
-        }));
         assert_eq!(
-            nodes[1].discovery.as_ref().unwrap().admission.attempts[&(source, old_v4)]
-                .authenticated,
+            nodes[1].discovery.as_ref().unwrap().admission.attempts[&(source, old_v4)].authenticated,
             None
         );
         runtime.block_on(nodes[1].disable_discovery())?;

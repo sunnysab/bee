@@ -44,9 +44,7 @@ impl Grant {
 
 fn is_local_install_error(error: &Error) -> bool {
     match error {
-        Error::Rpc(
-            RpcFailure::NotAuthorized | RpcFailure::DataDenied | RpcFailure::DcoIncompatibleConfig,
-        )
+        Error::Rpc(RpcFailure::NotAuthorized | RpcFailure::DataDenied | RpcFailure::DcoIncompatibleConfig)
         | Error::Label(bee_core::LabelError::HopAuthNotInstalled)
         | Error::Access(bee_core::AccessError::DcoRelayDenied)
         | Error::Path(bee_core::PathError::NoSession) => true,
@@ -62,14 +60,7 @@ fn is_local_install_error(error: &Error) -> bool {
         ) => true,
         Error::Io(io) => matches!(
             io.raw_os_error(),
-            Some(
-                libc::ETIME
-                    | libc::ESTALE
-                    | libc::EEXIST
-                    | libc::ENOSPC
-                    | libc::EKEYEXPIRED
-                    | libc::EKEYREVOKED
-            )
+            Some(libc::ETIME | libc::ESTALE | libc::EEXIST | libc::ENOSPC | libc::EKEYEXPIRED | libc::EKEYREVOKED)
         ),
         _ => false,
     }
@@ -120,9 +111,7 @@ impl Node {
         if switching {
             // 持久化配置期间模块可能已卸载。先确认能力再停用原会话。
             Binding::check_endpoint(self.transports.udp_local(0)?.is_ipv6())?;
-        } else if !self.session_engine.sessions.is_empty()
-            || !self.session_engine.handshakes.is_empty()
-        {
+        } else if !self.session_engine.sessions.is_empty() || !self.session_engine.handshakes.is_empty() {
             return Err(Error::Rpc(RpcFailure::DcoIncompatibleConfig));
         }
         for entry in &peers {
@@ -150,9 +139,7 @@ impl Node {
         self.kernel_endpoints.iter().any(|entry| {
             entry.peer == peer
                 && entry.active.as_ref().is_some_and(|active| {
-                    active.binding.key().is_some()
-                        && active.grants[0].epoch == epoch
-                        && active.lease_until > now
+                    active.binding.key().is_some() && active.grants[0].epoch == epoch && active.lease_until > now
                 })
         })
     }
@@ -203,21 +190,10 @@ impl Node {
                 active.binding.revoke();
                 continue;
             }
-            let active = self.kernel_endpoints[index]
-                .active
-                .as_ref()
-                .expect("已绑定");
+            let active = self.kernel_endpoints[index].active.as_ref().expect("已绑定");
             let key = self.endpoint_path_key(&active.grants);
-            let active = self.kernel_endpoints[index]
-                .active
-                .as_mut()
-                .expect("已绑定");
-            if let Err(error) = key.and_then(|key| {
-                active
-                    .binding
-                    .replace_endpoint(key, seconds)
-                    .map_err(Into::into)
-            }) {
+            let active = self.kernel_endpoints[index].active.as_mut().expect("已绑定");
+            if let Err(error) = key.and_then(|key| active.binding.replace_endpoint(key, seconds).map_err(Into::into)) {
                 active.binding.revoke();
                 self.record_drop(error);
             } else {
@@ -228,11 +204,7 @@ impl Node {
     }
 
     pub(crate) fn revoke_kernel_endpoint(&mut self) {
-        for active in self
-            .kernel_endpoints
-            .iter_mut()
-            .filter_map(|peer| peer.active.as_mut())
-        {
+        for active in self.kernel_endpoints.iter_mut().filter_map(|peer| peer.active.as_mut()) {
             active.binding.revoke();
         }
     }
@@ -240,20 +212,12 @@ impl Node {
     pub(crate) fn revalidate_kernel_endpoints(&mut self, now: u64) {
         for index in 0..self.kernel_endpoints.len() {
             let entry = &self.kernel_endpoints[index];
-            if !entry
-                .active
-                .as_ref()
-                .is_some_and(|a| a.binding.key().is_some())
-            {
+            if !entry.active.as_ref().is_some_and(|a| a.binding.key().is_some()) {
                 continue;
             }
             let grant = match self.endpoint_grant(entry.peer, now) {
                 Ok(grant) => grant,
-                Err(
-                    Error::Invalid(_)
-                    | Error::Rpc(_)
-                    | Error::Access(bee_core::AccessError::DcoRelayDenied),
-                ) => None,
+                Err(Error::Invalid(_) | Error::Rpc(_) | Error::Access(bee_core::AccessError::DcoRelayDenied)) => None,
                 Err(error) => {
                     self.revoke_kernel_endpoint();
                     self.record_drop(error);
@@ -282,17 +246,8 @@ impl Node {
         result
     }
 
-    pub(crate) fn disconnect_kernel_endpoint(
-        &mut self,
-        peer: NodeId,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
-        if let Some(index) = self
-            .kernel_endpoints
-            .iter()
-            .position(|entry| entry.peer == peer)
-        {
+    pub(crate) fn disconnect_kernel_endpoint(&mut self, peer: NodeId, wall: u64, now: u64) -> Result<()> {
+        if let Some(index) = self.kernel_endpoints.iter().position(|entry| entry.peer == peer) {
             self.stop_endpoint(index, wall, now)?;
         }
         Ok(())
@@ -338,10 +293,7 @@ impl Node {
         };
         let local = self.id();
         let runtime = &self.path_runtime;
-        if runtime.bind_stale
-            || !self.access_gate.local_packet_acl.is_empty()
-            || self.member_firewall_configured()
-        {
+        if runtime.bind_stale || !self.access_gate.local_packet_acl.is_empty() || self.member_firewall_configured() {
             return Ok(None);
         }
         let prefer_relay = matches!(
@@ -362,10 +314,7 @@ impl Node {
             let Ok(route) = runtime.paths.route(out, now / 1000) else {
                 continue;
             };
-            if route.peer != peer
-                || route.epoch != epoch
-                || !runtime.policy.live_neighbors.contains(&route.next)
-            {
+            if route.peer != peer || route.epoch != epoch || !runtime.policy.live_neighbors.contains(&route.next) {
                 continue;
             }
             let Some(hops) = runtime.paths.hops(out) else {
@@ -404,9 +353,7 @@ impl Node {
                         error @ (Error::Invalid(_)
                         | Error::Rpc(_)
                         | Error::Access(bee_core::AccessError::DcoRelayDenied)
-                        | Error::Governance(
-                            bee_core::management::GovernanceError::ViewUnavailable,
-                        )),
+                        | Error::Governance(bee_core::management::GovernanceError::ViewUnavailable)),
                     ) => rejected = Some(error),
                     Err(error) => return Err(error),
                 }
@@ -462,19 +409,14 @@ impl Node {
             return Ok(None);
         };
         let runtime = &self.path_runtime;
-        let hops = runtime
-            .paths
-            .hops(out)
-            .ok_or(Error::Invalid("UNKNOWN_PATH"))?;
+        let hops = runtime.paths.hops(out).ok_or(Error::Invalid("UNKNOWN_PATH"))?;
         self.check_data_access(input.path, route.next, input.action, now)?;
         let (remote, until) = self.kernel_address(route.next, now)?;
         runtime.path_policy_family(input.path, Some(remote.is_ipv6()), local)?;
         runtime.path_policy_family(out, Some(remote.is_ipv6()), local)?;
-        let mut budget = route.frame_budget.min(
-            runtime
-                .paths
-                .signed_frame_budget(input.path, input.generation)?,
-        );
+        let mut budget = route
+            .frame_budget
+            .min(runtime.paths.signed_frame_budget(input.path, input.generation)?);
         for (path, generation) in [(input.path, input.generation), (out, route.generation)] {
             match runtime.paths.remote_capacity(path, generation, now) {
                 Some(bee_path::Capacity::Unusable) => return Ok(None),
@@ -483,13 +425,9 @@ impl Node {
             }
         }
         self.ready_forward_endpoint(route.next, now, usize::from(budget), Some(remote.is_ipv6()))?;
-        let view = self
-            .access_gate
-            .management_view
-            .as_ref()
-            .ok_or(Error::Governance(
-                bee_core::management::GovernanceError::ViewUnavailable,
-            ))?;
+        let view = self.access_gate.management_view.as_ref().ok_or(Error::Governance(
+            bee_core::management::GovernanceError::ViewUnavailable,
+        ))?;
         let enrollment = self
             .enrollment
             .as_ref()
@@ -654,20 +592,14 @@ impl Node {
                     self.record_drop(error);
                     return Ok(());
                 }
-                let active = self.kernel_endpoints[index]
-                    .active
-                    .as_mut()
-                    .expect("已绑定");
+                let active = self.kernel_endpoints[index].active.as_mut().expect("已绑定");
                 active.grants = grants;
                 active.renew_at = now.saturating_add(500);
                 active.lease_until = now.saturating_add(u64::from(seconds) * 1000);
                 return Ok(());
             }
             if now >= active.renew_at {
-                let active = self.kernel_endpoints[index]
-                    .active
-                    .as_mut()
-                    .expect("已绑定");
+                let active = self.kernel_endpoints[index].active.as_mut().expect("已绑定");
                 if let Err(error) = active.binding.renew(seconds) {
                     if matches!(
                         error.raw_os_error(),
@@ -683,32 +615,29 @@ impl Node {
             }
             return Ok(());
         }
-        let binding =
-            match self
-                .install_endpoint(&grants[0], seconds, now)
-                .and_then(|mut binding| {
-                    if grants.len() > 1 {
-                        let update = self.endpoint_path_key(&grants).and_then(|key| {
-                            binding.replace_endpoint(key, seconds).map_err(Into::into)
-                        });
-                        if let Err(error) = update {
-                            binding.clear()?;
-                            return Err(error);
-                        }
-                    }
-                    Ok(binding)
-                }) {
-                Ok(binding) => binding,
-                Err(error) => {
-                    // 授权可能已消耗会话，任何失败都必须退役原路径。
-                    self.retire_endpoint(grants, wall, now);
-                    if !is_local_install_error(&error) {
-                        return Err(error);
-                    }
-                    self.record_drop(error);
-                    return Ok(());
+        let binding = match self.install_endpoint(&grants[0], seconds, now).and_then(|mut binding| {
+            if grants.len() > 1 {
+                let update = self
+                    .endpoint_path_key(&grants)
+                    .and_then(|key| binding.replace_endpoint(key, seconds).map_err(Into::into));
+                if let Err(error) = update {
+                    binding.clear()?;
+                    return Err(error);
                 }
-            };
+            }
+            Ok(binding)
+        }) {
+            Ok(binding) => binding,
+            Err(error) => {
+                // 授权可能已消耗会话，任何失败都必须退役原路径。
+                self.retire_endpoint(grants, wall, now);
+                if !is_local_install_error(&error) {
+                    return Err(error);
+                }
+                self.record_drop(error);
+                return Ok(());
+            }
+        };
         self.kernel_endpoints[index].active = Some(Active {
             binding,
             grants,
@@ -730,13 +659,9 @@ impl Node {
             .sessions
             .remove(&(grant.endpoint.peer, grant.epoch))
             .ok_or(Error::Path(bee_core::PathError::NoSession))?;
-        let key = grant.endpoint.authorize_session(
-            &self.trust,
-            session,
-            grant.next,
-            neighbor,
-            now / 1000,
-        )?;
+        let key = grant
+            .endpoint
+            .authorize_session(&self.trust, session, grant.next, neighbor, now / 1000)?;
         if let Some(owner) = self.endpoint_binding() {
             Ok(owner.add_endpoint(socket, key, seconds)?)
         } else {
@@ -746,12 +671,7 @@ impl Node {
 }
 
 impl Node {
-    pub(crate) fn reload_kernel_endpoints(
-        &mut self,
-        peers: &[NodeId],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn reload_kernel_endpoints(&mut self, peers: &[NodeId], wall: u64, now: u64) -> Result<()> {
         if self.kernel_endpoints.is_empty() {
             return Ok(());
         }

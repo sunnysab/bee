@@ -7,10 +7,7 @@ use std::time::{Duration, Instant};
 fn usage() -> libc::rusage {
     let mut usage = std::mem::MaybeUninit::uninit();
     // SAFETY: getrusage initializes the provided rusage on successful return.
-    assert_eq!(
-        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
-        0
-    );
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) }, 0);
     unsafe { usage.assume_init() }
 }
 fn cpu_seconds(usage: &libc::rusage) -> f64 {
@@ -64,9 +61,7 @@ fn three_mode_measurement() {
         attempted += 1;
         match nodes[0].send_ip(id, &packet, 8, Some(false), now) {
             Ok(_) => sent_ok += 1,
-            Err(bee_core::Error::Transport(bee_core::TransportError::OutputLimited)) => {
-                rejected += 1
-            }
+            Err(bee_core::Error::Transport(bee_core::TransportError::OutputLimited)) => rejected += 1,
             Err(error) => panic!("send failed: {error}"),
         }
         pump(&mut nodes, now).unwrap();
@@ -80,12 +75,7 @@ fn three_mode_measurement() {
                 } else {
                     samples[(delivered as usize / 16) % 8192] = micros;
                 }
-                max_retained = max_retained.max(
-                    nodes
-                        .iter()
-                        .map(|node| node.resources().retained_packet_bytes)
-                        .sum(),
-                );
+                max_retained = max_retained.max(nodes.iter().map(|node| node.resources().retained_packet_bytes).sum());
             }
             delivered += 1;
         }

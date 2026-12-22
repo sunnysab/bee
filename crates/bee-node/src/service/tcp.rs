@@ -172,12 +172,7 @@ impl Rate {
     /// Consume from the one global bucket shared by every direction and flow. A short wait
     /// keeps the caller responsive: the loop re-checks `stop` and `cancelled` every slice
     /// instead of parking until the full credit arrives.
-    async fn take(
-        &self,
-        amount: usize,
-        stop: &AtomicBool,
-        cancelled: &AtomicBool,
-    ) -> io::Result<()> {
+    async fn take(&self, amount: usize, stop: &AtomicBool, cancelled: &AtomicBool) -> io::Result<()> {
         let need = amount as u64;
         loop {
             if stop.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
@@ -203,8 +198,7 @@ impl Rate {
                     return Ok(());
                 }
                 let missing = need - tokens.available;
-                let nanos =
-                    (missing as u128 * 1_000_000_000 / self.bytes_per_second as u128).max(1);
+                let nanos = (missing as u128 * 1_000_000_000 / self.bytes_per_second as u128).max(1);
                 Duration::from_nanos(nanos.min(20_000_000) as u64)
             };
             tokio::time::sleep(wait).await;
@@ -459,10 +453,7 @@ impl Inner {
                 .as_ref()
                 .is_some_and(|session| Instant::now() < session.deadline());
             if !live {
-                return Err(io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    "authorization expired",
-                ));
+                return Err(io::Error::new(ErrorKind::PermissionDenied, "authorization expired"));
             }
             tokio::time::sleep(MONITOR).await;
         }
@@ -495,9 +486,10 @@ impl Inner {
     fn expire(&self, generation: u64) {
         let removed = {
             let mut gate = lock(&self.gate);
-            if gate.as_ref().is_some_and(|session| {
-                session.generation == generation && Instant::now() >= session.deadline()
-            }) {
+            if gate
+                .as_ref()
+                .is_some_and(|session| session.generation == generation && Instant::now() >= session.deadline())
+            {
                 gate.take();
                 true
             } else {
@@ -528,10 +520,7 @@ impl Inner {
                 .filter_map(|live| {
                     live.cancelled.store(true, Ordering::SeqCst);
                     let client = live.client.try_clone().ok()?;
-                    let backend = live
-                        .backend
-                        .as_ref()
-                        .and_then(|backend| backend.try_clone().ok());
+                    let backend = live.backend.as_ref().and_then(|backend| backend.try_clone().ok());
                     Some((client, backend))
                 })
                 .collect()
@@ -554,10 +543,7 @@ impl Inner {
                 .filter_map(|live| {
                     live.cancelled.store(true, Ordering::SeqCst);
                     let client = live.client.try_clone().ok()?;
-                    let backend = live
-                        .backend
-                        .as_ref()
-                        .and_then(|backend| backend.try_clone().ok());
+                    let backend = live.backend.as_ref().and_then(|backend| backend.try_clone().ok());
                     Some((client, backend))
                 })
                 .collect()
@@ -573,9 +559,9 @@ impl Inner {
     fn stale(&self, live: &Live) -> bool {
         self.stop.load(Ordering::SeqCst)
             || self.idle_expired(live.activity.load(Ordering::Relaxed))
-            || !lock(&self.gate).as_ref().is_some_and(|session| {
-                session.generation == live.generation && Instant::now() < session.deadline()
-            })
+            || !lock(&self.gate)
+                .as_ref()
+                .is_some_and(|session| session.generation == live.generation && Instant::now() < session.deadline())
     }
 
     /// Ends this flow: the counter and the live entry are released by the caller's guard.
@@ -700,20 +686,11 @@ impl Proxy {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn start_owned(
-        listener: TcpListener,
-        limits: Limits,
-        pid: u32,
-        inode: u64,
-    ) -> io::Result<Self> {
+    pub(crate) fn start_owned(listener: TcpListener, limits: Limits, pid: u32, inode: u64) -> io::Result<Self> {
         Self::start_scoped(listener, limits, BackendScope::Owned { pid, inode })
     }
 
-    fn start_scoped(
-        listener: TcpListener,
-        limits: Limits,
-        scope: BackendScope,
-    ) -> io::Result<Self> {
+    fn start_scoped(listener: TcpListener, limits: Limits, scope: BackendScope) -> io::Result<Self> {
         limits.validate()?;
         let listener_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -723,10 +700,7 @@ impl Proxy {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn start_native_host(
-        listener: crate::native::tcp::GuardedListener,
-        limits: Limits,
-    ) -> io::Result<Self> {
+    pub(crate) fn start_native_host(listener: crate::native::tcp::GuardedListener, limits: Limits) -> io::Result<Self> {
         Self::start_native_scoped(listener, limits, BackendScope::Host)
     }
 
@@ -795,9 +769,7 @@ impl Proxy {
     /// The caller must revalidate its unchanged policy; an expired gate cannot be revived here.
     pub fn renew(&self, deadline: Instant) -> io::Result<()> {
         let gate = lock(&self.0.gate);
-        let session = gate
-            .as_ref()
-            .ok_or_else(|| invalid("proxy not authorized"))?;
+        let session = gate.as_ref().ok_or_else(|| invalid("proxy not authorized"))?;
         let mut current = lock(&session.deadline);
         let now = Instant::now();
         if self.0.stop.load(Ordering::SeqCst) || deadline <= now || *current <= now {
@@ -938,13 +910,7 @@ fn start_monitors(inner: &Arc<Inner>) -> Proxy {
 /// One admission decision shared by both frontends. The accepted socket stays owned
 /// by the caller until a flow task takes it.
 fn admit(inner: &Arc<Inner>, source: IpAddr) -> Option<(u64, Slot)> {
-    if !inner.limits.sources.is_empty()
-        && !inner
-            .limits
-            .sources
-            .iter()
-            .any(|candidate| candidate.matches(source))
-    {
+    if !inner.limits.sources.is_empty() && !inner.limits.sources.iter().any(|candidate| candidate.matches(source)) {
         inner.rejected.fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -990,11 +956,7 @@ async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
                         inner.rejected.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    schedule_flow(
-                        &inner,
-                        serve(inner.clone(), End::Std(Io::new(client)), id, slot),
-                    )
-                    .await;
+                    schedule_flow(&inner, serve(inner.clone(), End::Std(Io::new(client)), id, slot)).await;
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -1013,10 +975,9 @@ async fn accept_loop(inner: Arc<Inner>, listener: TcpListener) {
 fn native_accept_fault(inner: &Inner, error: &io::Error) -> bool {
     match error.kind() {
         // A full connection budget or a cleared readiness simply pauses admission.
-        ErrorKind::WouldBlock
-        | ErrorKind::Interrupted
-        | ErrorKind::ConnectionAborted
-        | ErrorKind::ConnectionReset => true,
+        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset => {
+            true
+        }
         _ => {
             // A revoked permit or an unexpected listener fault stops the whole proxy, so
             // live flows and the listener are reclaimed instead of reported forever.
@@ -1233,25 +1194,11 @@ async fn serve(inner: Arc<Inner>, client: End, id: u64, slot: Slot) {
     // fatal flag, so no second task and no monitor of its own is needed per flow.
     let upstream = {
         let check = read.checker();
-        pump(
-            &mut read,
-            &mut backend_write,
-            check,
-            &inner,
-            &activity,
-            &fatal,
-        )
+        pump(&mut read, &mut backend_write, check, &inner, &activity, &fatal)
     };
     let downstream = {
         let check = backend_read.checker();
-        pump(
-            &mut backend_read,
-            &mut write,
-            check,
-            &inner,
-            &activity,
-            &fatal,
-        )
+        pump(&mut backend_read, &mut write, check, &inner, &activity, &fatal)
     };
     tokio::join!(upstream, downstream);
     // Release the accepted socket, and for a native end its shared lease, as soon as both
@@ -1260,10 +1207,7 @@ async fn serve(inner: Arc<Inner>, client: End, id: u64, slot: Slot) {
     backend.close();
 }
 
-async fn connect_backend(
-    inner: &Arc<Inner>,
-    session: &Arc<Session>,
-) -> Option<(End, Arc<Backend>)> {
+async fn connect_backend(inner: &Arc<Inner>, session: &Arc<Session>) -> Option<(End, Arc<Backend>)> {
     let count = session.backends.len();
     if count == 0 {
         return None;
@@ -1341,12 +1285,7 @@ async fn pump(
         match reader.read(&mut buffer) {
             Ok(0) => {
                 // FIN is part of the application stream, so it crosses the same gate as bytes.
-                if inner
-                    .wait_unpaused(fatal)
-                    .await
-                    .and_then(|_| check_source())
-                    .is_err()
-                {
+                if inner.wait_unpaused(fatal).await.and_then(|_| check_source()).is_err() {
                     fatal.store(true, Ordering::SeqCst);
                     reader.close();
                     writer.close();
@@ -1357,16 +1296,9 @@ async fn pump(
             }
             Ok(count) => {
                 activity.store(inner.now_ms(), Ordering::SeqCst);
-                if write_chunk(
-                    &mut *writer,
-                    &*check_source,
-                    &buffer[..count],
-                    inner,
-                    activity,
-                    fatal,
-                )
-                .await
-                .is_err()
+                if write_chunk(&mut *writer, &*check_source, &buffer[..count], inner, activity, fatal)
+                    .await
+                    .is_err()
                 {
                     fatal.store(true, Ordering::SeqCst);
                     reader.close();
@@ -1404,10 +1336,7 @@ async fn write_chunk<W: Writable>(
     let step = inner.rate.capacity.max(1) as usize;
     for segment in data.chunks(step) {
         inner.wait_unpaused(cancelled).await?;
-        inner
-            .rate
-            .take(segment.len(), &inner.stop, cancelled)
-            .await?;
+        inner.rate.take(segment.len(), &inner.stop, cancelled).await?;
         let mut offset = 0;
         while offset < segment.len() {
             if inner.stop.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
@@ -1425,9 +1354,7 @@ async fn write_chunk<W: Writable>(
                     activity.store(inner.now_ms(), Ordering::SeqCst);
                 }
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                {
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     // Continue from the same offset; never resend written bytes.
                     writer.writable().await?;
                 }
@@ -1449,9 +1376,7 @@ fn validate_backend(addr: SocketAddr, listener: SocketAddr) -> io::Result<()> {
         IpAddr::V4(ip) if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() => {
             Err(invalid("backend must be a unicast address"))
         }
-        IpAddr::V6(ip) if ip.is_unspecified() || ip.is_multicast() => {
-            Err(invalid("backend must be a unicast address"))
-        }
+        IpAddr::V6(ip) if ip.is_unspecified() || ip.is_multicast() => Err(invalid("backend must be a unicast address")),
         _ => Ok(()),
     }
 }
@@ -1461,9 +1386,7 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
@@ -1477,11 +1400,7 @@ mod tests {
         super::lock(&proxy.0.flows).push(crate::runtime::handle().spawn(async {
             panic!("injected proxy flow task failure");
         }));
-        assert!(
-            crate::runtime::handle()
-                .block_on(proxy.close_async())
-                .is_err()
-        );
+        assert!(crate::runtime::handle().block_on(proxy.close_async()).is_err());
         assert_eq!(proxy.stats().active, 0);
         assert!(std::net::TcpListener::bind(address).is_ok());
     }
@@ -1509,9 +1428,7 @@ mod tests {
         }
         assert_eq!(proxy.stats().active, 1);
         assert_eq!(proxy.stats().backend_selections, 1);
-        crate::runtime::handle()
-            .block_on(proxy.close_async())
-            .unwrap();
+        crate::runtime::handle().block_on(proxy.close_async()).unwrap();
         assert_eq!(proxy.stats().active, 0);
         assert!(super::lock(&proxy.0.tasks).is_empty());
         // No sleeps or retrying binds after close: the accept task is already gone.
@@ -1531,12 +1448,8 @@ mod tests {
 
     fn connect(addr: SocketAddr) -> TcpStream {
         let stream = TcpStream::connect(addr).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
         stream
     }
 
@@ -1692,22 +1605,13 @@ mod tests {
         proxy.pause();
         let forwarded = proxy.stats().bytes;
         client.write_all(b"two").unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         let error = client.read(&mut bytes).unwrap_err();
-        assert!(matches!(
-            error.kind(),
-            ErrorKind::WouldBlock | ErrorKind::TimedOut
-        ));
+        assert!(matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
         assert_eq!(proxy.stats().active, 1);
         assert_eq!(proxy.stats().bytes, forwarded);
-        proxy
-            .renew(Instant::now() + Duration::from_secs(3))
-            .unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        proxy.renew(Instant::now() + Duration::from_secs(3)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         client.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"two");
         assert_eq!(proxy.stats().backend_selections, 1);
@@ -1756,9 +1660,7 @@ mod tests {
             observed.recv_timeout(Duration::from_millis(100)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ));
-        proxy
-            .renew(Instant::now() + Duration::from_secs(3))
-            .unwrap();
+        proxy.renew(Instant::now() + Duration::from_secs(3)).unwrap();
         observed.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut bytes = Vec::new();
         client.read_to_end(&mut bytes).unwrap();
@@ -1820,11 +1722,7 @@ mod tests {
         proxy.pause();
         thread::sleep(Duration::from_millis(250));
         eventually_idle(&proxy);
-        assert!(
-            proxy
-                .renew(Instant::now() + Duration::from_secs(2))
-                .is_err()
-        );
+        assert!(proxy.renew(Instant::now() + Duration::from_secs(2)).is_err());
         assert!(matches!(client.read(&mut byte), Ok(0) | Err(_)));
     }
 
@@ -1938,10 +1836,7 @@ mod tests {
         };
         let proxy = Proxy::start(front, limits).unwrap();
         proxy
-            .authorize(
-                vec![first_addr, second_addr],
-                Instant::now() + Duration::from_secs(10),
-            )
+            .authorize(vec![first_addr, second_addr], Instant::now() + Duration::from_secs(10))
             .unwrap();
 
         for _ in 0..20 {
@@ -2021,10 +1916,7 @@ mod tests {
         let front_addr = front.local_addr().unwrap();
         let proxy = Proxy::start(front, Limits::default()).unwrap();
         proxy
-            .authorize(
-                vec![dead_addr, live_addr],
-                Instant::now() + Duration::from_secs(10),
-            )
+            .authorize(vec![dead_addr, live_addr], Instant::now() + Duration::from_secs(10))
             .unwrap();
 
         let mut client = connect(front_addr);
@@ -2110,9 +2002,7 @@ mod tests {
         assert_eq!(reply[0], b'a');
 
         let mut second = connect(front_addr);
-        second
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
+        second.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         second.write_all(b"a").ok();
         let mut reply = [0u8; 1];
         let result = second.read(&mut reply);
@@ -2162,9 +2052,7 @@ mod tests {
             .unwrap();
 
         let mut client = connect(front_addr);
-        client
-            .set_read_timeout(Some(Duration::from_millis(800)))
-            .unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(800))).unwrap();
         let mut buffer = [0u8; 1];
         let result = client.read(&mut buffer);
         assert!(matches!(result, Ok(0) | Err(_)));
@@ -2180,10 +2068,7 @@ mod tests {
         let front_addr = front.local_addr().unwrap();
         let proxy = Proxy::start(front, Limits::default()).unwrap();
         proxy
-            .authorize(
-                vec![backend_addr],
-                Instant::now() + Duration::from_millis(500),
-            )
+            .authorize(vec![backend_addr], Instant::now() + Duration::from_millis(500))
             .unwrap();
 
         let mut client = connect(front_addr);
@@ -2233,11 +2118,7 @@ mod tests {
             let _ = tx.send(crate::runtime::handle().block_on(r.take(1, &s, &c)));
         });
         cancelled.store(true, Ordering::SeqCst);
-        assert!(
-            rx.recv_timeout(Duration::from_millis(500))
-                .unwrap()
-                .is_err()
-        );
+        assert!(rx.recv_timeout(Duration::from_millis(500)).unwrap().is_err());
         h.join().unwrap();
     }
     #[test]
@@ -2256,20 +2137,14 @@ mod tests {
         let mut first = [0; 5];
         client.read_exact(&mut first).unwrap();
         assert_eq!(&first, b"first");
-        proxy
-            .renew(Instant::now() + Duration::from_secs(3))
-            .unwrap();
+        proxy.renew(Instant::now() + Duration::from_secs(3)).unwrap();
         client.write_all(b"second").unwrap();
         let mut second = [0; 6];
         client.read_exact(&mut second).unwrap();
         assert_eq!(&second, b"second");
         assert_eq!(proxy.stats().backend_selections, 1);
         proxy.disable();
-        assert!(
-            proxy
-                .renew(Instant::now() + Duration::from_secs(3))
-                .is_err()
-        );
+        assert!(proxy.renew(Instant::now() + Duration::from_secs(3)).is_err());
     }
     #[test]
     #[ignore = "uses process-global quota exclusively; run alone with --test-threads=1"]
@@ -2320,8 +2195,7 @@ mod tests {
             },
         );
         // Invalid owned context must fail before setns; this creates no namespace.
-        let result =
-            crate::runtime::handle().block_on(inner.connect(address, Duration::from_millis(100)));
+        let result = crate::runtime::handle().block_on(inner.connect(address, Duration::from_millis(100)));
         assert!(result.is_err());
         assert_eq!(backend.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
@@ -2331,23 +2205,11 @@ mod tests {
     fn native_accept_keeps_only_connection_local_faults_and_full_budget() {
         let proxy = Proxy::start(listening(), Limits::default()).unwrap();
         let inner = &proxy.0;
-        assert!(native_accept_fault(
-            inner,
-            &io::ErrorKind::Interrupted.into()
-        ));
-        assert!(native_accept_fault(
-            inner,
-            &io::ErrorKind::ConnectionAborted.into()
-        ));
-        assert!(native_accept_fault(
-            inner,
-            &io::ErrorKind::ConnectionReset.into()
-        ));
+        assert!(native_accept_fault(inner, &io::ErrorKind::Interrupted.into()));
+        assert!(native_accept_fault(inner, &io::ErrorKind::ConnectionAborted.into()));
+        assert!(native_accept_fault(inner, &io::ErrorKind::ConnectionReset.into()));
         // A full connection budget pauses admission without dropping the listener.
-        assert!(native_accept_fault(
-            inner,
-            &io::ErrorKind::WouldBlock.into()
-        ));
+        assert!(native_accept_fault(inner, &io::ErrorKind::WouldBlock.into()));
         assert_eq!(inner.rejected.load(Ordering::Relaxed), 0);
         // A revoked permit or any other listener fault stops admission instead of retrying.
         for kind in [
@@ -2366,9 +2228,7 @@ mod tests {
         let addr = pair.local_addr().unwrap();
         let mut client = connect(addr);
         let (server, _) = pair.accept().unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         server.set_nonblocking(true).unwrap();
         let mut reader = End::Std(server.try_clone().unwrap().into());
         let mut writer = End::Std(server.into());
@@ -2486,11 +2346,7 @@ mod tests {
         .unwrap();
         let inner = &proxy.0;
         let stop = AtomicBool::new(false);
-        for message in [
-            "NATIVE_PERMIT_REVOKED",
-            "NATIVE_PERMIT_EXPIRED",
-            "NATIVE_DEVICE_DENIED",
-        ] {
+        for message in ["NATIVE_PERMIT_REVOKED", "NATIVE_PERMIT_EXPIRED", "NATIVE_DEVICE_DENIED"] {
             // Drain the shared bucket: the chunk below can only be delivered after waiting.
             crate::runtime::handle()
                 .block_on(inner.rate.take(inner.rate.capacity as usize, &stop, &stop))
@@ -2529,10 +2385,7 @@ mod tests {
             if checks.fetch_add(1, Ordering::SeqCst) == 0 {
                 Ok(())
             } else {
-                Err(io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    "NATIVE_PERMIT_REVOKED",
-                ))
+                Err(io::Error::new(ErrorKind::PermissionDenied, "NATIVE_PERMIT_REVOKED"))
             }
         };
         let result = crate::runtime::handle().block_on(write_chunk(
@@ -2561,9 +2414,7 @@ mod tests {
             .unwrap();
         let session = proxy.0.session().unwrap();
         let generation = session.generation;
-        proxy
-            .renew(Instant::now() + Duration::from_secs(3))
-            .unwrap();
+        proxy.renew(Instant::now() + Duration::from_secs(3)).unwrap();
         // Simulate a delayed expiry job that selected this generation before renewal.
         proxy.0.expire(generation);
         assert!(proxy.0.usable(&session));
@@ -2586,9 +2437,7 @@ mod tests {
         let pair = listening();
         let mut client = connect(pair.local_addr().unwrap());
         let (mut server, _) = pair.accept().unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         lock(&proxy.0.live).insert(
             123,
             Live {

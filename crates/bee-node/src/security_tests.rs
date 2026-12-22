@@ -61,11 +61,7 @@ fn lab_with(now: u64, dual: bool) -> Result<Lab> {
     let mut nodes = experiment::setup_hop(3, &[(0, 1), (1, 2)], dual)?;
     experiment::session(&mut nodes, 0, 2, now)?;
     let forward = experiment::path(&mut nodes, &[0, 1, 2], now)?;
-    let label = nodes[0]
-        .path_runtime
-        .paths
-        .route(forward, now / 1000)?
-        .label;
+    let label = nodes[0].path_runtime.paths.route(forward, now / 1000)?.label;
     let address = nodes[1].addresses()?[0];
     let relay = nodes[1].id();
     Ok(Lab {
@@ -166,14 +162,10 @@ fn forgeries(genuine: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 
 /// The real Label with synthetic ciphertext and no Neighbor key at all.
 fn synthetic_frame(label: u16, counter: u64) -> Vec<u8> {
-    let mut frame = DataHeader {
-        ttl: 8,
-        label,
-        counter,
-    }
-    .encode_prefix()
-    .expect("valid synthetic header")
-    .to_vec();
+    let mut frame = DataHeader { ttl: 8, label, counter }
+        .encode_prefix()
+        .expect("valid synthetic header")
+        .to_vec();
     frame.extend([0x5a; 16]);
     frame.extend([0; 16]);
     frame
@@ -251,10 +243,7 @@ impl Snapshot {
             relay.stats.unverified_response_bytes, self.unverified_response_bytes,
             "{case}: unverified_response_bytes"
         );
-        assert_eq!(
-            lab.nodes[2].stats.delivered, self.delivered,
-            "{case}: delivered"
-        );
+        assert_eq!(lab.nodes[2].stats.delivered, self.delivered, "{case}: delivered");
         assert_eq!(lab.nodes[2].resources().inbox, 0, "{case}: inbox");
         assert_eq!(total_drops(relay), self.drops + 1, "{case}: drops");
         // The attack is sent from the registered source tuple, so any reply would
@@ -283,11 +272,7 @@ fn forged_hop_frames_are_not_forwarded_delivered_or_answered() {
     let forward = lab.forward;
     lab.nodes[0].send_ip(forward, &packet, 8, None, 0).unwrap();
     experiment::pump(&mut lab.nodes, 0).unwrap();
-    assert_eq!(
-        lab.nodes[2].receive_ip().unwrap().packet,
-        packet,
-        "positive control"
-    );
+    assert_eq!(lab.nodes[2].receive_ip().unwrap().packet, packet, "positive control");
     assert_eq!(lab.nodes[1].stats.forwarded, 1, "positive control");
 
     let genuine = capture(&mut lab, 0).unwrap();
@@ -350,10 +335,7 @@ fn forged_mac_with_max_counter_does_not_poison_the_next_valid_packet() {
     inject(&mut lab, &genuine, 0);
     experiment::pump(&mut lab.nodes, 0).unwrap();
     assert_eq!(lab.nodes[1].stats.forwarded, 1);
-    assert_eq!(
-        lab.nodes[2].receive_ip().unwrap().packet,
-        experiment::ipv4(PAYLOAD)
-    );
+    assert_eq!(lab.nodes[2].receive_ip().unwrap().packet, experiment::ipv4(PAYLOAD));
 }
 
 #[test]
@@ -366,9 +348,7 @@ fn one_counter_is_delivered_at_most_once_per_thread_and_datagram() {
     drain_socket(&nodes[1].transports.sockets[0]);
     let frame = nodes[0].send_ip(route, &packet, 8, None, 0).unwrap();
     // Pull the real datagram out: the first copy below is what B authenticates.
-    let (n, _) = nodes[1].transports.sockets[0]
-        .recv_from(&mut [0; 1200])
-        .unwrap();
+    let (n, _) = nodes[1].transports.sockets[0].recv_from(&mut [0; 1200]).unwrap();
     assert_eq!(n, frame.len(), "captured datagram must be this frame");
     let source = nodes[0].id();
     let target = nodes[1].id();
@@ -387,9 +367,7 @@ fn one_counter_is_delivered_at_most_once_per_thread_and_datagram() {
                 let mut bytes = frame.clone();
                 scope.spawn(move || {
                     let mut nodes = shared.lock().unwrap();
-                    nodes[1]
-                        .datagram(source_address, &mut bytes, WALL, 0, true)
-                        .is_ok()
+                    nodes[1].datagram(source_address, &mut bytes, WALL, 0, true).is_ok()
                 })
             })
             .collect();
@@ -401,9 +379,7 @@ fn one_counter_is_delivered_at_most_once_per_thread_and_datagram() {
     });
     assert_eq!(accepted, 1, "one Counter must have exactly one owner");
     let mut nodes = match Arc::try_unwrap(shared) {
-        Ok(mutex) => mutex
-            .into_inner()
-            .unwrap_or_else(|error| error.into_inner()),
+        Ok(mutex) => mutex.into_inner().unwrap_or_else(|error| error.into_inner()),
         Err(_) => panic!("worker threads still hold the node"),
     };
     assert_eq!(nodes[1].stats.delivered, 1);
@@ -425,11 +401,7 @@ fn data_denials_do_not_consume_the_frame_or_hop_replay_window() {
     let mut lab = lab(0).unwrap();
     let mut frame = capture(&mut lab, 40).unwrap();
     let source = lab.nodes[0].id();
-    let addresses: Vec<_> = lab
-        .nodes
-        .iter()
-        .map(|node| node.addresses().unwrap()[0])
-        .collect();
+    let addresses: Vec<_> = lab.nodes.iter().map(|node| node.addresses().unwrap()[0]).collect();
     for hop in 1..=2 {
         let node = &mut lab.nodes[hop];
         let from = addresses[hop - 1];
@@ -502,16 +474,11 @@ fn shared_outer_ip_does_not_limit_established_data() {
     }
     let packet = experiment::ipv4(&[7; 1050]);
     let retry_entries = nodes[2].admission.entries();
-    let sources = [
-        nodes[0].addresses().unwrap()[0],
-        nodes[1].addresses().unwrap()[0],
-    ];
+    let sources = [nodes[0].addresses().unwrap()[0], nodes[1].addresses().unwrap()[0]];
     assert_eq!(sources[0].ip(), sources[1].ip());
     for n in 0..4600 {
         let source = n % 2;
-        nodes[source]
-            .send_ip(paths[source], &packet, 8, None, 40)
-            .unwrap();
+        nodes[source].send_ip(paths[source], &packet, 8, None, 40).unwrap();
         nodes[2].poll(WALL, 40).unwrap();
         assert_eq!(nodes[2].receive_ip().unwrap().packet, packet);
     }
@@ -654,10 +621,7 @@ fn mixed_legit_and_forged_traffic_is_bounded_and_reported() {
             lab.nodes[0].send_ip(forward, &packet, 8, None, now)?;
             experiment::pump(&mut lab.nodes, now)?;
             tally.legit_sent += 1;
-            if lab.nodes[2]
-                .receive_ip()
-                .is_some_and(|r| r.packet == packet)
-            {
+            if lab.nodes[2].receive_ip().is_some_and(|r| r.packet == packet) {
                 tally.legit_delivered += 1;
             }
             // Mixed attack traffic: a genuine ciphertext with corrupted hop context.
@@ -676,9 +640,7 @@ fn mixed_legit_and_forged_traffic_is_bounded_and_reported() {
             if lab.nodes[1].stats.wire_sent_data != before.wire_sent_data {
                 tally.attack_replied += 1;
             }
-            if lab.nodes[2].stats.delivered != before.delivered
-                || lab.nodes[2].resources().inbox != 0
-            {
+            if lab.nodes[2].stats.delivered != before.delivered || lab.nodes[2].resources().inbox != 0 {
                 tally.attack_delivered += 1;
             }
             if total_drops(&lab.nodes[1]) == before.drops + 1 {
@@ -693,10 +655,7 @@ fn mixed_legit_and_forged_traffic_is_bounded_and_reported() {
 
     outcome.unwrap();
     let payload_text = String::from_utf8_lossy(PAYLOAD).into_owned();
-    assert!(
-        !line.contains(&payload_text),
-        "report leaked the business payload"
-    );
+    assert!(!line.contains(&payload_text), "report leaked the business payload");
     assert_eq!(tally.attack_sent, ROUNDS);
     assert_eq!(tally.attack_forwarded, 0, "{line}");
     assert_eq!(tally.attack_replied, 0, "{line}");
@@ -704,10 +663,7 @@ fn mixed_legit_and_forged_traffic_is_bounded_and_reported() {
     assert_eq!(value["zero_false_reject_claimed"], false);
     // Bounded, honest denominator: measured rates are reported, never promised.
     assert_eq!(tally.legit_sent, ROUNDS);
-    assert_eq!(
-        tally.legit_delivered, ROUNDS,
-        "loopback baseline lost frames: {line}"
-    );
+    assert_eq!(tally.legit_delivered, ROUNDS, "loopback baseline lost frames: {line}");
     assert_eq!(value["legit_success_rate"], 1.0);
     for kind in FORGERY_KINDS {
         assert!(
@@ -717,10 +673,7 @@ fn mixed_legit_and_forged_traffic_is_bounded_and_reported() {
     }
 }
 
-const RAW_SCRIPT: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../scripts/harness/raw-injection.py"
-);
+const RAW_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/harness/raw-injection.py");
 
 /// Runs the bounded injector; a missing raw-socket privilege surfaces as
 /// BLOCKED (exit 2) and fails the test instead of silently passing.
@@ -777,7 +730,9 @@ fn raw_ip_spoofed_hop_data_is_dropped_without_forwarding() {
         "missing harness {RAW_SCRIPT}"
     );
     let mut lab = lab_dual(0).unwrap_or_else(|error| {
-        panic!("BLOCKED: dual-stack loopback lab unavailable ({error}); IPv6 raw injection needs a loopback IPv6 address")
+        panic!(
+            "BLOCKED: dual-stack loopback lab unavailable ({error}); IPv6 raw injection needs a loopback IPv6 address"
+        )
     });
     // Positive control on both transports: real UDP accepts genuine frames.
     let forward = lab.forward;
@@ -787,9 +742,7 @@ fn raw_ip_spoofed_hop_data_is_dropped_without_forwarding() {
         } else {
             experiment::ipv4(PAYLOAD)
         };
-        lab.nodes[0]
-            .send_ip(forward, &packet, 8, Some(ipv6), 0)
-            .unwrap();
+        lab.nodes[0].send_ip(forward, &packet, 8, Some(ipv6), 0).unwrap();
         experiment::pump(&mut lab.nodes, 0).unwrap();
         assert_eq!(
             lab.nodes[2].receive_ip().unwrap().packet,
@@ -830,18 +783,14 @@ fn raw_ip_spoofed_hop_data_is_dropped_without_forwarding() {
         let retries = after.retries - before.retries;
         let delivered = lab.nodes[2].stats.delivered - before.delivered;
         let mac_drops = drop_count(&lab.nodes[1], DropReason::HopAuth) - bad_mac;
-        let replies =
-            drain_socket(&lab.nodes[0].transports.sockets[source_index]).saturating_sub(leftovers);
+        let replies = drain_socket(&lab.nodes[0].transports.sockets[source_index]).saturating_sub(leftovers);
         assert_eq!(forwarded, 0, "forged DATA was forwarded family={ipv6}");
         assert_eq!(
             relayed_data, 0,
             "the relay emitted DATA in response to a forged frame family={ipv6}"
         );
         assert_eq!(retries, 0, "the relay retransmitted family={ipv6}");
-        assert_eq!(
-            delivered, 0,
-            "forged DATA reached business delivery family={ipv6}"
-        );
+        assert_eq!(delivered, 0, "forged DATA reached business delivery family={ipv6}");
         assert_eq!(lab.nodes[2].resources().inbox, 0, "family={ipv6}");
         assert_eq!(
             mac_drops,

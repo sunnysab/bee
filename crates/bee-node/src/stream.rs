@@ -45,10 +45,7 @@ struct Outbound {
     offset: usize,
     path: Option<bee_core::PathId>,
     publication: Option<u64>,
-    member: Option<(
-        std::sync::Arc<crate::node::member_firewall::QueuedPacket>,
-        bool,
-    )>,
+    member: Option<(std::sync::Arc<crate::node::member_firewall::QueuedPacket>, bool)>,
 }
 
 pub struct Framed<S> {
@@ -101,9 +98,7 @@ fn oversized_without_control_header(guest: bool, len: usize, buffered: &[u8]) ->
     if len <= MAX_FRAME {
         return false;
     }
-    guest
-        || (buffered.len() >= 6
-            && bee_wire::classify(&buffered[2..6]) != bee_wire::FrameKind::Control)
+    guest || (buffered.len() >= 6 && bee_wire::classify(&buffered[2..6]) != bee_wire::FrameKind::Control)
 }
 
 impl<S: StreamIo> Framed<S> {
@@ -145,18 +140,13 @@ impl<S: StreamIo> Framed<S> {
         self.enqueue_tagged(frame, Some(path), None)
     }
     /// Local own-Node provenance only; no tag is serialized or granted to ordinary frames.
-    pub(crate) fn enqueue_local_publication(
-        &mut self,
-        sequence: u64,
-        frame: &[u8],
-    ) -> io::Result<()> {
+    pub(crate) fn enqueue_local_publication(&mut self, sequence: u64, frame: &[u8]) -> io::Result<()> {
         self.enqueue_tagged(frame, None, Some(sequence))
     }
     #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn discard_local_publications(&mut self, current: Option<u64>) {
         self.output.retain(|frame| {
-            let keep =
-                frame.offset > 0 || frame.publication.is_none() || frame.publication == current;
+            let keep = frame.offset > 0 || frame.publication.is_none() || frame.publication == current;
             if !keep {
                 self.output_bytes -= frame.bytes.len();
             }
@@ -173,9 +163,7 @@ impl<S: StreamIo> Framed<S> {
         if !fits(self.guest, frame) {
             return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
         }
-        if self.output.len() >= MAX_QUEUE
-            || self.output_bytes.saturating_add(frame.len() + 2) > MAX_QUEUE_BYTES
-        {
+        if self.output.len() >= MAX_QUEUE || self.output_bytes.saturating_add(frame.len() + 2) > MAX_QUEUE_BYTES {
             return Err(error(io::ErrorKind::WouldBlock, "STREAM_BACKPRESSURE"));
         }
         let mut out = Vec::with_capacity(frame.len() + 2);
@@ -198,10 +186,7 @@ impl<S: StreamIo> Framed<S> {
         packet: crate::node::member_firewall::QueuedPacket,
     ) -> io::Result<()> {
         if count == 0 || count > self.output.len() {
-            return Err(error(
-                io::ErrorKind::InvalidInput,
-                "STREAM_MEMBER_FRAME_COUNT",
-            ));
+            return Err(error(io::ErrorKind::InvalidInput, "STREAM_MEMBER_FRAME_COUNT"));
         }
         let start = self.output.len() - count;
         let path = self.output[start].path;
@@ -223,10 +208,7 @@ impl<S: StreamIo> Framed<S> {
     /// 撤销尚未标记、尚未写出的队列尾部同路径分片。
     pub(crate) fn discard_member_tail(&mut self, count: usize) -> io::Result<()> {
         if count > self.output.len() {
-            return Err(error(
-                io::ErrorKind::InvalidInput,
-                "STREAM_MEMBER_FRAME_COUNT",
-            ));
+            return Err(error(io::ErrorKind::InvalidInput, "STREAM_MEMBER_FRAME_COUNT"));
         }
         if count == 0 {
             return Ok(());
@@ -293,9 +275,7 @@ impl<S: StreamIo> Framed<S> {
         let input = &self.input[self.input_start..];
         input.get(..2).is_some_and(|prefix| {
             let len = u16::from_be_bytes([prefix[0], prefix[1]]) as usize;
-            !viable_prefix(len)
-                || oversized_without_control_header(self.guest, len, input)
-                || input.len() >= len + 2
+            !viable_prefix(len) || oversized_without_control_header(self.guest, len, input) || input.len() >= len + 2
         })
     }
 
@@ -370,9 +350,7 @@ impl<S: StreamIo> Framed<S> {
         let now = now.max(self.clock);
         self.clock = now;
         if now.saturating_sub(self.activity) >= IDLE_MS
-            || self
-                .partial
-                .is_some_and(|at| now.saturating_sub(at) >= PARTIAL_MS)
+            || self.partial.is_some_and(|at| now.saturating_sub(at) >= PARTIAL_MS)
         {
             return Err(error(io::ErrorKind::TimedOut, "STREAM_DEADLINE"));
         }
@@ -459,8 +437,7 @@ impl<S: StreamIo> Framed<S> {
             self.input.reserve_exact(room);
             self.input.resize(len + room, 0);
             let read = self.io.read(&mut self.input[len..]);
-            self.input
-                .truncate(len + read.as_ref().copied().unwrap_or(0));
+            self.input.truncate(len + read.as_ref().copied().unwrap_or(0));
             match read {
                 Ok(0) => {
                     let error = error(io::ErrorKind::UnexpectedEof, "STREAM_EOF");
@@ -513,10 +490,7 @@ impl Framed<crate::runtime::Io<TcpStream>> {
 }
 
 impl TcpFrames {
-    pub(crate) fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
         if self.buffered() {
             return std::task::Poll::Ready(Ok(()));
         }
@@ -546,10 +520,7 @@ pub struct DirectTcpListener {
 impl DirectTcpListener {
     pub fn bind(local: SocketAddr) -> io::Result<Self> {
         if !bee_core::transport::is_unicast_target(local) {
-            return Err(error(
-                io::ErrorKind::InvalidInput,
-                "SERVICE_TCP_BAD_ENDPOINT",
-            ));
+            return Err(error(io::ErrorKind::InvalidInput, "SERVICE_TCP_BAD_ENDPOINT"));
         }
         let listener = TcpListener::bind(local)?;
         listener.set_nonblocking(true)?;
@@ -558,10 +529,7 @@ impl DirectTcpListener {
         })
     }
     #[cfg(target_os = "linux")]
-    pub(crate) fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<io::Result<()>> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
         self.listener.poll_read_ready(cx)
     }
     pub fn local_addr(&mut self) -> io::Result<SocketAddr> {
@@ -581,20 +549,10 @@ impl DirectTcpListener {
 ///
 /// The Node checks transport policy before calling this factory. The five-second timeout and
 /// cancellation of the future both close the socket; `now` is the caller's monotonic clock.
-pub async fn connect_direct(
-    local: SocketAddr,
-    remote: SocketAddr,
-    now: u64,
-) -> io::Result<TcpFrames> {
+pub async fn connect_direct(local: SocketAddr, remote: SocketAddr, now: u64) -> io::Result<TcpFrames> {
     use bee_core::transport::is_unicast_target;
-    if !is_unicast_target(local)
-        || !is_unicast_target(remote)
-        || local.is_ipv6() != remote.is_ipv6()
-    {
-        return Err(error(
-            io::ErrorKind::InvalidInput,
-            "SERVICE_TCP_BAD_ENDPOINT",
-        ));
+    if !is_unicast_target(local) || !is_unicast_target(remote) || local.is_ipv6() != remote.is_ipv6() {
+        return Err(error(io::ErrorKind::InvalidInput, "SERVICE_TCP_BAD_ENDPOINT"));
     }
     let socket = if local.is_ipv6() {
         tokio::net::TcpSocket::new_v6()?
@@ -621,10 +579,7 @@ pub fn lab_pair(now: u64) -> io::Result<(TcpFrames, TcpFrames)> {
         socket.set_nonblocking(true)?;
         socket.set_nodelay(true)?;
     }
-    Ok((
-        Framed::new(tcp.into(), now),
-        Framed::new(server_tcp.into(), now),
-    ))
+    Ok((Framed::new(tcp.into(), now), Framed::new(server_tcp.into(), now)))
 }
 
 #[cfg(target_os = "windows")]
@@ -637,9 +592,7 @@ pub(crate) use windows::{is_interface_unavailable, native_client, native_listene
 #[cfg(target_os = "linux")]
 pub(crate) use native_tcp::native_client_until;
 #[cfg(target_os = "linux")]
-pub use native_tcp::{
-    NativeTcpFrames, NativeTcpIo, NativeTcpListener, native_client, native_listener,
-};
+pub use native_tcp::{NativeTcpFrames, NativeTcpIo, NativeTcpListener, native_client, native_listener};
 
 #[cfg(target_os = "linux")]
 mod native_tcp {
@@ -681,10 +634,7 @@ mod native_tcp {
     }
     pub type NativeTcpFrames = Framed<NativeTcpIo>;
     impl NativeTcpFrames {
-        pub(crate) fn poll_ready(
-            &mut self,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<io::Result<()>> {
+        pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
             if self.buffered() {
                 return std::task::Poll::Ready(Ok(()));
             }
@@ -749,10 +699,7 @@ mod native_tcp {
         listener: GuardedListener,
         permit: HostPermit,
     }
-    pub fn native_listener(
-        permit: &HostPermit,
-        local: SocketAddr,
-    ) -> io::Result<NativeTcpListener> {
+    pub fn native_listener(permit: &HostPermit, local: SocketAddr) -> io::Result<NativeTcpListener> {
         let listener = GuardedListener::bind(permit.clone(), local)?;
         Ok(NativeTcpListener {
             listener,
@@ -760,10 +707,7 @@ mod native_tcp {
         })
     }
     impl NativeTcpListener {
-        pub(crate) fn poll_ready(
-            &mut self,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<io::Result<()>> {
+        pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
             self.listener.poll_read_ready(cx)
         }
 
@@ -810,9 +754,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
                 let _accepted = listener.accept(0).unwrap();
-                assert!(
-                    matches!(listener.accept(0), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
-                );
+                assert!(matches!(listener.accept(0), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 assert!(listener.poll_ready(&mut cx).is_pending());
             }
@@ -838,20 +780,14 @@ mod tests {
     impl StreamIo for Mock {
         fn check(&mut self) -> io::Result<()> {
             if self.closed {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "MOCK_STREAM_CLOSED",
-                ));
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "MOCK_STREAM_CLOSED"));
             }
             #[cfg(target_os = "linux")]
             {
                 if let Some(permit) = &self.native
                     && let Err(error) = permit.check()
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        error.to_string(),
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()));
                 }
                 if let Some(message) = self.reject_check {
                     return Err(error(io::ErrorKind::PermissionDenied, message));
@@ -884,23 +820,16 @@ mod tests {
     }
     impl Write for Mock {
         fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-            if self
-                .write_error_after
-                .is_some_and(|limit| self.writes.len() >= limit)
-            {
+            if self.write_error_after.is_some_and(|limit| self.writes.len() >= limit) {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
-            if self.blocked
-                || self
-                    .write_limit
-                    .is_some_and(|limit| self.writes.len() >= limit)
-            {
+            if self.blocked || self.write_limit.is_some_and(|limit| self.writes.len() >= limit) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            let n = b.len().min(self.step).min(
-                self.write_limit
-                    .map_or(usize::MAX, |limit| limit - self.writes.len()),
-            );
+            let n = b
+                .len()
+                .min(self.step)
+                .min(self.write_limit.map_or(usize::MAX, |limit| limit - self.writes.len()));
             self.writes.extend(&b[..n]);
             Ok(n)
         }
@@ -949,11 +878,7 @@ mod tests {
         assert_eq!(stream.output_bytes, 120);
         stream.discard_local_publications(Some(2));
         assert_eq!(stream.output_bytes, 90);
-        assert_eq!(
-            stream.queued_frames(),
-            3,
-            "only the revoked unstarted version goes"
-        );
+        assert_eq!(stream.queued_frames(), 3, "only the revoked unstarted version goes");
         stream.io.blocked = false;
         let mut accounted = 0;
         stream
@@ -967,10 +892,7 @@ mod tests {
         assert_eq!(stream.sent_frames, 2);
         assert_eq!(stream.output_bytes, 0);
         let mut receiver = mock(stream.io.writes.clone(), MAX_FRAME + 2);
-        assert_eq!(
-            receiver.poll(1).unwrap(),
-            vec![vec![0x33; 28], vec![0x44; 28]]
-        );
+        assert_eq!(receiver.poll(1).unwrap(), vec![vec![0x33; 28], vec![0x44; 28]]);
     }
 
     #[test]
@@ -996,10 +918,7 @@ mod tests {
             assert_eq!(stream.queued_frames(), 0);
             assert_eq!(stream.output_bytes, 0);
             let mut receiver = mock(stream.io.writes.clone(), MAX_FRAME + 2);
-            assert_eq!(
-                receiver.poll(1).unwrap(),
-                vec![vec![0x11; 28], vec![0x33; 28]]
-            );
+            assert_eq!(receiver.poll(1).unwrap(), vec![vec![0x11; 28], vec![0x33; 28]]);
         }
     }
 
@@ -1015,10 +934,7 @@ mod tests {
             framed.io.eof = true;
             assert_eq!(framed.poll(0).unwrap(), vec![frame.clone()]);
             assert!(framed.buffered());
-            assert_eq!(
-                framed.poll(1).unwrap_err().kind(),
-                io::ErrorKind::UnexpectedEof
-            );
+            assert_eq!(framed.poll(1).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         }
     }
 
@@ -1031,10 +947,7 @@ mod tests {
         assert_eq!(sender.sent_frames, 1);
         drop(sender);
         assert_eq!(receiver.poll(1).unwrap(), vec![frame]);
-        assert_eq!(
-            receiver.poll(2).unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
+        assert_eq!(receiver.poll(2).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
@@ -1213,10 +1126,7 @@ mod tests {
         for _ in 0..MAX_QUEUE {
             blocked.enqueue(&[0; 1472]).unwrap();
         }
-        assert_eq!(
-            blocked.enqueue(&[0; 44]).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        assert_eq!(blocked.enqueue(&[0; 44]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(blocked.queued_frames(), 64);
         assert!(blocked.retained_bytes() < 100_000);
         assert!(blocked.poll(crate::PROBE_INTERVAL_MS + 5_000).is_ok());
@@ -1254,10 +1164,7 @@ mod tests {
         // Only the prefix and four header bytes are needed to refuse a non-CONTROL oversize.
         let mut wire = (MAX_FRAME as u16 + 1).to_be_bytes().to_vec();
         wire.extend(b"DATA");
-        assert_eq!(
-            mock(wire, 1).poll(0).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        assert_eq!(mock(wire, 1).poll(0).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
     #[test]
     fn guest_carrier_keeps_control_and_data_inside_the_1472_budget() {
@@ -1278,10 +1185,7 @@ mod tests {
         );
         // Incoming Guest lengths above the DATA budget fail as soon as the prefix arrives.
         let mut framed = mock(vector_with_prefix(MAX_FRAME + 1, b"CTRL"), 1).into_guest();
-        assert_eq!(
-            framed.poll(0).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        assert_eq!(framed.poll(0).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
     fn vector_with_prefix(len: usize, header: &[u8; 4]) -> Vec<u8> {
         let mut wire = (len as u16).to_be_bytes().to_vec();
@@ -1301,20 +1205,14 @@ mod tests {
             queued += control.len() + 2;
         }
         assert!(frames.queued_frames() < MAX_QUEUE);
-        assert_eq!(
-            frames.enqueue(&control).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        assert_eq!(frames.enqueue(&control).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(frames.output_bytes, queued);
         assert!(frames.retained_bytes() >= queued);
         assert!(frames.retained_bytes() <= MAX_QUEUE_BYTES + frames.input.capacity());
         frames.io.write_limit = Some(1);
         frames.poll(0).unwrap();
         assert_eq!(frames.output_bytes, queued);
-        assert_eq!(
-            frames.enqueue(&control).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        assert_eq!(frames.enqueue(&control).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         frames.io.write_limit = None;
         frames.poll(1).unwrap();
         assert!(frames.output_bytes < queued);
@@ -1340,10 +1238,7 @@ mod tests {
             frames.input.extend_from_slice(&[0; 28]);
             frames.io.native = Some(permit.clone());
             permit.close();
-            assert_eq!(
-                frames.poll(0).unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied
-            );
+            assert_eq!(frames.poll(0).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
             assert_eq!(
                 frames.enqueue(&[0; 28]).unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
@@ -1368,14 +1263,8 @@ mod tests {
             frames.io.reject_check = Some("TEST_DEVICE_CHANGED");
             frames.input.extend_from_slice(&28u16.to_be_bytes());
             frames.input.extend_from_slice(&[0; 28]);
-            assert_eq!(
-                frames.poll(0).unwrap_err().to_string(),
-                "TEST_DEVICE_CHANGED"
-            );
-            assert_eq!(
-                frames.enqueue(&[0; 28]).unwrap_err().to_string(),
-                "TEST_DEVICE_CHANGED"
-            );
+            assert_eq!(frames.poll(0).unwrap_err().to_string(), "TEST_DEVICE_CHANGED");
+            assert_eq!(frames.enqueue(&[0; 28]).unwrap_err().to_string(), "TEST_DEVICE_CHANGED");
             assert_eq!(frames.input.len(), 30);
             assert_eq!(frames.received_frames, 0);
             assert_eq!(frames.queued_frames(), 0);
@@ -1434,10 +1323,7 @@ mod tests {
         }
         assert_eq!(sender.queued_frames(), 0);
         receiver.io.set_nonblocking(false).unwrap();
-        receiver
-            .io
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        receiver.io.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut wire = [0; 46];
         receiver.io.read_exact(&mut wire).unwrap();
         assert_eq!(&wire[..2], &44u16.to_be_bytes());

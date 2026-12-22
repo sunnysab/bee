@@ -22,15 +22,7 @@ impl State {
             Some(p.roots.get(g.tree as usize)?)
         }
     }
-    fn guard(
-        &self,
-        key: SessionKey,
-        version: u64,
-        tree: u8,
-        relay: bool,
-        expires: u64,
-        now: u64,
-    ) -> Guard {
+    fn guard(&self, key: SessionKey, version: u64, tree: u8, relay: bool, expires: u64, now: u64) -> Guard {
         let deadline = if self.config.queue_ms > 0 {
             expires.min(now.saturating_add(self.config.queue_ms))
         } else {
@@ -82,23 +74,13 @@ impl Node {
             }
         } else {
             let s = &m.sources[&g.key];
-            if !s
-                .active
-                .as_ref()
-                .is_some_and(|p| p.live(m, self, g.key, s, now))
-            {
+            if !s.active.as_ref().is_some_and(|p| p.live(m, self, g.key, s, now)) {
                 return Err(Error::Multicast(MulticastError::Revoked));
             }
         }
         Ok(())
     }
-    pub(in crate::node) fn note_multicast_sent(
-        &mut self,
-        g: Guard,
-        next: NodeId,
-        wire_bytes: usize,
-        _now: u64,
-    ) {
+    pub(in crate::node) fn note_multicast_sent(&mut self, g: Guard, next: NodeId, wire_bytes: usize, _now: u64) {
         if let Some(m) = self.multicast.as_mut() {
             m.stats.wire_bytes += wire_bytes as u64;
             *m.stats.sent.entry(next).or_default() += wire_bytes as u64;
@@ -181,14 +163,8 @@ impl Node {
         {
             return Err(Error::Multicast(MulticastError::Unauthorized));
         }
-        let s = m
-            .sources
-            .get(&k)
-            .ok_or(Error::Multicast(MulticastError::Unavailable))?;
-        let p = s
-            .active
-            .as_ref()
-            .ok_or(Error::Multicast(MulticastError::Unavailable))?;
+        let s = m.sources.get(&k).ok_or(Error::Multicast(MulticastError::Unavailable))?;
+        let p = s.active.as_ref().ok_or(Error::Multicast(MulticastError::Unavailable))?;
         if !p.live(m, self, k, s, now)
             || p.receivers
                 .iter()
@@ -197,21 +173,19 @@ impl Node {
             return Err(Error::Multicast(MulticastError::Unauthorized));
         }
         let len = packet.len() + OVERHEAD;
-        let mask = p.budgets.iter().enumerate().fold(0u16, |bits, (i, b)| {
-            if len <= usize::from(*b) {
-                bits | 1 << i
-            } else {
-                bits
-            }
-        });
+        let mask = p.budgets.iter().enumerate().fold(
+            0u16,
+            |bits, (i, b)| {
+                if len <= usize::from(*b) { bits | 1 << i } else { bits }
+            },
+        );
         let m = self.multicast.as_mut().unwrap();
         if mask == 0 {
             m.stats.too_large += 1;
             return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
         }
         let s = m.sources.get_mut(&k).unwrap();
-        if !k.group.is_multicast() && (!m.broadcast.admit(len, now) || !s.broadcast.admit(len, now))
-        {
+        if !k.group.is_multicast() && (!m.broadcast.admit(len, now) || !s.broadcast.admit(len, now)) {
             return Err(Error::Multicast(MulticastError::Capacity));
         }
         let p = s.active.as_mut().unwrap();
@@ -225,16 +199,12 @@ impl Node {
             return Err(Error::Multicast(MulticastError::Capacity));
         }
         let counter = &mut p.counters[usize::from(tree)];
-        let sequence = bee_wire::multicast::sequence(tree, *counter + 1)
-            .ok_or(Error::Multicast(MulticastError::Exhausted))?;
+        let sequence =
+            bee_wire::multicast::sequence(tree, *counter + 1).ok_or(Error::Multicast(MulticastError::Exhausted))?;
         *counter += 1;
-        let body = p.key.seal(
-            &self.identity,
-            &context(k, p.version, tree),
-            p.epoch,
-            sequence,
-            packet,
-        )?;
+        let body = p
+            .key
+            .seal(&self.identity, &context(k, p.version, tree), p.epoch, sequence, packet)?;
         let (version, expires) = (p.version, p.expires);
         m.stats.published += packet.len() as u64;
         let guard = m.guard(k, version, tree, false, expires, now);
@@ -263,10 +233,7 @@ impl Node {
             .and_then(|s| s.active.as_ref())
             .filter(|p| p.version == v && p.epoch == frame.content_epoch && p.expires > now)
             .ok_or(Error::Multicast(MulticastError::Unavailable))?;
-        let row = p
-            .rows
-            .get(&tree)
-            .ok_or(Error::Multicast(MulticastError::Unavailable))?;
+        let row = p.rows.get(&tree).ok_or(Error::Multicast(MulticastError::Unavailable))?;
         if endpoint != ep
             || row.parent.peer != peer
             || row.parent.adjacency_epoch != cap.epoch
@@ -303,21 +270,18 @@ impl Node {
             && let Some(key) = &p.key
         {
             let packet = key.open(public, &ctx, bytes)?;
-            self.mc_packet_allowed(&k, self.id(), &packet, now)
-                .then_some(packet)
+            self.mc_packet_allowed(&k, self.id(), &packet, now).then_some(packet)
         } else {
             bee_core::multicast::protection::verify_source(public, &ctx, bytes)?;
             None
         };
-        let relay = frame.ttl > 1
-            && !row.children.is_empty()
-            && self.mc_allowed(&m.config, &k, self.id(), Role::Relay, now);
+        let relay =
+            frame.ttl > 1 && !row.children.is_empty() && self.mc_allowed(&m.config, &k, self.id(), Role::Relay, now);
         let guard = m.guard(k, v, tree, true, p.expires, now);
         let m = self.multicast.as_mut().unwrap();
         let participant = m.participants.get_mut(&k).unwrap();
         if !k.group.is_multicast()
-            && (!m.broadcast.admit(bytes.len(), now)
-                || !participant.broadcast.admit(bytes.len(), now))
+            && (!m.broadcast.admit(bytes.len(), now) || !participant.broadcast.admit(bytes.len(), now))
         {
             return Err(Error::Multicast(MulticastError::Capacity));
         }
@@ -339,11 +303,7 @@ impl Node {
         }
         if relay {
             let cost = bytes.len() + if ep.address.is_ipv6() { 48 } else { 28 };
-            if !p
-                .pacing
-                .get_mut(&tree)
-                .is_some_and(|gate| gate.take(cost, now))
-            {
+            if !p.pacing.get_mut(&tree).is_some_and(|gate| gate.take(cost, now)) {
                 sample.rate_drops = sample.rate_drops.saturating_add(1);
                 return Err(Error::Multicast(MulticastError::Capacity));
             }

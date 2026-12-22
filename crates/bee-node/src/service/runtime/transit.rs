@@ -3,9 +3,7 @@ use super::{Node, hex};
 use crate::{fs::read_protected, peering::DynamicLinkConfig};
 use bee_core::{
     Error, Result,
-    peering::transit::{
-        TRANSIT_GRANT_BYTES, TRANSIT_WITHDRAWAL_BYTES, TransitGrant, TransitWithdrawal,
-    },
+    peering::transit::{TRANSIT_GRANT_BYTES, TRANSIT_WITHDRAWAL_BYTES, TransitGrant, TransitWithdrawal},
 };
 use std::{
     fs::{self, OpenOptions},
@@ -35,10 +33,7 @@ pub(super) fn restore(
         .dynamic_link_id(&config.local_grant, &config.trust)?
         .context()?
         .bytes();
-    let bytes = match read_protected(
-        &path(dir, &key),
-        16 * (TRANSIT_GRANT_BYTES + TRANSIT_WITHDRAWAL_BYTES),
-    ) {
+    let bytes = match read_protected(&path(dir, &key), 16 * (TRANSIT_GRANT_BYTES + TRANSIT_WITHDRAWAL_BYTES)) {
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(withdrawals),
         result => result?,
     };
@@ -51,8 +46,7 @@ pub(super) fn restore(
         let grant = TransitGrant::decode(record)?;
         remaining = tail;
         if TransitWithdrawal::is_notice(remaining) {
-            let Some((record, tail)) = remaining.split_first_chunk::<TRANSIT_WITHDRAWAL_BYTES>()
-            else {
+            let Some((record, tail)) = remaining.split_first_chunk::<TRANSIT_WITHDRAWAL_BYTES>() else {
                 return Err(bad);
             };
             let notice = TransitWithdrawal::decode(record)?;

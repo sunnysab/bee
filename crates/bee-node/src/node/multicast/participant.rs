@@ -25,11 +25,7 @@ impl Installed {
         self.version == v && self.epoch == epoch && self.expires > now
     }
     fn valid(&self, m: &State, node: &Node, k: SessionKey, now: u64) -> bool {
-        self.expires > now
-            && self
-                .rows
-                .values()
-                .all(|p| m.validate_row(node, k, p, now).is_ok())
+        self.expires > now && self.rows.values().all(|p| m.validate_row(node, k, p, now).is_ok())
     }
 }
 
@@ -82,17 +78,9 @@ impl Participant {
             trees,
         }
     }
-    pub fn membership_changed(
-        &mut self,
-        k: SessionKey,
-        groups: &BTreeMap<MembershipKey, FilterState>,
-    ) {
+    pub fn membership_changed(&mut self, k: SessionKey, groups: &BTreeMap<MembershipKey, FilterState>) {
         self.report = 0;
-        if k.group.is_multicast()
-            && !groups
-                .iter()
-                .any(|(g, f)| g.group == k.group && f.accepts(k.source))
-        {
+        if k.group.is_multicast() && !groups.iter().any(|(g, f)| g.group == k.group && f.accepts(k.source)) {
             self.stop_delivery();
         }
     }
@@ -115,14 +103,7 @@ impl Participant {
             }
         }
     }
-    fn install(
-        &mut self,
-        m: &mut State,
-        node: &Node,
-        k: SessionKey,
-        row: &LocalPlan,
-        now: u64,
-    ) -> Result<(u16, u32)> {
+    fn install(&mut self, m: &mut State, node: &Node, k: SessionKey, row: &LocalPlan, now: u64) -> Result<(u16, u32)> {
         if row.parent.label != 0 || row.lease_ms > PLAN_LEASE {
             return Err(protocol_error(
                 "multicast install",
@@ -138,9 +119,7 @@ impl Participant {
         if let Some(p) = self.pending.as_ref().filter(|p| p.version == row.version) {
             if !p.matches(row.version, row.content_epoch, now)
                 || p.mask != row.tree_mask
-                || p.rows
-                    .values()
-                    .any(|r| r.local_delivery != row.local_delivery)
+                || p.rows.values().any(|r| r.local_delivery != row.local_delivery)
             {
                 return Err(Error::Multicast(MulticastError::PlanConflict));
             }
@@ -187,8 +166,7 @@ impl Participant {
         local.parent.label = label;
         p.rows.insert(row.tree, local);
         p.samples.entry(row.tree).or_default();
-        p.pacing
-            .insert(row.tree, rate_bucket(row.wire_bps_per_child));
+        p.pacing.insert(row.tree, rate_bucket(row.wire_bps_per_child));
         m.labels.insert(label, (k, row.version, row.tree));
         Ok((label, (deadline - now) as u32))
     }
@@ -205,10 +183,7 @@ impl Participant {
         match msg {
             Message::Publish { lease_ms, .. } => {
                 if *lease_ms > LEASE {
-                    return Err(protocol_error(
-                        "multicast lease",
-                        "lease exceeds the allowed maximum",
-                    ));
+                    return Err(protocol_error("multicast lease", "lease exceeds the allowed maximum"));
                 }
                 self.advertisement = now.saturating_add((*lease_ms).into());
             }
@@ -254,17 +229,9 @@ impl Participant {
                     .sessions
                     .get_mut(&(peer, *session))
                     .ok_or(Error::Multicast(MulticastError::Unavailable))?;
-                p.key = Some(session.open_multicast_key(
-                    sealed,
-                    &context(k, *version, 0),
-                    *content_epoch,
-                    m.boot,
-                )?);
+                p.key = Some(session.open_multicast_key(sealed, &context(k, *version, 0), *content_epoch, m.boot)?);
             }
-            Message::Activate {
-                version,
-                content_epoch,
-            } => {
+            Message::Activate { version, content_epoch } => {
                 if !self
                     .active
                     .as_ref()
@@ -294,21 +261,15 @@ impl Participant {
             }
             Message::Retire { version, .. } => self.retire(m, k, *version),
             _ => {
-                return Err(protocol_error(
-                    "multicast control",
-                    "unexpected control direction",
-                ));
+                return Err(protocol_error("multicast control", "unexpected control direction"));
             }
         }
         Ok(())
     }
     fn maintain(&mut self, m: &mut State, node: &Node, k: SessionKey, now: u64, out: &mut Outbox) {
-        let live = self.advertisement > now
-            && m.allowed(node, k, now)
-            && m.link(node, k.publisher, now).is_ok();
+        let live = self.advertisement > now && m.allowed(node, k, now) && m.link(node, k.publisher, now).is_ok();
         let wants = live && m.wants(node, k, now);
-        let relay =
-            live && m.relay != 0 && node.mc_allowed(&m.config, &k, node.id(), Role::Relay, now);
+        let relay = live && m.relay != 0 && node.mc_allowed(&m.config, &k, node.id(), Role::Relay, now);
         if !wants {
             self.stop_delivery();
         }
@@ -342,11 +303,7 @@ impl Participant {
                 version: self.subscription,
             };
             if wants && k.group.is_multicast() {
-                let Some((_, filter)) = m
-                    .groups
-                    .iter()
-                    .find(|(g, f)| g.group == k.group && f.accepts(k.source))
-                else {
+                let Some((_, filter)) = m.groups.iter().find(|(g, f)| g.group == k.group && f.accepts(k.source)) else {
                     return;
                 };
                 let (exclude, sources) = match filter {
@@ -404,8 +361,7 @@ impl Participant {
         {
             self.last_feedback = now;
             let stats = node.egress_stats(now);
-            let queue_ms =
-                (stats.queued_bytes as u64 * 8_000 / m.egress.max(1)).min(u32::MAX.into()) as u32;
+            let queue_ms = (stats.queued_bytes as u64 * 8_000 / m.egress.max(1)).min(u32::MAX.into()) as u32;
             for (&tree, sample) in &mut p.samples {
                 let lost_packets = sample.gaps.report();
                 let delivered_bytes = std::mem::take(&mut sample.bytes);
@@ -448,21 +404,17 @@ impl State {
     }
     fn validate_row(&self, node: &Node, k: SessionKey, p: &LocalPlan, now: u64) -> Result<()> {
         if (p.local_delivery && !self.wants(node, k, now))
-            || (!p.children.is_empty()
-                && !node.mc_allowed(&self.config, &k, node.id(), Role::Relay, now))
+            || (!p.children.is_empty() && !node.mc_allowed(&self.config, &k, node.id(), Role::Relay, now))
             || (!k.group.is_multicast() && (!p.children.is_empty() || p.parent.peer != k.publisher))
         {
             return Err(Error::Multicast(MulticastError::Unauthorized));
         }
         if p.local_delivery {
-            node.path_runtime.check_policy_distance(
-                k.publisher,
-                if p.parent.peer == k.publisher { 1 } else { 2 },
-            )?;
+            node.path_runtime
+                .check_policy_distance(k.publisher, if p.parent.peer == k.publisher { 1 } else { 2 })?;
         }
         if !self.valid_edge(node, &p.parent, p.frame_budget, now)
-            || (p.parent.peer != k.publisher
-                && !node.mc_allowed(&self.config, &k, p.parent.peer, Role::Relay, now))
+            || (p.parent.peer != k.publisher && !node.mc_allowed(&self.config, &k, p.parent.peer, Role::Relay, now))
             || p.children.iter().any(|l| {
                 l.peer == k.publisher
                     || !self.valid_edge(node, l, p.frame_budget, now)
@@ -506,10 +458,7 @@ impl State {
         {
             return Err(Error::Multicast(MulticastError::Unavailable));
         }
-        let mut p = self
-            .participants
-            .remove(&k)
-            .unwrap_or_else(Participant::new);
+        let mut p = self.participants.remove(&k).unwrap_or_else(Participant::new);
         let result = p.control(self, node, k, msg, now, out);
         self.participants.insert(k, p);
         result

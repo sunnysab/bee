@@ -26,12 +26,8 @@ impl Node {
             .ok_or(Error::Rpc(RpcFailure::PeeringNotConfigured))?;
         let id = link.id;
         #[cfg(target_os = "linux")]
-        self.native_io.check_ingress(
-            local,
-            endpoint.address,
-            Some(id.remote_node),
-            Some(endpoint.kind()),
-        )?;
+        self.native_io
+            .check_ingress(local, endpoint.address, Some(id.remote_node), Some(endpoint.kind()))?;
         #[cfg(not(target_os = "linux"))]
         let _ = local;
         self.admission.signature(now)?;
@@ -41,30 +37,15 @@ impl Node {
             let entry = link
                 .active
                 .as_ref()
-                .filter(|entry| {
-                    entry.endpoint == endpoint && self.live_dynamic_forwarding(entry, wall, now)
-                })
+                .filter(|entry| entry.endpoint == endpoint && self.live_dynamic_forwarding(entry, wall, now))
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            self.transport_policy().check_peer(
-                bee_core::native::Protocol::Udp,
-                id.remote_node,
-                endpoint.address,
-            )?;
+            self.transport_policy()
+                .check_peer(bee_core::native::Protocol::Udp, id.remote_node, endpoint.address)?;
             let path = entry.instance.handshake_id;
             let entry = self.peering.dynamic_active_mut(&key)?;
-            if let Some(reply) =
-                entry
-                    .keepalive
-                    .receive(&payload, path, endpoint, frame.sequence, now)?
-            {
+            if let Some(reply) = entry.keepalive.receive(&payload, path, endpoint, frame.sequence, now)? {
                 // 只有当前通道通过序号检查的新请求才能更新对端发送方向的状态。
-                entry.remote_mtu_blocked = matches!(
-                    payload,
-                    Payload::Probe {
-                        mtu_blocked: true,
-                        ..
-                    }
-                );
+                entry.remote_mtu_blocked = matches!(payload, Payload::Probe { mtu_blocked: true, .. });
                 let out = self.encode_dynamic(id, &reply, wall)?;
                 self.send_dynamic_peering(endpoint, id, &out, now)?;
             }
@@ -95,9 +76,7 @@ impl Node {
             return self.receive_dynamic_ready(key, endpoint, payload, wall, now);
         }
         let encoded = match &payload {
-            Payload::PeeringSignal { instance, .. } | Payload::PeeringAdmit { instance, .. } => {
-                instance
-            }
+            Payload::PeeringSignal { instance, .. } | Payload::PeeringAdmit { instance, .. } => instance,
             _ => return Err(Error::Invalid("PEERING_UNEXPECTED_SIGNAL")),
         };
         let mut instance = SessionInstance::decode(encoded.as_ref())?;
@@ -185,17 +164,12 @@ impl Node {
                     instance,
                     flight: DynamicFlight::new(Some(payload), output, now),
                 };
-                let link = self
-                    .peering
-                    .dynamic_links
-                    .get_mut(&key)
-                    .expect("registered link");
+                let link = self.peering.dynamic_links.get_mut(&key).expect("registered link");
                 link.attempt = Some(DynamicAttempt::Noise(Box::new(attempt)));
                 link.next_attempt_ms = now.saturating_add(RETRY_MS);
                 Ok(())
             }
-            (Payload::PeeringAdmit { .. }, Role::Gateway)
-            | (Payload::PeeringSignal { step: 1, .. }, Role::Member) => {
+            (Payload::PeeringAdmit { .. }, Role::Gateway) | (Payload::PeeringSignal { step: 1, .. }, Role::Member) => {
                 if !matches!(link.attempt, Some(DynamicAttempt::Noise(_))) {
                     return Err(Error::Rpc(RpcFailure::UnknownPeeringHandshake));
                 }
@@ -209,11 +183,7 @@ impl Node {
                 {
                     self.check_direct_route(route, link, false)?;
                 }
-                let link = self
-                    .peering
-                    .dynamic_links
-                    .get_mut(&key)
-                    .expect("registered link");
+                let link = self.peering.dynamic_links.get_mut(&key).expect("registered link");
                 let Some(DynamicAttempt::Noise(attempt)) = link.attempt.take() else {
                     unreachable!()
                 };
@@ -254,18 +224,11 @@ impl Node {
             } else {
                 None
             };
-            let link = self
-                .peering
-                .dynamic_links
-                .get_mut(&key)
-                .expect("registered link");
+            let link = self.peering.dynamic_links.get_mut(&key).expect("registered link");
             let Some(DynamicAttempt::Pending(entry)) = &mut link.attempt else {
                 unreachable!()
             };
-            entry
-                .session
-                .data
-                .negotiate_fragmentation(remote.fragmentation)?;
+            entry.session.data.negotiate_fragmentation(remote.fragmentation)?;
             entry.remote_ready = Some(remote);
             link.next_attempt_ms = now;
             if let Some(output) = confirm {
@@ -278,19 +241,10 @@ impl Node {
         Ok(())
     }
 
-    pub(super) fn encode_dynamic(
-        &mut self,
-        link: PeerLinkId,
-        payload: &Payload,
-        wall: u64,
-    ) -> Result<Arc<[u8]>> {
-        let mut frame = self.signer.encode_context(
-            &self.identity,
-            link.context()?.bytes(),
-            link.remote_node,
-            payload,
-            wall,
-        )?;
+    pub(super) fn encode_dynamic(&mut self, link: PeerLinkId, payload: &Payload, wall: u64) -> Result<Arc<[u8]>> {
+        let mut frame =
+            self.signer
+                .encode_context(&self.identity, link.context()?.bytes(), link.remote_node, payload, wall)?;
         frame[6] = 1;
         Ok(frame.into())
     }
@@ -318,13 +272,7 @@ impl Node {
         if !self.output.take(frame.len(), now) {
             return Err(Error::Rpc(RpcFailure::PeeringOutputRateLimited));
         }
-        if self.send_udp_checked(
-            endpoint.socket,
-            Some(link.remote_node),
-            endpoint.address,
-            frame,
-        )? != frame.len()
-        {
+        if self.send_udp_checked(endpoint.socket, Some(link.remote_node), endpoint.address, frame)? != frame.len() {
             return Err(Error::Transport(bee_core::TransportError::PartialDatagram));
         }
         self.stats.udp_sent_frames += 1;

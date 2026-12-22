@@ -61,13 +61,7 @@ impl Active {
     fn refresh(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         self.ready = false;
         // Retain the last context if reminting fails: close still unconditionally retires labels.
-        self.context = node.guest_context(
-            self.binding.grant,
-            self.binding.index,
-            self.local_service,
-            wall,
-            now,
-        )?;
+        self.context = node.guest_context(self.binding.grant, self.binding.index, self.local_service, wall, now)?;
         let mapping = Mapping::new(&self.context)?;
         if mapping != self.binding.mapping {
             return Err(Error::Guest(bee_core::GuestError::MappingChanged));
@@ -76,19 +70,14 @@ impl Active {
         self.update(node, wall, now)
     }
     fn update(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
-        self.flows = self
-            .link
-            .active_flows(&mut env(node), &self.context, wall, now)?;
+        self.flows = self.link.active_flows(&mut env(node), &self.context, wall, now)?;
         self.ready = self.link.ready(&mut env(node), &self.context, wall, now)?;
         self.binding.connections = self.context.connection_share();
         self.binding.rate = self.context.rate_share();
         Ok(())
     }
     fn drain(&mut self, node: &mut Node, io: &mut Carrier, wall: u64, now: u64) -> Result<()> {
-        for frame in self
-            .link
-            .drain_outgoing(&mut env(node), &self.context, wall, now)?
-        {
+        for frame in self.link.drain_outgoing(&mut env(node), &self.context, wall, now)? {
             if classify(&frame) == FrameKind::Control {
                 io.charge_control()?;
             }
@@ -176,13 +165,7 @@ fn selects(mapping: Mapping, packet: &[u8]) -> bool {
     )
 }
 
-fn paired_addresses(
-    packet: &[u8],
-    member4: &[u8; 4],
-    guest4: &[u8; 4],
-    member6: &[u8; 16],
-    guest6: &[u8; 16],
-) -> bool {
+fn paired_addresses(packet: &[u8], member4: &[u8; 4], guest4: &[u8; 4], member6: &[u8; 16], guest6: &[u8; 16]) -> bool {
     match packet.first().map(|byte| byte >> 4) {
         Some(4) if packet.len() >= 20 => packet[12..16] == *member4 && packet[16..20] == *guest4,
         Some(6) if packet.len() >= 40 => packet[8..24] == *member6 && packet[24..40] == *guest6,
@@ -239,10 +222,7 @@ impl Host {
         Self::bind_with_budget(bind, || Ledger::open(path, network, owner, initialize))
     }
 
-    pub(crate) fn bind_with_budget(
-        bind: SocketAddr,
-        budget: impl FnOnce() -> Result<Ledger>,
-    ) -> Result<Self> {
+    pub(crate) fn bind_with_budget(bind: SocketAddr, budget: impl FnOnce() -> Result<Ledger>) -> Result<Self> {
         // An ordinary OS listener carries the guest control plane, which is unauthenticated up to
         // `guest_initial`: only a permit-less deployment that declared no host policy reaches
         // this entry, so it stays on loopback unless the operator asked for more. A declared
@@ -254,11 +234,7 @@ impl Host {
         let listener = TcpListener::bind(bind)?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        Ok(Self::open(
-            Listener::Lab(listener.into()),
-            address,
-            budget()?,
-        ))
+        Ok(Self::open(Listener::Lab(listener.into()), address, budget()?))
     }
 
     #[cfg(target_os = "linux")]
@@ -313,20 +289,12 @@ impl Host {
         std::iter::once(self.address.ip()).chain(self.clients.iter().map(|client| client.peer.ip()))
     }
 
-    pub(crate) fn reject_binding(
-        &mut self,
-        key: Key,
-        error: &Error,
-        node: &mut Node,
-        wall: u64,
-        now: u64,
-    ) {
-        if let Some(index) = self.clients.iter().position(|client| {
-            client
-                .active
-                .as_ref()
-                .is_some_and(|active| active.key() == key)
-        }) {
+    pub(crate) fn reject_binding(&mut self, key: Key, error: &Error, node: &mut Node, wall: u64, now: u64) {
+        if let Some(index) = self
+            .clients
+            .iter()
+            .position(|client| client.active.as_ref().is_some_and(|active| active.key() == key))
+        {
             let mut client = self.clients.remove(index);
             self.failure(error);
             self.retire(&mut client, node, wall, now);
@@ -340,11 +308,7 @@ impl Host {
         Ok(self.address)
     }
     pub(crate) fn diagnostics(&self) -> (usize, u64, Option<&str>) {
-        (
-            self.clients.len(),
-            self.rejected,
-            self.last_error.as_deref(),
-        )
+        (self.clients.len(), self.rejected, self.last_error.as_deref())
     }
     fn failure(&mut self, error: &Error) {
         self.rejected = self.rejected.saturating_add(1);
@@ -399,14 +363,7 @@ impl Host {
         )
     }
 
-    fn initial(
-        &mut self,
-        client: &mut Client,
-        node: &mut Node,
-        frame: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn initial(&mut self, client: &mut Client, node: &mut Node, frame: &[u8], wall: u64, now: u64) -> Result<()> {
         let initial = match node.guest_initial(client.peer, frame, wall, now) {
             Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => {
                 client.pending_initial = Some(frame.to_vec());
@@ -423,8 +380,7 @@ impl Host {
                 }
                 let context = accepted.context;
                 let admission = accepted.initial.admission().clone();
-                let mut link =
-                    Link::accept_verified(&mut env(node), &context, accepted.initial, wall, now)?;
+                let mut link = Link::accept_verified(&mut env(node), &context, accepted.initial, wall, now)?;
                 for reply in link.drain_outgoing(&mut env(node), &context, wall, now)? {
                     client.io.charge_control()?;
                     client.io.enqueue(&reply)?;
@@ -439,22 +395,11 @@ impl Host {
         Ok(())
     }
 
-    fn activate(
-        &mut self,
-        client: &mut Client,
-        node: &mut Node,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
-        let Some(staged) = client
-            .staged
-            .as_ref()
-            .filter(|s| s.link.neighbor_authenticated())
-        else {
+    fn activate(&mut self, client: &mut Client, node: &mut Node, wall: u64, now: u64) -> Result<()> {
+        let Some(staged) = client.staged.as_ref().filter(|s| s.link.neighbor_authenticated()) else {
             return Ok(());
         };
-        let (context, local_service) =
-            node.authorize_guest_initial(&staged.admission, wall, now, true)?;
+        let (context, local_service) = node.authorize_guest_initial(&staged.admission, wall, now, true)?;
         let binding = Binding {
             grant: context.grant_id(),
             index: context.cap_index(),
@@ -470,11 +415,8 @@ impl Host {
             .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?
             .guests
             .billing_scope(binding.grant)?;
-        let same_cap = |a: &Active| {
-            a.billing == billing
-                && a.binding.index == binding.index
-                && a.binding.guest == binding.guest
-        };
+        let same_cap =
+            |a: &Active| a.billing == billing && a.binding.index == binding.index && a.binding.guest == binding.guest;
         if self
             .clients
             .iter()
@@ -511,29 +453,16 @@ impl Host {
         Ok(())
     }
 
-    fn start_pull(
-        &mut self,
-        client: &mut Client,
-        node: &Node,
-        frame: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn start_pull(&mut self, client: &mut Client, node: &Node, frame: &[u8], wall: u64, now: u64) -> Result<()> {
         client.pull = Some(Pull::Done);
-        if self
-            .clients
-            .iter()
-            .filter(|client| client.pull.is_some())
-            .count()
-            >= PULL_CLIENTS
+        if self.clients.iter().filter(|client| client.pull.is_some()).count() >= PULL_CLIENTS
             || !self.pull_rate.take(1, now)
             || node.access_gate.management_view.is_none()
         {
             return Err(Error::Guest(bee_core::GuestError::CredentialUnavailable));
         }
         client.io.charge_control()?;
-        let (handshake, reply) =
-            Handshake::respond(&node.identity, node.trust.network, frame, wall)?;
+        let (handshake, reply) = Handshake::respond(&node.identity, node.trust.network, frame, wall)?;
         client.io.enqueue(&reply)?;
         client.pull = Some(Pull::Challenge(Box::new(handshake)));
         Ok(())
@@ -546,11 +475,7 @@ impl Host {
         let mut frames = client.io.poll(now)?.into_iter();
         let Some(first) = frames.next() else {
             match client.pull.as_mut() {
-                Some(Pull::Reply {
-                    channel,
-                    bytes,
-                    offset,
-                }) => {
+                Some(Pull::Reply { channel, bytes, offset }) => {
                     for _ in 0..4 {
                         if *offset >= bytes.len() || client.io.queued_frames() >= 8 {
                             break;
@@ -588,14 +513,7 @@ impl Host {
         Ok(())
     }
 
-    fn frame(
-        &mut self,
-        client: &mut Client,
-        node: &mut Node,
-        frame: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn frame(&mut self, client: &mut Client, node: &mut Node, frame: &[u8], wall: u64, now: u64) -> Result<()> {
         let Some(active) = &mut client.active else {
             if let Some(staged) = &mut client.staged {
                 if classify(frame) != FrameKind::Control {
@@ -603,17 +521,9 @@ impl Host {
                 }
                 match guest_control(node, &mut staged.link, &staged.context, frame, wall, now) {
                     Err(error) if Link::needs_reauth(&error) => {
-                        let (fresh, _) =
-                            node.authorize_guest_initial(&staged.admission, wall, now, false)?;
+                        let (fresh, _) = node.authorize_guest_initial(&staged.admission, wall, now, false)?;
                         staged.context = fresh;
-                        return guest_control(
-                            node,
-                            &mut staged.link,
-                            &staged.context,
-                            frame,
-                            wall,
-                            now,
-                        );
+                        return guest_control(node, &mut staged.link, &staged.context, frame, wall, now);
                     }
                     result => return result,
                 }
@@ -650,11 +560,7 @@ impl Host {
                 break;
             }
             self.charge(active, length)?;
-            let Some(packet) =
-                active
-                    .link
-                    .take_received(&mut env(node), &active.context, wall, now)?
-            else {
+            let Some(packet) = active.link.take_received(&mut env(node), &active.context, wall, now)? else {
                 continue;
             };
             active.update(node, wall, now)?;
@@ -718,8 +624,7 @@ impl Host {
             .ok_or(Error::Guest(bee_core::GuestError::HostClosed))?
         {
             Listener::Lab(listener) => {
-                let (socket, peer) =
-                    listener.try_io(tokio::io::Interest::READABLE, |listener| listener.accept())?;
+                let (socket, peer) = listener.try_io(tokio::io::Interest::READABLE, |listener| listener.accept())?;
                 Ok((Carrier::Lab(Framed::guest(socket, now)?), peer))
             }
             #[cfg(target_os = "linux")]
@@ -764,9 +669,7 @@ impl Host {
                 Err(Error::Io(error))
                     if matches!(
                         error.kind(),
-                        ErrorKind::ConnectionAborted
-                            | ErrorKind::ConnectionReset
-                            | ErrorKind::Interrupted
+                        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted
                     ) =>
                 {
                     continue;
@@ -780,10 +683,7 @@ impl Host {
         Ok(())
     }
 
-    pub(crate) fn poll_ready(
-        &mut self,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         let mut readiness = crate::runtime::Readiness::default();
         if self.clients.len() < CLIENTS
             && let Some(listener) = &mut self.listener
@@ -833,13 +733,7 @@ impl Host {
         true
     }
 
-    fn poll_client(
-        &mut self,
-        client: &mut Client,
-        node: &mut Node,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn poll_client(&mut self, client: &mut Client, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         self.check_client(client)?;
         if client.pull.is_some() {
             return Self::poll_pull(client, node, wall, now);
@@ -903,9 +797,7 @@ impl Host {
             };
             let mut client = self.clients.remove(index);
             match operation(self, &mut client, node, wall, now) {
-                Ok(()) | Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => {
-                    self.clients.push(client)
-                }
+                Ok(()) | Err(Error::Rpc(RpcFailure::ServiceCommitBusy)) => self.clients.push(client),
                 Err(_) if client.pull.is_some() => {}
                 Err(error) => {
                     self.failure(&error);
@@ -924,13 +816,7 @@ impl Host {
         Ok(())
     }
 
-    pub(crate) fn send_ip(
-        &mut self,
-        node: &mut Node,
-        packet: &[u8],
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(crate) fn send_ip(&mut self, node: &mut Node, packet: &[u8], wall: u64, now: u64) -> Result<()> {
         if self.closed || self.budget.ensure_healthy().is_err() {
             self.close(node, wall, now);
             return Err(Error::Guest(bee_core::GuestError::HostUnavailable));
@@ -1026,12 +912,11 @@ impl Host {
                 self.received.pop_front();
                 continue;
             }
-            let Some(index) = self.clients.iter().position(|client| {
-                client
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.key() == key)
-            }) else {
+            let Some(index) = self
+                .clients
+                .iter()
+                .position(|client| client.active.as_ref().is_some_and(|active| active.key() == key))
+            else {
                 self.received.pop_front();
                 continue;
             };
@@ -1141,33 +1026,20 @@ mod tests {
                 .all(|peer| host.clients.iter().any(|client| client.peer == *peer))
         );
         assert!(host.received.is_empty());
-        node.service_plane
-            .as_ref()
-            .unwrap()
-            .store
-            .release_for_test();
-        crate::runtime::handle()
-            .block_on(node.flush_service())
-            .unwrap();
+        node.service_plane.as_ref().unwrap().store.release_for_test();
+        crate::runtime::handle().block_on(node.flush_service()).unwrap();
         visited = 0;
         host.poll_clients(node, 1002, 2000, |_, _, _, _, _| {
             visited += 1;
             Ok(())
         })
         .unwrap();
-        assert_eq!(
-            visited, 2,
-            "clients must be available for revalidation after commit"
-        );
+        assert_eq!(visited, 2, "clients must be available for revalidation after commit");
         host.poll_clients(node, 1002, 2000, |_, _, _, _, _| {
             Err(Error::Rpc(RpcFailure::ServiceCommitBusy))
         })
         .unwrap();
-        assert_eq!(
-            host.clients.len(),
-            2,
-            "a busy result must not retire a client"
-        );
+        assert_eq!(host.clients.len(), 2, "a busy result must not retire a client");
         host.poll_clients(node, 1002, 2000, |_, _, _, _, _| {
             Err(Error::Rpc(RpcFailure::GuestReceiveDenied))
         })
@@ -1234,10 +1106,7 @@ mod tests {
     fn switching_a_lab_host_to_native_retires_cached_delivery_and_listener() {
         use std::os::fd::AsRawFd;
         let mut nodes = crate::experiment::setup_hop(1, &[], false).unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "guest-host-{:x?}",
-            bee_core::random::<16>().unwrap()
-        ));
+        let path = std::env::temp_dir().join(format!("guest-host-{:x?}", bee_core::random::<16>().unwrap()));
         let mut host = Host::bind(
             "127.0.0.2:0".parse().unwrap(),
             &path,
@@ -1274,23 +1143,13 @@ mod tests {
 
     #[test]
     fn selects_only_the_member_to_guest_pair() {
-        assert!(!paired_addresses(
-            &[0x45; 19],
-            &[1; 4],
-            &[2; 4],
-            &[3; 16],
-            &[4; 16]
-        ));
+        assert!(!paired_addresses(&[0x45; 19], &[1; 4], &[2; 4], &[3; 16], &[4; 16]));
         let mut packet = [0u8; 20];
         packet[0] = 0x45;
         packet[12..16].copy_from_slice(&[1; 4]);
         packet[16..20].copy_from_slice(&[2; 4]);
-        assert!(paired_addresses(
-            &packet, &[1; 4], &[2; 4], &[3; 16], &[4; 16]
-        ));
-        assert!(!paired_addresses(
-            &packet, &[2; 4], &[1; 4], &[3; 16], &[4; 16]
-        ));
+        assert!(paired_addresses(&packet, &[1; 4], &[2; 4], &[3; 16], &[4; 16]));
+        assert!(!paired_addresses(&packet, &[2; 4], &[1; 4], &[3; 16], &[4; 16]));
         let mut v6 = [0u8; 40];
         v6[0] = 0x60;
         v6[8..24].copy_from_slice(&[3; 16]);
@@ -1307,9 +1166,7 @@ mod tests {
         let member = lab.nodes[1].id();
         let wall = 1004;
         let now = 4000;
-        crate::runtime::handle()
-            .block_on(lab.nodes[1].flush_service())
-            .unwrap();
+        crate::runtime::handle().block_on(lab.nodes[1].flush_service()).unwrap();
         let grant_bytes = lab.nodes[1]
             .service_plane
             .as_ref()
@@ -1323,8 +1180,7 @@ mod tests {
             .encode()
             .unwrap();
         let ledger = lab.dir.join("native-initial-control");
-        let mut host =
-            Host::bind("127.0.0.1:0".parse().unwrap(), &ledger, net, member, true).unwrap();
+        let mut host = Host::bind("127.0.0.1:0".parse().unwrap(), &ledger, net, member, true).unwrap();
         let (_peer_stream, server) = crate::stream::lab_pair(now).unwrap();
         let peer = server.peer_addr().unwrap();
         let mut client = Client {
@@ -1367,9 +1223,7 @@ mod tests {
             .guest_initial(peer, &build_initial([0; 16]), wall, now)
             .unwrap()
         {
-            crate::service::guest_admission::Initial::Retry(bytes) => {
-                bee_wire::cookie::Retry::decode(&bytes).unwrap()
-            }
+            crate::service::guest_admission::Initial::Retry(bytes) => bee_wire::cookie::Retry::decode(&bytes).unwrap(),
             crate::service::guest_admission::Initial::Accepted(_) => {
                 panic!("cookie challenge required before verified admission")
             }
@@ -1385,10 +1239,7 @@ mod tests {
                 .initial(&mut client, node, &exhausted_frame, wall, now)
                 .unwrap_err();
             assert!(
-                matches!(
-                    err,
-                    Error::Transport(bee_core::TransportError::NativeRateLimited)
-                ),
+                matches!(err, Error::Transport(bee_core::TransportError::NativeRateLimited)),
                 "expected NATIVE_RATE_LIMIT, got {err:?}"
             );
             assert!(client.staged.is_none());
@@ -1411,14 +1262,11 @@ mod tests {
             for _ in 0..total - 1 {
                 permit.core().charge_control(1).unwrap();
             }
-            host.initial(&mut client, node, &allowed_frame, wall, now)
-                .unwrap();
+            host.initial(&mut client, node, &allowed_frame, wall, now).unwrap();
             assert!(client.staged.is_some());
             assert!(matches!(
                 permit.core().charge_control(1),
-                Err(Error::Transport(
-                    bee_core::TransportError::NativeRateLimited
-                ))
+                Err(Error::Transport(bee_core::TransportError::NativeRateLimited))
             ));
         });
     }

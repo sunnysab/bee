@@ -10,12 +10,11 @@ use bee_core::{
         issuer::{GrantIssuer, GrantRequest, Limits},
     },
     management::{
-        AddressClaimKind, PeeringObservationKey, PeeringObservationStore, PeeringVersion, State,
-        peering_content_digest,
+        AddressClaimKind, PeeringObservationKey, PeeringObservationStore, PeeringVersion, State, peering_content_digest,
     },
     peering::{
-        ExportDeclaration, GrantAddress, GrantExpectation, GrantPurpose, MEMBER_GRANT_MAX_TTL_SECS,
-        MemberGrant, verify_for_network,
+        ExportDeclaration, GrantAddress, GrantExpectation, GrantPurpose, MEMBER_GRANT_MAX_TTL_SECS, MemberGrant,
+        verify_for_network,
     },
 };
 use std::path::{Path, PathBuf};
@@ -41,10 +40,7 @@ impl LocalGrantDelegation {
 
     fn check(&self, state: &State, issuer: [u8; 32], wall: u64) -> Result<PeeringObservationStore> {
         let d = &self.declaration;
-        if d.issuer != state.root()
-            || d.publisher_root != state.root()
-            || !d.credential_issuers.contains(&issuer)
-        {
+        if d.issuer != state.root() || d.publisher_root != state.root() || !d.credential_issuers.contains(&issuer) {
             return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
         }
         d.verify_for_network(state.network(), d.recipient, wall)?;
@@ -70,13 +66,7 @@ impl LocalGrantDelegation {
     }
 
     // 仅在治理批准发生变化时读新文件，沿用原来的签发者、受众和观察记录。
-    fn refresh(
-        &mut self,
-        file: &Path,
-        state: &State,
-        issuer: [u8; 32],
-        wall: u64,
-    ) -> Result<Option<[u8; 32]>> {
+    fn refresh(&mut self, file: &Path, state: &State, issuer: [u8; 32], wall: u64) -> Result<Option<[u8; 32]>> {
         let approval = state
             .peering_approval(&self.key().digest()?)
             .ok_or(Error::Rpc(RpcFailure::PeeringApprovalRequired))?;
@@ -93,13 +83,7 @@ impl LocalGrantDelegation {
         Ok(Some(approval.approval.digest))
     }
 
-    fn address(
-        &self,
-        ipam: &ipam::State,
-        state: &State,
-        peer: NodeId,
-        wall: u64,
-    ) -> Result<GrantAddress> {
+    fn address(&self, ipam: &ipam::State, state: &State, peer: NodeId, wall: u64) -> Result<GrantAddress> {
         let d = &self.declaration;
         let allowed = match d.direction {
             GrantPurpose::PublisherToRecipient => &d.scope.sources,
@@ -119,9 +103,10 @@ impl LocalGrantDelegation {
             .ok_or(Error::Rpc(RpcFailure::NotFound))?;
         if d.direction == GrantPurpose::RecipientToPublisher
             && !d.gateways.is_empty()
-            && !d.gateways.iter().any(|gateway| {
-                gateway.gateway_id == peer && gateway.own_member_addresses.contains(&entry.address)
-            })
+            && !d
+                .gateways
+                .iter()
+                .any(|gateway| gateway.gateway_id == peer && gateway.own_member_addresses.contains(&entry.address))
         {
             return Err(Error::Rpc(RpcFailure::PeeringGatewayDenied));
         }
@@ -141,11 +126,7 @@ pub(super) struct PeeringGrantService {
 
 impl PeeringGrantService {
     /// 独立目录保留启用事实。即使移除签发配置，也必须继续保护未到期的占用。
-    pub(super) fn open(
-        state_file: &Path,
-        network: NetworkId,
-        initialize: bool,
-    ) -> Result<Option<Self>> {
+    pub(super) fn open(state_file: &Path, network: NetworkId, initialize: bool) -> Result<Option<Self>> {
         let mut path = state_file.as_os_str().to_owned();
         path.push(".peering-grants");
         let dir = PathBuf::from(path);
@@ -242,8 +223,7 @@ impl Plane {
             .member(&peer, wall)
             .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
         let address = delegation.address(&self.addresses, state, peer, wall)?;
-        let ttl =
-            MEMBER_GRANT_MAX_TTL_SECS.min(enrollment.members.remaining(&peer, wall, now)? / 1000);
+        let ttl = MEMBER_GRANT_MAX_TTL_SECS.min(enrollment.members.remaining(&peer, wall, now)? / 1000);
         let expires = wall
             .saturating_add(ttl)
             .min(member.expires)
@@ -321,11 +301,7 @@ impl GrantRenewal {
 impl Node {
     fn grant_view(&self, wall: u64, now: u64) -> Result<&crate::ManagementView> {
         self.authorized_config()?;
-        let view = self
-            .access_gate
-            .management_view
-            .as_ref()
-            .expect("authorized view");
+        let view = self.access_gate.management_view.as_ref().expect("authorized view");
         if now < view.now || wall < view.wall_at(Some(now)) {
             return Err(Error::Rpc(RpcFailure::PeeringClockRollback));
         }
@@ -346,10 +322,7 @@ impl Node {
         }
         for (i, item) in delegations.iter().enumerate() {
             item.check(state, signer.public(), wall)?;
-            if delegations[..i]
-                .iter()
-                .any(|prior| prior.key() == item.key())
-            {
+            if delegations[..i].iter().any(|prior| prior.key() == item.key()) {
                 return Err(bee_core::DecodeError::InvalidValue {
                     field: "peering delegations",
                     reason: "duplicate delegation",
@@ -357,9 +330,10 @@ impl Node {
                 .into());
             }
         }
-        let plane = self.management_plane.as_mut().ok_or(Error::Governance(
-            bee_core::management::GovernanceError::NotEnabled,
-        ))?;
+        let plane = self
+            .management_plane
+            .as_mut()
+            .ok_or(Error::Governance(bee_core::management::GovernanceError::NotEnabled))?;
         if plane.grants.is_none() && initialize {
             let config = &self
                 .enrollment
@@ -411,8 +385,7 @@ impl Node {
                     .and_then(|p| p.grants.as_ref())
                     .and_then(|s| s.signing.as_ref())
                     .is_none_or(|(signer, items)| {
-                        signer.public() != grant.issuer
-                            || !items.iter().any(|item| item.key() == delegation.key())
+                        signer.public() != grant.issuer || !items.iter().any(|item| item.key() == delegation.key())
                     }))
         {
             return Err(Error::Rpc(RpcFailure::PeeringIssuerUnavailable));
@@ -459,19 +432,12 @@ impl Node {
         result
     }
 
-    pub(crate) fn refresh_renewal(
-        &mut self,
-        context: PeerContextId,
-        file: &Path,
-        wall: u64,
-    ) -> Result<()> {
+    pub(crate) fn refresh_renewal(&mut self, context: PeerContextId, file: &Path, wall: u64) -> Result<()> {
         let state = &self
             .access_gate
             .management_view
             .as_ref()
-            .ok_or(Error::Governance(
-                bee_core::management::GovernanceError::NotEnabled,
-            ))?
+            .ok_or(Error::Governance(bee_core::management::GovernanceError::NotEnabled))?
             .state;
         let Some(link) = self.peering.dynamic_links.get_mut(&context.bytes()) else {
             return Ok(());
@@ -479,11 +445,7 @@ impl Node {
         let Some(renewal) = link.governance.renewal.as_mut() else {
             return Ok(());
         };
-        if let Some(next) =
-            renewal
-                .delegation
-                .refresh(file, state, link.local_grant.issuer, wall)?
-        {
+        if let Some(next) = renewal.delegation.refresh(file, state, link.local_grant.issuer, wall)? {
             let previous = renewal.digest;
             renewal.digest = next;
             renewal.request_id = None;
@@ -493,11 +455,7 @@ impl Node {
         Ok(())
     }
 
-    fn local_expectation(
-        &self,
-        delegation: &LocalGrantDelegation,
-        issuer: [u8; 32],
-    ) -> Result<GrantExpectation> {
+    fn local_expectation(&self, delegation: &LocalGrantDelegation, issuer: [u8; 32]) -> Result<GrantExpectation> {
         let d = &delegation.declaration;
         Ok(GrantExpectation {
             publisher: self.trust.network,
@@ -535,11 +493,7 @@ impl Node {
         let view = self.grant_view(wall, now)?;
         let state = view.state.as_ref();
         delegation.check(state, current.issuer, wall)?;
-        verify_for_network(
-            &grant,
-            &self.local_expectation(delegation, current.issuer)?,
-            wall,
-        )?;
+        verify_for_network(&grant, &self.local_expectation(delegation, current.issuer)?, wall)?;
         let local = self.id();
         self.check_member_lease(local, now, true)?;
         let members = &self
@@ -557,11 +511,7 @@ impl Node {
             || !member.relay
             || ticket.revision != grant.ticket_revision
             || grant.not_before < ticket.not_before.max(delegation.declaration.not_before)
-            || grant.expires
-                > ticket
-                    .expires
-                    .min(member.expires)
-                    .min(delegation.declaration.expires)
+            || grant.expires > ticket.expires.min(member.expires).min(delegation.declaration.expires)
             || grant.addresses != [address]
         {
             return Err(Error::Rpc(RpcFailure::PeeringGrantUntrusted));
@@ -593,12 +543,7 @@ impl Node {
         self.install_local_grant(renewal.context, MemberGrant::decode(bytes)?, wall, now)
     }
 
-    pub(super) fn renew_peering_grant(
-        &mut self,
-        plane: &mut Plane,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    pub(super) fn renew_peering_grant(&mut self, plane: &mut Plane, wall: u64, now: u64) -> Result<()> {
         if self.peering.dynamic_links.is_empty() || !self.management_ready() {
             return Ok(());
         }
@@ -621,13 +566,7 @@ impl Node {
         result
     }
 
-    fn renew_link_grant(
-        &mut self,
-        plane: &mut Plane,
-        context: PeerContextId,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
+    fn renew_link_grant(&mut self, plane: &mut Plane, context: PeerContextId, wall: u64, now: u64) -> Result<()> {
         let gateway = self.id();
         let link = self
             .peering
