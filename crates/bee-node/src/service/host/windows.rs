@@ -1,6 +1,10 @@
 //! Windows host 只交付给本机，通过指定的本网网关访问跨网前缀，不转发 LAN 流量。
 use crate::{Node, service::flow::ip_flow};
-use bee_core::{EpochId, Error, NodeId, Result, management::AddressClaimKind};
+use bee_core::{
+    EpochId, Error, NodeId, Result,
+    management::AddressClaimKind,
+    peering::authorization::{AccessDirection, AccessRequest},
+};
 use bee_path::manager::FlowKey;
 pub(super) use bee_platform::tun::require_admin;
 use bee_platform::{
@@ -246,6 +250,22 @@ impl Host {
                 }
             }
         }
+        let (relation_routes, relation_rejected) = node.peering_relation_host_routes(wall);
+        if relation_rejected > 0 {
+            node.record_drop_count(
+                Error::Rpc(bee_core::RpcFailure::PeeringUnderlayPrefixConflict),
+                relation_rejected as u64,
+            );
+        }
+        for prefix in relation_routes {
+            if plan.addresses.iter().any(|address| prefix.contains(*address))
+                || plan.routes.iter().any(|other| other.overlaps(&prefix))
+            {
+                node.record_drop(Error::Invalid("ROUTE_LOCAL_CONFLICT"));
+                continue;
+            }
+            plan.routes.insert(prefix);
+        }
         if !self.materialize(node, plan, view.version, now)? {
             self.discard_waiting(node);
             node.inbox.clear();
@@ -254,7 +274,7 @@ impl Host {
         self.flush_waiting(node, &peers, view.version, wall, now);
         self.deliver_relation(node, wall, now)?;
         self.deliver_privacy_relay(node, wall, now)?;
-        self.deliver(node, &peers, now)?;
+        self.deliver(node, &peers, wall, now)?;
         if !self.plan.addresses.is_empty() {
             for _ in 0..BATCH {
                 let Some(packet) = self.device.read()? else {
@@ -264,6 +284,9 @@ impl Host {
                     let flow = ip_flow(&packet)?;
                     if packet.len() > MTU || !self.plan.addresses.contains(&flow.source) {
                         return Err(Error::Invalid("WINDOWS_HOST_SOURCE_OR_MTU"));
+                    }
+                    if node.peering_relation_address_conflict(flow.destination, wall) {
+                        return Err(Error::Rpc(bee_core::RpcFailure::PeeringEndpointCollision));
                     }
                     let privacy_peer = node.privacy_relay_member_route(flow.destination, wall);
                     let sticky_privacy = privacy_peer.is_some_and(|peer| {
@@ -278,6 +301,40 @@ impl Host {
                         return Ok(());
                     }
                     self.privacy_flows.remove(&flow);
+                    if let Some((_, meta)) =
+                        node.peering_path_select(flow.destination, flow, packet.len(), wall, now)?
+                    {
+                        match meta.kind {
+                            crate::peering::path::PathKind::Direct => {
+                                let request = AccessRequest {
+                                    relation: meta.relation,
+                                    direction: AccessDirection::LocalToRemote,
+                                    initiator: node.id(),
+                                    target: meta.peer,
+                                    initiator_address: flow.source,
+                                    target_address: flow.destination,
+                                    protocol: flow.protocol,
+                                    source_port: flow.source_port,
+                                    destination_port: flow.destination_port,
+                                };
+                                if node.peering_relation_prepare_flow(request, wall, now)?
+                                    && node.peering_relation_session_ready(meta.relation, meta.peer, wall)
+                                {
+                                    node.peering_relation_send_ip(meta.relation, meta.peer, &packet, wall, now)?;
+                                }
+                                return Ok(());
+                            }
+                            crate::peering::path::PathKind::Forwarded => {
+                                node.peering_forward_selected(meta, flow, &packet, wall, now)?;
+                                return Ok(());
+                            }
+                            crate::peering::path::PathKind::PrivacyRelay => {
+                                node.privacy_relay_member_send_ip(meta.peer, &packet, wall, now)?;
+                                self.privacy_flows.insert(flow, (meta.peer, now));
+                                return Ok(());
+                            }
+                        }
+                    }
                     if let Some((relation, peer)) = node.peering_relation_route(flow.destination, wall) {
                         node.peering_relation_send_ip(relation, peer, &packet, wall, now)?;
                         return Ok(());
@@ -376,40 +433,8 @@ impl Host {
 
     fn deliver_relation(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         while let Some((relation, peer, packet)) = node.peering_relation_take() {
-            let flow = match ip_flow(&packet) {
-                Ok(flow) => flow,
-                Err(error) => {
-                    node.record_drop(error);
-                    continue;
-                }
-            };
-            if !self.plan.addresses.contains(&flow.destination) {
-                node.record_drop(Error::Invalid("WINDOWS_HOST_DESTINATION_OR_MTU"));
-                continue;
-            }
-            let forwarding = crate::peering::ForwardingSession {
-                identity: crate::peering::ForwardingIdentity::Dynamic([0; 16]),
-                generation: 1,
-                data_epoch: [0; 16],
-                authorized_until: wall.saturating_add(60),
-                expires_at_ms: 0,
-                remote: peer,
-            };
-            if let Err(error) = node.peering_authorize_relation(relation, forwarding, node.id(), false, &packet, wall) {
+            if let Err(error) = node.peering_authorize_relation_delivery(relation, peer, &packet, wall, now) {
                 node.record_drop(error);
-                continue;
-            }
-            if let Err(error) = node.check_packet_acl(peer, false, &packet, Some(now)) {
-                node.record_drop(error);
-                continue;
-            }
-            if flow.protocol == 6
-                && !matches!(
-                    node.service_external_tcp_allowed(flow.destination_port, wall, now),
-                    Ok(true)
-                )
-            {
-                node.record_drop(Error::Rpc(bee_core::RpcFailure::ServiceAclDenied));
                 continue;
             }
             match self.device.write(&packet) {
@@ -427,39 +452,8 @@ impl Host {
 
     fn deliver_privacy_relay(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         while let Some((relation, peer, packet)) = node.privacy_relay_member_take() {
-            let flow = match ip_flow(&packet) {
-                Ok(flow) => flow,
-                Err(error) => {
-                    node.record_drop(error);
-                    continue;
-                }
-            };
-            if !self.plan.addresses.contains(&flow.destination) {
-                node.record_drop(Error::Invalid("WINDOWS_HOST_DESTINATION_OR_MTU"));
-                continue;
-            }
-            let active = node
-                .management_state()
-                .and_then(|state| state.peering_relation(&relation.bytes()).cloned())
-                .is_some_and(|entry| entry.relation.active_at(wall));
-            if !active || !node.privacy_member_eligible(node.id(), wall) || !node.privacy_member_eligible(peer, wall) {
-                continue;
-            }
-            if let Err(error) = node.check_management_access(peer, false, Some(now)) {
+            if let Err(error) = node.peering_authorize_privacy_delivery(relation, peer, &packet, wall, now) {
                 node.record_drop(error);
-                continue;
-            }
-            if let Err(error) = node.check_packet_acl(peer, false, &packet, Some(now)) {
-                node.record_drop(error);
-                continue;
-            }
-            if flow.protocol == 6
-                && !matches!(
-                    node.service_external_tcp_allowed(flow.destination_port, wall, now),
-                    Ok(true)
-                )
-            {
-                node.record_drop(Error::Rpc(bee_core::RpcFailure::ServiceAclDenied));
                 continue;
             }
             match self.device.write(&packet) {
@@ -475,11 +469,30 @@ impl Host {
         Ok(())
     }
 
-    fn deliver(&mut self, node: &mut Node, peers: &BTreeMap<IpAddr, NodeId>, now: u64) -> Result<()> {
+    fn deliver(&mut self, node: &mut Node, peers: &BTreeMap<IpAddr, NodeId>, wall: u64, now: u64) -> Result<()> {
         for _ in 0..BATCH {
             let Some(received) = node.receive_ip_if(|_| true) else {
                 break;
             };
+            if let Ok(flow) = ip_flow(&received.packet)
+                && flow.protocol == 17
+                && flow.source_port == crate::peering::forward::FORWARD_PORT
+                && flow.destination_port == crate::peering::forward::FORWARD_PORT
+                && self.plan.addresses.contains(&flow.destination)
+            {
+                if peers.get(&flow.source) != Some(&received.peer) {
+                    node.record_drop(Error::Rpc(bee_core::RpcFailure::PeeringDenied));
+                    continue;
+                }
+                match node.peering_forward_member_packet(received.peer, &received.packet, wall, now) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        node.record_drop(error);
+                        continue;
+                    }
+                }
+            }
             let valid = received.packet.len() <= MTU
                 && ip_flow(&received.packet).is_ok_and(|flow| {
                     member_peer(node, &self.plan, peers, flow.destination, flow.source, now) == Some(received.peer)

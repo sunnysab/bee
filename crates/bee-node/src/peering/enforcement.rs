@@ -1578,6 +1578,77 @@ impl Node {
 
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
+    /// 直连关系会话的最终投递授权；平台适配层只负责实际写入目标 TUN。
+    pub(crate) fn peering_authorize_relation_delivery(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: bee_core::NodeId,
+        packet: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        use bee_core::packet::PacketView;
+        let ip = PacketView::parse(packet)?;
+        let transport = ip.tun_transport()?;
+        if !self.peering_relation_owns_address(ip.destination(), wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
+        }
+        let forwarding = super::ForwardingSession {
+            identity: super::ForwardingIdentity::Dynamic([0; 16]),
+            generation: 1,
+            data_epoch: [0; 16],
+            authorized_until: wall.saturating_add(60),
+            expires_at_ms: 0,
+            remote: peer,
+        };
+        self.peering_authorize_relation(relation, forwarding, self.id(), false, packet, wall)?;
+        self.check_packet_acl(peer, false, packet, Some(now))?;
+        if ip.protocol() == 6 {
+            let (_, destination_port) = transport
+                .ports()
+                .ok_or(Error::Rpc(RpcFailure::PeeringMemberIngressDenied))?;
+            if !self.service_external_tcp_allowed(destination_port, wall, now)? {
+                return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
+            }
+        }
+        Ok(())
+    }
+
+    /// 经隐私中继到达的最终成员报文授权；与直连路径使用相同的成员、管理 ACL 与服务规则。
+    pub(crate) fn peering_authorize_privacy_delivery(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: bee_core::NodeId,
+        packet: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        use bee_core::packet::PacketView;
+        let ip = PacketView::parse(packet)?;
+        let transport = ip.tun_transport()?;
+        if !self.peering_relation_owns_address(ip.destination(), wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
+        }
+        let active = self
+            .management_state()
+            .and_then(|state| state.peering_relation(&relation.bytes()))
+            .is_some_and(|entry| entry.relation.active_at(wall));
+        if !active || !self.privacy_member_eligible(self.id(), wall) || !self.privacy_member_eligible(peer, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
+        }
+        self.check_management_access(peer, false, Some(now))?;
+        self.check_packet_acl(peer, false, packet, Some(now))?;
+        if ip.protocol() == 6 {
+            let (_, destination_port) = transport
+                .ports()
+                .ok_or(Error::Rpc(RpcFailure::PeeringMemberIngressDenied))?;
+            if !self.service_external_tcp_allowed(destination_port, wall, now)? {
+                return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
+            }
+        }
+        Ok(())
+    }
+
     /// 对一条已存在或正在建立的具体业务流重新核对当前授权：
     /// 一次选定凭据，按当前规则、真实主体组、撤销水位和上级期限计算可继续转发的截止时间。
     #[allow(clippy::too_many_arguments)]

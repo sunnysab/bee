@@ -621,9 +621,34 @@ impl Node {
     /// 仅解析当前有效目录记录的地址归属，不要求会话已建立。
     pub(crate) fn peering_relation_protected_addresses(&self) -> BTreeSet<IpAddr> {
         let mut addresses = self.peering.enforcement.relation_wire.protected_underlay_addresses();
+        #[cfg(target_os = "linux")]
         if let Ok(endpoints) = self.host_endpoints() {
             addresses.extend(endpoints);
         }
+        for socket in &self.transports.sockets {
+            if let Ok(local) = socket.local_addr() {
+                addresses.insert(local.ip());
+            }
+        }
+        for neighbor in self.transports.neighbors.values() {
+            addresses.extend(neighbor.configured.iter().map(|address| address.ip()));
+            addresses.extend(neighbor.endpoints.iter().map(|address| address.ip()));
+            addresses.extend(neighbor.validated.keys().map(|(_, address)| address.ip()));
+        }
+        for ((_, address), edge) in &self.transports.tcp {
+            addresses.insert(address.ip());
+            if let Ok(local) = edge.carrier.local_addr() {
+                addresses.insert(local.ip());
+            }
+            if let Ok(peer) = edge.carrier.peer_addr() {
+                addresses.insert(peer.ip());
+            }
+        }
+        #[cfg(target_os = "linux")]
+        addresses.extend(self.peering.endpoint_ips());
+        addresses.extend(self.candidates.values().map(|(address, _)| address.ip()));
+        addresses.extend(self.transports.rebind_tuples.keys().map(|(_, address)| address.ip()));
+        addresses.extend(self.transports.rebind_selected.values().map(|address| address.ip()));
         if let Some(state) = self.management_state() {
             addresses.extend(state.claims().into_iter().map(|claim| claim.address));
         }

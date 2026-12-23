@@ -787,6 +787,37 @@ impl Node {
         self.peering_forward_send_member_to(forwarder, &encoded, wall, now)
     }
 
+    /// 按公共路径控制器选中的转发路径发送：已知反向路由时走回复，否则按业务请求触发凭据。
+    pub(crate) fn peering_forward_selected(
+        &mut self,
+        meta: crate::peering::path::PathMeta,
+        flow: FlowKey,
+        packet: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if self.peering_forward_route(meta.relation, meta.peer, wall) == Some(meta.via) {
+            return self.peering_forward_member_reply(meta.relation, meta.peer, meta.via, packet, wall, now);
+        }
+        let request = AccessRequest {
+            relation: meta.relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: self.id(),
+            target: meta.peer,
+            initiator_address: flow.source,
+            target_address: flow.destination,
+            protocol: flow.protocol,
+            source_port: flow.source_port,
+            destination_port: flow.destination_port,
+        };
+        if self.peering_access_credential_current(&request, wall, 5) {
+            self.peering_forward_member_data(meta.relation, meta.peer, meta.via, packet, wall, now)
+        } else {
+            self.peering_forward_ensure_access_credential(meta.relation, request, meta.via, wall, now)?;
+            Err(Error::Rpc(RpcFailure::PeeringNotReady))
+        }
+    }
+
     pub(crate) fn peering_forward_member_data(
         &mut self,
         relation: PeeringRelationId,

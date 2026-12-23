@@ -1,4 +1,4 @@
-use super::{Bridge, HostIo, ip_flow, relation_request};
+use super::{Bridge, HostIo, ip_flow};
 use crate::{
     Node, Received,
     peering::{ForwardingIdentity, ForwardingSession},
@@ -266,20 +266,7 @@ impl Bridge {
         (wall, now): (u64, u64),
     ) -> Result<()> {
         check_len(packet, node.transports.tun_mtu)?;
-        let relation = meta.relation;
-        let peer = meta.peer;
-        let via = meta.via;
-        if node.peering_forward_route(relation, peer, wall) == Some(via) {
-            node.peering_forward_member_reply(relation, peer, via, packet, wall, now)?;
-        } else {
-            let request = relation_request(relation, node.id(), peer, &flow);
-            if node.peering_access_credential_current(&request, wall, 5) {
-                node.peering_forward_member_data(relation, peer, via, packet, wall, now)?;
-            } else {
-                node.peering_forward_ensure_access_credential(relation, request, via, wall, now)?;
-                return Err(Error::Rpc(RpcFailure::PeeringNotReady));
-            }
-        }
+        node.peering_forward_selected(meta, flow, packet, wall, now)?;
         if !self.first_peering_tx && self.host.is_some() {
             super::super::runtime::startup_stage("first_peering_tx");
             self.first_peering_tx = true;
@@ -299,49 +286,10 @@ impl Bridge {
                 node.peering_relation_requeue(relation, peer, packet);
                 break;
             }
-            let flow = match ip_flow(&packet) {
-                Ok(flow) => flow,
-                Err(_) => {
-                    self.stats.dropped += 1;
-                    continue;
-                }
-            };
-            if !node.peering_relation_owns_address(flow.destination, wall) {
-                self.stats.dropped += 1;
-                continue;
-            }
-            let forwarding = ForwardingSession {
-                identity: ForwardingIdentity::Dynamic([0; 16]),
-                generation: 1,
-                data_epoch: [0; 16],
-                authorized_until: wall.saturating_add(60),
-                expires_at_ms: 0,
-                remote: peer,
-            };
-            if let Err(error) = node.peering_authorize_relation(relation, forwarding, node.id(), false, &packet, wall) {
+            if let Err(error) = node.peering_authorize_relation_delivery(relation, peer, &packet, wall, now) {
                 self.stats.dropped += 1;
                 node.record_drop(error);
                 continue;
-            }
-            if let Err(error) = node.check_packet_acl(peer, false, &packet, Some(now)) {
-                self.stats.dropped += 1;
-                node.record_drop(error);
-                continue;
-            }
-            if flow.protocol == 6 {
-                match node.service_external_tcp_allowed(flow.destination_port, wall, now) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.stats.dropped += 1;
-                        node.record_drop(Error::Rpc(RpcFailure::ServiceAclDenied));
-                        continue;
-                    }
-                    Err(error) => {
-                        self.stats.dropped += 1;
-                        node.record_drop(error);
-                        continue;
-                    }
-                }
             }
             match host.tun.write_packet(&packet) {
                 Ok(()) => self.stats.writes += 1,
@@ -387,49 +335,10 @@ impl Bridge {
                 node.privacy_relay_member_requeue(relation, peer, packet);
                 break;
             }
-            let flow = match ip_flow(&packet) {
-                Ok(flow) => flow,
-                Err(_) => {
-                    self.stats.dropped += 1;
-                    continue;
-                }
-            };
-            if !node.peering_relation_owns_address(flow.destination, wall) {
-                self.stats.dropped += 1;
-                continue;
-            }
-            let active = node
-                .management_state()
-                .and_then(|state| state.peering_relation(&relation.bytes()).cloned())
-                .is_some_and(|entry| entry.relation.active_at(wall));
-            if !active || !node.privacy_member_eligible(node.id(), wall) || !node.privacy_member_eligible(peer, wall) {
-                self.stats.dropped += 1;
-                continue;
-            }
-            if let Err(error) = node.check_management_access(peer, false, Some(now)) {
+            if let Err(error) = node.peering_authorize_privacy_delivery(relation, peer, &packet, wall, now) {
                 self.stats.dropped += 1;
                 node.record_drop(error);
                 continue;
-            }
-            if let Err(error) = node.check_packet_acl(peer, false, &packet, Some(now)) {
-                self.stats.dropped += 1;
-                node.record_drop(error);
-                continue;
-            }
-            if flow.protocol == 6 {
-                match node.service_external_tcp_allowed(flow.destination_port, wall, now) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.stats.dropped += 1;
-                        node.record_drop(Error::Rpc(RpcFailure::ServiceAclDenied));
-                        continue;
-                    }
-                    Err(error) => {
-                        self.stats.dropped += 1;
-                        node.record_drop(error);
-                        continue;
-                    }
-                }
             }
             match host.tun.write_packet(&packet) {
                 Ok(()) => self.stats.writes += 1,
