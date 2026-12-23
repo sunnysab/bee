@@ -887,6 +887,22 @@ impl Node {
                     return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
                 }
                 let key = relay_session_key(&transport.binding());
+                let max_sessions = self
+                    .management_state()
+                    .and_then(|state| state.peering_resources(&pending.relation.bytes()))
+                    .map(|entry| usize::from(entry.policy.max_sessions))
+                    .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+                let active_sessions = self
+                    .peering
+                    .enforcement
+                    .privacy
+                    .providers
+                    .values()
+                    .filter(|session| session.relation == registered.relation && session.expires > wall)
+                    .count();
+                if active_sessions >= max_sessions {
+                    return Err(Error::Rpc(RpcFailure::RateLimited));
+                }
                 let session = RelaySession {
                     key,
                     relay_id,
@@ -1341,18 +1357,26 @@ impl Node {
         wall: u64,
         responses: &mut Vec<(usize, SocketAddr, Vec<u8>)>,
     ) -> Result<()> {
-        let enforcement = &mut self.peering.enforcement;
-        enforcement.privacy.prune(wall);
+        self.peering.enforcement.privacy.prune(wall);
         if requester == target {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         }
-        let source = enforcement
-            .privacy
-            .providers
-            .get(&requester)
-            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-        let relation = source.relation;
-        let max_pending = source.max_pending;
+        let (relation, max_pending) = {
+            let source = self
+                .peering
+                .enforcement
+                .privacy
+                .providers
+                .get(&requester)
+                .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+            (source.relation, source.max_pending)
+        };
+        let relation_pending_limit = self
+            .management_state()
+            .and_then(|state| state.peering_resources(&relation.bytes()))
+            .map(|entry| usize::from(entry.policy.max_pending))
+            .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+        let enforcement = &mut self.peering.enforcement;
         let target_session = enforcement
             .privacy
             .providers
@@ -1367,7 +1391,13 @@ impl Node {
             .keys()
             .filter(|(requester_id, _)| *requester_id == requester)
             .count();
-        if active_pending >= usize::from(max_pending.max(1)) {
+        let relation_pending = enforcement
+            .privacy
+            .pending_connects
+            .values()
+            .filter(|entry| **entry == relation)
+            .count();
+        if active_pending >= usize::from(max_pending.max(1)) || relation_pending >= relation_pending_limit {
             return Err(Error::Rpc(RpcFailure::RateLimited));
         }
         let pending_key = (requester, target);

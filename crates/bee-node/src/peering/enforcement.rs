@@ -1331,6 +1331,7 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
         let provider = self.id();
+        let max_sessions;
         {
             use bee_core::management::RelayPolicyRole;
             use bee_core::peering::authorization::PeeringMemberInfo;
@@ -1371,8 +1372,18 @@ impl Node {
             {
                 return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
             }
+            max_sessions = usize::from(resources.max_sessions);
         }
         let state = &mut self.peering.enforcement;
+        state.registrations.retain(|_, (_, expires)| *expires > now);
+        let active_registrations = state
+            .registrations
+            .iter()
+            .filter(|(_, (relation, _))| *relation == expected_relation)
+            .count();
+        if !state.registrations.contains_key(&credential.relay_id) && active_registrations >= max_sessions {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
         state
             .registry
             .register(registration, *root, expected_network, expected_relation, provider, now)?;
@@ -1380,7 +1391,6 @@ impl Node {
         state
             .relay_credentials
             .insert(credential.relay_id, registration.credential.clone());
-        state.registrations.retain(|_, (_, expires)| *expires > now);
         state
             .registrations
             .insert(credential.relay_id, (expected_relation, credential.expires));
