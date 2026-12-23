@@ -618,6 +618,7 @@ pub struct DirectoryQuery {
 }
 
 impl DirectoryQuery {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         relation: PeeringRelationId,
         requester_network: NetworkId,

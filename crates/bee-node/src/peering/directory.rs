@@ -183,10 +183,8 @@ impl Node {
             let signer = self
                 .management_signer()
                 .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
-            let record =
-                DirectoryRecord::from_view(&view, state.network(), wall, wall.saturating_add(RECORD_TTL_SECS))?
-                    .sign(signer)?;
-            record
+            DirectoryRecord::from_view(&view, state.network(), wall, wall.saturating_add(RECORD_TTL_SECS))?
+                .sign(signer)?
         };
         let encoded = response.encode()?;
         if encoded.len() > UDP_DIRECTORY_MAX {

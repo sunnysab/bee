@@ -204,6 +204,13 @@ impl Node {
         {
             return self.directory_datagram(socket_index, address, bytes, wall);
         }
+        #[cfg(any(target_os = "linux", windows))]
+        if forced_arrival.is_none()
+            && !matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
+            && (bytes.starts_with(b"PAQ1") || bytes.starts_with(b"PAC1"))
+        {
+            return self.access_wire_datagram(socket_index, address, bytes, wall);
+        }
         if forced_arrival.is_none()
             && let Some(result) = self.peering_datagram(arrival, local, &kind, bytes, (wall, now))
         {
