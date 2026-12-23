@@ -11,8 +11,6 @@ use bee_core::peering::service::{
     PEERING_SERVICE_REQUEST_MAX_BYTES, PEERING_SERVICE_RESPONSE_MAX_BYTES, PeeringServiceRequest,
     PeeringServiceResponse,
 };
-use bee_core::peering::transit::{TRANSIT_GRANT_BYTES, TransitGrant};
-use bee_core::peering::{GrantPurpose, MEMBER_GRANT_MAX_BYTES, MemberGrant};
 use bee_core::{DecodeError, Error, NetworkId, NodeId, Result};
 use bee_wire::control::MANAGEMENT_MESSAGE_MAX;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,43 +51,9 @@ pub struct Packet {
     pub message: Message,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PeeringGrantRequest {
-    pub request_id: [u8; 16],
-    pub recipient: NetworkId,
-    pub audience: [u8; 32],
-    pub declaration: [u8; 32],
-    pub purpose: GrantPurpose,
-    pub gateway: NodeId,
-}
-
-impl PeeringGrantRequest {
-    pub(super) fn validate(&self) -> Result<()> {
-        if self.request_id == [0; 16]
-            || self.recipient == [0; 6]
-            || [self.audience, self.declaration, self.gateway].contains(&[0; 32])
-        {
-            return Err(DecodeError::InvalidValue {
-                field: "peering grant request",
-                reason: "required identifier is zero",
-            }
-            .into());
-        }
-        Ok(())
-    }
-}
-
-/// Tags 1..=15 in wire order; fields are encoded in name order.
+/// 管理同步消息；字段按名称顺序编码，已移除的标签不复用。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
-    TransitRenew {
-        request_id: [u8; 16],
-        prior: Box<TransitGrant>,
-    },
-    TransitRenewed {
-        request_id: [u8; 16],
-        grant: Box<TransitGrant>,
-    },
     PeeringServiceRequest {
         request_id: [u8; 16],
         request: Vec<u8>,
@@ -97,11 +61,6 @@ pub enum Message {
     PeeringServiceResponse {
         request_id: [u8; 16],
         response: Vec<u8>,
-    },
-    PeeringGrantRequest(PeeringGrantRequest),
-    PeeringGrantResponse {
-        request_id: [u8; 16],
-        grant: Vec<u8>,
     },
     Hello {
         base: (u64, CommitId),
@@ -154,10 +113,6 @@ impl Message {
             Self::SnapshotManifest { .. } => 9,
             Self::SnapshotFetch { .. } => 10,
             Self::SnapshotChunk { .. } => 11,
-            Self::PeeringGrantRequest(_) => 12,
-            Self::PeeringGrantResponse { .. } => 13,
-            Self::TransitRenew { .. } => 14,
-            Self::TransitRenewed { .. } => 15,
             Self::PeeringServiceRequest { .. } => 16,
             Self::PeeringServiceResponse { .. } => 17,
         }
@@ -166,40 +121,6 @@ impl Message {
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         match self {
-            Self::TransitRenew {
-                request_id,
-                prior: grant,
-            }
-            | Self::TransitRenewed { request_id, grant } => {
-                if *request_id == [0; 16] {
-                    return Err(DecodeError::ZeroField {
-                        field: "peering request id",
-                    }
-                    .into());
-                }
-                out.extend(request_id);
-                out.extend(grant.encode()?);
-            }
-            Self::PeeringGrantRequest(request) => {
-                request.validate()?;
-                out.extend(request.request_id);
-                out.extend(request.recipient);
-                out.extend(request.audience);
-                out.extend(request.declaration);
-                out.push(request.purpose as u8);
-                out.extend(request.gateway);
-            }
-            Self::PeeringGrantResponse { request_id, grant } => {
-                if *request_id == [0; 16] {
-                    return Err(DecodeError::ZeroField {
-                        field: "peering request id",
-                    }
-                    .into());
-                }
-                MemberGrant::decode(grant)?;
-                out.extend(request_id);
-                blob(&mut out, grant, MEMBER_GRANT_MAX_BYTES)?;
-            }
             Self::PeeringServiceRequest { request_id, request } => {
                 if *request_id == [0; 16] {
                     return Err(DecodeError::ZeroField {
@@ -358,61 +279,6 @@ impl Message {
                     id,
                     index,
                     bytes: bytes.to_vec(),
-                }
-            }
-            12 => {
-                let request = PeeringGrantRequest {
-                    request_id: r.array()?,
-                    recipient: r.array()?,
-                    audience: r.array()?,
-                    declaration: r.array()?,
-                    purpose: match r.array::<1>()?[0] {
-                        1 => GrantPurpose::PublisherToRecipient,
-                        2 => GrantPurpose::RecipientToPublisher,
-                        value => {
-                            return Err(DecodeError::OutOfRange {
-                                field: "peering grant purpose",
-                                actual: u64::from(value),
-                            }
-                            .into());
-                        }
-                    },
-                    gateway: r.array()?,
-                };
-                request.validate()?;
-                Self::PeeringGrantRequest(request)
-            }
-            13 => {
-                let request_id = r.array()?;
-                if request_id == [0; 16] {
-                    return Err(DecodeError::ZeroField {
-                        field: "peering request id",
-                    }
-                    .into());
-                }
-                let bytes = r.bytes(MEMBER_GRANT_MAX_BYTES)?;
-                MemberGrant::decode(bytes)?;
-                Self::PeeringGrantResponse {
-                    request_id,
-                    grant: bytes.to_vec(),
-                }
-            }
-            14 | 15 => {
-                let request_id = r.array()?;
-                if request_id == [0; 16] {
-                    return Err(DecodeError::ZeroField {
-                        field: "peering request id",
-                    }
-                    .into());
-                }
-                let grant = Box::new(TransitGrant::decode(&r.array::<TRANSIT_GRANT_BYTES>()?)?);
-                if tag == 14 {
-                    Self::TransitRenew {
-                        request_id,
-                        prior: grant,
-                    }
-                } else {
-                    Self::TransitRenewed { request_id, grant }
                 }
             }
             16 => {
@@ -856,12 +722,9 @@ impl Sync {
                 }
                 Ok(Effects::default())
             }
-            Message::PeeringGrantRequest(_)
-            | Message::PeeringGrantResponse { .. }
-            | Message::TransitRenew { .. }
-            | Message::TransitRenewed { .. }
-            | Message::PeeringServiceRequest { .. }
-            | Message::PeeringServiceResponse { .. } => Err(Error::Invalid("PEERING_DIRECT_ONLY")),
+            Message::PeeringServiceRequest { .. } | Message::PeeringServiceResponse { .. } => {
+                Err(Error::Invalid("PEERING_DIRECT_ONLY"))
+            }
             Message::AddressClaim(_) => Err(Error::Invalid("IPAM_NOT_ENABLED")),
             Message::Proposal(op) => {
                 op.verify(self.network, self.epoch, wall)?;

@@ -52,71 +52,6 @@ impl Wire<status::ManagementExhaustion> for i32 {
     }
 }
 
-impl Wire<i32> for status::PeeringRole {
-    fn wire(self) -> Result<i32> {
-        Ok(match self {
-            Self::Member => 1,
-            Self::Gateway => 2,
-        })
-    }
-}
-
-impl Wire<status::PeeringRole> for i32 {
-    fn wire(self) -> Result<status::PeeringRole> {
-        Ok(match self {
-            1 => status::PeeringRole::Member,
-            2 => status::PeeringRole::Gateway,
-            _ => return Err(BAD),
-        })
-    }
-}
-
-impl Wire<i32> for status::PeeringHandshakeState {
-    fn wire(self) -> Result<i32> {
-        Ok(match self {
-            Self::Waiting => 1,
-            Self::Handshaking => 2,
-            Self::Established => 3,
-            Self::NotApplicable => 4,
-        })
-    }
-}
-
-impl Wire<status::PeeringHandshakeState> for i32 {
-    fn wire(self) -> Result<status::PeeringHandshakeState> {
-        Ok(match self {
-            1 => status::PeeringHandshakeState::Waiting,
-            2 => status::PeeringHandshakeState::Handshaking,
-            3 => status::PeeringHandshakeState::Established,
-            4 => status::PeeringHandshakeState::NotApplicable,
-            _ => return Err(BAD),
-        })
-    }
-}
-
-impl Wire<i32> for status::PeeringTargetRoute {
-    fn wire(self) -> Result<i32> {
-        Ok(match self {
-            Self::InvalidHost => 1,
-            Self::Pending => 2,
-            Self::Preferred => 3,
-            Self::Alternate => 4,
-        })
-    }
-}
-
-impl Wire<status::PeeringTargetRoute> for i32 {
-    fn wire(self) -> Result<status::PeeringTargetRoute> {
-        Ok(match self {
-            1 => status::PeeringTargetRoute::InvalidHost,
-            2 => status::PeeringTargetRoute::Pending,
-            3 => status::PeeringTargetRoute::Preferred,
-            4 => status::PeeringTargetRoute::Alternate,
-            _ => return Err(BAD),
-        })
-    }
-}
-
 impl Wire<i32> for status::KernelPreference {
     fn wire(self) -> Result<i32> {
         Ok(match self {
@@ -510,17 +445,7 @@ impl Wire<p::PeeringStatus> for status::PeeringStatus {
     fn wire(self) -> Result<p::PeeringStatus> {
         Ok(p::PeeringStatus {
             configured: Some(self.configured),
-            mappings: self
-                .mappings
-                .into_iter()
-                .map(|v| -> Result<_> { wire(v) })
-                .collect::<Result<Vec<_>>>()?,
             relations: self.relations.into_iter().map(wire).collect::<Result<Vec<_>>>()?,
-            relay: if self.relay.is_empty() {
-                None
-            } else {
-                Some(wire(self.relay)?)
-            },
         })
     }
 }
@@ -529,13 +454,7 @@ impl Wire<status::PeeringStatus> for p::PeeringStatus {
     fn wire(self) -> Result<status::PeeringStatus> {
         Ok(status::PeeringStatus {
             configured: self.configured.ok_or(BAD)?,
-            mappings: self
-                .mappings
-                .into_iter()
-                .map(|v| -> Result<_> { wire(v) })
-                .collect::<Result<Vec<_>>>()?,
             relations: self.relations.into_iter().map(wire).collect::<Result<Vec<_>>>()?,
-            relay: self.relay.map(wire).transpose()?.unwrap_or_default(),
         })
     }
 }
@@ -580,7 +499,6 @@ impl Wire<p::PeeringRelationStatus> for status::PeeringRelationStatus {
             relay: Some(wire(self.relay)?),
             resources: Some(wire(self.resources)?),
             member_sessions: Some(self.member_sessions),
-            gateway_sessions: Some(self.gateway_sessions),
             relation_sessions: Some(self.relation_sessions),
             privacy_member_sessions: Some(self.privacy_member_sessions),
             forward_routes: Some(self.forward_routes),
@@ -614,7 +532,6 @@ impl Wire<status::PeeringRelationStatus> for p::PeeringRelationStatus {
             relay: wire(self.relay.ok_or(BAD)?)?,
             resources: wire(self.resources.ok_or(BAD)?)?,
             member_sessions: self.member_sessions.ok_or(BAD)?,
-            gateway_sessions: self.gateway_sessions.ok_or(BAD)?,
             relation_sessions: self.relation_sessions.ok_or(BAD)?,
             privacy_member_sessions: self.privacy_member_sessions.ok_or(BAD)?,
             forward_routes: self.forward_routes.ok_or(BAD)?,
@@ -630,232 +547,6 @@ impl Wire<status::PeeringRelationStatus> for p::PeeringRelationStatus {
             forwarded_bytes: self.forwarded_bytes.ok_or(BAD)?,
             target_delivered: self.target_delivered,
             missing: self.missing,
-        })
-    }
-}
-
-impl Wire<p::PeeringRelayStatus> for status::PeeringRelayStatus {
-    fn wire(self) -> Result<p::PeeringRelayStatus> {
-        Ok(p::PeeringRelayStatus {
-            configured: Some(u64::try_from(self.configured).map_err(|_| BAD)?),
-            active: Some(u64::try_from(self.active).map_err(|_| BAD)?),
-            forwarded_frames: Some(self.forwarded_frames),
-            forwarded_bytes: Some(self.forwarded_bytes),
-            rejected_frames: Some(self.rejected_frames),
-            peers: self
-                .peers
-                .into_iter()
-                .map(|v| -> Result<_> { wire(v) })
-                .collect::<Result<Vec<_>>>()?,
-        })
-    }
-}
-
-impl Wire<status::PeeringRelayStatus> for p::PeeringRelayStatus {
-    fn wire(self) -> Result<status::PeeringRelayStatus> {
-        Ok(status::PeeringRelayStatus {
-            configured: usize::try_from(self.configured.ok_or(BAD)?).map_err(|_| BAD)?,
-            active: usize::try_from(self.active.ok_or(BAD)?).map_err(|_| BAD)?,
-            forwarded_frames: self.forwarded_frames.ok_or(BAD)?,
-            forwarded_bytes: self.forwarded_bytes.ok_or(BAD)?,
-            rejected_frames: self.rejected_frames.ok_or(BAD)?,
-            peers: self
-                .peers
-                .into_iter()
-                .map(|v| -> Result<_> { wire(v) })
-                .collect::<Result<Vec<_>>>()?,
-        })
-    }
-}
-
-impl Wire<p::PeeringRelayPeerStatus> for status::PeeringRelayPeerStatus {
-    fn wire(self) -> Result<p::PeeringRelayPeerStatus> {
-        Ok(p::PeeringRelayPeerStatus {
-            peer: Some(wire(self.peer)?),
-            relay: Some(wire(self.relay)?),
-            remote_network: Some(wire(self.remote_network)?),
-            synthetic: Some(wire(self.synthetic)?),
-            valid_until: Some(self.valid_until),
-        })
-    }
-}
-
-impl Wire<status::PeeringRelayPeerStatus> for p::PeeringRelayPeerStatus {
-    fn wire(self) -> Result<status::PeeringRelayPeerStatus> {
-        Ok(status::PeeringRelayPeerStatus {
-            peer: wire(self.peer.ok_or(BAD)?)?,
-            relay: wire(self.relay.ok_or(BAD)?)?,
-            remote_network: wire(self.remote_network.ok_or(BAD)?)?,
-            synthetic: wire(self.synthetic.ok_or(BAD)?)?,
-            valid_until: self.valid_until.ok_or(BAD)?,
-        })
-    }
-}
-
-impl Wire<p::PeeringTrafficStatus> for status::PeeringTrafficStatus {
-    fn wire(self) -> Result<p::PeeringTrafficStatus> {
-        Ok(p::PeeringTrafficStatus {
-            tx_frames: Some(self.tx_frames),
-            tx_bytes: Some(self.tx_bytes),
-            rx_frames: Some(self.rx_frames),
-            rx_bytes: Some(self.rx_bytes),
-            tx_packets: Some(self.tx_packets),
-            tx_fragmented_packets: Some(self.tx_fragmented_packets),
-            rx_packets: Some(self.rx_packets),
-            rx_reassembled_packets: Some(self.rx_reassembled_packets),
-            relay_tx_frames: Some(self.relay_tx_frames),
-            relay_tx_bytes: Some(self.relay_tx_bytes),
-            relay_rx_frames: Some(self.relay_rx_frames),
-            relay_rx_bytes: Some(self.relay_rx_bytes),
-        })
-    }
-}
-
-impl Wire<status::PeeringTrafficStatus> for p::PeeringTrafficStatus {
-    fn wire(self) -> Result<status::PeeringTrafficStatus> {
-        Ok(status::PeeringTrafficStatus {
-            tx_frames: self.tx_frames.ok_or(BAD)?,
-            tx_bytes: self.tx_bytes.ok_or(BAD)?,
-            rx_frames: self.rx_frames.ok_or(BAD)?,
-            rx_bytes: self.rx_bytes.ok_or(BAD)?,
-            tx_packets: self.tx_packets.ok_or(BAD)?,
-            tx_fragmented_packets: self.tx_fragmented_packets.ok_or(BAD)?,
-            rx_packets: self.rx_packets.ok_or(BAD)?,
-            rx_reassembled_packets: self.rx_reassembled_packets.ok_or(BAD)?,
-            relay_tx_frames: self.relay_tx_frames.ok_or(BAD)?,
-            relay_tx_bytes: self.relay_tx_bytes.ok_or(BAD)?,
-            relay_rx_frames: self.relay_rx_frames.ok_or(BAD)?,
-            relay_rx_bytes: self.relay_rx_bytes.ok_or(BAD)?,
-        })
-    }
-}
-
-impl Wire<p::PeeringControlStatus> for status::PeeringControlStatus {
-    fn wire(self) -> Result<p::PeeringControlStatus> {
-        Ok(p::PeeringControlStatus {
-            sessions_established: Some(self.sessions_established),
-            continuous_rekeys: Some(self.continuous_rekeys),
-            keepalive_sent: Some(self.keepalive_sent),
-            keepalive_acked: Some(self.keepalive_acked),
-        })
-    }
-}
-
-impl Wire<status::PeeringControlStatus> for p::PeeringControlStatus {
-    fn wire(self) -> Result<status::PeeringControlStatus> {
-        Ok(status::PeeringControlStatus {
-            sessions_established: self.sessions_established.ok_or(BAD)?,
-            continuous_rekeys: self.continuous_rekeys.ok_or(BAD)?,
-            keepalive_sent: self.keepalive_sent.ok_or(BAD)?,
-            keepalive_acked: self.keepalive_acked.ok_or(BAD)?,
-        })
-    }
-}
-
-impl Wire<p::PeerGatewayCandidate> for status::PeerGatewayCandidate {
-    fn wire(self) -> Result<p::PeerGatewayCandidate> {
-        Ok(p::PeerGatewayCandidate {
-            gateway: Some(wire(self.gateway)?),
-            context: Some(wire(self.context)?),
-            advertised: Some(self.advertised),
-            path_ready: Some(self.path_ready),
-        })
-    }
-}
-
-impl Wire<status::PeerGatewayCandidate> for p::PeerGatewayCandidate {
-    fn wire(self) -> Result<status::PeerGatewayCandidate> {
-        Ok(status::PeerGatewayCandidate {
-            gateway: wire(self.gateway.ok_or(BAD)?)?,
-            context: wire(self.context.ok_or(BAD)?)?,
-            advertised: self.advertised.ok_or(BAD)?,
-            path_ready: self.path_ready.ok_or(BAD)?,
-        })
-    }
-}
-
-impl Wire<p::PeeringDeclarationStatus> for status::PeeringDeclarationStatus {
-    fn wire(self) -> Result<p::PeeringDeclarationStatus> {
-        Ok(p::PeeringDeclarationStatus {
-            phase: Some(self.phase),
-            previous_until: self.previous_until,
-            remote_version: Some(self.remote_version),
-            remote_expires: Some(self.remote_expires),
-            auto_renew: Some(self.auto_renew),
-            local_version: Some(self.local_version),
-            local_declaration_expires: self.local_declaration_expires,
-            local_sequence: Some(self.local_sequence),
-            local_expires: Some(self.local_expires),
-            session_local_version: self.session_local_version,
-            session_remote_version: self.session_remote_version,
-        })
-    }
-}
-
-impl Wire<status::PeeringDeclarationStatus> for p::PeeringDeclarationStatus {
-    fn wire(self) -> Result<status::PeeringDeclarationStatus> {
-        Ok(status::PeeringDeclarationStatus {
-            phase: self.phase.ok_or(BAD)?,
-            previous_until: self.previous_until,
-            remote_version: self.remote_version.ok_or(BAD)?,
-            remote_expires: self.remote_expires.ok_or(BAD)?,
-            auto_renew: self.auto_renew.ok_or(BAD)?,
-            local_version: self.local_version.ok_or(BAD)?,
-            local_declaration_expires: self.local_declaration_expires,
-            local_sequence: self.local_sequence.ok_or(BAD)?,
-            local_expires: self.local_expires.ok_or(BAD)?,
-            session_local_version: self.session_local_version,
-            session_remote_version: self.session_remote_version,
-        })
-    }
-}
-
-impl Wire<p::PeeringKeepaliveStatus> for status::PeeringKeepaliveStatus {
-    fn wire(self) -> Result<p::PeeringKeepaliveStatus> {
-        Ok(p::PeeringKeepaliveStatus {
-            interval_ms: Some(self.interval_ms),
-            pending: Some(u64::try_from(self.pending).map_err(|_| BAD)?),
-            local_mtu_blocked: Some(self.local_mtu_blocked),
-            remote_mtu_blocked: Some(self.remote_mtu_blocked),
-            deprioritized: Some(self.deprioritized),
-        })
-    }
-}
-
-impl Wire<status::PeeringKeepaliveStatus> for p::PeeringKeepaliveStatus {
-    fn wire(self) -> Result<status::PeeringKeepaliveStatus> {
-        Ok(status::PeeringKeepaliveStatus {
-            interval_ms: self.interval_ms.ok_or(BAD)?,
-            pending: usize::try_from(self.pending.ok_or(BAD)?).map_err(|_| BAD)?,
-            local_mtu_blocked: self.local_mtu_blocked.ok_or(BAD)?,
-            remote_mtu_blocked: self.remote_mtu_blocked.ok_or(BAD)?,
-            deprioritized: self.deprioritized.ok_or(BAD)?,
-        })
-    }
-}
-
-impl Wire<p::PeeringTransitStatus> for status::PeeringTransitStatus {
-    fn wire(self) -> Result<p::PeeringTransitStatus> {
-        Ok(p::PeeringTransitStatus {
-            configured: Some(u64::try_from(self.configured).map_err(|_| BAD)?),
-            earliest_expires: Some(self.earliest_expires),
-            expired: Some(u64::try_from(self.expired).map_err(|_| BAD)?),
-            withdrawn: Some(u64::try_from(self.withdrawn).map_err(|_| BAD)?),
-            root_revoked: Some(u64::try_from(self.root_revoked).map_err(|_| BAD)?),
-            pending_ack: Some(u64::try_from(self.pending_ack).map_err(|_| BAD)?),
-        })
-    }
-}
-
-impl Wire<status::PeeringTransitStatus> for p::PeeringTransitStatus {
-    fn wire(self) -> Result<status::PeeringTransitStatus> {
-        Ok(status::PeeringTransitStatus {
-            configured: usize::try_from(self.configured.ok_or(BAD)?).map_err(|_| BAD)?,
-            earliest_expires: self.earliest_expires.ok_or(BAD)?,
-            expired: usize::try_from(self.expired.ok_or(BAD)?).map_err(|_| BAD)?,
-            withdrawn: usize::try_from(self.withdrawn.ok_or(BAD)?).map_err(|_| BAD)?,
-            root_revoked: usize::try_from(self.root_revoked.ok_or(BAD)?).map_err(|_| BAD)?,
-            pending_ack: usize::try_from(self.pending_ack.ok_or(BAD)?).map_err(|_| BAD)?,
         })
     }
 }
@@ -3182,74 +2873,6 @@ impl Wire<autonomy::PunchCandidateStatus> for p::PunchCandidateStatus {
         })
     }
 }
-impl Wire<p::PeeringPmtuStatus> for status::PeeringPmtuStatus {
-    fn wire(self) -> Result<p::PeeringPmtuStatus> {
-        Ok(p::PeeringPmtuStatus {
-            direction: Some(self.base.direction),
-            family: Some(self.base.family),
-            socket: Some(u64::try_from(self.base.socket).map_err(|_| BAD)?),
-            state: Some(self.base.state),
-            confirmed_frame_bytes: self
-                .base
-                .confirmed_frame_bytes
-                .map(|v| -> Result<_> { Ok(u32::from(v)) })
-                .transpose()?,
-            observed_cap_bytes: self
-                .base
-                .observed_cap_bytes
-                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
-                .transpose()?,
-            probe_size_bytes: self
-                .base
-                .probe_size_bytes
-                .map(|v| -> Result<_> { Ok(u32::from(v)) })
-                .transpose()?,
-            probe_count: Some(u32::from(self.base.probe_count)),
-            last_event: Some(self.base.last_event),
-            valid_for_ms: self.base.valid_for_ms,
-            peer_max_bytes: Some(u32::from(self.peer_max_bytes)),
-            local_max_bytes: Some(u64::try_from(self.local_max_bytes).map_err(|_| BAD)?),
-            frame_budget: self
-                .frame_budget
-                .map(|v| -> Result<_> { u64::try_from(v).map_err(|_| BAD) })
-                .transpose()?,
-        })
-    }
-}
-
-impl Wire<status::PeeringPmtuStatus> for p::PeeringPmtuStatus {
-    fn wire(self) -> Result<status::PeeringPmtuStatus> {
-        Ok(status::PeeringPmtuStatus {
-            base: status::MtuStatus {
-                direction: self.direction.ok_or(BAD)?,
-                family: self.family.ok_or(BAD)?,
-                socket: usize::try_from(self.socket.ok_or(BAD)?).map_err(|_| BAD)?,
-                state: self.state.ok_or(BAD)?,
-                confirmed_frame_bytes: self
-                    .confirmed_frame_bytes
-                    .map(|v| -> Result<_> { u16::try_from(v).map_err(|_| BAD) })
-                    .transpose()?,
-                observed_cap_bytes: self
-                    .observed_cap_bytes
-                    .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
-                    .transpose()?,
-                probe_size_bytes: self
-                    .probe_size_bytes
-                    .map(|v| -> Result<_> { u16::try_from(v).map_err(|_| BAD) })
-                    .transpose()?,
-                probe_count: u8::try_from(self.probe_count.ok_or(BAD)?).map_err(|_| BAD)?,
-                last_event: self.last_event.ok_or(BAD)?,
-                valid_for_ms: self.valid_for_ms,
-            },
-            peer_max_bytes: u16::try_from(self.peer_max_bytes.ok_or(BAD)?).map_err(|_| BAD)?,
-            local_max_bytes: usize::try_from(self.local_max_bytes.ok_or(BAD)?).map_err(|_| BAD)?,
-            frame_budget: self
-                .frame_budget
-                .map(|v| -> Result<_> { usize::try_from(v).map_err(|_| BAD) })
-                .transpose()?,
-        })
-    }
-}
 
 impl Wire<p::NeighborPmtuStatus> for member_status::NeighborPmtuStatus {
     fn wire(self) -> Result<p::NeighborPmtuStatus> {
@@ -3348,87 +2971,6 @@ impl Wire<management_rpc::RoutingRouteRecord> for p::RoutingRouteRecord {
                 .into_iter()
                 .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
-        })
-    }
-}
-
-impl Wire<p::PeeringMapping> for status::PeeringMapping {
-    fn wire(self) -> Result<p::PeeringMapping> {
-        Ok(p::PeeringMapping {
-            context: Some(wire(self.context)?),
-            local_gateway: Some(wire(self.local_gateway)?),
-            role: Some(wire(self.role)?),
-            handshake: Some(wire(self.handshake)?),
-            last_rejection: self.last_rejection,
-            traffic: self.traffic.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            target_route: self.target_route.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            dns: self.dns.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            control: self.control.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            pmtu: self.pmtu.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            selected_gateway: self
-                .selected_gateway
-                .map(|v| -> Result<_> {
-                    Ok(p::OptionalNodeId {
-                        value: v.map(wire).transpose()?,
-                    })
-                })
-                .transpose()?,
-            selected_context: self
-                .selected_context
-                .map(|v| -> Result<_> {
-                    Ok(p::OptionalNodeId {
-                        value: v.map(wire).transpose()?,
-                    })
-                })
-                .transpose()?,
-            recovering_gateway: self
-                .recovering_gateway
-                .map(|v| -> Result<_> {
-                    Ok(p::OptionalNodeId {
-                        value: v.map(wire).transpose()?,
-                    })
-                })
-                .transpose()?,
-            gateway_candidates: self
-                .gateway_candidates
-                .map(|v| -> Result<_> { Ok(p::PeerGatewayCandidateList { items: wire(v)? }) })
-                .transpose()?,
-            declaration: self.declaration.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            keepalive: self.keepalive.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            transit: self.transit.map(|v| -> Result<_> { wire(v) }).transpose()?,
-        })
-    }
-}
-
-impl Wire<status::PeeringMapping> for p::PeeringMapping {
-    fn wire(self) -> Result<status::PeeringMapping> {
-        Ok(status::PeeringMapping {
-            context: wire(self.context.ok_or(BAD)?)?,
-            local_gateway: wire(self.local_gateway.ok_or(BAD)?)?,
-            role: wire(self.role.ok_or(BAD)?)?,
-            handshake: wire(self.handshake.ok_or(BAD)?)?,
-            last_rejection: self.last_rejection,
-            traffic: self.traffic.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            target_route: self.target_route.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            dns: self.dns.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            control: self.control.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            pmtu: self.pmtu.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            selected_gateway: self
-                .selected_gateway
-                .map(|v| -> Result<_> { v.value.map(wire).transpose() })
-                .transpose()?,
-            selected_context: self
-                .selected_context
-                .map(|v| -> Result<_> { v.value.map(wire).transpose() })
-                .transpose()?,
-            recovering_gateway: self
-                .recovering_gateway
-                .map(|v| -> Result<_> { v.value.map(wire).transpose() })
-                .transpose()?,
-            gateway_candidates: self.gateway_candidates.map(|v| wire(v.items)).transpose()?,
-            declaration: self.declaration.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            keepalive: self.keepalive.map(|v| -> Result<_> { wire(v) }).transpose()?,
-            transit: self.transit.map(|v| -> Result<_> { wire(v) }).transpose()?,
         })
     }
 }
@@ -3630,34 +3172,6 @@ fn map_decode(v: Vec<p::StringU64Entry>) -> Result<std::collections::BTreeMap<St
         }
     }
     Ok(out)
-}
-impl Wire<p::GatewayDnsStatus> for status::GatewayDnsStatus {
-    fn wire(self) -> Result<p::GatewayDnsStatus> {
-        use p::gateway_dns_status::State;
-        Ok(p::GatewayDnsStatus {
-            state: Some(match self {
-                Self::Pending => State::Pending(p::Empty {}),
-                Self::Unavailable => State::Unavailable(p::Empty {}),
-                Self::Filtered => State::Filtered(p::Empty {}),
-                Self::Ready { candidates } => State::Ready(p::GatewayDnsReady {
-                    candidates: Some(u64::try_from(candidates).map_err(|_| BAD)?),
-                }),
-            }),
-        })
-    }
-}
-impl Wire<status::GatewayDnsStatus> for p::GatewayDnsStatus {
-    fn wire(self) -> Result<status::GatewayDnsStatus> {
-        use p::gateway_dns_status::State;
-        Ok(match self.state.ok_or(BAD)? {
-            State::Pending(_) => status::GatewayDnsStatus::Pending,
-            State::Unavailable(_) => status::GatewayDnsStatus::Unavailable,
-            State::Filtered(_) => status::GatewayDnsStatus::Filtered,
-            State::Ready(v) => status::GatewayDnsStatus::Ready {
-                candidates: usize::try_from(v.candidates.ok_or(BAD)?).map_err(|_| BAD)?,
-            },
-        })
-    }
 }
 impl Wire<p::DhtStatus> for status::DhtStatus {
     fn wire(self) -> Result<p::DhtStatus> {

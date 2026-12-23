@@ -1845,7 +1845,6 @@ fn lookup_result(reply: Option<Reply>) -> Outcome {
                 | Reply::ConfigReload(value) => Kind::ConfigReload(value),
                 Reply::NodeBenchStart(value) => Kind::BenchStarted(value),
                 Reply::TicketsAdmit(value) => Kind::TicketAdmission(value),
-                Reply::PeeringTransitIssue(value) => Kind::TransitGrant(value),
                 Reply::PeeringInstallAccessCredential(value)
                 | Reply::PeeringInstallRevocation(value)
                 | Reply::PeeringInstallIssuerDelegation(value)

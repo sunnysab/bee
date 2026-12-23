@@ -552,14 +552,7 @@ mod tests {
             packet[33] = flags;
             packet
         };
-        let session = super::super::ForwardingSession {
-            identity: super::super::ForwardingIdentity::Dynamic([1; 16]),
-            generation: 1,
-            data_epoch: [1; 16],
-            authorized_until: wall + 300,
-            expires_at_ms: 100_000,
-            remote,
-        };
+        let session = super::super::ForwardingSession { remote };
         install(&mut node, 12000, 1, wall + 100);
         assert!(
             node.peering_authorize_relation(relation, session, local, true, &packet(12000, 0x02), wall)
@@ -606,7 +599,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-access");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], context, root, _) = super::super::test_support::setup_with_roots(
+        let ([mut node, _], _, root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -619,19 +612,6 @@ mod tests {
         let remote_b = [8; 32];
         let wall = super::super::test_support::WALL;
         let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
-        let static_session = super::super::ForwardingSession {
-            identity: super::super::ForwardingIdentity::Static([1; 16]),
-            generation: 1,
-            data_epoch: [1; 16],
-            authorized_until: wall + 100,
-            expires_at_ms: 100_000,
-            remote: remote_a,
-        };
-        assert_eq!(
-            node.peering_authorize_packet(context, static_session, local, true, &[], wall)
-                .unwrap(),
-            (None, None)
-        );
         let apply = |node: &mut Node, action| {
             let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);
             let parents = match &action {
@@ -677,10 +657,6 @@ mod tests {
                 enabled: true,
             }),
         );
-        assert!(matches!(
-            node.peering_authorize_packet(context, static_session, local, true, &[], wall),
-            Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied))
-        ));
         let make_rule = |id, direction, effect, subject, target| PeeringAccessRule {
             rule: [id; 16].try_into().unwrap(),
             relation,
@@ -774,14 +750,7 @@ mod tests {
             packet[33] = flags;
             packet
         };
-        let mut session = super::super::ForwardingSession {
-            identity: super::super::ForwardingIdentity::Dynamic([1; 16]),
-            generation: 1,
-            data_epoch: [1; 16],
-            authorized_until: wall + 100,
-            expires_at_ms: 100_000,
-            remote: remote_a,
-        };
+        let mut session = super::super::ForwardingSession { remote: remote_a };
         assert!(
             node.peering_authorize_relation(relation, session, local, false, &packet(false, 2), wall)
                 .is_err()
@@ -1010,13 +979,13 @@ mod tests {
 
     #[test]
     fn gateway_only_reports_missing_relay_material() {
-        let missing = missing_reasons(0, 1, false, true, true, false, false, true);
+        let missing = missing_reasons(0, false, true, true, false, false, true);
         assert!(missing.contains(&"member_session".to_owned()));
         assert!(missing.contains(&"peer_access_credential".to_owned()));
         assert!(missing.contains(&"privacy_relay_credential".to_owned()));
         assert!(missing.contains(&"relay_registration".to_owned()));
         assert!(!missing.contains(&"path_unavailable".to_owned()));
-        let missing = missing_reasons(0, 0, false, false, false, false, false, false);
+        let missing = missing_reasons(0, false, false, false, false, false, false);
         assert!(missing.contains(&"path_unavailable".to_owned()));
         assert!(!missing.contains(&"relay_registration".to_owned()));
     }
@@ -1279,14 +1248,7 @@ mod tests {
             .directory
             .insert(key, Some(record), wall + 5, wall)
             .unwrap();
-        let session = super::super::ForwardingSession {
-            identity: super::super::ForwardingIdentity::Dynamic([1; 16]),
-            generation: 1,
-            data_epoch: [1; 16],
-            authorized_until: wall + 100,
-            expires_at_ms: 100_000,
-            remote,
-        };
+        let session = super::super::ForwardingSession { remote };
         let packet = ipv4_tcp([10, 2, 0, 1], [10, 1, 0, 1], 30000, 443, 0x02);
         assert!(
             node.peering_authorize_relation(relation, session, local, true, &packet, wall)
@@ -1410,14 +1372,7 @@ mod tests {
             wall,
         )
         .unwrap();
-        let session = super::super::ForwardingSession {
-            identity: super::super::ForwardingIdentity::Dynamic([1; 16]),
-            generation: 1,
-            data_epoch: [1; 16],
-            authorized_until: wall + 300,
-            expires_at_ms: 300_000,
-            remote,
-        };
+        let session = super::super::ForwardingSession { remote };
         let forward = ipv4_udp([10, 2, 0, 1], [10, 1, 0, 1], 30000, 53);
         let reverse = ipv4_udp([10, 1, 0, 1], [10, 2, 0, 1], 53, 30000);
         assert!(
@@ -1554,14 +1509,7 @@ mod tests {
             wall,
         )
         .unwrap();
-        let session = super::super::ForwardingSession {
-            identity: super::super::ForwardingIdentity::Dynamic([1; 16]),
-            generation: 1,
-            data_epoch: [1; 16],
-            authorized_until: wall + 300,
-            expires_at_ms: 300_000,
-            remote,
-        };
+        let session = super::super::ForwardingSession { remote };
         let syn = ipv4_tcp([10, 2, 0, 1], [10, 1, 0, 1], 30000, 443, 0x02);
         assert!(
             node.peering_authorize_relation(relation, session, local, true, &syn, wall)
@@ -1701,14 +1649,7 @@ mod tests {
             wall,
         )
         .unwrap();
-        let session = super::super::ForwardingSession {
-            identity: super::super::ForwardingIdentity::Dynamic([1; 16]),
-            generation: 1,
-            data_epoch: [1; 16],
-            authorized_until: wall + 300,
-            expires_at_ms: 300_000,
-            remote,
-        };
+        let session = super::super::ForwardingSession { remote };
         let request_packet = ipv4_icmp_echo([10, 2, 0, 1], [10, 1, 0, 1], true, 0x1234, 7);
         assert!(
             node.peering_authorize_relation(relation, session, local, true, &request_packet, wall)
@@ -1746,84 +1687,6 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "linux")]
-impl Node {
-    /// 返回已认证链路所属的统一关系；静态网关没有最终成员证据。
-    fn peering_context_relation(
-        &self,
-        context: bee_core::PeerContextId,
-        session: super::ForwardingSession,
-        denied: RpcFailure,
-    ) -> Result<Option<PeeringRelationId>> {
-        use super::ForwardingIdentity;
-        let Some(state) = self.management_state() else {
-            return Ok(None);
-        };
-        match session.identity {
-            ForwardingIdentity::Static(_) => {
-                let Some(peer) = self.peering.peers.get(&context.bytes()) else {
-                    return Err(Error::Rpc(denied));
-                };
-                let network = peer.config.trust.remote().0;
-                if state
-                    .peering_relations()
-                    .any(|entry| entry.relation.remote_network == network)
-                {
-                    return Err(Error::Rpc(denied));
-                }
-                Ok(None)
-            }
-            ForwardingIdentity::Dynamic(_) => {
-                let link = self
-                    .peering
-                    .dynamic_links
-                    .get(&context.bytes())
-                    .ok_or(Error::Rpc(denied))?;
-                let declaration = &link.trust.declaration;
-                let (network, root) =
-                    if declaration.publisher == state.network() && declaration.publisher_root == state.root() {
-                        (declaration.recipient, declaration.recipient_root)
-                    } else if declaration.recipient == state.network() && declaration.recipient_root == state.root() {
-                        (declaration.publisher, declaration.publisher_root)
-                    } else {
-                        return Err(Error::Rpc(denied));
-                    };
-                let relation = PeeringRelationId::derive(state.network(), &state.root(), network, &root)?;
-                if state.peering_relation(&relation.bytes()).is_some() {
-                    Ok(Some(relation))
-                } else if state
-                    .peering_relations()
-                    .any(|entry| entry.relation.remote_network == network)
-                {
-                    Err(Error::Rpc(denied))
-                } else {
-                    Ok(None)
-                }
-            }
-        }
-    }
-
-    pub(crate) fn peering_authorize_packet(
-        &mut self,
-        context: bee_core::PeerContextId,
-        session: super::ForwardingSession,
-        local: bee_core::NodeId,
-        outbound: bool,
-        packet: &[u8],
-        wall: u64,
-    ) -> Result<(Option<PeeringRelationId>, Option<PeeringFlowKey>)> {
-        let denied = if outbound {
-            RpcFailure::PeeringMemberEgressDenied
-        } else {
-            RpcFailure::PeeringMemberIngressDenied
-        };
-        let Some(relation) = self.peering_context_relation(context, session, denied)? else {
-            return Ok((None, None));
-        };
-        self.peering_authorize_relation(relation, session, local, outbound, packet, wall)
-    }
-}
-
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
     /// 直连关系会话的最终投递授权；平台适配层只负责实际写入目标 TUN。
@@ -1841,14 +1704,7 @@ impl Node {
         if !self.peering_relation_owns_address(ip.destination(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
         }
-        let forwarding = super::ForwardingSession {
-            identity: super::ForwardingIdentity::Dynamic([0; 16]),
-            generation: 1,
-            data_epoch: [0; 16],
-            authorized_until: wall.saturating_add(60),
-            expires_at_ms: 0,
-            remote: peer,
-        };
+        let forwarding = super::ForwardingSession { remote: peer };
         self.peering_authorize_relation(relation, forwarding, self.id(), false, packet, wall)?;
         self.check_packet_acl(peer, false, packet, Some(now))?;
         if ip.protocol() == 6 {

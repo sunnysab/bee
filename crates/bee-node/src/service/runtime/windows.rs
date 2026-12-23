@@ -48,8 +48,6 @@ struct Config {
     management: Governance,
     bootstraps: Vec<Bootstrap>,
     #[serde(default)]
-    peering: Vec<crate::peering::MemberMapping>,
-    #[serde(default)]
     connectivity: Connectivity,
 }
 
@@ -471,20 +469,6 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         }
         stun.push((socket, server));
     }
-    if !config.peering.is_empty() {
-        if mode != Mode::Host {
-            return Err(Error::Invalid("WINDOWS_PEERING_REQUIRES_HOST"));
-        }
-        node.configure_member_mappings(
-            config.peering,
-            config
-                .bind
-                .iter()
-                .copied()
-                .chain(bootstrap_endpoints)
-                .chain(stun.iter().map(|&(_, server)| server)),
-        )?;
-    }
     for (ticket, addresses) in bootstraps {
         node.add_bootstrap(ticket, addresses, initial, 0)?;
     }
@@ -761,17 +745,10 @@ fn status_view(
     });
     let connectivity_summary = crate::status::connectivity_summary(node, now, dht, None);
     let paths = node.mesh_path_views(now);
-    let mappings = node
-        .peering_routes()
-        .iter()
-        .map(crate::status::PeeringMapping::member)
-        .collect::<Vec<_>>();
     let relations = node.peering_relation_status(wall, now);
     let peering = crate::status::PeeringStatus {
-        configured: !mappings.is_empty() || !relations.is_empty(),
-        mappings,
+        configured: !relations.is_empty(),
         relations,
-        relay: Default::default(),
     };
     let node_status = node.status(wall);
     let mut status = crate::member_status::MemberStatus::capture(node, wall, now, &paths, peering)?;

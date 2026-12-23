@@ -1,8 +1,7 @@
 //! A node-wide label space, shared across all networks and neighbors.
 use crate::{
-    EpochId, Error, NetworkId, NodeId, PathId, PeerContextId, Result, SessionScope,
+    EpochId, Error, NetworkId, NodeId, PathId, Result, SessionScope,
     hop::{HopKey, IngressAuth},
-    peering::VerifiedGateway,
 };
 use bee_wire::control::IngressMode;
 use bee_wire::hop_fields;
@@ -90,25 +89,6 @@ impl Binding {
             ingress,
             action,
             mode,
-            lease_until_ms,
-        )
-    }
-
-    pub fn pending_peering(
-        context: PeerContextId,
-        path: PathId,
-        peer: NodeId,
-        epoch: EpochId,
-        hop_epoch: EpochId,
-        lease_until_ms: u64,
-    ) -> Self {
-        Self::pending_scoped(
-            SessionScope::Peering(context),
-            path,
-            1,
-            peer,
-            Action::Deliver { peer, epoch },
-            IngressMode::HopAuth { epoch: hop_epoch },
             lease_until_ms,
         )
     }
@@ -400,33 +380,6 @@ impl Labels {
         })
     }
 
-    pub fn receive_peering(
-        &mut self,
-        gateway: &VerifiedGateway,
-        expected_label: u16,
-        frame: &[u8],
-        now: u64,
-    ) -> Result<(NodeId, EpochId, usize)> {
-        if gateway.deadline() <= now {
-            let (_, label) = hop_fields(frame)?;
-            if label != expected_label {
-                return Err(Error::Label(crate::LabelError::IngressForbidden));
-            }
-            let b = self.get(label)?;
-            if b.scope != SessionScope::Peering(gateway.context()) || b.ingress != gateway.peer() {
-                return Err(Error::Label(crate::LabelError::IngressForbidden));
-            }
-            return Err(Error::Label(crate::LabelError::PeeringLabelInactive));
-        }
-        self.receive_scoped(
-            SessionScope::Peering(gateway.context()),
-            gateway.peer(),
-            expected_label,
-            frame,
-            now,
-        )
-    }
-
     /// 根据会话范围和入站节点验证接收 Label 与 Hop 认证。
     pub fn receive_scoped(
         &mut self,
@@ -574,72 +527,6 @@ mod tests {
             60,
         )
     }
-    #[test]
-    fn peering_receive_scoped_dynamic_authenticates_scope() {
-        use crate::peering::{NetworkPairId, PeerLinkId, Role};
-        let link = PeerLinkId {
-            pair: NetworkPairId::derive([1; 6], &[1; 32], [2; 6], &[2; 32]).unwrap(),
-            local_network: [1; 6],
-            remote_network: [2; 6],
-            local_root: [1; 32],
-            remote_root: [2; 32],
-            local_node: [3; 32],
-            remote_node: [4; 32],
-            local_role: Role::Member,
-            remote_role: Role::Gateway,
-        };
-        let scope = SessionScope::Dynamic(link);
-        let (send, _) = crate::hop::derive_scoped(scope, [4; 32], [3; 32], &[5; 32], &[6; 32], &[7; 32]).unwrap();
-        let key = Arc::new(send);
-        let mut labels = Labels::default();
-        let label = labels
-            .allocate_from(
-                0x8000,
-                Binding::pending_scoped(
-                    scope,
-                    [9; 16],
-                    1,
-                    link.remote_node,
-                    Action::Deliver {
-                        peer: link.remote_node,
-                        epoch: [8; 16],
-                    },
-                    IngressMode::HopAuth { epoch: key.epoch() },
-                    1000,
-                ),
-            )
-            .unwrap();
-        labels.authenticate(label, Arc::clone(&key)).unwrap();
-        labels.activate_ms(label, [9; 16], 1, 0).unwrap();
-        let mut frame = DataHeader {
-            ttl: 1,
-            label,
-            counter: 1,
-        }
-        .encode_prefix()
-        .unwrap()
-        .to_vec();
-        frame.extend([0; 16]);
-        frame.extend(key.tag([9; 16], 1, &frame).unwrap());
-        assert!(
-            labels
-                .receive_scoped(SessionScope::Member([1; 6]), link.remote_node, label, &frame, 1)
-                .is_err()
-        );
-        assert!(labels.receive_scoped(scope, [7; 32], label, &frame, 1).is_err());
-        assert_eq!(
-            labels
-                .receive_scoped(scope, link.remote_node, label, &frame, 1)
-                .unwrap(),
-            (link.remote_node, [8; 16], frame.len() - bee_wire::HOP_TAG_LEN)
-        );
-        assert!(
-            labels
-                .receive_scoped(scope, link.remote_node, label, &frame, 1)
-                .is_err()
-        );
-    }
-
     #[test]
     fn millisecond_lease_and_transitions_keep_the_fractional_second() {
         let mut labels = Labels::default();

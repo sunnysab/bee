@@ -1,7 +1,7 @@
 //! 管理 RPC 的强类型记录。服务端编码与公共客户端解码共用同一份定义。
 use super::*;
 use bee_core::firewall::FirewallRule;
-use bee_core::{peering::transit::TRANSIT_GRANT_BYTES, transport::TransportKind};
+use bee_core::transport::TransportKind;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Committed governance head reference.
@@ -363,7 +363,6 @@ pub use observability::{
 };
 pub use rejoin::{
     RejoinImported, RejoinInputFormat, RejoinPrepareState, RejoinPrepared, RejoinPublishState, RejoinRequirements,
-    TransitGrantIssued,
 };
 
 pub use service::{

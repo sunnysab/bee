@@ -1,14 +1,13 @@
 //! 对照目标业务与本机配置、运行状态，不发起连接。
-use super::{Level, Report, Status, gateway_checks, handshake_name, local_status, peering_advice};
+use super::{Level, Report, Status, local_status};
 use anyhow::Result;
+use bee_core::management::{Effect, PacketProto};
 use bee_core::{
-    PeerContextId,
-    management::{Effect, PacketProto},
     network_config::{Cidr, PacketAclSpec, PacketSelector},
     prefix::Prefix,
     routing::{is_lan, reserved_destination},
 };
-use bee_node::management_rpc::{decode, hex};
+use bee_node::management_rpc::hex;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{net::IpAddr, num::NonZeroU16, path::Path};
@@ -21,15 +20,6 @@ pub(super) struct Target {
 
 fn entries(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
-}
-
-fn context_id(status: &bee::NodeStatus, mapping: &Value) -> Option<String> {
-    let local = (status.network_id, decode(mapping["local_gateway"].as_str()?).ok()?);
-    let remote = (
-        decode(mapping["remote_network"].as_str()?).ok()?,
-        decode(mapping["remote_gateway"].as_str()?).ok()?,
-    );
-    Some(hex(&PeerContextId::derive(local, remote).ok()?.bytes()))
 }
 
 impl Target {
@@ -248,90 +238,33 @@ impl Target {
         }
     }
 
-    fn peering(&self, report: &mut Report, config: &Value, status: Option<&Status>) {
-        let dynamic = &config["peering_dynamic"];
-        let dynamic = if dynamic.is_object() {
-            std::slice::from_ref(dynamic)
-        } else {
-            entries(dynamic)
+    fn peering(&self, report: &mut Report, _config: &Value, status: Option<&Status>) {
+        let Some(status) = status else { return };
+        let Some(peering) = status.response.peering.as_ref() else {
+            return;
         };
-        let mappings = status
-            .and_then(|status| status.response.peering.as_ref())
-            .map(|peering| peering.mappings.as_slice())
-            .unwrap_or_default();
-        let mut configured = false;
-        for mapping in entries(&config["peering"]).iter().chain(dynamic) {
-            for prefix in entries(&mapping["import_prefixes"])
-                .iter()
-                .filter(|value| value.as_str().is_some_and(|prefix| self.matches_prefix(prefix)))
-            {
-                configured = true;
-                let network = mapping["remote_network"].as_str().unwrap_or("未知");
-                let prefix = prefix.as_str().unwrap_or("未知");
-                let mut detail = format!("配置中匹配跨网导入前缀 {prefix}，远端网络 {network}");
-                if let Some(gateway) = mapping["local_gateway"].as_str() {
-                    detail.push_str(&format!("，配置的本侧网关 {gateway}"));
-                }
-                report.add("peering", Level::Ok, detail);
-                if let Some(expected) = status.and_then(|s| context_id(&s.response.node, mapping))
-                    && !mappings
-                        .iter()
-                        .any(|mapping| hex(&mapping.context) == expected && mapping.target_route.is_some())
-                {
-                    report.add(
-                        "gateway",
-                        Level::Warning,
-                        format!("运行状态未见匹配目标的静态上下文 {expected}，请核对网关身份和已加载的导入前缀"),
-                    );
-                }
-            }
+        if peering.relations.is_empty() {
+            report.add("peering", Level::Warning, "运行状态没有跨网关系，无法按目标确认路径");
+            return;
         }
-        if !configured {
-            report.add("peering", Level::Ok, "本机配置中未见匹配的跨网导入前缀");
-        }
-        let mut matched = false;
-        for runtime in mappings {
-            let Some(route) = runtime.target_route else {
-                continue;
-            };
-            matched = true;
-            let context = hex(&runtime.context);
-            gateway_checks(report, runtime, &context);
-            let handshake = handshake_name(runtime.handshake);
-            let (selection, usable) = match route {
-                bee::PeeringTargetRoute::Preferred => ("跨网导入优先映射", true),
-                bee::PeeringTargetRoute::Alternate => ("其他已安装的跨网映射", true),
-                bee::PeeringTargetRoute::Pending => ("跨网映射尚未安装", false),
-                bee::PeeringTargetRoute::InvalidHost => ("目标不是可用的跨网主机地址，请核对导入前缀和目标 IP", false),
-            };
-            let ready = matches!(
-                runtime.handshake,
-                bee::PeeringHandshakeState::Established | bee::PeeringHandshakeState::NotApplicable
-            );
-            let level = if usable && ready { Level::Ok } else { Level::Warning };
-            let gateway = hex(&runtime.local_gateway);
-            let mut detail = format!("{selection}，上下文 {context}，本侧网关 {gateway}");
-            if runtime.handshake == bee::PeeringHandshakeState::NotApplicable {
-                detail.push_str("，请在网关检查跨网会话");
+        for relation in &peering.relations {
+            let level = if relation.active && relation.missing.is_empty() {
+                Level::Ok
             } else {
-                detail.push_str(&format!("，握手 {handshake}"));
-            }
-            if let Some(reason) = runtime.last_rejection.as_deref() {
-                detail.push_str(&format!("，最近拒绝原因 {reason}，不能归因到目标端口"));
-                if !ready {
-                    detail.push('。');
-                    detail.push_str(peering_advice(reason));
-                }
-            } else if !ready {
-                detail.push_str("。等待握手完成，持续未建立时对照两端的 bee doctor --only connectivity");
-            }
-            report.add("gateway", level, detail);
-        }
-        if configured && !matched && status.is_some() {
+                Level::Warning
+            };
+            let missing = if relation.missing.is_empty() {
+                "无".to_owned()
+            } else {
+                relation.missing.join(",")
+            };
             report.add(
-                "gateway",
-                Level::Warning,
-                "运行状态没有匹配目标的跨网映射，请核对已加载的配置和声明",
+                "peering",
+                level,
+                format!(
+                    "跨网关系 {} 活跃={} 已选路径={} 缺失={missing}",
+                    relation.relation, relation.active, relation.selected_path
+                ),
             );
         }
     }

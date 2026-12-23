@@ -71,10 +71,6 @@ impl Node {
         context: (bool, Option<TransportKind>),
     ) -> Result<()> {
         self.clock_wall = wall;
-        // 非批量入口也必须在 DATA 分流前回收已退役的标签和分片。
-        if !self.peering.dynamic_links.is_empty() && classify(bytes) == FrameKind::Data {
-            self.reap_dynamic_peering_sessions(wall, now);
-        }
         self.datagram_checked(socket_index, address, bytes, wall, now, (context.0, context.1, None))
     }
 
@@ -113,39 +109,6 @@ impl Node {
             }
         });
         result
-    }
-
-    /// 从已认证的跨网 peering 中继会话送入一个成员帧；伪端点必须仍处于中继授权验证期内。
-    pub(crate) fn datagram_relay_at(&mut self, peer: NodeId, bytes: &mut [u8], wall: u64, now: u64) -> Result<()> {
-        let binding = self
-            .peering
-            .relay
-            .peers
-            .get(&peer)
-            .cloned()
-            .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
-        let arrival = Endpoint {
-            address: binding.synthetic,
-            socket: binding.socket,
-            tcp: false,
-        };
-        if self.validated_until(peer, arrival).is_none_or(|until| until <= now) {
-            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
-        }
-        let require_hop_auth = self.transports.require_hop_auth;
-        self.datagram_checked_active(
-            binding.socket,
-            binding.synthetic,
-            bytes,
-            wall,
-            now,
-            DatagramContext {
-                require_hop_auth,
-                transport: None,
-                checked: None,
-                forced: Some((peer, arrival)),
-            },
-        )
     }
 
     fn datagram_checked_active(
@@ -224,14 +187,6 @@ impl Node {
             && (bytes.starts_with(b"RVRQ") || bytes.starts_with(b"RVRS"))
         {
             return self.privacy_rendezvous_datagram(socket_index, address, bytes, wall);
-        }
-        if forced_arrival.is_none()
-            && let Some(result) = self.peering_datagram(arrival, local, &kind, bytes, (wall, now))
-        {
-            if defer_charge && result.is_err() {
-                self.transport_policy().charge_bytes(bytes.len())?;
-            }
-            return result;
         }
         let known = forced_peer.or_else(|| {
             if arrival.tcp {

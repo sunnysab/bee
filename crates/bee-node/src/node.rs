@@ -345,10 +345,6 @@ impl Node {
         self.transport_policy()
             .check_bind(bee_core::native::Protocol::Udp, local)?;
         socket.set_nonblocking(true)?;
-        #[cfg(target_os = "linux")]
-        if self.peering.is_static_gateway() {
-            native::configure_gateway_receive_buffer(&socket);
-        }
         #[cfg(target_os = "windows")]
         let (interface, ready, pending) = {
             let (interface, pending) = permit::interface::Interface::try_bind_direct(&socket, self.transport_policy())?;
@@ -390,9 +386,6 @@ impl Node {
         socket.set_nonblocking(true)?;
         #[cfg(target_os = "linux")]
         {
-            if self.peering.is_static_gateway() {
-                native::configure_gateway_receive_buffer(&socket);
-            }
             Ok(self.transports.install_socket(index, socket, local, None))
         }
         #[cfg(target_os = "windows")]
@@ -496,15 +489,15 @@ impl Node {
             #[cfg(target_os = "linux")]
             autonomy: self.autonomy_resources(),
             neighbors: self.transports.neighbors.len(),
-            handshakes: self.session_engine.handshakes.len() + self.peering.handshakes(),
-            sessions: self.session_engine.sessions.len() + self.peering.sessions(),
+            handshakes: self.session_engine.handshakes.len(),
+            sessions: self.session_engine.sessions.len(),
             hop_epochs: self.session_engine.hop_keys.len(),
             paths: self.path_runtime.paths.path_count(),
             labels: self.path_runtime.paths.labels.occupied(),
             path_metrics: self.path_runtime.path_metrics.len(),
             pending: self.pending.len(),
             responses: self.responses.len(),
-            inbox: self.inbox.len() + self.peering.inbox_len(),
+            inbox: self.inbox.len(),
             source_ips,
             prefixes,
             routes: self.path_runtime.routes.len(),

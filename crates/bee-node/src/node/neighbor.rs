@@ -92,7 +92,6 @@ impl Node {
         }
         for address in &addresses {
             if (!self.transports.require_hop_auth && !address.ip().is_loopback())
-                || self.peering.occupies(*address)
                 || !self.peer_address_permitted(id, *address)
                 || address.port() == 0
                 || address.ip().is_unspecified()
@@ -164,17 +163,7 @@ impl Node {
             .neighbors
             .get(&peer)
             .map_or([false; 2], |neighbor| neighbor.confirmed_udp);
-        let relay_synthetic = self
-            .peering
-            .relay
-            .peers
-            .get(&peer)
-            .map(|binding| (binding.socket, binding.synthetic));
         move |endpoint| {
-            // 真实直连端点始终优先于跨网中继伪端点；伪端点只在直连不可用时承载路径。
-            if relay_synthetic == Some((endpoint.socket, endpoint.address)) {
-                return 9;
-            }
             // 双向公告只调整已验证候选的顺序，不阻止探测和恢复另一地址族。
             let family = usize::from(endpoint.address.is_ipv6());
             if !endpoint.tcp && !confirmed[family] && confirmed[1 - family] {
@@ -394,7 +383,6 @@ impl Node {
             path: challenge.path,
             challenge: challenge.token,
             candidate: challenge.candidate_id,
-            mtu_blocked: false,
         };
         let socket = usize::try_from(challenge.socket).map_err(|_| Error::Invalid("NO_SOCKET"))?;
         // Cheapest possible gate first: a read-only credit check on the exact encoded length. Insufficient
@@ -635,7 +623,6 @@ impl Node {
                 path: [0; 16],
                 challenge,
                 candidate: 0,
-                mtu_blocked: false,
             };
             let packet = self.sign_packet(peer, peer, &payload, wall, now, Some(endpoint))?;
             let message_id = packet.bytes[9..25].try_into().expect("encoded header");
@@ -793,7 +780,6 @@ impl Node {
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn forget_local_socket_state(&mut self, index: usize, now: u64) {
         let _ = self.clear_local_socket_state(index, now);
-        self.peering.local_address_changed(index, now);
     }
 
     #[cfg(target_os = "linux")]

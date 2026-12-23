@@ -594,17 +594,12 @@ impl Node {
         Some(match self.stun.accept(matched, bytes, now, native) {
             Ok(()) => {
                 self.stats.stun_replies += 1;
-                if let Some(external) = consistent_mapping(self.stun.observations.values().filter(|fact| {
+                let _ = consistent_mapping(self.stun.observations.values().filter(|fact| {
                     fact.socket as usize == socket
                         && fact.generation == generation
                         && fact.local_addr == local
                         && fact.expires_at > self.stun.now
-                })) && self.peering.observe_mapping(socket, external, now)
-                {
-                    self.transports
-                        .peering_mtu
-                        .retain(|key, _| key.endpoint.socket != socket);
-                }
+                }));
                 Ok(())
             }
             Err(error) => {

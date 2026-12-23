@@ -138,7 +138,6 @@ fn samples() -> Vec<Payload> {
             path: [0; 16],
             challenge: [3; 16],
             candidate: 9,
-            mtu_blocked: false,
         },
         Payload::ProbeAck {
             id: [1; 16],
@@ -428,21 +427,6 @@ fn offer_carries_path_mtu() {
 
 #[test]
 fn roundtrip_and_extensions_len() {
-    let blocked = Payload::Probe {
-        id: [1; 16],
-        path: [2; 16],
-        challenge: [3; 16],
-        candidate: 0,
-        mtu_blocked: true,
-    };
-    let mut bytes = blocked.encode().unwrap();
-    assert_eq!(&bytes[52..], &[0, 4, 0, 5, 0, 0]);
-    assert_eq!(Payload::decode_peering(0x04, &bytes), Ok(blocked));
-    assert!(Payload::decode(0x04, &bytes).is_err());
-    bytes[53] = 5;
-    bytes[57] = 1;
-    bytes.push(1);
-    assert!(Payload::decode_peering(0x04, &bytes).is_err());
     for p in samples() {
         let b = p.encode().unwrap();
         assert_eq!(Payload::decode(p.code(), &b).unwrap(), p, "{p:?}");
@@ -621,7 +605,6 @@ fn exact_layouts() {
             path: [0; 16],
             challenge: [0; 16],
             candidate: 0,
-            mtu_blocked: false,
         }
         .encode()
         .unwrap()
@@ -1065,7 +1048,6 @@ fn field_semantics() {
                 path,
                 challenge: [1; 16],
                 candidate: 1,
-                mtu_blocked: false,
             },
             Payload::ProbeAck {
                 id: [1; 16],
@@ -1736,98 +1718,4 @@ fn route_records_are_unicast_bounded_and_carry_no_ack() {
         Payload::decode(0x16, &critical),
         Err(ControlError::Extensions("unknown critical tlv"))
     );
-}
-
-fn peering_payloads(noise_len: usize, grant_len: usize) -> [Payload; 2] {
-    [
-        Payload::PeeringSignal {
-            instance: Box::new([1; PEERING_INSTANCE_LEN]),
-            step: 1,
-            cookie: [2; 16],
-            noise: vec![3; noise_len],
-            grant: vec![4; grant_len],
-        },
-        Payload::PeeringAdmit {
-            instance: Box::new([1; PEERING_INSTANCE_LEN]),
-            noise: vec![3; noise_len],
-            grant: vec![4; grant_len],
-        },
-    ]
-}
-
-#[test]
-fn peering_signal_and_admit_roundtrip() {
-    for (noise, grant) in [(0, 0), (1, 1), (PEERING_NOISE_MAX, PEERING_GRANT_MAX)] {
-        for payload in peering_payloads(noise, grant) {
-            let bytes = payload.encode().unwrap();
-            assert_eq!(Payload::decode(payload.code(), &bytes), Ok(payload.clone()));
-            assert_eq!(Payload::decode_peering(payload.code(), &bytes), Ok(payload.clone()));
-            for n in 0..bytes.len() {
-                assert!(Payload::decode(payload.code(), &bytes[..n]).is_err());
-            }
-        }
-    }
-    let mut signal = peering_payloads(1, 1)[0].clone();
-    if let Payload::PeeringSignal { step, .. } = &mut signal {
-        *step = 0;
-    }
-    assert_eq!(Payload::decode(signal.code(), &signal.encode().unwrap()), Ok(signal));
-}
-
-#[test]
-fn peering_rejects_invalid_instance_lengths() {
-    for payload in peering_payloads(1, 1) {
-        for length in [0u16, 193, 195] {
-            let mut bytes = payload.encode().unwrap();
-            bytes[..2].copy_from_slice(&length.to_be_bytes());
-            assert_eq!(
-                Payload::decode(payload.code(), &bytes),
-                Err(ControlError::Invalid("peering instance length"))
-            );
-        }
-    }
-}
-
-#[test]
-fn peering_rejects_oversized_noise_and_grant() {
-    for (noise, grant, error) in [
-        (PEERING_NOISE_MAX + 1, 1, "peering noise length"),
-        (1, PEERING_GRANT_MAX + 1, "peering grant length"),
-    ] {
-        for payload in peering_payloads(noise, grant) {
-            assert_eq!(payload.encode(), Err(ControlError::Invalid(error)));
-        }
-        for payload in peering_payloads(1, 1) {
-            let mut bytes = payload.encode().unwrap();
-            let noise_offset = if payload.code() == 0x18 {
-                PEERING_INSTANCE_LEN + 19
-            } else {
-                PEERING_INSTANCE_LEN + 2
-            };
-            let offset = if noise > 1 { noise_offset } else { noise_offset + 3 };
-            let length = if noise > 1 { noise } else { grant };
-            bytes[offset..offset + 2].copy_from_slice(&(length as u16).to_be_bytes());
-            assert_eq!(
-                Payload::decode(payload.code(), &bytes),
-                Err(ControlError::Invalid(error))
-            );
-        }
-    }
-}
-
-#[test]
-fn peering_rejects_invalid_step() {
-    for step in [2, 255] {
-        let mut payload = peering_payloads(1, 1)[0].clone();
-        if let Payload::PeeringSignal { step: value, .. } = &mut payload {
-            *value = step;
-        }
-        assert_eq!(payload.encode(), Err(ControlError::Invalid("peering step")));
-        let mut bytes = peering_payloads(1, 1)[0].encode().unwrap();
-        bytes[PEERING_INSTANCE_LEN + 2] = step;
-        assert_eq!(
-            Payload::decode(0x18, &bytes),
-            Err(ControlError::Invalid("peering step"))
-        );
-    }
 }

@@ -1,10 +1,7 @@
 //! 成员状态和统计的终端展示，只消费已经取得的快照。
 use super::{PeerView, SCHEMA, Snapshot, StatusView, TRANSPORTS};
 use crate::dataplane::{Backend, dataplane};
-use bee::{
-    ConnectivitySummary, DhtStatus, GatewayDnsStatus, MtuStatus, PeeringHandshakeState, PeeringRole, PeeringStatus,
-    PlatformStatus,
-};
+use bee::{ConnectivitySummary, DhtStatus, MtuStatus, PeeringStatus, PlatformStatus};
 use bee_core::Result;
 use std::{collections::BTreeSet, io::Write, path::Path};
 
@@ -27,11 +24,6 @@ impl StatusView<'_> {
     }
 }
 
-fn hex_bytes(bytes: &[u8]) -> String {
-    bee_core::encoding::hex(bytes)
-}
-
-/// 没有样本时写未知；不拿 0 冒充 RTT 或丢包率。
 fn sample(value: Option<u64>) -> String {
     value.map_or_else(|| "未知".to_string(), |value| value.to_string())
 }
@@ -289,136 +281,15 @@ fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result
         )?;
         writeln!(
             out,
-            "    路径  关系会话={} 隐私会话={} 网关会话={} 转发路由={} 就绪路径={} 活跃流={}",
+            "    路径  关系会话={} 隐私会话={} 转发路由={} 就绪路径={} 活跃流={}",
             relation.relation_sessions,
             relation.privacy_member_sessions,
-            relation.gateway_sessions,
             relation.forward_routes,
             relation.ready_paths,
             relation.active_flows,
         )?;
         if !relation.missing.is_empty() {
             writeln!(out, "    缺失  {}", relation.missing.join(","))?;
-        }
-    }
-    for mapping in &peering.mappings {
-        let context = hex_bytes(&mapping.context);
-        let gateway = hex_bytes(&mapping.local_gateway);
-        let role = match mapping.role {
-            PeeringRole::Gateway => "网关",
-            PeeringRole::Member => "成员",
-        };
-        let handshake = match mapping.handshake {
-            PeeringHandshakeState::Waiting => "waiting",
-            PeeringHandshakeState::Handshaking => "handshaking",
-            PeeringHandshakeState::Established => "established",
-            PeeringHandshakeState::NotApplicable => "not_applicable",
-        };
-        let handshake = match handshake {
-            "handshaking" => "握手中",
-            "established" => "已建立",
-            "idle" => "空闲",
-            other => other,
-        };
-        writeln!(out, "  跨网连接  {context} 角色={role} 网关={gateway} 握手={handshake}")?;
-        if let Some(keepalive) = &mapping.keepalive {
-            writeln!(
-                out,
-                "    跨网保活  间隔(ms)={} 等待={} 已降级={} 本地MTU受限={} 远端MTU受限={}",
-                keepalive.interval_ms,
-                keepalive.pending,
-                yes_no(keepalive.deprioritized),
-                yes_no(keepalive.local_mtu_blocked),
-                yes_no(keepalive.remote_mtu_blocked),
-            )?;
-        }
-        if let Some(dns) = &mapping.dns {
-            let state = match dns {
-                GatewayDnsStatus::Pending => "pending",
-                GatewayDnsStatus::Unavailable => "unavailable",
-                GatewayDnsStatus::Filtered => "filtered",
-                GatewayDnsStatus::Ready { .. } => "ready",
-            };
-            write!(out, "    跨网 DNS  状态={state}")?;
-            if let GatewayDnsStatus::Ready { candidates } = dns {
-                write!(out, " 候选={candidates}")?;
-            }
-            writeln!(out)?;
-        }
-        if let Some(declaration) = &mapping.declaration {
-            write!(
-                out,
-                "    跨网声明  阶段={} 自动续期={} 本地过期时间={} 远端过期时间={}",
-                declaration.phase,
-                yes_no(declaration.auto_renew),
-                declaration.local_expires,
-                declaration.remote_expires,
-            )?;
-            if declaration.auto_renew {
-                write!(
-                    out,
-                    " 本地声明过期时间={}",
-                    sample(declaration.local_declaration_expires)
-                )?;
-            }
-            writeln!(out)?;
-        }
-        if let Some(transit) = &mapping.transit {
-            writeln!(
-                out,
-                "    跨网过境  已配置={} 最早过期时间={} 过期={} 已撤回={} 根已撤销={} 待确认={}",
-                transit.configured,
-                transit.earliest_expires,
-                transit.expired,
-                transit.withdrawn,
-                transit.root_revoked,
-                transit.pending_ack,
-            )?;
-        }
-        if let Some(control) = &mapping.control {
-            writeln!(
-                out,
-                "    跨网控制  已建立会话={} 连续换钥={} 已发保活={} 已确认保活={}",
-                control.sessions_established,
-                control.continuous_rekeys,
-                control.keepalive_sent,
-                control.keepalive_acked,
-            )?;
-        }
-        if let Some(traffic) = &mapping.traffic {
-            writeln!(
-                out,
-                "    跨网 DATA  发送帧={} 发送字节={} 接收帧={} 接收字节={}",
-                traffic.tx_frames, traffic.tx_bytes, traffic.rx_frames, traffic.rx_bytes,
-            )?;
-            writeln!(
-                out,
-                "    跨网 IP  发送包={} 分片发送={} 接收包={} 重组接收={}",
-                traffic.tx_packets, traffic.tx_fragmented_packets, traffic.rx_packets, traffic.rx_reassembled_packets,
-            )?;
-            if traffic.relay_tx_frames != 0 || traffic.relay_rx_frames != 0 {
-                writeln!(
-                    out,
-                    "    异网中继  发送帧={} 发送字节={} 接收帧={} 接收字节={}",
-                    traffic.relay_tx_frames, traffic.relay_tx_bytes, traffic.relay_rx_frames, traffic.relay_rx_bytes,
-                )?;
-            }
-        }
-        if let Some(mtu) = &mapping.pmtu {
-            write!(
-                out,
-                "    跨网 PMTU  {} 套接字={} 状态={} 帧预算={} 本地上限={} 对端上限={}",
-                mtu.base.family,
-                sample(Some(mtu.base.socket as u64)),
-                mtu.base.state,
-                mtu.frame_budget.map_or_else(|| "不可用".into(), |n| n.to_string()),
-                mtu.local_max_bytes,
-                mtu.peer_max_bytes,
-            )?;
-            write_mtu_probe(out, &mtu.base)?;
-        }
-        if let Some(reason) = &mapping.last_rejection {
-            writeln!(out, "    最近拒绝原因  {reason}")?;
         }
     }
     Ok(())
@@ -487,22 +358,7 @@ fn show_peer(peer: &PeerView, view: &StatusView, monotonic: Option<u64>, out: &m
         }
     }
     for path in paths {
-        let relay = view.peering.and_then(|peering| {
-            let remote = path.remote.parse::<std::net::SocketAddr>().ok()?;
-            peering
-                .relay
-                .peers
-                .iter()
-                .find(|binding| binding.synthetic == remote && hex_bytes(&binding.peer) == path.next_hop)
-        });
-        if let Some(binding) = relay {
-            writeln!(
-                out,
-                "  已安装路由  异网中继 {} 网络={}",
-                short_node(&hex_bytes(&binding.relay)),
-                hex_bytes(&binding.remote_network)
-            )?;
-        } else if path.direct() {
+        if path.direct() {
             writeln!(out, "  已安装路由  直连")?;
         } else if let Some(name) = view.governance_names.get(&path.next_hop) {
             writeln!(
@@ -589,13 +445,7 @@ fn show_peer(peer: &PeerView, view: &StatusView, monotonic: Option<u64>, out: &m
             writeln!(
                 out,
                 "  观测流量（累计）  {}",
-                if relay.is_some() {
-                    "异网中继"
-                } else if metrics.via_relay {
-                    "中继"
-                } else {
-                    "直连"
-                }
+                if metrics.via_relay { "中继" } else { "直连" }
             )?;
         } else {
             writeln!(out, "  观测流量（累计）  暂无")?;

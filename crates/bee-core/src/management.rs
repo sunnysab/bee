@@ -13,13 +13,6 @@ pub use error::GovernanceError;
 mod id;
 pub use id::{AddressClaimId, CommitId, IdentifierError, OpId, PoolId, RealmId, ResourceId, RuleId};
 mod packet_acl;
-mod peering;
-mod peering_observations;
-pub use peering::{MAX_PEERING_CONTENT, MAX_PEERING_CONTENT_BYTES, PeeringContentStore, peering_content_digest};
-pub use peering_observations::{
-    MAX_PEERING_OBSERVATIONS, MAX_PEERING_OBSERVATIONS_BYTES, PeeringObservationKey, PeeringObservationStore,
-    PeeringVersion,
-};
 #[cfg(test)]
 mod packet_acl_governance_tests;
 pub use packet_acl::{PacketAddrMatch, PacketFilterRule, PacketProto, evaluate_packet_rules};
@@ -344,71 +337,6 @@ pub struct PathPolicyEntry {
     deleted: Option<OpId>,
 }
 
-/// 跨网声明的治理批准引用；正文和范围内容由调用方另行保存、验证。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeeringApproval {
-    /// 待接入协议层 ImportKey 的规范摘要，包含发布和接收方向。
-    pub import_key: [u8; 32],
-    pub generation: u64,
-    pub version: u64,
-    pub digest: [u8; 32],
-    pub limits: [u8; 32],
-    pub expected_op: OpId,
-    /// false 保留撤销事实；重新批准须使用更高版本。
-    pub enabled: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeeringApprovalEntry {
-    pub approval: PeeringApproval,
-    pub op: OpId,
-}
-
-/// 允许同一网络的成员借异网指定节点进行加密中继的显式治理授权。
-///
-/// `relay` 是异网（本侧视角的远端网络）中的中继节点；`nodes` 是获准互相通信并
-/// 使用该中继的本网成员集合（在两侧批准中必须一致）。该对象独立于跨网声明、
-/// peering 许可、成员中继资格和过境许可，不能被任何一项推导。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeeringRelay {
-    pub remote_network: NetworkId,
-    pub remote_root: [u8; 32],
-    pub relay: NodeId,
-    pub nodes: Vec<NodeId>,
-    pub valid_until: u64,
-    pub expected_op: OpId,
-    pub enabled: bool,
-}
-
-pub const PEERING_RELAY_MAX_NODES: usize = 4;
-
-impl PeeringRelay {
-    /// 两侧分别以本侧网络编号派生同一规范的治理键。
-    pub fn key(&self, local_network: NetworkId) -> [u8; 32] {
-        let mut h = blake3::Hasher::new();
-        h.update(b"bee-peering-relay-v1\0");
-        h.update(&local_network);
-        h.update(&self.remote_network);
-        h.update(&self.remote_root);
-        h.update(&self.relay);
-        *h.finalize().as_bytes()
-    }
-
-    pub fn active_at(&self, wall: u64) -> bool {
-        self.enabled && (self.valid_until == PERMANENT || wall < self.valid_until)
-    }
-
-    pub fn allows(&self, node: &NodeId) -> bool {
-        self.nodes.binary_search(node).is_ok()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeeringRelayEntry {
-    pub relay: PeeringRelay,
-    pub op: OpId,
-}
-
 /// 两个网络之间的统一关系。`generation` 在用途、入口或会话变化时保持不变，
 /// 仅在信任锚、策略代次或整关系撤销时前进。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -618,8 +546,6 @@ pub enum Action {
     RemovePathPolicy(RemovePathPolicy),
     PutFirewallRule(PutFirewallRule),
     RemoveFirewallRule(RemoveFirewallRule),
-    PeeringApproval(PeeringApproval),
-    PeeringRelay(PeeringRelay),
     PutPeeringRelation(PeeringRelation),
     PutPeeringDiscovery(PeeringDiscoveryPolicy),
     PutPeeringAccessRule(PeeringAccessRule),

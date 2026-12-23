@@ -18,12 +18,6 @@ pub mod multicast;
 pub const TCP_PAYLOAD_MAX: usize = STREAM_PAYLOAD_MAX;
 pub const MAX_HOPS: usize = 8;
 pub const MAX_CANDIDATES: usize = 16;
-/// 跨网会话实例的编码长度。
-/// `PeerLinkId`（配对、两个短网络编号、两个根公钥、两个节点、两个角色）加握手编号与 epoch。
-pub const PEERING_INSTANCE_LEN: usize = 32 * 5 + 6 * 2 + 2 + 32;
-/// 跨网 Noise 消息与成员授权的长度上限。
-pub const PEERING_NOISE_MAX: usize = 1024;
-pub const PEERING_GRANT_MAX: usize = 512;
 /// A relayed Punch request that commits the sender's last already charged repeat probe.
 pub const PUNCH_FINAL_REQUEST: u8 = 4;
 pub const MAX_EXTENSIONS: usize = 32;
@@ -71,10 +65,6 @@ pub const BENCH_CAPABILITY_TLV: u16 = 0x0001;
 pub const PMTU_CAPABILITY_TLV: u16 = 0x0002;
 /// 非关键 `PUNCH` 扩展：端口漂移验证挑战。值必须是 16 字节。
 pub const PUNCH_DRIFT_CHALLENGE_TLV: u16 = 0x0003;
-/// 静态网关换钥时双方签名确认的上一代 DATA 会话。
-pub const PEERING_PREVIOUS_EPOCH_TLV: u16 = 0x0004;
-/// 跨网 PROBE 的发送方向无法承载最小 DATA 帧。
-const PEERING_MTU_BLOCKED_TLV: u16 = 0x0005;
 /// 分树序号使用独立的非关键扩展，旧成员可忽略它而不影响单播握手。
 pub const MULTICAST_CAPABILITY_TLV: u16 = 0x0007;
 /// `PATH_MTU_REPORT` 接受的非零容量范围，单位为字节。
@@ -82,14 +72,10 @@ pub const PATH_CAPACITY_MIN: u16 = 1200;
 pub const PATH_CAPACITY_MAX: u16 = 1472;
 /// Fixed `SESSION_READY` fields before `ExtensionsLen`.
 const SESSION_READY_FIXED: usize = 66;
-pub const PEERING_READY_TLV: u16 = 0x800a;
 /// `PATH_REQUEST` 所需的路径地址族。
 pub const PATH_MTU_PROFILE_TLV: u16 = 0x800b;
 /// 下游可承载的 Mesh 帧长，0 表示不可用。
 pub const PATH_MTU_TLV: u16 = 0x800c;
-/// 动态 peering 握手的必要版本声明，值为 2。
-pub const DYNAMIC_PEERING_VERSION_TLV: u16 = 0x800d;
-pub const DYNAMIC_PEERING_VERSION: u8 = 2;
 /// 仅在已认证的直连动态 peering 上传输跨网拓扑记录。
 pub const CROSS_LINK_CODE: u8 = 0x1a;
 /// The only accepted `BENCH_CAPABILITY_TLV` value, and its length is 1.
@@ -256,20 +242,6 @@ pub enum Payload {
         noise: Vec<u8>,
         ticket: Option<Vec<u8>>,
     },
-    /// 携带跨网会话实例、Noise 消息和成员授权的信令。
-    PeeringSignal {
-        instance: Box<[u8; PEERING_INSTANCE_LEN]>,
-        step: u8,
-        cookie: [u8; 16],
-        noise: Vec<u8>,
-        grant: Vec<u8>,
-    },
-    /// 携带跨网会话实例、Noise 消息和成员授权的准入消息。
-    PeeringAdmit {
-        instance: Box<[u8; PEERING_INSTANCE_LEN]>,
-        noise: Vec<u8>,
-        grant: Vec<u8>,
-    },
     SessionReady {
         id: [u8; 16],
         epoch: [u8; 16],
@@ -277,17 +249,6 @@ pub enum Payload {
         data_version: u8,
         control_version: u8,
         fragmentation: bool,
-    },
-    PeeringReady {
-        id: PathId,
-        previous_epoch: Option<[u8; 16]>,
-        epoch: [u8; 16],
-        hash: [u8; 32],
-        data_version: u8,
-        control_version: u8,
-        fragmentation: bool,
-        receive_label: u16,
-        frame_budget: u16,
     },
     Candidate {
         batch: u64,
@@ -298,7 +259,6 @@ pub enum Payload {
         path: PathId,
         challenge: [u8; 16],
         candidate: u32,
-        mtu_blocked: bool,
     },
     ProbeAck {
         id: [u8; 16],
@@ -393,9 +353,7 @@ impl Payload {
             Self::Route { .. } => 0x16,
             Self::PathMtuReport { .. } => 0x17,
             Self::Signal { .. } => 0x01,
-            Self::PeeringSignal { .. } => 0x18,
-            Self::PeeringAdmit { .. } => 0x19,
-            Self::SessionReady { .. } | Self::PeeringReady { .. } => 0x02,
+            Self::SessionReady { .. } => 0x02,
             Self::Candidate { .. } => 0x03,
             Self::Probe { .. } => 0x04,
             Self::ProbeAck { .. } => 0x05,
@@ -547,36 +505,6 @@ impl Payload {
                     tlv.extend(ticket);
                 }
             }
-            Self::PeeringSignal {
-                instance,
-                step,
-                cookie,
-                noise,
-                grant,
-            } => {
-                b.extend((PEERING_INSTANCE_LEN as u16).to_be_bytes());
-                b.extend(instance.as_ref());
-                b.push(*step);
-                b.extend(cookie);
-                b.extend(u16_len(noise.len())?.to_be_bytes());
-                b.extend(noise);
-                b.extend(u16_len(grant.len())?.to_be_bytes());
-                b.extend(grant);
-                tlv.extend(DYNAMIC_PEERING_VERSION_TLV.to_be_bytes());
-                tlv.extend(1u16.to_be_bytes());
-                tlv.push(DYNAMIC_PEERING_VERSION);
-            }
-            Self::PeeringAdmit { instance, noise, grant } => {
-                b.extend((PEERING_INSTANCE_LEN as u16).to_be_bytes());
-                b.extend(instance.as_ref());
-                b.extend(u16_len(noise.len())?.to_be_bytes());
-                b.extend(noise);
-                b.extend(u16_len(grant.len())?.to_be_bytes());
-                b.extend(grant);
-                tlv.extend(DYNAMIC_PEERING_VERSION_TLV.to_be_bytes());
-                tlv.extend(1u16.to_be_bytes());
-                tlv.push(DYNAMIC_PEERING_VERSION);
-            }
             Self::SessionReady {
                 id,
                 epoch,
@@ -584,45 +512,16 @@ impl Payload {
                 data_version,
                 control_version,
                 fragmentation,
-            }
-            | Self::PeeringReady {
-                id,
-                epoch,
-                hash,
-                data_version,
-                control_version,
-                fragmentation,
-                ..
             } => {
                 b.extend(id);
                 b.extend(epoch);
                 b.extend(hash);
                 b.push(*data_version);
                 b.push(*control_version);
-                if let Self::PeeringReady {
-                    previous_epoch: Some(previous),
-                    ..
-                } = self
-                {
-                    tlv.extend(PEERING_PREVIOUS_EPOCH_TLV.to_be_bytes());
-                    tlv.extend(16u16.to_be_bytes());
-                    tlv.extend(previous);
-                }
                 if *fragmentation {
                     tlv.extend(FRAGMENT_CAPABILITY_TLV.to_be_bytes());
                     tlv.extend((FRAGMENT_CAPABILITY.len() as u16).to_be_bytes());
                     tlv.extend(FRAGMENT_CAPABILITY);
-                }
-                if let Self::PeeringReady {
-                    receive_label,
-                    frame_budget,
-                    ..
-                } = self
-                {
-                    tlv.extend(PEERING_READY_TLV.to_be_bytes());
-                    tlv.extend(4u16.to_be_bytes());
-                    tlv.extend(receive_label.to_be_bytes());
-                    tlv.extend(frame_budget.to_be_bytes());
                 }
             }
             Self::Candidate { batch, entries } => {
@@ -643,16 +542,11 @@ impl Payload {
                 path,
                 challenge,
                 candidate,
-                mtu_blocked,
             } => {
                 b.extend(id);
                 b.extend(path);
                 b.extend(challenge);
                 b.extend(candidate.to_be_bytes());
-                if *mtu_blocked {
-                    tlv.extend(PEERING_MTU_BLOCKED_TLV.to_be_bytes());
-                    tlv.extend(0u16.to_be_bytes());
-                }
             }
             Self::ProbeAck {
                 id,
@@ -933,17 +827,10 @@ impl Payload {
         if code == multicast::MESSAGE_TYPE {
             return Ok(Self::Multicast(Box::new(multicast::Control::decode(b)?)));
         }
-        Self::decode_in_scope(code, b, false)
+        Self::decode_in_scope(code, b)
     }
 
-    pub fn decode_peering(code: u8, b: &[u8]) -> Result<Self, ControlError> {
-        if !matches!(code, 0x01 | 0x02 | 0x04 | 0x05 | 0x18 | 0x19) {
-            return Err(invalid("peering message type"));
-        }
-        Self::decode_in_scope(code, b, true)
-    }
-
-    fn decode_in_scope(code: u8, b: &[u8], peering: bool) -> Result<Self, ControlError> {
+    fn decode_in_scope(code: u8, b: &[u8]) -> Result<Self, ControlError> {
         if b.len() > TCP_PAYLOAD_MAX {
             return Err(ControlError::TooLong);
         }
@@ -1021,48 +908,6 @@ impl Payload {
                     noise,
                 }
             }
-            0x18 | 0x19 => {
-                if c.u16()? as usize != PEERING_INSTANCE_LEN {
-                    return Err(invalid("peering instance length"));
-                }
-                let instance = Box::new(c.array()?);
-                let (step, cookie) = if code == 0x18 {
-                    (Some(c.u8()?), Some(c.array()?))
-                } else {
-                    (None, None)
-                };
-                let noise_len = c.u16()? as usize;
-                if noise_len > PEERING_NOISE_MAX {
-                    return Err(invalid("peering noise length"));
-                }
-                let noise = c.take(noise_len)?.to_vec();
-                let grant_len = c.u16()? as usize;
-                if grant_len > PEERING_GRANT_MAX {
-                    return Err(invalid("peering grant length"));
-                }
-                let grant = c.take(grant_len)?.to_vec();
-                match (step, cookie) {
-                    (Some(step), Some(cookie)) => Self::PeeringSignal {
-                        instance,
-                        step,
-                        cookie,
-                        noise,
-                        grant,
-                    },
-                    _ => Self::PeeringAdmit { instance, noise, grant },
-                }
-            }
-            0x02 if peering => Self::PeeringReady {
-                previous_epoch: None,
-                id: c.array()?,
-                epoch: c.array()?,
-                hash: c.array()?,
-                data_version: c.u8()?,
-                control_version: c.u8()?,
-                fragmentation: false,
-                receive_label: 0,
-                frame_budget: 0,
-            },
             0x02 => Self::SessionReady {
                 id: c.array()?,
                 epoch: c.array()?,
@@ -1096,7 +941,6 @@ impl Payload {
                 path: c.array()?,
                 challenge: c.array()?,
                 candidate: c.u32()?,
-                mtu_blocked: false,
             },
             0x05 => {
                 let id = c.array()?;
@@ -1273,12 +1117,6 @@ impl Payload {
             return Err(ControlError::TrailingBytes);
         }
         payload.check()?;
-        if !peering && matches!(payload, Self::Probe { mtu_blocked: true, .. }) {
-            return Err(invalid("peering mtu scope"));
-        }
-        if peering && matches!(payload, Self::Signal { mode, .. } if mode != SessionMode::Peering) {
-            return Err(invalid("peering session mode"));
-        }
         Ok(payload)
     }
 
@@ -1347,15 +1185,13 @@ impl Payload {
                 ticket,
                 ..
             } => {
-                let ticket_allowed = match mode {
-                    SessionMode::EndToEnd => false,
-                    SessionMode::NeighborAuth => *step == 1,
-                    SessionMode::Peering => *step <= 2,
-                };
+                if *mode == SessionMode::Peering {
+                    return Err(invalid("peering session mode"));
+                }
+                let ticket_allowed = *mode == SessionMode::NeighborAuth && *step == 1;
                 if ticket
                     .as_ref()
                     .is_some_and(|t| !ticket_allowed || t.len() != MEMBERSHIP_TICKET_LEN)
-                    || (*mode == SessionMode::Peering && ticket_allowed && ticket.is_none())
                 {
                     return Err(invalid("membership ticket context or length"));
                 }
@@ -1373,25 +1209,6 @@ impl Payload {
                     return Err(ControlError::TooLong);
                 }
             }
-            Self::PeeringSignal { step, noise, grant, .. } => {
-                if *step > 1 {
-                    return Err(invalid("peering step"));
-                }
-                if noise.len() > PEERING_NOISE_MAX {
-                    return Err(invalid("peering noise length"));
-                }
-                if grant.len() > PEERING_GRANT_MAX {
-                    return Err(invalid("peering grant length"));
-                }
-            }
-            Self::PeeringAdmit { noise, grant, .. } => {
-                if noise.len() > PEERING_NOISE_MAX {
-                    return Err(invalid("peering noise length"));
-                }
-                if grant.len() > PEERING_GRANT_MAX {
-                    return Err(invalid("peering grant length"));
-                }
-            }
             Self::SessionReady {
                 data_version,
                 control_version,
@@ -1399,27 +1216,6 @@ impl Payload {
             } => {
                 if *data_version != 1 || *control_version != 1 {
                     return Err(invalid("session version"));
-                }
-            }
-            Self::PeeringReady {
-                id,
-                epoch,
-                previous_epoch,
-                data_version,
-                control_version,
-                receive_label,
-                frame_budget,
-                ..
-            } => {
-                path_nonzero(*id)?;
-                if *epoch == NIL_PATH
-                    || *data_version != 1
-                    || *control_version != 1
-                    || previous_epoch.is_some_and(|old| old == NIL_PATH || old == *epoch)
-                    || *receive_label == 0
-                    || !(DATA_FRAME_MIN as u16..=DATA_FRAME_MAX as u16).contains(frame_budget)
-                {
-                    return Err(invalid("peering ready fields"));
                 }
             }
             Self::Candidate { entries, .. } => {
@@ -1434,16 +1230,7 @@ impl Payload {
                 }
             }
             // Probe, ProbeAck and Error legitimately carry `NilPathID`.
-            Self::Probe {
-                path,
-                candidate,
-                mtu_blocked,
-                ..
-            } => {
-                if *mtu_blocked && (*path == [0; 16] || *candidate != 0) {
-                    return Err(invalid("peering mtu probe"));
-                }
-            }
+            Self::Probe { .. } => {}
             Self::ProbeAck { family, port, ip, .. } => endpoint(*family, *port, ip)?,
             Self::Request(request) => request.validate()?,
             Self::Offer {
@@ -1791,12 +1578,6 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
         let value = &rest[4..4 + len];
         rest = &rest[4 + len..];
         match (ty, &mut *payload) {
-            (PEERING_MTU_BLOCKED_TLV, Payload::Probe { mtu_blocked, .. }) if value.is_empty() => {
-                *mtu_blocked = true;
-            }
-            (PEERING_MTU_BLOCKED_TLV, _) => {
-                return Err(ControlError::Extensions("invalid peering mtu indication"));
-            }
             (PUNCH_DRIFT_CHALLENGE_TLV, Payload::Punch { drift_challenge, .. }) => {
                 let bytes: [u8; 16] = value
                     .try_into()
@@ -1848,42 +1629,11 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
                 };
                 present = true;
             }
-            (
-                FRAGMENT_CAPABILITY_TLV,
-                Payload::SessionReady { fragmentation, .. } | Payload::PeeringReady { fragmentation, .. },
-            ) => {
+            (FRAGMENT_CAPABILITY_TLV, Payload::SessionReady { fragmentation, .. }) => {
                 if value != FRAGMENT_CAPABILITY {
                     return Err(ControlError::Extensions("fragment capability"));
                 }
                 *fragmentation = true;
-            }
-            (PEERING_PREVIOUS_EPOCH_TLV, Payload::PeeringReady { previous_epoch, .. }) => {
-                *previous_epoch = Some(
-                    value
-                        .try_into()
-                        .map_err(|_| ControlError::Extensions("previous epoch length"))?,
-                );
-            }
-            (PEERING_PREVIOUS_EPOCH_TLV, _) => {
-                return Err(ControlError::Extensions("previous epoch requires peering ready"));
-            }
-            (
-                PEERING_READY_TLV,
-                Payload::PeeringReady {
-                    receive_label,
-                    frame_budget,
-                    ..
-                },
-            ) => {
-                let [a, b, c, d] = *value else {
-                    return Err(ControlError::Extensions("peering ready length"));
-                };
-                *receive_label = u16::from_be_bytes([a, b]);
-                *frame_budget = u16::from_be_bytes([c, d]);
-                present = true;
-            }
-            (BENCH_CAPABILITY_TLV, Payload::PeeringReady { .. }) => {
-                return Err(ControlError::Extensions("bench forbidden on peering ready"));
             }
             (BENCH_CAPABILITY_TLV, Payload::SessionReady { .. }) => {
                 if value != [BENCH_CAPABILITY_VALUE] {
@@ -1943,12 +1693,6 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
             (PATH_MTU_TLV, _) => {
                 return Err(ControlError::Extensions("path mtu requires offer"));
             }
-            (DYNAMIC_PEERING_VERSION_TLV, Payload::PeeringSignal { .. } | Payload::PeeringAdmit { .. }) => {
-                if value != [DYNAMIC_PEERING_VERSION] {
-                    return Err(ControlError::Extensions("unsupported dynamic peering version"));
-                }
-                present = true;
-            }
             (MEMBERSHIP_TICKET_TLV, Payload::Signal { ticket, .. }) => {
                 if value.len() != MEMBERSHIP_TICKET_LEN {
                     return Err(ControlError::Extensions("membership ticket length"));
@@ -1964,10 +1708,6 @@ fn extensions(payload: &mut Payload, mut rest: &[u8]) -> Result<(), ControlError
     match payload {
         Payload::Ready { .. } if !present => Err(ControlError::Extensions("missing request id tlv")),
         Payload::Signal { .. } if !present => Err(ControlError::Extensions("missing session mode tlv")),
-        Payload::PeeringReady { .. } if !present => Err(ControlError::Extensions("missing peering ready tlv")),
-        Payload::PeeringSignal { .. } | Payload::PeeringAdmit { .. } if !present => {
-            Err(ControlError::Extensions("missing dynamic peering version"))
-        }
         Payload::Offer { .. } if !present => Err(ControlError::Extensions("missing ingress binding tlv")),
         _ => Ok(()),
     }
@@ -2003,180 +1743,5 @@ impl<'a> Cursor<'a> {
 
     fn u64(&mut self) -> Result<u64, ControlError> {
         Ok(u64::from_be_bytes(self.array()?))
-    }
-}
-
-#[cfg(test)]
-mod peering_tests {
-    use super::*;
-
-    #[test]
-    fn ready_pmtu_capability_is_optional_and_strict() {
-        let ready = Payload::SessionReady {
-            id: [1; 16],
-            epoch: [2; 16],
-            hash: [3; 32],
-            data_version: 1,
-            control_version: 1,
-            fragmentation: false,
-        };
-        assert_eq!(session_ready_pmtu(&ready.encode().unwrap()).unwrap(), None);
-        for max in [1200, 1472] {
-            let payload = ready.encode_session_ready_with_pmtu(max).unwrap();
-            assert_eq!(Payload::decode(0x02, &payload).unwrap(), ready);
-            assert_eq!(session_ready_pmtu(&payload).unwrap(), Some(max));
-        }
-        assert!(ready.encode_session_ready_with_pmtu(1199).is_err());
-        assert!(ready.encode_session_ready_with_pmtu(1473).is_err());
-        let mut malformed = ready.encode_session_ready_with_pmtu(1472).unwrap();
-        malformed[SESSION_READY_FIXED + 6..SESSION_READY_FIXED + 8].copy_from_slice(&1473u16.to_be_bytes());
-        assert!(session_ready_pmtu(&malformed).is_err());
-    }
-
-    #[test]
-    fn tickets_are_required_on_the_first_two_peering_signals_only() {
-        for mode in [SessionMode::EndToEnd, SessionMode::NeighborAuth, SessionMode::Peering] {
-            for step in 1..=3 {
-                for with_ticket in [false, true] {
-                    let signal = Payload::Signal {
-                        mode,
-                        id: [1; 16],
-                        step,
-                        cookie: [0; 16],
-                        noise: vec![4; 32],
-                        ticket: with_ticket.then(|| vec![0; MEMBERSHIP_TICKET_LEN]),
-                    };
-                    let expected = match mode {
-                        SessionMode::EndToEnd => !with_ticket,
-                        SessionMode::NeighborAuth => !with_ticket || step == 1,
-                        SessionMode::Peering => with_ticket == (step != 3),
-                    };
-                    let encoded = signal.encode();
-                    assert_eq!(encoded.is_ok(), expected);
-                    if let Ok(encoded) = encoded {
-                        assert_eq!(Payload::decode(1, &encoded).unwrap(), signal);
-                        assert_eq!(
-                            Payload::decode_peering(1, &encoded).is_ok(),
-                            mode == SessionMode::Peering
-                        );
-                        if with_ticket {
-                            let mut duplicate = encoded.clone();
-                            duplicate.extend(&encoded[encoded.len() - 4 - MEMBERSHIP_TICKET_LEN..]);
-                            let ext_len = (duplicate.len() - 35 - 32 - 2) as u16;
-                            duplicate[67..69].copy_from_slice(&ext_len.to_be_bytes());
-                            assert!(Payload::decode(1, &duplicate).is_err());
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cross_link_payload_is_bounded_and_bound_to_a_session() {
-        let payload = CrossLink {
-            handshake: [1; 16],
-            epoch: [2; 16],
-            record: &[3; 800],
-        };
-        let encoded = encode_cross_link(&payload).unwrap();
-        assert_eq!(decode_cross_link(&encoded).unwrap(), payload);
-        assert!(
-            encode_cross_link(&CrossLink {
-                handshake: [0; 16],
-                ..payload
-            })
-            .is_err()
-        );
-        assert!(
-            encode_cross_link(&CrossLink {
-                record: &[0; 801],
-                ..payload
-            })
-            .is_err()
-        );
-        assert!(decode_cross_link(&encoded[..encoded.len() - 1]).is_err());
-        let mut trailing = encoded;
-        trailing.push(0);
-        assert!(decode_cross_link(&trailing).is_err());
-        assert!(matches!(
-            Payload::decode(CROSS_LINK_CODE, &trailing),
-            Err(ControlError::UnknownCode(CROSS_LINK_CODE))
-        ));
-    }
-
-    #[test]
-    fn dynamic_peering_version_is_required_and_unambiguous() {
-        for payload in [
-            Payload::PeeringSignal {
-                instance: Box::new([1; PEERING_INSTANCE_LEN]),
-                step: 0,
-                cookie: [0; 16],
-                noise: vec![1; 32],
-                grant: vec![2; 32],
-            },
-            Payload::PeeringAdmit {
-                instance: Box::new([1; PEERING_INSTANCE_LEN]),
-                noise: vec![1; 32],
-                grant: vec![2; 32],
-            },
-        ] {
-            let encoded = payload.encode().unwrap();
-            assert_eq!(Payload::decode_peering(payload.code(), &encoded).unwrap(), payload);
-            assert_eq!(&encoded[encoded.len() - 7..], &[0, 5, 0x80, 0x0d, 0, 1, 2]);
-            let mut missing = encoded[..encoded.len() - 5].to_vec();
-            let end = missing.len();
-            missing[end - 2..].copy_from_slice(&[0, 0]);
-            assert!(matches!(
-                Payload::decode_peering(payload.code(), &missing),
-                Err(ControlError::Extensions("missing dynamic peering version"))
-            ));
-            let mut unknown = encoded.clone();
-            *unknown.last_mut().unwrap() = 3;
-            assert!(matches!(
-                Payload::decode_peering(payload.code(), &unknown),
-                Err(ControlError::Extensions("unsupported dynamic peering version"))
-            ));
-            let mut duplicate = encoded.clone();
-            let end = duplicate.len();
-            duplicate[end - 7..end - 5].copy_from_slice(&10u16.to_be_bytes());
-            duplicate.extend_from_slice(&encoded[end - 5..]);
-            assert!(Payload::decode_peering(payload.code(), &duplicate).is_err());
-        }
-    }
-
-    #[test]
-    fn peering_ready_uses_critical_fixed_width_extension() {
-        let mut ready = Payload::PeeringReady {
-            previous_epoch: None,
-            id: [1; 16],
-            epoch: [2; 16],
-            hash: [3; 32],
-            data_version: 1,
-            control_version: 1,
-            fragmentation: false,
-            receive_label: 42,
-            frame_budget: DATA_FRAME_MIN as u16,
-        };
-        let encoded = ready.encode().unwrap();
-        assert_eq!(&encoded[66..], &[0, 8, 0x80, 0x0a, 0, 4, 0, 42, 4, 176]);
-        assert_eq!(Payload::decode_peering(2, &encoded).unwrap(), ready);
-        assert!(Payload::decode(2, &encoded).is_err());
-        assert!(Payload::decode_peering(2, &[&encoded[..66], &[0, 0]].concat()).is_err());
-        for (at, value) in [(69, 0xff), (73, 0), (75, 0)] {
-            let mut bad = encoded.clone();
-            bad[at] = value;
-            assert!(Payload::decode_peering(2, &bad).is_err());
-        }
-        let Payload::PeeringReady { previous_epoch, .. } = &mut ready else {
-            unreachable!()
-        };
-        *previous_epoch = Some([4; 16]);
-        let mut renewed = ready.encode().unwrap();
-        assert_eq!(Payload::decode_peering(2, &renewed).unwrap(), ready);
-        for invalid in [0, 2] {
-            renewed[72..88].fill(invalid);
-            assert!(Payload::decode_peering(2, &renewed).is_err());
-        }
     }
 }

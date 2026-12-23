@@ -64,7 +64,6 @@ impl Stored {
     pub fn from_response(response: &Response) -> Self {
         let mut reply = response.outcome.clone().expect("管理响应必须有结果分支");
         match &mut reply {
-            Outcome::PeeringTransitIssue(value) => value.grant = None,
             Outcome::TicketsIssue(value) | Outcome::TicketsRevoke(value) => value.ticket = None,
             Outcome::RejoinPrepare(value) => value.request = None,
             _ => {}

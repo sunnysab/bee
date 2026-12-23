@@ -67,6 +67,10 @@ struct MemberSession {
 }
 
 impl PrivacyMemberState {
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.inbox.is_empty()
+    }
+
     pub(crate) fn active_sessions(&self, relation: PeeringRelationId, wall: u64) -> u64 {
         self.sessions
             .values()

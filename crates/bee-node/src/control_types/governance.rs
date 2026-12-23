@@ -533,8 +533,6 @@ action_wire! {
     RemovePathPolicy => RemovePathPolicyAction { ; node, peer, expected_op ; ; },
     PutFirewallRule => PutFirewallRuleAction { ; rule, expected_op ; ; },
     RemoveFirewallRule => RemoveFirewallRuleAction { ; context, rule, expected_op ; ; },
-    PeeringApproval => PeeringApprovalAction { enabled ; import_key, generation, version, digest, limits, expected_op ; ; },
-    PeeringRelay => PeeringRelayAction { enabled ; remote_network, remote_root, relay, nodes, valid_until, expected_op ; ; },
     PutPeeringRelation => PutPeeringRelationAction { enabled ; remote_network, remote_root, generation, not_before, expires, expected_op ; ; },
     PutPeeringDiscovery => PutPeeringDiscoveryAction { enabled ; relation, version, visibility, audience, targets, fields, valid_until, expected_op ; ; },
     PutPeeringAccessRule => PutPeeringAccessRuleAction { ; rule, relation, direction, effect, subject, target, source, destination, protocol, source_ports, destination_ports, version, valid_until, expected_op ; ; },

@@ -3,8 +3,6 @@ use super::*;
 
 impl Node {
     pub(crate) fn autonomy_tick(&mut self, wall: u64, now: u64) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        self.sync_cross_links(wall, now);
         self.sync_mapping_publication(now);
         self.sync_punches(now);
         self.retry_relay_egress(wall, now);
@@ -66,8 +64,6 @@ impl Node {
                 self.stats.control_errors += 1;
                 self.record_drop(error);
             }
-            #[cfg(target_os = "linux")]
-            self.publish_gateways(wall, now, true);
         }
         if let Err(error) = self.publish_links(refresh, wall, now) {
             self.stats.control_errors += 1;

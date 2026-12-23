@@ -1,16 +1,13 @@
 //! 按 peering 上下文和发起方向跟踪已投送的包，所有时间均由调用方提供。
-use crate::firewall::{self, AllowReason, Authorization, DenyReason, Direction, FirewallRule, RuleSet, Verdict};
+use crate::firewall::{AllowReason, Authorization, DenyReason, Direction, FirewallRule, RuleSet};
 use crate::management::RuleId;
 use crate::packet::{AddressFamily, Echo, PacketView, TcpHeader, TransportView};
-use crate::peering::{NetworkPairId, PeerLinkId, Role};
-use crate::{NodeId, SessionScope};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const MAX_ENTRIES: usize = 4096;
-const MAX_DYNAMIC_ENTRIES: usize = 4096;
 const REAP_BATCH: usize = 32;
 const TCP_SYN: Duration = Duration::from_secs(30);
 const TCP_ESTABLISHED: Duration = Duration::from_secs(300);
@@ -23,15 +20,6 @@ const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
 const ACK: u8 = 0x10;
 const ECN: u8 = 0xc0;
-
-/// 动态跨网流在接收网络一侧的归属。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlowOwner {
-    pub pair: NetworkPairId,
-    pub foreign_member: NodeId,
-    pub ingress_gateway: NodeId,
-    pub link: PeerLinkId,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Endpoints {
@@ -372,13 +360,10 @@ fn shorten_cutoff(cutoff: &mut Option<Instant>, wall_deadline: u64, wall: u64, n
 pub struct Conntrack {
     entries: HashMap<Flow, Entry>,
     // 只有动态入站流分配归属表项，且不占用原有容量。
-    owners: HashMap<Flow, FlowOwner>,
     expirations: BTreeSet<(Instant, Flow)>,
     policies: HashMap<[u8; 32], ScopePolicy>,
     capacity: usize,
     capacity_rejections: u64,
-    // 仅在一次防火墙判定期间选择新流的容量。
-    dynamic_ingress: bool,
 }
 
 impl Conntrack {
@@ -386,60 +371,10 @@ impl Conntrack {
     pub fn new(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            owners: HashMap::new(),
             expirations: BTreeSet::new(),
             policies: HashMap::new(),
             capacity: capacity.min(MAX_ENTRIES),
             capacity_rejections: 0,
-            dynamic_ingress: false,
-        }
-    }
-
-    /// 入站须提供已核验的 `SessionScope`；出站传入 `None`。
-    /// 新流通过容量检查后，归属随投送结果一并提交。
-    pub fn evaluate<'a>(
-        &'a mut self,
-        context: [u8; 32],
-        packet: PacketView<'_>,
-        direction: Direction,
-        rules: &RuleSet,
-        (authorization, now): (Authorization, Instant),
-        ingress: Option<&'a SessionScope>,
-    ) -> Verdict<'a> {
-        let link = match ingress {
-            Some(SessionScope::Dynamic(link))
-                if link.local_role == Role::Gateway && link.remote_role == Role::Member =>
-            {
-                Some(link)
-            }
-            _ => None,
-        };
-        if let Some(link) = link
-            && (direction != Direction::RemoteToLocal || !link.context().is_ok_and(|id| id.bytes() == context))
-        {
-            return Verdict::Deny(DenyReason::InvalidScope);
-        }
-        self.dynamic_ingress = link.is_some();
-        let result = match firewall::evaluate(self, context, packet, direction, rules, authorization, now) {
-            Verdict::Allow { reason, change } => Ok((reason, change.key, change.entry)),
-            Verdict::Deny(reason) => Err(reason),
-        };
-        self.dynamic_ingress = false;
-        match result {
-            Ok((reason, key, entry)) => Verdict::Allow {
-                reason,
-                change: Pending {
-                    table: self,
-                    key,
-                    entry,
-                    ownership: if reason == AllowReason::NewFlow {
-                        Ownership::Replace(link)
-                    } else {
-                        Ownership::Retain
-                    },
-                },
-            },
-            Err(reason) => Verdict::Deny(reason),
         }
     }
 
@@ -452,12 +387,7 @@ impl Conntrack {
     }
 
     pub(crate) fn is_full_for(&self, key: Flow) -> bool {
-        let owned = self.owners.contains_key(&key);
-        if self.dynamic_ingress {
-            !owned && self.owners.len() >= MAX_DYNAMIC_ENTRIES
-        } else {
-            (owned || !self.entries.contains_key(&key)) && self.entries.len() - self.owners.len() >= self.capacity
-        }
+        !self.entries.contains_key(&key) && self.entries.len() >= self.capacity
     }
 
     /// 每次至多移除 32 条到期记录。查询也直接核对期限，不借用尚未回收的记录。
@@ -469,7 +399,6 @@ impl Conntrack {
             };
             self.expirations.remove(&(expires, key));
             self.entries.remove(&key);
-            self.owners.remove(&key);
             count += 1;
         }
         count
@@ -529,7 +458,6 @@ impl Conntrack {
                 return true;
             }
             self.expirations.remove(&(entry.expiry(), *flow));
-            self.owners.remove(flow);
             false
         });
         policy.version = version;
@@ -652,7 +580,6 @@ impl Conntrack {
             table: self,
             key,
             entry,
-            ownership: Ownership::Retain,
         }
     }
 }
@@ -663,24 +590,10 @@ pub struct Pending<'a> {
     table: &'a mut Conntrack,
     key: Flow,
     entry: Option<Entry>,
-    ownership: Ownership<'a>,
-}
-
-enum Ownership<'a> {
-    Retain,
-    Replace(Option<&'a PeerLinkId>),
 }
 
 impl Pending<'_> {
-    /// 查询已通过防火墙的续包或回包对应的归属。
-    pub fn flow_owner(&self) -> Option<FlowOwner> {
-        match self.ownership {
-            Ownership::Retain => self.table.owners.get(&self.key).copied(),
-            Ownership::Replace(_) => None,
-        }
-    }
-
-    /// 成功投送后更新流状态和归属；续包保留原归属，关闭时一并删除。
+    /// 成功投送后更新流状态；关闭时一并删除。
     pub fn commit(self) {
         if let Some(old) = self.table.entries.remove(&self.key) {
             self.table.expirations.remove(&(old.expiry(), self.key));
@@ -688,262 +601,6 @@ impl Pending<'_> {
         if let Some(entry) = self.entry {
             self.table.entries.insert(self.key, entry);
             self.table.expirations.insert((entry.expiry(), self.key));
-            match self.ownership {
-                Ownership::Retain => {}
-                Ownership::Replace(Some(link)) => {
-                    self.table.owners.insert(
-                        self.key,
-                        FlowOwner {
-                            pair: link.pair,
-                            foreign_member: link.remote_node,
-                            ingress_gateway: link.local_node,
-                            link: *link,
-                        },
-                    );
-                }
-                Ownership::Replace(None) => {
-                    self.table.owners.remove(&self.key);
-                }
-            }
-        } else {
-            self.table.owners.remove(&self.key);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::management::Effect;
-    use crate::routing::CidrPrefix;
-
-    fn link() -> PeerLinkId {
-        PeerLinkId {
-            pair: NetworkPairId::derive([1; 6], &[1; 32], [2; 6], &[2; 32]).unwrap(),
-            local_network: [1; 6],
-            remote_network: [2; 6],
-            local_root: [1; 32],
-            remote_root: [2; 32],
-            local_node: [3; 32],
-            remote_node: [4; 32],
-            local_role: Role::Gateway,
-            remote_role: Role::Member,
-        }
-    }
-
-    fn udp(reverse: bool, port: u16) -> [u8; 28] {
-        let mut packet = [0; 28];
-        packet[0] = 0x45;
-        packet[3] = 28;
-        packet[9] = 17;
-        let (src, dst, sport, dport) = if reverse {
-            (1, 2, 8443, port)
-        } else {
-            (2, 1, port, 8443)
-        };
-        packet[12..20].copy_from_slice(&[10, src, 0, 5, 10, dst, 0, 5]);
-        packet[20..22].copy_from_slice(&sport.to_be_bytes());
-        packet[22..24].copy_from_slice(&dport.to_be_bytes());
-        packet[25] = 8;
-        packet
-    }
-
-    const AUTH: Authorization = Authorization {
-        dynamic_lease: None,
-        wall_now: 100,
-        valid_until: 1000,
-        version: 1,
-    };
-
-    fn evaluate<'a>(
-        table: &'a mut Conntrack,
-        scope: &'a SessionScope,
-        reverse: bool,
-        port: u16,
-        auth: Authorization,
-        now: Instant,
-    ) -> Verdict<'a> {
-        let context = match scope {
-            SessionScope::Dynamic(link) => link.context().unwrap().bytes(),
-            _ => scope.bytes(),
-        };
-        let rule = FirewallRule {
-            context,
-            rule: [1; 16].try_into().unwrap(),
-            priority: 0,
-            init_direction: Direction::RemoteToLocal,
-            src: CidrPrefix::new([10, 2, 0, 0].into(), 24).unwrap(),
-            dst: CidrPrefix::new([10, 1, 0, 0].into(), 24).unwrap(),
-            protocol: 17,
-            src_ports: (0, 0),
-            dst_ports: (8443, 8443),
-            icmp_type: 0,
-            icmp_code: 0,
-            effect: Effect::Allow,
-            valid_until: 1000,
-        };
-        let direction = if reverse {
-            Direction::LocalToRemote
-        } else {
-            Direction::RemoteToLocal
-        };
-        table.evaluate(
-            context,
-            PacketView::parse(&udp(reverse, port)).unwrap(),
-            direction,
-            &RuleSet::from_iter([rule]),
-            (auth, now),
-            (!reverse).then_some(scope),
-        )
-    }
-
-    fn allowed(verdict: Verdict<'_>, expected: AllowReason) -> Pending<'_> {
-        match verdict {
-            Verdict::Allow { reason, change } => {
-                assert_eq!(reason, expected);
-                change
-            }
-            Verdict::Deny(reason) => panic!("拒绝了预期应当允许的包：{reason:?}"),
-        }
-    }
-
-    #[test]
-    fn peering_dynamic_flow_records_owner_on_delivery() {
-        let link = link();
-        let scope = SessionScope::Dynamic(link);
-        let owner = FlowOwner {
-            pair: link.pair,
-            foreign_member: link.remote_node,
-            ingress_gateway: link.local_node,
-            link,
-        };
-        let now = Instant::now();
-        let mut table = Conntrack::new(MAX_ENTRIES);
-        assert!(matches!(
-            evaluate(&mut table, &scope, false, 30000, AUTH, now),
-            Verdict::Allow {
-                reason: AllowReason::NewFlow,
-                ..
-            }
-        ));
-        assert!(table.entries.is_empty());
-        assert!(table.owners.is_empty());
-        allowed(
-            evaluate(&mut table, &scope, false, 30000, AUTH, now),
-            AllowReason::NewFlow,
-        )
-        .commit();
-        for _ in 0..2 {
-            let change = allowed(evaluate(&mut table, &scope, true, 30000, AUTH, now), AllowReason::Reply);
-            assert_eq!(change.flow_owner(), Some(owner));
-            change.commit();
-        }
-        assert_eq!(table.reap(now + UDP), 1);
-        assert!(table.owners.is_empty());
-    }
-
-    #[test]
-    fn peering_member_and_static_flows_have_no_owner() {
-        let now = Instant::now();
-        for scope in [
-            SessionScope::Member([1; 6]),
-            SessionScope::Peering(link().context().unwrap()),
-        ] {
-            let mut table = Conntrack::new(MAX_ENTRIES);
-            allowed(
-                evaluate(&mut table, &scope, false, 30000, AUTH, now),
-                AllowReason::NewFlow,
-            )
-            .commit();
-            let change = allowed(evaluate(&mut table, &scope, true, 30000, AUTH, now), AllowReason::Reply);
-            assert_eq!(change.flow_owner(), None);
-            change.commit();
-            assert_eq!(table.owners.capacity(), 0);
-        }
-    }
-
-    #[test]
-    fn peering_same_tuple_uses_separate_gateway_contexts() {
-        let a = SessionScope::Dynamic(link());
-        let b = SessionScope::Dynamic(PeerLinkId {
-            local_node: [5; 32],
-            ..link()
-        });
-        let now = Instant::now();
-        let mut table = Conntrack::new(MAX_ENTRIES);
-        for scope in [&a, &b] {
-            allowed(
-                evaluate(&mut table, scope, false, 30000, AUTH, now),
-                AllowReason::NewFlow,
-            )
-            .commit();
-        }
-        let updated = Authorization {
-            version: AUTH.version + 1,
-            ..AUTH
-        };
-        assert!(matches!(
-            evaluate(&mut table, &a, true, 30000, updated, now),
-            Verdict::Deny(_)
-        ));
-        let change = allowed(evaluate(&mut table, &b, true, 30000, AUTH, now), AllowReason::Reply);
-        assert_eq!(change.flow_owner().map(|owner| owner.ingress_gateway), Some([5; 32]));
-        change.commit();
-        assert_eq!(table.owners.len(), 1);
-    }
-
-    #[test]
-    fn peering_dynamic_and_ordinary_capacities_are_independent() {
-        let now = Instant::now();
-        let dynamic = SessionScope::Dynamic(link());
-        let ordinary = SessionScope::Member([1; 6]);
-        let mut table = Conntrack::new(2);
-        allowed(
-            evaluate(&mut table, &ordinary, false, 30000, AUTH, now),
-            AllowReason::NewFlow,
-        )
-        .commit();
-        for port in 1..=u16::try_from(MAX_DYNAMIC_ENTRIES).unwrap() {
-            allowed(
-                evaluate(&mut table, &dynamic, false, port, AUTH, now),
-                AllowReason::NewFlow,
-            )
-            .commit();
-        }
-        assert!(matches!(
-            evaluate(&mut table, &dynamic, false, 5000, AUTH, now),
-            Verdict::Deny(DenyReason::Capacity)
-        ));
-        allowed(
-            evaluate(&mut table, &ordinary, false, 30001, AUTH, now),
-            AllowReason::NewFlow,
-        )
-        .commit();
-        assert!(matches!(
-            evaluate(&mut table, &ordinary, false, 30002, AUTH, now),
-            Verdict::Deny(DenyReason::Capacity)
-        ));
-        allowed(evaluate(&mut table, &dynamic, true, 1, AUTH, now), AllowReason::Reply).commit();
-        assert_eq!(table.reap(now + UDP), REAP_BATCH);
-        allowed(
-            evaluate(&mut table, &dynamic, false, 5000, AUTH, now + UDP),
-            AllowReason::NewFlow,
-        )
-        .commit();
-        assert_eq!(table.capacity_rejections(), 2);
-
-        let mut table = Conntrack::new(1);
-        allowed(
-            evaluate(&mut table, &ordinary, false, 30000, AUTH, now),
-            AllowReason::NewFlow,
-        )
-        .commit();
-        allowed(
-            evaluate(&mut table, &dynamic, false, 5000, AUTH, now),
-            AllowReason::NewFlow,
-        )
-        .commit();
-        assert_eq!(table.owners.len(), 1);
-        assert_eq!(table.entries.len(), 2);
     }
 }

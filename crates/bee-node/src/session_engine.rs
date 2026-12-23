@@ -110,11 +110,6 @@ impl SessionEngine {
         &self.cookies
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn supports_fragmentation(&self) -> bool {
-        self.fragmentation_enabled
-    }
-
     #[cfg(test)]
     pub(super) fn disable_fragmentation(&mut self) {
         self.fragmentation_enabled = false;

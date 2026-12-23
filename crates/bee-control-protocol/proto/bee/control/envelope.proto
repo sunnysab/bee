@@ -145,8 +145,6 @@ message Request {
     ExposureRequest exposure_stop = 74;
     // @method exposure.lease
     ExposureLeaseRequest exposure_lease = 75;
-    // @method peering.transit_issue
-    PeeringTransitIssueRequest peering_transit_issue = 76;
     // @method tickets.inspect
     TicketsInspectRequest tickets_inspect = 77;
     // @method tickets.admit
@@ -367,8 +365,6 @@ message Response {
     ExposureStateChange exposure_stop = 74;
     // @method exposure.lease
     ObjectCommit exposure_lease = 75;
-    // @method peering.transit_issue
-    TransitGrantIssued peering_transit_issue = 76;
     // @method tickets.inspect
     TicketInspection tickets_inspect = 77;
     // @method tickets.admit

@@ -12,8 +12,6 @@ struct SendOptions {
     single_frame: bool,
     #[cfg(target_os = "linux")]
     outlet: Option<(NodeId, Endpoint)>,
-    #[cfg(target_os = "linux")]
-    peering: Option<bee_core::PeerContextId>,
 }
 
 pub(crate) struct PreparedPacket {
@@ -136,7 +134,7 @@ impl Node {
                 Some(endpoint)
             }
             Action::Deliver { peer: source, epoch } => {
-                if self.inbox.len() + self.peering.inbox_len() >= self.limits.inbox {
+                if self.inbox.len() >= self.limits.inbox {
                     return Err(Error::Transport(bee_core::TransportError::InboxLimited));
                 }
                 if !self.session_engine.sessions.contains_key(&(source, epoch)) {
@@ -277,12 +275,6 @@ impl Node {
                         };
                         packet
                     }
-                    E2ePayload::Transit(_) | E2ePayload::TransitWithdrawal(_) | E2ePayload::TransitQuery(_) => {
-                        return Err(Error::Rpc(RpcFailure::TransitWrongSession));
-                    }
-                    E2ePayload::RelayFrame(_) => {
-                        return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
-                    }
                     E2ePayload::Bench(message) => {
                         if !matches!(mode, IngressMode::HopAuth { .. }) {
                             return Err(Error::Label(bee_core::LabelError::HopAuthNotInstalled));
@@ -337,8 +329,6 @@ impl Node {
                 single_frame: true,
                 #[cfg(target_os = "linux")]
                 outlet: None,
-                #[cfg(target_os = "linux")]
-                peering: None,
             },
         )?;
         frames
@@ -355,17 +345,7 @@ impl Node {
         ipv6: Option<bool>,
         now: u64,
     ) -> Result<Vec<Vec<u8>>> {
-        self.native_operation(|node| {
-            node.send_packet_active(
-                path,
-                packet,
-                ttl,
-                ipv6,
-                now,
-                #[cfg(target_os = "linux")]
-                None,
-            )
-        })
+        self.native_operation(|node| node.send_packet_active(path, packet, ttl, ipv6, now))
     }
 
     pub(crate) fn send_packet_active(
@@ -375,18 +355,9 @@ impl Node {
         ttl: u8,
         ipv6: Option<bool>,
         now: u64,
-        #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
     ) -> Result<Vec<Vec<u8>>> {
-        self.send_packet_active_tracked(
-            path,
-            packet,
-            ttl,
-            ipv6,
-            now,
-            #[cfg(target_os = "linux")]
-            peering,
-        )
-        .map(|(frames, _)| frames)
+        self.send_packet_active_tracked(path, packet, ttl, ipv6, now)
+            .map(|(frames, _)| frames)
     }
 
     pub(crate) fn send_packet_active_tracked(
@@ -396,7 +367,6 @@ impl Node {
         ttl: u8,
         ipv6: Option<bool>,
         now: u64,
-        #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
     ) -> Result<(Vec<Vec<u8>>, TransmitOutcome)> {
         self.send_packet_inner(
             path,
@@ -408,8 +378,6 @@ impl Node {
                 single_frame: false,
                 #[cfg(target_os = "linux")]
                 outlet: None,
-                #[cfg(target_os = "linux")]
-                peering,
             },
         )
     }
@@ -423,16 +391,11 @@ impl Node {
         now: u64,
         options: SendOptions,
     ) -> Result<(Vec<Vec<u8>>, TransmitOutcome)> {
-        #[cfg(target_os = "linux")]
-        let member = options.peering.is_none();
-        #[cfg(not(target_os = "linux"))]
-        let member = true;
         let prepared = self.prepare_packet(path, packet, ttl, ipv6, now, options)?;
         let (destination, frames) = prepared.seal()?;
         let tcp = destination.endpoint.tcp;
         let mut outcome = TransmitOutcome::default();
-        if member
-            && (tcp || self.member_firewall_configured())
+        if (tcp || self.member_firewall_configured())
             && self.member_packet(destination.route.peer, true, packet, Some(now))?
         {
             self.member_transfer(
@@ -477,7 +440,6 @@ impl Node {
             SendOptions {
                 single_frame: false,
                 outlet,
-                peering: None,
             },
         )
     }
@@ -501,16 +463,6 @@ impl Node {
         self.check_member_lease(route.peer, now, true)?;
         let ipv6 = self.path_runtime.path_policy_family(path, ipv6, self.id())?;
         self.check_management_access(route.peer, true, Some(now))?;
-        #[cfg(target_os = "linux")]
-        if let Some(context) = options.peering {
-            let ip = bee_core::packet::PacketView::parse(packet)?;
-            if !self.peering_gateway_member_shape(context, route.peer, ip.destination(), ip.source(), now) {
-                return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
-            }
-        } else {
-            self.check_management_packet(route.peer, true, packet, Some(now))?;
-        }
-        #[cfg(not(target_os = "linux"))]
         self.check_management_packet(route.peer, true, packet, Some(now))?;
         if let Err(error) = self.check_packet_acl(route.peer, true, packet, Some(now)) {
             if matches!(error, Error::Rpc(RpcFailure::PacketAclDenied)) {
@@ -547,11 +499,6 @@ impl Node {
         };
         #[cfg(not(target_os = "linux"))]
         let endpoint = self.ready_data_endpoint(route.next, now, ipv6)?;
-        #[cfg(target_os = "linux")]
-        if options.peering.is_some() && endpoint.tcp {
-            // TCP 排队成功不等于包已投送，跨网连接跟踪只接受同步投送结果。
-            return Err(Error::Invalid("PEERING_MEMBER_TCP_EGRESS_UNSUPPORTED"));
-        }
         let budget = self.effective_frame_budget(path, route, endpoint, now)?;
         let overhead = if hop_auth { 44 } else { 28 };
         if options.single_frame && packet.len() + overhead > budget {
@@ -687,8 +634,7 @@ impl Node {
         let batchable = !endpoint.tcp
             && !self.egress.enabled()
             && matches!(route.mode, IngressMode::HopAuth { .. })
-            && self.native_io.can_batch_send()
-            && !self.peering.relay.synthetic_for(route.next, endpoint);
+            && self.native_io.can_batch_send();
         if batchable && let [first] = frames {
             let mut budget = None;
             let mut batch = [first.as_slice(); crate::native_io::UDP_BATCH];
@@ -872,17 +818,11 @@ impl Node {
         let checked = self
             .access_gate
             .check_management_packet(self.id(), peer, outgoing, packet, now);
-        // 跨网只放宽远端地址归属，成员授权和报文 ACL 仍由收发路径逐包检查。
-        #[cfg(any(target_os = "linux", windows))]
-        if matches!(checked, Err(Error::Rpc(RpcFailure::ManagementAddressDenied))) {
-            match self.peering_member_authorizes_packet(peer, outgoing, packet, now) {
-                Some(true) => return Ok(()),
-                #[cfg(target_os = "linux")]
-                None if self.routing_authorizes_packet(peer, outgoing, packet, now) => {
-                    return Ok(());
-                }
-                _ => {}
-            }
+        #[cfg(target_os = "linux")]
+        if matches!(checked, Err(Error::Rpc(RpcFailure::ManagementAddressDenied)))
+            && self.routing_authorizes_packet(peer, outgoing, packet, now)
+        {
+            return Ok(());
         }
         checked
     }

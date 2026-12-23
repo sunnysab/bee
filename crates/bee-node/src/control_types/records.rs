@@ -522,31 +522,6 @@ impl Wire<m::RejoinImported> for p::RejoinImported {
     }
 }
 
-impl Wire<p::TransitGrantIssued> for m::TransitGrantIssued {
-    fn wire(self) -> Result<p::TransitGrantIssued> {
-        Ok(p::TransitGrantIssued {
-            holder: Some(wire(self.holder)?),
-            revision: Some(self.revision),
-            ticket_revision: Some(self.ticket_revision),
-            not_before: Some(self.not_before),
-            expires: Some(self.expires),
-            grant: wire(self.grant)?,
-        })
-    }
-}
-impl Wire<m::TransitGrantIssued> for p::TransitGrantIssued {
-    fn wire(self) -> Result<m::TransitGrantIssued> {
-        Ok(m::TransitGrantIssued {
-            holder: wire(self.holder.ok_or(BAD)?)?,
-            revision: self.revision.ok_or(BAD)?,
-            ticket_revision: self.ticket_revision.ok_or(BAD)?,
-            not_before: self.not_before.ok_or(BAD)?,
-            expires: self.expires.ok_or(BAD)?,
-            grant: wire(self.grant)?,
-        })
-    }
-}
-
 fn encode_entries(values: BTreeMap<String, ConfigValue>) -> Result<Vec<p::ConfigEntry>> {
     values
         .into_iter()

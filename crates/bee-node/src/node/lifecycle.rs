@@ -125,7 +125,6 @@ impl Node {
     pub(crate) fn clear_closed_native(&mut self) {
         // The last observed Installer clock preserves quarantine and replay retention.
         let last = self.last_maintenance.unwrap_or(0);
-        self.close_peering(last.saturating_mul(1000));
         #[cfg(target_os = "linux")]
         let before = self.active_source_paths();
         self.path_runtime.paths.retire_all(last / 1000);

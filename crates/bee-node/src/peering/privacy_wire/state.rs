@@ -102,6 +102,10 @@ pub(super) struct HolderSession {
 }
 
 impl PrivacyWireState {
+    pub(crate) fn has_delivered(&self) -> bool {
+        !self.delivered.is_empty()
+    }
+
     pub(crate) fn has_active_holder(&self, relation: PeeringRelationId, wall: u64) -> bool {
         self.holder_expiry(relation, wall).is_some()
     }

@@ -302,8 +302,7 @@ impl Node {
             }
             Payload::Signal {
                 mode: Mode::Peering, ..
-            }
-            | Payload::PeeringReady { .. } => Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE")),
+            } => Err(Error::Invalid("PEERING_CONTROL_IN_MEMBER_SCOPE")),
             Payload::Signal { .. } | Payload::SessionReady { .. } => {
                 let neighbor_mode = matches!(
                     &e.payload,

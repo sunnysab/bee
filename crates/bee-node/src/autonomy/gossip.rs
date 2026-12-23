@@ -16,9 +16,6 @@ impl Node {
         s.links.retain(|(id, _), _| *id != peer);
         if peer == own {
             #[cfg(target_os = "linux")]
-            for (session, _) in s.cross_links.drain(..) {
-                s.topology.remove_cross_link_session(&session);
-            }
             s.queue.clear();
             s.links.clear();
             return;

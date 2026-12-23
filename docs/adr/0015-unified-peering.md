@@ -45,9 +45,9 @@ A 使用 `10.97.0.0/16`，B 使用 `10.99.0.0/16`，C 使用 `10.98.0.0/16`。�
 | 现有实现或决定 | 沿用的约束 | 需要改变的部分 |
 | --- | --- | --- |
 | [成员配置](../../crates/bee-node/src/service/member_config.rs)、[启动流程](../../crates/bee-node/src/service/runtime.rs) | 配置校验后才能向运行时发布 | 从手工逐成员映射改为按网络关系生成本机需要的连接意图 |
-| [Peering 状态](../../crates/bee-node/src/peering.rs)、[动态链路登记](../../crates/bee-node/src/peering/dynamic/register.rs) | 拒绝歧义绑定；无有效会话不能交付 | 分开关系标识、通信身份、会话代次和路径；旧 context 不再承担全部职责 |
+| [Peering 状态](../../crates/bee-node/src/peering.rs)、动态链路登记 | 拒绝歧义绑定；无有效会话不能交付 | 分开关系标识、通信身份、会话代次和路径；旧 context 不再承担全部职责 |
 | [控制器](../../crates/bee-node/src/controller.rs)、[自治控制面](0009-autonomous-control-plane.md) | 地址提示不授予权限；合格邻接才参与选路 | 控制器消费受限的跨网可达信息，不复制对端拓扑 |
-| [中继](../../crates/bee-node/src/peering/relay.rs)、[治理对象](../../crates/bee-core/src/management.rs) | 双方明确批准；内层仍由 A 的成员认证 | 不再依赖动态链路集合；B 不保存 A 的真实成员名单 |
+| 中继、[治理对象](../../crates/bee-core/src/management.rs) | 双方明确批准；内层仍由 A 的成员认证 | 不再依赖动态链路集合；B 不保存 A 的真实成员名单 |
 | [路径所有权](0001-transport-path-ownership.md)、[授权水位](0012-durable-authorization-floors.md) | 换址不换身份；重启不能恢复已撤销的权限 | 将这些约束扩展到跨网凭据、临时注册和通道 |
 
 取舍如下：

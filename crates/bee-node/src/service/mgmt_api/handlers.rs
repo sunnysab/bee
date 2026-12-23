@@ -1,38 +1,5 @@
 use super::*;
 
-struct TransitIssue {
-    holder: Hex<32>,
-    audience: Hex<32>,
-    declaration: Hex<32>,
-    source: PrefixName,
-    destination: PrefixName,
-    revision: Decimal,
-}
-
-impl TransitIssue {
-    fn issue(self, node: &Node, wall: u64, now: u64) -> Result<TransitGrantIssued> {
-        let delegation = node.transit_delegation(self.audience.0, self.declaration.0)?;
-        let scope = bee_core::peering::transit::TransitScope::for_declaration(
-            &delegation.declaration,
-            self.audience.0,
-            self.source.into(),
-            self.destination.into(),
-        )?;
-        if scope.approved_revision(authorized(node)?)? != self.revision.0 {
-            return Err(Error::Rpc(RpcFailure::StaleVersion));
-        }
-        let grant = node.issue_transit_grant(self.holder.0, scope, wall, now)?;
-        Ok(TransitGrantIssued {
-            holder: self.holder.0,
-            revision: grant.revision,
-            ticket_revision: grant.ticket_revision,
-            not_before: grant.not_before,
-            expires: grant.expires,
-            grant: Some(grant.encode()?.try_into().map_err(|_| INTERNAL)?),
-        })
-    }
-}
-
 fn parse_submit(method: Method, params: Operation) -> Result<(Op, Option<String>)> {
     let (signed_op, prepare_token) = match params {
         Operation::ManagementSubmitOp(p) => (p.op.ok_or(BAD)?, p.prepare_token),
@@ -285,17 +252,6 @@ impl Dispatcher {
                         PreparationState::Pending
                     },
                 })?))
-            }
-            Method::PeeringTransitIssue => {
-                let Operation::PeeringTransitIssue(p) = params else { return Err(BAD) };
-                let dto = TransitIssue {
-                    holder: wire(p.holder.ok_or(BAD)?)?, audience: wire(p.audience.ok_or(BAD)?)?,
-                    declaration: wire(p.declaration.ok_or(BAD)?)?,
-                    source: wire(p.source.ok_or(BAD)?)?,
-                    destination: wire(p.destination.ok_or(BAD)?)?,
-                    revision: Decimal(p.revision.ok_or(BAD)?),
-                };
-                Ok(Reply::PeeringTransitIssue(wire(dto.issue(node, wall, now)?)?))
             }
             Method::PeeringInstallAccessCredential => {
                 let Operation::PeeringInstallAccessCredential(p) = params else { return Err(BAD) };
@@ -970,7 +926,6 @@ pub(super) fn authorize(
         | Method::ConnectivityMappingSet
         | Method::ConnectivityDhtSet
         | Method::ConnectivitySeedsReplace
-        | Method::PeeringTransitIssue
         | Method::PeeringInstallAccessCredential
         | Method::PeeringInstallRevocation
         | Method::PeeringInstallIssuerDelegation

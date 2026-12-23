@@ -90,71 +90,6 @@ message WindowsTunStatus {
   optional WindowsTunApplied applied = 7;
 }
 
-message GatewayDnsReady {
-  optional uint64 candidates = 1;
-}
-
-message GatewayDnsStatus {
-  // @oneof tagged state
-  oneof state {
-    Empty pending = 1;
-    Empty unavailable = 2;
-    Empty filtered = 3;
-    GatewayDnsReady ready = 4;
-  }
-}
-
-message PeeringRelayPeerStatus {
-  // @len 32
-  optional bytes peer = 1;
-  // @len 32
-  optional bytes relay = 2;
-  // @len 6
-  optional bytes remote_network = 3;
-  optional string synthetic = 4;
-  optional uint64 valid_until = 5;
-}
-
-message PeeringRelayStatus {
-  optional uint64 configured = 1;
-  optional uint64 active = 2;
-  optional uint64 forwarded_frames = 3;
-  optional uint64 forwarded_bytes = 4;
-  optional uint64 rejected_frames = 5;
-  repeated PeeringRelayPeerStatus peers = 6;
-}
-
-message PeeringTrafficStatus {
-  optional uint64 tx_frames = 1;
-  optional uint64 tx_bytes = 2;
-  optional uint64 rx_frames = 3;
-  optional uint64 rx_bytes = 4;
-  optional uint64 tx_packets = 5;
-  optional uint64 tx_fragmented_packets = 6;
-  optional uint64 rx_packets = 7;
-  optional uint64 rx_reassembled_packets = 8;
-  optional uint64 relay_tx_frames = 9;
-  optional uint64 relay_tx_bytes = 10;
-  optional uint64 relay_rx_frames = 11;
-  optional uint64 relay_rx_bytes = 12;
-}
-
-message PeeringControlStatus {
-  optional uint64 sessions_established = 1;
-  optional uint64 continuous_rekeys = 2;
-  optional uint64 keepalive_sent = 3;
-  optional uint64 keepalive_acked = 4;
-}
-
-message PeerGatewayCandidate {
-  // @len 32
-  optional bytes gateway = 1;
-  // @len 32
-  optional bytes context = 2;
-  optional bool advertised = 3;
-  optional bool path_ready = 4;
-}
-
 message MtuStatus {
   optional string direction = 1;
   optional string family = 2;
@@ -174,116 +109,6 @@ message MtuStatus {
   // @optional
   // @json null
   optional uint64 valid_for_ms = 10;
-}
-
-message PeeringPmtuStatus {
-  optional string direction = 1;
-  optional string family = 2;
-  optional uint64 socket = 3;
-  optional string state = 4;
-  // @optional
-  // @json null
-  optional uint32 confirmed_frame_bytes = 5;
-  // @optional
-  // @json null
-  optional uint64 observed_cap_bytes = 6;
-  // @optional
-  // @json null
-  optional uint32 probe_size_bytes = 7;
-  optional uint32 probe_count = 8;
-  optional string last_event = 9;
-  // @optional
-  // @json null
-  optional uint64 valid_for_ms = 10;
-  optional uint32 peer_max_bytes = 11;
-  optional uint64 local_max_bytes = 12;
-  // @optional
-  // @json null
-  optional uint64 frame_budget = 13;
-}
-
-message PeeringDeclarationStatus {
-  optional string phase = 1;
-  // @optional
-  // @json null
-  optional uint64 previous_until = 2;
-  optional uint64 remote_version = 3;
-  optional uint64 remote_expires = 4;
-  optional bool auto_renew = 5;
-  optional uint64 local_version = 6;
-  // @optional
-  // @json null
-  optional uint64 local_declaration_expires = 7;
-  optional uint64 local_sequence = 8;
-  optional uint64 local_expires = 9;
-  // @optional
-  // @json null
-  optional uint64 session_local_version = 10;
-  // @optional
-  // @json null
-  optional uint64 session_remote_version = 11;
-}
-
-message PeeringKeepaliveStatus {
-  optional uint64 interval_ms = 1;
-  optional uint64 pending = 2;
-  optional bool local_mtu_blocked = 3;
-  optional bool remote_mtu_blocked = 4;
-  optional bool deprioritized = 5;
-}
-
-message PeeringTransitStatus {
-  optional uint64 configured = 1;
-  optional uint64 earliest_expires = 2;
-  optional uint64 expired = 3;
-  optional uint64 withdrawn = 4;
-  optional uint64 root_revoked = 5;
-  optional uint64 pending_ack = 6;
-}
-
-message PeeringMapping {
-  // @len 32
-  optional bytes context = 1;
-  // @len 32
-  optional bytes local_gateway = 2;
-  optional PeeringRole role = 3;
-  optional PeeringHandshakeState handshake = 4;
-  // @optional
-  // @json null
-  optional string last_rejection = 5;
-  // @optional
-  // @json null
-  optional PeeringTrafficStatus traffic = 6;
-  // @optional
-  optional PeeringTargetRoute target_route = 7;
-  // @optional
-  optional GatewayDnsStatus dns = 8;
-  // @optional
-  optional PeeringControlStatus control = 9;
-  // @optional
-  optional PeeringPmtuStatus pmtu = 10;
-  // @optional
-  // @wrapper
-  optional OptionalNodeId selected_gateway = 11;
-  // @optional
-  // @wrapper
-  optional OptionalNodeId selected_context = 12;
-  // @optional
-  // @wrapper
-  optional OptionalNodeId recovering_gateway = 13;
-  // @optional
-  // @json list
-  optional PeerGatewayCandidateList gateway_candidates = 14;
-  // @optional
-  optional PeeringDeclarationStatus declaration = 15;
-  // @optional
-  optional PeeringKeepaliveStatus keepalive = 16;
-  // @optional
-  optional PeeringTransitStatus transit = 17;
-}
-
-message PeerGatewayCandidateList {
-  repeated PeerGatewayCandidate items = 1;
 }
 
 message PeeringPurposeStatus {
@@ -309,7 +134,6 @@ message PeeringRelationStatus {
   optional PeeringPurposeStatus relay = 9;
   optional PeeringPurposeStatus resources = 10;
   optional uint64 member_sessions = 11;
-  optional uint64 gateway_sessions = 12;
   optional bool selected_path = 13;
   optional uint64 forwarded_frames = 14;
   optional uint64 forwarded_bytes = 15;
@@ -330,9 +154,6 @@ message PeeringRelationStatus {
 
 message PeeringStatus {
   optional bool configured = 1;
-  repeated PeeringMapping mappings = 2;
-  // @optional
-  optional PeeringRelayStatus relay = 3;
   // @optional
   repeated PeeringRelationStatus relations = 4;
 }

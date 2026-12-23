@@ -47,7 +47,7 @@ pub use records::{
 pub use records::{
     RejoinImported, RejoinInputFormat, RejoinPrepareState, RejoinPrepared, RejoinPublishState, RejoinRequirements,
     RoutingAdvertiseMode, RoutingAdvertisementRecord, RoutingConflictRecord, RoutingExpiryRecord, RoutingObservation,
-    RoutingRefused, RoutingRouteRecord, RoutingRouteStatus, StatisticsMode, TransitGrantIssued,
+    RoutingRefused, RoutingRouteRecord, RoutingRouteStatus, StatisticsMode,
 };
 
 /// 本机跨网材料安装结果；撤销安装时报告水位是否推进。
@@ -182,7 +182,6 @@ impl Method {
             Operation::ExposureStart(_) => Some(Self::ExposureStart),
             Operation::ExposureStop(_) => Some(Self::ExposureStop),
             Operation::ExposureLease(_) => Some(Self::ExposureLease),
-            Operation::PeeringTransitIssue(_) => Some(Self::PeeringTransitIssue),
             Operation::PeeringInstallAccessCredential(_) => Some(Self::PeeringInstallAccessCredential),
             Operation::PeeringInstallRevocation(_) => Some(Self::PeeringInstallRevocation),
             Operation::PeeringInstallIssuerDelegation(_) => Some(Self::PeeringInstallIssuerDelegation),
@@ -294,7 +293,6 @@ define_methods! {
     ExposureStart => "exposure.start",
     ExposureStop => "exposure.stop",
     ExposureLease => "exposure.lease",
-    PeeringTransitIssue => "peering.transit_issue",
     PeeringInstallAccessCredential => "peering.install_access_credential",
     PeeringInstallRevocation => "peering.install_revocation",
     PeeringInstallIssuerDelegation => "peering.install_issuer_delegation",
@@ -907,8 +905,6 @@ actions! {
     RemovePathPolicy => RemovePathPolicy { node: Hex<32>, peer: Hex<32>, expected_op: Identifier<OpId> },
     PutFirewallRule => PutFirewallRule { rule: FirewallRuleDto, expected_op: Identifier<OpId> },
     RemoveFirewallRule => RemoveFirewallRule { context: Hex<32>, rule: Identifier<RuleId>, expected_op: Identifier<OpId> },
-    PeeringApproval => PeeringApproval { import_key: Hex<32>, generation: Decimal, version: Decimal, digest: Hex<32>, limits: Hex<32>, expected_op: Identifier<OpId>, enabled: bool },
-    PeeringRelay => PeeringRelay { remote_network: Hex<6>, remote_root: Hex<32>, relay: Hex<32>, nodes: HexList<32>, valid_until: Decimal, expected_op: Identifier<OpId>, enabled: bool },
     PutPeeringRelation => PeeringRelation { remote_network: Hex<6>, remote_root: Hex<32>, generation: Decimal, not_before: Decimal, expires: Decimal, expected_op: Identifier<OpId>, enabled: bool },
     PutPeeringDiscovery => PeeringDiscoveryPolicy { relation: RelationIdDto, version: Decimal, visibility: DiscoveryVisibilityName, audience: PeeringMemberSelectorDto, targets: PeeringMemberSelectorDto, fields: u8, valid_until: Decimal, expected_op: Identifier<OpId>, enabled: bool },
     PutPeeringAccessRule => PeeringAccessRule { rule: Identifier<RuleId>, relation: RelationIdDto, direction: AccessDirectionName, effect: EffectName, subject: PeeringMemberSelectorDto, target: PeeringMemberSelectorDto, source: OptionalPrefix, destination: OptionalPrefix, protocol: u8, source_ports: PortRangeDto, destination_ports: PortRangeDto, version: Decimal, valid_until: Decimal, expected_op: Identifier<OpId> },

@@ -3,10 +3,10 @@ use bee_core::RpcFailure;
 mod flow;
 mod forwarding;
 mod host;
-use self::forwarding::{ForwardTo, Forwarding, LocalIngress};
+use self::forwarding::ForwardTo;
 use self::host::HostIo;
+use crate::Node;
 use crate::egress::TransmitOutcome;
-use crate::{Node, Received};
 use bee_core::{
     EpochId, Error, NodeId, Result,
     peering::authorization::{AccessDirection, AccessRequest, PeeringRelationId},
@@ -227,123 +227,8 @@ impl SendQueue {
 
 type AddressView = (Vec<IpAddr>, BTreeMap<IpAddr, NodeId>);
 
-/// 调用方提供已建立的跨网会话及其已核验的路由和链路事实。
-/// `expires_at_ms`、`last_active_ms` 与 `select_gateway` 的 `now` 使用同一单调毫秒时钟；
-/// 调用方须将双方授权、声明、地址租约和撤销状态的期限一并折算到截止时刻。
-pub struct GatewaySession<'a> {
-    pub session: &'a bee_core::session::DynamicPeeringSession,
-    /// 两份许可均须转换为本地发布方、远端接收方视角。
-    pub local_scope: &'a bee_core::peering::PeeringScope,
-    pub remote_scope: &'a bee_core::peering::PeeringScope,
-    /// 该网关在已批准导入声明中可服务的目标前缀。
-    pub import_prefixes: &'a [bee_core::routing::CidrPrefix],
-    pub gateway_addresses: &'a [IpAddr],
-    /// 已验证可达的底层端点。
-    pub endpoint: std::net::SocketAddr,
-    pub expires_at_ms: u64,
-    pub rtt_us: Option<u64>,
-    pub last_active_ms: u64,
-}
-
-/// 被选中的会话和底层端点。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GatewayCandidate {
-    pub link: bee_core::peering::PeerLinkId,
-    pub endpoint: std::net::SocketAddr,
-}
-
-/// 从调用方维护的已建立跨网会话中选择网关；不负责会话登记、READY 维护、数据转发或路由安装。
-pub struct GatewaySelector<'a> {
-    pub sessions: &'a [GatewaySession<'a>],
-}
-
-struct GatewayFacts<'a> {
-    link: bee_core::peering::PeerLinkId,
-    local_scope: &'a bee_core::peering::PeeringScope,
-    remote_scope: &'a bee_core::peering::PeeringScope,
-    import_prefixes: &'a [bee_core::routing::CidrPrefix],
-    gateway_addresses: &'a [IpAddr],
-    endpoint: std::net::SocketAddr,
-    expires_at_ms: u64,
-    needs_rekey: bool,
-    rtt_us: Option<u64>,
-    last_active_ms: u64,
-}
-
-impl GatewaySelector<'_> {
-    /// 输入许可须统一为本地到远端的视角；无匹配时不回退至其他路由。
-    pub fn select_gateway(&self, destination: IpAddr, now: u64) -> Option<GatewayCandidate> {
-        select_gateway_facts(
-            self.sessions.iter().map(|entry| GatewayFacts {
-                link: entry.session.link,
-                local_scope: entry.local_scope,
-                remote_scope: entry.remote_scope,
-                import_prefixes: entry.import_prefixes,
-                gateway_addresses: entry.gateway_addresses,
-                endpoint: entry.endpoint,
-                expires_at_ms: entry.expires_at_ms,
-                needs_rekey: entry.session.data.needs_rekey(now / 1000),
-                rtt_us: entry.rtt_us,
-                last_active_ms: entry.last_active_ms,
-            }),
-            destination,
-            now,
-        )
-    }
-}
-
-fn select_gateway_facts<'a>(
-    sessions: impl Iterator<Item = GatewayFacts<'a>>,
-    destination: IpAddr,
-    now: u64,
-) -> Option<GatewayCandidate> {
-    sessions
-        .filter_map(|entry| {
-            if entry.link.remote_role != bee_core::peering::Role::Gateway
-                || now >= entry.expires_at_ms
-                || entry.needs_rekey
-                || !entry.import_prefixes.iter().any(|p| p.contains(destination))
-            {
-                return None;
-            }
-            let scope = bee_core::peering::effective_scope(entry.local_scope, entry.remote_scope).ok()?;
-            let direction = &scope.publisher_to_recipient;
-            if direction.sources.is_empty() || !direction.destinations.iter().any(|p| p.contains(destination)) {
-                return None;
-            }
-            let candidate = GatewayCandidate {
-                link: entry.link,
-                endpoint: entry.endpoint,
-            };
-            Some((
-                candidate,
-                entry.gateway_addresses.contains(&destination),
-                entry.rtt_us,
-                entry.last_active_ms,
-            ))
-        })
-        .min_by_key(|(candidate, exact, rtt, activity)| {
-            (
-                !exact,
-                !candidate.endpoint.is_ipv6(),
-                rtt.unwrap_or(u64::MAX),
-                std::cmp::Reverse(*activity),
-                candidate.link,
-                candidate.endpoint,
-            )
-        })
-        .map(|(candidate, _, _, _)| candidate)
-}
-
 /// Next hop for one destination: exact members and routed subnets come from the same table.
 fn routed_peer(node: &Node, addresses: &BTreeMap<IpAddr, NodeId>, destination: IpAddr) -> Option<NodeId> {
-    if !addresses.contains_key(&destination)
-        && let Some(route) = node.peering_import(destination)
-    {
-        return (route.local_gateway != node.id() && route.imports(destination))
-            .then(|| node.member_gateway(route))
-            .flatten();
-    }
     if node.routing_enabled() {
         match node.routing_next_hop(destination) {
             Some(bee_core::routing::RoutingNextHop::Peer(peer)) => Some(peer),
@@ -354,13 +239,6 @@ fn routed_peer(node: &Node, addresses: &BTreeMap<IpAddr, NodeId>, destination: I
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MemberSource {
-    SameNetwork,
-    Peering,
-}
-
-/// 已有成员地址优先；命中跨网映射后，仅由该映射授权。
 fn member_source(
     node: &Node,
     addresses: &BTreeMap<IpAddr, NodeId>,
@@ -368,15 +246,13 @@ fn member_source(
     source: IpAddr,
     destination: IpAddr,
     now: u64,
-) -> Option<MemberSource> {
+) -> bool {
     let ordinary_allowed = if let Some(owner) = addresses.get(&source) {
         *owner == ingress
-    } else if let Some(allowed) = node.peering_member_authorizes_remote(ingress, destination, source, now) {
-        return allowed.then_some(MemberSource::Peering);
     } else {
         node.routing_authorizes_ingress(ingress, source, destination, now)
     };
-    (ordinary_allowed && node.check_member_lease(ingress, now, true).is_ok()).then_some(MemberSource::SameNetwork)
+    ordinary_allowed && node.check_member_lease(ingress, now, true).is_ok()
 }
 
 /// 本机交付和已有的 LAN 出口都使用 TUN，只有本机交付受本机服务 ACL 约束。
@@ -393,27 +269,13 @@ fn inbound(destination: IpAddr, local: bool, published: Option<bee_core::routing
     ForwardTo::Lan
 }
 
-enum WaitingSource {
-    Tun(Vec<u8>),
-    Peering(Box<Received>),
-}
-
-impl WaitingSource {
-    fn packet(&mut self) -> &mut Vec<u8> {
-        match self {
-            Self::Tun(packet) => packet,
-            Self::Peering(received) => &mut received.packet,
-        }
-    }
-}
-
 struct Waiting {
     queued_at: u64,
     peer: NodeId,
     epoch: Option<EpochId>,
     flow: FlowKey,
     routing: u64,
-    source: WaitingSource,
+    packet: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -422,7 +284,6 @@ pub struct Bridge {
     reading: bool,
     delivery_pending: bool,
     first_peering_tx: bool,
-    first_peering_rx: bool,
     queue: SendQueue,
     waiting: VecDeque<Waiting>,
     waiting_bytes: usize,
@@ -430,7 +291,6 @@ pub struct Bridge {
     relation_waiting_bytes: usize,
     discovery_waiting: VecDeque<DestinationWait>,
     discovery_waiting_bytes: usize,
-    forwarding: Forwarding,
     membership: bee_core::multicast::membership::MembershipTable,
     effective_membership:
         BTreeMap<bee_core::multicast::membership::MembershipKey, bee_core::multicast::membership::FilterState>,
@@ -1046,8 +906,7 @@ impl Bridge {
                 node.multicast_membership(&self.effective_membership, now);
             }
         }
-        let peering = !node.peering_routes().is_empty();
-        let forwarding = self.host.is_some() || peering;
+        let forwarding = self.host.is_some();
         if let Some((local, addresses)) = view.filter(|_| forwarding) {
             node.check_member_lease(node.id(), now, true)?;
             if self.host.is_some() {
@@ -1068,38 +927,21 @@ impl Bridge {
                     node.multicast_membership(&self.effective_membership, now);
                 }
             }
-            // 单个 UDP socket 满批接收时，同一轮也能交付这些 Peering 包，避免积压占满收件队列。
-            for _ in 0..Node::UDP_RECEIVE_BATCH {
-                let Some(received) = node.receive_peering_ip(wall, now) else {
-                    break;
-                };
-                if let Err(error) = self.remote_peering(node, received, &addresses, (wall, now)) {
-                    self.stats.dropped += 1;
-                    node.record_drop(error);
-                }
-            }
         } else {
             // 无可用地址视图时逐批消费，控制与运输仍在批次之间运行。
             let count = node.inbox.len().min(32);
             node.inbox.drain(..count);
-            let mut dropped = count as u64;
+            let dropped = count as u64;
             if self.host.is_none() {
                 self.stats.no_tun += count as u64;
-            }
-            // 转发暂停时也要消费一整批跨网包，避免旧报文占满与成员共用的收件队列。
-            for _ in 0..Node::UDP_RECEIVE_BATCH {
-                if node.receive_peering_ip(wall, now).is_none() {
-                    break;
-                }
-                dropped += 1;
             }
             self.stats.dropped += dropped;
             if forwarding {
                 node.record_drop_count(Error::Invalid("ADDRESS_FORWARDING_PAUSED"), dropped);
             }
         }
-        self.delivery_pending = node.peering.inbox_len() > 0
-            || (!node.inbox.is_empty() && (peering || self.host.as_ref().is_none_or(|host| !host.write_blocked)));
+        self.delivery_pending = node.peering_pending_delivery()
+            || (!node.inbox.is_empty() && self.host.as_ref().is_none_or(|host| !host.write_blocked));
         Ok(())
     }
 
@@ -1108,12 +950,11 @@ impl Bridge {
         node: &mut Node,
         peer: NodeId,
         flow: FlowKey,
-        mut source: WaitingSource,
+        mut packet: Vec<u8>,
         now: u64,
     ) -> Result<()> {
         node.check_management_access(peer, true, Some(now))?;
-        let packet = source.packet();
-        node.check_packet_acl(peer, true, packet, Some(now))?;
+        node.check_packet_acl(peer, true, &packet, Some(now))?;
         packet.shrink_to_fit();
         let bytes = self.waiting_bytes + packet.capacity();
         if self.waiting.len() >= MAX_WAITING_PACKETS || bytes > MAX_WAITING_BYTES {
@@ -1130,7 +971,7 @@ impl Bridge {
             epoch: node.session_epoch(peer),
             flow,
             routing: node.routing_version(),
-            source,
+            packet,
         });
         self.waiting_bytes = bytes;
         self.sync_queue_stats();
@@ -1152,17 +993,10 @@ impl Bridge {
             let peer = queued.peer;
             let flow = queued.flow;
             let epoch = node.session_epoch(peer);
-            let capacity = queued.source.packet().capacity();
-            let target_matches = match &queued.source {
-                WaitingSource::Tun(_) => {
-                    local.contains(&flow.source)
-                        && routed_peer(node, addresses, flow.destination) == Some(peer)
-                        && (addresses.get(&flow.destination) == Some(&peer)
-                            || node.peering_member_authorizes_remote(peer, flow.source, flow.destination, now)
-                                == Some(true))
-                }
-                WaitingSource::Peering(_) => addresses.get(&flow.destination) == Some(&peer),
-            };
+            let capacity = queued.packet.capacity();
+            let target_matches = local.contains(&flow.source)
+                && routed_peer(node, addresses, flow.destination) == Some(peer)
+                && addresses.get(&flow.destination) == Some(&peer);
             let expired = now.saturating_sub(queued.queued_at) >= PATH_WAIT_MS;
             if expired
                 || queued.routing != node.routing_version()
@@ -1187,42 +1021,28 @@ impl Bridge {
                 continue;
             }
             self.waiting_bytes -= capacity;
-            let sent = match queued.source {
-                WaitingSource::Tun(packet) if !node.mesh_path_ready(peer, now) => {
-                    match self.local_privacy_relay(node, peer, packet, clock) {
-                        Ok(()) => {
-                            self.privacy_flows.insert(flow, (peer, now));
-                            true
-                        }
-                        Err(error) => {
-                            self.stats.dropped += 1;
-                            node.record_drop(error);
-                            false
-                        }
+            let sent = if !node.mesh_path_ready(peer, now) {
+                match self.local_privacy_relay(node, peer, queued.packet, clock) {
+                    Ok(()) => {
+                        self.privacy_flows.insert(flow, (peer, now));
+                        true
+                    }
+                    Err(error) => {
+                        self.stats.dropped += 1;
+                        node.record_drop(error);
+                        false
                     }
                 }
-                WaitingSource::Tun(packet) => {
-                    let result = node
-                        .send_mesh_outcome(peer, flow, &packet, 8, now)
-                        .map(|(_, outcome)| outcome);
-                    if result.as_ref().is_ok_and(|outcome| outcome.sent > 0)
-                        && node.peering_import(flow.destination).is_none()
-                    {
-                        node.routing_note_egress(peer, flow.source, flow.destination, now);
-                    }
-                    let sent = result.is_ok();
-                    Self::note_member_outcome(&mut self.stats, node, result);
-                    sent
+            } else {
+                let result = node
+                    .send_mesh_outcome(peer, flow, &queued.packet, 8, now)
+                    .map(|(_, outcome)| outcome);
+                if result.as_ref().is_ok_and(|outcome| outcome.sent > 0) {
+                    node.routing_note_egress(peer, flow.source, flow.destination, now);
                 }
-                WaitingSource::Peering(received) => {
-                    // 原始报文重新校验会话、地址和当前防火墙规则，成功发送后才登记连接。
-                    self.remote_peering(node, *received, addresses, clock)
-                        .map_err(|error| {
-                            self.stats.dropped += 1;
-                            node.record_drop(error);
-                        })
-                        .is_ok()
-                }
+                let sent = result.is_ok();
+                Self::note_member_outcome(&mut self.stats, node, result);
+                sent
             };
             if sent {
                 self.stats.path_wait.sent(queued.queued_at, now);
@@ -1439,18 +1259,6 @@ impl Bridge {
             if !use_privacy {
                 self.privacy_flows.remove(&flow);
             }
-            if !addresses.contains_key(&flow.destination)
-                && node
-                    .peering_import(flow.destination)
-                    .is_some_and(|route| route.local_gateway == node.id())
-            {
-                self.flush_member_batch(node, &mut batch, now)?;
-                if let Err(error) = self.local_peering(node, LocalIngress::Tun, flow, packet, clock) {
-                    self.stats.dropped += 1;
-                    node.record_drop(error);
-                }
-                continue;
-            }
             // 网关还要把内网回包送回 mesh：此时源是它自己发布前缀内的地址，不是本机地址。
             // 只有本机 publish 能给出这个判断，远端广告的 masquerade 位永远不会。
             if !local.contains(&flow.source) && node.routing_publishes(flow.source).is_none() {
@@ -1488,22 +1296,18 @@ impl Bridge {
             if !aggregate
                 && local.contains(&flow.source)
                 && !node.mesh_path_ready(peer, now)
-                && (addresses.get(&flow.destination) == Some(&peer)
-                    || node.peering_member_authorizes_remote(peer, flow.source, flow.destination, now) == Some(true))
+                && addresses.get(&flow.destination) == Some(&peer)
             {
                 if addresses.get(&flow.destination) == Some(&peer) {
                     let _ = node.privacy_relay_request_member(peer, clock.0);
                 }
-                if let Err(error) = self.wait_for_path(node, peer, flow, WaitingSource::Tun(packet), now) {
+                if let Err(error) = self.wait_for_path(node, peer, flow, packet, now) {
                     self.stats.dropped += 1;
                     node.record_drop(error);
                 }
                 continue;
             }
-            // 跨网映射不使用旧子网路由的地址对返回窗口。
-            if node.peering_import(flow.destination).is_none() {
-                node.routing_note_egress(peer, flow.source, flow.destination, now);
-            }
+            node.routing_note_egress(peer, flow.source, flow.destination, now);
             node.connect_mesh(peer)?;
             if node.is_aggregate_flow(flow) {
                 self.flush_member_batch(node, &mut batch, now)?;
@@ -1681,12 +1485,11 @@ impl Bridge {
         wall: u64,
         now: u64,
     ) {
-        let peering = !node.peering_routes().is_empty();
         // 即使这一批都是完整包，也给成员收件队列一次排空本批 UDP 的机会。
         let mut remaining = Node::UDP_RECEIVE_BATCH;
         while remaining > 0 {
             remaining -= 1;
-            if !peering && self.host.as_ref().is_some_and(|host| host.write_blocked) {
+            if self.host.as_ref().is_some_and(|host| host.write_blocked) {
                 break;
             }
             let Some(received) = node.receive_ip_if(|_| true) else {
@@ -1718,23 +1521,6 @@ impl Bridge {
                     }
                 }
             }
-            if !addresses.contains_key(&flow.destination)
-                && node
-                    .peering_import(flow.destination)
-                    .is_some_and(|route| route.local_gateway == node.id())
-            {
-                if let Err(error) = self.local_peering(
-                    node,
-                    LocalIngress::Member(received.peer),
-                    flow,
-                    received.packet,
-                    (wall, now),
-                ) {
-                    self.stats.dropped += 1;
-                    node.record_drop(error);
-                }
-                continue;
-            }
             let Some(host) = &mut self.host else {
                 self.stats.no_tun += 1;
                 self.stats.dropped += 1;
@@ -1742,10 +1528,10 @@ impl Bridge {
             };
             // 网关收下「目的在自己发布前缀内」的包，交给内核转发到真实内网；
             // 客户端只收自己的地址。
-            let Some(source) = member_source(node, addresses, received.peer, flow.source, flow.destination, now) else {
+            if !member_source(node, addresses, received.peer, flow.source, flow.destination, now) {
                 self.stats.dropped += 1;
                 continue;
-            };
+            }
             // A destination that is one of our own addresses is delivered here and this host's
             // service ACL governs it. A destination inside a prefix we publish is forwarded to the
             // underlay: that port belongs to the LAN service, so applying our own ACL would both
@@ -1789,11 +1575,7 @@ impl Bridge {
                 run = Some(tcp);
             }
             if inbound.service_gated() && flow.protocol == 6 {
-                let allowed = if source == MemberSource::Peering {
-                    node.service_external_tcp_allowed(flow.destination_port, wall, now)
-                } else {
-                    node.service_tcp_allowed(received.peer, flow.destination_port, wall, now)
-                };
+                let allowed = node.service_tcp_allowed(received.peer, flow.destination_port, wall, now);
                 let error = match allowed {
                     Ok(true) => None,
                     Ok(false) => Some(Error::Rpc(RpcFailure::ServiceAclDenied)),
@@ -1815,10 +1597,7 @@ impl Bridge {
                 Ok(()) => self.stats.writes += count,
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     self.stats.dropped += count;
-                    host.write_blocked = peering || !node.inbox.is_empty();
-                    if !peering {
-                        break;
-                    }
+                    host.write_blocked = !node.inbox.is_empty();
                 }
                 Err(error) => {
                     self.stats.dropped += count;
@@ -1860,97 +1639,6 @@ mod tests {
         payload[2..4].copy_from_slice(&destination.to_be_bytes());
         payload[4..6].copy_from_slice(&8u16.to_be_bytes());
         payload
-    }
-
-    #[test]
-    fn peering_member_accepts_first_packet_only_from_the_configured_gateway() {
-        use crate::{autonomy::tests::Lab, peering::PeeringRoute};
-        use bee_core::routing::{AdvertiseGroup, AdvertiseMode, CidrPrefix, Config, Published};
-
-        let mut lab = Lab::new(3);
-        let [b1, b2, other] = [lab.nodes[0].id(), lab.nodes[1].id(), lab.nodes[2].id()];
-        let imported = CidrPrefix::new("10.1.0.0".parse().unwrap(), 24).unwrap();
-        let exported = CidrPrefix::new("10.0.0.0".parse().unwrap(), 24).unwrap();
-        for sender in [0, 2] {
-            // 夹具通过已有发布地址形状发送同网加密报文，不依赖站间转发。
-            lab.nodes[sender]
-                .enable_routing(
-                    Config {
-                        accept: Default::default(),
-                        grants: vec![],
-                        publish: vec![Published {
-                            prefix: imported,
-                            group: AdvertiseGroup::new("test-gateway").unwrap(),
-                            mode: AdvertiseMode::Exclusive,
-                            metric: 1,
-                            masquerade: true,
-                            ttl_secs: 60,
-                        }],
-                        interval_ms: 1_000,
-                    },
-                    None,
-                    0,
-                )
-                .unwrap();
-            lab.nodes[sender].connect_mesh(b2).unwrap();
-        }
-        lab.pump(0, 6_000);
-        let mut packet = member_packet(true, 17, &udp_payload(42, 80));
-        packet[12..16].copy_from_slice(&[10, 1, 0, 5]);
-        packet[16..20].copy_from_slice(&[10, 0, 0, 2]);
-        let flow = ip_flow(&packet).unwrap();
-        lab.nodes[0].send_mesh(b2, flow, &packet, 8, 6_000).unwrap();
-        lab.pump(6_000, 6_000);
-        assert!(lab.nodes[1].receive_ip().is_none());
-
-        let context = bee_core::PeerContextId::derive((lab.nodes[1].trust.network, b1), ([8; 6], [9; 32])).unwrap();
-        lab.nodes[1]
-            .configure_peering_routes(vec![PeeringRoute {
-                context,
-                local_gateway: b1,
-                export_prefixes: vec![exported],
-                import_prefixes: vec![imported],
-            }])
-            .unwrap();
-        lab.nodes[0].send_mesh(b2, flow, &packet, 8, 6_000).unwrap();
-        lab.nodes[2].send_mesh(b2, flow, &packet, 8, 6_000).unwrap();
-        lab.pump(6_000, 6_000);
-        let node = &mut lab.nodes[1];
-        let received = node.receive_ip().unwrap();
-        assert_eq!((received.peer, received.packet), (b1, packet));
-        assert!(node.receive_ip().is_none());
-        let addresses = node
-            .address_view()
-            .unwrap()
-            .entries
-            .into_iter()
-            .map(|entry| (entry.address, entry.node))
-            .collect();
-        assert_eq!(
-            member_source(node, &addresses, b1, flow.source, flow.destination, 6_000),
-            Some(MemberSource::Peering)
-        );
-        assert_eq!(
-            member_source(node, &addresses, other, flow.source, flow.destination, 6_000),
-            None
-        );
-        assert_eq!(
-            member_source(
-                node,
-                &addresses,
-                b1,
-                "10.1.0.255".parse().unwrap(),
-                flow.destination,
-                6_000,
-            ),
-            None
-        );
-        assert_eq!(
-            member_source(node, &addresses, b1, flow.source, "10.0.0.3".parse().unwrap(), 6_000,),
-            None
-        );
-        assert_eq!(routed_peer(node, &addresses, flow.source), Some(b1));
-        assert_eq!(routed_peer(node, &addresses, "10.0.0.3".parse().unwrap()), Some(other));
     }
 
     /// The service ACL belongs to this host's own endpoints. A forwarded packet's destination
@@ -2395,139 +2083,5 @@ mod tests {
             }),
             1
         );
-    }
-}
-
-#[cfg(test)]
-mod peering_gateway_tests {
-    use super::*;
-    use bee_core::peering::{AddressScope, NetworkPairId, PeerLinkId, PeeringScope, Role};
-    use bee_core::routing::CidrPrefix;
-
-    fn scope() -> PeeringScope {
-        PeeringScope {
-            publisher_to_recipient: AddressScope {
-                sources: vec![CidrPrefix::new("10.1.0.0".parse().unwrap(), 24).unwrap()],
-                destinations: vec![CidrPrefix::new("10.2.0.0".parse().unwrap(), 24).unwrap()],
-            },
-            ..Default::default()
-        }
-    }
-
-    fn facts<'a>(scope: &'a PeeringScope, id: u8, endpoint: &str) -> GatewayFacts<'a> {
-        GatewayFacts {
-            link: PeerLinkId {
-                pair: NetworkPairId::derive([1; 6], &[1; 32], [2; 6], &[2; 32]).unwrap(),
-                local_network: [1; 6],
-                remote_network: [2; 6],
-                local_root: [1; 32],
-                remote_root: [2; 32],
-                local_node: [3; 32],
-                remote_node: [id; 32],
-                local_role: Role::Member,
-                remote_role: Role::Gateway,
-            },
-            local_scope: scope,
-            remote_scope: scope,
-            import_prefixes: &scope.publisher_to_recipient.destinations,
-            gateway_addresses: &[],
-            endpoint: endpoint.parse().unwrap(),
-            expires_at_ms: 5000,
-            needs_rekey: false,
-            rtt_us: Some(100),
-            last_active_ms: 100,
-        }
-    }
-
-    #[test]
-    fn peering_gateway_matching_import() {
-        let scope = scope();
-        let found = select_gateway_facts(
-            [facts(&scope, 4, "192.0.2.1:1234")].into_iter(),
-            "10.2.0.20".parse().unwrap(),
-            1000,
-        )
-        .unwrap();
-        assert_eq!(found.link.remote_node, [4; 32]);
-    }
-
-    #[test]
-    fn peering_gateway_rejects_nonmatching_or_unapproved_prefix() {
-        let scope = scope();
-        let mut entry = facts(&scope, 4, "192.0.2.1:1234");
-        assert!(
-            select_gateway_facts(
-                [facts(&scope, 4, "192.0.2.1:1234")].into_iter(),
-                "10.3.0.1".parse().unwrap(),
-                1000
-            )
-            .is_none()
-        );
-        entry.import_prefixes = &[];
-        assert!(select_gateway_facts([entry].into_iter(), "10.2.0.1".parse().unwrap(), 1000).is_none());
-        let mut narrowed = scope.clone();
-        narrowed.publisher_to_recipient.destinations.clear();
-        let mut entry = facts(&scope, 4, "192.0.2.1:1234");
-        entry.remote_scope = &narrowed;
-        assert!(select_gateway_facts([entry].into_iter(), "10.2.0.1".parse().unwrap(), 1000).is_none());
-    }
-
-    #[test]
-    fn peering_gateway_own_address_precedes_ipv6() {
-        let scope = scope();
-        let addresses = ["10.2.0.20".parse().unwrap()];
-        let mut own = facts(&scope, 4, "192.0.2.1:1234");
-        own.gateway_addresses = &addresses;
-        let v6 = facts(&scope, 5, "[2001:db8::1]:1234");
-        assert_eq!(
-            select_gateway_facts([v6, own].into_iter(), addresses[0], 1000)
-                .unwrap()
-                .link
-                .remote_node,
-            [4; 32]
-        );
-    }
-
-    #[test]
-    fn peering_gateway_ranks_ipv6_rtt_and_activity() {
-        let scope = scope();
-        let dst = "10.2.0.1".parse().unwrap();
-        let mut v4 = facts(&scope, 4, "192.0.2.1:1234");
-        v4.rtt_us = Some(1);
-        let mut slow = facts(&scope, 5, "[2001:db8::1]:1234");
-        slow.rtt_us = Some(50);
-        let mut earlier = facts(&scope, 6, "[2001:db8::2]:1234");
-        earlier.rtt_us = Some(10);
-        let mut recent = facts(&scope, 7, "[2001:db8::3]:1234");
-        recent.rtt_us = Some(10);
-        recent.last_active_ms = 200;
-        assert_eq!(
-            select_gateway_facts([v4, slow, earlier, recent].into_iter(), dst, 1000)
-                .unwrap()
-                .link
-                .remote_node,
-            [7; 32]
-        );
-    }
-
-    #[test]
-    fn peering_gateway_session_expiry_and_rekey() {
-        let scope = scope();
-        let dst = "10.2.0.1".parse().unwrap();
-        assert!(select_gateway_facts([facts(&scope, 4, "192.0.2.1:1234")].into_iter(), dst, 4999).is_some());
-        assert!(select_gateway_facts([facts(&scope, 4, "192.0.2.1:1234")].into_iter(), dst, 5000).is_none());
-        let mut entry = facts(&scope, 4, "192.0.2.1:1234");
-        entry.needs_rekey = true;
-        assert!(select_gateway_facts([entry].into_iter(), dst, 1000).is_none());
-    }
-
-    #[test]
-    fn peering_gateway_no_available_session() {
-        let scope = scope();
-        let dst = "10.2.0.1".parse().unwrap();
-        assert!(select_gateway_facts(std::iter::empty(), dst, 1000).is_none());
-        let mut entry = facts(&scope, 4, "192.0.2.1:1234");
-        entry.link.remote_role = Role::Member;
-        assert!(select_gateway_facts([entry].into_iter(), dst, 1000).is_none());
     }
 }

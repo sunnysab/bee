@@ -19,10 +19,9 @@ pub use bee_core::identity::Identity;
 pub use bee_core::management::{
     Action, AddMember, AddressClaimId, AddressClaimKind, CapacityKind, CapacityTable, Commit, CommitId, DhtMode,
     Effect, GovernanceError, GrantCapability, Op, OpId, OperationClaims, PERMANENT, PacketAddrMatch, PacketFilterRule,
-    PacketProto, PeeringApproval, PeeringRelay, PoolId, PoolKind, PrincipalId, PutAclRule, PutFirewallRule,
-    PutPathPolicy, RealmId, ReleaseAddress, RemoveAclRule, RemoveFirewallRule, RemoveMember, RemovePacketAclRule,
-    RemovePathPolicy, ReserveAddress, ResourceId, RevokeCapability, RuleId, Scope, SetConnectivityPolicy,
-    SetGuestPolicy, SetIpPool,
+    PacketProto, PoolId, PoolKind, PrincipalId, PutAclRule, PutFirewallRule, PutPathPolicy, RealmId, ReleaseAddress,
+    RemoveAclRule, RemoveFirewallRule, RemoveMember, RemovePacketAclRule, RemovePathPolicy, ReserveAddress, ResourceId,
+    RevokeCapability, RuleId, Scope, SetConnectivityPolicy, SetGuestPolicy, SetIpPool,
 };
 pub use bee_core::membership::{Ticket, TicketClaims};
 pub use bee_core::path_policy::{Enforcement, PathFamily, RoutePolicy};
@@ -59,7 +58,7 @@ pub use bee_node::management_rpc::{
     OuterFamily, PathKind, PathPolicyFamily, PathPolicyOrigin, PathPolicyRoute, RejoinImported, RejoinInputFormat,
     RejoinPrepareState, RejoinPrepared, RejoinPublishState, RejoinRequirements, RoutingAdvertiseMode,
     RoutingAdvertisementRecord, RoutingConflictRecord, RoutingExpiryRecord, RoutingObservation, RoutingRefused,
-    RoutingRouteRecord, RoutingRouteStatus, StatisticsMode, TransitGrantIssued,
+    RoutingRouteRecord, RoutingRouteStatus, StatisticsMode,
 };
 
 #[cfg(any(target_os = "linux", windows))]
@@ -72,20 +71,18 @@ pub use bee_node::member_control::{
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::status::{
-    ConnectivitySummary, DhtAvailable, DhtStatus, DhtUnsupported, DirectProbeEventStatus, GatewayDnsStatus, HeadRef,
-    KernelDataplaneMode, KernelDataplaneStatus, KernelPolicyStatus, KernelPreference, ManagementCapacity,
-    ManagementCondition, ManagementExhaustion, ManagementStatus, MappingObservationStatus, MappingSampleStatus,
-    MappingSummaryStatus, MtuStatus, NodeStatus, NodeStatusResponse, PeerGatewayCandidate, PeerStatus,
-    PeeringControlStatus, PeeringDeclarationStatus, PeeringHandshakeState, PeeringKeepaliveStatus, PeeringMapping,
-    PeeringPmtuStatus, PeeringRelayPeerStatus, PeeringRelayStatus, PeeringRole, PeeringStatus, PeeringTargetRoute,
-    PeeringTrafficStatus, PeeringTransitStatus, PlatformStatus, PunchAnnouncementRejectionStatus, ResourceUsage,
-    StunObservationStatus, TransportStatusResponse, TransportWaitResponse, WindowsTunApplied, WindowsTunStatus,
+    ConnectivitySummary, DhtAvailable, DhtStatus, DhtUnsupported, DirectProbeEventStatus, HeadRef, KernelDataplaneMode,
+    KernelDataplaneStatus, KernelPolicyStatus, KernelPreference, ManagementCapacity, ManagementCondition,
+    ManagementExhaustion, ManagementStatus, MappingObservationStatus, MappingSampleStatus, MappingSummaryStatus,
+    MtuStatus, NodeStatus, NodeStatusResponse, PeerStatus, PeeringPurposeStatus, PeeringRelationStatus, PeeringStatus,
+    PlatformStatus, PunchAnnouncementRejectionStatus, ResourceUsage, StunObservationStatus, TransportStatusResponse,
+    TransportWaitResponse, WindowsTunApplied, WindowsTunStatus,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use client::{
     Acl, Audit, Bench, BenchTarget, Client, ClientError, Config, Connectivity, Exposure, Firewall, Governance, Guest,
     Ipam, Listing, LocalControl, MappingConfig, Members, Network, NetworkExport, NodeControl, Observability, Page,
-    Peering, PolicyScope, Proxy, Rejoin, Requests, Services, Tickets, TransitIssueRequest,
+    Peering, PolicyScope, Proxy, Rejoin, Requests, Services, Tickets,
 };
 
 #[cfg(any(target_os = "linux", windows))]

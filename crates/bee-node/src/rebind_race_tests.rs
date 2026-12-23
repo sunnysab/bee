@@ -68,7 +68,6 @@ fn challenge_parts(payload: &Payload) -> ([u8; 16], [u8; 16], [u8; 16], u32) {
             path,
             challenge,
             candidate,
-            mtu_blocked: false,
         } => (*id, *path, *challenge, *candidate),
         other => panic!("expected a challenge PROBE, got {other:?}"),
     }

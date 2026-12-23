@@ -182,7 +182,6 @@ message RequestsGetRequest {
     ConnectivitySeedsReplaceRequest connectivity_seeds_replace = 20;
     NodeBenchStartRequest node_bench_start = 13;
     TicketsAdmitRequest tickets_admit = 78;
-    PeeringTransitIssueRequest peering_transit_issue = 76;
     PeeringInstallAccessCredentialRequest peering_install_access_credential = 83;
     PeeringInstallRevocationRequest peering_install_revocation = 84;
     PeeringInstallIssuerDelegationRequest peering_install_issuer_delegation = 85;
@@ -281,19 +280,6 @@ message GuestBundleRequest {
 
 message ExposureLeaseRequest {
   optional ExposureLeaseDto lease = 1;
-}
-
-message PeeringTransitIssueRequest {
-  // @len 32
-  optional bytes holder = 1;
-  // @len 32
-  optional bytes audience = 2;
-  // @len 32
-  optional bytes declaration = 3;
-  optional string source = 4;
-  optional string destination = 5;
-  // @json decimal
-  optional uint64 revision = 6;
 }
 
 message PeeringInstallAccessCredentialRequest {
@@ -678,7 +664,6 @@ message OperationResult {
     TicketIssuance ticket_issuance = 5;
     RejoinPrepared rejoin_prepared = 6;
     RejoinImported rejoin_imported = 7;
-    TransitGrantIssued transit_grant = 8;
     NodeDisconnectResponse node_disconnect = 9;
     NodeStopped node_stopped = 10;
     StunStarted stun_started = 11;

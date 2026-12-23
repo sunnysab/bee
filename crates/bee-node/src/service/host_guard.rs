@@ -55,7 +55,6 @@ impl Node {
             endpoints.insert(carrier.local_addr()?.ip());
             endpoints.insert(carrier.peer_addr()?.ip());
         }
-        endpoints.extend(self.peering.endpoint_ips());
         endpoints.extend(self.candidates.values().map(|(address, _)| address.ip()));
         endpoints.extend(self.transports.rebind_tuples.keys().map(|(_, address)| address.ip()));
         endpoints.extend(self.transports.rebind_selected.values().map(|address| address.ip()));

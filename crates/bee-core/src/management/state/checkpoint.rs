@@ -358,13 +358,6 @@ impl State {
                 .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
         }
-        for (key, old) in &previous.peering_relays {
-            let new = self
-                .peering_relays
-                .get(key)
-                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
-            self.latest(old.op, None, new.op, None, old.relay == new.relay)?;
-        }
         for (key, old) in &previous.peering_relations {
             let new = self
                 .peering_relations
@@ -684,17 +677,6 @@ impl State {
                 OpId::NONE,
             )?;
         }
-        for entry in self.peering_approvals.values() {
-            add(
-                entry.op,
-                Action::PeeringApproval(entry.approval.clone()),
-                zero,
-                OpId::NONE,
-            )?;
-        }
-        for entry in self.peering_relays.values() {
-            add(entry.op, Action::PeeringRelay(entry.relay.clone()), zero, OpId::NONE)?;
-        }
         for entry in self.peering_relations.values() {
             add(
                 entry.op,
@@ -954,14 +936,6 @@ impl State {
             }
             if let Some(deleted) = entry.deleted {
                 ensure(self.ops.get(&deleted) > self.ops.get(&entry.op))?;
-            }
-        }
-        for entry in self.peering_relays.values() {
-            if entry.relay.expected_op != OpId::NONE {
-                ensure(
-                    self.ops.contains_key(&entry.relay.expected_op)
-                        && self.ops.get(&entry.relay.expected_op) < self.ops.get(&entry.op),
-                )?;
             }
         }
         for (key, entry) in &self.peering_relations {

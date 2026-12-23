@@ -312,7 +312,6 @@ journal_operations! {
     ConnectivitySeedsReplace => "connectivity.seeds_replace",
     NodeBenchStart => "node.bench_start",
     TicketsAdmit => "tickets.admit",
-    PeeringTransitIssue => "peering.transit_issue",
     PeeringInstallAccessCredential => "peering.install_access_credential",
     PeeringInstallRevocation => "peering.install_revocation",
     PeeringInstallIssuerDelegation => "peering.install_issuer_delegation",

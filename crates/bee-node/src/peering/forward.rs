@@ -3,10 +3,7 @@
 //! 转发跳只负责转交密文外层的成员信封；最终接收端重新核对发起成员凭据、访问凭据、
 //! 关系代次、本侧规则和资源策略，不把转发者身份当作最终业务主体。
 
-use crate::{
-    Node,
-    peering::{ForwardingIdentity, ForwardingSession},
-};
+use crate::{Node, peering::ForwardingSession};
 use bee_core::{
     Error, NodeId, Result, RpcFailure,
     management::AddressClaimKind,
@@ -833,14 +830,7 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
         }
         self.check_packet_acl(target, true, packet, Some(now))?;
-        let forwarding = ForwardingSession {
-            identity: ForwardingIdentity::Dynamic([0; 16]),
-            generation: 1,
-            data_epoch: [0; 16],
-            authorized_until: wall.saturating_add(60),
-            expires_at_ms: 0,
-            remote: target,
-        };
+        let forwarding = ForwardingSession { remote: target };
         let admission = self.peering_authorize_relation(relation, forwarding, self.id(), true, packet, wall)?;
         let Some(credential) = self
             .peering
@@ -885,14 +875,7 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
         }
         self.check_packet_acl(target, true, packet, Some(now))?;
-        let forwarding = ForwardingSession {
-            identity: ForwardingIdentity::Dynamic([0; 16]),
-            generation: 1,
-            data_epoch: [0; 16],
-            authorized_until: wall.saturating_add(60),
-            expires_at_ms: 0,
-            remote: target,
-        };
+        let forwarding = ForwardingSession { remote: target };
         let admission = self.peering_authorize_relation(relation, forwarding, self.id(), true, packet, wall)?;
         let Some(credential) = self
             .peering
@@ -1085,11 +1068,6 @@ impl Node {
                     return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
                 }
                 let forwarding = ForwardingSession {
-                    identity: ForwardingIdentity::Dynamic([0; 16]),
-                    generation: 1,
-                    data_epoch: [0; 16],
-                    authorized_until: wall.saturating_add(60),
-                    expires_at_ms: 0,
                     remote: envelope.sender,
                 };
                 let _ =
@@ -1232,11 +1210,6 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
         }
         let forwarding = ForwardingSession {
-            identity: ForwardingIdentity::Dynamic([0; 16]),
-            generation: 1,
-            data_epoch: [0; 16],
-            authorized_until: wall.saturating_add(60),
-            expires_at_ms: 0,
             remote: envelope.sender,
         };
         let _ = self.peering_authorize_relation(relation, forwarding, self.id(), false, &envelope.payload, wall)?;

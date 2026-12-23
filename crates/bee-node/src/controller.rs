@@ -1,8 +1,6 @@
 //! Demand-driven Planner → existing Noise/Installer → READY Manager integration.
 use crate::egress::TransmitOutcome;
 use crate::{Node, ReadyTransport};
-#[cfg(target_os = "linux")]
-use bee_core::PeerContextId;
 use bee_core::RpcFailure;
 use bee_core::path_policy::{CompiledPathPolicy, Effective, Origin, PathFamily, PolicyAuthority, RoutePolicy};
 use bee_core::{
@@ -127,8 +125,6 @@ pub(crate) struct State {
     targets: BTreeMap<NodeId, Target>,
     manager: Manager,
     routes: BTreeMap<NodeId, NodeId>,
-    #[cfg(target_os = "linux")]
-    peering_routes: BTreeMap<PeerContextId, crate::peering::PeeringRoute>,
     next_tick: u64,
     prepared: BTreeMap<NodeId, Vec<Managed>>,
 }
@@ -226,8 +222,6 @@ impl State {
             targets: BTreeMap::new(),
             manager,
             routes: BTreeMap::new(),
-            #[cfg(target_os = "linux")]
-            peering_routes: BTreeMap::new(),
             next_tick: 0,
             prepared: BTreeMap::new(),
         }
@@ -241,49 +235,6 @@ pub struct Resources {
     pub flows: usize,
 }
 impl Node {
-    /// 把当前获准的中继伪邻接投影到本网规划图；真实直连边存在时保持其更低的代价。
-    fn project_relay_graph(&self, graph: &mut GraphSnapshot) {
-        use bee_core::topology::{LinkView, NodeView};
-        let own = self.id();
-        for (peer, binding) in &self.peering.relay.peers {
-            let (Ok(own_member), Ok(peer_member)) = (self.trust.member(&own), self.trust.member(peer)) else {
-                continue;
-            };
-            graph.nodes.entry(own).or_insert_with(|| NodeView {
-                id: own,
-                relay: own_member.relay,
-                data: own_member.data,
-                boot: self
-                    .enrollment
-                    .as_ref()
-                    .map_or_else(|| [1; 16], |state| state.autonomy.boot_id()),
-            });
-            graph.nodes.entry(*peer).or_insert_with(|| NodeView {
-                id: *peer,
-                relay: peer_member.relay,
-                data: peer_member.data,
-                boot: [1; 16],
-            });
-            if !graph
-                .links
-                .iter()
-                .any(|link| (link.a == own && link.b == *peer) || (link.a == *peer && link.b == own))
-            {
-                let transport = if binding.synthetic.is_ipv6() {
-                    bee_core::transport::TransportKind::Udp6
-                } else {
-                    bee_core::transport::TransportKind::Udp4
-                };
-                graph.links.push(LinkView {
-                    a: own,
-                    b: *peer,
-                    transport,
-                    cost: 900_000,
-                });
-            }
-        }
-    }
-
     #[cfg(target_os = "linux")]
     fn interface_constraints(&self, mut constraints: PlanConstraints) -> PlanConstraints {
         if let Some(preference) = self.path_runtime.family_preferences.first()
@@ -989,32 +940,7 @@ impl Node {
         ttl: u8,
         now: u64,
     ) -> Result<(Selected, TransmitOutcome)> {
-        self.native_operation(|node| {
-            node.send_mesh_active(
-                peer,
-                flow,
-                packet,
-                ttl,
-                now,
-                #[cfg(target_os = "linux")]
-                None,
-            )
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn send_peering_to_member(
-        &mut self,
-        context: bee_core::PeerContextId,
-        peer: NodeId,
-        flow: FlowKey,
-        packet: &[u8],
-        now: u64,
-    ) -> Result<Selected> {
-        self.native_operation(|node| {
-            node.send_mesh_active(peer, flow, packet, 8, now, Some(context))
-                .map(|(selected, _)| selected)
-        })
+        self.native_operation(|node| node.send_mesh_active(peer, flow, packet, ttl, now))
     }
 
     fn send_mesh_active(
@@ -1024,21 +950,13 @@ impl Node {
         packet: &[u8],
         ttl: u8,
         now: u64,
-        #[cfg(target_os = "linux")] peering: Option<bee_core::PeerContextId>,
     ) -> Result<(Selected, TransmitOutcome)> {
         let send = self.select_mesh(peer, flow, packet, now)?;
-        let (outcome, result) = match self.send_packet_active_tracked(
-            send.selected.path,
-            packet,
-            ttl,
-            Some(send.ipv6),
-            now,
-            #[cfg(target_os = "linux")]
-            peering,
-        ) {
-            Ok((_frames, outcome)) => (outcome, Ok(())),
-            Err(error) => (TransmitOutcome::default(), Err(error)),
-        };
+        let (outcome, result) =
+            match self.send_packet_active_tracked(send.selected.path, packet, ttl, Some(send.ipv6), now) {
+                Ok((_frames, outcome)) => (outcome, Ok(())),
+                Err(error) => (TransmitOutcome::default(), Err(error)),
+            };
         let selected = self.finish_mesh(send, result, now)?;
         Ok((selected, outcome))
     }
@@ -1059,7 +977,7 @@ impl Node {
                 return Ok(packets
                     .drain(..)
                     .map(|(peer, flow, packet)| {
-                        node.send_mesh_active(peer, flow, &packet, 8, now, None)
+                        node.send_mesh_active(peer, flow, &packet, 8, now)
                             .map(|(selected, _)| selected)
                     })
                     .collect());
@@ -1394,21 +1312,8 @@ impl Node {
         if now < e.controller.next_tick {
             return Ok(());
         }
-        // 新治理视图已发布但桥接器尚未确认转发表时，网关检查会暂时拒绝所有路径。
-        // 保留本轮调度机会，沿用收包等待上限，确认后按新视图重新选路。
-        #[cfg(target_os = "linux")]
-        if !self.peering.dynamic_links.is_empty()
-            && self
-                .management_plane
-                .as_ref()
-                .is_some_and(|plane| plane.awaiting_route_confirmation())
-        {
-            return Ok(());
-        }
         e.controller.next_tick = now.saturating_add(200);
         let mut graph = e.autonomy.topology.snapshot(&e.members, wall, now);
-        #[cfg(target_os = "linux")]
-        let cross = e.autonomy.topology.cross_adjacency(wall, now);
         self.path_runtime.fallback_paths.retain(|path| {
             matches!(
                 self.path_runtime.paths.phase(*path),
@@ -1423,7 +1328,6 @@ impl Node {
             }
         }
         self.project_management_graph(&mut graph, wall, now);
-        self.project_relay_graph(&mut graph);
         self.control_routes(&graph, now);
         let edges: BTreeSet<_> = graph.links.iter().map(|l| (l.a.min(l.b), l.a.max(l.b))).collect();
         let targets: Vec<_> = self
@@ -1458,134 +1362,9 @@ impl Node {
                 self.record_drop(error);
             }
         }
-        // 控制路由可达时，业务路径仍可能受本机路径策略限制。等本轮建路结果更新后再选网关。
-        #[cfg(target_os = "linux")]
-        {
-            self.withdraw_revoked_transit(wall, now);
-            self.publish_gateways(wall, now, false);
-            self.control_peering_routes(&graph, &cross, wall, now);
-            self.select_member_gateways(&graph, wall, now);
-        }
         Ok(())
     }
-    #[cfg(target_os = "linux")]
-    pub(crate) fn gateway_advertised(&self, gateway: NodeId, context: PeerContextId, wall: u64, now: u64) -> bool {
-        self.enrollment
-            .as_ref()
-            .and_then(|e| e.autonomy.topology.gateway_contexts(&gateway, wall, now))
-            .is_some_and(|contexts| contexts.iter().any(|hint| *hint == context.bytes()[..16]))
-    }
 
-    #[cfg(target_os = "linux")]
-    fn gateway_reachable(&self, graph: &GraphSnapshot, gateway: NodeId, now: u64) -> bool {
-        graph.nodes.contains_key(&gateway)
-            && self
-                .enrollment
-                .as_ref()
-                .is_some_and(|state| state.controller.routes.contains_key(&gateway))
-            && self.check_member_lease(gateway, now, true).is_ok()
-            && self.check_management_access(gateway, true, Some(now)).is_ok()
-            && self.mesh_path_ready(gateway, now)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn select_member_gateways(&mut self, graph: &GraphSnapshot, wall: u64, now: u64) {
-        let state = self.enrollment.as_ref().expect("enabled");
-        let mut groups = std::mem::take(&mut self.peering.gateway_groups);
-        for group in groups.values_mut() {
-            let eligible = |&(gateway, context): &(NodeId, PeerContextId)| {
-                self.gateway_advertised(gateway, context, wall, now) && self.gateway_reachable(graph, gateway, now)
-            };
-            let best = group.candidates.iter().copied().find(eligible);
-            let previous = group.recovering.take();
-            // 首选和故障转移不等待。仅在当前网关仍可用时，要求优先级更高的网关再次发布公告。
-            if let Some((gateway, _)) = best
-                && best != group.selected
-                && group.selected.as_ref().is_some_and(eligible)
-            {
-                let boot = graph.nodes[&gateway].boot;
-                let Some(record) = state.autonomy.topology.gateway_record(&gateway, wall, now) else {
-                    continue;
-                };
-                if !previous.is_some_and(|pending| {
-                    pending.gateway == gateway && pending.boot == boot && record.sequence > pending.sequence
-                }) {
-                    group.recovering = Some(crate::peering::GatewayRecovery {
-                        gateway,
-                        boot,
-                        sequence: record.sequence,
-                    });
-                    continue;
-                }
-            }
-            group.selected = best;
-        }
-        self.peering.gateway_groups = groups;
-    }
-
-    #[cfg(target_os = "linux")]
-    fn control_peering_routes(
-        &mut self,
-        graph: &GraphSnapshot,
-        cross: &bee_core::topology::CrossAdjacency,
-        wall: u64,
-        now: u64,
-    ) {
-        let own = self.id();
-        let mut desired = BTreeMap::new();
-        for (link, direct) in self.configured_dynamic_routes() {
-            let mut best = None;
-            for (&(a, b), edge) in &cross.edges {
-                let (gateway, remote) = if edge.a_network == link.local_network && edge.b_network == link.remote_network
-                {
-                    (a, b)
-                } else if edge.b_network == link.local_network && edge.a_network == link.remote_network {
-                    (b, a)
-                } else {
-                    continue;
-                };
-                if gateway == own
-                    || remote != link.remote_node
-                    || edge.peering != link.pair.bytes()[..16]
-                    || !graph.nodes.get(&gateway).is_some_and(|node| node.data && node.relay)
-                    || !self.transit_advertised(direct, gateway, edge.proof, wall, now)
-                    || !self.gateway_reachable(graph, gateway, now)
-                {
-                    continue;
-                }
-                let choice = (edge.cost, gateway);
-                if best.is_none_or(|current| choice < current) {
-                    best = Some(choice);
-                }
-            }
-            if let Some((_, gateway)) = best
-                && let Ok(context) =
-                    PeerContextId::derive((link.local_network, gateway), (link.remote_network, link.remote_node))
-            {
-                let mut route = direct.clone();
-                route.context = context;
-                route.local_gateway = gateway;
-                desired.insert(context, route);
-            }
-        }
-        let prior = std::mem::take(&mut self.enrollment.as_mut().expect("enabled").controller.peering_routes);
-        for (context, route) in &prior {
-            if desired.get(context) != Some(route) {
-                self.remove_control_peering_route(route);
-            }
-        }
-        let mut installed = BTreeMap::new();
-        for (context, route) in desired {
-            if prior.get(&context) == Some(&route) && self.peering_routes().contains(&route) {
-                installed.insert(context, route);
-            } else if let Err(error) = self.add_peering_route(route.clone()) {
-                self.record_drop(error);
-            } else {
-                installed.insert(context, route);
-            }
-        }
-        self.enrollment.as_mut().expect("enabled").controller.peering_routes = installed;
-    }
     fn control_routes(&mut self, graph: &GraphSnapshot, now: u64) {
         let own = self.id();
         let live = self.links(now);

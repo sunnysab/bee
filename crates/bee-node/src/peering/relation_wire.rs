@@ -3,7 +3,7 @@
 //! 该路径直接连接两个网络的最终成员，不经传统动态/静态 Peering 配置。
 
 #[cfg(any(target_os = "linux", windows))]
-use super::{ForwardingIdentity, ForwardingSession};
+use super::ForwardingSession;
 use crate::Node;
 use bee_core::routing::reserved_destination;
 use bee_core::{
@@ -71,6 +71,10 @@ struct RelationSession {
 }
 
 impl RelationWireState {
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.inbox.is_empty()
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     fn test_candidates(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> Vec<(usize, SocketAddr)> {
         self.peer_endpoints
@@ -644,8 +648,6 @@ impl Node {
                 addresses.insert(peer.ip());
             }
         }
-        #[cfg(target_os = "linux")]
-        addresses.extend(self.peering.endpoint_ips());
         addresses.extend(self.candidates.values().map(|(address, _)| address.ip()));
         addresses.extend(self.transports.rebind_tuples.keys().map(|(_, address)| address.ip()));
         addresses.extend(self.transports.rebind_selected.values().map(|address| address.ip()));
@@ -929,14 +931,7 @@ impl Node {
         {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
-        let forwarding = ForwardingSession {
-            identity: ForwardingIdentity::Dynamic([0; 16]),
-            generation: 1,
-            data_epoch: [0; 16],
-            authorized_until: wall.saturating_add(60),
-            expires_at_ms: 0,
-            remote: peer,
-        };
+        let forwarding = ForwardingSession { remote: peer };
         let ip = PacketView::parse(packet)?;
         let _ = ip.tun_transport()?;
         if !self.peering_relation_owns_address(ip.source(), wall) {
@@ -1242,14 +1237,7 @@ impl Node {
             }
             return Ok(());
         }
-        let forwarding = ForwardingSession {
-            identity: ForwardingIdentity::Dynamic([0; 16]),
-            generation: 1,
-            data_epoch: [0; 16],
-            authorized_until: wall.saturating_add(60),
-            expires_at_ms: 0,
-            remote: peer,
-        };
+        let forwarding = ForwardingSession { remote: peer };
         let ip = PacketView::parse(&plaintext)?;
         let transport = ip.tun_transport()?;
         if !self.peering_relation_owns_address(ip.destination(), wall) {

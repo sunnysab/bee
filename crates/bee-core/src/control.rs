@@ -96,42 +96,6 @@ impl ControlSender {
         self.encode_scoped(identity, network_scope(network), recipient, payload, now, UDP_MAX)
     }
 
-    pub fn encode_peering(
-        &mut self,
-        identity: &Identity,
-        trust: &crate::peering::PeeringTrust,
-        payload: &Payload,
-        now: u64,
-    ) -> Result<Vec<u8>> {
-        if identity.id() != trust.local().1 {
-            return Err(Error::Invalid("BAD_PEERING_CONTROL"));
-        }
-        if !matches!(
-            payload,
-            Payload::Signal {
-                mode: SessionMode::Peering,
-                ..
-            } | Payload::PeeringReady { .. }
-                | Payload::Probe { .. }
-                | Payload::ProbeAck { .. }
-        ) {
-            return Err(Error::Decode(crate::DecodeError::InvalidValue {
-                field: "peering control",
-                reason: "payload is not permitted in peering scope",
-            }));
-        }
-        let mut frame = self.encode_scoped(
-            identity,
-            trust.context().bytes(),
-            trust.remote().1,
-            payload,
-            now,
-            UDP_MAX,
-        )?;
-        frame[6] = 1;
-        Ok(frame)
-    }
-
     /// 跨网控制帧使用完整的会话上下文，不截短为网络编号。
     pub fn encode_context(
         &mut self,

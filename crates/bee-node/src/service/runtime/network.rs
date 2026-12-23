@@ -96,9 +96,9 @@ fn replace_socket(
     index: usize,
     link: &bee_interface::InterfaceInfo,
     address: Endpoint,
-    now: u64,
+    _now: u64,
 ) -> bee_core::Result<()> {
-    if node.transports.tuple_owner(address).is_some() || node.peering.occupies(address) {
+    if node.transports.tuple_owner(address).is_some() {
         return Err(bee_core::Error::Rpc(bee_core::RpcFailure::SelfEndpointHint));
     }
     node.native_io.check_alive()?;
@@ -117,7 +117,6 @@ fn replace_socket(
     node.transports
         .peering_mtu
         .retain(|key, _| key.endpoint.socket != index);
-    node.peering.local_address_changed(index, now);
     Ok(())
 }
 
@@ -456,9 +455,9 @@ fn install_binding(
     slot: usize,
     candidate: &bind_plan::BindCandidate,
     link: Option<&(u32, String)>,
-    now: u64,
+    _now: u64,
 ) -> bee_core::Result<()> {
-    if node.transports.tuple_owner(candidate.address).is_some() || node.peering.occupies(candidate.address) {
+    if node.transports.tuple_owner(candidate.address).is_some() {
         return Err(bee_core::Error::Rpc(bee_core::RpcFailure::SelfEndpointHint));
     }
     node.transport_policy()
@@ -478,7 +477,6 @@ fn install_binding(
         node.transports.pmtu_socket_ready.resize(slot + 1, None);
     }
     node.transports.pmtu_socket_ready[slot] = ready;
-    node.peering.local_address_changed(slot, now);
     Ok(())
 }
 

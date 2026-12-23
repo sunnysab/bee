@@ -31,23 +31,6 @@ mod id {
 
 pub use crate::management_rpc::HeadRef;
 
-mod nested_id {
-    use super::*;
-
-    pub fn serialize<S: serde::Serializer>(value: &Option<Option<[u8; 32]>>, serializer: S) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(Some(id)) => Hex(*id).serialize(serializer),
-            _ => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Option<[u8; 32]>>, D::Error> {
-        Ok(Some(Option::<Hex<32>>::deserialize(deserializer)?.map(|id| id.0)))
-    }
-}
-
 mod nested_head {
     use super::*;
 
@@ -188,11 +171,8 @@ pub struct WindowsTunApplied {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeeringStatus {
     pub configured: bool,
-    pub mappings: Vec<PeeringMapping>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<PeeringRelationStatus>,
-    #[serde(default, skip_serializing_if = "PeeringRelayStatus::is_empty")]
-    pub relay: PeeringRelayStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,7 +198,6 @@ pub struct PeeringRelationStatus {
     pub relay: PeeringPurposeStatus,
     pub resources: PeeringPurposeStatus,
     pub member_sessions: u64,
-    pub gateway_sessions: u64,
     pub relation_sessions: u64,
     pub privacy_member_sessions: u64,
     pub forward_routes: u64,
@@ -238,212 +217,6 @@ pub struct PeeringRelationStatus {
     pub missing: Vec<String>,
 }
 
-/// 跨网中继的本地授权与流量投影；不暴露密文或密钥。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeeringRelayStatus {
-    pub configured: usize,
-    pub active: usize,
-    pub forwarded_frames: u64,
-    pub forwarded_bytes: u64,
-    pub rejected_frames: u64,
-    pub peers: Vec<PeeringRelayPeerStatus>,
-}
-
-impl PeeringRelayStatus {
-    pub fn is_empty(&self) -> bool {
-        self.configured == 0
-            && self.active == 0
-            && self.forwarded_frames == 0
-            && self.forwarded_bytes == 0
-            && self.rejected_frames == 0
-            && self.peers.is_empty()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeeringRelayPeerStatus {
-    #[serde(with = "id")]
-    pub peer: NodeId,
-    #[serde(with = "id")]
-    pub relay: NodeId,
-    #[serde(with = "id")]
-    pub remote_network: NetworkId,
-    pub synthetic: SocketAddr,
-    pub valid_until: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeeringRole {
-    Member,
-    Gateway,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeeringHandshakeState {
-    Waiting,
-    Handshaking,
-    Established,
-    NotApplicable,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeeringTargetRoute {
-    InvalidHost,
-    Pending,
-    Preferred,
-    Alternate,
-}
-
-/// Gateway DNS lookup state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum GatewayDnsStatus {
-    Pending,
-    Unavailable,
-    Filtered,
-    Ready { candidates: usize },
-}
-
-/// Cross-network traffic counters.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeeringTrafficStatus {
-    pub tx_frames: u64,
-    pub tx_bytes: u64,
-    pub rx_frames: u64,
-    pub rx_bytes: u64,
-    pub tx_packets: u64,
-    pub tx_fragmented_packets: u64,
-    pub rx_packets: u64,
-    pub rx_reassembled_packets: u64,
-    #[serde(default)]
-    pub relay_tx_frames: u64,
-    #[serde(default)]
-    pub relay_tx_bytes: u64,
-    #[serde(default)]
-    pub relay_rx_frames: u64,
-    #[serde(default)]
-    pub relay_rx_bytes: u64,
-}
-
-/// Static gateway control-session counters.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeeringControlStatus {
-    pub sessions_established: u64,
-    pub continuous_rekeys: u64,
-    pub keepalive_sent: u64,
-    pub keepalive_acked: u64,
-}
-
-/// One gateway candidate in a recovered peering group.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerGatewayCandidate {
-    #[serde(with = "id")]
-    pub gateway: NodeId,
-    #[serde(with = "id")]
-    pub context: [u8; 32],
-    pub advertised: bool,
-    pub path_ready: bool,
-}
-
-/// One active peering route projection.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PeeringMapping {
-    #[serde(with = "id")]
-    pub context: [u8; 32],
-    #[serde(with = "id")]
-    pub local_gateway: NodeId,
-    pub role: PeeringRole,
-    pub handshake: PeeringHandshakeState,
-    pub last_rejection: Option<String>,
-    pub traffic: Option<PeeringTrafficStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_route: Option<PeeringTargetRoute>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dns: Option<GatewayDnsStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub control: Option<PeeringControlStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pmtu: Option<PeeringPmtuStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "nested_id")]
-    pub selected_gateway: Option<Option<NodeId>>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "nested_id")]
-    pub selected_context: Option<Option<[u8; 32]>>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "nested_id")]
-    pub recovering_gateway: Option<Option<NodeId>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gateway_candidates: Option<Vec<PeerGatewayCandidate>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declaration: Option<PeeringDeclarationStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub keepalive: Option<PeeringKeepaliveStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transit: Option<PeeringTransitStatus>,
-}
-
-impl PeeringMapping {
-    pub(crate) fn member(route: &crate::peering::PeeringRoute) -> Self {
-        Self {
-            context: route.context.bytes(),
-            local_gateway: route.local_gateway,
-            role: PeeringRole::Member,
-            handshake: PeeringHandshakeState::NotApplicable,
-            last_rejection: None,
-            traffic: None,
-            target_route: None,
-            dns: None,
-            control: None,
-            pmtu: None,
-            selected_gateway: None,
-            selected_context: None,
-            recovering_gateway: None,
-            gateway_candidates: None,
-            declaration: None,
-            keepalive: None,
-            transit: None,
-        }
-    }
-}
-
-/// Dynamic peering declaration state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeeringDeclarationStatus {
-    pub phase: String,
-    pub previous_until: Option<u64>,
-    pub remote_version: u64,
-    pub remote_expires: u64,
-    pub auto_renew: bool,
-    pub local_version: u64,
-    pub local_declaration_expires: Option<u64>,
-    pub local_sequence: u64,
-    pub local_expires: u64,
-    pub session_local_version: Option<u64>,
-    pub session_remote_version: Option<u64>,
-}
-
-/// Dynamic peering keepalive state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeeringKeepaliveStatus {
-    pub interval_ms: u64,
-    pub pending: usize,
-    pub local_mtu_blocked: bool,
-    pub remote_mtu_blocked: bool,
-    pub deprioritized: bool,
-}
-
-/// Dynamic peering transit grant status.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeeringTransitStatus {
-    pub configured: usize,
-    pub earliest_expires: u64,
-    pub expired: usize,
-    pub withdrawn: usize,
-    pub root_revoked: usize,
-    pub pending_ack: usize,
-}
-
 /// Shared UDP path MTU projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MtuStatus {
@@ -457,16 +230,6 @@ pub struct MtuStatus {
     pub probe_count: u8,
     pub last_event: String,
     pub valid_for_ms: Option<u64>,
-}
-
-/// Peering MTU status with gateway-specific bounds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeeringPmtuStatus {
-    #[serde(flatten)]
-    pub base: MtuStatus,
-    pub peer_max_bytes: u16,
-    pub local_max_bytes: usize,
-    pub frame_budget: Option<usize>,
 }
 
 /// Connectivity summary returned by `node.status`.

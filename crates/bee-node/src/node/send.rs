@@ -529,9 +529,6 @@ impl Node {
             bypass,
         } = request;
         self.clock_ms = now;
-        if let Some(result) = self.relay_transmit(next, endpoint, frames, now) {
-            return result;
-        }
         if classify(frames[0]) == FrameKind::Multicast {
             #[cfg(target_os = "linux")]
             {

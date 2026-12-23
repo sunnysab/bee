@@ -301,7 +301,6 @@ impl Node {
         }
         self.rotate_cookies(now)?;
         self.admission.prune(now);
-        self.peering_tick(wall, now);
         self.path_runtime.policy.live_neighbors = self.live(now);
         self.path_runtime.policy.allow_relay =
             self.trust.member(&self.id()).is_ok_and(|m| m.relay) && self.management_relay_allowed(now);
@@ -423,10 +422,6 @@ impl Node {
                         })
                     })
                 });
-                // 同批数据报使用同一对时钟。统一回收到期会话，逐包校验当前授权与标签。
-                if !self.peering.dynamic_links.is_empty() {
-                    self.reap_dynamic_peering_sessions(wall, now);
-                }
                 // 跨网、控制和中继帧不占计算线程。只按可预检的成员帧数和字节数分派任务。
                 let mut prepared = [false; Self::UDP_RECEIVE_BATCH];
                 let mut bytes = 0;
@@ -506,21 +501,10 @@ impl Node {
         }
         self.maintain(wall, now)?;
         self.poll_pmtud(now)?;
-        self.poll_peering_mtu(wall, now);
         #[cfg(target_os = "linux")]
         if let Err(error) = self.service_tick(wall, now)
             && !matches!(error, Error::Rpc(RpcFailure::ServiceCommitBusy))
         {
-            self.stats.control_errors += 1;
-            self.record_drop(error);
-        }
-        #[cfg(target_os = "linux")]
-        if let Err(error) = self.peering_dynamic_tick(wall, now) {
-            self.stats.control_errors += 1;
-            self.record_drop(error);
-        }
-        #[cfg(any(target_os = "linux", windows))]
-        if let Err(error) = self.peering_relay_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }

@@ -552,7 +552,7 @@ fn show_summarizes_observations_without_inventing_routes() {
 }
 
 #[test]
-fn show_reports_configured_peering_role_handshake_and_rejection() {
+fn show_reports_unified_peering_relation_status() {
     let control = FakeControl::new();
     let mut current = status(5_000, "direct");
     current["bridge"]["path_wait"] = json!({
@@ -562,13 +562,16 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
     current["bridge"]["path_wait_expired"] = json!(2);
     current["mesh"]["reassembly_expired"] = json!(2);
     current["mesh"]["reassembly_evicted"] = json!(3);
-    current["peering"] = json!({"configured":true,"mappings":[{
-        "context":node(0x33),"local_gateway":node(0x22),"role":"gateway",
-        "handshake":"handshaking","last_rejection":"PEERING_REVISION_CONFLICT",
-        "control":{"sessions_established":4,"continuous_rekeys":2,"keepalive_sent":18,"keepalive_acked":17},
-        "traffic":{"tx_frames":13,"tx_bytes":1300,"rx_frames":11,"rx_bytes":990,
-            "tx_packets":10,"tx_fragmented_packets":3,"rx_packets":9,"rx_reassembled_packets":1,
-            "relay_tx_frames":0,"relay_tx_bytes":0,"relay_rx_frames":0,"relay_rx_bytes":0},
+    let purpose = json!({"approved":true,"state":"approved","reason":null,"version":1,"expires":7000,"rules":0});
+    current["peering"] = json!({"configured":true,"relations":[{
+        "relation":"44".repeat(32),"remote_network":"07".repeat(6),"remote_root":node(0x22),
+        "generation":1,"active":true,"expires":7000,
+        "discovery":purpose,"access":purpose,"relay":purpose,"resources":purpose,
+        "member_sessions":2,"relation_sessions":1,"privacy_member_sessions":1,
+        "forward_routes":1,"ready_paths":1,"active_flows":1,"remote_members":2,
+        "peer_candidates":1,"has_directory":true,"local_member_credential":true,
+        "peer_access_credentials":1,"selected_path":true,"forwarded_frames":13,
+        "forwarded_bytes":1300,"missing":[]
     }]});
     let server = control.serve(vec![
         line(&current),
@@ -577,19 +580,14 @@ fn show_reports_configured_peering_role_handshake_and_rejection() {
     let output = show(control.socket());
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains(&format!(
-        "跨网连接  {} 角色=网关 网关={} 握手=握手中",
-        node(0x33),
-        node(0x22)
-    )));
-    assert!(text.contains("    跨网 DATA  发送帧=13 发送字节=1300 接收帧=11 接收字节=990"));
+    assert!(text.contains(&format!("跨网关系  {} 活跃=是 已选路径=是", "44".repeat(32))));
+    assert!(text.contains("用途  发现=approved 访问=approved 中继=approved 资源=approved"));
+    assert!(text.contains("材料  本网成员凭据=是 对端访问凭据=1 目录=是 远端成员=2 候选=1"));
+    assert!(text.contains("路径  关系会话=1 隐私会话=1 转发路由=1 就绪路径=1 活跃流=1"));
     assert!(
         text.contains("路径等待  等待=1 已发送=2 平均等待(ms)=635 最长等待(ms)=900 队列满=4 失效=3 发送失败=1 过期=2")
     );
     assert!(text.contains("分片重组  过期=2 淘汰=3"));
-    assert!(text.contains("跨网 IP  发送包=10 分片发送=3 接收包=9 重组接收=1"));
-    assert!(text.contains("跨网控制  已建立会话=4 连续换钥=2 已发保活=18 已确认保活=17"));
-    assert!(text.contains("最近拒绝原因  PEERING_REVISION_CONFLICT"));
     assert_eq!(server.join().unwrap().len(), 2);
 }
 

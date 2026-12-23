@@ -596,11 +596,6 @@ pub(crate) fn configure_mesh_buffers(socket: &UdpSocket) {
     let _ = bee_platform::udp::set_send_buffer(socket, 2 * 1024 * 1024);
 }
 
-pub(crate) fn configure_gateway_receive_buffer(socket: &UdpSocket) {
-    // 网关在同一 socket 接收成员流量和跨网分片。只提高接收上限，不改变宿主 sysctl。
-    let _ = bee_platform::udp::set_receive_buffer(socket, 16 * 1024 * 1024);
-}
-
 // The cleartext DATA header is not proof: require another 128 bits from the AEAD ciphertext/tag.
 pub(crate) const PMTU_QUOTE_LEN: usize = bee_wire::HEADER_LEN + 16;
 

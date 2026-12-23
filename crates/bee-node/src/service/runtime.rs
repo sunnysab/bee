@@ -1,11 +1,9 @@
 //! 常驻成员运行时，在部署方指定的 namespace 中运行。
 use bee_core::RpcFailure;
-mod gateway;
 mod lifecycle;
 mod network;
 mod running;
 mod shutdown;
-mod transit;
 pub(crate) use self::lifecycle::startup_stage;
 use self::lifecycle::{
     Signals, abandon_first_start, emit_startup, first_start, open_initialized_service, require_service_state,
@@ -31,15 +29,11 @@ use crate::member_status::{
     AutonomyResourcesStatus, BridgeStatus, EnabledTopologyStatus, LocalNodeGossipStatus, MemberStatistics,
     MemberStatus, NodeGossipEventStatus, TopologyLinkStatus, TopologyNodeStatus, TopologyRouteStatus, TopologyStatus,
 };
-use crate::status::{
-    PeerGatewayCandidate, PeeringHandshakeState, PeeringMapping, PeeringStatus, PeeringTargetRoute, mesh_status,
-    path_metrics, scheduler_status,
-};
 #[cfg(test)]
 use crate::status::{PeerStatus, bound_device, diagnostics, peer_status};
+use crate::status::{PeeringStatus, mesh_status, path_metrics, scheduler_status};
 pub(super) type Id = String;
 use bee_core::NodeId;
-use gateway::GatewayResolver;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
@@ -378,189 +372,11 @@ pub(super) enum PendingStop {
 }
 type StopReply = Option<PendingStop>;
 
-fn configure_member_peering(
-    node: &mut Node,
-    mappings: Vec<member_config::PeeringMapping>,
-    resolver: &mut GatewayResolver,
-    state_dir: &Path,
-    start: Instant,
-) -> Result<()> {
-    if mappings.is_empty() {
-        return Ok(());
-    }
-    let mut gateways = Vec::new();
-    let mut routes = Vec::with_capacity(mappings.len());
-    for mapping in mappings {
-        if let Some(gateway) = mapping.gateway {
-            if gateway.trust.remote() != mapping.remote || gateway.trust.context() != mapping.context {
-                return Err(Error::Invalid("BAD_PEERING_CONFIGURATION"));
-            }
-            if let Some(endpoint) = mapping.dns_endpoint {
-                resolver.register(node, mapping.context, endpoint);
-            }
-            gateways.push(gateway);
-        }
-        if !mapping.alternatives.is_empty() {
-            let mut candidates = vec![(mapping.local_gateway, mapping.context)];
-            candidates.extend(mapping.alternatives);
-            node.peering.gateway_groups.insert(
-                mapping.context,
-                crate::peering::GatewayGroup {
-                    candidates,
-                    selected: None,
-                    recovering: None,
-                },
-            );
-        }
-        routes.push(crate::peering::PeeringRoute {
-            context: mapping.context,
-            local_gateway: mapping.local_gateway,
-            export_prefixes: mapping.export_prefixes,
-            import_prefixes: mapping.import_prefixes,
-        });
-    }
-    if !gateways.is_empty() {
-        let enrollment = node
-            .enrollment
-            .as_ref()
-            .ok_or(Error::Rpc(RpcFailure::PeeringLocalTicketDenied))?;
-        let ticket = enrollment.own.clone();
-        let roots = enrollment.roots.clone();
-        node.configure_peering(
-            gateways,
-            ticket,
-            &roots,
-            state_dir,
-            wall()?,
-            start.elapsed().as_millis() as u64,
-        )?;
-    }
-    node.configure_peering_routes(routes)
-}
-
-// 手签链路只接受同一委派、主体、Ticket 和地址租约的续期。自动签发链路不读此文件。
-pub(crate) fn refresh_grant_file(
-    node: &mut Node,
-    context: bee_core::PeerContextId,
-    file: &Path,
-    wall: u64,
-) -> Result<()> {
-    use bee_core::peering::{MEMBER_GRANT_MAX_BYTES, MemberGrant};
-    let Some(link) = node.peering.dynamic_links.get(&context.bytes()) else {
-        return Ok(());
-    };
-    let current = &link.local_grant;
-    if current.expires > wall.saturating_add(60) {
-        return Ok(());
-    }
-    let grant = MemberGrant::decode(&crate::fs::read_protected(file, MEMBER_GRANT_MAX_BYTES)?)?;
-    if grant == *current {
-        return Ok(());
-    }
-    if grant.sequence <= current.sequence || grant.expires <= current.expires {
-        return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
-    }
-    let expected = MemberGrant {
-        sequence: grant.sequence,
-        not_before: grant.not_before,
-        expires: grant.expires,
-        signature: grant.signature,
-        ..current.clone()
-    };
-    if grant != expected {
-        return Err(Error::Rpc(RpcFailure::PeeringGrantUntrusted));
-    }
-    grant.verify_signature_at(wall)?;
-    node.replace_local_peering_grant(context, grant)
-}
-
-// 同一成员可能用一个启动凭据配置多条链路。每次轮换只发布首张已验证的新版凭据。
-fn publish_rotation_grant(path: &Path, previous: [u8; 32], grant: &bee_core::peering::MemberGrant) -> Result<()> {
-    use bee_core::peering::{MEMBER_GRANT_MAX_BYTES, MemberGrant};
-    let bytes = crate::fs::read_protected(path, MEMBER_GRANT_MAX_BYTES)?;
-    let old = MemberGrant::decode(&bytes)?;
-    if old.declaration == grant.declaration {
-        return Ok(());
-    }
-    if old.declaration != previous
-        || old.subject != grant.subject
-        || old.issuer != grant.issuer
-        || old.audience != grant.audience
-    {
-        return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
-    }
-    super::reload::replace_file(path, &bytes, &grant.encode()?)?
-        .directory_sync
-        .map_err(|error| bee_core::UncertainOperation::PeeringGrantPublish.caused_by_path(path, error))
-}
-
-pub(crate) fn peering_status(node: &Node, wall: u64, now: u64, target: Option<IpAddr>) -> PeeringStatus {
-    let preferred = target.and_then(|ip| node.peering_import(ip));
-    let mappings = node
-        .peering_mappings()
-        .map(|(route, installed)| {
-            let status = node.peering_link_status(route.context, wall, now);
-            let mut mapping = PeeringMapping {
-                role: status.role,
-                handshake: status.handshake,
-                last_rejection: status.last_rejection,
-                traffic: status.traffic.map(|traffic| traffic.status()),
-                control: status.control.map(|control| control.status()),
-                ..PeeringMapping::member(route)
-            };
-            if let Some(ip) = target.filter(|ip| route.import_prefixes.iter().any(|p| p.contains(*ip))) {
-                mapping.target_route = Some(if !route.imports(ip) {
-                    PeeringTargetRoute::InvalidHost
-                } else if !installed {
-                    PeeringTargetRoute::Pending
-                } else if preferred.is_some_and(|r| r.context == route.context) {
-                    PeeringTargetRoute::Preferred
-                } else {
-                    PeeringTargetRoute::Alternate
-                });
-            }
-            if let Some(dns) = node.peering.gateway_dns.get(&route.context) {
-                mapping.dns = Some(dns.status());
-            }
-            if status.handshake == PeeringHandshakeState::Established {
-                mapping.pmtu = node.peering_mtu_status(route.context, now);
-            }
-            if let Some(group) = node.peering.gateway_groups.get(&route.context) {
-                mapping.selected_gateway = Some(group.selected.map(|(gateway, _)| gateway));
-                mapping.selected_context = Some(group.selected.map(|(_, context)| context.bytes()));
-                mapping.recovering_gateway = Some(group.recovering.as_ref().map(|pending| pending.gateway));
-                mapping.gateway_candidates = Some(
-                    group
-                        .candidates
-                        .iter()
-                        .map(|(gateway, context)| PeerGatewayCandidate {
-                            gateway: *gateway,
-                            context: context.bytes(),
-                            advertised: node.gateway_advertised(*gateway, *context, wall, now),
-                            path_ready: node.mesh_path_ready(*gateway, now),
-                        })
-                        .collect(),
-                );
-            }
-            if let Some(link) = node.peering.dynamic_links.get(&route.context.bytes()) {
-                mapping.declaration = Some(link.rotation_status(wall, now));
-                if let Some(keepalive) = link.keepalive_status() {
-                    mapping.keepalive = Some(keepalive);
-                }
-                if let Some(transit) = link.transit_status(wall) {
-                    mapping.transit = Some(transit);
-                }
-            }
-            mapping
-        })
-        .collect::<Vec<_>>();
-    let relay = node.peering_relay_status(wall, now);
+pub(crate) fn peering_status(node: &Node, wall: u64, now: u64, _target: Option<IpAddr>) -> PeeringStatus {
     let relations = node.peering_relation_status(wall, now);
     PeeringStatus {
-        configured: !mappings.is_empty() || relay.configured > 0 || !relations.is_empty(),
-        mappings,
+        configured: !relations.is_empty(),
         relations,
-        relay,
     }
 }
 
@@ -626,18 +442,15 @@ async fn serve_config(
         admin_audit_dir,
         management,
         routing,
-        peering,
-        peering_dynamic,
-        peering_grants,
         signer,
         bootstraps,
         guest_bind,
         dns: dns_bind,
         ..
     } = cfg;
-    let host_ipv6 = host.as_ref().is_some_and(|policy| {
-        policy.supports_ipv6(routing.is_some() || !peering.is_empty() || !peering_dynamic.is_empty())
-    });
+    let host_ipv6 = host
+        .as_ref()
+        .is_some_and(|policy| policy.supports_ipv6(routing.is_some()));
     // Service 成对文件与成员状态一起必需：恢复时在成员日志与 floor 都已校验、但尚未重写或
     // 预留序号时先拒绝，避免“先预留成员序号、再发现 Service 状态缺失”。
     let startup = crate::enrollment::Startup {
@@ -779,11 +592,6 @@ async fn serve_config(
     if let Some(signer) = signer {
         node.attach_management_signer(signer)?;
     }
-    let mut issuer_files = Vec::new();
-    if let Some(spec) = peering_grants {
-        node.enable_peering_grants(spec.signer, spec.delegations, spec.initialize, initial)?;
-        issuer_files = spec.files;
-    }
     node.attach_peering_control_file(&peering_control, initial)?;
     node.require_bridge_forwarding(host_mode && dataplane.is_none())?;
     if let Some(config) = aggregate {
@@ -798,9 +606,6 @@ async fn serve_config(
     let service_dir = directory.join("service");
     node.enable_service_plane(&service_dir, initialize, initial, 0)?;
     let mut last_host_mtu = None;
-    let mut grant_files = Vec::new();
-    let mut rotation_files = Vec::new();
-    let mut gateway_resolver = GatewayResolver::default();
     let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, initialized, |node, guest| {
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
@@ -817,51 +622,6 @@ async fn serve_config(
                 bee_platform::dco::Mode::Endpoint => {}
             }
             node.dataplane = Some(selection);
-        }
-        configure_member_peering(node, peering, &mut gateway_resolver, &service_dir, host_start)?;
-        let mut links = Vec::with_capacity(peering_dynamic.len());
-        let mut renewals = Vec::with_capacity(peering_dynamic.len());
-        for spec in peering_dynamic {
-            let trust = node.authorize_dynamic_peering(
-                spec.expectation,
-                spec.remote_root,
-                spec.declaration,
-                &spec.observations,
-                initial,
-            )?;
-            let mut config = crate::peering::DynamicLinkConfig {
-                local_grant: spec.grant,
-                transit_grants: spec.transit_grants,
-                local_declaration: spec.renewal.as_ref().map(|(_, delegation, _)| {
-                    std::sync::Arc::new(delegation.declaration.clone())
-                }),
-                trust,
-                endpoints: spec.endpoints,
-                export_prefixes: spec.export_prefixes,
-                import_prefixes: spec.import_prefixes,
-            };
-            let withdrawals = transit::restore(node, &service_dir, &mut config, initial)?;
-            if let Some(endpoint) = spec.dns_endpoint {
-                let context = node.dynamic_link_id(&config.local_grant, &config.trust)?.context()?;
-                gateway_resolver.register(node, context, endpoint);
-            }
-            links.push(config);
-            renewals.push((spec.renewal, spec.grant_file, spec.import_files, withdrawals));
-        }
-        for (context, (renewal, file, (declaration, observations, expectation), withdrawals)) in node.register_dynamic_links(links)?.into_iter().zip(renewals) {
-            let link = node.peering.dynamic_links.get_mut(&context.bytes()).expect("registered link");
-            for notice in withdrawals {
-                link.install_remote_withdrawal(notice)?;
-            }
-            link.governance.transit_dirty = false;
-            if let Some((authority, delegation, local_file)) = renewal {
-                node.enable_link_grant_renewal(context, authority, delegation, initial)?;
-                let link = node.peering.dynamic_links.get_mut(&context.bytes()).expect("registered link");
-                link.watch_import(declaration, observations, expectation);
-                rotation_files.push((context, local_file, file, link.local_grant.declaration));
-            } else {
-                grant_files.push((context, file));
-            }
         }
         let guest_policy = guest.as_ref().and(host.as_ref()).cloned();
         let bridge = match host {
@@ -954,9 +714,6 @@ async fn serve_config(
         || network_changes.is_some()
         || dynamic_bindings.is_some()
         || bind_interfaces.iter().any(Option::is_some);
-    let mut transit_writer = transit::Writer::default();
-    let mut next_grant_refresh = 0;
-    let mut next_rotation = 0;
     let mut stop = false;
     let mut transport = match tcp_config {
         None => None,
@@ -989,7 +746,6 @@ async fn serve_config(
         )
     };
     let startup_wall = wall()?;
-    let mut peering_route_seen = false;
     let mut ready = emit_startup(host_mode, &mut node, |node| bridge.prepare(node, now), |node, event| publish_startup(event, node, startup_wall))?;
 
         while !stop {
@@ -998,31 +754,6 @@ async fn serve_config(
             retiring.reap(false).await?;
             let now = start.elapsed().as_millis() as u64;
             let wall = wall()?;
-            gateway_resolver.tick(&mut node, now);
-            if now >= next_rotation && (!rotation_files.is_empty() || !issuer_files.is_empty()) && node.management_ready() {
-                next_rotation = now.saturating_add(1000);
-                if let Err(error) = node.refresh_issuer(&issuer_files, wall) { node.record_drop(error); }
-                for (context, local, file, digest) in &mut rotation_files {
-                    if let Err(error) = node.refresh_import(*context, wall) { node.record_drop(error); }
-                    if let Err(error) = node.refresh_renewal(*context, local, wall) { node.record_drop(error); }
-                    if let Some(link) = node.peering.dynamic_links.get(&context.bytes())
-                        && link.local_grant.declaration != *digest {
-                        match publish_rotation_grant(file, *digest, &link.local_grant) {
-                            Ok(()) => *digest = link.local_grant.declaration,
-                            Err(error) => node.record_drop(error),
-                        }
-                    }
-                }
-            }
-            if now >= next_grant_refresh {
-                transit_writer.flush(&mut node, &service_dir, false).await?;
-                next_grant_refresh = now.saturating_add(5_000);
-                for (context, file) in &grant_files {
-                    if let Err(error) = refresh_grant_file(&mut node, *context, file, wall) {
-                        node.record_drop(error);
-                    }
-                }
-            }
             if watch_binds && now >= next_bind_refresh {
                 next_bind_refresh = now.saturating_add(1_000);
                 let current = crate::bind::discover();
@@ -1068,7 +799,6 @@ async fn serve_config(
                 if network_changes.as_mut().is_some_and(|watch| watch.poll(links_changed, wall, now)) {
                     node.transports.reset_path_mtu(now);
                     connectivity.network_changed(&mut node);
-                    gateway_resolver.network_changed(now);
                     if let Err(error) = node.probe_all(wall, now) {
                         node.record_drop(error);
                     }
@@ -1118,10 +848,6 @@ async fn serve_config(
             // 已有连接、授权和路由已由本批 poll 更新。先收发业务包，再建立新连接。
             if transport.is_some() {
                 node.transport_policy().check_alive()?;
-            }
-            if host_mode && !peering_route_seen && !node.peering_routes().is_empty() {
-                startup_stage("peering_route_available");
-                peering_route_seen = true;
             }
             if let Err(error) = bridge.pump(&mut node, wall, now) {
                 let recover = dynamic_bindings
@@ -1592,8 +1318,7 @@ async fn serve_config(
     drop(exposures);
     drop(proxies);
     proxy_cleanup = proxy_cleanup.and(retiring.reap(true).await);
-    let transit_cleanup = transit_writer.flush(&mut node, &service_dir, true).await;
-    let service_cleanup = node.shutdown_service().await.and(transit_cleanup);
+    let service_cleanup = node.shutdown_service().await;
     service_closed = true;
     if let Some((response, id, reply)) = deferred_response {
         let response = match &service_cleanup {
@@ -2120,7 +1845,7 @@ mod tests {
         let (mut config, _) = member_peering_fixture(&dir);
         config["peers"] = json!({"01".repeat(32): "work"});
         let status = userspace_peering_status(&dir, &config);
-        assert_eq!(status["peering"], json!({"configured":false,"mappings":[]}));
+        assert_eq!(status["peering"], json!({"configured":false}));
         assert_eq!(status["members"], 1);
         assert!(
             !dir.0
@@ -2129,104 +1854,6 @@ mod tests {
                 .unwrap()
                 .any(|entry| { entry.unwrap().file_name().as_encoded_bytes().starts_with(b"peering-") })
         );
-    }
-
-    #[test]
-    fn userspace_start_configures_gateway_from_enrollment_and_private_service_state() {
-        let dir = Dir::new();
-        let (mut config, mut mapping) = member_peering_fixture(&dir);
-        let remote_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        remote_udp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        mapping["endpoints"] = json!([remote_udp.local_addr().unwrap()]);
-        let local_gateway = decode(mapping["local_gateway"].as_str().unwrap()).unwrap();
-        let remote_gateway = decode(mapping["remote_gateway"].as_str().unwrap()).unwrap();
-        let local_root = decode(config["roots"][0].as_str().unwrap()).unwrap();
-        let peer_trust =
-            bee_core::peering::PeeringTrust::new(([8; 6], remote_gateway), ([7; 6], local_gateway), local_root)
-                .unwrap();
-        let context = peer_trust.context();
-        let remote_authority = mapping["remote_authority"].as_str().unwrap().to_owned();
-        config["peering"] = json!([mapping]);
-        let status = userspace_peering_status(&dir, &config);
-        let entry = &status["peering"]["mappings"][0];
-        assert_eq!(entry["role"], "gateway");
-        assert_eq!(entry["context"], hex(&context.bytes()));
-        assert_eq!(entry["handshake"], "handshaking");
-        assert_eq!(entry.get("last_rejection"), Some(&Value::Null));
-        assert_eq!(
-            entry["control"],
-            json!({
-                "sessions_established":0,"continuous_rekeys":0,"keepalive_sent":0,"keepalive_acked":0
-            })
-        );
-        assert_eq!(
-            entry["traffic"],
-            json!({
-                "tx_frames":0,"tx_bytes":0,"rx_frames":0,"rx_bytes":0,
-                "tx_packets":0,"tx_fragmented_packets":0,"rx_packets":0,"rx_reassembled_packets":0,
-                "relay_tx_frames":0,"relay_tx_bytes":0,"relay_rx_frames":0,"relay_rx_bytes":0
-            })
-        );
-        let lock = format!("peering-1-{}{remote_authority}.lock", hex(&context.bytes()));
-        assert!(dir.0.join("service").join(&lock).is_file());
-        assert!(!dir.0.join(lock).exists());
-        let mut datagram = [0; bee_wire::envelope::UDP_MAX];
-        let length = remote_udp.recv(&mut datagram).unwrap();
-        let signal = peer_trust
-            .decode_control(&datagram[..length], None, wall().unwrap())
-            .unwrap();
-        assert!(matches!(
-            signal.payload(),
-            bee_core::control::Payload::Signal { step: 1, .. }
-        ));
-        assert_eq!(
-            signal.ticket().encode().unwrap(),
-            protected(&dir.0.join("node.ticket"), TICKET_LEN).unwrap()
-        );
-    }
-
-    #[test]
-    fn userspace_start_keeps_member_mapping_without_opening_a_peering_session() {
-        let dir = Dir::new();
-        let (mut config, mut mapping) = member_peering_fixture(&dir);
-        mapping["local_gateway"] = json!(hex(&Identity::generate().unwrap().id()));
-        let fields = mapping.as_object_mut().unwrap();
-        fields.remove("endpoints");
-        fields.remove("remote_authority");
-        config["peering"] = json!([mapping]);
-        let status = userspace_peering_status(&dir, &config);
-        let entry = &status["peering"]["mappings"][0];
-        assert_eq!(entry["role"], "member");
-        assert_eq!(entry["local_gateway"], config["peering"][0]["local_gateway"]);
-        assert_eq!(entry["handshake"], "not_applicable");
-        assert_eq!(entry.get("last_rejection"), Some(&Value::Null));
-        assert_eq!(entry.get("traffic"), Some(&Value::Null));
-    }
-
-    #[test]
-    fn contradictory_peering_and_userspace_tun_options_fail_before_start() {
-        let dir = Dir::new();
-        let (mut config, mut mapping) = member_peering_fixture(&dir);
-        let valid = mapping.clone();
-        mapping["import_prefixes"] = mapping["export_prefixes"].clone();
-        config["peering"] = json!([mapping]);
-        let path = write_member_peering_fixture(&dir, &config);
-        let error = run_userspace(&path, None).unwrap_err().to_string();
-        assert!(error.contains("PEERING_PREFIX_INVALID_OR_OVERLAPPING"), "{error}");
-        config["peering"] = json!([valid]);
-        config["guest_bind"] = json!("127.0.0.1:0");
-        let path = write_member_peering_fixture(&dir, &config);
-        let error = run_userspace(&path, None).unwrap_err().to_string();
-        assert!(error.contains("GUEST_HOST_REQUIRES_HOST_MODE"), "{error}");
-        config.as_object_mut().unwrap().remove("guest_bind");
-        config["routing"] = json!({"publish":[{
-            "prefix":"192.0.2.0/24", "group":"lan", "mode":"exclusive", "masquerade":true,
-        }]});
-        let path = write_member_peering_fixture(&dir, &config);
-        let error = run_userspace(&path, None).unwrap_err().to_string();
-        assert!(error.contains("GATEWAY_REQUIRES_HOST_MODE"), "{error}");
-        assert!(!dir.0.join("member.sequence").exists());
-        assert!(!dir.0.join("control.sock").exists());
     }
 
     /// No pins and no permit both fail closed before any durable or OS resource exists. Only file

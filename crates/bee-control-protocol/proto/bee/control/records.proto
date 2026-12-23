@@ -599,21 +599,6 @@ message RejoinImported {
   optional string directory = 4;
 }
 
-message TransitGrantIssued {
-  // @len 32
-  optional bytes holder = 1;
-  // @json decimal
-  optional uint64 revision = 2;
-  // @json decimal
-  optional uint64 ticket_revision = 3;
-  // @json decimal
-  optional uint64 not_before = 4;
-  // @json decimal
-  optional uint64 expires = 5;
-  // @optional
-  optional bytes grant = 6;
-}
-
 message OperationClaims {
   // @len 6
   optional bytes network = 1;
@@ -820,38 +805,6 @@ message RemoveFirewallRuleAction {
   optional bytes expected_op = 3;
 }
 
-message PeeringApprovalAction {
-  // @len 32
-  optional bytes import_key = 1;
-  // @json decimal
-  optional uint64 generation = 2;
-  // @json decimal
-  optional uint64 version = 3;
-  // @len 32
-  optional bytes digest = 4;
-  // @len 32
-  optional bytes limits = 5;
-  // @len 32
-  optional bytes expected_op = 6;
-  optional bool enabled = 7;
-}
-
-message PeeringRelayAction {
-  // @len 6
-  optional bytes remote_network = 1;
-  // @len 32
-  optional bytes remote_root = 2;
-  // @len 32
-  optional bytes relay = 3;
-  // @json list
-  optional Hex32List nodes = 4;
-  // @json decimal
-  optional uint64 valid_until = 5;
-  // @len 32
-  optional bytes expected_op = 6;
-  optional bool enabled = 7;
-}
-
 enum PeeringDiscoveryVisibility {
   PEERING_DISCOVERY_VISIBILITY_UNSPECIFIED = 0;
   PEERING_DISCOVERY_VISIBILITY_ON_DEMAND = 1;
@@ -1011,8 +964,6 @@ message Action {
     RemovePathPolicyAction remove_path_policy = 20;
     PutFirewallRuleAction put_firewall_rule = 21;
     RemoveFirewallRuleAction remove_firewall_rule = 22;
-    PeeringApprovalAction peering_approval = 23;
-    PeeringRelayAction peering_relay = 24;
     PutPeeringRelationAction put_peering_relation = 25;
     PutPeeringDiscoveryAction put_peering_discovery = 26;
     PutPeeringAccessRuleAction put_peering_access_rule = 27;

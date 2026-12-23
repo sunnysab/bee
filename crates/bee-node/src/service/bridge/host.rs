@@ -208,27 +208,9 @@ impl HostIo {
         // 导入前缀进入该表并由策略规则选择；否则保持旧行为写入主表。
         let policy_table = self.routes.peering_table();
         let mut peering_routes = BTreeSet::new();
-        let mut peering_sources = BTreeSet::new();
-        let mut applied_peering_routes = false;
-        for route in node.peering_routes() {
-            if policy_table.is_some() {
-                peering_sources.extend(route.export_prefixes.iter().copied());
-            }
-            for prefix in &route.import_prefixes {
-                if route_conflicts(*prefix, local, &endpoints)
-                    || addresses.keys().any(|address| prefix.contains(*address))
-                {
-                    conflicting = conflicting.saturating_add(1);
-                } else if policy_table.is_some() {
-                    peering_routes.insert(*prefix);
-                    applied_peering_routes = true;
-                } else {
-                    routes.insert(*prefix);
-                    applied_peering_routes = true;
-                }
-            }
-        }
+        let peering_sources = BTreeSet::new();
         let (relation_routes, relation_rejected) = node.peering_relation_host_routes(node.clock_wall);
+        let applied_peering_routes = !relation_routes.is_empty();
         conflicting = conflicting.saturating_add(relation_rejected as u64);
         conflicting = conflicting.saturating_add(import_relation_routes(
             &mut routes,

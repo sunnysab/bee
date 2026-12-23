@@ -1,7 +1,6 @@
 //! Signed public-object flooding over real direct Neighbors; never a Label installer.
 use bee_core::RpcFailure;
 mod bootstrap;
-mod cross_link;
 mod gossip;
 mod publication;
 mod punch;
@@ -15,7 +14,6 @@ pub(crate) use reflection::reflected_observation_refused;
 
 use crate::{Bucket, MAX_NEIGHBOR_ENDPOINTS, Node};
 #[cfg(target_os = "linux")]
-use bee_core::topology::CrossLinkSession;
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     control::Payload,
@@ -36,7 +34,6 @@ const MAX_GOSSIP_PEERS: usize = 64;
 const NODE_GOSSIP_HISTORY: usize = 8;
 const REFRESH: u64 = 10_000;
 #[cfg(target_os = "linux")]
-const CROSS_LINK_RETRY: u64 = 1_000;
 const MAX_LOCAL_LINKS: usize = 16;
 
 /// 逐邻居发送一条记录。路由广告有自己的专用载荷；把它们塞进 Autonomy 会让
@@ -53,12 +50,6 @@ type LinkKey = (NodeId, TransportKind);
 type LinkFact = ([u8; 16], [u8; 32], u32);
 
 #[cfg(target_os = "linux")]
-fn same_cross_session(a: &CrossLinkSession, b: &CrossLinkSession) -> bool {
-    (a.local, a.peer, a.peer_network, a.local_boot, a.peer_boot)
-        == (b.local, b.peer, b.peer_network, b.local_boot, b.peer_boot)
-        && (a.peering, a.transport, a.proof) == (b.peering, b.transport, b.proof)
-}
-
 #[derive(Clone, PartialEq, Eq)]
 enum Key {
     Ticket(NodeId),
@@ -129,7 +120,6 @@ pub(crate) struct State {
     boot: [u8; 16],
     links: BTreeMap<LinkKey, LinkFact>,
     #[cfg(target_os = "linux")]
-    cross_links: Vec<(CrossLinkSession, u64)>,
     first_links: BTreeMap<LinkKey, bee_core::EpochId>,
     prefer_first_link: bool,
     observed_hops: BTreeMap<NodeId, bee_core::EpochId>,
@@ -232,7 +222,6 @@ impl State {
             boot: bee_core::random()?,
             links: BTreeMap::new(),
             #[cfg(target_os = "linux")]
-            cross_links: Vec::new(),
             first_links: BTreeMap::new(),
             prefer_first_link: true,
             observed_hops: BTreeMap::new(),

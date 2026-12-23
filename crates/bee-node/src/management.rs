@@ -4,7 +4,6 @@ use bee_local_config::{ipam_store, management_store as store, management_store::
 #[cfg(target_os = "linux")]
 pub mod epoch;
 #[cfg(target_os = "linux")]
-pub mod peering_grants;
 pub(crate) mod sync;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -168,7 +167,6 @@ pub(crate) struct PendingFirewall {
 #[derive(PartialEq, Eq)]
 enum WritePolicy {
     Pause,
-    RenewApproval,
     AddAllow,
     #[cfg(target_os = "linux")]
     Firewall(Arc<PendingFirewall>),
@@ -184,7 +182,6 @@ struct HostPolicy {
     bridge_firewall: bool,
     host_node_acl: bool,
     // None 要求全部失效。可定位的变更只清理相关成员地址及变动规则匹配的连接。
-    changed_member_addresses: Option<Vec<std::net::IpAddr>>,
     pending_acl: Option<(NodeId, bee_core::management::ResourceId)>,
     udp_deferred_since: Option<Instant>,
 }
@@ -194,8 +191,6 @@ pub(crate) struct Plane {
     ready: Arc<AtomicBool>,
     version: Arc<AtomicU64>,
     signer: Option<Identity>,
-    #[cfg(target_os = "linux")]
-    grants: Option<peering_grants::PeeringGrantService>,
     sync: sync::Sync,
     sender: Option<SyncSender<Candidate>>,
     completed: bee_platform::worker::WorkerReplies<std::result::Result<Published, CommitFailure>>,
@@ -233,11 +228,6 @@ pub(crate) struct Plane {
     proposals: VecDeque<Op>,
 }
 impl Plane {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn changed_member_addresses(&self) -> Option<&[std::net::IpAddr]> {
-        self.host.changed_member_addresses.as_deref()
-    }
-
     // 地址或策略变更时，未读报文留在有界 socket 队列，恢复后逐包验证当前授权。
     // UDP 同时承载控制报文，慢盘或路由异常不能无限推迟接收。
     #[cfg(target_os = "linux")]
@@ -247,13 +237,6 @@ impl Plane {
                 .host
                 .udp_deferred_since
                 .is_some_and(|start| start.elapsed() < std::time::Duration::from_millis(50))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn awaiting_route_confirmation(&self) -> bool {
-        self.defer_udp_receive()
-            && self.ready.load(Ordering::Acquire)
-            && self.routes_version != self.version.load(Ordering::Acquire)
     }
 
     pub(crate) fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
@@ -317,12 +300,6 @@ impl Plane {
             restored = Some(next);
         }
         let addresses = Arc::new(restored.ok_or(Error::Store(bee_core::StoreError::IpamStateRequired))?);
-        #[cfg(target_os = "linux")]
-        let grants = peering_grants::PeeringGrantService::open(&store::normalize(&config)?.state_file, network, false)?;
-        #[cfg(target_os = "linux")]
-        if let Some(service) = &grants {
-            service.issuer.occupancy().check_view(&state, &addresses, wall)?;
-        }
         let ready = Arc::new(AtomicBool::new(!state.is_unavailable()));
         let shared = ready.clone();
         let (sender, receiver) = mpsc::sync_channel::<Candidate>(1);
@@ -366,7 +343,6 @@ impl Plane {
             version,
             signer,
             #[cfg(target_os = "linux")]
-            grants,
             sync: sync::Sync::new(network, config.epoch)?,
             sender: Some(sender),
             completed,
@@ -495,21 +471,6 @@ impl Plane {
         (commit.previous == previous).then_some(commit.op.action)
     }
 
-    // 限定为已验证的单条后继批准；混合提交、撤销和无法核对历史的视图照常暂停转发。
-    fn approval_update(current: &State, action: Option<&bee_core::management::Action>) -> bool {
-        let Some(bee_core::management::Action::PeeringApproval(a)) = action else {
-            return false;
-        };
-        a.enabled
-            && a.limits == a.digest
-            && current.peering_approval(&a.import_key).is_some_and(|old| {
-                old.approval.enabled
-                    && old.op == a.expected_op
-                    && old.approval.generation == a.generation
-                    && old.approval.version < a.version
-            })
-    }
-
     #[cfg(target_os = "linux")]
     fn acl_scope(&self, update: &bee_core::management::Action) -> Option<(NodeId, bee_core::management::ResourceId)> {
         use bee_core::management::Action;
@@ -525,20 +486,6 @@ impl Plane {
             Action::RemoveAclRule(remove) => self.state.rule(&remove.rule).map(|old| (old.subject, old.resource)),
             _ => None,
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn changed_addresses(&self, published: &Published) -> Option<Vec<std::net::IpAddr>> {
-        use bee_core::management::Action;
-        if published.addresses.revision() != self.addresses.revision() {
-            return None;
-        }
-        let update = Self::single_update(&self.state, &published.configuration)?;
-        if matches!(update, Action::PutFirewallRule(_) | Action::RemoveFirewallRule(_)) {
-            return Some(Vec::new());
-        }
-        let (subject, resource) = self.acl_scope(&update)?;
-        self.acl_addresses(subject, resource)
     }
 
     #[cfg(target_os = "linux")]
@@ -578,14 +525,6 @@ impl Plane {
 
     fn enqueue_candidate(&mut self, candidate: Candidate) -> Result<()> {
         candidate.addresses.ensure_successor(&self.addresses)?;
-        #[cfg(target_os = "linux")]
-        if let Some(service) = &self.grants {
-            service.issuer.occupancy().check_view(
-                candidate.configuration.as_ref().unwrap_or(&self.state),
-                &candidate.addresses,
-                self.clock.0,
-            )?;
-        }
         if self.busy {
             return Err(Error::Rpc(RpcFailure::ManagementCommitBusy));
         }
@@ -625,7 +564,6 @@ impl Plane {
                     deny: (put.rule.effect == Effect::Deny).then(|| put.rule.clone()),
                 }))
             }
-            action if Self::approval_update(&self.state, action) => WritePolicy::RenewApproval,
             _ => WritePolicy::Pause,
         };
         #[cfg(target_os = "linux")]
@@ -689,25 +627,7 @@ impl Plane {
         }
         Ok(())
     }
-    fn validate_resources(&self, op: &Op, wall: u64) -> Result<()> {
-        #[cfg(windows)]
-        let _ = wall;
-        #[cfg(target_os = "linux")]
-        if let Some(service) = &self.grants {
-            use bee_core::management::Action;
-            let occupancy = service.issuer.occupancy();
-            match &op.action {
-                Action::ReleaseAddress(release) => {
-                    if let Some(claim) = self.state.claims().iter().find(|claim| claim.claim == release.claim) {
-                        occupancy.check_release(claim.realm, claim.address, wall)?;
-                    }
-                }
-                Action::ReserveAddress(claim) => {
-                    occupancy.check_assignment(claim.realm, claim.address, claim.node, wall)?
-                }
-                _ => {}
-            }
-        }
+    fn validate_resources(&self, op: &Op, _wall: u64) -> Result<()> {
         if let bee_core::management::Action::SetIpPool(pool) = &op.action {
             let mut pools = self.state.pools();
             pools.retain(|entry| entry.pool != pool.pool);
@@ -773,38 +693,6 @@ impl Plane {
             return Err(Error::ManagementState(bee_core::ManagementStateError::EpochMismatch));
         }
         match packet.message {
-            #[cfg(windows)]
-            Message::PeeringGrantRequest(_)
-            | Message::PeeringGrantResponse { .. }
-            | Message::TransitRenew { .. }
-            | Message::TransitRenewed { .. } => {
-                return Err(Error::Invalid("PEERING_GRANT_SERVICE_NOT_ENABLED"));
-            }
-            #[cfg(target_os = "linux")]
-            Message::TransitRenew { request_id, prior } => {
-                if self.outgoing.len() >= QUEUE {
-                    return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
-                }
-                let grant = self.renew_transit(node, peer, &prior, wall, now)?;
-                let reply = self.packet(Message::TransitRenewed {
-                    request_id,
-                    grant: Box::new(grant),
-                })?;
-                self.queue(peer, reply);
-                return Ok(());
-            }
-            #[cfg(target_os = "linux")]
-            Message::TransitRenewed { request_id, grant } => {
-                return node.receive_transit(peer, request_id, *grant, wall);
-            }
-            #[cfg(target_os = "linux")]
-            Message::PeeringGrantRequest(request) => {
-                return self.answer_grant(node, peer, request, wall, now);
-            }
-            #[cfg(target_os = "linux")]
-            Message::PeeringGrantResponse { request_id, grant } => {
-                return node.receive_grant(peer, request_id, &grant, wall, now);
-            }
             Message::PeeringServiceRequest { request_id, request } => {
                 let parsed = bee_core::peering::service::PeeringServiceRequest::decode(&request)?;
                 if parsed.requester != peer {
@@ -1243,15 +1131,9 @@ impl Plane {
         match self.completed.try_recv() {
             Ok(Ok(published)) => {
                 let previous = self.state.head().0;
-                #[cfg(target_os = "linux")]
-                if self.host.bridge_firewall && self.write_policy != WritePolicy::RenewApproval {
-                    self.host.changed_member_addresses = self.changed_addresses(&published);
-                }
                 self.state = published.configuration;
                 self.addresses = published.addresses;
-                if self.write_policy != WritePolicy::RenewApproval {
-                    self.version.fetch_add(1, Ordering::AcqRel);
-                }
+                self.version.fetch_add(1, Ordering::AcqRel);
                 #[cfg(target_os = "linux")]
                 if matches!(
                     self.write_policy,
@@ -1828,8 +1710,6 @@ impl Node {
         if !plane.ready.load(Ordering::Acquire) || plane.version.load(Ordering::Acquire) != version {
             return Err(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"));
         }
-        #[cfg(target_os = "linux")]
-        let refresh_gateways = plane.routes_version != version && !self.peering.gateway_groups.is_empty();
         plane.routes_version = version;
         #[cfg(target_os = "linux")]
         let check_endpoints = if plane.write_policy == WritePolicy::NodeAcl {
@@ -1841,14 +1721,6 @@ impl Node {
         };
         if let Some(view) = &mut self.access_gate.management_view {
             view.routes_version = version;
-        }
-        // 暂停转发期间选路可能已清空网关。恢复后先按新视图复核，再处理首批业务。
-        #[cfg(target_os = "linux")]
-        if refresh_gateways {
-            let (wall, now) = plane.clock;
-            if let Some(graph) = self.mesh_topology(wall, now) {
-                self.select_member_gateways(&graph, wall, now);
-            }
         }
         #[cfg(target_os = "linux")]
         if let Some(now) = check_endpoints {
@@ -2194,11 +2066,7 @@ impl Node {
                 || self.access_gate.management_view.as_ref().is_none_or(|view| {
                     !view.active()
                         || view.addresses.revision() != plane.addresses.revision()
-                        || (view.state.head() != plane.state.head()
-                            && !Plane::approval_update(
-                                &view.state,
-                                Plane::single_update(&view.state, &plane.state).as_ref(),
-                            ))
+                        || view.state.head() != plane.state.head()
                 }));
         #[cfg(target_os = "linux")]
         if recheck_kernel {
@@ -2235,20 +2103,9 @@ impl Node {
         if let Some(service) = &mut self.service_plane {
             service.set_management_limit(plane.state.clone(), plane.ready.clone(), plane.version.clone());
         }
-        #[cfg(target_os = "linux")]
-        let mut cross_link_wall = None;
         if let Some(view) = &mut self.access_gate.management_view {
             let previous = view.state.head();
             let effective_wall = view.wall_at(Some(now)).max(wall);
-            #[cfg(target_os = "linux")]
-            {
-                cross_link_wall = Some(effective_wall);
-            }
-            #[cfg(target_os = "linux")]
-            if previous != plane.state.head() {
-                self.peering
-                    .begin_rotations(&view.state, &plane.state, effective_wall, now);
-            }
             view.state = plane.state.clone();
             if self.telemetry.enabled() && !Arc::ptr_eq(&view.addresses, &plane.addresses) {
                 let previous: std::collections::BTreeSet<_> = view
@@ -2285,10 +2142,6 @@ impl Node {
         if recheck_kernel && ready && plane.pending_endpoint_acl().is_none() {
             self.revalidate_kernel_endpoints(now);
         }
-        #[cfg(target_os = "linux")]
-        if let Some(effective_wall) = cross_link_wall {
-            self.withdraw_unavailable_cross_links(effective_wall, now);
-        }
     }
     pub(crate) fn receive_management(&mut self, peer: NodeId, bytes: &[u8], wall: u64, now: u64) -> Result<()> {
         let peers = self.management_peers(wall, now);
@@ -2321,12 +2174,6 @@ impl Node {
             .tick(&peers, wall, now)
             .and_then(|()| plane.resources(&self.identity, &peers, wall, now));
         self.publish_management_view(&plane, wall, now);
-        #[cfg(target_os = "linux")]
-        if result.is_ok()
-            && let Err(error) = self.renew_peering_grant(&mut plane, wall, now)
-        {
-            self.record_drop(error);
-        }
         for _ in 0..4 {
             let Some(&(peer, _)) = plane.outgoing.front() else {
                 break;

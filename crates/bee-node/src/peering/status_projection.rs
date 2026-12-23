@@ -39,7 +39,6 @@ pub(super) fn purpose_status(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn missing_reasons(
     member_sessions: u64,
-    gateway_sessions: u64,
     has_forwarded_route: bool,
     path_available: bool,
     relay_approved: bool,
@@ -60,7 +59,7 @@ pub(super) fn missing_reasons(
     if !has_credential {
         missing.push("peer_access_credential".to_owned());
     }
-    if relay_approved && gateway_sessions > 0 && member_sessions == 0 && !has_registration {
+    if relay_approved && member_sessions == 0 && !has_registration {
         missing.push("privacy_relay_credential".to_owned());
         missing.push("relay_registration".to_owned());
     }
@@ -120,86 +119,6 @@ impl Node {
                     }),
                     wall,
                 );
-                let mut legacy_member_sessions = 0u64;
-                let mut legacy_gateway_sessions = 0u64;
-                let mut legacy_selected = false;
-                #[cfg(target_os = "linux")]
-                {
-                    for link in self.peering.dynamic_links.values() {
-                        let declaration = &link.trust.declaration;
-                        let remote_matches = (declaration.publisher == relation.remote_network
-                            && declaration.publisher_root == relation.remote_root)
-                            || (declaration.recipient == relation.remote_network
-                                && declaration.recipient_root == relation.remote_root);
-                        if !remote_matches {
-                            continue;
-                        }
-                        let status = link.status(self, wall, now);
-                        if status.handshake != crate::status::PeeringHandshakeState::Established {
-                            continue;
-                        }
-                        match status.role {
-                            crate::status::PeeringRole::Member => legacy_member_sessions += 1,
-                            crate::status::PeeringRole::Gateway => legacy_gateway_sessions += 1,
-                        }
-                        legacy_selected |= link
-                            .route
-                            .as_ref()
-                            .is_some_and(|route| self.peering_forwarding_session(route.context, wall, now).is_ok());
-                    }
-                    for peer in self.peering.peers.values() {
-                        if peer.config.trust.remote().0 == relation.remote_network
-                            && self
-                                .peering_link_status(peer.config.trust.context(), wall, now)
-                                .handshake
-                                == crate::status::PeeringHandshakeState::Established
-                        {
-                            legacy_gateway_sessions += 1;
-                            legacy_selected |= self
-                                .peering_mappings()
-                                .any(|(route, installed)| installed && route.context == peer.config.trust.context());
-                        }
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    for link in self.peering.dynamic_links.values() {
-                        let declaration = &link.trust.declaration;
-                        let remote_matches = (declaration.publisher == relation.remote_network
-                            && declaration.publisher_root == relation.remote_root)
-                            || (declaration.recipient == relation.remote_network
-                                && declaration.recipient_root == relation.remote_root);
-                        if !remote_matches
-                            || !link
-                                .active
-                                .as_ref()
-                                .is_some_and(|entry| self.live_dynamic_forwarding(entry, wall, now))
-                        {
-                            continue;
-                        }
-                        match link.id.local_role {
-                            bee_core::peering::Role::Member => legacy_member_sessions += 1,
-                            bee_core::peering::Role::Gateway => legacy_gateway_sessions += 1,
-                        }
-                        legacy_selected |= link.route.is_some();
-                    }
-                    if let Ok((ticket, _)) = self.live_local_peering(wall, now) {
-                        for peer in self.peering.peers.values() {
-                            if peer.config.trust.remote().0 == relation.remote_network
-                                && peer.active.as_ref().is_some_and(|channel| {
-                                    channel.live(&peer.config.trust, ticket.claims.revision, wall, now)
-                                })
-                            {
-                                legacy_gateway_sessions += 1;
-                                legacy_selected |= self
-                                    .peering
-                                    .routes
-                                    .iter()
-                                    .any(|route| route.context == peer.config.trust.context());
-                            }
-                        }
-                    }
-                }
                 let peer_access_credentials = self
                     .peering
                     .enforcement
@@ -246,19 +165,16 @@ impl Node {
                         key.relation == id && self.peering.enforcement.flows.active_flow(**key, wall).is_some()
                     })
                     .count() as u64;
-                let member_sessions = relation_sessions + privacy_member_sessions + legacy_member_sessions;
-                let gateway_sessions = legacy_gateway_sessions;
+                let member_sessions = relation_sessions + privacy_member_sessions;
                 let path_available = ready_paths > 0
                     || forward_routes > 0
                     || relation_sessions > 0
                     || privacy_member_sessions > 0
-                    || forwarded_ready_paths > 0
-                    || legacy_selected;
-                let selected_path = active_flows > 0 || path_sent_bytes > 0 || legacy_selected;
+                    || forwarded_ready_paths > 0;
+                let selected_path = active_flows > 0 || path_sent_bytes > 0;
                 let (has_directory, remote_members, _) = self.peering_directory_summary(id, wall);
                 let missing = missing_reasons(
                     member_sessions,
-                    gateway_sessions,
                     forward_routes > 0 || forwarded_ready_paths > 0,
                     path_available,
                     relay.approved,
@@ -280,7 +196,6 @@ impl Node {
                     relay,
                     resources,
                     member_sessions,
-                    gateway_sessions,
                     relation_sessions,
                     privacy_member_sessions,
                     forward_routes,

@@ -7,7 +7,6 @@ use bee_core::{
     management::{CommitId, DhtMode, Op, OpId, ResourceId},
     membership::TicketClaims,
     network_config::NetworkConfig,
-    routing::CidrPrefix,
     transport::TransportKind,
 };
 use bee_node::control_types::wire;
@@ -23,7 +22,7 @@ use bee_node::management_rpc::{
     PeeringMaterialAccepted, PoolRecord, PrepareOp, PreparedOperation, ProxyStateChange, ProxyStatus, RejoinImported,
     RejoinPrepared, RoutingObservation, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord,
     ServiceDefinitionTemplate, ServicePolicyDto, StunStarted, Submission, TicketAdmission, TicketInspection,
-    TicketIssuance, TransitGrantIssued, hex,
+    TicketIssuance, hex,
 };
 use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
 use p::{request::Operation, response::Outcome};
@@ -95,7 +94,7 @@ pub use network::{Network, NetworkExport};
 pub use node::NodeControl;
 pub use observability::Observability;
 pub use pagination::{Listing, Page};
-pub use peering::{Peering, TransitIssueRequest};
+pub use peering::Peering;
 pub use proxy::Proxy;
 pub use rejoin::Rejoin;
 pub use requests::Requests;

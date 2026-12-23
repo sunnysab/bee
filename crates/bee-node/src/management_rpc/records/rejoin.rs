@@ -45,19 +45,3 @@ pub struct RejoinImported {
     pub head: OperationCommit,
     pub directory: String,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransitGrantIssued {
-    #[serde(with = "hex_bytes")]
-    pub holder: NodeId,
-    #[serde(with = "decimal_text")]
-    pub revision: u64,
-    #[serde(with = "decimal_text")]
-    pub ticket_revision: u64,
-    #[serde(with = "decimal_text")]
-    pub not_before: u64,
-    #[serde(with = "decimal_text")]
-    pub expires: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "optional_hex_bytes")]
-    pub grant: Option<[u8; TRANSIT_GRANT_BYTES]>,
-}
