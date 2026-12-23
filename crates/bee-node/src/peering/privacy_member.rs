@@ -19,6 +19,7 @@ use std::{
 };
 
 pub(crate) struct PrivacyMemberEvent {
+    pub relation: PeeringRelationId,
     pub relay_id: RelayId,
     pub provider_address: SocketAddr,
     pub socket: usize,
@@ -70,7 +71,7 @@ impl PrivacyMemberState {
     }
 
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
-        self.events.clear();
+        self.events.retain(|event| event.relation != relation);
         self.inbox.retain(|(entry, _, _)| *entry != relation);
         self.pending
             .retain(|_, pending| pending.handshake.relation() != relation);
@@ -289,6 +290,9 @@ impl Node {
     fn privacy_member_handshake(&mut self, event: &PrivacyMemberEvent, wall: u64) -> Result<Option<Vec<u8>>> {
         let frame = RelationHandshakeFrame::decode(&event.payload)?;
         let relation = frame.relation;
+        if relation != event.relation {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
         if frame.peer == [0; 32] || frame.peer == self.id() {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         }
@@ -398,6 +402,9 @@ impl Node {
     fn privacy_member_transport(&mut self, event: &PrivacyMemberEvent, wall: u64, now: u64) -> Result<()> {
         let frame = RelationTransportFrame::decode(&event.payload)?;
         let relation = frame.relation;
+        if relation != event.relation {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
         let _ = self.privacy_member_relation(relation, wall)?;
         let session_key = self
             .peering

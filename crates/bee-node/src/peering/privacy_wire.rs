@@ -1017,6 +1017,7 @@ impl Node {
         if session.expires <= wall {
             return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
         }
+        let relation = session.relation;
         let relay_id = session.relay_id;
         let provider_address = session.provider_address;
         let socket = session.socket;
@@ -1052,6 +1053,7 @@ impl Node {
                         .enforcement
                         .privacy_member
                         .push_event(super::privacy_member::PrivacyMemberEvent {
+                            relation,
                             relay_id: holder_key.0,
                             provider_address: holder_key.1,
                             socket: holder_key.2,
