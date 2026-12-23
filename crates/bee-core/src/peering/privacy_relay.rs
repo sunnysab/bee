@@ -1679,11 +1679,55 @@ pub struct SealedRendezvous {
     pub expires: u64,
 }
 
+const RENDEZVOUS_LOCATION_MAGIC: &[u8; 4] = b"RLL1";
 const RENDEZVOUS_RECORD_MAGIC: &[u8; 4] = b"RVS1";
 const RENDEZVOUS_REQUEST_MAGIC: &[u8; 4] = b"RVRQ";
 const RENDEZVOUS_RESPONSE_MAGIC: &[u8; 4] = b"RVRS";
 const RENDEZVOUS_REQUEST_DOMAIN: &[u8] = b"bee-privacy-relay-rendezvous-request-v1\0";
 pub const RENDEZVOUS_REQUEST_MAX_BYTES: usize = 3072;
+
+/// 会合密文中携带的临时转发位置：提供者身份和借用者随机 RelayID。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RendezvousLocation {
+    pub provider: NodeId,
+    pub relay_id: RelayId,
+}
+
+impl RendezvousLocation {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.provider == [0; 32] || self.relay_id.bytes() == [0; 16] {
+            return Err(DecodeError::InvalidValue {
+                field: "rendezvous location",
+                reason: "provider and relay id must be nonzero",
+            }
+            .into());
+        }
+        let mut out = RENDEZVOUS_LOCATION_MAGIC.to_vec();
+        out.push(1);
+        out.extend(self.provider);
+        out.extend(self.relay_id.bytes());
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != 4 + 1 + 32 + 16 || &bytes[..4] != RENDEZVOUS_LOCATION_MAGIC {
+            return Err(DecodeError::InvalidLength {
+                field: "rendezvous location",
+                expected: 53,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        if bytes[4] != 1 {
+            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
+        }
+        let mut r = Reader::new(&bytes[5..]);
+        let provider = r.array()?;
+        let relay_id = RelayId::from_bytes(r.array()?)?;
+        r.done()?;
+        Ok(Self { provider, relay_id })
+    }
+}
 
 impl SealedRendezvous {
     pub fn encode(&self) -> Result<Vec<u8>> {

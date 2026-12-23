@@ -13,8 +13,9 @@ use bee_core::{
         privacy_relay::{
             CircuitId, PrivacyRelayHandshake, PrivacyRelayHandshakeFrame, PrivacyRelayTransport,
             PrivacyRelayTransportFrame, RelayCredential, RelayEndpoint, RelayId, RelayInner, RelayQuota,
-            RelayRegistration, RelaySession, RelaySessionKey, RendezvousId, RendezvousOperation, RendezvousRequest,
-            RendezvousResponse, RendezvousStatus, RendezvousStore, SealedRendezvous,
+            RelayRegistration, RelaySession, RelaySessionKey, RendezvousId, RendezvousKey, RendezvousLocation,
+            RendezvousOperation, RendezvousRequest, RendezvousResponse, RendezvousStatus, RendezvousStore,
+            SealedRendezvous,
         },
         relation_link::PeeringMemberCredential,
     },
@@ -36,6 +37,7 @@ pub(crate) struct PrivacyWireState {
     providers: BTreeMap<RelayId, ProviderSession>,
     provider_pending: BTreeMap<(RelayId, SocketAddr), ProviderPending>,
     registration_sources: BTreeMap<RelayId, (usize, SocketAddr)>,
+    registration_nonces: BTreeMap<RelayId, [u8; 32]>,
     holders: BTreeMap<(RelayId, SocketAddr, usize), HolderSession>,
     holder_pending: BTreeMap<(RelayId, SocketAddr, usize), HolderPending>,
     pending_connects: BTreeMap<(RelayId, RelayId), PeeringRelationId>,
@@ -69,6 +71,7 @@ struct ProviderSession {
 struct HolderPending {
     handshake: PrivacyRelayHandshake,
     relation: PeeringRelationId,
+    provider: NodeId,
     expires: u64,
 }
 
@@ -76,6 +79,7 @@ struct HolderSession {
     transport: PrivacyRelayTransport,
     relay_id: RelayId,
     relation: PeeringRelationId,
+    provider: NodeId,
     provider_address: SocketAddr,
     socket: usize,
     expires: u64,
@@ -104,6 +108,7 @@ impl PrivacyWireState {
         for relay_id in &revoked_relays {
             self.providers.remove(relay_id);
             self.registration_sources.remove(relay_id);
+            self.registration_nonces.remove(relay_id);
         }
         self.provider_pending.retain(|_, pending| pending.relation != relation);
         self.holders.retain(|_, session| session.relation != relation);
@@ -151,6 +156,7 @@ impl PrivacyWireState {
             for relay_id in &expired {
                 self.providers.remove(relay_id);
                 self.registration_sources.remove(relay_id);
+                self.registration_nonces.remove(relay_id);
                 self.pending_connects
                     .retain(|(requester, target), _| requester != relay_id && target != relay_id);
             }
@@ -408,6 +414,7 @@ impl Node {
             HolderPending {
                 handshake,
                 relation: credential.relation,
+                provider: credential.provider,
                 expires: credential.expires,
             },
         );
@@ -613,17 +620,40 @@ impl Node {
         wall: u64,
     ) -> Result<()> {
         let registration = RelayRegistration::decode(bytes)?;
+        let relay_id = registration.credential.relay_id;
+        let nonce = registration.nonce;
         let credential = &registration.credential;
         let relation = credential.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
         if credential.issuing_network != remote_network {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         }
-        self.install_peering_relay_registration(&registration, &remote_root, remote_network, relation, wall)?;
-        self.peering
+        let replay = self
+            .peering
             .enforcement
             .privacy
-            .note_registration(credential.relay_id, socket_index, address, wall);
+            .registration_nonces
+            .get(&relay_id)
+            .copied()
+            == Some(nonce);
+        if replay
+            && self
+                .peering
+                .enforcement
+                .privacy
+                .registration_sources
+                .get(&relay_id)
+                .copied()
+                != Some((socket_index, address))
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
+        self.install_peering_relay_registration(&registration, &remote_root, remote_network, relation, wall)?;
+        {
+            let privacy = &mut self.peering.enforcement.privacy;
+            privacy.registration_nonces.insert(relay_id, nonce);
+            privacy.note_registration(relay_id, socket_index, address, wall);
+        }
         Ok(())
     }
 
@@ -665,6 +695,7 @@ impl Node {
                 transport,
                 relay_id,
                 relation: pending.relation,
+                provider: pending.provider,
                 provider_address: address,
                 socket: socket_index,
                 expires: pending.expires,
@@ -1003,6 +1034,52 @@ impl Node {
             RendezvousOperation::Delete,
             wall,
         )
+    }
+
+    /// 将本机已认证的临时转发位置加密后发布到在线会合服务。
+    #[allow(clippy::too_many_arguments)]
+    pub fn privacy_relay_rendezvous_publish_location(
+        &mut self,
+        service_address: SocketAddr,
+        socket: usize,
+        relation: PeeringRelationId,
+        key: &RendezvousKey,
+        index: RendezvousId,
+        provider: NodeId,
+        relay_id: RelayId,
+        wall: u64,
+    ) -> Result<()> {
+        let active = self.peering.enforcement.privacy.holders.values().any(|session| {
+            session.relation == relation
+                && session.relay_id == relay_id
+                && session.provider == provider
+                && session.expires > wall
+        });
+        if !active {
+            return Err(Error::Rpc(RpcFailure::PeeringNotReady));
+        }
+        let location = RendezvousLocation { provider, relay_id }.encode()?;
+        let sealed = key.seal(relation, index, wall.saturating_add(60), &location)?;
+        self.privacy_relay_rendezvous_put(service_address, socket, relation, sealed, wall)
+    }
+
+    /// 取出已返回的会合密文，按本机会合密钥解密并解析临时转发位置。
+    #[cfg(target_os = "linux")]
+    pub fn privacy_relay_rendezvous_take_location(
+        &mut self,
+        relation: PeeringRelationId,
+        index: RendezvousId,
+        key: &RendezvousKey,
+        wall: u64,
+    ) -> Result<Option<RendezvousLocation>> {
+        let Some(result) = self.privacy_relay_rendezvous_take_result(relation, index) else {
+            return Ok(None);
+        };
+        let Some(sealed) = result else {
+            return Ok(None);
+        };
+        let plaintext = key.open(relation, &sealed, wall)?;
+        Ok(Some(RendezvousLocation::decode(&plaintext)?))
     }
 
     #[cfg(target_os = "linux")]
@@ -1774,12 +1851,16 @@ mod tests {
                     .windows(32)
                     .any(|window| window == x_id || window == y_id || window == b_id)
             );
+            let mut replay = registration.clone();
             deliver(&mut b, remote, registration);
             deliver(&mut b, remote, first_handshake);
             let (from_b, second) = receive(node);
             deliver(node, from_b, second);
             let (remote, third) = receive(&mut b);
             deliver(&mut b, remote, third);
+            let mut replay_source = remote;
+            replay_source.set_port(remote.port().wrapping_add(1));
+            assert!(b.datagram_at(0, replay_source, &mut replay, WALL, 0, true).is_err());
             relay_id
         };
         let relay_x = handshake(&mut x);
@@ -1791,13 +1872,18 @@ mod tests {
 
         let online_key = RendezvousKey::generate().unwrap();
         let online_index = RendezvousId::random().unwrap();
-        let mut location = b"PRL1".to_vec();
-        location.extend(b_id);
-        location.extend(relay_y.bytes());
-        let online_sealed = online_key.seal(relation, online_index, WALL + 50, &location).unwrap();
         let y_service = y.transports.udp_local(0).unwrap();
-        y.privacy_relay_rendezvous_put(y_service, 0, relation, online_sealed, WALL)
-            .unwrap();
+        y.privacy_relay_rendezvous_publish_location(
+            y_service,
+            0,
+            relation,
+            &online_key,
+            online_index,
+            b_id,
+            relay_y,
+            WALL,
+        )
+        .unwrap();
         let (remote, request) = receive(&mut y);
         assert!(request.starts_with(b"RVRQ"));
         deliver(&mut y, remote, request);
@@ -1816,12 +1902,12 @@ mod tests {
         let (from_y, response) = receive(&mut x);
         assert!(response.starts_with(b"RVRS"));
         deliver(&mut x, from_y, response);
-        let fetched = x
-            .privacy_relay_rendezvous_take_result(relation, online_index)
-            .expect("rendezvous response")
+        let location = x
+            .privacy_relay_rendezvous_take_location(relation, online_index, &online_key, WALL + 1)
+            .unwrap()
             .expect("rendezvous hit");
-        assert_eq!(online_key.open(relation, &fetched, WALL + 1).unwrap(), location);
-        let learned_relay = RelayId::from_bytes(location[36..52].try_into().unwrap()).unwrap();
+        assert_eq!(location.provider, b_id);
+        let learned_relay = location.relay_id;
         assert_eq!(learned_relay, relay_y);
 
         x.privacy_relay_connect(relay_x, b_address, 0, learned_relay, WALL, 0)
