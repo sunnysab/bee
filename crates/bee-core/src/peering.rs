@@ -5,6 +5,7 @@ pub mod discovery;
 mod grant;
 mod link;
 pub mod privacy_relay;
+pub mod relation_link;
 pub mod relay;
 mod scope;
 pub mod transit;

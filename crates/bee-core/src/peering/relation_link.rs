@@ -1,0 +1,807 @@
+//! 跨网成员身份凭据与关系内 Noise 会话。
+//!
+//! 两个网络按关系固定彼此治理根；成员凭据绑定签发网络、成员身份和 Noise 公钥。
+//! 会话独立于实名动态 Peering 会话，不向中间节点暴露另一侧网络身份。
+
+use super::authorization::{
+    DELEGATION_PURPOSE_MEMBER, PEERING_ISSUER_DELEGATION_MAX_BYTES, PeeringIssuerDelegation, PeeringRelationId,
+};
+use crate::identity::{self, Identity, NOISE};
+use crate::{DecodeError, Error, NetworkId, NodeId, Result, RpcFailure};
+
+const CREDENTIAL_MAGIC: &[u8; 4] = b"PMC1";
+const CREDENTIAL_DOMAIN: &[u8] = b"bee-peering-member-credential-v1\0";
+const HANDSHAKE_FRAME_MAGIC: &[u8; 4] = b"RLH1";
+const TRANSPORT_FRAME_MAGIC: &[u8; 4] = b"RLT1";
+const HANDSHAKE_PROLOGUE: &[u8] = b"bee-relation-noise-v1\0";
+const HANDSHAKE_MESSAGE_MAX: usize = 1024;
+const CREDENTIAL_MAX_BYTES: usize = 512;
+const CREDENTIAL_MAX_TTL_SECS: u64 = 300;
+const TRANSPORT_MAX_CIPHERTEXT: usize = 2048 + 64;
+pub const RELATION_HANDSHAKE_FRAME_MAX: usize = 4 + 32 + 2 + HANDSHAKE_MESSAGE_MAX;
+pub const RELATION_TRANSPORT_FRAME_MAX: usize = 4 + 32 + 2 + TRANSPORT_MAX_CIPHERTEXT;
+
+/// 网络根签发给成员的跨网关系身份；同一个成员在关系外复用时不受信任。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringMemberCredential {
+    pub relation: PeeringRelationId,
+    pub issuing_network: NetworkId,
+    pub member: NodeId,
+    pub holder_public: [u8; 32],
+    pub holder_noise: [u8; 32],
+    pub group: Option<u32>,
+    pub data: bool,
+    pub relay: bool,
+    pub generation: u64,
+    pub policy_version: u64,
+    pub not_before: u64,
+    pub expires: u64,
+    pub issuer: [u8; 32],
+    pub delegation: Option<PeeringIssuerDelegation>,
+    pub signature: [u8; 64],
+}
+
+impl PeeringMemberCredential {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        relation: PeeringRelationId,
+        issuing_network: NetworkId,
+        holder: &Identity,
+        group: Option<u32>,
+        data: bool,
+        relay: bool,
+        generation: u64,
+        policy_version: u64,
+        not_before: u64,
+        expires: u64,
+    ) -> Result<Self> {
+        let value = Self {
+            relation,
+            issuing_network,
+            member: holder.id(),
+            holder_public: holder.public(),
+            holder_noise: holder.noise_public(),
+            group,
+            data,
+            relay,
+            generation,
+            policy_version,
+            not_before,
+            expires,
+            issuer: [0; 32],
+            delegation: None,
+            signature: [0; 64],
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    pub fn with_delegation(mut self, delegation: PeeringIssuerDelegation) -> Result<Self> {
+        if delegation.relation != self.relation
+            || delegation.network != self.issuing_network
+            || (self.issuer != [0; 32] && delegation.issuer != self.issuer)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
+        }
+        self.issuer = delegation.issuer;
+        self.delegation = Some(delegation);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn sign(mut self, issuer: &Identity) -> Result<Self> {
+        if self.issuer != [0; 32] && self.issuer != issuer.public() {
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
+        }
+        self.issuer = issuer.public();
+        self.validate()?;
+        if let Some(delegation) = &self.delegation
+            && delegation.issuer != self.issuer
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
+        }
+        self.signature = issuer.sign(&signed(CREDENTIAL_DOMAIN, &self.body()));
+        Ok(self)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let public = ed25519_dalek::VerifyingKey::from_bytes(&self.holder_public)
+            .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
+        if public.is_weak()
+            || identity::node_id(&self.holder_public) != self.member
+            || self.relation.bytes() == [0; 32]
+            || self.issuing_network == [0; 6]
+            || self.member == [0; 32]
+            || self.holder_noise == [0; 32]
+            || self.group == Some(0)
+            || !self.data && !self.relay
+            || self.generation == 0
+            || self.policy_version == 0
+            || self.expires <= self.not_before
+            || self.expires.saturating_sub(self.not_before) > CREDENTIAL_MAX_TTL_SECS
+            || (self.issuer == [0; 32] && self.delegation.is_some())
+        {
+            return Err(DecodeError::InvalidValue {
+                field: "peering member credential",
+                reason: "invalid identity, permissions, generation or validity",
+            }
+            .into());
+        }
+        if let Some(delegation) = &self.delegation
+            && (delegation.relation != self.relation
+                || delegation.network != self.issuing_network
+                || delegation.issuer != self.issuer
+                || delegation.purposes & DELEGATION_PURPOSE_MEMBER != DELEGATION_PURPOSE_MEMBER)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
+        }
+        Ok(())
+    }
+
+    fn body(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(300);
+        out.extend(self.relation.bytes());
+        out.extend(self.issuing_network);
+        out.extend(self.member);
+        out.extend(self.holder_public);
+        out.extend(self.holder_noise);
+        match self.group {
+            Some(group) => {
+                out.push(1);
+                out.extend(group.to_be_bytes());
+            }
+            None => out.push(0),
+        }
+        out.push(u8::from(self.data) | (u8::from(self.relay) << 1));
+        out.extend(self.generation.to_be_bytes());
+        out.extend(self.policy_version.to_be_bytes());
+        out.extend(self.not_before.to_be_bytes());
+        out.extend(self.expires.to_be_bytes());
+        out.extend(self.issuer);
+        out.push(u8::from(self.delegation.is_some()));
+        if let Some(delegation) = &self.delegation {
+            out.extend(delegation.encode());
+        }
+        out
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.issuer == [0; 32] {
+            return Err(DecodeError::ZeroField {
+                field: "peering member issuer",
+            }
+            .into());
+        }
+        self.validate()?;
+        let body = self.body();
+        if body.len() + 5 + 64 > CREDENTIAL_MAX_BYTES {
+            return Err(DecodeError::OutOfRange {
+                field: "peering member credential",
+                actual: (body.len() + 69) as u64,
+            }
+            .into());
+        }
+        let mut out = CREDENTIAL_MAGIC.to_vec();
+        out.push(1);
+        out.extend(body);
+        out.extend(self.signature);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 5 + 64 + 147 || bytes.len() > CREDENTIAL_MAX_BYTES || &bytes[..4] != CREDENTIAL_MAGIC {
+            return Err(DecodeError::InvalidLength {
+                field: "peering member credential",
+                expected: CREDENTIAL_MAX_BYTES,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        if bytes[4] != 1 {
+            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
+        }
+        let end = bytes.len() - 64;
+        let signature = bytes[end..].try_into().expect("checked member credential signature");
+        let mut r = Reader::new(&bytes[5..end], 0)?;
+        let relation = PeeringRelationId::from_bytes(r.array()?)?;
+        let issuing_network = r.array()?;
+        let member = r.array()?;
+        let holder_public = r.array()?;
+        let holder_noise = r.array()?;
+        let group = match r.byte()? {
+            0 => None,
+            1 => Some(r.u32()?),
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "peering member group",
+                    reason: "group flag must be zero or one",
+                }
+                .into());
+            }
+        };
+        let permissions = r.byte()?;
+        if permissions & !3 != 0 || permissions == 0 {
+            return Err(DecodeError::InvalidValue {
+                field: "peering member permissions",
+                reason: "unknown permission bit",
+            }
+            .into());
+        }
+        let generation = r.u64()?;
+        let policy_version = r.u64()?;
+        let not_before = r.u64()?;
+        let expires = r.u64()?;
+        let issuer = r.array()?;
+        let delegation = match r.byte()? {
+            0 => None,
+            1 => Some(PeeringIssuerDelegation::decode(
+                r.take(PEERING_ISSUER_DELEGATION_MAX_BYTES)?,
+            )?),
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "peering member delegation",
+                    reason: "delegation flag must be zero or one",
+                }
+                .into());
+            }
+        };
+        r.done()?;
+        let credential = Self {
+            relation,
+            issuing_network,
+            member,
+            holder_public,
+            holder_noise,
+            group,
+            data: permissions & 1 != 0,
+            relay: permissions & 2 != 0,
+            generation,
+            policy_version,
+            not_before,
+            expires,
+            issuer,
+            delegation,
+            signature,
+        };
+        credential.validate()?;
+        if credential.issuer == [0; 32] {
+            return Err(DecodeError::ZeroField {
+                field: "peering member issuer",
+            }
+            .into());
+        }
+        Ok(credential)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_for_peer(
+        &self,
+        root: [u8; 32],
+        expected_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        expected_member: NodeId,
+        expected_noise: &[u8],
+        now: u64,
+        require_data: bool,
+    ) -> Result<()> {
+        self.validate()?;
+        if self.issuing_network != expected_network
+            || self.relation != expected_relation
+            || self.member != expected_member
+            || self.holder_noise.as_slice() != expected_noise
+            || !(self.not_before..self.expires).contains(&now)
+            || require_data && !self.data
+            || self.issuer == [0; 32]
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        if self.issuer == root {
+            // 根直接签发。
+        } else {
+            let delegation = self
+                .delegation
+                .as_ref()
+                .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
+            delegation.verify(
+                root,
+                expected_network,
+                expected_relation,
+                DELEGATION_PURPOSE_MEMBER,
+                now,
+            )?;
+            if self.not_before < delegation.not_before || self.expires > delegation.expires {
+                return Err(Error::Rpc(RpcFailure::PeeringDelegationExpired));
+            }
+        }
+        identity::verify_signature(&self.issuer, &signed(CREDENTIAL_DOMAIN, &self.body()), &self.signature)
+    }
+}
+
+fn signed(domain: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut out = domain.to_vec();
+    out.extend(body);
+    out
+}
+
+/// 两端互认成员凭据的独立 Noise 握手；凭据携带在第二、第三消息中。
+pub struct RelationHandshake {
+    state: snow::HandshakeState,
+    role: RelationRole,
+    relation: PeeringRelationId,
+    phase: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelationRole {
+    Initiator,
+    Responder,
+}
+
+pub struct RelationTransport {
+    state: snow::TransportState,
+    binding: [u8; 32],
+}
+
+impl RelationTransport {
+    pub fn binding(&self) -> [u8; 32] {
+        self.binding
+    }
+
+    pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        if plaintext.is_empty() || plaintext.len() > TRANSPORT_MAX_CIPHERTEXT - 32 {
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+        }
+        let mut out = vec![0u8; plaintext.len() + 64];
+        let n = self.state.write_message(plaintext, &mut out)?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        if ciphertext.is_empty() || ciphertext.len() > TRANSPORT_MAX_CIPHERTEXT {
+            return Err(Error::Rpc(RpcFailure::InvalidArgument));
+        }
+        let mut out = vec![0u8; ciphertext.len()];
+        let n = self.state.read_message(ciphertext, &mut out)?;
+        out.truncate(n);
+        Ok(out)
+    }
+}
+
+fn handshake_prologue(relation: PeeringRelationId, initiator: NodeId, responder: NodeId) -> Vec<u8> {
+    let mut out = HANDSHAKE_PROLOGUE.to_vec();
+    out.extend(relation.bytes());
+    out.extend(initiator);
+    out.extend(responder);
+    out
+}
+
+impl RelationHandshake {
+    pub fn initiator(local: &Identity, relation: PeeringRelationId, remote: NodeId) -> Result<Self> {
+        if relation.bytes() == [0; 32] || remote == [0; 32] || local.id() == remote {
+            return Err(DecodeError::InvalidValue {
+                field: "relation handshake",
+                reason: "invalid relation or peer identity",
+            }
+            .into());
+        }
+        let prologue = handshake_prologue(relation, local.id(), remote);
+        let state = snow::Builder::new(NOISE.parse()?)
+            .local_private_key(local.private())?
+            .prologue(&prologue)?
+            .build_initiator()?;
+        Ok(Self {
+            state,
+            role: RelationRole::Initiator,
+            relation,
+            phase: 0,
+        })
+    }
+
+    pub fn responder(local: &Identity, relation: PeeringRelationId, remote: NodeId) -> Result<Self> {
+        if relation.bytes() == [0; 32] || remote == [0; 32] || local.id() == remote {
+            return Err(DecodeError::InvalidValue {
+                field: "relation handshake",
+                reason: "invalid relation or peer identity",
+            }
+            .into());
+        }
+        let prologue = handshake_prologue(relation, remote, local.id());
+        let state = snow::Builder::new(NOISE.parse()?)
+            .local_private_key(local.private())?
+            .prologue(&prologue)?
+            .build_responder()?;
+        Ok(Self {
+            state,
+            role: RelationRole::Responder,
+            relation,
+            phase: 0,
+        })
+    }
+
+    pub fn relation(&self) -> PeeringRelationId {
+        self.relation
+    }
+
+    pub fn write(&mut self, credential: Option<&PeeringMemberCredential>, now: u64) -> Result<Vec<u8>> {
+        let _ = now;
+        let mut out = vec![0u8; HANDSHAKE_MESSAGE_MAX];
+        let payload = match (self.role, self.phase) {
+            (RelationRole::Initiator, 0) => {
+                if credential.is_some() {
+                    return Err(Error::Invalid("RELATION_HANDSHAKE_PAYLOAD"));
+                }
+                Vec::new()
+            }
+            (RelationRole::Responder, 1) | (RelationRole::Initiator, 2) => {
+                let credential = credential.ok_or(Error::Invalid("RELATION_HANDSHAKE_PAYLOAD"))?;
+                if credential.relation != self.relation {
+                    return Err(Error::Rpc(RpcFailure::PeeringDenied));
+                }
+                credential.encode()?
+            }
+            _ => return Err(Error::Invalid("RELATION_HANDSHAKE_STATE")),
+        };
+        let n = self.state.write_message(&payload, &mut out)?;
+        out.truncate(n);
+        self.phase += 1;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read(
+        &mut self,
+        message: &[u8],
+        root: [u8; 32],
+        expected_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        expected_member: NodeId,
+        require_data: bool,
+        now: u64,
+    ) -> Result<()> {
+        if message.len() > HANDSHAKE_MESSAGE_MAX {
+            return Err(DecodeError::OutOfRange {
+                field: "relation handshake message",
+                actual: message.len() as u64,
+            }
+            .into());
+        }
+        if expected_relation != self.relation {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        let mut payload = vec![0u8; HANDSHAKE_MESSAGE_MAX];
+        let n = self.state.read_message(message, &mut payload)?;
+        payload.truncate(n);
+        match (self.role, self.phase) {
+            (RelationRole::Responder, 0) => {
+                if !payload.is_empty() {
+                    return Err(Error::Invalid("RELATION_HANDSHAKE_PAYLOAD"));
+                }
+                self.phase = 1;
+                Ok(())
+            }
+            (RelationRole::Initiator, 1) | (RelationRole::Responder, 2) => {
+                let credential = PeeringMemberCredential::decode(&payload)?;
+                let remote_noise = self
+                    .state
+                    .get_remote_static()
+                    .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                credential.verify_for_peer(
+                    root,
+                    expected_network,
+                    expected_relation,
+                    expected_member,
+                    remote_noise,
+                    now,
+                    require_data,
+                )?;
+                self.phase += 1;
+                Ok(())
+            }
+            _ => Err(Error::Invalid("RELATION_HANDSHAKE_STATE")),
+        }
+    }
+
+    pub fn finish(self) -> Result<RelationTransport> {
+        let expected_phase = 3;
+        if self.phase != expected_phase || !self.state.is_handshake_finished() {
+            return Err(Error::Invalid("RELATION_HANDSHAKE_INCOMPLETE"));
+        }
+        let binding = *blake3::hash(self.state.get_handshake_hash()).as_bytes();
+        let state = self.state.into_transport_mode()?;
+        Ok(RelationTransport { state, binding })
+    }
+}
+
+/// 原始 UDP 上的关系握手与加密传输帧。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelationHandshakeFrame {
+    pub relation: PeeringRelationId,
+    pub message: Vec<u8>,
+}
+
+impl RelationHandshakeFrame {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.message.is_empty() || self.message.len() > HANDSHAKE_MESSAGE_MAX {
+            return Err(DecodeError::OutOfRange {
+                field: "relation handshake frame",
+                actual: self.message.len() as u64,
+            }
+            .into());
+        }
+        let mut out = HANDSHAKE_FRAME_MAGIC.to_vec();
+        out.extend(self.relation.bytes());
+        out.extend((self.message.len() as u16).to_be_bytes());
+        out.extend(&self.message);
+        Ok(out)
+    }
+
+    pub fn is_frame(bytes: &[u8]) -> bool {
+        bytes.starts_with(HANDSHAKE_FRAME_MAGIC)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 4 + 32 + 2 || bytes.len() > RELATION_HANDSHAKE_FRAME_MAX || !Self::is_frame(bytes) {
+            return Err(DecodeError::InvalidLength {
+                field: "relation handshake frame",
+                expected: RELATION_HANDSHAKE_FRAME_MAX,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        let relation = PeeringRelationId::from_bytes(bytes[4..36].try_into().expect("fixed relation id"))?;
+        let len = u16::from_be_bytes(bytes[36..38].try_into().expect("fixed length")) as usize;
+        if len == 0 || len > HANDSHAKE_MESSAGE_MAX || bytes.len() != 38 + len {
+            return Err(DecodeError::OutOfRange {
+                field: "relation handshake frame length",
+                actual: len as u64,
+            }
+            .into());
+        }
+        Ok(Self {
+            relation,
+            message: bytes[38..].to_vec(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelationTransportFrame {
+    pub relation: PeeringRelationId,
+    pub ciphertext: Vec<u8>,
+}
+
+impl RelationTransportFrame {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.ciphertext.is_empty() || self.ciphertext.len() > TRANSPORT_MAX_CIPHERTEXT {
+            return Err(DecodeError::OutOfRange {
+                field: "relation transport frame",
+                actual: self.ciphertext.len() as u64,
+            }
+            .into());
+        }
+        let mut out = TRANSPORT_FRAME_MAGIC.to_vec();
+        out.extend(self.relation.bytes());
+        out.extend((self.ciphertext.len() as u16).to_be_bytes());
+        out.extend(&self.ciphertext);
+        Ok(out)
+    }
+
+    pub fn is_frame(bytes: &[u8]) -> bool {
+        bytes.starts_with(TRANSPORT_FRAME_MAGIC)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 4 + 32 + 2 || bytes.len() > RELATION_TRANSPORT_FRAME_MAX || !Self::is_frame(bytes) {
+            return Err(DecodeError::InvalidLength {
+                field: "relation transport frame",
+                expected: RELATION_TRANSPORT_FRAME_MAX,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        let relation = PeeringRelationId::from_bytes(bytes[4..36].try_into().expect("fixed relation id"))?;
+        let len = u16::from_be_bytes(bytes[36..38].try_into().expect("fixed length")) as usize;
+        if len == 0 || len > TRANSPORT_MAX_CIPHERTEXT || bytes.len() != 38 + len {
+            return Err(DecodeError::OutOfRange {
+                field: "relation transport frame length",
+                actual: len as u64,
+            }
+            .into());
+        }
+        Ok(Self {
+            relation,
+            ciphertext: bytes[38..].to_vec(),
+        })
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8], pos: usize) -> Result<Self> {
+        if pos > bytes.len() {
+            return Err(DecodeError::UnexpectedEof { needed: pos }.into());
+        }
+        Ok(Self { bytes, pos })
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(DecodeError::UnexpectedEof { needed: n })?;
+        let value = self.bytes.get(self.pos..end).ok_or(DecodeError::UnexpectedEof {
+            needed: end.saturating_sub(self.bytes.len()),
+        })?;
+        self.pos = end;
+        Ok(value)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self.take(N)?.try_into().expect("checked field width"))
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.array()?))
+    }
+
+    fn done(&self) -> Result<()> {
+        if self.pos != self.bytes.len() {
+            return Err(DecodeError::TrailingBytes(self.bytes.len() - self.pos).into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NET_A: NetworkId = [0xa1; 6];
+    const NET_B: NetworkId = [0xb2; 6];
+    const NOW: u64 = 10_000;
+
+    fn relation() -> PeeringRelationId {
+        PeeringRelationId::derive(NET_A, &[0xaa; 32], NET_B, &[0xbb; 32]).unwrap()
+    }
+
+    #[test]
+    fn member_credentials_bind_network_identity_and_permissions() {
+        let root = Identity::generate().unwrap();
+        let holder = Identity::generate().unwrap();
+        let credential =
+            PeeringMemberCredential::new(relation(), NET_A, &holder, Some(7), true, false, 1, 1, NOW, NOW + 60)
+                .unwrap()
+                .sign(&root)
+                .unwrap();
+        let bytes = credential.encode().unwrap();
+        let decoded = PeeringMemberCredential::decode(&bytes).unwrap();
+        assert_eq!(decoded, credential);
+        decoded
+            .verify_for_peer(
+                root.public(),
+                NET_A,
+                relation(),
+                holder.id(),
+                &holder.noise_public(),
+                NOW + 1,
+                true,
+            )
+            .unwrap();
+        assert!(
+            decoded
+                .verify_for_peer(
+                    root.public(),
+                    NET_B,
+                    relation(),
+                    holder.id(),
+                    &holder.noise_public(),
+                    NOW + 1,
+                    true,
+                )
+                .is_err()
+        );
+        assert!(
+            decoded
+                .verify_for_peer(
+                    root.public(),
+                    NET_A,
+                    relation(),
+                    holder.id(),
+                    &Identity::generate().unwrap().noise_public(),
+                    NOW + 1,
+                    true,
+                )
+                .is_err()
+        );
+        assert!(
+            decoded
+                .verify_for_peer(
+                    root.public(),
+                    NET_A,
+                    relation(),
+                    holder.id(),
+                    &holder.noise_public(),
+                    NOW + 60,
+                    true,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn relation_noise_authenticates_both_members_and_seals_transport() {
+        let root_a = Identity::generate().unwrap();
+        let root_b = Identity::generate().unwrap();
+        let local = Identity::generate().unwrap();
+        let peer = Identity::generate().unwrap();
+        let local_credential =
+            PeeringMemberCredential::new(relation(), NET_A, &local, None, true, false, 1, 1, NOW, NOW + 60)
+                .unwrap()
+                .sign(&root_a)
+                .unwrap();
+        let peer_credential =
+            PeeringMemberCredential::new(relation(), NET_B, &peer, None, true, false, 1, 1, NOW, NOW + 60)
+                .unwrap()
+                .sign(&root_b)
+                .unwrap();
+        let mut initiator = RelationHandshake::initiator(&local, relation(), peer.id()).unwrap();
+        let mut responder = RelationHandshake::responder(&peer, relation(), local.id()).unwrap();
+        let first = initiator.write(None, NOW).unwrap();
+        responder
+            .read(&first, root_a.public(), NET_A, relation(), local.id(), true, NOW)
+            .unwrap();
+        let second = responder.write(Some(&peer_credential), NOW).unwrap();
+        initiator
+            .read(&second, root_b.public(), NET_B, relation(), peer.id(), true, NOW)
+            .unwrap();
+        let third = initiator.write(Some(&local_credential), NOW).unwrap();
+        responder
+            .read(&third, root_a.public(), NET_A, relation(), local.id(), true, NOW)
+            .unwrap();
+        let mut left = initiator.finish().unwrap();
+        let mut right = responder.finish().unwrap();
+        assert_eq!(left.binding(), right.binding());
+        let frame = left.seal(b"opaque business packet").unwrap();
+        assert_eq!(right.open(&frame).unwrap(), b"opaque business packet");
+
+        let handshake_frame = RelationHandshakeFrame {
+            relation: relation(),
+            message: vec![0x33; 64],
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            RelationHandshakeFrame::decode(&handshake_frame).unwrap(),
+            RelationHandshakeFrame {
+                relation: relation(),
+                message: vec![0x33; 64],
+            }
+        );
+        let transport_frame = RelationTransportFrame {
+            relation: relation(),
+            ciphertext: vec![0x44; 96],
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            RelationTransportFrame::decode(&transport_frame).unwrap(),
+            RelationTransportFrame {
+                relation: relation(),
+                ciphertext: vec![0x44; 96],
+            }
+        );
+    }
+}
