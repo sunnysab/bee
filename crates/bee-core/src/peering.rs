@@ -8,6 +8,7 @@ pub mod privacy_relay;
 pub mod relation_link;
 pub mod relay;
 mod scope;
+pub mod service;
 pub mod transit;
 
 pub use link::{PEER_LINK_ID_BYTES, PEERING_PROLOGUE_BYTES, PeerLinkId, Role, SESSION_INSTANCE_BYTES, SessionInstance};

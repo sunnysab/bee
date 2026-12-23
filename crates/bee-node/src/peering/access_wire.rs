@@ -330,8 +330,19 @@ impl Node {
                 .with_subject_group(member)?;
         let credential = self.sign_peering_access_credential(credential, relation, wall)?;
         let credential_bytes = credential.encode()?;
-        let query = PeeringAccessQuery::new(relation, local_network, request, member, credential_bytes, wall, expiry)?;
-        let query = self.sign_peering_access_query(query, relation, wall)?;
+        self.peering_send_access_query(relation, request, credential_bytes, socket, endpoint)
+    }
+
+    /// 用已签发的本侧 PAC1 构造并发送查询；服务返回凭据后由成员自行发出。
+    pub(crate) fn peering_send_access_query(
+        &mut self,
+        relation: PeeringRelationId,
+        request: AccessRequest,
+        credential_bytes: Vec<u8>,
+        socket: usize,
+        endpoint: SocketAddr,
+    ) -> Result<PeeringAccessQuery> {
+        let query = PeeringAccessQuery::new(relation, request, credential_bytes)?;
         let encoded = query.encode()?;
         if encoded.len() > UDP_ACCESS_MAX {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
@@ -371,7 +382,8 @@ impl Node {
         let query = PeeringAccessQuery::decode(bytes)?;
         let relation = query.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
-        query.verify_for_responder(remote_root, remote_network, relation, wall)?;
+        let supplied_credential = query.verify_for_responder(remote_root, remote_network, relation, wall)?;
+        let subject_group = supplied_credential.subject_group;
         let (response, supplied) = {
             let state = self
                 .management_state()
@@ -395,7 +407,7 @@ impl Node {
             };
             let initiator_info = PeeringMemberInfo {
                 node: query.request.initiator,
-                group: query.subject_group,
+                group: subject_group,
                 active: true,
             };
             let mut local_request = query.request;
@@ -418,10 +430,6 @@ impl Node {
             else {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             };
-            let supplied_credential = PeeringAccessCredential::decode(&query.credential)?;
-            if supplied_credential.subject_group != query.subject_group {
-                return Err(Error::Rpc(RpcFailure::PeeringDenied));
-            }
             let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires).min(target.expires);
             let effective = effective_access_ports(
                 rules.iter().copied(),
@@ -450,7 +458,7 @@ impl Node {
                 expiry,
             )?
             .with_ports(ports.source, ports.destination)?
-            .with_subject_group(query.subject_group)?;
+            .with_subject_group(subject_group)?;
             let credential = self.sign_peering_access_credential(credential, relation, wall)?;
             (credential, query.credential.clone())
         };

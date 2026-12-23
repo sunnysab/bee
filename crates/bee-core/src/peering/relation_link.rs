@@ -55,12 +55,44 @@ impl PeeringMemberCredential {
         not_before: u64,
         expires: u64,
     ) -> Result<Self> {
+        Self::new_public(
+            relation,
+            issuing_network,
+            holder.id(),
+            holder.public(),
+            holder.noise_public(),
+            group,
+            data,
+            relay,
+            generation,
+            policy_version,
+            not_before,
+            expires,
+        )
+    }
+
+    /// 由本网签发服务为其他成员构造凭据；只使用成员公开身份与 Noise 静态公钥。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_public(
+        relation: PeeringRelationId,
+        issuing_network: NetworkId,
+        member: NodeId,
+        holder_public: [u8; 32],
+        holder_noise: [u8; 32],
+        group: Option<u32>,
+        data: bool,
+        relay: bool,
+        generation: u64,
+        policy_version: u64,
+        not_before: u64,
+        expires: u64,
+    ) -> Result<Self> {
         let value = Self {
             relation,
             issuing_network,
-            member: holder.id(),
-            holder_public: holder.public(),
-            holder_noise: holder.noise_public(),
+            member,
+            holder_public,
+            holder_noise,
             group,
             data,
             relay,

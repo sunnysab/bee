@@ -132,6 +132,38 @@ impl RelayCredential {
         not_before: u64,
         expires: u64,
     ) -> Result<Self> {
+        Self::new_public(
+            relation,
+            issuing_network,
+            provider,
+            holder.public(),
+            holder.noise_public(),
+            generation,
+            policy_version,
+            max_circuits,
+            max_pending,
+            max_bytes_per_sec,
+            not_before,
+            expires,
+        )
+    }
+
+    /// 由本网签发服务为借用成员的临时身份签发凭据；只使用临时公钥，不接触临时私钥。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_public(
+        relation: PeeringRelationId,
+        issuing_network: NetworkId,
+        provider: NodeId,
+        holder_public: [u8; 32],
+        holder_noise: [u8; 32],
+        generation: u64,
+        policy_version: u64,
+        max_circuits: u16,
+        max_pending: u16,
+        max_bytes_per_sec: u32,
+        not_before: u64,
+        expires: u64,
+    ) -> Result<Self> {
         let relay_id = RelayId::random()?;
         if provider == [0; 32]
             || issuing_network == [0; 6]
@@ -153,8 +185,8 @@ impl RelayCredential {
             issuing_network,
             provider,
             relay_id,
-            holder_public: holder.public(),
-            holder_noise: holder.noise_public(),
+            holder_public,
+            holder_noise,
             generation,
             policy_version,
             max_circuits,

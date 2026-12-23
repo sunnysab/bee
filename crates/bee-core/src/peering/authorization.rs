@@ -25,7 +25,6 @@ const DELEGATION_DOMAIN: &[u8] = b"bee-peering-issuer-delegation-v1\0";
 const REVOCATION_DOMAIN: &[u8] = b"bee-peering-revocation-v1\0";
 const CREDENTIAL_MAGIC: &[u8; 4] = b"PAC1";
 const ACCESS_QUERY_MAGIC: &[u8; 4] = b"PAQ1";
-const ACCESS_QUERY_DOMAIN: &[u8] = b"bee-peering-access-query-v1\0";
 pub const PEERING_ACCESS_QUERY_MAX_BYTES: usize = 1024;
 const DELEGATION_MAGIC: &[u8; 4] = b"PID1";
 const REVOCATION_MAGIC: &[u8; 4] = b"PRV1";
@@ -475,122 +474,37 @@ impl AccessRequest {
     }
 }
 
-/// 由发起网络根或获准访问签发者签名的具体访问请求，并携带本侧已签发的访问凭据。
-/// 对端据此独立执行本侧规则，并返回本网络签发的对向凭据。
+/// 具体的访问请求，携带发起网络已经签发的 PAC1 访问凭据。
+/// 查询本身无需再签名：对端以凭据签名、请求字段匹配和本侧规则独立判定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeeringAccessQuery {
     pub relation: PeeringRelationId,
-    pub requester_network: NetworkId,
     pub request: AccessRequest,
-    pub subject_group: Option<u32>,
     pub credential: Vec<u8>,
-    pub not_before: u64,
-    pub expires: u64,
-    pub issuer: [u8; 32],
-    pub delegation: Option<PeeringIssuerDelegation>,
-    pub signature: [u8; 64],
 }
 
 impl PeeringAccessQuery {
-    pub fn new(
-        relation: PeeringRelationId,
-        requester_network: NetworkId,
-        request: AccessRequest,
-        subject_group: Option<u32>,
-        credential: Vec<u8>,
-        not_before: u64,
-        expires: u64,
-    ) -> Result<Self> {
+    pub fn new(relation: PeeringRelationId, request: AccessRequest, credential: Vec<u8>) -> Result<Self> {
         if request.relation != relation || request.direction != AccessDirection::LocalToRemote {
             return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
         }
         request.validate()?;
-        if requester_network == [0; 6]
-            || relation.bytes() == [0; 32]
-            || subject_group == Some(0)
+        if relation.bytes() == [0; 32]
             || credential.is_empty()
             || credential.len() > PEERING_ACCESS_CREDENTIAL_MAX_BYTES
-            || expires <= not_before
-            || expires.saturating_sub(not_before) > PEERING_ACCESS_MAX_TTL_SECS
         {
-            return Err(DecodeError::InvalidValue {
-                field: "peering access query",
-                reason: "invalid relation, requester, credential, group or validity",
-            }
-            .into());
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
         Ok(Self {
             relation,
-            requester_network,
             request,
-            subject_group,
             credential,
-            not_before,
-            expires,
-            issuer: [0; 32],
-            delegation: None,
-            signature: [0; 64],
         })
     }
 
-    pub fn with_delegation(mut self, delegation: PeeringIssuerDelegation) -> Result<Self> {
-        if delegation.relation != self.relation
-            || delegation.network != self.requester_network
-            || (self.issuer != [0; 32] && delegation.issuer != self.issuer)
-        {
-            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
-        }
-        self.issuer = delegation.issuer;
-        self.delegation = Some(delegation);
-        Ok(self)
-    }
-
-    pub fn sign(mut self, issuer: &Identity) -> Result<Self> {
-        if self.issuer != [0; 32] && self.issuer != issuer.public() {
-            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
-        }
-        self.issuer = issuer.public();
-        if let Some(delegation) = &self.delegation
-            && delegation.issuer != self.issuer
-        {
-            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
-        }
-        self.signature = issuer.sign(&signing_input(ACCESS_QUERY_DOMAIN, &self.body()?));
-        Ok(self)
-    }
-
-    fn validate(&self) -> Result<()> {
-        self.request.validate()?;
-        if self.request.relation != self.relation
-            || self.request.direction != AccessDirection::LocalToRemote
-            || self.requester_network == [0; 6]
-            || self.relation.bytes() == [0; 32]
-            || self.subject_group == Some(0)
-            || self.credential.is_empty()
-            || self.credential.len() > PEERING_ACCESS_CREDENTIAL_MAX_BYTES
-            || self.expires <= self.not_before
-            || self.expires.saturating_sub(self.not_before) > PEERING_ACCESS_MAX_TTL_SECS
-        {
-            return Err(DecodeError::InvalidValue {
-                field: "peering access query",
-                reason: "invalid relation, request, credential or validity",
-            }
-            .into());
-        }
-        if let Some(delegation) = &self.delegation
-            && (delegation.relation != self.relation
-                || delegation.network != self.requester_network
-                || delegation.issuer != self.issuer)
-        {
-            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
-        }
-        Ok(())
-    }
-
-    fn body(&self) -> Result<Vec<u8>> {
+    fn body(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
         out.extend(self.relation.bytes());
-        out.extend(self.requester_network);
         out.push(self.request.direction as u8);
         out.extend(self.request.initiator);
         out.extend(self.request.target);
@@ -599,46 +513,30 @@ impl PeeringAccessQuery {
         out.push(self.request.protocol);
         out.extend(self.request.source_port.to_be_bytes());
         out.extend(self.request.destination_port.to_be_bytes());
-        match self.subject_group {
-            Some(group) => {
-                out.push(1);
-                out.extend(group.to_be_bytes());
-            }
-            None => out.push(0),
-        }
         out.extend((self.credential.len() as u16).to_be_bytes());
         out.extend(&self.credential);
-        out.extend(self.not_before.to_be_bytes());
-        out.extend(self.expires.to_be_bytes());
-        out.extend(self.issuer);
-        out.push(u8::from(self.delegation.is_some()));
-        if let Some(delegation) = &self.delegation {
-            out.extend(delegation.encode());
-        }
-        Ok(out)
+        out
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.issuer == [0; 32] {
-            return Err(DecodeError::ZeroField {
-                field: "peering access query issuer",
-            }
-            .into());
+        if self.request.relation != self.relation || self.request.direction != AccessDirection::LocalToRemote {
+            return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
         }
-        self.validate()?;
-        let body = self.body()?;
-        if body.len() + 5 + 64 > PEERING_ACCESS_QUERY_MAX_BYTES {
+        self.request.validate()?;
+        if self.credential.is_empty() || self.credential.len() > PEERING_ACCESS_CREDENTIAL_MAX_BYTES {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
         let mut out = ACCESS_QUERY_MAGIC.to_vec();
-        out.push(1);
-        out.extend(body);
-        out.extend(self.signature);
+        out.push(2);
+        out.extend(self.body());
+        if out.len() > PEERING_ACCESS_QUERY_MAX_BYTES {
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+        }
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 5 + 64 + 120
+        if bytes.len() < 5 + 32 + 1 + 32 + 32 + 17 + 17 + 1 + 2 + 2 + 2
             || bytes.len() > PEERING_ACCESS_QUERY_MAX_BYTES
             || &bytes[..4] != ACCESS_QUERY_MAGIC
         {
@@ -649,14 +547,11 @@ impl PeeringAccessQuery {
             }
             .into());
         }
-        if bytes[4] != 1 {
+        if bytes[4] != 2 {
             return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
         }
-        let end = bytes.len() - 64;
-        let signature = bytes[end..].try_into().expect("checked query signature");
-        let mut r = Reader::new(&bytes[5..end], 0)?;
+        let mut r = Reader::new(&bytes[5..], 0)?;
         let relation = PeeringRelationId::from_bytes(r.array()?)?;
-        let requester_network = r.array()?;
         let direction = AccessDirection::decode(r.byte()?)?;
         let initiator = r.array()?;
         let target = r.array()?;
@@ -665,17 +560,6 @@ impl PeeringAccessQuery {
         let protocol = r.byte()?;
         let source_port = u16::from_be_bytes(r.array()?);
         let destination_port = u16::from_be_bytes(r.array()?);
-        let subject_group = match r.byte()? {
-            0 => None,
-            1 => Some(u32::from_be_bytes(r.array()?)),
-            _ => {
-                return Err(DecodeError::InvalidValue {
-                    field: "peering access query group",
-                    reason: "group flag must be zero or one",
-                }
-                .into());
-            }
-        };
         let credential_len = u16::from_be_bytes(r.array()?) as usize;
         if credential_len == 0 || credential_len > PEERING_ACCESS_CREDENTIAL_MAX_BYTES {
             return Err(DecodeError::InvalidLength {
@@ -686,27 +570,10 @@ impl PeeringAccessQuery {
             .into());
         }
         let credential = r.take(credential_len)?.to_vec();
-        let not_before = r.u64()?;
-        let expires = r.u64()?;
-        let issuer = r.array()?;
-        let delegation = match r.byte()? {
-            0 => None,
-            1 => Some(PeeringIssuerDelegation::decode(
-                r.take(PEERING_ISSUER_DELEGATION_MAX_BYTES)?,
-            )?),
-            _ => {
-                return Err(DecodeError::InvalidValue {
-                    field: "peering access query delegation",
-                    reason: "delegation flag must be zero or one",
-                }
-                .into());
-            }
-        };
         r.done()?;
-        let query = Self {
+        Self::new(
             relation,
-            requester_network,
-            request: AccessRequest {
+            AccessRequest {
                 relation,
                 direction,
                 initiator,
@@ -717,59 +584,34 @@ impl PeeringAccessQuery {
                 source_port,
                 destination_port,
             },
-            subject_group,
             credential,
-            not_before,
-            expires,
-            issuer,
-            delegation,
-            signature,
-        };
-        query.validate()?;
-        if query.issuer == [0; 32] {
-            return Err(DecodeError::ZeroField {
-                field: "peering access query issuer",
-            }
-            .into());
-        }
-        Ok(query)
+        )
     }
 
+    /// 验证嵌入的访问凭据并确认它确实约束本次请求；返回已验证凭据供对端读取主体组。
     pub fn verify_for_responder(
         &self,
         root: [u8; 32],
         expected_requester_network: NetworkId,
         expected_relation: PeeringRelationId,
         now: u64,
-    ) -> Result<()> {
-        self.validate()?;
-        if self.requester_network != expected_requester_network
+    ) -> Result<PeeringAccessCredential> {
+        if self.request.relation != self.relation
             || self.relation != expected_relation
-            || !(self.not_before..self.expires).contains(&now)
+            || self.request.direction != AccessDirection::LocalToRemote
         {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
-        if self.issuer != root {
-            let delegation = self
-                .delegation
-                .as_ref()
-                .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
-            delegation.verify(
-                root,
-                expected_requester_network,
-                expected_relation,
-                DELEGATION_PURPOSE_ACCESS,
-                now,
-            )?;
-            if self.not_before < delegation.not_before || self.expires > delegation.expires {
-                return Err(Error::Rpc(RpcFailure::PeeringDelegationExpired));
-            }
+        self.request.validate()?;
+        let credential = PeeringAccessCredential::decode(&self.credential)?;
+        if credential.issuing_network != expected_requester_network || credential.relation != expected_relation {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
-        identity::verify_signature(
-            &self.issuer,
-            &signing_input(ACCESS_QUERY_DOMAIN, &self.body()?),
-            &self.signature,
-        )
+        credential.verify_for_network(expected_requester_network, expected_relation, root, now)?;
+        if !credential.matches_request(&self.request, now) {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        Ok(credential)
     }
 }
 
@@ -1797,6 +1639,31 @@ impl PeeringAuthorizationFloor {
             signature: [0; 64],
         };
         self.entries.get(&probe.key()).map(|f| (f.generation, f.policy_version))
+    }
+
+    /// 计算当前关系代次可签发凭据所需的最低策略版本：必须严格高于覆盖相关用途与
+    /// 关系整体的持久水位。任一水位代次高于当前关系代次时返回 `None`。
+    pub fn minimum_version(
+        &self,
+        relation: PeeringRelationId,
+        network: NetworkId,
+        generation: u64,
+        purposes: &[RevocationPurpose],
+    ) -> Option<u64> {
+        let mut minimum = 1u64;
+        let mut scopes = purposes.to_vec();
+        scopes.push(RevocationPurpose::Relation);
+        for purpose in scopes {
+            if let Some((floor_generation, floor_version)) = self.floor(relation, network, purpose) {
+                if floor_generation > generation {
+                    return None;
+                }
+                if floor_generation == generation {
+                    minimum = minimum.max(floor_version.checked_add(1)?);
+                }
+            }
+        }
+        Some(minimum)
     }
 
     pub fn len(&self) -> usize {
