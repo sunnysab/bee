@@ -1855,8 +1855,12 @@ impl Node {
             let member = state
                 .member(&credential.member, wall)
                 .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+            let service = state
+                .member(&self.id(), wall)
+                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
             if credential.issuing_network != state.network()
                 || entry.relation.id(state.network(), state.root()).ok() != Some(request.relation)
+                || !(service.data || service.relay)
                 || (!credential.data && !credential.relay)
                 || !((credential.data && member.data) || (credential.relay && member.relay))
             {
