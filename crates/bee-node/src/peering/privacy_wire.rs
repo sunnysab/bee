@@ -48,7 +48,7 @@ pub(crate) struct PrivacyWireState {
     channel_quotas: BTreeMap<(RelayId, CircuitId), RelayQuota>,
     session_relays: BTreeMap<RelaySessionKey, RelayId>,
     rendezvous: RendezvousStore,
-    rendezvous_pending: BTreeMap<(PeeringRelationId, RendezvousId), u64>,
+    rendezvous_pending: BTreeMap<(PeeringRelationId, RendezvousId), (usize, SocketAddr, u64)>,
     rendezvous_results: BTreeMap<(PeeringRelationId, RendezvousId), Option<SealedRendezvous>>,
     pub(crate) rendezvous_controls: BTreeMap<PeeringRelationId, RendezvousControl>,
     rendezvous_fetches: BTreeMap<(PeeringRelationId, NodeId), u64>,
@@ -252,7 +252,8 @@ impl PrivacyWireState {
             .retain(|_, pending| pending.started.saturating_add(10) > now);
         self.pending_connects
             .retain(|_, (_, started)| started.saturating_add(10) > now);
-        self.rendezvous_pending.retain(|_, sent| sent.saturating_add(120) > now);
+        self.rendezvous_pending
+            .retain(|_, (_, _, sent)| sent.saturating_add(120) > now);
         self.holders.retain(|_, session| session.expires > now);
         self.holder_pending.retain(|_, pending| pending.expires > now);
         let holders = &self.holders;
@@ -1234,7 +1235,7 @@ impl Node {
         if !pending.contains_key(&key) && pending.len() >= 1024 {
             return Err(Error::Rpc(RpcFailure::ResourceExhausted));
         }
-        pending.insert(key, wall);
+        pending.insert(key, (socket, service_address, wall));
         Ok(())
     }
 
@@ -1618,16 +1619,15 @@ impl Node {
         } else if bytes.starts_with(RENDEZVOUS_RESPONSE_MAGIC) {
             let response = RendezvousResponse::decode(bytes)?;
             let key = (response.relation, response.index);
-            if self
-                .peering
-                .enforcement
-                .privacy
-                .rendezvous_pending
-                .remove(&key)
-                .is_none()
-            {
+            let Some((expected_socket, expected_address, _)) =
+                self.peering.enforcement.privacy.rendezvous_pending.get(&key).copied()
+            else {
+                return Ok(());
+            };
+            if expected_socket != socket_index || expected_address != address {
                 return Ok(());
             }
+            self.peering.enforcement.privacy.rendezvous_pending.remove(&key);
             let value = match response.status {
                 RendezvousStatus::Hit(sealed) => Some(sealed),
                 RendezvousStatus::Miss
