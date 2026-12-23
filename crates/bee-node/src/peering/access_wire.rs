@@ -289,20 +289,20 @@ impl Node {
         };
         let remote_network = entry.relation.remote_network;
         let generation = entry.relation.generation;
-        self.peering.enforcement.credentials.values().any(|credential| {
-            credential.relation == request.relation
-                && credential.issuing_network == remote_network
-                && credential.generation == generation
-                && credential.expires > wall.saturating_add(margin)
-                && credential.matches_request(request, wall)
-                && self.peering.enforcement.floors.permits(
-                    request.relation,
-                    remote_network,
-                    bee_core::peering::authorization::RevocationPurpose::Access,
-                    credential.generation,
-                    credential.policy_version,
-                )
-        })
+        self.peering
+            .enforcement
+            .credentials_for(request.relation, remote_network, generation)
+            .any(|credential| {
+                credential.expires > wall.saturating_add(margin)
+                    && credential.matches_request(request, wall)
+                    && self.peering.enforcement.floors.permits(
+                        request.relation,
+                        remote_network,
+                        bee_core::peering::authorization::RevocationPurpose::Access,
+                        credential.generation,
+                        credential.policy_version,
+                    )
+            })
     }
 
     pub(crate) fn peering_ensure_member_credential(

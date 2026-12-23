@@ -1,4 +1,5 @@
 use crate::Node;
+use bee_core::management::{CommitId, RuleId};
 use bee_core::{
     Error, NetworkId, Result, RpcFailure,
     peering::{
@@ -11,16 +12,38 @@ use bee_core::{
         relation_link::PeeringMemberCredential,
     },
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 const ACCESS_CREDENTIAL_LIMIT: usize = 256;
+const FLOW_DECISION_LIMIT: usize = 1024;
+
+/// 一次已评估的访问规则结论；治理链头、成员组或规则到期变化后就不能复用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FlowDecisionKey {
+    relation: PeeringRelationId,
+    request: bee_core::peering::authorization::AccessRequest,
+    initiator_group: Option<u32>,
+    target_group: Option<u32>,
+    epoch: u64,
+    head_sequence: u64,
+    head: CommitId,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedFlowDecision {
+    rule: RuleId,
+    version: u64,
+    expires: u64,
+}
 
 /// 进程内临时状态；重启时不恢复中继注册或通道。
 #[derive(Default)]
 pub(crate) struct EnforcementState {
     pub(crate) credentials: BTreeMap<[u8; 32], PeeringAccessCredential>,
+    credential_index: BTreeMap<(PeeringRelationId, NetworkId, u64), BTreeSet<[u8; 32]>>,
+    flow_decisions: BTreeMap<FlowDecisionKey, CachedFlowDecision>,
     pub(crate) floors: PeeringAuthorizationFloor,
     pub(super) floor_path: Option<PathBuf>,
     pub(crate) control_path: Option<PathBuf>,
@@ -43,6 +66,46 @@ pub(crate) struct EnforcementState {
 }
 
 impl EnforcementState {
+    pub(crate) fn credentials_for(
+        &self,
+        relation: PeeringRelationId,
+        network: NetworkId,
+        generation: u64,
+    ) -> impl Iterator<Item = &PeeringAccessCredential> {
+        self.credential_index
+            .get(&(relation, network, generation))
+            .into_iter()
+            .flatten()
+            .filter_map(|digest| self.credentials.get(digest))
+    }
+
+    fn rebuild_credential_index(&mut self) {
+        self.credential_index.clear();
+        for (digest, credential) in &self.credentials {
+            self.credential_index
+                .entry((credential.relation, credential.issuing_network, credential.generation))
+                .or_default()
+                .insert(*digest);
+        }
+    }
+
+    fn retain_credentials(&mut self, mut keep: impl FnMut(&PeeringAccessCredential) -> bool) {
+        self.credentials.retain(|_, entry| keep(entry));
+        self.rebuild_credential_index();
+    }
+
+    fn remove_credential(&mut self, digest: &[u8; 32]) {
+        if let Some(credential) = self.credentials.remove(digest) {
+            let key = (credential.relation, credential.issuing_network, credential.generation);
+            if let Some(digests) = self.credential_index.get_mut(&key) {
+                digests.remove(digest);
+                if digests.is_empty() {
+                    self.credential_index.remove(&key);
+                }
+            }
+        }
+    }
+
     fn install_credential(&mut self, credential: PeeringAccessCredential, now: u64) -> Result<()> {
         if !self.floors.permits(
             credential.relation,
@@ -53,14 +116,16 @@ impl EnforcementState {
         ) {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
-        self.credentials.retain(|_, entry| entry.expires > now);
+        self.retain_credentials(|entry| entry.expires > now);
         let digest = credential.digest()?;
         if !self.credentials.contains_key(&digest) && self.credentials.len() >= ACCESS_CREDENTIAL_LIMIT {
             return Err(Error::Rpc(RpcFailure::ResourceExhausted));
         }
+        let index_key = (credential.relation, credential.issuing_network, credential.generation);
         // 新凭据只替换材料；已有流在每次转发时重新核对全部规则、成员组、
         // 凭据和撤销水位，不能仅因版本递增就把仍获许可的长连接丢弃。
         self.credentials.insert(digest, credential);
+        self.credential_index.entry(index_key).or_default().insert(digest);
         Ok(())
     }
 
@@ -86,8 +151,9 @@ impl EnforcementState {
         ) {
             self.flows
                 .advance_floor(relation, revocation.generation, revocation.policy_version);
-            self.credentials.retain(|_, entry| {
-                self.floors.permits(
+            let floors = self.floors.clone();
+            self.retain_credentials(|entry| {
+                floors.permits(
                     entry.relation,
                     entry.issuing_network,
                     RevocationPurpose::Access,
@@ -97,6 +163,7 @@ impl EnforcementState {
             });
             // 水位覆盖等版本，且流表不保存签发网络；不能保留关系内无法核验的旧流。
             self.flows.remove_relation(relation);
+            self.flow_decisions.retain(|key, _| key.relation != relation);
             self.relation_wire.revoke_access(relation);
             self.service.revoke_pending(relation);
         }
@@ -138,8 +205,9 @@ impl EnforcementState {
 
     pub(crate) fn clear_relation_runtime(&mut self, relation: PeeringRelationId) -> bool {
         let had_credentials = self.credentials.values().any(|entry| entry.relation == relation);
-        self.credentials.retain(|_, entry| entry.relation != relation);
+        self.retain_credentials(|entry| entry.relation != relation);
         self.flows.remove_relation(relation);
+        self.flow_decisions.retain(|key, _| key.relation != relation);
         self.registry.revoke_relation(relation);
         self.relay_credentials
             .retain(|_, credential| credential.relation != relation);
@@ -154,6 +222,23 @@ impl EnforcementState {
         self.service.revoke_relation(relation);
         self.relation_wire.revoke_relation(relation);
         had_credentials
+    }
+
+    fn cached_flow_decision(&self, key: &FlowDecisionKey, wall: u64) -> Option<CachedFlowDecision> {
+        self.flow_decisions
+            .get(key)
+            .copied()
+            .filter(|decision| decision.expires > wall)
+    }
+
+    fn remember_flow_decision(&mut self, key: FlowDecisionKey, decision: CachedFlowDecision, wall: u64) {
+        if self.flow_decisions.len() >= FLOW_DECISION_LIMIT {
+            self.flow_decisions.retain(|_, entry| entry.expires > wall);
+        }
+        if self.flow_decisions.len() >= FLOW_DECISION_LIMIT {
+            self.flow_decisions.clear();
+        }
+        self.flow_decisions.insert(key, decision);
     }
 }
 
@@ -569,8 +654,7 @@ mod tests {
         );
         node.peering
             .enforcement
-            .credentials
-            .remove(&conflicting.digest().unwrap());
+            .remove_credential(&conflicting.digest().unwrap());
         assert!(
             node.peering_authorize_relation(relation, session, local, false, &packet(false, 2), wall)
                 .is_ok()
@@ -1674,10 +1758,12 @@ impl Node {
         };
         let (credential_expires, credential_group) = {
             let mut selected: Option<&PeeringAccessCredential> = None;
-            for credential in self.peering.enforcement.credentials.values() {
-                if credential.issuing_network != remote_network
-                    || credential.generation != generation
-                    || !credential.matches_request(&canonical, wall)
+            for credential in self
+                .peering
+                .enforcement
+                .credentials_for(relation, remote_network, generation)
+            {
+                if !credential.matches_request(&canonical, wall)
                     || !self.peering.enforcement.floors.permits(
                         relation,
                         remote_network,
@@ -1699,26 +1785,24 @@ impl Node {
             let Some(credential) = selected else {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             };
-            let (expires, group, credential_generation, credential_version) = (
-                credential.expires,
-                credential.subject_group,
-                credential.generation,
-                credential.policy_version,
-            );
-            let conflicting = self.peering.enforcement.credentials.values().any(|other| {
-                other.issuing_network == remote_network
-                    && other.generation == credential_generation
-                    && other.policy_version == credential_version
-                    && other.matches_request(&canonical, wall)
-                    && self.peering.enforcement.floors.permits(
-                        relation,
-                        remote_network,
-                        RevocationPurpose::Access,
-                        other.generation,
-                        other.policy_version,
-                    )
-                    && other.subject_group != group
-            });
+            let (expires, group, credential_version) =
+                (credential.expires, credential.subject_group, credential.policy_version);
+            let conflicting = self
+                .peering
+                .enforcement
+                .credentials_for(relation, remote_network, generation)
+                .any(|other| {
+                    other.policy_version == credential_version
+                        && other.matches_request(&canonical, wall)
+                        && self.peering.enforcement.floors.permits(
+                            relation,
+                            remote_network,
+                            RevocationPurpose::Access,
+                            other.generation,
+                            other.policy_version,
+                        )
+                        && other.subject_group != group
+                });
             if conflicting {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             }
@@ -1732,6 +1816,10 @@ impl Node {
         let state = self
             .management_state()
             .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        let (epoch, head_sequence, head) = {
+            let (sequence, head) = state.head();
+            (state.epoch(), sequence, head)
+        };
         let local_member_group = state
             .member(&local, wall)
             .filter(|member| member.data)
@@ -1759,15 +1847,35 @@ impl Node {
         } else {
             AccessDirection::RemoteToLocal
         };
-        let AccessDecision::Allowed { rule, version, expires } = evaluate_access(
-            state.peering_access_rules(&relation.bytes()).map(|entry| &entry.rule),
-            &policy_request,
-            initiator,
-            target,
-            wall,
-        ) else {
-            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        let decision_key = FlowDecisionKey {
+            relation,
+            request: policy_request,
+            initiator_group: initiator.group,
+            target_group: target.group,
+            epoch,
+            head_sequence,
+            head,
         };
+        let (rule, version, expires) =
+            if let Some(cached) = self.peering.enforcement.cached_flow_decision(&decision_key, wall) {
+                (cached.rule, cached.version, cached.expires)
+            } else {
+                let AccessDecision::Allowed { rule, version, expires } = evaluate_access(
+                    state.peering_access_rules(&relation.bytes()).map(|entry| &entry.rule),
+                    &policy_request,
+                    initiator,
+                    target,
+                    wall,
+                ) else {
+                    return Err(Error::Rpc(RpcFailure::PeeringDenied));
+                };
+                self.peering.enforcement.remember_flow_decision(
+                    decision_key,
+                    CachedFlowDecision { rule, version, expires },
+                    wall,
+                );
+                (rule, version, expires)
+            };
         if !self.peering.enforcement.floors.permits(
             relation,
             local_network,
@@ -2235,7 +2343,7 @@ impl Node {
         let digest = credential.digest()?;
         self.peering.enforcement.install_credential(credential.clone(), wall)?;
         if let Err(error) = self.persist_peering_control() {
-            self.peering.enforcement.credentials.remove(&digest);
+            self.peering.enforcement.remove_credential(&digest);
             return Err(error);
         }
         let protected = self.peering_relation_protected_addresses();
