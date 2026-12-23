@@ -71,8 +71,12 @@ impl Node {
             }
             (relations, inactive)
         };
+        let mut cleaned_credentials = false;
         for relation in inactive {
-            self.peering.enforcement.clear_relation_runtime(relation);
+            cleaned_credentials |= self.peering.enforcement.clear_relation_runtime(relation);
+        }
+        if cleaned_credentials {
+            self.persist_peering_control()?;
         }
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         for relation in relations {

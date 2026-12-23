@@ -134,7 +134,8 @@ impl EnforcementState {
         Ok(true)
     }
 
-    pub(crate) fn clear_relation_runtime(&mut self, relation: PeeringRelationId) {
+    pub(crate) fn clear_relation_runtime(&mut self, relation: PeeringRelationId) -> bool {
+        let had_credentials = self.credentials.values().any(|entry| entry.relation == relation);
         self.credentials.retain(|_, entry| entry.relation != relation);
         self.flows.remove_relation(relation);
         self.registry.revoke_relation(relation);
@@ -149,6 +150,7 @@ impl EnforcementState {
         self.directory_refreshed.remove(&relation);
         self.access_requested.remove(&relation);
         self.relation_wire.revoke_relation(relation);
+        had_credentials
     }
 }
 
