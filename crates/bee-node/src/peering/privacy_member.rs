@@ -203,6 +203,7 @@ impl Node {
         if !self.peering_relation_owns_address(ip.source(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
         }
+        self.check_management_access(peer, true, Some(now))?;
         self.check_packet_acl(peer, true, packet, Some(now))?;
         self.peering.enforcement.privacy_member.prune(wall);
         let session_key = self
@@ -416,6 +417,7 @@ impl Node {
         if !self.peering_relation_owns_address(ip.destination(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
         }
+        self.check_management_access(peer, false, Some(now))?;
         self.check_packet_acl(peer, false, &plaintext, Some(now))?;
         let destination = ip.destination();
         if ip.protocol() == 6 {
