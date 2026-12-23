@@ -84,6 +84,16 @@ struct HolderSession {
 }
 
 impl PrivacyWireState {
+    pub(crate) fn has_active_holder(&self, relation: PeeringRelationId, wall: u64) -> bool {
+        self.holders
+            .values()
+            .any(|session| session.relation == relation && session.expires > wall)
+            || self
+                .holder_pending
+                .values()
+                .any(|pending| pending.relation == relation && pending.expires > wall)
+    }
+
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
         let revoked_relays: Vec<RelayId> = self
             .providers
@@ -1914,6 +1924,26 @@ mod tests {
         deliver(&mut y, from_b, third_member);
         assert!(x.privacy_relay_member_ready(y_id, WALL));
         assert!(y.privacy_relay_member_ready(x_id, WALL));
+        let status = x.peering_relation_status(WALL, 0);
+        let relation_status = status
+            .iter()
+            .find(|entry| {
+                entry.relation
+                    == relation
+                        .bytes()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+            })
+            .expect("relation status");
+        assert!(relation_status.member_sessions >= 1);
+        assert!(relation_status.selected_path);
+        assert!(!relation_status.missing.iter().any(|reason| {
+            matches!(
+                reason.as_str(),
+                "member_session" | "path_not_selected" | "privacy_relay_credential" | "relay_registration"
+            )
+        }));
 
         let (x_device, x_tun) = bee_platform::tun::Tun::test_pair().unwrap();
         let (y_device, y_tun) = bee_platform::tun::Tun::test_pair().unwrap();

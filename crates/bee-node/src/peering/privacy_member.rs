@@ -58,6 +58,13 @@ struct MemberSession {
 }
 
 impl PrivacyMemberState {
+    pub(crate) fn active_sessions(&self, relation: PeeringRelationId, wall: u64) -> u64 {
+        self.sessions
+            .values()
+            .filter(|session| session.relation == relation && session.expires > wall)
+            .count() as u64
+    }
+
     pub(crate) fn push_event(&mut self, event: PrivacyMemberEvent) {
         self.events.push_back(event);
     }

@@ -80,7 +80,7 @@ member_socket = "/run/bee/office/member.sock"
 
 `result.peering.relations[]` 来自本机当前治理视图与运行状态，无统一关系时整个字段省略。每项包含 `relation`（32 字节关系 ID）、`remote_network`、`remote_root`、`generation`、`active`、`expires`、`discovery`、`access`、`relay`、`resources`、`member_sessions`、`gateway_sessions`、`selected_path`、`forwarded_frames`、`forwarded_bytes` 和 `missing[]`。四类用途各自报告 `approved`、`state`、`reason`、`version`、`expires`、`rules`；`state` 为 `approved`、`relation_revoked`、`relation_expired`、`relation_not_yet_active`、`policy_missing`、`policy_disabled` 或 `policy_expired`。
 
-`missing[]` 使用固定类别解释缺少的环节：`member_session` 表示没有已建立的成员动态会话，`path_not_selected` 表示没有已安装的活跃路径，`peer_access_credential` 表示尚无有效对端访问凭据；中继已批准、只有网关会话且没有临时注册时同时报告 `privacy_relay_credential` 与 `relay_registration`。它不会列出远端真实成员、虚拟地址或临时注册映射。转发计数是本机成功通过检查并转发的包与字节；握手、治理提交和 `active` 本身不证明业务已收发。
+`missing[]` 使用固定类别解释缺少的环节：`member_session` 表示没有已建立的成员动态或关系内层成员会话，`path_not_selected` 表示没有已安装的活跃路径，`peer_access_credential` 表示尚无有效对端访问凭据；`member_sessions` 也统计经隐私中继建立的已认证内层成员会话。中继已批准、只有网关会话且本机既没有借用方临时凭据会话也没有提供方注册时同时报告 `privacy_relay_credential` 与 `relay_registration`。它不会列出远端真实成员、虚拟地址或临时注册映射。转发计数是本机成功通过检查并转发的包与字节；握手、治理提交和 `active` 本身不证明业务已收发。
 
 ### 提交日志的保留窗口
 

@@ -1096,6 +1096,9 @@ impl Node {
                 let mut member_sessions = 0u64;
                 let mut gateway_sessions = 0u64;
                 let mut selected_path = false;
+                let privacy_member_sessions = self.peering.enforcement.privacy_member.active_sessions(id, wall);
+                member_sessions += privacy_member_sessions;
+                selected_path |= privacy_member_sessions > 0;
                 #[cfg(target_os = "linux")]
                 {
                     for link in self.peering.dynamic_links.values() {
@@ -1189,7 +1192,8 @@ impl Node {
                     .enforcement
                     .registrations
                     .values()
-                    .any(|(relation, expires)| *relation == id && *expires > wall);
+                    .any(|(relation, expires)| *relation == id && *expires > wall)
+                    || self.peering.enforcement.privacy.has_active_holder(id, wall);
                 let missing = missing_reasons(
                     member_sessions,
                     gateway_sessions,
