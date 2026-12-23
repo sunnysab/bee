@@ -99,6 +99,9 @@ impl Node {
             let Some(record) = cached else {
                 continue;
             };
+            if self.privacy_relay_auto_start(relation, wall)?.is_some() {
+                return Ok(());
+            }
             if self.peering.enforcement.access_requested.get(&relation) != Some(&wall)
                 && let Some(request) = self.next_access_request(relation, &record, wall)?
             {

@@ -9,7 +9,7 @@ use bee_core::{
     identity::Identity,
     management::RelayPolicyRole,
     peering::{
-        authorization::{PeeringMemberInfo, PeeringRelationId},
+        authorization::{DELEGATION_PURPOSE_RELAY, PeeringMemberInfo, PeeringRelationId},
         privacy_relay::{
             CircuitId, PrivacyRelayHandshake, PrivacyRelayHandshakeFrame, PrivacyRelayTransport,
             PrivacyRelayTransportFrame, RelayCredential, RelayEndpoint, RelayId, RelayInner, RelayQuota,
@@ -317,6 +317,88 @@ impl Node {
         )?;
         let credential = self.sign_peering_relay_credential(credential, relation, wall)?;
         self.privacy_relay_start(&holder, &credential, socket, provider_address, wall, now)
+    }
+
+    /// 当目录已提供符合借用策略的提供者候选且本机有 Relay 签发资格时，自动启动临时身份注册。
+    pub(crate) fn privacy_relay_auto_start(
+        &mut self,
+        relation: PeeringRelationId,
+        wall: u64,
+    ) -> Result<Option<RelayId>> {
+        if !self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_RELAY, wall)
+            || self.peering.enforcement.privacy.has_active_holder(relation, wall)
+        {
+            return Ok(None);
+        }
+        let candidates = {
+            let Some(state) = self.management_state() else {
+                return Ok(None);
+            };
+            let Some(entry) = state
+                .peering_relation(&relation.bytes())
+                .filter(|entry| entry.relation.active_at(wall))
+            else {
+                return Ok(None);
+            };
+            if entry.relation.id(state.network(), state.root()).ok() != Some(relation) {
+                return Ok(None);
+            }
+            let local = self.id();
+            let Some(member) = state.member(&local, wall) else {
+                return Ok(None);
+            };
+            let member_info = PeeringMemberInfo {
+                node: local,
+                group: member.group.map(|group| group.get()),
+                active: true,
+            };
+            let Some(borrow) = state
+                .peering_relay_policy(&relation.bytes(), RelayPolicyRole::Borrow)
+                .map(|entry| &entry.policy)
+                .filter(|policy| {
+                    policy.enabled
+                        && (policy.valid_until == u64::MAX || policy.valid_until > wall)
+                        && policy.members.matches(&member_info)
+                })
+            else {
+                return Ok(None);
+            };
+            let Some(resources) = state
+                .peering_resources(&relation.bytes())
+                .map(|entry| &entry.policy)
+                .filter(|policy| {
+                    policy.enabled
+                        && policy.relay_forward
+                        && (policy.valid_until == u64::MAX || policy.valid_until > wall)
+                })
+            else {
+                return Ok(None);
+            };
+            if borrow.max_circuits.min(resources.max_circuits) == 0
+                || borrow.max_bytes_per_sec.min(resources.max_bytes_per_sec) == 0
+            {
+                return Ok(None);
+            }
+            self.peering
+                .enforcement
+                .relation_wire
+                .privacy_provider_endpoints(relation, local, wall)
+                .into_iter()
+                .filter(|(provider, _, _)| {
+                    borrow.providers.matches(&PeeringMemberInfo {
+                        node: *provider,
+                        group: None,
+                        active: true,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        for (provider, socket, endpoint) in candidates {
+            if let Ok(relay_id) = self.privacy_relay_issue_and_start(relation, provider, socket, endpoint, wall, 0) {
+                return Ok(Some(relay_id));
+            }
+        }
+        Ok(None)
     }
 
     /// 借用侧以临时身份发起注册、独立 Noise 握手；完成前不会派生任何实名会话。
@@ -1555,6 +1637,7 @@ mod tests {
         membership::{Ticket, TicketClaims},
         peering::{
             authorization::{PeeringMemberSelector, PeeringRelationId, PeeringRevocation, RevocationPurpose},
+            discovery::{DirectoryCandidate, DirectoryRecord},
             privacy_relay::{RendezvousId, RendezvousKey},
         },
         session::Handshake,
@@ -1843,11 +1926,38 @@ mod tests {
         );
 
         let b_address = b.transports.udp_local(0).unwrap();
+        let candidate_record = |requester: NodeId| DirectoryRecord {
+            relation,
+            publisher_network: [2; 6],
+            requester,
+            version: 1,
+            fields: 0,
+            members: Vec::new(),
+            services: Vec::new(),
+            candidates: vec![DirectoryCandidate {
+                node: b_id,
+                endpoint: b_address,
+            }],
+            not_before: WALL - 1,
+            expires: WALL + 100,
+            issuer: [0; 32],
+            delegation: None,
+            signature: [0; 64],
+        };
+        x.peering
+            .enforcement
+            .relation_wire
+            .index_directory(&candidate_record(x_id), 0);
+        y.peering
+            .enforcement
+            .relation_wire
+            .index_directory(&candidate_record(y_id), 0);
 
         let mut handshake = |node: &mut Node| {
             let relay_id = node
-                .privacy_relay_issue_and_start(relation, b_id, 0, b_address, WALL, 0)
-                .unwrap();
+                .privacy_relay_auto_start(relation, WALL)
+                .unwrap()
+                .expect("automatic privacy relay start");
             let (remote, registration) = receive(&mut b);
             let (_, first_handshake) = receive(&mut b);
             assert!(!registration.windows(32).any(|window| window == x_id || window == y_id));

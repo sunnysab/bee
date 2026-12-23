@@ -85,6 +85,21 @@ impl RelationWireState {
             .is_some_and(|credential| credential.expires > wall.saturating_add(15))
     }
 
+    pub(crate) fn privacy_provider_endpoints(
+        &self,
+        relation: PeeringRelationId,
+        local: NodeId,
+        wall: u64,
+    ) -> Vec<(NodeId, usize, SocketAddr)> {
+        self.peer_endpoints
+            .iter()
+            .filter_map(|((entry_relation, peer), (socket, endpoint, expires))| {
+                (*entry_relation == relation && *expires > wall && *peer != local)
+                    .then_some((*peer, *socket, *endpoint))
+            })
+            .collect()
+    }
+
     pub(crate) fn next_relation_candidate(
         &self,
         relation: PeeringRelationId,
