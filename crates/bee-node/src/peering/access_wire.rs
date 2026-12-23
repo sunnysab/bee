@@ -50,21 +50,29 @@ impl Node {
 
     /// 由治理根周期执行：刷新受限目录，并为本地访问规则申请已签名凭据。
     pub(crate) fn peering_material_tick(&mut self, wall: u64) -> Result<()> {
-        let relations = {
+        let (relations, inactive) = {
             let Some(state) = self.management_state() else {
                 return Ok(());
             };
             let local_network = state.network();
             let local_root = state.root();
-            state
-                .peering_relations()
-                .filter(|entry| entry.relation.active_at(wall))
-                .filter_map(|entry| {
-                    let relation = entry.relation.id(local_network, local_root).ok()?;
-                    Some(relation)
-                })
-                .collect::<Vec<_>>()
+            let mut relations = Vec::new();
+            let mut inactive = Vec::new();
+            for entry in state.peering_relations() {
+                let Some(relation) = entry.relation.id(local_network, local_root).ok() else {
+                    continue;
+                };
+                if entry.relation.active_at(wall) {
+                    relations.push(relation);
+                } else if !entry.relation.enabled || wall >= entry.relation.expires {
+                    inactive.push(relation);
+                }
+            }
+            (relations, inactive)
         };
+        for relation in inactive {
+            self.peering.enforcement.clear_relation_runtime(relation);
+        }
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         for relation in relations {
             self.peering.enforcement.relation_wire.prune(wall);
