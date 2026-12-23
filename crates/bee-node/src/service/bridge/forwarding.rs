@@ -371,7 +371,7 @@ impl Bridge {
                 .management_state()
                 .and_then(|state| state.peering_relation(&relation.bytes()).cloned())
                 .is_some_and(|entry| entry.relation.active_at(wall));
-            if !active {
+            if !active || !node.privacy_member_eligible(node.id(), wall) || !node.privacy_member_eligible(peer, wall) {
                 self.stats.dropped += 1;
                 continue;
             }

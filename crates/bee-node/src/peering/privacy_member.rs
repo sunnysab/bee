@@ -106,7 +106,7 @@ impl Node {
         Ok((state.network(), state.root(), entry.relation.expires))
     }
 
-    fn privacy_member_active(&self, node: NodeId, wall: u64) -> bool {
+    pub(crate) fn privacy_member_eligible(&self, node: NodeId, wall: u64) -> bool {
         self.management_state().is_some_and(|state| {
             state
                 .member(&node, wall)
@@ -115,7 +115,7 @@ impl Node {
     }
 
     fn privacy_member_local(&self, relation: PeeringRelationId, wall: u64) -> Result<PeeringMemberCredential> {
-        if !self.privacy_member_active(self.id(), wall) {
+        if !self.privacy_member_eligible(self.id(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
         }
         let credential = self
@@ -148,7 +148,7 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         }
         let _ = self.privacy_member_relation(relation, wall)?;
-        if !self.privacy_member_active(self.id(), wall) || !self.privacy_member_active(peer, wall) {
+        if !self.privacy_member_eligible(self.id(), wall) || !self.privacy_member_eligible(peer, wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
         }
         let local = self.privacy_member_local(relation, wall)?;
@@ -231,7 +231,7 @@ impl Node {
         if !self.peering_relation_owns_address(ip.source(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
         }
-        if !self.privacy_member_active(self.id(), wall) || !self.privacy_member_active(peer, wall) {
+        if !self.privacy_member_eligible(self.id(), wall) || !self.privacy_member_eligible(peer, wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
         }
         self.check_management_access(peer, true, Some(now))?;
@@ -510,7 +510,7 @@ impl Node {
                 session.peer_credential.clone(),
             )
         };
-        if !self.privacy_member_active(self.id(), wall) || !self.privacy_member_active(peer, wall) {
+        if !self.privacy_member_eligible(self.id(), wall) || !self.privacy_member_eligible(peer, wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
         }
         if !self.peering_member_credential_permits_floors(relation, local_credential.issuing_network, &local_credential)
