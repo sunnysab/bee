@@ -793,7 +793,7 @@ impl Bridge {
             self.deliver_member(node, &local, &addresses, wall, now);
             if self.host.is_some() {
                 self.deliver_relation(node, wall, now);
-                self.deliver_privacy_relay(node, wall);
+                self.deliver_privacy_relay(node, wall, now);
                 self.deliver_multicast(node, &addresses, now);
                 self.read_tun(node, &local, &addresses, (wall, now))?;
                 if node.multicast_enabled() {

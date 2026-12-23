@@ -279,6 +279,24 @@ impl Bridge {
                 self.stats.dropped += 1;
                 continue;
             }
+            let forwarding = ForwardingSession {
+                identity: ForwardingIdentity::Dynamic([0; 16]),
+                generation: 1,
+                data_epoch: [0; 16],
+                authorized_until: wall.saturating_add(60),
+                expires_at_ms: 0,
+                remote: peer,
+            };
+            if let Err(error) = node.peering_authorize_relation(relation, forwarding, node.id(), false, &packet, wall) {
+                self.stats.dropped += 1;
+                node.record_drop(error);
+                continue;
+            }
+            if let Err(error) = node.check_packet_acl(peer, false, &packet, Some(now)) {
+                self.stats.dropped += 1;
+                node.record_drop(error);
+                continue;
+            }
             if flow.protocol == 6 {
                 match node.service_external_tcp_allowed(flow.destination_port, wall, now) {
                     Ok(true) => {}
@@ -327,7 +345,7 @@ impl Bridge {
         Ok(())
     }
 
-    pub(super) fn deliver_privacy_relay(&mut self, node: &mut Node, wall: u64) {
+    pub(super) fn deliver_privacy_relay(&mut self, node: &mut Node, wall: u64, now: u64) {
         while let Some((peer, packet)) = node.privacy_relay_member_take() {
             let Some(host) = self.host.as_mut() else {
                 self.stats.no_tun += 1;
@@ -348,6 +366,31 @@ impl Bridge {
             if !node.peering_relation_owns_address(flow.destination, wall) {
                 self.stats.dropped += 1;
                 continue;
+            }
+            if let Err(error) = node.check_management_access(peer, false, Some(now)) {
+                self.stats.dropped += 1;
+                node.record_drop(error);
+                continue;
+            }
+            if let Err(error) = node.check_packet_acl(peer, false, &packet, Some(now)) {
+                self.stats.dropped += 1;
+                node.record_drop(error);
+                continue;
+            }
+            if flow.protocol == 6 {
+                match node.service_external_tcp_allowed(flow.destination_port, wall, now) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.stats.dropped += 1;
+                        node.record_drop(Error::Rpc(RpcFailure::ServiceAclDenied));
+                        continue;
+                    }
+                    Err(error) => {
+                        self.stats.dropped += 1;
+                        node.record_drop(error);
+                        continue;
+                    }
+                }
             }
             match host.tun.write_packet(&packet) {
                 Ok(()) => self.stats.writes += 1,
@@ -634,7 +677,7 @@ impl Bridge {
     }
 
     pub(crate) fn test_privacy_relay_receive(&mut self, node: &mut Node, clock: (u64, u64)) -> Result<()> {
-        self.deliver_privacy_relay(node, clock.0);
+        self.deliver_privacy_relay(node, clock.0, clock.1);
         Ok(())
     }
 

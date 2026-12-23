@@ -71,6 +71,7 @@ impl PrivacyMemberState {
 
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
         self.events.clear();
+        self.inbox.clear();
         self.pending
             .retain(|_, pending| pending.handshake.relation() != relation);
         self.sessions

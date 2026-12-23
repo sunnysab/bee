@@ -252,8 +252,8 @@ impl Host {
             return Ok(());
         }
         self.flush_waiting(node, &peers, view.version, wall, now);
-        self.deliver_relation(node, wall)?;
-        self.deliver_privacy_relay(node, wall)?;
+        self.deliver_relation(node, wall, now)?;
+        self.deliver_privacy_relay(node, wall, now)?;
         self.deliver(node, &peers, now)?;
         if !self.plan.addresses.is_empty() {
             for _ in 0..BATCH {
@@ -374,7 +374,7 @@ impl Host {
         });
     }
 
-    fn deliver_relation(&mut self, node: &mut Node, _wall: u64) -> Result<()> {
+    fn deliver_relation(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         while let Some((relation, peer, packet)) = node.peering_relation_take() {
             let flow = match ip_flow(&packet) {
                 Ok(flow) => flow,
@@ -385,6 +385,22 @@ impl Host {
             };
             if !self.plan.addresses.contains(&flow.destination) {
                 node.record_drop(Error::Invalid("WINDOWS_HOST_DESTINATION_OR_MTU"));
+                continue;
+            }
+            let forwarding = crate::peering::ForwardingSession {
+                identity: crate::peering::ForwardingIdentity::Dynamic([0; 16]),
+                generation: 1,
+                data_epoch: [0; 16],
+                authorized_until: wall.saturating_add(60),
+                expires_at_ms: 0,
+                remote: peer,
+            };
+            if let Err(error) = node.peering_authorize_relation(relation, forwarding, node.id(), false, &packet, wall) {
+                node.record_drop(error);
+                continue;
+            }
+            if let Err(error) = node.check_packet_acl(peer, false, &packet, Some(now)) {
+                node.record_drop(error);
                 continue;
             }
             match self.device.write(&packet) {
@@ -400,7 +416,7 @@ impl Host {
         Ok(())
     }
 
-    fn deliver_privacy_relay(&mut self, node: &mut Node, _wall: u64) -> Result<()> {
+    fn deliver_privacy_relay(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         while let Some((peer, packet)) = node.privacy_relay_member_take() {
             let flow = match ip_flow(&packet) {
                 Ok(flow) => flow,
@@ -411,6 +427,14 @@ impl Host {
             };
             if !self.plan.addresses.contains(&flow.destination) {
                 node.record_drop(Error::Invalid("WINDOWS_HOST_DESTINATION_OR_MTU"));
+                continue;
+            }
+            if let Err(error) = node.check_management_access(peer, false, Some(now)) {
+                node.record_drop(error);
+                continue;
+            }
+            if let Err(error) = node.check_packet_acl(peer, false, &packet, Some(now)) {
+                node.record_drop(error);
                 continue;
             }
             match self.device.write(&packet) {
