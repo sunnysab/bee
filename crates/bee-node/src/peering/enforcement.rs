@@ -551,6 +551,13 @@ mod tests {
             node.peering_authorize_relation(relation, session, local, false, &packet(false, 2), wall)
                 .is_ok()
         );
+        let mut denied = make_rule(4, AccessDirection::RemoteToLocal, Effect::Deny, remote_b, local);
+        denied.version = 2;
+        apply(&mut node, Action::PutPeeringAccessRule(denied));
+        assert!(
+            node.peering_authorize_relation(relation, session, local, false, &packet(false, 2), wall)
+                .is_err()
+        );
         let revoke = PeeringRevocation::unsigned(relation, [2; 6], RevocationPurpose::Access, 1, 2)
             .unwrap()
             .sign(&remote_root)
@@ -893,102 +900,119 @@ impl Node {
         let generation = relation_entry.generation;
         let local_network = state.network();
         let remote_network = relation_entry.remote_network;
+        let local_member = state
+            .member(&local, wall)
+            .filter(|member| member.data)
+            .ok_or(Error::Rpc(denied))?;
         let mut canonical = request;
-        let (rule, version, expires) = if let Some((original, active, reverse)) = existing {
+        let (original_key, local_is_initiator) = if let Some((original, active, reverse)) = existing {
             if reverse && initiation {
                 return Err(Error::Rpc(denied));
             }
-            let valid_rule = state.peering_access_rule(&active.rule).is_some_and(|entry| {
+            let Some(rule_entry) = state.peering_access_rule(&active.rule).filter(|entry| {
                 entry.rule.relation == relation
                     && entry.rule.version == active.policy_version
                     && entry.rule.valid_until > wall
                     && active.generation == generation
-            });
-            if !valid_rule {
+            }) else {
                 self.peering.enforcement.flows.remove(original);
                 return Err(Error::Rpc(denied));
-            }
+            };
             canonical.initiator = original.initiator;
             canonical.target = original.target;
             canonical.initiator_address = original.source;
             canonical.target_address = original.destination;
             canonical.source_port = original.source_port;
             canonical.destination_port = original.destination_port;
-            (active.rule, active.policy_version, active.expires)
+            (
+                Some(original),
+                rule_entry.rule.direction == AccessDirection::LocalToRemote,
+            )
         } else {
             if protocol == PROTOCOL_TCP && !initiation
                 || protocol != PROTOCOL_TCP && protocol != PROTOCOL_UDP && !initiation
             {
                 return Err(Error::Rpc(denied));
             }
-            let local_member = state
-                .member(&local, wall)
-                .filter(|member| member.data)
-                .ok_or(Error::Rpc(denied))?;
-            canonical.direction = AccessDirection::LocalToRemote;
-            let matches = |credential: &&PeeringAccessCredential| {
-                credential.issuing_network == remote_network
-                    && credential.matches_request(&canonical, wall)
-                    && self.peering.enforcement.floors.permits(
-                        relation,
-                        remote_network,
-                        RevocationPurpose::Access,
-                        credential.generation,
-                        credential.policy_version,
-                    )
-            };
-            let credential = self
+            (None, outbound)
+        };
+        canonical.direction = AccessDirection::LocalToRemote;
+        let matches = |credential: &&PeeringAccessCredential| {
+            credential.issuing_network == remote_network
+                && credential.matches_request(&canonical, wall)
+                && self.peering.enforcement.floors.permits(
+                    relation,
+                    remote_network,
+                    RevocationPurpose::Access,
+                    credential.generation,
+                    credential.policy_version,
+                )
+        };
+        let credential = self
+            .peering
+            .enforcement
+            .credentials
+            .values()
+            .filter(matches)
+            .max_by_key(|credential| (credential.generation, credential.policy_version))
+            .ok_or(Error::Rpc(denied))?;
+        let remote_group = if local_is_initiator {
+            None
+        } else {
+            credential.subject_group
+        };
+        if !local_is_initiator
+            && self
                 .peering
                 .enforcement
                 .credentials
                 .values()
                 .filter(matches)
-                .max_by_key(|credential| (credential.generation, credential.policy_version))
-                .ok_or(Error::Rpc(denied))?;
-            if !outbound
-                && self
-                    .peering
-                    .enforcement
-                    .credentials
-                    .values()
-                    .filter(matches)
-                    .any(|other| {
-                        (other.generation, other.policy_version) == (credential.generation, credential.policy_version)
-                            && other.subject_group != credential.subject_group
-                    })
-            {
-                return Err(Error::Rpc(denied));
+                .any(|other| {
+                    (other.generation, other.policy_version) == (credential.generation, credential.policy_version)
+                        && other.subject_group != credential.subject_group
+                })
+        {
+            if let Some(original) = original_key {
+                self.peering.enforcement.flows.remove(original);
             }
-            let local_info = PeeringMemberInfo {
-                node: local,
-                group: local_member.group.map(|group| group.get()),
-                active: true,
-            };
-            let remote_info = PeeringMemberInfo {
-                node: session.remote,
-                group: if outbound { None } else { credential.subject_group },
-                active: true,
-            };
-            let (initiator, target) = if outbound {
-                (&local_info, &remote_info)
-            } else {
-                (&remote_info, &local_info)
-            };
-            let AccessDecision::Allowed { rule, version, expires } = evaluate_access(
-                state.peering_access_rules(&relation.bytes()).map(|entry| &entry.rule),
-                &request,
-                initiator,
-                target,
-                wall,
-            ) else {
-                return Err(Error::Rpc(denied));
-            };
-            (
-                rule,
-                version,
-                expires.min(credential.expires).min(relation_entry.expires),
-            )
+            return Err(Error::Rpc(denied));
+        }
+        let credential_expires = credential.expires;
+        let local_info = PeeringMemberInfo {
+            node: local,
+            group: local_member.group.map(|group| group.get()),
+            active: true,
         };
+        let remote_info = PeeringMemberInfo {
+            node: session.remote,
+            group: remote_group,
+            active: true,
+        };
+        let (initiator, target) = if local_is_initiator {
+            (&local_info, &remote_info)
+        } else {
+            (&remote_info, &local_info)
+        };
+        let mut policy_request = canonical;
+        policy_request.direction = if local_is_initiator {
+            AccessDirection::LocalToRemote
+        } else {
+            AccessDirection::RemoteToLocal
+        };
+        let AccessDecision::Allowed { rule, version, expires } = evaluate_access(
+            state.peering_access_rules(&relation.bytes()).map(|entry| &entry.rule),
+            &policy_request,
+            initiator,
+            target,
+            wall,
+        ) else {
+            if let Some(original) = original_key {
+                self.peering.enforcement.flows.remove(original);
+            }
+            return Err(Error::Rpc(denied));
+        };
+        let expires = expires.min(credential_expires).min(relation_entry.expires);
         canonical.direction = AccessDirection::LocalToRemote;
         if !self.peering.enforcement.floors.permits(
             relation,
