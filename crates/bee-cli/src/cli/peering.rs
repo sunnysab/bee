@@ -29,7 +29,7 @@ pub(super) fn command() -> Command {
         ]
     };
     let offline = |name, about| {
-        Command::new(name).about(about).args(networks()).args([
+        Command::new(name).about(about).hide(true).args(networks()).args([
             required("--generation", "N"),
             required("--version", "N"),
             required("--out", "FILE"),
@@ -113,6 +113,7 @@ pub(super) fn command() -> Command {
     let subcommands = vec![
         declaration(),
         connection(online("observation", "验证导出或导入声明并保存观察记录"))
+            .hide(true)
             .args(root())
             .args([
                 required("--state-file", "FILE"),
@@ -121,19 +122,27 @@ pub(super) fn command() -> Command {
                 flag("--clear-denial"),
             ]),
         signed(connection(online("approve", "通过本地治理批准已观察的声明")))
+            .hide(true)
             .args(root())
             .args(approved())
             .arg(required("--declaration", "HEX")),
-        signed(connection(transit("transit-approve", "批准声明范围内的一对过境地址段"))).args(approved()),
-        connection(transit("transit-issue", "申请过境许可并保存到新文件")).args([
-            required("--holder", "NODE_ID"),
-            required("--out", "FILE"),
-            option("--key", "KEY").allow_hyphen_values(true),
-        ]),
-        signed(connection(transit("transit-revoke", "撤销指定修订号的过境批准"))).arg(required("--expected-op", "HEX")),
+        signed(connection(transit("transit-approve", "批准声明范围内的一对过境地址段")))
+            .hide(true)
+            .args(approved()),
+        connection(transit("transit-issue", "申请过境许可并保存到新文件"))
+            .hide(true)
+            .args([
+                required("--holder", "NODE_ID"),
+                required("--out", "FILE"),
+                option("--key", "KEY").allow_hyphen_values(true),
+            ]),
+        signed(connection(transit("transit-revoke", "撤销指定修订号的过境批准")))
+            .hide(true)
+            .arg(required("--expected-op", "HEX")),
         signed(connection(
             Command::new("relay-approve")
                 .about("批准同网成员借异网中继节点进行端到端密文中继")
+                .hide(true)
                 .args([
                     required("--remote-network", "HEX"),
                     required("--remote-root", "HEX"),
@@ -146,6 +155,7 @@ pub(super) fn command() -> Command {
         signed(connection(
             Command::new("relay-revoke")
                 .about("撤销本网的中继批准，立即停止本地使用或接受")
+                .hide(true)
                 .args([
                     required("--remote-network", "HEX"),
                     required("--remote-root", "HEX"),
@@ -226,26 +236,37 @@ pub(super) fn command() -> Command {
             enabled(),
         ]),
         connection(Command::new("install-access-credential").about("安装原始 PAC1 访问凭据"))
+            .hide(true)
             .arg(clap::Arg::new("first").value_name("FILE").required(true))
             .arg(option("--key", "KEY").allow_hyphen_values(true)),
         connection(Command::new("install-revocation").about("安装原始 PRV1 撤销证明"))
+            .hide(true)
             .arg(clap::Arg::new("first").value_name("FILE").required(true))
             .arg(option("--key", "KEY").allow_hyphen_values(true)),
         connection(Command::new("install-issuer-delegation").about("安装原始 PID1 签发委托"))
+            .hide(true)
             .arg(clap::Arg::new("first").value_name("FILE").required(true))
             .arg(option("--key", "KEY").allow_hyphen_values(true)),
-        connection(Command::new("set-bootstrap-endpoint").about("登记跨网关系发现入口")).args([
-            required("--relation", "HEX").help("关系 ID，64 位十六进制字符"),
-            required("--bind-socket", "N").help("socket：本机 UDP 绑定索引"),
-            required("--endpoint", "ADDR").help("发现入口 IP:port，IPv6 使用 [地址]:port"),
-            option("--key", "KEY").allow_hyphen_values(true),
-        ]),
-        connection(Command::new("set-rendezvous-endpoint").about("登记隐私中继会合服务与本网会合密钥")).args([
-            required("--relation", "HEX").help("关系 ID，64 位十六进制字符"),
-            required("--bind-socket", "N").help("socket：本机 UDP 绑定索引"),
-            required("--endpoint", "ADDR").help("会合服务 IP:port，IPv6 使用 [地址]:port"),
-            required("--key-file", "FILE").help("32 字节原始会合密钥文件"),
-            option("--key", "KEY").allow_hyphen_values(true),
+        connection(Command::new("set-bootstrap-endpoint").about("登记跨网关系发现入口"))
+            .hide(true)
+            .args([
+                required("--relation", "HEX").help("关系 ID，64 位十六进制字符"),
+                required("--bind-socket", "N").help("socket：本机 UDP 绑定索引"),
+                required("--endpoint", "ADDR").help("发现入口 IP:port，IPv6 使用 [地址]:port"),
+                option("--key", "KEY").allow_hyphen_values(true),
+            ]),
+        connection(Command::new("set-rendezvous-endpoint").about("登记隐私中继会合服务与本网会合密钥"))
+            .hide(true)
+            .args([
+                required("--relation", "HEX").help("关系 ID，64 位十六进制字符"),
+                required("--bind-socket", "N").help("socket：本机 UDP 绑定索引"),
+                required("--endpoint", "ADDR").help("会合服务 IP:port，IPv6 使用 [地址]:port"),
+                required("--key-file", "FILE").help("32 字节原始会合密钥文件"),
+                option("--key", "KEY").allow_hyphen_values(true),
+            ]),
+        connection(Command::new("status").about("查看跨网关系、用途、材料、路径与缺失原因")).args([
+            option("--relation", "HEX").help("只显示指定关系 ID"),
+            option("--target", "IP").help("按目标地址投影首选路径"),
         ]),
     ];
     #[cfg(windows)]

@@ -29,6 +29,7 @@ struct SigningOptions<'a> {
     signer: &'a str,
     proof: OpId,
     wait: bool,
+    wait_materialized: bool,
     timeout: u32,
 }
 impl<'a> SigningOptions<'a> {
@@ -39,12 +40,14 @@ impl<'a> SigningOptions<'a> {
             .map(str::parse::<OpId>)
             .transpose()?
             .unwrap_or(OpId::NONE);
-        let wait = args.flag("--wait");
+        let wait_materialized = args.flag("--wait-materialized");
+        let wait = args.flag("--wait") || wait_materialized;
         let timeout = timeout(args)?;
         Ok(Self {
             signer,
             proof,
             wait,
+            wait_materialized,
             timeout,
         })
     }
@@ -67,6 +70,7 @@ impl<'a> SigningOptions<'a> {
             journal,
             proof: self.proof,
             wait: self.wait,
+            wait_materialized: self.wait_materialized,
             timeout: self.timeout,
         })
     }
@@ -77,6 +81,7 @@ struct Writer {
     journal: Journal,
     proof: OpId,
     wait: bool,
+    wait_materialized: bool,
     timeout: u32,
 }
 
@@ -252,7 +257,7 @@ impl Writer {
             eprintln!("提案 {id} 已排队，等待外部治理根节点提交。");
         }
         let outcome = if wait {
-            SubmitOutcome::Status(Box::new(client.wait(id, self.timeout, false)?))
+            SubmitOutcome::Status(Box::new(client.wait(id, self.timeout, self.wait_materialized)?))
         } else {
             SubmitOutcome::Submission {
                 submission,

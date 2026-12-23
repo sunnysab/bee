@@ -74,6 +74,7 @@ pub(super) fn signed(command: Command) -> Command {
         required("--signer", "FILE").help("治理签名身份，须与指定的 --admin-key 匹配"),
         option("--proof", "OP_ID").help("委托签名者的授权操作 ID"),
         flag("--wait").help("等待操作提交"),
+        flag("--wait-materialized").help("等待操作提交并在本机生效"),
         option("--timeout", "MS").help("等待上限，最多 30000 毫秒"),
     ])
 }

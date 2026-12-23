@@ -344,6 +344,7 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
             | "install-issuer-delegation"
             | "set-bootstrap-endpoint"
             | "set-rendezvous-endpoint"
+            | "status"
     ) {
         let result = args
             .connection()
@@ -355,6 +356,7 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
                 }
                 "set-bootstrap-endpoint" => peering::set_bootstrap_endpoint(connection, &mut args),
                 "set-rendezvous-endpoint" => peering::set_rendezvous_endpoint(connection, &mut args),
+                "status" => peering::status(connection, &mut args),
                 "observation" => peering::observe(connection, &mut args),
                 _ => unreachable!(),
             });

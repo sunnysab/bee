@@ -278,7 +278,7 @@ bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
 
 ### 能力授权与地址池
 
-`bee admin governance grant-capability` 和 `revoke-capability` 使用现有 `management.prepare_op` / `management.submit_op`：前者编码 `grant_capability`，后者以 `--capability` 指定原授权的 OpId。两者沿用 `--signer`、`--admin-key`、`--socket`、委派签名的 `--proof OP_ID`、生成的幂等 key、`--wait [--timeout MS]` 和 `--json`。返回的 `op_id` 与 `committed` / `state` 表示提案状态；等待提交不代表地址已经物化。撤销只允许治理根或满足范围、祖先约束的委派签名者。
+`bee admin governance grant-capability` 和 `revoke-capability` 使用现有 `management.prepare_op` / `management.submit_op`：前者编码 `grant_capability`，后者以 `--capability` 指定原授权的 OpId。两者沿用 `--signer`、`--admin-key`、`--socket`、委派签名的 `--proof OP_ID`、生成的幂等 key、`--wait [--timeout MS]`、`--wait-materialized [--timeout MS]` 和 `--json`。返回的 `op_id` 与 `committed` / `state` 表示提案状态；`--wait-materialized` 还会等待 `materialized` 生效标记，但业务交付仍需核对状态与端到端证据。撤销只允许治理根或满足范围、祖先约束的委派签名者。
 
 `--subject` 是 32 字节 principal ID，即 BLAKE3(`mesh-principal-v1\0` || Ed25519 公钥)，不是 NodeID，也不是公钥。`--mask` 是权限位的十进制组合，详见 `grant-capability --help`；`ALLOCATE_ADDRESSES` 是 4，用于管理地址池预留、释放和访客地址；`ALLOCATE_OWN_ADDRESS` 是 128，只允许成员为自己申请动态成员地址。范围必须在 `--scope-network` 和 `--scope-resource`（16 字节资源 ID）中选一个。`--not-before` 和 `--expires` 是 Unix 秒，默认分别为当前时间和 `never`；委派授权不得超出 proof 的权限、范围和期限。
 
