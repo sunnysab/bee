@@ -92,12 +92,12 @@ impl EnforcementState {
             candidate.save(path)?;
         }
         self.floors = candidate;
-        self.flows
-            .advance_floor(relation, revocation.generation, revocation.policy_version);
         if matches!(
             revocation.purpose,
             RevocationPurpose::Access | RevocationPurpose::Relation
         ) {
+            self.flows
+                .advance_floor(relation, revocation.generation, revocation.policy_version);
             self.credentials.retain(|_, entry| {
                 self.floors.permits(
                     entry.relation,
@@ -211,6 +211,52 @@ mod tests {
         state
             .install_credential(credential(&root, relation, 2, 30), 11)
             .unwrap();
+    }
+
+    #[test]
+    fn relay_revocation_keeps_access_flows_until_access_revocation() {
+        let root = Identity::generate().unwrap();
+        let relation = PeeringRelationId::from_bytes([4; 32]).unwrap();
+        let request = AccessRequest {
+            relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: [1; 32],
+            target: [2; 32],
+            initiator_address: "10.0.0.1".parse().unwrap(),
+            target_address: "10.1.0.1".parse().unwrap(),
+            protocol: 6,
+            source_port: 12000,
+            destination_port: 443,
+        };
+        let key = bee_core::peering::authorization::PeeringFlowKey::from_request(&request);
+        let mut state = EnforcementState::default();
+        state
+            .flows
+            .authorize_new(
+                key,
+                bee_core::management::RuleId::try_from([1; 16]).unwrap(),
+                1,
+                1,
+                30,
+                10,
+            )
+            .unwrap();
+        let relay = PeeringRevocation::unsigned(relation, [3; 6], RevocationPurpose::Relay, 1, 1)
+            .unwrap()
+            .sign(&root)
+            .unwrap();
+        state
+            .install_revocation(&relay, root.public(), [3; 6], relation)
+            .unwrap();
+        assert!(state.flows.active_flow(key, 11).is_some());
+        let access = PeeringRevocation::unsigned(relation, [3; 6], RevocationPurpose::Access, 1, 1)
+            .unwrap()
+            .sign(&root)
+            .unwrap();
+        state
+            .install_revocation(&access, root.public(), [3; 6], relation)
+            .unwrap();
+        assert!(state.flows.active_flow(key, 11).is_none());
     }
 
     #[test]
