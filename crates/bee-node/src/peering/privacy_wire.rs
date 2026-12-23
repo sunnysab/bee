@@ -1210,6 +1210,15 @@ impl Node {
         if entry.relation.id(state.network(), state.root()).ok() != Some(relation) {
             return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
         }
+        let member = state
+            .member(&self.id(), wall)
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+        if !((credential.data && member.data) || (credential.relay && member.relay)) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+        }
+        if !self.peering_member_credential_permits_floors(relation, credential.issuing_network, &credential) {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
         Ok(credential)
     }
 
@@ -1329,6 +1338,9 @@ impl Node {
     /// 在已配置会合服务的同网关系中按目标成员派生索引并查询临时转发位置。
     pub(crate) fn privacy_relay_request_member(&mut self, peer: NodeId, wall: u64) -> Result<bool> {
         if self.privacy_relay_member_ready(peer, wall) {
+            return Ok(false);
+        }
+        if !self.privacy_member_eligible(self.id(), wall) || !self.privacy_member_eligible(peer, wall) {
             return Ok(false);
         }
         let relations = self
