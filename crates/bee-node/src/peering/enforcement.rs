@@ -340,7 +340,7 @@ mod tests {
                 group: None,
                 node: local,
                 expires: PERMANENT,
-                relay: false,
+                relay: true,
                 data: true,
             }),
         );
@@ -1465,6 +1465,7 @@ impl Node {
                 .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
             let member = governance
                 .member(&provider, now)
+                .filter(|member| member.relay)
                 .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
             let provider_info = PeeringMemberInfo {
                 node: provider,
