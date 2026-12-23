@@ -244,7 +244,10 @@ impl Node {
             }
             .encode()?
         };
-        self.privacy_relay_send(relay_id, provider_address, socket, circuit, &frame, wall, now)
+        self.privacy_relay_send(relay_id, provider_address, socket, circuit, &frame, wall, now)?;
+        let relation = session_key.1;
+        self.peering_forwarded(Some(relation), packet.len());
+        Ok(())
     }
 
     pub(crate) fn privacy_relay_member_take(&mut self) -> Option<(NodeId, Vec<u8>)> {
@@ -425,6 +428,7 @@ impl Node {
                 return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
             }
         }
+        self.peering_forwarded(Some(relation), plaintext.len());
         self.peering
             .enforcement
             .privacy_member

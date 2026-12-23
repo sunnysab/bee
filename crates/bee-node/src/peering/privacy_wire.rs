@@ -1460,6 +1460,11 @@ impl Node {
             .session_relays
             .get(&forward.target.session)
             .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+        {
+            let counters = enforcement.forwarded.entry(relation).or_default();
+            counters.0 = counters.0.saturating_add(1);
+            counters.1 = counters.1.saturating_add(payload.len() as u64);
+        }
         let target_session = enforcement
             .privacy
             .providers
@@ -2057,6 +2062,20 @@ mod tests {
         let mut packet_buf = [0u8; 1500];
         let length = y_tun.recv(&mut packet_buf).unwrap();
         assert_eq!(&packet_buf[..length], syn.as_slice());
+        let b_status = b.peering_relation_status(WALL, 0);
+        let b_relation = b_status
+            .iter()
+            .find(|entry| {
+                entry.relation
+                    == relation
+                        .bytes()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+            })
+            .expect("provider relation status");
+        assert!(b_relation.forwarded_frames >= 1);
+        assert!(b_relation.forwarded_bytes >= syn.len() as u64);
         let syn_ack = tcp_packet([10, 1, 0, 2], [10, 1, 0, 1], 8443, 30000, 0x12, 50, 11);
         y_bridge.test_privacy_relay_send(&mut y, &syn_ack, (WALL, 0)).unwrap();
         let (remote, frame) = receive(&mut b);
