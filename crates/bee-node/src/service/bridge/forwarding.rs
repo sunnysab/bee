@@ -701,4 +701,25 @@ impl Bridge {
         self.deliver_relation(node, clock.0, clock.1);
         Ok(())
     }
+
+    pub(crate) fn test_relation_flush(&mut self, node: &mut Node, clock: (u64, u64)) {
+        self.flush_relation_waiting(node, clock);
+    }
+
+    pub(crate) fn test_discovery_submit(&mut self, node: &mut Node, packet: &[u8], clock: (u64, u64)) -> Result<()> {
+        let flow = ip_flow(packet)?;
+        if !node.peering_relation_owns_address(flow.source, clock.0) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
+        }
+        let _ = node.peering_material_tick(clock.0, clock.1);
+        if !self.enqueue_discovery_waiting(flow, packet.to_vec(), clock.1) {
+            return Err(Error::Rpc(RpcFailure::PeeringFlowCapacity));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn test_discovery_flush(&mut self, node: &mut Node, clock: (u64, u64)) {
+        self.flush_discovery_waiting(node, clock);
+        self.flush_relation_waiting(node, clock);
+    }
 }

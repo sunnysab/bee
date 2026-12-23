@@ -20,8 +20,9 @@ use bee_core::{
         privacy_relay::RelayCredential,
         relation_link::PeeringMemberCredential,
         service::{
-            AccessIntent, DirectoryIntent, PEERING_SERVICE_BAD_REQUEST, PEERING_SERVICE_DENIED, PEERING_SERVICE_OK,
-            PEERING_SERVICE_RATE_LIMITED, PEERING_SERVICE_UNAVAILABLE, PeeringServiceKind, PeeringServiceRequest,
+            AccessIntent, DirectoryIntent, PEERING_SERVICE_BAD_REQUEST, PEERING_SERVICE_DENIED,
+            PEERING_SERVICE_ENDPOINT_LIMIT, PEERING_SERVICE_OK, PEERING_SERVICE_RATE_LIMITED,
+            PEERING_SERVICE_UNAVAILABLE, PeeringServiceKind, PeeringServiceRendezvous, PeeringServiceRequest,
             PeeringServiceResponse, RelayIntent,
         },
     },
@@ -41,7 +42,7 @@ const SERVICE_PEER_FANOUT: usize = 8;
 pub(crate) struct ServiceState {
     pending: BTreeMap<[u8; 16], PendingRequest>,
     peer_requests: BTreeMap<NodeId, (u64, u32)>,
-    last_request: BTreeMap<(PeeringRelationId, PeeringServiceKind), u64>,
+    last_request: BTreeMap<(PeeringRelationId, PeeringServiceKind, Vec<u8>), u64>,
 }
 
 pub(crate) enum PendingServiceContext {
@@ -65,6 +66,7 @@ pub(crate) enum PendingServiceContext {
 struct PendingRequest {
     kind: PeeringServiceKind,
     relation: PeeringRelationId,
+    body: Vec<u8>,
     expires: u64,
     context: PendingServiceContext,
 }
@@ -85,12 +87,12 @@ impl ServiceState {
 
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
         self.pending.retain(|_, pending| pending.relation != relation);
-        self.last_request.retain(|(entry, _), _| *entry != relation);
+        self.last_request.retain(|(entry, _, _), _| *entry != relation);
     }
 
     pub(crate) fn revoke_pending(&mut self, relation: PeeringRelationId) {
         self.pending.retain(|_, pending| pending.relation != relation);
-        self.last_request.retain(|(entry, _), _| *entry != relation);
+        self.last_request.retain(|(entry, _, _), _| *entry != relation);
     }
 }
 
@@ -168,7 +170,22 @@ impl Node {
             PeeringServiceKind::DirectoryQuery => self.issue_service_directory_query(peer, request, wall),
         };
         match result {
-            Ok((material, endpoint)) => PeeringServiceResponse::ok(request.kind, material, endpoint),
+            Ok((material, endpoints)) => {
+                let rendezvous = self
+                    .peering
+                    .enforcement
+                    .privacy
+                    .rendezvous_controls
+                    .get(&request.relation)
+                    .map(|control| {
+                        let key: [u8; 32] = *control.key.to_bytes();
+                        PeeringServiceRendezvous {
+                            endpoint: control.service_address,
+                            key,
+                        }
+                    });
+                PeeringServiceResponse::ok(request.kind, material, endpoints)?.with_rendezvous(rendezvous)
+            }
             Err(error) => Ok(PeeringServiceResponse::error(
                 request.kind,
                 service_error_status(&error),
@@ -181,7 +198,7 @@ impl Node {
         requester: NodeId,
         request: &PeeringServiceRequest,
         wall: u64,
-    ) -> Result<(Vec<u8>, Option<SocketAddr>)> {
+    ) -> Result<(Vec<u8>, Vec<SocketAddr>)> {
         let relation = request.relation;
         if !self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_MEMBER, wall) {
             return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
@@ -248,7 +265,7 @@ impl Node {
             expires,
         )?;
         let credential = self.sign_peering_member_credential(credential, relation, wall)?;
-        Ok((credential.encode()?, None))
+        Ok((credential.encode()?, Vec::new()))
     }
 
     fn issue_service_access_credential(
@@ -256,7 +273,7 @@ impl Node {
         requester: NodeId,
         request: &PeeringServiceRequest,
         wall: u64,
-    ) -> Result<(Vec<u8>, Option<SocketAddr>)> {
+    ) -> Result<(Vec<u8>, Vec<SocketAddr>)> {
         let relation = request.relation;
         let intent = request.access_intent()?;
         if !self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_ACCESS, wall) {
@@ -376,7 +393,7 @@ impl Node {
             .with_subject_group(member.group.map(|group| group.get()))?
         };
         let credential = self.sign_peering_access_credential(credential, relation, wall)?;
-        Ok((credential.encode()?, None))
+        Ok((credential.encode()?, Vec::new()))
     }
 
     fn issue_service_relay_credential(
@@ -384,7 +401,7 @@ impl Node {
         requester: NodeId,
         request: &PeeringServiceRequest,
         wall: u64,
-    ) -> Result<(Vec<u8>, Option<SocketAddr>)> {
+    ) -> Result<(Vec<u8>, Vec<SocketAddr>)> {
         let relation = request.relation;
         let intent = request.relay_intent()?;
         if !self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_RELAY, wall) {
@@ -479,7 +496,7 @@ impl Node {
             )?
         };
         let credential = self.sign_peering_relay_credential(credential, relation, wall)?;
-        Ok((credential.encode()?, None))
+        Ok((credential.encode()?, Vec::new()))
     }
 
     fn issue_service_directory_query(
@@ -487,7 +504,7 @@ impl Node {
         requester: NodeId,
         request: &PeeringServiceRequest,
         wall: u64,
-    ) -> Result<(Vec<u8>, Option<SocketAddr>)> {
+    ) -> Result<(Vec<u8>, Vec<SocketAddr>)> {
         let relation = request.relation;
         let intent = request.directory_intent()?;
         if !self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_DISCOVERY, wall) {
@@ -496,7 +513,7 @@ impl Node {
         if intent.fields == 0 || intent.fields & !DISCOVERY_FIELDS_ALL != 0 {
             return Err(Error::Rpc(RpcFailure::InvalidArgument));
         }
-        let (network, group, expires, endpoint) = {
+        let (network, group, expires, endpoints) = {
             let state = self
                 .management_state()
                 .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
@@ -520,18 +537,25 @@ impl Node {
             if expires <= wall {
                 return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
             }
-            let endpoint = self
+            let endpoints = self
                 .peering
                 .enforcement
                 .directory_endpoints
                 .get(&relation)
-                .map(|(_, endpoint)| *endpoint)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .take(PEERING_SERVICE_ENDPOINT_LIMIT)
+                        .map(|(_, endpoint)| *endpoint)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|entries| !entries.is_empty())
                 .ok_or(Error::Rpc(RpcFailure::PeeringBadView))?;
             (
                 state.network(),
                 member.group.map(|group| group.get()),
                 expires,
-                endpoint,
+                endpoints,
             )
         };
         let query = DirectoryQuery::new(
@@ -546,7 +570,7 @@ impl Node {
             expires,
         )?;
         let query = self.sign_peering_directory_query(query, relation, wall)?;
-        Ok((query.encode()?, Some(endpoint)))
+        Ok((query.encode()?, endpoints))
     }
 
     /// 向当前可用的管理直邻广播受签名的材料申请；同一关系与用途合并挂起请求。
@@ -559,22 +583,31 @@ impl Node {
         now: u64,
     ) -> Result<Option<[u8; 16]>> {
         let kind = request.kind;
+        let body = request.body.clone();
+        let request_key = (relation, kind, body.clone());
         self.peering.enforcement.service.prune(wall);
-        if self.peering.enforcement.service.pending_for(relation, kind, wall)
-            || self
-                .peering
-                .enforcement
-                .service
-                .last_request
-                .get(&(relation, kind))
-                .is_some_and(|at| wall.saturating_sub(*at) < SERVICE_RETRY_SECS)
-            || self.peering.enforcement.service.pending.len() >= PENDING_LIMIT
+        if self
+            .peering
+            .enforcement
+            .service
+            .last_request
+            .get(&request_key)
+            .is_some_and(|at| wall.saturating_sub(*at) < SERVICE_RETRY_SECS)
         {
             return Ok(None);
         }
         let encoded = request.encode()?;
         let peers = self.peering_service_peers(wall, now);
         if peers.is_empty() {
+            return Ok(None);
+        }
+        // 同一关系、用途与请求内容只保留最新一次尝试；旧响应被忽略，失败或错误响应不会阻止重试。
+        self.peering
+            .enforcement
+            .service
+            .pending
+            .retain(|_, pending| pending.relation != relation || pending.kind != kind || pending.body != body);
+        if self.peering.enforcement.service.pending.len() >= PENDING_LIMIT {
             return Ok(None);
         }
         let mut request_id = bee_core::random::<16>()?;
@@ -586,6 +619,7 @@ impl Node {
             PendingRequest {
                 kind,
                 relation,
+                body,
                 expires: wall.saturating_add(PENDING_TTL_SECS),
                 context,
             },
@@ -604,11 +638,7 @@ impl Node {
             self.peering.enforcement.service.pending.remove(&request_id);
             return Ok(None);
         }
-        self.peering
-            .enforcement
-            .service
-            .last_request
-            .insert((relation, kind), wall);
+        self.peering.enforcement.service.last_request.insert(request_key, wall);
         Ok(Some(request_id))
     }
 
@@ -750,12 +780,19 @@ impl Node {
     ) -> Result<()> {
         let response = PeeringServiceResponse::decode(encoded)?;
         self.peering.enforcement.service.prune(wall);
-        let Some(pending) = self.peering.enforcement.service.pending.remove(&request_id) else {
+        let Some(pending) = self.peering.enforcement.service.pending.get(&request_id) else {
             return Ok(());
         };
         if pending.kind != response.kind || response.status != PEERING_SERVICE_OK {
             return Ok(());
         }
+        let pending = self
+            .peering
+            .enforcement
+            .service
+            .pending
+            .remove(&request_id)
+            .expect("checked pending request");
         match pending.context {
             PendingServiceContext::Member => {
                 let credential = PeeringMemberCredential::decode(&response.material)?;
@@ -763,6 +800,9 @@ impl Node {
                     return Err(Error::Rpc(RpcFailure::PeeringDenied));
                 }
                 self.install_peering_member_credential(&response.material, wall)?;
+                if let Some(hint) = response.rendezvous {
+                    self.peering_apply_service_rendezvous(pending.relation, hint, wall)?;
+                }
             }
             PendingServiceContext::Access {
                 request,
@@ -834,20 +874,20 @@ impl Node {
                 {
                     return Err(Error::Rpc(RpcFailure::PeeringDenied));
                 }
-                let Some(endpoint) = response.endpoint else {
+                if response.endpoints.is_empty() {
                     return Err(Error::Rpc(RpcFailure::PeeringBadView));
-                };
-                if self.send_udp_checked(0, None, endpoint, &response.material)? != response.material.len() {
-                    return Err(Error::Invalid("DIRECTORY_QUERY_SHORT_WRITE"));
                 }
-                self.peering
-                    .enforcement
-                    .directory_endpoints
-                    .insert(pending.relation, (0, endpoint));
-                self.peering
-                    .enforcement
-                    .directory_requested
-                    .insert(pending.relation, wall);
+                let mut targets = Vec::with_capacity(response.endpoints.len());
+                for endpoint in response.endpoints.iter().copied() {
+                    let Some((socket, _)) = self.transports.udp_local_for_family(endpoint.is_ipv6()) else {
+                        continue;
+                    };
+                    targets.push((socket, endpoint));
+                }
+                self.peering_send_directory_query(pending.relation, &query, targets, wall)?;
+                if let Some(hint) = response.rendezvous {
+                    self.peering_apply_service_rendezvous(pending.relation, hint, wall)?;
+                }
                 self.persist_peering_control()?;
             }
         }
@@ -866,7 +906,7 @@ mod tests {
             PeeringMemberSelector, PortRange,
         },
         peering::{
-            authorization::{AccessDirection, PeeringIssuerDelegation, PeeringPurpose},
+            authorization::{AccessDirection, PeeringAccessQuery, PeeringIssuerDelegation, PeeringPurpose},
             discovery::{DirectoryCacheKey, DirectoryCandidate, DirectoryMember, DirectoryRecord},
         },
     };
@@ -932,13 +972,14 @@ mod tests {
             PendingRequest {
                 kind: PeeringServiceKind::MemberCredential,
                 relation,
+                body: Vec::new(),
                 expires: 100,
                 context: PendingServiceContext::Member,
             },
         );
         state
             .last_request
-            .insert((relation, PeeringServiceKind::MemberCredential), 10);
+            .insert((relation, PeeringServiceKind::MemberCredential, Vec::new()), 10);
         state.revoke_pending(relation);
         assert!(state.pending.is_empty());
         assert!(state.last_request.is_empty());
@@ -1030,11 +1071,15 @@ mod tests {
             .install_peering_issuer_delegation(&delegation.encode(), WALL + 1)
             .unwrap();
         let endpoint: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let second: SocketAddr = "127.0.0.1:9998".parse().unwrap();
         lab.nodes[0]
             .peering
             .enforcement
-            .directory_endpoints
-            .insert(relation, (0, endpoint));
+            .add_directory_endpoint(relation, 0, endpoint);
+        lab.nodes[0]
+            .peering
+            .enforcement
+            .add_directory_endpoint(relation, 0, second);
         let service_id = lab.nodes[0].id();
         let key = key_for(&mut lab.nodes[0], relation);
         lab.nodes[0]
@@ -1142,7 +1187,7 @@ mod tests {
             .answer_peering_service_request(member_id, &request, wall)
             .unwrap();
         assert_eq!(response.status, PEERING_SERVICE_OK);
-        assert_eq!(response.endpoint, Some(endpoint));
+        assert_eq!(response.endpoints, vec![endpoint, second]);
         let query = DirectoryQuery::decode(&response.material).unwrap();
         assert_eq!(query.requester, member_id);
         assert_eq!(query.issuer, service_public);
@@ -1220,6 +1265,11 @@ mod tests {
         lab.nodes[0]
             .install_peering_issuer_delegation(&delegation.encode(), WALL + 1)
             .unwrap();
+        let rendezvous_key = [7u8; 32];
+        let rendezvous_address = lab.nodes[0].transports.udp_local(0).unwrap();
+        lab.nodes[0]
+            .privacy_relay_set_rendezvous_endpoint(relation, rendezvous_address, 0, rendezvous_key, WALL + 1)
+            .unwrap();
         lab.pump(0, 10_000);
         assert!(
             lab.nodes[1]
@@ -1249,7 +1299,7 @@ mod tests {
             .peering
             .enforcement
             .relation_wire
-            .index_directory(&record, 0);
+            .index_directory(&record, Some(0), Some(0), WALL);
         lab.nodes[1]
             .peering
             .enforcement
@@ -1266,6 +1316,16 @@ mod tests {
         assert_eq!(credential.issuer, service_public);
         assert!(credential.delegation.is_some());
         assert_eq!(credential.member, member_id);
+        assert_eq!(
+            lab.nodes[1]
+                .peering
+                .enforcement
+                .privacy
+                .rendezvous_controls
+                .get(&relation)
+                .map(|control| (control.service_address, *control.key.to_bytes())),
+            Some((rendezvous_address, rendezvous_key))
+        );
         assert!(
             lab.nodes[1]
                 .peering
@@ -1296,5 +1356,270 @@ mod tests {
             .credential
             .verify_for_provider(lab.root.public(), [7; 6], relation, PROVIDER, WALL + 10)
             .unwrap();
+    }
+
+    #[test]
+    fn member_fails_over_between_service_peers_when_one_returns_error() {
+        let remote_root = Identity::generate().unwrap();
+        let mut lab = Lab::with_prepared_management(3, true, crate::Limits::default(), |root, identities, dir| {
+            let state = Lab::management_state(
+                root,
+                identities,
+                true,
+                vec![Action::PutPeeringRelation(gov::PeeringRelation {
+                    remote_network: REMOTE_NETWORK,
+                    remote_root: remote_root.public(),
+                    generation: 1,
+                    not_before: WALL - 1,
+                    expires: WALL + 400,
+                    expected_op: OpId::NONE,
+                    enabled: true,
+                })],
+            );
+            Lab::management_configs(root, identities, dir, &state)
+        });
+        let relation =
+            PeeringRelationId::derive([7; 6], &lab.root.public(), REMOTE_NETWORK, &remote_root.public()).unwrap();
+        let issuer = lab.nodes[1].identity.public();
+        let delegation = PeeringIssuerDelegation::sign(
+            &lab.root,
+            [7; 6],
+            relation,
+            issuer,
+            DELEGATION_PURPOSE_MEMBER,
+            WALL,
+            WALL + 300,
+        )
+        .unwrap();
+        lab.nodes[1]
+            .install_peering_issuer_delegation(&delegation.encode(), WALL + 1)
+            .unwrap();
+        assert!(lab.nodes[0].peering_issuer_delegation(relation).is_none());
+        lab.pump(0, 10_000);
+        for service in [&lab.nodes[0], &lab.nodes[1]] {
+            assert!(lab.nodes[2].session_engine.hop_preferred.contains_key(&service.id()));
+        }
+        assert_eq!(lab.nodes[2].peering_service_peers(WALL + 10, 10_000).len(), 2);
+        let credential = lab.nodes[2]
+            .peering
+            .enforcement
+            .relation_wire
+            .local_credential(relation, WALL + 10)
+            .expect("member credential from the delegated service peer");
+        assert_eq!(credential.issuer, issuer);
+        assert_eq!(credential.member, lab.nodes[2].id());
+        assert!(credential.delegation.is_some());
+    }
+
+    #[test]
+    fn ordinary_member_requests_access_credential_from_service_and_sends_query() {
+        let remote_root = Identity::generate().unwrap();
+        let mut lab = Lab::with_prepared_management(2, true, crate::Limits::default(), |root, identities, dir| {
+            let relation =
+                PeeringRelationId::derive([7; 6], &root.public(), REMOTE_NETWORK, &remote_root.public()).unwrap();
+            let member = identities[1].id();
+            let state = Lab::management_state(
+                root,
+                identities,
+                true,
+                vec![
+                    Action::PutPeeringRelation(gov::PeeringRelation {
+                        remote_network: REMOTE_NETWORK,
+                        remote_root: remote_root.public(),
+                        generation: 1,
+                        not_before: WALL - 1,
+                        expires: WALL + 400,
+                        expected_op: OpId::NONE,
+                        enabled: true,
+                    }),
+                    Action::PutPeeringResources(gov::PeeringResourcesPolicy {
+                        relation,
+                        version: 1,
+                        access_forward: true,
+                        relay_forward: false,
+                        max_sessions: 4,
+                        max_circuits: 4,
+                        max_pending: 2,
+                        max_queued_bytes: 4096,
+                        max_bytes_per_sec: 4096,
+                        valid_until: WALL + 300,
+                        expected_op: OpId::NONE,
+                        enabled: true,
+                    }),
+                    Action::PutPeeringAccessRule(gov::PeeringAccessRule {
+                        rule: [9; 16].try_into().unwrap(),
+                        relation,
+                        direction: AccessDirection::LocalToRemote,
+                        effect: gov::Effect::Allow,
+                        subject: PeeringMemberSelector::Fixed(member),
+                        target: PeeringMemberSelector::Fixed(REMOTE_TARGET),
+                        source: None,
+                        destination: None,
+                        protocol: 6,
+                        source_ports: PortRange::ANY,
+                        destination_ports: PortRange::new(443, 443).unwrap(),
+                        version: 1,
+                        valid_until: WALL + 300,
+                        expected_op: OpId::NONE,
+                    }),
+                ],
+            );
+            Lab::management_configs(root, identities, dir, &state)
+        });
+        let relation =
+            PeeringRelationId::derive([7; 6], &lab.root.public(), REMOTE_NETWORK, &remote_root.public()).unwrap();
+        let service_public = lab.nodes[0].identity.public();
+        let service_id = lab.nodes[0].id();
+        let delegation = PeeringIssuerDelegation::sign(
+            &lab.root,
+            [7; 6],
+            relation,
+            service_public,
+            DELEGATION_PURPOSE_ACCESS,
+            WALL,
+            WALL + 300,
+        )
+        .unwrap();
+        lab.nodes[0]
+            .install_peering_issuer_delegation(&delegation.encode(), WALL + 1)
+            .unwrap();
+        let provider_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        provider_socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let endpoint = provider_socket.local_addr().unwrap();
+        let key = key_for(&mut lab.nodes[0], relation);
+        lab.nodes[0]
+            .peering
+            .enforcement
+            .directory
+            .insert(
+                key,
+                Some(directory_record(relation, service_id, endpoint)),
+                WALL + 200,
+                WALL + 1,
+            )
+            .unwrap();
+        lab.pump(0, 10_000);
+        assert!(lab.nodes[1].session_engine.hop_preferred.contains_key(&service_id));
+        let request = AccessRequest {
+            relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: lab.nodes[1].id(),
+            target: REMOTE_TARGET,
+            initiator_address: "10.0.0.2".parse().unwrap(),
+            target_address: "10.2.0.1".parse().unwrap(),
+            protocol: 6,
+            source_port: 40000,
+            destination_port: 443,
+        };
+        lab.nodes[1]
+            .peering_request_access_credential_from_service(relation, request, 0, endpoint, WALL + 10, 10_000)
+            .unwrap();
+        lab.pump(10_000, 10_200);
+        let mut buffer = [0u8; 2048];
+        let (length, _) = provider_socket.recv_from(&mut buffer).unwrap();
+        assert!(buffer[..length].starts_with(b"PAQ1"));
+        let query = PeeringAccessQuery::decode(&buffer[..length]).unwrap();
+        assert_eq!(query.relation, relation);
+        assert_eq!(query.request, request);
+        let credential = query
+            .verify_for_responder(lab.root.public(), [7; 6], relation, WALL + 10)
+            .unwrap();
+        assert_eq!(credential.issuer, service_public);
+        assert_eq!(credential.subject, lab.nodes[1].id());
+        assert_eq!(credential.target, REMOTE_TARGET);
+    }
+
+    #[test]
+    fn member_receives_multiple_directory_entries_and_rendezvous_from_service() {
+        let remote_root = Identity::generate().unwrap();
+        let mut lab = Lab::with_prepared_management(2, true, crate::Limits::default(), |root, identities, dir| {
+            let state = Lab::management_state(
+                root,
+                identities,
+                true,
+                vec![Action::PutPeeringRelation(gov::PeeringRelation {
+                    remote_network: REMOTE_NETWORK,
+                    remote_root: remote_root.public(),
+                    generation: 1,
+                    not_before: WALL - 1,
+                    expires: WALL + 400,
+                    expected_op: OpId::NONE,
+                    enabled: true,
+                })],
+            );
+            Lab::management_configs(root, identities, dir, &state)
+        });
+        let relation =
+            PeeringRelationId::derive([7; 6], &lab.root.public(), REMOTE_NETWORK, &remote_root.public()).unwrap();
+        let service_public = lab.nodes[0].identity.public();
+        let delegation = PeeringIssuerDelegation::sign(
+            &lab.root,
+            [7; 6],
+            relation,
+            service_public,
+            DELEGATION_PURPOSE_DISCOVERY | DELEGATION_PURPOSE_MEMBER,
+            WALL,
+            WALL + 300,
+        )
+        .unwrap();
+        lab.nodes[0]
+            .install_peering_issuer_delegation(&delegation.encode(), WALL + 1)
+            .unwrap();
+        let first = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let second = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for socket in [&first, &second] {
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+        }
+        lab.nodes[0]
+            .peering
+            .enforcement
+            .add_directory_endpoint(relation, 0, first.local_addr().unwrap());
+        lab.nodes[0]
+            .peering
+            .enforcement
+            .add_directory_endpoint(relation, 0, second.local_addr().unwrap());
+        let rendezvous_key = [6u8; 32];
+        let rendezvous_address = lab.nodes[0].transports.udp_local(0).unwrap();
+        lab.nodes[0]
+            .privacy_relay_set_rendezvous_endpoint(relation, rendezvous_address, 0, rendezvous_key, WALL + 1)
+            .unwrap();
+        lab.pump(0, 10_000);
+        assert!(
+            lab.nodes[1]
+                .session_engine
+                .hop_preferred
+                .contains_key(&lab.nodes[0].id())
+        );
+        lab.nodes[1]
+            .peering_request_directory_query(relation, DISCOVERY_FIELD_MEMBERS, true, None, WALL + 10, 10_000)
+            .unwrap();
+        lab.pump(10_000, 10_200);
+        let mut buffer = [0u8; 2048];
+        for socket in [&first, &second] {
+            let (length, _) = socket.recv_from(&mut buffer).unwrap();
+            assert!(buffer[..length].starts_with(b"PDQ1"));
+        }
+        let stored = lab.nodes[1]
+            .peering
+            .enforcement
+            .directory_endpoints
+            .get(&relation)
+            .cloned()
+            .unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(
+            lab.nodes[1]
+                .peering
+                .enforcement
+                .privacy
+                .rendezvous_controls
+                .get(&relation)
+                .map(|control| (control.service_address, *control.key.to_bytes())),
+            Some((rendezvous_address, rendezvous_key))
+        );
     }
 }

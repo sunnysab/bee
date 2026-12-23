@@ -675,6 +675,16 @@ impl NeighborTransports {
         }
     }
 
+    /// 按目标地址族选择本机已绑定的 UDP 槽位，供自动发现的远程入口使用。
+    pub(super) fn udp_local_for_family(&self, ipv6: bool) -> Option<(usize, SocketAddr)> {
+        self.sockets.slots().find_map(|(index, _)| {
+            self.udp_local(index)
+                .ok()
+                .filter(|address| address.is_ipv6() == ipv6)
+                .map(|address| (index, address))
+        })
+    }
+
     pub(super) fn link_limit(&self, socket: usize) -> u16 {
         self.udp_links
             .get(socket)

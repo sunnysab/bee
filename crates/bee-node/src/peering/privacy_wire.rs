@@ -61,10 +61,10 @@ pub(crate) struct PrivacyWireState {
 }
 
 pub(crate) struct RendezvousControl {
-    service_address: SocketAddr,
-    socket: usize,
-    key: RendezvousKey,
-    last_published: Option<(RelayId, u64)>,
+    pub(crate) service_address: SocketAddr,
+    pub(crate) socket: usize,
+    pub(crate) key: RendezvousKey,
+    pub(crate) last_published: Option<(RelayId, u64)>,
 }
 
 struct ProviderPending {
@@ -2632,11 +2632,11 @@ mod tests {
         x.peering
             .enforcement
             .relation_wire
-            .index_directory(&candidate_record(x_id), 0);
+            .index_directory(&candidate_record(x_id), Some(0), Some(0), WALL);
         y.peering
             .enforcement
             .relation_wire
-            .index_directory(&candidate_record(y_id), 0);
+            .index_directory(&candidate_record(y_id), Some(0), Some(0), WALL);
 
         let handshake = |node: &mut Node, provider: &mut Node, wall: u64| {
             let relay_id = node

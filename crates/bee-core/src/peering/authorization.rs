@@ -1884,6 +1884,10 @@ impl PeeringFlowTable {
         self.entries.is_empty()
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &PeeringFlowKey> {
+        self.entries.keys()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn authorize_new(
         &mut self,

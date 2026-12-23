@@ -10,7 +10,7 @@ use crate::{DecodeError, Error, NodeId, Result, RpcFailure};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const PEERING_SERVICE_REQUEST_MAX_BYTES: usize = 512;
-pub const PEERING_SERVICE_RESPONSE_MAX_BYTES: usize = 700;
+pub const PEERING_SERVICE_RESPONSE_MAX_BYTES: usize = 1024;
 pub const PEERING_SERVICE_BODY_MAX_BYTES: usize = 256;
 pub const PEERING_SERVICE_MATERIAL_MAX_BYTES: usize = 640;
 
@@ -361,33 +361,59 @@ impl PeeringServiceRequest {
     }
 }
 
+/// 签发服务随响应下发的本网会合材料；只在已认证控制路径上传输。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeeringServiceRendezvous {
+    pub endpoint: SocketAddr,
+    pub key: [u8; 32],
+}
+
+pub const PEERING_SERVICE_ENDPOINT_LIMIT: usize = 8;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeeringServiceResponse {
     pub kind: PeeringServiceKind,
     pub status: u8,
+    /// 本网发现入口列表：远程网络目录入口，或中继签发返回的提供者入口。
+    pub endpoints: Vec<SocketAddr>,
+    pub rendezvous: Option<PeeringServiceRendezvous>,
     pub material: Vec<u8>,
-    pub endpoint: Option<SocketAddr>,
 }
 
 impl PeeringServiceResponse {
-    pub fn ok(kind: PeeringServiceKind, material: Vec<u8>, endpoint: Option<SocketAddr>) -> Result<Self> {
+    pub fn ok(kind: PeeringServiceKind, material: Vec<u8>, endpoints: Vec<SocketAddr>) -> Result<Self> {
         if material.is_empty() || material.len() > PEERING_SERVICE_MATERIAL_MAX_BYTES {
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+        }
+        if endpoints.len() > PEERING_SERVICE_ENDPOINT_LIMIT {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
         Ok(Self {
             kind,
             status: PEERING_SERVICE_OK,
+            endpoints,
+            rendezvous: None,
             material,
-            endpoint,
         })
+    }
+
+    pub fn with_rendezvous(mut self, rendezvous: Option<PeeringServiceRendezvous>) -> Result<Self> {
+        if let Some(hint) = rendezvous
+            && (hint.endpoint.port() == 0 || hint.key.iter().all(|byte| *byte == 0))
+        {
+            return Err(Error::Rpc(RpcFailure::InvalidArgument));
+        }
+        self.rendezvous = rendezvous;
+        Ok(self)
     }
 
     pub fn error(kind: PeeringServiceKind, status: u8) -> Self {
         Self {
             kind,
             status,
+            endpoints: Vec::new(),
+            rendezvous: None,
             material: Vec::new(),
-            endpoint: None,
         }
     }
 
@@ -395,22 +421,30 @@ impl PeeringServiceResponse {
         if self.status > PEERING_SERVICE_BAD_REQUEST
             || self.material.len() > PEERING_SERVICE_MATERIAL_MAX_BYTES
             || self.status == PEERING_SERVICE_OK && self.material.is_empty()
+            || self.endpoints.len() > PEERING_SERVICE_ENDPOINT_LIMIT
+            || self.endpoints.iter().any(|endpoint| endpoint.port() == 0)
         {
             return Err(DecodeError::InvalidValue {
                 field: "peering service response",
-                reason: "invalid status or material length",
+                reason: "invalid status, endpoints or material length",
             }
             .into());
         }
         let mut out = RESPONSE_MAGIC.to_vec();
-        out.push(1);
+        out.push(2);
         out.push(self.kind as u8);
         out.push(self.status);
-        match self.endpoint {
-            Some(endpoint) => {
+        out.push(self.endpoints.len() as u8);
+        for endpoint in &self.endpoints {
+            put_ip(&mut out, endpoint.ip());
+            out.extend(endpoint.port().to_be_bytes());
+        }
+        match self.rendezvous {
+            Some(hint) => {
                 out.push(1);
-                put_ip(&mut out, endpoint.ip());
-                out.extend(endpoint.port().to_be_bytes());
+                put_ip(&mut out, hint.endpoint.ip());
+                out.extend(hint.endpoint.port().to_be_bytes());
+                out.extend(hint.key);
             }
             None => out.push(0),
         }
@@ -423,7 +457,7 @@ impl PeeringServiceResponse {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 5 + 2 + 1 + 2
+        if bytes.len() < 5 + 2 + 1 + 1 + 2
             || bytes.len() > PEERING_SERVICE_RESPONSE_MAX_BYTES
             || &bytes[..4] != RESPONSE_MAGIC
         {
@@ -434,7 +468,7 @@ impl PeeringServiceResponse {
             }
             .into());
         }
-        if bytes[4] != 1 {
+        if bytes[4] != 2 {
             return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
         }
         let mut r = Reader::new(&bytes[5..], 0)?;
@@ -447,17 +481,49 @@ impl PeeringServiceResponse {
             }
             .into());
         }
-        let endpoint = match r.byte()? {
+        let endpoint_count = usize::from(r.byte()?);
+        if endpoint_count > PEERING_SERVICE_ENDPOINT_LIMIT {
+            return Err(DecodeError::OutOfRange {
+                field: "peering service response endpoint count",
+                actual: endpoint_count as u64,
+            }
+            .into());
+        }
+        let mut endpoints = Vec::with_capacity(endpoint_count);
+        for _ in 0..endpoint_count {
+            let ip = r.ip()?;
+            let port = u16::from_be_bytes(r.array()?);
+            if port == 0 {
+                return Err(DecodeError::OutOfRange {
+                    field: "peering service endpoint port",
+                    actual: 0,
+                }
+                .into());
+            }
+            endpoints.push(SocketAddr::new(ip, port));
+        }
+        let rendezvous = match r.byte()? {
             0 => None,
             1 => {
                 let ip = r.ip()?;
                 let port = u16::from_be_bytes(r.array()?);
-                Some(SocketAddr::new(ip, port))
+                let key = r.array()?;
+                if port == 0 || key.iter().all(|byte| *byte == 0) {
+                    return Err(DecodeError::InvalidValue {
+                        field: "peering service rendezvous",
+                        reason: "invalid rendezvous endpoint or key",
+                    }
+                    .into());
+                }
+                Some(PeeringServiceRendezvous {
+                    endpoint: SocketAddr::new(ip, port),
+                    key,
+                })
             }
             _ => {
                 return Err(DecodeError::InvalidValue {
-                    field: "peering service response endpoint",
-                    reason: "endpoint flag must be zero or one",
+                    field: "peering service rendezvous flag",
+                    reason: "flag must be zero or one",
                 }
                 .into());
             }
@@ -476,8 +542,9 @@ impl PeeringServiceResponse {
         Ok(Self {
             kind,
             status,
+            endpoints,
+            rendezvous,
             material,
-            endpoint,
         })
     }
 }
@@ -622,8 +689,13 @@ mod tests {
         let response = PeeringServiceResponse::ok(
             PeeringServiceKind::DirectoryQuery,
             vec![1, 2, 3],
-            Some("10.1.0.2:4000".parse().unwrap()),
+            vec!["10.1.0.2:4000".parse().unwrap(), "[2001:db8::2]:4001".parse().unwrap()],
         )
+        .unwrap()
+        .with_rendezvous(Some(PeeringServiceRendezvous {
+            endpoint: "10.1.0.9:9000".parse().unwrap(),
+            key: [9; 32],
+        }))
         .unwrap();
         let decoded = PeeringServiceResponse::decode(&response.encode().unwrap()).unwrap();
         assert_eq!(decoded, response);

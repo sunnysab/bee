@@ -36,6 +36,20 @@ impl Node {
         endpoint: SocketAddr,
         wall: u64,
     ) -> Result<DirectoryQuery> {
+        self.peering_directory_query_endpoints(relation, fields, list, target, vec![(socket, endpoint)], wall)
+    }
+
+    /// 对同一份受限查询只签名一次，再发送到关系配置的全部入口。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn peering_directory_query_endpoints(
+        &mut self,
+        relation: PeeringRelationId,
+        fields: u8,
+        list: bool,
+        target: Option<bee_core::NodeId>,
+        endpoints: Vec<(usize, SocketAddr)>,
+        wall: u64,
+    ) -> Result<DirectoryQuery> {
         let (requester_network, requester, group, expires) = {
             let state = self
                 .management_state()
@@ -77,16 +91,72 @@ impl Node {
             expires,
         )?;
         let query = self.sign_peering_directory_query(query, relation, wall)?;
-        let encoded = query.encode()?;
-        if self.send_udp_checked(socket, None, endpoint, &encoded)? != encoded.len() {
-            return Err(Error::Invalid("DIRECTORY_QUERY_SHORT_WRITE"));
-        }
-        self.peering
-            .enforcement
-            .directory_endpoints
-            .insert(relation, (socket, endpoint));
-        self.peering.enforcement.directory_requested.insert(relation, wall);
+        self.peering_send_directory_query(relation, &query, endpoints, wall)?;
         Ok(query)
+    }
+
+    /// 向关系的全部已配置入口发送同一份已签名查询；至少一个入口写入成功才视为已请求。
+    pub(crate) fn peering_send_directory_query(
+        &mut self,
+        relation: PeeringRelationId,
+        query: &DirectoryQuery,
+        endpoints: Vec<(usize, SocketAddr)>,
+        wall: u64,
+    ) -> Result<usize> {
+        if endpoints.is_empty() {
+            return Err(Error::Rpc(RpcFailure::PeeringBadView));
+        }
+        let encoded = query.encode()?;
+        let mut sent = 0usize;
+        let mut last_error = None;
+        for (socket, endpoint) in endpoints
+            .into_iter()
+            .take(bee_core::peering::service::PEERING_SERVICE_ENDPOINT_LIMIT)
+        {
+            match self.send_udp_checked(socket, None, endpoint, &encoded) {
+                Ok(length) if length == encoded.len() => {
+                    self.peering
+                        .enforcement
+                        .add_directory_endpoint(relation, socket, endpoint);
+                    sent += 1;
+                }
+                Ok(_) => last_error = Some(Error::Invalid("DIRECTORY_QUERY_SHORT_WRITE")),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if sent == 0 {
+            return Err(last_error.unwrap_or(Error::Rpc(RpcFailure::PeeringBadView)));
+        }
+        self.peering.enforcement.directory_requested.insert(relation, wall);
+        Ok(sent)
+    }
+
+    /// 将签发服务随响应下发的会合材料应用到本机；地址族不匹配时忽略而不阻断其他材料。
+    pub(crate) fn peering_apply_service_rendezvous(
+        &mut self,
+        relation: PeeringRelationId,
+        hint: bee_core::peering::service::PeeringServiceRendezvous,
+        wall: u64,
+    ) -> Result<bool> {
+        let Some((socket, _)) = self.transports.udp_local_for_family(hint.endpoint.is_ipv6()) else {
+            return Ok(false);
+        };
+        let unchanged = self
+            .peering
+            .enforcement
+            .privacy
+            .rendezvous_controls
+            .get(&relation)
+            .is_some_and(|control| {
+                control.service_address == hint.endpoint
+                    && control.socket == socket
+                    && *control.key.to_bytes() == hint.key
+            });
+        if unchanged {
+            return Ok(false);
+        }
+        self.privacy_relay_set_rendezvous_endpoint(relation, hint.endpoint, socket, hint.key, wall)?;
+        Ok(true)
     }
 
     pub fn peering_directory_cached(&mut self, relation: PeeringRelationId, wall: u64) -> Option<DirectoryRecord> {
@@ -300,13 +370,12 @@ impl Node {
             .directory
             .insert(key, Some(record.clone()), record.expires, wall)?;
         self.peering.enforcement.directory_refreshed.insert(relation, wall);
-        let socket = self
-            .peering
+        let socket_v4 = self.transports.udp_local_for_family(false).map(|(socket, _)| socket);
+        let socket_v6 = self.transports.udp_local_for_family(true).map(|(socket, _)| socket);
+        self.peering
             .enforcement
-            .directory_endpoints
-            .get(&relation)
-            .map_or(0, |(socket, _)| *socket);
-        self.peering.enforcement.relation_wire.index_directory(&record, socket);
+            .relation_wire
+            .index_directory(&record, socket_v4, socket_v6, wall);
         Ok(())
     }
 }

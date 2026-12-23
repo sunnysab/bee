@@ -164,12 +164,14 @@ impl Node {
         for delegation in enforcement.issuer_delegations.values() {
             store.delegations.push(STANDARD.encode(delegation.encode()));
         }
-        for (relation, (socket, endpoint)) in &enforcement.directory_endpoints {
-            store.bootstrap.push(BootstrapEntry {
-                relation: encoding::hex(&relation.bytes()),
-                socket: u64::try_from(*socket).map_err(|_| Error::Invalid("PEERING_CONTROL_SOCKET"))?,
-                endpoint: endpoint.to_string(),
-            });
+        for (relation, entries) in &enforcement.directory_endpoints {
+            for (socket, endpoint) in entries {
+                store.bootstrap.push(BootstrapEntry {
+                    relation: encoding::hex(&relation.bytes()),
+                    socket: u64::try_from(*socket).map_err(|_| Error::Invalid("PEERING_CONTROL_SOCKET"))?,
+                    endpoint: endpoint.to_string(),
+                });
+            }
         }
         for (relation, socket, endpoint, key) in enforcement.privacy.rendezvous_snapshot() {
             store.rendezvous.push(RendezvousEntry {
@@ -323,7 +325,10 @@ mod tests {
         node.install_peering_issuer_delegation(&delegation.encode(), WALL)
             .unwrap();
         let bootstrap = "127.0.0.1:4567".parse().unwrap();
+        let second_bootstrap = "127.0.0.1:4568".parse().unwrap();
         node.peering_set_bootstrap_endpoint(relation, 0, bootstrap, WALL)
+            .unwrap();
+        node.peering_set_bootstrap_endpoint(relation, 0, second_bootstrap, WALL)
             .unwrap();
         let service = "127.0.0.1:5678".parse().unwrap();
         let key = [7u8; 32];
@@ -368,7 +373,7 @@ mod tests {
         assert!(node.peering.enforcement.credentials.contains_key(&digest));
         assert_eq!(
             node.peering.enforcement.directory_endpoints.get(&relation),
-            Some(&(0, bootstrap))
+            Some(&vec![(0, bootstrap), (0, second_bootstrap)])
         );
         assert_eq!(
             node.peering.enforcement.privacy.rendezvous_snapshot(),

@@ -644,7 +644,7 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
         }
         assert_eq!(
             lab.nodes[0].peering.enforcement.directory_endpoints.get(&relation),
-            Some(&(0, "[::1]:1234".parse().unwrap()))
+            Some(&vec![(0, "[::1]:1234".parse().unwrap())])
         );
     });
 }

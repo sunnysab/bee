@@ -3,7 +3,7 @@ use bee_core::{
     Error, NetworkId, Result, RpcFailure,
     peering::{
         authorization::{
-            PeeringAccessCredential, PeeringAuthorizationFloor, PeeringFlowKey, PeeringFlowTable,
+            AccessRequest, PeeringAccessCredential, PeeringAuthorizationFloor, PeeringFlowKey, PeeringFlowTable,
             PeeringIssuerDelegation, PeeringRelationId, PeeringRevocation, RevocationPurpose,
         },
         discovery::{DirectoryCache, DirectoryRecord},
@@ -31,10 +31,10 @@ pub(crate) struct EnforcementState {
     pub(crate) channels: RelayChannelTable,
     pub(crate) privacy: super::privacy_wire::PrivacyWireState,
     pub(crate) directory: DirectoryCache<DirectoryRecord>,
-    pub(crate) directory_endpoints: BTreeMap<PeeringRelationId, (usize, SocketAddr)>,
+    pub(crate) directory_endpoints: BTreeMap<PeeringRelationId, Vec<(usize, SocketAddr)>>,
     pub(crate) directory_requested: BTreeMap<PeeringRelationId, u64>,
     pub(crate) directory_refreshed: BTreeMap<PeeringRelationId, u64>,
-    pub(crate) access_requested: BTreeMap<PeeringRelationId, u64>,
+    pub(crate) access_requested: BTreeMap<AccessRequest, u64>,
     pub(crate) issuer_delegations: BTreeMap<PeeringRelationId, PeeringIssuerDelegation>,
     pub(crate) relation_wire: super::relation_wire::RelationWireState,
     pub(crate) privacy_member: super::privacy_member::PrivacyMemberState,
@@ -117,11 +117,23 @@ impl EnforcementState {
             self.directory.clear_relation(relation);
             self.directory_requested.remove(&relation);
             self.directory_refreshed.remove(&relation);
-            self.access_requested.remove(&relation);
+            self.access_requested.retain(|request, _| request.relation != relation);
             self.service.revoke_relation(relation);
             self.relation_wire.revoke_relation(relation);
         }
         Ok(true)
+    }
+
+    /// 登记关系发现入口；同一远程地址保留一个映射，数量受服务响应上限约束。
+    pub(crate) fn add_directory_endpoint(&mut self, relation: PeeringRelationId, socket: usize, endpoint: SocketAddr) {
+        let entries = self.directory_endpoints.entry(relation).or_default();
+        if let Some(existing) = entries.iter_mut().find(|(_, address)| *address == endpoint) {
+            *existing = (socket, endpoint);
+            return;
+        }
+        if entries.len() < bee_core::peering::service::PEERING_SERVICE_ENDPOINT_LIMIT {
+            entries.push((socket, endpoint));
+        }
     }
 
     pub(crate) fn clear_relation_runtime(&mut self, relation: PeeringRelationId) -> bool {
@@ -138,7 +150,7 @@ impl EnforcementState {
         self.directory.clear_relation(relation);
         self.directory_requested.remove(&relation);
         self.directory_refreshed.remove(&relation);
-        self.access_requested.remove(&relation);
+        self.access_requested.retain(|request, _| request.relation != relation);
         self.service.revoke_relation(relation);
         self.relation_wire.revoke_relation(relation);
         had_credentials
@@ -258,9 +270,7 @@ mod tests {
         let issuer = Identity::generate().unwrap();
         let relation = PeeringRelationId::from_bytes([4; 32]).unwrap();
         let mut state = EnforcementState::default();
-        state
-            .directory_endpoints
-            .insert(relation, (0, "127.0.0.1:9".parse().unwrap()));
+        state.add_directory_endpoint(relation, 0, "127.0.0.1:9".parse().unwrap());
         state.issuer_delegations.insert(
             relation,
             PeeringIssuerDelegation::sign(
@@ -1571,7 +1581,7 @@ impl Node {
     /// 对一条已存在或正在建立的具体业务流重新核对当前授权：
     /// 一次选定凭据，按当前规则、真实主体组、撤销水位和上级期限计算可继续转发的截止时间。
     #[allow(clippy::too_many_arguments)]
-    fn peering_authorize_flow(
+    pub(crate) fn peering_authorize_flow(
         &mut self,
         relation: PeeringRelationId,
         remote: bee_core::NodeId,
@@ -1947,8 +1957,10 @@ impl Node {
                     (existing_association_expires.min(expires), true)
                 } else if closing {
                     (expires.min(wall.saturating_add(PEERING_TCP_CLOSING_GRACE_SECS)), true)
+                } else if original_key.is_some() {
+                    (existing_association_expires.min(expires_cap), false)
                 } else {
-                    (expires, false)
+                    (expires_cap, false)
                 }
             }
             PROTOCOL_UDP => {
