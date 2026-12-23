@@ -21,7 +21,7 @@ use bee_core::{
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     net::SocketAddr,
 };
 
@@ -38,6 +38,7 @@ pub(crate) struct PrivacyWireState {
     provider_pending: BTreeMap<(RelayId, SocketAddr), ProviderPending>,
     registration_sources: BTreeMap<RelayId, (usize, SocketAddr)>,
     registration_nonces: BTreeMap<RelayId, [u8; 32]>,
+    registrations: BTreeMap<RelayId, (PeeringRelationId, u64)>,
     holders: BTreeMap<(RelayId, SocketAddr, usize), HolderSession>,
     holder_pending: BTreeMap<(RelayId, SocketAddr, usize), HolderPending>,
     pending_connects: BTreeMap<(RelayId, RelayId), (PeeringRelationId, u64)>,
@@ -45,7 +46,7 @@ pub(crate) struct PrivacyWireState {
     channel_quotas: BTreeMap<(RelayId, CircuitId), RelayQuota>,
     session_relays: BTreeMap<RelaySessionKey, RelayId>,
     rendezvous: RendezvousStore,
-    rendezvous_pending: BTreeSet<(PeeringRelationId, RendezvousId)>,
+    rendezvous_pending: BTreeMap<(PeeringRelationId, RendezvousId), u64>,
     rendezvous_results: BTreeMap<(PeeringRelationId, RendezvousId), Option<SealedRendezvous>>,
     pub(crate) rendezvous_controls: BTreeMap<PeeringRelationId, RendezvousControl>,
     rendezvous_fetches: BTreeMap<(PeeringRelationId, NodeId), u64>,
@@ -143,11 +144,18 @@ impl PrivacyWireState {
             .iter()
             .filter(|(_, session)| session.relation == relation)
             .map(|(relay_id, _)| *relay_id)
+            .chain(
+                self.registrations
+                    .iter()
+                    .filter(|(_, (entry, _))| *entry == relation)
+                    .map(|(relay_id, _)| *relay_id),
+            )
             .collect();
         for relay_id in &revoked_relays {
             self.providers.remove(relay_id);
             self.registration_sources.remove(relay_id);
             self.registration_nonces.remove(relay_id);
+            self.registrations.remove(relay_id);
         }
         self.provider_pending.retain(|_, pending| pending.relation != relation);
         self.holders.retain(|_, session| session.relation != relation);
@@ -167,7 +175,7 @@ impl PrivacyWireState {
             self.session_relays.remove(&key);
         }
         self.rendezvous.remove_relation(relation);
-        self.rendezvous_pending.retain(|(entry, _)| *entry != relation);
+        self.rendezvous_pending.retain(|(entry, _), _| *entry != relation);
         self.rendezvous_results.retain(|(entry, _), _| *entry != relation);
         self.rendezvous_controls.remove(&relation);
         self.rendezvous_fetches.retain(|(entry, _), _| *entry != relation);
@@ -187,12 +195,20 @@ impl PrivacyWireState {
     }
 
     fn prune(&mut self, now: u64) {
-        let expired: Vec<RelayId> = self
+        let mut expired: Vec<RelayId> = self
             .providers
             .iter()
             .filter(|(_, session)| session.expires <= now)
             .map(|(relay_id, _)| *relay_id)
+            .chain(
+                self.registrations
+                    .iter()
+                    .filter(|(_, (_, expires))| *expires <= now)
+                    .map(|(relay_id, _)| *relay_id),
+            )
             .collect();
+        expired.sort_unstable();
+        expired.dedup();
         if !expired.is_empty() {
             self.endpoints
                 .retain(|left, right| !expired.contains(&left.0) && !expired.contains(&right.0));
@@ -200,6 +216,7 @@ impl PrivacyWireState {
                 self.providers.remove(relay_id);
                 self.registration_sources.remove(relay_id);
                 self.registration_nonces.remove(relay_id);
+                self.registrations.remove(relay_id);
                 self.pending_connects
                     .retain(|(requester, target), _| requester != relay_id && target != relay_id);
             }
@@ -797,6 +814,7 @@ impl Node {
         self.install_peering_relay_registration(&registration, &remote_root, remote_network, relation, wall)?;
         {
             let privacy = &mut self.peering.enforcement.privacy;
+            privacy.registrations.insert(relay_id, (relation, credential.expires));
             privacy.registration_nonces.insert(relay_id, nonce);
             privacy.note_registration(relay_id, socket_index, address, wall);
         }
@@ -1159,11 +1177,12 @@ impl Node {
         if self.send_udp_checked(socket, None, service_address, &encoded)? != encoded.len() {
             return Err(Error::Invalid("RENDEZVOUS_REQUEST_SHORT_WRITE"));
         }
-        self.peering
-            .enforcement
-            .privacy
-            .rendezvous_pending
-            .insert((relation, index));
+        let pending = &mut self.peering.enforcement.privacy.rendezvous_pending;
+        let key = (relation, index);
+        if !pending.contains_key(&key) && pending.len() >= 1024 {
+            return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+        }
+        pending.insert(key, wall);
         Ok(())
     }
 
@@ -1546,7 +1565,14 @@ impl Node {
         } else if bytes.starts_with(RENDEZVOUS_RESPONSE_MAGIC) {
             let response = RendezvousResponse::decode(bytes)?;
             let key = (response.relation, response.index);
-            if !self.peering.enforcement.privacy.rendezvous_pending.remove(&key) {
+            if self
+                .peering
+                .enforcement
+                .privacy
+                .rendezvous_pending
+                .remove(&key)
+                .is_none()
+            {
                 return Ok(());
             }
             let value = match response.status {
@@ -1556,7 +1582,11 @@ impl Node {
                 | RendezvousStatus::Deleted
                 | RendezvousStatus::Denied => None,
             };
-            self.peering.enforcement.privacy.rendezvous_results.insert(key, value);
+            if self.peering.enforcement.privacy.rendezvous_results.len() < 1024
+                || self.peering.enforcement.privacy.rendezvous_results.contains_key(&key)
+            {
+                self.peering.enforcement.privacy.rendezvous_results.insert(key, value);
+            }
             Ok(())
         } else {
             Err(Error::Decode(bee_core::DecodeError::InvalidValue {
