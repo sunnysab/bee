@@ -288,6 +288,15 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         }
         let (network, root, relation_expires) = self.privacy_member_relation(relation, wall)?;
+        {
+            let state = self
+                .management_state()
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            state
+                .member(&frame.peer, wall)
+                .filter(|member| member.data)
+                .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+        }
         let local_credential = self.privacy_member_local(relation, wall)?;
         let key = (
             event.relay_id,

@@ -1264,9 +1264,13 @@ impl Node {
                 .peering_relation(&request.relation.bytes())
                 .filter(|entry| entry.relation.active_at(wall))
                 .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let member = state
+                .member(&credential.member, wall)
+                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
             if credential.issuing_network != state.network()
                 || entry.relation.id(state.network(), state.root()).ok() != Some(request.relation)
                 || (!credential.data && !credential.relay)
+                || !((credential.data && member.data) || (credential.relay && member.relay))
             {
                 return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
             }
