@@ -989,6 +989,32 @@ mod tests {
         packet
     }
 
+    fn tcp_packet_v6(
+        source: [u8; 16],
+        destination: [u8; 16],
+        source_port: u16,
+        destination_port: u16,
+        flags: u8,
+        sequence: u32,
+        acknowledgement: u32,
+    ) -> Vec<u8> {
+        let mut packet = vec![0u8; 60];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&20u16.to_be_bytes());
+        packet[6] = 6;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&source);
+        packet[24..40].copy_from_slice(&destination);
+        packet[40..42].copy_from_slice(&source_port.to_be_bytes());
+        packet[42..44].copy_from_slice(&destination_port.to_be_bytes());
+        packet[44..48].copy_from_slice(&sequence.to_be_bytes());
+        packet[48..52].copy_from_slice(&acknowledgement.to_be_bytes());
+        packet[52] = 0x50;
+        packet[53] = flags;
+        packet[54..56].copy_from_slice(&65535u16.to_be_bytes());
+        packet
+    }
+
     fn directory_record(
         relation: PeeringRelationId,
         requester: NodeId,
@@ -1932,6 +1958,49 @@ mod tests {
         let length = x_tun.recv(&mut buffer).unwrap();
         assert_eq!(&buffer[..length], syn_ack.as_slice());
 
+        let y_address_v6: IpAddr = "fd00::3".parse().unwrap();
+        assert_eq!(lab.nodes[1].privacy_relay_member_route(y_address_v6, wall), Some(y_id));
+        let syn_v6 = tcp_packet_v6(
+            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3],
+            30001,
+            8443,
+            0x02,
+            20,
+            0,
+        );
+        x_bridge
+            .test_privacy_relay_send(&mut lab.nodes[1], &syn_v6, (wall, now))
+            .unwrap();
+        pump_both(&mut lab, &mut provider, now, now + 1_000);
+        now += 1_000;
+        let wall = WALL + now / 1000;
+        y_bridge
+            .test_privacy_relay_receive(&mut lab.nodes[2], (wall, now))
+            .unwrap();
+        let length = y_tun.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..length], syn_v6.as_slice());
+        let syn_v6_ack = tcp_packet_v6(
+            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3],
+            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            8443,
+            30001,
+            0x12,
+            60,
+            21,
+        );
+        y_bridge
+            .test_privacy_relay_send(&mut lab.nodes[2], &syn_v6_ack, (wall, now))
+            .unwrap();
+        pump_both(&mut lab, &mut provider, now, now + 1_000);
+        now += 1_000;
+        let wall = WALL + now / 1000;
+        x_bridge
+            .test_privacy_relay_receive(&mut lab.nodes[1], (wall, now))
+            .unwrap();
+        let length = x_tun.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..length], syn_v6_ack.as_slice());
+
         let provider_status = serde_json::to_string(&provider.peering_relation_status(wall, now)).unwrap();
         let x_hex = crate::management_rpc::hex(&x_id);
         let y_hex = crate::management_rpc::hex(&y_id);
@@ -1945,8 +2014,10 @@ mod tests {
             .iter()
             .find(|entry| entry.relation == crate::management_rpc::hex(&relation.bytes()))
             .expect("provider relation status");
-        assert!(relation_status.forwarded_frames >= 2);
-        assert!(relation_status.forwarded_bytes >= (syn.len() + syn_ack.len()) as u64);
+        assert!(relation_status.forwarded_frames >= 4);
+        assert!(
+            relation_status.forwarded_bytes >= (syn.len() + syn_ack.len() + syn_v6.len() + syn_v6_ack.len()) as u64
+        );
     }
 
     #[test]
