@@ -89,6 +89,8 @@ mod privacy_wire;
 mod relation_wire;
 mod relay;
 mod service;
+#[cfg(any(target_os = "linux", windows))]
+mod status_projection;
 #[cfg(target_os = "linux")]
 pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;
 use dynamic::DynamicLink;
