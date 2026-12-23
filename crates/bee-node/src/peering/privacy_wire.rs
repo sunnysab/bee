@@ -1527,12 +1527,11 @@ impl Node {
             {
                 continue;
             }
-            if self
-                .peering
-                .enforcement
-                .privacy
-                .holder_for_relation(relation, wall)
-                .is_none()
+            let Some((_, provider, _, _, _)) = self.peering.enforcement.privacy.holder_for_relation(relation, wall)
+            else {
+                continue;
+            };
+            if !self.privacy_relay_borrow_allowed(relation, provider, wall)
                 || self
                     .peering
                     .enforcement
