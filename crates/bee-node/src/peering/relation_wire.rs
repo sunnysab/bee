@@ -2,7 +2,7 @@
 //!
 //! 该路径直接连接两个网络的最终成员，不经传统动态/静态 Peering 配置。
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use super::{ForwardingIdentity, ForwardingSession};
 use crate::Node;
 use bee_core::{
@@ -159,7 +159,7 @@ impl RelationWireState {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl Node {
     fn relation_context(&self, relation: PeeringRelationId, wall: u64) -> Result<(NetworkId, [u8; 32], u64)> {
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;

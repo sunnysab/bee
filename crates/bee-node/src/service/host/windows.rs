@@ -169,7 +169,7 @@ impl Host {
         Ok(applied)
     }
 
-    pub fn pump(&mut self, node: &mut Node, now: u64) -> Result<()> {
+    pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         let Some(view) = node.address_view() else {
             self.discard_waiting(node);
             node.withdraw_address_forwarding();
@@ -239,6 +239,8 @@ impl Host {
             return Ok(());
         }
         self.flush_waiting(node, &peers, view.version, now);
+        self.deliver_relation(node, wall)?;
+        self.deliver_privacy_relay(node, wall)?;
         self.deliver(node, &peers, now)?;
         if !self.plan.addresses.is_empty() {
             for _ in 0..BATCH {
@@ -247,11 +249,19 @@ impl Host {
                 };
                 let result = (|| {
                     let flow = ip_flow(&packet)?;
-                    let peer = member_peer(node, &self.plan, &peers, flow.source, flow.destination, now)
-                        .ok_or(Error::Invalid("WINDOWS_HOST_DESTINATION"))?;
                     if packet.len() > MTU || !self.plan.addresses.contains(&flow.source) {
                         return Err(Error::Invalid("WINDOWS_HOST_SOURCE_OR_MTU"));
                     }
+                    if let Some((relation, peer)) = node.peering_relation_route(flow.destination, wall) {
+                        node.peering_relation_send_ip(relation, peer, &packet, wall, now)?;
+                        return Ok(());
+                    }
+                    if let Some(peer) = node.privacy_relay_member_route(flow.destination, wall) {
+                        node.privacy_relay_member_send_ip(peer, &packet, wall, now)?;
+                        return Ok(());
+                    }
+                    let peer = member_peer(node, &self.plan, &peers, flow.source, flow.destination, now)
+                        .ok_or(Error::Invalid("WINDOWS_HOST_DESTINATION"))?;
                     node.connect_mesh(peer)?;
                     if !node.is_aggregate_flow(flow) && !node.mesh_path_ready(peer, now) {
                         node.check_management_access(peer, true, Some(now))?;
@@ -316,6 +326,58 @@ impl Host {
             }
             false
         });
+    }
+
+    fn deliver_relation(&mut self, node: &mut Node, _wall: u64) -> Result<()> {
+        while let Some((relation, peer, packet)) = node.peering_relation_take() {
+            let flow = match ip_flow(&packet) {
+                Ok(flow) => flow,
+                Err(error) => {
+                    node.record_drop(error);
+                    continue;
+                }
+            };
+            if !self.plan.addresses.contains(&flow.destination) {
+                node.record_drop(Error::Invalid("WINDOWS_HOST_DESTINATION_OR_MTU"));
+                continue;
+            }
+            match self.device.write(&packet) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.ring_full = self.ring_full.saturating_add(1);
+                    node.peering_relation_requeue(relation, peer, packet);
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn deliver_privacy_relay(&mut self, node: &mut Node, _wall: u64) -> Result<()> {
+        while let Some((peer, packet)) = node.privacy_relay_member_take() {
+            let flow = match ip_flow(&packet) {
+                Ok(flow) => flow,
+                Err(error) => {
+                    node.record_drop(error);
+                    continue;
+                }
+            };
+            if !self.plan.addresses.contains(&flow.destination) {
+                node.record_drop(Error::Invalid("WINDOWS_HOST_DESTINATION_OR_MTU"));
+                continue;
+            }
+            match self.device.write(&packet) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.ring_full = self.ring_full.saturating_add(1);
+                    node.privacy_relay_member_requeue(peer, packet);
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     fn deliver(&mut self, node: &mut Node, peers: &BTreeMap<IpAddr, NodeId>, now: u64) -> Result<()> {

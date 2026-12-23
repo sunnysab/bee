@@ -36,14 +36,14 @@ use std::{
     path::PathBuf,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ForwardingIdentity {
     Static(EpochId),
     Dynamic([u8; 16]),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ForwardingSession {
     pub identity: ForwardingIdentity,

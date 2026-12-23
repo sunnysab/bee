@@ -15,3 +15,10 @@ mod run;
 #[path = "runtime/windows.rs"]
 pub mod runtime;
 pub mod windows_service;
+
+impl crate::Node {
+    /// Windows 成员不提供本机服务代理端口，外网流量没有服务端口限制层。
+    pub(crate) fn service_external_tcp_allowed(&mut self, _port: u16, _wall: u64, _now: u64) -> bee_core::Result<bool> {
+        Ok(true)
+    }
+}

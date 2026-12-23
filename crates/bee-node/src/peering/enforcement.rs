@@ -748,7 +748,10 @@ impl Node {
         };
         self.peering_authorize_relation(relation, session, local, outbound, packet, wall)
     }
+}
 
+#[cfg(any(target_os = "linux", windows))]
+impl Node {
     pub(crate) fn peering_authorize_relation(
         &mut self,
         relation: PeeringRelationId,

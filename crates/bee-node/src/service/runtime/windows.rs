@@ -689,7 +689,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
                 dns_published.publish(&node, server, []);
             }
             if let Some(host) = &mut host {
-                host.pump(&mut node, now)?;
+                host.pump(&mut node, wall, now)?;
             }
             node.bench_tick(now);
             if now >= next_targets {

@@ -211,14 +211,14 @@ impl Node {
         {
             return self.access_wire_datagram(socket_index, address, bytes, wall);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if forced_arrival.is_none()
             && !matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
             && (bytes.starts_with(b"RLH1") || bytes.starts_with(b"RLT1"))
         {
             return self.relation_wire_datagram(socket_index, address, bytes, wall, now);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if forced_arrival.is_none()
             && !matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
             && (bytes.starts_with(b"RVRQ") || bytes.starts_with(b"RVRS"))

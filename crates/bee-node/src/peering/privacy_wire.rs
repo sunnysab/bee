@@ -607,7 +607,7 @@ impl Node {
         }
         let _ = now;
         self.privacy_send_responses(responses)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         self.privacy_member_process(wall, now)?;
         Ok(())
     }
@@ -938,7 +938,7 @@ impl Node {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn privacy_rendezvous_credential(&self, relation: PeeringRelationId, wall: u64) -> Result<PeeringMemberCredential> {
         let credential = self
             .peering
@@ -960,7 +960,7 @@ impl Node {
         Ok(credential)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn privacy_rendezvous_send_request(
         &mut self,
         service_address: SocketAddr,
@@ -985,7 +985,7 @@ impl Node {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn privacy_relay_rendezvous_put(
         &mut self,
         service_address: SocketAddr,
@@ -1005,7 +1005,7 @@ impl Node {
         )
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn privacy_relay_rendezvous_get(
         &mut self,
         service_address: SocketAddr,
@@ -1017,7 +1017,7 @@ impl Node {
         self.privacy_rendezvous_send_request(service_address, socket, relation, index, RendezvousOperation::Get, wall)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn privacy_relay_rendezvous_delete(
         &mut self,
         service_address: SocketAddr,
@@ -1064,7 +1064,7 @@ impl Node {
     }
 
     /// 取出已返回的会合密文，按本机会合密钥解密并解析临时转发位置。
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn privacy_relay_rendezvous_take_location(
         &mut self,
         relation: PeeringRelationId,
@@ -1082,7 +1082,7 @@ impl Node {
         Ok(Some(RendezvousLocation::decode(&plaintext)?))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn privacy_relay_rendezvous_take_result(
         &mut self,
         relation: PeeringRelationId,
@@ -1095,7 +1095,7 @@ impl Node {
             .remove(&(relation, index))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn privacy_rendezvous_datagram(
         &mut self,
         socket_index: usize,
@@ -1128,7 +1128,7 @@ impl Node {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn privacy_rendezvous_service(
         &mut self,
         socket_index: usize,

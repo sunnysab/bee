@@ -84,7 +84,7 @@ impl PrivacyMemberState {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl Node {
     fn privacy_member_relation(&self, relation: PeeringRelationId, wall: u64) -> Result<(NetworkId, [u8; 32], u64)> {
         let state = self
