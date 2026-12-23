@@ -1604,7 +1604,11 @@ impl Node {
                 if sealed.index != request.index {
                     return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
                 }
-                self.privacy_relay_rendezvous_insert(request.relation, sealed, wall)?;
+                self.peering
+                    .enforcement
+                    .privacy
+                    .rendezvous
+                    .replace(request.relation, sealed, wall)?;
                 RendezvousStatus::Stored
             }
             RendezvousOperation::Delete => {

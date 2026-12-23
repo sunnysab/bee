@@ -2083,6 +2083,40 @@ impl RendezvousStore {
         Ok(())
     }
 
+    /// 由获准的本网成员更新同一索引的会合记录（例如临时身份轮换或期限刷新）。
+    pub fn replace(&mut self, relation: PeeringRelationId, sealed: SealedRendezvous, now: u64) -> Result<()> {
+        self.prune(now);
+        if sealed.expires != u64::MAX && sealed.expires <= now {
+            return Err(Error::Rpc(RpcFailure::InvalidArgument));
+        }
+        if sealed.ciphertext.is_empty() || sealed.ciphertext.len() > RENDEZVOUS_MAX_BYTES + 16 {
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+        }
+        let key = (relation, sealed.index);
+        let previous = self.entries.get(&key).map(|entry| entry.ciphertext.len());
+        if previous.is_none() && self.entries.len() >= RENDEZVOUS_STORE_CAPACITY {
+            return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+        }
+        let total = self
+            .bytes
+            .saturating_sub(previous.unwrap_or(0))
+            .checked_add(sealed.ciphertext.len())
+            .ok_or(Error::Rpc(RpcFailure::ResourceExhausted))?;
+        if total > RENDEZVOUS_STORE_BYTES {
+            return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+        }
+        self.bytes = total;
+        self.entries.insert(
+            key,
+            StoredRendezvous {
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
+                expires: sealed.expires,
+            },
+        );
+        Ok(())
+    }
+
     pub fn lookup(&self, relation: PeeringRelationId, index: RendezvousId, now: u64) -> Option<SealedRendezvous> {
         let entry = self.entries.get(&(relation, index))?;
         if entry.expires != u64::MAX && now >= entry.expires {
@@ -2446,8 +2480,11 @@ mod tests {
         let other_relation = PeeringRelationId::derive(NET_A, &[0xaa; 32], [0xe2; 6], &[0xbb; 32]).unwrap();
         assert_eq!(store.lookup(other_relation, index, NOW + 2), None);
         assert!(store.insert(relation(), sealed.clone(), NOW + 2).is_err());
-        assert_eq!(store.lookup(relation(), index, NOW + 60), None);
-        store.prune(NOW + 60);
+        let replacement = key.seal(relation(), index, NOW + 120, &plaintext).unwrap();
+        store.replace(relation(), replacement.clone(), NOW + 2).unwrap();
+        assert_eq!(store.lookup(relation(), index, NOW + 3), Some(replacement));
+        assert_eq!(store.lookup(relation(), index, NOW + 120), None);
+        store.prune(NOW + 120);
         assert!(store.is_empty());
         let mut tampered = sealed;
         tampered.ciphertext[0] ^= 1;
