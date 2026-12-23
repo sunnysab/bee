@@ -78,9 +78,7 @@ impl Node {
             return self.accept_authority_ticket(Ticket::decode(bytes)?, Some(ingress), wall, now);
         }
         let record = Record::decode(bytes)?;
-        if !matches!(record.body, Body::CrossLink { .. }) {
-            record.verify_origin(self.trust.network, wall)?;
-        }
+        record.verify_origin(self.trust.network, wall)?;
         let fact = message_id
             .filter(|_| matches!(record.body, Body::Node { .. }))
             .map(|id| (id, record.id(), record.sequence));
@@ -116,27 +114,6 @@ impl Node {
         now: u64,
     ) -> Result<()> {
         let id = record.id();
-        if matches!(record.body, Body::CrossLink { .. }) {
-            let e = self
-                .enrollment
-                .as_mut()
-                .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
-            if e.autonomy
-                .topology
-                .insert_forwarded_cross_link(record.clone(), &e.members, ingress, wall, now)?
-            {
-                e.autonomy.accepted += 1;
-                self.flood(
-                    cross_record_key(&record)?,
-                    bytes.to_vec(),
-                    record.expires,
-                    FloodSource::Peer(ingress),
-                    wall,
-                    now,
-                );
-            }
-            return Ok(());
-        }
         if id == self.id() {
             return Ok(());
         }
@@ -316,7 +293,7 @@ impl Node {
             targets.retain(|peer| *peer != ingress);
         }
         // A member ignores topology records signed by itself; tickets are different.
-        if let Key::Node(author) | Key::Gateways(author) | Key::Link(author, ..) = &key {
+        if let Key::Node(author) | Key::Link(author, ..) = &key {
             targets.retain(|peer| peer != author);
         }
         if targets.is_empty() {
@@ -341,10 +318,7 @@ impl Node {
                 }
                 return;
             }
-            if matches!(
-                key,
-                Key::Node(_) | Key::Gateways(_) | Key::Link(..) | Key::CrossLink(..)
-            ) {
+            if matches!(key, Key::Node(_) | Key::Link(..)) {
                 // A refresh must not move unsent neighbors behind ones already served.
                 let mut pending = std::mem::take(&mut f.targets);
                 pending.retain(|peer| targets.contains(peer));

@@ -188,7 +188,6 @@ rpc_failures! {
     PeeringTicketStoreReopenRequired => ("MANAGEMENT_UNAVAILABLE", "PEERING_TICKET_STORE_REOPEN_REQUIRED", "Reopen the peering ticket store before use"),
     PeeringMemberIngressDenied => ("PERMISSION_DENIED", "PEERING_MEMBER_INGRESS_DENIED", "The peering policy denies member ingress"),
     PeeringFlowCapacity => ("RESOURCE_EXHAUSTED", "PEERING_FLOW_CAPACITY", "The peering flow table is full"),
-    PeeringContextCollision => ("CONFLICT", "PEERING_CONTEXT_COLLISION", "The peering context conflicts with an existing context"),
     PeeringControlReplay => ("PERMISSION_DENIED", "PEERING_CONTROL_REPLAY", "The peering control message was replayed"),
     PeeringEndpointCollision => ("CONFLICT", "PEERING_ENDPOINT_COLLISION", "The peering endpoint conflicts with an existing endpoint"),
     PeeringExportNotGranted => ("PERMISSION_DENIED", "PEERING_EXPORT_NOT_GRANTED", "The peering export is not granted"),

@@ -98,10 +98,7 @@ impl Node {
                 );
             }
             if let Some(r) = record {
-                let key = match r.body {
-                    Body::CrossLink { .. } => cross_record_key(&r)?,
-                    _ => member_record_key(&r.body, r.id())?,
-                };
+                let key = member_record_key(&r.body, r.id())?;
                 self.flood(key, r.encode()?, r.expires, FloodSource::Repair, wall, now);
             }
         }

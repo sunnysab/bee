@@ -12,7 +12,7 @@
 //! transport list is a per-hop preference set, never a claim of aggregated bandwidth.
 use bee_core::RpcFailure;
 use bee_core::path_policy::{Family, Origin, PathFamily, RoutePolicy, allows_family};
-use bee_core::topology::{CrossAdjacency, GraphSnapshot};
+use bee_core::topology::GraphSnapshot;
 use bee_core::{Error, NetworkId, NodeId, Result, transport::TransportKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,40 +93,6 @@ pub struct PlannedRoute {
     /// Selected first-hop family. Hard family rules also constrain the final hop.
     pub selected_family: Family,
 }
-
-/// 跨网规划输入；各网络的拓扑独立保存，跨网邻接由调用方验证。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CrossGraph {
-    /// NetworkId 到对应的本网拓扑。
-    pub networks: BTreeMap<NetworkId, GraphSnapshot>,
-    /// 双方已确认的跨网邻接。
-    pub cross: CrossAdjacency,
-}
-
-/// 路径中相邻两个节点之间的链路。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PlannedLink {
-    /// 本网成员之间的链路。
-    Member { network: NetworkId },
-    /// 从一个网络到另一个网络的已确认直连。
-    Cross {
-        from_network: NetworkId,
-        to_network: NetworkId,
-        peering: [u8; 16],
-        transport: TransportKind,
-    },
-}
-
-/// 跨网规划结果，`links[i]` 对应 `route.hops[i..=i + 1]`。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CrossPlannedRoute {
-    /// 沿用本网规划结果的代价、传输和策略字段。
-    pub route: PlannedRoute,
-    /// 路径每一跳的网络和跨网链路信息。
-    pub links: Vec<PlannedLink>,
-}
-
-mod cross;
 
 /// Pure planner for one NetworkID. It holds no graph and no protocol state.
 #[derive(Clone, Copy, Debug)]

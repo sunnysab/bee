@@ -18,7 +18,7 @@ pub const INSTALL_TIMEOUT: u64 = 10;
 pub mod multicast;
 pub mod routing;
 pub mod runtime;
-pub use routing::{CrossGraph, CrossPlannedRoute, PlanConstraints, PlannedLink, PlannedRoute, Planner};
+pub use routing::{PlanConstraints, PlannedRoute, Planner};
 /// Refresh interval cap; short leases refresh every `lease / 3`.
 pub const REFRESH_CAP: u16 = 20;
 /// Bound on live-plus-tombstone path entries per node.

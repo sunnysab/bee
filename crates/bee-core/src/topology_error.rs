@@ -17,10 +17,4 @@ pub enum TopologyError {
     LinkQuota,
     #[error("link origin quota reached")]
     LinkOriginQuota,
-    #[error("cross-link quota reached")]
-    CrossLinkQuota,
-    #[error("peering has expired")]
-    PeeringExpired,
-    #[error("cross-peering mismatch")]
-    CrossPeeringMismatch,
 }

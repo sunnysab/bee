@@ -75,7 +75,7 @@ pub use management_state_error::ManagementStateError;
 pub use membership_error::MembershipError;
 pub use multicast_error::{MulticastError, ReservationFailure};
 pub use path_error::PathError;
-pub use peering::{PeerContextId, SessionScope};
+pub use peering::SessionScope;
 pub use port_mapping_error::PortMappingError;
 pub use punch_error::PunchError;
 pub use rebind_error::RebindError;

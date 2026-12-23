@@ -53,10 +53,8 @@ type LinkFact = ([u8; 16], [u8; 32], u32);
 #[derive(Clone, PartialEq, Eq)]
 enum Key {
     Ticket(NodeId),
-    Gateways(NodeId),
     Node(NodeId),
     Link(NodeId, NodeId, TransportKind),
-    CrossLink(NetworkId, NodeId, NetworkId, NodeId, TransportKind),
 }
 enum FloodSource {
     Local,
@@ -330,40 +328,12 @@ fn append_observed_hints(
     }
 }
 
-fn cross_record_key(record: &Record) -> Result<Key> {
-    match &record.body {
-        Body::CrossLink {
-            peer_network,
-            neighbor,
-            transport,
-            ..
-        } => Ok(Key::CrossLink(
-            record.network,
-            record.id(),
-            *peer_network,
-            *neighbor,
-            *transport,
-        )),
-        _ => Err(bee_core::DecodeError::InvalidValue {
-            field: "topology record kind",
-            reason: "expected cross-link record",
-        }
-        .into()),
-    }
-}
-
 fn member_record_key(body: &Body, origin: NodeId) -> Result<Key> {
     match body {
         Body::Node { .. } => Ok(Key::Node(origin)),
-        Body::Gateways { .. } => Ok(Key::Gateways(origin)),
         Body::Link {
             neighbor, transport, ..
         } => Ok(Key::Link(origin, *neighbor, *transport)),
-        Body::CrossLink { .. } => Err(bee_core::DecodeError::InvalidValue {
-            field: "topology record kind",
-            reason: "expected member record",
-        }
-        .into()),
     }
 }
 

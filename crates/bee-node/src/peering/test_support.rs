@@ -2,7 +2,6 @@
 
 use super::*;
 use bee_core::{
-    PeerContextId,
     identity::Identity,
     membership::{Ticket, TicketClaims},
 };
@@ -52,7 +51,7 @@ pub(crate) fn setup_with_roots(
     a_root: Identity,
     b_root: Identity,
     _declarations: Option<()>,
-) -> ([Node; 2], PeerContextId, Identity, Ticket) {
+) -> ([Node; 2], Identity, Ticket) {
     let a = Identity::generate().unwrap();
     let b = Identity::generate().unwrap();
     let a_id = ([1; 6], a.id());
@@ -77,6 +76,5 @@ pub(crate) fn setup_with_roots(
     let b_ticket = ticket(&b_root, b_id.0, b.public());
     let a = bind_member(dir, a, &a_ticket, a_root.public(), "a");
     let b = bind_member(dir, b, &b_ticket, b_root.public(), "b");
-    let context = PeerContextId::derive(a_id, b_id).unwrap();
-    ([a, b], context, a_root, a_ticket)
+    ([a, b], a_root, a_ticket)
 }

@@ -88,9 +88,6 @@ impl Node {
         let Ok(record) = Record::decode(bytes) else {
             return Ok(None);
         };
-        if matches!(record.body, Body::CrossLink { .. }) {
-            return Ok(None);
-        }
         let key = member_record_key(&record.body, record.id())?;
         if key != Key::Node(self.id()) {
             return Ok(None);

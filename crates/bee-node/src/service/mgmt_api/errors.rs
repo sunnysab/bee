@@ -69,9 +69,6 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::TopologyError::NodeQuota => RpcFailure::ResourceExhausted,
             bee_core::TopologyError::LinkQuota => RpcFailure::ResourceExhausted,
             bee_core::TopologyError::LinkOriginQuota => RpcFailure::ResourceExhausted,
-            bee_core::TopologyError::CrossLinkQuota => RpcFailure::ResourceExhausted,
-            bee_core::TopologyError::PeeringExpired => RpcFailure::Conflict,
-            bee_core::TopologyError::CrossPeeringMismatch => RpcFailure::PermissionDenied,
         },
         Error::Rebind(reason) => match reason {
             bee_core::RebindError::Expired => RpcFailure::Conflict,

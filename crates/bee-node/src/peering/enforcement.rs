@@ -443,7 +443,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-continuous");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _context, root, _) = super::super::test_support::setup_with_roots(
+        let ([mut node, _], root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -599,7 +599,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-access");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _, root, _) = super::super::test_support::setup_with_roots(
+        let ([mut node, _], root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -1110,7 +1110,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-group");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _, root, _) = super::super::test_support::setup_with_roots(
+        let ([mut node, _], root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -1279,7 +1279,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-udp-window");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _, root, _) = super::super::test_support::setup_with_roots(
+        let ([mut node, _], root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -1418,7 +1418,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-icmp-error");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _, root, _) = super::super::test_support::setup_with_roots(
+        let ([mut node, _], root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -1556,7 +1556,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-icmp-echo");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _, root, _) = super::super::test_support::setup_with_roots(
+        let ([mut node, _], root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
