@@ -1568,6 +1568,10 @@ impl RendezvousKey {
         Self::from_bytes(Zeroizing::new(random()?))
     }
 
+    pub fn to_bytes(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(*self.raw)
+    }
+
     pub fn from_slice(raw: &[u8; 32]) -> Result<Self> {
         Self::from_bytes(Zeroizing::new(*raw))
     }

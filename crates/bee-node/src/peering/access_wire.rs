@@ -45,6 +45,7 @@ impl Node {
             .enforcement
             .directory_endpoints
             .insert(relation, (socket, endpoint));
+        self.persist_peering_control()?;
         Ok(())
     }
 
@@ -70,8 +71,11 @@ impl Node {
             }
             (relations, inactive)
         };
-        for relation in inactive {
-            self.peering.enforcement.clear_relation_runtime(relation);
+        if !inactive.is_empty() {
+            for relation in inactive {
+                self.peering.enforcement.clear_relation_runtime(relation);
+            }
+            self.persist_peering_control()?;
         }
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         for relation in relations {

@@ -406,6 +406,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     let declared_binds = config.bind.clone();
     let mut bindings = WindowsBindings::new(declared_binds);
     let peering_floor = config.management.state_file.with_extension("peering-floor");
+    let peering_control = config.management.state_file.with_extension("peering-control");
     let mut node = Node::bind_member_dynamic(
         device,
         enrollment::Config {
@@ -432,6 +433,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
         },
     )?;
     node.attach_peering_floor_file(&peering_floor)?;
+    node.attach_peering_control_file(&peering_control, initial)?;
     let mut stun = Vec::with_capacity(config.connectivity.stun.len());
     for StunTarget { socket, server } in config.connectivity.stun {
         if !bee_core::transport::is_unicast_target(server)

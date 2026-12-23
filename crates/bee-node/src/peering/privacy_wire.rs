@@ -104,6 +104,20 @@ impl PrivacyWireState {
         self.holder_expiry(relation, wall).is_some()
     }
 
+    pub(crate) fn rendezvous_snapshot(&self) -> Vec<(PeeringRelationId, usize, SocketAddr, [u8; 32])> {
+        self.rendezvous_controls
+            .iter()
+            .map(|(relation, control)| {
+                (
+                    *relation,
+                    control.socket,
+                    control.service_address,
+                    *control.key.to_bytes(),
+                )
+            })
+            .collect()
+    }
+
     fn holder_for_relation(
         &self,
         relation: PeeringRelationId,
@@ -1276,6 +1290,7 @@ impl Node {
             .privacy
             .rendezvous_fetches
             .retain(|(entry, _), _| *entry != relation);
+        self.persist_peering_control()?;
         Ok(())
     }
 

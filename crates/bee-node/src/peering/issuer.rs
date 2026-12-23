@@ -39,6 +39,7 @@ impl Node {
         }
         delegation.verify(state.root(), state.network(), relation, delegation.purposes, wall)?;
         self.peering.enforcement.issuer_delegations.insert(relation, delegation);
+        self.persist_peering_control()?;
         Ok(())
     }
 

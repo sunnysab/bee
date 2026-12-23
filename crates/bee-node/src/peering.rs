@@ -67,6 +67,7 @@ mod windows_store;
 use windows_store::TicketStore;
 
 mod access_wire;
+mod control_store;
 mod directory;
 mod dynamic;
 mod issuer;

@@ -23,6 +23,7 @@ pub(crate) struct EnforcementState {
     pub(crate) credentials: BTreeMap<[u8; 32], PeeringAccessCredential>,
     pub(crate) floors: PeeringAuthorizationFloor,
     pub(super) floor_path: Option<PathBuf>,
+    pub(crate) control_path: Option<PathBuf>,
     pub(crate) flows: PeeringFlowTable,
     pub(crate) registry: RelayRegistry,
     pub(crate) relay_credentials: BTreeMap<RelayId, RelayCredential>,
@@ -1342,9 +1343,14 @@ impl Node {
         expected_relation: PeeringRelationId,
     ) -> Result<bool> {
         let revocation = PeeringRevocation::decode(bytes)?;
-        self.peering
-            .enforcement
-            .install_revocation(&revocation, root, expected_network, expected_relation)
+        let changed =
+            self.peering
+                .enforcement
+                .install_revocation(&revocation, root, expected_network, expected_relation)?;
+        if changed {
+            self.persist_peering_control()?;
+        }
+        Ok(changed)
     }
 
     /// 登记已验证的临时中继身份；调用方负责提供新鲜的一次性挑战。

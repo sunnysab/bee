@@ -672,6 +672,7 @@ async fn serve_config(
         )?
     };
     let peering_floor = management.state_file.with_extension("peering-floor");
+    let peering_control = management.state_file.with_extension("peering-control");
     node.attach_peering_floor_file(&peering_floor)?;
     // 仅用户态 host 成员独占的 UDP 监听可改变收包格式；DCO 和许可路径保留原语义。
     node.native_io.gro_opt_in = host_mode && dataplane.is_none() && node.native_io.native.is_none();
@@ -783,6 +784,7 @@ async fn serve_config(
         node.enable_peering_grants(spec.signer, spec.delegations, spec.initialize, initial)?;
         issuer_files = spec.files;
     }
+    node.attach_peering_control_file(&peering_control, initial)?;
     node.require_bridge_forwarding(host_mode && dataplane.is_none())?;
     if let Some(config) = aggregate {
         node.configure_aggregate(config)?;
