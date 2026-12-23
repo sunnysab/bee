@@ -2086,6 +2086,17 @@ mod tests {
         let length = x_tun.recv(&mut packet_buf).unwrap();
         assert_eq!(&packet_buf[..length], syn_ack.as_slice());
 
+        let access_revocation = PeeringRevocation::unsigned(relation, [1; 6], RevocationPurpose::Access, 2, 1)
+            .unwrap()
+            .sign(&root_a)
+            .unwrap();
+        assert!(
+            b.install_peering_revocation(&access_revocation.encode(), root_a.public(), [1; 6], relation)
+                .unwrap()
+        );
+        assert!(!b.peering.enforcement.privacy.providers.is_empty());
+        assert!(!b.peering.enforcement.privacy.endpoints.is_empty());
+
         x.privacy_relay_close(relay_x, b_address, 0, x_circuit, WALL, 0)
             .unwrap();
         let (remote, close) = receive(&mut b);
