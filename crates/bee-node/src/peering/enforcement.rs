@@ -975,7 +975,7 @@ impl Node {
             .credentials
             .values()
             .filter(matches)
-            .max_by_key(|credential| (credential.generation, credential.policy_version))
+            .max_by_key(|credential| (credential.generation, credential.policy_version, credential.expires))
             .ok_or(Error::Rpc(denied))?;
         let remote_group = if local_is_initiator {
             directory_group.or(active_rule_group)
