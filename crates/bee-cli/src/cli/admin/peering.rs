@@ -199,6 +199,27 @@ pub(super) fn set_bootstrap_endpoint(
     client.output_mutation(&Client::value(&result)?)
 }
 
+pub(super) fn set_rendezvous_endpoint(
+    connection: crate::cli::endpoint::Connection,
+    args: &mut Args<'_>,
+) -> anyhow::Result<()> {
+    let relation =
+        crate::cli::decode(args.get("--relation")?).map_err(|error| CliError::invalid_input(super::BAD, error))?;
+    let socket = super::number::<u64>(args.get("--bind-socket")?)?;
+    let endpoint = args.get("--endpoint")?.parse().map_err(|_| bad())?;
+    let key = super::read_bounded(Path::new(args.get("--key-file")?), 32)?;
+    let key: [u8; 32] = key.try_into().map_err(|_| bad())?;
+    let idempotency = args.take("--key");
+    args.finish()?;
+    let mut client = Client::connect(connection)?;
+    let result = client
+        .rpc
+        .peering()
+        .set_rendezvous_endpoint(relation, socket, endpoint, key, idempotency)?;
+    client.json = true;
+    client.output_mutation(&Client::value(&result)?)
+}
+
 pub(super) fn issue(connection: crate::cli::endpoint::Connection, args: &mut Args<'_>) -> anyhow::Result<()> {
     let export = Declaration::read(args)?;
     if export.digest != crate::cli::decode(args.get("--declaration")?)? {

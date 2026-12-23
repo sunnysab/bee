@@ -70,6 +70,7 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
         (&["ticket", "issue"], "--relay"),
         (&["peering", "install-issuer-delegation"], "<FILE>"),
         (&["peering", "set-bootstrap-endpoint"], "--bind-socket"),
+        (&["peering", "set-rendezvous-endpoint"], "--key-file"),
         (&["admin", "governance", "wait"], "--timeout"),
         (&["admin", "guest", "bindings"], "--resource"),
         (&["admin", "connectivity", "mapping-set"], "--enabled"),
@@ -182,6 +183,7 @@ fn help_lists_only_immediate_commands() {
                 "install-revocation",
                 "install-issuer-delegation",
                 "set-bootstrap-endpoint",
+                "set-rendezvous-endpoint",
             ],
         ),
         (

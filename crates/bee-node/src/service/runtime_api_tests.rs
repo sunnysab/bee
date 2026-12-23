@@ -23,7 +23,7 @@ const NOW: u64 = 3500;
 const NET: [u8; 6] = [7; 6];
 const KEY: &str = "durable-request-key";
 
-const METHODS: [(&str, bool); 22] = [
+const METHODS: [(&str, bool); 23] = [
     ("connectivity.mapping_set", true),
     ("connectivity.dht_set", true),
     ("connectivity.seeds_replace", true),
@@ -36,6 +36,7 @@ const METHODS: [(&str, bool); 22] = [
     ("peering.install_revocation", true),
     ("peering.install_issuer_delegation", true),
     ("peering.set_bootstrap_endpoint", true),
+    ("peering.set_rendezvous_endpoint", true),
     ("tickets.issue", true),
     ("tickets.revoke", true),
     ("rejoin.prepare", true),
@@ -493,11 +494,18 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
     .unwrap();
     let good_delegation = json!({"delegation": signing_input_base64(&delegation.encode())});
     let good_endpoint = json!({"relation": Hex(relation.bytes()), "socket": "0", "endpoint": "[::1]:1234"});
+    let good_rendezvous = json!({
+        "relation": Hex(relation.bytes()),
+        "socket": "0",
+        "endpoint": "127.0.0.1:1234",
+        "key": signing_input_base64(&[7; 32]),
+    });
     let mut rpc = dispatcher(&lab, 0, "");
     crate::runtime::handle().block_on(async {
         for (method, good) in [
             ("peering.install_issuer_delegation", good_delegation.clone()),
             ("peering.set_bootstrap_endpoint", good_endpoint.clone()),
+            ("peering.set_rendezvous_endpoint", good_rendezvous.clone()),
         ] {
             for (actor, local) in [(&lab.root, false), (&stranger, true)] {
                 let response = call(
@@ -515,23 +523,47 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
             check_error(&response, "INVALID_ARGUMENT");
             let first = root(&mut lab, &mut rpc, method, good.clone(), Some(KEY)).await;
             assert_eq!(first["result"], json!({"accepted": true}), "{first}");
-            if method == "peering.install_issuer_delegation" {
-                lab.nodes[0].peering.enforcement.issuer_delegations.remove(&relation);
-            } else {
-                lab.nodes[0].peering.enforcement.directory_endpoints.remove(&relation);
+            match method {
+                "peering.install_issuer_delegation" => {
+                    lab.nodes[0].peering.enforcement.issuer_delegations.remove(&relation);
+                }
+                "peering.set_bootstrap_endpoint" => {
+                    lab.nodes[0].peering.enforcement.directory_endpoints.remove(&relation);
+                }
+                _ => {
+                    lab.nodes[0]
+                        .peering
+                        .enforcement
+                        .privacy
+                        .rendezvous_controls
+                        .remove(&relation);
+                }
             }
             let replay = root(&mut lab, &mut rpc, method, good.clone(), Some(KEY)).await;
             assert_eq!(replay["result"], first["result"]);
-            if method == "peering.install_issuer_delegation" {
-                assert!(lab.nodes[0].peering_issuer_delegation(relation).is_none());
-            } else {
-                assert!(
-                    !lab.nodes[0]
-                        .peering
-                        .enforcement
-                        .directory_endpoints
-                        .contains_key(&relation)
-                );
+            match method {
+                "peering.install_issuer_delegation" => {
+                    assert!(lab.nodes[0].peering_issuer_delegation(relation).is_none());
+                }
+                "peering.set_bootstrap_endpoint" => {
+                    assert!(
+                        !lab.nodes[0]
+                            .peering
+                            .enforcement
+                            .directory_endpoints
+                            .contains_key(&relation)
+                    );
+                }
+                _ => {
+                    assert!(
+                        !lab.nodes[0]
+                            .peering
+                            .enforcement
+                            .privacy
+                            .rendezvous_controls
+                            .contains_key(&relation)
+                    );
+                }
             }
             let lookup = root(
                 &mut lab,
@@ -795,6 +827,12 @@ fn minimal_valid_params(method: &str) -> Value {
         "peering.set_bootstrap_endpoint" => {
             json!({"relation": Hex([1; 32]), "socket": "0", "endpoint": "127.0.0.1:1234"})
         }
+        "peering.set_rendezvous_endpoint" => json!({
+            "relation": Hex([1; 32]),
+            "socket": "0",
+            "endpoint": "127.0.0.1:1234",
+            "key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+        }),
         "tickets.issue" | "tickets.revoke" => json!({
             "authority_ref": Hex([0; 32]),
             "claims": {
@@ -862,6 +900,7 @@ fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
                     | "peering.install_revocation"
                     | "peering.install_issuer_delegation"
                     | "peering.set_bootstrap_endpoint"
+                    | "peering.set_rendezvous_endpoint"
                     | "rejoin.prepare"
                     | "rejoin.import"
                     | "node.bench_start"

@@ -167,6 +167,8 @@ message Request {
     PeeringInstallIssuerDelegationRequest peering_install_issuer_delegation = 85;
     // @method peering.set_bootstrap_endpoint
     PeeringSetBootstrapEndpointRequest peering_set_bootstrap_endpoint = 86;
+    // @method peering.set_rendezvous_endpoint
+    PeeringSetRendezvousEndpointRequest peering_set_rendezvous_endpoint = 87;
     // @method local.status
     LocalStatusRequest local_status = 100;
     // @method local.statistics
@@ -387,6 +389,8 @@ message Response {
     PeeringMaterialAccepted peering_install_issuer_delegation = 85;
     // @method peering.set_bootstrap_endpoint
     PeeringMaterialAccepted peering_set_bootstrap_endpoint = 86;
+    // @method peering.set_rendezvous_endpoint
+    PeeringMaterialAccepted peering_set_rendezvous_endpoint = 87;
     // @method local.status
     MemberStatus local_status = 100;
     // @method local.statistics

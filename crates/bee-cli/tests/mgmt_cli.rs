@@ -87,6 +87,8 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
     let dir = OwnedDir::new("bee-peering-rpc");
     let file = dir.path().join("delegation");
     write(&file, b"PID1");
+    let rendezvous_file = dir.path().join("rendezvous");
+    write(&rendezvous_file, &[7; 32]);
     let socket = dir.path().join("member.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     set_mode(&socket, 0o600);
@@ -99,6 +101,15 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
                 "peering.set_bootstrap_endpoint",
                 json!({
                     "relation": expected_relation, "socket": "2", "endpoint": "[::1]:1234"
+                }),
+            ),
+            (
+                "peering.set_rendezvous_endpoint",
+                json!({
+                    "relation": expected_relation,
+                    "socket": "2",
+                    "endpoint": "[::1]:1234",
+                    "key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
                 }),
             ),
         ] {
@@ -116,7 +127,7 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
             .unwrap();
         }
     });
-    for args in [
+    let mut commands: Vec<Vec<&str>> = vec![
         vec![
             "install-issuer-delegation",
             file.to_str().unwrap(),
@@ -134,7 +145,21 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
             "--key",
             "explicit-request-key",
         ],
-    ] {
+    ];
+    commands.push(vec![
+        "set-rendezvous-endpoint",
+        "--relation",
+        &relation,
+        "--bind-socket",
+        "2",
+        "--endpoint",
+        "[::1]:1234",
+        "--key-file",
+        rendezvous_file.to_str().unwrap(),
+        "--key",
+        "explicit-request-key",
+    ]);
+    for args in commands {
         let output = bee_command()
             .arg("peering")
             .args(args)

@@ -322,9 +322,9 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 
 Linux 在线安装使用 `bee peering install-access-credential FILE [--key KEY]` 和 `bee peering install-revocation FILE [--key KEY]`；文件为原始二进制，支持 `--socket`、`--instance`、`--admin-key`，结果为 JSON。不指定 key 时客户端生成随机 key。访问凭据只保存在运行中的节点内存；重启后须用新 key 重新安装仍有效的凭据，重放旧 key 只返回原收据，不重新执行安装。撤销水位由节点持久化。
 
-`peering.install_issuer_delegation` 和 `peering.set_bootstrap_endpoint` 也是需要幂等 key、`admin_local_operator` 和网络级 `MANAGE_PEERING` 的本机写请求。前者参数 `{delegation}` 为原始 PID1 委托的标准 Base64，节点验证本网治理根、已提交关系、有效期及受委托者是否为本节点。后者参数 `{relation,socket,endpoint}` 中，`relation` 是 32 字节关系 ID 的 64 位小写十六进制，`socket` 是本机 UDP 绑定索引的十进制字符串，`endpoint` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port` 字面地址。两者成功均返回 `{accepted:true}`。
+`peering.install_issuer_delegation`、`peering.set_bootstrap_endpoint` 和 `peering.set_rendezvous_endpoint` 也是需要幂等 key、`admin_local_operator` 和网络级 `MANAGE_PEERING` 的本机写请求。前者参数 `{delegation}` 为原始 PID1 委托的标准 Base64，节点验证本网治理根、已提交关系、有效期及受委托者是否为本节点。引导端点参数 `{relation,socket,endpoint}` 中，`relation` 是 32 字节关系 ID 的 64 位小写十六进制，`socket` 是本机 UDP 绑定索引的十进制字符串，`endpoint` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port` 字面地址。会合端点参数在引导端点基础上增加 `{key}`（32 字节原始会合密钥的标准 Base64），用于在本网成员间派生不透明索引和加解密位置记录；密钥只保存在运行内存，不应交给提供者。三者成功均返回 `{accepted:true}`。
 
-Linux 命令为 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）及 `bee peering set-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR [--key KEY]`。两者均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。委托和发现入口只保存在运行内存中，重启后须使用新 key 重新安装或登记；旧 key 只回读收据。
+Linux 命令为 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`bee peering set-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR [--key KEY]` 及 `bee peering set-rendezvous-endpoint --relation HEX --bind-socket N --endpoint ADDR --key-file FILE [--key KEY]`。三者均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。委托、发现入口和会合配置只保存在运行内存中，重启后须使用新 key 重新安装或登记；旧 key 只回读收据。
 
 ### 票据
 

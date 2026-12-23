@@ -62,6 +62,32 @@ impl Peering<'_> {
         )
     }
 
+    /// 登记隐私中继关系的会合服务端点和本网共享会合密钥。
+    pub fn set_rendezvous_endpoint(
+        &self,
+        relation: [u8; 32],
+        socket: u64,
+        endpoint: std::net::SocketAddr,
+        key: [u8; 32],
+        key_idempotency: Option<&str>,
+    ) -> Result<PeeringMaterialAccepted, ClientError> {
+        let params = p::PeeringSetRendezvousEndpointRequest {
+            relation: Some(relation.to_vec()),
+            socket: Some(socket),
+            endpoint: Some(endpoint.to_string()),
+            key: Some(key.to_vec()),
+        };
+        self.client.typed_write_checked(
+            Operation::PeeringSetRendezvousEndpoint(params),
+            key_idempotency,
+            |outcome| match outcome {
+                Outcome::PeeringSetRendezvousEndpoint(value) => Some(value),
+                _ => None,
+            },
+            |value: &PeeringMaterialAccepted| value.accepted && value.changed.is_none(),
+        )
+    }
+
     /// 登记跨网关系的发现入口。
     pub fn set_bootstrap_endpoint(
         &self,

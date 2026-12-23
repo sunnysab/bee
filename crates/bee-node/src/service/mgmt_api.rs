@@ -1849,7 +1849,8 @@ fn lookup_result(reply: Option<Reply>) -> Outcome {
                 Reply::PeeringInstallAccessCredential(value)
                 | Reply::PeeringInstallRevocation(value)
                 | Reply::PeeringInstallIssuerDelegation(value)
-                | Reply::PeeringSetBootstrapEndpoint(value) => Kind::PeeringMaterialAccepted(value),
+                | Reply::PeeringSetBootstrapEndpoint(value)
+                | Reply::PeeringSetRendezvousEndpoint(value) => Kind::PeeringMaterialAccepted(value),
                 Reply::TicketsIssue(value) | Reply::TicketsRevoke(value) => Kind::TicketIssuance(value),
                 Reply::RejoinPrepare(value) => Kind::RejoinPrepared(value),
                 Reply::RejoinImport(value) => Kind::RejoinImported(value),

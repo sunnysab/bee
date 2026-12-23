@@ -331,6 +331,19 @@ impl Dispatcher {
                     accepted: Some(true), changed: None,
                 }))
             }
+            Method::PeeringSetRendezvousEndpoint => {
+                let Operation::PeeringSetRendezvousEndpoint(p) = params else { return Err(BAD) };
+                let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
+                    p.relation.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
+                )?;
+                let socket = usize::try_from(p.socket.ok_or(BAD)?).map_err(|_| BAD)?;
+                let endpoint = p.endpoint.ok_or(BAD)?.parse().map_err(|_| BAD)?;
+                let key: [u8; 32] = p.key.ok_or(BAD)?.try_into().map_err(|_| BAD)?;
+                node.privacy_relay_set_rendezvous_endpoint(relation, endpoint, socket, key, wall)?;
+                Ok(Reply::PeeringSetRendezvousEndpoint(proto::PeeringMaterialAccepted {
+                    accepted: Some(true), changed: None,
+                }))
+            }
             Method::PeeringInstallRevocation => {
                 let Operation::PeeringInstallRevocation(p) = params else { return Err(BAD) };
                 let bytes = p.revocation.ok_or(BAD)?;
@@ -955,7 +968,8 @@ pub(super) fn authorize(
         | Method::PeeringInstallAccessCredential
         | Method::PeeringInstallRevocation
         | Method::PeeringInstallIssuerDelegation
-        | Method::PeeringSetBootstrapEndpoint => {
+        | Method::PeeringSetBootstrapEndpoint
+        | Method::PeeringSetRendezvousEndpoint => {
             local()?;
             network(MANAGE_PEERING)
         }

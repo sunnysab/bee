@@ -47,13 +47,13 @@ pub(crate) struct PrivacyWireState {
     rendezvous: RendezvousStore,
     rendezvous_pending: BTreeSet<(PeeringRelationId, RendezvousId)>,
     rendezvous_results: BTreeMap<(PeeringRelationId, RendezvousId), Option<SealedRendezvous>>,
-    rendezvous_controls: BTreeMap<PeeringRelationId, RendezvousControl>,
+    pub(crate) rendezvous_controls: BTreeMap<PeeringRelationId, RendezvousControl>,
     rendezvous_fetches: BTreeMap<(PeeringRelationId, NodeId), u64>,
     connect_members: BTreeMap<(RelayId, RelayId), (PeeringRelationId, NodeId)>,
     delivered: VecDeque<(RelayId, CircuitId, Vec<u8>)>,
 }
 
-struct RendezvousControl {
+pub(crate) struct RendezvousControl {
     service_address: SocketAddr,
     socket: usize,
     key: RendezvousKey,
