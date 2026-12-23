@@ -912,6 +912,13 @@ impl Node {
             self.peering.enforcement.flows.remove_relation(relation);
             return Err(Error::Rpc(denied));
         }
+        if let Some(resources) = state.peering_resources(&relation.bytes()) {
+            let policy = &resources.policy;
+            if !policy.enabled || (policy.valid_until != u64::MAX && policy.valid_until <= wall) {
+                self.peering.enforcement.flows.remove_relation(relation);
+                return Err(Error::Rpc(denied));
+            }
+        }
         let generation = relation_entry.generation;
         let local_network = state.network();
         let remote_network = relation_entry.remote_network;
