@@ -318,6 +318,87 @@ impl Node {
         Ok((value.remote_network, value.remote_root))
     }
 
+    fn privacy_relay_borrow_allowed(&self, relation: PeeringRelationId, provider: NodeId, wall: u64) -> bool {
+        let Some(state) = self.management_state() else {
+            return false;
+        };
+        let Some(member) = state
+            .member(&self.id(), wall)
+            .filter(|member| member.data && member.relay)
+        else {
+            return false;
+        };
+        let member_info = PeeringMemberInfo {
+            node: self.id(),
+            group: member.group.map(|group| group.get()),
+            active: true,
+        };
+        let provider_info = PeeringMemberInfo {
+            node: provider,
+            group: None,
+            active: true,
+        };
+        let Some(borrow) = state
+            .peering_relay_policy(&relation.bytes(), RelayPolicyRole::Borrow)
+            .map(|entry| &entry.policy)
+            .filter(|policy| {
+                policy.enabled
+                    && (policy.valid_until == u64::MAX || policy.valid_until > wall)
+                    && policy.members.matches(&member_info)
+                    && policy.providers.matches(&provider_info)
+            })
+        else {
+            return false;
+        };
+        let Some(resources) = state
+            .peering_resources(&relation.bytes())
+            .map(|entry| &entry.policy)
+            .filter(|policy| {
+                policy.enabled && policy.relay_forward && (policy.valid_until == u64::MAX || policy.valid_until > wall)
+            })
+        else {
+            return false;
+        };
+        borrow.max_circuits.min(resources.max_circuits) > 0
+            && borrow.max_bytes_per_sec.min(resources.max_bytes_per_sec) > 0
+    }
+
+    fn privacy_relay_provide_allowed(&self, relation: PeeringRelationId, wall: u64) -> bool {
+        let Some(state) = self.management_state() else {
+            return false;
+        };
+        let Some(member) = state.member(&self.id(), wall).filter(|member| member.relay) else {
+            return false;
+        };
+        let provider_info = PeeringMemberInfo {
+            node: self.id(),
+            group: member.group.map(|group| group.get()),
+            active: true,
+        };
+        let Some(provide) = state
+            .peering_relay_policy(&relation.bytes(), RelayPolicyRole::Provide)
+            .map(|entry| &entry.policy)
+            .filter(|policy| {
+                policy.enabled
+                    && (policy.valid_until == u64::MAX || policy.valid_until > wall)
+                    && policy.providers.matches(&provider_info)
+            })
+        else {
+            return false;
+        };
+        let Some(resources) = state
+            .peering_resources(&relation.bytes())
+            .map(|entry| &entry.policy)
+            .filter(|policy| {
+                policy.enabled && policy.relay_forward && (policy.valid_until == u64::MAX || policy.valid_until > wall)
+            })
+        else {
+            return false;
+        };
+        provide.max_circuits.min(resources.max_circuits) > 0
+            && provide.max_bytes_per_sec.min(resources.max_bytes_per_sec) > 0
+    }
+
     fn privacy_send_responses(&mut self, responses: Vec<(usize, SocketAddr, Vec<u8>)>) -> Result<()> {
         for (socket, address, bytes) in responses {
             if self.send_udp_checked(socket, None, address, &bytes)? != bytes.len() {
@@ -664,8 +745,16 @@ impl Node {
     ) -> Result<()> {
         let key = (relay_id, provider_address, socket);
         self.peering.enforcement.privacy.prune(wall);
-        if !self.privacy_member_eligible(self.id(), wall) {
-            return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+        let (relation, provider) = self
+            .peering
+            .enforcement
+            .privacy
+            .holders
+            .get(&key)
+            .map(|session| (session.relation, session.provider))
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+        if !self.privacy_relay_borrow_allowed(relation, provider, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         }
         let frame = {
             let session = self
@@ -702,6 +791,17 @@ impl Node {
     ) -> Result<()> {
         let key = (relay_id, provider_address, socket);
         self.peering.enforcement.privacy.prune(wall);
+        let (relation, provider) = self
+            .peering
+            .enforcement
+            .privacy
+            .holders
+            .get(&key)
+            .map(|session| (session.relation, session.provider))
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+        if !self.privacy_relay_borrow_allowed(relation, provider, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
         let frame = {
             let session = self
                 .peering
@@ -916,8 +1016,8 @@ impl Node {
                 .remove(&holder_key)
                 .expect("checked pending");
             let _ = self.privacy_relation_remote(pending.relation, wall)?;
-            if !self.privacy_member_eligible(self.id(), wall) {
-                return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+            if !self.privacy_relay_borrow_allowed(pending.relation, pending.provider, wall) {
+                return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
             }
             let mut handshake = pending.handshake;
             handshake.read(&frame.message, wall)?;
@@ -977,7 +1077,7 @@ impl Node {
                     .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
                 let relation = credential.relation;
                 let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
-                if credential.issuing_network != remote_network {
+                if credential.issuing_network != remote_network || !self.privacy_relay_provide_allowed(relation, wall) {
                     return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
                 }
                 let mut handshake = PrivacyRelayHandshake::provider(
@@ -1017,12 +1117,8 @@ impl Node {
                     .map(|pending| pending.relation)
                     .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
                 let _ = self.privacy_relation_remote(relation, wall)?;
-                let provider_active = self
-                    .management_state()
-                    .and_then(|state| state.member(&self.id(), wall))
-                    .is_some_and(|member| member.relay);
-                if !provider_active {
-                    return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+                if !self.privacy_relay_provide_allowed(relation, wall) {
+                    return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
                 }
                 let pending = self
                     .peering
@@ -1129,6 +1225,18 @@ impl Node {
         wall: u64,
         responses: &mut Vec<(usize, SocketAddr, Vec<u8>)>,
     ) -> Result<()> {
+        let (relation, provider) = self
+            .peering
+            .enforcement
+            .privacy
+            .holders
+            .get(&holder_key)
+            .map(|session| (session.relation, session.provider))
+            .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+        let _ = self.privacy_relation_remote(relation, wall)?;
+        if !self.privacy_relay_borrow_allowed(relation, provider, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
         let session = self
             .peering
             .enforcement
@@ -1803,12 +1911,8 @@ impl Node {
             .map(|session| session.relation)
             .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
         let _ = self.privacy_relation_remote(relation, wall)?;
-        let provider_active = self
-            .management_state()
-            .and_then(|state| state.member(&self.id(), wall))
-            .is_some_and(|member| member.relay);
-        if !provider_active {
-            return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+        if !self.privacy_relay_provide_allowed(relation, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         }
         let plaintext = {
             let session = self
