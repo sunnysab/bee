@@ -346,14 +346,14 @@ impl Bridge {
     }
 
     pub(super) fn deliver_privacy_relay(&mut self, node: &mut Node, wall: u64, now: u64) {
-        while let Some((peer, packet)) = node.privacy_relay_member_take() {
+        while let Some((relation, peer, packet)) = node.privacy_relay_member_take() {
             let Some(host) = self.host.as_mut() else {
                 self.stats.no_tun += 1;
                 self.stats.dropped += 1;
                 continue;
             };
             if host.write_blocked {
-                node.privacy_relay_member_requeue(peer, packet);
+                node.privacy_relay_member_requeue(relation, peer, packet);
                 break;
             }
             let flow = match ip_flow(&packet) {
@@ -364,6 +364,14 @@ impl Bridge {
                 }
             };
             if !node.peering_relation_owns_address(flow.destination, wall) {
+                self.stats.dropped += 1;
+                continue;
+            }
+            let active = node
+                .management_state()
+                .and_then(|state| state.peering_relation(&relation.bytes()).cloned())
+                .is_some_and(|entry| entry.relation.active_at(wall));
+            if !active {
                 self.stats.dropped += 1;
                 continue;
             }
@@ -397,7 +405,7 @@ impl Bridge {
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     self.stats.dropped += 1;
                     host.write_blocked = true;
-                    node.privacy_relay_member_requeue(peer, packet);
+                    node.privacy_relay_member_requeue(relation, peer, packet);
                     break;
                 }
                 Err(error) => {

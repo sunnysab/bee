@@ -171,7 +171,8 @@ impl PrivacyWireState {
         self.rendezvous_controls.remove(&relation);
         self.rendezvous_fetches.retain(|(entry, _), _| *entry != relation);
         self.connect_members.retain(|_, (entry, _)| *entry != relation);
-        self.delivered.clear();
+        self.delivered
+            .retain(|(relay_id, _, _)| !revoked_relays.contains(relay_id));
     }
 
     fn note_registration(&mut self, relay_id: RelayId, socket: usize, address: SocketAddr, now: u64) {

@@ -31,7 +31,7 @@ pub(crate) struct PrivacyMemberState {
     events: VecDeque<PrivacyMemberEvent>,
     pending: BTreeMap<(RelayId, SocketAddr, usize, CircuitId, NodeId), MemberPending>,
     sessions: BTreeMap<(NodeId, PeeringRelationId), MemberSession>,
-    inbox: VecDeque<(NodeId, Vec<u8>)>,
+    inbox: VecDeque<(PeeringRelationId, NodeId, Vec<u8>)>,
 }
 
 enum MemberRole {
@@ -71,7 +71,7 @@ impl PrivacyMemberState {
 
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
         self.events.clear();
-        self.inbox.clear();
+        self.inbox.retain(|(entry, _, _)| *entry != relation);
         self.pending
             .retain(|_, pending| pending.handshake.relation() != relation);
         self.sessions
@@ -252,12 +252,16 @@ impl Node {
         Ok(())
     }
 
-    pub(crate) fn privacy_relay_member_take(&mut self) -> Option<(NodeId, Vec<u8>)> {
+    pub(crate) fn privacy_relay_member_take(&mut self) -> Option<(PeeringRelationId, NodeId, Vec<u8>)> {
         self.peering.enforcement.privacy_member.inbox.pop_front()
     }
 
-    pub(crate) fn privacy_relay_member_requeue(&mut self, peer: NodeId, packet: Vec<u8>) {
-        self.peering.enforcement.privacy_member.inbox.push_front((peer, packet));
+    pub(crate) fn privacy_relay_member_requeue(&mut self, relation: PeeringRelationId, peer: NodeId, packet: Vec<u8>) {
+        self.peering
+            .enforcement
+            .privacy_member
+            .inbox
+            .push_front((relation, peer, packet));
     }
 
     pub(crate) fn privacy_member_process(&mut self, wall: u64, now: u64) -> Result<()> {
@@ -445,7 +449,7 @@ impl Node {
             .enforcement
             .privacy_member
             .inbox
-            .push_back((peer, plaintext));
+            .push_back((relation, peer, plaintext));
         Ok(())
     }
 }

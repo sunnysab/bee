@@ -417,7 +417,7 @@ impl Host {
     }
 
     fn deliver_privacy_relay(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
-        while let Some((peer, packet)) = node.privacy_relay_member_take() {
+        while let Some((relation, peer, packet)) = node.privacy_relay_member_take() {
             let flow = match ip_flow(&packet) {
                 Ok(flow) => flow,
                 Err(error) => {
@@ -427,6 +427,13 @@ impl Host {
             };
             if !self.plan.addresses.contains(&flow.destination) {
                 node.record_drop(Error::Invalid("WINDOWS_HOST_DESTINATION_OR_MTU"));
+                continue;
+            }
+            let active = node
+                .management_state()
+                .and_then(|state| state.peering_relation(&relation.bytes()).cloned())
+                .is_some_and(|entry| entry.relation.active_at(wall));
+            if !active {
                 continue;
             }
             if let Err(error) = node.check_management_access(peer, false, Some(now)) {
@@ -441,7 +448,7 @@ impl Host {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     self.ring_full = self.ring_full.saturating_add(1);
-                    node.privacy_relay_member_requeue(peer, packet);
+                    node.privacy_relay_member_requeue(relation, peer, packet);
                     break;
                 }
                 Err(error) => return Err(error.into()),
