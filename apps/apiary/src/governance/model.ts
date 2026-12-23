@@ -17,6 +17,7 @@ export const CAPABILITY = {
   manageAcl: 2,
   allocateAddresses: 4,
   manageIpPools: 8,
+  managePeering: 32,
 } as const
 
 export type GovernanceKind =
@@ -26,6 +27,12 @@ export type GovernanceKind =
   | 'acl.remove'
   | 'ipam.pool'
   | 'ipam.release'
+  | 'peering.relation'
+  | 'peering.discovery'
+  | 'peering.access'
+  | 'peering.access.remove'
+  | 'peering.relay'
+  | 'peering.resources'
 
 export const KIND_LABEL: Record<GovernanceKind, string> = {
   'member.add': '添加成员',
@@ -34,6 +41,12 @@ export const KIND_LABEL: Record<GovernanceKind, string> = {
   'acl.remove': '删除 ACL 规则',
   'ipam.pool': '设置地址池',
   'ipam.release': '释放地址',
+  'peering.relation': '设置跨网关系',
+  'peering.discovery': '设置跨网发现策略',
+  'peering.access': '设置跨网访问规则',
+  'peering.access.remove': '删除跨网访问规则',
+  'peering.relay': '设置跨网中继策略',
+  'peering.resources': '设置跨网资源策略',
 }
 
 /**
@@ -57,6 +70,13 @@ export function requiredCapability(kind: GovernanceKind): {
       return { mask: CAPABILITY.manageIpPools, label: 'MANAGE_IP_POOLS' }
     case 'ipam.release':
       return { mask: CAPABILITY.allocateAddresses, label: 'ALLOCATE_ADDRESSES' }
+    case 'peering.relation':
+    case 'peering.discovery':
+    case 'peering.access':
+    case 'peering.access.remove':
+    case 'peering.relay':
+    case 'peering.resources':
+      return { mask: CAPABILITY.managePeering, label: 'MANAGE_PEERING' }
   }
 }
 
@@ -176,6 +196,194 @@ export function aclPutAction(
 
 export function aclRemoveAction(rule: Hex16, expected: Hex32): ActionDto {
   return { type: 'remove_acl_rule', rule, expected }
+}
+
+export type PeeringSelectorDto =
+  | { kind: 'fixed'; node: Hex32 }
+  | { kind: 'dynamic'; group: number | null; include_future: boolean }
+
+export interface PeeringPortRangeDto {
+  start: number
+  end: number
+}
+
+/** 把表单文本解析成服务端的成员选择器：`<node hex>`、`group:N`、`all`。 */
+export function parsePeeringSelector(value: string): PeeringSelectorDto | null {
+  const text = value.trim()
+  if (isNonZeroHex(text, 32)) return { kind: 'fixed', node: text }
+  if (text === 'all') return { kind: 'dynamic', group: null, include_future: true }
+  if (text === 'all:current') return { kind: 'dynamic', group: null, include_future: false }
+  const match = /^group:([0-9]+|any)(:future)?$/.exec(text)
+  if (!match) return null
+  const group = match[1] === 'any' ? null : Number(match[1])
+  if (group !== null) {
+    if (group === 0 || !Number.isSafeInteger(group) || group > 0xffff_ffff) return null
+  }
+  return { kind: 'dynamic', group, include_future: match[2] !== undefined }
+}
+
+/** `any` 或 `start:end`；映射到服务端 `PortRange`。 */
+export function parsePeeringPortRange(value: string): PeeringPortRangeDto | null {
+  const text = value.trim()
+  if (text === 'any') return { start: 0, end: 65535 }
+  const match = /^([0-9]+):([0-9]+)$/.exec(text)
+  if (!match) return null
+  const start = Number(match[1])
+  const end = Number(match[2])
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return null
+  if (start < 0 || end > 65535 || start > end) return null
+  return { start, end }
+}
+
+export function peeringRelationAction(input: {
+  relationNetwork: Hex6
+  remoteRoot: Hex32
+  generation: string
+  notBefore: string
+  expires: string
+  expectedOp: Hex32
+  enabled: boolean
+}): ActionDto {
+  return {
+    type: 'put_peering_relation',
+    remote_network: input.relationNetwork,
+    remote_root: input.remoteRoot,
+    generation: input.generation,
+    not_before: input.notBefore,
+    expires: input.expires,
+    expected_op: input.expectedOp,
+    enabled: input.enabled,
+  }
+}
+
+export function peeringDiscoveryAction(input: {
+  relation: Hex32
+  version: string
+  visibility: 'on_demand' | 'list_allowed' | 'shared_directory'
+  audience: PeeringSelectorDto
+  targets: PeeringSelectorDto
+  fields: number
+  validUntil: string
+  expectedOp: Hex32
+  enabled: boolean
+}): ActionDto {
+  return {
+    type: 'put_peering_discovery',
+    relation: input.relation,
+    version: input.version,
+    visibility: input.visibility,
+    audience: input.audience,
+    targets: input.targets,
+    fields: input.fields,
+    valid_until: input.validUntil,
+    expected_op: input.expectedOp,
+    enabled: input.enabled,
+  }
+}
+
+export function peeringAccessAction(input: {
+  rule: Hex16
+  relation: Hex32
+  direction: 'local_to_remote' | 'remote_to_local'
+  effect: 'allow' | 'deny'
+  subject: PeeringSelectorDto
+  target: PeeringSelectorDto
+  source: string | null
+  destination: string | null
+  protocol: number
+  sourcePorts: PeeringPortRangeDto
+  destinationPorts: PeeringPortRangeDto
+  version: string
+  validUntil: string
+  expectedOp: Hex32
+}): ActionDto {
+  return {
+    type: 'put_peering_access_rule',
+    rule: input.rule,
+    relation: input.relation,
+    direction: input.direction,
+    effect: input.effect,
+    subject: input.subject,
+    target: input.target,
+    source: input.source,
+    destination: input.destination,
+    protocol: input.protocol,
+    source_ports: input.sourcePorts,
+    destination_ports: input.destinationPorts,
+    version: input.version,
+    valid_until: input.validUntil,
+    expected_op: input.expectedOp,
+  }
+}
+
+export function peeringAccessRemoveAction(
+  relation: Hex32,
+  rule: Hex16,
+  expectedOp: Hex32,
+): ActionDto {
+  return { type: 'remove_peering_access_rule', relation, rule, expected_op: expectedOp }
+}
+
+export function peeringRelayAction(input: {
+  relation: Hex32
+  role: 'borrow' | 'provide'
+  version: string
+  members: PeeringSelectorDto
+  providers: PeeringSelectorDto
+  maxCircuits: number
+  maxPending: number
+  maxQueuedBytes: number
+  maxBytesPerSec: number
+  validUntil: string
+  expectedOp: Hex32
+  enabled: boolean
+}): ActionDto {
+  return {
+    type: 'put_peering_relay_policy',
+    relation: input.relation,
+    role: input.role,
+    version: input.version,
+    members: input.members,
+    providers: input.providers,
+    max_circuits: input.maxCircuits,
+    max_pending: input.maxPending,
+    max_queued_bytes: input.maxQueuedBytes,
+    max_bytes_per_sec: input.maxBytesPerSec,
+    valid_until: input.validUntil,
+    expected_op: input.expectedOp,
+    enabled: input.enabled,
+  }
+}
+
+export function peeringResourcesAction(input: {
+  relation: Hex32
+  version: string
+  accessForward: boolean
+  relayForward: boolean
+  maxSessions: number
+  maxCircuits: number
+  maxPending: number
+  maxQueuedBytes: number
+  maxBytesPerSec: number
+  validUntil: string
+  expectedOp: Hex32
+  enabled: boolean
+}): ActionDto {
+  return {
+    type: 'put_peering_resources',
+    relation: input.relation,
+    version: input.version,
+    access_forward: input.accessForward,
+    relay_forward: input.relayForward,
+    max_sessions: input.maxSessions,
+    max_circuits: input.maxCircuits,
+    max_pending: input.maxPending,
+    max_queued_bytes: input.maxQueuedBytes,
+    max_bytes_per_sec: input.maxBytesPerSec,
+    valid_until: input.validUntil,
+    expected_op: input.expectedOp,
+    enabled: input.enabled,
+  }
 }
 
 /**

@@ -247,6 +247,8 @@ bee peering observation "${observe[@]}"
 
 `bee peering status [--relation HEX] [--target IP]` 读取实际状态投影：分别显示关系用途批准、本网成员凭据、对端访问凭据、目录/成员/候选、关系与隐私会话、公共路径控制器就绪路径、活跃流、本地转发计数、目标交付未知以及缺失环节。
 
+Apiary 的“诊断 → 跨网管理”展示同一份关系、用途、材料、路径与交付状态，并提供关系、发现、访问、中继、资源策略及规则删除的治理草稿表单；更新和删除时需填写当前 `expected_op`，首次创建保持全零。成员选择器接受 64 位节点十六进制或 `group:N` / `group:any` / `all` 动态集合。
+
 统一关系把“两个网络是否同意某种用途”与入口、成员动态会话和实际路径分开保存。关系 ID 只由双方 NetworkID、完整治理根公钥派生，换地址、换会话或更换网关不会改变它。管理员通过 `bee peering put-relation`、`put-discovery`、`put-access`、`remove-access`、`put-relay-policy`、`put-resources` 分别提交 `put_peering_relation`、`put_peering_discovery`、`put_peering_access_rule`、`remove_peering_access_rule`、`put_peering_relay_policy`、`put_peering_resources` 六类治理动作；它们需要网络级 `MANAGE_PEERING`，使用当前操作 ID 作 `--expected-op` 并放进父依赖；普通设备自动通过本网签发服务取得材料，`--help` 只列出关系、发现、访问、借用与提供、资源和状态操作，原始材料安装与旧模型迁移命令不再暴露在默认帮助中。字段和编码见[协议编码](protocol-encoding.md#治理与-ipam-对象)与[管理 API](management-api.md#统一-peering-关系与策略)。
 
 对一条由 A 成员 `a1` 发往 B 成员 `b1` 的业务连接，两端分别解出本地允许范围再取交集：A 的 `local-to-remote` 规则只决定本网成员可发起的范围，B 的 `remote-to-local` 规则独立决定允许哪些远端成员访问；匹配的 `deny` 优先于 `allow`，不因对端概括允许而放行本侧具体禁止。固定选择器只匹配指定 NodeID，动态选择器包含 `future` 时才把未来加入该范围的成员纳入。撤销一项用途不删除其他用途的关系事实；关系被禁用或到期后，周期调度会清理该关系的运行时凭据、会话、缓存和待交付队列，但保留本机发现入口、签发委托与会合配置，以便关系恢复后复用。

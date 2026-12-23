@@ -133,9 +133,10 @@ export function staleness(item: DraftItem, snapshot: Snapshot): string | null {
  * `MANAGEMENT_RULE_EXPECTED_NOT_PARENT`；`capability_proof` 也必须在父依赖里。
  */
 function parentsOf(item: DraftItem, proof: string): string[] {
-  // 只有删除 ACL 规则要求目标版本在父依赖里；释放地址由服务端按已提交声明判定作用域，
-  // 设置池按 pool ID 覆盖，两者都不带 expected。
-  const expected = item.kind === 'acl.remove' ? item.expectedOp : null
+  // 删除 ACL 与所有跨网关系/策略覆写都要求把目标版本放进父依赖；释放地址由服务端
+  // 按已提交声明判定作用域，设置池按 pool ID 覆盖，两者都不带 expected。
+  const expected =
+    item.kind === 'acl.remove' || item.kind.startsWith('peering.') ? item.expectedOp : null
   return buildParents(expected, proof)
 }
 

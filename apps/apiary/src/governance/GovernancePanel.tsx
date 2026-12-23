@@ -17,6 +17,7 @@ import { AclForm } from './AclForm'
 import { IpamForm } from './IpamForm'
 import type { IpamFocus } from './IpamForm'
 import { MemberForm } from './MemberForm'
+import { PeeringForm } from './PeeringForm'
 import { InfoBar } from './Fields'
 import { preflight, staleness } from './submit'
 import type { Snapshot } from './submit'
@@ -41,7 +42,7 @@ export function GovernancePanel({
   ipamFocus,
   localNodeId,
 }: {
-  scope: 'members' | 'acl' | 'ipam'
+  scope: 'members' | 'acl' | 'ipam' | 'peering'
   members: readonly MemberRecord[]
   rules: readonly AclRule[]
   claims?: readonly IpamClaim[]
@@ -69,7 +70,13 @@ export function GovernancePanel({
   // 页面上的草稿由多个表单产生；ACL/IPAM 各自有自己的 proof 需求，这里按页面选一个
   // 「代表动作」只用于说明文案与默认档位，逐项 proof 仍走 proofFor。
   const previewKind: GovernanceKind =
-    scope === 'members' ? 'member.add' : scope === 'acl' ? 'acl.put' : 'ipam.pool'
+    scope === 'members'
+      ? 'member.add'
+      : scope === 'acl'
+        ? 'acl.put'
+        : scope === 'peering'
+          ? 'peering.relation'
+          : 'ipam.pool'
   const crossEpoch = boundCrossEpoch || checkEpoch(epoch, head?.epoch)
   // 已在途（等待管理根）的项不再参与下一批：它们的 op 已经发出去了。悬挂账本是
   // 持久化的，所以刷新后也能把这条挡住，而不是只看内存里的 `states`。
@@ -205,6 +212,13 @@ export function GovernancePanel({
           draftBlockedReason={draftBlocked}
           canDraft={canDraft}
           onDrafted={() => setFeedback(`已加入草稿：${KIND_LABEL['acl.put']}`)}
+        />
+      ) : scope === 'peering' ? (
+        <PeeringForm
+          nowSeconds={context.nowSeconds}
+          draftBlockedReason={draftBlocked}
+          canDraft={canDraft}
+          onDrafted={() => setFeedback('已加入草稿：跨网关系或策略')}
         />
       ) : (
         <IpamForm

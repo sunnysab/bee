@@ -10,6 +10,7 @@ import { TraceTab } from './TraceTab'
 import { ConnectivityTab } from './ConnectivityTab'
 import { RoutingTab } from './RoutingTab'
 import { DataplaneTab } from './DataplaneTab'
+import { PeeringTab } from './PeeringTab'
 
 export function DiagnosticsPage() {
   const { tab } = useSearch({ from: '/diagnostics' })
@@ -70,6 +71,10 @@ export function DiagnosticsPage() {
       ) : tab === 'dataplane' ? (
         <ReadGate query={node} method="node.status" loading="读取数据面与跨网状态…">
           {node.data && <DataplaneTab node={node.data} />}
+        </ReadGate>
+      ) : tab === 'peering' ? (
+        <ReadGate query={node} method="node.status" loading="读取跨网状态…">
+          {node.data && <PeeringTab node={node.data} />}
         </ReadGate>
       ) : tab === 'routing' ? (
         <ReadGate query={node} method="config.get" loading="读取中…">
