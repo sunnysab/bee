@@ -1846,9 +1846,10 @@ fn lookup_result(reply: Option<Reply>) -> Outcome {
                 Reply::NodeBenchStart(value) => Kind::BenchStarted(value),
                 Reply::TicketsAdmit(value) => Kind::TicketAdmission(value),
                 Reply::PeeringTransitIssue(value) => Kind::TransitGrant(value),
-                Reply::PeeringInstallAccessCredential(value) | Reply::PeeringInstallRevocation(value) => {
-                    Kind::PeeringMaterialAccepted(value)
-                }
+                Reply::PeeringInstallAccessCredential(value)
+                | Reply::PeeringInstallRevocation(value)
+                | Reply::PeeringInstallIssuerDelegation(value)
+                | Reply::PeeringSetBootstrapEndpoint(value) => Kind::PeeringMaterialAccepted(value),
                 Reply::TicketsIssue(value) | Reply::TicketsRevoke(value) => Kind::TicketIssuance(value),
                 Reply::RejoinPrepare(value) => Kind::RejoinPrepared(value),
                 Reply::RejoinImport(value) => Kind::RejoinImported(value),

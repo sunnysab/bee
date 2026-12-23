@@ -163,6 +163,10 @@ message Request {
     PeeringInstallAccessCredentialRequest peering_install_access_credential = 83;
     // @method peering.install_revocation
     PeeringInstallRevocationRequest peering_install_revocation = 84;
+    // @method peering.install_issuer_delegation
+    PeeringInstallIssuerDelegationRequest peering_install_issuer_delegation = 85;
+    // @method peering.set_bootstrap_endpoint
+    PeeringSetBootstrapEndpointRequest peering_set_bootstrap_endpoint = 86;
     // @method local.status
     LocalStatusRequest local_status = 100;
     // @method local.statistics
@@ -379,6 +383,10 @@ message Response {
     PeeringMaterialAccepted peering_install_access_credential = 83;
     // @method peering.install_revocation
     PeeringMaterialAccepted peering_install_revocation = 84;
+    // @method peering.install_issuer_delegation
+    PeeringMaterialAccepted peering_install_issuer_delegation = 85;
+    // @method peering.set_bootstrap_endpoint
+    PeeringMaterialAccepted peering_set_bootstrap_endpoint = 86;
     // @method local.status
     MemberStatus local_status = 100;
     // @method local.statistics

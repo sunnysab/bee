@@ -185,6 +185,8 @@ message RequestsGetRequest {
     PeeringTransitIssueRequest peering_transit_issue = 76;
     PeeringInstallAccessCredentialRequest peering_install_access_credential = 83;
     PeeringInstallRevocationRequest peering_install_revocation = 84;
+    PeeringInstallIssuerDelegationRequest peering_install_issuer_delegation = 85;
+    PeeringSetBootstrapEndpointRequest peering_set_bootstrap_endpoint = 86;
     TicketsIssueRequest tickets_issue = 79;
     TicketsRevokeRequest tickets_revoke = 80;
     RejoinPrepareRequest rejoin_prepare = 81;
@@ -301,6 +303,19 @@ message PeeringInstallAccessCredentialRequest {
 message PeeringInstallRevocationRequest {
   // @json base64
   optional bytes revocation = 1;
+}
+
+message PeeringInstallIssuerDelegationRequest {
+  // @json base64
+  optional bytes delegation = 1;
+}
+
+message PeeringSetBootstrapEndpointRequest {
+  // @len 32
+  optional bytes relation = 1;
+  // @json decimal
+  optional uint64 socket = 2;
+  optional string endpoint = 3;
 }
 
 message PeeringMaterialAccepted {

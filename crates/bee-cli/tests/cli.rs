@@ -68,6 +68,8 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
         (&["member", "rejoin", "issue"], "<config>"),
         (&["guest", "run"], "--policy"),
         (&["ticket", "issue"], "--relay"),
+        (&["peering", "install-issuer-delegation"], "<FILE>"),
+        (&["peering", "set-bootstrap-endpoint"], "--bind-socket"),
         (&["admin", "governance", "wait"], "--timeout"),
         (&["admin", "guest", "bindings"], "--resource"),
         (&["admin", "connectivity", "mapping-set"], "--enabled"),
@@ -91,7 +93,7 @@ fn subcommand_help_exits_zero_before_reading_inputs() {
             let mut args = path.to_vec();
             let missing = "/nonexistent/bee/config.toml";
             match path {
-                ["member", "status" | "connectivity"] => args.extend(["--socket", missing]),
+                ["member", "status" | "connectivity"] | ["peering", ..] => args.extend(["--socket", missing]),
                 ["admin", ..] => args.extend(["--admin-key", missing]),
                 _ => args.push(missing),
             }
@@ -178,6 +180,8 @@ fn help_lists_only_immediate_commands() {
                 "put-resources",
                 "install-access-credential",
                 "install-revocation",
+                "install-issuer-delegation",
+                "set-bootstrap-endpoint",
             ],
         ),
         (

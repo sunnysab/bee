@@ -337,14 +337,22 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
     let mut args = Args::from_matches(matches);
     if matches!(
         command,
-        "observation" | "transit-issue" | "install-access-credential" | "install-revocation"
+        "observation"
+            | "transit-issue"
+            | "install-access-credential"
+            | "install-revocation"
+            | "install-issuer-delegation"
+            | "set-bootstrap-endpoint"
     ) {
         let result = args
             .connection()
             .map_err(anyhow::Error::from)
             .and_then(|connection| match command {
                 "transit-issue" => peering::issue(connection, &mut args),
-                "install-access-credential" | "install-revocation" => peering::install(command, connection, &mut args),
+                "install-access-credential" | "install-revocation" | "install-issuer-delegation" => {
+                    peering::install(command, connection, &mut args)
+                }
+                "set-bootstrap-endpoint" => peering::set_bootstrap_endpoint(connection, &mut args),
                 "observation" => peering::observe(connection, &mut args),
                 _ => unreachable!(),
             });

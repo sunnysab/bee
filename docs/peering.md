@@ -253,7 +253,9 @@ bee peering observation "${observe[@]}"
 
 凭据和撤销材料可通过本地安装接口交给节点；Linux 在线成员可分别使用 `bee peering install-access-credential FILE` 和 `bee peering install-revocation FILE` 安装原始二进制 PAC1、PRV1 文件，按需指定 `--socket`、`--instance`、`--admin-key` 和幂等 `--key`。节点接口会再核对本地治理关系中固定的远端网络与根，不能凭凭据自带公钥建立信任。关闭关系会撤销全部用途，禁用或删除单项规则不清除其他用途的中继。
 
-治理根节点可通过 `peering_set_bootstrap_endpoint` 登记关系入口；存在管理签名者时，周期调度发送签名的 `PDQ1` 目录查询，校验并缓存对端受限 `PDR1`，再按本侧 `local-to-remote` 规则、治理地址声明和对端目录构造具体请求，用 `PAQ1` 携带本侧 `PAC1` 申请对端凭据。对端独立评估本地规则后安装本侧凭据、返回本网络签发的 `PAC1`。当前自动发现和签发流程仅在有管理签名者的根节点运行；普通成员的签发服务分发和配置入口仍由安装接口承担，每端仍须核对本地规则、撤销水位和凭据期限，重启后内存中的访问凭据须重新安装。
+本机通过 `bee peering install-issuer-delegation FILE` 安装治理根签发给本节点的原始二进制 PID1 委托；通过 `bee peering set-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR` 登记关系入口。`HEX` 是 32 字节关系 ID 的 64 位小写十六进制，`N` 是本机 UDP 绑定索引，`ADDR` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port`。两个命令支持 `--socket PATH`、`--instance`、`--admin-key` 和幂等 `--key`。委托、入口和访问凭据只保存在运行内存中，重启后需使用新 key 重新安装或登记，旧 key 只回读收据。
+
+存在可用签发者时，周期调度发送签名的 `PDQ1` 目录查询，校验并缓存对端受限 `PDR1`，再按本侧 `local-to-remote` 规则、治理地址声明和对端目录构造具体请求，用 `PAQ1` 携带本侧 `PAC1` 申请对端凭据。对端独立评估本地规则后安装本侧凭据、返回本网络签发的 `PAC1`。每端仍须核对本地规则、撤销水位和凭据期限。
 
 隐私中继不把真实成员身份交给提供者：借用 A 侧成员以 `PRC1` 临时凭据和随机 `RelayID` 注册，凭据只包含临时 Ed25519/Noise 公钥、关系、提供者、额度与期限；提供者只保存临时标识并用 `PRG1`/持钥证明确认，不保存借用者真实名单。两侧通过独立 `Noise_XX` 临时身份握手，提供者在握手中签名自己的 Ed25519/Noise 公钥并由借用者按预期的 `NodeID` 核验；握手产出独立传输密钥，不复用与 B 的实名跨网会话。节点间 UDP 承载使用 `PRH1` 临时握手帧和 `PRT1` 加密传输帧，通道控制与数据头在内层 `PRI1` 中只引用 `RelayID` 和局部 `CircuitID`；提供者按入站会话、代次和编号查双向映射，关闭通道同时移除两侧，重连不恢复旧通道。核心测试覆盖持有者经提供者建立成员端到端 Noise 会话并转发加密 IP 报文；当前内层交付仍由调用方/测试队列接收，尚未接入本机 TUN 与静态/动态桥接数据面的自动选路。会合记录由 `RendezvousStore` 保存随机索引下的不透明密文，索引与查询错误不携带长期身份；索引的在线分发仍由本网会合机制负责。实际状态在 `bee member status --json` 的 `peering.relations[]` 中给出关系、四类用途、成员/网关会话、路径与转发计数以及缺失类别；`privacy_relay_credential`、`relay_registration`、`member_session` 等提示可区分“只有网关会话”和中继认证缺失。
 

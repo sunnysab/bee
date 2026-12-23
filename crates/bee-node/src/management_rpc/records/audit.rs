@@ -40,6 +40,8 @@ define_audit_methods! {
     PeeringTransitIssue => "peering.transit_issue",
     PeeringInstallAccessCredential => "peering.install_access_credential",
     PeeringInstallRevocation => "peering.install_revocation",
+    PeeringInstallIssuerDelegation => "peering.install_issuer_delegation",
+    PeeringSetBootstrapEndpoint => "peering.set_bootstrap_endpoint",
     TicketsIssue => "tickets.issue",
     TicketsRevoke => "tickets.revoke",
     RejoinPrepare => "rejoin.prepare",

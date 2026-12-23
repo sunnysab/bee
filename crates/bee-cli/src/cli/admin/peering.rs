@@ -161,7 +161,11 @@ pub(super) fn install(
     let path = Path::new(args.words.first().copied().ok_or_else(bad)?);
     let bytes = super::read_bounded(
         path,
-        bee_core::peering::authorization::PEERING_ACCESS_CREDENTIAL_MAX_BYTES,
+        if command == "install-issuer-delegation" {
+            bee_core::peering::authorization::PEERING_ISSUER_DELEGATION_MAX_BYTES
+        } else {
+            bee_core::peering::authorization::PEERING_ACCESS_CREDENTIAL_MAX_BYTES
+        },
     )?;
     let key = args.take("--key");
     args.finish()?;
@@ -169,8 +173,28 @@ pub(super) fn install(
     let result = match command {
         "install-access-credential" => client.rpc.peering().install_access_credential(&bytes, key)?,
         "install-revocation" => client.rpc.peering().install_revocation(&bytes, key)?,
+        "install-issuer-delegation" => client.rpc.peering().install_issuer_delegation(&bytes, key)?,
         _ => return Err(bad().into()),
     };
+    client.json = true;
+    client.output_mutation(&Client::value(&result)?)
+}
+
+pub(super) fn set_bootstrap_endpoint(
+    connection: crate::cli::endpoint::Connection,
+    args: &mut Args<'_>,
+) -> anyhow::Result<()> {
+    let relation =
+        crate::cli::decode(args.get("--relation")?).map_err(|error| CliError::invalid_input(super::BAD, error))?;
+    let socket = super::number::<u64>(args.get("--bind-socket")?)?;
+    let endpoint = args.get("--endpoint")?.parse().map_err(|_| bad())?;
+    let key = args.take("--key");
+    args.finish()?;
+    let mut client = Client::connect(connection)?;
+    let result = client
+        .rpc
+        .peering()
+        .set_bootstrap_endpoint(relation, socket, endpoint, key)?;
     client.json = true;
     client.output_mutation(&Client::value(&result)?)
 }

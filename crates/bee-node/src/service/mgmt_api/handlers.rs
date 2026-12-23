@@ -311,6 +311,26 @@ impl Dispatcher {
                     accepted: Some(true), changed: None,
                 }))
             }
+            Method::PeeringInstallIssuerDelegation => {
+                let Operation::PeeringInstallIssuerDelegation(p) = params else { return Err(BAD) };
+                let bytes = p.delegation.ok_or(BAD)?;
+                node.install_peering_issuer_delegation(&bytes, wall)?;
+                Ok(Reply::PeeringInstallIssuerDelegation(proto::PeeringMaterialAccepted {
+                    accepted: Some(true), changed: None,
+                }))
+            }
+            Method::PeeringSetBootstrapEndpoint => {
+                let Operation::PeeringSetBootstrapEndpoint(p) = params else { return Err(BAD) };
+                let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
+                    p.relation.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
+                )?;
+                let socket = usize::try_from(p.socket.ok_or(BAD)?).map_err(|_| BAD)?;
+                let endpoint = p.endpoint.ok_or(BAD)?.parse().map_err(|_| BAD)?;
+                node.peering_set_bootstrap_endpoint(relation, socket, endpoint, wall)?;
+                Ok(Reply::PeeringSetBootstrapEndpoint(proto::PeeringMaterialAccepted {
+                    accepted: Some(true), changed: None,
+                }))
+            }
             Method::PeeringInstallRevocation => {
                 let Operation::PeeringInstallRevocation(p) = params else { return Err(BAD) };
                 let bytes = p.revocation.ok_or(BAD)?;
@@ -933,7 +953,9 @@ pub(super) fn authorize(
         | Method::ConnectivitySeedsReplace
         | Method::PeeringTransitIssue
         | Method::PeeringInstallAccessCredential
-        | Method::PeeringInstallRevocation => {
+        | Method::PeeringInstallRevocation
+        | Method::PeeringInstallIssuerDelegation
+        | Method::PeeringSetBootstrapEndpoint => {
             local()?;
             network(MANAGE_PEERING)
         }

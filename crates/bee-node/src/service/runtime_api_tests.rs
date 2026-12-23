@@ -23,7 +23,7 @@ const NOW: u64 = 3500;
 const NET: [u8; 6] = [7; 6];
 const KEY: &str = "durable-request-key";
 
-const METHODS: [(&str, bool); 20] = [
+const METHODS: [(&str, bool); 22] = [
     ("connectivity.mapping_set", true),
     ("connectivity.dht_set", true),
     ("connectivity.seeds_replace", true),
@@ -34,6 +34,8 @@ const METHODS: [(&str, bool); 20] = [
     ("peering.transit_issue", true),
     ("peering.install_access_credential", true),
     ("peering.install_revocation", true),
+    ("peering.install_issuer_delegation", true),
+    ("peering.set_bootstrap_endpoint", true),
     ("tickets.issue", true),
     ("tickets.revoke", true),
     ("rejoin.prepare", true),
@@ -461,6 +463,161 @@ fn management_peering_material_installation_uses_committed_relation() {
 }
 
 #[test]
+fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
+    use bee_core::peering::authorization::{DELEGATION_PURPOSE_DISCOVERY, PeeringIssuerDelegation, PeeringRelationId};
+
+    let remote_root = Identity::generate().unwrap();
+    let stranger = Identity::generate().unwrap();
+    let (mut lab, _) = managed(
+        &[Action::PutPeeringRelation(gov::PeeringRelation {
+            remote_network: [2; 6],
+            remote_root: remote_root.public(),
+            generation: 1,
+            not_before: WALL - 1,
+            expires: WALL + 300,
+            expected_op: gov::OpId::NONE,
+            enabled: true,
+        })],
+        false,
+    );
+    let relation = PeeringRelationId::derive(NET, &lab.root.public(), [2; 6], &remote_root.public()).unwrap();
+    let delegation = PeeringIssuerDelegation::sign(
+        &lab.root,
+        NET,
+        relation,
+        lab.nodes[0].identity.public(),
+        DELEGATION_PURPOSE_DISCOVERY,
+        WALL - 1,
+        WALL + 100,
+    )
+    .unwrap();
+    let good_delegation = json!({"delegation": signing_input_base64(&delegation.encode())});
+    let good_endpoint = json!({"relation": Hex(relation.bytes()), "socket": "0", "endpoint": "[::1]:1234"});
+    let mut rpc = dispatcher(&lab, 0, "");
+    crate::runtime::handle().block_on(async {
+        for (method, good) in [
+            ("peering.install_issuer_delegation", good_delegation.clone()),
+            ("peering.set_bootstrap_endpoint", good_endpoint.clone()),
+        ] {
+            for (actor, local) in [(&lab.root, false), (&stranger, true)] {
+                let response = call(
+                    &mut rpc,
+                    &mut lab.nodes[0],
+                    &lab.dir,
+                    Some(actor),
+                    local,
+                    envelope(method, good.clone(), Some(KEY)),
+                )
+                .await;
+                check_error(&response, "PERMISSION_DENIED");
+            }
+            let response = root(&mut lab, &mut rpc, method, good.clone(), None).await;
+            check_error(&response, "INVALID_ARGUMENT");
+            let first = root(&mut lab, &mut rpc, method, good.clone(), Some(KEY)).await;
+            assert_eq!(first["result"], json!({"accepted": true}), "{first}");
+            if method == "peering.install_issuer_delegation" {
+                lab.nodes[0].peering.enforcement.issuer_delegations.remove(&relation);
+            } else {
+                lab.nodes[0].peering.enforcement.directory_endpoints.remove(&relation);
+            }
+            let replay = root(&mut lab, &mut rpc, method, good.clone(), Some(KEY)).await;
+            assert_eq!(replay["result"], first["result"]);
+            if method == "peering.install_issuer_delegation" {
+                assert!(lab.nodes[0].peering_issuer_delegation(relation).is_none());
+            } else {
+                assert!(
+                    !lab.nodes[0]
+                        .peering
+                        .enforcement
+                        .directory_endpoints
+                        .contains_key(&relation)
+                );
+            }
+            let lookup = root(
+                &mut lab,
+                &mut rpc,
+                "requests.get",
+                json!({"method": method, "idempotency_key": KEY, "params": good.clone()}),
+                None,
+            )
+            .await;
+            assert_eq!(lookup["result"]["state"], "succeeded");
+            assert_eq!(lookup["result"]["result"], first["result"]);
+            let other = root(&mut lab, &mut rpc, method, good, Some("another-request-key")).await;
+            assert_eq!(other["result"], first["result"]);
+        }
+        let wrong_issuer = PeeringIssuerDelegation::sign(
+            &lab.root,
+            NET,
+            relation,
+            stranger.public(),
+            DELEGATION_PURPOSE_DISCOVERY,
+            WALL - 1,
+            WALL + 100,
+        )
+        .unwrap();
+        let response = root(
+            &mut lab,
+            &mut rpc,
+            "peering.install_issuer_delegation",
+            json!({"delegation": signing_input_base64(&wrong_issuer.encode())}),
+            Some("wrong-issuer-key"),
+        )
+        .await;
+        assert!(response.get("error").is_some(), "{response}");
+        let mut invalid = delegation.encode();
+        invalid[155] ^= 1;
+        let response = root(
+            &mut lab,
+            &mut rpc,
+            "peering.install_issuer_delegation",
+            json!({"delegation": signing_input_base64(&invalid)}),
+            Some("bad-delegation-key"),
+        )
+        .await;
+        assert!(response.get("error").is_some(), "{response}");
+        assert_eq!(lab.nodes[0].peering_issuer_delegation(relation), Some(&delegation));
+        let conflict = root(
+            &mut lab,
+            &mut rpc,
+            "peering.install_issuer_delegation",
+            json!({"delegation": signing_input_base64(&wrong_issuer.encode())}),
+            Some(KEY),
+        )
+        .await;
+        check_error(&conflict, "IDEMPOTENCY_CONFLICT");
+        let conflict = root(
+            &mut lab,
+            &mut rpc,
+            "peering.set_bootstrap_endpoint",
+            json!({"relation": Hex(relation.bytes()), "socket": "1", "endpoint": "127.0.0.1:99"}),
+            Some(KEY),
+        )
+        .await;
+        check_error(&conflict, "IDEMPOTENCY_CONFLICT");
+        for bad in [
+            json!({"relation": "01", "socket": "0", "endpoint": "127.0.0.1:1"}),
+            json!({"relation": Hex(relation.bytes()), "socket": "0", "endpoint": "example.com:1"}),
+            json!({"relation": Hex([9; 32]), "socket": "0", "endpoint": "127.0.0.1:1"}),
+        ] {
+            let response = root(
+                &mut lab,
+                &mut rpc,
+                "peering.set_bootstrap_endpoint",
+                bad,
+                Some("invalid-endpoint-key"),
+            )
+            .await;
+            assert!(response.get("error").is_some(), "{response}");
+        }
+        assert_eq!(
+            lab.nodes[0].peering.enforcement.directory_endpoints.get(&relation),
+            Some(&(0, "[::1]:1234".parse().unwrap()))
+        );
+    });
+}
+
+#[test]
 fn wait_timeout_includes_the_current_operation_status() {
     let mut lab = make_lab();
     let mut rpc = dispatcher(&lab, 0, "");
@@ -634,6 +791,10 @@ fn minimal_valid_params(method: &str) -> Value {
         }),
         "peering.install_access_credential" => json!({"credential": ""}),
         "peering.install_revocation" => json!({"revocation": ""}),
+        "peering.install_issuer_delegation" => json!({"delegation": ""}),
+        "peering.set_bootstrap_endpoint" => {
+            json!({"relation": Hex([1; 32]), "socket": "0", "endpoint": "127.0.0.1:1234"})
+        }
         "tickets.issue" | "tickets.revoke" => json!({
             "authority_ref": Hex([0; 32]),
             "claims": {
@@ -699,6 +860,8 @@ fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
                     | "peering.transit_issue"
                     | "peering.install_access_credential"
                     | "peering.install_revocation"
+                    | "peering.install_issuer_delegation"
+                    | "peering.set_bootstrap_endpoint"
                     | "rejoin.prepare"
                     | "rejoin.import"
                     | "node.bench_start"

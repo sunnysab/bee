@@ -82,6 +82,91 @@ fn typed_request(command: &[&str], method: &'static str) {
     std::fs::remove_dir(directory).unwrap();
 }
 
+#[test]
+fn peering_material_and_bootstrap_commands_send_typed_requests() {
+    let dir = OwnedDir::new("bee-peering-rpc");
+    let file = dir.path().join("delegation");
+    write(&file, b"PID1");
+    let socket = dir.path().join("member.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    set_mode(&socket, 0o600);
+    let relation = "01".repeat(32);
+    let expected_relation = relation.clone();
+    let server = std::thread::spawn(move || {
+        for (method, params) in [
+            ("peering.install_issuer_delegation", json!({"delegation": "UElEMQ=="})),
+            (
+                "peering.set_bootstrap_endpoint",
+                json!({
+                    "relation": expected_relation, "socket": "2", "endpoint": "[::1]:1234"
+                }),
+            ),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = common::control::read_request(&mut stream).unwrap();
+            let value = common::control::request_value(&request);
+            assert_eq!(value["method"], method);
+            assert_eq!(value["idempotency_key"], "explicit-request-key");
+            assert_eq!(value["params"], params);
+            common::control::write_response(
+                &mut stream,
+                method,
+                &json!({"v":1,"id":"bee-cli","result":{"accepted":true}}),
+            )
+            .unwrap();
+        }
+    });
+    for args in [
+        vec![
+            "install-issuer-delegation",
+            file.to_str().unwrap(),
+            "--key",
+            "explicit-request-key",
+        ],
+        vec![
+            "set-bootstrap-endpoint",
+            "--relation",
+            &relation,
+            "--bind-socket",
+            "2",
+            "--endpoint",
+            "[::1]:1234",
+            "--key",
+            "explicit-request-key",
+        ],
+    ] {
+        let output = bee_command()
+            .arg("peering")
+            .args(args)
+            .arg("--socket")
+            .arg(&socket)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"accepted":true})
+        );
+    }
+    server.join().unwrap();
+    let output = bee_command()
+        .args([
+            "peering",
+            "set-bootstrap-endpoint",
+            "--relation",
+            "bad",
+            "--bind-socket",
+            "0",
+            "--endpoint",
+            "127.0.0.1:1",
+            "--socket",
+        ])
+        .arg(&socket)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
 fn status_response() -> Value {
     json!({
         "node_id": "00".repeat(32),

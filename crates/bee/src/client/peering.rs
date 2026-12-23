@@ -42,6 +42,50 @@ impl Peering<'_> {
         )
     }
 
+    /// 安装本网络治理根签发的原始 PID1 签发委托。
+    pub fn install_issuer_delegation(
+        &self,
+        delegation: &[u8],
+        key: Option<&str>,
+    ) -> Result<PeeringMaterialAccepted, ClientError> {
+        let params = p::PeeringInstallIssuerDelegationRequest {
+            delegation: Some(delegation.to_vec()),
+        };
+        self.client.typed_write_checked(
+            Operation::PeeringInstallIssuerDelegation(params),
+            key,
+            |outcome| match outcome {
+                Outcome::PeeringInstallIssuerDelegation(value) => Some(value),
+                _ => None,
+            },
+            |value: &PeeringMaterialAccepted| value.accepted && value.changed.is_none(),
+        )
+    }
+
+    /// 登记跨网关系的发现入口。
+    pub fn set_bootstrap_endpoint(
+        &self,
+        relation: [u8; 32],
+        socket: u64,
+        endpoint: std::net::SocketAddr,
+        key: Option<&str>,
+    ) -> Result<PeeringMaterialAccepted, ClientError> {
+        let params = p::PeeringSetBootstrapEndpointRequest {
+            relation: Some(relation.to_vec()),
+            socket: Some(socket),
+            endpoint: Some(endpoint.to_string()),
+        };
+        self.client.typed_write_checked(
+            Operation::PeeringSetBootstrapEndpoint(params),
+            key,
+            |outcome| match outcome {
+                Outcome::PeeringSetBootstrapEndpoint(value) => Some(value),
+                _ => None,
+            },
+            |value: &PeeringMaterialAccepted| value.accepted && value.changed.is_none(),
+        )
+    }
+
     /// 安装对端根签发的原始 PRV1 撤销证明。
     pub fn install_revocation(
         &self,

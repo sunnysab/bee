@@ -231,6 +231,15 @@ pub(super) fn command() -> Command {
         connection(Command::new("install-revocation").about("安装原始 PRV1 撤销证明"))
             .arg(clap::Arg::new("first").value_name("FILE").required(true))
             .arg(option("--key", "KEY").allow_hyphen_values(true)),
+        connection(Command::new("install-issuer-delegation").about("安装原始 PID1 签发委托"))
+            .arg(clap::Arg::new("first").value_name("FILE").required(true))
+            .arg(option("--key", "KEY").allow_hyphen_values(true)),
+        connection(Command::new("set-bootstrap-endpoint").about("登记跨网关系发现入口")).args([
+            required("--relation", "HEX").help("关系 ID，64 位十六进制字符"),
+            required("--bind-socket", "N").help("socket：本机 UDP 绑定索引"),
+            required("--endpoint", "ADDR").help("发现入口 IP:port，IPv6 使用 [地址]:port"),
+            option("--key", "KEY").allow_hyphen_values(true),
+        ]),
     ];
     #[cfg(windows)]
     let subcommands = vec![declaration(), expectation(), grant_command()];
