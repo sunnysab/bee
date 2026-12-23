@@ -91,10 +91,36 @@ pub(crate) fn parse(value: Option<&ConfigValue>) -> Result<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    mod serde_json {
-        pub use crate::__bee_config_json as json;
+
+    fn json_value(value: serde_json::Value) -> ConfigValue {
+        match value {
+            serde_json::Value::Null => ConfigValue::Null,
+            serde_json::Value::Bool(value) => ConfigValue::Bool(value),
+            serde_json::Value::Number(value) => {
+                if let Some(value) = value.as_i64() {
+                    ConfigValue::Integer(value)
+                } else if let Some(value) = value.as_u64() {
+                    ConfigValue::Unsigned(value)
+                } else {
+                    ConfigValue::String(value.to_string())
+                }
+            }
+            serde_json::Value::String(value) => ConfigValue::String(value),
+            serde_json::Value::Array(values) => ConfigValue::Array(values.into_iter().map(json_value).collect()),
+            serde_json::Value::Object(values) => ConfigValue::Table(
+                values
+                    .into_iter()
+                    .map(|(key, value)| (key, json_value(value)))
+                    .collect(),
+            ),
+        }
     }
-    use self::serde_json::json;
+
+    macro_rules! json {
+        ($($tokens:tt)*) => {
+            json_value(::serde_json::json!($($tokens)*))
+        };
+    }
 
     #[test]
     fn statistics_modes_are_explicit_and_feature_gated() {

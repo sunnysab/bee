@@ -1,6 +1,6 @@
 use super::super::Peer;
-use super::super::tests::{WALL, observation_key, packet, setup_with_roots, setup_with_roots_both};
 use super::*;
+use crate::peering::test_support::{WALL, observation_key, packet, setup_with_roots, setup_with_roots_both};
 use crate::test_support::TempDir;
 use bee_core::{identity::Identity, peering::AddressScope};
 use bee_wire::{FrameKind, classify};
@@ -612,7 +612,7 @@ struct TwoLinks {
 }
 
 fn two_links(dir: &TempDir) -> TwoLinks {
-    use super::super::tests::{approve, bind_member};
+    use crate::peering::test_support::{approve, bind_member};
     use bee_core::membership::{Ticket, TicketClaims};
     use bee_core::peering::transit::{TransitGrant, TransitScope};
 

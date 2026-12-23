@@ -443,7 +443,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-continuous");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _context, root, _) = super::super::tests::setup_with_roots(
+        let ([mut node, _], _context, root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -451,7 +451,7 @@ mod tests {
         );
         let local = node.id();
         let remote = [7; 32];
-        let wall = super::super::tests::WALL;
+        let wall = super::super::test_support::WALL;
         let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
         let apply = |node: &mut Node, action| {
             let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);
@@ -595,6 +595,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn node_enforces_both_directions_and_invalidates_old_flows() {
         use bee_core::{
@@ -605,7 +606,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-access");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], context, root, _) = super::super::tests::setup_with_roots(
+        let ([mut node, _], context, root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -616,7 +617,7 @@ mod tests {
         let local = node.id();
         let remote_a = [7; 32];
         let remote_b = [8; 32];
-        let wall = super::super::tests::WALL;
+        let wall = super::super::test_support::WALL;
         let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
         let static_session = super::super::ForwardingSession {
             identity: super::super::ForwardingIdentity::Static([1; 16]),
@@ -1140,7 +1141,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-group");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _, root, _) = super::super::tests::setup_with_roots(
+        let ([mut node, _], _, root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -1148,7 +1149,7 @@ mod tests {
         );
         let local = node.id();
         let remote = [8; 32];
-        let wall = super::super::tests::WALL;
+        let wall = super::super::test_support::WALL;
         let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
         let apply = |node: &mut Node, action| {
             let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);
@@ -1316,7 +1317,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-udp-window");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _, root, _) = super::super::tests::setup_with_roots(
+        let ([mut node, _], _, root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -1324,7 +1325,7 @@ mod tests {
         );
         let local = node.id();
         let remote = [8; 32];
-        let wall = super::super::tests::WALL;
+        let wall = super::super::test_support::WALL;
         let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
         let apply = |node: &mut Node, action| {
             let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);
@@ -1462,7 +1463,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-icmp-error");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _, root, _) = super::super::tests::setup_with_roots(
+        let ([mut node, _], _, root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -1470,7 +1471,7 @@ mod tests {
         );
         let local = node.id();
         let remote = [8; 32];
-        let wall = super::super::tests::WALL;
+        let wall = super::super::test_support::WALL;
         let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
         let apply = |node: &mut Node, action| {
             let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);
@@ -1607,7 +1608,7 @@ mod tests {
         };
         let dir = crate::test_support::TempDir::new("bee-peering-icmp-echo");
         let remote_root = Identity::generate().unwrap();
-        let ([mut node, _], _, root, _) = super::super::tests::setup_with_roots(
+        let ([mut node, _], _, root, _) = super::super::test_support::setup_with_roots(
             dir.path(),
             Identity::generate().unwrap(),
             Identity::generate().unwrap(),
@@ -1615,7 +1616,7 @@ mod tests {
         );
         let local = node.id();
         let remote = [8; 32];
-        let wall = super::super::tests::WALL;
+        let wall = super::super::test_support::WALL;
         let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
         let apply = |node: &mut Node, action| {
             let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);

@@ -697,7 +697,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    const WALL: u64 = crate::peering::tests::WALL;
+    const WALL: u64 = crate::peering::test_support::WALL;
 
     fn ticket(issuer: &Identity, network: [u8; 6], subject: &Identity) -> Ticket {
         Ticket::sign(
@@ -806,8 +806,8 @@ mod tests {
         let b_identity = Identity::generate().unwrap();
         let a_ticket = ticket(&root_a, [1; 6], &a_identity);
         let b_ticket = ticket(&root_b, [2; 6], &b_identity);
-        let mut a = crate::peering::tests::bind_member(dir.path(), a_identity, &a_ticket, root_a.public(), "a");
-        let mut b = crate::peering::tests::bind_member(dir.path(), b_identity, &b_ticket, root_b.public(), "b");
+        let mut a = crate::peering::test_support::bind_member(dir.path(), a_identity, &a_ticket, root_a.public(), "a");
+        let mut b = crate::peering::test_support::bind_member(dir.path(), b_identity, &b_ticket, root_b.public(), "b");
         let relation = PeeringRelationId::derive([1; 6], &root_a.public(), [2; 6], &root_b.public()).unwrap();
         let a_id = a.id();
         let b_id = b.id();
@@ -1061,8 +1061,8 @@ mod tests {
         let b_identity = Identity::generate().unwrap();
         let a_ticket = ticket(&root_a, [1; 6], &a_identity);
         let b_ticket = ticket(&root_b, [2; 6], &b_identity);
-        let mut a = crate::peering::tests::bind_member(dir.path(), a_identity, &a_ticket, root_a.public(), "a");
-        let mut b = crate::peering::tests::bind_member(dir.path(), b_identity, &b_ticket, root_b.public(), "b");
+        let mut a = crate::peering::test_support::bind_member(dir.path(), a_identity, &a_ticket, root_a.public(), "a");
+        let mut b = crate::peering::test_support::bind_member(dir.path(), b_identity, &b_ticket, root_b.public(), "b");
         let relation = PeeringRelationId::derive([1; 6], &root_a.public(), [2; 6], &root_b.public()).unwrap();
         let a_id = a.id();
         let b_id = b.id();
@@ -1241,8 +1241,8 @@ mod tests {
         let b_identity = Identity::generate().unwrap();
         let a_ticket = ticket(&root_a, [1; 6], &a_identity);
         let b_ticket = ticket(&root_b, [2; 6], &b_identity);
-        let mut a = crate::peering::tests::bind_member(dir.path(), a_identity, &a_ticket, root_a.public(), "a");
-        let mut b = crate::peering::tests::bind_member(dir.path(), b_identity, &b_ticket, root_b.public(), "b");
+        let mut a = crate::peering::test_support::bind_member(dir.path(), a_identity, &a_ticket, root_a.public(), "a");
+        let mut b = crate::peering::test_support::bind_member(dir.path(), b_identity, &b_ticket, root_b.public(), "b");
         let relation = PeeringRelationId::derive([1; 6], &root_a.public(), [2; 6], &root_b.public()).unwrap();
         let a_id = a.id();
         let b_id = b.id();

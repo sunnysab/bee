@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WALL: u64 = crate::peering::tests::WALL;
+const WALL: u64 = crate::peering::test_support::WALL;
 
 fn duplicate_identity(identity: &Identity) -> Identity {
     let mut bytes = Vec::new();
@@ -162,9 +162,9 @@ fn privacy_relay_udp_handshake_forwarding_and_revocation() {
     let a_ticket_x = ticket(&root_a, [1; 6], &x_identity);
     let a_ticket_y = ticket(&root_a, [1; 6], &y_identity);
     let b_ticket = ticket(&root_b, [2; 6], &b_identity);
-    let mut x = crate::peering::tests::bind_member(dir.path(), x_identity, &a_ticket_x, root_a.public(), "x");
-    let mut y = crate::peering::tests::bind_member(dir.path(), y_identity, &a_ticket_y, root_a.public(), "y");
-    let mut b = crate::peering::tests::bind_member(dir.path(), b_identity, &b_ticket, root_b.public(), "b");
+    let mut x = crate::peering::test_support::bind_member(dir.path(), x_identity, &a_ticket_x, root_a.public(), "x");
+    let mut y = crate::peering::test_support::bind_member(dir.path(), y_identity, &a_ticket_y, root_a.public(), "y");
+    let mut b = crate::peering::test_support::bind_member(dir.path(), b_identity, &b_ticket, root_b.public(), "b");
     let relation = PeeringRelationId::derive([1; 6], &root_a.public(), [2; 6], &root_b.public()).unwrap();
     let relation_action = |remote_network, remote_root| {
         Action::PutPeeringRelation(gov::PeeringRelation {

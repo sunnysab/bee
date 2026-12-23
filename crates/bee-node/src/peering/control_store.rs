@@ -247,7 +247,7 @@ mod tests {
     };
     use std::sync::Arc;
 
-    const WALL: u64 = crate::peering::tests::WALL;
+    const WALL: u64 = crate::peering::test_support::WALL;
 
     fn ticket(root: &Identity, network: [u8; 6], subject: &Identity) -> Ticket {
         Ticket::sign(
@@ -294,7 +294,8 @@ mod tests {
         let root = Identity::generate().unwrap();
         let identity = Identity::generate().unwrap();
         let node_ticket = ticket(&root, [1; 6], &identity);
-        let mut node = crate::peering::tests::bind_member(dir.path(), identity, &node_ticket, root.public(), "a");
+        let mut node =
+            crate::peering::test_support::bind_member(dir.path(), identity, &node_ticket, root.public(), "a");
         let remote_root = Identity::generate().unwrap();
         let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
         apply_actions(

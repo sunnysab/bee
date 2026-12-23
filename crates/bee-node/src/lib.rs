@@ -176,7 +176,7 @@ mod tcp;
 #[cfg(test)]
 mod tcp_tests;
 pub mod telemetry;
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[cfg(test)]
 mod test_support;
 use admission::{Admission, MAX_OUTPUTS};
 pub use admission::{Limits, Rate};
