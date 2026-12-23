@@ -140,6 +140,33 @@ impl Node {
         })
     }
 
+    fn privacy_member_session_capacity(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> Result<()> {
+        let Some(state) = self.management_state() else {
+            return Ok(());
+        };
+        let Some(entry) = state.peering_resources(&relation.bytes()) else {
+            return Ok(());
+        };
+        let policy = &entry.policy;
+        if !policy.enabled || (policy.valid_until != u64::MAX && policy.valid_until <= wall) {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        let active = self
+            .peering
+            .enforcement
+            .privacy_member
+            .sessions
+            .iter()
+            .filter(|((entry_peer, entry_relation), session)| {
+                *entry_relation == relation && *entry_peer != peer && session.expires > wall
+            })
+            .count();
+        if active >= usize::from(policy.max_sessions) {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        Ok(())
+    }
+
     fn privacy_member_local(&self, relation: PeeringRelationId, wall: u64) -> Result<PeeringMemberCredential> {
         if !self.privacy_member_eligible(self.id(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
@@ -429,6 +456,7 @@ impl Node {
                     }
                     .encode()?;
                     let transport = handshake.finish()?;
+                    self.privacy_member_session_capacity(relation, frame.peer, wall)?;
                     self.peering.enforcement.privacy_member.sessions.insert(
                         (peer, relation),
                         MemberSession {
@@ -448,6 +476,7 @@ impl Node {
                 }
                 MemberRole::Responder => {
                     let transport = handshake.finish()?;
+                    self.privacy_member_session_capacity(relation, frame.peer, wall)?;
                     self.peering.enforcement.privacy_member.sessions.insert(
                         (peer, relation),
                         MemberSession {
