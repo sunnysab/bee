@@ -28,6 +28,7 @@ pub(crate) struct RelationWireState {
     pending: BTreeMap<(PeeringRelationId, SocketAddr, usize), RelationPending>,
     sessions: BTreeMap<(PeeringRelationId, NodeId), RelationSession>,
     remote_addresses: BTreeMap<IpAddr, Vec<(PeeringRelationId, NodeId, u64)>>,
+    peer_endpoints: BTreeMap<(PeeringRelationId, NodeId), (usize, SocketAddr, u64)>,
     inbox: VecDeque<(PeeringRelationId, NodeId, Vec<u8>)>,
 }
 
@@ -59,7 +60,34 @@ impl RelationWireState {
             entries.retain(|(entry, _, _)| *entry != relation);
         }
         self.remote_addresses.retain(|_, entries| !entries.is_empty());
+        self.peer_endpoints.retain(|(entry, _), _| *entry != relation);
         self.inbox.retain(|(entry, _, _)| *entry != relation);
+    }
+
+    pub(crate) fn needs_member_credential(&self, relation: PeeringRelationId, wall: u64) -> bool {
+        !self
+            .local_credentials
+            .get(&relation)
+            .is_some_and(|credential| credential.expires > wall.saturating_add(15))
+    }
+
+    pub(crate) fn next_relation_candidate(
+        &self,
+        relation: PeeringRelationId,
+        local: NodeId,
+        wall: u64,
+    ) -> Option<(NodeId, usize, SocketAddr)> {
+        self.peer_endpoints
+            .iter()
+            .filter_map(|((entry_relation, peer), (socket, endpoint, expires))| {
+                (*entry_relation == relation
+                    && *expires > wall
+                    && *peer != local
+                    && !self.sessions.contains_key(&(relation, *peer))
+                    && !self.pending.contains_key(&(relation, *endpoint, *socket)))
+                .then_some((*peer, *socket, *endpoint))
+            })
+            .next()
     }
 
     pub(crate) fn index_credential(
@@ -85,7 +113,7 @@ impl RelationWireState {
         }
     }
 
-    pub(crate) fn index_directory(&mut self, record: &DirectoryRecord) {
+    pub(crate) fn index_directory(&mut self, record: &DirectoryRecord, socket: usize) {
         let expires = record.expires;
         for (address, entries) in &mut self.remote_addresses {
             entries.retain(|(relation, _, entry_expires)| *relation != record.relation || *entry_expires > expires);
@@ -105,6 +133,12 @@ impl RelationWireState {
             }
         }
         self.remote_addresses.retain(|_, entries| !entries.is_empty());
+        self.peer_endpoints
+            .retain(|(relation, _), (_, _, entry_expires)| *relation != record.relation || *entry_expires > expires);
+        for candidate in &record.candidates {
+            self.peer_endpoints
+                .insert((record.relation, candidate.node), (socket, candidate.endpoint, expires));
+        }
     }
 }
 

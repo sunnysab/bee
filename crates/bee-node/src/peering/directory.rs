@@ -216,7 +216,13 @@ impl Node {
             .directory
             .insert(key, Some(record.clone()), record.expires, wall)?;
         self.peering.enforcement.directory_refreshed.insert(relation, wall);
-        self.peering.enforcement.relation_wire.index_directory(&record);
+        let socket = self
+            .peering
+            .enforcement
+            .directory_endpoints
+            .get(&relation)
+            .map_or(0, |(socket, _)| *socket);
+        self.peering.enforcement.relation_wire.index_directory(&record, socket);
         Ok(())
     }
 }

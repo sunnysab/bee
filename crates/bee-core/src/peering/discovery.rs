@@ -387,7 +387,7 @@ impl DirectoryRecord {
         for candidate in &self.candidates {
             out.extend(candidate.node);
             let address = candidate.endpoint.ip();
-            out.push(u8::from(address.is_ipv6()));
+            out.push(if address.is_ipv6() { 6 } else { 4 });
             if let IpAddr::V4(v4) = address {
                 out.extend(v4.to_ipv6_mapped().octets());
             } else if let IpAddr::V6(v6) = address {

@@ -136,6 +136,10 @@ impl Node {
     }
 
     pub(crate) fn peering_can_issue(&self, relation: PeeringRelationId, wall: u64) -> bool {
+        self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_DISCOVERY, wall)
+    }
+
+    pub(crate) fn peering_can_issue_purpose(&self, relation: PeeringRelationId, purposes: u8, wall: u64) -> bool {
         if self.management_signer().is_some() {
             return true;
         }
@@ -145,8 +149,7 @@ impl Node {
             .get(&relation)
             .is_some_and(|delegation| {
                 delegation.issuer == self.identity.public()
-                    && delegation.purposes & (DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_DISCOVERY)
-                        == (DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_DISCOVERY)
+                    && delegation.purposes & purposes == purposes
                     && delegation.not_before <= wall
                     && (delegation.expires == u64::MAX || wall < delegation.expires)
             })

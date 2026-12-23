@@ -67,6 +67,18 @@ impl Node {
         };
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         for relation in relations {
+            if self.peering_can_issue_purpose(
+                relation,
+                bee_core::peering::authorization::DELEGATION_PURPOSE_MEMBER,
+                wall,
+            ) && self
+                .peering
+                .enforcement
+                .relation_wire
+                .needs_member_credential(relation, wall)
+            {
+                self.peering_prepare_member_credential(relation, None, true, false, wall)?;
+            }
             if !self.peering_can_issue(relation, wall) {
                 continue;
             }
@@ -86,21 +98,28 @@ impl Node {
             let Some(record) = cached else {
                 continue;
             };
-            if self.peering.enforcement.access_requested.get(&relation) == Some(&wall) {
-                continue;
+            if self.peering.enforcement.access_requested.get(&relation) != Some(&wall)
+                && let Some(request) = self.next_access_request(relation, &record, wall)?
+            {
+                let target_endpoint = record
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.node == request.target)
+                    .map(|candidate| candidate.endpoint)
+                    .unwrap_or(endpoint);
+                self.peering_request_access_credential(relation, request, socket, target_endpoint, wall)?;
+                self.peering.enforcement.access_requested.insert(relation, wall);
+                return Ok(());
             }
-            let Some(request) = self.next_access_request(relation, &record, wall)? else {
-                continue;
-            };
-            let target_endpoint = record
-                .candidates
-                .iter()
-                .find(|candidate| candidate.node == request.target)
-                .map(|candidate| candidate.endpoint)
-                .unwrap_or(endpoint);
-            self.peering_request_access_credential(relation, request, socket, target_endpoint, wall)?;
-            self.peering.enforcement.access_requested.insert(relation, wall);
-            return Ok(());
+            let candidate = self
+                .peering
+                .enforcement
+                .relation_wire
+                .next_relation_candidate(relation, self.id(), wall);
+            if let Some((peer, candidate_socket, candidate_endpoint)) = candidate {
+                self.peering_relation_connect(relation, peer, candidate_socket, candidate_endpoint, wall)?;
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -425,8 +444,8 @@ mod tests {
         NodeId,
         identity::Identity,
         management::{
-            self as gov, Action, DISCOVERY_FIELD_MEMBERS, Op, OperationClaims, PERMANENT, PeeringAccessRule,
-            PeeringMemberSelector, PortRange,
+            self as gov, Action, DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS, Op, OperationClaims, PERMANENT,
+            PeeringAccessRule, PeeringMemberSelector, PortRange,
         },
         membership::{Ticket, TicketClaims},
         peering::authorization::{
@@ -627,7 +646,7 @@ mod tests {
                     group: None,
                     include_future: true,
                 },
-                fields: DISCOVERY_FIELD_MEMBERS,
+                fields: DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_CANDIDATES,
                 valid_until: WALL + 200,
                 expected_op: gov::OpId::NONE,
                 enabled: true,
@@ -703,11 +722,8 @@ mod tests {
         assert_eq!(b_credentials[0].source_ports, PortRange::ANY);
         assert_eq!(a_credentials[0].destination_ports, PortRange::new(8443, 8443).unwrap());
 
-        a.peering_prepare_member_credential(relation, None, true, false, WALL)
-            .unwrap();
-        b.peering_prepare_member_credential(relation, None, true, false, WALL)
-            .unwrap();
-        a.peering_relation_connect(relation, b_id, 0, b_address, WALL).unwrap();
+        b.peering_material_tick(WALL).unwrap();
+        a.peering_material_tick(WALL).unwrap();
         let (remote, first) = receive(&mut b);
         assert!(first.starts_with(b"RLH1"));
         deliver(&mut b, remote, first);
