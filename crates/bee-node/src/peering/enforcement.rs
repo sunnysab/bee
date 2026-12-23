@@ -8,6 +8,7 @@ use bee_core::{
         },
         discovery::{DirectoryCache, DirectoryRecord},
         privacy_relay::{RelayChannelTable, RelayCredential, RelayId, RelayRegistration, RelayRegistry},
+        relation_link::PeeringMemberCredential,
     },
 };
 use std::collections::BTreeMap;
@@ -1251,6 +1252,25 @@ impl Node {
 
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
+    pub(crate) fn peering_member_credential_permits_floors(
+        &self,
+        relation: PeeringRelationId,
+        network: NetworkId,
+        credential: &PeeringMemberCredential,
+    ) -> bool {
+        let permits = |purpose| {
+            self.peering.enforcement.floors.permits(
+                relation,
+                network,
+                purpose,
+                credential.generation,
+                credential.policy_version,
+            )
+        };
+        (!credential.data || permits(RevocationPurpose::Access))
+            && (!credential.relay || permits(RevocationPurpose::Relay))
+    }
+
     fn peering_relation_matches(
         &self,
         relation: PeeringRelationId,

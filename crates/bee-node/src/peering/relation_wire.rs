@@ -40,6 +40,7 @@ enum PendingRole {
 struct RelationPending {
     handshake: RelationHandshake,
     role: PendingRole,
+    local_credential: PeeringMemberCredential,
     local_expires: u64,
     started: u64,
 }
@@ -47,6 +48,8 @@ struct RelationPending {
 struct RelationSession {
     transport: RelationTransport,
     peer: NodeId,
+    local_credential: PeeringMemberCredential,
+    peer_credential: PeeringMemberCredential,
     socket: usize,
     address: SocketAddr,
     expires: u64,
@@ -235,6 +238,9 @@ impl Node {
             expires,
         )?;
         let credential = self.sign_peering_member_credential(credential, relation, wall)?;
+        if !self.peering_member_credential_permits_floors(relation, credential.issuing_network, &credential) {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
         self.peering
             .enforcement
             .relation_wire
@@ -266,6 +272,9 @@ impl Node {
             wall,
             false,
         )?;
+        if !self.peering_member_credential_permits_floors(relation, credential.issuing_network, &credential) {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
         self.peering
             .enforcement
             .relation_wire
@@ -296,6 +305,9 @@ impl Node {
             .cloned()
             .filter(|credential| credential.expires > wall && credential.data)
             .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+        if !self.peering_member_credential_permits_floors(relation, local.issuing_network, &local) {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
         let key = (relation, endpoint, socket);
         let wire = &mut self.peering.enforcement.relation_wire;
         wire.prune(wall);
@@ -323,6 +335,7 @@ impl Node {
                 handshake,
                 role: PendingRole::Initiator { remote: peer },
                 local_expires: local.expires,
+                local_credential: local,
                 started: wall,
             },
         );
@@ -394,7 +407,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        let (socket, address) = {
+        let (socket, address, local_credential, peer_credential) = {
             let session = self
                 .peering
                 .enforcement
@@ -403,8 +416,22 @@ impl Node {
                 .get(&(relation, peer))
                 .filter(|session| session.expires > wall)
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            (session.socket, session.address)
+            (
+                session.socket,
+                session.address,
+                session.local_credential.clone(),
+                session.peer_credential.clone(),
+            )
         };
+        if !self.peering_member_credential_permits_floors(relation, local_credential.issuing_network, &local_credential)
+            || !self.peering_member_credential_permits_floors(
+                relation,
+                peer_credential.issuing_network,
+                &peer_credential,
+            )
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
         let forwarding = ForwardingSession {
             identity: ForwardingIdentity::Dynamic([0; 16]),
             generation: 1,
@@ -512,10 +539,16 @@ impl Node {
                         .cloned()
                         .filter(|credential| credential.expires > wall && credential.data)
                         .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
-                    let peer_expires = handshake
+                    let peer_credential = handshake
                         .peer_credential()
-                        .map(|credential| credential.expires)
                         .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                    if !self.peering_member_credential_permits_floors(relation, remote_network, peer_credential)
+                        || !self.peering_member_credential_permits_floors(relation, local.issuing_network, &local)
+                    {
+                        return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+                    }
+                    let peer_credential = peer_credential.clone();
+                    let peer_expires = peer_credential.expires;
                     let expires = pending.local_expires.min(peer_expires).min(relation_expires);
                     if expires <= wall {
                         return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
@@ -535,6 +568,8 @@ impl Node {
                         RelationSession {
                             transport,
                             peer: remote,
+                            local_credential: local,
+                            peer_credential,
                             socket: socket_index,
                             address,
                             expires,
@@ -542,10 +577,20 @@ impl Node {
                     );
                 }
                 PendingRole::Responder { remote } => {
-                    let peer_expires = handshake
+                    let peer_credential = handshake
                         .peer_credential()
-                        .map(|credential| credential.expires)
                         .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                    if !self.peering_member_credential_permits_floors(relation, remote_network, peer_credential)
+                        || !self.peering_member_credential_permits_floors(
+                            relation,
+                            pending.local_credential.issuing_network,
+                            &pending.local_credential,
+                        )
+                    {
+                        return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+                    }
+                    let peer_credential = peer_credential.clone();
+                    let peer_expires = peer_credential.expires;
                     let expires = pending.local_expires.min(peer_expires).min(relation_expires);
                     if expires <= wall {
                         return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
@@ -556,6 +601,8 @@ impl Node {
                         RelationSession {
                             transport,
                             peer: remote,
+                            local_credential: pending.local_credential,
+                            peer_credential,
                             socket: socket_index,
                             address,
                             expires,
@@ -598,6 +645,7 @@ impl Node {
                     handshake,
                     role: PendingRole::Responder { remote: frame.peer },
                     local_expires: local.expires,
+                    local_credential: local,
                     started: wall,
                 },
             );
@@ -631,7 +679,7 @@ impl Node {
             })
             .map(|(key, _)| *key)
             .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-        let (peer, plaintext) = {
+        let (peer, plaintext, local_credential, peer_credential) = {
             let session = self
                 .peering
                 .enforcement
@@ -642,8 +690,23 @@ impl Node {
             if session.expires <= wall {
                 return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
             }
-            (session.peer, session.transport.open(&frame.ciphertext)?)
+            let plaintext = session.transport.open(&frame.ciphertext)?;
+            (
+                session.peer,
+                plaintext,
+                session.local_credential.clone(),
+                session.peer_credential.clone(),
+            )
         };
+        if !self.peering_member_credential_permits_floors(relation, local_credential.issuing_network, &local_credential)
+            || !self.peering_member_credential_permits_floors(
+                relation,
+                peer_credential.issuing_network,
+                &peer_credential,
+            )
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
         let forwarding = ForwardingSession {
             identity: ForwardingIdentity::Dynamic([0; 16]),
             generation: 1,

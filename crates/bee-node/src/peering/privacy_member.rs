@@ -50,6 +50,8 @@ struct MemberPending {
 struct MemberSession {
     peer: NodeId,
     relation: PeeringRelationId,
+    local_credential: PeeringMemberCredential,
+    peer_credential: PeeringMemberCredential,
     relay_id: RelayId,
     provider_address: SocketAddr,
     socket: usize,
@@ -103,12 +105,17 @@ impl Node {
     }
 
     fn privacy_member_local(&self, relation: PeeringRelationId, wall: u64) -> Result<PeeringMemberCredential> {
-        self.peering
+        let credential = self
+            .peering
             .enforcement
             .relation_wire
             .local_credential(relation, wall)
             .filter(|credential| credential.data)
-            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+        if !self.peering_member_credential_permits_floors(relation, credential.issuing_network, &credential) {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
+        Ok(credential)
     }
 
     /// 已建立隐私通道后，通过该通道向同网对端发起内层关系成员 Noise 握手。
@@ -217,6 +224,26 @@ impl Node {
             .find(|((entry_peer, _), session)| *entry_peer == peer && session.expires > wall)
             .map(|(key, _)| *key)
             .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+        {
+            let session = self
+                .peering
+                .enforcement
+                .privacy_member
+                .sessions
+                .get(&session_key)
+                .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+            if !self.peering_member_credential_permits_floors(
+                session_key.1,
+                session.local_credential.issuing_network,
+                &session.local_credential,
+            ) || !self.peering_member_credential_permits_floors(
+                session_key.1,
+                session.peer_credential.issuing_network,
+                &session.peer_credential,
+            ) {
+                return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+            }
+        }
         let (relay_id, provider_address, socket, circuit) = {
             let session = self
                 .peering
@@ -324,10 +351,21 @@ impl Node {
         if let Some(pending) = pending {
             let mut handshake = pending.handshake;
             handshake.read(&frame.message, root, network, relation, frame.peer, true, wall)?;
-            let peer_expires = handshake
+            let peer_credential = handshake
                 .peer_credential()
-                .map(|credential| credential.expires)
                 .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+            if !self.peering_member_credential_permits_floors(relation, network, peer_credential)
+                || !self.peering_member_credential_permits_floors(
+                    relation,
+                    local_credential.issuing_network,
+                    &local_credential,
+                )
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+            }
+            let peer_credential = peer_credential.clone();
+            let local_credential_for_session = local_credential.clone();
+            let peer_expires = peer_credential.expires;
             let expires = pending.local_expires.min(peer_expires).min(relation_expires);
             if expires <= wall {
                 return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
@@ -348,6 +386,8 @@ impl Node {
                         MemberSession {
                             peer,
                             relation,
+                            local_credential: local_credential_for_session.clone(),
+                            peer_credential: peer_credential.clone(),
                             relay_id: event.relay_id,
                             provider_address: event.provider_address,
                             socket: event.socket,
@@ -365,6 +405,8 @@ impl Node {
                         MemberSession {
                             peer: frame.peer,
                             relation,
+                            local_credential: local_credential_for_session.clone(),
+                            peer_credential: peer_credential.clone(),
                             relay_id: event.relay_id,
                             provider_address: event.provider_address,
                             socket: event.socket,
@@ -421,7 +463,7 @@ impl Node {
             })
             .map(|(key, _)| *key)
             .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
-        let (peer, plaintext) = {
+        let (peer, plaintext, local_credential, peer_credential) = {
             let session = self
                 .peering
                 .enforcement
@@ -432,8 +474,23 @@ impl Node {
             if session.expires <= wall {
                 return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
             }
-            (session.peer, session.transport.open(&frame.ciphertext)?)
+            let plaintext = session.transport.open(&frame.ciphertext)?;
+            (
+                session.peer,
+                plaintext,
+                session.local_credential.clone(),
+                session.peer_credential.clone(),
+            )
         };
+        if !self.peering_member_credential_permits_floors(relation, local_credential.issuing_network, &local_credential)
+            || !self.peering_member_credential_permits_floors(
+                relation,
+                peer_credential.issuing_network,
+                &peer_credential,
+            )
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
         let ip = PacketView::parse(&plaintext)?;
         if !self.peering_relation_owns_address(ip.destination(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));

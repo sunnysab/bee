@@ -9,7 +9,7 @@ use bee_core::{
     identity::Identity,
     management::RelayPolicyRole,
     peering::{
-        authorization::{DELEGATION_PURPOSE_RELAY, PeeringMemberInfo, PeeringRelationId},
+        authorization::{DELEGATION_PURPOSE_RELAY, PeeringMemberInfo, PeeringRelationId, RevocationPurpose},
         privacy_relay::{
             CircuitId, PrivacyRelayHandshake, PrivacyRelayHandshakeFrame, PrivacyRelayTransport,
             PrivacyRelayTransportFrame, RelayCredential, RelayEndpoint, RelayId, RelayInner, RelayQuota,
@@ -519,6 +519,15 @@ impl Node {
             || credential.max_bytes_per_sec > borrow.max_bytes_per_sec.min(resources.max_bytes_per_sec)
         {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
+        if !self.peering.enforcement.floors.permits(
+            credential.relation,
+            local_network,
+            RevocationPurpose::Relay,
+            credential.generation,
+            credential.policy_version,
+        ) {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
         let nonce = bee_core::random::<32>()?;
         let proof = credential.prove(holder, &nonce, wall)?;
@@ -1594,6 +1603,9 @@ impl Node {
                 wall,
                 false,
             )?;
+        }
+        if !self.peering_member_credential_permits_floors(request.relation, credential.issuing_network, &credential) {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
         request.verify_signature(credential.holder_public)?;
         let status = match request.operation {
