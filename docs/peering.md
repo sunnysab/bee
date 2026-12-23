@@ -247,7 +247,7 @@ bee peering observation "${observe[@]}"
 
 统一关系把“两个网络是否同意某种用途”与入口、成员动态会话和实际路径分开保存。关系 ID 只由双方 NetworkID、完整治理根公钥派生，换地址、换会话或更换网关不会改变它。管理员通过 `bee peering put-relation`、`put-discovery`、`put-access`、`remove-access`、`put-relay-policy`、`put-resources` 分别提交 `put_peering_relation`、`put_peering_discovery`、`put_peering_access_rule`、`remove_peering_access_rule`、`put_peering_relay_policy`、`put_peering_resources` 六类治理动作；它们需要网络级 `MANAGE_PEERING`，使用当前操作 ID 作 `--expected-op` 并放进父依赖。字段和编码见[协议编码](protocol-encoding.md#治理与-ipam-对象)与[管理 API](management-api.md#统一-peering-关系与策略)。
 
-对一条由 A 成员 `a1` 发往 B 成员 `b1` 的业务连接，两端分别解出本地允许范围再取交集：A 的 `local-to-remote` 规则只决定本网成员可发起的范围，B 的 `remote-to-local` 规则独立决定允许哪些远端成员访问；匹配的 `deny` 优先于 `allow`，不因对端概括允许而放行本侧具体禁止。固定选择器只匹配指定 NodeID，动态选择器包含 `future` 时才把未来加入该范围的成员纳入。撤销一项用途不删除其他用途的关系事实；关系被禁用或到期后，周期调度会清理该关系的运行时凭据、会话、缓存和待交付队列。
+对一条由 A 成员 `a1` 发往 B 成员 `b1` 的业务连接，两端分别解出本地允许范围再取交集：A 的 `local-to-remote` 规则只决定本网成员可发起的范围，B 的 `remote-to-local` 规则独立决定允许哪些远端成员访问；匹配的 `deny` 优先于 `allow`，不因对端概括允许而放行本侧具体禁止。固定选择器只匹配指定 NodeID，动态选择器包含 `future` 时才把未来加入该范围的成员纳入。撤销一项用途不删除其他用途的关系事实；关系被禁用或到期后，周期调度会清理该关系的运行时凭据、会话、缓存和待交付队列，但保留本机发现入口、签发委托与会合配置，以便关系恢复后复用。
 
 访问许可使用短期签名凭据 `PAC1`，绑定关系、原主体和目标、源/目的地址、协议/端口、方向、签发网络、授权代次与期限。若签发者不是根，必须附带根签发的 `PID1` 委派。节点在接受数据前同时检查本侧规则、对端签发凭据、当前撤销水位和有效期；回包只匹配已允许连接的五元组与本地规则，TCP SYN 或没有匹配流的方向不能作为回包。撤销证明 `PRV1` 推进本机持久水位 `PEF1`，低于或等于水位的凭据和旧流立即失效；成员在启动或提交前先落盘新水位，读取或写入失败时不发布允许视图。
 

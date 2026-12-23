@@ -153,6 +153,14 @@ impl PrivacyWireState {
     }
 
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
+        self.clear_relation(relation, true);
+    }
+
+    pub(crate) fn clear_relation_runtime(&mut self, relation: PeeringRelationId) {
+        self.clear_relation(relation, false);
+    }
+
+    fn clear_relation(&mut self, relation: PeeringRelationId, retire_controls: bool) {
         let revoked_relays: Vec<RelayId> = self
             .providers
             .iter()
@@ -191,7 +199,9 @@ impl PrivacyWireState {
         self.rendezvous.remove_relation(relation);
         self.rendezvous_pending.retain(|(entry, _), _| *entry != relation);
         self.rendezvous_results.retain(|(entry, _), _| *entry != relation);
-        self.rendezvous_controls.remove(&relation);
+        if retire_controls {
+            self.rendezvous_controls.remove(&relation);
+        }
         self.rendezvous_fetches.retain(|(entry, _), _| *entry != relation);
         self.connect_members.retain(|_, (entry, _)| *entry != relation);
         self.delivered
