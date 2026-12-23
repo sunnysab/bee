@@ -36,7 +36,7 @@ impl Node {
         endpoint: SocketAddr,
         wall: u64,
     ) -> Result<DirectoryQuery> {
-        let (requester_network, requester, group) = {
+        let (requester_network, requester, group, expires) = {
             let state = self
                 .management_state()
                 .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
@@ -51,7 +51,19 @@ impl Node {
             let member = state
                 .member(&self.id(), wall)
                 .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
-            (state.network(), self.id(), member.group.map(|group| group.get()))
+            let expires = wall
+                .saturating_add(QUERY_TTL_SECS)
+                .min(entry.relation.expires)
+                .min(member.expires);
+            if expires <= wall {
+                return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
+            }
+            (
+                state.network(),
+                self.id(),
+                member.group.map(|group| group.get()),
+                expires,
+            )
         };
         let query = DirectoryQuery::new(
             relation,
@@ -62,7 +74,7 @@ impl Node {
             list,
             target,
             wall,
-            wall.saturating_add(QUERY_TTL_SECS),
+            expires,
         )?;
         let query = self.sign_peering_directory_query(query, relation, wall)?;
         let encoded = query.encode()?;
