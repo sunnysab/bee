@@ -13,7 +13,7 @@ use bee_core::{
         privacy_relay::{
             CircuitId, PrivacyRelayHandshake, PrivacyRelayHandshakeFrame, PrivacyRelayTransport,
             PrivacyRelayTransportFrame, RelayCredential, RelayEndpoint, RelayId, RelayInner, RelayQuota,
-            RelayRegistration, RelaySession, RelaySessionKey,
+            RelayRegistration, RelaySession, RelaySessionKey, RendezvousId, RendezvousStore, SealedRendezvous,
         },
     },
 };
@@ -38,6 +38,7 @@ pub(crate) struct PrivacyWireState {
     endpoints: BTreeMap<(RelayId, CircuitId), (RelayId, CircuitId)>,
     channel_quotas: BTreeMap<(RelayId, CircuitId), RelayQuota>,
     session_relays: BTreeMap<RelaySessionKey, RelayId>,
+    rendezvous: RendezvousStore,
     delivered: VecDeque<(RelayId, CircuitId, Vec<u8>)>,
 }
 
@@ -105,6 +106,7 @@ impl PrivacyWireState {
         for key in revoked_keys {
             self.session_relays.remove(&key);
         }
+        self.rendezvous.remove_relation(relation);
         self.delivered.clear();
     }
 
@@ -168,7 +170,11 @@ fn seal_inner(relay_id: RelayId, transport: &mut PrivacyRelayTransport, inner: R
 
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
-    fn privacy_relation_remote(&self, relation: PeeringRelationId, wall: u64) -> Result<(NetworkId, [u8; 32])> {
+    pub(crate) fn privacy_relation_remote(
+        &self,
+        relation: PeeringRelationId,
+        wall: u64,
+    ) -> Result<(NetworkId, [u8; 32])> {
         let state = self
             .management_state()
             .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
@@ -415,6 +421,38 @@ impl Node {
             .channels
             .iter()
             .find_map(|(circuit, target)| (*target == peer).then_some(*circuit))
+    }
+
+    /// 在本网会合服务保存有期限的不透明记录；存储只按关系与随机索引检索。
+    pub fn privacy_relay_rendezvous_insert(
+        &mut self,
+        relation: PeeringRelationId,
+        sealed: SealedRendezvous,
+        wall: u64,
+    ) -> Result<()> {
+        let _ = self.privacy_relation_remote(relation, wall)?;
+        self.peering
+            .enforcement
+            .privacy
+            .rendezvous
+            .insert(relation, sealed, wall)
+    }
+
+    pub fn privacy_relay_rendezvous_lookup(
+        &self,
+        relation: PeeringRelationId,
+        index: RendezvousId,
+        wall: u64,
+    ) -> Option<SealedRendezvous> {
+        self.peering
+            .enforcement
+            .privacy
+            .rendezvous
+            .lookup(relation, index, wall)
+    }
+
+    pub fn privacy_relay_rendezvous_remove(&mut self, relation: PeeringRelationId, index: RendezvousId) -> bool {
+        self.peering.enforcement.privacy.rendezvous.remove(relation, index)
     }
 
     /// 取出经提供者转发后到达的端到端密文和本地通道编号。
@@ -1079,10 +1117,14 @@ mod tests {
     use crate::test_support::TempDir;
     use bee_core::{
         NodeId,
-        identity::Identity,
+        identity::{Identity, Trust},
         management::{self as gov, Action, Op, OperationClaims, PERMANENT},
         membership::{Ticket, TicketClaims},
-        peering::authorization::{PeeringMemberSelector, PeeringRelationId, PeeringRevocation, RevocationPurpose},
+        peering::{
+            authorization::{PeeringMemberSelector, PeeringRelationId, PeeringRevocation, RevocationPurpose},
+            privacy_relay::{RendezvousId, RendezvousKey},
+        },
+        session::Handshake,
     };
     use std::{
         net::SocketAddr,
@@ -1148,6 +1190,42 @@ mod tests {
     fn deliver(node: &mut Node, remote: SocketAddr, bytes: Vec<u8>) {
         let mut bytes = bytes;
         node.datagram_at(0, remote, &mut bytes, WALL, 0, true).unwrap();
+    }
+
+    fn ipv4_packet(payload: &[u8]) -> Vec<u8> {
+        let total = 20 + payload.len();
+        let mut packet = vec![0u8; total];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[10, 1, 0, 1]);
+        packet[16..20].copy_from_slice(&[10, 1, 0, 2]);
+        packet[20..].copy_from_slice(payload);
+        packet
+    }
+
+    fn relay_round(
+        from: &mut Node,
+        to: &mut Node,
+        provider: &mut Node,
+        relay_id: RelayId,
+        provider_address: SocketAddr,
+        circuit: CircuitId,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        from.privacy_relay_send(relay_id, provider_address, 0, circuit, payload, WALL, 0)
+            .unwrap();
+        let (remote, data) = receive(provider);
+        if payload.len() >= 32 {
+            assert!(!data.windows(32).any(|window| window == &payload[..32]));
+        }
+        deliver(provider, remote, data);
+        let (from_provider, forwarded) = receive(to);
+        deliver(to, from_provider, forwarded);
+        let mut delivered = to.privacy_relay_delivered();
+        assert_eq!(delivered.len(), 1);
+        delivered.remove(0).2
     }
 
     #[test]
@@ -1350,17 +1428,35 @@ mod tests {
             .privacy_relay_channel(relay_y, b_address, 0, relay_x)
             .expect("y channel");
 
-        let opaque: Vec<u8> = (0..256).map(|value| (value as u8).wrapping_mul(37)).collect();
-        x.privacy_relay_send(relay_x, b_address, 0, x_circuit, &opaque, WALL, 0)
-            .unwrap();
-        let (remote, data) = receive(&mut b);
-        assert!(!data.windows(64).any(|window| window == &opaque[..64]));
-        deliver(&mut b, remote, data);
-        let (from_b, forwarded) = receive(&mut y);
-        deliver(&mut y, from_b, forwarded);
-        assert_eq!(y.privacy_relay_delivered(), vec![(relay_x, y_circuit, opaque.clone())]);
+        let mut member_trust = Trust::new([1; 6]);
+        member_trust.add(x.identity.public(), true, true);
+        member_trust.add(y.identity.public(), true, true);
+        let mut initiator = Handshake::new(&x.identity, &member_trust, y_id, true, [9; 16], WALL).unwrap();
+        let mut responder = Handshake::new(&y.identity, &member_trust, x_id, false, [9; 16], WALL).unwrap();
+        let handshake_first = initiator.write().unwrap();
+        let first = relay_round(&mut x, &mut y, &mut b, relay_x, b_address, x_circuit, &handshake_first);
+        responder.read(&first, &member_trust, WALL).unwrap();
+        let second = responder.write().unwrap();
+        let second = relay_round(&mut y, &mut x, &mut b, relay_y, b_address, y_circuit, &second);
+        initiator.read(&second, &member_trust, WALL).unwrap();
+        let third = initiator.write().unwrap();
+        let third = relay_round(&mut x, &mut y, &mut b, relay_x, b_address, x_circuit, &third);
+        responder.read(&third, &member_trust, WALL).unwrap();
+        let sender_session = initiator.finish(0).unwrap();
+        let mut receiver_session = responder.finish(0).unwrap();
+        let payload: Vec<u8> = (0..256).map(|value| (value as u8).wrapping_mul(37)).collect();
+        let inner_ciphertext = sender_session.encrypt(&ipv4_packet(&payload), 1, 64, 0).unwrap();
+        let received = relay_round(&mut x, &mut y, &mut b, relay_x, b_address, x_circuit, &inner_ciphertext);
+        assert_eq!(receiver_session.decrypt(&received).unwrap(), ipv4_packet(&payload));
         assert!(b.privacy_relay_delivered().is_empty());
-        assert!(b.peering.enforcement.privacy.providers.contains_key(&relay_x));
+        let relay_x_record = b
+            .peering
+            .enforcement
+            .privacy
+            .providers
+            .get(&relay_x)
+            .expect("provider session");
+        assert!(!relay_x_record.transport.binding().is_empty());
         assert!(b.peering.enforcement.privacy.providers.contains_key(&relay_y));
         assert!(
             !b.peering
@@ -1369,6 +1465,27 @@ mod tests {
                 .providers
                 .contains_key(&RelayId::from_bytes(x_id[..16].try_into().unwrap()).unwrap_or(relay_x))
         );
+        let key = RendezvousKey::generate().unwrap();
+        let index = RendezvousId::random().unwrap();
+        let location = b"y-relay-location".to_vec();
+        let sealed = key.seal(relation, index, WALL + 50, &location).unwrap();
+        y.privacy_relay_rendezvous_insert(relation, sealed.clone(), WALL)
+            .unwrap();
+        let stored = y
+            .privacy_relay_rendezvous_lookup(relation, index, WALL + 1)
+            .expect("stored rendezvous");
+        assert_eq!(stored, sealed);
+        assert!(
+            !stored
+                .ciphertext
+                .windows(location.len())
+                .any(|window| window == location)
+        );
+        assert_eq!(key.open(relation, &stored, WALL + 1).unwrap(), location);
+        assert!(x.privacy_relay_rendezvous_lookup(relation, index, WALL + 1).is_none());
+        assert!(y.privacy_relay_rendezvous_remove(relation, index));
+        assert!(y.privacy_relay_rendezvous_lookup(relation, index, WALL + 1).is_none());
+        let _ = third;
 
         x.privacy_relay_close(relay_x, b_address, 0, x_circuit, WALL, 0)
             .unwrap();
@@ -1378,7 +1495,7 @@ mod tests {
         deliver(&mut y, from_b, close_peer);
         assert!(y.privacy_relay_channel(relay_y, b_address, 0, relay_x).is_none());
         assert!(
-            x.privacy_relay_send(relay_x, b_address, 0, x_circuit, &opaque, WALL, 0)
+            x.privacy_relay_send(relay_x, b_address, 0, x_circuit, &payload, WALL, 0)
                 .is_err()
         );
 

@@ -1749,6 +1749,14 @@ impl RendezvousStore {
         }
     }
 
+    pub fn remove_relation(&mut self, relation: PeeringRelationId) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|(entry_relation, _), _| *entry_relation != relation);
+        self.bytes = self.entries.values().map(|entry| entry.ciphertext.len()).sum();
+        before - self.entries.len()
+    }
+
     pub fn prune(&mut self, now: u64) {
         let mut freed = 0usize;
         self.entries.retain(|_, entry| {
