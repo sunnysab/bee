@@ -80,6 +80,7 @@ impl Node {
             {
                 self.peering_prepare_member_credential(relation, None, true, false, wall)?;
             }
+            self.privacy_relay_tick(relation, wall)?;
             if !self.peering_can_issue(relation, wall) {
                 continue;
             }

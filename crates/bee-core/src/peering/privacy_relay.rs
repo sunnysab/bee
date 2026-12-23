@@ -1530,7 +1530,7 @@ pub const RENDEZVOUS_STORE_CAPACITY: usize = 1024;
 pub const RENDEZVOUS_STORE_BYTES: usize = 256 * 1024;
 const RENDEZVOUS_DOMAIN: &[u8] = b"bee-privacy-relay-rendezvous-v1\0";
 
-/// 借用网络内部会合记录的随机索引，不由长期 NodeID 派生。
+/// 借用网络内部会合记录的不透明索引，不对提供者暴露可关联的长期标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RendezvousId([u8; 16]);
 
@@ -1566,6 +1566,10 @@ pub struct RendezvousKey {
 impl RendezvousKey {
     pub fn generate() -> Result<Self> {
         Self::from_bytes(Zeroizing::new(random()?))
+    }
+
+    pub fn from_slice(raw: &[u8; 32]) -> Result<Self> {
+        Self::from_bytes(Zeroizing::new(*raw))
     }
 
     pub fn from_bytes(raw: Zeroizing<[u8; 32]>) -> Result<Self> {
@@ -1610,6 +1614,23 @@ impl RendezvousKey {
                 ciphertext,
                 expires,
             })
+    }
+
+    /// 由本网会合密钥和成员身份派生不透明索引，使同网成员无需另传随机索引即可查找位置。
+    pub fn index_for(&self, relation: PeeringRelationId, member: NodeId) -> Result<RendezvousId> {
+        use hmac::{Hmac, KeyInit, Mac};
+        use sha2::Sha256;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&*self.raw).map_err(|_| Error::Invalid("RENDEZVOUS_INDEX_KEY"))?;
+        mac.update(b"bee-privacy-relay-rendezvous-index-v1\0");
+        mac.update(&relation.bytes());
+        mac.update(&member);
+        let digest = mac.finalize().into_bytes();
+        let mut index = [0u8; 16];
+        index.copy_from_slice(&digest[..16]);
+        if index.iter().all(|byte| *byte == 0) {
+            index[15] = 1;
+        }
+        RendezvousId::from_bytes(index)
     }
 
     pub fn open(&self, relation: PeeringRelationId, sealed: &SealedRendezvous, now: u64) -> Result<Vec<u8>> {
@@ -2403,6 +2424,17 @@ mod tests {
     fn rendezvous_records_are_encrypted_bounded_and_split_by_relation() {
         let key = RendezvousKey::generate().unwrap();
         let index = RendezvousId::random().unwrap();
+        let target = [0x44; 32];
+        let derived = key.index_for(relation(), target).unwrap();
+        assert_eq!(derived, key.index_for(relation(), target).unwrap());
+        assert_ne!(derived, key.index_for(relation(), [0x45; 32]).unwrap());
+        assert_ne!(
+            derived,
+            RendezvousKey::generate()
+                .unwrap()
+                .index_for(relation(), target)
+                .unwrap()
+        );
         let plaintext = [0x11u8; 32].repeat(4);
         let sealed = key.seal(relation(), index, NOW + 60, &plaintext).unwrap();
         let encoded = &sealed.ciphertext;

@@ -437,7 +437,7 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 | `RVS1` 会合密文记录 | `magic \|\| schema:u8=1 \|\| index[16] \|\| nonce[12] \|\| expires:u64 \|\| ciphertext_len:u16 \|\| ciphertext`；密文长度 1–`RENDEZVOUS_MAX_BYTES+16`，服务端不解析内容、不保存成员身份 |
 | `RVRQ` / `RVRS` 在线会合存取 | `RVRQ \|\| schema:u8=1 \|\| credential_len:u16 \|\| PMC1[credential_len] \|\| relation[32] \|\| index[16] \|\| issued:u64 \|\| operation:u8 \|\| [record_len:u16 \|\| RVS1] \|\| signature[64]`；operation 1 Get、2 Put、3 Delete，签名为临时持有者 Ed25519 私钥对 `bee-privacy-relay-rendezvous-request-v1\0` 域与请求体的签名。`RVRS \|\| schema:u8=1 \|\| relation[32] \|\| index[16] \|\| status:u8 \|\| [record_len:u16 \|\| RVS1]`；status 0 Miss、1 Hit、2 Stored、3 Deleted、4 Denied。请求最大 3072 字节，服务端检查请求时间在 120 秒窗口内、凭据签发网络、关系有效性、Data/Relay 权限和持有者签名 |
 | 隐私中继握手 | `Noise_XX_25519_ChaChaPoly_BLAKE2s`，prologue 为 `"bee-privacy-relay-noise-v1\0" \|\| relation[32] \|\| relay_id[16] \|\| provider[32] \|\| credential_digest[32]`。临时持有者发起，第一消息携带 32 字节挑战；提供者第二消息签名提供者 Ed25519 公钥与 Noise 静态公钥；持有者验证 `node_id(provider_public) == provider` 与远端静态公钥一致；提供者第三消息后核对持有者 Noise 公钥等于 PRC1。握手完成后使用独立 Noise 传输密钥，不能复用实名动态会话 |
-| 会合记录 | 随机 16 字节 index 加不透明 AEAD 密文；AAD 绑定关系、index 和到期时间，使用独立于提供者的借用网络会合密钥。记录不保存长期 NodeID/RelayID 明文索引，有界容量与期限；节点 `RendezvousStore` API 按关系和索引存查，撤销关系时清理 |
+| 会合记录 | 16 字节不透明 index（可随机，或由借用网络会合密钥对 `bee-privacy-relay-rendezvous-index-v1\0 || relation[32] || member[32]` 做 HMAC-SHA256 取前 16 字节）加不透明 AEAD 密文；AAD 绑定关系、index 和到期时间，使用独立于提供者的借用网络会合密钥。记录不向提供者暴露长期 NodeID/RelayID 明文，有界容量与期限；节点 `RendezvousStore` API 按关系和索引存查，撤销关系时清理 |
 
 ## 重新入网对象
 

@@ -872,7 +872,7 @@ impl Bridge {
         node: &mut Node,
         addresses: &BTreeMap<IpAddr, NodeId>,
         local: &[IpAddr],
-        clock @ (_, now): (u64, u64),
+        clock @ (wall, now): (u64, u64),
     ) {
         if self.waiting.is_empty() {
             return;
@@ -898,7 +898,7 @@ impl Bridge {
                 || queued.routing != node.routing_version()
                 || queued.epoch.is_some() && queued.epoch != epoch
                 || !target_matches
-                || !node.mesh_target_registered(peer)
+                || (!node.mesh_target_registered(peer) && !node.privacy_relay_member_ready(peer, wall))
                 || node.is_aggregate_flow(flow)
                 || node.check_management_access(peer, true, Some(now)).is_err()
             {
@@ -912,12 +912,22 @@ impl Bridge {
                 continue;
             }
             queued.epoch = epoch;
-            if !node.mesh_path_ready(peer, now) {
+            if !node.mesh_path_ready(peer, now) && !node.privacy_relay_member_ready(peer, wall) {
                 self.waiting.push_back(queued);
                 continue;
             }
             self.waiting_bytes -= capacity;
             let sent = match queued.source {
+                WaitingSource::Tun(packet) if !node.mesh_path_ready(peer, now) => {
+                    match self.local_privacy_relay(node, peer, packet, clock) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            self.stats.dropped += 1;
+                            node.record_drop(error);
+                            false
+                        }
+                    }
+                }
                 WaitingSource::Tun(packet) => {
                     let result = node
                         .send_mesh_outcome(peer, flow, &packet, 8, now)
@@ -1089,6 +1099,9 @@ impl Bridge {
                 && (addresses.get(&flow.destination) == Some(&peer)
                     || node.peering_member_authorizes_remote(peer, flow.source, flow.destination, now) == Some(true))
             {
+                if addresses.get(&flow.destination) == Some(&peer) {
+                    let _ = node.privacy_relay_request_member(peer, clock.0);
+                }
                 if let Err(error) = self.wait_for_path(node, peer, flow, WaitingSource::Tun(packet), now) {
                     self.stats.dropped += 1;
                     node.record_drop(error);

@@ -47,7 +47,17 @@ pub(crate) struct PrivacyWireState {
     rendezvous: RendezvousStore,
     rendezvous_pending: BTreeSet<(PeeringRelationId, RendezvousId)>,
     rendezvous_results: BTreeMap<(PeeringRelationId, RendezvousId), Option<SealedRendezvous>>,
+    rendezvous_controls: BTreeMap<PeeringRelationId, RendezvousControl>,
+    rendezvous_fetches: BTreeMap<(PeeringRelationId, NodeId), u64>,
+    connect_members: BTreeMap<(RelayId, RelayId), (PeeringRelationId, NodeId)>,
     delivered: VecDeque<(RelayId, CircuitId, Vec<u8>)>,
+}
+
+struct RendezvousControl {
+    service_address: SocketAddr,
+    socket: usize,
+    key: RendezvousKey,
+    last_published: Option<(RelayId, u64)>,
 }
 
 struct ProviderPending {
@@ -90,6 +100,26 @@ struct HolderSession {
 impl PrivacyWireState {
     pub(crate) fn has_active_holder(&self, relation: PeeringRelationId, wall: u64) -> bool {
         self.holder_expiry(relation, wall).is_some()
+    }
+
+    fn holder_for_relation(
+        &self,
+        relation: PeeringRelationId,
+        wall: u64,
+    ) -> Option<(RelayId, NodeId, SocketAddr, usize, u64)> {
+        self.holders
+            .values()
+            .filter(|session| session.relation == relation && session.expires > wall)
+            .max_by_key(|session| session.expires)
+            .map(|session| {
+                (
+                    session.relay_id,
+                    session.provider,
+                    session.provider_address,
+                    session.socket,
+                    session.expires,
+                )
+            })
     }
 
     pub(crate) fn holder_expiry(&self, relation: PeeringRelationId, wall: u64) -> Option<u64> {
@@ -138,6 +168,9 @@ impl PrivacyWireState {
         self.rendezvous.remove_relation(relation);
         self.rendezvous_pending.retain(|(entry, _)| *entry != relation);
         self.rendezvous_results.retain(|(entry, _), _| *entry != relation);
+        self.rendezvous_controls.remove(&relation);
+        self.rendezvous_fetches.retain(|(entry, _), _| *entry != relation);
+        self.connect_members.retain(|_, (entry, _)| *entry != relation);
         self.delivered.clear();
     }
 
@@ -983,8 +1016,12 @@ impl Node {
         if session.expires <= wall {
             return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
         }
+        let relay_id = session.relay_id;
+        let provider_address = session.provider_address;
+        let socket = session.socket;
         let plaintext = session.transport.open(ciphertext)?;
         let inner = RelayInner::decode(&plaintext)?;
+        let mut accepted_target = None;
         match inner {
             RelayInner::ConnectResult { accepted, circuit } => {
                 let target = session.pending_target.take();
@@ -992,13 +1029,14 @@ impl Node {
                     (true, Some(circuit)) => {
                         let target = target.ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
                         session.channels.insert(circuit, target);
+                        accepted_target = Some((circuit, target));
                     }
                     (false, None) => {}
                     _ => return Err(Error::Rpc(RpcFailure::PeeringRelayDenied)),
                 }
             }
             RelayInner::ChannelReady { peer, circuit } => {
-                if peer == session.relay_id {
+                if peer == relay_id {
                     return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
                 }
                 session.channels.insert(circuit, peer);
@@ -1031,12 +1069,9 @@ impl Node {
                 session.channels.remove(&circuit);
             }
             RelayInner::ConnectAsk { requester } => {
-                if requester == session.relay_id {
+                if requester == relay_id {
                     return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
                 }
-                let relay_id = session.relay_id;
-                let provider_address = session.provider_address;
-                let socket = session.socket;
                 let frame = seal_inner(
                     relay_id,
                     &mut session.transport,
@@ -1048,6 +1083,21 @@ impl Node {
                 responses.push((socket, provider_address, frame));
             }
             _ => return Err(Error::Rpc(RpcFailure::PeeringRelayDenied)),
+        }
+        if let Some((circuit, target)) = accepted_target {
+            let connect_key = (relay_id, target);
+            if let Some((relation, peer)) = self.peering.enforcement.privacy.connect_members.remove(&connect_key) {
+                self.privacy_relay_member_connect(
+                    relay_id,
+                    provider_address,
+                    socket,
+                    circuit,
+                    relation,
+                    peer,
+                    wall,
+                    0,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1148,6 +1198,262 @@ impl Node {
             RendezvousOperation::Delete,
             wall,
         )
+    }
+
+    /// 登记本关系的会合服务地址和本网共享会合密钥；后续调度自动发布位置并按需查询成员。
+    pub fn privacy_relay_set_rendezvous_endpoint(
+        &mut self,
+        relation: PeeringRelationId,
+        service_address: SocketAddr,
+        socket: usize,
+        key: [u8; 32],
+        wall: u64,
+    ) -> Result<()> {
+        if key.iter().all(|byte| *byte == 0) || service_address.port() == 0 {
+            return Err(Error::Rpc(RpcFailure::InvalidArgument));
+        }
+        let local = self.transports.udp_local(socket)?;
+        if local.is_ipv6() != service_address.is_ipv6() {
+            return Err(Error::Path(bee_core::PathError::SocketFamilyMismatch));
+        }
+        let _ = self.privacy_relation_remote(relation, wall)?;
+        let key = RendezvousKey::from_slice(&key)?;
+        self.peering.enforcement.privacy.rendezvous_controls.insert(
+            relation,
+            RendezvousControl {
+                service_address,
+                socket,
+                key,
+                last_published: None,
+            },
+        );
+        self.peering
+            .enforcement
+            .privacy
+            .rendezvous_fetches
+            .retain(|(entry, _), _| *entry != relation);
+        Ok(())
+    }
+
+    /// 在已配置会合服务的同网关系中按目标成员派生索引并查询临时转发位置。
+    pub(crate) fn privacy_relay_request_member(&mut self, peer: NodeId, wall: u64) -> Result<bool> {
+        if self.privacy_relay_member_ready(peer, wall) {
+            return Ok(false);
+        }
+        let relations = self
+            .peering
+            .enforcement
+            .privacy
+            .rendezvous_controls
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        for relation in relations {
+            if self
+                .peering
+                .enforcement
+                .privacy
+                .rendezvous_fetches
+                .get(&(relation, peer))
+                .is_some_and(|sent| wall.saturating_sub(*sent) < 10)
+            {
+                continue;
+            }
+            if self
+                .peering
+                .enforcement
+                .privacy
+                .holder_for_relation(relation, wall)
+                .is_none()
+                || self
+                    .peering
+                    .enforcement
+                    .relation_wire
+                    .local_credential(relation, wall)
+                    .is_none()
+            {
+                continue;
+            }
+            let (service_address, socket, index) = {
+                let control = self
+                    .peering
+                    .enforcement
+                    .privacy
+                    .rendezvous_controls
+                    .get(&relation)
+                    .expect("collected configured relation");
+                (
+                    control.service_address,
+                    control.socket,
+                    control.key.index_for(relation, peer)?,
+                )
+            };
+            self.peering
+                .enforcement
+                .privacy
+                .rendezvous_fetches
+                .insert((relation, peer), wall);
+            self.privacy_relay_rendezvous_get(service_address, socket, relation, index, wall)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// 周期推进已配置关系的会合发布、查询结果处理和按需通道建立。
+    pub(crate) fn privacy_relay_tick(&mut self, relation: PeeringRelationId, wall: u64) -> Result<()> {
+        if !self
+            .peering
+            .enforcement
+            .privacy
+            .rendezvous_controls
+            .contains_key(&relation)
+        {
+            return Ok(());
+        }
+        let fetches = self
+            .peering
+            .enforcement
+            .privacy
+            .rendezvous_fetches
+            .iter()
+            .filter(|((entry, _), _)| *entry == relation)
+            .map(|((_, peer), sent)| (*peer, *sent))
+            .collect::<Vec<_>>();
+        for (peer, sent) in fetches {
+            let index = {
+                let control = self
+                    .peering
+                    .enforcement
+                    .privacy
+                    .rendezvous_controls
+                    .get(&relation)
+                    .expect("checked relation control");
+                control.key.index_for(relation, peer)?
+            };
+            let Some(result) = self
+                .peering
+                .enforcement
+                .privacy
+                .rendezvous_results
+                .remove(&(relation, index))
+            else {
+                if wall.saturating_sub(sent) >= 10 {
+                    // 允许下一批业务触发查询，不在网络静默期间无限重试。
+                    self.peering
+                        .enforcement
+                        .privacy
+                        .rendezvous_fetches
+                        .remove(&(relation, peer));
+                }
+                continue;
+            };
+            self.peering
+                .enforcement
+                .privacy
+                .rendezvous_fetches
+                .remove(&(relation, peer));
+            let Some(sealed) = result else {
+                continue;
+            };
+            let location = {
+                let control = self
+                    .peering
+                    .enforcement
+                    .privacy
+                    .rendezvous_controls
+                    .get(&relation)
+                    .expect("checked relation control");
+                let plaintext = control.key.open(relation, &sealed, wall)?;
+                RendezvousLocation::decode(&plaintext)?
+            };
+            let Some((local_relay, _, provider_address, socket, _)) = self
+                .peering
+                .enforcement
+                .privacy
+                .holders
+                .values()
+                .filter(|session| {
+                    session.relation == relation && session.provider == location.provider && session.expires > wall
+                })
+                .max_by_key(|session| session.expires)
+                .map(|session| {
+                    (
+                        session.relay_id,
+                        session.provider,
+                        session.provider_address,
+                        session.socket,
+                        session.expires,
+                    )
+                })
+            else {
+                continue;
+            };
+            self.peering
+                .enforcement
+                .privacy
+                .connect_members
+                .insert((local_relay, location.relay_id), (relation, peer));
+            if let Err(error) =
+                self.privacy_relay_connect(local_relay, provider_address, socket, location.relay_id, wall, 0)
+            {
+                self.peering
+                    .enforcement
+                    .privacy
+                    .connect_members
+                    .remove(&(local_relay, location.relay_id));
+                return Err(error);
+            }
+        }
+        let Some((relay_id, provider, _, _, expires)) =
+            self.peering.enforcement.privacy.holder_for_relation(relation, wall)
+        else {
+            return Ok(());
+        };
+        let (service_address, socket, index, due) = {
+            let control = self
+                .peering
+                .enforcement
+                .privacy
+                .rendezvous_controls
+                .get(&relation)
+                .expect("checked relation control");
+            let index = control.key.index_for(relation, self.id())?;
+            let due = !matches!(
+                control.last_published,
+                Some((last_relay, at)) if last_relay == relay_id && wall.saturating_sub(at) < 45
+            );
+            (control.service_address, control.socket, index, due)
+        };
+        if !due
+            || self
+                .peering
+                .enforcement
+                .relation_wire
+                .local_credential(relation, wall)
+                .is_none()
+        {
+            return Ok(());
+        }
+        let expires = wall.saturating_add(60).min(expires);
+        if expires <= wall {
+            return Ok(());
+        }
+        let sealed = {
+            let control = self
+                .peering
+                .enforcement
+                .privacy
+                .rendezvous_controls
+                .get(&relation)
+                .expect("checked relation control");
+            let location = RendezvousLocation { provider, relay_id }.encode()?;
+            control.key.seal(relation, index, expires, &location)?
+        };
+        self.privacy_relay_rendezvous_put(service_address, socket, relation, sealed, wall)?;
+        if let Some(control) = self.peering.enforcement.privacy.rendezvous_controls.get_mut(&relation) {
+            control.last_published = Some((relay_id, wall));
+        }
+        Ok(())
     }
 
     /// 将本机已认证的临时转发位置加密后发布到在线会合服务。
@@ -2045,49 +2351,39 @@ mod tests {
         y.peering_prepare_member_credential(relation, None, true, false, WALL)
             .unwrap();
 
-        let online_key = RendezvousKey::generate().unwrap();
-        let online_index = RendezvousId::random().unwrap();
         let y_service = y.transports.udp_local(0).unwrap();
-        y.privacy_relay_rendezvous_publish_location(
-            y_service,
-            0,
-            relation,
-            &online_key,
-            online_index,
-            b_id,
-            relay_y,
-            WALL,
-        )
-        .unwrap();
+        let rendezvous_key = [7; 32];
+        x.privacy_relay_set_rendezvous_endpoint(relation, y_service, 0, rendezvous_key, WALL)
+            .unwrap();
+        y.privacy_relay_set_rendezvous_endpoint(relation, y_service, 0, rendezvous_key, WALL)
+            .unwrap();
+
+        y.privacy_relay_tick(relation, WALL).unwrap();
         let (remote, request) = receive(&mut y);
         assert!(request.starts_with(b"RVRQ"));
         deliver(&mut y, remote, request);
         let (remote, response) = receive(&mut y);
         assert!(response.starts_with(b"RVRS"));
         deliver(&mut y, remote, response);
-        assert_eq!(
-            y.privacy_relay_rendezvous_take_result(relation, online_index),
-            Some(None)
-        );
-        x.privacy_relay_rendezvous_get(y_service, 0, relation, online_index, WALL)
-            .unwrap();
+
+        assert!(x.privacy_relay_request_member(y_id, WALL).unwrap());
         let (remote, request) = receive(&mut y);
         assert!(request.starts_with(b"RVRQ"));
         deliver(&mut y, remote, request);
         let (from_y, response) = receive(&mut x);
         assert!(response.starts_with(b"RVRS"));
         deliver(&mut x, from_y, response);
-        let location = x
-            .privacy_relay_rendezvous_take_location(relation, online_index, &online_key, WALL + 1)
-            .unwrap()
-            .expect("rendezvous hit");
-        assert_eq!(location.provider, b_id);
-        let learned_relay = location.relay_id;
-        assert_eq!(learned_relay, relay_y);
 
-        x.privacy_relay_connect(relay_x, b_address, 0, learned_relay, WALL, 0)
-            .unwrap();
+        x.privacy_relay_tick(relation, WALL).unwrap();
+        let (remote, request) = receive(&mut y);
+        assert!(request.starts_with(b"RVRQ"));
+        deliver(&mut y, remote, request);
+        let (from_y, response) = receive(&mut x);
+        assert!(response.starts_with(b"RVRS"));
+        deliver(&mut x, from_y, response);
+
         let (remote, connect) = receive(&mut b);
+        assert!(connect.starts_with(b"PRT1"));
         assert!(
             !connect
                 .windows(32)
@@ -2102,6 +2398,24 @@ mod tests {
         deliver(&mut x, from_b, result);
         let (from_b, ready) = receive(&mut y);
         deliver(&mut y, from_b, ready);
+
+        // ConnectResult 触发自动内层成员握手。
+        let (remote, first) = receive(&mut b);
+        assert!(first.starts_with(b"PRT1"));
+        deliver(&mut b, remote, first);
+        let (from_b, first) = receive(&mut y);
+        deliver(&mut y, from_b, first);
+        let (remote, second) = receive(&mut b);
+        deliver(&mut b, remote, second);
+        let (from_b, second) = receive(&mut x);
+        deliver(&mut x, from_b, second);
+        let (remote, third) = receive(&mut b);
+        deliver(&mut b, remote, third);
+        let (from_b, third) = receive(&mut y);
+        deliver(&mut y, from_b, third);
+        assert!(x.privacy_relay_member_ready(y_id, WALL));
+        assert!(y.privacy_relay_member_ready(x_id, WALL));
+
         let x_circuit = x
             .privacy_relay_channel(relay_x, b_address, 0, relay_y)
             .expect("x channel");
@@ -2168,23 +2482,6 @@ mod tests {
         assert!(y.privacy_relay_rendezvous_lookup(relation, index, WALL + 1).is_none());
         let _ = third;
 
-        x.privacy_relay_member_connect(relay_x, b_address, 0, x_circuit, relation, y_id, WALL, 0)
-            .unwrap();
-        let (remote, first) = receive(&mut b);
-        assert!(first.starts_with(b"PRT1"));
-        deliver(&mut b, remote, first);
-        let (from_b, first) = receive(&mut y);
-        deliver(&mut y, from_b, first);
-        let (remote, second) = receive(&mut b);
-        deliver(&mut b, remote, second);
-        let (from_b, second) = receive(&mut x);
-        deliver(&mut x, from_b, second);
-        let (remote, third_member) = receive(&mut b);
-        deliver(&mut b, remote, third_member);
-        let (from_b, third_member) = receive(&mut y);
-        deliver(&mut y, from_b, third_member);
-        assert!(x.privacy_relay_member_ready(y_id, WALL));
-        assert!(y.privacy_relay_member_ready(x_id, WALL));
         let status = x.peering_relation_status(WALL, 0);
         let relation_status = status
             .iter()
