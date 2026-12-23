@@ -256,7 +256,9 @@ impl Host {
                         node.peering_relation_send_ip(relation, peer, &packet, wall, now)?;
                         return Ok(());
                     }
-                    if let Some(peer) = node.privacy_relay_member_route(flow.destination, wall) {
+                    if let Some(peer) = node.privacy_relay_member_route(flow.destination, wall)
+                        && !(peers.get(&flow.destination) == Some(&peer) && node.mesh_path_ready(peer, now))
+                    {
                         node.privacy_relay_member_send_ip(peer, &packet, wall, now)?;
                         return Ok(());
                     }

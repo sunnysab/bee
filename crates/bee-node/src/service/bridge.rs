@@ -1042,7 +1042,9 @@ impl Bridge {
                 }
                 continue;
             }
-            if let Some(peer) = node.privacy_relay_member_route(flow.destination, clock.0) {
+            if let Some(peer) = node.privacy_relay_member_route(flow.destination, clock.0)
+                && !(addresses.get(&flow.destination) == Some(&peer) && node.mesh_path_ready(peer, now))
+            {
                 if !node.peering_relation_owns_address(flow.source, clock.0) {
                     self.stats.dropped += 1;
                     continue;
