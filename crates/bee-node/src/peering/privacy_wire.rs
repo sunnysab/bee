@@ -87,6 +87,7 @@ struct HolderPending {
     relation: PeeringRelationId,
     provider: NodeId,
     expires: u64,
+    started: u64,
 }
 
 struct HolderSession {
@@ -255,7 +256,8 @@ impl PrivacyWireState {
         self.rendezvous_pending
             .retain(|_, (_, _, sent)| sent.saturating_add(120) > now);
         self.holders.retain(|_, session| session.expires > now);
-        self.holder_pending.retain(|_, pending| pending.expires > now);
+        self.holder_pending
+            .retain(|_, pending| pending.expires > now && pending.started.saturating_add(10) > now);
         let holders = &self.holders;
         self.connect_members.retain(|(local_relay, _), _| {
             holders
@@ -632,6 +634,7 @@ impl Node {
                 relation: credential.relation,
                 provider: credential.provider,
                 expires: credential.expires,
+                started: wall,
             },
         );
         self.send_udp_checked(socket, None, provider_address, &registration_bytes)?;
