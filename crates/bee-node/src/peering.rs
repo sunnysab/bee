@@ -66,6 +66,7 @@ mod windows_store;
 #[cfg(windows)]
 use windows_store::TicketStore;
 
+mod directory;
 mod dynamic;
 #[cfg(any(target_os = "linux", windows))]
 mod member;

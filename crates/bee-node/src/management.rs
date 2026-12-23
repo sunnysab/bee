@@ -2024,6 +2024,10 @@ impl Node {
     }
 
     /// Last durable facts for diagnostics; use authorized_config for enforcing current access.
+    pub(crate) fn management_signer(&self) -> Option<&Identity> {
+        self.management_plane.as_ref().and_then(|plane| plane.signer.as_ref())
+    }
+
     pub fn management_state(&self) -> Option<&State> {
         self.access_gate
             .management_view

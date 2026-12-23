@@ -6,6 +6,7 @@ use bee_core::{
             PeeringAccessCredential, PeeringAuthorizationFloor, PeeringFlowKey, PeeringFlowTable, PeeringRelationId,
             PeeringRevocation, RevocationPurpose,
         },
+        discovery::{DirectoryCache, DirectoryRecord},
         privacy_relay::{RelayChannelTable, RelayCredential, RelayId, RelayRegistration, RelayRegistry},
     },
 };
@@ -26,6 +27,7 @@ pub(crate) struct EnforcementState {
     pub(super) registrations: BTreeMap<bee_core::peering::privacy_relay::RelayId, (PeeringRelationId, u64)>,
     pub(crate) channels: RelayChannelTable,
     pub(crate) privacy: super::privacy_wire::PrivacyWireState,
+    pub(crate) directory: DirectoryCache<DirectoryRecord>,
     pub(crate) forwarded: BTreeMap<PeeringRelationId, (u64, u64)>,
 }
 
@@ -108,6 +110,7 @@ impl EnforcementState {
             self.registrations.retain(|_, (entry, _)| *entry != relation);
             self.channels.revoke_relation(relation);
             self.privacy.revoke_relation(relation);
+            self.directory.clear_relation(relation);
         }
         Ok(true)
     }

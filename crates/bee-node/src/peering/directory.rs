@@ -1,0 +1,397 @@
+//! 受限跨网目录查询：签名请求、按受众裁剪的签名回复以及本地缓存。
+//!
+//! 查询和回复都以 UDP 原始帧承载；查询者资格、可见字段和枚举权限由两端治理策略分别核验。
+
+use crate::Node;
+use bee_core::{
+    Error, Result, RpcFailure,
+    management::OpId,
+    peering::{
+        authorization::{PeeringPurpose, PeeringRelationId},
+        discovery::{
+            DirectoryCacheKey, DirectoryMember, DirectoryQuery, DirectoryRecord, DiscoveryOutcome,
+            build_directory_view, evaluate_discovery,
+        },
+    },
+};
+use std::net::SocketAddr;
+
+const QUERY_PREFIX: &[u8; 4] = b"PDQ1";
+const RECORD_PREFIX: &[u8; 4] = b"PDR1";
+const QUERY_TTL_SECS: u64 = 60;
+const RECORD_TTL_SECS: u64 = 60;
+const UDP_DIRECTORY_MAX: usize = 1200;
+
+#[cfg(any(target_os = "linux", windows))]
+impl Node {
+    /// 由本网治理根签发受限目录查询并发送到对端入口。
+    #[allow(clippy::too_many_arguments)]
+    pub fn peering_directory_query(
+        &mut self,
+        relation: PeeringRelationId,
+        fields: u8,
+        list: bool,
+        target: Option<bee_core::NodeId>,
+        socket: usize,
+        endpoint: SocketAddr,
+        wall: u64,
+    ) -> Result<DirectoryQuery> {
+        let (requester_network, requester, group) = {
+            let state = self
+                .management_state()
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let entry = state
+                .peering_relation(&relation.bytes())
+                .filter(|entry| entry.relation.active_at(wall))
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let value = &entry.relation;
+            if value.id(state.network(), state.root()).ok() != Some(relation) {
+                return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
+            }
+            let member = state
+                .member(&self.id(), wall)
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            (state.network(), self.id(), member.group.map(|group| group.get()))
+        };
+        let query = DirectoryQuery::new(
+            relation,
+            requester_network,
+            requester,
+            group,
+            fields,
+            list,
+            target,
+            wall,
+            wall.saturating_add(QUERY_TTL_SECS),
+        )?;
+        let signer = self
+            .management_signer()
+            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
+        let query = query.sign(signer)?;
+        let encoded = query.encode()?;
+        if self.send_udp_checked(socket, None, endpoint, &encoded)? != encoded.len() {
+            return Err(Error::Invalid("DIRECTORY_QUERY_SHORT_WRITE"));
+        }
+        Ok(query)
+    }
+
+    pub fn peering_directory_cached(&mut self, relation: PeeringRelationId, wall: u64) -> Option<DirectoryRecord> {
+        let key = DirectoryCacheKey {
+            relation,
+            requester: self.id(),
+            purpose: PeeringPurpose::Discovery,
+            policy_op: self
+                .management_state()
+                .and_then(|state| state.peering_discovery(&relation.bytes()))
+                .map_or(OpId::NONE, |entry| entry.op),
+        };
+        match self.peering.enforcement.directory.get(&key, wall) {
+            Some(Some(record)) => Some(record.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn directory_datagram(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        if bytes.starts_with(QUERY_PREFIX) {
+            self.directory_query_datagram(socket_index, address, bytes, wall)
+        } else if bytes.starts_with(RECORD_PREFIX) {
+            self.directory_record_datagram(bytes, wall)
+        } else {
+            Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "directory datagram",
+                reason: "unknown frame magic",
+            }))
+        }
+    }
+
+    fn directory_query_datagram(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        let query = DirectoryQuery::decode(bytes)?;
+        let relation = query.relation;
+        let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
+        query.verify_for_responder(remote_root, remote_network, relation, wall)?;
+        let response = {
+            let state = self
+                .management_state()
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let relation_entry = state
+                .peering_relation(&relation.bytes())
+                .map(|entry| &entry.relation)
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            if relation_entry.id(state.network(), state.root()).ok() != Some(relation) {
+                return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
+            }
+            let policy_entry = state.peering_discovery(&relation.bytes());
+            let policy = policy_entry.map(|entry| &entry.policy);
+            let outcome = evaluate_discovery(
+                relation_entry,
+                policy,
+                &query.requester_info(),
+                wall,
+                query.list,
+                query.fields,
+            );
+            if !matches!(outcome, DiscoveryOutcome::Allowed { .. }) {
+                // 未授权、枚举禁止和未知目标不返回差异化证据。
+                return Ok(());
+            }
+            let policy = policy.ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let address_view = self.address_view();
+            let mut members = Vec::new();
+            for configured in state.configured_members() {
+                let Some(active) = state.member(&configured.node, wall) else {
+                    continue;
+                };
+                let node = configured.node;
+                let addresses = address_view
+                    .as_ref()
+                    .map(|view| {
+                        view.entries
+                            .iter()
+                            .filter(|entry| {
+                                entry.node == node
+                                    && matches!(entry.phase, bee_core::ipam::Phase::Active)
+                                    && entry.valid_until > wall
+                            })
+                            .map(|entry| entry.address)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                members.push(DirectoryMember {
+                    node,
+                    group: active.group.map(|group| group.get()),
+                    addresses,
+                    services: Vec::new(),
+                });
+            }
+            let Some(mut view) = build_directory_view(relation, policy, outcome, query.target, members, Vec::new())?
+            else {
+                return Ok(());
+            };
+            view.requester = query.requester;
+            let signer = self
+                .management_signer()
+                .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
+            let record =
+                DirectoryRecord::from_view(&view, state.network(), wall, wall.saturating_add(RECORD_TTL_SECS))?
+                    .sign(signer)?;
+            record
+        };
+        let encoded = response.encode()?;
+        if encoded.len() > UDP_DIRECTORY_MAX {
+            return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+        }
+        if self.send_udp_checked(socket_index, None, address, &encoded)? != encoded.len() {
+            return Err(Error::Invalid("DIRECTORY_RESPONSE_SHORT_WRITE"));
+        }
+        Ok(())
+    }
+
+    fn directory_record_datagram(&mut self, bytes: &[u8], wall: u64) -> Result<()> {
+        let record = DirectoryRecord::decode(bytes)?;
+        let relation = record.relation;
+        let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
+        record.verify_for_requester(remote_root, remote_network, relation, self.id(), wall)?;
+        let policy_op = self
+            .management_state()
+            .and_then(|state| state.peering_discovery(&relation.bytes()))
+            .map_or(OpId::NONE, |entry| entry.op);
+        let key = DirectoryCacheKey {
+            relation,
+            requester: self.id(),
+            purpose: PeeringPurpose::Discovery,
+            policy_op,
+        };
+        self.peering
+            .enforcement
+            .directory
+            .insert(key, Some(record.clone()), record.expires, wall)?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+    use bee_core::{
+        NodeId,
+        identity::Identity,
+        management::{
+            self as gov, Action, DISCOVERY_FIELD_MEMBERS, Op, OperationClaims, PERMANENT, PeeringMemberSelector,
+        },
+        membership::{Ticket, TicketClaims},
+        peering::authorization::PeeringRelationId,
+    };
+    use std::{
+        net::SocketAddr,
+        time::{Duration, Instant},
+    };
+
+    const WALL: u64 = crate::peering::tests::WALL;
+
+    fn duplicate_identity(identity: &Identity) -> Identity {
+        let mut bytes = Vec::new();
+        identity.write_private(&mut bytes).unwrap();
+        let mut cursor = bytes.as_slice();
+        Identity::read_private(&mut cursor).unwrap()
+    }
+
+    fn ticket(issuer: &Identity, network: [u8; 6], subject: &Identity) -> Ticket {
+        Ticket::sign(
+            TicketClaims {
+                network,
+                subject: subject.public(),
+                revision: 1,
+                not_before: WALL,
+                expires: u64::MAX,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            issuer,
+        )
+        .unwrap()
+    }
+
+    fn apply_actions(node: &mut Node, root: &Identity, actions: Vec<Action>) {
+        let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);
+        for action in actions {
+            let op = Op::signed(
+                root,
+                OperationClaims {
+                    network: state.network(),
+                    epoch: state.epoch(),
+                    author_seq: state.next_root_sequence().unwrap(),
+                    issued: WALL,
+                    expires: PERMANENT,
+                    capability_proof: gov::OpId::NONE,
+                    parents: Vec::new(),
+                },
+                action,
+            )
+            .unwrap();
+            let commit = state.prepare(op, root, WALL).unwrap();
+            state.accept(commit).unwrap();
+        }
+    }
+
+    fn receive(node: &mut Node) -> (SocketAddr, Vec<u8>) {
+        let mut buffer = vec![0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match node.recv_udp_checked(0, &mut buffer) {
+                Ok((length, remote)) => return (remote, buffer[..length].to_vec()),
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "directory UDP receive timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("directory UDP receive failed: {error:?}"),
+            }
+        }
+    }
+
+    fn deliver(node: &mut Node, remote: SocketAddr, bytes: Vec<u8>) {
+        let mut bytes = bytes;
+        node.datagram_at(0, remote, &mut bytes, WALL, 0, true).unwrap();
+    }
+
+    #[test]
+    fn signed_directory_query_returns_filtered_members_and_caches_record() {
+        let dir = TempDir::new("bee-directory-query");
+        let root_a = Identity::generate().unwrap();
+        let root_b = Identity::generate().unwrap();
+        let a_identity = Identity::generate().unwrap();
+        let b_identity = Identity::generate().unwrap();
+        let a_ticket = ticket(&root_a, [1; 6], &a_identity);
+        let b_ticket = ticket(&root_b, [2; 6], &b_identity);
+        let mut a = crate::peering::tests::bind_member(dir.path(), a_identity, &a_ticket, root_a.public(), "a");
+        let mut b = crate::peering::tests::bind_member(dir.path(), b_identity, &b_ticket, root_b.public(), "b");
+        a.attach_management_signer(duplicate_identity(&root_a)).unwrap();
+        b.attach_management_signer(duplicate_identity(&root_b)).unwrap();
+        let relation = PeeringRelationId::derive([1; 6], &root_a.public(), [2; 6], &root_b.public()).unwrap();
+        let a_id = a.id();
+        let b_id = b.id();
+        let member = |node: NodeId| {
+            Action::AddMember(gov::AddMember {
+                group: None,
+                node,
+                expires: PERMANENT,
+                relay: true,
+                data: true,
+            })
+        };
+        let relation_action = |remote_network, remote_root| {
+            Action::PutPeeringRelation(gov::PeeringRelation {
+                remote_network,
+                remote_root,
+                generation: 1,
+                not_before: WALL - 1,
+                expires: WALL + 300,
+                expected_op: gov::OpId::NONE,
+                enabled: true,
+            })
+        };
+        apply_actions(
+            &mut a,
+            &root_a,
+            vec![member(a_id), relation_action([2; 6], root_b.public())],
+        );
+        apply_actions(
+            &mut b,
+            &root_b,
+            vec![
+                member(b_id),
+                relation_action([1; 6], root_a.public()),
+                Action::PutPeeringDiscovery(gov::PeeringDiscoveryPolicy {
+                    relation,
+                    version: 1,
+                    visibility: gov::DiscoveryVisibility::OnDemand,
+                    audience: PeeringMemberSelector::Fixed(a_id),
+                    targets: PeeringMemberSelector::Dynamic {
+                        group: None,
+                        include_future: true,
+                    },
+                    fields: DISCOVERY_FIELD_MEMBERS,
+                    valid_until: WALL + 200,
+                    expected_op: gov::OpId::NONE,
+                    enabled: true,
+                }),
+            ],
+        );
+        let b_address = b.transports.udp_local(0).unwrap();
+        let query = a
+            .peering_directory_query(relation, DISCOVERY_FIELD_MEMBERS, false, None, 0, b_address, WALL)
+            .unwrap();
+        assert_eq!(query.requester, a_id);
+        let (remote, encoded_query) = receive(&mut b);
+        assert!(encoded_query.starts_with(b"PDQ1"));
+        deliver(&mut b, remote, encoded_query);
+        let (from_b, encoded_record) = receive(&mut a);
+        assert!(encoded_record.starts_with(b"PDR1"));
+        deliver(&mut a, from_b, encoded_record);
+        let record = a
+            .peering_directory_cached(relation, WALL + 1)
+            .expect("verified directory record");
+        assert_eq!(record.publisher_network, [2; 6]);
+        assert_eq!(record.requester, a_id);
+        assert_eq!(record.fields, DISCOVERY_FIELD_MEMBERS);
+        assert!(record.members.iter().any(|member| member.node == b_id));
+        assert!(record.members.iter().all(|member| member.node != a_id));
+        assert!(
+            b.peering_directory_cached(relation, WALL + 1).is_none(),
+            "responder does not cache its own outbound reply"
+        );
+    }
+}

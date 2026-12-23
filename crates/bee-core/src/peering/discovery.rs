@@ -16,7 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
 const DIRECTORY_MAGIC: &[u8; 4] = b"PDR1";
+const DIRECTORY_QUERY_MAGIC: &[u8; 4] = b"PDQ1";
 const DIRECTORY_DOMAIN: &[u8] = b"bee-peering-directory-v1\0";
+const DIRECTORY_QUERY_DOMAIN: &[u8] = b"bee-peering-directory-query-v1\0";
+pub const DIRECTORY_QUERY_MAX_BYTES: usize = 512;
 pub const DIRECTORY_RECORD_MAX_BYTES: usize = 32 * 1024;
 pub const DIRECTORY_MAX_MEMBERS: usize = 256;
 pub const DIRECTORY_MAX_ADDRESSES: usize = 4;
@@ -597,6 +600,298 @@ impl DirectoryRecord {
     }
 }
 
+/// 由借用网络根或获准发现签发者签名的受限查询。回复方据此核验请求者主体和查询范围。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryQuery {
+    pub relation: PeeringRelationId,
+    pub requester_network: NetworkId,
+    pub requester: NodeId,
+    pub group: Option<u32>,
+    pub fields: u8,
+    pub list: bool,
+    pub target: Option<NodeId>,
+    pub not_before: u64,
+    pub expires: u64,
+    pub issuer: [u8; 32],
+    pub delegation: Option<PeeringIssuerDelegation>,
+    pub signature: [u8; 64],
+}
+
+impl DirectoryQuery {
+    pub fn new(
+        relation: PeeringRelationId,
+        requester_network: NetworkId,
+        requester: NodeId,
+        group: Option<u32>,
+        fields: u8,
+        list: bool,
+        target: Option<NodeId>,
+        not_before: u64,
+        expires: u64,
+    ) -> Result<Self> {
+        let query = Self {
+            relation,
+            requester_network,
+            requester,
+            group,
+            fields,
+            list,
+            target,
+            not_before,
+            expires,
+            issuer: [0; 32],
+            delegation: None,
+            signature: [0; 64],
+        };
+        query.validate()?;
+        Ok(query)
+    }
+
+    pub fn with_delegation(mut self, delegation: PeeringIssuerDelegation) -> Result<Self> {
+        if delegation.relation != self.relation
+            || delegation.network != self.requester_network
+            || (self.issuer != [0; 32] && delegation.issuer != self.issuer)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
+        }
+        self.issuer = delegation.issuer;
+        self.delegation = Some(delegation);
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn sign(mut self, issuer: &Identity) -> Result<Self> {
+        if self.issuer != [0; 32] && self.issuer != issuer.public() {
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
+        }
+        self.issuer = issuer.public();
+        self.validate()?;
+        if let Some(delegation) = &self.delegation
+            && delegation.issuer != self.issuer
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
+        }
+        self.signature = issuer.sign(&signed(DIRECTORY_QUERY_DOMAIN, &self.body()?));
+        Ok(self)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.requester_network == [0; 6]
+            || self.requester == [0; 32]
+            || self.group == Some(0)
+            || self.fields == 0
+            || self.fields & !DISCOVERY_FIELDS_ALL != 0
+            || self.target == Some([0; 32])
+            || self.expires <= self.not_before
+            || self.expires.saturating_sub(self.not_before) > 300
+            || self.relation.bytes() == [0; 32]
+        {
+            return Err(DecodeError::InvalidValue {
+                field: "directory query",
+                reason: "invalid network, requester, fields or validity",
+            }
+            .into());
+        }
+        if let Some(delegation) = &self.delegation
+            && (delegation.relation != self.relation
+                || delegation.network != self.requester_network
+                || delegation.issuer != self.issuer)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated));
+        }
+        Ok(())
+    }
+
+    fn body(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(160);
+        out.extend(self.relation.bytes());
+        out.extend(self.requester_network);
+        out.extend(self.requester);
+        match self.group {
+            Some(group) => {
+                out.push(1);
+                out.extend(group.to_be_bytes());
+            }
+            None => out.push(0),
+        }
+        out.push(self.fields);
+        out.push(u8::from(self.list));
+        match self.target {
+            Some(target) => {
+                out.push(1);
+                out.extend(target);
+            }
+            None => out.push(0),
+        }
+        out.extend(self.not_before.to_be_bytes());
+        out.extend(self.expires.to_be_bytes());
+        out.extend(self.issuer);
+        out.push(u8::from(self.delegation.is_some()));
+        if let Some(delegation) = &self.delegation {
+            out.extend(delegation.encode());
+        }
+        Ok(out)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.issuer == [0; 32] {
+            return Err(DecodeError::ZeroField {
+                field: "directory query issuer",
+            }
+            .into());
+        }
+        self.validate()?;
+        let body = self.body()?;
+        if body.len() + 5 + 64 > DIRECTORY_QUERY_MAX_BYTES {
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+        }
+        let mut out = DIRECTORY_QUERY_MAGIC.to_vec();
+        out.push(1);
+        out.extend(body);
+        out.extend(self.signature);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 5 + 64 + 123 || bytes.len() > DIRECTORY_QUERY_MAX_BYTES || &bytes[..4] != DIRECTORY_QUERY_MAGIC
+        {
+            return Err(DecodeError::InvalidLength {
+                field: "directory query",
+                expected: DIRECTORY_QUERY_MAX_BYTES,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        if bytes[4] != 1 {
+            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
+        }
+        let end = bytes.len() - 64;
+        let signature = bytes[end..].try_into().expect("checked query signature");
+        let mut r = Reader::new(&bytes[5..end]);
+        let relation = PeeringRelationId::from_bytes(r.array()?)?;
+        let requester_network = r.array()?;
+        let requester = r.array()?;
+        let group = match r.byte()? {
+            0 => None,
+            1 => Some(r.u32()?),
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "directory query group",
+                    reason: "group flag must be zero or one",
+                }
+                .into());
+            }
+        };
+        let fields = r.byte()?;
+        let list = match r.byte()? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "directory query list",
+                    reason: "list flag must be zero or one",
+                }
+                .into());
+            }
+        };
+        let target = match r.byte()? {
+            0 => None,
+            1 => Some(r.array()?),
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "directory query target",
+                    reason: "target flag must be zero or one",
+                }
+                .into());
+            }
+        };
+        let not_before = r.u64()?;
+        let expires = r.u64()?;
+        let issuer = r.array()?;
+        let delegation = match r.byte()? {
+            0 => None,
+            1 => Some(PeeringIssuerDelegation::decode(
+                r.take(PEERING_ISSUER_DELEGATION_MAX_BYTES)?,
+            )?),
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "directory query delegation",
+                    reason: "delegation flag must be zero or one",
+                }
+                .into());
+            }
+        };
+        r.done()?;
+        let query = Self {
+            relation,
+            requester_network,
+            requester,
+            group,
+            fields,
+            list,
+            target,
+            not_before,
+            expires,
+            issuer,
+            delegation,
+            signature,
+        };
+        query.validate()?;
+        if query.issuer == [0; 32] {
+            return Err(DecodeError::ZeroField {
+                field: "directory query issuer",
+            }
+            .into());
+        }
+        Ok(query)
+    }
+
+    pub fn verify_for_responder(
+        &self,
+        root: [u8; 32],
+        expected_requester_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        now: u64,
+    ) -> Result<()> {
+        self.validate()?;
+        if self.requester_network != expected_requester_network
+            || self.relation != expected_relation
+            || !(self.not_before..self.expires).contains(&now)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        if self.issuer != root {
+            let delegation = self
+                .delegation
+                .as_ref()
+                .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
+            delegation.verify(
+                root,
+                expected_requester_network,
+                expected_relation,
+                DELEGATION_PURPOSE_DISCOVERY,
+                now,
+            )?;
+            if self.not_before < delegation.not_before || self.expires > delegation.expires {
+                return Err(Error::Rpc(RpcFailure::PeeringDelegationExpired));
+            }
+        }
+        identity::verify_signature(
+            &self.issuer,
+            &signed(DIRECTORY_QUERY_DOMAIN, &self.body()?),
+            &self.signature,
+        )
+    }
+
+    pub fn requester_info(&self) -> PeeringMemberInfo {
+        PeeringMemberInfo {
+            node: self.requester,
+            group: self.group,
+            active: true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DirectoryCacheKey {
     pub relation: PeeringRelationId,
@@ -998,6 +1293,63 @@ mod tests {
                 .is_err()
         );
         assert!(decoded.candidates.is_empty());
+    }
+
+    #[test]
+    fn directory_query_binds_requester_network_subject_fields_and_expiry() {
+        let issuer = Identity::generate().unwrap();
+        let query = DirectoryQuery::new(
+            relation(),
+            NET_A,
+            NODE_A1,
+            Some(7),
+            DISCOVERY_FIELD_MEMBERS,
+            false,
+            Some(NODE_B1),
+            NOW,
+            NOW + 60,
+        )
+        .unwrap()
+        .sign(&issuer)
+        .unwrap();
+        let encoded = query.encode().unwrap();
+        let decoded = DirectoryQuery::decode(&encoded).unwrap();
+        assert_eq!(decoded, query);
+        decoded
+            .verify_for_responder(issuer.public(), NET_A, relation(), NOW + 1)
+            .unwrap();
+        assert!(
+            decoded
+                .verify_for_responder(issuer.public(), NET_B, relation(), NOW + 1)
+                .is_err()
+        );
+        assert!(
+            decoded
+                .verify_for_responder(issuer.public(), NET_A, relation(), NOW + 60)
+                .is_err()
+        );
+        let mut tampered = encoded;
+        tampered[60] ^= 1;
+        let tampered = DirectoryQuery::decode(&tampered).unwrap();
+        assert!(
+            tampered
+                .verify_for_responder(issuer.public(), NET_A, relation(), NOW + 1)
+                .is_err()
+        );
+        assert!(
+            DirectoryQuery::new(
+                relation(),
+                NET_A,
+                NODE_A1,
+                Some(0),
+                DISCOVERY_FIELD_MEMBERS,
+                false,
+                None,
+                NOW,
+                NOW + 60,
+            )
+            .is_err()
+        );
     }
 
     #[test]
