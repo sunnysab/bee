@@ -27,6 +27,8 @@ pub(crate) struct PrivacyMemberEvent {
     pub payload: Vec<u8>,
 }
 
+const PRIVACY_MEMBER_PENDING_LIMIT: usize = 256;
+
 #[derive(Default)]
 pub(crate) struct PrivacyMemberState {
     events: VecDeque<PrivacyMemberEvent>,
@@ -161,6 +163,9 @@ impl Node {
                     .is_some_and(|session| session.expires > wall)
             {
                 return Err(Error::Rpc(RpcFailure::Conflict));
+            }
+            if state.pending.len() >= PRIVACY_MEMBER_PENDING_LIMIT {
+                return Err(Error::Rpc(RpcFailure::ResourceExhausted));
             }
         }
         let mut handshake = RelationHandshake::initiator(&self.identity, relation, peer)?;
@@ -446,6 +451,12 @@ impl Node {
             message,
         }
         .encode()?;
+        self.peering.enforcement.privacy_member.prune(wall);
+        if !self.peering.enforcement.privacy_member.pending.contains_key(&key)
+            && self.peering.enforcement.privacy_member.pending.len() >= PRIVACY_MEMBER_PENDING_LIMIT
+        {
+            return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+        }
         self.peering.enforcement.privacy_member.pending.insert(
             key,
             MemberPending {

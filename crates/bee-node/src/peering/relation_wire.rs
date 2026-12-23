@@ -22,6 +22,8 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+const RELATION_PENDING_LIMIT: usize = 256;
+
 #[derive(Default)]
 pub(crate) struct RelationWireState {
     local_credentials: BTreeMap<PeeringRelationId, PeeringMemberCredential>,
@@ -323,6 +325,9 @@ impl Node {
                 .is_some_and(|session| session.expires > wall)
         {
             return Err(Error::Rpc(RpcFailure::Conflict));
+        }
+        if wire.pending.len() >= RELATION_PENDING_LIMIT {
+            return Err(Error::Rpc(RpcFailure::ResourceExhausted));
         }
         wire.sessions.remove(&(relation, peer));
         let mut handshake = RelationHandshake::initiator(&self.identity, relation, peer)?;
@@ -645,6 +650,12 @@ impl Node {
                 }
                 .encode()?,
             );
+            self.peering.enforcement.relation_wire.prune(wall);
+            if !self.peering.enforcement.relation_wire.pending.contains_key(&key)
+                && self.peering.enforcement.relation_wire.pending.len() >= RELATION_PENDING_LIMIT
+            {
+                return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+            }
             self.peering.enforcement.relation_wire.pending.insert(
                 key,
                 RelationPending {
