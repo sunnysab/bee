@@ -707,6 +707,13 @@ impl RelayChannelTable {
         self.sessions.len()
     }
 
+    pub fn relation_channel_count(&self, relation: PeeringRelationId, now: u64) -> usize {
+        self.channels
+            .values()
+            .filter(|channel| channel.relation == relation && channel.expires > now)
+            .count()
+    }
+
     pub fn register_session(&mut self, session: RelaySession, now: u64) -> Result<()> {
         if session.expires <= now {
             return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));

@@ -678,10 +678,17 @@ fn write_tun(host: Option<&mut HostIo>, packet: &[u8]) -> Result<()> {
 impl Bridge {
     pub(crate) fn test_privacy_relay_send(&mut self, node: &mut Node, packet: &[u8], clock: (u64, u64)) -> Result<()> {
         let flow = ip_flow(packet)?;
-        let peer = node
-            .privacy_relay_member_route(flow.destination, clock.0)
+        let (selected, meta) = node
+            .peering_path_select(flow.destination, flow, packet.len(), clock.0, clock.1)?
             .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-        self.local_privacy_relay(node, peer, packet.to_vec(), clock)
+        match meta.kind {
+            crate::peering::path::PathKind::PrivacyRelay => {
+                self.local_privacy_relay(node, meta.peer, packet.to_vec(), clock)?;
+                node.peering_path_note_bytes(selected.path, packet.len(), true, clock.1);
+                Ok(())
+            }
+            crate::peering::path::PathKind::Direct => Err(Error::Rpc(RpcFailure::PeeringNotReady)),
+        }
     }
 
     pub(crate) fn test_privacy_relay_receive(&mut self, node: &mut Node, clock: (u64, u64)) -> Result<()> {
@@ -691,10 +698,17 @@ impl Bridge {
 
     pub(crate) fn test_relation_send(&mut self, node: &mut Node, packet: &[u8], clock: (u64, u64)) -> Result<()> {
         let flow = ip_flow(packet)?;
-        let (relation, peer) = node
-            .peering_relation_route(flow.destination, clock.0)
+        let (selected, meta) = node
+            .peering_path_select(flow.destination, flow, packet.len(), clock.0, clock.1)?
             .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-        self.local_relation(node, relation, peer, packet.to_vec(), clock)
+        match meta.kind {
+            crate::peering::path::PathKind::Direct => {
+                self.local_relation(node, meta.relation, meta.peer, packet.to_vec(), clock)?;
+                node.peering_path_note_bytes(selected.path, packet.len(), true, clock.1);
+                Ok(())
+            }
+            crate::peering::path::PathKind::PrivacyRelay => Err(Error::Rpc(RpcFailure::PeeringNotReady)),
+        }
     }
 
     pub(crate) fn test_relation_receive(&mut self, node: &mut Node, clock: (u64, u64)) -> Result<()> {

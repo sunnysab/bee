@@ -290,6 +290,7 @@ impl Node {
             }
             let policy = policy.ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
             let claims = state.claims();
+            let dynamic = self.address_view();
             let candidates = self
                 .addresses()
                 .unwrap_or_default()
@@ -305,11 +306,22 @@ impl Node {
                     continue;
                 };
                 let node = configured.node;
-                let addresses = claims
+                let mut addresses = claims
                     .iter()
                     .filter(|claim| claim.node == node && claim.valid_until > wall)
                     .map(|claim| claim.address)
                     .collect::<Vec<_>>();
+                if let Some(view) = &dynamic {
+                    for entry in &view.entries {
+                        if entry.node == node
+                            && entry.phase == bee_core::ipam::Phase::Active
+                            && entry.valid_until > wall
+                            && entry.kind != bee_core::management::AddressClaimKind::Guest
+                        {
+                            addresses.push(entry.address);
+                        }
+                    }
+                }
                 members.push(DirectoryMember {
                     node,
                     group: active.group.map(|group| group.get()),

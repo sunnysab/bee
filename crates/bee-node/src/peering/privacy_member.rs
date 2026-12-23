@@ -8,7 +8,8 @@ use bee_core::{
         authorization::PeeringRelationId,
         privacy_relay::{CircuitId, RelayId},
         relation_link::{
-            MemberHandshakeFrame, PeeringMemberCredential, RelationHandshake, RelationTransport, RelationTransportFrame,
+            MemberHandshakeFrame, PeeringMemberCredential, RelationHandshake, RelationProbe, RelationTransport,
+            RelationTransportFrame,
         },
     },
 };
@@ -71,6 +72,18 @@ impl PrivacyMemberState {
             .values()
             .filter(|session| session.relation == relation && session.expires > wall)
             .count() as u64
+    }
+
+    pub(crate) fn session_descriptors(
+        &self,
+        relation: PeeringRelationId,
+        wall: u64,
+    ) -> Vec<(NodeId, usize, SocketAddr, u64)> {
+        self.sessions
+            .values()
+            .filter(|session| session.relation == relation && session.expires > wall)
+            .map(|session| (session.peer, session.socket, session.provider_address, session.expires))
+            .collect()
     }
 
     pub(crate) fn push_event(&mut self, event: PrivacyMemberEvent) {
@@ -245,7 +258,11 @@ impl Node {
             .any(|((session_peer, _), session)| *session_peer == peer && session.expires > wall)
     }
 
-    pub fn privacy_relay_member_route(&self, destination: IpAddr, wall: u64) -> Option<NodeId> {
+    pub fn privacy_relay_member_destination(
+        &self,
+        destination: IpAddr,
+        wall: u64,
+    ) -> Option<(PeeringRelationId, NodeId)> {
         let mut members = BTreeSet::new();
         if let Some(state) = self.management_state() {
             for claim in state.claims() {
@@ -269,7 +286,77 @@ impl Node {
             return None;
         }
         let peer = *members.iter().next().expect("single member");
-        self.privacy_relay_member_ready(peer, wall).then_some(peer)
+        self.peering
+            .enforcement
+            .privacy_member
+            .sessions
+            .iter()
+            .find(|((entry_peer, _), session)| *entry_peer == peer && session.expires > wall)
+            .map(|((_, relation), _)| (*relation, peer))
+    }
+
+    pub fn privacy_relay_member_route(&self, destination: IpAddr, wall: u64) -> Option<NodeId> {
+        self.privacy_relay_member_destination(destination, wall)
+            .map(|(_, peer)| peer)
+    }
+
+    pub(crate) fn privacy_member_send_probe(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        nonce: u64,
+        packet_size: u16,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        self.peering.enforcement.privacy_member.prune(wall);
+        let Some((relay_id, provider_address, socket, circuit, local_credential, peer_credential)) = self
+            .peering
+            .enforcement
+            .privacy_member
+            .sessions
+            .get(&(peer, relation))
+            .filter(|session| session.expires > wall)
+            .map(|session| {
+                (
+                    session.relay_id,
+                    session.provider_address,
+                    session.socket,
+                    session.circuit,
+                    session.local_credential.clone(),
+                    session.peer_credential.clone(),
+                )
+            })
+        else {
+            return Ok(false);
+        };
+        if !self.privacy_member_eligible(self.id(), wall) || !self.privacy_member_eligible(peer, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+        }
+        if !self.peering_member_credential_permits_relay(relation, local_credential.issuing_network, &local_credential)
+            || !self.peering_member_credential_permits_relay(
+                relation,
+                peer_credential.issuing_network,
+                &peer_credential,
+            )
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
+        let request = crate::peering::path::probe_request(nonce, packet_size)?;
+        let frame = {
+            let session = self
+                .peering
+                .enforcement
+                .privacy_member
+                .sessions
+                .get_mut(&(peer, relation))
+                .filter(|session| session.expires > wall)
+                .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+            let ciphertext = session.transport.seal(&request)?;
+            RelationTransportFrame { relation, ciphertext }.encode()?
+        };
+        self.privacy_relay_send(relay_id, provider_address, socket, circuit, &frame, wall, now)?;
+        Ok(true)
     }
 
     /// 通过已建立的隐私成员通道发送本网完整 IP 包。
@@ -566,6 +653,42 @@ impl Node {
             )
         {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
+        if RelationProbe::is_probe(&plaintext) {
+            let probe = RelationProbe::decode(&plaintext)?;
+            if probe.response {
+                self.peering_path_probe_response(
+                    relation,
+                    peer,
+                    crate::peering::path::PathKind::PrivacyRelay,
+                    probe.nonce,
+                    probe.packet_size,
+                    now,
+                );
+                return Ok(());
+            }
+            let response = crate::peering::path::probe_response(probe.nonce, probe.packet_size)?;
+            let frame = {
+                let session = self
+                    .peering
+                    .enforcement
+                    .privacy_member
+                    .sessions
+                    .get_mut(&session_key)
+                    .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+                let ciphertext = session.transport.seal(&response)?;
+                RelationTransportFrame { relation, ciphertext }.encode()?
+            };
+            self.privacy_relay_send(
+                event.relay_id,
+                event.provider_address,
+                event.socket,
+                event.circuit,
+                &frame,
+                wall,
+                now,
+            )?;
+            return Ok(());
         }
         let ip = PacketView::parse(&plaintext)?;
         let transport = ip.tun_transport()?;

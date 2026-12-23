@@ -94,6 +94,7 @@ impl Node {
             self.peering.enforcement.relation_wire.prune(wall);
             self.peering_ensure_member_credential(relation, wall, now)?;
             self.privacy_relay_tick(relation, wall)?;
+            self.peering_paths_tick(relation, wall, now)?;
             if self
                 .peering
                 .enforcement
@@ -731,6 +732,12 @@ mod tests {
     fn deliver_at(node: &mut Node, remote: SocketAddr, bytes: Vec<u8>, wall: u64) {
         let mut bytes = bytes;
         node.datagram_at(0, remote, &mut bytes, wall, 0, true).unwrap();
+    }
+
+    #[track_caller]
+    fn deliver_at_now(node: &mut Node, remote: SocketAddr, bytes: Vec<u8>, wall: u64, now: u64) {
+        let mut bytes = bytes;
+        node.datagram_at(0, remote, &mut bytes, wall, now, true).unwrap();
     }
 
     fn tcp_packet(
@@ -1387,6 +1394,55 @@ mod tests {
         b_bridge.test_relation_receive(&mut b, (WALL + 40, 0)).unwrap();
         let length = b_tun.recv(&mut packet_buf).unwrap();
         assert_eq!(&packet_buf[..length], data.as_slice());
+
+        // 加密探测给出真实 RTT、丢包和可承载 MTU，公共控制器据此过滤过大报文。
+        a.peering_paths_tick(relation, WALL + 41, 1_000).unwrap();
+        let (remote, probe) = receive(&mut b);
+        assert!(probe.starts_with(b"RLT1"));
+        deliver_at_now(&mut b, remote, probe, WALL + 41, 0);
+        let (from_b, response) = receive(&mut a);
+        assert!(response.starts_with(b"RLT1"));
+        deliver_at_now(&mut a, from_b, response, WALL + 41, 1_500);
+        let metrics = a
+            .peering_path_metrics(relation, b_id, crate::peering::path::PathKind::Direct)
+            .expect("direct path metrics");
+        assert_eq!(metrics.probes_sent, 1);
+        assert_eq!(metrics.probes_recv, 1);
+        assert_eq!(metrics.rtt_us, Some(500_000));
+        assert_eq!(metrics.loss_ppm, Some(0));
+        let expected_mtu = u16::try_from(a.transports.tun_mtu.clamp(128, 2000)).unwrap();
+        assert_eq!(metrics.mtu, Some(expected_mtu));
+
+        // 第二次探测不返回，超时后计入丢包；路径仍可用但指标上升。
+        a.peering_paths_tick(relation, WALL + 42, 2_000).unwrap();
+        let (_, probe) = receive(&mut b);
+        assert!(probe.starts_with(b"RLT1"));
+        a.peering_paths_tick(relation, WALL + 45, 5_000).unwrap();
+        let metrics = a
+            .peering_path_metrics(relation, b_id, crate::peering::path::PathKind::Direct)
+            .unwrap();
+        assert_eq!(metrics.probes_lost, 1);
+        assert_eq!(metrics.loss_ppm, Some(500_000));
+        let flow = bee_path::manager::FlowKey {
+            source: "10.1.0.1".parse().unwrap(),
+            destination: "10.2.0.1".parse().unwrap(),
+            source_port: 30002,
+            destination_port: 8443,
+            protocol: 6,
+        };
+        let selected = a
+            .peering_path_select(flow.destination, flow, 1000, WALL + 45, 5_000)
+            .unwrap()
+            .expect("direct path selected");
+        assert_eq!(selected.1.kind, crate::peering::path::PathKind::Direct);
+        let oversized = usize::from(expected_mtu) + 100;
+        let oversized_selected = a
+            .peering_path_select(flow.destination, flow, oversized, WALL + 45, 5_000)
+            .unwrap();
+        assert!(
+            oversized_selected.is_none(),
+            "packets above measured path MTU must not use this path: {oversized_selected:?} mtu={expected_mtu}"
+        );
         drop(a_tun);
     }
 }

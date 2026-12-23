@@ -180,6 +180,7 @@ pub struct Manager {
     path_capacity_bps: BTreeMap<PathId, u64>,
     /// 调用方提供的路径待发送时间估计（毫秒）；未知时不参与比较。
     path_pending_ms: BTreeMap<PathId, u64>,
+    path_mtu: BTreeMap<PathId, u16>,
 }
 
 impl Manager {
@@ -209,6 +210,7 @@ impl Manager {
             path_load: BTreeMap::new(),
             path_capacity_bps: BTreeMap::new(),
             path_pending_ms: BTreeMap::new(),
+            path_mtu: BTreeMap::new(),
         })
     }
 
@@ -233,6 +235,7 @@ impl Manager {
             path_load: BTreeMap::new(),
             path_capacity_bps: BTreeMap::new(),
             path_pending_ms: BTreeMap::new(),
+            path_mtu: BTreeMap::new(),
         })
     }
 
@@ -248,6 +251,7 @@ impl Manager {
             self.path_load.clear();
             self.path_capacity_bps.clear();
             self.path_pending_ms.clear();
+            self.path_mtu.clear();
             self.clear_aggregate();
             return Err(error);
         }
@@ -463,6 +467,24 @@ impl Manager {
         Ok(())
     }
 
+    /// 设置或清除一条已知路径可承载的内层 IP 报文长度上限；未知时不按 MTU 排除。
+    pub fn set_path_mtu(&mut self, path: PathId, mtu: Option<u16>) -> Result<()> {
+        self.check_native()?;
+        if !self.paths.contains_key(&path) {
+            return Err(Error::Path(bee_core::PathError::NoValidatedPath));
+        }
+        match mtu {
+            Some(0) => return Err(Error::Invalid("BAD_PATH_MTU")),
+            Some(mtu) => {
+                self.path_mtu.insert(path, mtu);
+            }
+            None => {
+                self.path_mtu.remove(&path);
+            }
+        }
+        Ok(())
+    }
+
     /// Neighbor loss, ABORT or revocation: the path leaves now and always cools down.
     pub fn invalidate(&mut self, path: PathId, now: u64) -> bool {
         if self.check_native().is_err() {
@@ -499,6 +521,7 @@ impl Manager {
         self.path_load.remove(&path);
         self.path_capacity_bps.remove(&path);
         self.path_pending_ms.remove(&path);
+        self.path_mtu.remove(&path);
         self.reconcile_aggregate(now);
         self.flows.retain(|_, binding| binding.path != path);
         removed
@@ -506,6 +529,17 @@ impl Manager {
 
     /// Pick (or keep) one validated path for this inner flow.
     pub fn select(&mut self, peer: NodeId, flow: FlowKey, epoch: EpochId, now: u64) -> Result<Selected> {
+        self.select_inner(peer, flow, epoch, None, now)
+    }
+
+    fn select_inner(
+        &mut self,
+        peer: NodeId,
+        flow: FlowKey,
+        epoch: EpochId,
+        packet_bytes: Option<usize>,
+        now: u64,
+    ) -> Result<Selected> {
         self.check_native()?;
         // A controlled aggregate flow has no known packet size here; never guess one.
         if self.is_aggregate_flow(flow) {
@@ -517,13 +551,13 @@ impl Manager {
         }
         if self.mode == ScheduleMode::FlowBalance {
             // A live flow keeps its path without a table-wide weighted scan.
-            if let Some(binding) = self.sticky(flow, peer, epoch, now) {
+            if let Some(binding) = self.sticky(flow, peer, epoch, packet_bytes, now) {
                 return self.bind(flow, binding.path, peer, epoch, now, REASON_STICKY);
             }
-            let path = self.balance_best(peer, epoch, now)?;
+            let path = self.balance_best(peer, epoch, packet_bytes, now)?;
             return self.bind(flow, path, peer, epoch, now, REASON_BALANCE);
         }
-        let best = self.best(peer, epoch, now)?;
+        let best = self.best(peer, epoch, packet_bytes, now)?;
         let sticky = self.flows.get(&flow).copied().filter(|b| {
             b.peer == peer
                 && b.epoch == epoch
@@ -531,7 +565,7 @@ impl Manager {
                 && self
                     .paths
                     .get(&b.path)
-                    .is_some_and(|view| self.usable(view, peer, epoch, now))
+                    .is_some_and(|view| self.usable(view, peer, epoch, now) && self.fits(view.path, packet_bytes))
                 && (b.path == best
                     // Hysteresis: a challenger must be clearly cheaper to move a flow.
                     || !(self.priority(best) < self.priority(b.path) || (self.priority(best) == self.priority(b.path) && self
@@ -561,7 +595,7 @@ impl Manager {
     ) -> Result<Selected> {
         self.check_native()?;
         if !self.is_aggregate_flow(flow) {
-            return self.select(peer, flow, epoch, now);
+            return self.select_inner(peer, flow, epoch, Some(ip_bytes), now);
         }
         if ip_bytes == 0 {
             return Err(Error::Transport(bee_core::TransportError::AggregateMtuUnsupported));
@@ -630,14 +664,21 @@ impl Manager {
         Ok(selected)
     }
 
-    fn sticky(&self, flow: FlowKey, peer: NodeId, epoch: EpochId, now: u64) -> Option<Binding> {
+    fn sticky(
+        &self,
+        flow: FlowKey,
+        peer: NodeId,
+        epoch: EpochId,
+        packet_bytes: Option<usize>,
+        now: u64,
+    ) -> Option<Binding> {
         self.flows.get(&flow).copied().filter(|b| {
             b.peer == peer
                 && b.epoch == epoch
                 && self
                     .paths
                     .get(&b.path)
-                    .is_some_and(|view| self.usable(view, peer, epoch, now))
+                    .is_some_and(|view| self.usable(view, peer, epoch, now) && self.fits(view.path, packet_bytes))
         })
     }
 
@@ -748,16 +789,20 @@ impl Manager {
         self.priorities.get(&path).copied().unwrap_or(0)
     }
 
-    fn best(&self, peer: NodeId, epoch: EpochId, now: u64) -> Result<PathId> {
+    fn fits(&self, path: PathId, packet_bytes: Option<usize>) -> bool {
+        packet_bytes.is_none_or(|bytes| self.path_mtu.get(&path).is_none_or(|mtu| bytes <= usize::from(*mtu)))
+    }
+
+    fn best(&self, peer: NodeId, epoch: EpochId, packet_bytes: Option<usize>, now: u64) -> Result<PathId> {
         self.paths
             .values()
-            .filter(|view| self.usable(view, peer, epoch, now))
+            .filter(|view| self.usable(view, peer, epoch, now) && self.fits(view.path, packet_bytes))
             .min_by_key(|view| (self.priority(view.path), cost(view), view.path))
             .map(|view| view.path)
             .ok_or(Error::Path(bee_core::PathError::NoValidatedPath))
     }
 
-    fn balance_best(&self, peer: NodeId, epoch: EpochId, now: u64) -> Result<PathId> {
+    fn balance_best(&self, peer: NodeId, epoch: EpochId, packet_bytes: Option<usize>, now: u64) -> Result<PathId> {
         let mut loads: BTreeMap<PathId, u64> = BTreeMap::new();
         for binding in self.flows.values() {
             *loads.entry(binding.path).or_default() += 1;
@@ -765,7 +810,7 @@ impl Manager {
         let mut candidates: Vec<&ReadyPath> = self
             .paths
             .values()
-            .filter(|view| self.usable(view, peer, epoch, now))
+            .filter(|view| self.usable(view, peer, epoch, now) && self.fits(view.path, packet_bytes))
             .collect();
         // Local priority is authoritative: only the best class competes at all.
         let Some(priority) = candidates.iter().map(|view| self.priority(view.path)).min() else {
@@ -870,6 +915,7 @@ impl Manager {
         self.path_load.retain(|path, _| self.paths.contains_key(path));
         self.path_capacity_bps.retain(|path, _| self.paths.contains_key(path));
         self.path_pending_ms.retain(|path, _| self.paths.contains_key(path));
+        self.path_mtu.retain(|path, _| self.paths.contains_key(path));
         self.reconcile_aggregate(Some(now));
         let (paths, cooling) = (&self.paths, &self.cooling);
         self.flows.retain(|_, binding| {
@@ -1007,6 +1053,23 @@ mod tests {
     fn ready_pair(m: &mut Manager, rtt_us: u32) {
         m.ready(view(1, TransportKind::Udp4, rtt_us), 0).unwrap();
         m.ready(view(2, TransportKind::Udp6, rtt_us), 0).unwrap();
+    }
+
+    #[test]
+    fn packet_mtu_filters_ineligible_paths_and_moves_sticky_flows() {
+        let mut m = manager();
+        let low = view(1, TransportKind::Udp4, 10_000);
+        let high = view(2, TransportKind::Udp6, 20_000);
+        m.ready(low, 0).unwrap();
+        m.set_path_mtu(low.path, Some(600)).unwrap();
+        m.ready(high, 0).unwrap();
+        m.set_path_mtu(high.path, Some(1400)).unwrap();
+        let selected = m.select_packet(PEER, flow(1), EPOCH, 1200, 100).unwrap();
+        assert_eq!(selected.path, high.path);
+        let selected = m.select_packet(PEER, flow(2), EPOCH, 500, 100).unwrap();
+        assert_eq!(selected.path, low.path);
+        let moved = m.select_packet(PEER, flow(2), EPOCH, 1200, 101).unwrap();
+        assert_eq!(moved.path, high.path);
     }
 
     fn nothing_selected(m: &mut Manager, peer: NodeId, epoch: EpochId, now: u64) -> bool {

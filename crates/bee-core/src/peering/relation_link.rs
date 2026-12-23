@@ -24,6 +24,98 @@ pub const RELATION_HANDSHAKE_FRAME_MAX: usize = 4 + 32 + 32 + 2 + HANDSHAKE_MESS
 pub const MEMBER_HANDSHAKE_FRAME_MAX: usize = 4 + 32 + 2 + HANDSHAKE_MESSAGE_MAX;
 pub const RELATION_TRANSPORT_FRAME_MAX: usize = 4 + 32 + 2 + TRANSPORT_MAX_CIPHERTEXT;
 
+const PROBE_MAGIC: &[u8; 4] = b"PRB1";
+const PROBE_HEADER_LEN: usize = 4 + 1 + 8 + 2;
+pub const RELATION_PROBE_MAX_PACKET: usize = 2000;
+
+/// 关系会话和隐私成员会话复用的路径探测载荷；只在会话密文中传输，不代表业务授权。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelationProbe {
+    pub response: bool,
+    pub nonce: u64,
+    pub packet_size: u16,
+}
+
+impl RelationProbe {
+    pub fn request(nonce: u64, packet_size: u16) -> Result<Self> {
+        if usize::from(packet_size) > RELATION_PROBE_MAX_PACKET {
+            return Err(Error::Invalid("RELATION_PROBE_TOO_LARGE"));
+        }
+        Ok(Self {
+            response: false,
+            nonce,
+            packet_size,
+        })
+    }
+
+    pub fn response(nonce: u64, packet_size: u16) -> Result<Self> {
+        if usize::from(packet_size) > RELATION_PROBE_MAX_PACKET {
+            return Err(Error::Invalid("RELATION_PROBE_TOO_LARGE"));
+        }
+        Ok(Self {
+            response: true,
+            nonce,
+            packet_size,
+        })
+    }
+
+    pub fn is_probe(bytes: &[u8]) -> bool {
+        bytes.starts_with(PROBE_MAGIC)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if usize::from(self.packet_size) > RELATION_PROBE_MAX_PACKET {
+            return Err(Error::Invalid("RELATION_PROBE_TOO_LARGE"));
+        }
+        let mut out = Vec::with_capacity(PROBE_HEADER_LEN + usize::from(self.packet_size));
+        out.extend(PROBE_MAGIC);
+        out.push(u8::from(self.response));
+        out.extend(self.nonce.to_be_bytes());
+        out.extend(self.packet_size.to_be_bytes());
+        out.resize(PROBE_HEADER_LEN + usize::from(self.packet_size), 0);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < PROBE_HEADER_LEN || !Self::is_probe(bytes) {
+            return Err(DecodeError::InvalidLength {
+                field: "relation probe",
+                expected: PROBE_HEADER_LEN,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        let response = match bytes[4] {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "relation probe type",
+                    reason: "must be request or response",
+                }
+                .into());
+            }
+        };
+        let nonce = u64::from_be_bytes(bytes[5..13].try_into().expect("checked width"));
+        let packet_size = u16::from_be_bytes(bytes[13..15].try_into().expect("checked width"));
+        if usize::from(packet_size) > RELATION_PROBE_MAX_PACKET
+            || bytes.len() != PROBE_HEADER_LEN + usize::from(packet_size)
+        {
+            return Err(DecodeError::InvalidLength {
+                field: "relation probe padding",
+                expected: PROBE_HEADER_LEN + usize::from(packet_size),
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        Ok(Self {
+            response,
+            nonce,
+            packet_size,
+        })
+    }
+}
+
 /// 网络根签发给成员的跨网关系身份；同一个成员在关系外复用时不受信任。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeeringMemberCredential {

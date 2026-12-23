@@ -79,6 +79,8 @@ mod windows_member;
 pub(crate) use windows_member::MemberMapping;
 mod enforcement;
 mod mtu;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) mod path;
 mod privacy_member;
 mod privacy_wire;
 mod relation_wire;
@@ -171,6 +173,8 @@ pub(crate) struct Peering {
     pub(crate) dynamic_links: BTreeMap<[u8; 32], DynamicLink>,
     pub(crate) relay: RelayState,
     pub(crate) enforcement: enforcement::EnforcementState,
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) paths: path::PeeringPaths,
     last_ingress_context: Option<(bee_core::peering::PeerLinkId, PeerContextId)>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,

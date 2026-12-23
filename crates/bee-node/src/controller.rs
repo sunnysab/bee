@@ -133,6 +133,39 @@ pub(crate) struct State {
     prepared: BTreeMap<NodeId, Vec<Managed>>,
 }
 impl State {
+    pub(crate) fn peering_path_register(
+        &mut self,
+        view: bee_path::manager::ReadyPath,
+        mtu: Option<u16>,
+        now: u64,
+    ) -> Result<()> {
+        self.manager.ready(view, now)?;
+        self.manager.set_path_mtu(view.path, mtu)
+    }
+
+    pub(crate) fn peering_path_select(
+        &mut self,
+        peer: NodeId,
+        flow: bee_path::manager::FlowKey,
+        epoch: EpochId,
+        packet_bytes: usize,
+        now: u64,
+    ) -> Result<bee_path::manager::Selected> {
+        self.manager.select_packet(peer, flow, epoch, packet_bytes, now)
+    }
+
+    pub(crate) fn peering_path_invalidate(&mut self, path: PathId, now: u64) {
+        self.manager.invalidate(path, now);
+    }
+
+    pub(crate) fn peering_path_withdraw(&mut self, path: PathId) {
+        self.manager.withdraw(path);
+    }
+
+    pub(crate) fn peering_path_note_bytes(&mut self, path: PathId, bytes: usize, now: u64) {
+        self.manager.note_path_bytes(path, bytes, now);
+    }
+
     // 退避只约束同一会话。多个 READY 在下一轮控制器计算前合并。
     pub(crate) fn session_ready(&mut self, peer: NodeId) {
         if let Some(target) = self.targets.get_mut(&peer) {

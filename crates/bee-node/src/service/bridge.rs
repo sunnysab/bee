@@ -1274,92 +1274,117 @@ impl Bridge {
                     continue;
                 }
             };
-            let privacy_peer = node.privacy_relay_member_route(flow.destination, clock.0);
-            let sticky_privacy = privacy_peer.is_some_and(|peer| {
+            if local.contains(&flow.destination)
+                || node.peering_relation_owns_address(flow.destination, clock.0)
+                || bee_core::routing::reserved_destination(flow.destination)
+            {
+                self.stats.dropped += 1;
+                continue;
+            }
+            let relation_destination = node.peering_relation_destination(flow.destination, clock.0);
+            let privacy_target = node.privacy_relay_member_destination(flow.destination, clock.0);
+            let sticky_privacy = privacy_target.is_some_and(|(_, peer)| {
                 self.privacy_flows
                     .get(&flow)
                     .is_some_and(|(entry_peer, at)| *entry_peer == peer && now.saturating_sub(*at) < 60_000)
             });
-            if sticky_privacy {
-                let peer = privacy_peer.expect("checked sticky peer");
+            let mesh_ready = privacy_target.is_some_and(|(_, peer)| {
+                addresses.get(&flow.destination) == Some(&peer) && node.mesh_path_ready(peer, now)
+            });
+            let use_privacy = privacy_target.is_some() && (sticky_privacy || !mesh_ready);
+            if relation_destination.is_some() || use_privacy {
                 if !node.peering_relation_owns_address(flow.source, clock.0) {
                     self.stats.dropped += 1;
                     continue;
                 }
                 self.flush_member_batch(node, &mut batch, now)?;
-                match self.local_privacy_relay(node, peer, packet, clock) {
-                    Ok(()) => {
-                        self.privacy_flows.insert(flow, (peer, now));
-                    }
+                let packet_len = packet.len();
+                let selected = match node.peering_path_select(flow.destination, flow, packet_len, clock.0, now) {
+                    Ok(selected) => selected,
                     Err(error) => {
-                        self.privacy_flows.remove(&flow);
                         self.stats.dropped += 1;
                         node.record_drop(error);
+                        continue;
                     }
-                }
-                continue;
-            }
-            self.privacy_flows.remove(&flow);
-            if let Some((relation, peer)) = node.peering_relation_route(flow.destination, clock.0) {
-                if !node.peering_relation_owns_address(flow.source, clock.0) {
-                    self.stats.dropped += 1;
+                };
+                if let Some((selected, meta)) = selected {
+                    match meta.kind {
+                        crate::peering::path::PathKind::Direct => {
+                            let request = relation_request(meta.relation, node.id(), meta.peer, &flow);
+                            match node.peering_relation_prepare_flow(request, clock.0, now) {
+                                Ok(true) => match self.local_relation(node, meta.relation, meta.peer, packet, clock) {
+                                    Ok(()) => {
+                                        node.peering_path_note_bytes(selected.path, packet_len, true, now);
+                                        self.privacy_flows.remove(&flow);
+                                    }
+                                    Err(error) => {
+                                        if matches!(
+                                            error,
+                                            Error::Rpc(
+                                                RpcFailure::PeeringNotReady
+                                                    | RpcFailure::PeeringMemberInactive
+                                                    | RpcFailure::PeeringRevoked
+                                            )
+                                        ) {
+                                            node.peering_path_invalidate(selected.path, now);
+                                        }
+                                        self.stats.dropped += 1;
+                                        node.record_drop(error);
+                                    }
+                                },
+                                Ok(false) => {
+                                    self.enqueue_relation_waiting(meta.relation, meta.peer, flow, packet, now);
+                                }
+                                Err(error) => {
+                                    self.stats.dropped += 1;
+                                    node.record_drop(error);
+                                }
+                            }
+                        }
+                        crate::peering::path::PathKind::PrivacyRelay => {
+                            match self.local_privacy_relay(node, meta.peer, packet, clock) {
+                                Ok(()) => {
+                                    node.peering_path_note_bytes(selected.path, packet_len, true, now);
+                                    self.privacy_flows.insert(flow, (meta.peer, now));
+                                }
+                                Err(error) => {
+                                    node.peering_path_invalidate(selected.path, now);
+                                    self.stats.dropped += 1;
+                                    node.record_drop(error);
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                self.flush_member_batch(node, &mut batch, now)?;
-                let request = relation_request(relation, node.id(), peer, &flow);
-                match node.peering_relation_prepare_flow(request, clock.0, now) {
-                    Ok(true) => {
-                        if let Err(error) = self.local_relation(node, relation, peer, packet, clock) {
+                if let Some((relation, peer)) = relation_destination {
+                    let request = relation_request(relation, node.id(), peer, &flow);
+                    match node.peering_relation_demand(request, clock.0, now) {
+                        Ok(()) => {
+                            self.enqueue_relation_waiting(relation, peer, flow, packet, now);
+                        }
+                        Err(error) => {
                             self.stats.dropped += 1;
                             node.record_drop(error);
                         }
                     }
-                    Ok(false) => {
-                        self.enqueue_relation_waiting(relation, peer, flow, packet, now);
-                    }
-                    Err(error) => {
-                        self.stats.dropped += 1;
-                        node.record_drop(error);
-                    }
-                }
-                continue;
-            }
-            if let Some(peer) = privacy_peer
-                && !(addresses.get(&flow.destination) == Some(&peer) && node.mesh_path_ready(peer, now))
-            {
-                if !node.peering_relation_owns_address(flow.source, clock.0) {
-                    self.stats.dropped += 1;
                     continue;
                 }
-                self.flush_member_batch(node, &mut batch, now)?;
-                match self.local_privacy_relay(node, peer, packet, clock) {
-                    Ok(()) => {
-                        self.privacy_flows.insert(flow, (peer, now));
+                if use_privacy && let Some((_, peer)) = privacy_target {
+                    match self.local_privacy_relay(node, peer, packet, clock) {
+                        Ok(()) => {
+                            self.privacy_flows.insert(flow, (peer, now));
+                        }
+                        Err(error) => {
+                            self.stats.dropped += 1;
+                            node.record_drop(error);
+                        }
                     }
-                    Err(error) => {
-                        self.stats.dropped += 1;
-                        node.record_drop(error);
-                    }
-                }
-                continue;
-            }
-            if let Some((relation, peer)) = node.peering_relation_destination(flow.destination, clock.0) {
-                if !node.peering_relation_owns_address(flow.source, clock.0) {
-                    self.stats.dropped += 1;
                     continue;
                 }
-                self.flush_member_batch(node, &mut batch, now)?;
-                let request = relation_request(relation, node.id(), peer, &flow);
-                match node.peering_relation_demand(request, clock.0, now) {
-                    Ok(()) => {
-                        self.enqueue_relation_waiting(relation, peer, flow, packet, now);
-                    }
-                    Err(error) => {
-                        self.stats.dropped += 1;
-                        node.record_drop(error);
-                    }
-                }
-                continue;
+            }
+            if !use_privacy {
+                self.privacy_flows.remove(&flow);
             }
             if !addresses.contains_key(&flow.destination)
                 && node

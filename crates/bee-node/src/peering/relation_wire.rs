@@ -12,7 +12,7 @@ use bee_core::{
         authorization::PeeringRelationId,
         discovery::DirectoryRecord,
         relation_link::{
-            PeeringMemberCredential, RelationHandshake, RelationHandshakeFrame, RelationTransport,
+            PeeringMemberCredential, RelationHandshake, RelationHandshakeFrame, RelationProbe, RelationTransport,
             RelationTransportFrame,
         },
     },
@@ -112,6 +112,18 @@ impl RelationWireState {
             entries.retain(|entry| entry.expires > wall);
             !entries.is_empty()
         });
+    }
+
+    pub(crate) fn session_descriptors(
+        &self,
+        relation: PeeringRelationId,
+        wall: u64,
+    ) -> Vec<(NodeId, usize, SocketAddr, u64)> {
+        self.sessions
+            .iter()
+            .filter(|((entry_relation, _), session)| *entry_relation == relation && session.expires > wall)
+            .map(|((_, peer), session)| (*peer, session.socket, session.address, session.expires))
+            .collect()
     }
 
     pub(crate) fn local_credential(&self, relation: PeeringRelationId, wall: u64) -> Option<PeeringMemberCredential> {
@@ -504,6 +516,56 @@ impl Node {
             .is_some_and(|state| state.peering_relations().any(|entry| entry.relation.active_at(wall)))
     }
 
+    pub(crate) fn peering_relation_send_probe(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        nonce: u64,
+        packet_size: u16,
+        wall: u64,
+    ) -> Result<bool> {
+        let Some((socket, address, local_credential, peer_credential)) = self
+            .peering
+            .enforcement
+            .relation_wire
+            .sessions
+            .get(&(relation, peer))
+            .filter(|session| session.expires > wall)
+            .map(|session| {
+                (
+                    session.socket,
+                    session.address,
+                    session.local_credential.clone(),
+                    session.peer_credential.clone(),
+                )
+            })
+        else {
+            return Ok(false);
+        };
+        if !self.peering_member_credential_permits_data(relation, local_credential.issuing_network, &local_credential)
+            || !self.peering_member_credential_permits_data(relation, peer_credential.issuing_network, &peer_credential)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
+        let request = crate::peering::path::probe_request(nonce, packet_size)?;
+        let frame = {
+            let session = self
+                .peering
+                .enforcement
+                .relation_wire
+                .sessions
+                .get_mut(&(relation, peer))
+                .filter(|session| session.expires > wall)
+                .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+            let ciphertext = session.transport.seal(&request)?;
+            RelationTransportFrame { relation, ciphertext }.encode()?
+        };
+        if self.send_udp_checked(socket, None, address, &frame)? != frame.len() {
+            return Err(Error::Invalid("RELATION_PROBE_SHORT_WRITE"));
+        }
+        Ok(true)
+    }
+
     pub(crate) fn peering_relation_peer_endpoint(
         &self,
         relation: PeeringRelationId,
@@ -885,6 +947,36 @@ impl Node {
             || !self.peering_member_credential_permits_data(relation, peer_credential.issuing_network, &peer_credential)
         {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
+        if RelationProbe::is_probe(&plaintext) {
+            let probe = RelationProbe::decode(&plaintext)?;
+            if probe.response {
+                self.peering_path_probe_response(
+                    relation,
+                    peer,
+                    crate::peering::path::PathKind::Direct,
+                    probe.nonce,
+                    probe.packet_size,
+                    now,
+                );
+                return Ok(());
+            }
+            let response = crate::peering::path::probe_response(probe.nonce, probe.packet_size)?;
+            let frame = {
+                let session = self
+                    .peering
+                    .enforcement
+                    .relation_wire
+                    .sessions
+                    .get_mut(&session_key)
+                    .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                let ciphertext = session.transport.seal(&response)?;
+                RelationTransportFrame { relation, ciphertext }.encode()?
+            };
+            if self.send_udp_checked(socket_index, None, address, &frame)? != frame.len() {
+                return Err(Error::Invalid("RELATION_PROBE_SHORT_WRITE"));
+            }
+            return Ok(());
         }
         let forwarding = ForwardingSession {
             identity: ForwardingIdentity::Dynamic([0; 16]),

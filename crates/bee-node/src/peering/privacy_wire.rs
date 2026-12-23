@@ -55,6 +55,7 @@ pub(crate) struct PrivacyWireState {
     pub(crate) rendezvous_controls: BTreeMap<PeeringRelationId, RendezvousControl>,
     rendezvous_fetches: BTreeMap<(PeeringRelationId, NodeId), u64>,
     connect_members: BTreeMap<(RelayId, RelayId), (PeeringRelationId, NodeId)>,
+    relation_windows: BTreeMap<PeeringRelationId, (u64, u64)>,
     delivered: VecDeque<(RelayId, CircuitId, Vec<u8>)>,
     #[cfg(test)]
     pub(crate) forwarded_plaintexts: Vec<(PeeringRelationId, Vec<u8>)>,
@@ -1977,6 +1978,56 @@ impl Node {
         }
     }
 
+    fn privacy_relay_live_policy(&self, relation: PeeringRelationId, wall: u64) -> Result<(u64, u16, u16, u64)> {
+        let state = self
+            .management_state()
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        let policy = state
+            .peering_resources(&relation.bytes())
+            .map(|entry| &entry.policy)
+            .filter(|policy| {
+                policy.enabled
+                    && policy.relay_forward
+                    && (policy.valid_until == u64::MAX || wall < policy.valid_until)
+                    && policy.max_circuits > 0
+                    && policy.max_bytes_per_sec > 0
+            })
+            .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+        Ok((
+            u64::from(policy.max_bytes_per_sec),
+            policy.max_circuits,
+            policy.max_pending,
+            u64::from(policy.max_queued_bytes),
+        ))
+    }
+
+    fn privacy_relay_charge_relation(&mut self, relation: PeeringRelationId, bytes: usize, wall: u64) -> Result<()> {
+        let (max_bytes, _, _, max_queued) = self.privacy_relay_live_policy(relation, wall)?;
+        if bytes == 0 || bytes as u64 > max_queued {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        let windows = &mut self.peering.enforcement.privacy.relation_windows;
+        let window = windows.entry(relation).or_insert((wall, 0));
+        if wall.saturating_sub(window.0) >= 1 {
+            window.0 = wall;
+            window.1 = 0;
+        }
+        if window.1.saturating_add(bytes as u64) > max_bytes {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        window.1 = window.1.saturating_add(bytes as u64);
+        Ok(())
+    }
+
+    fn privacy_relay_channel_capacity(&self, relation: PeeringRelationId, wall: u64) -> Result<()> {
+        let (_, max_circuits, _, _) = self.privacy_relay_live_policy(relation, wall)?;
+        let active = self.peering.enforcement.channels.relation_channel_count(relation, wall);
+        if active >= max_circuits as usize {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        Ok(())
+    }
+
     fn privacy_relay_connect_request(
         &mut self,
         requester: RelayId,
@@ -1998,11 +2049,8 @@ impl Node {
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
             (source.relation, source.max_pending)
         };
-        let relation_pending_limit = self
-            .management_state()
-            .and_then(|state| state.peering_resources(&relation.bytes()))
-            .map(|entry| usize::from(entry.policy.max_pending))
-            .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+        let (_, _, max_pending_limit, _) = self.privacy_relay_live_policy(relation, wall)?;
+        let relation_pending_limit = max_pending_limit as usize;
         let enforcement = &mut self.peering.enforcement;
         let target_session = enforcement
             .privacy
@@ -2061,14 +2109,21 @@ impl Node {
         wall: u64,
         responses: &mut Vec<(usize, SocketAddr, Vec<u8>)>,
     ) -> Result<()> {
-        let enforcement = &mut self.peering.enforcement;
-        enforcement.privacy.prune(wall);
         let pending_key = (requester, target);
-        let (relation, _) = enforcement
-            .privacy
-            .pending_connects
-            .remove(&pending_key)
-            .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+        let relation = {
+            let enforcement = &mut self.peering.enforcement;
+            enforcement.privacy.prune(wall);
+            enforcement
+                .privacy
+                .pending_connects
+                .remove(&pending_key)
+                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?
+                .0
+        };
+        if accept {
+            self.privacy_relay_channel_capacity(relation, wall)?;
+        }
+        let enforcement = &mut self.peering.enforcement;
         let source = enforcement
             .privacy
             .providers
@@ -2185,6 +2240,16 @@ impl Node {
         wall: u64,
         responses: &mut Vec<(usize, SocketAddr, Vec<u8>)>,
     ) -> Result<()> {
+        let relation = self
+            .peering
+            .enforcement
+            .privacy
+            .providers
+            .get(&from_relay)
+            .map(|session| session.relation)
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+        let payload_len = payload.len();
+        self.privacy_relay_charge_relation(relation, payload_len, wall)?;
         let enforcement = &mut self.peering.enforcement;
         enforcement.privacy.prune(wall);
         let (from_key, relation) = {
@@ -2206,7 +2271,6 @@ impl Node {
             .privacy
             .forwarded_plaintexts
             .push((relation, payload.clone()));
-        let payload_len = payload.len();
         let forward = enforcement.channels.forward(
             RelayEndpoint {
                 session: from_key,
@@ -2968,6 +3032,13 @@ mod tests {
             .unwrap();
         let blocked = tcp_packet([10, 1, 0, 1], [10, 1, 0, 2], 30002, 8443, 0x02, 10, 0);
         assert!(x_bridge.test_privacy_relay_send(&mut x, &blocked, (WALL, 0)).is_err());
+        // 关系级字节额度不随 RelayID/通道轮换重置，新时间窗才重新计数。
+        b.privacy_relay_charge_relation(relation, 4096, WALL + 150).unwrap();
+        assert!(matches!(
+            b.privacy_relay_charge_relation(relation, 1, WALL + 150),
+            Err(Error::Rpc(RpcFailure::RateLimited))
+        ));
+        b.privacy_relay_charge_relation(relation, 4096, WALL + 151).unwrap();
     }
 
     fn syn_destination(packet: &[u8]) -> std::net::IpAddr {
