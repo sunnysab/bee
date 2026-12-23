@@ -59,28 +59,21 @@ member_socket = "/run/bee/office/member.sock"
 | `observability.routing` | `page` | `DELEGATE_ADMIN`；本机路由广告的运行时观察。与 `config.get` 的 `[routing]` 声明不同，这是解析结果：一次快照、`items` 恒为 1 项、不分页。`items[0].routing` 为 `null` 表示本机未启用路由广告 |
 | `network.export` | `page` | `DELEGATE_ADMIN`、`MANAGE_MEMBERS`、`MANAGE_ACL`、`MANAGE_IP_POOLS`、`ALLOCATE_ADDRESSES`、`MANAGE_PEERING`；顺次拼接 `items[].toml`，得到治理声明，不是入网 profile |
 
-### 按目标查询跨网映射
+### 节点状态与跨网目标提示
 
-通过类型化客户端或 `bee tools control` 发送下面的逻辑请求；入口会将其转换为 v2 Protobuf 请求。可选参数 `peering_target` 只接受 IPv4 或 IPv6 地址字符串。查询使用本机当前路由表，不向目标发包。
+通过类型化客户端或 `bee tools control` 发送下面的逻辑请求；入口会将其转换为 v2 Protobuf 请求。可选参数 `peering_target` 只接受 IPv4 或 IPv6 地址字符串。查询使用本机当前运行状态，不向目标发包。
 
 ```json
 {"v":1,"id":"route","method":"node.status","params":{"peering_target":"10.42.0.8"}}
 ```
 
-`result.peering.mappings[]` 保留全部映射。仅导入前缀覆盖目标的映射带有 `target_route`。省略参数时所有映射都省略该字段。
-
-| 值 | 含义 |
-| --- | --- |
-| `preferred` | 按本机跨网导入规则优先匹配的已安装映射。本网成员地址归属、网关选择和授权仍可能影响实际转发。 |
-| `alternate` | 其他已安装的匹配映射。 |
-| `pending` | 动态映射已配置，尚未安装到转发表。 |
-| `invalid_host` | 前缀覆盖目标，但目标属于保留地址或该前缀不可用的网络、广播地址。 |
+当前实现保留该参数用于请求兼容，返回的 `result.peering.relations[]` 仍是本机全部跨网关系，不按目标过滤或推导单条路径。核对某条业务是否已选路，应查看关系状态中的 `ready_paths`、`selected_path`、`active_flows` 和转发计数，并用实际流/应用收发验证。
 
 ### 统一 Peering 关系状态
 
-`result.peering.relations[]` 来自本机当前治理视图与运行状态，无统一关系时整个字段省略。每项包含 `relation`（32 字节关系 ID）、`remote_network`、`remote_root`、`generation`、`active`、`expires`、`discovery`、`access`、`relay`、`resources`、`member_sessions`、`gateway_sessions`、`selected_path`、`forwarded_frames`、`forwarded_bytes` 和 `missing[]`。四类用途各自报告 `approved`、`state`、`reason`、`version`、`expires`、`rules`；`state` 为 `approved`、`relation_revoked`、`relation_expired`、`relation_not_yet_active`、`policy_missing`、`policy_disabled` 或 `policy_expired`。
+`result.peering.relations[]` 来自本机当前治理视图与运行状态，无统一关系时整个字段省略。每项包含 `relation`（32 字节关系 ID）、`remote_network`、`remote_root`、`generation`、`active`、`expires`、`discovery`、`access`、`relay`、`resources`、`member_sessions`、`relation_sessions`、`privacy_member_sessions`、`forward_routes`、`ready_paths`、`active_flows`、`remote_members`、`peer_candidates`、`has_directory`、`local_member_credential`、`peer_access_credentials`、`selected_path`、`forwarded_frames`、`forwarded_bytes`、可选的 `target_delivered` 和 `missing[]`。四类用途各自报告 `approved`、`state`、`reason`、`version`、`expires`、`rules`；`state` 为 `approved`、`relation_revoked`、`relation_expired`、`relation_not_yet_active`、`policy_missing`、`policy_disabled` 或 `policy_expired`。
 
-`missing[]` 使用固定类别解释缺少的环节：`member_session` 表示没有已建立的成员动态或关系内层成员会话，`path_not_selected` 表示没有已安装的活跃路径，`peer_access_credential` 表示尚无有效对端访问凭据；`member_sessions` 也统计经隐私中继建立的已认证内层成员会话。中继已批准、只有网关会话且本机既没有借用方临时凭据会话也没有提供方注册时同时报告 `privacy_relay_credential` 与 `relay_registration`。它不会列出远端真实成员、虚拟地址或临时注册映射。转发计数是本机成功通过检查并转发的包与字节；握手、治理提交和 `active` 本身不证明业务已收发。
+`missing[]` 使用固定类别解释缺少的环节：`member_session` 表示没有已建立的关系成员或隐私内层成员会话，`path_unavailable` 表示路径控制器尚无就绪路径，`member_credential` 表示尚无有效本网成员凭据，`peer_access_credential` 表示尚无有效对端访问凭据；中继已批准但既无临时凭据会话也无提供方注册时同时报告 `privacy_relay_credential` 与 `relay_registration`。列表不会暴露远端真实成员、虚拟地址或提供者的临时身份映射。`selected_path` 只由活跃业务流或该关系路径发送字节形成，已建立会话本身不算已选路；`target_delivered` 没有远端回执时省略。`forwarded_frames` 与 `forwarded_bytes` 是本机成功检查并转发的计数，治理提交、`active` 或本地计数都不证明目标应用已经收包。
 
 ### 提交日志的保留窗口
 
@@ -274,7 +267,7 @@ bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
 
 选择器参数格式为 `node:HEX`、`group:N`、`group:N:future`、`all` 或 `all:future`。固定选择器只匹配明确身份；动态选择器按当前在籍成员或组匹配，`future` 明确表示未来加入该范围的成员也适用。隐私中继的 `provide` 策略只接受 `all:future` 成员范围，不保存借用者真实名单。四类策略与两种中继角色各自拥有版本和 `expected_op`，撤销其中一项不清除其余项；`put-relation --enabled` 以更高 `generation` 禁用整关系时保留历史事实。
 
-这些动作 tag 为 26–31；旧版本遇到未知 tag 会拒绝，提交前必须升级所有治理写入、同步、恢复和执行节点。节点状态投影在 `result.peering.relations[]`；没有配置统一关系时该字段省略，旧配置行为不变。
+这些动作使用治理动作 tag 26–31；旧版本遇到未知 tag 会拒绝，提交前必须升级所有治理写入、同步、恢复和执行节点。节点状态投影在 `result.peering.relations[]`，没有关系时返回空的 `relations`。
 
 ### 能力授权与地址池
 
@@ -310,21 +303,15 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 | `node.bench_start` | `{target,channel?}`，需 key。`target` 是 32 字节 NodeID 或规范字面量 IP（经本机桥接解析为成员）；`channel` 可选 `udp4`、`udp6`、`tcp4`、`tcp6`，缺省选当前可用路径。已启动时返回 `{run_id,state:"started"}`。CLI：`bee admin bench start TARGET`。 |
 | `node.bench_status` | `{run_id}`，4 字节非零小写十六进制；无 key。返回本机保留的 run 的 `{run_id,state,measurements}`，状态为 `running`、`completed` 或 `failed`；各路径只报告实际获得的发送、RTT、接收等指标。CLI：`bee admin bench status RUN_ID`。 |
 
-### 过境许可
-
-`peering.transit_issue` 是带幂等 key 的本机管理写请求，需要 `admin_local_operator` 和网络级 `MANAGE_PEERING`。请求包含 `holder`（代发成员 NodeID）、`audience`、`declaration`（声明摘要）、`source`、`destination` 和 `revision`。前三项为 32 字节小写十六进制，两个地址段为 CIDR，修订号为十进制字符串。签发服务从本机已配置的委派中查找匹配声明，并核对当前过境批准。修订号不匹配时返回 `STALE_VERSION`。
-
-成功时返回 `holder`、`revision`、`ticket_revision`、`not_before`、`expires` 和 `grant`。时间为十进制字符串表示的 Unix 秒，许可为 297 字节二进制的小写十六进制编码。持久请求记录不保存许可正文，相同 key 重放和 `requests.get` 均不返回 `grant`，也不会延长有效期。参见[过境许可签发](peering.md#签发过境许可)。
-
 ### 统一跨网材料安装
 
 `peering.install_access_credential` 和 `peering.install_revocation` 是带幂等 key 的本机管理写请求，均需要 `admin_local_operator` 和网络级 `MANAGE_PEERING`。参数分别为 `{credential}` 和 `{revocation}`，字段是原始 PAC1 或 PRV1 字节的标准 Base64 编码。访问凭据只接受关系远端网络根签发的 PAC1；撤销证明可来自关系远端根或本网根，前者约束对端签发材料，后者约束本网成员凭据，节点从已提交关系与治理视图取得信任根并校验签名、关系和网络，不接受请求指定的信任根。访问凭据成功返回 `{accepted:true}`；撤销证明成功返回 `{accepted:true,changed}`，`changed` 表示撤销水位是否推进。相同 key 重放返回原始结果，不同 key 重复提交同一撤销证明返回 `changed:false`。
 
-Linux 在线安装使用 `bee peering install-access-credential FILE [--key KEY]` 和 `bee peering install-revocation FILE [--key KEY]`；文件为原始二进制，支持 `--socket`、`--instance`、`--admin-key`，结果为 JSON。不指定 key 时客户端生成随机 key。访问凭据只保存在运行中的节点内存；重启后须用新 key 重新安装仍有效的凭据，重放旧 key 只返回原收据，不重新执行安装。撤销水位由节点持久化。
+在线安装可通过上述管理请求完成；Linux 另提供 `bee peering install-access-credential FILE [--key KEY]` 和 `bee peering install-revocation FILE [--key KEY]`，文件为原始二进制，支持 `--socket`、`--instance`、`--admin-key`，结果为 JSON。不指定 key 时客户端生成随机 key。访问凭据只保存在运行中的节点内存；重启后须用新 key 重新安装仍有效的凭据，重放旧 key 只返回原收据，不重新执行安装。撤销水位由节点持久化。
 
 `peering.install_issuer_delegation`、`peering.set_bootstrap_endpoint` 和 `peering.set_rendezvous_endpoint` 也是需要幂等 key、`admin_local_operator` 和网络级 `MANAGE_PEERING` 的本机写请求。前者参数 `{delegation}` 为原始 PID1 委托的标准 Base64，节点验证本网治理根、已提交关系、有效期及受委托者是否为本节点。引导端点参数 `{relation,socket,endpoint}` 中，`relation` 是 32 字节关系 ID 的 64 位小写十六进制，`socket` 是本机 UDP 绑定索引的十进制字符串，`endpoint` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port` 字面地址。会合端点参数在引导端点基础上增加 `{key}`（32 字节原始会合密钥的标准 Base64），用于在本网成员间派生不透明索引和加解密位置记录；密钥只保存在运行内存，不应交给提供者。三者成功均返回 `{accepted:true}`。
 
-Linux 命令为 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`bee peering set-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR [--key KEY]` 及 `bee peering set-rendezvous-endpoint --relation HEX --bind-socket N --endpoint ADDR --key-file FILE [--key KEY]`。三者均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 为同一关系登记一个发现入口，重复地址更新对应绑定，最多保留 8 个 IPv4/IPv6 入口；在签发服务节点配置的入口和会合材料会随认证 `PSR1` 响应下发给普通成员。委托、发现入口、会合配置和访问凭据保存到管理状态目录下的 `peering-control` 文件（权限 `0600`），重启时只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目；活动会话与临时注册仍在运行内存中重新建立，旧 key 只回读收据。
+管理请求可在 Linux 和 Windows 控制管道上使用；Linux 另提供 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`bee peering set-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR [--key KEY]` 及 `bee peering set-rendezvous-endpoint --relation HEX --bind-socket N --endpoint ADDR --key-file FILE [--key KEY]`。三者均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 为同一关系登记一个发现入口，重复地址更新对应绑定，最多保留 8 个 IPv4/IPv6 入口；在签发服务节点配置的入口和会合材料会随认证 `PSR1` 响应下发给普通成员。委托、发现入口、会合配置和访问凭据保存到管理状态目录下的 `peering-control` 文件（权限 `0600`），重启时只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目；活动会话与临时注册仍在运行内存中重新建立，旧 key 只回读收据。
 
 ### 票据
 

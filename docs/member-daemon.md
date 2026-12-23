@@ -31,7 +31,7 @@
 | `limits`、`statistics` | 协议容量和统计设置；协议容量不限制进程 RSS |
 | `log_level` | 状态转换日志阈值，支持 `debug`、`info`、`warn`、`error`，默认 `info`；启动时读取，修改后重启生效 |
 | `routing` | 可选路由广告及授权；需要转发或 masquerade 的场景应核实 host 权限 |
-| `peering`、`peering_dynamic` | 静态跨网映射或动态成员到网关的委派，两者互斥，见[跨网 peering](peering.md) |
+| 跨网 peering | 不在成员 TOML 中声明；关系、用途策略、签发委托和发现入口由治理与运行时管理，见[跨网 peering](peering.md) |
 
 前台运行默认将事件以文本写入标准输出。加 `--json` 后，每个事件输出一行 JSON。随包的 systemd 模板显式指定 `--json`，可用 `journalctl -u bee@office.service` 查看 office 实例的事件。日志队列有容量限制，输出拥塞时可能丢失事件。早期事件没有 `level` 字段。`log_level` 只过滤带等级的新事件，`debug` 默认关闭。
 
@@ -80,7 +80,7 @@ bootstraps = [
 
 可在第三台主机按[内核中继](#内核中继)运行专用中继，用 `kernel_dataplane.counters.relay_packets` 的增量核对转发。
 
-省略 `--policy`、`tcp`、`connectivity`、`routing`、跨网配置和本地逐包 ACL。端点与内核中继互斥。内核端点只转发已授权地址对之间的 IPv4 和 IPv6 报文。双方通过签名 READY 协商 Bee 分片能力后，可以在帧预算 1200 字节的路径上使用 1280 字节的内层 MTU。存在需要逐包检查的治理规则时停止内核授权。
+省略 `--policy`、`tcp`、`connectivity`、`routing`，且不要启用需要逐包检查的跨网关系或本地逐包 ACL。端点与内核中继互斥。内核端点只转发已授权地址对之间的 IPv4 和 IPv6 报文。双方通过签名 READY 协商 Bee 分片能力后，可以在帧预算 1200 字节的路径上使用 1280 字节的内层 MTU。存在需要逐包检查的治理规则时停止内核授权。
 
 在主机上给 `bee0` 配置与治理分配一致的内层地址。IPv6 业务需将 MTU 设置为至少 1280 字节，并确认双方支持分片或路径能承载完整的加密帧。示例假定两端为 `10.95.0.1` 和 `10.95.0.2`，外层路径帧预算为 1200 字节。另一台主机相应替换地址。
 
@@ -123,7 +123,7 @@ bootstraps = [
 ]
 ```
 
-中继只接受一个 IPv4 或 IPv6 监听地址，至少配置两个邻居，数量上限由 `limits.neighbors` 决定。每个邻居使用同一地址族内唯一的地址和端口组合，路径模式使用默认的 `failover`。省略 `--policy`、`tcp`、`connectivity`、`routing` 和跨网配置。可通过 `bootstraps` 热更新增删邻居。新增邻居须有可用的邻居槽位且地址未被占用，握手完成后才可转发。更换同一邻居的地址或票据、修改发现配置需要重启。显式设置 `kernel_relay = true` 时，内核能力不足会导致启动失败。
+中继只接受一个 IPv4 或 IPv6 监听地址，至少配置两个邻居，数量上限由 `limits.neighbors` 决定。每个邻居使用同一地址族内唯一的地址和端口组合，路径模式使用默认的 `failover`。省略 `--policy`、`tcp`、`connectivity`、`routing`，且不要启用需要逐包检查的跨网关系。可通过 `bootstraps` 热更新增删邻居。新增邻居须有可用的邻居槽位且地址未被占用，握手完成后才可转发。更换同一邻居的地址或票据、修改发现配置需要重启。显式设置 `kernel_relay = true` 时，内核能力不足会导致启动失败。
 
 ```sh
 bee member run --mode userspace /srv/bee/relay/member.toml
@@ -191,7 +191,7 @@ sudo bee member host-config --tun-name bee0 --prefix 10.95.0.0/24 /etc/bee/host.
 
 例如在成员配置的首个表之前加入 `host_config = "/etc/bee/host.toml"`。修改身份、监听、bootstrap、治理或 DHT 等成员设置时编辑服务实际读取的 `member.toml`；修改 TUN 名、允许的地址前缀、GSO、共存规则或 peering 策略路由时编辑它指向的 `host.toml`。两者是不同用途的文件，`host.toml` 由成员配置引用，不用于指定成员配置路径。host 配置接受 `tun_name`、`allowed_prefixes`、可选 `tun_gso`、`coexist` 和 `peering_routing`。地址范围应覆盖该成员要物化的地址，并与外层传输地址分开。`tun_gso` 省略时自动协商，`true` 强制，`false` 禁用。网卡和路由属于启动进程所在的 network namespace。
 
-多网络宿主可在 `host.toml` 加入每个实例独占的私有表，把跨网 peering 的导入前缀与主表成员路由分开：
+多网络宿主可在 `host.toml` 加入每个实例独占的私有表，把当前跨网关系产生的宿主路由与主表成员路由分开：
 
 ```toml
 [peering_routing]
@@ -200,7 +200,7 @@ source_priority = 10000
 fallback_priority = 10256
 ```
 
-也可以用 `bee member host-config --peering-table 100 [--peering-source-priority 10000] [--peering-fallback-priority 10256]` 渲染同样的配置。实例的 `export_prefixes` 安装为源规则，`import_prefixes` 以 `protocol 66` 标记装入私有表，并各安装一对位于 `main` 之前的目的规则：先以 `suppress_prefixlength 0` 查主表具体路由，未命中时再查私有表。未绑定源地址的普通流量因此先使用本地成员 `/32` 等主表具体路由，默认路由不会抢先匹配，只有主表没有非默认匹配时才静态回退到 peering 表。其他 Bee 实例的主表冲突检查会跳过带该标记的私有表路由，使多网络宿主上的各实例可以同时启动。该机制不提供成员路径或中继失效后的自动切换；双网络宿主访问另一网络本地成员时不应依赖跨网回退。详见[多网络策略路由 ADR](adr/0014-multi-network-policy-routing.md)。
+也可以用 `bee member host-config --peering-table 100 [--peering-source-priority 10000] [--peering-fallback-priority 10256]` 渲染同样的配置。跨网关系产生的宿主路由以 `protocol 66` 标记装入私有表，并安装位于 `main` 之前的目的规则：先以 `suppress_prefixlength 0` 查主表具体路由，未命中时再查私有表。未绑定源地址的普通流量因此先使用本地成员 `/32` 等主表具体路由，默认路由不会抢先匹配，只有主表没有非默认匹配时才回退到 peering 表。其他 Bee 实例的主表冲突检查会跳过带该标记的私有表路由。路由内容只来自当期有效关系和目录，不在成员 TOML 中配置导入/导出前缀。
 
 在独立 user namespace 中以 root 运行 host 模式时，将宿主 UID/GID 0 映射为 namespace 内的 0。若成员文件或可执行文件位于普通用户的 `0700` 主目录内，再将该目录的 UID/GID 原样映射；仅映射 root 无法遍历所有者未映射的目录。成员文件和控制 socket 父目录仍须由运行用户所有，控制目录可使用 `0700`。如果实验需要与宿主的 `/etc/bee/host.toml` 分开，可显式指定另一个受保护的 `host_config`，或仅在独立 mount namespace 中遮盖 `/etc/bee`。使用 pasta 转发时，从外层附加到已建立的 network namespace（`--netns-only --netns`），保持 Bee 进程原有的 UID/GID 映射。
 
@@ -220,7 +220,7 @@ fallback_priority = 10256
 | `first_peering_tx` | 成功发送首个跨网 IP 包 |
 | `first_peering_rx` | 成功处理首个发往本机或本网的跨网 IP 包 |
 
-在只有一条跨网映射的环境中，让对端持续发送 `ping -D -i 0.05`，只重启被测成员。用同一主机记录的路由事件和 ping 序号核对恢复时间。`ready` 表示本地启动就绪；跨网恢复应以实际收到 Echo Reply 为准。
+在已启用跨网关系的环境中，让对端持续发送 `ping -D -i 0.05`，只重启被测成员。用同一主机记录的路由事件和 ping 序号核对恢复时间。`ready` 表示本地启动就绪；跨网恢复应以实际收到 Echo Reply 为准。
 
 ## Windows 前台成员
 
@@ -240,9 +240,9 @@ Windows 上可用 `bee doctor --config C:\path\to\member.toml` 读取受保护�
 
 Windows 成员与 Linux 使用相同的 `[statistics]` 配置和本地 `local.statistics` 控制结果，公共客户端 `observability().statistics()` 与本地控制协议可读取固定形状的计数快照。`mode = "off"`、`"builtin"` 和 `"otel"` 与其他平台一致；本地采集需要构建时启用 `telemetry` feature（默认启用），关闭后配置仍可解析但所有计数为零；`otel` 还要求启用 `otel` feature，并配置经过校验的 `http://` Collector 基地址。`bee member show`、`bee member stats` 及 `bee.stats.v1` 文档在 Windows 同样可用；Windows 状态暂不报告 `bridge` 明细、`mesh.udp_sockets` 和 PMTU 明细，相关字段保持为空或省略。
 
-Windows `host` 模式支持本机与本网成员通信，也可通过指定的 Linux 网关访问已授权的跨网前缀：IPv4 使用 RFC 1918 地址，IPv6 使用 ULA，使用从治理视图确认的 `/32`、`/128`，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、Guest、Service 代理、跨网网关转发或 raw socket；可在操作系统防火墙中按应用、接口、端口配置访问范围。
+Windows `host` 模式支持本网成员互通和已授权跨网关系的用户态交付，并按当前关系和目录安装跨网宿主路由；IPv4 使用成员私有地址，IPv6 使用 ULA，MTU 为 1280。`tun.applied` 显示已回读确认的配置版本和设备代次，初次配置或撤路时可为空；发送环满时丢弃整包并累加 `tun.ring_full_drops`。可用本地命名管道或 Ctrl+C、Ctrl+Break 正常停止。Windows 不支持 Linux `--policy`、`host_config`、LAN 转发、NAT、Guest、Service 代理、raw socket 或内核快速路径；可在操作系统防火墙中按应用、接口、端口配置访问范围。
 
-在 Windows `host` 模式下，本机 TUN 发往本网成员或跨网网关的非聚合流量遇到会话或路径尚未就绪时，最多等待 5 秒。所有目标共用一个队列，最多暂存 32 个包，包缓冲区总容量不超过 32 KiB。超限时丢弃新包。`bee member status` 的 `tun.waiting_packets` 和 `tun.waiting_bytes` 分别显示当前等待的包数和缓冲区总容量。
+在 Windows `host` 模式下，本机 TUN 发往本网成员或跨网关系的非聚合流量遇到会话或路径尚未就绪时，最多等待 5 秒。所有目标共用一个队列，最多暂存 32 个包，包缓冲区总容量不超过 32 KiB。超限时丢弃新包。`bee member status` 的 `tun.waiting_packets` 和 `tun.waiting_bytes` 分别显示当前等待的包数和缓冲区总容量。
 
 需要 NAT 映射观测时，在受保护的成员 TOML 末尾加入以下配置。将示例中的文档地址替换为获准使用的实际服务器，`socket` 是 `bind` 中从 0 开始的索引。最多配置 8 项。默认不发起 STUN 请求；配置后成员从已有 UDP 套接字发起 Binding 请求，每 20 秒刷新。服务器能看到外层地址和端口。观测地址只用于发现，不代替成员认证或路径验证。
 
@@ -252,11 +252,9 @@ socket = 0
 server = "192.0.2.1:3478"
 ```
 
-跨网配置采用[静态成员映射](peering.md)，只填写 `local_gateway`、`remote_network`、`remote_gateway`、`export_prefixes`、`import_prefixes`，不配置 `alternatives`、网关端点或动态委派。每条映射指定一个本网网关，两端前缀必须有对应的地址族，不能重叠或覆盖底层监听、引导和 STUN 地址。成员根据本机地址、网关资格和双向成员授权安装导入路由；授权失效后撤销。Windows 检查已有地址和路由冲突，出错时检查具体接口，不要删除其他网络的路由。
+Windows 跨网通信使用与 Linux 相同的统一关系和撤销模型，不在成员 TOML 中配置网关映射或导入/导出前缀。成员按当前治理关系从本网签发服务取得材料，按业务包触发目录发现、访问授权和按需会话，并由同一路径控制器选择直连、转发或隐私中继路径。Windows 检查已有地址和宿主路由冲突，出错时检查具体接口，不要删除其他网络的路由。
 
-用 `bee member status --socket <PIPE> --json` 核对 `head`、`node_ipv4`、`node_ipv6`、`tun.applied`、`connectivity_summary.stun` 和 `peering.mappings`。用 `bee member show --socket <PIPE>` 确认到本网网关的路径，再用业务地址检查应用往返。
-
-发送前会复查源地址、目标成员、访问权限、调度方式和会话。地址视图版本变化、主机路由配置变更或失效、已绑定的会话更换时，相关待发包会被丢弃。进入发送流程后，即使发送失败也不会自动重发。
+用 `bee member status --socket <PIPE> --json` 核对 `head`、`node_ipv4`、`node_ipv6`、`tun.applied`、`connectivity_summary.stun` 和 `peering.relations[]`。用 `bee member show --socket <PIPE>` 核对关系用途、材料、会话、路径和缺失环节，再用业务地址检查应用往返。
 
 ## Windows 服务
 

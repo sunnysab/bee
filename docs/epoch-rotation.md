@@ -263,7 +263,7 @@ bee admin acl list                 # 重建后的 ACL
 bee admin ipam pools               # 重建后的地址池
 ```
 
-最后做**双端业务往返**。单端发送计数、TUN ready 或网关租约都不等于交付。
+最后做**双端业务往返**。单端发送计数、TUN ready 或端口映射租约都不等于交付。
 
 ## 排障
 

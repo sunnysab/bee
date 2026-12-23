@@ -136,7 +136,7 @@ bootstrap = ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881"]
 bootstraps = []
 ```
 
-这里的顶层 `bootstraps` 是同网 Mesh 入口；`[connectivity.dht].bootstrap` 是公共 DHT 路由器。跨网 `peering_dynamic` 使用独立的授权和握手，保留业务所需的固定网关配置。检查两端配置后，重启有改动的服务。
+这里的顶层 `bootstraps` 是同网 Mesh 入口；`[connectivity.dht].bootstrap` 是公共 DHT 路由器。跨网关系使用治理授权和独立的关系会话，不依赖公共 DHT 发布成员目录。检查两端治理关系与运行状态后，再通过业务地址核对应用收发。
 
 ## 6. 验证冷启动和地址变化
 

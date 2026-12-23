@@ -206,40 +206,14 @@ sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kil
 
 脚本在独立挂载的 `/run` 内生成临时身份。正常结束输出 `startup` 和 `reconnect` 两行 JSON。各时间均从本次启动计时，单位为毫秒。`management_ms`、`ready_ms` 分别记录首次观察到治理就绪和本机地址可转发的时间。`session_ms`、`path_ms` 分别记录首次观察到会话表、路径表非空的时间，记录可能属于其他对端或上次会话。`bootstrap_transport_ms`、`bootstrap_hop_ms` 和 `bootstrap_path_ms` 仅针对客户端到成员 0，分别记录首次看到未过期的 UDP 地址对验证、邻居密钥已安装和可用路径的时间。仅有地址对通过验证时，双向通信仍可能尚未恢复。`return_path_ms` 按客户端编号记录成员 0 首次看到通往该客户端的新路径的时间，排除本次启动前仍在表中的路径 ID。两端独立采样，短暂出现的路径可能漏记，业务往返以回显为准。`send_ms` 是两端地址就绪后提交 ping 的时间，`reply_ms` 是收到回包并退出的时间。回显失败时，结合 `counters` 的等待、发送和接收计数定位。整次超时时，检查缺失的观测项和 `final` 中的握手、会话及路径数。`echo_ms` 是发起 ping 到命令成功退出的时间。`peaks` 和 `final` 给出采样峰值及末次读数，包括常驻内存 KiB、文件描述符数和[成员资源用量](management-api.md#成员资源用量)。采样可能错过短时峰值。
 
-### Linux 动态跨网联调
+### 跨网关系联调
 
-[跨网工具](../scripts/peering-lab.py)创建两个网络和三个成员。成员 0 和 1 在同一网络，成员 2 在另一网络。成员 0 可以直连成员 2，也可以通过成员 1 代发。工具使用真实 TUN 和用户态数据面，所有身份、签发材料、规则和服务状态都在独立的 `/run` 中生成，退出后随挂载命名空间释放。
-
-在自有 Linux 实验环境的可信工作树根目录运行。需要可用的 `/dev/net/tun`、系统 Python 3.12 或更新版本（使用 `os.setns`）、`uv`、`iproute2`、`util-linux`、`sudo` 和创建网络、PID、挂载命名空间的权限。命令将单次运行限制在 90 秒内。不要在宿主网络直接启动脚本。
+跨网关系使用统一治理模型，不依赖成员级网关映射或过境许可文件。可在隔离网络命名空间中准备两个治理网络，通过 `bee peering put-relation`、发现/访问/中继/资源策略和本网签发服务验证自动发现、双端执法、按需建链、路径选择与撤销。仓库中的跨网测试入口为：
 
 ```bash
-set -euo pipefail
-cargo build --release --locked -p bee-cli
-py=$(uv run --offline --no-project --python /usr/bin/python python -c 'import sys; print(sys.executable)')
-sudo -n timeout -k 3s 90s unshare -nmpf --mount-proc --propagation private --kill-child bash -c '
-  set -euo pipefail
-  mount -t sysfs sysfs /sys
-  mount -t tmpfs -o size=200m,mode=0700 tmpfs /run
-  exec "$1" -I -B scripts/peering-lab.py --bee target/release/bee
-' bash "$py"
+cargo test -p bee-core --all-features --locked --lib peering::
+cargo test -p bee-node --all-features --locked --lib peering::
+cargo test -p bee-path --all-features --locked
 ```
 
-输出为逐行 JSON。依次检查以下结果。
-
-- `alternate` 时成员 0 的命名空间内有一条阻断直连的路由。成员 1 使用本网签发的过境许可代发。
-- `direct` 时已恢复直连。`early_failover` 检查两端仍有直连会话时新连接能否改走代发，`direct_recovered` 检查恢复应答后新连接能否重新使用直连。
-- `failover` 时工具再次阻断直连，等待原会话保活超时并确认代发仍能收发。`elapsed_ms` 从开始等待到观察到目标状态，包含采样间隔。
-- 每次切换后的 `echo` 要求从成员 0 到成员 2 的 TCP 22222 端口新建三条连接，逐条核对往返内容和预期网关的业务发送增量。
-- `withdrawal_ack` 表示原许可尚未过期，代发和接收两端均已记录停用，通知已确认。`route_withdrawn` 表示成员 0 已移除经成员 1 的备用映射和对应的 TUN 路由。
-- `revoked` 表示成员 1 已同步撤销操作，应用仍在监听，接收端没有待接受的连接，代发会话的业务发送计数未增加。新连接可能超时（`timeout`），也可能因 TUN 路由已撤下而立即失败（`network_unreachable`）。工具会核对撤销前路由存在和撤销后成员地址仍然有效。
-- `withdrawal_restored` 表示停止代发网关并重启接收端后，接收端在没有网关重发的情况下恢复了停用记录。
-
-要验证外层地址同时变化，在上述 `exec` 行末尾加 `--dns-rebind`。需要支持 `os.unshare` 的 Linux Python 和可用的 `mount`。工具在另一个私有挂载命名空间内用临时文件覆盖 `/etc/hosts` 和 `/etc/nsswitch.conf`，只通过本地文件模拟动态域名记录。直连建立后先停止代发网关，再更新域名记录并更换两个成员的外层地址。`dns_reconnected` 表示双方在原上下文完成了新握手，还需检查 `direct_after_rebind` 的 TCP 回显。这个模式不运行撤销流程，不覆盖公网 DNS 缓存或真实 NAT。
-
-要单独验证治理根撤销路径，在上述 `exec` 行末尾加 `--offline-relay`。工具在恢复直连后停止代发网关，再提交撤销。此模式跳过失联回退和持有人通知检查。`root_revocation` 表示接收端已在原许可到期前取得治理根证明，随后再次验证直连收发。关闭签发端并重启接收端后，`withdrawal_restored` 的 `field` 应为 `root_revoked`。
-
-安装 `iperf3` 后，在上述 `exec` 行末尾加 `--load`，可在代发和直连时分别运行 8 秒单流 TCP 负载，使用端口 22223。每条 `load` 包含接收吞吐量（Mbps）、发送端重传次数、同时进行的小 TCP 回显延迟中位数和 P95（毫秒）。`queues` 按成员给出 UDP 接收缓冲上限、采样内存峰值（字节）和本次套接字丢包增量。采样可能遗漏短时峰值，结果只适用于当前实验环境。
-
-`gateway` 是本次向成员 2 发送跨网数据的成员编号。`frame_budget_before` 和 `frame_budget_after` 是该方向负载前后的帧预算（字节）。两次预算相同也不能排除中途发生变化。`traffic.tx_packets` 是这段时间内该映射完整发出的 IP 包数，包含并发回显。`traffic.tx_fragmented_packets` 是其中拆成多个 Bee 帧的 IP 包数。结合接收端的 `queues` 判断发生丢包时是否伴有分片。
-
-以启动 iperf3 客户端为时间起点，`echo_peak_at_ms` 是最慢回显请求的发出时间，`echo_peak_ms` 是该次往返耗时。每个成员的 `peak_at_ms` 是首次观测到队列峰值的时间，峰值出现在负载前的初始样本时为 `null`。`first_drop_observed_ms` 和 `last_drop_observed_ms` 是首次和末次观测到丢包计数增长的时间，未增长时为 `null`。队列每三次回显采样一次，时间记录在各节点查询完成时，不能据此确定每个丢包的精确时刻。
+涉及真实 TUN、宿主路由和隔离环境的验收须在自有隔离环境执行，并记录两端应用层收发、拒绝和撤销证据；库测试通过不能替代端到端验收。

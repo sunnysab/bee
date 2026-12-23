@@ -23,7 +23,7 @@ network[6] || ed25519_public[32] || noise_static[32]
 - `network` 必须等于预期的对端 NetworkID；成员会话使用本地 Trust 的 NetworkID；
 - `not_before <= now < not_after`，边界上的 `not_before == now` 有效、`not_after == now` 无效；
 - `noise_static` 必须等于 Noise 握手中看到的对端静态公钥；
-- 由 `ed25519_public` 派生的 NodeID 必须等于预期对端 NodeID。成员会话还须通过本地 allowlist；动态跨网会话须匹配已验证 MemberGrant 的 subject。
+- 由 `ed25519_public` 派生的 NodeID 必须等于预期对端 NodeID。成员会话还须通过本地 allowlist。
 
 Noise 握手生成的证书窗口为 `now.saturating_sub(300) .. now.saturating_add(7200)` 秒。证书自签不产生成员资格；跨网授权来自已验证的成员凭据及委派。
 
@@ -47,26 +47,16 @@ prologue = "mesh-noise-v1\0" || scope[32] || initiator[32] || responder[32]
                           || handshake_id[16] || 0x01 || 0x01 || session_mode:u8
 ```
 
-上述 prologue 用于成员和静态跨网会话。`scope` 是 32 字节的会话作用域，成员网络使用 6 字节 NetworkID 后接 26 字节零，静态跨网会话使用完整的 PeerContextId。DATA 的 AAD 与 CONTROL 信封也采用相应作用域。`initiator`、`responder` 是 NodeID，`0x01 || 0x01` 是 data_version 与 control_version，`session_mode` 为 1（EndToEnd）、2（NeighborAuth）或 3（静态 Peering）。角色由字段顺序绑定。
+上述 prologue 用于成员会话。`scope` 是 32 字节的会话作用域，成员网络使用 6 字节 NetworkID 后接 26 字节零。DATA 的 AAD 与 CONTROL 信封也采用同一作用域。`initiator`、`responder` 是 NodeID，`0x01 || 0x01` 是 data_version 与 control_version，`session_mode` 为 1（EndToEnd）或 2（NeighborAuth）；3 为已移除的旧跨网模式，收到即拒绝。角色由字段顺序绑定。
 
-第一条 Noise 消息 payload 为空，出现非空 payload 即拒绝。成员和静态跨网会话的第二、三条 payload：
+第一条 Noise 消息 payload 为空，出现非空 payload 即拒绝。成员会话的第二、三条 payload：
 
 ```text
 payload_version:u8=1 || session_mode:u8 || cert_len:u16=150 || cert[150]
                      || contribution_len:u8 || contribution
 ```
 
-`contribution_len` 必须是 0（EndToEnd）或 32（NeighborAuth、静态 Peering），且与证书长度一起决定 payload 总长；长度、版本或模式任一不符立即拒绝。32 字节贡献只存在于 Noise 加密 payload 内。
-
-动态跨网握手使用版本 2 的独立 prologue，绑定会话实例和附加授权引用。其第二、三条 Noise 认证明文为：
-
-```text
-payload_version:u8=2 || session_mode:u8=3 || cert_len:u16=150 || cert[150]
-                     || contribution_len:u8=32 || contribution[32]
-                     || boot_present:u8 || boot_id[16]
-```
-
-两端各在自己的认证明文中声明 BootID。`boot_present=1` 时 BootID 必须非零；`boot_present=0` 时 BootID 必须全零，表示没有可用的真实进程 BootID，不构成有效的 BootID。其他组合拒绝。缺少任一端真实 BootID 时动态会话仍可建立，但不生成 CrossLink 会话事实。接收端验证证书绑定的 Noise 静态公钥、对端网络、NodeID 与 MemberGrant subject；最终 transcript hash 同时绑定双方认证明文。
+`contribution_len` 必须是 0（EndToEnd）或 32（NeighborAuth），且与证书长度一起决定 payload 总长；长度、版本或模式任一不符立即拒绝。32 字节贡献只存在于 Noise 加密 payload 内。
 
 ```text
 EpochContextID = BLAKE3("mesh-epoch-ctx-v1\0" || h_final)[0..16]
@@ -78,7 +68,7 @@ EpochContextID = BLAKE3("mesh-epoch-ctx-v1\0" || h_final)[0..16]
 
 ## DATA 加密
 
-固定头 12 字节：`type:u8 || ttl:u8 || label:u16 || counter:u64`，之后依次为 AEAD 密文、16 字节 AEAD tag、生产路径上的 16 字节 HopTag。`type=0x11` 是完整 IP 包、已协商测速载荷或动态跨网过境许可，`0x12` 是加密分片。TTL 和 Label 非零；Label 为接收方本地值，中继可改写这两个字段，但不能改 Counter 或端到端密文。
+固定头 12 字节：`type:u8 || ttl:u8 || label:u16 || counter:u64`，之后依次为 AEAD 密文、16 字节 AEAD tag、生产路径上的 16 字节 HopTag。`type=0x11` 是完整 IP 包或已协商测速载荷，`0x12` 是加密分片。TTL 和 Label 非零；Label 为接收方本地值，中继可改写这两个字段，但不能改 Counter 或端到端密文。
 
 ```text
 AAD   = "mesh-data-v1\0" || type:u8 || scope[32] || initiator[32]
@@ -94,20 +84,6 @@ nonce = 0x00000000 || counter:u64_le        （12B）
 每个发送 Session 持有一个 `AtomicU64`，所有 Path 共用同一 Counter 空间，不按 Path 复制。分片在加密前一次性原子预留整组连续区间，任一片失败也不回滚已烧掉的号。接收侧以 `&mut` 串行化「窗口检查、认证、提交」：`Replay::allows` 失败即拒绝且不提交，AEAD 失败即拒绝且不提交，认证成功才 `commit`。认证成功但内层 IP 非法的 Counter 已被消耗。
 
 重放窗口固定 4096 位。达到 `2^32` 包或会话满 3600 秒后拒绝继续加密，必须重新握手、换新 Epoch 与新 Path/Label；旧 Epoch 通过旧 Label 排空，释放最后引用后才删除并清零 Session。Counter、密钥与 Label 不跨进程重启恢复。
-
-### 动态跨网许可续期
-
-只有动态跨网会话接纳 `PTG1` 过境许可、`PTW1` 持有人停用通知、`PTQ1` 撤销查询和 `PTR1` 治理根撤销证明。许可使用单个 `0x11` 帧，TTL 为 1，与业务包共用会话密钥、计数器和重放窗口。接收时仅当前活动通道可以更新许可，旧接收通道不能更新。许可不会进入 IP 收件队列或交给 TUN。
-
-明文为 `"PTG1" || schema:u8=1 || pair[32] || audience[32] || declaration[32] || source[18] || destination[18] || subject[32] || issuer[32] || ticket_revision:u64 || revision:u64 || not_before:u64 || expires:u64 || signature[64]`。地址段编码为地址族、16 字节地址和前缀长度，IPv4 使用映射地址。签名域为 `bee-peering-transit-grant-v1\0`。持有人发送续期，接收方核对当前声明、治理根签名、持有人及其票据，只允许与已配置许可等权且有效期延长的更新。接收方用反向加密通道回送同一许可作为确认。重复收到同一许可时重新确认，过时或越权更新不确认。
-
-停用通知为 `"PTW1" || schema:u8=1 || authorization[32] || signature[64]`，共 101 字节，沿用许可的单帧加密和反向确认方式。`authorization` 是上述 `PTG1` 从 `pair` 到 `revision`（含）的字节串的 BLAKE3 摘要。它不含生效时间、到期时间和签名，因此同一授权的所有续签均受停用约束。签名输入为 `"bee-transit-withdrawal-v1\0" || authorization[32]`，由持有人身份密钥签名。
-
-接收方要求通知匹配当前链路已配置的许可，许可签发者为已知对端治理根，持有人为当前认证的对端。验签后停止接受该授权的代发包、回流及后续续签，回送原通知作为确认。持有人只接受与已发送通知完全一致的确认。该消息不改变治理批准、网关本人地址的权限或其他许可，也不能用于授权。
-
-撤销查询为 `"PTQ1" || schema:u8=1 || approval_key[32] || revision:u64`，共 45 字节。批准键为过境批准的 `import_key`，修订号使用大端序，两者都必须非零。接收方通过同一网络对、同一发布声明和受众的其他活动通道发送查询，不要求代发通道在线。
-
-撤销证明为 `"PTR1" || schema:u8=1 || query_digest[32] || signature[64]`，共 101 字节。`query_digest` 是完整 `PTQ1` 明文的 BLAKE3 摘要。签名输入为 `"bee-transit-revocation-v1\0" || query_digest[32]`，使用发布网络治理根签名。治理记录须匹配当前声明和过境批准键，且查询版本已停用或低于现有版本。其他情况不返回证明。证明只收回匹配的批准版本，不能授权。接收方按已配置许可重新构造查询，核对已知对端治理根和签名。证明不需要回送，丢失时可在下一次保活时重新查询。
 
 ### 测速明文
 
@@ -140,7 +116,7 @@ SignatureInput = "mesh-control-v1\0" || version:u8 || message_type:u8
 
 `body_len = 186 + payload_len`；广播仅用于 `0x0D`、`0x0E`、`0x10` 且 recipient 全零，其他类型为定向。魔数与 HopLimit 不在签名域内；转发只减 HopLimit。
 
-固定 25B header、186B 最小 signed body。进入解码器前按实际承载选择上限。先校验 25B 头、两层长度、总帧上限、已注册类型、HopLimit 1..8 与广播/定向 recipient 规则，再提供借用式签名字节视图；未知类型或格式不会先触发验签。`0x1A` 只接受 HopLimit 1。业务状态在相应作用域的载荷、原始字节签名、身份和时间验证完成后更新。
+固定 25B header、186B 最小 signed body。进入解码器前按实际承载选择上限。先校验 25B 头、两层长度、总帧上限、已注册类型、HopLimit 1..8 与广播/定向 recipient 规则，再提供借用式签名字节视图；未知类型或格式不会先触发验签。业务状态在相应作用域的载荷、原始字节签名、身份和时间验证完成后更新。
 
 - 发送默认有效期 60 秒；接收允许签发后至多 300 秒，未来签发时间最多容忍 300 秒，且不因此延长过期时间。单跳组播控制 `0x1B` 的信封有效期最多 5 秒，接收时剩余期限不超过 6 秒；成员时钟需同步。
 - sequence 从 1 单调递增；重传保持签名字节完全不变。持久身份的序号必须与身份一同持久化，或改用经认证的 boot 实例域。
@@ -148,7 +124,7 @@ SignatureInput = "mesh-control-v1\0" || version:u8 || message_type:u8
 - ACK 是逐跳传输确认，recipient 为实际上一跳（不一定是原签名者），被确认的 ID 是原信封 ID；它不等于业务成功。ACK 与 PROBE_ACK 不再被确认，READY 才证明状态提交。
 - 默认 hop_limit=8；转发只减 hop_limit，不改签名体。预设 NodeID→下一跳的控制路由不依赖 DATA Label。
 
-静态网关和动态跨网会话使用签名 PROBE / PROBE_ACK 确认双向可达。信封绑定跨网上下文、发送者和接收者，hop_limit 为 1。path 必须等于当前握手 ID，candidate 为 0。两端在已认证端点分别维护请求和应答的序号水位。应答须匹配本端尚未确认的 probe_id 和 challenge，确认时同时移除该请求及更早的请求。待确认窗口覆盖一个 30 秒超时周期。常规 10 秒间隔保留最近三条请求，动态跨网有备用路由时使用 1 秒间隔，最多保留三十条。应答中的观测地址不改变会话端点。
+成员路径使用签名 PROBE / PROBE_ACK 确认双向可达。信封绑定网络作用域、发送者和接收者，hop_limit 为 1。两端在已认证端点分别维护请求和应答的序号水位；应答须匹配本端尚未确认的 probe_id 和 challenge，确认时同时移除该请求及更早的请求。应答中的观测地址不改变会话端点。跨网关系成员会话与路径质量使用关系密文内的 `PRB1` 探测，不使用该控制消息。
 
 ## CONTROL Payload
 
@@ -174,7 +150,7 @@ SignatureInput = "mesh-control-v1\0" || version:u8 || message_type:u8
 | 10 SERVICE_ANNOUNCE | service[16], instance[16], protocol:u8, port:u16, flags:u16, ttl:u32 |
 | 11 ERROR | message_id[16], path[16], reason:u16（1..10） |
 
-扩展消息与动态跨网消息见[扩展 CONTROL 对象](#扩展-control-对象)。未注册类型拒绝，不降级为其他消息。
+扩展消息见[扩展 CONTROL 对象](#扩展-control-对象)。未注册类型拒绝，不降级为其他消息。
 
 REQUEST 的 generation 位于固定字段末尾，必须非 0；PathID 非 0 且每次重建取新随机值。同 PathID 的内容与 generation 不可变，旧世代不得替换已有事务。
 
@@ -196,7 +172,6 @@ REQUEST 的 generation 位于固定字段末尾，必须非 0；PathID 非 0 且
 | `0x8008` | `0x13` 历史 Policy 祖先 | 163 字节原 TCKT，仅证明当前已签子事件明确请求的祖先，不准入成员 |
 | `0x8009` | Guest SIGNAL1 | `grant_id[32] \|\| cap_index:u8 \|\| consent_len:u16 \|\| consent`；方向 2 长度 0，方向 3 长度 255，须匹配签名 Consent 和本地映射 |
 | `0x800a` | PeeringReady | `receive_label:u16 \|\| frame_budget:u16`，均为接收方声明 |
-| `0x800d` | 动态 PeeringSignal、PeeringAdmit | `version:u8=2`，必需关键扩展 |
 
 必填项缺失、出现未知值或长度错误、重复，或由错误消息类型携带，均拒绝。`0x8001` 把 READY 关联到具体 COMMIT/REFRESH；仅按 PathID 匹配不能延长租约。
 
@@ -299,24 +274,7 @@ Cookie 仅证明该来源曾能收到挑战，不证明成员身份、不授予 
 | `0x13` ServiceObject | `byte_len:u16 \|\| SERV \|\| ExtensionsLen:u16 \|\| TLVs`；对象 150–774 字节，payload ≤989，能力位 `1<<16` |
 | `0x14` Management | `byte_len:u16 \|\| message \|\| ExtensionsLen:u16=0`；message 1–985 字节，能力位 `1<<17` |
 | `0x15` Punch | `id[16] \|\| generation:u64 \|\| announcement:u64 \|\| expires:u64 \|\| phase:u8 \|\| count:u8 \|\| Candidate[count] \|\| ExtensionsLen:u16 \|\| TLVs` |
-| `0x18` PeeringSignal | `instance_len:u16=206 \|\| instance[206] \|\| step:u8 \|\| cookie[16] \|\| noise_len:u16 \|\| noise \|\| grant_len:u16 \|\| grant \|\| ExtensionsLen:u16 \|\| TLVs`；step 0 请求、1 响应 |
-| `0x19` PeeringAdmit | `instance_len:u16=206 \|\| instance[206] \|\| noise_len:u16 \|\| noise \|\| grant_len:u16 \|\| grant \|\| ExtensionsLen:u16 \|\| TLVs` |
-| `0x1A` CrossLink | `handshake_id[16] \|\| instance_epoch[16] \|\| record_len:u16 \|\| TOPO[record_len] \|\| ExtensionsLen:u16=0`；记录长度 1–800 字节 |
 | `0x1B` Multicast | 仅定向 UDP、HopLimit 1，载荷至多 989 字节。业务确认独立于传输 ACK |
-
-导出声明的签名输入为 `bee-peering-export-declaration-v2\0` 连接除末尾签名外的 `PED1` 原始字节。声明依次编码 `PED1 || schema:u8=1 || publisher[6] || publisher_root[32] || recipient[6] || recipient_root[32] || version:u64 || issuer[32] || generation:u64 || not_before:u64 || expires:u64 || direction:u8 || gateways || scope || credential_issuers || signature[64]`。双方分别核对治理根公钥，短编号不充当公钥。
-
-将两个完整根公钥按字节升序排列，`NetworkPairId = BLAKE3("bee-peering-network-pair-v2\0" || low_root[32] || high_root[32])`。`PeerLinkId` 编码为 `pair[32] || local_network[6] || local_root[32] || remote_network[6] || remote_root[32] || local_node[32] || remote_node[32] || local_role:u8 || remote_role:u8`，共 174 字节。`SessionInstance` 在其后追加 `handshake_id[16] || epoch[16]`。
-
-跨网消息的 `instance` 为 SessionInstance 编码，`noise` 最多 1024 字节，`grant` 为 MemberGrant 编码，最多 512 字节；两者在编码层允许为空。PeeringSignal 和 PeeringAdmit 必须携带关键 TLV `0x800d`，值为单字节 `2`；扩展的规范字节为 `0005800d000102`，其中前两字节是扩展总长度。缺失、重复或版本不支持时拒绝；旧实现遇到未知关键 TLV 也会拒绝，不按旧握手格式解析。内容和授权验证由接收方执行；UDP 整帧限制另行适用。
-
-动态跨网握手依次发送 A→B `PeeringSignal(step=0)`、B→A `PeeringSignal(step=1)`、A→B `PeeringAdmit`、B→A `PeeringReady`、A→B `PeeringReady`。两端均需支持这五条消息。跨网 `PeeringReady` 复用 `0x02`，信封中的网络字段为 `PeerContextId`，必需 TLV `0x800a` 为 `receive_label:u16 || frame_budget:u16`，可选 TLV `0x8004` 声明分片能力。`handshake_id` 来自会话实例；`epoch` 由 Noise 握手摘要派生，区别于 `SessionInstance.epoch`。
-
-两端独立分配接收 Label。收到对端有效 READY 且本端 READY 已成功提交 UDP 后，才启用本地 Label，并按对端声明的 Label 发送 DATA。帧预算取双方较小值，分片能力取交集。同一次握手的重复消息沿用已签名的回复和原握手期限；READY 的摘要、epoch、Label、帧预算或能力发生变化时拒绝。
-
-CrossLink 只在当前已授权、双方 READY 的动态 peering 会话上单播，不复用成员 Autonomy 泛洪或 DATA。信封 `scope` 是会话的 PeerContextId，recipient 是对端 NodeID，`hop_limit=1`；签名覆盖消息类型、身份、接收方、时效和完整载荷。载荷中的 `instance_epoch` 是 SessionInstance 的 epoch，区别于 Noise 摘要派生的 DATA epoch。接收端核对有效会话、实际 UDP socket 和来源地址、握手 ID、instance epoch、信封签名与时效，再验证记录签名及其与会话事实的一致性。发送和接收均受 UDP 整帧上限及已协商帧预算约束。
-
-动态会话的已持有期限包括双方 MemberGrant、对端导出声明及双方 Noise 身份证书；本地 Label 另有单调时钟期限。注册调用方负责校验本地签发资格、撤销和上级声明期限；当前会话不单独保存本地上级声明及其期限。
 
 Punch phase：0 中继请求、1 中继确认、2 直发探测、3 直发应答、4 中继最终请求（只提交原已计费的最后一次重复探测）。`id/generation/announcement/expires` 非零，1–4 个 27 字节 UDP Candidate，候选 ID 与 tuple 各自唯一；无扩展时 payload `44+27N` 字节。要求 `now < expires <= now+24`（墙上秒），不发通用 ACK。各 phase 的运行衔接见[邻接与候选](protocol.md#邻接候选与重绑定)。
 
@@ -326,11 +284,7 @@ Punch phase：0 中继请求、1 中继确认、2 直发探测、3 直发应答�
 
 - kind 1（Node）：`noise_static[32] || boot_id[16] || features:u64 || relay:u8 || ticket[163] || hint_count:u8 || hints`。BootID 非零；Ticket subject 为签发公钥，relay 不超出票据。最多四个去重提示：`family:u8 || transport:u8 || port:u16 || ip[16] || priority:u16`（22 字节）。family 4/6，IPv4 前 12 字节为零；transport 1 UDP、2 TCP。
 - kind 2（Link）：`neighbor[32] || boot_id[16] || peer_boot_id[16] || neighbor_noise_hash[32] || status:u8 || transport:u8 || cost:u32`（102 字节）。Status 1 Up、2 Down，transport 1/2/3/4 为 UDP4/UDP6/TCP4/TCP6，cost 1–1000000。ID/hash 非零，不允许自环。
-- kind 4（CrossLink）：`neighbor[32] || boot_id[16] || peer_boot_id[16] || peering_noise_hash[32] || status:u8 || transport:u8 || cost:u32 || peer_network[6] || peering[16]`（124 字节）。前缀字段和取值规则与 Link 相同；双方网络必须非零且不同，BootID、hash、peering 均须非零。`peering` 为已认证 NetworkPairId 的前 16 字节，标识排序后的完整网络根公钥对，不单独授予权限。直连动态 peering 校验记录后可在本网转发。
-- kind 5（Gateways）使用 `boot_id[16] || context_hint[16] * N`。N 由长度推导，范围为 0–32。提示按字节序严格递增，空列表撤销全部。静态会话提示取已认证网关会话的 PeerContextId 前 16 字节。动态代发提示取 `SHA-256("bee-transit-route-v1\0" || proof[32] || owner[32] || declaration[32] || audience[32] || source || destination)` 的前 16 字节。域分隔符末尾是一个零字节。`proof` 是双向 CrossLink 共同确认的握手摘要，`owner` 是源地址持有人的 NodeID，声明摘要和受众取自发布网络的成员凭据。地址按网络字节序编码，IPv4 各 4 字节，IPv6 各 16 字节，不混用地址族。记录经本网 Autonomy 传播，要求签名成员具有 data 权限，使用时绑定同一成员的有效 Node 记录、启动标识和票据版本。提示只用于选择本机配置允许的网关，不携带前缀或授予权限。
 - `ROUT` 路由通告：`magic || family:u8 || prefix_len:u8 || flags:u8 || group_len:u8 || metric:u16 || sequence:u64 || expires_at_ms:u64 || advertiser[32] || address[4 or 16] || ASCII group[group_len]`。flags bit0 独占、bit1 masquerade；认证归外层协议，编码自身不签名。
-
-CrossLink 图只收录两个方向均为有效 Up 的声明：两侧网络和节点相互对应，双方 BootID 交叉匹配，peering、传输类型及 Noise transcript hash 一致。若已知本网网关的启动标识，记录还须与该标识一致，重启前的双向声明不能继续用于选路。当前没有跨网 RTT 探测，发布的 cost 为 105。每种传输取双方较大的 cost；同一节点对有多种传输时选择 cost 较小的边。单侧声明不能确认邻接，拓扑记录本身不授予成员资格或转发权限。
 
 ## 服务与 Guest 对象
 
@@ -394,9 +348,7 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 | 15 | RemovePathPolicy | `node[32], peer[32], expected_op[32]` |
 | 16 | PutFirewallRule | `context[32], rule[16], priority:u16, init_direction:u8, src[18], dst[18], protocol:u8, src_ports:u16,u16, dst_ports:u16,u16, icmp_type:u8, icmp_code:u8, effect:u8, valid_until:u64, expected_op[32]`；前缀为 `address[17] \|\| prefix_len:u8` |
 | 17 | RemoveFirewallRule | `context[32], rule[16], expected_op[32]` |
-| 18 | PeeringApproval | `import_key[32], generation:u64, version:u64, digest[32], limits[32], expected_op[32], enabled:u8` |
 | 24 | SetDnsAlias | `name_len:u8, name[name_len], target`；target 省略表示删除，否则为单标签 ASCII |
-| 25 | PeeringRelay | `remote_network[6], remote_root[32], relay[32], count:u8, nodes[count][32], valid_until:u64, expected_op[32], enabled:u8`；count 1–4，nodes 严格升序且不含 relay |
 | 26 | PutPeeringRelation | `remote_network[6], remote_root[32], generation:u64, not_before:u64, expires:u64, expected_op[32], enabled:u8` |
 | 27 | PutPeeringDiscovery | `relation[32], version:u64, visibility:u8, audience[38], targets[38], fields:u8, valid_until:u64, expected_op[32], enabled:u8`；visibility 1 OnDemand、2 ListAllowed、3 SharedDirectory；fields bit0 成员、bit1 服务、bit2 候选、bit3 转发 |
 | 28 | PutPeeringAccessRule | `relation[32], rule[16], direction:u8, effect:u8, subject[38], target[38], source, destination, protocol:u8, src_ports:u16,u16, dst_ports:u16,u16, version:u64, valid_until:u64, expected_op[32]`；direction 1 LocalToRemote、2 RemoteToLocal；可选 CIDR 为 `0` 或 `1 \|\| address[17] \|\| prefix_len:u8` |
@@ -408,59 +360,7 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 
 治理 ACL effect 1 Allow、2 Deny。包地址为 `0 || zero[33]`、`1 || node[32] || zero[1]` 或 `2 || family:u8 || address[16] || prefix:u8 || zero[15]`；协议两字节为 `(0,0)` Any、`(1,0)` TCP、`(2,0)` UDP、`(3,0)` ICMP、`(4,0)` ICMPv6、`(5,n)` Other(n)。端口 `(0,0)` 匹配任意，否则要求 TCP/UDP 且 `1 <= start <= end`。按 priority 升序，同优先级 Deny 胜出；无匹配不扩大既有授权。
 
-管理子消息共享 `type:u8 || schema:u16=1 || network[6] || epoch:u64 || round:u64`（25 字节）。类型 1 Hello、2 Diff、3 Fetch、4 Record、5 Ack、6 Checkpoint、7 Claim、8 Proposal、9 SnapshotManifest、10 SnapshotFetch、11 SnapshotChunk、12 PeeringGrantRequest、13 PeeringGrantResponse、14 TransitRenew、15 TransitRenewed、16 PeeringServiceRequest、17 PeeringServiceResponse。类型 16、17 仅接受直邻投递，分别携带 `request_id[16] || len:u16 || PSQ1` 与 `request_id[16] || len:u16 || PSR1`。Record 携带单个 `len:u16 || CMIT`；Fetch `start:u64 || count:u8`，批次 1–8；快照 manifest `snapshot_id[32] || total_len:u32`，fetch `snapshot_id[32] || index:u32`，chunk 再追加 `len:u16 || bytes`，每块 ≤922 字节。不在导入校验和持久提交前授权。
+管理子消息共享 `type:u8 || schema:u16=1 || network[6] || epoch:u64 || round:u64`（25 字节）。类型 1 Hello、2 Diff、3 Fetch、4 Record、5 Ack、6 Checkpoint、7 Claim、8 Proposal、9 SnapshotManifest、10 SnapshotFetch、11 SnapshotChunk、16 PeeringServiceRequest、17 PeeringServiceResponse；12–15 已移除且不复用。类型 16、17 仅接受直邻投递，分别携带 `request_id[16] || len:u16 || PSQ1` 与 `request_id[16] || len:u16 || PSR1`。Record 携带单个 `len:u16 || CMIT`；Fetch `start:u64 || count:u8`，批次 1–8；快照 manifest `snapshot_id[32] || total_len:u32`，fetch `snapshot_id[32] || index:u32`，chunk 再追加 `len:u16 || bytes`，每块 ≤922 字节。不在导入校验和持久提交前授权。
 
-12、13 只在本网已认证直邻之间单播，不经治理同步转发。请求体为 `request_id[16] || recipient[6] || audience[32] || declaration[32] || purpose:u8 || gateway[32]`，其中 `recipient` 是对端 NetworkID，`purpose` 为 1（发布方向接收方）或 2（接收方向发布方），`gateway` 必须等于认证的请求方 NodeID。响应体为 `request_id[16] || len:u16 || PMG1`，请求 ID 非零，长度受 `MEMBER_GRANT_MAX_BYTES` 限制。接收方同时核对签发服务的 NodeID、请求 ID 和凭据内容。
+16、17 只在本网已认证直邻之间单播，分别携带 `request_id[16] || len:u16 || PSQ1` 与 `request_id[16] || len:u16 || PSR1`，请求 ID 非零。请求与回复长度受 `PSQ1`/`PSR1` 的最大长度限制；接收方核对签发服务身份、请求 ID、关系与凭据内容。
 
-14、15 只在本网已认证直邻之间单播，消息体为 `request_id[16] || PTG1[297]`，请求 ID 非零。请求携带仍在有效期内的原过境许可，签发端核对请求方持有人身份、当前票据、声明、过境批准、撤销和签名。响应回显请求 ID 并携带新许可。持有人只接纳配置的签发节点对未完成请求的应答，地址范围、声明、持有人和批准修订号均不得改变。
-
-## 统一 Peering 对象
-
-| 对象 | 规范字节 |
-| --- | --- |
-| `PID1` 签发者委派 | `magic \|\| schema:u8=1 \|\| network[6] \|\| relation[32] \|\| issuer[32] \|\| purposes:u8 \|\| not_before:u64 \|\| expires:u64 \|\| signature[64]`，156 字节；purposes bit0 Access、bit1 Relay、bit2 Discovery、bit3 Member。根在 `bee-peering-issuer-delegation-v1\0` 域签名 |
-| `PMC1` 跨网成员凭据 | `magic \|\| schema:u8=1 \|\| relation[32] \|\| issuing_network[6] \|\| member[32] \|\| holder_public[32] \|\| holder_noise[32] \|\| group_present:u8 \|\| [group:u32] \|\| permissions:u8 \|\| generation:u64 \|\| policy_version:u64 \|\| not_before:u64 \|\| expires:u64 \|\| issuer[32] \|\| delegation_present:u8 \|\| [PID1] \|\| signature[64]`；permissions bit0 data、bit1 relay，Member 委托或根在 `bee-peering-member-credential-v1\0` 域签名。member 必须等于 `node_id(holder_public)`，TTL ≤300 秒 |
-| 关系成员握手 | `Noise_XX_25519_ChaChaPoly_BLAKE2s`，直连关系 prologue 为 `"bee-relation-noise-v1\0" \|\| relation[32] \|\| initiator[32] \|\| responder[32]`；发起方第一消息空载荷，响应方第二消息携带 `PMC1`，发起方第三消息携带 `PMC1`；双方按关系固定远端网络根、成员 NodeID 和噪声静态公钥核验。完成后产出独立传输密钥，不复用实名动态会话 |
-| `RLH1` / `RLT1` 关系成员会话帧 | `RLH1 \|\| relation[32] \|\| sender[32] \|\| len:u16 \|\| Noise 握手消息`；`RLT1 \|\| relation[32] \|\| len:u16 \|\| 关系 Noise 传输密文`。节点仅在 Linux 的原始 UDP 入口识别这两个前缀，成员握手成功后对完整 IP 包做本地规则和访问凭据双端执法再交付，长连接关闭或关系撤销后不再接受旧帧 |
-| `RLM1` 隐私通道成员握手帧 | `magic \|\| relation[32] \|\| len:u16 \|\| Noise 握手消息`，prologue 为 `"bee-privacy-member-noise-v1\0" \|\| relation[32]`。前两条消息不含成员 NodeID，响应方也不需要预先知道发起者；发起方按预期的对端 NodeID 核验第二消息中的 `PMC1`，响应方在第三消息解密并验证发起方 `PMC1` 后才得到其 NodeID。外层使用与直连关系相同的 `RLT1` 密文，通道内的握手与传输载荷都不向提供者暴露长期身份 |
-| `PAC1` 访问凭据 | `magic \|\| schema:u8=1 \|\| relation[32] \|\| issuing_network[6] \|\| subject[32] \|\| target[32] \|\| source[17] \|\| destination[17] \|\| protocol:u8 \|\| source_ports:u16,u16 \|\| destination_ports:u16,u16 \|\| subject_group_present:u8 \|\| [subject_group:u32] \|\| generation:u64 \|\| policy_version:u64 \|\| not_before:u64 \|\| expires:u64 \|\| issuer[32] \|\| delegation_present:u8 \|\| [PID1[156]] \|\| signature[64]`；最长 512 字节，TTL ≤300 秒。原主体、目标、地址族、源/目的地址、协议、端口、关系、授权代次和期限全部进入签名域 `bee-peering-access-credential-v1\0` |
-| `PRV1` 撤销证明 | `magic \|\| schema:u8=1 \|\| network[6] \|\| relation[32] \|\| purpose:u8 \|\| generation:u64 \|\| policy_version:u64 \|\| signature[64]`，124 字节；purpose 1 Access、2 Relay、3 整关系。网络根在 `bee-peering-revocation-v1\0` 域签名；水位只前进，低于或等于水位的凭据永久拒绝 |
-| `PEF1` 撤销水位文件 | `magic \|\| count:u16 \|\| rows[count][80] \|\| blake3[32]`；每行 `key[32] \|\| generation:u64 \|\| policy_version:u64 \|\| digest[32]`，行按 key 严格升序，最多 1024 行 |
-| `PDQ1` 目录查询 | `magic \|\| schema:u8=1 \|\| relation[32] \|\| requester_network[6] \|\| requester[32] \|\| group_present:u8 \|\| [group:u32] \|\| fields:u8 \|\| list:u8 \|\| target_present:u8 \|\| [target[32]] \|\| not_before:u64 \|\| expires:u64 \|\| issuer[32] \|\| delegation_present:u8 \|\| [PID1] \|\| signature[64]`；最长 512 字节，TTL ≤300 秒，根或 Discovery 委派签发者在 `bee-peering-directory-query-v1\0` 域签名 |
-| `PDR1` 目录回复 | `magic \|\| schema:u8=1 \|\| publisher_network[6] \|\| relation[32] \|\| requester[32] \|\| version:u64 \|\| fields:u8 \|\| members, services, candidates \|\| not_before:u64 \|\| expires:u64 \|\| issuer[32] \|\| delegation_present:u8 \|\| [PID1] \|\| signature[64]`；每个成员为 `node[32], group_present:u8,[group:u32], address_count:u8, address[count][17], service_count:u8, service[count][19]`，服务为 `service[16], protocol:u8, port:u16`，候选为 `node[32], family:u8, address[16], port:u16`。回复绑定请求受众、字段、版本与有效期，最长 32 KiB；根或 Discovery 委派签发者在 `bee-peering-directory-v1\0` 域签名。UDP 载体的目录回复限制为 1200 字节，超限不发送 |
-| `PAQ1` 访问凭据请求 | `magic \|\| schema:u8=2 \|\| relation[32] \|\| direction:u8 \|\| initiator[32] \|\| target[32] \|\| source[17] \|\| destination[17] \|\| protocol:u8 \|\| source_port:u16 \|\| destination_port:u16 \|\| credential_len:u16 \|\| PAC1[credential_len]`；最长 1024 字节。查询不再单独签名：嵌入的 PAC1 签名、字段匹配和有效期构成授权依据，对端从 PAC1 读取已签名的主体组。对端返回本网络签发的 PAC1；该返回帧直接以 `PAC1` 作为 UDP 载荷 |
-| `PSQ1` / `PSR1` 本网签发服务 | 请求 `magic \|\| schema:u8=1 \|\| relation[32] \|\| requester[32] \|\| requester_public[32] \|\| kind:u8 \|\| body_len:u16 \|\| body \|\| signature[64]`，最长 512 字节，申请者在 `bee-peering-service-request-v1\0` 域签名；kind 1 成员凭据（body 为 32 字节 Noise 公钥）、2 访问凭据（`source[17] \|\| target[32] \|\| destination[17] \|\| protocol:u8 \|\| source_port:u16 \|\| destination_port:u16`）、3 中继凭据（`provider[32] \|\| holder_public[32] \|\| holder_noise[32]`）、4 目录查询（`fields:u8 \|\| list:u8 \|\| target_present:u8 \|\| [target[32]]`）。响应 `magic \|\| schema:u8=2 \|\| kind:u8 \|\| status:u8 \|\| endpoint_count:u8 \|\| endpoint[count](family:u8 \|\| address \|\| port:u16) \|\| rendezvous_present:u8 \|\| [family:u8 \|\| address \|\| port:u16 \|\| rendezvous_key[32]] \|\| material_len:u16 \|\| material`，最长 1024 字节；`endpoint_count` 0–8，端口不得为 0，目录查询成功时返回该关系全部已配置远端目录入口（最多 8 个），其他用途为空；会合材料只包含本关系在本网配置的会合服务地址和密钥，非零且只在已认证控制路径传输；status 0 成功、1 拒绝、2 不可用、3 限流、4 请求无效；成功 material 为服务以自身身份及根签发委托签名的 `PMC1`/`PAC1`/`PRC1`/`PDQ1` 原始字节 |
-| `PRC1` 隐私中继临时凭据 | `magic \|\| schema:u8=1 \|\| relation[32] \|\| issuing_network[6] \|\| provider[32] \|\| relay_id[16] \|\| holder_public[32] \|\| holder_noise[32] \|\| generation:u64 \|\| policy_version:u64 \|\| max_circuits:u16 \|\| max_pending:u16 \|\| max_bytes_per_sec:u32 \|\| not_before:u64 \|\| expires:u64 \|\| issuer[32] \|\| delegation_present:u8 \|\| [PID1] \|\| signature[64]`；绑定提供者、随机 RelayID、临时 Ed25519/Noise 公钥和额度，TTL ≤300 秒 |
-| `PRB1` 关系路径探测 | 仅在 `RLT1` 会话密文中作为内部载荷传输：`magic \|\| kind:u8 \|\| nonce:u64 \|\| packet_size:u16 \|\| padding[packet_size]`，kind 0 请求、1 响应；`packet_size` 0–2000，总载荷不超过会话密文上限。对端在密文内回显同一 nonce 与大小，不进入业务授权、TUN 交付或转发计数，用于测量 RTT、丢包与可承载 MTU |
-| `PRH1` 隐私中继握手帧 | `magic \|\| relay_id[16] \|\| message_len:u16 \|\| Noise 握手消息[message_len]`；消息 1–1024 字节，仅含临时 RelayID，不含长期成员 NodeID |
-| `PRT1` / `PRI1` 隐私中继传输帧 | `PRT1 \|\| relay_id[16] \|\| ciphertext_len:u16 \|\| 隔离 Noise 传输密文`；解密后内层为 `PRI1 \|\| kind:u8 \|\| 控制/数据字段`。`kind` 依次为 1 Connect(target RelayID)、2 ConnectAsk(requester RelayID)、3 ConnectAccept(requester,accept)、4 ConnectResult(accept, CircuitID)、5 ChannelReady(peer RelayID, CircuitID)、6 Data(CircuitID, opaque payload ≤2048)、7 Close(CircuitID)；外层不含真实 NodeID，提供者仅保存随机标识、临时会话和双向局部编号 |
-| `PRG1` 隐私中继注册 | `magic \|\| schema:u8=1 \|\| credential_len:u16 \|\| PRC1[credential_len] \|\| nonce[32] \|\| proof[64]`；proof 为临时身份对关系、提供者、RelayID、临时公钥和一次性 nonce 的签名，复制凭据不能接管已有 RelayID |
-| `PRF1` 隐私中继帧 | `magic \|\| schema:u8=1 \|\| circuit_id:u32 \|\| counter:u64 \|\| ciphertext`；不含真实 NodeID，payload ≤2048 字节。CircuitID 只在当前相邻会话与代次内有意义 |
-| `RLL1` 会合临时位置 | `magic \|\| schema:u8=1 \|\| provider[32] \|\| relay_id[16]`；只含提供者 NodeID 与随机 RelayID，置于 RVS1 密文内，不进入提供者可见字段 |
-| `RVS1` 会合密文记录 | `magic \|\| schema:u8=1 \|\| index[16] \|\| nonce[12] \|\| expires:u64 \|\| ciphertext_len:u16 \|\| ciphertext`；密文长度 1–`RENDEZVOUS_MAX_BYTES+16`，服务端不解析内容、不保存成员身份 |
-| `RVRQ` / `RVRS` 在线会合存取 | `RVRQ \|\| schema:u8=1 \|\| credential_len:u16 \|\| PMC1[credential_len] \|\| relation[32] \|\| index[16] \|\| issued:u64 \|\| operation:u8 \|\| [record_len:u16 \|\| RVS1] \|\| signature[64]`；operation 1 Get、2 Put、3 Delete，签名为临时持有者 Ed25519 私钥对 `bee-privacy-relay-rendezvous-request-v1\0` 域与请求体的签名。`RVRS \|\| schema:u8=1 \|\| relation[32] \|\| index[16] \|\| status:u8 \|\| [record_len:u16 \|\| RVS1]`；status 0 Miss、1 Hit、2 Stored、3 Deleted、4 Denied。请求最大 3072 字节，服务端检查请求时间在 120 秒窗口内、凭据签发网络、关系有效性、Data/Relay 权限和持有者签名 |
-| 隐私中继握手 | `Noise_XX_25519_ChaChaPoly_BLAKE2s`，prologue 为 `"bee-privacy-relay-noise-v1\0" \|\| relation[32] \|\| relay_id[16] \|\| provider[32] \|\| credential_digest[32]`。临时持有者发起，第一消息携带 32 字节挑战；提供者第二消息签名提供者 Ed25519 公钥与 Noise 静态公钥；持有者验证 `node_id(provider_public) == provider` 与远端静态公钥一致；提供者第三消息后核对持有者 Noise 公钥等于 PRC1。握手完成后使用独立 Noise 传输密钥，不能复用实名动态会话 |
-| 会合记录 | 16 字节不透明 index（可随机，或由借用网络会合密钥对 `bee-privacy-relay-rendezvous-index-v1\0 || relation[32] || member[32]` 做 HMAC-SHA256 取前 16 字节）加不透明 AEAD 密文；AAD 绑定关系、index 和到期时间，使用独立于提供者的借用网络会合密钥。记录不向提供者暴露长期 NodeID/RelayID 明文，有界容量与期限；节点 `RendezvousStore` API 按关系和索引存查，撤销关系时清理 |
-
-## 重新入网对象
-
-- `RJNQ` 请求（196B）：`magic || schema:u16=1 || network[6] || epoch:u64 || realm[16] || old_node[32] || new_public[32] || nonce[32] || signature[64]`。新身份在 `mesh-member-rejoin-request-v1\0` 域签名。
-- `RJNP` 证明（348B）：使用同一 132 字节头（魔数改为 `RJNP`），接 `ticket_sha256[32] || snapshot_sha256[32] || head_seq:u64 || head_commit[32] || state_digest[32] || issued:u64 || expires:u64 || signature[64]`。治理根在 `mesh-member-rejoin-v1\0` 域签名。
-- `RJNB` 包：`magic || schema:u16=1 || RJNP[348] || TCKT[163] || snapshot_len:u32 || SNAP[snapshot_len]`。外层包没有独立签名；验签覆盖证明本身及其中绑定的票据、快照摘要。
-
-## 持久文件
-
-| 格式 | 位置与精确边界 |
-| --- | --- |
-| `SEQJ` | 序号日志，固定前缀 `magic \|\| schema:u16 \|\| network[6] \|\| node[32]`；两槽分别为 `generation:u64 \|\| next_reserved:u64` 加 SHA-256。`service.sequence` 使用 schema 1，总长 140 字节。成员日志 schema 3 在固定前缀后追加 `governance_public[32] \|\| epoch:u64 \|\| realm[16] \|\| path_len:u16 \|\| state_file[path_len]`。摘要覆盖域、完整前缀及无摘要槽，域分别为 `mesh-sequence-journal-v1\0`、`mesh-sequence-journal-v3\0` |
-| `AUTH` / `ISSR` | `member.sequence.auth`（成员授权 floor）与 `authority-issuance`（签发账本）；前缀 `magic \|\| network[6] \|\| owner[32]`；两槽各 `generation:u64 \|\| count:u16 \|\| rows[512][164] \|\| sha256[32]`，总长 168062；每行 TCKT 与 flags（member/proven/denied/cached 为 bit0–3），按派生 NodeID 排序，未使用行填零；域 `mesh-authorization-store-v1\0` |
-| `FACT` | `service.state` 同样绑定 network/owner；两固定槽各 `generation:u64 || count:u16 || flags:u8 || rows[4096][940] || sha256[32]`，行包含 `record_len:u16`、774 字节对象区域、163 字节票据区域、1 字节 flags；域 `mesh-service-fact-store-v1\0` |
-| `BDGT` | `guest.budget` 固定前缀 `magic \|\| schema:u16 \|\| network[6] \|\| owner[32]`；schema 2 两槽各为 `generation:u64 \|\| account_count:u16 \|\| tomb_count:u16 \|\| accounts[1024][49] \|\| tombs[4096][32] \|\| sha256[32]`；行 `{grant[32],cap:u8,limit:u64,reserved:u64}`。schema 1 没有 tomb_count 和墓碑区；schema 1、2 总长分别为 100480、362628 字节，域分别为 `mesh-guest-budget-v1\0`、`mesh-guest-budget-v2\0`；哈希覆盖域、完整前缀及无摘要槽。仅在完整校验 schema 1 的两个槽后迁移至 schema 2，保留已用额度 |
-| `BIND` | `.management-mode` 绑定：`magic || json_len:u32 || json || sha256[32]`；域 `mesh-management-binding-v2\0`，JSON 存 network、owner、root、epoch、realm、规范绝对 `state_file` |
-| `GOVS` / `GOVL` | `management.state` 等治理文件：82 字节前缀 `magic,network[6],owner[32],root[32],epoch:u64`，加两个 8 MiB 槽 `{generation:u64,image_len:u32,GOVL image,zero_pad,sha256[32]}`；SHA-256 域 `mesh-management-store-v1\0`，覆盖前缀与不含摘要的槽。GOVL 前缀 `magic,network[6],root[32],epoch:u64` 后为 u32 长度及可空 SNAP、u16 条数及每条 u16 长度的 CMIT、unavailable:u8、u16 条数及隔离的 32 字节主体、u16 条数及诊断 `{kind:u8,subject[32]}` |
-| `IPAF` / `IPAM` | 治理文件追加 `.ipam`；IPAF 前缀 `magic || network[6] || owner[32] || root[32] || epoch:u64 || realm[16]`（98 字节），每槽 1 MiB：`generation:u64 || image_len:u32 || SHA256[32] || image || zero_pad`；哈希域 `mesh-ipam-slot-v1\0`，覆盖前缀、两个整数和 image。IPAM schema 3 为 `magic, schema:u16,network[6],owner[32],realm[16],wall:u64,clock:u64,floor_count:u16,floors,claim_count:u16,claims`；floor 行 `{node[32],pool[16],family:u8,proof[32],generation:u64,id[32],attempt:u8,bound:u64}`，声明行 `{ADDR,phase:u8,deadline:u64}` 按 ID 排序 |
-| `SECR`、`SEED` | `discovery.secret` 为 `magic || network[6] || secret[32] || sha256[32]`（74 字节）；`discovery.seeds` 为 `magic || network[6] || node[32] || count:u8 || tickets[count][163] || sha256[32]`，count 1–4、去重且不含自身。摘要域依次 `mesh-discovery-secret-v1\0`、`mesh-discovery-seeds-v1\0`，覆盖域与摘要前全部文件字节，不替代票据验签 |
-
-固定槽的未用空间不承载额外对象。存储先同步非当前槽再发布，恢复拒绝损坏槽或不相邻世代，不回退到旧允许。精确校验与存储长度从[服务状态](../crates/bee-local-config/src/service_store.rs)、[治理存储](../crates/bee-local-config/src/management_store.rs)、[IPAM 存储](../crates/bee-local-config/src/ipam_store.rs)和[发现材料](../crates/bee-local-config/src/discovery.rs)核对；文件配对与恢复操作见[运维](operations.md)。
-
-固定向量、属性测试与 loopback 测试只覆盖本实现格式与状态机，不证明独立实现互通或任意网络可达。[开发指南](development.md)说明验证入口。
