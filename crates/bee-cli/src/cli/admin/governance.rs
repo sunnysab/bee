@@ -205,9 +205,6 @@ impl Writer {
             Action::RemoveFirewallRule(remove) if remove.expected_op != OpId::NONE => {
                 parents.insert(remove.expected_op);
             }
-            Action::PeeringRelay(relay) if relay.expected_op != OpId::NONE => {
-                parents.insert(relay.expected_op);
-            }
             _ => {}
         }
         let claims = OperationClaims {
@@ -453,12 +450,6 @@ fn governance_action(client: &Client, args: &mut Args<'_>, words: &[&str], head:
     let action = match words {
         ["firewall", "set"] => return firewall_action(args, false, head),
         ["firewall", "remove"] => return firewall_action(args, true, head),
-        ["peering", command @ ("approve" | "transit-approve" | "transit-revoke")] => {
-            return super::peering::approval(command, args, head.network, head.governance_public);
-        }
-        ["peering", command @ ("relay-approve" | "relay-revoke")] => {
-            return super::peering::relay(command, args, head.network);
-        }
         [
             "peering",
             command @ ("put-relation" | "put-discovery" | "put-access" | "remove-access" | "put-relay-policy"

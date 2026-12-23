@@ -337,9 +337,7 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
     let mut args = Args::from_matches(matches);
     if matches!(
         command,
-        "observation"
-            | "transit-issue"
-            | "install-access-credential"
+        "install-access-credential"
             | "install-revocation"
             | "install-issuer-delegation"
             | "set-bootstrap-endpoint"
@@ -350,14 +348,12 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
             .connection()
             .map_err(anyhow::Error::from)
             .and_then(|connection| match command {
-                "transit-issue" => peering::issue(connection, &mut args),
                 "install-access-credential" | "install-revocation" | "install-issuer-delegation" => {
                     peering::install(command, connection, &mut args)
                 }
                 "set-bootstrap-endpoint" => peering::set_bootstrap_endpoint(connection, &mut args),
                 "set-rendezvous-endpoint" => peering::set_rendezvous_endpoint(connection, &mut args),
                 "status" => peering::status(connection, &mut args),
-                "observation" => peering::observe(connection, &mut args),
                 _ => unreachable!(),
             });
         return exit(result);
@@ -366,8 +362,7 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
         args.client()
             .map_err(anyhow::Error::from)
             .and_then(|client| match command {
-                "approve" | "transit-approve" | "transit-revoke" | "relay-approve" | "relay-revoke"
-                | "put-relation" | "put-discovery" | "put-access" | "remove-access" | "put-relay-policy"
+                "put-relation" | "put-discovery" | "put-access" | "remove-access" | "put-relay-policy"
                 | "put-resources" => governance::mutate(&client, &mut args, &["peering", command]),
                 _ => Err(bad().into()),
             }),
