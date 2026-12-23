@@ -483,7 +483,10 @@ impl Node {
             }));
         }
         let _ = now;
-        self.privacy_send_responses(responses)
+        self.privacy_send_responses(responses)?;
+        #[cfg(target_os = "linux")]
+        self.privacy_member_process(wall, now)?;
+        Ok(())
     }
 
     fn privacy_relay_registration(
@@ -744,11 +747,24 @@ impl Node {
                     .channels
                     .get(&circuit)
                     .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
-                self.peering
-                    .enforcement
-                    .privacy
-                    .delivered
-                    .push_back((peer, circuit, payload));
+                if payload.starts_with(b"RLH1") || payload.starts_with(b"RLT1") {
+                    self.peering
+                        .enforcement
+                        .privacy_member
+                        .push_event(super::privacy_member::PrivacyMemberEvent {
+                            relay_id: holder_key.0,
+                            provider_address: holder_key.1,
+                            socket: holder_key.2,
+                            circuit,
+                            payload,
+                        });
+                } else {
+                    self.peering
+                        .enforcement
+                        .privacy
+                        .delivered
+                        .push_back((peer, circuit, payload));
+                }
             }
             RelayInner::Close { circuit } => {
                 session.channels.remove(&circuit);
@@ -1114,7 +1130,7 @@ impl Node {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::{service::bridge::Bridge, test_support::TempDir};
     use bee_core::{
         NodeId,
         identity::{Identity, Trust},
@@ -1132,6 +1148,39 @@ mod tests {
     };
 
     const WALL: u64 = crate::peering::tests::WALL;
+
+    fn duplicate_identity(identity: &Identity) -> Identity {
+        let mut bytes = Vec::new();
+        identity.write_private(&mut bytes).unwrap();
+        let mut cursor = bytes.as_slice();
+        Identity::read_private(&mut cursor).unwrap()
+    }
+
+    fn tcp_packet(
+        source: [u8; 4],
+        destination: [u8; 4],
+        source_port: u16,
+        destination_port: u16,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+    ) -> Vec<u8> {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[24..28].copy_from_slice(&seq.to_be_bytes());
+        packet[28..32].copy_from_slice(&ack.to_be_bytes());
+        packet[32] = 0x50;
+        packet[33] = flags;
+        packet[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        packet
+    }
 
     fn ticket(issuer: &Identity, network: NetworkId, subject: &Identity) -> Ticket {
         Ticket::sign(
@@ -1313,11 +1362,39 @@ mod tests {
         let x_id = x.id();
         let y_id = y.id();
         let b_id = b.id();
+        x.attach_management_signer(duplicate_identity(&root_a)).unwrap();
+        y.attach_management_signer(duplicate_identity(&root_a)).unwrap();
+        let pool: [u8; 16] = [1; 16];
+        let realm: [u8; 16] = [1; 16];
+        let pool_action = Action::SetIpPool(gov::SetIpPool {
+            pool: pool.try_into().unwrap(),
+            realm: realm.try_into().unwrap(),
+            address: [10, 1, 0, 0].into(),
+            prefix_len: 24,
+            kind: gov::PoolKind::Member,
+            lease_secs: 3600,
+        });
+        let reserve = |node: NodeId, claim: [u8; 32], last: u8| {
+            Action::ReserveAddress(gov::ReserveAddress {
+                claim: gov::AddressClaimId::new(claim).unwrap(),
+                realm: realm.try_into().unwrap(),
+                pool: pool.try_into().unwrap(),
+                node,
+                address: [10, 1, 0, last].into(),
+                kind: gov::AddressClaimKind::Static,
+                generation: 1,
+                valid_until: PERMANENT,
+            })
+        };
         apply_actions(
             &mut x,
             &root_a,
             vec![
+                pool_action.clone(),
                 member(x_id),
+                member(y_id),
+                reserve(x_id, [1; 32], 1),
+                reserve(y_id, [2; 32], 2),
                 relation_action([2; 6], root_b.public()),
                 borrow(x_id),
                 resources.clone(),
@@ -1327,7 +1404,11 @@ mod tests {
             &mut y,
             &root_a,
             vec![
+                pool_action,
                 member(y_id),
+                member(x_id),
+                reserve(y_id, [2; 32], 2),
+                reserve(x_id, [1; 32], 1),
                 relation_action([2; 6], root_b.public()),
                 borrow(y_id),
                 resources.clone(),
@@ -1486,6 +1567,62 @@ mod tests {
         assert!(y.privacy_relay_rendezvous_remove(relation, index));
         assert!(y.privacy_relay_rendezvous_lookup(relation, index, WALL + 1).is_none());
         let _ = third;
+
+        x.peering_prepare_member_credential(relation, None, true, false, WALL)
+            .unwrap();
+        y.peering_prepare_member_credential(relation, None, true, false, WALL)
+            .unwrap();
+        x.privacy_relay_member_connect(relay_x, b_address, 0, x_circuit, relation, y_id, WALL, 0)
+            .unwrap();
+        let (remote, first) = receive(&mut b);
+        assert!(first.starts_with(b"PRT1"));
+        deliver(&mut b, remote, first);
+        let (from_b, first) = receive(&mut y);
+        deliver(&mut y, from_b, first);
+        let (remote, second) = receive(&mut b);
+        deliver(&mut b, remote, second);
+        let (from_b, second) = receive(&mut x);
+        deliver(&mut x, from_b, second);
+        let (remote, third_member) = receive(&mut b);
+        deliver(&mut b, remote, third_member);
+        let (from_b, third_member) = receive(&mut y);
+        deliver(&mut y, from_b, third_member);
+        assert!(x.privacy_relay_member_ready(y_id, WALL));
+        assert!(y.privacy_relay_member_ready(x_id, WALL));
+
+        let (x_device, x_tun) = bee_platform::tun::Tun::test_pair().unwrap();
+        let (y_device, y_tun) = bee_platform::tun::Tun::test_pair().unwrap();
+        x_tun.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        y_tun.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut x_bridge = Bridge::host(
+            x_device,
+            bee_platform::routes::Routes::new(std::process::id(), 1, "test").unwrap(),
+        );
+        let mut y_bridge = Bridge::host(
+            y_device,
+            bee_platform::routes::Routes::new(std::process::id(), 2, "test").unwrap(),
+        );
+        let syn = tcp_packet([10, 1, 0, 1], [10, 1, 0, 2], 30000, 8443, 0x02, 10, 0);
+        x_bridge.test_privacy_relay_send(&mut x, &syn, (WALL, 0)).unwrap();
+        let (remote, frame) = receive(&mut b);
+        assert!(frame.starts_with(b"PRT1"));
+        assert!(!frame.windows(16).any(|window| window == &syn[..16]));
+        deliver(&mut b, remote, frame);
+        let (from_b, frame) = receive(&mut y);
+        deliver(&mut y, from_b, frame);
+        y_bridge.test_privacy_relay_receive(&mut y, (WALL, 0)).unwrap();
+        let mut packet_buf = [0u8; 1500];
+        let length = y_tun.recv(&mut packet_buf).unwrap();
+        assert_eq!(&packet_buf[..length], syn.as_slice());
+        let syn_ack = tcp_packet([10, 1, 0, 2], [10, 1, 0, 1], 8443, 30000, 0x12, 50, 11);
+        y_bridge.test_privacy_relay_send(&mut y, &syn_ack, (WALL, 0)).unwrap();
+        let (remote, frame) = receive(&mut b);
+        deliver(&mut b, remote, frame);
+        let (from_b, frame) = receive(&mut x);
+        deliver(&mut x, from_b, frame);
+        x_bridge.test_privacy_relay_receive(&mut x, (WALL, 0)).unwrap();
+        let length = x_tun.recv(&mut packet_buf).unwrap();
+        assert_eq!(&packet_buf[..length], syn_ack.as_slice());
 
         x.privacy_relay_close(relay_x, b_address, 0, x_circuit, WALL, 0)
             .unwrap();

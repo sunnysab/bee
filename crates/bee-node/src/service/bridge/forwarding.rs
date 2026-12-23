@@ -310,6 +310,61 @@ impl Bridge {
         }
     }
 
+    pub(super) fn local_privacy_relay(
+        &mut self,
+        node: &mut Node,
+        peer: NodeId,
+        packet: Vec<u8>,
+        (wall, now): (u64, u64),
+    ) -> Result<()> {
+        let flow = ip_flow(&packet)?;
+        if !node.peering_relation_owns_address(flow.source, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
+        }
+        check_len(&packet, node.transports.tun_mtu)?;
+        node.privacy_relay_member_send_ip(peer, &packet, wall, now)?;
+        self.stats.sent += 1;
+        Ok(())
+    }
+
+    pub(super) fn deliver_privacy_relay(&mut self, node: &mut Node, wall: u64) {
+        while let Some((peer, packet)) = node.privacy_relay_member_take() {
+            let Some(host) = self.host.as_mut() else {
+                self.stats.no_tun += 1;
+                self.stats.dropped += 1;
+                continue;
+            };
+            if host.write_blocked {
+                node.privacy_relay_member_requeue(peer, packet);
+                break;
+            }
+            let flow = match ip_flow(&packet) {
+                Ok(flow) => flow,
+                Err(_) => {
+                    self.stats.dropped += 1;
+                    continue;
+                }
+            };
+            if !node.peering_relation_owns_address(flow.destination, wall) {
+                self.stats.dropped += 1;
+                continue;
+            }
+            match host.tun.write_packet(&packet) {
+                Ok(()) => self.stats.writes += 1,
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.stats.dropped += 1;
+                    host.write_blocked = true;
+                    node.privacy_relay_member_requeue(peer, packet);
+                    break;
+                }
+                Err(error) => {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
+            }
+        }
+    }
+
     pub(super) fn remote_peering(
         &mut self,
         node: &mut Node,
@@ -570,6 +625,19 @@ fn write_tun(host: Option<&mut HostIo>, packet: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 impl Bridge {
+    pub(crate) fn test_privacy_relay_send(&mut self, node: &mut Node, packet: &[u8], clock: (u64, u64)) -> Result<()> {
+        let flow = ip_flow(packet)?;
+        let peer = node
+            .privacy_relay_member_route(flow.destination, clock.0)
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+        self.local_privacy_relay(node, peer, packet.to_vec(), clock)
+    }
+
+    pub(crate) fn test_privacy_relay_receive(&mut self, node: &mut Node, clock: (u64, u64)) -> Result<()> {
+        self.deliver_privacy_relay(node, clock.0);
+        Ok(())
+    }
+
     pub(crate) fn test_relation_send(&mut self, node: &mut Node, packet: &[u8], clock: (u64, u64)) -> Result<()> {
         let flow = ip_flow(packet)?;
         let (relation, peer) = node

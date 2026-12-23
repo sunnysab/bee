@@ -78,6 +78,7 @@ mod windows_member;
 pub(crate) use windows_member::MemberMapping;
 mod enforcement;
 mod mtu;
+mod privacy_member;
 mod privacy_wire;
 mod relation_wire;
 mod relay;

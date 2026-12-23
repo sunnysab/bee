@@ -791,6 +791,7 @@ impl Bridge {
             self.deliver_member(node, &local, &addresses, wall, now);
             if self.host.is_some() {
                 self.deliver_relation(node, wall, now);
+                self.deliver_privacy_relay(node, wall);
                 self.deliver_multicast(node, &addresses, now);
                 self.read_tun(node, &local, &addresses, (wall, now))?;
                 if node.multicast_enabled() {
@@ -1055,6 +1056,17 @@ impl Bridge {
             };
             if peer == node.id() || local.contains(&flow.destination) {
                 self.stats.dropped += 1;
+                continue;
+            }
+            if addresses.get(&flow.destination) == Some(&peer)
+                && !node.mesh_path_ready(peer, now)
+                && node.privacy_relay_member_ready(peer, clock.0)
+            {
+                self.flush_member_batch(node, &mut batch, now)?;
+                if let Err(error) = self.local_privacy_relay(node, peer, packet, clock) {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
                 continue;
             }
             node.connect_mesh(peer)?;

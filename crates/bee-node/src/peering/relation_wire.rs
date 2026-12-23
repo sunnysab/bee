@@ -71,6 +71,13 @@ impl RelationWireState {
         self.sessions.retain(|_, session| session.expires > wall);
     }
 
+    pub(crate) fn local_credential(&self, relation: PeeringRelationId, wall: u64) -> Option<PeeringMemberCredential> {
+        self.local_credentials
+            .get(&relation)
+            .cloned()
+            .filter(|credential| credential.expires > wall)
+    }
+
     pub(crate) fn needs_member_credential(&self, relation: PeeringRelationId, wall: u64) -> bool {
         !self
             .local_credentials
