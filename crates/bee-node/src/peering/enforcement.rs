@@ -34,6 +34,7 @@ pub(crate) struct EnforcementState {
     pub(crate) directory_refreshed: BTreeMap<PeeringRelationId, u64>,
     pub(crate) access_requested: BTreeMap<PeeringRelationId, u64>,
     pub(crate) issuer_delegations: BTreeMap<PeeringRelationId, PeeringIssuerDelegation>,
+    pub(crate) relation_wire: super::relation_wire::RelationWireState,
     pub(crate) forwarded: BTreeMap<PeeringRelationId, (u64, u64)>,
 }
 
@@ -122,6 +123,7 @@ impl EnforcementState {
             self.directory_refreshed.remove(&relation);
             self.access_requested.remove(&relation);
             self.issuer_delegations.remove(&relation);
+            self.relation_wire.revoke_relation(relation);
         }
         Ok(true)
     }
@@ -743,7 +745,7 @@ impl Node {
         self.peering_authorize_relation(relation, session, local, outbound, packet, wall)
     }
 
-    fn peering_authorize_relation(
+    pub(crate) fn peering_authorize_relation(
         &mut self,
         relation: PeeringRelationId,
         session: super::ForwardingSession,

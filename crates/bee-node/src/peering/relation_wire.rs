@@ -1,0 +1,481 @@
+//! 关系内成员 UDP 会话：成员凭据认证、独立 Noise 传输和双端访问执法。
+//!
+//! 该路径直接连接两个网络的最终成员，不经传统动态/静态 Peering 配置。
+
+#[cfg(target_os = "linux")]
+use super::{ForwardingIdentity, ForwardingSession};
+use crate::Node;
+use bee_core::{
+    Error, NetworkId, NodeId, Result, RpcFailure,
+    peering::{
+        authorization::PeeringRelationId,
+        relation_link::{
+            PeeringMemberCredential, RelationHandshake, RelationHandshakeFrame, RelationTransport,
+            RelationTransportFrame,
+        },
+    },
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    net::SocketAddr,
+};
+
+#[derive(Default)]
+pub(crate) struct RelationWireState {
+    local_credentials: BTreeMap<PeeringRelationId, PeeringMemberCredential>,
+    pending: BTreeMap<(PeeringRelationId, SocketAddr, usize), RelationPending>,
+    sessions: BTreeMap<(PeeringRelationId, NodeId), RelationSession>,
+    inbox: VecDeque<(PeeringRelationId, NodeId, Vec<u8>)>,
+}
+
+enum PendingRole {
+    Initiator { remote: NodeId },
+    Responder { remote: NodeId },
+}
+
+struct RelationPending {
+    handshake: RelationHandshake,
+    role: PendingRole,
+    local_expires: u64,
+}
+
+struct RelationSession {
+    transport: RelationTransport,
+    peer: NodeId,
+    socket: usize,
+    address: SocketAddr,
+    expires: u64,
+}
+
+impl RelationWireState {
+    pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
+        self.local_credentials.remove(&relation);
+        self.pending.retain(|(entry, _, _), _| *entry != relation);
+        self.sessions.retain(|(entry, _), _| *entry != relation);
+        self.inbox.retain(|(entry, _, _)| *entry != relation);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Node {
+    fn relation_context(&self, relation: PeeringRelationId, wall: u64) -> Result<(NetworkId, [u8; 32], u64)> {
+        let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
+        let state = self
+            .management_state()
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        let expires = state
+            .peering_relation(&relation.bytes())
+            .map(|entry| entry.relation.expires)
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        Ok((remote_network, remote_root, expires))
+    }
+
+    /// 使用当前根本地密钥或成员委托为自身签发临时关系身份凭据。
+    pub fn peering_prepare_member_credential(
+        &mut self,
+        relation: PeeringRelationId,
+        group: Option<u32>,
+        data: bool,
+        relay: bool,
+        wall: u64,
+    ) -> Result<()> {
+        let (network, generation, relation_expires, member_group) = {
+            let state = self
+                .management_state()
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let entry = state
+                .peering_relation(&relation.bytes())
+                .filter(|entry| entry.relation.active_at(wall))
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            if entry.relation.id(state.network(), state.root()).ok() != Some(relation) {
+                return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
+            }
+            let member = state
+                .member(&self.id(), wall)
+                .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+            (
+                state.network(),
+                entry.relation.generation,
+                entry.relation.expires,
+                member.group.map(|value| value.get()),
+            )
+        };
+        let expires = relation_expires.min(wall.saturating_add(60));
+        if expires <= wall {
+            return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
+        }
+        let credential = PeeringMemberCredential::new(
+            relation,
+            network,
+            &self.identity,
+            group.or(member_group),
+            data,
+            relay,
+            generation,
+            1,
+            wall,
+            expires,
+        )?;
+        let credential = self.sign_peering_member_credential(credential, relation, wall)?;
+        self.peering
+            .enforcement
+            .relation_wire
+            .local_credentials
+            .insert(relation, credential);
+        Ok(())
+    }
+
+    /// 安装本节点身份由本网络根或 Member 委派签发的成员凭据。
+    pub fn install_peering_member_credential(&mut self, bytes: &[u8], wall: u64) -> Result<()> {
+        let credential = PeeringMemberCredential::decode(bytes)?;
+        let relation = credential.relation;
+        let state = self
+            .management_state()
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        let entry = state
+            .peering_relation(&relation.bytes())
+            .filter(|entry| entry.relation.active_at(wall))
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+        if entry.relation.id(state.network(), state.root()).ok() != Some(relation) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+        }
+        credential.verify_for_peer(
+            state.root(),
+            state.network(),
+            relation,
+            self.id(),
+            &self.identity.noise_public(),
+            wall,
+            false,
+        )?;
+        self.peering
+            .enforcement
+            .relation_wire
+            .local_credentials
+            .insert(relation, credential);
+        Ok(())
+    }
+
+    /// 向已发现的对端成员发起关系内 Noise 握手。
+    pub fn peering_relation_connect(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        socket: usize,
+        endpoint: SocketAddr,
+        wall: u64,
+    ) -> Result<()> {
+        if peer == self.id() || peer == [0; 32] {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
+        let _ = self.relation_context(relation, wall)?;
+        let local = self
+            .peering
+            .enforcement
+            .relation_wire
+            .local_credentials
+            .get(&relation)
+            .cloned()
+            .filter(|credential| credential.expires > wall && credential.data)
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+        let key = (relation, endpoint, socket);
+        if self.peering.enforcement.relation_wire.pending.contains_key(&key)
+            || self
+                .peering
+                .enforcement
+                .relation_wire
+                .sessions
+                .contains_key(&(relation, peer))
+        {
+            return Err(Error::Rpc(RpcFailure::Conflict));
+        }
+        let mut handshake = RelationHandshake::initiator(&self.identity, relation, peer)?;
+        let message = handshake.write(None, wall)?;
+        let frame = RelationHandshakeFrame {
+            relation,
+            peer: self.id(),
+            message,
+        }
+        .encode()?;
+        self.send_udp_checked(socket, None, endpoint, &frame)?;
+        self.peering.enforcement.relation_wire.pending.insert(
+            key,
+            RelationPending {
+                handshake,
+                role: PendingRole::Initiator { remote: peer },
+                local_expires: local.expires,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn peering_relation_session_ready(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> bool {
+        self.peering
+            .enforcement
+            .relation_wire
+            .sessions
+            .get(&(relation, peer))
+            .is_some_and(|session| session.expires > wall)
+    }
+
+    /// 对业务 IP 包执行本侧关系/访问规则，再经关系 Noise 传输发送给对端成员。
+    pub fn peering_relation_send_ip(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        packet: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        let (socket, address) = {
+            let session = self
+                .peering
+                .enforcement
+                .relation_wire
+                .sessions
+                .get(&(relation, peer))
+                .filter(|session| session.expires > wall)
+                .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+            (session.socket, session.address)
+        };
+        let forwarding = ForwardingSession {
+            identity: ForwardingIdentity::Dynamic([0; 16]),
+            generation: 1,
+            data_epoch: [0; 16],
+            authorized_until: wall.saturating_add(60),
+            expires_at_ms: 0,
+            remote: peer,
+        };
+        let admission = self.peering_authorize_relation(relation, forwarding, self.id(), true, packet, wall)?;
+        let frame = {
+            let session = self
+                .peering
+                .enforcement
+                .relation_wire
+                .sessions
+                .get_mut(&(relation, peer))
+                .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+            let ciphertext = session.transport.seal(packet)?;
+            RelationTransportFrame { relation, ciphertext }.encode()?
+        };
+        if let Err(error) = self.send_udp_checked(socket, None, address, &frame) {
+            self.peering_cancel_admission(admission);
+            return Err(error);
+        }
+        self.peering_forwarded(admission.0, packet.len());
+        Ok(())
+    }
+
+    pub fn peering_relation_delivered(&mut self) -> Vec<(PeeringRelationId, NodeId, Vec<u8>)> {
+        self.peering.enforcement.relation_wire.inbox.drain(..).collect()
+    }
+
+    pub(crate) fn relation_wire_datagram(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        if bytes.starts_with(b"RLH1") {
+            self.relation_handshake_datagram(socket_index, address, bytes, wall)
+        } else if bytes.starts_with(b"RLT1") {
+            self.relation_transport_datagram(socket_index, address, bytes, wall)
+        } else {
+            Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "relation frame",
+                reason: "unknown frame magic",
+            }))
+        }
+    }
+
+    fn relation_handshake_datagram(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        let frame = RelationHandshakeFrame::decode(bytes)?;
+        let relation = frame.relation;
+        if frame.peer == [0; 32] || frame.peer == self.id() {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        let (remote_network, remote_root, relation_expires) = self.relation_context(relation, wall)?;
+        let key = (relation, address, socket_index);
+        let pending = self.peering.enforcement.relation_wire.pending.remove(&key);
+        let mut response = None;
+        if let Some(pending) = pending {
+            let expected = match &pending.role {
+                PendingRole::Initiator { remote } | PendingRole::Responder { remote } => *remote,
+            };
+            if expected != frame.peer {
+                return Err(Error::Rpc(RpcFailure::PeeringDenied));
+            }
+            let mut handshake = pending.handshake;
+            handshake.read(
+                &frame.message,
+                remote_root,
+                remote_network,
+                relation,
+                expected,
+                true,
+                wall,
+            )?;
+            match pending.role {
+                PendingRole::Initiator { remote } => {
+                    let local = self
+                        .peering
+                        .enforcement
+                        .relation_wire
+                        .local_credentials
+                        .get(&relation)
+                        .cloned()
+                        .filter(|credential| credential.expires > wall && credential.data)
+                        .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+                    let peer_expires = handshake
+                        .peer_credential()
+                        .map(|credential| credential.expires)
+                        .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                    let expires = pending.local_expires.min(peer_expires).min(relation_expires);
+                    if expires <= wall {
+                        return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
+                    }
+                    let message = handshake.write(Some(&local), wall)?;
+                    response = Some(
+                        RelationHandshakeFrame {
+                            relation,
+                            peer: self.id(),
+                            message,
+                        }
+                        .encode()?,
+                    );
+                    let transport = handshake.finish()?;
+                    self.peering.enforcement.relation_wire.sessions.insert(
+                        (relation, remote),
+                        RelationSession {
+                            transport,
+                            peer: remote,
+                            socket: socket_index,
+                            address,
+                            expires,
+                        },
+                    );
+                }
+                PendingRole::Responder { remote } => {
+                    let peer_expires = handshake
+                        .peer_credential()
+                        .map(|credential| credential.expires)
+                        .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                    let expires = pending.local_expires.min(peer_expires).min(relation_expires);
+                    if expires <= wall {
+                        return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
+                    }
+                    let transport = handshake.finish()?;
+                    self.peering.enforcement.relation_wire.sessions.insert(
+                        (relation, remote),
+                        RelationSession {
+                            transport,
+                            peer: remote,
+                            socket: socket_index,
+                            address,
+                            expires,
+                        },
+                    );
+                }
+            }
+        } else {
+            let local = self
+                .peering
+                .enforcement
+                .relation_wire
+                .local_credentials
+                .get(&relation)
+                .cloned()
+                .filter(|credential| credential.expires > wall && credential.data)
+                .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+            let mut handshake = RelationHandshake::responder(&self.identity, relation, frame.peer)?;
+            handshake.read(
+                &frame.message,
+                remote_root,
+                remote_network,
+                relation,
+                frame.peer,
+                true,
+                wall,
+            )?;
+            let message = handshake.write(Some(&local), wall)?;
+            response = Some(
+                RelationHandshakeFrame {
+                    relation,
+                    peer: self.id(),
+                    message,
+                }
+                .encode()?,
+            );
+            self.peering.enforcement.relation_wire.pending.insert(
+                key,
+                RelationPending {
+                    handshake,
+                    role: PendingRole::Responder { remote: frame.peer },
+                    local_expires: local.expires,
+                },
+            );
+        }
+        if let Some(response) = response
+            && self.send_udp_checked(socket_index, None, address, &response)? != response.len()
+        {
+            return Err(Error::Invalid("RELATION_HANDSHAKE_SHORT_WRITE"));
+        }
+        Ok(())
+    }
+
+    fn relation_transport_datagram(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        let frame = RelationTransportFrame::decode(bytes)?;
+        let relation = frame.relation;
+        let session_key = self
+            .peering
+            .enforcement
+            .relation_wire
+            .sessions
+            .iter()
+            .find(|((entry_relation, _), session)| {
+                *entry_relation == relation && session.socket == socket_index && session.address == address
+            })
+            .map(|(key, _)| *key)
+            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+        let (peer, plaintext) = {
+            let session = self
+                .peering
+                .enforcement
+                .relation_wire
+                .sessions
+                .get_mut(&session_key)
+                .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+            if session.expires <= wall {
+                return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
+            }
+            (session.peer, session.transport.open(&frame.ciphertext)?)
+        };
+        let forwarding = ForwardingSession {
+            identity: ForwardingIdentity::Dynamic([0; 16]),
+            generation: 1,
+            data_epoch: [0; 16],
+            authorized_until: wall.saturating_add(60),
+            expires_at_ms: 0,
+            remote: peer,
+        };
+        self.peering_authorize_relation(relation, forwarding, self.id(), false, &plaintext, wall)?;
+        self.peering
+            .enforcement
+            .relation_wire
+            .inbox
+            .push_back((relation, peer, plaintext));
+        Ok(())
+    }
+}

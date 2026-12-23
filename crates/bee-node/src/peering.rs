@@ -79,6 +79,7 @@ pub(crate) use windows_member::MemberMapping;
 mod enforcement;
 mod mtu;
 mod privacy_wire;
+mod relation_wire;
 mod relay;
 #[cfg(target_os = "linux")]
 pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;

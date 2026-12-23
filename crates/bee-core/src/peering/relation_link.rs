@@ -18,7 +18,7 @@ const HANDSHAKE_MESSAGE_MAX: usize = 1024;
 const CREDENTIAL_MAX_BYTES: usize = 512;
 const CREDENTIAL_MAX_TTL_SECS: u64 = 300;
 const TRANSPORT_MAX_CIPHERTEXT: usize = 2048 + 64;
-pub const RELATION_HANDSHAKE_FRAME_MAX: usize = 4 + 32 + 2 + HANDSHAKE_MESSAGE_MAX;
+pub const RELATION_HANDSHAKE_FRAME_MAX: usize = 4 + 32 + 32 + 2 + HANDSHAKE_MESSAGE_MAX;
 pub const RELATION_TRANSPORT_FRAME_MAX: usize = 4 + 32 + 2 + TRANSPORT_MAX_CIPHERTEXT;
 
 /// 网络根签发给成员的跨网关系身份；同一个成员在关系外复用时不受信任。
@@ -328,6 +328,7 @@ pub struct RelationHandshake {
     state: snow::HandshakeState,
     role: RelationRole,
     relation: PeeringRelationId,
+    peer_credential: Option<PeeringMemberCredential>,
     phase: u8,
 }
 
@@ -394,6 +395,7 @@ impl RelationHandshake {
             state,
             role: RelationRole::Initiator,
             relation,
+            peer_credential: None,
             phase: 0,
         })
     }
@@ -415,12 +417,17 @@ impl RelationHandshake {
             state,
             role: RelationRole::Responder,
             relation,
+            peer_credential: None,
             phase: 0,
         })
     }
 
     pub fn relation(&self) -> PeeringRelationId {
         self.relation
+    }
+
+    pub fn peer_credential(&self) -> Option<&PeeringMemberCredential> {
+        self.peer_credential.as_ref()
     }
 
     pub fn write(&mut self, credential: Option<&PeeringMemberCredential>, now: u64) -> Result<Vec<u8>> {
@@ -495,6 +502,7 @@ impl RelationHandshake {
                     now,
                     require_data,
                 )?;
+                self.peer_credential = Some(credential);
                 self.phase += 1;
                 Ok(())
             }
@@ -517,12 +525,13 @@ impl RelationHandshake {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelationHandshakeFrame {
     pub relation: PeeringRelationId,
+    pub peer: NodeId,
     pub message: Vec<u8>,
 }
 
 impl RelationHandshakeFrame {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.message.is_empty() || self.message.len() > HANDSHAKE_MESSAGE_MAX {
+        if self.peer == [0; 32] || self.message.is_empty() || self.message.len() > HANDSHAKE_MESSAGE_MAX {
             return Err(DecodeError::OutOfRange {
                 field: "relation handshake frame",
                 actual: self.message.len() as u64,
@@ -531,6 +540,7 @@ impl RelationHandshakeFrame {
         }
         let mut out = HANDSHAKE_FRAME_MAGIC.to_vec();
         out.extend(self.relation.bytes());
+        out.extend(self.peer);
         out.extend((self.message.len() as u16).to_be_bytes());
         out.extend(&self.message);
         Ok(out)
@@ -541,7 +551,7 @@ impl RelationHandshakeFrame {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 4 + 32 + 2 || bytes.len() > RELATION_HANDSHAKE_FRAME_MAX || !Self::is_frame(bytes) {
+        if bytes.len() < 4 + 32 + 32 + 2 || bytes.len() > RELATION_HANDSHAKE_FRAME_MAX || !Self::is_frame(bytes) {
             return Err(DecodeError::InvalidLength {
                 field: "relation handshake frame",
                 expected: RELATION_HANDSHAKE_FRAME_MAX,
@@ -550,8 +560,15 @@ impl RelationHandshakeFrame {
             .into());
         }
         let relation = PeeringRelationId::from_bytes(bytes[4..36].try_into().expect("fixed relation id"))?;
-        let len = u16::from_be_bytes(bytes[36..38].try_into().expect("fixed length")) as usize;
-        if len == 0 || len > HANDSHAKE_MESSAGE_MAX || bytes.len() != 38 + len {
+        let peer: NodeId = bytes[36..68].try_into().expect("fixed peer identity");
+        if peer == [0; 32] {
+            return Err(DecodeError::ZeroField {
+                field: "relation handshake peer",
+            }
+            .into());
+        }
+        let len = u16::from_be_bytes(bytes[68..70].try_into().expect("fixed length")) as usize;
+        if len == 0 || len > HANDSHAKE_MESSAGE_MAX || bytes.len() != 70 + len {
             return Err(DecodeError::OutOfRange {
                 field: "relation handshake frame length",
                 actual: len as u64,
@@ -560,7 +577,8 @@ impl RelationHandshakeFrame {
         }
         Ok(Self {
             relation,
-            message: bytes[38..].to_vec(),
+            peer,
+            message: bytes[70..].to_vec(),
         })
     }
 }
@@ -779,6 +797,7 @@ mod tests {
 
         let handshake_frame = RelationHandshakeFrame {
             relation: relation(),
+            peer: local.id(),
             message: vec![0x33; 64],
         }
         .encode()
@@ -787,6 +806,7 @@ mod tests {
             RelationHandshakeFrame::decode(&handshake_frame).unwrap(),
             RelationHandshakeFrame {
                 relation: relation(),
+                peer: local.id(),
                 message: vec![0x33; 64],
             }
         );

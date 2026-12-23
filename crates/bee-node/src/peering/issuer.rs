@@ -5,10 +5,11 @@ use bee_core::{
     Error, Result, RpcFailure,
     peering::{
         authorization::{
-            DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_DISCOVERY, PeeringAccessCredential, PeeringAccessQuery,
-            PeeringIssuerDelegation, PeeringRelationId,
+            DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_DISCOVERY, DELEGATION_PURPOSE_MEMBER,
+            PeeringAccessCredential, PeeringAccessQuery, PeeringIssuerDelegation, PeeringRelationId,
         },
         discovery::{DirectoryQuery, DirectoryRecord},
+        relation_link::PeeringMemberCredential,
     },
 };
 
@@ -119,6 +120,19 @@ impl Node {
         }
         let delegation = self.peering_delegation(relation, DELEGATION_PURPOSE_ACCESS, wall)?;
         query.with_delegation(delegation)?.sign(&self.identity)
+    }
+
+    pub(crate) fn sign_peering_member_credential(
+        &self,
+        credential: PeeringMemberCredential,
+        relation: PeeringRelationId,
+        wall: u64,
+    ) -> Result<PeeringMemberCredential> {
+        if let Some(root) = self.management_signer() {
+            return credential.sign(root);
+        }
+        let delegation = self.peering_delegation(relation, DELEGATION_PURPOSE_MEMBER, wall)?;
+        credential.with_delegation(delegation)?.sign(&self.identity)
     }
 
     pub(crate) fn peering_can_issue(&self, relation: PeeringRelationId, wall: u64) -> bool {

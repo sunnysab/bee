@@ -429,7 +429,8 @@ mod tests {
         },
         membership::{Ticket, TicketClaims},
         peering::authorization::{
-            AccessDirection, DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_DISCOVERY, PeeringIssuerDelegation,
+            AccessDirection, DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_DISCOVERY, DELEGATION_PURPOSE_MEMBER,
+            PeeringIssuerDelegation,
         },
     };
     use std::{
@@ -497,6 +498,32 @@ mod tests {
     fn deliver(node: &mut Node, remote: SocketAddr, bytes: Vec<u8>) {
         let mut bytes = bytes;
         node.datagram_at(0, remote, &mut bytes, WALL, 0, true).unwrap();
+    }
+
+    fn tcp_packet(
+        source: [u8; 4],
+        destination: [u8; 4],
+        source_port: u16,
+        destination_port: u16,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+    ) -> Vec<u8> {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[24..28].copy_from_slice(&seq.to_be_bytes());
+        packet[28..32].copy_from_slice(&ack.to_be_bytes());
+        packet[32] = 0x50;
+        packet[33] = flags;
+        packet[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        packet
     }
 
     #[test]
@@ -607,7 +634,7 @@ mod tests {
             access_action(AccessDirection::RemoteToLocal, a_id, b_id, relation),
         ];
         apply_actions(&mut b, &root_b, b_actions);
-        let purposes = DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_DISCOVERY;
+        let purposes = DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_DISCOVERY | DELEGATION_PURPOSE_MEMBER;
         let delegation_a = PeeringIssuerDelegation::sign(
             &root_a,
             [1; 6],
@@ -674,5 +701,35 @@ mod tests {
         assert_eq!(a_credentials[0].source_ports, PortRange::ANY);
         assert_eq!(b_credentials[0].source_ports, PortRange::ANY);
         assert_eq!(a_credentials[0].destination_ports, PortRange::new(8443, 8443).unwrap());
+
+        a.peering_prepare_member_credential(relation, None, true, false, WALL)
+            .unwrap();
+        b.peering_prepare_member_credential(relation, None, true, false, WALL)
+            .unwrap();
+        a.peering_relation_connect(relation, b_id, 0, b_address, WALL).unwrap();
+        let (remote, first) = receive(&mut b);
+        assert!(first.starts_with(b"RLH1"));
+        deliver(&mut b, remote, first);
+        let (from_b, second) = receive(&mut a);
+        assert!(second.starts_with(b"RLH1"));
+        deliver(&mut a, from_b, second);
+        let (remote, third) = receive(&mut b);
+        assert!(third.starts_with(b"RLH1"));
+        deliver(&mut b, remote, third);
+        assert!(a.peering_relation_session_ready(relation, b_id, WALL));
+        assert!(b.peering_relation_session_ready(relation, a_id, WALL));
+
+        let syn = tcp_packet([10, 1, 0, 1], [10, 2, 0, 1], 30000, 8443, 0x02, 10, 0);
+        a.peering_relation_send_ip(relation, b_id, &syn, WALL).unwrap();
+        let (remote, frame) = receive(&mut b);
+        assert!(frame.starts_with(b"RLT1"));
+        assert!(!frame.windows(16).any(|window| window == &syn[..16]));
+        deliver(&mut b, remote, frame);
+        assert_eq!(b.peering_relation_delivered(), vec![(relation, a_id, syn)]);
+        let syn_ack = tcp_packet([10, 2, 0, 1], [10, 1, 0, 1], 8443, 30000, 0x12, 50, 11);
+        b.peering_relation_send_ip(relation, a_id, &syn_ack, WALL).unwrap();
+        let (from_b, frame) = receive(&mut a);
+        deliver(&mut a, from_b, frame);
+        assert_eq!(a.peering_relation_delivered(), vec![(relation, b_id, syn_ack)]);
     }
 }
