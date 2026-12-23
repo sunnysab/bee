@@ -3,8 +3,8 @@ use bee_core::{
     Error, NetworkId, Result, RpcFailure,
     peering::{
         authorization::{
-            PeeringAccessCredential, PeeringAuthorizationFloor, PeeringFlowKey, PeeringFlowTable, PeeringRelationId,
-            PeeringRevocation, RevocationPurpose,
+            PeeringAccessCredential, PeeringAuthorizationFloor, PeeringFlowKey, PeeringFlowTable,
+            PeeringIssuerDelegation, PeeringRelationId, PeeringRevocation, RevocationPurpose,
         },
         discovery::{DirectoryCache, DirectoryRecord},
         privacy_relay::{RelayChannelTable, RelayCredential, RelayId, RelayRegistration, RelayRegistry},
@@ -33,6 +33,7 @@ pub(crate) struct EnforcementState {
     pub(crate) directory_requested: BTreeMap<PeeringRelationId, u64>,
     pub(crate) directory_refreshed: BTreeMap<PeeringRelationId, u64>,
     pub(crate) access_requested: BTreeMap<PeeringRelationId, u64>,
+    pub(crate) issuer_delegations: BTreeMap<PeeringRelationId, PeeringIssuerDelegation>,
     pub(crate) forwarded: BTreeMap<PeeringRelationId, (u64, u64)>,
 }
 
@@ -120,6 +121,7 @@ impl EnforcementState {
             self.directory_requested.remove(&relation);
             self.directory_refreshed.remove(&relation);
             self.access_requested.remove(&relation);
+            self.issuer_delegations.remove(&relation);
         }
         Ok(true)
     }

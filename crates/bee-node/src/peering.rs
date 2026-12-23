@@ -69,6 +69,7 @@ use windows_store::TicketStore;
 mod access_wire;
 mod directory;
 mod dynamic;
+mod issuer;
 #[cfg(any(target_os = "linux", windows))]
 mod member;
 #[cfg(windows)]

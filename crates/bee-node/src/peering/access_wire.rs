@@ -50,9 +50,6 @@ impl Node {
 
     /// 由治理根周期执行：刷新受限目录，并为本地访问规则申请已签名凭据。
     pub(crate) fn peering_material_tick(&mut self, wall: u64) -> Result<()> {
-        if self.management_signer().is_none() {
-            return Ok(());
-        }
         let relations = {
             let Some(state) = self.management_state() else {
                 return Ok(());
@@ -70,6 +67,9 @@ impl Node {
         };
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         for relation in relations {
+            if !self.peering_can_issue(relation, wall) {
+                continue;
+            }
             let Some((socket, endpoint)) = self.peering.enforcement.directory_endpoints.get(&relation).copied() else {
                 continue;
             };
@@ -287,17 +287,14 @@ impl Node {
                 expiry,
             )
         };
-        let signer = self
-            .management_signer()
-            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
         let credential =
             PeeringAccessCredential::new(relation, local_network, &request, generation, version, wall, expiry)?
                 .with_ports(rule_ports.0, rule_ports.1)?
-                .with_subject_group(member)?
-                .sign(signer)?;
+                .with_subject_group(member)?;
+        let credential = self.sign_peering_access_credential(credential, relation, wall)?;
         let credential_bytes = credential.encode()?;
-        let query = PeeringAccessQuery::new(relation, local_network, request, member, credential_bytes, wall, expiry)?
-            .sign(signer)?;
+        let query = PeeringAccessQuery::new(relation, local_network, request, member, credential_bytes, wall, expiry)?;
+        let query = self.sign_peering_access_query(query, relation, wall)?;
         let encoded = query.encode()?;
         if encoded.len() > UDP_ACCESS_MAX {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
@@ -385,9 +382,6 @@ impl Node {
                 .map(|entry| &entry.rule)
                 .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
             let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires);
-            let signer = self
-                .management_signer()
-                .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
             let credential = PeeringAccessCredential::new(
                 relation,
                 state.network(),
@@ -398,8 +392,8 @@ impl Node {
                 expiry,
             )?
             .with_ports(rule.source_ports, rule.destination_ports)?
-            .with_subject_group(query.subject_group)?
-            .sign(signer)?;
+            .with_subject_group(query.subject_group)?;
+            let credential = self.sign_peering_access_credential(credential, relation, wall)?;
             (credential, query.credential.clone())
         };
         // 只有本侧规则也允许该具体请求时才安装对侧凭据，避免保留无法交付的材料。
@@ -434,7 +428,9 @@ mod tests {
             PeeringMemberSelector, PortRange,
         },
         membership::{Ticket, TicketClaims},
-        peering::authorization::AccessDirection,
+        peering::authorization::{
+            AccessDirection, DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_DISCOVERY, PeeringIssuerDelegation,
+        },
     };
     use std::{
         net::SocketAddr,
@@ -442,13 +438,6 @@ mod tests {
     };
 
     const WALL: u64 = crate::peering::tests::WALL;
-
-    fn duplicate_identity(identity: &Identity) -> Identity {
-        let mut bytes = Vec::new();
-        identity.write_private(&mut bytes).unwrap();
-        let mut cursor = bytes.as_slice();
-        Identity::read_private(&mut cursor).unwrap()
-    }
 
     fn ticket(issuer: &Identity, network: [u8; 6], subject: &Identity) -> Ticket {
         Ticket::sign(
@@ -521,8 +510,6 @@ mod tests {
         let b_ticket = ticket(&root_b, [2; 6], &b_identity);
         let mut a = crate::peering::tests::bind_member(dir.path(), a_identity, &a_ticket, root_a.public(), "a");
         let mut b = crate::peering::tests::bind_member(dir.path(), b_identity, &b_ticket, root_b.public(), "b");
-        a.attach_management_signer(duplicate_identity(&root_a)).unwrap();
-        b.attach_management_signer(duplicate_identity(&root_b)).unwrap();
         let relation = PeeringRelationId::derive([1; 6], &root_a.public(), [2; 6], &root_b.public()).unwrap();
         let a_id = a.id();
         let b_id = b.id();
@@ -620,6 +607,31 @@ mod tests {
             access_action(AccessDirection::RemoteToLocal, a_id, b_id, relation),
         ];
         apply_actions(&mut b, &root_b, b_actions);
+        let purposes = DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_DISCOVERY;
+        let delegation_a = PeeringIssuerDelegation::sign(
+            &root_a,
+            [1; 6],
+            relation,
+            a.identity.public(),
+            purposes,
+            WALL - 1,
+            WALL + 200,
+        )
+        .unwrap();
+        let delegation_b = PeeringIssuerDelegation::sign(
+            &root_b,
+            [2; 6],
+            relation,
+            b.identity.public(),
+            purposes,
+            WALL - 1,
+            WALL + 200,
+        )
+        .unwrap();
+        a.install_peering_issuer_delegation(&delegation_a.encode(), WALL)
+            .unwrap();
+        b.install_peering_issuer_delegation(&delegation_b.encode(), WALL)
+            .unwrap();
         let b_address = b.transports.udp_local(0).unwrap();
         a.peering_set_bootstrap_endpoint(relation, 0, b_address, WALL).unwrap();
         a.peering_material_tick(WALL).unwrap();

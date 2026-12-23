@@ -64,10 +64,7 @@ impl Node {
             wall,
             wall.saturating_add(QUERY_TTL_SECS),
         )?;
-        let signer = self
-            .management_signer()
-            .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
-        let query = query.sign(signer)?;
+        let query = self.sign_peering_directory_query(query, relation, wall)?;
         let encoded = query.encode()?;
         if self.send_udp_checked(socket, None, endpoint, &encoded)? != encoded.len() {
             return Err(Error::Invalid("DIRECTORY_QUERY_SHORT_WRITE"));
@@ -185,11 +182,9 @@ impl Node {
                 return Ok(());
             };
             view.requester = query.requester;
-            let signer = self
-                .management_signer()
-                .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
-            DirectoryRecord::from_view(&view, state.network(), wall, wall.saturating_add(RECORD_TTL_SECS))?
-                .sign(signer)?
+            let record =
+                DirectoryRecord::from_view(&view, state.network(), wall, wall.saturating_add(RECORD_TTL_SECS))?;
+            self.sign_peering_directory_record(record, relation, wall)?
         };
         let encoded = response.encode()?;
         if encoded.len() > UDP_DIRECTORY_MAX {
