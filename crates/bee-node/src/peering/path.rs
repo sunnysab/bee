@@ -272,7 +272,14 @@ impl Node {
             .paths
             .entries
             .iter()
-            .filter(|(path, entry)| entry.meta.relation == relation && !current.contains(path))
+            .filter(|(path, entry)| {
+                entry.meta.relation == relation
+                    && !current.contains(path)
+                    && !(entry.meta.kind == PathKind::Forwarded
+                        && entry.meta.via != entry.meta.peer
+                        && entry.wall_expires > wall
+                        && entry.monotonic_expires > now)
+            })
             .map(|(path, _)| *path)
             .collect::<Vec<_>>();
         for path in stale {
@@ -442,6 +449,34 @@ impl Node {
             }
         }
         Ok(None)
+    }
+
+    /// 已注册且有期限的路径、其中经转发者到达的路径及本机已发业务字节数。
+    pub(crate) fn peering_relation_path_status(
+        &self,
+        relation: PeeringRelationId,
+        wall: u64,
+        now: u64,
+    ) -> (u64, u64, u64) {
+        let mut ready = 0u64;
+        let mut forwarded = 0u64;
+        let mut sent = 0u64;
+        for entry in self
+            .peering
+            .paths
+            .entries
+            .values()
+            .filter(|entry| entry.meta.relation == relation)
+        {
+            if entry.wall_expires > wall && entry.monotonic_expires > now {
+                ready = ready.saturating_add(1);
+                if entry.meta.kind == PathKind::Forwarded {
+                    forwarded = forwarded.saturating_add(1);
+                }
+                sent = sent.saturating_add(entry.metrics.bytes_sent);
+            }
+        }
+        (ready, forwarded, sent)
     }
 
     pub(crate) fn peering_path_note_bytes(&mut self, path: PathId, bytes: usize, sent: bool, now: u64) {

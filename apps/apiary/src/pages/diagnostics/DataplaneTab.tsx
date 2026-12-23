@@ -205,15 +205,31 @@ export function DataplaneTab({ node }: { node: NodeStatus }) {
                   </FactRow>
                 )
               })}
-              <FactRow label="成员会话">{relation.member_sessions}</FactRow>
-              <FactRow label="网关会话">{relation.gateway_sessions}</FactRow>
-              <FactRow label="已选路径">
+              <FactRow label="材料">
+                本网成员凭据 {relation.local_member_credential ? '已持有' : '缺失'}
+                {' · '}对端访问凭据 {relation.peer_access_credentials ?? 0}
+                {' · '}目录 {relation.has_directory ? '已缓存' : '未缓存'}
+                {' · '}远端成员 {relation.remote_members ?? 0}
+                {' · '}候选 {relation.peer_candidates ?? 0}
+              </FactRow>
+              <FactRow label="会话">
+                成员 {relation.member_sessions}
+                {' · '}关系 {relation.relation_sessions ?? 0}
+                {' · '}隐私 {relation.privacy_member_sessions ?? 0}
+                {' · '}网关 {relation.gateway_sessions}
+              </FactRow>
+              <FactRow label="路径">
+                就绪 {relation.ready_paths ?? 0}
+                {' · '}转发路由 {relation.forward_routes ?? 0}
+                {' · '}活跃流 {relation.active_flows ?? 0}
+                {' · '}
                 <StatusText tone={relation.selected_path ? 'success' : 'warning'}>
-                  {relation.selected_path ? '已选' : '未选'}
+                  {relation.selected_path ? '已为流选路' : '尚未为流选路'}
                 </StatusText>
               </FactRow>
               <FactRow label="转发计数">
                 {relation.forwarded_frames} 帧 · {formatBytes(relation.forwarded_bytes)}
+                {' · '}目标交付 {relation.target_delivered != null ? relation.target_delivered : '未知'}
               </FactRow>
               {relation.missing.length > 0 && (
                 <FactRow label="缺失环节" mono>

@@ -649,7 +649,7 @@ mod tests {
         assert_eq!(status.len(), 1);
         assert!(status[0].active);
         assert_eq!(status[0].discovery.state, "policy_missing");
-        assert!(status[0].missing.contains(&"path_not_selected".to_owned()));
+        assert!(status[0].missing.contains(&"path_unavailable".to_owned()));
 
         apply(
             &mut node,
@@ -762,14 +762,14 @@ mod tests {
 
     #[test]
     fn gateway_only_reports_missing_relay_material() {
-        let missing = missing_reasons(0, 1, true, true, false, false);
+        let missing = missing_reasons(0, 1, false, true, true, false, false, true);
         assert!(missing.contains(&"member_session".to_owned()));
         assert!(missing.contains(&"peer_access_credential".to_owned()));
         assert!(missing.contains(&"privacy_relay_credential".to_owned()));
         assert!(missing.contains(&"relay_registration".to_owned()));
-        assert!(!missing.contains(&"path_not_selected".to_owned()));
-        let missing = missing_reasons(0, 0, false, false, false, false);
-        assert!(missing.contains(&"path_not_selected".to_owned()));
+        assert!(!missing.contains(&"path_unavailable".to_owned()));
+        let missing = missing_reasons(0, 0, false, false, false, false, false, false);
+        assert!(missing.contains(&"path_unavailable".to_owned()));
         assert!(!missing.contains(&"relay_registration".to_owned()));
     }
 
@@ -2068,20 +2068,26 @@ fn purpose_status(
 }
 
 #[cfg(any(target_os = "linux", windows))]
+#[allow(clippy::too_many_arguments)]
 fn missing_reasons(
     member_sessions: u64,
     gateway_sessions: u64,
-    selected_path: bool,
+    has_forwarded_route: bool,
+    path_available: bool,
     relay_approved: bool,
     has_credential: bool,
     has_registration: bool,
+    local_member_credential: bool,
 ) -> Vec<String> {
     let mut missing = Vec::new();
-    if member_sessions == 0 {
+    if member_sessions == 0 && !has_forwarded_route {
         missing.push("member_session".to_owned());
     }
-    if !selected_path {
-        missing.push("path_not_selected".to_owned());
+    if !path_available {
+        missing.push("path_unavailable".to_owned());
+    }
+    if !local_member_credential {
+        missing.push("member_credential".to_owned());
     }
     if !has_credential {
         missing.push("peer_access_credential".to_owned());
@@ -2146,12 +2152,9 @@ impl Node {
                     }),
                     wall,
                 );
-                let mut member_sessions = 0u64;
-                let mut gateway_sessions = 0u64;
-                let mut selected_path = false;
-                let privacy_member_sessions = self.peering.enforcement.privacy_member.active_sessions(id, wall);
-                member_sessions += privacy_member_sessions;
-                selected_path |= privacy_member_sessions > 0;
+                let mut legacy_member_sessions = 0u64;
+                let mut legacy_gateway_sessions = 0u64;
+                let mut legacy_selected = false;
                 #[cfg(target_os = "linux")]
                 {
                     for link in self.peering.dynamic_links.values() {
@@ -2168,10 +2171,10 @@ impl Node {
                             continue;
                         }
                         match status.role {
-                            crate::status::PeeringRole::Member => member_sessions += 1,
-                            crate::status::PeeringRole::Gateway => gateway_sessions += 1,
+                            crate::status::PeeringRole::Member => legacy_member_sessions += 1,
+                            crate::status::PeeringRole::Gateway => legacy_gateway_sessions += 1,
                         }
-                        selected_path |= link
+                        legacy_selected |= link
                             .route
                             .as_ref()
                             .is_some_and(|route| self.peering_forwarding_session(route.context, wall, now).is_ok());
@@ -2183,8 +2186,8 @@ impl Node {
                                 .handshake
                                 == crate::status::PeeringHandshakeState::Established
                         {
-                            gateway_sessions += 1;
-                            selected_path |= self
+                            legacy_gateway_sessions += 1;
+                            legacy_selected |= self
                                 .peering_mappings()
                                 .any(|(route, installed)| installed && route.context == peer.config.trust.context());
                         }
@@ -2207,10 +2210,10 @@ impl Node {
                             continue;
                         }
                         match link.id.local_role {
-                            bee_core::peering::Role::Member => member_sessions += 1,
-                            bee_core::peering::Role::Gateway => gateway_sessions += 1,
+                            bee_core::peering::Role::Member => legacy_member_sessions += 1,
+                            bee_core::peering::Role::Gateway => legacy_gateway_sessions += 1,
                         }
-                        selected_path |= link.route.is_some();
+                        legacy_selected |= link.route.is_some();
                     }
                     if let Ok((ticket, _)) = self.live_local_peering(wall, now) {
                         for peer in self.peering.peers.values() {
@@ -2219,8 +2222,8 @@ impl Node {
                                     channel.live(&peer.config.trust, ticket.claims.revision, wall, now)
                                 })
                             {
-                                gateway_sessions += 1;
-                                selected_path |= self
+                                legacy_gateway_sessions += 1;
+                                legacy_selected |= self
                                     .peering
                                     .routes
                                     .iter()
@@ -2229,17 +2232,24 @@ impl Node {
                         }
                     }
                 }
-                let has_credential = self.peering.enforcement.credentials.values().any(|credential| {
-                    credential.relation == id
-                        && credential.expires > wall
-                        && self.peering.enforcement.floors.permits(
-                            id,
-                            credential.issuing_network,
-                            RevocationPurpose::Access,
-                            credential.generation,
-                            credential.policy_version,
-                        )
-                });
+                let peer_access_credentials = self
+                    .peering
+                    .enforcement
+                    .credentials
+                    .values()
+                    .filter(|credential| {
+                        credential.relation == id
+                            && credential.expires > wall
+                            && self.peering.enforcement.floors.permits(
+                                id,
+                                credential.issuing_network,
+                                RevocationPurpose::Access,
+                                credential.generation,
+                                credential.policy_version,
+                            )
+                    })
+                    .count() as u64;
+                let has_credential = peer_access_credentials > 0;
                 let has_registration = self
                     .peering
                     .enforcement
@@ -2247,13 +2257,46 @@ impl Node {
                     .values()
                     .any(|(relation, expires)| *relation == id && *expires > wall)
                     || self.peering.enforcement.privacy.has_active_holder(id, wall);
+                let relation_sessions = self.peering.enforcement.relation_wire.active_sessions(id, wall);
+                let privacy_member_sessions = self.peering.enforcement.privacy_member.active_sessions(id, wall);
+                let forward_routes = self.peering.enforcement.relation_wire.forward_route_count(id, wall);
+                let peer_candidates = self.peering.enforcement.relation_wire.peer_candidate_count(id, wall);
+                let local_member_credential = self
+                    .peering
+                    .enforcement
+                    .relation_wire
+                    .local_member_credential(id, wall)
+                    .is_some();
+                let (ready_paths, forwarded_ready_paths, path_sent_bytes) =
+                    self.peering_relation_path_status(id, wall, now);
+                let active_flows = self
+                    .peering
+                    .enforcement
+                    .flows
+                    .keys()
+                    .filter(|key| {
+                        key.relation == id && self.peering.enforcement.flows.active_flow(**key, wall).is_some()
+                    })
+                    .count() as u64;
+                let member_sessions = relation_sessions + privacy_member_sessions + legacy_member_sessions;
+                let gateway_sessions = legacy_gateway_sessions;
+                let path_available = ready_paths > 0
+                    || forward_routes > 0
+                    || relation_sessions > 0
+                    || privacy_member_sessions > 0
+                    || forwarded_ready_paths > 0
+                    || legacy_selected;
+                let selected_path = active_flows > 0 || path_sent_bytes > 0 || legacy_selected;
+                let (has_directory, remote_members, _) = self.peering_directory_summary(id, wall);
                 let missing = missing_reasons(
                     member_sessions,
                     gateway_sessions,
-                    selected_path,
+                    forward_routes > 0 || forwarded_ready_paths > 0,
+                    path_available,
                     relay.approved,
                     has_credential,
                     has_registration,
+                    local_member_credential,
                 );
                 let (forwarded_frames, forwarded_bytes) =
                     self.peering.enforcement.forwarded.get(&id).copied().unwrap_or_default();
@@ -2270,9 +2313,20 @@ impl Node {
                     resources,
                     member_sessions,
                     gateway_sessions,
+                    relation_sessions,
+                    privacy_member_sessions,
+                    forward_routes,
+                    ready_paths,
+                    active_flows,
+                    remote_members,
+                    peer_candidates,
+                    has_directory,
+                    local_member_credential,
+                    peer_access_credentials,
                     selected_path,
                     forwarded_frames,
                     forwarded_bytes,
+                    target_delivered: None,
                     missing,
                 })
             })

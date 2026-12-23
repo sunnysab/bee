@@ -2910,11 +2910,12 @@ mod tests {
         assert!(!provider_status.contains(&crate::management_rpc::hex(&x_id)));
         assert!(!provider_status.contains(&crate::management_rpc::hex(&y_id)));
         assert!(relation_status.member_sessions >= 1);
-        assert!(relation_status.selected_path);
+        assert!(relation_status.privacy_member_sessions >= 1);
+        assert!(relation_status.local_member_credential);
         assert!(!relation_status.missing.iter().any(|reason| {
             matches!(
                 reason.as_str(),
-                "member_session" | "path_not_selected" | "privacy_relay_credential" | "relay_registration"
+                "member_session" | "privacy_relay_credential" | "relay_registration"
             )
         }));
 

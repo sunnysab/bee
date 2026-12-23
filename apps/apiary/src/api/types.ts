@@ -127,9 +127,20 @@ export interface PeeringRelationStatus {
   resources: PeeringPurposeStatus
   member_sessions: number
   gateway_sessions: number
+  relation_sessions?: number
+  privacy_member_sessions?: number
+  forward_routes?: number
+  ready_paths?: number
+  active_flows?: number
+  remote_members?: number
+  peer_candidates?: number
+  has_directory?: boolean
+  local_member_credential?: boolean
+  peer_access_credentials?: number
   selected_path: boolean
   forwarded_frames: number
   forwarded_bytes: number
+  target_delivered?: Decimal | null
   missing: string[]
 }
 

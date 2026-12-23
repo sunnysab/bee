@@ -159,6 +159,32 @@ impl Node {
         Ok(true)
     }
 
+    pub(crate) fn peering_directory_summary(&self, relation: PeeringRelationId, wall: u64) -> (bool, u64, u64) {
+        let Some(state) = self.management_state() else {
+            return (false, 0, 0);
+        };
+        let Some(entry) = state
+            .peering_relation(&relation.bytes())
+            .filter(|entry| entry.relation.active_at(wall))
+        else {
+            return (false, 0, 0);
+        };
+        let key = DirectoryCacheKey {
+            relation,
+            relation_generation: entry.relation.generation,
+            relation_op: entry.op,
+            requester: self.id(),
+            purpose: PeeringPurpose::Discovery,
+            policy_op: state
+                .peering_discovery(&relation.bytes())
+                .map_or(OpId::NONE, |entry| entry.op),
+        };
+        match self.peering.enforcement.directory.peek(&key, wall) {
+            Some(Some(record)) => (true, record.members.len() as u64, record.candidates.len() as u64),
+            _ => (false, 0, 0),
+        }
+    }
+
     pub fn peering_directory_cached(&mut self, relation: PeeringRelationId, wall: u64) -> Option<DirectoryRecord> {
         let (active, relation_generation, relation_op, policy_op) = {
             let state = self.management_state()?;

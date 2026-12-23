@@ -942,6 +942,14 @@ impl<T> DirectoryCache<T> {
         self.entries.get(key).map(|entry| entry.value.as_ref())
     }
 
+    /// 只读查询；过期条目不改变缓存，由周期清理回收。
+    pub fn peek(&self, key: &DirectoryCacheKey, now: u64) -> Option<Option<&T>> {
+        self.entries
+            .get(key)
+            .filter(|entry| entry.expires == u64::MAX || entry.expires > now)
+            .map(|entry| entry.value.as_ref())
+    }
+
     pub fn insert(&mut self, key: DirectoryCacheKey, value: Option<T>, expires: u64, now: u64) -> Result<()> {
         if expires == 0 || (expires != u64::MAX && expires <= now) {
             return Err(Error::Rpc(RpcFailure::InvalidArgument));

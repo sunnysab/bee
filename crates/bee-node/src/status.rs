@@ -219,9 +219,22 @@ pub struct PeeringRelationStatus {
     pub resources: PeeringPurposeStatus,
     pub member_sessions: u64,
     pub gateway_sessions: u64,
+    pub relation_sessions: u64,
+    pub privacy_member_sessions: u64,
+    pub forward_routes: u64,
+    pub ready_paths: u64,
+    pub active_flows: u64,
+    pub remote_members: u64,
+    pub peer_candidates: u64,
+    pub has_directory: bool,
+    pub local_member_credential: bool,
+    pub peer_access_credentials: u64,
     pub selected_path: bool,
     pub forwarded_frames: u64,
     pub forwarded_bytes: u64,
+    /// 最终目标端确认的交付计数；没有远端回执时保持未知。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_delivered: Option<u64>,
     pub missing: Vec<String>,
 }
 

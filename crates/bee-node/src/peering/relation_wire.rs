@@ -369,6 +369,29 @@ impl RelationWireState {
         addresses
     }
 
+    pub(crate) fn active_sessions(&self, relation: PeeringRelationId, wall: u64) -> u64 {
+        self.sessions
+            .iter()
+            .filter(|((entry, _), session)| *entry == relation && session.expires > wall)
+            .count() as u64
+    }
+
+    pub(crate) fn forward_route_count(&self, relation: PeeringRelationId, wall: u64) -> u64 {
+        self.forward_routes
+            .iter()
+            .filter(|((entry, _), (_, expires))| *entry == relation && *expires > wall)
+            .count() as u64
+    }
+
+    pub(crate) fn peer_candidate_count(&self, relation: PeeringRelationId, wall: u64) -> u64 {
+        self.peer_endpoints
+            .iter()
+            .filter(|((entry, _), _)| *entry == relation)
+            .flat_map(|(_, entries)| entries.iter())
+            .filter(|entry| entry.expires > wall)
+            .count() as u64
+    }
+
     pub(crate) fn remote_address_counts(&self, wall: u64) -> Vec<(IpAddr, usize)> {
         self.remote_addresses
             .iter()

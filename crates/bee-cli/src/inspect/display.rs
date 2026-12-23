@@ -263,12 +263,43 @@ fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result
     for relation in &peering.relations {
         writeln!(
             out,
-            "  跨网关系  {} 活跃={} 路径={} 缺失={}",
+            "  跨网关系  {} 活跃={} 已选路径={} 已转发={}帧/{} 目标交付={}",
             relation.relation,
             yes_no(relation.active),
             yes_no(relation.selected_path),
-            relation.missing.join(",")
+            relation.forwarded_frames,
+            relation.forwarded_bytes,
+            relation
+                .target_delivered
+                .map_or_else(|| "未知".to_owned(), |value| value.to_string()),
         )?;
+        writeln!(
+            out,
+            "    用途  发现={} 访问={} 中继={} 资源={}",
+            relation.discovery.state, relation.access.state, relation.relay.state, relation.resources.state,
+        )?;
+        writeln!(
+            out,
+            "    材料  本网成员凭据={} 对端访问凭据={} 目录={} 远端成员={} 候选={}",
+            yes_no(relation.local_member_credential),
+            relation.peer_access_credentials,
+            yes_no(relation.has_directory),
+            relation.remote_members,
+            relation.peer_candidates,
+        )?;
+        writeln!(
+            out,
+            "    路径  关系会话={} 隐私会话={} 网关会话={} 转发路由={} 就绪路径={} 活跃流={}",
+            relation.relation_sessions,
+            relation.privacy_member_sessions,
+            relation.gateway_sessions,
+            relation.forward_routes,
+            relation.ready_paths,
+            relation.active_flows,
+        )?;
+        if !relation.missing.is_empty() {
+            writeln!(out, "    缺失  {}", relation.missing.join(","))?;
+        }
     }
     for mapping in &peering.mappings {
         let context = hex_bytes(&mapping.context);

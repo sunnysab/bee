@@ -314,6 +314,18 @@ message PeeringRelationStatus {
   optional uint64 forwarded_frames = 14;
   optional uint64 forwarded_bytes = 15;
   repeated string missing = 16;
+  optional uint64 relation_sessions = 17;
+  optional uint64 privacy_member_sessions = 18;
+  optional uint64 forward_routes = 19;
+  optional uint64 ready_paths = 20;
+  optional uint64 active_flows = 21;
+  optional uint64 remote_members = 22;
+  optional uint64 peer_candidates = 23;
+  optional bool has_directory = 24;
+  optional bool local_member_credential = 25;
+  optional uint64 peer_access_credentials = 26;
+  // @optional
+  optional uint64 target_delivered = 27;
 }
 
 message PeeringStatus {

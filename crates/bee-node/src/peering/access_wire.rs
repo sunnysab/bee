@@ -1903,5 +1903,23 @@ mod tests {
                 .keys()
                 .any(|flow| { flow.relation == relation && flow.initiator == a1_id && flow.target == b1_id })
         );
+        let status = a1.peering_relation_status(wall_now, now);
+        let status = status
+            .iter()
+            .find(|entry| entry.relation == crate::management_rpc::hex(&relation.bytes()))
+            .expect("relation status");
+        assert!(status.active);
+        assert!(status.selected_path);
+        assert!(status.active_flows >= 1);
+        assert!(status.ready_paths >= 1);
+        assert!(status.peer_access_credentials >= 1);
+        assert!(status.local_member_credential);
+        assert!(status.has_directory);
+        assert!(status.remote_members >= 1);
+        assert!(status.forwarded_frames >= 1);
+        assert!(status.target_delivered.is_none());
+        assert!(!status.missing.contains(&"member_session".to_owned()));
+        assert!(!status.missing.contains(&"path_unavailable".to_owned()));
+        assert!(!status.missing.contains(&"peer_access_credential".to_owned()));
     }
 }
