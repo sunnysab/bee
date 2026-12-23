@@ -13,18 +13,22 @@ use bee_core::{
         privacy_relay::{
             CircuitId, PrivacyRelayHandshake, PrivacyRelayHandshakeFrame, PrivacyRelayTransport,
             PrivacyRelayTransportFrame, RelayCredential, RelayEndpoint, RelayId, RelayInner, RelayQuota,
-            RelayRegistration, RelaySession, RelaySessionKey, RendezvousId, RendezvousStore, SealedRendezvous,
+            RelayRegistration, RelaySession, RelaySessionKey, RendezvousId, RendezvousOperation, RendezvousRequest,
+            RendezvousResponse, RendezvousStatus, RendezvousStore, SealedRendezvous,
         },
+        relation_link::PeeringMemberCredential,
     },
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::SocketAddr,
 };
 
 const REGISTRATION_MAGIC: &[u8; 4] = b"PRG1";
 const HANDSHAKE_MAGIC: &[u8; 4] = b"PRH1";
 const TRANSPORT_MAGIC: &[u8; 4] = b"PRT1";
+const RENDEZVOUS_REQUEST_MAGIC: &[u8; 4] = b"RVRQ";
+const RENDEZVOUS_RESPONSE_MAGIC: &[u8; 4] = b"RVRS";
 const RELAY_QUOTA_QUEUED: usize = 64 * 1024;
 
 #[derive(Default)]
@@ -39,6 +43,8 @@ pub(crate) struct PrivacyWireState {
     channel_quotas: BTreeMap<(RelayId, CircuitId), RelayQuota>,
     session_relays: BTreeMap<RelaySessionKey, RelayId>,
     rendezvous: RendezvousStore,
+    rendezvous_pending: BTreeSet<(PeeringRelationId, RendezvousId)>,
+    rendezvous_results: BTreeMap<(PeeringRelationId, RendezvousId), Option<SealedRendezvous>>,
     delivered: VecDeque<(RelayId, CircuitId, Vec<u8>)>,
 }
 
@@ -107,6 +113,8 @@ impl PrivacyWireState {
             self.session_relays.remove(&key);
         }
         self.rendezvous.remove_relation(relation);
+        self.rendezvous_pending.retain(|(entry, _)| *entry != relation);
+        self.rendezvous_results.retain(|(entry, _), _| *entry != relation);
         self.delivered.clear();
     }
 
@@ -787,6 +795,221 @@ impl Node {
                 responses.push((socket, provider_address, frame));
             }
             _ => return Err(Error::Rpc(RpcFailure::PeeringRelayDenied)),
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn privacy_rendezvous_credential(&self, relation: PeeringRelationId, wall: u64) -> Result<PeeringMemberCredential> {
+        let credential = self
+            .peering
+            .enforcement
+            .relation_wire
+            .local_credential(relation, wall)
+            .filter(|credential| credential.data || credential.relay)
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+        let state = self
+            .management_state()
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        let entry = state
+            .peering_relation(&relation.bytes())
+            .filter(|entry| entry.relation.active_at(wall))
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        if entry.relation.id(state.network(), state.root()).ok() != Some(relation) {
+            return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
+        }
+        Ok(credential)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn privacy_rendezvous_send_request(
+        &mut self,
+        service_address: SocketAddr,
+        socket: usize,
+        relation: PeeringRelationId,
+        index: RendezvousId,
+        operation: RendezvousOperation,
+        wall: u64,
+    ) -> Result<()> {
+        let credential = self.privacy_rendezvous_credential(relation, wall)?;
+        let request = RendezvousRequest::new(credential.encode()?, relation, index, operation)?.sign(&self.identity)?;
+        let encoded = request.encode()?;
+        if self.send_udp_checked(socket, None, service_address, &encoded)? != encoded.len() {
+            return Err(Error::Invalid("RENDEZVOUS_REQUEST_SHORT_WRITE"));
+        }
+        self.peering
+            .enforcement
+            .privacy
+            .rendezvous_pending
+            .insert((relation, index));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn privacy_relay_rendezvous_put(
+        &mut self,
+        service_address: SocketAddr,
+        socket: usize,
+        relation: PeeringRelationId,
+        sealed: SealedRendezvous,
+        wall: u64,
+    ) -> Result<()> {
+        let index = sealed.index;
+        self.privacy_rendezvous_send_request(
+            service_address,
+            socket,
+            relation,
+            index,
+            RendezvousOperation::Put(sealed),
+            wall,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn privacy_relay_rendezvous_get(
+        &mut self,
+        service_address: SocketAddr,
+        socket: usize,
+        relation: PeeringRelationId,
+        index: RendezvousId,
+        wall: u64,
+    ) -> Result<()> {
+        self.privacy_rendezvous_send_request(service_address, socket, relation, index, RendezvousOperation::Get, wall)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn privacy_relay_rendezvous_delete(
+        &mut self,
+        service_address: SocketAddr,
+        socket: usize,
+        relation: PeeringRelationId,
+        index: RendezvousId,
+        wall: u64,
+    ) -> Result<()> {
+        self.privacy_rendezvous_send_request(
+            service_address,
+            socket,
+            relation,
+            index,
+            RendezvousOperation::Delete,
+            wall,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn privacy_relay_rendezvous_take_result(
+        &mut self,
+        relation: PeeringRelationId,
+        index: RendezvousId,
+    ) -> Option<Option<SealedRendezvous>> {
+        self.peering
+            .enforcement
+            .privacy
+            .rendezvous_results
+            .remove(&(relation, index))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn privacy_rendezvous_datagram(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        if bytes.starts_with(RENDEZVOUS_REQUEST_MAGIC) {
+            self.privacy_rendezvous_service(socket_index, address, bytes, wall)
+        } else if bytes.starts_with(RENDEZVOUS_RESPONSE_MAGIC) {
+            let response = RendezvousResponse::decode(bytes)?;
+            let key = (response.relation, response.index);
+            if !self.peering.enforcement.privacy.rendezvous_pending.remove(&key) {
+                return Ok(());
+            }
+            let value = match response.status {
+                RendezvousStatus::Hit(sealed) => Some(sealed),
+                RendezvousStatus::Miss
+                | RendezvousStatus::Stored
+                | RendezvousStatus::Deleted
+                | RendezvousStatus::Denied => None,
+            };
+            self.peering.enforcement.privacy.rendezvous_results.insert(key, value);
+            Ok(())
+        } else {
+            Err(Error::Decode(bee_core::DecodeError::InvalidValue {
+                field: "rendezvous frame",
+                reason: "unknown frame magic",
+            }))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn privacy_rendezvous_service(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        let request = RendezvousRequest::decode(bytes)?;
+        let credential = PeeringMemberCredential::decode(&request.credential)?;
+        if credential.relation != request.relation {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
+        {
+            let state = self
+                .management_state()
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let entry = state
+                .peering_relation(&request.relation.bytes())
+                .filter(|entry| entry.relation.active_at(wall))
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            if credential.issuing_network != state.network()
+                || entry.relation.id(state.network(), state.root()).ok() != Some(request.relation)
+                || (!credential.data && !credential.relay)
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+            }
+            credential.verify_for_peer(
+                state.root(),
+                state.network(),
+                request.relation,
+                credential.member,
+                &credential.holder_noise,
+                wall,
+                false,
+            )?;
+        }
+        request.verify_signature(credential.holder_public)?;
+        let status = match request.operation {
+            RendezvousOperation::Get => {
+                match self.privacy_relay_rendezvous_lookup(request.relation, request.index, wall) {
+                    Some(sealed) => RendezvousStatus::Hit(sealed),
+                    None => RendezvousStatus::Miss,
+                }
+            }
+            RendezvousOperation::Put(sealed) => {
+                if sealed.index != request.index {
+                    return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+                }
+                self.privacy_relay_rendezvous_insert(request.relation, sealed, wall)?;
+                RendezvousStatus::Stored
+            }
+            RendezvousOperation::Delete => {
+                if self.privacy_relay_rendezvous_remove(request.relation, request.index) {
+                    RendezvousStatus::Deleted
+                } else {
+                    RendezvousStatus::Miss
+                }
+            }
+        };
+        let response = RendezvousResponse {
+            relation: request.relation,
+            index: request.index,
+            status,
+        }
+        .encode()?;
+        if self.send_udp_checked(socket_index, None, address, &response)? != response.len() {
+            return Err(Error::Invalid("RENDEZVOUS_RESPONSE_SHORT_WRITE"));
         }
         Ok(())
     }
@@ -1484,8 +1707,47 @@ mod tests {
             };
         let relay_x = handshake(&holder_x, &credential_x, &mut x);
         let relay_y = handshake(&holder_y, &credential_y, &mut y);
+        x.peering_prepare_member_credential(relation, None, true, false, WALL)
+            .unwrap();
+        y.peering_prepare_member_credential(relation, None, true, false, WALL)
+            .unwrap();
 
-        x.privacy_relay_connect(relay_x, b_address, 0, relay_y, WALL, 0)
+        let online_key = RendezvousKey::generate().unwrap();
+        let online_index = RendezvousId::random().unwrap();
+        let mut location = b"PRL1".to_vec();
+        location.extend(b_id);
+        location.extend(relay_y.bytes());
+        let online_sealed = online_key.seal(relation, online_index, WALL + 50, &location).unwrap();
+        let y_service = y.transports.udp_local(0).unwrap();
+        y.privacy_relay_rendezvous_put(y_service, 0, relation, online_sealed, WALL)
+            .unwrap();
+        let (remote, request) = receive(&mut y);
+        assert!(request.starts_with(b"RVRQ"));
+        deliver(&mut y, remote, request);
+        let (remote, response) = receive(&mut y);
+        assert!(response.starts_with(b"RVRS"));
+        deliver(&mut y, remote, response);
+        assert_eq!(
+            y.privacy_relay_rendezvous_take_result(relation, online_index),
+            Some(None)
+        );
+        x.privacy_relay_rendezvous_get(y_service, 0, relation, online_index, WALL)
+            .unwrap();
+        let (remote, request) = receive(&mut y);
+        assert!(request.starts_with(b"RVRQ"));
+        deliver(&mut y, remote, request);
+        let (from_y, response) = receive(&mut x);
+        assert!(response.starts_with(b"RVRS"));
+        deliver(&mut x, from_y, response);
+        let fetched = x
+            .privacy_relay_rendezvous_take_result(relation, online_index)
+            .expect("rendezvous response")
+            .expect("rendezvous hit");
+        assert_eq!(online_key.open(relation, &fetched, WALL + 1).unwrap(), location);
+        let learned_relay = RelayId::from_bytes(location[36..52].try_into().unwrap()).unwrap();
+        assert_eq!(learned_relay, relay_y);
+
+        x.privacy_relay_connect(relay_x, b_address, 0, learned_relay, WALL, 0)
             .unwrap();
         let (remote, connect) = receive(&mut b);
         assert!(
@@ -1568,10 +1830,6 @@ mod tests {
         assert!(y.privacy_relay_rendezvous_lookup(relation, index, WALL + 1).is_none());
         let _ = third;
 
-        x.peering_prepare_member_credential(relation, None, true, false, WALL)
-            .unwrap();
-        y.peering_prepare_member_credential(relation, None, true, false, WALL)
-            .unwrap();
         x.privacy_relay_member_connect(relay_x, b_address, 0, x_circuit, relation, y_id, WALL, 0)
             .unwrap();
         let (remote, first) = receive(&mut b);

@@ -1679,6 +1679,291 @@ pub struct SealedRendezvous {
     pub expires: u64,
 }
 
+const RENDEZVOUS_RECORD_MAGIC: &[u8; 4] = b"RVS1";
+const RENDEZVOUS_REQUEST_MAGIC: &[u8; 4] = b"RVRQ";
+const RENDEZVOUS_RESPONSE_MAGIC: &[u8; 4] = b"RVRS";
+const RENDEZVOUS_REQUEST_DOMAIN: &[u8] = b"bee-privacy-relay-rendezvous-request-v1\0";
+pub const RENDEZVOUS_REQUEST_MAX_BYTES: usize = 1024;
+
+impl SealedRendezvous {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.ciphertext.is_empty() || self.ciphertext.len() > RENDEZVOUS_MAX_BYTES + 16 || self.expires == 0 {
+            return Err(DecodeError::InvalidValue {
+                field: "sealed rendezvous",
+                reason: "ciphertext size or expiry is invalid",
+            }
+            .into());
+        }
+        let mut out = RENDEZVOUS_RECORD_MAGIC.to_vec();
+        out.push(1);
+        out.extend(self.index.bytes());
+        out.extend(self.nonce);
+        out.extend(self.expires.to_be_bytes());
+        out.extend((self.ciphertext.len() as u16).to_be_bytes());
+        out.extend(&self.ciphertext);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 4 + 1 + 16 + 12 + 8 + 2 || &bytes[..4] != RENDEZVOUS_RECORD_MAGIC {
+            return Err(DecodeError::InvalidLength {
+                field: "sealed rendezvous",
+                expected: 43,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        if bytes[4] != 1 {
+            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
+        }
+        let mut r = Reader::new(&bytes[5..]);
+        let index = RendezvousId::from_bytes(r.array()?)?;
+        let nonce = r.array()?;
+        let expires = r.u64()?;
+        let length = r.u16()? as usize;
+        let ciphertext = r.take(length)?.to_vec();
+        r.done()?;
+        let sealed = Self {
+            index,
+            nonce,
+            ciphertext,
+            expires,
+        };
+        if sealed.ciphertext.is_empty() || sealed.ciphertext.len() > RENDEZVOUS_MAX_BYTES + 16 || expires == 0 {
+            return Err(DecodeError::InvalidValue {
+                field: "sealed rendezvous",
+                reason: "ciphertext size or expiry is invalid",
+            }
+            .into());
+        }
+        Ok(sealed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RendezvousOperation {
+    Get,
+    Put(SealedRendezvous),
+    Delete,
+}
+
+/// 经本网成员 `PMC1` 身份签名的会合存取请求。服务端只保存不透明密文。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RendezvousRequest {
+    pub credential: Vec<u8>,
+    pub relation: PeeringRelationId,
+    pub index: RendezvousId,
+    pub operation: RendezvousOperation,
+    pub signature: [u8; 64],
+}
+
+impl RendezvousRequest {
+    pub fn new(
+        credential: Vec<u8>,
+        relation: PeeringRelationId,
+        index: RendezvousId,
+        operation: RendezvousOperation,
+    ) -> Result<Self> {
+        if credential.is_empty() || credential.len() > 512 || relation.bytes() == [0; 32] {
+            return Err(DecodeError::InvalidValue {
+                field: "rendezvous request",
+                reason: "credential or relation is invalid",
+            }
+            .into());
+        }
+        Ok(Self {
+            credential,
+            relation,
+            index,
+            operation,
+            signature: [0; 64],
+        })
+    }
+
+    pub fn sign(mut self, holder: &Identity) -> Result<Self> {
+        self.signature = holder.sign(&signed(RENDEZVOUS_REQUEST_DOMAIN, &self.body()?));
+        Ok(self)
+    }
+
+    pub fn verify_signature(&self, holder: [u8; 32]) -> Result<()> {
+        identity::verify_signature(
+            &holder,
+            &signed(RENDEZVOUS_REQUEST_DOMAIN, &self.body()?),
+            &self.signature,
+        )
+    }
+
+    fn body(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(256);
+        out.extend((self.credential.len() as u16).to_be_bytes());
+        out.extend(&self.credential);
+        out.extend(self.relation.bytes());
+        out.extend(self.index.bytes());
+        match &self.operation {
+            RendezvousOperation::Get => out.push(1),
+            RendezvousOperation::Put(sealed) => {
+                out.push(2);
+                let record = sealed.encode()?;
+                out.extend((record.len() as u16).to_be_bytes());
+                out.extend(record);
+            }
+            RendezvousOperation::Delete => out.push(3),
+        }
+        Ok(out)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let body = self.body()?;
+        if body.len() + 5 + 64 > RENDEZVOUS_REQUEST_MAX_BYTES {
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+        }
+        let mut out = RENDEZVOUS_REQUEST_MAGIC.to_vec();
+        out.push(1);
+        out.extend(body);
+        out.extend(self.signature);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 5 + 2 + 32 + 16 + 1 + 64
+            || bytes.len() > RENDEZVOUS_REQUEST_MAX_BYTES
+            || &bytes[..4] != RENDEZVOUS_REQUEST_MAGIC
+        {
+            return Err(DecodeError::InvalidLength {
+                field: "rendezvous request",
+                expected: RENDEZVOUS_REQUEST_MAX_BYTES,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        if bytes[4] != 1 {
+            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
+        }
+        let end = bytes.len() - 64;
+        let signature = bytes[end..].try_into().expect("checked request signature");
+        let mut r = Reader::new(&bytes[5..end]);
+        let credential_len = r.u16()? as usize;
+        if credential_len == 0 || credential_len > 512 {
+            return Err(DecodeError::InvalidLength {
+                field: "rendezvous request credential",
+                expected: 512,
+                actual: credential_len,
+            }
+            .into());
+        }
+        let credential = r.take(credential_len)?.to_vec();
+        let relation = PeeringRelationId::from_bytes(r.array()?)?;
+        let index = RendezvousId::from_bytes(r.array()?)?;
+        let operation = match r.byte()? {
+            1 => RendezvousOperation::Get,
+            2 => {
+                let length = r.u16()? as usize;
+                RendezvousOperation::Put(SealedRendezvous::decode(r.take(length)?)?)
+            }
+            3 => RendezvousOperation::Delete,
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "rendezvous request",
+                    reason: "unknown operation",
+                }
+                .into());
+            }
+        };
+        r.done()?;
+        Ok(Self {
+            credential,
+            relation,
+            index,
+            operation,
+            signature,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RendezvousStatus {
+    Miss,
+    Hit(SealedRendezvous),
+    Stored,
+    Deleted,
+    Denied,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RendezvousResponse {
+    pub relation: PeeringRelationId,
+    pub index: RendezvousId,
+    pub status: RendezvousStatus,
+}
+
+impl RendezvousResponse {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut out = RENDEZVOUS_RESPONSE_MAGIC.to_vec();
+        out.push(1);
+        out.extend(self.relation.bytes());
+        out.extend(self.index.bytes());
+        match &self.status {
+            RendezvousStatus::Miss => out.push(0),
+            RendezvousStatus::Hit(sealed) => {
+                out.push(1);
+                let record = sealed.encode()?;
+                out.extend((record.len() as u16).to_be_bytes());
+                out.extend(record);
+            }
+            RendezvousStatus::Stored => out.push(2),
+            RendezvousStatus::Deleted => out.push(3),
+            RendezvousStatus::Denied => out.push(4),
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 5 + 32 + 16 + 1 || bytes.len() > RENDEZVOUS_REQUEST_MAX_BYTES {
+            return Err(DecodeError::InvalidLength {
+                field: "rendezvous response",
+                expected: RENDEZVOUS_REQUEST_MAX_BYTES,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        if &bytes[..4] != RENDEZVOUS_RESPONSE_MAGIC {
+            return Err(DecodeError::InvalidMagic {
+                field: "rendezvous response",
+            }
+            .into());
+        }
+        if bytes[4] != 1 {
+            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
+        }
+        let mut r = Reader::new(&bytes[5..]);
+        let relation = PeeringRelationId::from_bytes(r.array()?)?;
+        let index = RendezvousId::from_bytes(r.array()?)?;
+        let status = match r.byte()? {
+            0 => RendezvousStatus::Miss,
+            1 => {
+                let length = r.u16()? as usize;
+                RendezvousStatus::Hit(SealedRendezvous::decode(r.take(length)?)?)
+            }
+            2 => RendezvousStatus::Stored,
+            3 => RendezvousStatus::Deleted,
+            4 => RendezvousStatus::Denied,
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    field: "rendezvous response",
+                    reason: "unknown status",
+                }
+                .into());
+            }
+        };
+        r.done()?;
+        Ok(Self {
+            relation,
+            index,
+            status,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct StoredRendezvous {
     nonce: [u8; 12],
