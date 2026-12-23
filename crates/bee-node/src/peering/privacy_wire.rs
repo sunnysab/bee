@@ -2027,6 +2027,9 @@ mod tests {
                         .collect::<String>()
             })
             .expect("relation status");
+        let provider_status = serde_json::to_string(&b.peering_relation_status(WALL, 0)).unwrap();
+        assert!(!provider_status.contains(&crate::management_rpc::hex(&x_id)));
+        assert!(!provider_status.contains(&crate::management_rpc::hex(&y_id)));
         assert!(relation_status.member_sessions >= 1);
         assert!(relation_status.selected_path);
         assert!(!relation_status.missing.iter().any(|reason| {
