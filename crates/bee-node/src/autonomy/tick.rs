@@ -21,6 +21,12 @@ impl Node {
         } else {
             features
         };
+        #[cfg(any(target_os = "linux", windows))]
+        let features = if self.peering_can_forward(wall) {
+            features | crate::peering::FORWARD_FEATURE
+        } else {
+            features
+        };
         let Some(e) = self.enrollment.as_mut() else {
             return Ok(());
         };

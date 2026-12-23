@@ -2411,10 +2411,11 @@ impl Node {
             self.peering.enforcement.credentials.remove(&digest);
             return Err(error);
         }
+        let protected = self.peering_relation_protected_addresses();
         self.peering
             .enforcement
             .relation_wire
-            .index_credential(&credential, self.id());
+            .index_credential(&credential, self.id(), &protected);
         Ok(())
     }
 

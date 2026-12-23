@@ -1,4 +1,4 @@
-use super::{Bridge, HostIo, ip_flow};
+use super::{Bridge, HostIo, ip_flow, relation_request};
 use crate::{
     Node, Received,
     peering::{ForwardingIdentity, ForwardingSession},
@@ -249,6 +249,37 @@ impl Bridge {
         }
         check_len(&packet, node.transports.tun_mtu)?;
         node.peering_relation_send_ip(relation, peer, &packet, wall, now)?;
+        if !self.first_peering_tx && self.host.is_some() {
+            super::super::runtime::startup_stage("first_peering_tx");
+            self.first_peering_tx = true;
+        }
+        self.stats.sent += 1;
+        Ok(())
+    }
+
+    pub(super) fn local_forwarded(
+        &mut self,
+        node: &mut Node,
+        meta: crate::peering::path::PathMeta,
+        flow: FlowKey,
+        packet: &[u8],
+        (wall, now): (u64, u64),
+    ) -> Result<()> {
+        check_len(packet, node.transports.tun_mtu)?;
+        let relation = meta.relation;
+        let peer = meta.peer;
+        let via = meta.via;
+        if node.peering_forward_route(relation, peer, wall) == Some(via) {
+            node.peering_forward_member_reply(relation, peer, via, packet, wall, now)?;
+        } else {
+            let request = relation_request(relation, node.id(), peer, &flow);
+            if node.peering_access_credential_current(&request, wall, 5) {
+                node.peering_forward_member_data(relation, peer, via, packet, wall, now)?;
+            } else {
+                node.peering_forward_ensure_access_credential(relation, request, via, wall, now)?;
+                return Err(Error::Rpc(RpcFailure::PeeringNotReady));
+            }
+        }
         if !self.first_peering_tx && self.host.is_some() {
             super::super::runtime::startup_stage("first_peering_tx");
             self.first_peering_tx = true;
@@ -687,13 +718,35 @@ impl Bridge {
                 node.peering_path_note_bytes(selected.path, packet.len(), true, clock.1);
                 Ok(())
             }
-            crate::peering::path::PathKind::Direct => Err(Error::Rpc(RpcFailure::PeeringNotReady)),
+            crate::peering::path::PathKind::Direct | crate::peering::path::PathKind::Forwarded => {
+                Err(Error::Rpc(RpcFailure::PeeringNotReady))
+            }
         }
     }
 
     pub(crate) fn test_privacy_relay_receive(&mut self, node: &mut Node, clock: (u64, u64)) -> Result<()> {
         self.deliver_privacy_relay(node, clock.0, clock.1);
         Ok(())
+    }
+
+    pub(crate) fn test_relation_forward_send(
+        &mut self,
+        node: &mut Node,
+        packet: &[u8],
+        clock: (u64, u64),
+    ) -> Result<()> {
+        let flow = ip_flow(packet)?;
+        let (selected, meta) = node
+            .peering_path_select(flow.destination, flow, packet.len(), clock.0, clock.1)?
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+        match meta.kind {
+            crate::peering::path::PathKind::Forwarded => {
+                self.local_forwarded(node, meta, flow, packet, clock)?;
+                node.peering_path_note_bytes(selected.path, packet.len(), true, clock.1);
+                Ok(())
+            }
+            _ => Err(Error::Rpc(RpcFailure::PeeringNotReady)),
+        }
     }
 
     pub(crate) fn test_relation_send(&mut self, node: &mut Node, packet: &[u8], clock: (u64, u64)) -> Result<()> {
@@ -707,13 +760,34 @@ impl Bridge {
                 node.peering_path_note_bytes(selected.path, packet.len(), true, clock.1);
                 Ok(())
             }
-            crate::peering::path::PathKind::PrivacyRelay => Err(Error::Rpc(RpcFailure::PeeringNotReady)),
+            crate::peering::path::PathKind::PrivacyRelay | crate::peering::path::PathKind::Forwarded => {
+                Err(Error::Rpc(RpcFailure::PeeringNotReady))
+            }
         }
     }
 
     pub(crate) fn test_relation_receive(&mut self, node: &mut Node, clock: (u64, u64)) -> Result<()> {
         self.deliver_relation(node, clock.0, clock.1);
         Ok(())
+    }
+
+    pub(crate) fn test_member_receive(&mut self, node: &mut Node, (wall, now): (u64, u64)) {
+        let Some(view) = node.address_view() else {
+            return;
+        };
+        let mut local = Vec::new();
+        let mut addresses = BTreeMap::new();
+        for entry in view
+            .entries
+            .into_iter()
+            .filter(|entry| entry.kind != bee_core::management::AddressClaimKind::Guest)
+        {
+            addresses.insert(entry.address, entry.node);
+            if entry.node == node.id() {
+                local.push(entry.address);
+            }
+        }
+        self.deliver_member(node, &local, &addresses, wall, now);
     }
 
     pub(crate) fn test_relation_flush(&mut self, node: &mut Node, clock: (u64, u64)) {

@@ -252,13 +252,7 @@ impl Node {
         }
     }
 
-    fn directory_query_datagram(
-        &mut self,
-        socket_index: usize,
-        address: SocketAddr,
-        bytes: &[u8],
-        wall: u64,
-    ) -> Result<()> {
+    pub(crate) fn peering_directory_query_response(&mut self, bytes: &[u8], wall: u64) -> Result<Option<Vec<u8>>> {
         let query = DirectoryQuery::decode(bytes)?;
         let relation = query.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
@@ -286,7 +280,7 @@ impl Node {
             );
             if !matches!(outcome, DiscoveryOutcome::Allowed { .. }) {
                 // 未授权、枚举禁止和未知目标不返回差异化证据。
-                return Ok(());
+                return Ok(None);
             }
             let policy = policy.ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
             let claims = state.claims();
@@ -331,7 +325,7 @@ impl Node {
             }
             let Some(mut view) = build_directory_view(relation, policy, outcome, query.target, members, candidates)?
             else {
-                return Ok(());
+                return Ok(None);
             };
             view.requester = query.requester;
             let expires = wall
@@ -345,13 +339,26 @@ impl Node {
         if encoded.len() > UDP_DIRECTORY_MAX {
             return Err(Error::Rpc(RpcFailure::ResourceExhausted));
         }
+        Ok(Some(encoded))
+    }
+
+    fn directory_query_datagram(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        let Some(encoded) = self.peering_directory_query_response(bytes, wall)? else {
+            return Ok(());
+        };
         if self.send_udp_checked(socket_index, None, address, &encoded)? != encoded.len() {
             return Err(Error::Invalid("DIRECTORY_RESPONSE_SHORT_WRITE"));
         }
         Ok(())
     }
 
-    fn directory_record_datagram(&mut self, bytes: &[u8], wall: u64) -> Result<()> {
+    pub(crate) fn directory_record_datagram(&mut self, bytes: &[u8], wall: u64) -> Result<()> {
         let record = DirectoryRecord::decode(bytes)?;
         let relation = record.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
@@ -384,10 +391,21 @@ impl Node {
         self.peering.enforcement.directory_refreshed.insert(relation, wall);
         let socket_v4 = self.transports.udp_local_for_family(false).map(|(socket, _)| socket);
         let socket_v6 = self.transports.udp_local_for_family(true).map(|(socket, _)| socket);
+        let mut protected = self.peering_relation_protected_addresses();
+        protected.extend(record.candidates.iter().map(|candidate| candidate.endpoint.ip()));
+        let rejected = record
+            .members
+            .iter()
+            .flat_map(|member| member.addresses.iter())
+            .filter(|address| bee_core::routing::reserved_destination(**address) || protected.contains(address))
+            .count();
+        if rejected > 0 {
+            self.record_drop_count(Error::Rpc(RpcFailure::PeeringUnderlayPrefixConflict), rejected as u64);
+        }
         self.peering
             .enforcement
             .relation_wire
-            .index_directory(&record, socket_v4, socket_v6, wall);
+            .index_directory(&record, socket_v4, socket_v6, wall, &protected);
         Ok(())
     }
 }
@@ -565,5 +583,118 @@ mod tests {
             "responder does not cache its own outbound reply"
         );
         assert!(a.peering_directory_cached(relation, WALL + 6).is_none());
+    }
+
+    #[test]
+    fn directory_index_rejects_protected_and_ambiguous_remote_addresses() {
+        let dir = TempDir::new("bee-directory-address-conflict");
+        let root = Identity::generate().unwrap();
+        let identity = Identity::generate().unwrap();
+        let node_ticket = ticket(&root, [1; 6], &identity);
+        let mut node =
+            crate::peering::tests::bind_member(dir.path(), identity, &node_ticket, root.public(), "conflict");
+        let own_id = node.id();
+        let realm: [u8; 16] = [1; 16];
+        let pool: [u8; 16] = [1; 16];
+        apply_actions(
+            &mut node,
+            &root,
+            vec![
+                Action::SetIpPool(gov::SetIpPool {
+                    pool: pool.try_into().unwrap(),
+                    realm: realm.try_into().unwrap(),
+                    address: "10.1.0.0".parse().unwrap(),
+                    prefix_len: 24,
+                    kind: gov::PoolKind::Member,
+                    lease_secs: 3600,
+                }),
+                Action::AddMember(gov::AddMember {
+                    group: None,
+                    node: own_id,
+                    expires: PERMANENT,
+                    relay: true,
+                    data: true,
+                }),
+                Action::ReserveAddress(gov::ReserveAddress {
+                    claim: gov::AddressClaimId::new([1; 32]).unwrap(),
+                    realm: realm.try_into().unwrap(),
+                    pool: pool.try_into().unwrap(),
+                    node: own_id,
+                    address: "10.1.0.1".parse().unwrap(),
+                    kind: gov::AddressClaimKind::Static,
+                    generation: 1,
+                    valid_until: PERMANENT,
+                }),
+            ],
+        );
+        let relation = PeeringRelationId::from_bytes([8; 32]).unwrap();
+        let node1 = [11; 32];
+        let node2 = [12; 32];
+        let node3 = [13; 32];
+        let record = bee_core::peering::discovery::DirectoryRecord {
+            relation,
+            publisher_network: [2; 6],
+            requester: own_id,
+            version: 1,
+            fields: DISCOVERY_FIELD_MEMBERS,
+            members: vec![
+                bee_core::peering::discovery::DirectoryMember {
+                    node: node1,
+                    group: None,
+                    addresses: vec![
+                        "10.1.0.1".parse().unwrap(),
+                        "10.9.0.2".parse().unwrap(),
+                        "127.0.0.1".parse().unwrap(),
+                    ],
+                    services: Vec::new(),
+                },
+                bee_core::peering::discovery::DirectoryMember {
+                    node: node2,
+                    group: None,
+                    addresses: vec!["10.9.0.2".parse().unwrap()],
+                    services: Vec::new(),
+                },
+                bee_core::peering::discovery::DirectoryMember {
+                    node: node3,
+                    group: None,
+                    addresses: vec!["10.9.0.3".parse().unwrap()],
+                    services: Vec::new(),
+                },
+            ],
+            services: Vec::new(),
+            candidates: Vec::new(),
+            not_before: WALL,
+            expires: WALL + 50,
+            issuer: [0; 32],
+            delegation: None,
+            signature: [0; 64],
+        };
+        let protected = node.peering_relation_protected_addresses();
+        node.peering
+            .enforcement
+            .relation_wire
+            .index_directory(&record, None, None, WALL, &protected);
+        assert!(
+            node.peering_relation_destination("10.1.0.1".parse().unwrap(), WALL + 1)
+                .is_none()
+        );
+        assert!(
+            node.peering_relation_destination("127.0.0.1".parse().unwrap(), WALL + 1)
+                .is_none()
+        );
+        assert!(
+            node.peering_relation_destination("10.9.0.2".parse().unwrap(), WALL + 1)
+                .is_none()
+        );
+        assert!(node.peering_relation_address_conflict("10.9.0.2".parse().unwrap(), WALL + 1));
+        assert_eq!(
+            node.peering_relation_destination("10.9.0.3".parse().unwrap(), WALL + 1),
+            Some((relation, node3))
+        );
+        let (routes, conflicts) = node.peering_relation_host_routes(WALL + 1);
+        assert!(conflicts >= 1);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].addr(), "10.9.0.3".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(routes[0].prefix_len(), 32);
     }
 }

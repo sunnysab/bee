@@ -2680,7 +2680,7 @@ mod tests {
             publisher_network: [2; 6],
             requester,
             version: 1,
-            fields: 0,
+            fields: bee_core::management::DISCOVERY_FIELD_CANDIDATES,
             members: Vec::new(),
             services: Vec::new(),
             candidates: vec![DirectoryCandidate {
@@ -2693,14 +2693,20 @@ mod tests {
             delegation: None,
             signature: [0; 64],
         };
-        x.peering
-            .enforcement
-            .relation_wire
-            .index_directory(&candidate_record(x_id), Some(0), Some(0), WALL);
-        y.peering
-            .enforcement
-            .relation_wire
-            .index_directory(&candidate_record(y_id), Some(0), Some(0), WALL);
+        x.peering.enforcement.relation_wire.index_directory(
+            &candidate_record(x_id),
+            Some(0),
+            Some(0),
+            WALL,
+            &std::collections::BTreeSet::new(),
+        );
+        y.peering.enforcement.relation_wire.index_directory(
+            &candidate_record(y_id),
+            Some(0),
+            Some(0),
+            WALL,
+            &std::collections::BTreeSet::new(),
+        );
 
         let handshake = |node: &mut Node, provider: &mut Node, wall: u64| {
             let relay_id = node

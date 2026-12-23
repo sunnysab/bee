@@ -137,10 +137,12 @@ impl State {
         &mut self,
         view: bee_path::manager::ReadyPath,
         mtu: Option<u16>,
+        priority: u64,
         now: u64,
     ) -> Result<()> {
         self.manager.ready(view, now)?;
-        self.manager.set_path_mtu(view.path, mtu)
+        self.manager.set_path_mtu(view.path, mtu)?;
+        self.manager.prioritize(view.path, priority)
     }
 
     pub(crate) fn peering_path_select(

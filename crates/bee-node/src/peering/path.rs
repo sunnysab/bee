@@ -24,6 +24,7 @@ const PROBE_RTT_ALPHA_DENOMINATOR: u32 = 4;
 pub(crate) enum PathKind {
     Direct,
     PrivacyRelay,
+    Forwarded,
 }
 
 impl PathKind {
@@ -31,6 +32,7 @@ impl PathKind {
         match self {
             Self::Direct => 0,
             Self::PrivacyRelay => 1,
+            Self::Forwarded => 2,
         }
     }
 }
@@ -39,6 +41,7 @@ impl PathKind {
 pub(crate) struct PathMeta {
     pub relation: PeeringRelationId,
     pub peer: NodeId,
+    pub via: NodeId,
     pub kind: PathKind,
 }
 
@@ -143,8 +146,8 @@ fn digest128(parts: &[&[u8]]) -> [u8; 16] {
     out
 }
 
-fn path_id(relation: PeeringRelationId, peer: NodeId, kind: PathKind) -> PathId {
-    digest128(&[b"bee-peering-path-v1\0", &relation.bytes(), &peer, &[kind.tag()]])
+fn path_id(relation: PeeringRelationId, peer: NodeId, via: NodeId, kind: PathKind) -> PathId {
+    digest128(&[b"bee-peering-path-v1\0", &relation.bytes(), &peer, &via, &[kind.tag()]])
 }
 
 fn epoch_id(relation: PeeringRelationId, generation: u64) -> EpochId {
@@ -169,10 +172,12 @@ impl Node {
         &mut self,
         path: PathId,
         peer: NodeId,
+        via: NodeId,
         epoch: EpochId,
         socket: usize,
-        address: SocketAddr,
+        address: Option<SocketAddr>,
         expires_wall: u64,
+        priority: u64,
         wall: u64,
         now: u64,
     ) {
@@ -195,7 +200,7 @@ impl Node {
         entry.wall_expires = entry.wall_expires.max(expires_wall);
         entry.monotonic_expires = expires_at;
         let metrics = entry.metrics;
-        let kind = if address.is_ipv6() {
+        let kind = if address.is_some_and(|address| address.is_ipv6()) {
             TransportKind::Udp6
         } else {
             TransportKind::Udp4
@@ -205,16 +210,18 @@ impl Node {
             peer,
             epoch,
             network,
-            transport: socket as u64 + 1,
+            transport: if address.is_some() { socket as u64 + 1 } else { 1 },
             kind,
-            next_hop: peer,
+            next_hop: via,
             validated_at: now,
             expires_at,
             rtt_us: metrics.rtt_us,
             loss_ppm: metrics.loss_ppm,
         };
         if let Some(enrollment) = self.enrollment.as_mut() {
-            let _ = enrollment.controller.peering_path_register(view, metrics.mtu, now);
+            let _ = enrollment
+                .controller
+                .peering_path_register(view, metrics.mtu, priority, now);
         }
     }
 
@@ -238,7 +245,7 @@ impl Node {
             .relation_wire
             .session_descriptors(relation, wall)
         {
-            sessions.push((PathKind::Direct, peer, socket, address, expires));
+            sessions.push((PathKind::Direct, peer, peer, socket, Some(address), expires));
         }
         for (peer, socket, address, expires) in self
             .peering
@@ -246,11 +253,19 @@ impl Node {
             .privacy_member
             .session_descriptors(relation, wall)
         {
-            sessions.push((PathKind::PrivacyRelay, peer, socket, address, expires));
+            sessions.push((PathKind::PrivacyRelay, peer, peer, socket, Some(address), expires));
+        }
+        for (peer, forwarder, expires) in self
+            .peering
+            .enforcement
+            .relation_wire
+            .forward_routes_for_relation(relation, wall)
+        {
+            sessions.push((PathKind::Forwarded, peer, forwarder, 0, None, expires));
         }
         let current = sessions
             .iter()
-            .map(|(kind, peer, _, _, _)| path_id(relation, *peer, *kind))
+            .map(|(kind, peer, via, _, _, _)| path_id(relation, *peer, *via, *kind))
             .collect::<Vec<_>>();
         let stale = self
             .peering
@@ -265,12 +280,17 @@ impl Node {
             self.peering.paths.pending.retain(|_, pending| pending.path != path);
             self.peering_path_withdraw(path);
         }
-        for (kind, peer, socket, address, expires) in sessions {
+        for (kind, peer, via, socket, address, expires) in sessions {
             if expires <= wall {
                 continue;
             }
-            let path = path_id(relation, peer, kind);
-            let meta = PathMeta { relation, peer, kind };
+            let path = path_id(relation, peer, via, kind);
+            let meta = PathMeta {
+                relation,
+                peer,
+                via,
+                kind,
+            };
             let entry = self.peering.paths.entries.entry(path).or_insert_with(|| PathEntry {
                 meta,
                 metrics: PathMetrics::default(),
@@ -280,9 +300,85 @@ impl Node {
             if entry.meta != meta {
                 continue;
             }
-            self.peering_path_register(path, peer, epoch, socket, address, expires, wall, now);
+            self.peering_path_register(
+                path,
+                peer,
+                via,
+                epoch,
+                socket,
+                address,
+                expires,
+                u64::from(kind == PathKind::Forwarded),
+                wall,
+                now,
+            );
         }
         Ok(())
+    }
+
+    fn peering_paths_register_local_forwarders(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        wall: u64,
+        now: u64,
+    ) {
+        let Some((epoch, expires)) = self.peering_path_epoch(relation, wall).map(|(epoch, _)| {
+            let expires = self
+                .management_state()
+                .and_then(|state| state.peering_relation(&relation.bytes()))
+                .map_or(wall.saturating_add(60), |entry| entry.relation.expires);
+            (epoch, expires.min(wall.saturating_add(60)))
+        }) else {
+            return;
+        };
+        let candidates = self
+            .management_state()
+            .map(|state| {
+                state
+                    .configured_members()
+                    .into_iter()
+                    .filter(|member| {
+                        member.node != self.id() && member.node != peer && member.expires > wall && member.data
+                    })
+                    .map(|member| member.node)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut registered = 0usize;
+        for candidate in candidates {
+            if registered >= 4 {
+                break;
+            }
+            let advertised = self.enrollment.as_ref().is_some_and(|enrollment| {
+                enrollment
+                    .autonomy
+                    .topology
+                    .node_features(&candidate, wall, now)
+                    .is_some_and(|flags| flags & crate::peering::FORWARD_FEATURE != 0)
+            });
+            if !advertised || !self.mesh_path_ready(candidate, now) {
+                continue;
+            }
+            let path = path_id(relation, peer, candidate, PathKind::Forwarded);
+            let meta = PathMeta {
+                relation,
+                peer,
+                via: candidate,
+                kind: PathKind::Forwarded,
+            };
+            let entry = self.peering.paths.entries.entry(path).or_insert_with(|| PathEntry {
+                meta,
+                metrics: PathMetrics::default(),
+                wall_expires: 0,
+                monotonic_expires: 0,
+            });
+            if entry.meta != meta {
+                continue;
+            }
+            self.peering_path_register(path, peer, candidate, epoch, 0, None, expires, 1, wall, now);
+            registered += 1;
+        }
     }
 
     fn peering_paths_withdraw_relation(&mut self, relation: PeeringRelationId) {
@@ -312,15 +408,20 @@ impl Node {
     ) -> Result<Option<(Selected, PathMeta)>> {
         let mut targets = Vec::new();
         if let Some((relation, peer)) = self.peering_relation_destination(destination, wall) {
-            targets.push((relation, peer));
+            targets.push((relation, peer, true));
         }
         if let Some((relation, peer)) = self.privacy_relay_member_destination(destination, wall)
-            && !targets.contains(&(relation, peer))
+            && !targets
+                .iter()
+                .any(|(entry, peer_entry, _)| *entry == relation && *peer_entry == peer)
         {
-            targets.push((relation, peer));
+            targets.push((relation, peer, false));
         }
-        for (relation, peer) in targets {
+        for (relation, peer, allow_forwarders) in targets {
             self.peering_paths_sync(relation, wall, now)?;
+            if allow_forwarders {
+                self.peering_paths_register_local_forwarders(relation, peer, wall, now);
+            }
             let Some((epoch, _)) = self.peering_path_epoch(relation, wall) else {
                 continue;
             };
@@ -395,6 +496,7 @@ impl Node {
                 PathKind::PrivacyRelay => {
                     self.privacy_member_send_probe(meta.relation, meta.peer, nonce, packet_size, wall, now)
                 }
+                PathKind::Forwarded => Ok(false),
             };
             match sent {
                 Ok(true) => {
@@ -474,7 +576,7 @@ impl Node {
         peer: NodeId,
         kind: PathKind,
     ) -> Option<PathMetrics> {
-        self.peering.paths.metrics(path_id(relation, peer, kind))
+        self.peering.paths.metrics(path_id(relation, peer, peer, kind))
     }
 }
 

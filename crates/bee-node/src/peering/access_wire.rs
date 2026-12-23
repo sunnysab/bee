@@ -90,6 +90,7 @@ impl Node {
             self.persist_peering_control()?;
         }
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
+        self.peering_forward_tick(wall, now)?;
         for relation in relations {
             self.peering.enforcement.relation_wire.prune(wall);
             self.peering_ensure_member_credential(relation, wall, now)?;
@@ -230,16 +231,12 @@ impl Node {
         })
     }
 
-    /// 按本侧访问策略签发本侧凭据，并向已发现的远端入口请求对端凭据。
-    #[allow(clippy::too_many_arguments)]
-    pub fn peering_request_access_credential(
+    pub(crate) fn peering_signed_access_query_bytes(
         &mut self,
         relation: PeeringRelationId,
         request: AccessRequest,
-        socket: usize,
-        endpoint: SocketAddr,
         wall: u64,
-    ) -> Result<PeeringAccessQuery> {
+    ) -> Result<Vec<u8>> {
         let plan = self.peering_access_plan(relation, request, wall)?;
         let credential = PeeringAccessCredential::new(
             relation,
@@ -254,7 +251,30 @@ impl Node {
         .with_subject_group(plan.member_group)?;
         let credential = self.sign_peering_access_credential(credential, relation, wall)?;
         let credential_bytes = credential.encode()?;
-        self.peering_send_access_query(relation, request, credential_bytes, socket, endpoint)
+        let query = PeeringAccessQuery::new(relation, request, credential_bytes)?;
+        let encoded = query.encode()?;
+        if encoded.len() > UDP_ACCESS_MAX {
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+        }
+        Ok(encoded)
+    }
+
+    /// 按本侧访问策略签发本侧凭据，并向已发现的远端入口请求对端凭据。
+    #[allow(clippy::too_many_arguments)]
+    pub fn peering_request_access_credential(
+        &mut self,
+        relation: PeeringRelationId,
+        request: AccessRequest,
+        socket: usize,
+        endpoint: SocketAddr,
+        wall: u64,
+    ) -> Result<PeeringAccessQuery> {
+        let encoded = self.peering_signed_access_query_bytes(relation, request, wall)?;
+        let query = PeeringAccessQuery::decode(&encoded)?;
+        if self.send_udp_checked(socket, None, endpoint, &encoded)? != encoded.len() {
+            return Err(Error::Invalid("ACCESS_QUERY_SHORT_WRITE"));
+        }
+        Ok(query)
     }
 
     pub(crate) fn peering_access_credential_current(&self, request: &AccessRequest, wall: u64, margin: u64) -> bool {
@@ -285,7 +305,12 @@ impl Node {
         })
     }
 
-    fn peering_ensure_member_credential(&mut self, relation: PeeringRelationId, wall: u64, now: u64) -> Result<()> {
+    pub(crate) fn peering_ensure_member_credential(
+        &mut self,
+        relation: PeeringRelationId,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
         let stale = self
             .peering
             .enforcement
@@ -343,6 +368,7 @@ impl Node {
                 request,
                 socket,
                 endpoint,
+                None,
                 wall,
                 now,
             )?;
@@ -534,13 +560,7 @@ impl Node {
         }
     }
 
-    fn access_query_datagram(
-        &mut self,
-        socket_index: usize,
-        address: SocketAddr,
-        bytes: &[u8],
-        wall: u64,
-    ) -> Result<()> {
+    pub(crate) fn peering_access_query_response(&mut self, bytes: &[u8], wall: u64) -> Result<Vec<u8>> {
         let query = PeeringAccessQuery::decode(bytes)?;
         let relation = query.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
@@ -630,13 +650,24 @@ impl Node {
         if encoded.len() > UDP_ACCESS_MAX {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
+        Ok(encoded)
+    }
+
+    fn access_query_datagram(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        let encoded = self.peering_access_query_response(bytes, wall)?;
         if self.send_udp_checked(socket_index, None, address, &encoded)? != encoded.len() {
             return Err(Error::Invalid("ACCESS_CREDENTIAL_SHORT_WRITE"));
         }
         Ok(())
     }
 
-    fn access_credential_datagram(&mut self, bytes: &[u8], wall: u64) -> Result<()> {
+    pub(crate) fn access_credential_datagram(&mut self, bytes: &[u8], wall: u64) -> Result<()> {
         let credential = PeeringAccessCredential::decode(bytes)?;
         let relation = credential.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
@@ -1444,5 +1475,433 @@ mod tests {
             "packets above measured path MTU must not use this path: {oversized_selected:?} mtu={expected_mtu}"
         );
         drop(a_tun);
+    }
+
+    fn build_forward_state(root: &Identity, network: [u8; 6], actions: Vec<Action>) -> gov::State {
+        let mut state = gov::State::new(network, root.public(), 1).unwrap();
+        for action in actions {
+            let op = gov::Op::signed(
+                root,
+                gov::OperationClaims {
+                    network,
+                    epoch: 1,
+                    author_seq: state.next_root_sequence().unwrap(),
+                    issued: WALL,
+                    expires: PERMANENT,
+                    capability_proof: gov::OpId::NONE,
+                    parents: Vec::new(),
+                },
+                action,
+            )
+            .unwrap();
+            let commit = state.prepare(op, root, WALL).unwrap();
+            state.accept(commit).unwrap();
+        }
+        state
+    }
+
+    fn bind_with_state(
+        dir: &std::path::Path,
+        identity: Identity,
+        ticket: &Ticket,
+        root: &Identity,
+        network: [u8; 6],
+        state: gov::State,
+        name: &str,
+    ) -> Node {
+        let mut management = bee_local_config::management_store::Config {
+            state_file: dir.join(format!("{name}.management")),
+            governance_public: root.public(),
+            realm: [1; 16].try_into().unwrap(),
+            epoch: 1,
+            initialize: true,
+        };
+        bee_local_config::management_store::initialize_rejoin(&management, network, identity.id(), state).unwrap();
+        management.initialize = false;
+        Node::bind_member(
+            identity,
+            crate::enrollment::Config {
+                ticket: ticket.clone(),
+                authorities: vec![root.public()],
+                management,
+                sequence_file: dir.join(name),
+            },
+            &["127.0.0.1:0".parse().unwrap()],
+            crate::Limits::default(),
+            WALL,
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn forwarded_cross_network_access_uses_real_intermediate_and_preserves_identity() {
+        let dir = TempDir::new("bee-access-forward");
+        let root_a = Identity::generate().unwrap();
+        let root_b = Identity::generate().unwrap();
+        let a1_identity = Identity::generate().unwrap();
+        let a2_identity = Identity::generate().unwrap();
+        let b1_identity = Identity::generate().unwrap();
+        let a1_ticket = ticket(&root_a, [1; 6], &a1_identity);
+        let a2_ticket = ticket(&root_a, [1; 6], &a2_identity);
+        let b1_ticket = ticket(&root_b, [2; 6], &b1_identity);
+        let a1_id = a1_identity.id();
+        let a2_id = a2_identity.id();
+        let b1_id = b1_identity.id();
+        let relation = PeeringRelationId::derive([1; 6], &root_a.public(), [2; 6], &root_b.public()).unwrap();
+        let member = |node: NodeId, relay: bool| {
+            Action::AddMember(gov::AddMember {
+                group: None,
+                node,
+                expires: PERMANENT,
+                relay,
+                data: true,
+            })
+        };
+        let reserve = |network: u8, node: NodeId, host: u8, id: u8| {
+            (
+                Action::SetIpPool(gov::SetIpPool {
+                    pool: [id; 16].try_into().unwrap(),
+                    realm: [1; 16].try_into().unwrap(),
+                    address: [10, network, 0, 0].into(),
+                    prefix_len: 24,
+                    kind: gov::PoolKind::Member,
+                    lease_secs: 3600,
+                }),
+                Action::ReserveAddress(gov::ReserveAddress {
+                    claim: gov::AddressClaimId::new([host; 32]).unwrap(),
+                    realm: [1; 16].try_into().unwrap(),
+                    pool: [id; 16].try_into().unwrap(),
+                    node,
+                    address: [10, network, 0, host].into(),
+                    kind: gov::AddressClaimKind::Static,
+                    generation: 1,
+                    valid_until: PERMANENT,
+                }),
+            )
+        };
+        let relation_action = |remote_network, remote_root| {
+            Action::PutPeeringRelation(gov::PeeringRelation {
+                remote_network,
+                remote_root,
+                generation: 1,
+                not_before: WALL - 1,
+                expires: WALL + 300,
+                expected_op: gov::OpId::NONE,
+                enabled: true,
+            })
+        };
+        let discovery = || {
+            Action::PutPeeringDiscovery(gov::PeeringDiscoveryPolicy {
+                relation,
+                version: 1,
+                visibility: gov::DiscoveryVisibility::OnDemand,
+                audience: PeeringMemberSelector::Dynamic {
+                    group: None,
+                    include_future: true,
+                },
+                targets: PeeringMemberSelector::Dynamic {
+                    group: None,
+                    include_future: true,
+                },
+                fields: DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_CANDIDATES,
+                valid_until: WALL + 200,
+                expected_op: gov::OpId::NONE,
+                enabled: true,
+            })
+        };
+        let resources = || {
+            Action::PutPeeringResources(gov::PeeringResourcesPolicy {
+                relation,
+                version: 1,
+                access_forward: true,
+                relay_forward: true,
+                max_sessions: 8,
+                max_circuits: 8,
+                max_pending: 8,
+                max_queued_bytes: 65536,
+                max_bytes_per_sec: 65536,
+                valid_until: WALL + 200,
+                expected_op: gov::OpId::NONE,
+                enabled: true,
+            })
+        };
+        let access = |direction, subject, target| {
+            Action::PutPeeringAccessRule(PeeringAccessRule {
+                rule: [7; 16].try_into().unwrap(),
+                relation,
+                direction,
+                effect: gov::Effect::Allow,
+                subject: PeeringMemberSelector::Fixed(subject),
+                target: PeeringMemberSelector::Fixed(target),
+                source: None,
+                destination: None,
+                protocol: 6,
+                source_ports: PortRange::ANY,
+                destination_ports: PortRange::new(8443, 8443).unwrap(),
+                version: 1,
+                valid_until: WALL + 200,
+                expected_op: gov::OpId::NONE,
+            })
+        };
+        let (a_pool, a1_addr) = reserve(1, a1_id, 1, 1);
+        let (_, a2_addr) = reserve(1, a2_id, 2, 1);
+        let a_actions = vec![
+            a_pool,
+            member(a1_id, false),
+            member(a2_id, true),
+            a1_addr,
+            a2_addr,
+            Action::PutAclRule(gov::PutAclRule {
+                rule: [3; 16].try_into().unwrap(),
+                subject: a1_id,
+                resource: gov::node_resource(&a2_id),
+                effect: gov::Effect::Allow,
+                valid_until: PERMANENT,
+            }),
+            Action::PutAclRule(gov::PutAclRule {
+                rule: [4; 16].try_into().unwrap(),
+                subject: a2_id,
+                resource: gov::node_resource(&a1_id),
+                effect: gov::Effect::Allow,
+                valid_until: PERMANENT,
+            }),
+            relation_action([2; 6], root_b.public()),
+            access(AccessDirection::LocalToRemote, a1_id, b1_id),
+            discovery(),
+            resources(),
+        ];
+        let state_a = build_forward_state(&root_a, [1; 6], a_actions);
+        let mut a1 = bind_with_state(
+            dir.path(),
+            a1_identity,
+            &a1_ticket,
+            &root_a,
+            [1; 6],
+            state_a.clone(),
+            "a1",
+        );
+        let mut a2 = bind_with_state(dir.path(), a2_identity, &a2_ticket, &root_a, [1; 6], state_a, "a2");
+        let (b_pool, b1_addr) = reserve(2, b1_id, 1, 2);
+        let b_actions = vec![
+            b_pool,
+            member(b1_id, true),
+            b1_addr,
+            relation_action([1; 6], root_a.public()),
+            access(AccessDirection::RemoteToLocal, a1_id, b1_id),
+            discovery(),
+            resources(),
+        ];
+        let state_b = build_forward_state(&root_b, [2; 6], b_actions);
+        let mut b1 = bind_with_state(dir.path(), b1_identity, &b1_ticket, &root_b, [2; 6], state_b, "b1");
+        let purposes = DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_DISCOVERY | DELEGATION_PURPOSE_MEMBER;
+        for (node, root, network) in [
+            (&mut a1, &root_a, [1; 6]),
+            (&mut a2, &root_a, [1; 6]),
+            (&mut b1, &root_b, [2; 6]),
+        ] {
+            let delegation = PeeringIssuerDelegation::sign(
+                root,
+                network,
+                relation,
+                node.identity.public(),
+                purposes,
+                WALL - 1,
+                WALL + 200,
+            )
+            .unwrap();
+            node.install_peering_issuer_delegation(&delegation.encode(), WALL)
+                .unwrap();
+        }
+        let b1_udp = b1.transports.udp_local(0).unwrap();
+        let a1_udp = a1.transports.udp_local(0).unwrap();
+        a1.peering_set_bootstrap_endpoint(relation, 0, b1_udp, WALL).unwrap();
+        a2.peering_set_bootstrap_endpoint(relation, 0, b1_udp, WALL).unwrap();
+        b1.peering_set_bootstrap_endpoint(relation, 0, a1_udp, WALL).unwrap();
+        let a1_addresses = a1.addresses().unwrap();
+        let a2_addresses = a2.addresses().unwrap();
+        a1.add_bootstrap(a2_ticket, a2_addresses, WALL, 0).unwrap();
+        a2.add_bootstrap(a1_ticket, a1_addresses, WALL, 0).unwrap();
+        a1.connect_mesh(a2_id).unwrap();
+        a2.connect_mesh(a1_id).unwrap();
+        let (a1_device, a1_tun) = bee_platform::tun::Tun::test_pair().unwrap();
+        let (a2_device, _a2_tun) = bee_platform::tun::Tun::test_pair().unwrap();
+        let (b1_device, b1_tun) = bee_platform::tun::Tun::test_pair().unwrap();
+        a1_tun.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        b1_tun.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let mut a1_bridge = Bridge::host(
+            a1_device,
+            bee_platform::routes::Routes::new(std::process::id(), 11, "test").unwrap(),
+        );
+        let mut a2_bridge = Bridge::host(
+            a2_device,
+            bee_platform::routes::Routes::new(std::process::id(), 12, "test").unwrap(),
+        );
+        let mut b1_bridge = Bridge::host(
+            b1_device,
+            bee_platform::routes::Routes::new(std::process::id(), 13, "test").unwrap(),
+        );
+        let pump = |a1: &mut Node,
+                    a2: &mut Node,
+                    b1: &mut Node,
+                    a1_bridge: &mut Bridge,
+                    a2_bridge: &mut Bridge,
+                    b1_bridge: &mut Bridge,
+                    start: u64,
+                    end: u64| {
+            for now in (start..=end).step_by(25) {
+                let wall = WALL + now / 1000;
+                for _ in 0..3 {
+                    for node in [&mut *a1, &mut *a2, &mut *b1] {
+                        if let Err(error) = node.poll(wall, now) {
+                            panic!("poll failed at {now}: {error:?}");
+                        }
+                    }
+                    a2_bridge.test_member_receive(a2, (wall, now));
+                    a1_bridge.test_member_receive(a1, (wall, now));
+                    b1_bridge.test_member_receive(b1, (wall, now));
+                    b1_bridge.test_relation_receive(b1, (wall, now)).unwrap();
+                    a1_bridge.test_relation_receive(a1, (wall, now)).unwrap();
+                    a1_bridge.test_member_receive(a1, (wall, now));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        pump(
+            &mut a1,
+            &mut a2,
+            &mut b1,
+            &mut a1_bridge,
+            &mut a2_bridge,
+            &mut b1_bridge,
+            0,
+            3_000,
+        );
+        pump(
+            &mut a1,
+            &mut a2,
+            &mut b1,
+            &mut a1_bridge,
+            &mut a2_bridge,
+            &mut b1_bridge,
+            3_025,
+            12_000,
+        );
+        assert!(a1.peering_directory_cached(relation, WALL).is_some());
+        assert!(a2.peering_directory_cached(relation, WALL).is_some());
+        assert!(b1.peering_directory_cached(relation, WALL).is_some());
+        assert!(a1.mesh_path_ready(a2_id, 12_000));
+        assert!(
+            a1.enrollment
+                .as_ref()
+                .unwrap()
+                .autonomy
+                .topology
+                .node_features(&a2_id, WALL, 12_000)
+                .is_some_and(|features| features & crate::peering::FORWARD_FEATURE != 0)
+        );
+        let syn = tcp_packet([10, 1, 0, 1], [10, 2, 0, 1], 30000, 8443, 0x02, 10, 0);
+        let request = AccessRequest {
+            relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: a1_id,
+            target: b1_id,
+            initiator_address: "10.1.0.1".parse().unwrap(),
+            target_address: "10.2.0.1".parse().unwrap(),
+            protocol: 6,
+            source_port: 30000,
+            destination_port: 8443,
+        };
+        let mut now = 12_025u64;
+        let mut wall_now = WALL + now / 1000;
+        let first = a1_bridge.test_relation_forward_send(&mut a1, &syn, (wall_now, now));
+        assert!(matches!(first, Err(Error::Rpc(RpcFailure::PeeringNotReady))));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !a1.peering_access_credential_current(&request, wall_now, 0) {
+            pump(
+                &mut a1,
+                &mut a2,
+                &mut b1,
+                &mut a1_bridge,
+                &mut a2_bridge,
+                &mut b1_bridge,
+                now,
+                now + 25,
+            );
+            now += 50;
+            wall_now = WALL + now / 1000;
+            assert!(Instant::now() < deadline, "forwarded access credential did not install");
+        }
+        pump(
+            &mut a1,
+            &mut a2,
+            &mut b1,
+            &mut a1_bridge,
+            &mut a2_bridge,
+            &mut b1_bridge,
+            now,
+            now + 500,
+        );
+        now += 500;
+        wall_now = WALL + now / 1000;
+        a1_bridge
+            .test_relation_forward_send(&mut a1, &syn, (wall_now, now))
+            .unwrap();
+        let mut buffer = [0u8; 1500];
+        let mut delivered = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            pump(
+                &mut a1,
+                &mut a2,
+                &mut b1,
+                &mut a1_bridge,
+                &mut a2_bridge,
+                &mut b1_bridge,
+                now,
+                now + 25,
+            );
+            now += 25;
+            wall_now = WALL + now / 1000;
+            if let Ok(length) = b1_tun.recv(&mut buffer) {
+                delivered = Some(buffer[..length].to_vec());
+                break;
+            }
+        }
+        assert_eq!(delivered.as_deref(), Some(syn.as_slice()));
+        let syn_ack = tcp_packet([10, 2, 0, 1], [10, 1, 0, 1], 8443, 30000, 0x12, 50, 11);
+        b1_bridge
+            .test_relation_forward_send(&mut b1, &syn_ack, (wall_now, now))
+            .unwrap();
+        let mut reply = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            pump(
+                &mut a1,
+                &mut a2,
+                &mut b1,
+                &mut a1_bridge,
+                &mut a2_bridge,
+                &mut b1_bridge,
+                now,
+                now + 25,
+            );
+            now += 25;
+            if let Ok(length) = a1_tun.recv(&mut buffer) {
+                reply = Some(buffer[..length].to_vec());
+                break;
+            }
+        }
+        assert_eq!(reply.as_deref(), Some(syn_ack.as_slice()));
+        assert!(a1.peering.enforcement.credentials.values().all(|credential| {
+            credential.issuing_network == [2; 6] && credential.subject == a1_id && credential.target == b1_id
+        }));
+        assert!(
+            a1.peering
+                .enforcement
+                .flows
+                .keys()
+                .any(|flow| { flow.relation == relation && flow.initiator == a1_id && flow.target == b1_id })
+        );
     }
 }

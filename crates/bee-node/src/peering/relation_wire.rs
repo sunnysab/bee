@@ -5,8 +5,10 @@
 #[cfg(any(target_os = "linux", windows))]
 use super::{ForwardingIdentity, ForwardingSession};
 use crate::Node;
+use bee_core::routing::reserved_destination;
 use bee_core::{
     Error, NetworkId, NodeId, Result, RpcFailure,
+    management::{DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS},
     packet::PacketView,
     peering::{
         authorization::PeeringRelationId,
@@ -18,7 +20,7 @@ use bee_core::{
     },
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::{IpAddr, SocketAddr},
 };
 
@@ -41,6 +43,7 @@ pub(crate) struct RelationWireState {
     sessions: BTreeMap<(PeeringRelationId, NodeId), RelationSession>,
     remote_addresses: BTreeMap<IpAddr, Vec<(PeeringRelationId, NodeId, u64)>>,
     peer_endpoints: BTreeMap<(PeeringRelationId, NodeId), Vec<PeerEndpoint>>,
+    forward_routes: BTreeMap<(PeeringRelationId, NodeId), (NodeId, u64)>,
     inbox: VecDeque<(PeeringRelationId, NodeId, Vec<u8>)>,
 }
 
@@ -85,6 +88,7 @@ impl RelationWireState {
     pub(crate) fn revoke_access(&mut self, relation: PeeringRelationId) {
         self.pending.retain(|(entry, _, _), _| *entry != relation);
         self.sessions.retain(|(entry, _), _| *entry != relation);
+        self.forward_routes.retain(|(entry, _), _| *entry != relation);
         self.inbox.retain(|(entry, _, _)| *entry != relation);
     }
 
@@ -101,6 +105,7 @@ impl RelationWireState {
         }
         self.remote_addresses.retain(|_, entries| !entries.is_empty());
         self.peer_endpoints.retain(|(entry, _), _| *entry != relation);
+        self.forward_routes.retain(|(entry, _), _| *entry != relation);
         self.inbox.retain(|(entry, _, _)| *entry != relation);
     }
 
@@ -112,6 +117,40 @@ impl RelationWireState {
             entries.retain(|entry| entry.expires > wall);
             !entries.is_empty()
         });
+        self.forward_routes.retain(|_, (_, expires)| *expires > wall);
+    }
+
+    pub(crate) fn register_forward_route(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        forwarder: NodeId,
+        expires: u64,
+        wall: u64,
+    ) {
+        if expires <= wall || forwarder == [0; 32] {
+            return;
+        }
+        self.forward_routes.insert((relation, peer), (forwarder, expires));
+    }
+
+    pub(crate) fn forward_route(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> Option<NodeId> {
+        self.forward_routes
+            .get(&(relation, peer))
+            .filter(|(_, expires)| *expires > wall)
+            .map(|(forwarder, _)| *forwarder)
+    }
+
+    pub(crate) fn forward_routes_for_relation(
+        &self,
+        relation: PeeringRelationId,
+        wall: u64,
+    ) -> Vec<(NodeId, NodeId, u64)> {
+        self.forward_routes
+            .iter()
+            .filter(|((entry, _), (_, expires))| *entry == relation && *expires > wall)
+            .map(|((_, peer), (forwarder, expires))| (*peer, *forwarder, *expires))
+            .collect()
     }
 
     pub(crate) fn session_descriptors(
@@ -124,6 +163,14 @@ impl RelationWireState {
             .filter(|((entry_relation, _), session)| *entry_relation == relation && session.expires > wall)
             .map(|((_, peer), session)| (*peer, session.socket, session.address, session.expires))
             .collect()
+    }
+
+    pub(crate) fn local_member_credential(
+        &self,
+        relation: PeeringRelationId,
+        wall: u64,
+    ) -> Option<PeeringMemberCredential> {
+        self.local_credential(relation, wall)
     }
 
     pub(crate) fn local_credential(&self, relation: PeeringRelationId, wall: u64) -> Option<PeeringMemberCredential> {
@@ -193,6 +240,7 @@ impl RelationWireState {
         &mut self,
         credential: &bee_core::peering::authorization::PeeringAccessCredential,
         local: NodeId,
+        protected: &BTreeSet<IpAddr>,
     ) {
         let (address, remote) = if credential.target == local {
             (credential.source, credential.subject)
@@ -201,6 +249,9 @@ impl RelationWireState {
         } else {
             return;
         };
+        if reserved_destination(address) || protected.contains(&address) {
+            return;
+        }
         let entries = self.remote_addresses.entry(address).or_default();
         if let Some(existing) = entries
             .iter_mut()
@@ -218,26 +269,79 @@ impl RelationWireState {
         socket_v4: Option<usize>,
         socket_v6: Option<usize>,
         wall: u64,
+        protected: &BTreeSet<IpAddr>,
     ) {
         let expires = record.expires;
-        for (address, entries) in &mut self.remote_addresses {
-            entries.retain(|(relation, _, entry_expires)| *relation != record.relation || *entry_expires > expires);
-            let _ = address;
-        }
-        for member in &record.members {
-            for address in &member.addresses {
-                let entries = self.remote_addresses.entry(*address).or_default();
-                if let Some(existing) = entries
-                    .iter_mut()
-                    .find(|(relation, node, _)| *relation == record.relation && *node == member.node)
-                {
-                    existing.2 = expires;
-                } else {
-                    entries.push((record.relation, member.node, expires));
+        if record.fields & DISCOVERY_FIELD_MEMBERS != 0 {
+            // 一条完整成员视图替代该关系旧地址；新记录期限变短也不能保留已移除的旧地址。
+            for entries in self.remote_addresses.values_mut() {
+                entries.retain(|(relation, _, _)| *relation != record.relation);
+            }
+            self.remote_addresses.retain(|_, entries| !entries.is_empty());
+            for member in &record.members {
+                for address in &member.addresses {
+                    if reserved_destination(*address) || protected.contains(address) {
+                        continue;
+                    }
+                    let entries = self.remote_addresses.entry(*address).or_default();
+                    if let Some(existing) = entries
+                        .iter_mut()
+                        .find(|(relation, node, _)| *relation == record.relation && *node == member.node)
+                    {
+                        existing.2 = expires;
+                    } else {
+                        entries.push((record.relation, member.node, expires));
+                    }
                 }
             }
         }
-        self.remote_addresses.retain(|_, entries| !entries.is_empty());
+        if record.fields & DISCOVERY_FIELD_CANDIDATES != 0 {
+            let mut grouped: BTreeMap<(NodeId, bool), Vec<(usize, SocketAddr)>> = BTreeMap::new();
+            for candidate in &record.candidates {
+                let ipv6 = candidate.endpoint.is_ipv6();
+                let socket = if ipv6 { socket_v6 } else { socket_v4 };
+                let Some(socket) = socket else {
+                    continue;
+                };
+                let entries = grouped.entry((candidate.node, ipv6)).or_default();
+                if entries.len() < PEER_ENDPOINT_LIMIT
+                    && !entries.iter().any(|(_, address)| *address == candidate.endpoint)
+                {
+                    entries.push((socket, candidate.endpoint));
+                }
+            }
+            for ((node, ipv6), endpoints) in grouped {
+                let mut entries = self.peer_endpoints.remove(&(record.relation, node)).unwrap_or_default();
+                // 同一地址族的新提示替换旧候选；另一地址族的仍在有效期内的候选保留。
+                entries.retain(|entry| entry.endpoint.is_ipv6() != ipv6 && entry.expires > wall);
+                for (socket, endpoint) in endpoints {
+                    if entries.len() < PEER_ENDPOINT_LIMIT && !entries.iter().any(|entry| entry.endpoint == endpoint) {
+                        entries.push(PeerEndpoint {
+                            socket,
+                            endpoint,
+                            expires,
+                        });
+                    }
+                }
+                if let Some(session) = self.sessions.get(&(record.relation, node))
+                    && !entries.iter().any(|entry| entry.endpoint == session.address)
+                {
+                    self.sessions.remove(&(record.relation, node));
+                }
+                self.pending.retain(|(relation, endpoint, _), pending| {
+                    if *relation != record.relation {
+                        return true;
+                    }
+                    let remote = match &pending.role {
+                        PendingRole::Initiator { remote } | PendingRole::Responder { remote } => *remote,
+                    };
+                    remote != node || entries.iter().any(|entry| entry.endpoint == *endpoint)
+                });
+                if !entries.is_empty() {
+                    self.peer_endpoints.insert((record.relation, node), entries);
+                }
+            }
+        }
         self.peer_endpoints.retain(|_, entries| {
             entries.retain(|entry| {
                 entry.expires > wall
@@ -249,31 +353,30 @@ impl RelationWireState {
             });
             !entries.is_empty()
         });
-        for candidate in &record.candidates {
-            let socket = if candidate.endpoint.is_ipv6() {
-                socket_v6
-            } else {
-                socket_v4
-            };
-            let Some(socket) = socket else {
-                continue;
-            };
-            let entries = self
-                .peer_endpoints
-                .entry((record.relation, candidate.node))
-                .or_default();
-            entries.retain(|entry| entry.expires > wall);
-            if let Some(existing) = entries.iter_mut().find(|entry| entry.endpoint == candidate.endpoint) {
-                existing.socket = socket;
-                existing.expires = existing.expires.max(expires);
-            } else if entries.len() < PEER_ENDPOINT_LIMIT {
-                entries.push(PeerEndpoint {
-                    socket,
-                    endpoint: candidate.endpoint,
-                    expires,
-                });
-            }
+    }
+
+    pub(crate) fn protected_underlay_addresses(&self) -> BTreeSet<IpAddr> {
+        let mut addresses = BTreeSet::new();
+        for entry in self.peer_endpoints.values().flatten() {
+            addresses.insert(entry.endpoint.ip());
         }
+        for session in self.sessions.values() {
+            addresses.insert(session.address.ip());
+        }
+        for (_, endpoint, _) in self.pending.keys() {
+            addresses.insert(endpoint.ip());
+        }
+        addresses
+    }
+
+    pub(crate) fn remote_address_counts(&self, wall: u64) -> Vec<(IpAddr, usize)> {
+        self.remote_addresses
+            .iter()
+            .filter_map(|(address, entries)| {
+                let count = entries.iter().filter(|(_, _, expires)| *expires > wall).count();
+                (count > 0).then_some((*address, count))
+            })
+            .collect()
     }
 }
 
@@ -306,7 +409,11 @@ impl Node {
         Ok(())
     }
 
-    fn relation_context(&self, relation: PeeringRelationId, wall: u64) -> Result<(NetworkId, [u8; 32], u64)> {
+    pub(crate) fn relation_context(
+        &self,
+        relation: PeeringRelationId,
+        wall: u64,
+    ) -> Result<(NetworkId, [u8; 32], u64)> {
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
         let state = self
             .management_state()
@@ -489,6 +596,53 @@ impl Node {
     }
 
     /// 仅解析当前有效目录记录的地址归属，不要求会话已建立。
+    pub(crate) fn peering_relation_protected_addresses(&self) -> BTreeSet<IpAddr> {
+        let mut addresses = self.peering.enforcement.relation_wire.protected_underlay_addresses();
+        if let Ok(endpoints) = self.host_endpoints() {
+            addresses.extend(endpoints);
+        }
+        if let Some(state) = self.management_state() {
+            addresses.extend(state.claims().into_iter().map(|claim| claim.address));
+        }
+        if let Some(view) = self.address_view() {
+            addresses.extend(
+                view.entries
+                    .into_iter()
+                    .filter(|entry| entry.kind != bee_core::management::AddressClaimKind::Guest)
+                    .map(|entry| entry.address),
+            );
+        }
+        addresses
+    }
+
+    pub(crate) fn peering_relation_address_conflict(&self, address: IpAddr, wall: u64) -> bool {
+        self.peering
+            .enforcement
+            .relation_wire
+            .remote_address_counts(wall)
+            .into_iter()
+            .any(|(entry, count)| entry == address && count > 1)
+    }
+
+    /// 为宿主安装远程关系成员的单主机路由；仅唯一且不触碰本机地址/底层端点的地址获准。
+    pub(crate) fn peering_relation_host_routes(&self, wall: u64) -> (Vec<bee_core::routing::CidrPrefix>, usize) {
+        let protected = self.peering_relation_protected_addresses();
+        let mut routes = Vec::new();
+        let mut conflicts = 0usize;
+        for (address, count) in self.peering.enforcement.relation_wire.remote_address_counts(wall) {
+            if count != 1 || reserved_destination(address) || protected.contains(&address) {
+                conflicts += 1;
+                continue;
+            }
+            let length = if address.is_ipv4() { 32 } else { 128 };
+            if let Ok(prefix) = bee_core::routing::CidrPrefix::new(address, length) {
+                routes.push(prefix);
+            }
+        }
+        routes.sort_unstable();
+        (routes, conflicts)
+    }
+
     pub(crate) fn peering_relation_destination(
         &self,
         destination: IpAddr,
@@ -514,6 +668,48 @@ impl Node {
     pub(crate) fn peering_has_active_relation(&self, wall: u64) -> bool {
         self.management_state()
             .is_some_and(|state| state.peering_relations().any(|entry| entry.relation.active_at(wall)))
+    }
+
+    pub(crate) fn peering_relation_send_plaintext(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        plaintext: &[u8],
+        wall: u64,
+    ) -> Result<()> {
+        let session_exists = self
+            .peering
+            .enforcement
+            .relation_wire
+            .sessions
+            .get(&(relation, peer))
+            .is_some_and(|session| session.expires > wall);
+        if !session_exists {
+            return Err(Error::Rpc(RpcFailure::PeeringNotReady));
+        }
+        let frame = {
+            let session = self
+                .peering
+                .enforcement
+                .relation_wire
+                .sessions
+                .get_mut(&(relation, peer))
+                .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+            let ciphertext = session.transport.seal(plaintext)?;
+            RelationTransportFrame { relation, ciphertext }.encode()?
+        };
+        let (socket, address) = self
+            .peering
+            .enforcement
+            .relation_wire
+            .sessions
+            .get(&(relation, peer))
+            .map(|session| (session.socket, session.address))
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+        if self.send_udp_checked(socket, None, address, &frame)? != frame.len() {
+            return Err(Error::Invalid("RELATION_FORWARD_SHORT_WRITE"));
+        }
+        Ok(())
     }
 
     pub(crate) fn peering_relation_send_probe(
@@ -627,6 +823,23 @@ impl Node {
             .relation_wire
             .inbox
             .push_front((relation, peer, packet));
+    }
+
+    pub(crate) fn peering_relation_push_inbox(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        packet: Vec<u8>,
+    ) -> Result<()> {
+        if self.peering.enforcement.relation_wire.inbox.len() >= RELATION_INBOX_LIMIT {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        self.peering
+            .enforcement
+            .relation_wire
+            .inbox
+            .push_back((relation, peer, packet));
+        Ok(())
     }
 
     pub fn peering_relation_session_ready(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> bool {
@@ -948,6 +1161,9 @@ impl Node {
         {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
+        if crate::peering::forward::is_relation_envelope(&plaintext) {
+            return self.peering_forward_relation_datagram(relation, peer, &plaintext, wall, now);
+        }
         if RelationProbe::is_probe(&plaintext) {
             let probe = RelationProbe::decode(&plaintext)?;
             if probe.response {
@@ -1015,6 +1231,90 @@ impl Node {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
+fn directory_refresh_replaces_dynamic_addresses_and_candidates() {
+    use bee_core::management::{DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS};
+    let relation = PeeringRelationId::from_bytes([6; 32]).unwrap();
+    let node1 = [1; 32];
+    let node2 = [2; 32];
+    let record = |members: Vec<(NodeId, Vec<IpAddr>)>, endpoint: SocketAddr, expires: u64| {
+        bee_core::peering::discovery::DirectoryRecord {
+            relation,
+            publisher_network: [2; 6],
+            requester: [3; 32],
+            version: 1,
+            fields: DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_CANDIDATES,
+            members: members
+                .into_iter()
+                .map(|(node, addresses)| bee_core::peering::discovery::DirectoryMember {
+                    node,
+                    group: None,
+                    addresses,
+                    services: Vec::new(),
+                })
+                .collect(),
+            services: Vec::new(),
+            candidates: vec![bee_core::peering::discovery::DirectoryCandidate { node: node1, endpoint }],
+            not_before: 0,
+            expires,
+            issuer: [0; 32],
+            delegation: None,
+            signature: [0; 64],
+        }
+    };
+    let old_endpoint: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+    let new_endpoint: SocketAddr = "127.0.0.1:4100".parse().unwrap();
+    let own = "10.2.0.2".parse().unwrap();
+    let protected = BTreeSet::from([own]);
+    let mut wire = RelationWireState::default();
+    wire.index_directory(
+        &record(
+            vec![
+                (
+                    node1,
+                    vec!["10.2.0.1".parse().unwrap(), own, "127.0.0.1".parse().unwrap()],
+                ),
+                (node2, vec!["10.2.0.1".parse().unwrap()]),
+            ],
+            old_endpoint,
+            200,
+        ),
+        Some(0),
+        Some(1),
+        10,
+        &protected,
+    );
+    let counts = wire.remote_address_counts(20);
+    assert_eq!(
+        counts
+            .iter()
+            .find(|(address, _)| *address == "10.2.0.1".parse::<IpAddr>().unwrap())
+            .map(|(_, count)| *count),
+        Some(2)
+    );
+    assert!(
+        counts
+            .iter()
+            .all(|(address, _)| *address != own && !address.is_loopback())
+    );
+    assert_eq!(wire.test_candidates(relation, node1, 20), vec![(0, old_endpoint)]);
+
+    // 新记录期限更短且换址后，旧地址、旧候选与旧握手不得继续保留。
+    wire.index_directory(
+        &record(vec![(node1, vec!["10.2.0.3".parse().unwrap()])], new_endpoint, 100),
+        Some(0),
+        Some(1),
+        20,
+        &protected,
+    );
+    let counts = wire.remote_address_counts(20);
+    assert_eq!(counts.len(), 1);
+    assert_eq!(counts[0].0, "10.2.0.3".parse::<IpAddr>().unwrap());
+    assert_eq!(wire.test_candidates(relation, node1, 20), vec![(0, new_endpoint)]);
+    assert!(wire.protected_underlay_addresses().contains(&new_endpoint.ip()));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
 fn directory_refresh_keeps_valid_peer_candidates_and_both_families() {
     let relation = PeeringRelationId::from_bytes([4; 32]).unwrap();
     let peer = [2; 32];
@@ -1039,14 +1339,15 @@ fn directory_refresh_keeps_valid_peer_candidates_and_both_families() {
         signature: [0; 64],
     };
     let mut wire = RelationWireState::default();
-    wire.index_directory(&record(v4, 100), Some(0), Some(1), 10);
-    wire.index_directory(&record(v6, 200), Some(0), Some(1), 20);
+    let protected = BTreeSet::new();
+    wire.index_directory(&record(v4, 100), Some(0), Some(1), 10, &protected);
+    wire.index_directory(&record(v6, 200), Some(0), Some(1), 20, &protected);
     let candidates = wire.test_candidates(relation, peer, 30);
     assert_eq!(candidates.len(), 2);
     assert!(candidates.contains(&(0, v4)));
     assert!(candidates.contains(&(1, v6)));
     // 缺少某地址族本机 socket 时只移除该族候选，仍保留其他族有效地址。
-    wire.index_directory(&record(v4, 120), None, Some(1), 30);
+    wire.index_directory(&record(v4, 120), None, Some(1), 30, &protected);
     let candidates = wire.test_candidates(relation, peer, 40);
     assert_eq!(candidates, vec![(1, v6)]);
     wire.prune(101);

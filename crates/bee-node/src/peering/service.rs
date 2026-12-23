@@ -51,6 +51,7 @@ pub(crate) enum PendingServiceContext {
         request: AccessRequest,
         socket: usize,
         endpoint: SocketAddr,
+        forwarder: Option<NodeId>,
     },
     Relay {
         provider: NodeId,
@@ -701,6 +702,7 @@ impl Node {
         request: AccessRequest,
         socket: usize,
         endpoint: SocketAddr,
+        forwarder: Option<NodeId>,
         wall: u64,
         now: u64,
     ) -> Result<()> {
@@ -720,6 +722,7 @@ impl Node {
                 request,
                 socket,
                 endpoint,
+                forwarder,
             },
             wall,
             now,
@@ -808,6 +811,7 @@ impl Node {
                 request,
                 socket,
                 endpoint,
+                forwarder,
             } => {
                 let credential = PeeringAccessCredential::decode(&response.material)?;
                 let (network, root, generation) = {
@@ -834,8 +838,19 @@ impl Node {
                 {
                     return Err(Error::Rpc(RpcFailure::PeeringDenied));
                 }
-                let _ =
-                    self.peering_send_access_query(pending.relation, request, response.material, socket, endpoint)?;
+                if let Some(forwarder) = forwarder {
+                    self.peering_forward_send_access_query(
+                        pending.relation,
+                        request,
+                        response.material,
+                        forwarder,
+                        wall,
+                        now,
+                    )?;
+                } else {
+                    let _ =
+                        self.peering_send_access_query(pending.relation, request, response.material, socket, endpoint)?;
+                }
             }
             PendingServiceContext::Relay {
                 provider,
@@ -1295,11 +1310,13 @@ mod tests {
             )
             .unwrap();
         let record = directory_record(relation, member_id, provider_address);
-        lab.nodes[1]
-            .peering
-            .enforcement
-            .relation_wire
-            .index_directory(&record, Some(0), Some(0), WALL);
+        lab.nodes[1].peering.enforcement.relation_wire.index_directory(
+            &record,
+            Some(0),
+            Some(0),
+            WALL,
+            &std::collections::BTreeSet::new(),
+        );
         lab.nodes[1]
             .peering
             .enforcement
@@ -1514,7 +1531,7 @@ mod tests {
             destination_port: 443,
         };
         lab.nodes[1]
-            .peering_request_access_credential_from_service(relation, request, 0, endpoint, WALL + 10, 10_000)
+            .peering_request_access_credential_from_service(relation, request, 0, endpoint, None, WALL + 10, 10_000)
             .unwrap();
         lab.pump(10_000, 10_200);
         let mut buffer = [0u8; 2048];

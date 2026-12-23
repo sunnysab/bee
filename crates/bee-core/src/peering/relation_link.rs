@@ -400,6 +400,45 @@ impl PeeringMemberCredential {
         Ok(credential)
     }
 
+    /// 验证成员凭据的签发网络、关系、有效期、委派和签名；调用方另行核对主体身份。
+    pub fn verify_for_network(
+        &self,
+        root: [u8; 32],
+        expected_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        now: u64,
+        require_data: bool,
+    ) -> Result<()> {
+        self.validate()?;
+        if self.issuing_network != expected_network
+            || self.relation != expected_relation
+            || !(self.not_before..self.expires).contains(&now)
+            || require_data && !self.data
+            || self.issuer == [0; 32]
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        if self.issuer == root {
+            // 根直接签发。
+        } else {
+            let delegation = self
+                .delegation
+                .as_ref()
+                .ok_or(Error::Rpc(RpcFailure::PeeringIssuerNotDelegated))?;
+            delegation.verify(
+                root,
+                expected_network,
+                expected_relation,
+                DELEGATION_PURPOSE_MEMBER,
+                now,
+            )?;
+            if self.not_before < delegation.not_before || self.expires > delegation.expires {
+                return Err(Error::Rpc(RpcFailure::PeeringDelegationExpired));
+            }
+        }
+        identity::verify_signature(&self.issuer, &signed(CREDENTIAL_DOMAIN, &self.body()), &self.signature)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn verify_for_peer(
         &self,

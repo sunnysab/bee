@@ -801,42 +801,71 @@ impl Bridge {
                 continue;
             }
             let destination = queued.flow.destination;
-            let request = relation_request(queued.relation, node.id(), queued.peer, &queued.flow);
-            let route = node.peering_relation_route(destination, wall);
-            let ready = if route == Some((queued.relation, queued.peer)) {
-                match node.peering_relation_prepare_flow(request, wall, now) {
-                    Ok(ready) => Some(ready),
-                    Err(error) => {
+            let selected = match node.peering_path_select(destination, queued.flow, queued.packet.len(), wall, now) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    self.stats.relation_queue.invalidated += 1;
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                    continue;
+                }
+            };
+            let mut keep = None;
+            match selected {
+                Some((_selected, meta)) if meta.kind == crate::peering::path::PathKind::Direct => {
+                    let request = relation_request(meta.relation, node.id(), meta.peer, &queued.flow);
+                    match node.peering_relation_prepare_flow(request, wall, now) {
+                        Ok(true) => {
+                            match self.local_relation(node, meta.relation, meta.peer, queued.packet, (wall, now)) {
+                                Ok(()) => self.stats.relation_queue.sent(queued.queued_at, now),
+                                Err(error) => {
+                                    self.stats.relation_queue.send_failed += 1;
+                                    self.stats.dropped += 1;
+                                    node.record_drop(error);
+                                }
+                            }
+                        }
+                        Ok(false) => keep = Some(queued),
+                        Err(error) => {
+                            self.stats.relation_queue.invalidated += 1;
+                            self.stats.dropped += 1;
+                            node.record_drop(error);
+                        }
+                    }
+                }
+                Some((_selected, meta)) if meta.kind == crate::peering::path::PathKind::Forwarded => {
+                    match self.local_forwarded(node, meta, queued.flow, &queued.packet, (wall, now)) {
+                        Ok(()) => self.stats.relation_queue.sent(queued.queued_at, now),
+                        Err(Error::Rpc(
+                            RpcFailure::PeeringNotReady | RpcFailure::Conflict | RpcFailure::PeeringMemberInactive,
+                        )) => keep = Some(queued),
+                        Err(error) => {
+                            self.stats.relation_queue.invalidated += 1;
+                            self.stats.dropped += 1;
+                            node.record_drop(error);
+                        }
+                    }
+                }
+                Some(_) => {
+                    self.stats.relation_queue.invalidated += 1;
+                    self.stats.dropped += 1;
+                }
+                None => {
+                    if let Some((relation, peer)) = node.peering_relation_destination(destination, wall) {
+                        let request = relation_request(relation, node.id(), peer, &queued.flow);
+                        let _ = node.peering_relation_demand(request, wall, now);
+                        keep = Some(queued);
+                    } else {
                         self.stats.relation_queue.invalidated += 1;
                         self.stats.dropped += 1;
-                        node.record_drop(error);
-                        None
                     }
                 }
-            } else if node.peering_relation_destination(destination, wall) == Some((queued.relation, queued.peer)) {
-                let _ = node.peering_relation_demand(request, wall, now);
-                Some(false)
-            } else {
-                self.stats.relation_queue.invalidated += 1;
-                self.stats.dropped += 1;
-                None
-            };
-            match ready {
-                Some(true) => match self.local_relation(node, queued.relation, queued.peer, queued.packet, (wall, now))
-                {
-                    Ok(()) => self.stats.relation_queue.sent(queued.queued_at, now),
-                    Err(error) => {
-                        self.stats.relation_queue.send_failed += 1;
-                        self.stats.dropped += 1;
-                        node.record_drop(error);
-                    }
-                },
-                Some(false) => {
-                    blocked.push(key);
-                    self.relation_waiting_bytes += capacity;
-                    remaining.push_back(queued);
-                }
-                None => {}
+            }
+            if let Some(pending) = keep {
+                blocked.push(key);
+                let capacity = pending.packet.capacity();
+                self.relation_waiting_bytes += capacity;
+                remaining.push_back(pending);
             }
         }
         self.relation_waiting = remaining;
@@ -1282,6 +1311,11 @@ impl Bridge {
                 continue;
             }
             let relation_destination = node.peering_relation_destination(flow.destination, clock.0);
+            if relation_destination.is_none() && node.peering_relation_address_conflict(flow.destination, clock.0) {
+                self.stats.dropped += 1;
+                node.record_drop(Error::Rpc(RpcFailure::PeeringEndpointCollision));
+                continue;
+            }
             let privacy_target = node.privacy_relay_member_destination(flow.destination, clock.0);
             let sticky_privacy = privacy_target.is_some_and(|(_, peer)| {
                 self.privacy_flows
@@ -1349,6 +1383,25 @@ impl Bridge {
                                 }
                                 Err(error) => {
                                     node.peering_path_invalidate(selected.path, now);
+                                    self.stats.dropped += 1;
+                                    node.record_drop(error);
+                                }
+                            }
+                        }
+                        crate::peering::path::PathKind::Forwarded => {
+                            match self.local_forwarded(node, meta, flow, &packet, clock) {
+                                Ok(()) => {
+                                    node.peering_path_note_bytes(selected.path, packet_len, true, now);
+                                    self.privacy_flows.remove(&flow);
+                                }
+                                Err(Error::Rpc(
+                                    RpcFailure::PeeringNotReady
+                                    | RpcFailure::Conflict
+                                    | RpcFailure::PeeringMemberInactive,
+                                )) => {
+                                    self.enqueue_relation_waiting(meta.relation, meta.peer, flow, packet, now);
+                                }
+                                Err(error) => {
                                     self.stats.dropped += 1;
                                     node.record_drop(error);
                                 }
@@ -1646,6 +1699,25 @@ impl Bridge {
                     continue;
                 }
             };
+            if flow.protocol == 17
+                && flow.source_port == crate::peering::forward::FORWARD_PORT
+                && flow.destination_port == crate::peering::forward::FORWARD_PORT
+                && local.contains(&flow.destination)
+            {
+                if addresses.get(&flow.source) != Some(&received.peer) {
+                    self.stats.dropped += 1;
+                    continue;
+                }
+                match node.peering_forward_member_packet(received.peer, &received.packet, wall, now) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.stats.dropped += 1;
+                        node.record_drop(error);
+                        continue;
+                    }
+                }
+            }
             if !addresses.contains_key(&flow.destination)
                 && node
                     .peering_import(flow.destination)

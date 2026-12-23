@@ -56,6 +56,7 @@ pub(crate) struct ForwardingSession {
     pub remote: NodeId,
 }
 
+pub(crate) const FORWARD_FEATURE: u64 = 1 << 18;
 const RETRY_MS: u64 = 500;
 const KEEPALIVE_INTERVAL_MS: u64 = 10_000;
 const KEEPALIVE_TIMEOUT_MS: u64 = 3 * KEEPALIVE_INTERVAL_MS;
@@ -78,6 +79,8 @@ mod windows_member;
 #[cfg(windows)]
 pub(crate) use windows_member::MemberMapping;
 mod enforcement;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) mod forward;
 mod mtu;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod path;
@@ -175,6 +178,8 @@ pub(crate) struct Peering {
     pub(crate) enforcement: enforcement::EnforcementState,
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) paths: path::PeeringPaths,
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) forward: forward::ForwardState,
     last_ingress_context: Option<(bee_core::peering::PeerLinkId, PeerContextId)>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,
