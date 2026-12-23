@@ -664,6 +664,9 @@ impl Node {
     ) -> Result<()> {
         let key = (relay_id, provider_address, socket);
         self.peering.enforcement.privacy.prune(wall);
+        if !self.privacy_member_eligible(self.id(), wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+        }
         let frame = {
             let session = self
                 .peering
@@ -1791,6 +1794,22 @@ impl Node {
         responses: &mut Vec<(usize, SocketAddr, Vec<u8>)>,
     ) -> Result<()> {
         let (relay_id, _, _) = provider_key;
+        let relation = self
+            .peering
+            .enforcement
+            .privacy
+            .providers
+            .get(&relay_id)
+            .map(|session| session.relation)
+            .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+        let _ = self.privacy_relation_remote(relation, wall)?;
+        let provider_active = self
+            .management_state()
+            .and_then(|state| state.member(&self.id(), wall))
+            .is_some_and(|member| member.relay);
+        if !provider_active {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+        }
         let plaintext = {
             let session = self
                 .peering
