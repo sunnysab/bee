@@ -71,11 +71,8 @@ impl Node {
             }
             (relations, inactive)
         };
-        if !inactive.is_empty() {
-            for relation in inactive {
-                self.peering.enforcement.clear_relation_runtime(relation);
-            }
-            self.persist_peering_control()?;
+        for relation in inactive {
+            self.peering.enforcement.clear_relation_runtime(relation);
         }
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         for relation in relations {
