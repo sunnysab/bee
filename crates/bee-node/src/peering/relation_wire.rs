@@ -230,7 +230,7 @@ impl Node {
         relay: bool,
         wall: u64,
     ) -> Result<()> {
-        let (network, generation, relation_expires, member_group) = {
+        let (network, generation, relation_expires, member_group, member_expires) = {
             let state = self
                 .management_state()
                 .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
@@ -250,9 +250,10 @@ impl Node {
                 entry.relation.generation,
                 entry.relation.expires,
                 member.group.map(|value| value.get()),
+                member.expires,
             )
         };
-        let expires = relation_expires.min(wall.saturating_add(60));
+        let expires = relation_expires.min(member_expires).min(wall.saturating_add(60));
         if expires <= wall {
             return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
         }
