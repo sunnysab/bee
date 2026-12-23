@@ -394,6 +394,7 @@ pub struct Bridge {
         BTreeMap<bee_core::multicast::membership::MembershipKey, bee_core::multicast::membership::FilterState>,
     membership_denials: BTreeMap<bee_core::multicast::membership::MembershipKey, &'static str>,
     interface_locals: Vec<IpAddr>,
+    privacy_flows: BTreeMap<FlowKey, (NodeId, u64)>,
     membership_dirty: bool,
     last_authorization_revision: Option<crate::management::MulticastAuthorizationRevision>,
     local_multicast: bee_core::multicast::authorization::LocalMulticastSelection,
@@ -771,6 +772,7 @@ impl Bridge {
         self.reading = false;
         self.delivery_pending = false;
         node.check_host_routes()?;
+        self.privacy_flows.retain(|_, (_, at)| now.saturating_sub(*at) < 60_000);
         let view = self.refresh_view(node, now)?;
         if view.is_some() {
             self.reconcile_effective_membership(node, now);
@@ -920,7 +922,10 @@ impl Bridge {
             let sent = match queued.source {
                 WaitingSource::Tun(packet) if !node.mesh_path_ready(peer, now) => {
                     match self.local_privacy_relay(node, peer, packet, clock) {
-                        Ok(()) => true,
+                        Ok(()) => {
+                            self.privacy_flows.insert(flow, (peer, now));
+                            true
+                        }
                         Err(error) => {
                             self.stats.dropped += 1;
                             node.record_drop(error);
@@ -1030,6 +1035,32 @@ impl Bridge {
                     continue;
                 }
             };
+            let privacy_peer = node.privacy_relay_member_route(flow.destination, clock.0);
+            let sticky_privacy = privacy_peer.is_some_and(|peer| {
+                self.privacy_flows
+                    .get(&flow)
+                    .is_some_and(|(entry_peer, at)| *entry_peer == peer && now.saturating_sub(*at) < 60_000)
+            });
+            if sticky_privacy {
+                let peer = privacy_peer.expect("checked sticky peer");
+                if !node.peering_relation_owns_address(flow.source, clock.0) {
+                    self.stats.dropped += 1;
+                    continue;
+                }
+                self.flush_member_batch(node, &mut batch, now)?;
+                match self.local_privacy_relay(node, peer, packet, clock) {
+                    Ok(()) => {
+                        self.privacy_flows.insert(flow, (peer, now));
+                    }
+                    Err(error) => {
+                        self.privacy_flows.remove(&flow);
+                        self.stats.dropped += 1;
+                        node.record_drop(error);
+                    }
+                }
+                continue;
+            }
+            self.privacy_flows.remove(&flow);
             if let Some((relation, peer)) = node.peering_relation_route(flow.destination, clock.0) {
                 if !node.peering_relation_owns_address(flow.source, clock.0) {
                     self.stats.dropped += 1;
@@ -1042,7 +1073,7 @@ impl Bridge {
                 }
                 continue;
             }
-            if let Some(peer) = node.privacy_relay_member_route(flow.destination, clock.0)
+            if let Some(peer) = privacy_peer
                 && !(addresses.get(&flow.destination) == Some(&peer) && node.mesh_path_ready(peer, now))
             {
                 if !node.peering_relation_owns_address(flow.source, clock.0) {
@@ -1050,9 +1081,14 @@ impl Bridge {
                     continue;
                 }
                 self.flush_member_batch(node, &mut batch, now)?;
-                if let Err(error) = self.local_privacy_relay(node, peer, packet, clock) {
-                    self.stats.dropped += 1;
-                    node.record_drop(error);
+                match self.local_privacy_relay(node, peer, packet, clock) {
+                    Ok(()) => {
+                        self.privacy_flows.insert(flow, (peer, now));
+                    }
+                    Err(error) => {
+                        self.stats.dropped += 1;
+                        node.record_drop(error);
+                    }
                 }
                 continue;
             }
