@@ -82,6 +82,7 @@ struct ProviderSession {
     max_circuits: u16,
     max_pending: u16,
     max_bytes_per_sec: u32,
+    max_queued_bytes: u32,
 }
 
 struct HolderPending {
@@ -286,7 +287,8 @@ fn channel_quota(left: &ProviderSession, right: &ProviderSession) -> RelayQuota 
     RelayQuota {
         max_channels: usize::from(left.max_circuits.min(right.max_circuits)).max(1),
         max_pending: usize::from(left.max_pending.min(right.max_pending)),
-        max_queued_bytes: RELAY_QUOTA_QUEUED,
+        max_queued_bytes: usize::try_from(left.max_queued_bytes.min(right.max_queued_bytes))
+            .unwrap_or(RELAY_QUOTA_QUEUED),
         max_bytes_per_window: u64::from(left.max_bytes_per_sec.min(right.max_bytes_per_sec)).max(1),
         window_ms: 1_000,
     }
@@ -1145,10 +1147,10 @@ impl Node {
                     return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
                 }
                 let key = relay_session_key(&transport.binding());
-                let max_sessions = self
+                let (max_sessions, max_queued_bytes) = self
                     .management_state()
                     .and_then(|state| state.peering_resources(&pending.relation.bytes()))
-                    .map(|entry| usize::from(entry.policy.max_sessions))
+                    .map(|entry| (usize::from(entry.policy.max_sessions), entry.policy.max_queued_bytes))
                     .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
                 let active_sessions = self
                     .peering
@@ -1184,6 +1186,7 @@ impl Node {
                         max_circuits: registered.max_circuits,
                         max_pending: registered.max_pending,
                         max_bytes_per_sec: registered.max_bytes_per_sec,
+                        max_queued_bytes,
                     },
                 );
                 Ok(())
