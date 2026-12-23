@@ -106,6 +106,13 @@ impl PrivacyWireState {
         self.holder_expiry(relation, wall).is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn established_holder(&self, relation: PeeringRelationId, wall: u64) -> bool {
+        self.holders
+            .values()
+            .any(|session| session.relation == relation && session.expires > wall)
+    }
+
     pub(crate) fn rendezvous_snapshot(&self) -> Vec<(PeeringRelationId, usize, SocketAddr, [u8; 32])> {
         self.rendezvous_controls
             .iter()

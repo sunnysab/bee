@@ -915,15 +915,21 @@ impl Node {
 mod tests {
     use super::*;
     use crate::autonomy::tests::Lab;
+    use crate::service::bridge::Bridge;
     use bee_core::{
         management::{
-            self as gov, Action, DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS, OpId, PeeringAccessRule,
-            PeeringMemberSelector, PortRange,
+            self as gov, Action, DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS, Op, OpId, OperationClaims,
+            PERMANENT, PeeringAccessRule, PeeringMemberSelector, PortRange,
         },
+        membership::{Ticket, TicketClaims},
         peering::{
             authorization::{AccessDirection, PeeringAccessQuery, PeeringIssuerDelegation, PeeringPurpose},
             discovery::{DirectoryCacheKey, DirectoryCandidate, DirectoryMember, DirectoryRecord},
         },
+    };
+    use std::{
+        net::IpAddr,
+        time::{Duration, Instant},
     };
 
     const WALL: u64 = 1_000;
@@ -946,6 +952,41 @@ mod tests {
             purpose: PeeringPurpose::Discovery,
             policy_op,
         }
+    }
+
+    fn tcp_packet(
+        source: [u8; 4],
+        destination: [u8; 4],
+        source_port: u16,
+        destination_port: u16,
+        flags: u8,
+        sequence: u32,
+        acknowledgement: u32,
+    ) -> Vec<u8> {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[24..28].copy_from_slice(&sequence.to_be_bytes());
+        packet[28..32].copy_from_slice(&acknowledgement.to_be_bytes());
+        packet[32] = 0x50;
+        packet[33] = flags;
+        packet[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        let mut sum: u32 = packet[..20]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|word| u32::from(u16::from_be_bytes(*word)))
+            .sum();
+        while sum > u32::from(u16::MAX) {
+            sum = (sum & u32::from(u16::MAX)) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        packet
     }
 
     fn directory_record(
@@ -1546,6 +1587,366 @@ mod tests {
         assert_eq!(credential.issuer, service_public);
         assert_eq!(credential.subject, lab.nodes[1].id());
         assert_eq!(credential.target, REMOTE_TARGET);
+    }
+
+    #[test]
+    fn ordinary_members_complete_privacy_relay_application_traffic() {
+        let remote_root = Identity::generate().unwrap();
+        let provider_identity = Identity::generate().unwrap();
+        let provider_id = provider_identity.id();
+        let mut lab = Lab::with_prepared_management(3, true, crate::Limits::default(), |root, identities, dir| {
+            let relation = PeeringRelationId::derive([7; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
+            let state = Lab::management_state(
+                root,
+                identities,
+                true,
+                vec![
+                    Action::PutPeeringRelation(gov::PeeringRelation {
+                        remote_network: [2; 6],
+                        remote_root: remote_root.public(),
+                        generation: 1,
+                        not_before: WALL - 1,
+                        expires: WALL + 400,
+                        expected_op: OpId::NONE,
+                        enabled: true,
+                    }),
+                    Action::PutPeeringRelayPolicy(gov::PeeringRelayPolicy {
+                        relation,
+                        role: gov::RelayPolicyRole::Borrow,
+                        version: 1,
+                        members: PeeringMemberSelector::Dynamic {
+                            group: None,
+                            include_future: true,
+                        },
+                        providers: PeeringMemberSelector::Fixed(provider_id),
+                        max_circuits: 4,
+                        max_pending: 2,
+                        max_queued_bytes: 1_000_000,
+                        max_bytes_per_sec: 1_000_000,
+                        valid_until: WALL + 300,
+                        expected_op: OpId::NONE,
+                        enabled: true,
+                    }),
+                    Action::PutPeeringResources(gov::PeeringResourcesPolicy {
+                        relation,
+                        version: 1,
+                        access_forward: false,
+                        relay_forward: true,
+                        max_sessions: 4,
+                        max_circuits: 4,
+                        max_pending: 2,
+                        max_queued_bytes: 1_000_000,
+                        max_bytes_per_sec: 1_000_000,
+                        valid_until: WALL + 300,
+                        expected_op: OpId::NONE,
+                        enabled: true,
+                    }),
+                ],
+            );
+            Lab::management_configs(root, identities, dir, &state)
+        });
+        let relation = PeeringRelationId::derive([7; 6], &lab.root.public(), [2; 6], &remote_root.public()).unwrap();
+        let service_id = lab.nodes[0].id();
+        let x_id = lab.nodes[1].id();
+        let y_id = lab.nodes[2].id();
+        let service_public = lab.nodes[0].identity.public();
+        assert!(lab.nodes[1].peering_issuer_delegation(relation).is_none());
+        assert!(lab.nodes[2].peering_issuer_delegation(relation).is_none());
+
+        let provider_ticket = Ticket::sign(
+            TicketClaims {
+                network: [2; 6],
+                subject: provider_identity.public(),
+                revision: 1,
+                not_before: WALL,
+                expires: u64::MAX,
+                relay: true,
+                data: true,
+                revoked: false,
+            },
+            &remote_root,
+        )
+        .unwrap();
+        let mut provider_state = gov::State::new([2; 6], remote_root.public(), 1).unwrap();
+        let provider_actions = vec![
+            Action::AddMember(gov::AddMember {
+                group: None,
+                node: provider_id,
+                expires: PERMANENT,
+                relay: true,
+                data: true,
+            }),
+            Action::PutPeeringRelation(gov::PeeringRelation {
+                remote_network: [7; 6],
+                remote_root: lab.root.public(),
+                generation: 1,
+                not_before: WALL - 1,
+                expires: WALL + 400,
+                expected_op: OpId::NONE,
+                enabled: true,
+            }),
+            Action::PutPeeringRelayPolicy(gov::PeeringRelayPolicy {
+                relation,
+                role: gov::RelayPolicyRole::Provide,
+                version: 1,
+                members: PeeringMemberSelector::Dynamic {
+                    group: None,
+                    include_future: true,
+                },
+                providers: PeeringMemberSelector::Fixed(provider_id),
+                max_circuits: 4,
+                max_pending: 2,
+                max_queued_bytes: 1_000_000,
+                max_bytes_per_sec: 1_000_000,
+                valid_until: WALL + 300,
+                expected_op: OpId::NONE,
+                enabled: true,
+            }),
+            Action::PutPeeringResources(gov::PeeringResourcesPolicy {
+                relation,
+                version: 1,
+                access_forward: false,
+                relay_forward: true,
+                max_sessions: 4,
+                max_circuits: 4,
+                max_pending: 2,
+                max_queued_bytes: 1_000_000,
+                max_bytes_per_sec: 1_000_000,
+                valid_until: WALL + 300,
+                expected_op: OpId::NONE,
+                enabled: true,
+            }),
+        ];
+        for action in provider_actions {
+            let op = Op::signed(
+                &remote_root,
+                OperationClaims {
+                    network: [2; 6],
+                    epoch: 1,
+                    author_seq: provider_state.next_root_sequence().unwrap(),
+                    issued: WALL,
+                    expires: PERMANENT,
+                    capability_proof: OpId::NONE,
+                    parents: Vec::new(),
+                },
+                action,
+            )
+            .unwrap();
+            let commit = provider_state.prepare(op, &remote_root, WALL).unwrap();
+            provider_state.accept(commit).unwrap();
+        }
+        let provider_sequence = lab.dir.join("provider");
+        let mut provider_management = bee_local_config::management_store::Config {
+            state_file: provider_sequence.with_extension("management"),
+            governance_public: remote_root.public(),
+            realm: [1; 16].try_into().unwrap(),
+            epoch: 1,
+            initialize: true,
+        };
+        bee_local_config::management_store::initialize_rejoin(
+            &provider_management,
+            [2; 6],
+            provider_id,
+            provider_state,
+        )
+        .unwrap();
+        provider_management.initialize = false;
+        let provider_config = crate::enrollment::Config {
+            ticket: provider_ticket,
+            authorities: vec![remote_root.public()],
+            management: provider_management,
+            sequence_file: provider_sequence,
+        };
+        let mut provider = Node::bind_member(
+            provider_identity,
+            provider_config,
+            &["127.0.0.1:0".parse().unwrap()],
+            crate::Limits::default(),
+            WALL,
+            0,
+        )
+        .unwrap();
+
+        let delegation = PeeringIssuerDelegation::sign(
+            &lab.root,
+            [7; 6],
+            relation,
+            service_public,
+            DELEGATION_PURPOSE_MEMBER | DELEGATION_PURPOSE_RELAY,
+            WALL,
+            WALL + 300,
+        )
+        .unwrap();
+        lab.nodes[0]
+            .install_peering_issuer_delegation(&delegation.encode(), WALL + 1)
+            .unwrap();
+        let rendezvous_key = [5u8; 32];
+        let rendezvous_address = lab.nodes[0].transports.udp_local(0).unwrap();
+        lab.nodes[0]
+            .privacy_relay_set_rendezvous_endpoint(relation, rendezvous_address, 0, rendezvous_key, WALL + 1)
+            .unwrap();
+        lab.pump(0, 10_000);
+        assert!(lab.nodes[1].session_engine.hop_preferred.contains_key(&service_id));
+        assert!(lab.nodes[2].session_engine.hop_preferred.contains_key(&service_id));
+
+        let provider_address = provider.transports.udp_local(0).unwrap();
+        for index in [1usize, 2] {
+            let requester = lab.nodes[index].id();
+            let record = DirectoryRecord {
+                relation,
+                publisher_network: [2; 6],
+                requester,
+                version: 1,
+                fields: DISCOVERY_FIELD_CANDIDATES,
+                members: Vec::new(),
+                services: Vec::new(),
+                candidates: vec![DirectoryCandidate {
+                    node: provider_id,
+                    endpoint: provider_address,
+                }],
+                not_before: WALL - 1,
+                expires: WALL + 300,
+                issuer: [0; 32],
+                delegation: None,
+                signature: [0; 64],
+            };
+            let key = key_for(&mut lab.nodes[index], relation);
+            lab.nodes[index]
+                .peering
+                .enforcement
+                .directory
+                .insert(key, Some(record.clone()), WALL + 300, WALL + 10)
+                .unwrap();
+            lab.nodes[index].peering.enforcement.relation_wire.index_directory(
+                &record,
+                Some(0),
+                Some(0),
+                WALL,
+                &std::collections::BTreeSet::new(),
+            );
+            lab.nodes[index]
+                .peering
+                .enforcement
+                .directory_refreshed
+                .insert(relation, WALL + 10);
+        }
+
+        let pump_both = |lab: &mut Lab, provider: &mut Node, start: u64, end: u64| {
+            for now in (start..=end).step_by(25) {
+                lab.pump(now, now);
+                let wall = WALL + now / 1000;
+                provider.poll(wall, now).unwrap();
+                lab.pump(now, now);
+                provider.poll(wall, now).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let mut now = 10_000u64;
+        lab.nodes[1].peering_material_tick(WALL + 10, now).unwrap();
+        lab.nodes[2].peering_material_tick(WALL + 10, now).unwrap();
+        pump_both(&mut lab, &mut provider, now, now + 1_000);
+        now += 1_000;
+        let credential = lab.nodes[1]
+            .peering
+            .enforcement
+            .relation_wire
+            .local_credential(relation, WALL + 11)
+            .expect("service-issued member credential");
+        assert_eq!(credential.issuer, service_public);
+        assert!(credential.delegation.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !(lab.nodes[1]
+            .peering
+            .enforcement
+            .privacy
+            .established_holder(relation, WALL + now / 1000)
+            && lab.nodes[2]
+                .peering
+                .enforcement
+                .privacy
+                .established_holder(relation, WALL + now / 1000))
+        {
+            assert!(Instant::now() < deadline, "privacy relay holder did not establish");
+            pump_both(&mut lab, &mut provider, now, now + 25);
+            now += 50;
+        }
+        let wall = WALL + now / 1000;
+        lab.nodes[2].privacy_relay_tick(relation, wall).unwrap();
+        pump_both(&mut lab, &mut provider, now, now + 100);
+        now += 100;
+        let wall = WALL + now / 1000;
+        assert!(lab.nodes[1].privacy_relay_request_member(y_id, wall).unwrap());
+        pump_both(&mut lab, &mut provider, now, now + 100);
+        now += 100;
+        let wall = WALL + now / 1000;
+        lab.nodes[1].privacy_relay_tick(relation, wall).unwrap();
+        while !(lab.nodes[1].privacy_relay_member_ready(y_id, WALL + now / 1000)
+            && lab.nodes[2].privacy_relay_member_ready(x_id, WALL + now / 1000))
+        {
+            assert!(Instant::now() < deadline, "privacy member session did not establish");
+            pump_both(&mut lab, &mut provider, now, now + 25);
+            now += 50;
+        }
+        let wall = WALL + now / 1000;
+        lab.nodes[1].peering_material_tick(wall, now).unwrap();
+        lab.nodes[2].peering_material_tick(wall, now).unwrap();
+        let y_address: IpAddr = "10.0.0.3".parse().unwrap();
+        assert_eq!(lab.nodes[1].privacy_relay_member_route(y_address, wall), Some(y_id));
+
+        let (x_device, x_tun) = bee_platform::tun::Tun::test_pair().unwrap();
+        let (y_device, y_tun) = bee_platform::tun::Tun::test_pair().unwrap();
+        y_tun.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        x_tun.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut x_bridge = Bridge::host(
+            x_device,
+            bee_platform::routes::Routes::new(std::process::id(), 21, "test").unwrap(),
+        );
+        let mut y_bridge = Bridge::host(
+            y_device,
+            bee_platform::routes::Routes::new(std::process::id(), 22, "test").unwrap(),
+        );
+        let syn = tcp_packet([10, 0, 0, 2], [10, 0, 0, 3], 30000, 8443, 0x02, 10, 0);
+        x_bridge
+            .test_privacy_relay_send(&mut lab.nodes[1], &syn, (wall, now))
+            .unwrap();
+        pump_both(&mut lab, &mut provider, now, now + 1_000);
+        now += 1_000;
+        let wall = WALL + now / 1000;
+        y_bridge
+            .test_privacy_relay_receive(&mut lab.nodes[2], (wall, now))
+            .unwrap();
+        let mut buffer = [0u8; 1500];
+        let length = y_tun.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..length], syn.as_slice());
+        let syn_ack = tcp_packet([10, 0, 0, 3], [10, 0, 0, 2], 8443, 30000, 0x12, 50, 11);
+        y_bridge
+            .test_privacy_relay_send(&mut lab.nodes[2], &syn_ack, (wall, now))
+            .unwrap();
+        pump_both(&mut lab, &mut provider, now, now + 1_000);
+        now += 1_000;
+        let wall = WALL + now / 1000;
+        x_bridge
+            .test_privacy_relay_receive(&mut lab.nodes[1], (wall, now))
+            .unwrap();
+        let length = x_tun.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..length], syn_ack.as_slice());
+
+        let provider_status = serde_json::to_string(&provider.peering_relation_status(wall, now)).unwrap();
+        let x_hex = crate::management_rpc::hex(&x_id);
+        let y_hex = crate::management_rpc::hex(&y_id);
+        let x_public_hex = crate::management_rpc::hex(&lab.nodes[1].identity.public());
+        let y_public_hex = crate::management_rpc::hex(&lab.nodes[2].identity.public());
+        for secret in [&x_hex, &y_hex, &x_public_hex, &y_public_hex] {
+            assert!(!provider_status.contains(secret));
+        }
+        let status = provider.peering_relation_status(wall, now);
+        let relation_status = status
+            .iter()
+            .find(|entry| entry.relation == crate::management_rpc::hex(&relation.bytes()))
+            .expect("provider relation status");
+        assert!(relation_status.forwarded_frames >= 2);
+        assert!(relation_status.forwarded_bytes >= (syn.len() + syn_ack.len()) as u64);
     }
 
     #[test]
