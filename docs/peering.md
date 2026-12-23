@@ -253,7 +253,7 @@ bee peering observation "${observe[@]}"
 
 凭据和撤销材料可通过本地安装接口交给节点；Linux 在线成员可分别使用 `bee peering install-access-credential FILE` 和 `bee peering install-revocation FILE` 安装原始二进制 PAC1、PRV1 文件，按需指定 `--socket`、`--instance`、`--admin-key` 和幂等 `--key`。节点接口会再核对本地治理关系中固定的远端网络与根，不能凭凭据自带公钥建立信任。关闭关系会撤销全部用途，禁用或删除单项规则不清除其他用途的中继。
 
-本机通过 `bee peering install-issuer-delegation FILE` 安装治理根签发给本节点的原始二进制 PID1 委托；通过 `bee peering set-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR` 登记关系入口；通过 `bee peering set-rendezvous-endpoint --relation HEX --bind-socket N --endpoint ADDR --key-file FILE` 登记隐私中继会合服务和 32 字节本网共享会合密钥。`HEX` 是 32 字节关系 ID 的 64 位小写十六进制，`N` 是本机 UDP 绑定索引，`ADDR` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port`。三个命令支持 `--socket PATH`、`--instance`、`--admin-key` 和幂等 `--key`。委托、入口和会合配置写入管理状态目录的 `peering-control` 文件（`0600`），重启时只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目；访问凭据、活动会话和临时注册不持久化，重启后重新建立，旧 key 只回读收据。
+本机通过 `bee peering install-issuer-delegation FILE` 安装治理根签发给本节点的原始二进制 PID1 委托；通过 `bee peering set-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR` 登记关系入口；通过 `bee peering set-rendezvous-endpoint --relation HEX --bind-socket N --endpoint ADDR --key-file FILE` 登记隐私中继会合服务和 32 字节本网共享会合密钥。`HEX` 是 32 字节关系 ID 的 64 位小写十六进制，`N` 是本机 UDP 绑定索引，`ADDR` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port`。三个命令支持 `--socket PATH`、`--instance`、`--admin-key` 和幂等 `--key`。委托、入口、会合配置和访问凭据写入管理状态目录的 `peering-control` 文件（`0600`），重启时只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目；活动会话和临时注册不持久化，重启后重新建立，旧 key 只回读收据。
 
 存在可用签发者时，周期调度发送签名的 `PDQ1` 目录查询，校验并缓存对端受限 `PDR1`，再按本侧 `local-to-remote` 规则、治理地址声明和对端目录构造具体请求，用 `PAQ1` 携带本侧 `PAC1` 申请对端凭据。对端独立评估本地规则后安装本侧凭据、返回本网络签发的 `PAC1`。每端仍须核对本地规则、撤销水位和凭据期限。
 

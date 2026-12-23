@@ -7,7 +7,7 @@ use crate::Node;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bee_core::{
     Error, Result, encoding,
-    peering::authorization::{PeeringIssuerDelegation, PeeringRelationId},
+    peering::authorization::{PeeringAccessCredential, PeeringIssuerDelegation, PeeringRelationId},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,6 +29,8 @@ struct PeeringControlFile {
     bootstrap: Vec<BootstrapEntry>,
     #[serde(default)]
     rendezvous: Vec<RendezvousEntry>,
+    #[serde(default)]
+    credentials: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,6 +123,25 @@ impl Node {
                 let key = encoding::decode::<32>(&entry.key).ok_or(Error::Invalid("PEERING_CONTROL_KEY"))?;
                 let _ = self.privacy_relay_set_rendezvous_endpoint(relation, endpoint, socket, key, wall);
             }
+            for encoded in &store.credentials {
+                let bytes = STANDARD.decode(encoded).map_err(|_| {
+                    Error::Decode(bee_core::DecodeError::InvalidValue {
+                        field: "peering control credential",
+                        reason: "invalid base64",
+                    })
+                })?;
+                let Ok(credential) = PeeringAccessCredential::decode(&bytes) else {
+                    continue;
+                };
+                let Some((network, root)) = self.management_state().and_then(|state| {
+                    state
+                        .peering_relation(&credential.relation.bytes())
+                        .map(|entry| (entry.relation.remote_network, entry.relation.remote_root))
+                }) else {
+                    continue;
+                };
+                let _ = self.install_peering_access_credential(&bytes, network, credential.relation, root, wall);
+            }
             Ok(())
         })();
         if let Err(error) = loaded {
@@ -157,6 +178,9 @@ impl Node {
                 endpoint: endpoint.to_string(),
                 key: encoding::hex(&key),
             });
+        }
+        for credential in enforcement.credentials.values() {
+            store.credentials.push(STANDARD.encode(credential.encode()?));
         }
         let bytes = serde_json::to_vec(&store).map_err(|_| Error::Invalid("PEERING_CONTROL_ENCODE"))?;
         if bytes.len() > CONTROL_MAX_BYTES {
@@ -214,7 +238,10 @@ mod tests {
         identity::Identity,
         management::{self as gov, Action, Op, OperationClaims, PERMANENT},
         membership::{Ticket, TicketClaims},
-        peering::authorization::{DELEGATION_PURPOSE_DISCOVERY, PeeringIssuerDelegation},
+        peering::authorization::{
+            AccessDirection, AccessRequest, DELEGATION_PURPOSE_DISCOVERY, PROTOCOL_TCP, PeeringAccessCredential,
+            PeeringIssuerDelegation,
+        },
     };
     use std::sync::Arc;
 
@@ -260,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn control_file_restores_delegation_bootstrap_and_rendezvous() {
+    fn control_file_restores_delegation_bootstrap_rendezvous_and_credentials() {
         let dir = TempDir::new("bee-peering-control");
         let root = Identity::generate().unwrap();
         let identity = Identity::generate().unwrap();
@@ -302,6 +329,30 @@ mod tests {
         let key = [7u8; 32];
         node.privacy_relay_set_rendezvous_endpoint(relation, service, 0, key, WALL)
             .unwrap();
+        let request = AccessRequest {
+            relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: [0x21; 32],
+            target: node.id(),
+            initiator_address: "10.2.0.9".parse().unwrap(),
+            target_address: "10.1.0.9".parse().unwrap(),
+            protocol: PROTOCOL_TCP,
+            source_port: 30000,
+            destination_port: 8443,
+        };
+        let credential = PeeringAccessCredential::new(relation, [2; 6], &request, 1, 1, WALL - 1, WALL + 100)
+            .unwrap()
+            .sign(&remote_root)
+            .unwrap();
+        node.install_peering_access_credential(
+            &credential.encode().unwrap(),
+            [2; 6],
+            relation,
+            remote_root.public(),
+            WALL,
+        )
+        .unwrap();
+        let digest = credential.digest().unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -311,8 +362,10 @@ mod tests {
         node.peering.enforcement.issuer_delegations.clear();
         node.peering.enforcement.directory_endpoints.clear();
         node.peering.enforcement.privacy.rendezvous_controls.clear();
+        node.peering.enforcement.credentials.clear();
         node.attach_peering_control_file(&path, WALL).unwrap();
         assert_eq!(node.peering_issuer_delegation(relation), Some(&delegation));
+        assert!(node.peering.enforcement.credentials.contains_key(&digest));
         assert_eq!(
             node.peering.enforcement.directory_endpoints.get(&relation),
             Some(&(0, bootstrap))

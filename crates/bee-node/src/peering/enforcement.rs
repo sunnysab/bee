@@ -1329,7 +1329,9 @@ impl Node {
             .enforcement
             .relation_wire
             .index_credential(&credential, self.id());
-        self.peering.enforcement.install_credential(credential, wall)
+        self.peering.enforcement.install_credential(credential, wall)?;
+        self.persist_peering_control()?;
+        Ok(())
     }
 
     /// 验证并应用对端根签发的撤销水位。
