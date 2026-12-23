@@ -30,6 +30,7 @@ pub(super) struct Host {
     next_check: u64,
     dad_deadline: u64,
     ring_full: u64,
+    privacy_flows: BTreeMap<FlowKey, (NodeId, u64)>,
     waiting: Vec<WaitingPacket>,
     waiting_bytes: usize,
 }
@@ -71,7 +72,12 @@ fn gateway_allowed(node: &Node, gateway: NodeId, now: u64) -> bool {
 }
 
 impl Host {
-    pub async fn prepare(network: bee_core::NetworkId, member: NodeId, state_dir: &Path) -> Result<TunnelIdentity> {
+    pub async fn prepare(
+        network: bee_core::NetworkId,
+        member: NodeId,
+        state_dir: &Path,
+        profile: &str,
+    ) -> Result<TunnelIdentity> {
         // 网络与成员共同标识一个本机实例。重建适配器后仍能匹配原来的接口规则。
         use sha2::{Digest, Sha256};
         let digest = Sha256::new()
@@ -80,7 +86,12 @@ impl Host {
             .chain_update(member)
             .finalize();
         let slot_file = state_dir.join("windows-adapter");
-        Ok(TunnelIdentity::prepare(*digest.first_chunk::<16>().expect("SHA-256 digest"), Some(&slot_file)).await?)
+        Ok(TunnelIdentity::prepare(
+            *digest.first_chunk::<16>().expect("SHA-256 digest"),
+            Some(&slot_file),
+            profile,
+        )
+        .await?)
     }
 
     pub fn open(node: &mut Node, identity: TunnelIdentity) -> Result<Self> {
@@ -94,6 +105,7 @@ impl Host {
             next_check: 0,
             dad_deadline: 0,
             ring_full: 0,
+            privacy_flows: BTreeMap::new(),
             waiting: Vec::new(),
             waiting_bytes: 0,
         })
@@ -170,6 +182,7 @@ impl Host {
     }
 
     pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
+        self.privacy_flows.retain(|_, (_, at)| now.saturating_sub(*at) < 60_000);
         let Some(view) = node.address_view() else {
             self.discard_waiting(node);
             node.withdraw_address_forwarding();
@@ -252,14 +265,28 @@ impl Host {
                     if packet.len() > MTU || !self.plan.addresses.contains(&flow.source) {
                         return Err(Error::Invalid("WINDOWS_HOST_SOURCE_OR_MTU"));
                     }
+                    let privacy_peer = node.privacy_relay_member_route(flow.destination, wall);
+                    let sticky_privacy = privacy_peer.is_some_and(|peer| {
+                        self.privacy_flows
+                            .get(&flow)
+                            .is_some_and(|(entry_peer, at)| *entry_peer == peer && now.saturating_sub(*at) < 60_000)
+                    });
+                    if sticky_privacy {
+                        let peer = privacy_peer.expect("checked sticky peer");
+                        node.privacy_relay_member_send_ip(peer, &packet, wall, now)?;
+                        self.privacy_flows.insert(flow, (peer, now));
+                        return Ok(());
+                    }
+                    self.privacy_flows.remove(&flow);
                     if let Some((relation, peer)) = node.peering_relation_route(flow.destination, wall) {
                         node.peering_relation_send_ip(relation, peer, &packet, wall, now)?;
                         return Ok(());
                     }
-                    if let Some(peer) = node.privacy_relay_member_route(flow.destination, wall)
+                    if let Some(peer) = privacy_peer
                         && !(peers.get(&flow.destination) == Some(&peer) && node.mesh_path_ready(peer, now))
                     {
                         node.privacy_relay_member_send_ip(peer, &packet, wall, now)?;
+                        self.privacy_flows.insert(flow, (peer, now));
                         return Ok(());
                     }
                     let peer = member_peer(node, &self.plan, &peers, flow.source, flow.destination, now)
@@ -333,12 +360,14 @@ impl Host {
                 return true;
             }
             // 进入发送流程后即使报错也不能重发。
-            let result = if !node.mesh_path_ready(peer, now) {
-                node.privacy_relay_member_send_ip(peer, &queued.packet, wall, now)
-            } else {
-                node.send_mesh(peer, flow, &queued.packet, 8, now).map(|_| ())
-            };
-            if let Err(error) = result {
+            if !node.mesh_path_ready(peer, now) {
+                match node.privacy_relay_member_send_ip(peer, &queued.packet, wall, now) {
+                    Ok(()) => {
+                        self.privacy_flows.insert(flow, (peer, now));
+                    }
+                    Err(error) => node.record_drop(error),
+                }
+            } else if let Err(error) = node.send_mesh(peer, flow, &queued.packet, 8, now) {
                 node.record_drop(error);
             }
             false

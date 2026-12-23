@@ -255,6 +255,16 @@ pub fn resolve(instance: Option<&Instance>) -> Result<Network, SelectionError> {
     registry.select(instance).cloned()
 }
 
+/// 按成员配置路径查网络名；Windows host 用它命名连接配置文件。
+pub fn name_for_member_config(path: &Path) -> Option<String> {
+    load(&directory())
+        .ok()?
+        .networks
+        .into_iter()
+        .find(|network| network.member_config == path)
+        .map(|network| network.name)
+}
+
 pub fn control_socket(
     socket: Option<PathBuf>,
     instance: Option<&Instance>,

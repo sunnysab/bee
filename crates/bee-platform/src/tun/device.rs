@@ -13,24 +13,28 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, FreeLibrary, HANDLE, HMODULE},
+        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, FreeLibrary, HANDLE, HMODULE, WIN32_ERROR},
         NetworkManagement::{IpHelper::*, Ndis::NET_LUID_LH},
         Security::{CheckTokenMembership, CreateWellKnownSid, PSID, WinBuiltinAdministratorsSid},
         System::{
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            Registry::{
+                HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+                RegQueryValueExW, RegSetValueExW,
+            },
             Threading::{
                 CloseThreadpoolWait, CreateThreadpoolWait, PTP_CALLBACK_INSTANCE, PTP_WAIT, SetThreadpoolWait,
                 WaitForThreadpoolWaitCallbacks,
             },
         },
     },
-    core::{GUID, PCWSTR, s, w},
+    core::{GUID, PCWSTR, PWSTR, s, w},
 };
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 const RING_CAPACITY: u32 = 0x40000;
-const ADAPTER_NAME_PREFIX: &str = "Bee ";
-const ADAPTER_DESCRIPTION_PREFIX: &str = "Bee Virtual Network ";
+const ADAPTER_NAME_PREFIX: &str = "Bee";
+const ADAPTER_DESCRIPTION_PREFIX: &str = "Bee Virtual Network";
 type Raw = *mut c_void;
 
 struct Library(HMODULE);
@@ -182,13 +186,14 @@ pub(super) struct Device {
     pub guid: GUID,
     pub index: u32,
     pub generation: u64,
+    profile: String,
+    profile_named: Cell<bool>,
 }
 
 #[derive(Clone)]
 struct InterfaceRecord {
     guid: GUID,
     alias: String,
-    description: String,
 }
 
 fn wide_text(value: &[u16]) -> String {
@@ -210,7 +215,6 @@ fn interface_records() -> io::Result<Vec<InterfaceRecord>> {
             .map(|row| InterfaceRecord {
                 guid: row.InterfaceGuid,
                 alias: wide_text(&row.Alias),
-                description: wide_text(&row.Description),
             })
             .collect()
     };
@@ -255,10 +259,11 @@ pub struct TunnelIdentity {
     wide: Vec<u16>,
     description: String,
     description_wide: Vec<u16>,
+    profile: String,
 }
 
 impl TunnelIdentity {
-    pub async fn prepare(mut instance: [u8; 16], state_file: Option<&Path>) -> io::Result<Self> {
+    pub async fn prepare(mut instance: [u8; 16], state_file: Option<&Path>, profile: &str) -> io::Result<Self> {
         use std::time::Duration;
         use tokio::time::{Instant, sleep_until};
 
@@ -275,9 +280,7 @@ impl TunnelIdentity {
         loop {
             let records = interface_records()?;
             if let Some(current) = records.iter().find(|record| record.guid == guid) {
-                selected = parse_adapter_number(&current.alias, ADAPTER_NAME_PREFIX)
-                    .or_else(|| parse_adapter_number(&current.description, ADAPTER_DESCRIPTION_PREFIX))
-                    .or(selected);
+                selected = parse_adapter_number(&current.alias, ADAPTER_NAME_PREFIX).or(selected);
                 if Instant::now() >= deadline {
                     return Err(occupied());
                 }
@@ -287,9 +290,7 @@ impl TunnelIdentity {
             }
             let mut occupied = BTreeSet::new();
             for record in &records {
-                if let Some(number) = parse_adapter_number(&record.alias, ADAPTER_NAME_PREFIX)
-                    .or_else(|| parse_adapter_number(&record.description, ADAPTER_DESCRIPTION_PREFIX))
-                {
+                if let Some(number) = parse_adapter_number(&record.alias, ADAPTER_NAME_PREFIX) {
                     occupied.insert(number);
                 }
             }
@@ -301,7 +302,7 @@ impl TunnelIdentity {
                 save_number(path, guid_key, number)?;
             }
             let name = format!("{ADAPTER_NAME_PREFIX}{number}");
-            let description = format!("{ADAPTER_DESCRIPTION_PREFIX}{number}");
+            let description = ADAPTER_DESCRIPTION_PREFIX.to_owned();
             let wide = name.encode_utf16().chain([0]).collect();
             let description_wide = description.encode_utf16().chain([0]).collect();
             return Ok(Self {
@@ -310,6 +311,7 @@ impl TunnelIdentity {
                 wide,
                 description,
                 description_wide,
+                profile: profile.to_owned(),
             });
         }
     }
@@ -332,6 +334,113 @@ impl TunnelIdentity {
 fn occupied() -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, "Bee adapter alias or GUID in use")
 }
+/// NLA 给新适配器的连接配置文件名是 `Bee-<GUID 十六进制>`；改写为网络名，
+/// 让控制面板显示网络而不是散列。配置文件尚未出现时返回 false，由调用方重试。
+fn set_profile_name(guid: u128, name: &str) -> io::Result<bool> {
+    let default = format!("Bee-{guid:032x}");
+    let named: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut profiles = HKEY(ptr::null_mut());
+    // SAFETY: 路径是常量，profiles 是有效出参。
+    win(unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\NetworkList\\Profiles"),
+            None,
+            KEY_READ | KEY_SET_VALUE,
+            &mut profiles,
+        )
+    })?;
+    let outcome = (|| -> io::Result<bool> {
+        let mut index = 0;
+        loop {
+            let mut subkey = [0u16; 64];
+            let mut length = subkey.len() as u32;
+            // SAFETY: subkey 和 length 在调用期间有效。
+            let code = unsafe {
+                RegEnumKeyExW(
+                    profiles,
+                    index,
+                    Some(PWSTR(subkey.as_mut_ptr())),
+                    &mut length,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            if code.0 == ERROR_NO_MORE_ITEMS.0 {
+                break;
+            }
+            win(code)?;
+            let mut profile = HKEY(ptr::null_mut());
+            // SAFETY: 子键名以 NUL 结尾，profiles 句柄有效。
+            win(unsafe {
+                RegOpenKeyExW(
+                    profiles,
+                    PCWSTR(subkey.as_ptr()),
+                    None,
+                    KEY_READ | KEY_SET_VALUE,
+                    &mut profile,
+                )
+            })?;
+            // SAFETY: profile 句柄在闭包结束后关闭。
+            let matched = (|| -> io::Result<bool> {
+                let mut current = vec![0u16; 128];
+                let mut size = (current.len() * 2) as u32;
+                // SAFETY: current 和 size 在调用期间有效。
+                win(unsafe {
+                    RegQueryValueExW(
+                        profile,
+                        w!("ProfileName"),
+                        None,
+                        None,
+                        Some(current.as_mut_ptr().cast()),
+                        Some(&mut size),
+                    )
+                })?;
+                let end = current.iter().position(|&unit| unit == 0).unwrap_or(current.len());
+                let text = String::from_utf16_lossy(&current[..end]);
+                if text == *name {
+                    return Ok(true);
+                }
+                if text != default {
+                    return Ok(false);
+                }
+                for value in [w!("ProfileName"), w!("Description")] {
+                    // SAFETY: named 以 NUL 结尾并在调用期间存活。
+                    win(unsafe {
+                        RegSetValueExW(
+                            profile,
+                            value,
+                            None,
+                            REG_SZ,
+                            Some(std::slice::from_raw_parts(named.as_ptr().cast::<u8>(), named.len() * 2)),
+                        )
+                    })?;
+                }
+                Ok(true)
+            })();
+            // SAFETY: profile 句柄由上一次打开成功取得。
+            let _ = unsafe { RegCloseKey(profile) };
+            if matched? {
+                return Ok(true);
+            }
+            index += 1;
+        }
+        Ok(false)
+    })();
+    // SAFETY: profiles 句柄由打开成功取得。
+    let _ = unsafe { RegCloseKey(profiles) };
+    outcome
+}
+
+fn win(code: WIN32_ERROR) -> io::Result<()> {
+    if code.0 == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code.0 as i32))
+    }
+}
 
 impl Device {
     pub fn create(identity: TunnelIdentity) -> io::Result<Self> {
@@ -345,6 +454,7 @@ impl Device {
             wide,
             description,
             description_wide,
+            profile,
         } = identity;
         let mut luid = NET_LUID_LH::default();
         // SAFETY: 两个名称是 NUL 结尾的宽字符串；GUID 在同步调用期间有效。
@@ -375,6 +485,8 @@ impl Device {
             guid: row.InterfaceGuid,
             index: row.InterfaceIndex,
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            profile_named: Cell::new(set_profile_name(row.InterfaceGuid.to_u128(), &profile).unwrap_or(false)),
+            profile,
         })
     }
 
@@ -382,6 +494,9 @@ impl Device {
         let row = interface(self.luid)?;
         if row.InterfaceGuid != self.guid || row.InterfaceIndex != self.index {
             return Err(io::Error::other("WINDOWS_HOST_DEVICE_CHANGED"));
+        }
+        if !self.profile_named.get() && set_profile_name(self.guid.to_u128(), &self.profile).unwrap_or(false) {
+            self.profile_named.set(true);
         }
         Ok(())
     }

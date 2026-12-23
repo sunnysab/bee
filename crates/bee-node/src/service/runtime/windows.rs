@@ -10,6 +10,7 @@ use bee_core::{
     policy::DirectPolicy,
 };
 use bee_local_config::identity;
+use bee_local_config::network_registry;
 use bee_local_config::toml_config::ConfigValue;
 use serde::Deserialize;
 use std::{
@@ -362,11 +363,12 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     let network = own.claims.network;
     let authorities: Vec<_> = config.roots.into_iter().map(Into::into).collect();
     // 等待旧设备释放期间不占用控制入口，也不提前冻结票据校验时钟。
+    let profile_name = network_registry::name_for_member_config(config_path).unwrap_or_default();
     let tunnel = if mode == Mode::Host {
         tokio::select! {
             _ = wait_signal(&mut service_stop) => return Ok(()),
             _ = wait_signal(&mut console_stop) => return Ok(()),
-            identity = Host::prepare(network, device.id(), &config.state_dir) => Some(identity?),
+            identity = Host::prepare(network, device.id(), &config.state_dir, &profile_name) => Some(identity?),
         }
     } else {
         None

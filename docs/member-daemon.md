@@ -228,7 +228,7 @@ Windows 缺省使用 `userspace`，标准用户可运行，无需 Wintun。`host
 
 从 [Wintun 官网](https://www.wintun.net/) 获取官方签名发行包。验证 `wintun.dll` 的 Authenticode 签名后，由管理员将与 Bee 进程架构匹配的 DLL 安装到 Windows 系统目录（x64 的 `%SystemRoot%\System32`）。Bee 不打包 DLL，只从系统目录加载；无需从其他 VPN 软件复制 DLL。首次启动由 Wintun 安装签名驱动。Bee 停止时仅移除自己的适配器，不卸载共享驱动。
 
-同一网络和成员身份在重启后使用相同的适配器 GUID，接口名为 `Bee 1`、`Bee 2` 这样的编号名称，设备描述为 `Bee Virtual Network 1` 这样的编号名称（Wintun 会在设备描述后追加 ` Tunnel`）。编号记录在成员 `state_dir` 的 `windows-adapter` 文件中并在重启后复用；同一主机运行多个实例且记录编号已被占用时，新实例顺延选择空闲编号并更新记录。接口索引可能改变，防火墙规则应按接口名和实际地址限定，不要按索引绑定。升级自 `Bee-<GUID>` 接口名的版本时，管理员需核对新接口和地址，将原有专属规则一次性改绑到新接口。更换网络、成员身份或地址后需重新核对规则。重启时，如果上次的同 GUID 接口仍在 Windows 接口表中，Bee 最多等待 180 秒才报占用错误。等待期间未启动控制入口，可按 Ctrl+C 取消。用 PowerShell 停止旧进程时，应在启动新进程前释放旧的 `Process` 对象（`$process.Dispose()`）。若仍报占用，先确认原进程及其接口已消失，不要删除现有网卡。同 GUID 接口等待超时或 `Bee N` 名称被其他 GUID 占用时报告适配器冲突。Bee 不自动开放入站端口，也不会接管同名或同 GUID 的已有设备。
+同一网络和成员身份在重启后使用相同的适配器 GUID，接口名为 `Bee1`、`Bee2` 这样的编号名称，设备描述固定为 `Bee Virtual Network`（Wintun 会在设备描述后追加 ` Tunnel`）；连接配置文件名显示注册项的 `name` 网络名，不再显示 `Bee-<GUID>` 散列。编号记录在成员 `state_dir` 的 `windows-adapter` 文件中并在重启后复用；同一主机运行多个实例且记录编号已被占用时，新实例顺延选择空闲编号并更新记录。接口索引可能改变，防火墙规则应按接口名和实际地址限定，不要按索引绑定。升级自 `Bee-<GUID>` 接口名的版本时，管理员需核对新接口和地址，将原有专属规则一次性改绑到新接口。更换网络、成员身份或地址后需重新核对规则。重启时，如果上次的同 GUID 接口仍在 Windows 接口表中，Bee 最多等待 180 秒才报占用错误。等待期间未启动控制入口，可按 Ctrl+C 取消。用 PowerShell 停止旧进程时，应在启动新进程前释放旧的 `Process` 对象（`$process.Dispose()`）。若仍报占用，先确认原进程及其接口已消失，不要删除现有网卡。同 GUID 接口等待超时或 `Bee N` 名称被其他 GUID 占用时报告适配器冲突。Bee 不自动开放入站端口，也不会接管同名或同 GUID 的已有设备。
 
 ```powershell
 bee member run --mode host C:\path\to\member.toml
