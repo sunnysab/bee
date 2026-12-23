@@ -318,7 +318,7 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 
 ### 统一跨网材料安装
 
-`peering.install_access_credential` 和 `peering.install_revocation` 是带幂等 key 的本机管理写请求，均需要 `admin_local_operator` 和网络级 `MANAGE_PEERING`。参数分别为 `{credential}` 和 `{revocation}`，字段是原始 PAC1 或 PRV1 字节的标准 Base64 编码。本机从已提交的跨网关系读取远端网络和治理根，校验签名及关系，不接受请求指定的信任根。访问凭据成功返回 `{accepted:true}`；撤销证明成功返回 `{accepted:true,changed}`，`changed` 表示撤销水位是否推进。相同 key 重放返回原始结果，不同 key 重复提交同一撤销证明返回 `changed:false`。
+`peering.install_access_credential` 和 `peering.install_revocation` 是带幂等 key 的本机管理写请求，均需要 `admin_local_operator` 和网络级 `MANAGE_PEERING`。参数分别为 `{credential}` 和 `{revocation}`，字段是原始 PAC1 或 PRV1 字节的标准 Base64 编码。访问凭据只接受关系远端网络根签发的 PAC1；撤销证明可来自关系远端根或本网根，前者约束对端签发材料，后者约束本网成员凭据，节点从已提交关系与治理视图取得信任根并校验签名、关系和网络，不接受请求指定的信任根。访问凭据成功返回 `{accepted:true}`；撤销证明成功返回 `{accepted:true,changed}`，`changed` 表示撤销水位是否推进。相同 key 重放返回原始结果，不同 key 重复提交同一撤销证明返回 `changed:false`。
 
 Linux 在线安装使用 `bee peering install-access-credential FILE [--key KEY]` 和 `bee peering install-revocation FILE [--key KEY]`；文件为原始二进制，支持 `--socket`、`--instance`、`--admin-key`，结果为 JSON。不指定 key 时客户端生成随机 key。访问凭据只保存在运行中的节点内存；重启后须用新 key 重新安装仍有效的凭据，重放旧 key 只返回原收据，不重新执行安装。撤销水位由节点持久化。
 

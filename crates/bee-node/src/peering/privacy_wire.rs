@@ -2594,6 +2594,20 @@ mod tests {
         assert!(!b.peering.enforcement.privacy.providers.is_empty());
         assert!(!b.peering.enforcement.privacy.endpoints.is_empty());
 
+        let local_access_revocation = PeeringRevocation::unsigned(relation, [1; 6], RevocationPurpose::Access, 2, 1)
+            .unwrap()
+            .sign(&root_a)
+            .unwrap();
+        x.install_peering_revocation(&local_access_revocation.encode(), root_a.public(), [1; 6], relation)
+            .unwrap();
+        y.install_peering_revocation(&local_access_revocation.encode(), root_a.public(), [1; 6], relation)
+            .unwrap();
+        let after_revoke = tcp_packet([10, 1, 0, 1], [10, 1, 0, 2], 30001, 8443, 0x02, 10, 0);
+        assert!(matches!(
+            x_bridge.test_privacy_relay_send(&mut x, &after_revoke, (WALL, 0)),
+            Err(Error::Rpc(RpcFailure::PeeringRevoked))
+        ));
+
         let rotated_relay = handshake(&mut x, &mut b, WALL + 95);
         assert_ne!(rotated_relay, relay_x);
         assert!(x.peering.enforcement.privacy.holder_expiry(relation, WALL + 95) > Some(WALL + 125));

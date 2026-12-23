@@ -348,12 +348,18 @@ impl Dispatcher {
                 let Operation::PeeringInstallRevocation(p) = params else { return Err(BAD) };
                 let bytes = p.revocation.ok_or(BAD)?;
                 let revocation = bee_core::peering::authorization::PeeringRevocation::decode(&bytes)?;
-                let relation = authorized(node)?
+                let state = authorized(node)?;
+                let relation = state
                     .peering_relation(&revocation.relation.bytes())
-                    .filter(|entry| entry.relation.remote_network == revocation.network)
                     .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-                let remote_root = relation.relation.remote_root;
-                let changed = node.install_peering_revocation(&bytes, remote_root, revocation.network, revocation.relation)?;
+                let (root, network) = if revocation.network == relation.relation.remote_network {
+                    (relation.relation.remote_root, revocation.network)
+                } else if revocation.network == state.network() {
+                    (state.root(), revocation.network)
+                } else {
+                    return Err(Error::Rpc(RpcFailure::PeeringDenied));
+                };
+                let changed = node.install_peering_revocation(&bytes, root, network, revocation.relation)?;
                 Ok(Reply::PeeringInstallRevocation(proto::PeeringMaterialAccepted {
                     accepted: Some(true), changed: Some(changed),
                 }))
