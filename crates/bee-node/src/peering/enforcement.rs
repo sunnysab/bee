@@ -118,6 +118,9 @@ impl EnforcementState {
             self.registrations.retain(|_, (entry, _)| *entry != relation);
             self.channels.revoke_relation(relation);
             self.privacy.revoke_relation(relation);
+            self.privacy_member.revoke_relation(relation);
+        }
+        if revocation.purpose == RevocationPurpose::Relation {
             self.directory.clear_relation(relation);
             self.directory_endpoints.remove(&relation);
             self.directory_requested.remove(&relation);
@@ -125,7 +128,6 @@ impl EnforcementState {
             self.access_requested.remove(&relation);
             self.issuer_delegations.remove(&relation);
             self.relation_wire.revoke_relation(relation);
-            self.privacy_member.revoke_relation(relation);
         }
         Ok(true)
     }
