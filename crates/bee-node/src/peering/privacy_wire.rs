@@ -1995,12 +1995,13 @@ impl Node {
             .get(&(from_relay, circuit))
             .copied()
             .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+        let payload_len = payload.len();
         let forward = enforcement.channels.forward(
             RelayEndpoint {
                 session: from_key,
                 circuit,
             },
-            payload.len(),
+            payload_len,
             wall,
             &quota,
         )?;
@@ -2012,7 +2013,7 @@ impl Node {
         {
             let counters = enforcement.forwarded.entry(relation).or_default();
             counters.0 = counters.0.saturating_add(1);
-            counters.1 = counters.1.saturating_add(payload.len() as u64);
+            counters.1 = counters.1.saturating_add(payload_len as u64);
         }
         let target_session = enforcement
             .privacy
@@ -2024,7 +2025,7 @@ impl Node {
             &mut target_session.transport,
             RelayInner::Data {
                 circuit: forward.target.circuit,
-                payload: payload.clone(),
+                payload,
             },
         )?;
         let socket = target_session.socket;
