@@ -320,16 +320,14 @@ impl Node {
         Ok((value.remote_network, value.remote_root))
     }
 
-    fn privacy_relay_borrow_allowed(&self, relation: PeeringRelationId, provider: NodeId, wall: u64) -> bool {
-        let Some(state) = self.management_state() else {
-            return false;
-        };
-        let Some(member) = state
+    fn privacy_relay_borrow_deadline(&self, relation: PeeringRelationId, provider: NodeId, wall: u64) -> Option<u64> {
+        let state = self.management_state()?;
+        let relation_entry = state
+            .peering_relation(&relation.bytes())
+            .filter(|entry| entry.relation.active_at(wall))?;
+        let member = state
             .member(&self.id(), wall)
-            .filter(|member| member.data && member.relay)
-        else {
-            return false;
-        };
+            .filter(|member| member.data && member.relay)?;
         let member_info = PeeringMemberInfo {
             node: self.id(),
             group: member.group.map(|group| group.get()),
@@ -340,7 +338,7 @@ impl Node {
             group: None,
             active: true,
         };
-        let Some(borrow) = state
+        let borrow = state
             .peering_relay_policy(&relation.bytes(), RelayPolicyRole::Borrow)
             .map(|entry| &entry.policy)
             .filter(|policy| {
@@ -348,21 +346,28 @@ impl Node {
                     && (policy.valid_until == u64::MAX || policy.valid_until > wall)
                     && policy.members.matches(&member_info)
                     && policy.providers.matches(&provider_info)
-            })
-        else {
-            return false;
-        };
-        let Some(resources) = state
+            })?;
+        let resources = state
             .peering_resources(&relation.bytes())
             .map(|entry| &entry.policy)
             .filter(|policy| {
                 policy.enabled && policy.relay_forward && (policy.valid_until == u64::MAX || policy.valid_until > wall)
-            })
-        else {
-            return false;
-        };
-        borrow.max_circuits.min(resources.max_circuits) > 0
-            && borrow.max_bytes_per_sec.min(resources.max_bytes_per_sec) > 0
+            })?;
+        if borrow.max_circuits.min(resources.max_circuits) == 0
+            || borrow.max_bytes_per_sec.min(resources.max_bytes_per_sec) == 0
+        {
+            return None;
+        }
+        let deadline = borrow
+            .valid_until
+            .min(resources.valid_until)
+            .min(member.expires)
+            .min(relation_entry.relation.expires);
+        (deadline > wall).then_some(deadline)
+    }
+
+    fn privacy_relay_borrow_allowed(&self, relation: PeeringRelationId, provider: NodeId, wall: u64) -> bool {
+        self.privacy_relay_borrow_deadline(relation, provider, wall).is_some()
     }
 
     fn privacy_relay_provide_allowed(&self, relation: PeeringRelationId, wall: u64) -> bool {
@@ -1697,7 +1702,10 @@ impl Node {
         {
             return Ok(());
         }
-        let expires = wall.saturating_add(60).min(expires);
+        let Some(deadline) = self.privacy_relay_borrow_deadline(relation, provider, wall) else {
+            return Ok(());
+        };
+        let expires = wall.saturating_add(60).min(expires).min(deadline);
         if expires <= wall {
             return Ok(());
         }
