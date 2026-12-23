@@ -523,15 +523,15 @@ impl Node {
         &mut self,
         relation: PeeringRelationId,
         wall: u64,
+        now: u64,
     ) -> Result<Option<RelayId>> {
         const ROTATE_BEFORE_SECS: u64 = 30;
-        if !self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_RELAY, wall)
-            || self
-                .peering
-                .enforcement
-                .privacy
-                .holder_expiry(relation, wall)
-                .is_some_and(|expires| expires > wall.saturating_add(ROTATE_BEFORE_SECS))
+        if self
+            .peering
+            .enforcement
+            .privacy
+            .holder_expiry(relation, wall)
+            .is_some_and(|expires| expires > wall.saturating_add(ROTATE_BEFORE_SECS))
         {
             return Ok(None);
         }
@@ -599,8 +599,14 @@ impl Node {
                 .collect::<Vec<_>>()
         };
         for (provider, socket, endpoint) in candidates {
-            if let Ok(relay_id) = self.privacy_relay_issue_and_start(relation, provider, socket, endpoint, wall, 0) {
-                return Ok(Some(relay_id));
+            if self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_RELAY, wall) {
+                if let Ok(relay_id) =
+                    self.privacy_relay_issue_and_start(relation, provider, socket, endpoint, wall, now)
+                {
+                    return Ok(Some(relay_id));
+                }
+            } else if self.peering_request_relay_credential(relation, provider, socket, endpoint, wall, now)? {
+                return Ok(None);
             }
         }
         Ok(None)
@@ -2628,7 +2634,7 @@ mod tests {
 
         let handshake = |node: &mut Node, provider: &mut Node, wall: u64| {
             let relay_id = node
-                .privacy_relay_auto_start(relation, wall)
+                .privacy_relay_auto_start(relation, wall, 0)
                 .unwrap()
                 .expect("automatic privacy relay start");
             let (remote, registration) = receive(provider);
@@ -2903,7 +2909,7 @@ mod tests {
         let rotated_relay = handshake(&mut x, &mut b, WALL + 95);
         assert_ne!(rotated_relay, relay_x);
         assert!(x.peering.enforcement.privacy.holder_expiry(relation, WALL + 95) > Some(WALL + 125));
-        assert!(x.privacy_relay_auto_start(relation, WALL + 95).unwrap().is_none());
+        assert!(x.privacy_relay_auto_start(relation, WALL + 95, 0).unwrap().is_none());
         assert!(matches!(
             x.privacy_relay_issue_and_start(relation, b_id, 0, b_address, WALL + 95, 0),
             Err(Error::Rpc(RpcFailure::RateLimited))

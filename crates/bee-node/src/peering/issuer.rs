@@ -141,6 +141,14 @@ impl Node {
         self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_ACCESS | DELEGATION_PURPOSE_DISCOVERY, wall)
     }
 
+    /// 当前签发身份的可用截止时间：根本机签名时不受委托期限限制，否则取委托期限。
+    pub(crate) fn peering_issuer_deadline(&self, relation: PeeringRelationId, purpose: u8, wall: u64) -> Result<u64> {
+        if self.management_signer().is_some() {
+            return Ok(u64::MAX);
+        }
+        Ok(self.peering_delegation(relation, purpose, wall)?.expires)
+    }
+
     pub(crate) fn peering_can_issue_purpose(&self, relation: PeeringRelationId, purposes: u8, wall: u64) -> bool {
         if self.management_signer().is_some() {
             return true;

@@ -7,9 +7,10 @@ use bee_core::{
     Error, Result, RpcFailure,
     management::{DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS, DISCOVERY_FIELD_SERVICES, PERMANENT},
     peering::authorization::{
-        AccessDecision, AccessDirection, AccessRequest, PROTOCOL_ANY, PROTOCOL_TCP, PROTOCOL_UDP,
-        PeeringAccessCredential, PeeringAccessQuery, PeeringMemberInfo, PeeringRelationId, PortRect,
-        effective_access_ports, evaluate_access, intersect_port_rects, select_effective_ports,
+        AccessDecision, AccessDirection, AccessRequest, DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_MEMBER,
+        PROTOCOL_ANY, PROTOCOL_TCP, PROTOCOL_UDP, PeeringAccessCredential, PeeringAccessQuery, PeeringMemberInfo,
+        PeeringRelationId, PortRect, effective_access_ports, evaluate_access, intersect_port_rects,
+        select_effective_ports,
     },
 };
 use std::net::SocketAddr;
@@ -50,8 +51,8 @@ impl Node {
         Ok(())
     }
 
-    /// 由治理根周期执行：刷新受限目录，并为本地访问规则申请已签名凭据。
-    pub(crate) fn peering_material_tick(&mut self, wall: u64) -> Result<()> {
+    /// 周期执行：刷新受限目录，并按本机角色签发或向本网签发服务申请材料。
+    pub(crate) fn peering_material_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         let (relations, inactive) = {
             let Some(state) = self.management_state() else {
                 return Ok(());
@@ -82,25 +83,19 @@ impl Node {
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         for relation in relations {
             self.peering.enforcement.relation_wire.prune(wall);
-            if self.peering_can_issue_purpose(
-                relation,
-                bee_core::peering::authorization::DELEGATION_PURPOSE_MEMBER,
-                wall,
-            ) && self
+            if self
                 .peering
                 .enforcement
                 .relation_wire
                 .needs_member_credential(relation, wall)
             {
-                self.peering_prepare_member_credential(relation, None, true, false, wall)?;
+                if self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_MEMBER, wall) {
+                    self.peering_prepare_member_credential(relation, None, true, false, wall)?;
+                } else {
+                    self.peering_request_member_credential(relation, wall, now)?;
+                }
             }
             self.privacy_relay_tick(relation, wall)?;
-            if !self.peering_can_issue(relation, wall) {
-                continue;
-            }
-            let Some((socket, endpoint)) = self.peering.enforcement.directory_endpoints.get(&relation).copied() else {
-                continue;
-            };
             let cached = self.peering_directory_cached(relation, wall);
             let refreshed = self.peering.enforcement.directory_refreshed.get(&relation).copied();
             let refresh_due = cached.is_none() || refreshed.is_none_or(|at| wall.saturating_sub(at) >= 45);
@@ -108,13 +103,21 @@ impl Node {
                 if self.peering.enforcement.directory_requested.get(&relation) == Some(&wall) {
                     continue;
                 }
-                self.peering_directory_query(relation, fields, false, None, socket, endpoint, wall)?;
-                return Ok(());
+                if self.peering_can_issue(relation, wall) {
+                    let Some((socket, endpoint)) = self.peering.enforcement.directory_endpoints.get(&relation).copied()
+                    else {
+                        continue;
+                    };
+                    self.peering_directory_query(relation, fields, false, None, socket, endpoint, wall)?;
+                } else {
+                    self.peering_request_directory_query(relation, fields, false, None, wall, now)?;
+                }
+                continue;
             }
             let Some(record) = cached else {
                 continue;
             };
-            if self.privacy_relay_auto_start(relation, wall)?.is_some() {
+            if self.privacy_relay_auto_start(relation, wall, now)?.is_some() {
                 return Ok(());
             }
             if self.peering.enforcement.access_requested.get(&relation) != Some(&wall)
@@ -125,17 +128,47 @@ impl Node {
                     .iter()
                     .find(|candidate| candidate.node == request.target)
                     .map(|candidate| candidate.endpoint)
-                    .unwrap_or(endpoint);
-                self.peering_request_access_credential(relation, request, socket, target_endpoint, wall)?;
+                    .or_else(|| {
+                        self.peering
+                            .enforcement
+                            .directory_endpoints
+                            .get(&relation)
+                            .map(|(_, endpoint)| *endpoint)
+                    })
+                    .ok_or(Error::Rpc(RpcFailure::PeeringBadView))?;
+                if self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_ACCESS, wall) {
+                    let socket = self
+                        .peering
+                        .enforcement
+                        .directory_endpoints
+                        .get(&relation)
+                        .map_or(0, |(socket, _)| *socket);
+                    self.peering_request_access_credential(relation, request, socket, target_endpoint, wall)?;
+                } else {
+                    self.peering_request_access_credential_from_service(
+                        relation,
+                        request,
+                        0,
+                        target_endpoint,
+                        wall,
+                        now,
+                    )?;
+                }
                 self.peering.enforcement.access_requested.insert(relation, wall);
                 return Ok(());
             }
-            let candidate = self
+            if self
                 .peering
                 .enforcement
                 .relation_wire
-                .next_relation_candidate(relation, self.id(), wall);
-            if let Some((peer, candidate_socket, candidate_endpoint)) = candidate {
+                .local_credential(relation, wall)
+                .is_some()
+                && let Some((peer, candidate_socket, candidate_endpoint)) = self
+                    .peering
+                    .enforcement
+                    .relation_wire
+                    .next_relation_candidate(relation, self.id(), wall)
+            {
                 self.peering_relation_connect(relation, peer, candidate_socket, candidate_endpoint, wall)?;
                 return Ok(());
             }
@@ -727,7 +760,7 @@ mod tests {
             .unwrap();
         let b_address = b.transports.udp_local(0).unwrap();
         a.peering_set_bootstrap_endpoint(relation, 0, b_address, WALL).unwrap();
-        a.peering_material_tick(WALL).unwrap();
+        a.peering_material_tick(WALL, 0).unwrap();
         let (remote, directory_query) = receive(&mut b);
         assert!(directory_query.starts_with(b"PDQ1"));
         deliver(&mut b, remote, directory_query);
@@ -736,7 +769,7 @@ mod tests {
         deliver(&mut a, from_b, directory_record);
         assert!(a.peering_directory_cached(relation, WALL + 1).is_some());
 
-        a.peering_material_tick(WALL).unwrap();
+        a.peering_material_tick(WALL, 0).unwrap();
         let (remote, encoded_query) = receive(&mut b);
         assert!(encoded_query.starts_with(b"PAQ1"));
         deliver(&mut b, remote, encoded_query);
@@ -768,8 +801,8 @@ mod tests {
         assert_eq!(b_credentials[0].source_ports, PortRange::ANY);
         assert_eq!(a_credentials[0].destination_ports, PortRange::new(8443, 8443).unwrap());
 
-        b.peering_material_tick(WALL).unwrap();
-        a.peering_material_tick(WALL).unwrap();
+        b.peering_material_tick(WALL, 0).unwrap();
+        a.peering_material_tick(WALL, 0).unwrap();
         let (remote, first) = receive(&mut b);
         assert!(first.starts_with(b"RLH1"));
         deliver(&mut b, remote, first);
@@ -940,7 +973,7 @@ mod tests {
             .unwrap();
         let b_address = b.transports.udp_local(0).unwrap();
         a.peering_set_bootstrap_endpoint(relation, 0, b_address, WALL).unwrap();
-        a.peering_material_tick(WALL).unwrap();
+        a.peering_material_tick(WALL, 0).unwrap();
         let (remote, directory_query) = receive(&mut b);
         assert!(directory_query.starts_with(b"PDQ1"));
         deliver(&mut b, remote, directory_query);

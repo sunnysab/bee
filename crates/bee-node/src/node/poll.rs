@@ -258,7 +258,7 @@ impl Node {
             self.record_drop(error);
         }
         #[cfg(any(target_os = "linux", windows))]
-        if let Err(error) = self.peering_material_tick(wall) {
+        if let Err(error) = self.peering_material_tick(wall, now) {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }

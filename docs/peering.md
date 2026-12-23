@@ -255,7 +255,9 @@ bee peering observation "${observe[@]}"
 
 本机通过 `bee peering install-issuer-delegation FILE` 安装治理根签发给本节点的原始二进制 PID1 委托；通过 `bee peering set-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR` 登记关系入口；通过 `bee peering set-rendezvous-endpoint --relation HEX --bind-socket N --endpoint ADDR --key-file FILE` 登记隐私中继会合服务和 32 字节本网共享会合密钥。`HEX` 是 32 字节关系 ID 的 64 位小写十六进制，`N` 是本机 UDP 绑定索引，`ADDR` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port`。三个命令支持 `--socket PATH`、`--instance`、`--admin-key` 和幂等 `--key`。委托、入口、会合配置和访问凭据写入管理状态目录的 `peering-control` 文件（`0600`），重启时只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目；活动会话和临时注册不持久化，重启后重新建立，旧 key 只回读收据。
 
-存在可用签发者时，周期调度发送签名的 `PDQ1` 目录查询，校验并缓存对端受限 `PDR1`，再按本侧 `local-to-remote` 规则、治理地址声明和对端目录构造具体请求，用 `PAQ1` 携带本侧 `PAC1` 申请对端凭据。对端独立评估本地规则后安装本侧凭据、返回本网络签发的 `PAC1`。每端仍须核对本地规则、撤销水位和凭据期限。
+持有根签名委托的节点以自身服务身份签发成员凭据 `PMC1`、访问凭据 `PAC1`、临时中继凭据 `PRC1` 和目录查询 `PDQ1`；普通成员不持有签发私钥，而是通过已认证的本网管理直邻发送由自己签名的 `PSQ1` 请求，服务只按已提交且本机生效的治理状态核对申请者、成员组、地址声明、规则和额度后返回 `PSR1`。请求只表达意图，临时中继凭据只绑定借用端本地生成的临时公钥，提供者看到的是服务身份而不是借用成员身份。
+
+周期调度发送签名的 `PDQ1` 目录查询，校验并缓存对端受限 `PDR1`，再按本侧 `local-to-remote` 规则、治理地址声明和对端目录构造具体请求，用 `PAQ1` 携带本侧 `PAC1` 申请对端凭据；`PAQ1` 本身不再单独签名，对端依据 `PAC1` 签名、请求字段匹配和本地规则独立评估后安装本侧凭据，返回本网络签发的 `PAC1`。每端仍须核对本地规则、撤销水位和凭据期限。
 
 成员间关系会话使用独立 `PMC1` 身份凭据和关系内 `Noise_XX` 握手，凭据由网络根或 `PID1` Member 委派签发并绑定关系、网络、成员 NodeID 和 Noise 静态公钥。节点通过 `peering_prepare_member_credential` 或 `install_peering_member_credential` 准备身份；周期调度在目录请求可用时准备成员凭据，并按已验证目录候选自动发起 `peering_relation_connect`，也保留手工连接接口。握手完成后关系会话保存双方成员凭据，`peering_relation_send_ip` 在发送前复核成员权限的撤销水位并执行本侧规则、访问凭据、流表、地址归属和包 ACL 检查，经 `RLT1` 加密传输给对端；对端同样复核成员凭据水位并执行独立的入站规则、凭据、包/服务 ACL 和反向回包关联检查，排队待交付的报文在写入 TUN 前重新核对当前关系、授权代次和 ACL。Linux 桥接在 TUN 出站时按目录/凭据索引选择关系目标，无直连成员路径且存在已就绪隐私中继通道时改经隐私中继内层成员会话交付，已有隐私回退流在路径健康时保持选择而新流优先健康直连，入站把已授权完整 IP 包写入 TUN；Windows 内核快速路径、通用路径质量比较与提前切换和跨网关系宿主路由尚未实现，节点状态仍不把 API 队列等同于应用收包。
 

@@ -24,7 +24,7 @@ pub const PEERING_SERVICE_UNAVAILABLE: u8 = 2;
 pub const PEERING_SERVICE_RATE_LIMITED: u8 = 3;
 pub const PEERING_SERVICE_BAD_REQUEST: u8 = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum PeeringServiceKind {
     MemberCredential = 1,
@@ -227,7 +227,19 @@ impl PeeringServiceRequest {
     }
 
     pub fn member(identity: &Identity, relation: PeeringRelationId) -> Result<Self> {
-        Self::sign(identity, relation, PeeringServiceKind::MemberCredential, Vec::new())
+        Self::sign(
+            identity,
+            relation,
+            PeeringServiceKind::MemberCredential,
+            identity.noise_public().to_vec(),
+        )
+    }
+
+    pub fn member_noise(&self) -> Result<[u8; 32]> {
+        if self.kind != PeeringServiceKind::MemberCredential || self.body.len() != 32 {
+            return Err(Error::Rpc(RpcFailure::InvalidArgument));
+        }
+        Ok(self.body.as_slice().try_into().expect("checked width"))
     }
 
     pub fn access(identity: &Identity, relation: PeeringRelationId, intent: &AccessIntent) -> Result<Self> {

@@ -7,6 +7,10 @@
 
 use bee_core::ipam::CLAIM_LEN;
 use bee_core::management::{Commit, CommitId, MAX_COMMIT, MAX_OP, MAX_SNAPSHOT, Op, State, snapshot_id};
+use bee_core::peering::service::{
+    PEERING_SERVICE_REQUEST_MAX_BYTES, PEERING_SERVICE_RESPONSE_MAX_BYTES, PeeringServiceRequest,
+    PeeringServiceResponse,
+};
 use bee_core::peering::transit::{TRANSIT_GRANT_BYTES, TransitGrant};
 use bee_core::peering::{GrantPurpose, MEMBER_GRANT_MAX_BYTES, MemberGrant};
 use bee_core::{DecodeError, Error, NetworkId, NodeId, Result};
@@ -86,6 +90,14 @@ pub enum Message {
         request_id: [u8; 16],
         grant: Box<TransitGrant>,
     },
+    PeeringServiceRequest {
+        request_id: [u8; 16],
+        request: Vec<u8>,
+    },
+    PeeringServiceResponse {
+        request_id: [u8; 16],
+        response: Vec<u8>,
+    },
     PeeringGrantRequest(PeeringGrantRequest),
     PeeringGrantResponse {
         request_id: [u8; 16],
@@ -146,6 +158,8 @@ impl Message {
             Self::PeeringGrantResponse { .. } => 13,
             Self::TransitRenew { .. } => 14,
             Self::TransitRenewed { .. } => 15,
+            Self::PeeringServiceRequest { .. } => 16,
+            Self::PeeringServiceResponse { .. } => 17,
         }
     }
 
@@ -185,6 +199,28 @@ impl Message {
                 MemberGrant::decode(grant)?;
                 out.extend(request_id);
                 blob(&mut out, grant, MEMBER_GRANT_MAX_BYTES)?;
+            }
+            Self::PeeringServiceRequest { request_id, request } => {
+                if *request_id == [0; 16] {
+                    return Err(DecodeError::ZeroField {
+                        field: "peering service request id",
+                    }
+                    .into());
+                }
+                PeeringServiceRequest::decode(request)?;
+                out.extend(request_id);
+                blob(&mut out, request, PEERING_SERVICE_REQUEST_MAX_BYTES)?;
+            }
+            Self::PeeringServiceResponse { request_id, response } => {
+                if *request_id == [0; 16] {
+                    return Err(DecodeError::ZeroField {
+                        field: "peering service request id",
+                    }
+                    .into());
+                }
+                PeeringServiceResponse::decode(response)?;
+                out.extend(request_id);
+                blob(&mut out, response, PEERING_SERVICE_RESPONSE_MAX_BYTES)?;
             }
             Self::Hello { base, head, digest } => {
                 point(&mut out, *base)?;
@@ -377,6 +413,36 @@ impl Message {
                     }
                 } else {
                     Self::TransitRenewed { request_id, grant }
+                }
+            }
+            16 => {
+                let request_id = r.array()?;
+                if request_id == [0; 16] {
+                    return Err(DecodeError::ZeroField {
+                        field: "peering service request id",
+                    }
+                    .into());
+                }
+                let bytes = r.bytes(PEERING_SERVICE_REQUEST_MAX_BYTES)?;
+                PeeringServiceRequest::decode(bytes)?;
+                Self::PeeringServiceRequest {
+                    request_id,
+                    request: bytes.to_vec(),
+                }
+            }
+            17 => {
+                let request_id = r.array()?;
+                if request_id == [0; 16] {
+                    return Err(DecodeError::ZeroField {
+                        field: "peering service request id",
+                    }
+                    .into());
+                }
+                let bytes = r.bytes(PEERING_SERVICE_RESPONSE_MAX_BYTES)?;
+                PeeringServiceResponse::decode(bytes)?;
+                Self::PeeringServiceResponse {
+                    request_id,
+                    response: bytes.to_vec(),
                 }
             }
             _ => {
@@ -793,7 +859,9 @@ impl Sync {
             Message::PeeringGrantRequest(_)
             | Message::PeeringGrantResponse { .. }
             | Message::TransitRenew { .. }
-            | Message::TransitRenewed { .. } => Err(Error::Invalid("PEERING_DIRECT_ONLY")),
+            | Message::TransitRenewed { .. }
+            | Message::PeeringServiceRequest { .. }
+            | Message::PeeringServiceResponse { .. } => Err(Error::Invalid("PEERING_DIRECT_ONLY")),
             Message::AddressClaim(_) => Err(Error::Invalid("IPAM_NOT_ENABLED")),
             Message::Proposal(op) => {
                 op.verify(self.network, self.epoch, wall)?;

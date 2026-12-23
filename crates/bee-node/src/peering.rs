@@ -83,6 +83,7 @@ mod privacy_member;
 mod privacy_wire;
 mod relation_wire;
 mod relay;
+mod service;
 #[cfg(target_os = "linux")]
 pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;
 use dynamic::DynamicLink;

@@ -416,6 +416,15 @@ impl Plane {
         }
         .encode()
     }
+    pub(crate) fn queue_message(&mut self, peer: NodeId, message: Message) -> Result<()> {
+        if self.outgoing.len() >= QUEUE {
+            return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
+        }
+        let packet = self.packet(message)?;
+        self.queue(peer, packet);
+        Ok(())
+    }
+
     fn queue(&mut self, peer: NodeId, packet: Vec<u8>) {
         if matches!(packet.first(), Some(1 | 2 | 5))
             && let Some((_, queued)) = self
@@ -795,6 +804,25 @@ impl Plane {
             #[cfg(target_os = "linux")]
             Message::PeeringGrantResponse { request_id, grant } => {
                 return node.receive_grant(peer, request_id, &grant, wall, now);
+            }
+            Message::PeeringServiceRequest { request_id, request } => {
+                let parsed = bee_core::peering::service::PeeringServiceRequest::decode(&request)?;
+                if parsed.requester != peer {
+                    return Err(Error::Rpc(RpcFailure::NotAuthorized));
+                }
+                if self.outgoing.len() >= QUEUE {
+                    return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
+                }
+                let response = node.answer_peering_service_request(peer, &parsed, wall)?;
+                let packet = self.packet(Message::PeeringServiceResponse {
+                    request_id,
+                    response: response.encode()?,
+                })?;
+                self.queue(peer, packet);
+                return Ok(());
+            }
+            Message::PeeringServiceResponse { request_id, response } => {
+                return node.receive_peering_service_response(peer, request_id, &response, wall, now);
             }
             _ => {}
         }
@@ -2119,7 +2147,16 @@ impl Node {
     pub fn management_usage(&self) -> Option<bee_core::management::Usage> {
         Some(self.management_state()?.usage())
     }
-    fn management_peers(&self, wall: u64, now: u64) -> Vec<NodeId> {
+    pub(crate) fn queue_peering_service_message(&mut self, peer: NodeId, message: sync::Message) -> Result<()> {
+        let Some(mut plane) = self.management_plane.take() else {
+            return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
+        };
+        let result = plane.queue_message(peer, message);
+        self.management_plane = Some(plane);
+        result
+    }
+
+    pub(crate) fn management_peers(&self, wall: u64, now: u64) -> Vec<NodeId> {
         let Some(enrollment) = self.enrollment.as_ref() else {
             return Vec::new();
         };
