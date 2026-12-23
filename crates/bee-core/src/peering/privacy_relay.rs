@@ -1683,7 +1683,7 @@ const RENDEZVOUS_RECORD_MAGIC: &[u8; 4] = b"RVS1";
 const RENDEZVOUS_REQUEST_MAGIC: &[u8; 4] = b"RVRQ";
 const RENDEZVOUS_RESPONSE_MAGIC: &[u8; 4] = b"RVRS";
 const RENDEZVOUS_REQUEST_DOMAIN: &[u8] = b"bee-privacy-relay-rendezvous-request-v1\0";
-pub const RENDEZVOUS_REQUEST_MAX_BYTES: usize = 1024;
+pub const RENDEZVOUS_REQUEST_MAX_BYTES: usize = 3072;
 
 impl SealedRendezvous {
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -1753,6 +1753,7 @@ pub struct RendezvousRequest {
     pub credential: Vec<u8>,
     pub relation: PeeringRelationId,
     pub index: RendezvousId,
+    pub issued: u64,
     pub operation: RendezvousOperation,
     pub signature: [u8; 64],
 }
@@ -1762,6 +1763,7 @@ impl RendezvousRequest {
         credential: Vec<u8>,
         relation: PeeringRelationId,
         index: RendezvousId,
+        issued: u64,
         operation: RendezvousOperation,
     ) -> Result<Self> {
         if credential.is_empty() || credential.len() > 512 || relation.bytes() == [0; 32] {
@@ -1775,6 +1777,7 @@ impl RendezvousRequest {
             credential,
             relation,
             index,
+            issued,
             operation,
             signature: [0; 64],
         })
@@ -1799,6 +1802,7 @@ impl RendezvousRequest {
         out.extend(&self.credential);
         out.extend(self.relation.bytes());
         out.extend(self.index.bytes());
+        out.extend(self.issued.to_be_bytes());
         match &self.operation {
             RendezvousOperation::Get => out.push(1),
             RendezvousOperation::Put(sealed) => {
@@ -1825,7 +1829,7 @@ impl RendezvousRequest {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 5 + 2 + 32 + 16 + 1 + 64
+        if bytes.len() < 5 + 2 + 32 + 16 + 8 + 1 + 64
             || bytes.len() > RENDEZVOUS_REQUEST_MAX_BYTES
             || &bytes[..4] != RENDEZVOUS_REQUEST_MAGIC
         {
@@ -1854,6 +1858,7 @@ impl RendezvousRequest {
         let credential = r.take(credential_len)?.to_vec();
         let relation = PeeringRelationId::from_bytes(r.array()?)?;
         let index = RendezvousId::from_bytes(r.array()?)?;
+        let issued = r.u64()?;
         let operation = match r.byte()? {
             1 => RendezvousOperation::Get,
             2 => {
@@ -1874,6 +1879,7 @@ impl RendezvousRequest {
             credential,
             relation,
             index,
+            issued,
             operation,
             signature,
         })

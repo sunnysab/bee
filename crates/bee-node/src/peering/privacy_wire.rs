@@ -832,7 +832,8 @@ impl Node {
         wall: u64,
     ) -> Result<()> {
         let credential = self.privacy_rendezvous_credential(relation, wall)?;
-        let request = RendezvousRequest::new(credential.encode()?, relation, index, operation)?.sign(&self.identity)?;
+        let request =
+            RendezvousRequest::new(credential.encode()?, relation, index, wall, operation)?.sign(&self.identity)?;
         let encoded = request.encode()?;
         if self.send_udp_checked(socket, None, service_address, &encoded)? != encoded.len() {
             return Err(Error::Invalid("RENDEZVOUS_REQUEST_SHORT_WRITE"));
@@ -951,6 +952,9 @@ impl Node {
         wall: u64,
     ) -> Result<()> {
         let request = RendezvousRequest::decode(bytes)?;
+        if request.issued > wall.saturating_add(120) || wall > request.issued.saturating_add(120) {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
         let credential = PeeringMemberCredential::decode(&request.credential)?;
         if credential.relation != request.relation {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
