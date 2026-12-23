@@ -40,7 +40,7 @@ pub(crate) struct PrivacyWireState {
     registration_nonces: BTreeMap<RelayId, [u8; 32]>,
     holders: BTreeMap<(RelayId, SocketAddr, usize), HolderSession>,
     holder_pending: BTreeMap<(RelayId, SocketAddr, usize), HolderPending>,
-    pending_connects: BTreeMap<(RelayId, RelayId), PeeringRelationId>,
+    pending_connects: BTreeMap<(RelayId, RelayId), (PeeringRelationId, u64)>,
     endpoints: BTreeMap<(RelayId, CircuitId), (RelayId, CircuitId)>,
     channel_quotas: BTreeMap<(RelayId, CircuitId), RelayQuota>,
     session_relays: BTreeMap<RelaySessionKey, RelayId>,
@@ -64,6 +64,7 @@ struct ProviderPending {
     handshake: PrivacyRelayHandshake,
     relation: PeeringRelationId,
     phase: u8,
+    started: u64,
 }
 
 struct ProviderSession {
@@ -151,7 +152,7 @@ impl PrivacyWireState {
         self.provider_pending.retain(|_, pending| pending.relation != relation);
         self.holders.retain(|_, session| session.relation != relation);
         self.holder_pending.retain(|_, pending| pending.relation != relation);
-        self.pending_connects.retain(|_, entry| *entry != relation);
+        self.pending_connects.retain(|_, (entry, _)| *entry != relation);
         self.endpoints
             .retain(|left, right| !revoked_relays.contains(&left.0) && !revoked_relays.contains(&right.0));
         self.channel_quotas
@@ -204,6 +205,10 @@ impl PrivacyWireState {
             }
             self.session_relays.retain(|_, relay_id| !expired.contains(relay_id));
         }
+        self.provider_pending
+            .retain(|_, pending| pending.started.saturating_add(10) > now);
+        self.pending_connects
+            .retain(|_, (_, started)| started.saturating_add(10) > now);
         self.holders.retain(|_, session| session.expires > now);
         self.holder_pending.retain(|_, pending| pending.expires > now);
     }
@@ -906,6 +911,7 @@ impl Node {
                         handshake,
                         relation,
                         phase: 1,
+                        started: wall,
                     },
                 );
                 Ok(())
@@ -1726,7 +1732,7 @@ impl Node {
             .privacy
             .pending_connects
             .values()
-            .filter(|entry| **entry == relation)
+            .filter(|(entry, _)| *entry == relation)
             .count();
         if active_pending >= usize::from(max_pending.max(1)) || relation_pending >= relation_pending_limit {
             return Err(Error::Rpc(RpcFailure::RateLimited));
@@ -1735,7 +1741,10 @@ impl Node {
         if enforcement.privacy.pending_connects.contains_key(&pending_key) {
             return Err(Error::Rpc(RpcFailure::Conflict));
         }
-        enforcement.privacy.pending_connects.insert(pending_key, relation);
+        enforcement
+            .privacy
+            .pending_connects
+            .insert(pending_key, (relation, wall));
         let target_socket = target_session.socket;
         let target_address = target_session.address;
         let frame = {
@@ -1765,7 +1774,7 @@ impl Node {
         let enforcement = &mut self.peering.enforcement;
         enforcement.privacy.prune(wall);
         let pending_key = (requester, target);
-        let relation = enforcement
+        let (relation, _) = enforcement
             .privacy
             .pending_connects
             .remove(&pending_key)
