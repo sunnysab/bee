@@ -213,6 +213,7 @@ impl Node {
             }
             let member = state
                 .member(&self.id(), wall)
+                .filter(|member| (!data || member.data) && (!relay || member.relay))
                 .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
             (
                 state.network(),
@@ -272,6 +273,10 @@ impl Node {
             wall,
             false,
         )?;
+        state
+            .member(&self.id(), wall)
+            .filter(|member| (!credential.data || member.data) && (!credential.relay || member.relay))
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
         if !self.peering_member_credential_permits_floors(relation, credential.issuing_network, &credential) {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
