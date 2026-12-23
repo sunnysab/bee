@@ -115,7 +115,7 @@ if [[ $("$bee" --help | commands) != $'member\nguest\nnetwork\nidentity\nticket\
     echo 'Production help does not list exactly the ten command domains' >&2
     exit 1
 fi
-if [[ $("$bee" peering --help | commands) != $'declaration\nobservation\napprove\ntransit-approve\ntransit-issue\ntransit-revoke\nrelay-approve\nrelay-revoke\nexpectation\ngrant\nput-relation\nput-discovery\nput-access\nremove-access\nput-relay-policy\nput-resources\ninstall-access-credential\ninstall-revocation\ninstall-issuer-delegation\nset-bootstrap-endpoint' ]]; then
+if [[ $("$bee" peering --help | commands) != $'declaration\nobservation\napprove\ntransit-approve\ntransit-issue\ntransit-revoke\nrelay-approve\nrelay-revoke\nexpectation\ngrant\nput-relation\nput-discovery\nput-access\nremove-access\nput-relay-policy\nput-resources\ninstall-access-credential\ninstall-revocation\ninstall-issuer-delegation\nset-bootstrap-endpoint\nset-rendezvous-endpoint' ]]; then
     echo 'Production peering help does not list exactly its subcommands' >&2
     exit 1
 fi
