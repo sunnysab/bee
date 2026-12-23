@@ -1276,6 +1276,10 @@ impl Node {
         if credential.generation != active_generation {
             return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
         }
+        self.peering
+            .enforcement
+            .relation_wire
+            .index_credential(&credential, self.id());
         self.peering.enforcement.install_credential(credential, wall)
     }
 

@@ -235,6 +235,81 @@ impl Bridge {
         Ok(())
     }
 
+    pub(super) fn local_relation(
+        &mut self,
+        node: &mut Node,
+        relation: bee_core::peering::authorization::PeeringRelationId,
+        peer: NodeId,
+        packet: Vec<u8>,
+        (wall, now): (u64, u64),
+    ) -> Result<()> {
+        let flow = ip_flow(&packet)?;
+        if !node.peering_relation_owns_address(flow.source, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
+        }
+        check_len(&packet, node.transports.tun_mtu)?;
+        node.peering_relation_send_ip(relation, peer, &packet, wall, now)?;
+        if !self.first_peering_tx && self.host.is_some() {
+            super::super::runtime::startup_stage("first_peering_tx");
+            self.first_peering_tx = true;
+        }
+        self.stats.sent += 1;
+        Ok(())
+    }
+
+    pub(super) fn deliver_relation(&mut self, node: &mut Node, wall: u64, now: u64) {
+        while let Some((relation, peer, packet)) = node.peering_relation_take() {
+            let Some(host) = self.host.as_mut() else {
+                self.stats.no_tun += 1;
+                self.stats.dropped += 1;
+                continue;
+            };
+            if host.write_blocked {
+                node.peering_relation_requeue(relation, peer, packet);
+                break;
+            }
+            let flow = match ip_flow(&packet) {
+                Ok(flow) => flow,
+                Err(_) => {
+                    self.stats.dropped += 1;
+                    continue;
+                }
+            };
+            if !node.peering_relation_owns_address(flow.destination, wall) {
+                self.stats.dropped += 1;
+                continue;
+            }
+            if flow.protocol == 6 {
+                match node.service_external_tcp_allowed(flow.destination_port, wall, now) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.stats.dropped += 1;
+                        node.record_drop(Error::Rpc(RpcFailure::ServiceAclDenied));
+                        continue;
+                    }
+                    Err(error) => {
+                        self.stats.dropped += 1;
+                        node.record_drop(error);
+                        continue;
+                    }
+                }
+            }
+            match host.tun.write_packet(&packet) {
+                Ok(()) => self.stats.writes += 1,
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.stats.dropped += 1;
+                    host.write_blocked = true;
+                    node.peering_relation_requeue(relation, peer, packet);
+                    break;
+                }
+                Err(error) => {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
+            }
+        }
+    }
+
     pub(super) fn remote_peering(
         &mut self,
         node: &mut Node,
@@ -491,4 +566,20 @@ fn write_tun(host: Option<&mut HostIo>, packet: &[u8]) -> Result<()> {
             host.write_blocked = true;
         }
     })
+}
+
+#[cfg(test)]
+impl Bridge {
+    pub(crate) fn test_relation_send(&mut self, node: &mut Node, packet: &[u8], clock: (u64, u64)) -> Result<()> {
+        let flow = ip_flow(packet)?;
+        let (relation, peer) = node
+            .peering_relation_route(flow.destination, clock.0)
+            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
+        self.local_relation(node, relation, peer, packet.to_vec(), clock)
+    }
+
+    pub(crate) fn test_relation_receive(&mut self, node: &mut Node, clock: (u64, u64)) -> Result<()> {
+        self.deliver_relation(node, clock.0, clock.1);
+        Ok(())
+    }
 }

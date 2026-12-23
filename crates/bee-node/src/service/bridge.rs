@@ -790,6 +790,7 @@ impl Bridge {
             // 写入 TUN 时内核可能立即回包；同一批次读出，避免再走一轮协议维护。
             self.deliver_member(node, &local, &addresses, wall, now);
             if self.host.is_some() {
+                self.deliver_relation(node, wall, now);
                 self.deliver_multicast(node, &addresses, now);
                 self.read_tun(node, &local, &addresses, (wall, now))?;
                 if node.multicast_enabled() {
@@ -1018,6 +1019,18 @@ impl Bridge {
                     continue;
                 }
             };
+            if let Some((relation, peer)) = node.peering_relation_route(flow.destination, clock.0) {
+                if !node.peering_relation_owns_address(flow.source, clock.0) {
+                    self.stats.dropped += 1;
+                    continue;
+                }
+                self.flush_member_batch(node, &mut batch, now)?;
+                if let Err(error) = self.local_relation(node, relation, peer, packet, clock) {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
+                continue;
+            }
             if !addresses.contains_key(&flow.destination)
                 && node
                     .peering_import(flow.destination)

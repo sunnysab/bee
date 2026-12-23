@@ -62,6 +62,29 @@ impl RelationWireState {
         self.inbox.retain(|(entry, _, _)| *entry != relation);
     }
 
+    pub(crate) fn index_credential(
+        &mut self,
+        credential: &bee_core::peering::authorization::PeeringAccessCredential,
+        local: NodeId,
+    ) {
+        let (address, remote) = if credential.target == local {
+            (credential.source, credential.subject)
+        } else if credential.subject == local {
+            (credential.destination, credential.target)
+        } else {
+            return;
+        };
+        let entries = self.remote_addresses.entry(address).or_default();
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|(relation, node, _)| *relation == credential.relation && *node == remote)
+        {
+            existing.2 = existing.2.max(credential.expires);
+        } else {
+            entries.push((credential.relation, remote, credential.expires));
+        }
+    }
+
     pub(crate) fn index_directory(&mut self, record: &DirectoryRecord) {
         let expires = record.expires;
         for (address, entries) in &mut self.remote_addresses {
@@ -271,6 +294,18 @@ impl Node {
                     && entry.valid_until > wall
             })
         })
+    }
+
+    pub(crate) fn peering_relation_take(&mut self) -> Option<(PeeringRelationId, NodeId, Vec<u8>)> {
+        self.peering.enforcement.relation_wire.inbox.pop_front()
+    }
+
+    pub(crate) fn peering_relation_requeue(&mut self, relation: PeeringRelationId, peer: NodeId, packet: Vec<u8>) {
+        self.peering
+            .enforcement
+            .relation_wire
+            .inbox
+            .push_front((relation, peer, packet));
     }
 
     pub fn peering_relation_session_ready(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> bool {

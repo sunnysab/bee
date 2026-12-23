@@ -420,7 +420,7 @@ impl Node {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::{service::bridge::Bridge, test_support::TempDir};
     use bee_core::{
         NodeId,
         identity::Identity,
@@ -720,17 +720,34 @@ mod tests {
         assert!(a.peering_relation_session_ready(relation, b_id, WALL));
         assert!(b.peering_relation_session_ready(relation, a_id, WALL));
 
+        let (a_device, a_tun) = bee_platform::tun::Tun::test_pair().unwrap();
+        let (b_device, b_tun) = bee_platform::tun::Tun::test_pair().unwrap();
+        a_tun.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        b_tun.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut a_bridge = Bridge::host(
+            a_device,
+            bee_platform::routes::Routes::new(std::process::id(), 1, "test").unwrap(),
+        );
+        let mut b_bridge = Bridge::host(
+            b_device,
+            bee_platform::routes::Routes::new(std::process::id(), 2, "test").unwrap(),
+        );
         let syn = tcp_packet([10, 1, 0, 1], [10, 2, 0, 1], 30000, 8443, 0x02, 10, 0);
-        a.peering_relation_send_ip(relation, b_id, &syn, WALL, 0).unwrap();
+        a_bridge.test_relation_send(&mut a, &syn, (WALL, 0)).unwrap();
         let (remote, frame) = receive(&mut b);
         assert!(frame.starts_with(b"RLT1"));
         assert!(!frame.windows(16).any(|window| window == &syn[..16]));
         deliver(&mut b, remote, frame);
-        assert_eq!(b.peering_relation_delivered(), vec![(relation, a_id, syn)]);
+        b_bridge.test_relation_receive(&mut b, (WALL, 0)).unwrap();
+        let mut packet_buf = [0u8; 1500];
+        let length = b_tun.recv(&mut packet_buf).unwrap();
+        assert_eq!(&packet_buf[..length], syn.as_slice());
         let syn_ack = tcp_packet([10, 2, 0, 1], [10, 1, 0, 1], 8443, 30000, 0x12, 50, 11);
-        b.peering_relation_send_ip(relation, a_id, &syn_ack, WALL, 0).unwrap();
+        b_bridge.test_relation_send(&mut b, &syn_ack, (WALL, 0)).unwrap();
         let (from_b, frame) = receive(&mut a);
         deliver(&mut a, from_b, frame);
-        assert_eq!(a.peering_relation_delivered(), vec![(relation, b_id, syn_ack)]);
+        a_bridge.test_relation_receive(&mut a, (WALL, 0)).unwrap();
+        let length = a_tun.recv(&mut packet_buf).unwrap();
+        assert_eq!(&packet_buf[..length], syn_ack.as_slice());
     }
 }
