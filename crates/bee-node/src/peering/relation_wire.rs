@@ -7,8 +7,10 @@ use super::{ForwardingIdentity, ForwardingSession};
 use crate::Node;
 use bee_core::{
     Error, NetworkId, NodeId, Result, RpcFailure,
+    packet::PacketView,
     peering::{
         authorization::PeeringRelationId,
+        discovery::DirectoryRecord,
         relation_link::{
             PeeringMemberCredential, RelationHandshake, RelationHandshakeFrame, RelationTransport,
             RelationTransportFrame,
@@ -17,7 +19,7 @@ use bee_core::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
 };
 
 #[derive(Default)]
@@ -25,6 +27,7 @@ pub(crate) struct RelationWireState {
     local_credentials: BTreeMap<PeeringRelationId, PeeringMemberCredential>,
     pending: BTreeMap<(PeeringRelationId, SocketAddr, usize), RelationPending>,
     sessions: BTreeMap<(PeeringRelationId, NodeId), RelationSession>,
+    remote_addresses: BTreeMap<IpAddr, Vec<(PeeringRelationId, NodeId, u64)>>,
     inbox: VecDeque<(PeeringRelationId, NodeId, Vec<u8>)>,
 }
 
@@ -52,7 +55,33 @@ impl RelationWireState {
         self.local_credentials.remove(&relation);
         self.pending.retain(|(entry, _, _), _| *entry != relation);
         self.sessions.retain(|(entry, _), _| *entry != relation);
+        for entries in self.remote_addresses.values_mut() {
+            entries.retain(|(entry, _, _)| *entry != relation);
+        }
+        self.remote_addresses.retain(|_, entries| !entries.is_empty());
         self.inbox.retain(|(entry, _, _)| *entry != relation);
+    }
+
+    pub(crate) fn index_directory(&mut self, record: &DirectoryRecord) {
+        let expires = record.expires;
+        for (address, entries) in &mut self.remote_addresses {
+            entries.retain(|(relation, _, entry_expires)| *relation != record.relation || *entry_expires > expires);
+            let _ = address;
+        }
+        for member in &record.members {
+            for address in &member.addresses {
+                let entries = self.remote_addresses.entry(*address).or_default();
+                if let Some(existing) = entries
+                    .iter_mut()
+                    .find(|(relation, node, _)| *relation == record.relation && *node == member.node)
+                {
+                    existing.2 = expires;
+                } else {
+                    entries.push((record.relation, member.node, expires));
+                }
+            }
+        }
+        self.remote_addresses.retain(|_, entries| !entries.is_empty());
     }
 }
 
@@ -209,6 +238,41 @@ impl Node {
         Ok(())
     }
 
+    pub fn peering_relation_route(&self, destination: IpAddr, wall: u64) -> Option<(PeeringRelationId, NodeId)> {
+        let entries = self
+            .peering
+            .enforcement
+            .relation_wire
+            .remote_addresses
+            .get(&destination)?;
+        let active = entries
+            .iter()
+            .filter(|(_, _, expires)| *expires > wall)
+            .collect::<Vec<_>>();
+        if active.len() != 1 {
+            return None;
+        }
+        let (relation, peer, _) = *active[0];
+        let session = self.peering.enforcement.relation_wire.sessions.get(&(relation, peer))?;
+        (session.expires > wall).then_some((relation, peer))
+    }
+
+    pub(crate) fn peering_relation_owns_address(&self, address: IpAddr, wall: u64) -> bool {
+        self.management_state().is_some_and(|state| {
+            state
+                .claims()
+                .into_iter()
+                .any(|claim| claim.node == self.id() && claim.address == address && claim.valid_until > wall)
+        }) || self.address_view().is_some_and(|view| {
+            view.entries.into_iter().any(|entry| {
+                entry.node == self.id()
+                    && entry.address == address
+                    && matches!(entry.phase, bee_core::ipam::Phase::Active)
+                    && entry.valid_until > wall
+            })
+        })
+    }
+
     pub fn peering_relation_session_ready(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> bool {
         self.peering
             .enforcement
@@ -225,6 +289,7 @@ impl Node {
         peer: NodeId,
         packet: &[u8],
         wall: u64,
+        now: u64,
     ) -> Result<()> {
         let (socket, address) = {
             let session = self
@@ -245,6 +310,11 @@ impl Node {
             expires_at_ms: 0,
             remote: peer,
         };
+        let ip = PacketView::parse(packet)?;
+        if !self.peering_relation_owns_address(ip.source(), wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
+        }
+        self.check_packet_acl(peer, true, packet, Some(now))?;
         let admission = self.peering_authorize_relation(relation, forwarding, self.id(), true, packet, wall)?;
         let frame = {
             let session = self
@@ -275,11 +345,12 @@ impl Node {
         address: SocketAddr,
         bytes: &[u8],
         wall: u64,
+        now: u64,
     ) -> Result<()> {
         if bytes.starts_with(b"RLH1") {
             self.relation_handshake_datagram(socket_index, address, bytes, wall)
         } else if bytes.starts_with(b"RLT1") {
-            self.relation_transport_datagram(socket_index, address, bytes, wall)
+            self.relation_transport_datagram(socket_index, address, bytes, wall, now)
         } else {
             Err(Error::Decode(bee_core::DecodeError::InvalidValue {
                 field: "relation frame",
@@ -435,6 +506,7 @@ impl Node {
         address: SocketAddr,
         bytes: &[u8],
         wall: u64,
+        now: u64,
     ) -> Result<()> {
         let frame = RelationTransportFrame::decode(bytes)?;
         let relation = frame.relation;
@@ -470,7 +542,23 @@ impl Node {
             expires_at_ms: 0,
             remote: peer,
         };
+        let ip = PacketView::parse(&plaintext)?;
+        if !self.peering_relation_owns_address(ip.destination(), wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
+        }
         self.peering_authorize_relation(relation, forwarding, self.id(), false, &plaintext, wall)?;
+        self.check_packet_acl(peer, false, &plaintext, Some(now))?;
+        let destination = ip.destination();
+        if ip.protocol() == 6 {
+            let destination_port = u16::from_be_bytes(
+                plaintext[if destination.is_ipv4() { 22 } else { 42 }..][..2]
+                    .try_into()
+                    .expect("checked TCP header offset"),
+            );
+            if !self.service_external_tcp_allowed(destination_port, wall, now)? {
+                return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
+            }
+        }
         self.peering
             .enforcement
             .relation_wire

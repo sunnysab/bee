@@ -192,6 +192,7 @@ impl Node {
                         }
                         let already_installed = self.peering.enforcement.credentials.values().any(|credential| {
                             credential.issuing_network == remote_network
+                                && credential.expires > wall.saturating_add(15)
                                 && credential.matches_request(&request, wall)
                                 && self.peering.enforcement.floors.permits(
                                     relation,
@@ -720,14 +721,14 @@ mod tests {
         assert!(b.peering_relation_session_ready(relation, a_id, WALL));
 
         let syn = tcp_packet([10, 1, 0, 1], [10, 2, 0, 1], 30000, 8443, 0x02, 10, 0);
-        a.peering_relation_send_ip(relation, b_id, &syn, WALL).unwrap();
+        a.peering_relation_send_ip(relation, b_id, &syn, WALL, 0).unwrap();
         let (remote, frame) = receive(&mut b);
         assert!(frame.starts_with(b"RLT1"));
         assert!(!frame.windows(16).any(|window| window == &syn[..16]));
         deliver(&mut b, remote, frame);
         assert_eq!(b.peering_relation_delivered(), vec![(relation, a_id, syn)]);
         let syn_ack = tcp_packet([10, 2, 0, 1], [10, 1, 0, 1], 8443, 30000, 0x12, 50, 11);
-        b.peering_relation_send_ip(relation, a_id, &syn_ack, WALL).unwrap();
+        b.peering_relation_send_ip(relation, a_id, &syn_ack, WALL, 0).unwrap();
         let (from_b, frame) = receive(&mut a);
         deliver(&mut a, from_b, frame);
         assert_eq!(a.peering_relation_delivered(), vec![(relation, b_id, syn_ack)]);

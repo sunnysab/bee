@@ -216,6 +216,7 @@ impl Node {
             .directory
             .insert(key, Some(record.clone()), record.expires, wall)?;
         self.peering.enforcement.directory_refreshed.insert(relation, wall);
+        self.peering.enforcement.relation_wire.index_directory(&record);
         Ok(())
     }
 }
