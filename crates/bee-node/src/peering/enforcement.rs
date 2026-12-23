@@ -838,8 +838,8 @@ impl Node {
         use bee_core::{
             packet::PacketView,
             peering::authorization::{
-                AccessDecision, AccessDirection, AccessRequest, FlowVerdict, PROTOCOL_TCP, PROTOCOL_UDP,
-                PeeringFlowKey, PeeringMemberInfo, evaluate_access,
+                AccessDecision, AccessDirection, AccessRequest, PROTOCOL_TCP, PROTOCOL_UDP, PeeringFlowKey,
+                PeeringMemberInfo, evaluate_access,
             },
         };
         let denied = if outbound {
@@ -887,6 +887,20 @@ impl Node {
                     .enforcement
                     .flows
                     .active_flow(key.reverse(), wall)
+                    .map(|entry| (key.reverse(), entry, true))
+            })
+            .or_else(|| {
+                self.peering
+                    .enforcement
+                    .flows
+                    .known_flow(key)
+                    .map(|entry| (key, entry, false))
+            })
+            .or_else(|| {
+                self.peering
+                    .enforcement
+                    .flows
+                    .known_flow(key.reverse())
                     .map(|entry| (key.reverse(), entry, true))
             });
         let state = self.management_state().ok_or(Error::Rpc(denied))?;
@@ -1048,14 +1062,14 @@ impl Node {
             }
             return Err(Error::Rpc(denied));
         }
-        if let Some((original, _, _)) = existing {
-            if !matches!(
-                self.peering
-                    .enforcement
-                    .flows
-                    .check(key, generation, version, initiation, wall),
-                FlowVerdict::Forward | FlowVerdict::Reply
-            ) {
+        if let Some(original) = original_key {
+            if self
+                .peering
+                .enforcement
+                .flows
+                .renew(original, rule, generation, version, expires, wall)
+                .is_err()
+            {
                 self.peering.enforcement.flows.remove(original);
                 return Err(Error::Rpc(denied));
             }

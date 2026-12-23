@@ -1920,6 +1920,40 @@ impl PeeringFlowTable {
         })
     }
 
+    /// 查看流键对应的记录，即使记录已过期。用于在凭据续签后重新评估并续期已有流。
+    pub fn known_flow(&self, key: PeeringFlowKey) -> Option<ActiveFlow> {
+        self.entries.get(&key).map(|entry| ActiveFlow {
+            rule: entry.rule,
+            generation: entry.generation,
+            policy_version: entry.policy_version,
+            expires: entry.expires,
+        })
+    }
+
+    /// 在重新授权后更新已有流的到期时间；不允许改变已有的规则代次。
+    pub fn renew(
+        &mut self,
+        key: PeeringFlowKey,
+        rule: RuleId,
+        generation: u64,
+        policy_version: u64,
+        expires: u64,
+        now: u64,
+    ) -> Result<()> {
+        if generation == 0 || policy_version == 0 || expires <= now {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        };
+        if (entry.generation, entry.policy_version) != (generation, policy_version) {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
+        entry.rule = rule;
+        entry.expires = expires;
+        Ok(())
+    }
+
     pub fn advance_floor(&mut self, relation: PeeringRelationId, generation: u64, policy_version: u64) {
         self.entries.retain(|key, entry| {
             key.relation != relation || (entry.generation, entry.policy_version) > (generation, policy_version)
