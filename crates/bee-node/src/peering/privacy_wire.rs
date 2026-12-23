@@ -257,6 +257,7 @@ impl Node {
             let member_node = self.id();
             let member = state
                 .member(&member_node, wall)
+                .filter(|member| member.relay)
                 .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
             let member_info = PeeringMemberInfo {
                 node: member_node,
@@ -358,7 +359,7 @@ impl Node {
                 return Ok(None);
             }
             let local = self.id();
-            let Some(member) = state.member(&local, wall) else {
+            let Some(member) = state.member(&local, wall).filter(|member| member.relay) else {
                 return Ok(None);
             };
             let member_info = PeeringMemberInfo {
@@ -450,6 +451,7 @@ impl Node {
         let member_node = self.id();
         let member = state
             .member(&member_node, wall)
+            .filter(|member| member.relay)
             .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
         let member_info = PeeringMemberInfo {
             node: member_node,
