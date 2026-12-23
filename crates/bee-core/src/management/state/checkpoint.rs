@@ -365,6 +365,41 @@ impl State {
                 .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
             self.latest(old.op, None, new.op, None, old.relay == new.relay)?;
         }
+        for (key, old) in &previous.peering_relations {
+            let new = self
+                .peering_relations
+                .get(key)
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
+            self.latest(old.op, None, new.op, None, old.relation == new.relation)?;
+        }
+        for (key, old) in &previous.peering_discoveries {
+            let new = self
+                .peering_discoveries
+                .get(key)
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
+            self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
+        }
+        for (key, old) in &previous.peering_access_rules {
+            let new = self
+                .peering_access_rules
+                .get(key)
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
+            self.latest(old.op, old.deleted, new.op, new.deleted, old.rule == new.rule)?;
+        }
+        for (key, old) in &previous.peering_relay_policies {
+            let new = self
+                .peering_relay_policies
+                .get(key)
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
+            self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
+        }
+        for (key, old) in &previous.peering_resources {
+            let new = self
+                .peering_resources
+                .get(key)
+                .ok_or(Error::Store(crate::StoreError::FloorRegression))?;
+            self.latest(old.op, None, new.op, None, old.policy == new.policy)?;
+        }
         for (key, old) in &previous.path_policies {
             let new = self
                 .path_policies
@@ -660,6 +695,58 @@ impl State {
         for entry in self.peering_relays.values() {
             add(entry.op, Action::PeeringRelay(entry.relay.clone()), zero, OpId::NONE)?;
         }
+        for entry in self.peering_relations.values() {
+            add(
+                entry.op,
+                Action::PutPeeringRelation(entry.relation.clone()),
+                zero,
+                OpId::NONE,
+            )?;
+        }
+        for entry in self.peering_discoveries.values() {
+            add(
+                entry.op,
+                Action::PutPeeringDiscovery(entry.policy.clone()),
+                zero,
+                OpId::NONE,
+            )?;
+        }
+        for entry in self.peering_access_rules.values() {
+            add(
+                entry.op,
+                Action::PutPeeringAccessRule(entry.rule.clone()),
+                zero,
+                OpId::NONE,
+            )?;
+            if let Some(id) = entry.deleted {
+                add(
+                    id,
+                    Action::RemovePeeringAccessRule(RemovePeeringAccessRule {
+                        relation: entry.rule.relation,
+                        rule: entry.rule.rule,
+                        expected_op: entry.op,
+                    }),
+                    zero,
+                    OpId::NONE,
+                )?;
+            }
+        }
+        for entry in self.peering_relay_policies.values() {
+            add(
+                entry.op,
+                Action::PutPeeringRelayPolicy(entry.policy.clone()),
+                zero,
+                OpId::NONE,
+            )?;
+        }
+        for entry in self.peering_resources.values() {
+            add(
+                entry.op,
+                Action::PutPeeringResources(entry.policy.clone()),
+                zero,
+                OpId::NONE,
+            )?;
+        }
         for entry in self.path_policies.values() {
             add(
                 entry.op,
@@ -874,6 +961,63 @@ impl State {
                 ensure(
                     self.ops.contains_key(&entry.relay.expected_op)
                         && self.ops.get(&entry.relay.expected_op) < self.ops.get(&entry.op),
+                )?;
+            }
+        }
+        for (key, entry) in &self.peering_relations {
+            let derived = entry.relation.id(self.network, self.root)?.bytes();
+            ensure(&derived == key)?;
+            if entry.relation.expected_op != OpId::NONE {
+                ensure(
+                    self.ops.contains_key(&entry.relation.expected_op)
+                        && self.ops.get(&entry.relation.expected_op) < self.ops.get(&entry.op),
+                )?;
+            }
+        }
+        for (key, entry) in &self.peering_discoveries {
+            ensure(self.peering_relations.contains_key(key))?;
+            if entry.policy.expected_op != OpId::NONE {
+                ensure(
+                    self.ops.contains_key(&entry.policy.expected_op)
+                        && self.ops.get(&entry.policy.expected_op) < self.ops.get(&entry.op),
+                )?;
+            }
+        }
+        for (rule, entry) in &self.peering_access_rules {
+            ensure(self.peering_relations.contains_key(&entry.rule.relation.bytes()))?;
+            if entry.rule.expected_op != OpId::NONE {
+                ensure(
+                    self.ops.contains_key(&entry.rule.expected_op)
+                        && self.ops.get(&entry.rule.expected_op) < self.ops.get(&entry.op),
+                )?;
+            }
+            if let Some(deleted) = entry.deleted {
+                ensure(self.ops.get(&deleted) > self.ops.get(&entry.op))?;
+            }
+            if entry.deleted.is_none() {
+                ensure(
+                    self.peering_access_index
+                        .get(&entry.rule.relation.bytes())
+                        .is_some_and(|ids| ids.contains(rule)),
+                )?;
+            }
+        }
+        for ((key, role), entry) in &self.peering_relay_policies {
+            ensure(self.peering_relations.contains_key(key) && entry.policy.relation.bytes() == *key)?;
+            ensure(*role == entry.policy.role as u8)?;
+            if entry.policy.expected_op != OpId::NONE {
+                ensure(
+                    self.ops.contains_key(&entry.policy.expected_op)
+                        && self.ops.get(&entry.policy.expected_op) < self.ops.get(&entry.op),
+                )?;
+            }
+        }
+        for (key, entry) in &self.peering_resources {
+            ensure(self.peering_relations.contains_key(key) && entry.policy.relation.bytes() == *key)?;
+            if entry.policy.expected_op != OpId::NONE {
+                ensure(
+                    self.ops.contains_key(&entry.policy.expected_op)
+                        && self.ops.get(&entry.policy.expected_op) < self.ops.get(&entry.op),
                 )?;
             }
         }

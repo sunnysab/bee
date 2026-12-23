@@ -20,10 +20,10 @@ use bee_node::management_rpc::{
     MemberDetail, MemberRecord, NetworkExportChunk, NodeDisconnectResponse, NodeStopped, ObjectCommit,
     ObservabilityNeighborRecord, ObservabilityNodeRecord, ObservabilityPathRecord, ObservabilityRoutingRecord,
     ObservabilityStatistics, ObservabilityTopologyRecord, OpDto, OperationState, OperationStatus, PAGE_LIMIT,
-    PoolRecord, PrepareOp, PreparedOperation, ProxyStateChange, ProxyStatus, RejoinImported, RejoinPrepared,
-    RoutingObservation, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
-    ServicePolicyDto, StunStarted, Submission, TicketAdmission, TicketInspection, TicketIssuance, TransitGrantIssued,
-    hex,
+    PeeringMaterialAccepted, PoolRecord, PrepareOp, PreparedOperation, ProxyStateChange, ProxyStatus, RejoinImported,
+    RejoinPrepared, RoutingObservation, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord,
+    ServiceDefinitionTemplate, ServicePolicyDto, StunStarted, Submission, TicketAdmission, TicketInspection,
+    TicketIssuance, TransitGrantIssued, hex,
 };
 use bee_node::status::{ConnectivitySummary, NodeStatusResponse};
 use p::{request::Operation, response::Outcome};

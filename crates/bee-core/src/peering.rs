@@ -1,7 +1,10 @@
 use crate::RpcFailure;
+pub mod authorization;
 mod declaration;
+pub mod discovery;
 mod grant;
 mod link;
+pub mod privacy_relay;
 pub mod relay;
 mod scope;
 pub mod transit;

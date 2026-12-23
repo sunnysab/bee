@@ -243,6 +243,18 @@ bee peering observation "${observe[@]}"
 
 成员启动时读取委派及观察记录，在握手和数据转发时复核本地批准。启用自动续签的链路支持下文的等权声明轮换。缺少委派字段返回 `PEERING_DELEGATION_REQUIRED`，签发者未获委派返回 `PEERING_ISSUER_NOT_DELEGATED`，签名无效返回 `BAD_SIGNATURE`，本地批准与观察记录不符或已拒绝返回 `PEERING_APPROVAL_REQUIRED`。每侧会话最晚在双方 grant 和该侧验证的对端声明三者中最早的期限结束。对端缩权或撤销由治理侧验签并更新观察记录，再重启成员加载；成员不自动订阅对端撤销通告。
 
+## 统一 Peering 关系与双端访问
+
+统一关系把“两个网络是否同意某种用途”与入口、成员动态会话和实际路径分开保存。关系 ID 只由双方 NetworkID、完整治理根公钥派生，换地址、换会话或更换网关不会改变它。管理员通过 `bee peering put-relation`、`put-discovery`、`put-access`、`remove-access`、`put-relay-policy`、`put-resources` 分别提交 `put_peering_relation`、`put_peering_discovery`、`put_peering_access_rule`、`remove_peering_access_rule`、`put_peering_relay_policy`、`put_peering_resources` 六类治理动作；它们需要网络级 `MANAGE_PEERING`，使用当前操作 ID 作 `--expected-op` 并放进父依赖。字段和编码见[协议编码](protocol-encoding.md#治理与-ipam-对象)与[管理 API](management-api.md#统一-peering-关系与策略)。
+
+对一条由 A 成员 `a1` 发往 B 成员 `b1` 的业务连接，两端分别解出本地允许范围再取交集：A 的 `local-to-remote` 规则只决定本网成员可发起的范围，B 的 `remote-to-local` 规则独立决定允许哪些远端成员访问；匹配的 `deny` 优先于 `allow`，不因对端概括允许而放行本侧具体禁止。固定选择器只匹配指定 NodeID，动态选择器包含 `future` 时才把未来加入该范围的成员纳入。撤销一项用途不删除其他用途的关系事实。
+
+访问许可使用短期签名凭据 `PAC1`，绑定关系、原主体和目标、源/目的地址、协议/端口、方向、签发网络、授权代次与期限。若签发者不是根，必须附带根签发的 `PID1` 委派。节点在接受数据前同时检查本侧规则、对端签发凭据、当前撤销水位和有效期；回包只匹配已允许连接的五元组与本地规则，TCP SYN 或没有匹配流的方向不能作为回包。撤销证明 `PRV1` 推进本机持久水位 `PEF1`，低于或等于水位的凭据和旧流立即失效；成员在启动或提交前先落盘新水位，读取或写入失败时不发布允许视图。
+
+凭据和撤销材料通过授权签发者/分发流程交给节点；Linux 在线成员可分别使用 `bee peering install-access-credential FILE` 和 `bee peering install-revocation FILE` 安装原始二进制 PAC1、PRV1 文件，按需指定 `--socket`、`--instance`、`--admin-key` 和幂等 `--key`。节点接口会再核对本地治理关系中固定的远端网络与根，不能凭凭据自带公钥建立信任。关闭统一关系会撤销全部用途，禁用或删除单项规则不清除其他用途的中继。
+
+隐私中继不把真实成员身份交给提供者：借用 A 侧成员以 `PRC1` 临时凭据和随机 `RelayID` 注册，凭据只包含临时 Ed25519/Noise 公钥、关系、提供者、额度与期限；提供者只保存临时标识并用 `PRG1`/持钥证明确认，不保存借用者真实名单。两侧通过独立 `Noise_XX` 临时身份握手，提供者在握手中签名自己的 Ed25519/Noise 公钥并由借用者按预期的 `NodeID` 核验；握手产出独立传输密钥，不复用与 B 的实名跨网会话。`PRF1` 外层帧只含关系和局部 `CircuitID`，每帧按入站会话、代次和编号查双向映射；关闭通道同时移除两侧，重连不恢复旧通道。会合记录只存随机索引下的不透明加密内容，索引与查询错误不携带长期身份。实际状态在 `bee member status --json` 的 `peering.relations[]` 中给出关系、四类用途、成员/网关会话、路径与转发计数以及缺失类别；`privacy_relay_credential`、`relay_registration`、`member_session` 等提示可区分“只有网关会话”和中继认证缺失。
+
 ## 本网自动续签
 
 两侧分别批准各自的导出声明。使用上文的变量，`--local-root` 选择本网为发布方，根公钥须与当前治理根一致。导入对端声明的批准不能代替此操作。
@@ -414,3 +426,4 @@ Linux 成员服务会在刷新绑定网卡时核对每个 UDP 出口的 MTU。�
 - 跨网路径 MTU 只覆盖该跨网段。其他成员段、内层 IP 路径及分片能力仍可能限制报文大小。
 - 地址范围必须是已确认的成员地址，不提供任意外部网段的透明转发。受支持的 IP 格式见[IP 桥接范围](member-daemon.md#ip-桥接范围)。
 - 网关处理跨网流量，不能以端到端加密跨网关作安全假设；治理、前缀和数据包规则需要双方管理员协调。
+- 统一关系当前在已认证的成员动态会话上执行双端访问检查；静态网关不证明最终成员身份，因此存在匹配统一关系的静态路径会被拒绝，不会把网关当作业务访问者。成员动态会话的候选、保活和 `[[peering_dynamic]]` 文件仍按现有流程配置。统一关系凭据由授权签发者生成，节点启动后不自动从远端拉取；隐私中继的临时握手、通道表和会合记录已作为独立协议状态实现，业务帧经提供者的跨网转发尚未接入现有 TUN/动态会话数据面。

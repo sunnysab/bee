@@ -22,6 +22,46 @@ pub struct Peering<'a> {
 }
 
 impl Peering<'_> {
+    /// 安装对端签发的原始 PAC1 访问凭据。
+    pub fn install_access_credential(
+        &self,
+        credential: &[u8],
+        key: Option<&str>,
+    ) -> Result<PeeringMaterialAccepted, ClientError> {
+        let params = p::PeeringInstallAccessCredentialRequest {
+            credential: Some(credential.to_vec()),
+        };
+        self.client.typed_write_checked(
+            Operation::PeeringInstallAccessCredential(params),
+            key,
+            |outcome| match outcome {
+                Outcome::PeeringInstallAccessCredential(value) => Some(value),
+                _ => None,
+            },
+            |value: &PeeringMaterialAccepted| value.accepted && value.changed.is_none(),
+        )
+    }
+
+    /// 安装对端根签发的原始 PRV1 撤销证明。
+    pub fn install_revocation(
+        &self,
+        revocation: &[u8],
+        key: Option<&str>,
+    ) -> Result<PeeringMaterialAccepted, ClientError> {
+        let params = p::PeeringInstallRevocationRequest {
+            revocation: Some(revocation.to_vec()),
+        };
+        self.client.typed_write_checked(
+            Operation::PeeringInstallRevocation(params),
+            key,
+            |outcome| match outcome {
+                Outcome::PeeringInstallRevocation(value) => Some(value),
+                _ => None,
+            },
+            |value: &PeeringMaterialAccepted| value.accepted && value.changed.is_some(),
+        )
+    }
+
     pub fn transit_issue(
         &self,
         request: &TransitIssueRequest,

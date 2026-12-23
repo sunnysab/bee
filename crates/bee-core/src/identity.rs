@@ -124,6 +124,9 @@ impl Identity {
     pub fn public(&self) -> [u8; 32] {
         self.signing.verifying_key().to_bytes()
     }
+    pub fn noise_public(&self) -> [u8; 32] {
+        self.public_dh
+    }
     pub fn id(&self) -> NodeId {
         self.id
     }

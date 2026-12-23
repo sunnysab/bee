@@ -555,9 +555,11 @@ pub(crate) fn peering_status(node: &Node, wall: u64, now: u64, target: Option<Ip
         })
         .collect::<Vec<_>>();
     let relay = node.peering_relay_status(wall, now);
+    let relations = node.peering_relation_status(wall, now);
     PeeringStatus {
-        configured: !mappings.is_empty() || relay.configured > 0,
+        configured: !mappings.is_empty() || relay.configured > 0 || !relations.is_empty(),
         mappings,
+        relations,
         relay,
     }
 }
@@ -669,6 +671,8 @@ async fn serve_config(
             startup,
         )?
     };
+    let peering_floor = management.state_file.with_extension("peering-floor");
+    node.attach_peering_floor_file(&peering_floor)?;
     // 仅用户态 host 成员独占的 UDP 监听可改变收包格式；DCO 和许可路径保留原语义。
     node.native_io.gro_opt_in = host_mode && dataplane.is_none() && node.native_io.native.is_none();
     node.set_initial_path_policy(path_policy.unwrap_or_default(), governance)?;

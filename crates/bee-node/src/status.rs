@@ -189,8 +189,40 @@ pub struct WindowsTunApplied {
 pub struct PeeringStatus {
     pub configured: bool,
     pub mappings: Vec<PeeringMapping>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<PeeringRelationStatus>,
     #[serde(default, skip_serializing_if = "PeeringRelayStatus::is_empty")]
     pub relay: PeeringRelayStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeeringPurposeStatus {
+    pub approved: bool,
+    pub state: String,
+    pub reason: Option<String>,
+    pub version: u64,
+    pub expires: u64,
+    pub rules: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeeringRelationStatus {
+    pub relation: String,
+    pub remote_network: String,
+    pub remote_root: String,
+    pub generation: u64,
+    pub active: bool,
+    pub expires: u64,
+    pub discovery: PeeringPurposeStatus,
+    pub access: PeeringPurposeStatus,
+    pub relay: PeeringPurposeStatus,
+    pub resources: PeeringPurposeStatus,
+    pub member_sessions: u64,
+    pub gateway_sessions: u64,
+    pub selected_path: bool,
+    pub forwarded_frames: u64,
+    pub forwarded_bytes: u64,
+    pub missing: Vec<String>,
 }
 
 /// 跨网中继的本地授权与流量投影；不暴露密文或密钥。

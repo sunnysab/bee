@@ -403,6 +403,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
     let mut server = control::Server::bind_pair(&config.control_socket, config.admin_socket.as_deref().zip(admin))?;
     let declared_binds = config.bind.clone();
     let mut bindings = WindowsBindings::new(declared_binds);
+    let peering_floor = config.management.state_file.with_extension("peering-floor");
     let mut node = Node::bind_member_dynamic(
         device,
         enrollment::Config {
@@ -428,6 +429,7 @@ async fn serve(config_path: &Path, mode: Mode, service: Option<ServiceControl>) 
             check: None,
         },
     )?;
+    node.attach_peering_floor_file(&peering_floor)?;
     let mut stun = Vec::with_capacity(config.connectivity.stun.len());
     for StunTarget { socket, server } in config.connectivity.stun {
         if !bee_core::transport::is_unicast_target(server)
@@ -760,9 +762,11 @@ fn status_view(
         .iter()
         .map(crate::status::PeeringMapping::member)
         .collect::<Vec<_>>();
+    let relations = node.peering_relation_status(wall, now);
     let peering = crate::status::PeeringStatus {
-        configured: !mappings.is_empty(),
+        configured: !mappings.is_empty() || !relations.is_empty(),
         mappings,
+        relations,
         relay: Default::default(),
     };
     let node_status = node.status(wall);

@@ -454,6 +454,13 @@ fn governance_action(client: &Client, args: &mut Args<'_>, words: &[&str], head:
         ["peering", command @ ("relay-approve" | "relay-revoke")] => {
             return super::peering::relay(command, args, head.network);
         }
+        [
+            "peering",
+            command @ ("put-relation" | "put-discovery" | "put-access" | "remove-access" | "put-relay-policy"
+            | "put-resources"),
+        ] => {
+            return super::peering_policy::action(command, args);
+        }
         ["acl", "set-default"] => Action::SetNodeDefault(effect(args)?),
         ["acl", "put"] => Action::PutAclRule(gov::PutAclRule {
             rule: args.get("--rule")?.parse()?,

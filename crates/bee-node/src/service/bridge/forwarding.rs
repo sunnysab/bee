@@ -206,14 +206,26 @@ impl Bridge {
         ) else {
             return Err(Error::Rpc(RpcFailure::PeeringFirewallDenied));
         };
-        if let LocalIngress::Member(peer) = ingress
-            && !hop::decrement(&mut packet)?
-        {
-            Self::return_time_exceeded(node, &packet, ForwardTo::Member(peer), context, clock)?;
-            self.stats.sent += 1;
-            return Err(Error::Invalid("PEERING_HOP_LIMIT_EXCEEDED"));
+        let local = match ingress {
+            LocalIngress::Tun => own,
+            LocalIngress::Member(peer) => peer,
+        };
+        let admission = node.peering_authorize_packet(context, session, local, true, &packet, wall)?;
+        let delivery = (|| -> Result<()> {
+            if let LocalIngress::Member(peer) = ingress
+                && !hop::decrement(&mut packet)?
+            {
+                Self::return_time_exceeded(node, &packet, ForwardTo::Member(peer), context, clock)?;
+                self.stats.sent += 1;
+                return Err(Error::Invalid("PEERING_HOP_LIMIT_EXCEEDED"));
+            }
+            node.send_peering_ip(context, &packet, wall, now)
+        })();
+        if let Err(error) = delivery {
+            node.peering_cancel_admission(admission);
+            return Err(error);
         }
-        node.send_peering_ip(context, &packet, wall, now)?;
+        node.peering_forwarded(admission.0, packet.len());
         if !self.first_peering_tx && self.host.is_some() {
             super::super::runtime::startup_stage("first_peering_tx");
             self.first_peering_tx = true;
@@ -332,55 +344,71 @@ impl Bridge {
                 Verdict::Deny(_) => return Err(Error::Rpc(RpcFailure::PeeringFirewallDenied)),
             }
         };
-        match egress {
-            ForwardTo::Tun => {
-                let mtu = node.transports.tun_mtu;
-                if received.packet.len() > mtu {
-                    // 仅对获准且要求禁止分片的原始业务包回应，不为丢弃的包提交连接状态。
-                    if self.host.is_some() && quoted.is_none() && (source.is_ipv6() || received.packet[6] & 0x40 != 0) {
-                        let error = hop::error_packet(
-                            hop::IcmpError::PacketTooBig,
-                            &received.packet,
-                            destination,
-                            source,
-                            mtu,
-                        )?;
-                        node.check_packet_acl(remote, true, &error, Some(now))?;
-                        node.send_peering_ip(context, &error, wall, now)?;
-                        self.stats.sent += 1;
-                    }
-                    return Err(Error::Transport(bee_core::TransportError::PeeringMtuExceeded));
-                }
-                write_tun(self.host.as_mut(), &received.packet)?;
-            }
-            ForwardTo::Member(peer) => {
-                if !node.is_aggregate_flow(flow) && !node.mesh_path_ready(peer, now) {
-                    node.connect_mesh(peer)?;
-                    return self.wait_for_path(
-                        node,
-                        peer,
-                        flow,
-                        super::WaitingSource::Peering(Box::new(received)),
-                        now,
-                    );
-                }
-                if !hop::decrement(&mut received.packet)? {
-                    if quoted.is_none() {
-                        Self::return_time_exceeded(
-                            node,
-                            &received.packet,
-                            ForwardTo::Peering(context),
-                            context,
-                            clock,
-                        )?;
-                        self.stats.sent += 1;
-                    }
-                    return Err(Error::Invalid("PEERING_HOP_LIMIT_EXCEEDED"));
-                }
-                node.send_peering_to_member(context, peer, flow, &received.packet, now)?;
-            }
+        let local = match egress {
+            ForwardTo::Tun => own,
+            ForwardTo::Member(peer) => peer,
             _ => unreachable!("peering ingress exits only on the local network"),
+        };
+        let admission = node.peering_authorize_packet(context, session, local, false, &received.packet, wall)?;
+        if let ForwardTo::Member(peer) = egress
+            && !node.is_aggregate_flow(flow)
+            && !node.mesh_path_ready(peer, now)
+        {
+            node.peering_cancel_admission(admission);
+            node.connect_mesh(peer)?;
+            return self.wait_for_path(node, peer, flow, super::WaitingSource::Peering(Box::new(received)), now);
         }
+        let admitted_bytes = received.packet.len();
+        let delivery = (|| -> Result<()> {
+            match egress {
+                ForwardTo::Tun => {
+                    let mtu = node.transports.tun_mtu;
+                    if received.packet.len() > mtu {
+                        // 仅对获准且要求禁止分片的原始业务包回应，不为丢弃的包提交连接状态。
+                        if self.host.is_some()
+                            && quoted.is_none()
+                            && (source.is_ipv6() || received.packet[6] & 0x40 != 0)
+                        {
+                            let error = hop::error_packet(
+                                hop::IcmpError::PacketTooBig,
+                                &received.packet,
+                                destination,
+                                source,
+                                mtu,
+                            )?;
+                            node.check_packet_acl(remote, true, &error, Some(now))?;
+                            node.send_peering_ip(context, &error, wall, now)?;
+                            self.stats.sent += 1;
+                        }
+                        return Err(Error::Transport(bee_core::TransportError::PeeringMtuExceeded));
+                    }
+                    write_tun(self.host.as_mut(), &received.packet)?;
+                }
+                ForwardTo::Member(peer) => {
+                    if !hop::decrement(&mut received.packet)? {
+                        if quoted.is_none() {
+                            Self::return_time_exceeded(
+                                node,
+                                &received.packet,
+                                ForwardTo::Peering(context),
+                                context,
+                                clock,
+                            )?;
+                            self.stats.sent += 1;
+                        }
+                        return Err(Error::Invalid("PEERING_HOP_LIMIT_EXCEEDED"));
+                    }
+                    node.send_peering_to_member(context, peer, flow, &received.packet, now)?;
+                }
+                _ => unreachable!("peering ingress exits only on the local network"),
+            }
+            Ok(())
+        })();
+        if let Err(error) = delivery {
+            node.peering_cancel_admission(admission);
+            return Err(error);
+        }
+        node.peering_forwarded(admission.0, admitted_bytes);
         if !self.first_peering_rx && self.host.is_some() {
             super::super::runtime::startup_stage("first_peering_rx");
             self.first_peering_rx = true;

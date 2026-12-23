@@ -159,6 +159,10 @@ message Request {
     RejoinPrepareRequest rejoin_prepare = 81;
     // @method rejoin.import
     RejoinImportRequest rejoin_import = 82;
+    // @method peering.install_access_credential
+    PeeringInstallAccessCredentialRequest peering_install_access_credential = 83;
+    // @method peering.install_revocation
+    PeeringInstallRevocationRequest peering_install_revocation = 84;
     // @method local.status
     LocalStatusRequest local_status = 100;
     // @method local.statistics
@@ -371,6 +375,10 @@ message Response {
     RejoinPrepared rejoin_prepare = 81;
     // @method rejoin.import
     RejoinImported rejoin_import = 82;
+    // @method peering.install_access_credential
+    PeeringMaterialAccepted peering_install_access_credential = 83;
+    // @method peering.install_revocation
+    PeeringMaterialAccepted peering_install_revocation = 84;
     // @method local.status
     MemberStatus local_status = 100;
     // @method local.statistics

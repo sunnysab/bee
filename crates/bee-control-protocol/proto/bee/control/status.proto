@@ -286,11 +286,43 @@ message PeerGatewayCandidateList {
   repeated PeerGatewayCandidate items = 1;
 }
 
+message PeeringPurposeStatus {
+  optional bool approved = 1;
+  optional string state = 2;
+  // @optional
+  // @json null
+  optional string reason = 3;
+  optional uint64 version = 4;
+  optional uint64 expires = 5;
+  optional uint64 rules = 6;
+}
+
+message PeeringRelationStatus {
+  optional string relation = 1;
+  optional string remote_network = 2;
+  optional string remote_root = 3;
+  optional uint64 generation = 4;
+  optional bool active = 5;
+  optional uint64 expires = 6;
+  optional PeeringPurposeStatus discovery = 7;
+  optional PeeringPurposeStatus access = 8;
+  optional PeeringPurposeStatus relay = 9;
+  optional PeeringPurposeStatus resources = 10;
+  optional uint64 member_sessions = 11;
+  optional uint64 gateway_sessions = 12;
+  optional bool selected_path = 13;
+  optional uint64 forwarded_frames = 14;
+  optional uint64 forwarded_bytes = 15;
+  repeated string missing = 16;
+}
+
 message PeeringStatus {
   optional bool configured = 1;
   repeated PeeringMapping mappings = 2;
   // @optional
   optional PeeringRelayStatus relay = 3;
+  // @optional
+  repeated PeeringRelationStatus relations = 4;
 }
 
 message DhtUnsupported {

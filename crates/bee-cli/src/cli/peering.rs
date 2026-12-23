@@ -98,6 +98,18 @@ pub(super) fn command() -> Command {
     #[cfg(target_os = "linux")]
     let approved = || [required("--observations-file", "FILE"), option("--expected-op", "HEX")];
     #[cfg(target_os = "linux")]
+    let relation = || required("--relation", "HEX");
+    #[cfg(target_os = "linux")]
+    let version = || required("--version", "N");
+    #[cfg(target_os = "linux")]
+    let expected = || required("--expected-op", "HEX").help("当前操作 ID；首次创建使用 32 字节全零值");
+    #[cfg(target_os = "linux")]
+    let expiry = || option("--expires", "UNIX_SECONDS|never").help("到期 Unix 秒数，默认永久有效");
+    #[cfg(target_os = "linux")]
+    let enabled = || flag("--enabled").help("启用策略；不指定则禁用");
+    #[cfg(target_os = "linux")]
+    let selector = |name| required(name, "node:HEX|group:N[:future]|all[:future]");
+    #[cfg(target_os = "linux")]
     let subcommands = vec![
         declaration(),
         connection(online("observation", "验证导出或导入声明并保存观察记录"))
@@ -144,11 +156,86 @@ pub(super) fn command() -> Command {
         )),
         expectation(),
         grant_command(),
+        signed(connection(Command::new("put-relation").about("设置跨网关系"))).args([
+            required("--remote-network", "HEX"),
+            required("--remote-root", "HEX"),
+            required("--generation", "N"),
+            required("--not-before", "UNIX_SECONDS"),
+            expiry(),
+            expected(),
+            enabled(),
+        ]),
+        signed(connection(Command::new("put-discovery").about("设置发现策略"))).args([
+            relation(),
+            version(),
+            required("--visibility", "on-demand|list-allowed|shared-directory"),
+            selector("--audience"),
+            selector("--targets"),
+            required("--fields", "MASK").help("字段位掩码：成员 1、服务 2、候选 4、转发 8"),
+            expiry(),
+            expected(),
+            enabled(),
+        ]),
+        signed(connection(Command::new("put-access").about("设置跨网访问规则"))).args([
+            relation(),
+            required("--rule", "HEX"),
+            required("--direction", "local-to-remote|remote-to-local"),
+            required("--effect", "allow|deny"),
+            selector("--subject"),
+            selector("--target"),
+            option("--source", "CIDR"),
+            option("--destination", "CIDR"),
+            required("--protocol", "N").help("协议号：任意 0、ICMP 1、TCP 6、UDP 17、ICMPv6 58"),
+            option("--source-ports", "START-END"),
+            option("--destination-ports", "START-END"),
+            version(),
+            expiry(),
+            expected(),
+        ]),
+        signed(connection(Command::new("remove-access").about("移除跨网访问规则"))).args([
+            relation(),
+            required("--rule", "HEX"),
+            expected(),
+        ]),
+        signed(connection(Command::new("put-relay-policy").about("设置跨网中继策略"))).args([
+            relation(),
+            required("--role", "borrow|provide"),
+            version(),
+            selector("--members"),
+            selector("--providers"),
+            required("--max-circuits", "N"),
+            required("--max-pending", "N"),
+            required("--max-queued-bytes", "N"),
+            required("--max-bytes-per-sec", "N"),
+            expiry(),
+            expected(),
+            enabled(),
+        ]),
+        signed(connection(Command::new("put-resources").about("设置跨网资源策略"))).args([
+            relation(),
+            version(),
+            flag("--access-forward").help("允许访问转发"),
+            flag("--relay-forward").help("允许中继转发"),
+            required("--max-sessions", "N"),
+            required("--max-circuits", "N"),
+            required("--max-pending", "N"),
+            required("--max-queued-bytes", "N"),
+            required("--max-bytes-per-sec", "N"),
+            expiry(),
+            expected(),
+            enabled(),
+        ]),
+        connection(Command::new("install-access-credential").about("安装原始 PAC1 访问凭据"))
+            .arg(clap::Arg::new("first").value_name("FILE").required(true))
+            .arg(option("--key", "KEY").allow_hyphen_values(true)),
+        connection(Command::new("install-revocation").about("安装原始 PRV1 撤销证明"))
+            .arg(clap::Arg::new("first").value_name("FILE").required(true))
+            .arg(option("--key", "KEY").allow_hyphen_values(true)),
     ];
     #[cfg(windows)]
     let subcommands = vec![declaration(), expectation(), grant_command()];
     Command::new("peering")
-        .about("准备跨网互联材料")
+        .about("管理跨网关系、策略与互联材料")
         .subcommand_required(true)
         .subcommands(subcommands)
 }

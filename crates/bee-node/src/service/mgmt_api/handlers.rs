@@ -297,6 +297,34 @@ impl Dispatcher {
                 };
                 Ok(Reply::PeeringTransitIssue(wire(dto.issue(node, wall, now)?)?))
             }
+            Method::PeeringInstallAccessCredential => {
+                let Operation::PeeringInstallAccessCredential(p) = params else { return Err(BAD) };
+                let bytes = p.credential.ok_or(BAD)?;
+                let credential = bee_core::peering::authorization::PeeringAccessCredential::decode(&bytes)?;
+                let relation = authorized(node)?
+                    .peering_relation(&credential.relation.bytes())
+                    .filter(|entry| entry.relation.remote_network == credential.issuing_network)
+                    .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                let remote_root = relation.relation.remote_root;
+                node.install_peering_access_credential(&bytes, credential.issuing_network, credential.relation, remote_root, wall)?;
+                Ok(Reply::PeeringInstallAccessCredential(proto::PeeringMaterialAccepted {
+                    accepted: Some(true), changed: None,
+                }))
+            }
+            Method::PeeringInstallRevocation => {
+                let Operation::PeeringInstallRevocation(p) = params else { return Err(BAD) };
+                let bytes = p.revocation.ok_or(BAD)?;
+                let revocation = bee_core::peering::authorization::PeeringRevocation::decode(&bytes)?;
+                let relation = authorized(node)?
+                    .peering_relation(&revocation.relation.bytes())
+                    .filter(|entry| entry.relation.remote_network == revocation.network)
+                    .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                let remote_root = relation.relation.remote_root;
+                let changed = node.install_peering_revocation(&bytes, remote_root, revocation.network, revocation.relation)?;
+                Ok(Reply::PeeringInstallRevocation(proto::PeeringMaterialAccepted {
+                    accepted: Some(true), changed: Some(changed),
+                }))
+            }
             Method::TicketsInspect => admin_artifacts::inspect(params, node, wall),
             Method::TicketsAdmit => admin_artifacts::admit(params, node, wall, now),
             Method::RejoinPrepare => self.rejoin.prepare(
@@ -903,7 +931,9 @@ pub(super) fn authorize(
         | Method::ConnectivityMappingSet
         | Method::ConnectivityDhtSet
         | Method::ConnectivitySeedsReplace
-        | Method::PeeringTransitIssue => {
+        | Method::PeeringTransitIssue
+        | Method::PeeringInstallAccessCredential
+        | Method::PeeringInstallRevocation => {
             local()?;
             network(MANAGE_PEERING)
         }

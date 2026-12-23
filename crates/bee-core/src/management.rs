@@ -25,6 +25,8 @@ mod packet_acl_governance_tests;
 pub use packet_acl::{PacketAddrMatch, PacketFilterRule, PacketProto, evaluate_packet_rules};
 #[cfg(test)]
 mod connectivity_tests;
+#[cfg(test)]
+mod peering_policy_tests;
 mod state;
 #[cfg(test)]
 mod test_support;
@@ -33,7 +35,11 @@ mod tests;
 
 pub use crate::firewall::FirewallRule;
 use crate::path_policy::{Enforcement, PathFamily, RoutePolicy};
-use crate::{Error, NetworkId, NodeId};
+pub use crate::peering::authorization::{
+    AccessDirection, PeeringAccessRule, PeeringMemberSelector, PeeringPurpose, PeeringRelationId, PeeringRevocation,
+    PortRange, RevocationPurpose,
+};
+use crate::{Error, NetworkId, NodeId, Result};
 use serde::{Deserialize, Serialize, de};
 use std::{fmt, net::IpAddr};
 
@@ -403,6 +409,180 @@ pub struct PeeringRelayEntry {
     pub op: OpId,
 }
 
+/// 两个网络之间的统一关系。`generation` 在用途、入口或会话变化时保持不变，
+/// 仅在信任锚、策略代次或整关系撤销时前进。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringRelation {
+    pub remote_network: NetworkId,
+    pub remote_root: [u8; 32],
+    pub generation: u64,
+    pub not_before: u64,
+    pub expires: u64,
+    pub expected_op: OpId,
+    pub enabled: bool,
+}
+
+impl PeeringRelation {
+    pub fn id(&self, local_network: NetworkId, local_root: [u8; 32]) -> Result<PeeringRelationId> {
+        PeeringRelationId::derive(local_network, &local_root, self.remote_network, &self.remote_root)
+    }
+
+    pub fn active_at(&self, wall: u64) -> bool {
+        self.enabled && self.not_before <= wall && (self.expires == PERMANENT || wall < self.expires)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringRelationEntry {
+    pub relation: PeeringRelation,
+    pub op: OpId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DiscoveryVisibility {
+    OnDemand = 1,
+    ListAllowed = 2,
+    SharedDirectory = 3,
+}
+
+impl DiscoveryVisibility {
+    pub fn decode(value: u8) -> Result<Self> {
+        match value {
+            1 => Ok(Self::OnDemand),
+            2 => Ok(Self::ListAllowed),
+            3 => Ok(Self::SharedDirectory),
+            _ => Err(crate::DecodeError::InvalidValue {
+                field: "peering discovery visibility",
+                reason: "unknown visibility",
+            }
+            .into()),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::OnDemand => "on_demand",
+            Self::ListAllowed => "list_allowed",
+            Self::SharedDirectory => "shared_directory",
+        }
+    }
+}
+
+pub const DISCOVERY_FIELD_MEMBERS: u8 = 1;
+pub const DISCOVERY_FIELD_SERVICES: u8 = 2;
+pub const DISCOVERY_FIELD_CANDIDATES: u8 = 4;
+pub const DISCOVERY_FIELD_FORWARDING: u8 = 8;
+pub const DISCOVERY_FIELDS_ALL: u8 =
+    DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES | DISCOVERY_FIELD_FORWARDING;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringDiscoveryPolicy {
+    pub relation: PeeringRelationId,
+    pub version: u64,
+    pub visibility: DiscoveryVisibility,
+    pub audience: PeeringMemberSelector,
+    pub targets: PeeringMemberSelector,
+    pub fields: u8,
+    pub valid_until: u64,
+    pub expected_op: OpId,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringDiscoveryEntry {
+    pub policy: PeeringDiscoveryPolicy,
+    pub op: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovePeeringAccessRule {
+    pub relation: PeeringRelationId,
+    pub rule: RuleId,
+    pub expected_op: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringAccessRuleEntry {
+    pub rule: PeeringAccessRule,
+    pub op: OpId,
+    pub deleted: Option<OpId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RelayPolicyRole {
+    Borrow = 1,
+    Provide = 2,
+}
+
+impl RelayPolicyRole {
+    pub fn decode(value: u8) -> Result<Self> {
+        match value {
+            1 => Ok(Self::Borrow),
+            2 => Ok(Self::Provide),
+            _ => Err(crate::DecodeError::InvalidValue {
+                field: "peering relay policy role",
+                reason: "unknown role",
+            }
+            .into()),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Borrow => "borrow",
+            Self::Provide => "provide",
+        }
+    }
+}
+
+/// 隐私中继的借用或提供策略。Borrow 选择本网借用成员和远端提供者；
+/// Provide 不保存借用者真实名单，在隐私模式下只核对签发网络认可的临时资格。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringRelayPolicy {
+    pub relation: PeeringRelationId,
+    pub role: RelayPolicyRole,
+    pub version: u64,
+    pub members: PeeringMemberSelector,
+    pub providers: PeeringMemberSelector,
+    pub max_circuits: u16,
+    pub max_pending: u16,
+    pub max_queued_bytes: u32,
+    pub max_bytes_per_sec: u32,
+    pub valid_until: u64,
+    pub expected_op: OpId,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringRelayPolicyEntry {
+    pub policy: PeeringRelayPolicy,
+    pub op: OpId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringResourcesPolicy {
+    pub relation: PeeringRelationId,
+    pub version: u64,
+    pub access_forward: bool,
+    pub relay_forward: bool,
+    pub max_sessions: u16,
+    pub max_circuits: u16,
+    pub max_pending: u16,
+    pub max_queued_bytes: u32,
+    pub max_bytes_per_sec: u32,
+    pub valid_until: u64,
+    pub expected_op: OpId,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeeringResourcesEntry {
+    pub policy: PeeringResourcesPolicy,
+    pub op: OpId,
+}
+
 /// 固定长度的治理操作编码。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -440,6 +620,12 @@ pub enum Action {
     RemoveFirewallRule(RemoveFirewallRule),
     PeeringApproval(PeeringApproval),
     PeeringRelay(PeeringRelay),
+    PutPeeringRelation(PeeringRelation),
+    PutPeeringDiscovery(PeeringDiscoveryPolicy),
+    PutPeeringAccessRule(PeeringAccessRule),
+    RemovePeeringAccessRule(RemovePeeringAccessRule),
+    PutPeeringRelayPolicy(PeeringRelayPolicy),
+    PutPeeringResources(PeeringResourcesPolicy),
 }
 
 /// 治理操作的签名字段，包括网络、纪元、作者序号、有效期、授权证明和父操作。

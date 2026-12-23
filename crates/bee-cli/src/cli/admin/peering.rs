@@ -153,6 +153,28 @@ pub(super) fn observe(connection: crate::cli::endpoint::Connection, args: &mut A
     }))
 }
 
+pub(super) fn install(
+    command: &str,
+    connection: crate::cli::endpoint::Connection,
+    args: &mut Args<'_>,
+) -> anyhow::Result<()> {
+    let path = Path::new(args.words.first().copied().ok_or_else(bad)?);
+    let bytes = super::read_bounded(
+        path,
+        bee_core::peering::authorization::PEERING_ACCESS_CREDENTIAL_MAX_BYTES,
+    )?;
+    let key = args.take("--key");
+    args.finish()?;
+    let mut client = Client::connect(connection)?;
+    let result = match command {
+        "install-access-credential" => client.rpc.peering().install_access_credential(&bytes, key)?,
+        "install-revocation" => client.rpc.peering().install_revocation(&bytes, key)?,
+        _ => return Err(bad().into()),
+    };
+    client.json = true;
+    client.output_mutation(&Client::value(&result)?)
+}
+
 pub(super) fn issue(connection: crate::cli::endpoint::Connection, args: &mut Args<'_>) -> anyhow::Result<()> {
     let export = Declaration::read(args)?;
     if export.digest != crate::cli::decode(args.get("--declaration")?)? {

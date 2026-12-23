@@ -50,6 +50,14 @@ pub use records::{
     RoutingRefused, RoutingRouteRecord, RoutingRouteStatus, StatisticsMode, TransitGrantIssued,
 };
 
+/// 本机跨网材料安装结果；撤销安装时报告水位是否推进。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeeringMaterialAccepted {
+    pub accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
+}
+
 const BAD: Error = Error::Rpc(RpcFailure::InvalidArgument);
 
 /// 本机统计快照的共享管理响应，Linux 与 Windows 控制入口共用同一结构。
@@ -175,6 +183,8 @@ impl Method {
             Operation::ExposureStop(_) => Some(Self::ExposureStop),
             Operation::ExposureLease(_) => Some(Self::ExposureLease),
             Operation::PeeringTransitIssue(_) => Some(Self::PeeringTransitIssue),
+            Operation::PeeringInstallAccessCredential(_) => Some(Self::PeeringInstallAccessCredential),
+            Operation::PeeringInstallRevocation(_) => Some(Self::PeeringInstallRevocation),
             Operation::TicketsInspect(_) => Some(Self::TicketsInspect),
             Operation::TicketsAdmit(_) => Some(Self::TicketsAdmit),
             Operation::TicketsIssue(_) => Some(Self::TicketsIssue),
@@ -282,6 +292,8 @@ define_methods! {
     ExposureStop => "exposure.stop",
     ExposureLease => "exposure.lease",
     PeeringTransitIssue => "peering.transit_issue",
+    PeeringInstallAccessCredential => "peering.install_access_credential",
+    PeeringInstallRevocation => "peering.install_revocation",
     TicketsInspect => "tickets.inspect",
     TicketsAdmit => "tickets.admit",
     TicketsIssue => "tickets.issue",
@@ -553,6 +565,107 @@ macro_rules! names {
 }
 names!(EffectName, Effect { Allow, Deny });
 names!(
+    DiscoveryVisibilityName,
+    DiscoveryVisibility {
+        OnDemand,
+        ListAllowed,
+        SharedDirectory
+    }
+);
+names!(
+    AccessDirectionName,
+    AccessDirection {
+        LocalToRemote,
+        RemoteToLocal
+    }
+);
+names!(RelayPolicyRoleName, RelayPolicyRole { Borrow, Provide });
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelationIdDto(pub PeeringRelationId);
+impl Serialize for RelationIdDto {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        Hex(self.0.bytes()).serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for RelationIdDto {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        PeeringRelationId::from_bytes(Hex::<32>::deserialize(deserializer)?.0)
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+impl From<PeeringRelationId> for RelationIdDto {
+    fn from(value: PeeringRelationId) -> Self {
+        Self(value)
+    }
+}
+impl From<RelationIdDto> for PeeringRelationId {
+    fn from(value: RelationIdDto) -> Self {
+        value.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PeeringMemberSelectorDto {
+    Fixed { node: Hex<32> },
+    Dynamic { group: Option<u32>, include_future: bool },
+}
+impl From<PeeringMemberSelector> for PeeringMemberSelectorDto {
+    fn from(value: PeeringMemberSelector) -> Self {
+        match value {
+            PeeringMemberSelector::Fixed(node) => Self::Fixed { node: node.into() },
+            PeeringMemberSelector::Dynamic { group, include_future } => Self::Dynamic { group, include_future },
+        }
+    }
+}
+impl From<PeeringMemberSelectorDto> for PeeringMemberSelector {
+    fn from(value: PeeringMemberSelectorDto) -> Self {
+        match value {
+            PeeringMemberSelectorDto::Fixed { node } => Self::Fixed(node.into()),
+            PeeringMemberSelectorDto::Dynamic { group, include_future } => Self::Dynamic { group, include_future },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortRangeDto {
+    pub start: u16,
+    pub end: u16,
+}
+impl From<PortRange> for PortRangeDto {
+    fn from(value: PortRange) -> Self {
+        Self {
+            start: value.start,
+            end: value.end,
+        }
+    }
+}
+impl From<PortRangeDto> for PortRange {
+    fn from(value: PortRangeDto) -> Self {
+        Self {
+            start: value.start,
+            end: value.end,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OptionalPrefix(pub Option<PrefixName>);
+impl From<Option<CidrPrefix>> for OptionalPrefix {
+    fn from(value: Option<CidrPrefix>) -> Self {
+        Self(value.map(Into::into))
+    }
+}
+impl From<OptionalPrefix> for Option<CidrPrefix> {
+    fn from(value: OptionalPrefix) -> Self {
+        value.0.map(Into::into)
+    }
+}
+names!(
     DirectionName,
     Direction {
         LocalToRemote,
@@ -790,6 +903,12 @@ actions! {
     RemoveFirewallRule => RemoveFirewallRule { context: Hex<32>, rule: Identifier<RuleId>, expected_op: Identifier<OpId> },
     PeeringApproval => PeeringApproval { import_key: Hex<32>, generation: Decimal, version: Decimal, digest: Hex<32>, limits: Hex<32>, expected_op: Identifier<OpId>, enabled: bool },
     PeeringRelay => PeeringRelay { remote_network: Hex<6>, remote_root: Hex<32>, relay: Hex<32>, nodes: HexList<32>, valid_until: Decimal, expected_op: Identifier<OpId>, enabled: bool },
+    PutPeeringRelation => PeeringRelation { remote_network: Hex<6>, remote_root: Hex<32>, generation: Decimal, not_before: Decimal, expires: Decimal, expected_op: Identifier<OpId>, enabled: bool },
+    PutPeeringDiscovery => PeeringDiscoveryPolicy { relation: RelationIdDto, version: Decimal, visibility: DiscoveryVisibilityName, audience: PeeringMemberSelectorDto, targets: PeeringMemberSelectorDto, fields: u8, valid_until: Decimal, expected_op: Identifier<OpId>, enabled: bool },
+    PutPeeringAccessRule => PeeringAccessRule { rule: Identifier<RuleId>, relation: RelationIdDto, direction: AccessDirectionName, effect: EffectName, subject: PeeringMemberSelectorDto, target: PeeringMemberSelectorDto, source: OptionalPrefix, destination: OptionalPrefix, protocol: u8, source_ports: PortRangeDto, destination_ports: PortRangeDto, version: Decimal, valid_until: Decimal, expected_op: Identifier<OpId> },
+    RemovePeeringAccessRule => RemovePeeringAccessRule { relation: RelationIdDto, rule: Identifier<RuleId>, expected_op: Identifier<OpId> },
+    PutPeeringRelayPolicy => PeeringRelayPolicy { relation: RelationIdDto, role: RelayPolicyRoleName, version: Decimal, members: PeeringMemberSelectorDto, providers: PeeringMemberSelectorDto, max_circuits: u16, max_pending: u16, max_queued_bytes: u32, max_bytes_per_sec: u32, valid_until: Decimal, expected_op: Identifier<OpId>, enabled: bool },
+    PutPeeringResources => PeeringResourcesPolicy { relation: RelationIdDto, version: Decimal, access_forward: bool, relay_forward: bool, max_sessions: u16, max_circuits: u16, max_pending: u16, max_queued_bytes: u32, max_bytes_per_sec: u32, valid_until: Decimal, expected_op: Identifier<OpId>, enabled: bool },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1275,6 +1394,113 @@ pub(crate) fn decode_base64(text: &str, max: usize) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn peering_relation_actions_round_trip_json_and_control() {
+        use crate::control_types::wire;
+        use bee_control_protocol::proto::{self, request::Operation};
+
+        let relation = PeeringRelationId::from_bytes([1; 32]).unwrap();
+        let rule = RuleId::new([2; 16]).unwrap();
+        let expected = OpId::from_bytes([3; 32]);
+        let fixed = PeeringMemberSelector::Fixed([4; 32]);
+        let dynamic = PeeringMemberSelector::Dynamic {
+            group: Some(7),
+            include_future: true,
+        };
+        let actions = vec![
+            Action::PutPeeringRelation(PeeringRelation {
+                remote_network: [1; 6],
+                remote_root: [2; 32],
+                generation: 1,
+                not_before: 5,
+                expires: 600,
+                expected_op: expected,
+                enabled: true,
+            }),
+            Action::PutPeeringDiscovery(PeeringDiscoveryPolicy {
+                relation,
+                version: 2,
+                visibility: DiscoveryVisibility::SharedDirectory,
+                audience: dynamic,
+                targets: fixed,
+                fields: 15,
+                valid_until: 600,
+                expected_op: expected,
+                enabled: true,
+            }),
+            Action::PutPeeringAccessRule(PeeringAccessRule {
+                rule,
+                relation,
+                direction: AccessDirection::RemoteToLocal,
+                effect: Effect::Deny,
+                subject: fixed,
+                target: dynamic,
+                source: Some(CidrPrefix::new("10.1.0.0".parse().unwrap(), 16).unwrap()),
+                destination: None,
+                protocol: 6,
+                source_ports: PortRange { start: 1, end: 200 },
+                destination_ports: PortRange::ANY,
+                version: 2,
+                valid_until: 600,
+                expected_op: expected,
+            }),
+            Action::RemovePeeringAccessRule(RemovePeeringAccessRule {
+                relation,
+                rule,
+                expected_op: expected,
+            }),
+            Action::PutPeeringRelayPolicy(PeeringRelayPolicy {
+                relation,
+                role: RelayPolicyRole::Provide,
+                version: 2,
+                members: dynamic,
+                providers: fixed,
+                max_circuits: 10,
+                max_pending: 11,
+                max_queued_bytes: 1000,
+                max_bytes_per_sec: 2000,
+                valid_until: 600,
+                expected_op: expected,
+                enabled: false,
+            }),
+            Action::PutPeeringResources(PeeringResourcesPolicy {
+                relation,
+                version: 2,
+                access_forward: true,
+                relay_forward: false,
+                max_sessions: 9,
+                max_circuits: 10,
+                max_pending: 11,
+                max_queued_bytes: 1000,
+                max_bytes_per_sec: 2000,
+                valid_until: 600,
+                expected_op: expected,
+                enabled: true,
+            }),
+        ];
+        for action in actions {
+            let value = serde_json::to_value(ActionDto::from(action.clone())).unwrap();
+            let dto: ActionDto = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(Action::from(dto.clone()), action);
+            let proto: proto::Action = wire(dto).unwrap();
+            assert_eq!(Action::from(wire::<ActionDto>(proto.clone()).unwrap()), action);
+            let params = json!({ "claims": {"network": "010101010101", "epoch": "1", "author_seq": "1", "issued": "1", "expires": "600", "capability_proof": "00".repeat(32), "parents": []}, "author_public": "04".repeat(32), "action": value });
+            let request = bee_control_json::request_from_json("test", "management.prepare_op", &params, None).unwrap();
+            let Some(Operation::ManagementPrepareOp(request)) = request.operation else {
+                panic!("wrong request")
+            };
+            assert_eq!(request.action.unwrap(), proto);
+        }
+        let zero_id = json!({"type":"remove_peering_access_rule", "relation":"00".repeat(32), "rule":"02".repeat(16), "expected_op":"03".repeat(32)});
+        assert!(serde_json::from_value::<ActionDto>(zero_id).is_err());
+        assert!(
+            serde_json::from_value::<PeeringMemberSelectorDto>(
+                json!({"kind":"fixed", "node":"04".repeat(32), "extra":true})
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn base64_preserves_canonical_forms_and_bounds() {

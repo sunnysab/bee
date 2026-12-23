@@ -515,6 +515,7 @@ impl Wire<p::PeeringStatus> for status::PeeringStatus {
                 .into_iter()
                 .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
+            relations: self.relations.into_iter().map(wire).collect::<Result<Vec<_>>>()?,
             relay: if self.relay.is_empty() {
                 None
             } else {
@@ -533,7 +534,80 @@ impl Wire<status::PeeringStatus> for p::PeeringStatus {
                 .into_iter()
                 .map(|v| -> Result<_> { wire(v) })
                 .collect::<Result<Vec<_>>>()?,
+            relations: self.relations.into_iter().map(wire).collect::<Result<Vec<_>>>()?,
             relay: self.relay.map(wire).transpose()?.unwrap_or_default(),
+        })
+    }
+}
+
+impl Wire<p::PeeringPurposeStatus> for status::PeeringPurposeStatus {
+    fn wire(self) -> Result<p::PeeringPurposeStatus> {
+        Ok(p::PeeringPurposeStatus {
+            approved: Some(self.approved),
+            state: Some(self.state),
+            reason: self.reason,
+            version: Some(self.version),
+            expires: Some(self.expires),
+            rules: Some(self.rules),
+        })
+    }
+}
+
+impl Wire<status::PeeringPurposeStatus> for p::PeeringPurposeStatus {
+    fn wire(self) -> Result<status::PeeringPurposeStatus> {
+        Ok(status::PeeringPurposeStatus {
+            approved: self.approved.ok_or(BAD)?,
+            state: self.state.ok_or(BAD)?,
+            reason: self.reason,
+            version: self.version.ok_or(BAD)?,
+            expires: self.expires.ok_or(BAD)?,
+            rules: self.rules.ok_or(BAD)?,
+        })
+    }
+}
+
+impl Wire<p::PeeringRelationStatus> for status::PeeringRelationStatus {
+    fn wire(self) -> Result<p::PeeringRelationStatus> {
+        Ok(p::PeeringRelationStatus {
+            relation: Some(self.relation),
+            remote_network: Some(self.remote_network),
+            remote_root: Some(self.remote_root),
+            generation: Some(self.generation),
+            active: Some(self.active),
+            expires: Some(self.expires),
+            discovery: Some(wire(self.discovery)?),
+            access: Some(wire(self.access)?),
+            relay: Some(wire(self.relay)?),
+            resources: Some(wire(self.resources)?),
+            member_sessions: Some(self.member_sessions),
+            gateway_sessions: Some(self.gateway_sessions),
+            selected_path: Some(self.selected_path),
+            forwarded_frames: Some(self.forwarded_frames),
+            forwarded_bytes: Some(self.forwarded_bytes),
+            missing: self.missing,
+        })
+    }
+}
+
+impl Wire<status::PeeringRelationStatus> for p::PeeringRelationStatus {
+    fn wire(self) -> Result<status::PeeringRelationStatus> {
+        Ok(status::PeeringRelationStatus {
+            relation: self.relation.ok_or(BAD)?,
+            remote_network: self.remote_network.ok_or(BAD)?,
+            remote_root: self.remote_root.ok_or(BAD)?,
+            generation: self.generation.ok_or(BAD)?,
+            active: self.active.ok_or(BAD)?,
+            expires: self.expires.ok_or(BAD)?,
+            discovery: wire(self.discovery.ok_or(BAD)?)?,
+            access: wire(self.access.ok_or(BAD)?)?,
+            relay: wire(self.relay.ok_or(BAD)?)?,
+            resources: wire(self.resources.ok_or(BAD)?)?,
+            member_sessions: self.member_sessions.ok_or(BAD)?,
+            gateway_sessions: self.gateway_sessions.ok_or(BAD)?,
+            selected_path: self.selected_path.ok_or(BAD)?,
+            forwarded_frames: self.forwarded_frames.ok_or(BAD)?,
+            forwarded_bytes: self.forwarded_bytes.ok_or(BAD)?,
+            missing: self.missing,
         })
     }
 }

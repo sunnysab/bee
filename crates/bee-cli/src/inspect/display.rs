@@ -260,6 +260,16 @@ fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result
     let Some(peering) = peering else {
         return Ok(());
     };
+    for relation in &peering.relations {
+        writeln!(
+            out,
+            "  跨网关系  {} 活跃={} 路径={} 缺失={}",
+            relation.relation,
+            yes_no(relation.active),
+            yes_no(relation.selected_path),
+            relation.missing.join(",")
+        )?;
+    }
     for mapping in &peering.mappings {
         let context = hex_bytes(&mapping.context);
         let gateway = hex_bytes(&mapping.local_gateway);

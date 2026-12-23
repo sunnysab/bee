@@ -181,6 +181,61 @@ fn packet_proto(bytes: &[u8]) -> Result<PacketProto> {
     }
 }
 
+fn peering_selector_bytes(selector: &PeeringMemberSelector) -> [u8; 38] {
+    let mut out = Vec::with_capacity(38);
+    selector.encode(&mut out);
+    fixed::<38>(&out)
+}
+
+fn peering_selector(bytes: &[u8]) -> Result<PeeringMemberSelector> {
+    PeeringMemberSelector::decode(&fixed::<38>(bytes))
+}
+
+fn optional_prefix_bytes(prefix: Option<CidrPrefix>) -> Vec<u8> {
+    match prefix {
+        None => vec![0],
+        Some(prefix) => {
+            let mut out = vec![1];
+            out.extend_from_slice(&address_bytes(prefix.addr()));
+            out.push(prefix.prefix_len());
+            out
+        }
+    }
+}
+
+fn optional_prefix(bytes: &[u8]) -> Result<(Option<CidrPrefix>, &[u8])> {
+    let Some(&kind) = bytes.first() else {
+        return Err(crate::DecodeError::UnexpectedEof { needed: 1 }.into());
+    };
+    match kind {
+        0 => Ok((None, &bytes[1..])),
+        1 if bytes.len() >= 19 => {
+            let ip = address(&bytes[1..18])?;
+            let prefix = CidrPrefix::new(ip, bytes[18])?;
+            Ok((Some(prefix), &bytes[19..]))
+        }
+        _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "peering access prefix",
+            reason: "unknown or truncated optional prefix",
+        })),
+    }
+}
+
+fn effect_name(byte: u8) -> Result<Effect> {
+    match byte {
+        1 => Ok(Effect::Allow),
+        2 => Ok(Effect::Deny),
+        _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
+            field: "rule effect",
+            reason: "unknown effect",
+        })),
+    }
+}
+
+fn port_range(bytes: &[u8]) -> Result<PortRange> {
+    PortRange::decode(fixed::<4>(bytes))
+}
+
 impl Scope {
     fn serialize(self) -> [u8; 17] {
         let mut out = [0u8; 17];
@@ -767,6 +822,204 @@ impl Action {
                 };
                 Ok(Self::SetDnsAlias { name, target })
             }
+            26 => {
+                exact(body.len(), 95)?;
+                let remote_network = nonzero(fixed::<6>(&body[..6]), "peering remote network")?;
+                let remote_root = nonzero(fixed::<32>(&body[6..38]), "peering remote root")?;
+                let generation = u64::from_be_bytes(fixed::<8>(&body[38..46]));
+                let not_before = u64::from_be_bytes(fixed::<8>(&body[46..54]));
+                let expires = u64::from_be_bytes(fixed::<8>(&body[54..62]));
+                let expected_op = OpId::from_bytes(fixed::<32>(&body[62..94]));
+                let enabled = flag(body[94])?;
+                if generation == 0
+                    || expires == 0
+                    || not_before == PERMANENT
+                    || (expires != PERMANENT && not_before >= expires)
+                {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering relation",
+                        reason: "invalid generation or validity window",
+                    }));
+                }
+                Ok(Self::PutPeeringRelation(PeeringRelation {
+                    remote_network,
+                    remote_root,
+                    generation,
+                    not_before,
+                    expires,
+                    expected_op,
+                    enabled,
+                }))
+            }
+            27 => {
+                exact(body.len(), 159)?;
+                let relation = PeeringRelationId::from_bytes(fixed::<32>(&body[..32]))?;
+                let version = u64::from_be_bytes(fixed::<8>(&body[32..40]));
+                let visibility = DiscoveryVisibility::decode(body[40])?;
+                let audience = peering_selector(&body[41..79])?;
+                let targets = peering_selector(&body[79..117])?;
+                let fields = body[117];
+                let valid_until = u64::from_be_bytes(fixed::<8>(&body[118..126]));
+                let expected_op = OpId::from_bytes(fixed::<32>(&body[126..158]));
+                let enabled = flag(body[158])?;
+                if version == 0 || fields & !DISCOVERY_FIELDS_ALL != 0 || valid_until == 0 {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering discovery policy",
+                        reason: "invalid version, field mask or expiration",
+                    }));
+                }
+                Ok(Self::PutPeeringDiscovery(PeeringDiscoveryPolicy {
+                    relation,
+                    version,
+                    visibility,
+                    audience,
+                    targets,
+                    fields,
+                    valid_until,
+                    expected_op,
+                    enabled,
+                }))
+            }
+            28 => {
+                if body.len() < 126 || body.len() > MAX_ACTION - 1 {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering access rule",
+                        reason: "invalid encoding length",
+                    }));
+                }
+                let relation = PeeringRelationId::from_bytes(fixed::<32>(&body[..32]))?;
+                let rule = RuleId::try_from(fixed::<16>(&body[32..48]))?;
+                let direction = AccessDirection::decode(body[48])?;
+                let effect = effect_name(body[49])?;
+                let subject = peering_selector(&body[50..88])?;
+                let target = peering_selector(&body[88..126])?;
+                let rest = &body[126..];
+                let (source, rest) = optional_prefix(rest)?;
+                let (destination, rest) = optional_prefix(rest)?;
+                if rest.len() != 1 + 4 + 4 + 8 + 8 + 32 {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering access rule",
+                        reason: "invalid trailing field layout",
+                    }));
+                }
+                let protocol = rest[0];
+                let source_ports = port_range(&rest[1..5])?;
+                let destination_ports = port_range(&rest[5..9])?;
+                let version = u64::from_be_bytes(fixed::<8>(&rest[9..17]));
+                let valid_until = u64::from_be_bytes(fixed::<8>(&rest[17..25]));
+                let expected_op = OpId::from_bytes(fixed::<32>(&rest[25..57]));
+                let rule = PeeringAccessRule {
+                    rule,
+                    relation,
+                    direction,
+                    effect,
+                    subject,
+                    target,
+                    source,
+                    destination,
+                    protocol,
+                    source_ports,
+                    destination_ports,
+                    version,
+                    valid_until,
+                    expected_op,
+                };
+                rule.validate()?;
+                Ok(Self::PutPeeringAccessRule(rule))
+            }
+            29 => {
+                exact(body.len(), 80)?;
+                Ok(Self::RemovePeeringAccessRule(RemovePeeringAccessRule {
+                    relation: PeeringRelationId::from_bytes(fixed::<32>(&body[..32]))?,
+                    rule: RuleId::try_from(fixed::<16>(&body[32..48]))?,
+                    expected_op: OpId::from_bytes(fixed::<32>(&body[48..80])),
+                }))
+            }
+            30 => {
+                exact(body.len(), 170)?;
+                let relation = PeeringRelationId::from_bytes(fixed::<32>(&body[..32]))?;
+                let role = RelayPolicyRole::decode(body[32])?;
+                let version = u64::from_be_bytes(fixed::<8>(&body[33..41]));
+                let members = peering_selector(&body[41..79])?;
+                let providers = peering_selector(&body[79..117])?;
+                let max_circuits = u16::from_be_bytes(fixed::<2>(&body[117..119]));
+                let max_pending = u16::from_be_bytes(fixed::<2>(&body[119..121]));
+                let max_queued_bytes = u32::from_be_bytes(fixed::<4>(&body[121..125]));
+                let max_bytes_per_sec = u32::from_be_bytes(fixed::<4>(&body[125..129]));
+                let valid_until = u64::from_be_bytes(fixed::<8>(&body[129..137]));
+                let expected_op = OpId::from_bytes(fixed::<32>(&body[137..169]));
+                let enabled = flag(body[169])?;
+                if version == 0
+                    || max_circuits == 0
+                    || max_queued_bytes == 0
+                    || max_bytes_per_sec == 0
+                    || valid_until == 0
+                {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering relay policy",
+                        reason: "invalid version, resource quota or expiration",
+                    }));
+                }
+                Ok(Self::PutPeeringRelayPolicy(PeeringRelayPolicy {
+                    relation,
+                    role,
+                    version,
+                    members,
+                    providers,
+                    max_circuits,
+                    max_pending,
+                    max_queued_bytes,
+                    max_bytes_per_sec,
+                    valid_until,
+                    expected_op,
+                    enabled,
+                }))
+            }
+            31 => {
+                exact(body.len(), 96)?;
+                let relation = PeeringRelationId::from_bytes(fixed::<32>(&body[..32]))?;
+                let version = u64::from_be_bytes(fixed::<8>(&body[32..40]));
+                let flags = body[40];
+                if flags & !3 != 0 || version == 0 {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering resources policy",
+                        reason: "unknown flags or zero version",
+                    }));
+                }
+                let max_sessions = u16::from_be_bytes(fixed::<2>(&body[41..43]));
+                let max_circuits = u16::from_be_bytes(fixed::<2>(&body[43..45]));
+                let max_pending = u16::from_be_bytes(fixed::<2>(&body[45..47]));
+                let max_queued_bytes = u32::from_be_bytes(fixed::<4>(&body[47..51]));
+                let max_bytes_per_sec = u32::from_be_bytes(fixed::<4>(&body[51..55]));
+                let valid_until = u64::from_be_bytes(fixed::<8>(&body[55..63]));
+                let expected_op = OpId::from_bytes(fixed::<32>(&body[63..95]));
+                let enabled = flag(body[95])?;
+                if max_sessions == 0
+                    || max_circuits == 0
+                    || max_queued_bytes == 0
+                    || max_bytes_per_sec == 0
+                    || valid_until == 0
+                {
+                    return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                        field: "peering resources policy",
+                        reason: "invalid resource quota or expiration",
+                    }));
+                }
+                Ok(Self::PutPeeringResources(PeeringResourcesPolicy {
+                    relation,
+                    version,
+                    access_forward: flags & 1 != 0,
+                    relay_forward: flags & 2 != 0,
+                    max_sessions,
+                    max_circuits,
+                    max_pending,
+                    max_queued_bytes,
+                    max_bytes_per_sec,
+                    valid_until,
+                    expected_op,
+                    enabled,
+                }))
+            }
             _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
                 field: "management action tag",
                 reason: "unknown action",
@@ -973,6 +1226,89 @@ impl Action {
                 out.extend_from_slice(&remove.context);
                 out.extend_from_slice(remove.rule.as_bytes());
                 out.extend_from_slice(remove.expected_op.as_bytes());
+            }
+            Self::PutPeeringRelation(relation) => {
+                out.push(26);
+                out.extend_from_slice(&relation.remote_network);
+                out.extend_from_slice(&relation.remote_root);
+                out.extend_from_slice(&relation.generation.to_be_bytes());
+                out.extend_from_slice(&relation.not_before.to_be_bytes());
+                out.extend_from_slice(&relation.expires.to_be_bytes());
+                out.extend_from_slice(relation.expected_op.as_bytes());
+                out.push(u8::from(relation.enabled));
+            }
+            Self::PutPeeringDiscovery(policy) => {
+                out.push(27);
+                out.extend_from_slice(&policy.relation.bytes());
+                out.extend_from_slice(&policy.version.to_be_bytes());
+                out.push(policy.visibility as u8);
+                out.extend_from_slice(&peering_selector_bytes(&policy.audience));
+                out.extend_from_slice(&peering_selector_bytes(&policy.targets));
+                out.push(policy.fields);
+                out.extend_from_slice(&policy.valid_until.to_be_bytes());
+                out.extend_from_slice(policy.expected_op.as_bytes());
+                out.push(u8::from(policy.enabled));
+            }
+            Self::PutPeeringAccessRule(rule) => {
+                out.push(28);
+                out.extend_from_slice(&rule.relation.bytes());
+                out.extend_from_slice(rule.rule.as_bytes());
+                out.push(rule.direction as u8);
+                out.push(rule.effect as u8);
+                out.extend_from_slice(&peering_selector_bytes(&rule.subject));
+                out.extend_from_slice(&peering_selector_bytes(&rule.target));
+                out.extend(optional_prefix_bytes(rule.source));
+                out.extend(optional_prefix_bytes(rule.destination));
+                out.push(rule.protocol);
+                out.extend_from_slice(&rule.source_ports.start.to_be_bytes());
+                out.extend_from_slice(&rule.source_ports.end.to_be_bytes());
+                out.extend_from_slice(&rule.destination_ports.start.to_be_bytes());
+                out.extend_from_slice(&rule.destination_ports.end.to_be_bytes());
+                out.extend_from_slice(&rule.version.to_be_bytes());
+                out.extend_from_slice(&rule.valid_until.to_be_bytes());
+                out.extend_from_slice(rule.expected_op.as_bytes());
+            }
+            Self::RemovePeeringAccessRule(remove) => {
+                out.push(29);
+                out.extend_from_slice(&remove.relation.bytes());
+                out.extend_from_slice(remove.rule.as_bytes());
+                out.extend_from_slice(remove.expected_op.as_bytes());
+            }
+            Self::PutPeeringRelayPolicy(policy) => {
+                out.push(30);
+                out.extend_from_slice(&policy.relation.bytes());
+                out.push(policy.role as u8);
+                out.extend_from_slice(&policy.version.to_be_bytes());
+                out.extend_from_slice(&peering_selector_bytes(&policy.members));
+                out.extend_from_slice(&peering_selector_bytes(&policy.providers));
+                out.extend_from_slice(&policy.max_circuits.to_be_bytes());
+                out.extend_from_slice(&policy.max_pending.to_be_bytes());
+                out.extend_from_slice(&policy.max_queued_bytes.to_be_bytes());
+                out.extend_from_slice(&policy.max_bytes_per_sec.to_be_bytes());
+                out.extend_from_slice(&policy.valid_until.to_be_bytes());
+                out.extend_from_slice(policy.expected_op.as_bytes());
+                out.push(u8::from(policy.enabled));
+            }
+            Self::PutPeeringResources(policy) => {
+                out.push(31);
+                out.extend_from_slice(&policy.relation.bytes());
+                out.extend_from_slice(&policy.version.to_be_bytes());
+                let mut flags = 0u8;
+                if policy.access_forward {
+                    flags |= 1;
+                }
+                if policy.relay_forward {
+                    flags |= 2;
+                }
+                out.push(flags);
+                out.extend_from_slice(&policy.max_sessions.to_be_bytes());
+                out.extend_from_slice(&policy.max_circuits.to_be_bytes());
+                out.extend_from_slice(&policy.max_pending.to_be_bytes());
+                out.extend_from_slice(&policy.max_queued_bytes.to_be_bytes());
+                out.extend_from_slice(&policy.max_bytes_per_sec.to_be_bytes());
+                out.extend_from_slice(&policy.valid_until.to_be_bytes());
+                out.extend_from_slice(policy.expected_op.as_bytes());
+                out.push(u8::from(policy.enabled));
             }
         }
         out

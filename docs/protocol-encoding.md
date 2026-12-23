@@ -390,6 +390,21 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 | 21 | SetDnsDomain | 小写 ASCII 单标签后接 `.bee`，只允许治理根签名 |
 | 22 | SetNodeName | `node:32` 后接 1–63 字节小写 ASCII DNS 标签；空后缀撤销，只允许治理根签名 |
 | 23 | SetServiceName | `service:16` 后接与节点名称同格式的标签；空后缀撤销，只允许治理根签名 |
+| 14 | PutPathPolicy | `node[32], peer[32], expected_op[32], enforcement:u8, route:u8, family:u8`；enforcement 0 Advisory、1 Guarded；route 0 PreferDirect、1 PreferRelay、2 DirectOnly、3 RelayOnly；family 0 Any、1 IPv4、2 IPv6 |
+| 15 | RemovePathPolicy | `node[32], peer[32], expected_op[32]` |
+| 16 | PutFirewallRule | `context[32], rule[16], priority:u16, init_direction:u8, src[18], dst[18], protocol:u8, src_ports:u16,u16, dst_ports:u16,u16, icmp_type:u8, icmp_code:u8, effect:u8, valid_until:u64, expected_op[32]`；前缀为 `address[17] \|\| prefix_len:u8` |
+| 17 | RemoveFirewallRule | `context[32], rule[16], expected_op[32]` |
+| 18 | PeeringApproval | `import_key[32], generation:u64, version:u64, digest[32], limits[32], expected_op[32], enabled:u8` |
+| 24 | SetDnsAlias | `name_len:u8, name[name_len], target`；target 省略表示删除，否则为单标签 ASCII |
+| 25 | PeeringRelay | `remote_network[6], remote_root[32], relay[32], count:u8, nodes[count][32], valid_until:u64, expected_op[32], enabled:u8`；count 1–4，nodes 严格升序且不含 relay |
+| 26 | PutPeeringRelation | `remote_network[6], remote_root[32], generation:u64, not_before:u64, expires:u64, expected_op[32], enabled:u8` |
+| 27 | PutPeeringDiscovery | `relation[32], version:u64, visibility:u8, audience[38], targets[38], fields:u8, valid_until:u64, expected_op[32], enabled:u8`；visibility 1 OnDemand、2 ListAllowed、3 SharedDirectory；fields bit0 成员、bit1 服务、bit2 候选、bit3 转发 |
+| 28 | PutPeeringAccessRule | `relation[32], rule[16], direction:u8, effect:u8, subject[38], target[38], source, destination, protocol:u8, src_ports:u16,u16, dst_ports:u16,u16, version:u64, valid_until:u64, expected_op[32]`；direction 1 LocalToRemote、2 RemoteToLocal；可选 CIDR 为 `0` 或 `1 \|\| address[17] \|\| prefix_len:u8` |
+| 29 | RemovePeeringAccessRule | `relation[32], rule[16], expected_op[32]` |
+| 30 | PutPeeringRelayPolicy | `relation[32], role:u8, version:u64, members[38], providers[38], max_circuits:u16, max_pending:u16, max_queued_bytes:u32, max_bytes_per_sec:u32, valid_until:u64, expected_op[32], enabled:u8`；role 1 Borrow、2 Provide |
+| 31 | PutPeeringResources | `relation[32], version:u64, flags:u8, max_sessions:u16, max_circuits:u16, max_pending:u16, max_queued_bytes:u32, max_bytes_per_sec:u32, valid_until:u64, expected_op[32], enabled:u8`；flags bit0 访问转发、bit1 中继转发 |
+
+统一 Peering 的成员选择器固定 38 字节：`kind:u8 || group:u32 || include_future:u8 || node[32]`。kind 1 为固定 `node`（group 和 flag 必须为零）；kind 2 为动态组（group 非零，node 全零，flag 0/1）；kind 3 为全部在籍成员（group/node 全零，flag 0/1）。动态集合必须明确 `include_future`。端口范围 `start:u16 || end:u16`，`start <= end`；非 TCP/UDP 的端口范围必须是 `0..65535`。
 
 治理 ACL effect 1 Allow、2 Deny。包地址为 `0 || zero[33]`、`1 || node[32] || zero[1]` 或 `2 || family:u8 || address[16] || prefix:u8 || zero[15]`；协议两字节为 `(0,0)` Any、`(1,0)` TCP、`(2,0)` UDP、`(3,0)` ICMP、`(4,0)` ICMPv6、`(5,n)` Other(n)。端口 `(0,0)` 匹配任意，否则要求 TCP/UDP 且 `1 <= start <= end`。按 priority 升序，同优先级 Deny 胜出；无匹配不扩大既有授权。
 
@@ -398,6 +413,21 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 12、13 只在本网已认证直邻之间单播，不经治理同步转发。请求体为 `request_id[16] || recipient[6] || audience[32] || declaration[32] || purpose:u8 || gateway[32]`，其中 `recipient` 是对端 NetworkID，`purpose` 为 1（发布方向接收方）或 2（接收方向发布方），`gateway` 必须等于认证的请求方 NodeID。响应体为 `request_id[16] || len:u16 || PMG1`，请求 ID 非零，长度受 `MEMBER_GRANT_MAX_BYTES` 限制。接收方同时核对签发服务的 NodeID、请求 ID 和凭据内容。
 
 14、15 只在本网已认证直邻之间单播，消息体为 `request_id[16] || PTG1[297]`，请求 ID 非零。请求携带仍在有效期内的原过境许可，签发端核对请求方持有人身份、当前票据、声明、过境批准、撤销和签名。响应回显请求 ID 并携带新许可。持有人只接纳配置的签发节点对未完成请求的应答，地址范围、声明、持有人和批准修订号均不得改变。
+
+## 统一 Peering 对象
+
+| 对象 | 规范字节 |
+| --- | --- |
+| `PID1` 签发者委派 | `magic \|\| schema:u8=1 \|\| network[6] \|\| relation[32] \|\| issuer[32] \|\| purposes:u8 \|\| not_before:u64 \|\| expires:u64 \|\| signature[64]`，156 字节；purposes bit0 Access、bit1 Relay、bit2 Discovery。根在 `bee-peering-issuer-delegation-v1\0` 域签名 |
+| `PAC1` 访问凭据 | `magic \|\| schema:u8=1 \|\| relation[32] \|\| issuing_network[6] \|\| subject[32] \|\| target[32] \|\| source[17] \|\| destination[17] \|\| protocol:u8 \|\| source_ports:u16,u16 \|\| destination_ports:u16,u16 \|\| subject_group_present:u8 \|\| [subject_group:u32] \|\| generation:u64 \|\| policy_version:u64 \|\| not_before:u64 \|\| expires:u64 \|\| issuer[32] \|\| delegation_present:u8 \|\| [PID1[156]] \|\| signature[64]`；最长 512 字节，TTL ≤300 秒。原主体、目标、地址族、源/目的地址、协议、端口、关系、授权代次和期限全部进入签名域 `bee-peering-access-credential-v1\0` |
+| `PRV1` 撤销证明 | `magic \|\| schema:u8=1 \|\| network[6] \|\| relation[32] \|\| purpose:u8 \|\| generation:u64 \|\| policy_version:u64 \|\| signature[64]`，124 字节；purpose 1 Access、2 Relay、3 整关系。网络根在 `bee-peering-revocation-v1\0` 域签名；水位只前进，低于或等于水位的凭据永久拒绝 |
+| `PEF1` 撤销水位文件 | `magic \|\| count:u16 \|\| rows[count][80] \|\| blake3[32]`；每行 `key[32] \|\| generation:u64 \|\| policy_version:u64 \|\| digest[32]`，行按 key 严格升序，最多 1024 行 |
+| `PDR1` 目录回复 | `magic \|\| schema:u8=1 \|\| publisher_network[6] \|\| relation[32] \|\| requester[32] \|\| version:u64 \|\| fields:u8 \|\| members, services, candidates \|\| not_before:u64 \|\| expires:u64 \|\| issuer[32] \|\| delegation_present:u8 \|\| [PID1] \|\| signature[64]`；每个成员为 `node[32], group_present:u8,[group:u32], address_count:u8, address[count][17], service_count:u8, service[count][19]`，服务为 `service[16], protocol:u8, port:u16`，候选为 `node[32], family:u8, address[16], port:u16`。回复绑定请求受众、字段、版本与有效期，最长 32 KiB；根或 Discovery 委派签发者在 `bee-peering-directory-v1\0` 域签名 |
+| `PRC1` 隐私中继临时凭据 | `magic \|\| schema:u8=1 \|\| relation[32] \|\| issuing_network[6] \|\| provider[32] \|\| relay_id[16] \|\| holder_public[32] \|\| holder_noise[32] \|\| generation:u64 \|\| policy_version:u64 \|\| max_circuits:u16 \|\| max_pending:u16 \|\| max_bytes_per_sec:u32 \|\| not_before:u64 \|\| expires:u64 \|\| issuer[32] \|\| delegation_present:u8 \|\| [PID1] \|\| signature[64]`；绑定提供者、随机 RelayID、临时 Ed25519/Noise 公钥和额度，TTL ≤300 秒 |
+| `PRG1` 隐私中继注册 | `magic \|\| schema:u8=1 \|\| credential_len:u16 \|\| PRC1[credential_len] \|\| nonce[32] \|\| proof[64]`；proof 为临时身份对关系、提供者、RelayID、临时公钥和一次性 nonce 的签名，复制凭据不能接管已有 RelayID |
+| `PRF1` 隐私中继帧 | `magic \|\| schema:u8=1 \|\| circuit_id:u32 \|\| counter:u64 \|\| ciphertext`；不含真实 NodeID，payload ≤2048 字节。CircuitID 只在当前相邻会话与代次内有意义 |
+| 隐私中继握手 | `Noise_XX_25519_ChaChaPoly_BLAKE2s`，prologue 为 `"bee-privacy-relay-noise-v1\0" \|\| relation[32] \|\| relay_id[16] \|\| provider[32] \|\| credential_digest[32]`。临时持有者发起，第一消息携带 32 字节挑战；提供者第二消息签名提供者 Ed25519 公钥与 Noise 静态公钥；持有者验证 `node_id(provider_public) == provider` 与远端静态公钥一致；提供者第三消息后核对持有者 Noise 公钥等于 PRC1。握手完成后使用独立 Noise 传输密钥，不能复用实名动态会话 |
+| 会合记录 | 随机 16 字节 index 加不透明 AEAD 密文；AAD 绑定关系、index 和到期时间，使用独立于提供者的借用网络会合密钥。记录不保存长期 NodeID/RelayID 明文索引，有界容量与期限 |
 
 ## 重新入网对象
 

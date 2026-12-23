@@ -1,5 +1,5 @@
 use super::super::Peer;
-use super::super::tests::{WALL, observation_key, packet, setup_with_roots};
+use super::super::tests::{WALL, observation_key, packet, setup_with_roots, setup_with_roots_both};
 use super::*;
 use crate::test_support::TempDir;
 use bee_core::{identity::Identity, peering::AddressScope};
@@ -2041,6 +2041,213 @@ fn tcp(flags: u8, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
     ip[33] = flags;
     ip[40..].copy_from_slice(payload);
     ip
+}
+
+fn apply_peering_state(
+    node: &mut Node,
+    root: &Identity,
+    actions: impl IntoIterator<Item = bee_core::management::Action>,
+) {
+    use bee_core::management::{Op, OperationClaims, PERMANENT};
+    let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);
+    for action in actions {
+        let op = Op::signed(
+            root,
+            OperationClaims {
+                network: state.network(),
+                epoch: state.epoch(),
+                author_seq: state.next_root_sequence().unwrap(),
+                issued: WALL,
+                expires: PERMANENT,
+                capability_proof: bee_core::management::OpId::NONE,
+                parents: vec![],
+            },
+            action,
+        )
+        .unwrap();
+        let commit = state.prepare(op, root, WALL).unwrap();
+        state.accept(commit).unwrap();
+    }
+}
+
+#[test]
+fn peering_access_enforces_member_tcp_end_to_end_and_revocation() {
+    use bee_core::{
+        management::{self as gov, AccessDirection, Action, PeeringAccessRule, PeeringMemberSelector, PortRange},
+        peering::authorization::{
+            AccessRequest, PeeringAccessCredential, PeeringRelationId, PeeringRevocation, RevocationPurpose,
+        },
+        routing::CidrPrefix,
+    };
+    let dir = TempDir::new("bee-peering-access-end-to-end");
+    let issuer = Identity::generate().unwrap();
+    let a_root = Identity::generate().unwrap();
+    let b_root = Identity::generate().unwrap();
+    let a_pin = a_root.public();
+    let b_pin = b_root.public();
+    let local = declaration(
+        &a_root,
+        &b_root,
+        &issuer,
+        GrantPurpose::PublisherToRecipient,
+        WALL + 300,
+    );
+    let remote = declaration(
+        &b_root,
+        &a_root,
+        &issuer,
+        GrantPurpose::RecipientToPublisher,
+        WALL + 300,
+    );
+    let ([mut a, mut b], _, a_root, b_root, _) =
+        setup_with_roots_both(dir.path(), a_root, b_root, Some([&local, &remote]));
+    let a_grant = dynamic_grant(&a.identity, &issuer, &local);
+    let b_grant = dynamic_grant(&b.identity, &issuer, &remote);
+    let a_trust = a
+        .authorize_dynamic_peering(
+            dynamic_expectation(&b_grant),
+            b_pin,
+            remote.clone(),
+            &observed(&a, &remote),
+            WALL,
+        )
+        .unwrap();
+    let b_trust = b
+        .authorize_dynamic_peering(
+            dynamic_expectation(&a_grant),
+            a_pin,
+            local.clone(),
+            &observed(&b, &local),
+            WALL,
+        )
+        .unwrap();
+    let _a_static = a.peering.peers.pop_first().unwrap().1;
+    let _b_static = b.peering.peers.pop_first().unwrap().1;
+    b.configure_dynamic_peering_receiver(b_grant, b_trust, import_prefixes(), prefixes())
+        .unwrap();
+    b.peering.endpoints.clear();
+    let b_addresses = b.addresses().unwrap();
+    a.configure_dynamic_peering_initiator(a_grant, a_trust, b_addresses, prefixes(), import_prefixes())
+        .unwrap();
+    start_handshake(&mut a, &mut b, 0);
+    finish_handshake(&mut a, &mut b, 2);
+
+    let relation = PeeringRelationId::derive([1; 6], &a_pin, [2; 6], &b_pin).unwrap();
+    let a_id = a.id();
+    let b_id = b.id();
+    apply_peering_state(
+        &mut a,
+        &a_root,
+        [
+            Action::PutPeeringRelation(gov::PeeringRelation {
+                remote_network: [2; 6],
+                remote_root: b_pin,
+                generation: 1,
+                not_before: WALL - 1,
+                expires: WALL + 300,
+                expected_op: gov::OpId::NONE,
+                enabled: true,
+            }),
+            Action::PutPeeringAccessRule(PeeringAccessRule {
+                rule: [0x91; 16].try_into().unwrap(),
+                relation,
+                direction: AccessDirection::LocalToRemote,
+                effect: gov::Effect::Allow,
+                subject: PeeringMemberSelector::Fixed(a_id),
+                target: PeeringMemberSelector::Fixed(b_id),
+                source: Some(CidrPrefix::new([10, 1, 0, 1].into(), 32).unwrap()),
+                destination: Some(CidrPrefix::new([10, 2, 0, 1].into(), 32).unwrap()),
+                protocol: 6,
+                source_ports: PortRange::ANY,
+                destination_ports: PortRange::new(8443, 8443).unwrap(),
+                version: 1,
+                valid_until: WALL + 200,
+                expected_op: gov::OpId::NONE,
+            }),
+        ],
+    );
+    apply_peering_state(
+        &mut b,
+        &b_root,
+        [
+            Action::PutPeeringRelation(gov::PeeringRelation {
+                remote_network: [1; 6],
+                remote_root: a_pin,
+                generation: 1,
+                not_before: WALL - 1,
+                expires: WALL + 300,
+                expected_op: gov::OpId::NONE,
+                enabled: true,
+            }),
+            Action::PutPeeringAccessRule(PeeringAccessRule {
+                rule: [0x92; 16].try_into().unwrap(),
+                relation,
+                direction: AccessDirection::RemoteToLocal,
+                effect: gov::Effect::Allow,
+                subject: PeeringMemberSelector::Fixed(a_id),
+                target: PeeringMemberSelector::Fixed(b_id),
+                source: Some(CidrPrefix::new([10, 1, 0, 1].into(), 32).unwrap()),
+                destination: Some(CidrPrefix::new([10, 2, 0, 1].into(), 32).unwrap()),
+                protocol: 6,
+                source_ports: PortRange::ANY,
+                destination_ports: PortRange::new(8443, 8443).unwrap(),
+                version: 1,
+                valid_until: WALL + 200,
+                expected_op: gov::OpId::NONE,
+            }),
+        ],
+    );
+    let request = AccessRequest {
+        relation,
+        direction: AccessDirection::LocalToRemote,
+        initiator: a_id,
+        target: b_id,
+        initiator_address: "10.1.0.1".parse().unwrap(),
+        target_address: "10.2.0.1".parse().unwrap(),
+        protocol: 6,
+        source_port: 30000,
+        destination_port: 8443,
+    };
+    let b_credential = PeeringAccessCredential::new(relation, [2; 6], &request, 1, 1, WALL, WALL + 100)
+        .unwrap()
+        .sign(&b_root)
+        .unwrap();
+    let a_credential = PeeringAccessCredential::new(relation, [1; 6], &request, 1, 1, WALL, WALL + 100)
+        .unwrap()
+        .sign(&a_root)
+        .unwrap();
+    a.install_peering_access_credential(&b_credential.encode().unwrap(), [2; 6], relation, b_pin, WALL)
+        .unwrap();
+    b.install_peering_access_credential(&a_credential.encode().unwrap(), [1; 6], relation, a_pin, WALL)
+        .unwrap();
+
+    let (mut a_side, mut b_side) = (TcpSide::new(a), TcpSide::new(b));
+    a_side.transmit(&mut b_side, &tcp(2, 10, 0, &[]), 3).unwrap();
+    b_side.transmit(&mut a_side, &tcp(0x12, 50, 11, &[]), 4).unwrap();
+    a_side.transmit(&mut b_side, &tcp(0x10, 11, 51, b"abc"), 5).unwrap();
+    assert!(only_link(&a_side.node).traffic.tx_frames > 0);
+    assert!(
+        a_side
+            .node
+            .peering
+            .enforcement
+            .forwarded
+            .get(&relation)
+            .is_some_and(|(frames, bytes)| *frames >= 3 && *bytes > 0)
+    );
+
+    let revocation = PeeringRevocation::unsigned(relation, [2; 6], RevocationPurpose::Access, 1, 1)
+        .unwrap()
+        .sign(&b_root)
+        .unwrap();
+    a_side
+        .node
+        .install_peering_revocation(&revocation.encode(), b_pin, [2; 6], relation)
+        .unwrap();
+    let result = a_side
+        .bridge
+        .test_peering_send(&mut a_side.node, &tcp(0x18, 20, 51, b"late"), (WALL, 20));
+    assert!(result.is_err(), "撤销后旧流不能继续发送");
 }
 
 fn established_tcp(dir: &Path) -> (TcpSide, TcpSide, Identity) {

@@ -183,6 +183,8 @@ message RequestsGetRequest {
     NodeBenchStartRequest node_bench_start = 13;
     TicketsAdmitRequest tickets_admit = 78;
     PeeringTransitIssueRequest peering_transit_issue = 76;
+    PeeringInstallAccessCredentialRequest peering_install_access_credential = 83;
+    PeeringInstallRevocationRequest peering_install_revocation = 84;
     TicketsIssueRequest tickets_issue = 79;
     TicketsRevokeRequest tickets_revoke = 80;
     RejoinPrepareRequest rejoin_prepare = 81;
@@ -289,6 +291,22 @@ message PeeringTransitIssueRequest {
   optional string destination = 5;
   // @json decimal
   optional uint64 revision = 6;
+}
+
+message PeeringInstallAccessCredentialRequest {
+  // @json base64
+  optional bytes credential = 1;
+}
+
+message PeeringInstallRevocationRequest {
+  // @json base64
+  optional bytes revocation = 1;
+}
+
+message PeeringMaterialAccepted {
+  optional bool accepted = 1;
+  // @optional
+  optional bool changed = 2;
 }
 
 message TicketsInspectRequest {
@@ -643,6 +661,7 @@ message OperationResult {
     TicketAdmission ticket_admission = 14;
     ProxyStateChange proxy_state_change = 15;
     ExposureStateChange exposure_state_change = 16;
+    PeeringMaterialAccepted peering_material_accepted = 17;
   }
 }
 

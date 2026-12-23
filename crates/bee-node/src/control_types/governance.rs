@@ -26,6 +26,9 @@ enum_wire!(m::OperationState, p::OperationState, {Committed, Queued, Unknown});
 enum_wire!(m::EffectName, p::Effect, {Allow, Deny});
 enum_wire!(g::Effect, p::Effect, {Allow, Deny});
 enum_wire!(m::DirectionName, p::Direction, {LocalToRemote, RemoteToLocal});
+enum_wire!(m::AccessDirectionName, p::Direction, {LocalToRemote, RemoteToLocal});
+enum_wire!(m::DiscoveryVisibilityName, p::PeeringDiscoveryVisibility, {OnDemand, ListAllowed, SharedDirectory});
+enum_wire!(m::RelayPolicyRoleName, p::PeeringRelayPolicyRole, {Borrow, Provide});
 enum_wire!(m::PoolKindName, p::PoolKind, {Member, Guest});
 enum_wire!(g::PoolKind, p::PoolKind, {Member, Guest});
 enum_wire!(m::AddressClaimKindName, p::AddressClaimKind, {Static, Dynamic, Guest, Vip, Pinned});
@@ -420,20 +423,88 @@ impl Wire<m::CommitRecord> for p::CommitDto {
     }
 }
 
+impl Wire<Vec<u8>> for m::RelationIdDto {
+    fn wire(self) -> Result<Vec<u8>> {
+        Ok(self.0.bytes().to_vec())
+    }
+}
+impl Wire<m::RelationIdDto> for Vec<u8> {
+    fn wire(self) -> Result<m::RelationIdDto> {
+        Ok(m::RelationIdDto(
+            g::PeeringRelationId::from_bytes(self.try_into().map_err(|_| BAD)?).map_err(|_| BAD)?,
+        ))
+    }
+}
+record!(PortRangeDto, convert: [start, end]);
+
+impl Wire<p::PeeringMemberSelector> for m::PeeringMemberSelectorDto {
+    fn wire(self) -> Result<p::PeeringMemberSelector> {
+        use p::peering_member_selector::Kind;
+        Ok(p::PeeringMemberSelector {
+            kind: Some(match self {
+                Self::Fixed { node } => Kind::Fixed(p::PeeringFixedSelector {
+                    node: Some(wire(node)?),
+                }),
+                Self::Dynamic { group, include_future } => Kind::Dynamic(p::PeeringDynamicSelector {
+                    group,
+                    include_future: Some(include_future),
+                }),
+            }),
+        })
+    }
+}
+impl Wire<m::PeeringMemberSelectorDto> for p::PeeringMemberSelector {
+    fn wire(self) -> Result<m::PeeringMemberSelectorDto> {
+        use p::peering_member_selector::Kind;
+        Ok(match self.kind.ok_or(BAD)? {
+            Kind::Fixed(v) => m::PeeringMemberSelectorDto::Fixed {
+                node: wire(v.node.ok_or(BAD)?)?,
+            },
+            Kind::Dynamic(v) => m::PeeringMemberSelectorDto::Dynamic {
+                group: v.group,
+                include_future: v.include_future.ok_or(BAD)?,
+            },
+        })
+    }
+}
+
+macro_rules! action_to_proto_field {
+    (source, $value:expr) => {
+        $value.0.map(wire).transpose()?
+    };
+    (destination, $value:expr) => {
+        $value.0.map(wire).transpose()?
+    };
+    ($field:ident, $value:expr) => {
+        Some(wire($value)?)
+    };
+}
+macro_rules! action_from_proto_field {
+    (source, $value:expr) => {
+        m::OptionalPrefix($value.map(wire).transpose()?)
+    };
+    (destination, $value:expr) => {
+        m::OptionalPrefix($value.map(wire).transpose()?)
+    };
+    ($field:ident, $value:expr) => {
+        wire($value.ok_or(BAD)?)?
+    };
+}
+
 macro_rules! action_wire {
     ($( $variant:ident => $proto:ident { $($plain:ident),* ; $($conv:ident),* ; $($opt:ident),* ; $($custom:ident),* } ),+ $(,)?) => {
         impl Wire<p::Action> for m::ActionDto {
             fn wire(self) -> Result<p::Action> {
                 Ok(p::Action { kind: Some(match self {
                     $(m::ActionDto::$variant { $($plain,)* $($conv,)* $($opt,)* $($custom,)* } =>
-                        p::action::Kind::$variant(p::$proto { $($plain: Some($plain),)* $($conv: Some(wire($conv)?),)* $($opt,)* $($custom: $custom.map(|v| v.get()),)* }),)+
+                        p::action::Kind::$variant(p::$proto { $($plain: Some($plain),)* $($conv: action_to_proto_field!($conv, $conv),)* $($opt,)* $($custom: $custom.map(|v| v.get()),)* }),)+
                 }) })
             }
         }
         impl Wire<m::ActionDto> for p::Action {
             fn wire(self) -> Result<m::ActionDto> {
                 Ok(match self.kind.ok_or(BAD)? {
-                    $(p::action::Kind::$variant(v) => m::ActionDto::$variant { $($plain: v.$plain.ok_or(BAD)?,)* $($conv: wire(v.$conv.ok_or(BAD)?)?,)* $($opt: v.$opt,)* $($custom: v.$custom.map(|v| std::num::NonZeroU32::new(v).ok_or(BAD)).transpose()?,)* },)+
+                    $(p::action::Kind::$variant(v) => m::ActionDto::$variant { $($plain: v.$plain.ok_or(BAD)?,)* $($conv: action_from_proto_field!($conv, v.$conv),)* $($opt: v.$opt,)* $($custom: v.$custom.map(|v| std::num::NonZeroU32::new(v).ok_or(BAD)).transpose()?,)* },)+
                 })
             }
         }
@@ -464,6 +535,12 @@ action_wire! {
     RemoveFirewallRule => RemoveFirewallRuleAction { ; context, rule, expected_op ; ; },
     PeeringApproval => PeeringApprovalAction { enabled ; import_key, generation, version, digest, limits, expected_op ; ; },
     PeeringRelay => PeeringRelayAction { enabled ; remote_network, remote_root, relay, nodes, valid_until, expected_op ; ; },
+    PutPeeringRelation => PutPeeringRelationAction { enabled ; remote_network, remote_root, generation, not_before, expires, expected_op ; ; },
+    PutPeeringDiscovery => PutPeeringDiscoveryAction { enabled ; relation, version, visibility, audience, targets, fields, valid_until, expected_op ; ; },
+    PutPeeringAccessRule => PutPeeringAccessRuleAction { ; rule, relation, direction, effect, subject, target, source, destination, protocol, source_ports, destination_ports, version, valid_until, expected_op ; ; },
+    RemovePeeringAccessRule => RemovePeeringAccessRuleAction { ; relation, rule, expected_op ; ; },
+    PutPeeringRelayPolicy => PutPeeringRelayPolicyAction { enabled, max_queued_bytes, max_bytes_per_sec ; relation, role, version, members, providers, max_circuits, max_pending, valid_until, expected_op ; ; },
+    PutPeeringResources => PutPeeringResourcesAction { enabled, access_forward, relay_forward, max_queued_bytes, max_bytes_per_sec ; relation, version, max_sessions, max_circuits, max_pending, valid_until, expected_op ; ; },
 }
 
 impl Wire<p::PacketAclRuleRecord> for m::PacketAclRuleRecord {

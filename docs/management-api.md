@@ -76,6 +76,12 @@ member_socket = "/run/bee/office/member.sock"
 | `pending` | 动态映射已配置，尚未安装到转发表。 |
 | `invalid_host` | 前缀覆盖目标，但目标属于保留地址或该前缀不可用的网络、广播地址。 |
 
+### 统一 Peering 关系状态
+
+`result.peering.relations[]` 来自本机当前治理视图与运行状态，无统一关系时整个字段省略。每项包含 `relation`（32 字节关系 ID）、`remote_network`、`remote_root`、`generation`、`active`、`expires`、`discovery`、`access`、`relay`、`resources`、`member_sessions`、`gateway_sessions`、`selected_path`、`forwarded_frames`、`forwarded_bytes` 和 `missing[]`。四类用途各自报告 `approved`、`state`、`reason`、`version`、`expires`、`rules`；`state` 为 `approved`、`relation_revoked`、`relation_expired`、`relation_not_yet_active`、`policy_missing`、`policy_disabled` 或 `policy_expired`。
+
+`missing[]` 使用固定类别解释缺少的环节：`member_session` 表示没有已建立的成员动态会话，`path_not_selected` 表示没有已安装的活跃路径，`peer_access_credential` 表示尚无有效对端访问凭据；中继已批准、只有网关会话且没有临时注册时同时报告 `privacy_relay_credential` 与 `relay_registration`。它不会列出远端真实成员、虚拟地址或临时注册映射。转发计数是本机成功通过检查并转发的包与字节；握手、治理提交和 `active` 本身不证明业务已收发。
+
 ### 提交日志的保留窗口
 
 `management.commits` 的 `view` 在通用五个键（`network`/`epoch`/`head_seq`/`head_id`/`digest`）之外多一个 `retained_from`：本机保留的第一条 `seq`（十进制字符串）。语义：
@@ -253,6 +259,23 @@ bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
 
 `bee admin member add|remove` 保留 `--signer`、委派 `--proof` 和 `--wait [--timeout MS]`；`member list` 仍读 `members.list`，不发送 key。
 
+### 统一 Peering 关系与策略
+
+`management.prepare_op` / `management.submit_op` 新增六种动作，均为网络级 `MANAGE_PEERING`，并沿用签名、能力证明、父依赖与幂等 key。更新或删除使用 `--expected-op` 指向当前操作 ID，且该 ID 必须出现在父操作中；首次创建使用 32 字节全零值。布尔字段不省略时按值写入，`--enabled` 未指定表示禁用或撤销该策略。命令必须带 `--signer` 和管理连接参数并通过 `bee peering <动作>` 提交。
+
+| 动作 / CLI | 字段 |
+| --- | --- |
+| `put_peering_relation` / `put-relation` | `remote_network`、`remote_root`、`generation`、`not_before`、`expires`、`expected_op`、`enabled`；关系 ID 由双方网络与根派生，入口、地址和会话变化不改变它。`expires` 可用 Unix 秒或 `never` |
+| `put_peering_discovery` / `put-discovery` | `relation`、`version`、`visibility`（`on-demand`、`list-allowed`、`shared-directory`）、`audience`、`targets`、`fields`（bit0 成员、bit1 服务、bit2 候选、bit3 转发）、`valid_until`、`expected_op`、`enabled` |
+| `put_peering_access_rule` / `put-access` | `rule`、`relation`、`direction`（`local-to-remote`/`remote-to-local`）、`effect`、`subject`、`target`、可选源/目的 CIDR、`protocol`（0/1/6/17/58）、可选源/目的端口范围、`version`、`valid_until`、`expected_op` |
+| `remove_peering_access_rule` / `remove-access` | `relation`、`rule`、`expected_op` |
+| `put_peering_relay_policy` / `put-relay-policy` | `relation`、`role`（`borrow`/`provide`）、`version`、`members`、`providers`、最大通道/待建连接/队列字节/每秒字节、`valid_until`、`expected_op`、`enabled` |
+| `put_peering_resources` / `put-resources` | `relation`、`version`、是否参与访问转发/中继转发、最大会话/通道/待建连接/队列字节/每秒字节、`valid_until`、`expected_op`、`enabled` |
+
+选择器参数格式为 `node:HEX`、`group:N`、`group:N:future`、`all` 或 `all:future`。固定选择器只匹配明确身份；动态选择器按当前在籍成员或组匹配，`future` 明确表示未来加入该范围的成员也适用。隐私中继的 `provide` 策略只接受 `all:future` 成员范围，不保存借用者真实名单。四类策略与两种中继角色各自拥有版本和 `expected_op`，撤销其中一项不清除其余项；`put-relation --enabled` 以更高 `generation` 禁用整关系时保留历史事实。
+
+这些动作 tag 为 26–31；旧版本遇到未知 tag 会拒绝，提交前必须升级所有治理写入、同步、恢复和执行节点。节点状态投影在 `result.peering.relations[]`；没有配置统一关系时该字段省略，旧配置行为不变。
+
 ### 能力授权与地址池
 
 `bee admin governance grant-capability` 和 `revoke-capability` 使用现有 `management.prepare_op` / `management.submit_op`：前者编码 `grant_capability`，后者以 `--capability` 指定原授权的 OpId。两者沿用 `--signer`、`--admin-key`、`--socket`、委派签名的 `--proof OP_ID`、生成的幂等 key、`--wait [--timeout MS]` 和 `--json`。返回的 `op_id` 与 `committed` / `state` 表示提案状态；等待提交不代表地址已经物化。撤销只允许治理根或满足范围、祖先约束的委派签名者。
@@ -292,6 +315,12 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 `peering.transit_issue` 是带幂等 key 的本机管理写请求，需要 `admin_local_operator` 和网络级 `MANAGE_PEERING`。请求包含 `holder`（代发成员 NodeID）、`audience`、`declaration`（声明摘要）、`source`、`destination` 和 `revision`。前三项为 32 字节小写十六进制，两个地址段为 CIDR，修订号为十进制字符串。签发服务从本机已配置的委派中查找匹配声明，并核对当前过境批准。修订号不匹配时返回 `STALE_VERSION`。
 
 成功时返回 `holder`、`revision`、`ticket_revision`、`not_before`、`expires` 和 `grant`。时间为十进制字符串表示的 Unix 秒，许可为 297 字节二进制的小写十六进制编码。持久请求记录不保存许可正文，相同 key 重放和 `requests.get` 均不返回 `grant`，也不会延长有效期。参见[过境许可签发](peering.md#签发过境许可)。
+
+### 统一跨网材料安装
+
+`peering.install_access_credential` 和 `peering.install_revocation` 是带幂等 key 的本机管理写请求，均需要 `admin_local_operator` 和网络级 `MANAGE_PEERING`。参数分别为 `{credential}` 和 `{revocation}`，字段是原始 PAC1 或 PRV1 字节的标准 Base64 编码。本机从已提交的跨网关系读取远端网络和治理根，校验签名及关系，不接受请求指定的信任根。访问凭据成功返回 `{accepted:true}`；撤销证明成功返回 `{accepted:true,changed}`，`changed` 表示撤销水位是否推进。相同 key 重放返回原始结果，不同 key 重复提交同一撤销证明返回 `changed:false`。
+
+Linux 在线安装使用 `bee peering install-access-credential FILE [--key KEY]` 和 `bee peering install-revocation FILE [--key KEY]`；文件为原始二进制，支持 `--socket`、`--instance`、`--admin-key`，结果为 JSON。不指定 key 时客户端生成随机 key。访问凭据只保存在运行中的节点内存；重启后须用新 key 重新安装仍有效的凭据，重放旧 key 只返回原收据，不重新执行安装。撤销水位由节点持久化。
 
 ### 票据
 

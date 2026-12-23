@@ -6,6 +6,7 @@ mod epoch;
 mod governance;
 mod operations;
 mod peering;
+mod peering_policy;
 
 use self::client::Client;
 use super::error::CliError;
@@ -334,12 +335,16 @@ fn run_command(client: &Client, mut args: Args<'_>) -> anyhow::Result<()> {
 
 pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
     let mut args = Args::from_matches(matches);
-    if matches!(command, "observation" | "transit-issue") {
+    if matches!(
+        command,
+        "observation" | "transit-issue" | "install-access-credential" | "install-revocation"
+    ) {
         let result = args
             .connection()
             .map_err(anyhow::Error::from)
             .and_then(|connection| match command {
                 "transit-issue" => peering::issue(connection, &mut args),
+                "install-access-credential" | "install-revocation" => peering::install(command, connection, &mut args),
                 "observation" => peering::observe(connection, &mut args),
                 _ => unreachable!(),
             });
@@ -349,9 +354,9 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
         args.client()
             .map_err(anyhow::Error::from)
             .and_then(|client| match command {
-                "approve" | "transit-approve" | "transit-revoke" | "relay-approve" | "relay-revoke" => {
-                    governance::mutate(&client, &mut args, &["peering", command])
-                }
+                "approve" | "transit-approve" | "transit-revoke" | "relay-approve" | "relay-revoke"
+                | "put-relation" | "put-discovery" | "put-access" | "remove-access" | "put-relay-policy"
+                | "put-resources" => governance::mutate(&client, &mut args, &["peering", command]),
                 _ => Err(bad().into()),
             }),
     )

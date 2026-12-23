@@ -73,7 +73,9 @@ mod member;
 mod windows_member;
 #[cfg(windows)]
 pub(crate) use windows_member::MemberMapping;
+mod enforcement;
 mod mtu;
+mod privacy_wire;
 mod relay;
 #[cfg(target_os = "linux")]
 pub(crate) use dynamic::DYNAMIC_SESSION_LIMIT;
@@ -161,6 +163,7 @@ pub(crate) struct Peering {
     peers: BTreeMap<[u8; 32], Peer>,
     pub(crate) dynamic_links: BTreeMap<[u8; 32], DynamicLink>,
     pub(crate) relay: RelayState,
+    pub(crate) enforcement: enforcement::EnforcementState,
     last_ingress_context: Option<(bee_core::peering::PeerLinkId, PeerContextId)>,
     endpoints: BTreeMap<SocketAddr, [u8; 32]>,
     inbox: VecDeque<Received>,
@@ -1986,7 +1989,11 @@ impl Node {
     }
 
     pub(crate) fn close_peering(&mut self, now: u64) {
-        let state = std::mem::take(&mut self.peering);
+        let mut state = std::mem::take(&mut self.peering);
+        self.peering.enforcement = std::mem::take(&mut state.enforcement);
+        self.peering.enforcement.registry = Default::default();
+        self.peering.enforcement.registrations.clear();
+        self.peering.enforcement.channels = Default::default();
         for link in state.dynamic_links.into_values() {
             self.close_dynamic_link(link, now);
         }
@@ -2297,6 +2304,16 @@ mod tests {
         b_root: Identity,
         declarations: Option<[&ExportDeclaration; 2]>,
     ) -> ([Node; 2], PeerContextId, Identity, Ticket) {
+        let (nodes, context, a_root, _b_root, ticket) = setup_with_roots_both(dir, a_root, b_root, declarations);
+        (nodes, context, a_root, ticket)
+    }
+
+    pub(super) fn setup_with_roots_both(
+        dir: &Path,
+        a_root: Identity,
+        b_root: Identity,
+        declarations: Option<[&ExportDeclaration; 2]>,
+    ) -> ([Node; 2], PeerContextId, Identity, Identity, Ticket) {
         let a = Identity::generate().unwrap();
         let b = Identity::generate().unwrap();
         let a_id = ([1; 6], a.id());
@@ -2352,7 +2369,7 @@ mod tests {
             0,
         )
         .unwrap();
-        ([a, b], context, a_root, a_ticket)
+        ([a, b], context, a_root, b_root, a_ticket)
     }
 
     pub(super) fn packet(len: usize) -> Vec<u8> {

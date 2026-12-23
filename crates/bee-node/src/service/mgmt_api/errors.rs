@@ -14,7 +14,8 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
         DnsRootRequired => RpcFailure::PermissionDenied,
         DnsNameConflict | DnsAliasCycle => RpcFailure::Conflict,
         DnsNameAbsent => RpcFailure::NotFound,
-        UnknownMember | UnknownRule => RpcFailure::NotFound,
+        UnknownMember | UnknownRule | UnknownPeeringRelation => RpcFailure::NotFound,
+        InvalidPeeringPolicy => RpcFailure::InvalidArgument,
         AlreadySubmitted
         | LegacyGroupForbidden
         | LegacyGroupsRequireMigration

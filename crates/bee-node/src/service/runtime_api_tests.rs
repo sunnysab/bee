@@ -23,7 +23,7 @@ const NOW: u64 = 3500;
 const NET: [u8; 6] = [7; 6];
 const KEY: &str = "durable-request-key";
 
-const METHODS: [(&str, bool); 18] = [
+const METHODS: [(&str, bool); 20] = [
     ("connectivity.mapping_set", true),
     ("connectivity.dht_set", true),
     ("connectivity.seeds_replace", true),
@@ -32,6 +32,8 @@ const METHODS: [(&str, bool); 18] = [
     ("tickets.inspect", false),
     ("tickets.admit", true),
     ("peering.transit_issue", true),
+    ("peering.install_access_credential", true),
+    ("peering.install_revocation", true),
     ("tickets.issue", true),
     ("tickets.revoke", true),
     ("rejoin.prepare", true),
@@ -279,6 +281,186 @@ async fn root(lab: &mut Lab, rpc: &mut Dispatcher, method: &str, params: Value, 
 }
 
 #[test]
+fn management_peering_material_installation_uses_committed_relation() {
+    use bee_core::peering::authorization::{
+        AccessDirection, AccessRequest, PeeringAccessCredential, PeeringRelationId, PeeringRevocation,
+        RevocationPurpose,
+    };
+
+    let remote_root = Identity::generate().unwrap();
+    let stranger = Identity::generate().unwrap();
+    let (mut lab, _) = managed(
+        &[Action::PutPeeringRelation(gov::PeeringRelation {
+            remote_network: [2; 6],
+            remote_root: remote_root.public(),
+            generation: 1,
+            not_before: WALL - 1,
+            expires: WALL + 300,
+            expected_op: gov::OpId::NONE,
+            enabled: true,
+        })],
+        false,
+    );
+    let relation = PeeringRelationId::derive(NET, &lab.root.public(), [2; 6], &remote_root.public()).unwrap();
+    let request = AccessRequest {
+        relation,
+        direction: AccessDirection::LocalToRemote,
+        initiator: [8; 32],
+        target: lab.nodes[0].id(),
+        initiator_address: "10.2.0.1".parse().unwrap(),
+        target_address: "10.1.0.1".parse().unwrap(),
+        protocol: 6,
+        source_port: 12000,
+        destination_port: 443,
+    };
+    let credential = PeeringAccessCredential::new(relation, [2; 6], &request, 1, 1, WALL - 1, WALL + 100)
+        .unwrap()
+        .sign(&remote_root)
+        .unwrap();
+    let params = |credential: &PeeringAccessCredential| json!({"credential": signing_input_base64(&credential.encode().unwrap())});
+    let mut rpc = dispatcher(&lab, 0, "");
+    crate::runtime::handle().block_on(async {
+        let method = "peering.install_access_credential";
+        let good = params(&credential);
+        for (actor, local) in [(&lab.root, false), (&stranger, true)] {
+            let response = call(
+                &mut rpc,
+                &mut lab.nodes[0],
+                &lab.dir,
+                Some(actor),
+                local,
+                envelope(method, good.clone(), Some(KEY)),
+            )
+            .await;
+            check_error(&response, "PERMISSION_DENIED");
+        }
+        let mut mismatch = credential.clone();
+        mismatch.issuing_network = [3; 6];
+        let response = root(
+            &mut lab,
+            &mut rpc,
+            method,
+            params(&mismatch),
+            Some("mismatch-network-key"),
+        )
+        .await;
+        assert!(response.get("error").is_some(), "{response}");
+        let mut unknown = credential.clone();
+        unknown.relation = PeeringRelationId::from_bytes([9; 32]).unwrap();
+        let response = root(
+            &mut lab,
+            &mut rpc,
+            method,
+            params(&unknown),
+            Some("unknown-relation-key"),
+        )
+        .await;
+        assert!(response.get("error").is_some(), "{response}");
+        let mut invalid = credential.clone();
+        invalid.signature[0] ^= 1;
+        let response = root(
+            &mut lab,
+            &mut rpc,
+            method,
+            params(&invalid),
+            Some("invalid-signature-key"),
+        )
+        .await;
+        assert!(response.get("error").is_some(), "{response}");
+        assert!(lab.nodes[0].peering.enforcement.credentials.is_empty());
+        let response = root(&mut lab, &mut rpc, method, good.clone(), Some(KEY)).await;
+        assert_eq!(response["result"], json!({"accepted": true}));
+        assert!(
+            lab.nodes[0]
+                .peering
+                .enforcement
+                .credentials
+                .contains_key(&credential.digest().unwrap())
+        );
+        let replay = root(&mut lab, &mut rpc, method, good.clone(), Some(KEY)).await;
+        assert_eq!(response["result"], replay["result"]);
+        let lookup = root(
+            &mut lab,
+            &mut rpc,
+            "requests.get",
+            json!({
+                "method": method, "idempotency_key": KEY, "params": good,
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(lookup["result"]["state"], "succeeded");
+        assert_eq!(lookup["result"]["result"], response["result"]);
+
+        let revocation = PeeringRevocation::unsigned(relation, [2; 6], RevocationPurpose::Access, 1, 1)
+            .unwrap()
+            .sign(&remote_root)
+            .unwrap();
+        let revoked = json!({"revocation": signing_input_base64(&revocation.encode())});
+        let method = "peering.install_revocation";
+        for (actor, local) in [(&lab.root, false), (&stranger, true)] {
+            let response = call(
+                &mut rpc,
+                &mut lab.nodes[0],
+                &lab.dir,
+                Some(actor),
+                local,
+                envelope(method, revoked.clone(), Some(KEY)),
+            )
+            .await;
+            check_error(&response, "PERMISSION_DENIED");
+        }
+        let mut invalid = revocation.clone();
+        invalid.signature[0] ^= 1;
+        let params = json!({"revocation": signing_input_base64(&invalid.encode())});
+        let response = root(&mut lab, &mut rpc, method, params, Some("invalid-revocation-key")).await;
+        assert!(response.get("error").is_some(), "{response}");
+        let mut mismatch = revocation.clone();
+        mismatch.network = [3; 6];
+        let params = json!({"revocation": signing_input_base64(&mismatch.encode())});
+        let response = root(&mut lab, &mut rpc, method, params, Some("mismatched-revoke-key")).await;
+        assert!(response.get("error").is_some(), "{response}");
+        let mut unknown = revocation.clone();
+        unknown.relation = PeeringRelationId::from_bytes([9; 32]).unwrap();
+        let params = json!({"revocation": signing_input_base64(&unknown.encode())});
+        let response = root(&mut lab, &mut rpc, method, params, Some("unknown-revoke-key")).await;
+        assert!(response.get("error").is_some(), "{response}");
+        let first = root(
+            &mut lab,
+            &mut rpc,
+            method,
+            revoked.clone(),
+            Some("revocation-first-key"),
+        )
+        .await;
+        assert_eq!(first["result"], json!({"accepted": true, "changed": true}));
+        let replay = root(
+            &mut lab,
+            &mut rpc,
+            method,
+            revoked.clone(),
+            Some("revocation-first-key"),
+        )
+        .await;
+        assert_eq!(first["result"], replay["result"]);
+        let lookup = root(
+            &mut lab,
+            &mut rpc,
+            "requests.get",
+            json!({
+                "method": method, "idempotency_key": "revocation-first-key", "params": revoked.clone(),
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(lookup["result"]["state"], "succeeded");
+        assert_eq!(lookup["result"]["result"], first["result"]);
+        let repeat = root(&mut lab, &mut rpc, method, revoked, Some("revocation-next-key")).await;
+        assert_eq!(repeat["result"], json!({"accepted": true, "changed": false}));
+    });
+}
+
+#[test]
 fn wait_timeout_includes_the_current_operation_status() {
     let mut lab = make_lab();
     let mut rpc = dispatcher(&lab, 0, "");
@@ -450,6 +632,8 @@ fn minimal_valid_params(method: &str) -> Value {
             "destination": "127.0.0.1:2",
             "revision": "1",
         }),
+        "peering.install_access_credential" => json!({"credential": ""}),
+        "peering.install_revocation" => json!({"revocation": ""}),
         "tickets.issue" | "tickets.revoke" => json!({
             "authority_ref": Hex([0; 32]),
             "claims": {
@@ -513,6 +697,8 @@ fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
                     | "connectivity.seeds_replace"
                     | "tickets.admit"
                     | "peering.transit_issue"
+                    | "peering.install_access_credential"
+                    | "peering.install_revocation"
                     | "rejoin.prepare"
                     | "rejoin.import"
                     | "node.bench_start"

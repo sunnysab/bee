@@ -44,11 +44,11 @@ pub use bee_node::management_rpc::{
     GuestAddressPreparation, GuestBindingStatus, GuestGrantDto, GuestGrantStatusRecord, GuestResourceStatus,
     GuestRevocationKind, GuestRevocationTarget, GuestStatus, ManagementSelf, MemberDetail, MemberRecord, Method,
     NetworkExportChunk, NodeAclRuleRecord, NodeDisconnectResponse, NodeDisconnectState, NodeStopState, NodeStopped,
-    ObjectCommit, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord, PoolRecord, PreparationState,
-    PreparedOperation, ProxyBackendStatus, ProxyStateChange, ProxyStatus, QueuedSubmission, SecretRotation,
-    ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord,
-    ServiceLifecycle, ServicePolicyDto, StunStartState, StunStarted, Submission, TicketAdmission, TicketAdmissionState,
-    TicketInspection, TicketIssuance, TicketIssueState,
+    ObjectCommit, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord, PeeringMaterialAccepted,
+    PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange, ProxyStatus,
+    QueuedSubmission, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
+    ServiceDelegateRecord, ServiceLifecycle, ServicePolicyDto, StunStartState, StunStarted, Submission,
+    TicketAdmission, TicketAdmissionState, TicketInspection, TicketIssuance, TicketIssueState,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::management_rpc::{

@@ -205,6 +205,12 @@ pub struct State {
     path_policies: BTreeMap<(NodeId, NodeId), PathPolicyEntry>,
     peering_approvals: BTreeMap<[u8; 32], PeeringApprovalEntry>,
     peering_relays: BTreeMap<[u8; 32], PeeringRelayEntry>,
+    peering_relations: BTreeMap<[u8; 32], PeeringRelationEntry>,
+    peering_discoveries: BTreeMap<[u8; 32], PeeringDiscoveryEntry>,
+    peering_access_rules: BTreeMap<RuleId, PeeringAccessRuleEntry>,
+    peering_access_index: BTreeMap<[u8; 32], BTreeSet<RuleId>>,
+    peering_relay_policies: BTreeMap<([u8; 32], u8), PeeringRelayPolicyEntry>,
+    peering_resources: BTreeMap<[u8; 32], PeeringResourcesEntry>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -255,6 +261,12 @@ impl State {
             path_policies: BTreeMap::new(),
             peering_approvals: BTreeMap::new(),
             peering_relays: BTreeMap::new(),
+            peering_relations: BTreeMap::new(),
+            peering_discoveries: BTreeMap::new(),
+            peering_access_rules: BTreeMap::new(),
+            peering_access_index: BTreeMap::new(),
+            peering_relay_policies: BTreeMap::new(),
+            peering_resources: BTreeMap::new(),
             diagnostics: Vec::new(),
         })
     }
@@ -299,6 +311,66 @@ impl State {
 
     pub fn peering_relays(&self) -> impl Iterator<Item = &PeeringRelayEntry> {
         self.peering_relays.values().filter(|_| !self.unavailable)
+    }
+
+    /// 已提交的统一网络关系；入口或会话失效不会删除该记录。
+    pub fn peering_relation(&self, key: &[u8; 32]) -> Option<&PeeringRelationEntry> {
+        (!self.unavailable).then(|| self.peering_relations.get(key)).flatten()
+    }
+
+    pub fn peering_relations(&self) -> impl Iterator<Item = &PeeringRelationEntry> {
+        self.peering_relations.values().filter(|_| !self.unavailable)
+    }
+
+    pub fn peering_discovery(&self, relation: &[u8; 32]) -> Option<&PeeringDiscoveryEntry> {
+        (!self.unavailable)
+            .then(|| self.peering_discoveries.get(relation))
+            .flatten()
+    }
+
+    /// 规则的已删除键仍返回删除操作 ID，供 CAS 使用。
+    pub fn peering_access_rule_version(&self, rule: &RuleId) -> Option<OpId> {
+        if self.unavailable {
+            return None;
+        }
+        let entry = self.peering_access_rules.get(rule)?;
+        Some(entry.deleted.unwrap_or(entry.op))
+    }
+
+    pub fn peering_access_rule(&self, rule: &RuleId) -> Option<&PeeringAccessRuleEntry> {
+        (!self.unavailable)
+            .then(|| self.peering_access_rules.get(rule))
+            .flatten()
+            .filter(|entry| entry.deleted.is_none())
+    }
+
+    pub fn peering_access_rules(&self, relation: &[u8; 32]) -> impl Iterator<Item = &PeeringAccessRuleEntry> {
+        self.peering_access_index
+            .get(relation)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.peering_access_rules.get(id))
+            .filter(|entry| !self.unavailable && entry.deleted.is_none())
+    }
+
+    pub fn peering_relay_policy(&self, relation: &[u8; 32], role: RelayPolicyRole) -> Option<&PeeringRelayPolicyEntry> {
+        (!self.unavailable)
+            .then(|| self.peering_relay_policies.get(&(*relation, role as u8)))
+            .flatten()
+    }
+
+    pub fn peering_relay_policies(&self) -> impl Iterator<Item = &PeeringRelayPolicyEntry> {
+        self.peering_relay_policies.values().filter(|_| !self.unavailable)
+    }
+
+    pub fn peering_resources(&self, relation: &[u8; 32]) -> Option<&PeeringResourcesEntry> {
+        (!self.unavailable)
+            .then(|| self.peering_resources.get(relation))
+            .flatten()
+    }
+
+    pub fn peering_resources_policies(&self) -> impl Iterator<Item = &PeeringResourcesEntry> {
+        self.peering_resources.values().filter(|_| !self.unavailable)
     }
 
     /// Current directed policy; removed entries are retained internally for CAS only.
@@ -590,6 +662,36 @@ impl State {
             }
             Action::RemoveFirewallRule(remove) if mask & MANAGE_ACL == MANAGE_ACL && scope == Scope::Network => {
                 self.missing_firewall_parent(op, remove.expected_op)
+            }
+            Action::PutPeeringRelation(relation)
+                if mask & MANAGE_PEERING == MANAGE_PEERING && scope == Scope::Network =>
+            {
+                self.missing_peering_parent(op, relation.expected_op)
+            }
+            Action::PutPeeringDiscovery(policy)
+                if mask & MANAGE_PEERING == MANAGE_PEERING && scope == Scope::Network =>
+            {
+                self.missing_peering_parent(op, policy.expected_op)
+            }
+            Action::PutPeeringAccessRule(rule)
+                if mask & MANAGE_PEERING == MANAGE_PEERING && scope == Scope::Network =>
+            {
+                self.missing_peering_parent(op, rule.expected_op)
+            }
+            Action::RemovePeeringAccessRule(remove)
+                if mask & MANAGE_PEERING == MANAGE_PEERING && scope == Scope::Network =>
+            {
+                self.missing_peering_parent(op, remove.expected_op)
+            }
+            Action::PutPeeringRelayPolicy(policy)
+                if mask & MANAGE_PEERING == MANAGE_PEERING && scope == Scope::Network =>
+            {
+                self.missing_peering_parent(op, policy.expected_op)
+            }
+            Action::PutPeeringResources(policy)
+                if mask & MANAGE_PEERING == MANAGE_PEERING && scope == Scope::Network =>
+            {
+                self.missing_peering_parent(op, policy.expected_op)
             }
             _ => false,
         };
@@ -1067,6 +1169,10 @@ impl State {
         expected != OpId::NONE && !self.ops.contains_key(&expected) && op.claims.parents.contains(&expected)
     }
 
+    fn missing_peering_parent(&self, op: &Op, expected: OpId) -> bool {
+        expected != OpId::NONE && !self.ops.contains_key(&expected) && op.claims.parents.contains(&expected)
+    }
+
     fn check_new_member_declaration(&self, action: &Action) -> Result<()> {
         if let Action::AddMember(member) = action {
             if member.group.is_some() {
@@ -1350,6 +1456,236 @@ impl State {
                     }
                 }
             }
+            Action::PutPeeringRelation(relation) => {
+                require(mask, MANAGE_PEERING)?;
+                if scope != Scope::Network {
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
+                }
+                if relation.remote_network == self.network
+                    || relation.remote_network == [0; 6]
+                    || relation.remote_root == [0; 32]
+                    || relation.remote_root == self.root
+                    || relation.generation == 0
+                    || relation.expires == 0
+                    || relation.not_before == PERMANENT
+                    || (relation.expires != PERMANENT && relation.not_before >= relation.expires)
+                    || (relation.enabled && relation.expires != PERMANENT && relation.expires <= at)
+                {
+                    return Err(Error::Governance(GovernanceError::InvalidPeeringPolicy));
+                }
+                let key = relation.id(self.network, self.root)?.bytes();
+                let current = self.peering_relations.get(&key);
+                if relation.expected_op != current.map_or(OpId::NONE, |entry| entry.op) {
+                    return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                }
+                if let Some(entry) = current {
+                    let old = &entry.relation;
+                    if relation.generation < old.generation {
+                        return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                    }
+                    if relation.generation == old.generation {
+                        if !old.enabled && relation.enabled {
+                            return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                        }
+                        if old.enabled && !relation.enabled {
+                            // 同一代次允许整关系撤销。
+                        } else if old.not_before != relation.not_before
+                            || old.expires != relation.expires
+                            || old.enabled != relation.enabled
+                        {
+                            return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                        }
+                    }
+                }
+                check_rule_parent(op, relation.expected_op)?;
+            }
+            Action::PutPeeringDiscovery(policy) => {
+                require(mask, MANAGE_PEERING)?;
+                if scope != Scope::Network {
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
+                }
+                policy.audience.validate()?;
+                policy.targets.validate()?;
+                if policy.version == 0
+                    || policy.valid_until == 0
+                    || policy.fields & !DISCOVERY_FIELDS_ALL != 0
+                    || (policy.enabled && policy.valid_until != PERMANENT && policy.valid_until <= at)
+                {
+                    return Err(Error::Governance(GovernanceError::InvalidPeeringPolicy));
+                }
+                if !self.peering_relations.contains_key(&policy.relation.bytes()) {
+                    return Err(Error::Governance(GovernanceError::UnknownPeeringRelation));
+                }
+                let current = self.peering_discoveries.get(&policy.relation.bytes());
+                if policy.expected_op != current.map_or(OpId::NONE, |entry| entry.op) {
+                    return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                }
+                if let Some(entry) = current {
+                    let old = &entry.policy;
+                    if policy.version < old.version
+                        || (policy.version == old.version
+                            && (!old.enabled && policy.enabled
+                                || old.visibility != policy.visibility
+                                || old.audience != policy.audience
+                                || old.targets != policy.targets
+                                || old.fields != policy.fields
+                                || old.valid_until != policy.valid_until
+                                || (old.enabled && policy.enabled)))
+                    {
+                        return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                    }
+                }
+                check_rule_parent(op, policy.expected_op)?;
+            }
+            Action::PutPeeringAccessRule(rule) => {
+                require(mask, MANAGE_PEERING)?;
+                if scope != Scope::Network {
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
+                }
+                rule.validate()?;
+                if rule.valid_until != PERMANENT && rule.valid_until <= at {
+                    return Err(Error::ManagementState(crate::ManagementStateError::Expired));
+                }
+                if !self.peering_relations.contains_key(&rule.relation.bytes()) {
+                    return Err(Error::Governance(GovernanceError::UnknownPeeringRelation));
+                }
+                let current = self.peering_access_rules.get(&rule.rule);
+                if rule.expected_op != current.map_or(OpId::NONE, |entry| entry.deleted.unwrap_or(entry.op)) {
+                    return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                }
+                if let Some(entry) = current {
+                    let old = &entry.rule;
+                    if old.relation != rule.relation || rule.version < old.version {
+                        return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                    }
+                    if rule.version == old.version
+                        && (old.direction != rule.direction
+                            || old.effect != rule.effect
+                            || old.subject != rule.subject
+                            || old.target != rule.target
+                            || old.source != rule.source
+                            || old.destination != rule.destination
+                            || old.protocol != rule.protocol
+                            || old.source_ports != rule.source_ports
+                            || old.destination_ports != rule.destination_ports
+                            || old.valid_until != rule.valid_until)
+                    {
+                        return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                    }
+                }
+                check_rule_parent(op, rule.expected_op)?;
+            }
+            Action::RemovePeeringAccessRule(remove) => {
+                require(mask, MANAGE_PEERING)?;
+                if scope != Scope::Network {
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
+                }
+                let current = self
+                    .peering_access_rules
+                    .get(&remove.rule)
+                    .ok_or(Error::Governance(GovernanceError::UnknownRule))?;
+                if current.rule.relation != remove.relation {
+                    return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                }
+                check_rule_removal(op, remove.expected_op, current.op, current.deleted)?;
+            }
+            Action::PutPeeringRelayPolicy(policy) => {
+                require(mask, MANAGE_PEERING)?;
+                if scope != Scope::Network {
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
+                }
+                policy.members.validate()?;
+                policy.providers.validate()?;
+                if policy.version == 0
+                    || policy.max_circuits == 0
+                    || policy.max_queued_bytes == 0
+                    || policy.max_bytes_per_sec == 0
+                    || policy.valid_until == 0
+                    || (policy.enabled && policy.valid_until != PERMANENT && policy.valid_until <= at)
+                {
+                    return Err(Error::Governance(GovernanceError::InvalidPeeringPolicy));
+                }
+                if policy.role == RelayPolicyRole::Provide
+                    && !matches!(
+                        policy.members,
+                        PeeringMemberSelector::Dynamic {
+                            group: None,
+                            include_future: true
+                        }
+                    )
+                {
+                    return Err(Error::Governance(GovernanceError::InvalidPeeringPolicy));
+                }
+                if !self.peering_relations.contains_key(&policy.relation.bytes()) {
+                    return Err(Error::Governance(GovernanceError::UnknownPeeringRelation));
+                }
+                let current = self
+                    .peering_relay_policies
+                    .get(&(policy.relation.bytes(), policy.role as u8));
+                if policy.expected_op != current.map_or(OpId::NONE, |entry| entry.op) {
+                    return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                }
+                if let Some(entry) = current {
+                    let old = &entry.policy;
+                    if policy.version < old.version
+                        || (policy.version == old.version
+                            && (!old.enabled && policy.enabled
+                                || old.members != policy.members
+                                || old.providers != policy.providers
+                                || old.max_circuits != policy.max_circuits
+                                || old.max_pending != policy.max_pending
+                                || old.max_queued_bytes != policy.max_queued_bytes
+                                || old.max_bytes_per_sec != policy.max_bytes_per_sec
+                                || old.valid_until != policy.valid_until
+                                || (old.enabled && policy.enabled)))
+                    {
+                        return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                    }
+                }
+                check_rule_parent(op, policy.expected_op)?;
+            }
+            Action::PutPeeringResources(policy) => {
+                require(mask, MANAGE_PEERING)?;
+                if scope != Scope::Network {
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
+                }
+                if policy.version == 0
+                    || policy.max_sessions == 0
+                    || policy.max_circuits == 0
+                    || policy.max_queued_bytes == 0
+                    || policy.max_bytes_per_sec == 0
+                    || policy.valid_until == 0
+                    || (policy.enabled && policy.valid_until != PERMANENT && policy.valid_until <= at)
+                {
+                    return Err(Error::Governance(GovernanceError::InvalidPeeringPolicy));
+                }
+                if !self.peering_relations.contains_key(&policy.relation.bytes()) {
+                    return Err(Error::Governance(GovernanceError::UnknownPeeringRelation));
+                }
+                let current = self.peering_resources.get(&policy.relation.bytes());
+                if policy.expected_op != current.map_or(OpId::NONE, |entry| entry.op) {
+                    return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                }
+                if let Some(entry) = current {
+                    let old = &entry.policy;
+                    if policy.version < old.version
+                        || (policy.version == old.version
+                            && (!old.enabled && policy.enabled
+                                || old.access_forward != policy.access_forward
+                                || old.relay_forward != policy.relay_forward
+                                || old.max_sessions != policy.max_sessions
+                                || old.max_circuits != policy.max_circuits
+                                || old.max_pending != policy.max_pending
+                                || old.max_queued_bytes != policy.max_queued_bytes
+                                || old.max_bytes_per_sec != policy.max_bytes_per_sec
+                                || old.valid_until != policy.valid_until
+                                || (old.enabled && policy.enabled)))
+                    {
+                        return Err(Error::Governance(GovernanceError::PeeringVersionConflict));
+                    }
+                }
+                check_rule_parent(op, policy.expected_op)?;
+            }
             Action::PutPathPolicy(policy) => {
                 require(mask, MANAGE_PEERING)?;
                 if scope != Scope::Network {
@@ -1602,6 +1938,77 @@ impl State {
                     key,
                     PeeringRelayEntry {
                         relay: relay.clone(),
+                        op: id,
+                    },
+                );
+            }
+            Action::PutPeeringRelation(relation) => {
+                if let Ok(key) = relation.id(self.network, self.root) {
+                    self.peering_relations.insert(
+                        key.bytes(),
+                        PeeringRelationEntry {
+                            relation: relation.clone(),
+                            op: id,
+                        },
+                    );
+                }
+            }
+            Action::PutPeeringDiscovery(policy) => {
+                self.peering_discoveries.insert(
+                    policy.relation.bytes(),
+                    PeeringDiscoveryEntry {
+                        policy: policy.clone(),
+                        op: id,
+                    },
+                );
+            }
+            Action::PutPeeringAccessRule(rule) => {
+                if let Some(old) = self.peering_access_rules.get(&rule.rule)
+                    && let Some(ids) = self.peering_access_index.get_mut(&old.rule.relation.bytes())
+                {
+                    ids.remove(&rule.rule);
+                    if ids.is_empty() {
+                        self.peering_access_index.remove(&old.rule.relation.bytes());
+                    }
+                }
+                self.peering_access_index
+                    .entry(rule.relation.bytes())
+                    .or_default()
+                    .insert(rule.rule);
+                self.peering_access_rules.insert(
+                    rule.rule,
+                    PeeringAccessRuleEntry {
+                        rule: rule.clone(),
+                        op: id,
+                        deleted: None,
+                    },
+                );
+            }
+            Action::RemovePeeringAccessRule(remove) => {
+                if let Some(ids) = self.peering_access_index.get_mut(&remove.relation.bytes()) {
+                    ids.remove(&remove.rule);
+                    if ids.is_empty() {
+                        self.peering_access_index.remove(&remove.relation.bytes());
+                    }
+                }
+                if let Some(entry) = self.peering_access_rules.get_mut(&remove.rule) {
+                    entry.deleted = Some(id);
+                }
+            }
+            Action::PutPeeringRelayPolicy(policy) => {
+                self.peering_relay_policies.insert(
+                    (policy.relation.bytes(), policy.role as u8),
+                    PeeringRelayPolicyEntry {
+                        policy: policy.clone(),
+                        op: id,
+                    },
+                );
+            }
+            Action::PutPeeringResources(policy) => {
+                self.peering_resources.insert(
+                    policy.relation.bytes(),
+                    PeeringResourcesEntry {
+                        policy: policy.clone(),
                         op: id,
                     },
                 );

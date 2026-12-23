@@ -41,6 +41,10 @@ pub enum GovernanceError {
     FirewallVersionConflict,
     #[error("peering version conflict")]
     PeeringVersionConflict,
+    #[error("unknown peering relation")]
+    UnknownPeeringRelation,
+    #[error("invalid peering policy")]
+    InvalidPeeringPolicy,
     #[error("management is not enabled")]
     NotEnabled,
     #[error("management is unavailable")]

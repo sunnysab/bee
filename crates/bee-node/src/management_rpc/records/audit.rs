@@ -38,6 +38,8 @@ define_audit_methods! {
     NodeBenchStart => "node.bench_start",
     TicketsAdmit => "tickets.admit",
     PeeringTransitIssue => "peering.transit_issue",
+    PeeringInstallAccessCredential => "peering.install_access_credential",
+    PeeringInstallRevocation => "peering.install_revocation",
     TicketsIssue => "tickets.issue",
     TicketsRevoke => "tickets.revoke",
     RejoinPrepare => "rejoin.prepare",

@@ -25,6 +25,15 @@ pub fn wire<T>(value: impl Wire<T>) -> Result<T> {
     value.wire()
 }
 
+impl Wire<crate::management_rpc::PeeringMaterialAccepted> for p::PeeringMaterialAccepted {
+    fn wire(self) -> Result<crate::management_rpc::PeeringMaterialAccepted> {
+        Ok(crate::management_rpc::PeeringMaterialAccepted {
+            accepted: self.accepted.ok_or(BAD)?,
+            changed: self.changed,
+        })
+    }
+}
+
 impl<T: Wire<U>, U> Wire<Vec<U>> for Vec<T> {
     fn wire(self) -> Result<Vec<U>> {
         self.into_iter().map(Wire::wire).collect()

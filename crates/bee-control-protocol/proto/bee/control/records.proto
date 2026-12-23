@@ -852,6 +852,140 @@ message PeeringRelayAction {
   optional bool enabled = 7;
 }
 
+enum PeeringDiscoveryVisibility {
+  PEERING_DISCOVERY_VISIBILITY_UNSPECIFIED = 0;
+  PEERING_DISCOVERY_VISIBILITY_ON_DEMAND = 1;
+  PEERING_DISCOVERY_VISIBILITY_LIST_ALLOWED = 2;
+  PEERING_DISCOVERY_VISIBILITY_SHARED_DIRECTORY = 3;
+}
+
+enum PeeringRelayPolicyRole {
+  PEERING_RELAY_POLICY_ROLE_UNSPECIFIED = 0;
+  PEERING_RELAY_POLICY_ROLE_BORROW = 1;
+  PEERING_RELAY_POLICY_ROLE_PROVIDE = 2;
+}
+
+message PeeringFixedSelector {
+  // @len 32
+  optional bytes node = 1;
+}
+message PeeringDynamicSelector {
+  // @optional
+  // @json null
+  optional uint32 group = 1;
+  optional bool include_future = 2;
+}
+message PeeringMemberSelector {
+  // @oneof tagged kind
+  oneof kind {
+    PeeringFixedSelector fixed = 1;
+    PeeringDynamicSelector dynamic = 2;
+  }
+}
+message PortRangeDto {
+  optional uint32 start = 1;
+  optional uint32 end = 2;
+}
+message PutPeeringRelationAction {
+  // @len 6
+  optional bytes remote_network = 1;
+  // @len 32
+  optional bytes remote_root = 2;
+  // @json decimal
+  optional uint64 generation = 3;
+  // @json decimal
+  optional uint64 not_before = 4;
+  // @json decimal
+  optional uint64 expires = 5;
+  // @len 32
+  optional bytes expected_op = 6;
+  optional bool enabled = 7;
+}
+message PutPeeringDiscoveryAction {
+  // @len 32
+  optional bytes relation = 1;
+  // @json decimal
+  optional uint64 version = 2;
+  optional PeeringDiscoveryVisibility visibility = 3;
+  optional PeeringMemberSelector audience = 4;
+  optional uint32 fields = 5;
+  // @json decimal
+  optional uint64 valid_until = 6;
+  // @len 32
+  optional bytes expected_op = 7;
+  optional bool enabled = 8;
+  optional PeeringMemberSelector targets = 9;
+}
+message PutPeeringAccessRuleAction {
+  // @len 16
+  optional bytes rule = 1;
+  // @len 32
+  optional bytes relation = 2;
+  optional Direction direction = 3;
+  optional Effect effect = 4;
+  optional PeeringMemberSelector subject = 5;
+  optional PeeringMemberSelector target = 6;
+  // @optional
+  // @json null
+  optional string source = 7;
+  // @optional
+  // @json null
+  optional string destination = 8;
+  optional uint32 protocol = 9;
+  optional PortRangeDto source_ports = 10;
+  optional PortRangeDto destination_ports = 11;
+  // @json decimal
+  optional uint64 version = 12;
+  // @json decimal
+  optional uint64 valid_until = 13;
+  // @len 32
+  optional bytes expected_op = 14;
+}
+message RemovePeeringAccessRuleAction {
+  // @len 32
+  optional bytes relation = 1;
+  // @len 16
+  optional bytes rule = 2;
+  // @len 32
+  optional bytes expected_op = 3;
+}
+message PutPeeringRelayPolicyAction {
+  // @len 32
+  optional bytes relation = 1;
+  optional PeeringRelayPolicyRole role = 2;
+  // @json decimal
+  optional uint64 version = 3;
+  optional PeeringMemberSelector members = 4;
+  optional PeeringMemberSelector providers = 5;
+  optional uint32 max_circuits = 6;
+  optional uint32 max_pending = 7;
+  optional uint32 max_queued_bytes = 8;
+  optional uint32 max_bytes_per_sec = 9;
+  // @json decimal
+  optional uint64 valid_until = 10;
+  // @len 32
+  optional bytes expected_op = 11;
+  optional bool enabled = 12;
+}
+message PutPeeringResourcesAction {
+  // @len 32
+  optional bytes relation = 1;
+  // @json decimal
+  optional uint64 version = 2;
+  optional bool access_forward = 3;
+  optional bool relay_forward = 4;
+  optional uint32 max_sessions = 5;
+  optional uint32 max_circuits = 6;
+  optional uint32 max_pending = 7;
+  optional uint32 max_queued_bytes = 8;
+  optional uint32 max_bytes_per_sec = 9;
+  // @json decimal
+  optional uint64 valid_until = 10;
+  // @len 32
+  optional bytes expected_op = 11;
+  optional bool enabled = 12;
+}
+
 message Action {
   // @oneof tagged type
   oneof kind {
@@ -879,6 +1013,12 @@ message Action {
     RemoveFirewallRuleAction remove_firewall_rule = 22;
     PeeringApprovalAction peering_approval = 23;
     PeeringRelayAction peering_relay = 24;
+    PutPeeringRelationAction put_peering_relation = 25;
+    PutPeeringDiscoveryAction put_peering_discovery = 26;
+    PutPeeringAccessRuleAction put_peering_access_rule = 27;
+    RemovePeeringAccessRuleAction remove_peering_access_rule = 28;
+    PutPeeringRelayPolicyAction put_peering_relay_policy = 29;
+    PutPeeringResourcesAction put_peering_resources = 30;
   }
 }
 
