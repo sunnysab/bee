@@ -105,6 +105,34 @@ export interface PeeringMapping {
   traffic?: { tx_frames: number; tx_bytes: number; rx_frames: number; rx_bytes: number } | null
 }
 
+export interface PeeringPurposeStatus {
+  approved: boolean
+  state: string
+  reason?: string | null
+  version: Decimal
+  expires: Decimal
+  rules: number
+}
+
+export interface PeeringRelationStatus {
+  relation: Hex32
+  remote_network: Hex6
+  remote_root: Hex32
+  generation: Decimal
+  active: boolean
+  expires: Decimal
+  discovery: PeeringPurposeStatus
+  access: PeeringPurposeStatus
+  relay: PeeringPurposeStatus
+  resources: PeeringPurposeStatus
+  member_sessions: number
+  gateway_sessions: number
+  selected_path: boolean
+  forwarded_frames: number
+  forwarded_bytes: number
+  missing: string[]
+}
+
 export interface NodeStatus {
   kernel_endpoint?: KernelRole
   kernel_relay?: KernelRole
@@ -115,7 +143,7 @@ export interface NodeStatus {
     error?: string
     counters?: Record<string, number>
   } | null
-  peering?: { configured: boolean; mappings: PeeringMapping[] }
+  peering?: { configured: boolean; mappings: PeeringMapping[]; relations?: PeeringRelationStatus[] }
   node_id: Hex32
   network_id: Hex6
   alias: string | null

@@ -1,4 +1,4 @@
-import type { NodeStatus, PeeringMapping } from '../../api/types'
+import type { NodeStatus, PeeringMapping, PeeringPurposeStatus, PeeringRelationStatus } from '../../api/types'
 import { formatBytes } from '../../lib/format'
 import { Empty, FactRow, Section, StatusText } from '../../shell/primitives'
 
@@ -88,9 +88,34 @@ function GatewaySelection({ mapping }: { mapping: PeeringMapping }) {
   )
 }
 
+const purposeNames: Array<[keyof Pick<PeeringRelationStatus, 'discovery' | 'access' | 'relay' | 'resources'>, string]> = [
+  ['discovery', '发现'],
+  ['access', '访问'],
+  ['relay', '中继'],
+  ['resources', '资源'],
+]
+
+function purposeLabel(purpose: PeeringPurposeStatus) {
+  if (purpose.approved) return '已批准'
+  switch (purpose.state) {
+    case 'relation_revoked': return '关系已撤销'
+    case 'relation_expired': return '关系已过期'
+    case 'relation_not_yet_active': return '关系未生效'
+    case 'policy_missing': return '策略缺失'
+    case 'policy_disabled': return '策略关闭'
+    case 'policy_expired': return '策略过期'
+    default: return purpose.state
+  }
+}
+
+function purposeTone(purpose: PeeringPurposeStatus) {
+  return purpose.approved ? 'success' as const : 'warning' as const
+}
+
 export function DataplaneTab({ node }: { node: NodeStatus }) {
   const { kernel_dataplane: kernel, peering } = node
   const mappings = peering?.mappings
+  const relations = peering?.relations
   return (
     <>
       <Section title="本机数据面" meta="每 10 秒刷新">
@@ -157,6 +182,48 @@ export function DataplaneTab({ node }: { node: NodeStatus }) {
           <Empty>{peering?.configured === false ? '本机未配置跨网映射。' : '节点未报告跨网映射详情。'}</Empty>
         )}
       </Section>
+      {relations?.length ? (
+        <Section title="统一跨网关系" meta={`${relations.length} 条`}>
+          {relations.map((relation) => (
+            <article key={relation.relation} className="border-t border-[var(--border)] py-2">
+              <FactRow label="关系 ID" mono>{relation.relation}</FactRow>
+              <FactRow label="远端网络 / 根" mono>
+                {relation.remote_network} / {relation.remote_root}
+              </FactRow>
+              <FactRow label="关系状态">
+                <StatusText tone={relation.active ? 'success' : 'warning'}>
+                  {relation.active ? '有效' : '未生效'}
+                </StatusText>
+                {' · '}第 {relation.generation} 代
+              </FactRow>
+              {purposeNames.map(([key, label]) => {
+                const purpose = relation[key]
+                return (
+                  <FactRow key={key} label={`${label}用途`}>
+                    <StatusText tone={purposeTone(purpose)}>{purposeLabel(purpose)}</StatusText>
+                    {' · '}版本 {purpose.version} · {purpose.rules} 条规则
+                  </FactRow>
+                )
+              })}
+              <FactRow label="成员会话">{relation.member_sessions}</FactRow>
+              <FactRow label="网关会话">{relation.gateway_sessions}</FactRow>
+              <FactRow label="已选路径">
+                <StatusText tone={relation.selected_path ? 'success' : 'warning'}>
+                  {relation.selected_path ? '已选' : '未选'}
+                </StatusText>
+              </FactRow>
+              <FactRow label="转发计数">
+                {relation.forwarded_frames} 帧 · {formatBytes(relation.forwarded_bytes)}
+              </FactRow>
+              {relation.missing.length > 0 && (
+                <FactRow label="缺失环节" mono>
+                  <StatusText tone="warning">{relation.missing.join(', ')}</StatusText>
+                </FactRow>
+              )}
+            </article>
+          ))}
+        </Section>
+      ) : null}
     </>
   )
 }
