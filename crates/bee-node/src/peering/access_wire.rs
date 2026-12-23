@@ -315,7 +315,7 @@ impl Node {
                 .peering_access_rule(&rule)
                 .map(|entry| &entry.rule)
                 .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-            let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires);
+            let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires).min(member.expires);
             (
                 state.network(),
                 relation_entry.generation,
@@ -419,7 +419,7 @@ impl Node {
                 .peering_access_rule(&rule)
                 .map(|entry| &entry.rule)
                 .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-            let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires);
+            let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires).min(target.expires);
             let credential = PeeringAccessCredential::new(
                 relation,
                 state.network(),

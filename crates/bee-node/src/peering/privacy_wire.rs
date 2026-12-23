@@ -481,7 +481,11 @@ impl Node {
                 return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
             }
             let deadline = wall.saturating_add(120);
-            let expires = deadline.min(borrow.valid_until).min(resources.valid_until);
+            let expires = deadline
+                .min(borrow.valid_until)
+                .min(resources.valid_until)
+                .min(member.expires)
+                .min(entry.relation.expires);
             if expires <= wall {
                 return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
             }
