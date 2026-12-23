@@ -31,6 +31,8 @@ const TRANSPORT_MAGIC: &[u8; 4] = b"PRT1";
 const RENDEZVOUS_REQUEST_MAGIC: &[u8; 4] = b"RVRQ";
 const RENDEZVOUS_RESPONSE_MAGIC: &[u8; 4] = b"RVRS";
 const RELAY_QUOTA_QUEUED: usize = 64 * 1024;
+/// 轮换重叠期最多保留新旧两个临时身份；过期条目在计数时忽略。
+const MAX_HOLDERS_PER_RELATION: usize = 2;
 
 #[derive(Default)]
 pub(crate) struct PrivacyWireState {
@@ -598,10 +600,29 @@ impl Node {
         }
         .encode()?;
         let key = (credential.relay_id, provider_address, socket);
+        let active_holders = self
+            .peering
+            .enforcement
+            .privacy
+            .holders
+            .values()
+            .filter(|session| session.relation == credential.relation && session.expires > wall)
+            .count()
+            + self
+                .peering
+                .enforcement
+                .privacy
+                .holder_pending
+                .values()
+                .filter(|pending| pending.relation == credential.relation && pending.expires > wall)
+                .count();
         if self.peering.enforcement.privacy.holder_pending.contains_key(&key)
             || self.peering.enforcement.privacy.holders.contains_key(&key)
         {
             return Err(Error::Rpc(RpcFailure::Conflict));
+        }
+        if active_holders >= MAX_HOLDERS_PER_RELATION {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
         }
         self.peering.enforcement.privacy.holder_pending.insert(
             key,
@@ -2683,6 +2704,10 @@ mod tests {
         assert_ne!(rotated_relay, relay_x);
         assert!(x.peering.enforcement.privacy.holder_expiry(relation, WALL + 95) > Some(WALL + 125));
         assert!(x.privacy_relay_auto_start(relation, WALL + 95).unwrap().is_none());
+        assert!(matches!(
+            x.privacy_relay_issue_and_start(relation, b_id, 0, b_address, WALL + 95, 0),
+            Err(Error::Rpc(RpcFailure::RateLimited))
+        ));
 
         x.privacy_relay_close(relay_x, b_address, 0, x_circuit, WALL, 0)
             .unwrap();
