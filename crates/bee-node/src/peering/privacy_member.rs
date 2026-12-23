@@ -78,6 +78,28 @@ impl PrivacyMemberState {
         }
     }
 
+    pub(crate) fn close_circuit(
+        &mut self,
+        relay_id: RelayId,
+        provider_address: SocketAddr,
+        socket: usize,
+        circuit: CircuitId,
+    ) {
+        self.sessions.retain(|_, session| {
+            !(session.relay_id == relay_id
+                && session.provider_address == provider_address
+                && session.socket == socket
+                && session.circuit == circuit)
+        });
+        self.pending
+            .retain(|(entry_relay, address, entry_socket, entry_circuit, _), _| {
+                !(*entry_relay == relay_id
+                    && *address == provider_address
+                    && *entry_socket == socket
+                    && *entry_circuit == circuit)
+            });
+    }
+
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
         self.events.retain(|event| event.relation != relation);
         self.inbox.retain(|(entry, _, _)| *entry != relation);

@@ -857,6 +857,10 @@ impl Node {
         };
         let _ = now;
         self.send_udp_checked(socket, None, provider_address, &frame)?;
+        self.peering
+            .enforcement
+            .privacy_member
+            .close_circuit(relay_id, provider_address, socket, circuit);
         Ok(())
     }
 
@@ -1303,6 +1307,12 @@ impl Node {
             }
             RelayInner::Close { circuit } => {
                 session.channels.remove(&circuit);
+                self.peering.enforcement.privacy_member.close_circuit(
+                    holder_key.0,
+                    holder_key.1,
+                    holder_key.2,
+                    circuit,
+                );
             }
             RelayInner::ConnectAsk { requester } => {
                 if requester == relay_id {
