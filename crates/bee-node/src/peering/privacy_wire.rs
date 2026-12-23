@@ -2370,6 +2370,14 @@ mod tests {
         assert!(response.starts_with(b"RVRS"));
         deliver(&mut y, remote, response);
 
+        y.privacy_relay_tick(relation, WALL + 45).unwrap();
+        let (remote, request) = receive(&mut y);
+        assert!(request.starts_with(b"RVRQ"));
+        deliver_at(&mut y, remote, request, WALL + 45);
+        let (remote, response) = receive(&mut y);
+        assert!(response.starts_with(b"RVRS"));
+        deliver_at(&mut y, remote, response, WALL + 45);
+
         assert!(x.privacy_relay_request_member(y_id, WALL).unwrap());
         let (remote, request) = receive(&mut y);
         assert!(request.starts_with(b"RVRQ"));
