@@ -149,7 +149,11 @@ impl PrivacyWireState {
             .chain(
                 self.holder_pending
                     .values()
-                    .filter(|pending| pending.relation == relation && pending.expires > wall)
+                    .filter(|pending| {
+                        pending.relation == relation
+                            && pending.expires > wall
+                            && pending.started.saturating_add(10) > wall
+                    })
                     .map(|pending| pending.expires),
             )
             .max()
