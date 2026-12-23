@@ -56,6 +56,8 @@ pub(crate) struct PrivacyWireState {
     rendezvous_fetches: BTreeMap<(PeeringRelationId, NodeId), u64>,
     connect_members: BTreeMap<(RelayId, RelayId), (PeeringRelationId, NodeId)>,
     delivered: VecDeque<(RelayId, CircuitId, Vec<u8>)>,
+    #[cfg(test)]
+    pub(crate) forwarded_plaintexts: Vec<(PeeringRelationId, Vec<u8>)>,
 }
 
 pub(crate) struct RendezvousControl {
@@ -1300,7 +1302,7 @@ impl Node {
                     .channels
                     .get(&circuit)
                     .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
-                if payload.starts_with(b"RLH1") || payload.starts_with(b"RLT1") {
+                if payload.starts_with(b"RLM1") || payload.starts_with(b"RLT1") {
                     self.peering
                         .enforcement
                         .privacy_member
@@ -2193,13 +2195,17 @@ impl Node {
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
             (session.key, session.relation)
         };
-        let _ = relation;
         let quota = enforcement
             .privacy
             .channel_quotas
             .get(&(from_relay, circuit))
             .copied()
             .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+        #[cfg(test)]
+        enforcement
+            .privacy
+            .forwarded_plaintexts
+            .push((relation, payload.clone()));
         let payload_len = payload.len();
         let forward = enforcement.channels.forward(
             RelayEndpoint {
@@ -2740,6 +2746,17 @@ mod tests {
         deliver(&mut y, from_b, third);
         assert!(x.privacy_relay_member_ready(y_id, WALL));
         assert!(y.privacy_relay_member_ready(x_id, WALL));
+        let x_public = x.identity.public();
+        let y_public = y.identity.public();
+        assert!(!b.peering.enforcement.privacy.forwarded_plaintexts.is_empty());
+        for (_, payload) in &b.peering.enforcement.privacy.forwarded_plaintexts {
+            assert!(!payload.windows(32).any(|window| {
+                window == x_id.as_slice()
+                    || window == y_id.as_slice()
+                    || window == x_public.as_slice()
+                    || window == y_public.as_slice()
+            }));
+        }
 
         let x_circuit = x
             .privacy_relay_channel(relay_x, b_address, 0, relay_y)

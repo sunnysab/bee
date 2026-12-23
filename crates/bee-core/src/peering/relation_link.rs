@@ -12,13 +12,16 @@ use crate::{DecodeError, Error, NetworkId, NodeId, Result, RpcFailure};
 const CREDENTIAL_MAGIC: &[u8; 4] = b"PMC1";
 const CREDENTIAL_DOMAIN: &[u8] = b"bee-peering-member-credential-v1\0";
 const HANDSHAKE_FRAME_MAGIC: &[u8; 4] = b"RLH1";
+const MEMBER_HANDSHAKE_FRAME_MAGIC: &[u8; 4] = b"RLM1";
 const TRANSPORT_FRAME_MAGIC: &[u8; 4] = b"RLT1";
 const HANDSHAKE_PROLOGUE: &[u8] = b"bee-relation-noise-v1\0";
+const MEMBER_HANDSHAKE_PROLOGUE: &[u8] = b"bee-privacy-member-noise-v1\0";
 const HANDSHAKE_MESSAGE_MAX: usize = 1024;
 const CREDENTIAL_MAX_BYTES: usize = 512;
 const CREDENTIAL_MAX_TTL_SECS: u64 = 300;
 const TRANSPORT_MAX_CIPHERTEXT: usize = 2048 + 64;
 pub const RELATION_HANDSHAKE_FRAME_MAX: usize = 4 + 32 + 32 + 2 + HANDSHAKE_MESSAGE_MAX;
+pub const MEMBER_HANDSHAKE_FRAME_MAX: usize = 4 + 32 + 2 + HANDSHAKE_MESSAGE_MAX;
 pub const RELATION_TRANSPORT_FRAME_MAX: usize = 4 + 32 + 2 + TRANSPORT_MAX_CIPHERTEXT;
 
 /// 网络根签发给成员的跨网关系身份；同一个成员在关系外复用时不受信任。
@@ -361,6 +364,8 @@ pub struct RelationHandshake {
     role: RelationRole,
     relation: PeeringRelationId,
     peer_credential: Option<PeeringMemberCredential>,
+    /// 隐私成员通道中发起方预先知道的远端身份；响应方在加密凭据到达前未知双方身份。
+    expected: Option<NodeId>,
     phase: u8,
 }
 
@@ -428,6 +433,7 @@ impl RelationHandshake {
             role: RelationRole::Initiator,
             relation,
             peer_credential: None,
+            expected: None,
             phase: 0,
         })
     }
@@ -450,6 +456,61 @@ impl RelationHandshake {
             role: RelationRole::Responder,
             relation,
             peer_credential: None,
+            expected: None,
+            phase: 0,
+        })
+    }
+
+    fn member_prologue(relation: PeeringRelationId) -> Vec<u8> {
+        let mut out = MEMBER_HANDSHAKE_PROLOGUE.to_vec();
+        out.extend(relation.bytes());
+        out
+    }
+
+    /// 隐私成员通道内的握手前两条消息不携带任何成员身份，响应方也不需要预先知道发起者；
+    /// 身份在 Noise 加密的凭据消息中才被揭示并核验。
+    pub fn member_initiator(local: &Identity, relation: PeeringRelationId, remote: NodeId) -> Result<Self> {
+        if relation.bytes() == [0; 32] || remote == [0; 32] || local.id() == remote {
+            return Err(DecodeError::InvalidValue {
+                field: "member handshake",
+                reason: "invalid relation or peer identity",
+            }
+            .into());
+        }
+        let prologue = Self::member_prologue(relation);
+        let state = snow::Builder::new(NOISE.parse()?)
+            .local_private_key(local.private())?
+            .prologue(&prologue)?
+            .build_initiator()?;
+        Ok(Self {
+            state,
+            role: RelationRole::Initiator,
+            relation,
+            peer_credential: None,
+            expected: Some(remote),
+            phase: 0,
+        })
+    }
+
+    pub fn member_responder(local: &Identity, relation: PeeringRelationId) -> Result<Self> {
+        if relation.bytes() == [0; 32] {
+            return Err(DecodeError::InvalidValue {
+                field: "member handshake",
+                reason: "invalid relation",
+            }
+            .into());
+        }
+        let prologue = Self::member_prologue(relation);
+        let state = snow::Builder::new(NOISE.parse()?)
+            .local_private_key(local.private())?
+            .prologue(&prologue)?
+            .build_responder()?;
+        Ok(Self {
+            state,
+            role: RelationRole::Responder,
+            relation,
+            peer_credential: None,
+            expected: None,
             phase: 0,
         })
     }
@@ -542,6 +603,84 @@ impl RelationHandshake {
         }
     }
 
+    /// 隐私成员通道读取握手消息，返回本步验证出的对端成员身份：
+    /// 响应方读取首消息时未知对端身份返回 `None`；发起方验证第二消息中的响应方凭据；
+    /// 响应方验证第三消息中的发起方凭据后才得到发起者身份。
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_member(
+        &mut self,
+        message: &[u8],
+        root: [u8; 32],
+        expected_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        require_data: bool,
+        now: u64,
+    ) -> Result<Option<NodeId>> {
+        if message.len() > HANDSHAKE_MESSAGE_MAX {
+            return Err(DecodeError::OutOfRange {
+                field: "member handshake message",
+                actual: message.len() as u64,
+            }
+            .into());
+        }
+        if expected_relation != self.relation {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        let mut payload = vec![0u8; HANDSHAKE_MESSAGE_MAX];
+        let n = self.state.read_message(message, &mut payload)?;
+        payload.truncate(n);
+        match (self.role, self.phase) {
+            (RelationRole::Responder, 0) => {
+                if !payload.is_empty() {
+                    return Err(Error::Invalid("RELATION_HANDSHAKE_PAYLOAD"));
+                }
+                self.phase = 1;
+                Ok(None)
+            }
+            (RelationRole::Initiator, 1) => {
+                let credential = PeeringMemberCredential::decode(&payload)?;
+                let remote_noise = self
+                    .state
+                    .get_remote_static()
+                    .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                let expected = self.expected.ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                credential.verify_for_peer(
+                    root,
+                    expected_network,
+                    expected_relation,
+                    expected,
+                    remote_noise,
+                    now,
+                    require_data,
+                )?;
+                self.peer_credential = Some(credential);
+                self.phase += 1;
+                Ok(Some(expected))
+            }
+            (RelationRole::Responder, 2) => {
+                let credential = PeeringMemberCredential::decode(&payload)?;
+                let remote_noise = self
+                    .state
+                    .get_remote_static()
+                    .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+                let member = credential.member;
+                credential.verify_for_peer(
+                    root,
+                    expected_network,
+                    expected_relation,
+                    member,
+                    remote_noise,
+                    now,
+                    require_data,
+                )?;
+                self.peer_credential = Some(credential);
+                self.phase += 1;
+                Ok(Some(member))
+            }
+            _ => Err(Error::Invalid("RELATION_HANDSHAKE_STATE")),
+        }
+    }
+
     pub fn finish(self) -> Result<RelationTransport> {
         let expected_phase = 3;
         if self.phase != expected_phase || !self.state.is_handshake_finished() {
@@ -550,6 +689,63 @@ impl RelationHandshake {
         let binding = *blake3::hash(self.state.get_handshake_hash()).as_bytes();
         let state = self.state.into_transport_mode()?;
         Ok(RelationTransport { state, binding })
+    }
+}
+
+/// 隐私中继通道内的成员握手帧：只包含关系标识与 Noise 消息，不含成员 NodeID。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberHandshakeFrame {
+    pub relation: PeeringRelationId,
+    pub message: Vec<u8>,
+}
+
+impl MemberHandshakeFrame {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.relation.bytes() == [0; 32] || self.message.is_empty() || self.message.len() > HANDSHAKE_MESSAGE_MAX {
+            return Err(DecodeError::OutOfRange {
+                field: "member handshake frame",
+                actual: self.message.len() as u64,
+            }
+            .into());
+        }
+        let mut out = MEMBER_HANDSHAKE_FRAME_MAGIC.to_vec();
+        out.extend(self.relation.bytes());
+        out.extend((self.message.len() as u16).to_be_bytes());
+        out.extend(&self.message);
+        Ok(out)
+    }
+
+    pub fn is_frame(bytes: &[u8]) -> bool {
+        bytes.starts_with(MEMBER_HANDSHAKE_FRAME_MAGIC)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 4 + 32 + 2 || bytes.len() > MEMBER_HANDSHAKE_FRAME_MAX || !Self::is_frame(bytes) {
+            return Err(DecodeError::InvalidLength {
+                field: "member handshake frame",
+                expected: MEMBER_HANDSHAKE_FRAME_MAX,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        let relation = PeeringRelationId::from_bytes(
+            bytes[4..36]
+                .try_into()
+                .expect("checked member handshake relation width"),
+        )?;
+        let length = usize::from(u16::from_be_bytes([bytes[36], bytes[37]]));
+        if length == 0 || length > HANDSHAKE_MESSAGE_MAX || bytes.len() != 38 + length {
+            return Err(DecodeError::InvalidLength {
+                field: "member handshake message",
+                expected: HANDSHAKE_MESSAGE_MAX,
+                actual: length,
+            }
+            .into());
+        }
+        Ok(Self {
+            relation,
+            message: bytes[38..].to_vec(),
+        })
     }
 }
 
@@ -789,6 +985,75 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn privacy_member_handshake_hides_identities_until_encrypted_credentials() {
+        let root_a = Identity::generate().unwrap();
+        let root_b = Identity::generate().unwrap();
+        let initiator_id = Identity::generate().unwrap();
+        let responder_id = Identity::generate().unwrap();
+        let initiator_credential =
+            PeeringMemberCredential::new(relation(), NET_A, &initiator_id, None, true, false, 1, 1, NOW, NOW + 60)
+                .unwrap()
+                .sign(&root_a)
+                .unwrap();
+        let responder_credential =
+            PeeringMemberCredential::new(relation(), NET_B, &responder_id, None, true, false, 1, 1, NOW, NOW + 60)
+                .unwrap()
+                .sign(&root_b)
+                .unwrap();
+        let mut initiator = RelationHandshake::member_initiator(&initiator_id, relation(), responder_id.id()).unwrap();
+        let mut responder = RelationHandshake::member_responder(&responder_id, relation()).unwrap();
+        let hidden = [
+            initiator_id.id(),
+            responder_id.id(),
+            initiator_id.public(),
+            responder_id.public(),
+        ];
+        let contains_identity = |message: &[u8]| {
+            hidden
+                .iter()
+                .any(|value| message.windows(32).any(|window| window == value.as_slice()))
+        };
+        let first = initiator.write(None, NOW).unwrap();
+        assert!(!contains_identity(&first));
+        assert_eq!(
+            responder
+                .read_member(&first, root_a.public(), NET_A, relation(), true, NOW)
+                .unwrap(),
+            None
+        );
+        let second = responder.write(Some(&responder_credential), NOW).unwrap();
+        assert!(!contains_identity(&second));
+        assert_eq!(
+            initiator
+                .read_member(&second, root_b.public(), NET_B, relation(), true, NOW)
+                .unwrap(),
+            Some(responder_id.id())
+        );
+        let third = initiator.write(Some(&initiator_credential), NOW).unwrap();
+        assert!(!contains_identity(&third));
+        assert_eq!(
+            responder
+                .read_member(&third, root_a.public(), NET_A, relation(), true, NOW)
+                .unwrap(),
+            Some(initiator_id.id())
+        );
+        let mut left = initiator.finish().unwrap();
+        let mut right = responder.finish().unwrap();
+        assert_eq!(left.binding(), right.binding());
+        let sealed = left.seal(b"member payload").unwrap();
+        assert_eq!(right.open(&sealed).unwrap(), b"member payload");
+
+        let frame = MemberHandshakeFrame {
+            relation: relation(),
+            message: first.clone(),
+        }
+        .encode()
+        .unwrap();
+        assert!(!contains_identity(&frame));
+        assert_eq!(MemberHandshakeFrame::decode(&frame).unwrap().message, first);
     }
 
     #[test]

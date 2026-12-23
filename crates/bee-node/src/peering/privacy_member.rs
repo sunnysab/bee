@@ -8,8 +8,7 @@ use bee_core::{
         authorization::PeeringRelationId,
         privacy_relay::{CircuitId, RelayId},
         relation_link::{
-            PeeringMemberCredential, RelationHandshake, RelationHandshakeFrame, RelationTransport,
-            RelationTransportFrame,
+            MemberHandshakeFrame, PeeringMemberCredential, RelationHandshake, RelationTransport, RelationTransportFrame,
         },
     },
 };
@@ -34,7 +33,7 @@ const PRIVACY_MEMBER_INBOX_LIMIT: usize = 1024;
 #[derive(Default)]
 pub(crate) struct PrivacyMemberState {
     events: VecDeque<PrivacyMemberEvent>,
-    pending: BTreeMap<(RelayId, SocketAddr, usize, CircuitId, NodeId), MemberPending>,
+    pending: BTreeMap<(RelayId, SocketAddr, usize, CircuitId), MemberPending>,
     sessions: BTreeMap<(NodeId, PeeringRelationId), MemberSession>,
     inbox: VecDeque<(PeeringRelationId, NodeId, Vec<u8>)>,
 }
@@ -47,6 +46,8 @@ enum MemberRole {
 struct MemberPending {
     handshake: RelationHandshake,
     role: MemberRole,
+    /// 发起方预先知道目标成员；响应方在加密凭据到达前不知道发起者身份。
+    peer: Option<NodeId>,
     local_expires: u64,
     started: u64,
 }
@@ -92,7 +93,7 @@ impl PrivacyMemberState {
                 && session.circuit == circuit)
         });
         self.pending
-            .retain(|(entry_relay, address, entry_socket, entry_circuit, _), _| {
+            .retain(|(entry_relay, address, entry_socket, entry_circuit), _| {
                 !(*entry_relay == relay_id
                     && *address == provider_address
                     && *entry_socket == socket
@@ -205,7 +206,7 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
         }
         let local = self.privacy_member_local(relation, wall)?;
-        let key = (relay_id, provider_address, socket, circuit, peer);
+        let key = (relay_id, provider_address, socket, circuit);
         {
             let state = &mut self.peering.enforcement.privacy_member;
             state.prune(wall);
@@ -221,20 +222,16 @@ impl Node {
                 return Err(Error::Rpc(RpcFailure::ResourceExhausted));
             }
         }
-        let mut handshake = RelationHandshake::initiator(&self.identity, relation, peer)?;
+        let mut handshake = RelationHandshake::member_initiator(&self.identity, relation, peer)?;
         let message = handshake.write(None, wall)?;
-        let frame = RelationHandshakeFrame {
-            relation,
-            peer: self.id(),
-            message,
-        }
-        .encode()?;
+        let frame = MemberHandshakeFrame { relation, message }.encode()?;
         self.privacy_relay_send(relay_id, provider_address, socket, circuit, &frame, wall, now)?;
         self.peering.enforcement.privacy_member.pending.insert(
             key,
             MemberPending {
                 handshake,
                 role: MemberRole::Initiator,
+                peer: Some(peer),
                 local_expires: local.expires,
                 started: wall,
             },
@@ -370,7 +367,7 @@ impl Node {
     pub(crate) fn privacy_member_process(&mut self, wall: u64, now: u64) -> Result<()> {
         self.peering.enforcement.privacy_member.prune(wall);
         while let Some(event) = self.peering.enforcement.privacy_member.events.pop_front() {
-            if event.payload.starts_with(b"RLH1") {
+            if MemberHandshakeFrame::is_frame(&event.payload) {
                 if let Some(response) = self.privacy_member_handshake(&event, wall)? {
                     self.privacy_relay_send(
                         event.relay_id,
@@ -390,32 +387,14 @@ impl Node {
     }
 
     fn privacy_member_handshake(&mut self, event: &PrivacyMemberEvent, wall: u64) -> Result<Option<Vec<u8>>> {
-        let frame = RelationHandshakeFrame::decode(&event.payload)?;
+        let frame = MemberHandshakeFrame::decode(&event.payload)?;
         let relation = frame.relation;
         if relation != event.relation {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
         }
-        if frame.peer == [0; 32] || frame.peer == self.id() {
-            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
-        }
         let (network, root, relation_expires) = self.privacy_member_relation(relation, wall)?;
-        {
-            let state = self
-                .management_state()
-                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
-            state
-                .member(&frame.peer, wall)
-                .filter(|member| member.data && member.relay)
-                .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
-        }
         let local_credential = self.privacy_member_local(relation, wall)?;
-        let key = (
-            event.relay_id,
-            event.provider_address,
-            event.socket,
-            event.circuit,
-            frame.peer,
-        );
+        let key = (event.relay_id, event.provider_address, event.socket, event.circuit);
         let pending = self
             .peering
             .enforcement
@@ -425,45 +404,58 @@ impl Node {
             .filter(|pending| pending.started.saturating_add(10) > wall);
         if let Some(pending) = pending {
             let mut handshake = pending.handshake;
-            handshake.read(&frame.message, root, network, relation, frame.peer, true, wall)?;
+            let peer = handshake
+                .read_member(&frame.message, root, network, relation, true, wall)?
+                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+            if let Some(expected) = pending.peer
+                && peer != expected
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+            }
+            {
+                let state = self
+                    .management_state()
+                    .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+                state
+                    .member(&peer, wall)
+                    .filter(|member| member.data && member.relay)
+                    .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+            }
             let peer_credential = handshake
                 .peer_credential()
-                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
-            if !self.peering_member_credential_permits_floors(relation, network, peer_credential)
-                || !self.peering_member_credential_permits_floors(
-                    relation,
-                    local_credential.issuing_network,
-                    &local_credential,
-                )
-            {
+                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?
+                .clone();
+            if !self.peering_member_credential_permits_floors(
+                relation,
+                peer_credential.issuing_network,
+                &peer_credential,
+            ) || !self.peering_member_credential_permits_floors(
+                relation,
+                local_credential.issuing_network,
+                &local_credential,
+            ) {
                 return Err(Error::Rpc(RpcFailure::PeeringRevoked));
             }
-            let peer_credential = peer_credential.clone();
-            let local_credential_for_session = local_credential.clone();
-            let peer_expires = peer_credential.expires;
-            let expires = pending.local_expires.min(peer_expires).min(relation_expires);
+            let expires = pending.local_expires.min(peer_credential.expires).min(relation_expires);
             if expires <= wall {
                 return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
             }
-            let peer = frame.peer;
-            let response = match pending.role {
+            return match pending.role {
                 MemberRole::Initiator => {
-                    let message = handshake.write(Some(&local_credential), wall)?;
-                    let reply = RelationHandshakeFrame {
-                        relation,
-                        peer: self.id(),
-                        message,
+                    if pending.peer != Some(peer) {
+                        return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
                     }
-                    .encode()?;
+                    let message = handshake.write(Some(&local_credential), wall)?;
+                    let response = MemberHandshakeFrame { relation, message }.encode()?;
                     let transport = handshake.finish()?;
-                    self.privacy_member_session_capacity(relation, frame.peer, wall)?;
+                    self.privacy_member_session_capacity(relation, peer, wall)?;
                     self.peering.enforcement.privacy_member.sessions.insert(
                         (peer, relation),
                         MemberSession {
                             peer,
                             relation,
-                            local_credential: local_credential_for_session.clone(),
-                            peer_credential: peer_credential.clone(),
+                            local_credential,
+                            peer_credential,
                             relay_id: event.relay_id,
                             provider_address: event.provider_address,
                             socket: event.socket,
@@ -472,18 +464,21 @@ impl Node {
                             expires,
                         },
                     );
-                    Some(reply)
+                    Ok(Some(response))
                 }
                 MemberRole::Responder => {
+                    if pending.peer.is_some() {
+                        return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+                    }
                     let transport = handshake.finish()?;
-                    self.privacy_member_session_capacity(relation, frame.peer, wall)?;
+                    self.privacy_member_session_capacity(relation, peer, wall)?;
                     self.peering.enforcement.privacy_member.sessions.insert(
                         (peer, relation),
                         MemberSession {
-                            peer: frame.peer,
+                            peer,
                             relation,
-                            local_credential: local_credential_for_session.clone(),
-                            peer_credential: peer_credential.clone(),
+                            local_credential,
+                            peer_credential,
                             relay_id: event.relay_id,
                             provider_address: event.provider_address,
                             socket: event.socket,
@@ -492,24 +487,21 @@ impl Node {
                             expires,
                         },
                     );
-                    None
+                    Ok(None)
                 }
             };
-            return Ok(response);
         }
-        let mut handshake = RelationHandshake::responder(&self.identity, relation, frame.peer)?;
-        handshake.read(&frame.message, root, network, relation, frame.peer, true, wall)?;
-        let message = handshake.write(Some(&local_credential), wall)?;
-        let response = RelationHandshakeFrame {
-            relation,
-            peer: self.id(),
-            message,
-        }
-        .encode()?;
-        self.peering.enforcement.privacy_member.prune(wall);
-        if !self.peering.enforcement.privacy_member.pending.contains_key(&key)
-            && self.peering.enforcement.privacy_member.pending.len() >= PRIVACY_MEMBER_PENDING_LIMIT
+        let mut handshake = RelationHandshake::member_responder(&self.identity, relation)?;
+        if handshake
+            .read_member(&frame.message, root, network, relation, true, wall)?
+            .is_some()
         {
+            return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
+        let message = handshake.write(Some(&local_credential), wall)?;
+        let response = MemberHandshakeFrame { relation, message }.encode()?;
+        self.peering.enforcement.privacy_member.prune(wall);
+        if self.peering.enforcement.privacy_member.pending.len() >= PRIVACY_MEMBER_PENDING_LIMIT {
             return Err(Error::Rpc(RpcFailure::ResourceExhausted));
         }
         self.peering.enforcement.privacy_member.pending.insert(
@@ -517,6 +509,7 @@ impl Node {
             MemberPending {
                 handshake,
                 role: MemberRole::Responder,
+                peer: None,
                 local_expires: local_credential.expires,
                 started: wall,
             },
