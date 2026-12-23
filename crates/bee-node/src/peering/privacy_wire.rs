@@ -226,8 +226,15 @@ impl PrivacyWireState {
             .retain(|_, pending| pending.started.saturating_add(10) > now);
         self.pending_connects
             .retain(|_, (_, started)| started.saturating_add(10) > now);
+        self.rendezvous_pending.retain(|_, sent| sent.saturating_add(120) > now);
         self.holders.retain(|_, session| session.expires > now);
         self.holder_pending.retain(|_, pending| pending.expires > now);
+        let holders = &self.holders;
+        self.connect_members.retain(|(local_relay, _), _| {
+            holders
+                .values()
+                .any(|session| session.relay_id == *local_relay && session.expires > now)
+        });
     }
 }
 
