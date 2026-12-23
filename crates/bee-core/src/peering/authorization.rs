@@ -2319,6 +2319,20 @@ mod tests {
     }
 
     #[test]
+    fn flow_table_can_renew_an_expired_flow_without_changing_its_version() {
+        let request = request(NODE_A1, NODE_B1, AccessDirection::LocalToRemote, 22);
+        let key = PeeringFlowKey::from_request(&request);
+        let rule = RuleId::try_from([1; 16]).unwrap();
+        let mut flows = PeeringFlowTable::new();
+        flows.authorize_new(key, rule, 1, 1, NOW + 10, NOW).unwrap();
+        assert!(flows.active_flow(key, NOW + 11).is_none());
+        assert!(flows.known_flow(key).is_some());
+        flows.renew(key, rule, 1, 1, NOW + 30, NOW + 11).unwrap();
+        assert!(flows.active_flow(key, NOW + 12).is_some());
+        assert!(flows.renew(key, rule, 1, 2, NOW + 30, NOW + 12).is_err());
+    }
+
+    #[test]
     fn flow_table_allows_replies_but_denies_reverse_new_connection_after_revoke() {
         let root = Identity::generate().unwrap();
         let request = request(NODE_A1, NODE_B1, AccessDirection::LocalToRemote, 22);
