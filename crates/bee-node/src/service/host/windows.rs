@@ -403,6 +403,15 @@ impl Host {
                 node.record_drop(error);
                 continue;
             }
+            if flow.protocol == 6
+                && !matches!(
+                    node.service_external_tcp_allowed(flow.destination_port, wall, now),
+                    Ok(true)
+                )
+            {
+                node.record_drop(Error::Rpc(bee_core::RpcFailure::ServiceAclDenied));
+                continue;
+            }
             match self.device.write(&packet) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
