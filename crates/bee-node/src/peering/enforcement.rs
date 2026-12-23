@@ -434,6 +434,168 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn tcp_flow_crosses_credential_expiry_without_reviving_gaps() {
+        use bee_core::{
+            management::{self as gov, Action, Effect, Op, OperationClaims, PERMANENT},
+            peering::authorization::{
+                AccessDirection, AccessRequest, PeeringAccessRule, PeeringMemberSelector, PortRange,
+            },
+        };
+        let dir = crate::test_support::TempDir::new("bee-peering-continuous");
+        let remote_root = Identity::generate().unwrap();
+        let ([mut node, _], _context, root, _) = super::super::tests::setup_with_roots(
+            dir.path(),
+            Identity::generate().unwrap(),
+            Identity::generate().unwrap(),
+            None,
+        );
+        let local = node.id();
+        let remote = [7; 32];
+        let wall = super::super::tests::WALL;
+        let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
+        let apply = |node: &mut Node, action| {
+            let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);
+            let op = Op::signed(
+                &root,
+                OperationClaims {
+                    network: [1; 6],
+                    epoch: 1,
+                    author_seq: state.next_root_sequence().unwrap(),
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: gov::OpId::NONE,
+                    parents: Vec::new(),
+                },
+                action,
+            )
+            .unwrap();
+            let commit = state.prepare(op, &root, wall).unwrap();
+            state.accept(commit).unwrap();
+        };
+        apply(
+            &mut node,
+            Action::AddMember(gov::AddMember {
+                group: None,
+                node: local,
+                expires: PERMANENT,
+                relay: false,
+                data: true,
+            }),
+        );
+        apply(
+            &mut node,
+            Action::PutPeeringRelation(gov::PeeringRelation {
+                remote_network: [2; 6],
+                remote_root: remote_root.public(),
+                generation: 1,
+                not_before: wall - 1,
+                expires: wall + 300,
+                expected_op: gov::OpId::NONE,
+                enabled: true,
+            }),
+        );
+        apply(
+            &mut node,
+            Action::PutPeeringAccessRule(PeeringAccessRule {
+                rule: [4; 16].try_into().unwrap(),
+                relation,
+                direction: AccessDirection::LocalToRemote,
+                effect: Effect::Allow,
+                subject: PeeringMemberSelector::Fixed(local),
+                target: PeeringMemberSelector::Fixed(remote),
+                source: None,
+                destination: None,
+                protocol: 6,
+                source_ports: PortRange::ANY,
+                destination_ports: PortRange::ANY,
+                version: 1,
+                valid_until: wall + 300,
+                expected_op: gov::OpId::NONE,
+            }),
+        );
+        let request = |source_port| AccessRequest {
+            relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: local,
+            target: remote,
+            initiator_address: "10.0.0.1".parse().unwrap(),
+            target_address: "10.2.0.1".parse().unwrap(),
+            protocol: 6,
+            source_port,
+            destination_port: 443,
+        };
+        let install = |node: &mut Node, source_port: u16, version: u64, expires: u64| {
+            let credential =
+                PeeringAccessCredential::new(relation, [2; 6], &request(source_port), 1, version, wall - 1, expires)
+                    .unwrap()
+                    .sign(&remote_root)
+                    .unwrap();
+            node.install_peering_access_credential(
+                &credential.encode().unwrap(),
+                [2; 6],
+                relation,
+                remote_root.public(),
+                wall,
+            )
+            .unwrap();
+        };
+        let packet = |source_port: u16, flags: u8| {
+            let mut packet = vec![0u8; 40];
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+            packet[9] = 6;
+            packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
+            packet[16..20].copy_from_slice(&[10, 2, 0, 1]);
+            packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+            packet[22..24].copy_from_slice(&443u16.to_be_bytes());
+            packet[32] = 0x50;
+            packet[33] = flags;
+            packet
+        };
+        let session = super::super::ForwardingSession {
+            identity: super::super::ForwardingIdentity::Dynamic([1; 16]),
+            generation: 1,
+            data_epoch: [1; 16],
+            authorized_until: wall + 300,
+            expires_at_ms: 100_000,
+            remote,
+        };
+        install(&mut node, 12000, 1, wall + 100);
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &packet(12000, 0x02), wall)
+                .is_ok()
+        );
+        install(&mut node, 12000, 2, wall + 150);
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &packet(12000, 0x10), wall + 90)
+                .is_ok()
+        );
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &packet(12000, 0x10), wall + 110)
+                .is_ok()
+        );
+        install(&mut node, 12001, 1, wall + 100);
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &packet(12001, 0x02), wall)
+                .is_ok()
+        );
+        install(&mut node, 12001, 2, wall + 200);
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &packet(12001, 0x10), wall + 111)
+                .is_err()
+        );
+        install(&mut node, 12001, 3, wall + 210);
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &packet(12001, 0x10), wall + 112)
+                .is_err()
+        );
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &packet(12001, 0x02), wall + 112)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn node_enforces_both_directions_and_invalidates_old_flows() {
         use bee_core::{
             management::{self as gov, Action, Effect, Op, OperationClaims, PERMANENT},
