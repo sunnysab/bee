@@ -75,6 +75,8 @@ bash scripts/check.sh
 
 检查脚本覆盖格式、Clippy、默认和全 feature 测试、裁剪默认 feature 的 CLI、独立 fuzz workspace、shell 语法与生产二进制的命令表。[CI](../.github/workflows/rust.yml) 检查连通性 feature 组合，并提供独立 loopback 环境。行为修改优先运行受影响 crate 或测试目标；需要真实 TUN、跨网络或网关的用例独立运行。
 
+提交前可用 `pre-commit` 运行本地 hook，按暂存改动检查 Rust workspace 的格式与 Clippy、Apiary 类型检查与测试、文档规则、Python 和 shell 语法以及发布版本一致性；安装与跳过方式见[参与开发](../CONTRIBUTING.md#本地检查)。这些 hook 只提供快速反馈，完整检查仍以 `bash scripts/check.sh` 和 CI 为准。
+
 默认构建启用 `connectivity`、`connectivity-dht`、`connectivity-mapping`、`telemetry`；关闭 `telemetry` 后（例如 `cargo build -p bee-cli --no-default-features`）保留 `telemetry` 的公共类型和快照形状，但计数器、采样与 OTel 导出均不编译，`Registry` 使用零开销空实现并报告零值。`otel` 按需启用并隐含 `telemetry`。本地测试工具由不发布的 `bee-lab` 提供：
 
 ```bash

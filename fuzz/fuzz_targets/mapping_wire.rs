@@ -21,10 +21,12 @@ fuzz_target!(|data: &[u8]| {
         text.to_owned(),
         "GetExternalIPAddressResponse",
     ));
-    let _ = igd_next::fuzzing::parse_add_any_port_mapping_response(
-        igd_next::fuzzing::parse_response(text.to_owned(), "AddAnyPortMappingResponse"),
-    );
-    let _ = igd_next::fuzzing::parse_get_generic_port_mapping_entry(
-        igd_next::fuzzing::parse_response(text.to_owned(), "GetGenericPortMappingEntryResponse"),
-    );
+    let _ = igd_next::fuzzing::parse_add_any_port_mapping_response(igd_next::fuzzing::parse_response(
+        text.to_owned(),
+        "AddAnyPortMappingResponse",
+    ));
+    let _ = igd_next::fuzzing::parse_get_generic_port_mapping_entry(igd_next::fuzzing::parse_response(
+        text.to_owned(),
+        "GetGenericPortMappingEntryResponse",
+    ));
 });

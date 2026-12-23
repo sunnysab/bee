@@ -145,9 +145,7 @@ const ADMIN_WRITES: &[&str] = &[
 /// `management.head` 的 `author_public`/`capability_proof` 只能用 admin 签名读取：
 /// 见 `crates/bee-node/src/service/mgmt_api.rs` 的匿名 `authorize()` 分支，它对这两个参数直接
 /// 返回 `BAD`。
-pub fn member_param_error(
-    operation: &bee_control_protocol::proto::request::Operation,
-) -> Option<String> {
+pub fn member_param_error(operation: &bee_control_protocol::proto::request::Operation) -> Option<String> {
     let bee_control_protocol::proto::request::Operation::ManagementHead(params) = operation else {
         return None;
     };
@@ -216,18 +214,9 @@ mod tests {
             author_public: Some(vec![0; 32]),
             capability_proof: None,
         };
-        let error =
-            member_param_error(&Operation::ManagementHead(params)).expect("forbidden parameter");
+        let error = member_param_error(&Operation::ManagementHead(params)).expect("forbidden parameter");
         assert!(error.contains("author_public"));
-        assert!(
-            member_param_error(&Operation::ManagementHead(
-                proto::ManagementHeadRequest::default()
-            ))
-            .is_none()
-        );
-        assert!(
-            member_param_error(&Operation::NodeStatus(proto::NodeStatusRequest::default()))
-                .is_none()
-        );
+        assert!(member_param_error(&Operation::ManagementHead(proto::ManagementHeadRequest::default())).is_none());
+        assert!(member_param_error(&Operation::NodeStatus(proto::NodeStatusRequest::default())).is_none());
     }
 }

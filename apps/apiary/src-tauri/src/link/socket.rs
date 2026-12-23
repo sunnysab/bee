@@ -68,11 +68,7 @@ pub struct Reachability {
 /// 上游 bee 的传输抽象。
 pub trait Bee: Send + Sync {
     /// 在成员 socket 上发送一帧协议请求，返回响应正文。
-    fn member(
-        &self,
-        request: &[u8],
-        deadline: Instant,
-    ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
+    fn member(&self, request: &[u8], deadline: Instant) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
 
     /// 在 admin socket 上完成挑战签名并返回响应正文。
     fn admin(
@@ -146,12 +142,7 @@ pub struct SocketBee<'a> {
 
 impl<'a> SocketBee<'a> {
     /// 用已注册的路径与预期网络构造。
-    pub fn new(
-        member: Option<&'a Path>,
-        admin: Option<&'a Path>,
-        network: &'a str,
-        cache: &'a MemberCache,
-    ) -> Self {
+    pub fn new(member: Option<&'a Path>, admin: Option<&'a Path>, network: &'a str, cache: &'a MemberCache) -> Self {
         Self {
             member,
             admin,
@@ -175,9 +166,7 @@ impl<'a> SocketBee<'a> {
             .lock()
             .expect("member cache lock")
             .get(member)
-            .is_some_and(|entry| {
-                entry.pid == pid && entry.network == self.network && pidfd_alive(&entry.pidfd)
-            });
+            .is_some_and(|entry| entry.pid == pid && entry.network == self.network && pidfd_alive(&entry.pidfd));
         if cached {
             return Ok(stream);
         }
@@ -224,11 +213,7 @@ impl<'a> SocketBee<'a> {
                 "Member network status is missing network_id",
             )
         })?;
-        if Some(actual)
-            != network_bytes(self.network)
-                .as_ref()
-                .map(|bytes| bytes.as_slice())
-        {
+        if Some(actual) != network_bytes(self.network).as_ref().map(|bytes| bytes.as_slice()) {
             return Err(Error::rejected(
                 ErrorCode::Unauthenticated,
                 "Member network identity does not match the registry",
@@ -260,18 +245,10 @@ impl Bee for SocketBee<'_> {
         exchange_member_stream(&mut stream, request, deadline).await
     }
 
-    async fn admin(
-        &self,
-        request: &[u8],
-        signer: &dyn Signer,
-        deadline: Instant,
-    ) -> Result<Vec<u8>, Error> {
-        let admin = self.admin.ok_or_else(|| {
-            Error::rejected(
-                ErrorCode::ManagementUnavailable,
-                "Admin socket is not configured",
-            )
-        })?;
+    async fn admin(&self, request: &[u8], signer: &dyn Signer, deadline: Instant) -> Result<Vec<u8>, Error> {
+        let admin = self
+            .admin
+            .ok_or_else(|| Error::rejected(ErrorCode::ManagementUnavailable, "Admin socket is not configured"))?;
         let mut stream = connect(admin).await?;
         let expected = network_bytes(self.network);
         exchange_admin_stream(&mut stream, request, signer, expected, deadline, deadline).await
@@ -279,15 +256,14 @@ impl Bee for SocketBee<'_> {
 
     async fn reachable(&self) -> Reachability {
         let deadline = Instant::now() + PROBE_TIMEOUT;
-        let (member, member_error) =
-            match timeout(PROBE_TIMEOUT, self.checked_member(deadline)).await {
-                Ok(Ok(_)) => (ProbeState::Reachable, None),
-                Ok(Err(error)) => (ProbeState::Unreachable, Some(error.message().to_owned())),
-                Err(_) => (
-                    ProbeState::Unknown,
-                    Some("Member network verification timed out".to_owned()),
-                ),
-            };
+        let (member, member_error) = match timeout(PROBE_TIMEOUT, self.checked_member(deadline)).await {
+            Ok(Ok(_)) => (ProbeState::Reachable, None),
+            Ok(Err(error)) => (ProbeState::Unreachable, Some(error.message().to_owned())),
+            Err(_) => (
+                ProbeState::Unknown,
+                Some("Member network verification timed out".to_owned()),
+            ),
+        };
         let admin = match self.admin {
             Some(path) => probe(path).await,
             None => ProbeState::Unreachable,
@@ -302,25 +278,20 @@ impl Bee for SocketBee<'_> {
 
 /// 连接 bee 的 socket；权限与路径错误保留可读原因。
 async fn connect(path: &Path) -> Result<UnixStream, Error> {
-    UnixStream::connect(path)
-        .await
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::PermissionDenied => Error::rejected(
-                ErrorCode::PermissionDenied,
-                format!(
-                    "Cannot connect to bee socket {}: permission denied",
-                    path.display()
-                ),
-            ),
-            std::io::ErrorKind::NotFound => Error::rejected(
-                ErrorCode::ManagementUnavailable,
-                format!("Bee socket {} does not exist", path.display()),
-            ),
-            kind => Error::rejected(
-                ErrorCode::ManagementUnavailable,
-                format!("Cannot connect to bee socket {}: {kind:?}", path.display()),
-            ),
-        })
+    UnixStream::connect(path).await.map_err(|error| match error.kind() {
+        std::io::ErrorKind::PermissionDenied => Error::rejected(
+            ErrorCode::PermissionDenied,
+            format!("Cannot connect to bee socket {}: permission denied", path.display()),
+        ),
+        std::io::ErrorKind::NotFound => Error::rejected(
+            ErrorCode::ManagementUnavailable,
+            format!("Bee socket {} does not exist", path.display()),
+        ),
+        kind => Error::rejected(
+            ErrorCode::ManagementUnavailable,
+            format!("Cannot connect to bee socket {}: {kind:?}", path.display()),
+        ),
+    })
 }
 
 /// 探测单个 socket：在期限内能连上就算可达。
@@ -415,18 +386,13 @@ mod tests {
         });
         let cache = MemberCache::default();
         let bee = SocketBee::new(Some(&path), None, &expected, &cache);
-        let request =
-            request_from_json("caller", "node.status", &serde_json::json!({}), None).unwrap();
+        let request = request_from_json("caller", "node.status", &serde_json::json!({}), None).unwrap();
         let payload = encode_request(&request).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         bee.member(&payload, deadline).await.unwrap();
         bee.member(&payload, deadline).await.unwrap();
         if pidfd(std::process::id() as i32).is_some() {
-            assert_eq!(
-                probes.load(Ordering::SeqCst),
-                1,
-                "live peer is checked once"
-            );
+            assert_eq!(probes.load(Ordering::SeqCst), 1, "live peer is checked once");
         }
         let wrong = "cd".repeat(6);
         let wrong_bee = SocketBee::new(Some(&path), None, &wrong, &cache);

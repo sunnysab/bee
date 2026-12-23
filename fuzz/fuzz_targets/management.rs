@@ -3,9 +3,7 @@
 use bee_core::{
     identity::node_id,
     ipam,
-    management::{
-        self, Action, AddMember, AddressClaimKind, Commit, Op, OperationClaims, PERMANENT,
-    },
+    management::{self, Action, AddMember, AddressClaimKind, Commit, Op, OperationClaims, PERMANENT},
 };
 use libfuzzer_sys::fuzz_target;
 use std::sync::LazyLock;
@@ -13,13 +11,12 @@ use std::sync::LazyLock;
 const NET: [u8; 6] = [7; 6];
 // RFC 8032 public verification key only; no private fixture material is used.
 const ROOT: [u8; 32] = [
-    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
-    0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+    0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a, 0x0e, 0xe1, 0x72,
+    0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
 ];
 const REALM: management::RealmId = management::RealmId::new([1; 16]).unwrap();
 const WALL: u64 = 1_800_000_000;
-static GOVERNANCE: LazyLock<management::State> =
-    LazyLock::new(|| management::State::new(NET, ROOT, 1).unwrap());
+static GOVERNANCE: LazyLock<management::State> = LazyLock::new(|| management::State::new(NET, ROOT, 1).unwrap());
 static SEEDS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     let owner = node_id(&ROOT);
     let op = Op {
@@ -68,10 +65,7 @@ static SEEDS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
         commit.encode().unwrap(),
         claim.encode().unwrap(),
         GOVERNANCE.encode_store().unwrap(),
-        ipam::State::new(NET, owner, REALM)
-            .unwrap()
-            .encode_store()
-            .unwrap(),
+        ipam::State::new(NET, owner, REALM).unwrap().encode_store().unwrap(),
     ]
 });
 
@@ -85,10 +79,7 @@ fn check(data: &[u8]) {
         let _ = state.accept(commit);
     }
     if let Ok(claim) = ipam::AddressClaim::decode(data) {
-        assert_eq!(
-            ipam::AddressClaim::decode(&claim.encode().unwrap()).unwrap(),
-            claim
-        );
+        assert_eq!(ipam::AddressClaim::decode(&claim.encode().unwrap()).unwrap(), claim);
         let _ = claim.verify();
     }
     if let Ok(state) = management::State::decode_store(data, NET, ROOT, 1) {

@@ -1,9 +1,7 @@
 #![no_main]
 //! Controlled aggregate Manager state fuzz: READY DTOs only, no real I/O.
 use bee_core::{EpochId, Error, NetworkId, NodeId, PathId, transport::TransportKind};
-use bee_path::manager::{
-    AGGREGATE_LEAD_US, AggregateConfig, FlowKey, Manager, ReadyPath, ScheduleMode,
-};
+use bee_path::manager::{AGGREGATE_LEAD_US, AggregateConfig, FlowKey, Manager, ReadyPath, ScheduleMode};
 use libfuzzer_sys::fuzz_target;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
@@ -34,8 +32,7 @@ fn flow(port: u16) -> FlowKey {
 
 fn service_us(ip_bytes: usize, outer_bytes: u128, capacity_bps: u64) -> u128 {
     let bits = (u128::from(ip_bytes as u64) + 44 + outer_bytes) * 8;
-    bits.saturating_mul(1_000_000)
-        .div_ceil(u128::from(capacity_bps))
+    bits.saturating_mul(1_000_000).div_ceil(u128::from(capacity_bps))
 }
 
 fn ready(path: PathId, kind: TransportKind, now: u64) -> ReadyPath {
@@ -88,12 +85,8 @@ fuzz_target!(|data: &[u8]| {
         Err(error) => panic!("unexpected model validation error: {error:?}"),
     }
     manager.set_mode(ScheduleMode::Aggregate).unwrap();
-    manager
-        .ready(ready(P4, TransportKind::Udp4, now), now)
-        .unwrap();
-    manager
-        .ready(ready(P6, TransportKind::Udp6, now), now)
-        .unwrap();
+    manager.ready(ready(P4, TransportKind::Udp4, now), now).unwrap();
+    manager.ready(ready(P6, TransportKind::Udp6, now), now).unwrap();
     assert!(matches!(
         manager.select(PEER, flow, EPOCH, now),
         Err(Error::Invalid("AGGREGATE_PACKET_SIZE_REQUIRED"))

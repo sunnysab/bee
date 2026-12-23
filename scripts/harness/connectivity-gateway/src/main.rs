@@ -67,26 +67,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             if rest.len() != 1 {
                 return Err("EXPECTED_OWNED_NODE_ROLE".into());
             }
-            owned_node(
-                &rest[0],
-                verb == "preferred-node",
-                verb == "owned-protocol-node",
-            )
-            .await?
+            owned_node(&rest[0], verb == "preferred-node", verb == "owned-protocol-node").await?
         }
         "mismatch" => {
             if rest.len() != 5 {
                 return Err("EXPECTED_LOCAL_GATEWAY_INTERFACE_AND_REFUSALS".into());
             }
             let (local, gateway, interface) = endpoints(&rest[..3])?;
-            mismatch(
-                local,
-                gateway,
-                interface,
-                rest[3].as_str(),
-                rest[4].parse()?,
-            )
-            .await?
+            mismatch(local, gateway, interface, rest[3].as_str(), rest[4].parse()?).await?
         }
         _ => return Err("BAD_PROTOCOL".into()),
     };
@@ -112,14 +100,8 @@ fn barrier() -> Result<(), Box<dyn Error>> {
 fn owned_namespace() -> Result<(), Box<dyn Error>> {
     let uid_map = std::fs::read_to_string("/proc/self/uid_map")?;
     let map: Vec<&str> = uid_map.split_whitespace().collect();
-    let netns = std::fs::read_link("/proc/self/ns/net")?
-        .to_string_lossy()
-        .into_owned();
-    if map.len() != 3
-        || map[0] != "0"
-        || map[2] != "1"
-        || std::env::var("BEE_CONNECTIVITY_FIXTURE_NETNS")? != netns
-    {
+    let netns = std::fs::read_link("/proc/self/ns/net")?.to_string_lossy().into_owned();
+    if map.len() != 3 || map[0] != "0" || map[2] != "1" || std::env::var("BEE_CONNECTIVITY_FIXTURE_NETNS")? != netns {
         return Err("OWNED_GATEWAY_FIXTURE_REQUIRED".into());
     }
     Ok(())
@@ -150,11 +132,7 @@ fn node(local: Ipv4Addr) -> Result<Node, Box<dyn Error>> {
     trust.add(identity.public(), false, true);
     // The probe binds the production policy: the fixture only needs shape checks, and its own
     // namespace is what keeps the addresses private.
-    Ok(Node::bind(
-        identity,
-        trust,
-        &[SocketAddr::new(IpAddr::V4(local), 0)],
-    )?)
+    Ok(Node::bind(identity, trust, &[SocketAddr::new(IpAddr::V4(local), 0)])?)
 }
 
 fn wall() -> Result<u64, Box<dyn Error>> {
@@ -218,10 +196,7 @@ async fn wait_seen(
     let since = Instant::now();
     loop {
         let elapsed = started.elapsed();
-        node.poll(
-            base_wall.saturating_add(elapsed.as_secs()),
-            elapsed.as_millis() as u64,
-        )?;
+        node.poll(base_wall.saturating_add(elapsed.as_secs()), elapsed.as_millis() as u64)?;
         if let Some(current) = seen(node)
             && !after_observed_ms.is_some_and(|after| current.observed_ms <= after)
         {
@@ -250,10 +225,7 @@ async fn wait_withdrawal(
     let mut sampled = false;
     loop {
         let elapsed = started.elapsed();
-        node.poll(
-            base_wall.saturating_add(elapsed.as_secs()),
-            elapsed.as_millis() as u64,
-        )?;
+        node.poll(base_wall.saturating_add(elapsed.as_secs()), elapsed.as_millis() as u64)?;
         match seen(node) {
             None if !sampled => {
                 sampled = true;
@@ -338,19 +310,12 @@ async fn map_with_client(
 }
 
 /// One mapping of this Node's only bound socket, through the production lifecycle.
-async fn map_with_node(
-    local: Ipv4Addr,
-    gateway: Ipv4Addr,
-    interface: &str,
-) -> Result<Value, Box<dyn Error>> {
+async fn map_with_node(local: Ipv4Addr, gateway: Ipv4Addr, interface: &str) -> Result<Value, Box<dyn Error>> {
     let mut node = node(local)?;
     let actual = node.addresses()?[0];
     let base_wall = wall()?;
     let started = Instant::now();
-    node.enable_port_mapping(
-        binding(local, gateway, interface),
-        &tokio::runtime::Handle::current(),
-    )?;
+    node.enable_port_mapping(binding(local, gateway, interface), &tokio::runtime::Handle::current())?;
     let observation = wait_seen(&mut node, base_wall, started, MAPPING_BOUND, None).await?;
     let shutdown = node.disable_port_mapping().await;
     let cleared = node.port_mapping_observation().is_none();
@@ -388,12 +353,7 @@ fn confirmed_lease(lease: Option<u64>) -> Option<Duration> {
 }
 
 /// Several real observations of one slot: a renewal, a granted port and a router restart.
-async fn staged(
-    mode: &str,
-    local: Ipv4Addr,
-    gateway: Ipv4Addr,
-    interface: &str,
-) -> Result<Value, Box<dyn Error>> {
+async fn staged(mode: &str, local: Ipv4Addr, gateway: Ipv4Addr, interface: &str) -> Result<Value, Box<dyn Error>> {
     if !matches!(mode, "renew" | "ports" | "restart") {
         return Err("BAD_STAGED_MODE".into());
     }
@@ -406,10 +366,7 @@ async fn staged(
         emit(&json!({"stage": "bound", "local": actual.to_string()}));
         barrier()?;
     }
-    node.enable_port_mapping(
-        binding(local, gateway, interface),
-        &tokio::runtime::Handle::current(),
-    )?;
+    node.enable_port_mapping(binding(local, gateway, interface), &tokio::runtime::Handle::current())?;
     let first = wait_seen(&mut node, base_wall, started, MAPPING_BOUND, None).await?;
     let mut answer = match first {
         None => json!({
@@ -436,8 +393,7 @@ async fn staged(
                 &mut node,
                 base_wall,
                 started,
-                confirmed_lease(first.lease_seconds).ok_or("NODE_LEASE_UNCONFIRMED")?
-                    + RECOVERY_BOUND,
+                confirmed_lease(first.lease_seconds).ok_or("NODE_LEASE_UNCONFIRMED")? + RECOVERY_BOUND,
                 Some(first.observed_ms),
             )
             .await?;
@@ -459,10 +415,8 @@ async fn staged(
         Some(first) => {
             // The caller restarts the router now: the old answer must not survive it.
             emit(&json!({"stage": "mapped", "first": first.json()}));
-            let bound = confirmed_lease(first.lease_seconds).ok_or("NODE_LEASE_UNCONFIRMED")?
-                + RECOVERY_BOUND;
-            let (withdrawn, recovered) =
-                wait_withdrawal(&mut node, base_wall, started, &first, bound).await?;
+            let bound = confirmed_lease(first.lease_seconds).ok_or("NODE_LEASE_UNCONFIRMED")? + RECOVERY_BOUND;
+            let (withdrawn, recovered) = wait_withdrawal(&mut node, base_wall, started, &first, bound).await?;
             // The driver restarts only after a sampled empty observation, not a guessed timer.
             let evidence = if withdrawn { "sampled" } else { "none" };
             let status = match (&recovered, evidence) {
@@ -509,18 +463,14 @@ async fn mismatch(
     let candidates = [
         ("missing_interface", binding(local, gateway, bad_interface)),
         ("wrong_gateway", binding(local, bad_gateway, interface)),
-        (
-            "unspecified_local",
-            binding(Ipv4Addr::UNSPECIFIED, gateway, interface),
-        ),
+        ("unspecified_local", binding(Ipv4Addr::UNSPECIFIED, gateway, interface)),
     ];
     let mut attempts = Vec::new();
     for (name, candidate) in candidates {
         let record = match node.enable_port_mapping(candidate, &tokio::runtime::Handle::current()) {
             Err(error) => json!({"attempt": name, "enabled": false, "error": error.to_string()}),
             Ok(()) => {
-                let observation =
-                    wait_seen(&mut node, base_wall, started, MAPPING_BOUND, None).await?;
+                let observation = wait_seen(&mut node, base_wall, started, MAPPING_BOUND, None).await?;
                 let shutdown = node.disable_port_mapping().await;
                 let cleared = node.port_mapping_observation().is_none();
                 shutdown?;
@@ -569,8 +519,7 @@ fn owned_peer_address(role: &str, peer: &str, address: SocketAddrV4) -> bool {
     } else if peer == "witness" {
         address == SocketAddrV4::new(WITNESS, WITNESS_PORT)
     } else {
-        matches!((role, peer), ("a", "b") | ("b", "a"))
-            && owned_address(peer).is_ok_and(|expected| address == expected)
+        matches!((role, peer), ("a", "b") | ("b", "a")) && owned_address(peer).is_ok_and(|expected| address == expected)
     }
 }
 
@@ -620,11 +569,7 @@ fn preferred_bind(role: &str, configuration: &Value) -> Result<SocketAddrV4, Box
     Ok(actual)
 }
 
-async fn owned_node(
-    role: &str,
-    preferred: bool,
-    diagnostic: bool,
-) -> Result<Value, Box<dyn Error>> {
+async fn owned_node(role: &str, preferred: bool, diagnostic: bool) -> Result<Value, Box<dyn Error>> {
     let process_started = Instant::now();
     let diagnostic_started = diagnostic.then(Instant::now);
     let mut actual = owned_address(role)?;
@@ -671,9 +616,7 @@ async fn owned_node(
     } else if configuration.get("local_port").is_some() {
         return Err("OWNED_LOCAL_PORT_IS_FIXED".into());
     }
-    let entries = configuration["peers"]
-        .as_array()
-        .ok_or("EXPECTED_OWNED_PEERS")?;
+    let entries = configuration["peers"].as_array().ok_or("EXPECTED_OWNED_PEERS")?;
     if entries.len() != 2 {
         return Err("EXPECTED_TWO_OWNED_PEERS".into());
     }
@@ -683,10 +626,7 @@ async fn owned_node(
     for entry in entries {
         let name = entry["name"].as_str().ok_or("EXPECTED_OWNED_PEER_NAME")?;
         let public: [u8; 32] = serde_json::from_value(entry["public"].clone())?;
-        let address: SocketAddrV4 = entry["address"]
-            .as_str()
-            .ok_or("EXPECTED_OWNED_PEER_TUPLE")?
-            .parse()?;
+        let address: SocketAddrV4 = entry["address"].as_str().ok_or("EXPECTED_OWNED_PEER_TUPLE")?.parse()?;
         let id = node_id(&public);
         if !owned_peer_address(role, name, address)
             || id == identity.id()
@@ -780,9 +720,7 @@ async fn drive_owned_node(
         if !published {
             if mapped && !diagnostic {
                 if let Some(observation) = seen(node) {
-                    let current = node
-                        .port_mapping_observation()
-                        .ok_or("OWNED_MAPPING_DISAPPEARED")?;
+                    let current = node.port_mapping_observation().ok_or("OWNED_MAPPING_DISAPPEARED")?;
                     if current.socket != 0
                         || current.binding.local_addr != *actual.ip()
                         || current.binding.gateway_addr != GATEWAY
@@ -805,10 +743,8 @@ async fn drive_owned_node(
                     return Err("OWNED_NODE_MAPPING_TIMEOUT".into());
                 }
             } else {
-                emit(
-                    &json!({"stage": "bound", "role": role, "local": actual.to_string(),
-                    "scope": "IsolatedLab"}),
-                );
+                emit(&json!({"stage": "bound", "role": role, "local": actual.to_string(),
+                    "scope": "IsolatedLab"}));
                 published = true;
             }
         }
@@ -844,12 +780,10 @@ async fn drive_owned_node(
                 return Err("OWNED_DATA_INGRESS_MISMATCH".into());
             }
             received += 1;
-            emit(
-                &json!({"stage": "received", "role": role, "from": peer.name,
+            emit(&json!({"stage": "received", "role": role, "from": peer.name,
                 "socket": packet.socket, "local": actual.to_string(), "peer": packet.peer,
                 "ingress": packet.ingress, "epoch": packet.epoch, "packet": packet.packet,
-                "received": received}),
-            );
+                "received": received}));
         }
         match commands.try_recv() {
             Ok(line) => {
@@ -875,9 +809,7 @@ async fn drive_owned_node(
                             node.add_peer(peer.id, vec![address.into()])?;
                             peer.address = address;
                         }
-                        emit(
-                            &json!({"stage": "lan-peer", "local": actual.to_string(), "remote": address.to_string()}),
-                        );
+                        emit(&json!({"stage": "lan-peer", "local": actual.to_string(), "remote": address.to_string()}));
                     }
                     Some("map") if preferred && role == "a" && !mapped && ready => {
                         node.enable_port_mapping(
@@ -982,7 +914,7 @@ mod tests {
         }
         for role in ["a", "b", "witness"] {
             assert!(bee_core::transport::is_unicast_target(SocketAddr::V4(
-                *owned_address(role).unwrap()
+                owned_address(role).unwrap()
             )));
         }
         let first = owned_packet("witness", 1);
@@ -997,10 +929,7 @@ mod tests {
             preferred_bind("a", &json!({"local_port": 40001})).unwrap(),
             SocketAddrV4::new(LOCAL, 40001)
         );
-        assert_eq!(
-            preferred_bind("b", &json!({})).unwrap(),
-            owned_address("b").unwrap()
-        );
+        assert_eq!(preferred_bind("b", &json!({})).unwrap(), owned_address("b").unwrap());
         assert_eq!(PREFERRED_BOUND, Duration::from_secs(270));
         for bad in [
             json!(0),
@@ -1035,10 +964,7 @@ mod tests {
     #[test]
     fn only_confirmed_bounded_grants_drive_real_waits() {
         for seconds in [1, 120, MAX_LEASE_SECONDS] {
-            assert_eq!(
-                confirmed_lease(Some(seconds)),
-                Some(Duration::from_secs(seconds))
-            );
+            assert_eq!(confirmed_lease(Some(seconds)), Some(Duration::from_secs(seconds)));
         }
         for lease in [None, Some(0), Some(MAX_LEASE_SECONDS + 1), Some(7200)] {
             assert_eq!(confirmed_lease(lease), None);

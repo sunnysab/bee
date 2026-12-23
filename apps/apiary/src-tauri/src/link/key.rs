@@ -272,14 +272,8 @@ mod tests {
         assert!(permitted(1000, gid, 0o440, Some(1000), gid).is_ok());
         assert_eq!(permitted(1001, gid, 0o640, Some(1000), gid), Err("owner"));
         assert_eq!(permitted(0, gid + 1, 0o640, Some(1000), gid), Err("group"));
-        assert_eq!(
-            permitted(0, gid, 0o600, Some(1000), gid),
-            Err("permissions")
-        );
-        assert_eq!(
-            permitted(0, gid, 0o644, Some(1000), gid),
-            Err("permissions")
-        );
+        assert_eq!(permitted(0, gid, 0o600, Some(1000), gid), Err("permissions"));
+        assert_eq!(permitted(0, gid, 0o644, Some(1000), gid), Err("permissions"));
     }
 
     #[test]

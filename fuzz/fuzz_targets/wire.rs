@@ -2,9 +2,7 @@
 //! DATA header decode and frame classification must never panic on arbitrary bytes.
 //! Structured valid frames are also fed back through the production encoders and parsers.
 use bee_wire::stun::{BindingSuccess, binding_request, binding_response, binding_success};
-use bee_wire::{
-    DATA_PREFIX, DataHeader, FrameKind, HEADER_LEN, MIN_LEN, classify, classify_with_stun,
-};
+use bee_wire::{DATA_PREFIX, DataHeader, FrameKind, HEADER_LEN, MIN_LEN, classify, classify_with_stun};
 use libfuzzer_sys::fuzz_target;
 use std::net::{Ipv6Addr, SocketAddr};
 
@@ -19,8 +17,7 @@ fn structured(data: &[u8]) {
         counter: u64::from_be_bytes(seed[..8].try_into().unwrap()),
     };
     let mut frame = [0; MIN_LEN];
-    frame[..HEADER_LEN]
-        .copy_from_slice(&header.encode_prefix().expect("structured header encodes"));
+    frame[..HEADER_LEN].copy_from_slice(&header.encode_prefix().expect("structured header encodes"));
     assert_eq!(DataHeader::decode(&frame), Ok(header));
     assert_eq!(classify(&frame), FrameKind::Data);
 
@@ -32,17 +29,8 @@ fn structured(data: &[u8]) {
         SocketAddr::from((Ipv6Addr::LOCALHOST, port))
     };
     let response = binding_success(&transaction, address);
-    assert_eq!(
-        binding_response(&response),
-        Ok(BindingSuccess {
-            transaction,
-            address
-        })
-    );
-    assert_eq!(
-        classify_with_stun(&response, Some(&transaction)),
-        FrameKind::Stun
-    );
+    assert_eq!(binding_response(&response), Ok(BindingSuccess { transaction, address }));
+    assert_eq!(classify_with_stun(&response, Some(&transaction)), FrameKind::Stun);
     assert_ne!(classify(&response), FrameKind::Stun);
 }
 

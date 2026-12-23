@@ -21,6 +21,16 @@ cargo test --locked -p bee-path
 
 库的依赖方向和对外接口见[开发指南](docs/development.md#依赖方向与维护边界)。修改 CLI 后按 [README](README.md#本机双成员演示) 验证普通用户流程。只改文档时先核对命令、链接与适用平台，不需要运行涉及宿主网络的实验。
 
+仓库使用 `pre-commit` 在提交前检查暂存改动。首次检出需要 `pre-commit`；Apiary 检查还需要 Node.js、pnpm 和 `protoc`，并在 `apps/apiary` 安装依赖。Rust 改动运行相关 workspace 的 `cargo fmt --check` 和 Clippy（vendor 运行 `cargo check`），Apiary 或控制协议改动运行类型检查和测试，文档、Python/shell 语法和发布版本按各自规则检查：
+
+```bash
+uv tool install 'pre-commit==4.5.1'
+pre-commit install --install-hooks
+pnpm --dir apps/apiary install --frozen-lockfile
+```
+
+hook 读取暂存内容，不自动改写业务文件，按改动范围运行对应检查（`docs-policy`、`rust-checks`、`apiary-checks`、`syntax-checks`、`version-sync`）。`git commit --no-verify` 跳过全部 hook，`SKIP=docs-policy git commit` 跳过指定项；本地 hook 可以被跳过，不替代上面的完整检查。需要重跑全部 hook 时执行 `pre-commit run --all-files`。
+
 完整检查需要 Linux 和可非交互执行的 `sudo -n unshare --net`；它只在新命名空间中启用回环，随后以原用户运行测试。环境不支持时可用 `BEE_SKIP_ISOLATED=1 bash scripts/check.sh` 执行其他部分，提交时注明跳过项。具备条件时执行：
 
 ```bash

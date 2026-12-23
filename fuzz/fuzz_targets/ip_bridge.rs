@@ -13,10 +13,7 @@ fn word(bytes: &[u8]) -> u16 {
 fn inspect(packet: &[u8]) {
     let tcp = tcp_flow(packet).ok();
     let parsed = ip_flow(packet);
-    assert_eq!(
-        parsed.as_ref().ok().filter(|flow| flow.protocol == 6),
-        tcp.as_ref()
-    );
+    assert_eq!(parsed.as_ref().ok().filter(|flow| flow.protocol == 6), tcp.as_ref());
     if let Ok(view) = PacketView::parse(packet)
         && let Some(transport) = view.firewall_transport()
     {
@@ -35,15 +32,11 @@ fn inspect(packet: &[u8]) {
         assert_eq!(word(&packet[6..8]) & 0xbfff, 0);
         assert_eq!(
             parsed.source,
-            IpAddr::V4(Ipv4Addr::from(
-                <[u8; 4]>::try_from(&packet[12..16]).unwrap()
-            ))
+            IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).unwrap()))
         );
         assert_eq!(
             parsed.destination,
-            IpAddr::V4(Ipv4Addr::from(
-                <[u8; 4]>::try_from(&packet[16..20]).unwrap()
-            ))
+            IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).unwrap()))
         );
         assert_eq!(parsed.protocol, packet[9]);
     } else {
@@ -51,15 +44,11 @@ fn inspect(packet: &[u8]) {
         assert_eq!(40 + usize::from(word(&packet[4..6])), packet.len());
         assert_eq!(
             parsed.source,
-            IpAddr::V6(Ipv6Addr::from(
-                <[u8; 16]>::try_from(&packet[8..24]).unwrap()
-            ))
+            IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap()))
         );
         assert_eq!(
             parsed.destination,
-            IpAddr::V6(Ipv6Addr::from(
-                <[u8; 16]>::try_from(&packet[24..40]).unwrap()
-            ))
+            IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap()))
         );
         assert_eq!(parsed.protocol, packet[6]);
     }

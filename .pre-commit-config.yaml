@@ -1,0 +1,41 @@
+minimum_pre_commit_version: '4.5.1'
+default_install_hook_types: [pre-commit]
+default_stages: [pre-commit]
+
+repos:
+  - repo: local
+    hooks:
+      - id: docs-policy
+        name: Documentation policy
+        entry: python scripts/quality/check_docs.py
+        language: python
+        additional_dependencies: ['markdown-it-py==3.0.0']
+        always_run: true
+        require_serial: true
+
+      - id: syntax-checks
+        name: Python and shell syntax
+        entry: python3 scripts/quality/check_syntax.py
+        language: system
+        always_run: true
+
+      - id: version-sync
+        name: Release version consistency
+        entry: python3 scripts/quality/check_versions.py
+        language: system
+        always_run: true
+        pass_filenames: false
+
+      - id: rust-checks
+        name: Rust formatting and Clippy
+        entry: python3 scripts/quality/check_rust.py
+        language: system
+        always_run: true
+        require_serial: true
+
+      - id: apiary-checks
+        name: Apiary typecheck and tests
+        entry: python3 scripts/quality/check_apiary.py
+        language: system
+        always_run: true
+        require_serial: true

@@ -70,9 +70,7 @@ fn tree(path: &Path) -> Result<(), String> {
             }
             let metadata = entry.metadata().map_err(|e| e.to_string())?;
             // SAFETY: geteuid only reads the calling process identity.
-            if metadata.uid() != unsafe { libc::geteuid() }
-                || metadata.permissions().mode() & 0o022 != 0
-            {
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.permissions().mode() & 0o022 != 0 {
                 return Err("UNSAFE_DIRECTORY_ENTRY".into());
             }
             if kind.is_dir() {
@@ -106,25 +104,15 @@ fn issued(value: bee_provision::MemberPackage) -> IssuedPackage {
 }
 
 #[tauri::command]
-pub fn apiary_network_create(
-    name: String,
-    cidr: String,
-    path: PathBuf,
-) -> Result<CreatedNetwork, String> {
+pub fn apiary_network_create(name: String, cidr: String, path: PathBuf) -> Result<CreatedNetwork, String> {
     new_directory(&path)?;
     let cidrs = if cidr.is_empty() {
         Vec::new()
     } else {
         vec![cidr.as_str()]
     };
-    let result = bee_provision::create_network(
-        &name,
-        &cidrs,
-        bee_core::management::Effect::Allow,
-        None,
-        &path,
-    )
-    .map_err(|e| e.to_string())?;
+    let result = bee_provision::create_network(&name, &cidrs, bee_core::management::Effect::Allow, None, &path)
+        .map_err(|e| e.to_string())?;
     Ok(CreatedNetwork {
         directory: result.directory.to_string_lossy().into_owned(),
         network_id: hex(&result.network_id),
@@ -133,11 +121,7 @@ pub fn apiary_network_create(
     })
 }
 #[tauri::command]
-pub fn apiary_network_member_add(
-    network: PathBuf,
-    public: String,
-    out: PathBuf,
-) -> Result<IssuedPackage, String> {
+pub fn apiary_network_member_add(network: PathBuf, public: String, out: PathBuf) -> Result<IssuedPackage, String> {
     tree(&network)?;
     new_directory(&out)?;
     let result = bee_provision::add_member(&bee_provision::MemberAdd {
@@ -157,8 +141,7 @@ pub fn apiary_network_member_add(
 pub fn apiary_package_member(network: PathBuf, package: PathBuf) -> Result<String, String> {
     tree(&network)?;
     tree(&package)?;
-    let authority = bee_local_config::identity::load(&network.join("authority.identity"))
-        .map_err(|e| e.to_string())?;
+    let authority = bee_local_config::identity::load(&network.join("authority.identity")).map_err(|e| e.to_string())?;
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -196,11 +179,7 @@ pub fn apiary_package_member(network: PathBuf, package: PathBuf) -> Result<Strin
 }
 
 #[tauri::command]
-pub fn apiary_network_member_refresh(
-    network: PathBuf,
-    public: String,
-    out: PathBuf,
-) -> Result<IssuedPackage, String> {
+pub fn apiary_network_member_refresh(network: PathBuf, public: String, out: PathBuf) -> Result<IssuedPackage, String> {
     tree(&network)?;
     new_directory(&out)?;
     bee_provision::refresh_member(&network, public_key(&public)?, &out)
@@ -211,8 +190,8 @@ pub fn apiary_network_member_refresh(
 pub fn apiary_member_join(package: PathBuf, directory: PathBuf) -> Result<JoinedMember, String> {
     tree(&package)?;
     tree(&directory)?;
-    let result = bee_provision::join(bee_provision::JoinOptions::new(&package, &directory))
-        .map_err(|e| e.to_string())?;
+    let result =
+        bee_provision::join(bee_provision::JoinOptions::new(&package, &directory)).map_err(|e| e.to_string())?;
     Ok(JoinedMember {
         node_id: hex(&result.node_id),
         network_id: hex(&result.network_id),
@@ -242,30 +221,20 @@ mod tests {
         fs::set_permissions(&device, fs::Permissions::from_mode(0o700)).unwrap();
         let identity = bee_local_config::identity::create(&device.join("identity")).unwrap();
         let public = hex(&identity.public());
-        let created =
-            apiary_network_create("example".into(), "10.94.0.0/24".into(), net.clone()).unwrap();
+        let created = apiary_network_create("example".into(), "10.94.0.0/24".into(), net.clone()).unwrap();
         assert_eq!(created.directory, net.to_string_lossy());
         symlink(&root, root.join("parent-link")).unwrap();
-        assert!(
-            apiary_network_create("bad".into(), String::new(), root.join("parent-link/escape"))
-                .is_err()
-        );
+        assert!(apiary_network_create("bad".into(), String::new(), root.join("parent-link/escape")).is_err());
         assert!(!root.join("escape").exists());
         symlink(&net, root.join("link")).unwrap();
-        assert!(
-            apiary_network_member_add(root.join("link"), public.clone(), root.join("bad-add"))
-                .is_err()
-        );
+        assert!(apiary_network_member_add(root.join("link"), public.clone(), root.join("bad-add")).is_err());
         symlink(&device, net.join("escape")).unwrap();
-        assert!(
-            apiary_network_member_add(net.clone(), public.clone(), root.join("bad-add")).is_err()
-        );
+        assert!(apiary_network_member_add(net.clone(), public.clone(), root.join("bad-add")).is_err());
         fs::remove_file(net.join("escape")).unwrap();
         let package = root.join("package");
         let add = apiary_network_member_add(net.clone(), public.clone(), package.clone()).unwrap();
         assert_eq!(add.address, "未分配");
-        let refresh =
-            apiary_network_member_refresh(net.clone(), public, root.join("refresh")).unwrap();
+        let refresh = apiary_network_member_refresh(net.clone(), public, root.join("refresh")).unwrap();
         assert_eq!(refresh.revision, add.revision + 2);
         assert_eq!(
             apiary_package_member(net.clone(), package.clone()).unwrap(),
@@ -287,14 +256,7 @@ mod tests {
         let joined = apiary_member_join(package, device).unwrap();
         assert_eq!(joined.address, add.address);
         assert_eq!(joined.node_id, add.node_id);
-        assert!(
-            apiary_network_member_refresh(
-                root.join("link"),
-                hex(&identity.public()),
-                root.join("bad")
-            )
-            .is_err()
-        );
+        assert!(apiary_network_member_refresh(root.join("link"), hex(&identity.public()), root.join("bad")).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

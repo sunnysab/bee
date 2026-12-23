@@ -37,10 +37,7 @@ pub struct ApiaryError {
 }
 
 // 系统命令的错误由 Tauri 序列化，控制 RPC 直接使用 RpcError。
-fn serialize_code<S: serde::Serializer>(
-    code: &ErrorCode,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
+fn serialize_code<S: serde::Serializer>(code: &ErrorCode, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(code.as_str())
 }
 
@@ -82,10 +79,7 @@ impl std::error::Error for ApiaryError {}
 #[async_trait]
 pub trait NodeLink: Send + Sync + 'static {
     async fn info(&self) -> Result<proto::DesktopInfo, ApiaryError>;
-    async fn call(
-        &self,
-        request: proto::DesktopRequest,
-    ) -> Result<proto::desktop_response::Result, ApiaryError>;
+    async fn call(&self, request: proto::DesktopRequest) -> Result<proto::desktop_response::Result, ApiaryError>;
 }
 
 /// 没有接入节点时的实现：任何调用都是 `MANAGEMENT_UNAVAILABLE`。
@@ -123,10 +117,7 @@ impl NodeLink for UnlinkedNode {
         Err(ApiaryError::management_unavailable(self.reason.clone()))
     }
 
-    async fn call(
-        &self,
-        _request: proto::DesktopRequest,
-    ) -> Result<proto::desktop_response::Result, ApiaryError> {
+    async fn call(&self, _request: proto::DesktopRequest) -> Result<proto::desktop_response::Result, ApiaryError> {
         Err(ApiaryError::management_unavailable(self.reason.clone()))
     }
 }
@@ -163,20 +154,12 @@ impl AppState {
 
     /// 换成另一条链路；探测成功后调用。
     pub fn set_link(&self, link: Arc<dyn NodeLink>) {
-        *self
-            .link
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = link;
+        *self.link.write().unwrap_or_else(std::sync::PoisonError::into_inner) = link;
     }
 
     /// 当前的链路快照。锁只在克隆期间持有，不会跨 `await`。
     fn link(&self) -> Arc<dyn NodeLink> {
-        Arc::clone(
-            &self
-                .link
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        Arc::clone(&self.link.read().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     /// 探测本机管理面；失败时保留降级链路与原因。
@@ -195,22 +178,13 @@ impl AppState {
 }
 
 fn response(result: Result<proto::desktop_response::Result, ApiaryError>) -> Response {
-    let result =
-        result.unwrap_or_else(|error| proto::desktop_response::Result::Error(error.into_proto()));
-    Response::new(
-        proto::DesktopResponse {
-            result: Some(result),
-        }
-        .encode_to_vec(),
-    )
+    let result = result.unwrap_or_else(|error| proto::desktop_response::Result::Error(error.into_proto()));
+    Response::new(proto::DesktopResponse { result: Some(result) }.encode_to_vec())
 }
 
 // 借用 IPC 请求的异步命令必须返回 Result；业务错误也走二进制响应分支。
 #[tauri::command]
-pub async fn apiary_rpc(
-    state: State<'_, AppState>,
-    request: Request<'_>,
-) -> Result<Response, tauri::ipc::InvokeError> {
+pub async fn apiary_rpc(state: State<'_, AppState>, request: Request<'_>) -> Result<Response, tauri::ipc::InvokeError> {
     let result = async {
         let bytes = match request.body() {
             InvokeBody::Raw(bytes) => bytes,
@@ -245,9 +219,7 @@ pub async fn apiary_info(state: State<'_, AppState>) -> Result<Response, tauri::
         Err(error) if error.code == ErrorCode::ManagementUnavailable => state.reconnect().await,
         Err(error) => Err(error),
     };
-    Ok(response(
-        result.map(proto::desktop_response::Result::Upstreams),
-    ))
+    Ok(response(result.map(proto::desktop_response::Result::Upstreams)))
 }
 
 /// 把登录用户加入 `apiary` 组的助手；由打包侧作为 root 程序安装。
@@ -416,8 +388,7 @@ fn run_join_group() -> Result<JoinOutcome, ApiaryError> {
         Some(126 | 127) => Err(ApiaryError::new(
             join_group_code("JOIN_GROUP_CANCELLED"),
             if detail.is_empty() {
-                "管理员授权已取消或未获授权，当前用户没有加入 apiary 组；可以重试或按下面的命令手动加入"
-                    .to_owned()
+                "管理员授权已取消或未获授权，当前用户没有加入 apiary 组；可以重试或按下面的命令手动加入".to_owned()
             } else {
                 format!("管理员授权已取消或未获授权：{detail}")
             },
@@ -507,10 +478,7 @@ fn session_passwd() -> Option<(String, u32)> {
             return None;
         }
         let name = unsafe { CStr::from_ptr(record.pw_name) };
-        return name
-            .to_str()
-            .ok()
-            .map(|name| (name.to_owned(), record.pw_gid as u32));
+        return name.to_str().ok().map(|name| (name.to_owned(), record.pw_gid as u32));
     }
     None
 }
@@ -524,11 +492,7 @@ fn session_user() -> Option<String> {
 ///
 /// 输入分别是组成员数据库里的 gid 列表与当前进程的有效 gid 列表；只做包含判断，
 /// 不碰任何 NSS 调用，因此可以直接单测。
-fn group_membership(
-    apiary_gid: Option<u32>,
-    configured: Vec<u32>,
-    active: Vec<u32>,
-) -> (bool, bool) {
+fn group_membership(apiary_gid: Option<u32>, configured: Vec<u32>, active: Vec<u32>) -> (bool, bool) {
     match apiary_gid {
         Some(gid) => (configured.contains(&gid), active.contains(&gid)),
         None => (false, false),
@@ -556,16 +520,13 @@ fn configured_groups(name: &str, primary_gid: u32) -> Option<Vec<u32>> {
     let primary_gid = primary_gid as libc::gid_t;
     let mut count: libc::c_int = 32;
     let mut groups = vec![0 as libc::gid_t; count as usize];
-    let mut status =
-        unsafe { libc::getgrouplist(name.as_ptr(), primary_gid, groups.as_mut_ptr(), &mut count) };
+    let mut status = unsafe { libc::getgrouplist(name.as_ptr(), primary_gid, groups.as_mut_ptr(), &mut count) };
     if status < 0 {
         if count <= 0 {
             return None;
         }
         groups.resize(count as usize, 0);
-        status = unsafe {
-            libc::getgrouplist(name.as_ptr(), primary_gid, groups.as_mut_ptr(), &mut count)
-        };
+        status = unsafe { libc::getgrouplist(name.as_ptr(), primary_gid, groups.as_mut_ptr(), &mut count) };
         if status < 0 {
             return None;
         }
@@ -669,26 +630,17 @@ mod tests {
 
     #[test]
     fn configured_and_active_is_a_member() {
-        assert_eq!(
-            group_membership(Some(940), vec![940], vec![940]),
-            (true, true)
-        );
+        assert_eq!(group_membership(Some(940), vec![940], vec![940]), (true, true));
     }
 
     #[test]
     fn neither_layer_has_the_group() {
-        assert_eq!(
-            group_membership(Some(940), vec![1000], vec![1000]),
-            (false, false)
-        );
+        assert_eq!(group_membership(Some(940), vec![1000], vec![1000]), (false, false));
     }
 
     #[test]
     fn active_without_configured_reports_the_facts() {
         // 异常但可能出现（组在会话期间被移出数据库）：按实际返回，不 panic。
-        assert_eq!(
-            group_membership(Some(940), vec![1000], vec![1000, 940]),
-            (false, true)
-        );
+        assert_eq!(group_membership(Some(940), vec![1000], vec![1000, 940]), (false, true));
     }
 }

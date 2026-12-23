@@ -49,9 +49,7 @@ async fn within_deadline<F>(method: &str, future: F) -> Result<F::Output, CoreEr
 where
     F: Future,
 {
-    timeout(deadline(method), future)
-        .await
-        .map_err(|_| expired(method))
+    timeout(deadline(method), future).await.map_err(|_| expired(method))
 }
 
 /// 直接访问本机 bee socket 的管理链路。
@@ -99,11 +97,7 @@ impl DirectLink {
             .iter()
             .map(|error| proto::DesktopRegistryError {
                 instance: if error.path.parent() == Some(self.registry.as_path()) {
-                    error
-                        .path
-                        .file_stem()
-                        .and_then(|name| name.to_str())
-                        .map(str::to_owned)
+                    error.path.file_stem().and_then(|name| name.to_str()).map(str::to_owned)
                 } else {
                     None
                 },
@@ -124,9 +118,8 @@ impl DirectLink {
     }
 
     async fn upstreams(&self, registry: &Registry<PublicNetwork>) -> Vec<proto::DesktopNetwork> {
-        let mut completed: Vec<Option<proto::DesktopNetwork>> = std::iter::repeat_with(|| None)
-            .take(registry.networks.len())
-            .collect();
+        let mut completed: Vec<Option<proto::DesktopNetwork>> =
+            std::iter::repeat_with(|| None).take(registry.networks.len()).collect();
         let mut pending = registry.networks.iter().enumerate();
         let mut probes = FuturesUnordered::new();
         for (index, network) in pending.by_ref().take(UPSTREAM_CONCURRENCY) {
@@ -169,37 +162,21 @@ impl DirectLink {
             upstream_id: Some(network.instance.clone()),
             network_id: Some(network.network.clone()),
             bee: Some(proto::DesktopSockets {
-                member_socket: network
-                    .member_socket
-                    .as_ref()
-                    .map(|p| p.display().to_string()),
+                member_socket: network.member_socket.as_ref().map(|p| p.display().to_string()),
                 member_reachable: Some(reachable.member == ProbeState::Reachable),
                 member_error: reachable.member_error,
-                admin_socket: network
-                    .admin_socket
-                    .as_ref()
-                    .map(|p| p.display().to_string()),
+                admin_socket: network.admin_socket.as_ref().map(|p| p.display().to_string()),
                 admin_reachable: Some(reachable.admin == ProbeState::Reachable),
             }),
             signer_ready: Some(signer.ready()),
             signer_state: Some(signer.state().to_owned()),
-            signer_path: network
-                .signer_file
-                .as_ref()
-                .map(|p| p.display().to_string()),
+            signer_path: network.signer_file.as_ref().map(|p| p.display().to_string()),
         }
     }
 
-    fn sign_op(
-        input: &[u8],
-        network: &PublicNetwork,
-    ) -> Result<proto::DesktopSignature, ApiaryError> {
-        let op = Op::decode_signing_input(input).map_err(|_| {
-            ApiaryError::new(
-                ErrorCode::InvalidArgument,
-                "Input is not a governance op signing input",
-            )
-        })?;
+    fn sign_op(input: &[u8], network: &PublicNetwork) -> Result<proto::DesktopSignature, ApiaryError> {
+        let op = Op::decode_signing_input(input)
+            .map_err(|_| ApiaryError::new(ErrorCode::InvalidArgument, "Input is not a governance op signing input"))?;
         if bee_core::encoding::hex(&op.claims.network) != network.network {
             return Err(ApiaryError::new(
                 ErrorCode::InvalidArgument,
@@ -228,23 +205,19 @@ impl NodeLink for DirectLink {
         self.info_inner().await
     }
 
-    async fn call(
-        &self,
-        request: proto::DesktopRequest,
-    ) -> Result<proto::desktop_response::Result, ApiaryError> {
+    async fn call(&self, request: proto::DesktopRequest) -> Result<proto::desktop_response::Result, ApiaryError> {
         use proto::{desktop_request::Call, desktop_response::Result as ResultBranch};
-        let call = request.call.ok_or_else(|| {
-            ApiaryError::new(ErrorCode::InvalidArgument, "Desktop request has no call")
-        })?;
+        let call = request
+            .call
+            .ok_or_else(|| ApiaryError::new(ErrorCode::InvalidArgument, "Desktop request has no call"))?;
         if matches!(call, Call::Upstreams(_)) {
             return self.info_inner().await.map(ResultBranch::Upstreams);
         }
         // 读取选定网络或打开套接字前，先校验请求及转发权限。
         let decoded = match &call {
-            Call::Request(bytes) => Some(
-                decode_request(bytes)
-                    .map_err(|error| ApiaryError::new(error.code(), error.message()))?,
-            ),
+            Call::Request(bytes) => {
+                Some(decode_request(bytes).map_err(|error| ApiaryError::new(error.code(), error.message()))?)
+            }
             _ => None,
         };
         if let Some(decoded) = &decoded {
@@ -297,20 +270,10 @@ fn select_network<'a>(
     id: Option<&str>,
 ) -> Result<&'a PublicNetwork, (ErrorCode, &'static str)> {
     if let Some(id) = id {
-        return match registry
-            .networks
-            .iter()
-            .find(|network| network.instance == id)
-        {
+        return match registry.networks.iter().find(|network| network.instance == id) {
             Some(network) if network.enabled => Ok(network),
-            Some(_) => Err((
-                ErrorCode::PermissionDenied,
-                "The requested upstream is disabled",
-            )),
-            None => Err((
-                ErrorCode::NotFound,
-                "The requested upstream is not registered",
-            )),
+            Some(_) => Err((ErrorCode::PermissionDenied, "The requested upstream is disabled")),
+            None => Err((ErrorCode::NotFound, "The requested upstream is not registered")),
         };
     }
     if !registry.networks.iter().any(|network| network.enabled) {
@@ -360,11 +323,7 @@ fn desktop_network(
     }
 }
 
-async fn probe_upstream(
-    index: usize,
-    network: &PublicNetwork,
-    cache: &MemberCache,
-) -> (usize, proto::DesktopNetwork) {
+async fn probe_upstream(index: usize, network: &PublicNetwork, cache: &MemberCache) -> (usize, proto::DesktopNetwork) {
     let reachable = network_bee(network, cache).reachable().await;
     let signer = network_signer(network);
     (
@@ -373,11 +332,7 @@ async fn probe_upstream(
             network,
             reachable.member.as_str(),
             reachable.admin.as_str(),
-            if signer.ready() {
-                "ready"
-            } else {
-                "unavailable"
-            },
+            if signer.ready() { "ready" } else { "unavailable" },
             reachable.member_error,
             if signer.ready() {
                 None
