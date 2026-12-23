@@ -902,6 +902,10 @@ impl Node {
                 .holder_pending
                 .remove(&holder_key)
                 .expect("checked pending");
+            let _ = self.privacy_relation_remote(pending.relation, wall)?;
+            if !self.privacy_member_eligible(self.id(), wall) {
+                return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+            }
             let mut handshake = pending.handshake;
             handshake.read(&frame.message, wall)?;
             let third = handshake.write(None, wall)?;
@@ -991,6 +995,22 @@ impl Node {
                 Ok(())
             }
             1 => {
+                let relation = self
+                    .peering
+                    .enforcement
+                    .privacy
+                    .provider_pending
+                    .get(&pending_key)
+                    .map(|pending| pending.relation)
+                    .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+                let _ = self.privacy_relation_remote(relation, wall)?;
+                let provider_active = self
+                    .management_state()
+                    .and_then(|state| state.member(&self.id(), wall))
+                    .is_some_and(|member| member.relay);
+                if !provider_active {
+                    return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
+                }
                 let pending = self
                     .peering
                     .enforcement
