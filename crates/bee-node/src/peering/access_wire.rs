@@ -771,6 +771,32 @@ mod tests {
         node.datagram_at(0, remote, &mut bytes, wall, now, true).unwrap();
     }
 
+    fn tcp_packet_v6(
+        source: [u8; 16],
+        destination: [u8; 16],
+        source_port: u16,
+        destination_port: u16,
+        flags: u8,
+        seq: u32,
+        ack: u32,
+    ) -> Vec<u8> {
+        let mut packet = vec![0u8; 60];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&20u16.to_be_bytes());
+        packet[6] = 6;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&source);
+        packet[24..40].copy_from_slice(&destination);
+        packet[40..42].copy_from_slice(&source_port.to_be_bytes());
+        packet[42..44].copy_from_slice(&destination_port.to_be_bytes());
+        packet[44..48].copy_from_slice(&seq.to_be_bytes());
+        packet[48..52].copy_from_slice(&ack.to_be_bytes());
+        packet[52] = 0x50;
+        packet[53] = flags;
+        packet[54..56].copy_from_slice(&65535u16.to_be_bytes());
+        packet
+    }
+
     fn tcp_packet(
         source: [u8; 4],
         destination: [u8; 4],
@@ -1644,14 +1670,51 @@ mod tests {
                 expected_op: gov::OpId::NONE,
             })
         };
+        let reserve_v6 = |network: [u8; 8], node: NodeId, host: u8, pool_id: u8, claim_id: u8| {
+            (
+                Action::SetIpPool(gov::SetIpPool {
+                    pool: [pool_id; 16].try_into().unwrap(),
+                    realm: [1; 16].try_into().unwrap(),
+                    address: [
+                        network[0], network[1], network[2], network[3], network[4], network[5], network[6], network[7],
+                        0, 0, 0, 0, 0, 0, 0, 0,
+                    ]
+                    .into(),
+                    prefix_len: 64,
+                    kind: gov::PoolKind::Member,
+                    lease_secs: 3600,
+                }),
+                Action::ReserveAddress(gov::ReserveAddress {
+                    claim: gov::AddressClaimId::new([claim_id; 32]).unwrap(),
+                    realm: [1; 16].try_into().unwrap(),
+                    pool: [pool_id; 16].try_into().unwrap(),
+                    node,
+                    address: [
+                        network[0], network[1], network[2], network[3], network[4], network[5], network[6], network[7],
+                        0, 0, 0, 0, 0, 0, 0, host,
+                    ]
+                    .into(),
+                    kind: gov::AddressClaimKind::Static,
+                    generation: 1,
+                    valid_until: PERMANENT,
+                }),
+            )
+        };
+        let ipv6_a = [0xfd, 0x10, 0, 0, 0, 0, 0, 0];
+        let ipv6_b = [0xfd, 0x20, 0, 0, 0, 0, 0, 0];
+        let (a_v6_pool, a1_v6_addr) = reserve_v6(ipv6_a, a1_id, 1, 0x11, 0x11);
+        let (_, a2_v6_addr) = reserve_v6(ipv6_a, a2_id, 2, 0x11, 0x12);
         let (a_pool, a1_addr) = reserve(1, a1_id, 1, 1);
         let (_, a2_addr) = reserve(1, a2_id, 2, 1);
         let a_actions = vec![
             a_pool,
+            a_v6_pool.clone(),
             member(a1_id, false),
             member(a2_id, true),
             a1_addr,
             a2_addr,
+            a1_v6_addr,
+            a2_v6_addr,
             Action::PutAclRule(gov::PutAclRule {
                 rule: [3; 16].try_into().unwrap(),
                 subject: a1_id,
@@ -1682,11 +1745,14 @@ mod tests {
             "a1",
         );
         let mut a2 = bind_with_state(dir.path(), a2_identity, &a2_ticket, &root_a, [1; 6], state_a, "a2");
+        let (b_v6_pool, b1_v6_addr) = reserve_v6(ipv6_b, b1_id, 1, 0x22, 0x21);
         let (b_pool, b1_addr) = reserve(2, b1_id, 1, 2);
         let b_actions = vec![
             b_pool,
+            b_v6_pool,
             member(b1_id, true),
             b1_addr,
+            b1_v6_addr,
             relation_action([1; 6], root_a.public()),
             access(AccessDirection::RemoteToLocal, a1_id, b1_id),
             discovery(),
@@ -1903,6 +1969,116 @@ mod tests {
                 .keys()
                 .any(|flow| { flow.relation == relation && flow.initiator == a1_id && flow.target == b1_id })
         );
+        let syn_v6 = tcp_packet_v6(
+            [0xfd, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            [0xfd, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            31000,
+            8443,
+            0x02,
+            20,
+            0,
+        );
+        let request_v6 = AccessRequest {
+            relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: a1_id,
+            target: b1_id,
+            initiator_address: "fd10::1".parse().unwrap(),
+            target_address: "fd20::1".parse().unwrap(),
+            protocol: 6,
+            source_port: 31000,
+            destination_port: 8443,
+        };
+        let first_v6 = a1_bridge.test_relation_forward_send(&mut a1, &syn_v6, (wall_now, now));
+        assert!(matches!(first_v6, Err(Error::Rpc(RpcFailure::PeeringNotReady))));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !a1.peering_access_credential_current(&request_v6, wall_now, 0) {
+            pump(
+                &mut a1,
+                &mut a2,
+                &mut b1,
+                &mut a1_bridge,
+                &mut a2_bridge,
+                &mut b1_bridge,
+                now,
+                now + 25,
+            );
+            now += 50;
+            wall_now = WALL + now / 1000;
+            assert!(
+                Instant::now() < deadline,
+                "forwarded IPv6 access credential did not install"
+            );
+        }
+        pump(
+            &mut a1,
+            &mut a2,
+            &mut b1,
+            &mut a1_bridge,
+            &mut a2_bridge,
+            &mut b1_bridge,
+            now,
+            now + 500,
+        );
+        now += 500;
+        wall_now = WALL + now / 1000;
+        a1_bridge
+            .test_relation_forward_send(&mut a1, &syn_v6, (wall_now, now))
+            .unwrap();
+        let mut delivered_v6 = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            pump(
+                &mut a1,
+                &mut a2,
+                &mut b1,
+                &mut a1_bridge,
+                &mut a2_bridge,
+                &mut b1_bridge,
+                now,
+                now + 25,
+            );
+            now += 25;
+            wall_now = WALL + now / 1000;
+            if let Ok(length) = b1_tun.recv(&mut buffer) {
+                delivered_v6 = Some(buffer[..length].to_vec());
+                break;
+            }
+        }
+        assert_eq!(delivered_v6.as_deref(), Some(syn_v6.as_slice()));
+        let syn_v6_ack = tcp_packet_v6(
+            [0xfd, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            [0xfd, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            8443,
+            31000,
+            0x12,
+            60,
+            21,
+        );
+        b1_bridge
+            .test_relation_forward_send(&mut b1, &syn_v6_ack, (wall_now, now))
+            .unwrap();
+        let mut reply_v6 = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            pump(
+                &mut a1,
+                &mut a2,
+                &mut b1,
+                &mut a1_bridge,
+                &mut a2_bridge,
+                &mut b1_bridge,
+                now,
+                now + 25,
+            );
+            now += 25;
+            wall_now = WALL + now / 1000;
+            if let Ok(length) = a1_tun.recv(&mut buffer) {
+                reply_v6 = Some(buffer[..length].to_vec());
+                break;
+            }
+        }
+        assert_eq!(reply_v6.as_deref(), Some(syn_v6_ack.as_slice()));
         let status = a1.peering_relation_status(wall_now, now);
         let status = status
             .iter()
