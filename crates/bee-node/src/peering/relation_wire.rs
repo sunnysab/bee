@@ -446,6 +446,7 @@ impl Node {
             remote: peer,
         };
         let ip = PacketView::parse(packet)?;
+        let _ = ip.tun_transport()?;
         if !self.peering_relation_owns_address(ip.source(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
         }
@@ -721,18 +722,16 @@ impl Node {
             remote: peer,
         };
         let ip = PacketView::parse(&plaintext)?;
+        let transport = ip.tun_transport()?;
         if !self.peering_relation_owns_address(ip.destination(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
         }
         self.peering_authorize_relation(relation, forwarding, self.id(), false, &plaintext, wall)?;
         self.check_packet_acl(peer, false, &plaintext, Some(now))?;
-        let destination = ip.destination();
         if ip.protocol() == 6 {
-            let destination_port = u16::from_be_bytes(
-                plaintext[if destination.is_ipv4() { 22 } else { 42 }..][..2]
-                    .try_into()
-                    .expect("checked TCP header offset"),
-            );
+            let (_, destination_port) = transport
+                .ports()
+                .ok_or(Error::Rpc(RpcFailure::PeeringMemberIngressDenied))?;
             if !self.service_external_tcp_allowed(destination_port, wall, now)? {
                 return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
             }
