@@ -115,7 +115,6 @@ pub enum UncertainOperation {
     Management,
     RejoinPublish,
     ProvisionPublish,
-    PeeringGrantPublish,
 }
 
 impl std::fmt::Display for UncertainOperation {
@@ -125,7 +124,6 @@ impl std::fmt::Display for UncertainOperation {
             Self::Management => write!(f, "management request outcome is unknown"),
             Self::RejoinPublish => write!(f, "identity publish outcome is unknown"),
             Self::ProvisionPublish => write!(f, "provision publish outcome is unknown"),
-            Self::PeeringGrantPublish => write!(f, "peering grant publish outcome is unknown"),
         }
     }
 }

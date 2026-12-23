@@ -126,7 +126,6 @@ export interface PeeringRelationStatus {
   relay: PeeringPurposeStatus
   resources: PeeringPurposeStatus
   member_sessions: number
-  gateway_sessions: number
   relation_sessions?: number
   privacy_member_sessions?: number
   forward_routes?: number

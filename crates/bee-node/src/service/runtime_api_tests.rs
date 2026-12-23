@@ -23,7 +23,7 @@ const NOW: u64 = 3500;
 const NET: [u8; 6] = [7; 6];
 const KEY: &str = "durable-request-key";
 
-const METHODS: [(&str, bool); 23] = [
+const METHODS: [(&str, bool); 22] = [
     ("connectivity.mapping_set", true),
     ("connectivity.dht_set", true),
     ("connectivity.seeds_replace", true),
@@ -31,7 +31,6 @@ const METHODS: [(&str, bool); 23] = [
     ("members.remove", true),
     ("tickets.inspect", false),
     ("tickets.admit", true),
-    ("peering.transit_issue", true),
     ("peering.install_access_credential", true),
     ("peering.install_revocation", true),
     ("peering.install_issuer_delegation", true),
@@ -813,14 +812,6 @@ fn minimal_valid_params(method: &str) -> Value {
         }),
         "tickets.inspect" => json!({"ticket": ""}),
         "tickets.admit" => json!({"ticket": "", "subject_proof": Hex([0; 64])}),
-        "peering.transit_issue" => json!({
-            "holder": Hex([0; 32]),
-            "audience": Hex([0; 32]),
-            "declaration": Hex([0; 32]),
-            "source": "127.0.0.1:1",
-            "destination": "127.0.0.1:2",
-            "revision": "1",
-        }),
         "peering.install_access_credential" => json!({"credential": ""}),
         "peering.install_revocation" => json!({"revocation": ""}),
         "peering.install_issuer_delegation" => json!({"delegation": ""}),
@@ -895,7 +886,6 @@ fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
                     | "connectivity.dht_set"
                     | "connectivity.seeds_replace"
                     | "tickets.admit"
-                    | "peering.transit_issue"
                     | "peering.install_access_credential"
                     | "peering.install_revocation"
                     | "peering.install_issuer_delegation"

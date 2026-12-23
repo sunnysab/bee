@@ -216,7 +216,6 @@ export function DataplaneTab({ node }: { node: NodeStatus }) {
                 成员 {relation.member_sessions}
                 {' · '}关系 {relation.relation_sessions ?? 0}
                 {' · '}隐私 {relation.privacy_member_sessions ?? 0}
-                {' · '}网关 {relation.gateway_sessions}
               </FactRow>
               <FactRow label="路径">
                 就绪 {relation.ready_paths ?? 0}

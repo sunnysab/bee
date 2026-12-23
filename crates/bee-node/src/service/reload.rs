@@ -144,9 +144,6 @@ impl Reload {
         if let Some(management) = config.get_mut("management") {
             redact(management, "signer_file");
         }
-        if let Some(grants) = config.get_mut("peering_grants") {
-            redact(grants, "signer_file");
-        }
         if let Some(authority) = config.get_mut("admin_authority") {
             redact(authority, "signer_file");
         }

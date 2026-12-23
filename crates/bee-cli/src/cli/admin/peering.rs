@@ -151,10 +151,9 @@ pub(super) fn status(connection: crate::cli::endpoint::Connection, args: &mut Ar
         )?;
         writeln!(
             out,
-            "  路径  关系会话={} 隐私会话={} 网关会话={} 转发路由={} 就绪路径={} 活跃流={}",
+            "  路径  关系会话={} 隐私会话={} 转发路由={} 就绪路径={} 活跃流={}",
             number("relation_sessions"),
             number("privacy_member_sessions"),
-            number("gateway_sessions"),
             number("forward_routes"),
             number("ready_paths"),
             number("active_flows"),
