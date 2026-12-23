@@ -182,6 +182,33 @@ impl RelationWireState {
 
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
+    fn relation_session_capacity(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> Result<()> {
+        let Some(state) = self.management_state() else {
+            return Ok(());
+        };
+        let Some(entry) = state.peering_resources(&relation.bytes()) else {
+            return Ok(());
+        };
+        let policy = &entry.policy;
+        if !policy.enabled || (policy.valid_until != u64::MAX && policy.valid_until <= wall) {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        let active = self
+            .peering
+            .enforcement
+            .relation_wire
+            .sessions
+            .iter()
+            .filter(|((entry_relation, entry_peer), session)| {
+                *entry_relation == relation && *entry_peer != peer && session.expires > wall
+            })
+            .count();
+        if active >= usize::from(policy.max_sessions) {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        Ok(())
+    }
+
     fn relation_context(&self, relation: PeeringRelationId, wall: u64) -> Result<(NetworkId, [u8; 32], u64)> {
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
         let state = self
@@ -575,6 +602,7 @@ impl Node {
                         .encode()?,
                     );
                     let transport = handshake.finish()?;
+                    self.relation_session_capacity(relation, remote, wall)?;
                     self.peering.enforcement.relation_wire.sessions.insert(
                         (relation, remote),
                         RelationSession {
@@ -608,6 +636,7 @@ impl Node {
                         return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
                     }
                     let transport = handshake.finish()?;
+                    self.relation_session_capacity(relation, remote, wall)?;
                     self.peering.enforcement.relation_wire.sessions.insert(
                         (relation, remote),
                         RelationSession {
