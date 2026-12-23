@@ -238,7 +238,7 @@ impl Host {
             node.inbox.clear();
             return Ok(());
         }
-        self.flush_waiting(node, &peers, view.version, now);
+        self.flush_waiting(node, &peers, view.version, wall, now);
         self.deliver_relation(node, wall)?;
         self.deliver_privacy_relay(node, wall)?;
         self.deliver(node, &peers, now)?;
@@ -262,6 +262,9 @@ impl Host {
                     }
                     let peer = member_peer(node, &self.plan, &peers, flow.source, flow.destination, now)
                         .ok_or(Error::Invalid("WINDOWS_HOST_DESTINATION"))?;
+                    if peers.get(&flow.destination) == Some(&peer) {
+                        let _ = node.privacy_relay_request_member(peer, wall);
+                    }
                     node.connect_mesh(peer)?;
                     if !node.is_aggregate_flow(flow) && !node.mesh_path_ready(peer, now) {
                         node.check_management_access(peer, true, Some(now))?;
@@ -291,7 +294,14 @@ impl Host {
         Ok(())
     }
 
-    fn flush_waiting(&mut self, node: &mut Node, peers: &BTreeMap<IpAddr, NodeId>, view_version: u64, now: u64) {
+    fn flush_waiting(
+        &mut self,
+        node: &mut Node,
+        peers: &BTreeMap<IpAddr, NodeId>,
+        view_version: u64,
+        wall: u64,
+        now: u64,
+    ) {
         self.waiting_bytes = 0;
         self.waiting.retain_mut(|queued| {
             let peer = queued.peer;
@@ -304,7 +314,7 @@ impl Host {
             if queued.view_version != view_version
                 || !self.plan.addresses.contains(&flow.source)
                 || member_peer(node, &self.plan, peers, flow.source, flow.destination, now) != Some(peer)
-                || !node.mesh_target_registered(peer)
+                || (!node.mesh_target_registered(peer) && !node.privacy_relay_member_ready(peer, wall))
                 || node.is_aggregate_flow(flow)
                 || queued.epoch.is_some() && queued.epoch != epoch
             {
@@ -316,12 +326,17 @@ impl Host {
                 return false;
             }
             queued.epoch = epoch;
-            if epoch.is_none() || !node.mesh_path_ready(peer, now) {
+            if !node.mesh_path_ready(peer, now) && !node.privacy_relay_member_ready(peer, wall) {
                 self.waiting_bytes += queued.packet.capacity();
                 return true;
             }
             // 进入发送流程后即使报错也不能重发。
-            if let Err(error) = node.send_mesh(peer, flow, &queued.packet, 8, now) {
+            let result = if !node.mesh_path_ready(peer, now) {
+                node.privacy_relay_member_send_ip(peer, &queued.packet, wall, now)
+            } else {
+                node.send_mesh(peer, flow, &queued.packet, 8, now).map(|_| ())
+            };
+            if let Err(error) = result {
                 node.record_drop(error);
             }
             false
