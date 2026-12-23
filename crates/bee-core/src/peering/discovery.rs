@@ -896,6 +896,8 @@ impl DirectoryQuery {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DirectoryCacheKey {
     pub relation: PeeringRelationId,
+    pub relation_generation: u64,
+    pub relation_op: OpId,
     pub requester: NodeId,
     pub purpose: PeeringPurpose,
     pub policy_op: OpId,
@@ -1359,12 +1361,24 @@ mod tests {
         let op = OpId::from_bytes([1; 32]);
         let key = DirectoryCacheKey {
             relation: relation(),
+            relation_generation: 1,
+            relation_op: OpId::from_bytes([3; 32]),
             requester: NODE_A1,
             purpose: PeeringPurpose::Discovery,
             policy_op: op,
         };
         cache.insert(key, Some(7), NOW + 10, NOW).unwrap();
         assert_eq!(cache.get(&key, NOW + 1), Some(Some(&7)));
+        let next_relation = DirectoryCacheKey {
+            relation_generation: 2,
+            ..key
+        };
+        assert_eq!(cache.get(&next_relation, NOW + 1), None);
+        let next_relation_op = DirectoryCacheKey {
+            relation_op: OpId::from_bytes([4; 32]),
+            ..key
+        };
+        assert_eq!(cache.get(&next_relation_op, NOW + 1), None);
         let other_subject = DirectoryCacheKey {
             requester: NODE_A2,
             ..key

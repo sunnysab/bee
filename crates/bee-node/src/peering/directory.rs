@@ -78,14 +78,30 @@ impl Node {
     }
 
     pub fn peering_directory_cached(&mut self, relation: PeeringRelationId, wall: u64) -> Option<DirectoryRecord> {
+        let (active, relation_generation, relation_op, policy_op) = {
+            let state = self.management_state()?;
+            let relation_entry = state.peering_relation(&relation.bytes())?;
+            let policy_op = state
+                .peering_discovery(&relation.bytes())
+                .map_or(OpId::NONE, |entry| entry.op);
+            (
+                relation_entry.relation.active_at(wall),
+                relation_entry.relation.generation,
+                relation_entry.op,
+                policy_op,
+            )
+        };
+        if !active {
+            self.peering.enforcement.directory.clear_relation(relation);
+            return None;
+        }
         let key = DirectoryCacheKey {
             relation,
+            relation_generation,
+            relation_op,
             requester: self.id(),
             purpose: PeeringPurpose::Discovery,
-            policy_op: self
-                .management_state()
-                .and_then(|state| state.peering_discovery(&relation.bytes()))
-                .map_or(OpId::NONE, |entry| entry.op),
+            policy_op,
         };
         match self.peering.enforcement.directory.get(&key, wall) {
             Some(Some(record)) => Some(record.clone()),
@@ -182,8 +198,11 @@ impl Node {
                 return Ok(());
             };
             view.requester = query.requester;
-            let record =
-                DirectoryRecord::from_view(&view, state.network(), wall, wall.saturating_add(RECORD_TTL_SECS))?;
+            let expires = wall
+                .saturating_add(RECORD_TTL_SECS)
+                .min(policy.valid_until)
+                .min(relation_entry.expires);
+            let record = DirectoryRecord::from_view(&view, state.network(), wall, expires)?;
             self.sign_peering_directory_record(record, relation, wall)?
         };
         let encoded = response.encode()?;
@@ -205,8 +224,19 @@ impl Node {
             .management_state()
             .and_then(|state| state.peering_discovery(&relation.bytes()))
             .map_or(OpId::NONE, |entry| entry.op);
+        let (relation_generation, relation_op) = {
+            let state = self
+                .management_state()
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let entry = state
+                .peering_relation(&relation.bytes())
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            (entry.relation.generation, entry.op)
+        };
         let key = DirectoryCacheKey {
             relation,
+            relation_generation,
+            relation_op,
             requester: self.id(),
             purpose: PeeringPurpose::Discovery,
             policy_op,
@@ -344,7 +374,7 @@ mod tests {
                 remote_root,
                 generation: 1,
                 not_before: WALL - 1,
-                expires: WALL + 300,
+                expires: WALL + 5,
                 expected_op: gov::OpId::NONE,
                 enabled: true,
             })
@@ -399,5 +429,6 @@ mod tests {
             b.peering_directory_cached(relation, WALL + 1).is_none(),
             "responder does not cache its own outbound reply"
         );
+        assert!(a.peering_directory_cached(relation, WALL + 6).is_none());
     }
 }
