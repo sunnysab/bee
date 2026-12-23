@@ -257,6 +257,11 @@ impl Node {
             self.stats.control_errors += 1;
             self.record_drop(error);
         }
+        #[cfg(any(target_os = "linux", windows))]
+        if let Err(error) = self.peering_material_tick(wall) {
+            self.stats.control_errors += 1;
+            self.record_drop(error);
+        }
         #[cfg(all(
             target_os = "linux",
             any(feature = "connectivity-dht", feature = "connectivity-mapping")

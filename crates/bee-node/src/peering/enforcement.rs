@@ -11,6 +11,7 @@ use bee_core::{
     },
 };
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 const ACCESS_CREDENTIAL_LIMIT: usize = 256;
@@ -28,6 +29,10 @@ pub(crate) struct EnforcementState {
     pub(crate) channels: RelayChannelTable,
     pub(crate) privacy: super::privacy_wire::PrivacyWireState,
     pub(crate) directory: DirectoryCache<DirectoryRecord>,
+    pub(crate) directory_endpoints: BTreeMap<PeeringRelationId, (usize, SocketAddr)>,
+    pub(crate) directory_requested: BTreeMap<PeeringRelationId, u64>,
+    pub(crate) directory_refreshed: BTreeMap<PeeringRelationId, u64>,
+    pub(crate) access_requested: BTreeMap<PeeringRelationId, u64>,
     pub(crate) forwarded: BTreeMap<PeeringRelationId, (u64, u64)>,
 }
 
@@ -111,6 +116,10 @@ impl EnforcementState {
             self.channels.revoke_relation(relation);
             self.privacy.revoke_relation(relation);
             self.directory.clear_relation(relation);
+            self.directory_endpoints.remove(&relation);
+            self.directory_requested.remove(&relation);
+            self.directory_refreshed.remove(&relation);
+            self.access_requested.remove(&relation);
         }
         Ok(true)
     }

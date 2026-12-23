@@ -5,10 +5,10 @@
 use crate::Node;
 use bee_core::{
     Error, Result, RpcFailure,
-    management::PERMANENT,
+    management::{DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS, DISCOVERY_FIELD_SERVICES, PERMANENT},
     peering::authorization::{
-        AccessDecision, AccessDirection, AccessRequest, PeeringAccessCredential, PeeringAccessQuery, PeeringMemberInfo,
-        PeeringRelationId, evaluate_access,
+        AccessDecision, AccessDirection, AccessRequest, PROTOCOL_ANY, PROTOCOL_TCP, PROTOCOL_UDP,
+        PeeringAccessCredential, PeeringAccessQuery, PeeringMemberInfo, PeeringRelationId, evaluate_access,
     },
 };
 use std::net::SocketAddr;
@@ -32,6 +32,185 @@ fn bounded_expiry(wall: u64, rule_expires: u64, relation_expires: u64) -> u64 {
 
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
+    /// 登记关系发现入口；后续周期调度据此刷新受限目录和访问凭据。
+    pub fn peering_set_bootstrap_endpoint(
+        &mut self,
+        relation: PeeringRelationId,
+        socket: usize,
+        endpoint: SocketAddr,
+        wall: u64,
+    ) -> Result<()> {
+        let _ = self.privacy_relation_remote(relation, wall)?;
+        self.peering
+            .enforcement
+            .directory_endpoints
+            .insert(relation, (socket, endpoint));
+        Ok(())
+    }
+
+    /// 由治理根周期执行：刷新受限目录，并为本地访问规则申请已签名凭据。
+    pub(crate) fn peering_material_tick(&mut self, wall: u64) -> Result<()> {
+        if self.management_signer().is_none() {
+            return Ok(());
+        }
+        let relations = {
+            let Some(state) = self.management_state() else {
+                return Ok(());
+            };
+            let local_network = state.network();
+            let local_root = state.root();
+            state
+                .peering_relations()
+                .filter(|entry| entry.relation.active_at(wall))
+                .filter_map(|entry| {
+                    let relation = entry.relation.id(local_network, local_root).ok()?;
+                    Some(relation)
+                })
+                .collect::<Vec<_>>()
+        };
+        let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
+        for relation in relations {
+            let Some((socket, endpoint)) = self.peering.enforcement.directory_endpoints.get(&relation).copied() else {
+                continue;
+            };
+            let cached = self.peering_directory_cached(relation, wall);
+            let refreshed = self.peering.enforcement.directory_refreshed.get(&relation).copied();
+            let refresh_due = cached.is_none() || refreshed.is_none_or(|at| wall.saturating_sub(at) >= 45);
+            if refresh_due {
+                if self.peering.enforcement.directory_requested.get(&relation) == Some(&wall) {
+                    continue;
+                }
+                self.peering_directory_query(relation, fields, false, None, socket, endpoint, wall)?;
+                return Ok(());
+            }
+            let Some(record) = cached else {
+                continue;
+            };
+            if self.peering.enforcement.access_requested.get(&relation) == Some(&wall) {
+                continue;
+            }
+            let Some(request) = self.next_access_request(relation, &record, wall)? else {
+                continue;
+            };
+            let target_endpoint = record
+                .candidates
+                .iter()
+                .find(|candidate| candidate.node == request.target)
+                .map(|candidate| candidate.endpoint)
+                .unwrap_or(endpoint);
+            self.peering_request_access_credential(relation, request, socket, target_endpoint, wall)?;
+            self.peering.enforcement.access_requested.insert(relation, wall);
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    fn next_access_request(
+        &mut self,
+        relation: PeeringRelationId,
+        record: &bee_core::peering::discovery::DirectoryRecord,
+        wall: u64,
+    ) -> Result<Option<AccessRequest>> {
+        let (addresses, remote_network, local_info, rules) = {
+            let state = self
+                .management_state()
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let relation_entry = state
+                .peering_relation(&relation.bytes())
+                .filter(|entry| entry.relation.active_at(wall))
+                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let member = state
+                .member(&self.id(), wall)
+                .filter(|member| member.data)
+                .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+            let addresses = state
+                .claims()
+                .into_iter()
+                .filter(|claim| claim.node == self.id() && claim.valid_until > wall)
+                .map(|claim| claim.address)
+                .collect::<Vec<_>>();
+            if addresses.is_empty() {
+                return Ok(None);
+            }
+            let rules = state
+                .peering_access_rules(&relation.bytes())
+                .filter(|entry| {
+                    entry.rule.direction == AccessDirection::LocalToRemote
+                        && (entry.rule.valid_until == PERMANENT || entry.rule.valid_until > wall)
+                })
+                .map(|entry| entry.rule.clone())
+                .collect::<Vec<_>>();
+            let local_info = PeeringMemberInfo {
+                node: self.id(),
+                group: member.group.map(|group| group.get()),
+                active: true,
+            };
+            (addresses, relation_entry.relation.remote_network, local_info, rules)
+        };
+        for member in &record.members {
+            let target_info = PeeringMemberInfo {
+                node: member.node,
+                group: member.group,
+                active: true,
+            };
+            for rule in &rules {
+                if rule.effect != bee_core::management::Effect::Allow || !rule.target.matches(&target_info) {
+                    continue;
+                }
+                let protocols: Vec<u8> = match rule.protocol {
+                    PROTOCOL_ANY => vec![PROTOCOL_TCP, PROTOCOL_UDP],
+                    value => vec![value],
+                };
+                for protocol in protocols {
+                    for target_address in &member.addresses {
+                        let Some(source_address) = addresses.iter().copied().find(|address| {
+                            address.is_ipv4() == target_address.is_ipv4()
+                                && rule.source.is_none_or(|prefix| prefix.contains(*address))
+                                && rule.destination.is_none_or(|prefix| prefix.contains(*target_address))
+                        }) else {
+                            continue;
+                        };
+                        let (source_port, destination_port) = if matches!(protocol, PROTOCOL_TCP | PROTOCOL_UDP) {
+                            (rule.source_ports.start, rule.destination_ports.start)
+                        } else {
+                            (0, 0)
+                        };
+                        let request = AccessRequest {
+                            relation,
+                            direction: AccessDirection::LocalToRemote,
+                            initiator: self.id(),
+                            target: member.node,
+                            initiator_address: source_address,
+                            target_address: *target_address,
+                            protocol,
+                            source_port,
+                            destination_port,
+                        };
+                        let decision = evaluate_access(rules.iter(), &request, &local_info, &target_info, wall);
+                        if !decision.allowed() {
+                            continue;
+                        }
+                        let already_installed = self.peering.enforcement.credentials.values().any(|credential| {
+                            credential.issuing_network == remote_network
+                                && credential.matches_request(&request, wall)
+                                && self.peering.enforcement.floors.permits(
+                                    relation,
+                                    remote_network,
+                                    bee_core::peering::authorization::RevocationPurpose::Access,
+                                    credential.generation,
+                                    credential.policy_version,
+                                )
+                        });
+                        if !already_installed {
+                            return Ok(Some(request));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// 按本侧访问策略签发本侧凭据，并向已发现的远端入口请求对端凭据。
     #[allow(clippy::too_many_arguments)]
     pub fn peering_request_access_credential(
@@ -325,6 +504,7 @@ mod tests {
         }
     }
 
+    #[track_caller]
     fn deliver(node: &mut Node, remote: SocketAddr, bytes: Vec<u8>) {
         let mut bytes = bytes;
         node.datagram_at(0, remote, &mut bytes, WALL, 0, true).unwrap();
@@ -366,6 +546,30 @@ mod tests {
                 enabled: true,
             })
         };
+        let address_setup = |network: u8, node: NodeId, host: u8, pool_byte: u8| {
+            let pool: [u8; 16] = [pool_byte; 16];
+            let realm: [u8; 16] = [1; 16];
+            (
+                Action::SetIpPool(gov::SetIpPool {
+                    pool: pool.try_into().unwrap(),
+                    realm: realm.try_into().unwrap(),
+                    address: [10, network, 0, 0].into(),
+                    prefix_len: 24,
+                    kind: gov::PoolKind::Member,
+                    lease_secs: 3600,
+                }),
+                Action::ReserveAddress(gov::ReserveAddress {
+                    claim: gov::AddressClaimId::new([host; 32]).unwrap(),
+                    realm: realm.try_into().unwrap(),
+                    pool: pool.try_into().unwrap(),
+                    node,
+                    address: [10, network, 0, host].into(),
+                    kind: gov::AddressClaimKind::Static,
+                    generation: 1,
+                    valid_until: PERMANENT,
+                }),
+            )
+        };
         let access_action = |direction, subject: NodeId, target: NodeId, relation: PeeringRelationId| {
             Action::PutPeeringAccessRule(PeeringAccessRule {
                 rule: [9; 16].try_into().unwrap(),
@@ -384,41 +588,41 @@ mod tests {
                 expected_op: gov::OpId::NONE,
             })
         };
-        apply_actions(
-            &mut a,
-            &root_a,
-            vec![
-                member(a_id),
-                relation_action([2; 6], root_b.public()),
-                access_action(AccessDirection::LocalToRemote, a_id, b_id, relation),
-            ],
-        );
-        apply_actions(
-            &mut b,
-            &root_b,
-            vec![
-                member(b_id),
-                relation_action([1; 6], root_a.public()),
-                Action::PutPeeringDiscovery(gov::PeeringDiscoveryPolicy {
-                    relation,
-                    version: 1,
-                    visibility: gov::DiscoveryVisibility::OnDemand,
-                    audience: PeeringMemberSelector::Fixed(a_id),
-                    targets: PeeringMemberSelector::Dynamic {
-                        group: None,
-                        include_future: true,
-                    },
-                    fields: DISCOVERY_FIELD_MEMBERS,
-                    valid_until: WALL + 200,
-                    expected_op: gov::OpId::NONE,
-                    enabled: true,
-                }),
-                access_action(AccessDirection::RemoteToLocal, a_id, b_id, relation),
-            ],
-        );
+        let (a_pool, a_reserve) = address_setup(1, a_id, 1, 1);
+        let a_actions = vec![
+            a_pool,
+            member(a_id),
+            a_reserve,
+            relation_action([2; 6], root_b.public()),
+            access_action(AccessDirection::LocalToRemote, a_id, b_id, relation),
+        ];
+        apply_actions(&mut a, &root_a, a_actions);
+        let (b_pool, b_reserve) = address_setup(2, b_id, 1, 2);
+        let b_actions = vec![
+            b_pool,
+            member(b_id),
+            b_reserve,
+            relation_action([1; 6], root_a.public()),
+            Action::PutPeeringDiscovery(gov::PeeringDiscoveryPolicy {
+                relation,
+                version: 1,
+                visibility: gov::DiscoveryVisibility::OnDemand,
+                audience: PeeringMemberSelector::Fixed(a_id),
+                targets: PeeringMemberSelector::Dynamic {
+                    group: None,
+                    include_future: true,
+                },
+                fields: DISCOVERY_FIELD_MEMBERS,
+                valid_until: WALL + 200,
+                expected_op: gov::OpId::NONE,
+                enabled: true,
+            }),
+            access_action(AccessDirection::RemoteToLocal, a_id, b_id, relation),
+        ];
+        apply_actions(&mut b, &root_b, b_actions);
         let b_address = b.transports.udp_local(0).unwrap();
-        a.peering_directory_query(relation, DISCOVERY_FIELD_MEMBERS, false, None, 0, b_address, WALL)
-            .unwrap();
+        a.peering_set_bootstrap_endpoint(relation, 0, b_address, WALL).unwrap();
+        a.peering_material_tick(WALL).unwrap();
         let (remote, directory_query) = receive(&mut b);
         assert!(directory_query.starts_with(b"PDQ1"));
         deliver(&mut b, remote, directory_query);
@@ -426,6 +630,14 @@ mod tests {
         assert!(directory_record.starts_with(b"PDR1"));
         deliver(&mut a, from_b, directory_record);
         assert!(a.peering_directory_cached(relation, WALL + 1).is_some());
+
+        a.peering_material_tick(WALL).unwrap();
+        let (remote, encoded_query) = receive(&mut b);
+        assert!(encoded_query.starts_with(b"PAQ1"));
+        deliver(&mut b, remote, encoded_query);
+        let (from_b, response) = receive(&mut a);
+        assert!(response.starts_with(b"PAC1"));
+        deliver(&mut a, from_b, response);
 
         let request = AccessRequest {
             relation,
@@ -438,17 +650,6 @@ mod tests {
             source_port: 30000,
             destination_port: 8443,
         };
-        let query = a
-            .peering_request_access_credential(relation, request, 0, b_address, WALL)
-            .unwrap();
-        assert_eq!(query.request, request);
-        assert_eq!(query.subject_group, None);
-        let (remote, encoded_query) = receive(&mut b);
-        assert!(encoded_query.starts_with(b"PAQ1"));
-        deliver(&mut b, remote, encoded_query);
-        let (from_b, response) = receive(&mut a);
-        assert!(response.starts_with(b"PAC1"));
-        deliver(&mut a, from_b, response);
 
         let a_credentials: Vec<_> = a.peering.enforcement.credentials.values().collect();
         let b_credentials: Vec<_> = b.peering.enforcement.credentials.values().collect();

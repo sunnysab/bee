@@ -9,7 +9,7 @@ use bee_core::{
     peering::{
         authorization::{PeeringPurpose, PeeringRelationId},
         discovery::{
-            DirectoryCacheKey, DirectoryMember, DirectoryQuery, DirectoryRecord, DiscoveryOutcome,
+            DirectoryCacheKey, DirectoryCandidate, DirectoryMember, DirectoryQuery, DirectoryRecord, DiscoveryOutcome,
             build_directory_view, evaluate_discovery,
         },
     },
@@ -72,6 +72,11 @@ impl Node {
         if self.send_udp_checked(socket, None, endpoint, &encoded)? != encoded.len() {
             return Err(Error::Invalid("DIRECTORY_QUERY_SHORT_WRITE"));
         }
+        self.peering
+            .enforcement
+            .directory_endpoints
+            .insert(relation, (socket, endpoint));
+        self.peering.enforcement.directory_requested.insert(relation, wall);
         Ok(query)
     }
 
@@ -147,27 +152,27 @@ impl Node {
                 return Ok(());
             }
             let policy = policy.ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
-            let address_view = self.address_view();
+            let claims = state.claims();
+            let candidates = self
+                .addresses()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|endpoint| DirectoryCandidate {
+                    node: self.id(),
+                    endpoint,
+                })
+                .collect::<Vec<_>>();
             let mut members = Vec::new();
             for configured in state.configured_members() {
                 let Some(active) = state.member(&configured.node, wall) else {
                     continue;
                 };
                 let node = configured.node;
-                let addresses = address_view
-                    .as_ref()
-                    .map(|view| {
-                        view.entries
-                            .iter()
-                            .filter(|entry| {
-                                entry.node == node
-                                    && matches!(entry.phase, bee_core::ipam::Phase::Active)
-                                    && entry.valid_until > wall
-                            })
-                            .map(|entry| entry.address)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
+                let addresses = claims
+                    .iter()
+                    .filter(|claim| claim.node == node && claim.valid_until > wall)
+                    .map(|claim| claim.address)
+                    .collect::<Vec<_>>();
                 members.push(DirectoryMember {
                     node,
                     group: active.group.map(|group| group.get()),
@@ -175,7 +180,7 @@ impl Node {
                     services: Vec::new(),
                 });
             }
-            let Some(mut view) = build_directory_view(relation, policy, outcome, query.target, members, Vec::new())?
+            let Some(mut view) = build_directory_view(relation, policy, outcome, query.target, members, candidates)?
             else {
                 return Ok(());
             };
@@ -215,6 +220,7 @@ impl Node {
             .enforcement
             .directory
             .insert(key, Some(record.clone()), record.expires, wall)?;
+        self.peering.enforcement.directory_refreshed.insert(relation, wall);
         Ok(())
     }
 }
