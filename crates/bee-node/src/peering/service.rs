@@ -87,6 +87,11 @@ impl ServiceState {
         self.pending.retain(|_, pending| pending.relation != relation);
         self.last_request.retain(|(entry, _), _| *entry != relation);
     }
+
+    pub(crate) fn revoke_pending(&mut self, relation: PeeringRelationId) {
+        self.pending.retain(|_, pending| pending.relation != relation);
+        self.last_request.retain(|(entry, _), _| *entry != relation);
+    }
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -779,6 +784,13 @@ impl Node {
                 if credential.subject != self.id()
                     || credential.generation != generation
                     || !credential.matches_request(&request, wall)
+                    || !self.peering.enforcement.floors.permits(
+                        pending.relation,
+                        network,
+                        RevocationPurpose::Access,
+                        credential.generation,
+                        credential.policy_version,
+                    )
                 {
                     return Err(Error::Rpc(RpcFailure::PeeringDenied));
                 }
@@ -909,6 +921,27 @@ mod tests {
             delegation: None,
             signature: [0; 64],
         }
+    }
+
+    #[test]
+    fn revoke_pending_clears_queued_requests_and_retry_state() {
+        let relation = PeeringRelationId::from_bytes([4; 32]).unwrap();
+        let mut state = ServiceState::default();
+        state.pending.insert(
+            [1; 16],
+            PendingRequest {
+                kind: PeeringServiceKind::MemberCredential,
+                relation,
+                expires: 100,
+                context: PendingServiceContext::Member,
+            },
+        );
+        state
+            .last_request
+            .insert((relation, PeeringServiceKind::MemberCredential), 10);
+        state.revoke_pending(relation);
+        assert!(state.pending.is_empty());
+        assert!(state.last_request.is_empty());
     }
 
     #[test]

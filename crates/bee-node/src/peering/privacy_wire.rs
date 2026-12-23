@@ -165,7 +165,7 @@ impl PrivacyWireState {
     }
 
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
-        self.clear_relation(relation, true);
+        self.clear_relation(relation, false);
     }
 
     pub(crate) fn clear_relation_runtime(&mut self, relation: PeeringRelationId) {
@@ -1375,7 +1375,7 @@ impl Node {
             .enforcement
             .relation_wire
             .local_credential(relation, wall)
-            .filter(|credential| credential.data || credential.relay)
+            .filter(|credential| credential.relay)
             .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
         let state = self
             .management_state()
@@ -1390,10 +1390,10 @@ impl Node {
         let member = state
             .member(&self.id(), wall)
             .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
-        if !((credential.data && member.data) || (credential.relay && member.relay)) {
+        if !credential.relay || !member.relay {
             return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
         }
-        if !self.peering_member_credential_permits_floors(relation, credential.issuing_network, &credential) {
+        if !self.peering_member_credential_permits_relay(relation, credential.issuing_network, &credential) {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
         Ok(credential)
@@ -1873,8 +1873,8 @@ impl Node {
             if credential.issuing_network != state.network()
                 || entry.relation.id(state.network(), state.root()).ok() != Some(request.relation)
                 || !(service.data || service.relay)
-                || (!credential.data && !credential.relay)
-                || !((credential.data && member.data) || (credential.relay && member.relay))
+                || !credential.relay
+                || !member.relay
             {
                 return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
             }
@@ -1888,7 +1888,7 @@ impl Node {
                 false,
             )?;
         }
-        if !self.peering_member_credential_permits_floors(request.relation, credential.issuing_network, &credential) {
+        if !self.peering_member_credential_permits_relay(request.relation, credential.issuing_network, &credential) {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
         request.verify_signature(credential.holder_public)?;
@@ -2669,9 +2669,9 @@ mod tests {
         };
         let relay_x = handshake(&mut x, &mut b, WALL);
         let relay_y = handshake(&mut y, &mut b, WALL);
-        x.peering_prepare_member_credential(relation, None, true, false, WALL)
+        x.peering_prepare_member_credential(relation, None, true, true, WALL)
             .unwrap();
-        y.peering_prepare_member_credential(relation, None, true, false, WALL)
+        y.peering_prepare_member_credential(relation, None, true, true, WALL)
             .unwrap();
 
         let y_service = y.transports.udp_local(0).unwrap();
@@ -2917,11 +2917,19 @@ mod tests {
             .unwrap();
         y.install_peering_revocation(&local_access_revocation.encode(), root_a.public(), [1; 6], relation)
             .unwrap();
+        // 撤销访问用途只停止跨网业务，独立的同网隐私中继路径继续可用。
         let after_revoke = tcp_packet([10, 1, 0, 1], [10, 1, 0, 2], 30001, 8443, 0x02, 10, 0);
-        assert!(matches!(
-            x_bridge.test_privacy_relay_send(&mut x, &after_revoke, (WALL, 0)),
-            Err(Error::Rpc(RpcFailure::PeeringRevoked))
-        ));
+        x_bridge
+            .test_privacy_relay_send(&mut x, &after_revoke, (WALL, 0))
+            .unwrap();
+        let (remote, frame) = receive(&mut b);
+        assert!(frame.starts_with(b"PRT1"));
+        deliver(&mut b, remote, frame);
+        let (from_b, frame) = receive(&mut y);
+        deliver(&mut y, from_b, frame);
+        y_bridge.test_privacy_relay_receive(&mut y, (WALL, 0)).unwrap();
+        let length = y_tun.recv(&mut packet_buf).unwrap();
+        assert_eq!(&packet_buf[..length], after_revoke.as_slice());
 
         let rotated_relay = handshake(&mut x, &mut b, WALL + 95);
         assert_ne!(rotated_relay, relay_x);
@@ -2954,6 +2962,12 @@ mod tests {
         );
         assert!(b.peering.enforcement.privacy.providers.is_empty());
         assert!(b.privacy_relay_delivered().is_empty());
+        x.install_peering_revocation(&revocation.encode(), root_a.public(), [1; 6], relation)
+            .unwrap();
+        y.install_peering_revocation(&revocation.encode(), root_a.public(), [1; 6], relation)
+            .unwrap();
+        let blocked = tcp_packet([10, 1, 0, 1], [10, 1, 0, 2], 30002, 8443, 0x02, 10, 0);
+        assert!(x_bridge.test_privacy_relay_send(&mut x, &blocked, (WALL, 0)).is_err());
     }
 
     fn syn_destination(packet: &[u8]) -> std::net::IpAddr {

@@ -59,6 +59,17 @@ struct RelationSession {
 }
 
 impl RelationWireState {
+    /// 仅撤销 Access 用途时清理跨网业务会话、挂起握手和待交付队列，保留目录地址与中继配置。
+    pub(crate) fn revoke_access(&mut self, relation: PeeringRelationId) {
+        self.pending.retain(|(entry, _, _), _| *entry != relation);
+        self.sessions.retain(|(entry, _), _| *entry != relation);
+        self.inbox.retain(|(entry, _, _)| *entry != relation);
+    }
+
+    pub(crate) fn local_credential_for_refresh(&self, relation: PeeringRelationId) -> Option<&PeeringMemberCredential> {
+        self.local_credentials.get(&relation)
+    }
+
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
         self.local_credentials.remove(&relation);
         self.pending.retain(|(entry, _, _), _| *entry != relation);
@@ -341,7 +352,7 @@ impl Node {
             .cloned()
             .filter(|credential| credential.expires > wall && credential.data)
             .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
-        if !self.peering_member_credential_permits_floors(relation, local.issuing_network, &local) {
+        if !self.peering_member_credential_permits_data(relation, local.issuing_network, &local) {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
         let key = (relation, endpoint, socket);
@@ -462,12 +473,8 @@ impl Node {
                 session.peer_credential.clone(),
             )
         };
-        if !self.peering_member_credential_permits_floors(relation, local_credential.issuing_network, &local_credential)
-            || !self.peering_member_credential_permits_floors(
-                relation,
-                peer_credential.issuing_network,
-                &peer_credential,
-            )
+        if !self.peering_member_credential_permits_data(relation, local_credential.issuing_network, &local_credential)
+            || !self.peering_member_credential_permits_data(relation, peer_credential.issuing_network, &peer_credential)
         {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
@@ -582,8 +589,8 @@ impl Node {
                     let peer_credential = handshake
                         .peer_credential()
                         .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-                    if !self.peering_member_credential_permits_floors(relation, remote_network, peer_credential)
-                        || !self.peering_member_credential_permits_floors(relation, local.issuing_network, &local)
+                    if !self.peering_member_credential_permits_data(relation, remote_network, peer_credential)
+                        || !self.peering_member_credential_permits_data(relation, local.issuing_network, &local)
                     {
                         return Err(Error::Rpc(RpcFailure::PeeringRevoked));
                     }
@@ -621,8 +628,8 @@ impl Node {
                     let peer_credential = handshake
                         .peer_credential()
                         .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-                    if !self.peering_member_credential_permits_floors(relation, remote_network, peer_credential)
-                        || !self.peering_member_credential_permits_floors(
+                    if !self.peering_member_credential_permits_data(relation, remote_network, peer_credential)
+                        || !self.peering_member_credential_permits_data(
                             relation,
                             pending.local_credential.issuing_network,
                             &pending.local_credential,
@@ -746,12 +753,8 @@ impl Node {
                 session.peer_credential.clone(),
             )
         };
-        if !self.peering_member_credential_permits_floors(relation, local_credential.issuing_network, &local_credential)
-            || !self.peering_member_credential_permits_floors(
-                relation,
-                peer_credential.issuing_network,
-                &peer_credential,
-            )
+        if !self.peering_member_credential_permits_data(relation, local_credential.issuing_network, &local_credential)
+            || !self.peering_member_credential_permits_data(relation, peer_credential.issuing_network, &peer_credential)
         {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }

@@ -606,14 +606,12 @@ impl RelationHandshake {
     /// 隐私成员通道读取握手消息，返回本步验证出的对端成员身份：
     /// 响应方读取首消息时未知对端身份返回 `None`；发起方验证第二消息中的响应方凭据；
     /// 响应方验证第三消息中的发起方凭据后才得到发起者身份。
-    #[allow(clippy::too_many_arguments)]
     pub fn read_member(
         &mut self,
         message: &[u8],
         root: [u8; 32],
         expected_network: NetworkId,
         expected_relation: PeeringRelationId,
-        require_data: bool,
         now: u64,
     ) -> Result<Option<NodeId>> {
         if message.len() > HANDSHAKE_MESSAGE_MAX {
@@ -651,8 +649,11 @@ impl RelationHandshake {
                     expected,
                     remote_noise,
                     now,
-                    require_data,
+                    false,
                 )?;
+                if !credential.relay {
+                    return Err(Error::Rpc(RpcFailure::PeeringDenied));
+                }
                 self.peer_credential = Some(credential);
                 self.phase += 1;
                 Ok(Some(expected))
@@ -671,8 +672,11 @@ impl RelationHandshake {
                     member,
                     remote_noise,
                     now,
-                    require_data,
+                    false,
                 )?;
+                if !credential.relay {
+                    return Err(Error::Rpc(RpcFailure::PeeringDenied));
+                }
                 self.peer_credential = Some(credential);
                 self.phase += 1;
                 Ok(Some(member))
@@ -994,12 +998,12 @@ mod tests {
         let initiator_id = Identity::generate().unwrap();
         let responder_id = Identity::generate().unwrap();
         let initiator_credential =
-            PeeringMemberCredential::new(relation(), NET_A, &initiator_id, None, true, false, 1, 1, NOW, NOW + 60)
+            PeeringMemberCredential::new(relation(), NET_A, &initiator_id, None, true, true, 1, 1, NOW, NOW + 60)
                 .unwrap()
                 .sign(&root_a)
                 .unwrap();
         let responder_credential =
-            PeeringMemberCredential::new(relation(), NET_B, &responder_id, None, true, false, 1, 1, NOW, NOW + 60)
+            PeeringMemberCredential::new(relation(), NET_B, &responder_id, None, true, true, 1, 1, NOW, NOW + 60)
                 .unwrap()
                 .sign(&root_b)
                 .unwrap();
@@ -1020,7 +1024,7 @@ mod tests {
         assert!(!contains_identity(&first));
         assert_eq!(
             responder
-                .read_member(&first, root_a.public(), NET_A, relation(), true, NOW)
+                .read_member(&first, root_a.public(), NET_A, relation(), NOW)
                 .unwrap(),
             None
         );
@@ -1028,7 +1032,7 @@ mod tests {
         assert!(!contains_identity(&second));
         assert_eq!(
             initiator
-                .read_member(&second, root_b.public(), NET_B, relation(), true, NOW)
+                .read_member(&second, root_b.public(), NET_B, relation(), NOW)
                 .unwrap(),
             Some(responder_id.id())
         );
@@ -1036,7 +1040,7 @@ mod tests {
         assert!(!contains_identity(&third));
         assert_eq!(
             responder
-                .read_member(&third, root_a.public(), NET_A, relation(), true, NOW)
+                .read_member(&third, root_a.public(), NET_A, relation(), NOW)
                 .unwrap(),
             Some(initiator_id.id())
         );

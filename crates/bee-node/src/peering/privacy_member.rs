@@ -134,11 +134,8 @@ impl Node {
     }
 
     pub(crate) fn privacy_member_eligible(&self, node: NodeId, wall: u64) -> bool {
-        self.management_state().is_some_and(|state| {
-            state
-                .member(&node, wall)
-                .is_some_and(|member| member.data && member.relay)
-        })
+        self.management_state()
+            .is_some_and(|state| state.member(&node, wall).is_some_and(|member| member.relay))
     }
 
     fn privacy_member_session_capacity(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> Result<()> {
@@ -177,9 +174,9 @@ impl Node {
             .enforcement
             .relation_wire
             .local_credential(relation, wall)
-            .filter(|credential| credential.data)
+            .filter(|credential| credential.relay)
             .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
-        if !self.peering_member_credential_permits_floors(relation, credential.issuing_network, &credential) {
+        if !self.peering_member_credential_permits_relay(relation, credential.issuing_network, &credential) {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
         Ok(credential)
@@ -304,11 +301,11 @@ impl Node {
                 .sessions
                 .get(&session_key)
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            if !self.peering_member_credential_permits_floors(
+            if !self.peering_member_credential_permits_relay(
                 session_key.1,
                 session.local_credential.issuing_network,
                 &session.local_credential,
-            ) || !self.peering_member_credential_permits_floors(
+            ) || !self.peering_member_credential_permits_relay(
                 session_key.1,
                 session.peer_credential.issuing_network,
                 &session.peer_credential,
@@ -405,7 +402,7 @@ impl Node {
         if let Some(pending) = pending {
             let mut handshake = pending.handshake;
             let peer = handshake
-                .read_member(&frame.message, root, network, relation, true, wall)?
+                .read_member(&frame.message, root, network, relation, wall)?
                 .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
             if let Some(expected) = pending.peer
                 && peer != expected
@@ -418,7 +415,7 @@ impl Node {
                     .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
                 state
                     .member(&peer, wall)
-                    .filter(|member| member.data && member.relay)
+                    .filter(|member| member.relay)
                     .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
             }
             let peer_credential = handshake
@@ -493,7 +490,7 @@ impl Node {
         }
         let mut handshake = RelationHandshake::member_responder(&self.identity, relation)?;
         if handshake
-            .read_member(&frame.message, root, network, relation, true, wall)?
+            .read_member(&frame.message, root, network, relation, wall)?
             .is_some()
         {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
@@ -561,8 +558,8 @@ impl Node {
         if !self.privacy_member_eligible(self.id(), wall) || !self.privacy_member_eligible(peer, wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
         }
-        if !self.peering_member_credential_permits_floors(relation, local_credential.issuing_network, &local_credential)
-            || !self.peering_member_credential_permits_floors(
+        if !self.peering_member_credential_permits_relay(relation, local_credential.issuing_network, &local_credential)
+            || !self.peering_member_credential_permits_relay(
                 relation,
                 peer_credential.issuing_network,
                 &peer_credential,

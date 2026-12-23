@@ -97,6 +97,8 @@ impl EnforcementState {
             });
             // 水位覆盖等版本，且流表不保存签发网络；不能保留关系内无法核验的旧流。
             self.flows.remove_relation(relation);
+            self.relation_wire.revoke_access(relation);
+            self.service.revoke_pending(relation);
         }
         if matches!(
             revocation.purpose,
@@ -109,14 +111,13 @@ impl EnforcementState {
             self.channels.revoke_relation(relation);
             self.privacy.revoke_relation(relation);
             self.privacy_member.revoke_relation(relation);
+            self.service.revoke_pending(relation);
         }
         if revocation.purpose == RevocationPurpose::Relation {
             self.directory.clear_relation(relation);
-            self.directory_endpoints.remove(&relation);
             self.directory_requested.remove(&relation);
             self.directory_refreshed.remove(&relation);
             self.access_requested.remove(&relation);
-            self.issuer_delegations.remove(&relation);
             self.service.revoke_relation(relation);
             self.relation_wire.revoke_relation(relation);
         }
@@ -249,6 +250,75 @@ mod tests {
             .install_revocation(&access, root.public(), [3; 6], relation)
             .unwrap();
         assert!(state.flows.active_flow(key, 11).is_none());
+    }
+
+    #[test]
+    fn relation_revocation_clears_runtime_but_keeps_local_configuration() {
+        let root = Identity::generate().unwrap();
+        let issuer = Identity::generate().unwrap();
+        let relation = PeeringRelationId::from_bytes([4; 32]).unwrap();
+        let mut state = EnforcementState::default();
+        state
+            .directory_endpoints
+            .insert(relation, (0, "127.0.0.1:9".parse().unwrap()));
+        state.issuer_delegations.insert(
+            relation,
+            PeeringIssuerDelegation::sign(
+                &root,
+                [3; 6],
+                relation,
+                issuer.public(),
+                bee_core::peering::authorization::DELEGATION_PURPOSE_ACCESS,
+                0,
+                100,
+            )
+            .unwrap(),
+        );
+        state
+            .install_credential(credential(&root, relation, 1, 30), 11)
+            .unwrap();
+        let request = AccessRequest {
+            relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: [1; 32],
+            target: [2; 32],
+            initiator_address: "10.0.0.1".parse().unwrap(),
+            target_address: "10.1.0.1".parse().unwrap(),
+            protocol: 6,
+            source_port: 12000,
+            destination_port: 443,
+        };
+        let key = PeeringFlowKey::from_request(&request);
+        state
+            .flows
+            .authorize_new(
+                key,
+                bee_core::management::RuleId::try_from([1; 16]).unwrap(),
+                1,
+                1,
+                30,
+                30,
+                false,
+                10,
+            )
+            .unwrap();
+        let revocation = PeeringRevocation::unsigned(relation, [3; 6], RevocationPurpose::Relation, 2, 1)
+            .unwrap()
+            .sign(&root)
+            .unwrap();
+        state
+            .install_revocation(&revocation, root.public(), [3; 6], relation)
+            .unwrap();
+        assert!(state.credentials.is_empty());
+        assert!(state.flows.is_empty());
+        assert!(
+            state.directory_endpoints.contains_key(&relation),
+            "local bootstrap configuration must survive revocation"
+        );
+        assert!(
+            state.issuer_delegations.contains_key(&relation),
+            "local signing delegation must survive revocation"
+        );
     }
 
     #[test]
@@ -2215,8 +2285,57 @@ impl Node {
                 credential.policy_version,
             )
         };
-        (!credential.data || permits(RevocationPurpose::Access))
-            && (!credential.relay || permits(RevocationPurpose::Relay))
+        permits(RevocationPurpose::Relation)
+            && (credential.data && permits(RevocationPurpose::Access)
+                || credential.relay && permits(RevocationPurpose::Relay))
+    }
+
+    /// 数据用途检查：必须具备 data 权限，且 Access 与整关系水位均明确允许。
+    pub(crate) fn peering_member_credential_permits_data(
+        &self,
+        relation: PeeringRelationId,
+        network: NetworkId,
+        credential: &PeeringMemberCredential,
+    ) -> bool {
+        let permits = |purpose| {
+            self.peering.enforcement.floors.permits(
+                relation,
+                network,
+                purpose,
+                credential.generation,
+                credential.policy_version,
+            )
+        };
+        credential.data && permits(RevocationPurpose::Access) && permits(RevocationPurpose::Relation)
+    }
+
+    /// 中继用途检查：必须具备 relay 权限，且 Relay 与整关系水位均明确允许。
+    pub(crate) fn peering_member_credential_permits_relay(
+        &self,
+        relation: PeeringRelationId,
+        network: NetworkId,
+        credential: &PeeringMemberCredential,
+    ) -> bool {
+        let permits = |purpose| {
+            self.peering.enforcement.floors.permits(
+                relation,
+                network,
+                purpose,
+                credential.generation,
+                credential.policy_version,
+            )
+        };
+        credential.relay && permits(RevocationPurpose::Relay) && permits(RevocationPurpose::Relation)
+    }
+
+    pub(crate) fn peering_member_credential_current(
+        &self,
+        relation: PeeringRelationId,
+        credential: &PeeringMemberCredential,
+        wall: u64,
+    ) -> bool {
+        credential.expires > wall.saturating_add(15)
+            && self.peering_member_credential_permits_floors(relation, credential.issuing_network, credential)
     }
 
     fn peering_relation_matches(
@@ -2274,12 +2393,16 @@ impl Node {
         if credential.generation != active_generation {
             return Err(Error::Rpc(RpcFailure::PeeringStaleGrant));
         }
+        let digest = credential.digest()?;
+        self.peering.enforcement.install_credential(credential.clone(), wall)?;
+        if let Err(error) = self.persist_peering_control() {
+            self.peering.enforcement.credentials.remove(&digest);
+            return Err(error);
+        }
         self.peering
             .enforcement
             .relation_wire
             .index_credential(&credential, self.id());
-        self.peering.enforcement.install_credential(credential, wall)?;
-        self.persist_peering_control()?;
         Ok(())
     }
 

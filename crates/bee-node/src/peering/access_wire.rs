@@ -83,14 +83,26 @@ impl Node {
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         for relation in relations {
             self.peering.enforcement.relation_wire.prune(wall);
+            let member_credential_stale = self
+                .peering
+                .enforcement
+                .relation_wire
+                .local_credential_for_refresh(relation)
+                .is_some_and(|credential| !self.peering_member_credential_current(relation, credential, wall));
             if self
                 .peering
                 .enforcement
                 .relation_wire
                 .needs_member_credential(relation, wall)
+                || member_credential_stale
             {
                 if self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_MEMBER, wall) {
-                    self.peering_prepare_member_credential(relation, None, true, false, wall)?;
+                    let (data, relay) = self
+                        .management_state()
+                        .and_then(|state| state.member(&self.id(), wall))
+                        .map(|member| (member.data, member.relay))
+                        .unwrap_or((true, false));
+                    self.peering_prepare_member_credential(relation, None, data, relay, wall)?;
                 } else {
                     self.peering_request_member_credential(relation, wall, now)?;
                 }
