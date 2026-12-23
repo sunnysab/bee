@@ -33,6 +33,8 @@ const RENDEZVOUS_RESPONSE_MAGIC: &[u8; 4] = b"RVRS";
 const RELAY_QUOTA_QUEUED: usize = 64 * 1024;
 /// 轮换重叠期最多保留新旧两个临时身份；过期条目在计数时忽略。
 const MAX_HOLDERS_PER_RELATION: usize = 2;
+/// 未消费的原始隐私密文投递队列上限；正常成员流量走内层成员会话和 TUN 队列。
+const PRIVACY_DELIVERED_LIMIT: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct PrivacyWireState {
@@ -621,7 +623,11 @@ impl Node {
                 .privacy
                 .holder_pending
                 .values()
-                .filter(|pending| pending.relation == credential.relation && pending.expires > wall)
+                .filter(|pending| {
+                    pending.relation == credential.relation
+                        && pending.expires > wall
+                        && pending.started.saturating_add(10) > wall
+                })
                 .count();
         if self.peering.enforcement.privacy.holder_pending.contains_key(&key)
             || self.peering.enforcement.privacy.holders.contains_key(&key)
@@ -1174,6 +1180,9 @@ impl Node {
                             payload,
                         });
                 } else {
+                    if self.peering.enforcement.privacy.delivered.len() >= PRIVACY_DELIVERED_LIMIT {
+                        return Err(Error::Rpc(RpcFailure::RateLimited));
+                    }
                     self.peering
                         .enforcement
                         .privacy

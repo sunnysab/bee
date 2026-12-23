@@ -23,6 +23,7 @@ use std::{
 };
 
 const RELATION_PENDING_LIMIT: usize = 256;
+const RELATION_INBOX_LIMIT: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct RelationWireState {
@@ -746,6 +747,9 @@ impl Node {
             if !self.service_external_tcp_allowed(destination_port, wall, now)? {
                 return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
             }
+        }
+        if self.peering.enforcement.relation_wire.inbox.len() >= RELATION_INBOX_LIMIT {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
         }
         self.peering
             .enforcement

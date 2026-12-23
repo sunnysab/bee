@@ -28,6 +28,8 @@ pub(crate) struct PrivacyMemberEvent {
 }
 
 const PRIVACY_MEMBER_PENDING_LIMIT: usize = 256;
+const PRIVACY_MEMBER_EVENT_LIMIT: usize = 1024;
+const PRIVACY_MEMBER_INBOX_LIMIT: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct PrivacyMemberState {
@@ -71,7 +73,9 @@ impl PrivacyMemberState {
     }
 
     pub(crate) fn push_event(&mut self, event: PrivacyMemberEvent) {
-        self.events.push_back(event);
+        if self.events.len() < PRIVACY_MEMBER_EVENT_LIMIT {
+            self.events.push_back(event);
+        }
     }
 
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
@@ -536,6 +540,9 @@ impl Node {
             if !self.service_external_tcp_allowed(destination_port, wall, now)? {
                 return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
             }
+        }
+        if self.peering.enforcement.privacy_member.inbox.len() >= PRIVACY_MEMBER_INBOX_LIMIT {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
         }
         self.peering_forwarded(Some(relation), plaintext.len());
         self.peering
