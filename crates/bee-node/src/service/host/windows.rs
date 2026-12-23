@@ -433,7 +433,7 @@ impl Host {
                 .management_state()
                 .and_then(|state| state.peering_relation(&relation.bytes()).cloned())
                 .is_some_and(|entry| entry.relation.active_at(wall));
-            if !active {
+            if !active || !node.privacy_member_eligible(node.id(), wall) || !node.privacy_member_eligible(peer, wall) {
                 continue;
             }
             if let Err(error) = node.check_management_access(peer, false, Some(now)) {
@@ -442,6 +442,15 @@ impl Host {
             }
             if let Err(error) = node.check_packet_acl(peer, false, &packet, Some(now)) {
                 node.record_drop(error);
+                continue;
+            }
+            if flow.protocol == 6
+                && !matches!(
+                    node.service_external_tcp_allowed(flow.destination_port, wall, now),
+                    Ok(true)
+                )
+            {
+                node.record_drop(Error::Rpc(bee_core::RpcFailure::ServiceAclDenied));
                 continue;
             }
             match self.device.write(&packet) {
