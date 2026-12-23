@@ -875,6 +875,7 @@ impl Node {
             destination_port,
         };
         let key = PeeringFlowKey::from_request(&request);
+        let directory_group = self.peering_directory_member_group(relation, session.remote, wall);
         let existing = self
             .peering
             .enforcement
@@ -905,7 +906,8 @@ impl Node {
             .filter(|member| member.data)
             .ok_or(Error::Rpc(denied))?;
         let mut canonical = request;
-        let (original_key, local_is_initiator) = if let Some((original, active, reverse)) = existing {
+        let (original_key, local_is_initiator, active_rule_group) = if let Some((original, active, reverse)) = existing
+        {
             if reverse && initiation {
                 return Err(Error::Rpc(denied));
             }
@@ -924,9 +926,14 @@ impl Node {
             canonical.target_address = original.destination;
             canonical.source_port = original.source_port;
             canonical.destination_port = original.destination_port;
+            let rule_group = match &rule_entry.rule.target {
+                bee_core::management::PeeringMemberSelector::Dynamic { group: Some(group), .. } => Some(*group),
+                _ => None,
+            };
             (
                 Some(original),
                 rule_entry.rule.direction == AccessDirection::LocalToRemote,
+                rule_group,
             )
         } else {
             if protocol == PROTOCOL_TCP && !initiation
@@ -934,7 +941,7 @@ impl Node {
             {
                 return Err(Error::Rpc(denied));
             }
-            (None, outbound)
+            (None, outbound, None)
         };
         canonical.direction = AccessDirection::LocalToRemote;
         let matches = |credential: &&PeeringAccessCredential| {
@@ -957,7 +964,7 @@ impl Node {
             .max_by_key(|credential| (credential.generation, credential.policy_version))
             .ok_or(Error::Rpc(denied))?;
         let remote_group = if local_is_initiator {
-            None
+            directory_group.or(active_rule_group)
         } else {
             credential.subject_group
         };

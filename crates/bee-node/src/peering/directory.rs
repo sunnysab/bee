@@ -109,6 +109,45 @@ impl Node {
         }
     }
 
+    pub(crate) fn peering_directory_member_group(
+        &mut self,
+        relation: PeeringRelationId,
+        node: bee_core::NodeId,
+        wall: u64,
+    ) -> Option<u32> {
+        let (active, relation_generation, relation_op, policy_op) = {
+            let state = self.management_state()?;
+            let relation_entry = state.peering_relation(&relation.bytes())?;
+            let policy_op = state
+                .peering_discovery(&relation.bytes())
+                .map_or(OpId::NONE, |entry| entry.op);
+            (
+                relation_entry.relation.active_at(wall),
+                relation_entry.relation.generation,
+                relation_entry.op,
+                policy_op,
+            )
+        };
+        if !active {
+            return None;
+        }
+        let key = DirectoryCacheKey {
+            relation,
+            relation_generation,
+            relation_op,
+            requester: self.id(),
+            purpose: PeeringPurpose::Discovery,
+            policy_op,
+        };
+        let cached = self.peering.enforcement.directory.get(&key, wall)?;
+        let record = cached.as_ref()?;
+        record
+            .members
+            .iter()
+            .find(|member| member.node == node)
+            .and_then(|member| member.group)
+    }
+
     pub(crate) fn directory_datagram(
         &mut self,
         socket_index: usize,
