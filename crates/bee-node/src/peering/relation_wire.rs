@@ -41,6 +41,7 @@ struct RelationPending {
     handshake: RelationHandshake,
     role: PendingRole,
     local_expires: u64,
+    started: u64,
 }
 
 struct RelationSession {
@@ -64,6 +65,12 @@ impl RelationWireState {
         self.inbox.retain(|(entry, _, _)| *entry != relation);
     }
 
+    pub(crate) fn prune(&mut self, wall: u64) {
+        self.pending
+            .retain(|_, pending| pending.started.saturating_add(10) > wall);
+        self.sessions.retain(|_, session| session.expires > wall);
+    }
+
     pub(crate) fn needs_member_credential(&self, relation: PeeringRelationId, wall: u64) -> bool {
         !self
             .local_credentials
@@ -83,7 +90,10 @@ impl RelationWireState {
                 (*entry_relation == relation
                     && *expires > wall
                     && *peer != local
-                    && !self.sessions.contains_key(&(relation, *peer))
+                    && !self
+                        .sessions
+                        .get(&(relation, *peer))
+                        .is_some_and(|session| session.expires > wall)
                     && !self.pending.contains_key(&(relation, *endpoint, *socket)))
                 .then_some((*peer, *socket, *endpoint))
             })
@@ -265,16 +275,17 @@ impl Node {
             .filter(|credential| credential.expires > wall && credential.data)
             .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
         let key = (relation, endpoint, socket);
-        if self.peering.enforcement.relation_wire.pending.contains_key(&key)
-            || self
-                .peering
-                .enforcement
-                .relation_wire
+        let wire = &mut self.peering.enforcement.relation_wire;
+        wire.prune(wall);
+        if wire.pending.contains_key(&key)
+            || wire
                 .sessions
-                .contains_key(&(relation, peer))
+                .get(&(relation, peer))
+                .is_some_and(|session| session.expires > wall)
         {
             return Err(Error::Rpc(RpcFailure::Conflict));
         }
+        wire.sessions.remove(&(relation, peer));
         let mut handshake = RelationHandshake::initiator(&self.identity, relation, peer)?;
         let message = handshake.write(None, wall)?;
         let frame = RelationHandshakeFrame {
@@ -290,6 +301,7 @@ impl Node {
                 handshake,
                 role: PendingRole::Initiator { remote: peer },
                 local_expires: local.expires,
+                started: wall,
             },
         );
         Ok(())
@@ -442,7 +454,13 @@ impl Node {
         }
         let (remote_network, remote_root, relation_expires) = self.relation_context(relation, wall)?;
         let key = (relation, address, socket_index);
-        let pending = self.peering.enforcement.relation_wire.pending.remove(&key);
+        let pending = self
+            .peering
+            .enforcement
+            .relation_wire
+            .pending
+            .remove(&key)
+            .filter(|pending| pending.started.saturating_add(10) > wall);
         let mut response = None;
         if let Some(pending) = pending {
             let expected = match &pending.role {
@@ -558,6 +576,7 @@ impl Node {
                     handshake,
                     role: PendingRole::Responder { remote: frame.peer },
                     local_expires: local.expires,
+                    started: wall,
                 },
             );
         }

@@ -67,6 +67,7 @@ impl Node {
         };
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         for relation in relations {
+            self.peering.enforcement.relation_wire.prune(wall);
             if self.peering_can_issue_purpose(
                 relation,
                 bee_core::peering::authorization::DELEGATION_PURPOSE_MEMBER,
