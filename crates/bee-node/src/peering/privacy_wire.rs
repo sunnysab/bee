@@ -89,13 +89,21 @@ struct HolderSession {
 
 impl PrivacyWireState {
     pub(crate) fn has_active_holder(&self, relation: PeeringRelationId, wall: u64) -> bool {
+        self.holder_expiry(relation, wall).is_some()
+    }
+
+    pub(crate) fn holder_expiry(&self, relation: PeeringRelationId, wall: u64) -> Option<u64> {
         self.holders
             .values()
-            .any(|session| session.relation == relation && session.expires > wall)
-            || self
-                .holder_pending
-                .values()
-                .any(|pending| pending.relation == relation && pending.expires > wall)
+            .filter(|session| session.relation == relation && session.expires > wall)
+            .map(|session| session.expires)
+            .chain(
+                self.holder_pending
+                    .values()
+                    .filter(|pending| pending.relation == relation && pending.expires > wall)
+                    .map(|pending| pending.expires),
+            )
+            .max()
     }
 
     pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
@@ -325,8 +333,14 @@ impl Node {
         relation: PeeringRelationId,
         wall: u64,
     ) -> Result<Option<RelayId>> {
+        const ROTATE_BEFORE_SECS: u64 = 30;
         if !self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_RELAY, wall)
-            || self.peering.enforcement.privacy.has_active_holder(relation, wall)
+            || self
+                .peering
+                .enforcement
+                .privacy
+                .holder_expiry(relation, wall)
+                .is_some_and(|expires| expires > wall.saturating_add(ROTATE_BEFORE_SECS))
         {
             return Ok(None);
         }
@@ -1737,8 +1751,12 @@ mod tests {
     }
 
     fn deliver(node: &mut Node, remote: SocketAddr, bytes: Vec<u8>) {
+        deliver_at(node, remote, bytes, WALL);
+    }
+
+    fn deliver_at(node: &mut Node, remote: SocketAddr, bytes: Vec<u8>, wall: u64) {
         let mut bytes = bytes;
-        node.datagram_at(0, remote, &mut bytes, WALL, 0, true).unwrap();
+        node.datagram_at(0, remote, &mut bytes, wall, 0, true).unwrap();
     }
 
     fn ipv4_packet(payload: &[u8]) -> Vec<u8> {
@@ -1953,13 +1971,13 @@ mod tests {
             .relation_wire
             .index_directory(&candidate_record(y_id), 0);
 
-        let mut handshake = |node: &mut Node| {
+        let handshake = |node: &mut Node, provider: &mut Node, wall: u64| {
             let relay_id = node
-                .privacy_relay_auto_start(relation, WALL)
+                .privacy_relay_auto_start(relation, wall)
                 .unwrap()
                 .expect("automatic privacy relay start");
-            let (remote, registration) = receive(&mut b);
-            let (_, first_handshake) = receive(&mut b);
+            let (remote, registration) = receive(provider);
+            let (_, first_handshake) = receive(provider);
             assert!(!registration.windows(32).any(|window| window == x_id || window == y_id));
             assert!(
                 !first_handshake
@@ -1967,19 +1985,23 @@ mod tests {
                     .any(|window| window == x_id || window == y_id || window == b_id)
             );
             let mut replay = registration.clone();
-            deliver(&mut b, remote, registration);
-            deliver(&mut b, remote, first_handshake);
+            deliver_at(provider, remote, registration, wall);
+            deliver_at(provider, remote, first_handshake, wall);
             let (from_b, second) = receive(node);
-            deliver(node, from_b, second);
-            let (remote, third) = receive(&mut b);
-            deliver(&mut b, remote, third);
+            deliver_at(node, from_b, second, wall);
+            let (remote, third) = receive(provider);
+            deliver_at(provider, remote, third, wall);
             let mut replay_source = remote;
             replay_source.set_port(remote.port().wrapping_add(1));
-            assert!(b.datagram_at(0, replay_source, &mut replay, WALL, 0, true).is_err());
+            assert!(
+                provider
+                    .datagram_at(0, replay_source, &mut replay, wall, 0, true)
+                    .is_err()
+            );
             relay_id
         };
-        let relay_x = handshake(&mut x);
-        let relay_y = handshake(&mut y);
+        let relay_x = handshake(&mut x, &mut b, WALL);
+        let relay_y = handshake(&mut y, &mut b, WALL);
         x.peering_prepare_member_credential(relation, None, true, false, WALL)
             .unwrap();
         y.peering_prepare_member_credential(relation, None, true, false, WALL)
@@ -2209,6 +2231,11 @@ mod tests {
         );
         assert!(!b.peering.enforcement.privacy.providers.is_empty());
         assert!(!b.peering.enforcement.privacy.endpoints.is_empty());
+
+        let rotated_relay = handshake(&mut x, &mut b, WALL + 95);
+        assert_ne!(rotated_relay, relay_x);
+        assert!(x.peering.enforcement.privacy.holder_expiry(relation, WALL + 95) > Some(WALL + 125));
+        assert!(x.privacy_relay_auto_start(relation, WALL + 95).unwrap().is_none());
 
         x.privacy_relay_close(relay_x, b_address, 0, x_circuit, WALL, 0)
             .unwrap();
