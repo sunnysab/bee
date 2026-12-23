@@ -1,6 +1,6 @@
-import type { NodeStatus, PeeringMapping, PeeringPurposeStatus, PeeringRelationStatus } from '../../api/types'
+import type { NodeStatus, PeeringPurposeStatus, PeeringRelationStatus } from '../../api/types'
 import { formatBytes } from '../../lib/format'
-import { Empty, FactRow, Section, StatusText } from '../../shell/primitives'
+import { FactRow, Section, StatusText } from '../../shell/primitives'
 
 const preferences = { auto: '自动选择', kernel: '指定内核', userspace: '指定用户态' }
 
@@ -42,52 +42,6 @@ function selection(node: NodeStatus) {
   return `${role} · ${active ? '活跃' : '未活跃'}`
 }
 
-function handshake(state: string) {
-  switch (state) {
-    case 'established': return <StatusText tone="success">已建立</StatusText>
-    case 'handshaking': return '握手中'
-    case 'waiting': return '等待握手'
-    case 'not_applicable': return '不适用'
-    default: return state ?? '—'
-  }
-}
-
-function GatewaySelection({ mapping }: { mapping: PeeringMapping }) {
-  const { gateway_candidates, selected_gateway, selected_context } = mapping
-  if (!gateway_candidates) return null
-  return (
-    <>
-      {selected_gateway === null && selected_context === null ? (
-        <FactRow label="成员选择">
-          <StatusText tone="warning">未选中网关</StatusText>
-        </FactRow>
-      ) : (
-        <>
-          <FactRow label="已选网关" mono>{selected_gateway ?? '未报告'}</FactRow>
-          <FactRow label="已选上下文" mono>{selected_context ?? '未报告'}</FactRow>
-        </>
-      )}
-      <p className="py-2 text-sm text-[var(--muted-fg)]">
-        可达性公告和成员选择都不能证明业务已获授权。请按已选上下文核对两侧网关的会话和转发规则。
-      </p>
-      <ul className="flex flex-col gap-2">
-        {gateway_candidates.map(({ gateway, context, advertised }) => (
-          <li key={`${gateway}/${context}`} className="rounded-[var(--radius-group)] bg-[var(--hover)] px-3 py-2">
-            <div className="flex flex-wrap items-center gap-3 text-sm">
-              {gateway === selected_gateway && context === selected_context && (
-                <StatusText tone="honey">成员已选</StatusText>
-              )}
-              可达性公告 · {advertised == null ? '未报告' : advertised ? '有效' : '未见有效公告'}
-            </div>
-            <FactRow label="候选网关" mono>{gateway}</FactRow>
-            <FactRow label="候选上下文" mono>{context}</FactRow>
-          </li>
-        ))}
-      </ul>
-    </>
-  )
-}
-
 const purposeNames: Array<[keyof Pick<PeeringRelationStatus, 'discovery' | 'access' | 'relay' | 'resources'>, string]> = [
   ['discovery', '发现'],
   ['access', '访问'],
@@ -114,7 +68,6 @@ function purposeTone(purpose: PeeringPurposeStatus) {
 
 export function DataplaneTab({ node }: { node: NodeStatus }) {
   const { kernel_dataplane: kernel, peering } = node
-  const mappings = peering?.mappings
   const relations = peering?.relations
   return (
     <>
@@ -149,41 +102,8 @@ export function DataplaneTab({ node }: { node: NodeStatus }) {
           )}
         </div>
       </Section>
-      <Section title="跨网映射" meta={mappings ? `${mappings.length} 条` : undefined}>
-        {mappings?.length ? mappings.map((mapping) => {
-          const { role, traffic, last_rejection } = mapping
-          return (
-            <article key={mapping.context} className="border-t border-[var(--border)] py-2">
-              <FactRow label={mapping.gateway_candidates ? '主网关上下文' : '跨网上下文'} mono>
-                {mapping.context ?? '—'}
-              </FactRow>
-              <FactRow label="本机角色">
-                {role === 'gateway' ? '网关' : role === 'member' ? '普通成员' : role ?? '—'}
-              </FactRow>
-              <FactRow label={mapping.gateway_candidates ? '本地主网关' : '本地网关'} mono>
-                {mapping.local_gateway ?? '—'}
-              </FactRow>
-              <GatewaySelection mapping={mapping} />
-              <FactRow label="网关握手">{handshake(mapping.handshake)}</FactRow>
-              <FactRow label="最后拒绝" mono>
-                {last_rejection ? (
-                  <StatusText tone="destructive">{last_rejection}</StatusText>
-                ) : last_rejection === null ? '无' : '—'}
-              </FactRow>
-              {traffic && (
-                <>
-                  <FactRow label="跨网发送">{traffic.tx_frames ?? '—'} 帧 · {formatBytes(traffic.tx_bytes)}</FactRow>
-                  <FactRow label="跨网接收">{traffic.rx_frames ?? '—'} 帧 · {formatBytes(traffic.rx_bytes)}</FactRow>
-                </>
-              )}
-            </article>
-          )
-        }) : (
-          <Empty>{peering?.configured === false ? '本机未配置跨网映射。' : '节点未报告跨网映射详情。'}</Empty>
-        )}
-      </Section>
       {relations?.length ? (
-        <Section title="统一跨网关系" meta={`${relations.length} 条`}>
+        <Section title="跨网关系" meta={`${relations.length} 条`}>
           {relations.map((relation) => (
             <article key={relation.relation} className="border-t border-[var(--border)] py-2">
               <FactRow label="关系 ID" mono>{relation.relation}</FactRow>

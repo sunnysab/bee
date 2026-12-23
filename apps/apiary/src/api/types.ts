@@ -93,18 +93,6 @@ interface KernelRole {
   active: boolean
 }
 
-export interface PeeringMapping {
-  context: string
-  local_gateway: string
-  gateway_candidates?: { gateway: string; context: string; advertised: boolean }[]
-  selected_gateway?: string | null
-  selected_context?: string | null
-  role: string
-  handshake: string
-  last_rejection?: string | null
-  traffic?: { tx_frames: number; tx_bytes: number; rx_frames: number; rx_bytes: number } | null
-}
-
 export interface PeeringPurposeStatus {
   approved: boolean
   state: string
@@ -153,7 +141,7 @@ export interface NodeStatus {
     error?: string
     counters?: Record<string, number>
   } | null
-  peering?: { configured: boolean; mappings: PeeringMapping[]; relations?: PeeringRelationStatus[] }
+  peering?: { configured: boolean; relations?: PeeringRelationStatus[] }
   node_id: Hex32
   network_id: Hex6
   alias: string | null

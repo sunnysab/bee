@@ -76,8 +76,6 @@ const SESSION_READY_FIXED: usize = 66;
 pub const PATH_MTU_PROFILE_TLV: u16 = 0x800b;
 /// 下游可承载的 Mesh 帧长，0 表示不可用。
 pub const PATH_MTU_TLV: u16 = 0x800c;
-/// 仅在已认证的直连动态 peering 上传输跨网拓扑记录。
-pub const CROSS_LINK_CODE: u8 = 0x1a;
 /// The only accepted `BENCH_CAPABILITY_TLV` value, and its length is 1.
 const BENCH_CAPABILITY_VALUE: u8 = 1;
 
@@ -1360,54 +1358,6 @@ impl Payload {
         }
         Ok(())
     }
-}
-
-/// 与具体动态 peering 握手绑定的跨网拓扑记录。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CrossLink<'a> {
-    pub handshake: [u8; 16],
-    pub epoch: [u8; 16],
-    pub record: &'a [u8],
-}
-
-/// 编码与具体动态 peering 握手绑定的跨网拓扑记录。
-pub fn encode_cross_link(payload: &CrossLink<'_>) -> Result<Vec<u8>, ControlError> {
-    if payload.handshake == [0; 16]
-        || payload.epoch == [0; 16]
-        || !(1..=AUTONOMY_RECORD_MAX).contains(&payload.record.len())
-    {
-        return Err(invalid("cross link fields"));
-    }
-    let mut out = Vec::with_capacity(36 + payload.record.len());
-    out.extend(payload.handshake);
-    out.extend(payload.epoch);
-    out.extend(u16_len(payload.record.len())?.to_be_bytes());
-    out.extend(payload.record);
-    out.extend([0, 0]);
-    Ok(out)
-}
-
-/// 严格读取跨网载荷；返回的记录仍须验证签名和会话来源。
-pub fn decode_cross_link(payload: &[u8]) -> Result<CrossLink<'_>, ControlError> {
-    let mut cursor = Cursor(payload);
-    let handshake = cursor.array()?;
-    let epoch = cursor.array()?;
-    let len = usize::from(cursor.u16()?);
-    if handshake == [0; 16] || epoch == [0; 16] || !(1..=AUTONOMY_RECORD_MAX).contains(&len) {
-        return Err(invalid("cross link fields"));
-    }
-    let record = cursor.take(len)?;
-    if cursor.u16()? != 0 {
-        return Err(ControlError::Extensions("cross link extensions must be empty"));
-    }
-    if !cursor.0.is_empty() {
-        return Err(ControlError::TrailingBytes);
-    }
-    Ok(CrossLink {
-        handshake,
-        epoch,
-        record,
-    })
 }
 
 impl Candidate {

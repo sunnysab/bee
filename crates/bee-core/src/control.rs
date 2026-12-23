@@ -110,30 +110,6 @@ impl ControlSender {
         encode_body(identity, context, recipient, (payload.code(), &p), now, slot, UDP_MAX)
     }
 
-    /// 在签名控制信封中发送绑定到动态 peering 会话的跨网拓扑记录。
-    pub fn encode_cross_link(
-        &mut self,
-        identity: &Identity,
-        context: [u8; 32],
-        recipient: NodeId,
-        payload: &bee_wire::control::CrossLink<'_>,
-        now: u64,
-    ) -> Result<Vec<u8>> {
-        let payload = bee_wire::control::encode_cross_link(payload)?;
-        let slot = self.next_id()?;
-        let mut frame = encode_body(
-            identity,
-            context,
-            recipient,
-            (bee_wire::control::CROSS_LINK_CODE, &payload),
-            now,
-            slot,
-            UDP_MAX,
-        )?;
-        frame[6] = 1;
-        Ok(frame)
-    }
-
     pub fn encode_with_limit(
         &mut self,
         identity: &Identity,

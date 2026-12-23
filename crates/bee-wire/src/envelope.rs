@@ -31,10 +31,7 @@ impl Header {
     fn validate(&self) -> Result<(), WireError> {
         if !(1..=0x1b).contains(&self.message_type)
             || !(1..=8).contains(&self.hop_limit)
-            || (matches!(
-                self.message_type,
-                crate::control::CROSS_LINK_CODE | crate::control::multicast::MESSAGE_TYPE
-            ) && self.hop_limit != 1)
+            || (self.message_type == crate::control::multicast::MESSAGE_TYPE && self.hop_limit != 1)
             || (self.message_type == crate::control::multicast::MESSAGE_TYPE
                 && HEADER_LEN + self.body_len as usize > UDP_MAX)
             || (self.body_len as usize) < BODY_MIN
@@ -178,7 +175,7 @@ mod tests {
         );
         assert!(
             Header {
-                message_type: crate::control::CROSS_LINK_CODE,
+                message_type: crate::control::multicast::MESSAGE_TYPE,
                 hop_limit: 2,
                 ..header.clone()
             }
