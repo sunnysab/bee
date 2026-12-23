@@ -1032,6 +1032,18 @@ impl Bridge {
                 }
                 continue;
             }
+            if let Some(peer) = node.privacy_relay_member_route(flow.destination, clock.0) {
+                if !node.peering_relation_owns_address(flow.source, clock.0) {
+                    self.stats.dropped += 1;
+                    continue;
+                }
+                self.flush_member_batch(node, &mut batch, now)?;
+                if let Err(error) = self.local_privacy_relay(node, peer, packet, clock) {
+                    self.stats.dropped += 1;
+                    node.record_drop(error);
+                }
+                continue;
+            }
             if !addresses.contains_key(&flow.destination)
                 && node
                     .peering_import(flow.destination)

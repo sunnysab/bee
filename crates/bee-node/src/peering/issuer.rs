@@ -6,9 +6,11 @@ use bee_core::{
     peering::{
         authorization::{
             DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_DISCOVERY, DELEGATION_PURPOSE_MEMBER,
-            PeeringAccessCredential, PeeringAccessQuery, PeeringIssuerDelegation, PeeringRelationId,
+            DELEGATION_PURPOSE_RELAY, PeeringAccessCredential, PeeringAccessQuery, PeeringIssuerDelegation,
+            PeeringRelationId,
         },
         discovery::{DirectoryQuery, DirectoryRecord},
+        privacy_relay::RelayCredential,
         relation_link::PeeringMemberCredential,
     },
 };
@@ -120,6 +122,19 @@ impl Node {
         }
         let delegation = self.peering_delegation(relation, DELEGATION_PURPOSE_ACCESS, wall)?;
         query.with_delegation(delegation)?.sign(&self.identity)
+    }
+
+    pub(crate) fn sign_peering_relay_credential(
+        &self,
+        credential: RelayCredential,
+        relation: PeeringRelationId,
+        wall: u64,
+    ) -> Result<RelayCredential> {
+        if let Some(root) = self.management_signer() {
+            return credential.sign(root);
+        }
+        let delegation = self.peering_delegation(relation, DELEGATION_PURPOSE_RELAY, wall)?;
+        credential.with_delegation(delegation)?.sign(&self.identity)
     }
 
     pub(crate) fn sign_peering_member_credential(

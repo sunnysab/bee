@@ -5,7 +5,7 @@
 
 use crate::Node;
 use bee_core::{
-    Error, NetworkId, Result, RpcFailure,
+    Error, NetworkId, NodeId, Result, RpcFailure,
     identity::Identity,
     management::RelayPolicyRole,
     peering::{
@@ -203,6 +203,104 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// 使用本机签发资格和本机治理策略生成短期临时凭据，发起注册与独立 Noise 握手。
+    ///
+    /// 调用方只提供关系、提供者和运输地址；临时密钥、RelayID、额度和期限在本机生成，
+    /// 真实成员身份不会交给提供者。
+    #[allow(clippy::too_many_arguments)]
+    pub fn privacy_relay_issue_and_start(
+        &mut self,
+        relation: PeeringRelationId,
+        provider: NodeId,
+        socket: usize,
+        provider_address: SocketAddr,
+        wall: u64,
+        now: u64,
+    ) -> Result<RelayId> {
+        let (network, generation, policy_version, max_circuits, max_pending, max_bytes_per_sec, expires) = {
+            let state = self
+                .management_state()
+                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+            let entry = state
+                .peering_relation(&relation.bytes())
+                .filter(|entry| entry.relation.active_at(wall))
+                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+            if entry.relation.id(state.network(), state.root()).ok() != Some(relation) {
+                return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+            }
+            let member_node = self.id();
+            let member = state
+                .member(&member_node, wall)
+                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+            let member_info = PeeringMemberInfo {
+                node: member_node,
+                group: member.group.map(|group| group.get()),
+                active: true,
+            };
+            let provider_info = PeeringMemberInfo {
+                node: provider,
+                group: None,
+                active: true,
+            };
+            let borrow = state
+                .peering_relay_policy(&relation.bytes(), RelayPolicyRole::Borrow)
+                .map(|entry| &entry.policy)
+                .filter(|policy| {
+                    policy.enabled
+                        && (policy.valid_until == u64::MAX || policy.valid_until > wall)
+                        && policy.members.matches(&member_info)
+                        && policy.providers.matches(&provider_info)
+                })
+                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+            let resources = state
+                .peering_resources(&relation.bytes())
+                .map(|entry| &entry.policy)
+                .filter(|policy| {
+                    policy.enabled
+                        && policy.relay_forward
+                        && (policy.valid_until == u64::MAX || policy.valid_until > wall)
+                })
+                .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
+            let max_circuits = borrow.max_circuits.min(resources.max_circuits);
+            let max_pending = borrow.max_pending.min(resources.max_pending);
+            let max_bytes_per_sec = borrow.max_bytes_per_sec.min(resources.max_bytes_per_sec);
+            if max_circuits == 0 || max_bytes_per_sec == 0 {
+                return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+            }
+            let deadline = wall.saturating_add(120);
+            let expires = deadline.min(borrow.valid_until).min(resources.valid_until);
+            if expires <= wall {
+                return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+            }
+            (
+                state.network(),
+                entry.relation.generation,
+                borrow.version,
+                max_circuits,
+                max_pending,
+                max_bytes_per_sec,
+                expires,
+            )
+        };
+        let holder = Identity::generate()?;
+        let not_before = wall.saturating_sub(30);
+        let credential = RelayCredential::new(
+            relation,
+            network,
+            provider,
+            &holder,
+            generation,
+            policy_version,
+            max_circuits,
+            max_pending,
+            max_bytes_per_sec,
+            not_before,
+            expires,
+        )?;
+        let credential = self.sign_peering_relay_credential(credential, relation, wall)?;
+        self.privacy_relay_start(&holder, &credential, socket, provider_address, wall, now)
     }
 
     /// 借用侧以临时身份发起注册、独立 Noise 握手；完成前不会派生任何实名会话。
@@ -1653,64 +1751,29 @@ mod tests {
         );
 
         let b_address = b.transports.udp_local(0).unwrap();
-        let holder_x = Identity::generate().unwrap();
-        let holder_y = Identity::generate().unwrap();
-        let credential_x = bee_core::peering::privacy_relay::RelayCredential::new(
-            relation,
-            [1; 6],
-            b_id,
-            &holder_x,
-            1,
-            1,
-            4,
-            2,
-            2048,
-            WALL - 1,
-            WALL + 200,
-        )
-        .unwrap()
-        .sign(&root_a)
-        .unwrap();
-        let credential_y = bee_core::peering::privacy_relay::RelayCredential::new(
-            relation,
-            [1; 6],
-            b_id,
-            &holder_y,
-            1,
-            1,
-            4,
-            2,
-            2048,
-            WALL - 1,
-            WALL + 200,
-        )
-        .unwrap()
-        .sign(&root_a)
-        .unwrap();
 
-        let mut handshake =
-            |holder: &Identity, credential: &bee_core::peering::privacy_relay::RelayCredential, node: &mut Node| {
-                let relay_id = node
-                    .privacy_relay_start(holder, credential, 0, b_address, WALL, 0)
-                    .unwrap();
-                let (remote, registration) = receive(&mut b);
-                let (_, first_handshake) = receive(&mut b);
-                assert!(!registration.windows(32).any(|window| window == x_id || window == y_id));
-                assert!(
-                    !first_handshake
-                        .windows(32)
-                        .any(|window| window == x_id || window == y_id || window == b_id)
-                );
-                deliver(&mut b, remote, registration);
-                deliver(&mut b, remote, first_handshake);
-                let (from_b, second) = receive(node);
-                deliver(node, from_b, second);
-                let (remote, third) = receive(&mut b);
-                deliver(&mut b, remote, third);
-                relay_id
-            };
-        let relay_x = handshake(&holder_x, &credential_x, &mut x);
-        let relay_y = handshake(&holder_y, &credential_y, &mut y);
+        let mut handshake = |node: &mut Node| {
+            let relay_id = node
+                .privacy_relay_issue_and_start(relation, b_id, 0, b_address, WALL, 0)
+                .unwrap();
+            let (remote, registration) = receive(&mut b);
+            let (_, first_handshake) = receive(&mut b);
+            assert!(!registration.windows(32).any(|window| window == x_id || window == y_id));
+            assert!(
+                !first_handshake
+                    .windows(32)
+                    .any(|window| window == x_id || window == y_id || window == b_id)
+            );
+            deliver(&mut b, remote, registration);
+            deliver(&mut b, remote, first_handshake);
+            let (from_b, second) = receive(node);
+            deliver(node, from_b, second);
+            let (remote, third) = receive(&mut b);
+            deliver(&mut b, remote, third);
+            relay_id
+        };
+        let relay_x = handshake(&mut x);
+        let relay_y = handshake(&mut y);
         x.peering_prepare_member_credential(relation, None, true, false, WALL)
             .unwrap();
         y.peering_prepare_member_credential(relation, None, true, false, WALL)
@@ -1865,6 +1928,8 @@ mod tests {
             bee_platform::routes::Routes::new(std::process::id(), 2, "test").unwrap(),
         );
         let syn = tcp_packet([10, 1, 0, 1], [10, 1, 0, 2], 30000, 8443, 0x02, 10, 0);
+        assert!(x.peering_relation_route(syn_destination(&syn), WALL).is_none());
+        assert_eq!(x.privacy_relay_member_route(syn_destination(&syn), WALL), Some(y_id));
         x_bridge.test_privacy_relay_send(&mut x, &syn, (WALL, 0)).unwrap();
         let (remote, frame) = receive(&mut b);
         assert!(frame.starts_with(b"PRT1"));
@@ -1908,5 +1973,9 @@ mod tests {
         );
         assert!(b.peering.enforcement.privacy.providers.is_empty());
         assert!(b.privacy_relay_delivered().is_empty());
+    }
+
+    fn syn_destination(packet: &[u8]) -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]))
     }
 }
