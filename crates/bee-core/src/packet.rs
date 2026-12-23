@@ -186,6 +186,18 @@ impl<'a> PacketView<'a> {
         }
     }
 
+    /// 跨网关联检查接受 TCP/UDP、ICMP Echo 和引文可完整解析的 ICMP 差错；分片与不完整头仍拒绝。
+    pub fn firewall_related_transport(self) -> Option<TransportView<'a>> {
+        if self.has_ipv4_options() {
+            return None;
+        }
+        let transport = self.inspect_transport(true)?;
+        match transport.ports() {
+            Some((src, dst)) if src != 0 && dst != 0 => Some(transport),
+            _ => (transport.echo().is_some() || transport.icmp_quote().is_ok()).then_some(transport),
+        }
+    }
+
     /// 与现有 bridge 的 `ip_flow` 判定一致，包括对 UDP 零源端口和 ICMP 差错的处理。
     pub fn tun_transport(self) -> Result<TransportView<'a>> {
         if self.has_ipv4_options() || self.v4_fragment_field & 0xbfff != 0 {
@@ -388,5 +400,103 @@ impl<'a> TransportView<'a> {
             }
         };
         Ok(&quote[..declared.min(quote.len())])
+    }
+}
+
+/// 从 ICMP 差错的引文中还原原始流端点；要求无选项、无分片且传输层头足够定位端口或标识。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotedTransport {
+    pub source: IpAddr,
+    pub destination: IpAddr,
+    pub protocol: u8,
+    pub source_port: u16,
+    pub destination_port: u16,
+    pub echo: Option<(u16, u16)>,
+}
+
+/// 解析 ICMP 引用的原始 IP 头与传输层前缀；不完整、带选项、分片或非流的引文一律拒绝。
+pub fn parse_quoted_transport(bytes: &[u8]) -> Result<QuotedTransport> {
+    let bad = || {
+        Error::Decode(DecodeError::InvalidValue {
+            field: "ICMP quoted packet",
+            reason: "invalid or incomplete quoted header",
+        })
+    };
+    let word = |offset: usize| u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
+    let (v4, header_len, declared_len, protocol, source, destination) = match bytes.first().map(|byte| byte >> 4) {
+        Some(4) if bytes.len() >= 28 => {
+            if bytes[0] & 15 != 5 || word(6) & 0x3fff != 0 {
+                return Err(bad());
+            }
+            let declared = usize::from(word(2));
+            if declared < 28 {
+                return Err(bad());
+            }
+            (
+                true,
+                20usize,
+                declared,
+                bytes[9],
+                IpAddr::V4(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15])),
+                IpAddr::V4(Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19])),
+            )
+        }
+        Some(6) if bytes.len() >= 48 => {
+            let payload_len = usize::from(word(4));
+            if payload_len < 8 || matches!(bytes[6], 0 | 43 | 44 | 50 | 51 | 60 | 135 | 139 | 140 | 253 | 254) {
+                return Err(bad());
+            }
+            (
+                false,
+                40usize,
+                40 + payload_len,
+                bytes[6],
+                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).unwrap())),
+                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[24..40]).unwrap())),
+            )
+        }
+        _ => return Err(bad()),
+    };
+    let available = bytes.len().min(declared_len);
+    if available < header_len + 4 {
+        return Err(bad());
+    }
+    let payload = &bytes[header_len..available];
+    match protocol {
+        6 | 17 => {
+            let source_port = u16::from_be_bytes([payload[0], payload[1]]);
+            let destination_port = u16::from_be_bytes([payload[2], payload[3]]);
+            if source_port == 0 || destination_port == 0 {
+                return Err(bad());
+            }
+            Ok(QuotedTransport {
+                source,
+                destination,
+                protocol,
+                source_port,
+                destination_port,
+                echo: None,
+            })
+        }
+        1 | 58 => {
+            if payload.len() < 8 || payload[1] != 0 {
+                return Err(bad());
+            }
+            if !matches!((v4, payload[0]), (true, 8) | (false, 128) | (true, 0) | (false, 129)) {
+                return Err(bad());
+            }
+            Ok(QuotedTransport {
+                source,
+                destination,
+                protocol,
+                source_port: 0,
+                destination_port: 0,
+                echo: Some((
+                    u16::from_be_bytes([payload[4], payload[5]]),
+                    u16::from_be_bytes([payload[6], payload[7]]),
+                )),
+            })
+        }
+        _ => Err(bad()),
     }
 }
