@@ -57,21 +57,8 @@ impl EnforcementState {
         if !self.credentials.contains_key(&digest) && self.credentials.len() >= ACCESS_CREDENTIAL_LIMIT {
             return Err(Error::Rpc(RpcFailure::ResourceExhausted));
         }
-        let advances = self.credentials.values().any(|old| {
-            old.relation == credential.relation
-                && old.issuing_network == credential.issuing_network
-                && old.subject == credential.subject
-                && old.target == credential.target
-                && old.source == credential.source
-                && old.destination == credential.destination
-                && old.protocol == credential.protocol
-                && old.source_ports == credential.source_ports
-                && old.destination_ports == credential.destination_ports
-                && (old.generation, old.policy_version) < (credential.generation, credential.policy_version)
-        });
-        if advances {
-            self.flows.remove_relation(credential.relation);
-        }
+        // 新凭据只替换材料；已有流在每次转发时重新核对全部规则、成员组、
+        // 凭据和撤销水位，不能仅因版本递增就把仍获许可的长连接丢弃。
         self.credentials.insert(digest, credential);
         Ok(())
     }
@@ -238,6 +225,8 @@ mod tests {
                 1,
                 1,
                 30,
+                30,
+                false,
                 10,
             )
             .unwrap();
@@ -526,9 +515,10 @@ mod tests {
         .unwrap();
         node.install_peering_access_credential(&newer.encode().unwrap(), [2; 6], relation, remote_root.public(), wall)
             .unwrap();
+        // 凭据续签与同等许可的规则版本更新都不得中断仍然有效的流。
         assert!(
             node.peering_authorize_relation(relation, session, local, true, &packet(true, 0x10), wall)
-                .is_err()
+                .is_ok()
         );
         assert!(
             node.peering_authorize_relation(relation, session, local, false, &packet(false, 2), wall)
@@ -545,7 +535,7 @@ mod tests {
         apply(&mut node, Action::PutPeeringAccessRule(updated));
         assert!(
             node.peering_authorize_relation(relation, session, local, true, &packet(true, 0x10), wall)
-                .is_err()
+                .is_ok()
         );
         assert!(
             node.peering_authorize_relation(relation, session, local, false, &packet(false, 2), wall)
@@ -744,6 +734,361 @@ mod tests {
         assert_eq!(state.channels.channel_count(), 0);
         assert_eq!(state.channels.session_count(), 0);
     }
+
+    #[cfg(target_os = "linux")]
+    fn ipv4_tcp(source: [u8; 4], destination: [u8; 4], source_port: u16, destination_port: u16, flags: u8) -> Vec<u8> {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[32] = 0x50;
+        packet[33] = flags;
+        packet
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ipv4_udp(source: [u8; 4], destination: [u8; 4], source_port: u16, destination_port: u16) -> Vec<u8> {
+        let mut packet = vec![0u8; 28];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+        packet[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        packet[24..26].copy_from_slice(&8u16.to_be_bytes());
+        packet
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn relation_flow_requires_verified_member_group_not_rule_fallback() {
+        use bee_core::{
+            management::{self as gov, Action, DISCOVERY_FIELD_MEMBERS, Effect, Op, OpId, OperationClaims, PERMANENT},
+            peering::{
+                authorization::{
+                    AccessDirection, AccessRequest, PeeringAccessRule, PeeringFlowKey, PeeringMemberSelector,
+                    PeeringPurpose, PortRange,
+                },
+                discovery::{DirectoryCacheKey, DirectoryMember, DirectoryRecord},
+            },
+        };
+        let dir = crate::test_support::TempDir::new("bee-peering-group");
+        let remote_root = Identity::generate().unwrap();
+        let ([mut node, _], _, root, _) = super::super::tests::setup_with_roots(
+            dir.path(),
+            Identity::generate().unwrap(),
+            Identity::generate().unwrap(),
+            None,
+        );
+        let local = node.id();
+        let remote = [8; 32];
+        let wall = super::super::tests::WALL;
+        let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
+        let apply = |node: &mut Node, action| {
+            let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);
+            let op = Op::signed(
+                &root,
+                OperationClaims {
+                    network: [1; 6],
+                    epoch: 1,
+                    author_seq: state.next_root_sequence().unwrap(),
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: OpId::NONE,
+                    parents: Vec::new(),
+                },
+                action,
+            )
+            .unwrap();
+            let commit = state.prepare(op, &root, wall).unwrap();
+            state.accept(commit).unwrap();
+        };
+        apply(
+            &mut node,
+            Action::AddMember(gov::AddMember {
+                group: None,
+                node: local,
+                expires: PERMANENT,
+                relay: true,
+                data: true,
+            }),
+        );
+        apply(
+            &mut node,
+            Action::PutPeeringRelation(gov::PeeringRelation {
+                remote_network: [2; 6],
+                remote_root: remote_root.public(),
+                generation: 1,
+                not_before: wall - 1,
+                expires: wall + 400,
+                expected_op: OpId::NONE,
+                enabled: true,
+            }),
+        );
+        apply(
+            &mut node,
+            Action::PutPeeringAccessRule(PeeringAccessRule {
+                rule: [1; 16].try_into().unwrap(),
+                relation,
+                direction: AccessDirection::LocalToRemote,
+                effect: Effect::Allow,
+                subject: PeeringMemberSelector::Fixed(local),
+                target: PeeringMemberSelector::Dynamic {
+                    group: Some(7),
+                    include_future: true,
+                },
+                source: None,
+                destination: None,
+                protocol: 6,
+                source_ports: PortRange::ANY,
+                destination_ports: PortRange::ANY,
+                version: 1,
+                valid_until: wall + 350,
+                expected_op: OpId::NONE,
+            }),
+        );
+        let source = "10.2.0.1".parse().unwrap();
+        let destination = "10.1.0.1".parse().unwrap();
+        let request = AccessRequest {
+            relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: local,
+            target: remote,
+            initiator_address: source,
+            target_address: destination,
+            protocol: 6,
+            source_port: 30000,
+            destination_port: 443,
+        };
+        let credential = PeeringAccessCredential::new(relation, [2; 6], &request, 1, 1, wall - 1, wall + 280)
+            .unwrap()
+            .sign(&remote_root)
+            .unwrap();
+        node.install_peering_access_credential(
+            &credential.encode().unwrap(),
+            [2; 6],
+            relation,
+            remote_root.public(),
+            wall,
+        )
+        .unwrap();
+        let key = {
+            let state = node.management_state().unwrap();
+            let relation_op = state.peering_relation(&relation.bytes()).unwrap().op;
+            let policy_op = state
+                .peering_discovery(&relation.bytes())
+                .map_or(OpId::NONE, |entry| entry.op);
+            DirectoryCacheKey {
+                relation,
+                relation_generation: 1,
+                relation_op,
+                requester: local,
+                purpose: PeeringPurpose::Discovery,
+                policy_op,
+            }
+        };
+        let record = DirectoryRecord {
+            relation,
+            publisher_network: [2; 6],
+            requester: local,
+            version: 1,
+            fields: DISCOVERY_FIELD_MEMBERS,
+            members: vec![DirectoryMember {
+                node: remote,
+                group: Some(7),
+                addresses: vec![destination],
+                services: Vec::new(),
+            }],
+            services: Vec::new(),
+            candidates: Vec::new(),
+            not_before: wall - 1,
+            expires: wall + 5,
+            issuer: [0; 32],
+            delegation: None,
+            signature: [0; 64],
+        };
+        node.peering
+            .enforcement
+            .directory
+            .insert(key, Some(record), wall + 5, wall)
+            .unwrap();
+        let session = super::super::ForwardingSession {
+            identity: super::super::ForwardingIdentity::Dynamic([1; 16]),
+            generation: 1,
+            data_epoch: [1; 16],
+            authorized_until: wall + 100,
+            expires_at_ms: 100_000,
+            remote,
+        };
+        let packet = ipv4_tcp([10, 2, 0, 1], [10, 1, 0, 1], 30000, 443, 0x02);
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &packet, wall)
+                .is_ok()
+        );
+        // 目录记录过期后，规则要求的组不能作为成员资格事实；已建立的流同样按当前事实拒绝。
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &packet, wall + 6)
+                .is_err()
+        );
+        assert!(
+            node.peering
+                .enforcement
+                .flows
+                .active_flow(PeeringFlowKey::from_request(&request), wall + 6)
+                .is_none()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn udp_reply_window_and_expired_flow_cannot_revive() {
+        use bee_core::{
+            management::{self as gov, Action, Effect, Op, OpId, OperationClaims, PERMANENT},
+            peering::authorization::{
+                AccessDirection, AccessRequest, PeeringAccessRule, PeeringMemberSelector, PortRange,
+            },
+        };
+        let dir = crate::test_support::TempDir::new("bee-peering-udp-window");
+        let remote_root = Identity::generate().unwrap();
+        let ([mut node, _], _, root, _) = super::super::tests::setup_with_roots(
+            dir.path(),
+            Identity::generate().unwrap(),
+            Identity::generate().unwrap(),
+            None,
+        );
+        let local = node.id();
+        let remote = [8; 32];
+        let wall = super::super::tests::WALL;
+        let relation = PeeringRelationId::derive([1; 6], &root.public(), [2; 6], &remote_root.public()).unwrap();
+        let apply = |node: &mut Node, action| {
+            let state = std::sync::Arc::make_mut(&mut node.access_gate.management_view.as_mut().unwrap().state);
+            let op = Op::signed(
+                &root,
+                OperationClaims {
+                    network: [1; 6],
+                    epoch: 1,
+                    author_seq: state.next_root_sequence().unwrap(),
+                    issued: wall,
+                    expires: PERMANENT,
+                    capability_proof: OpId::NONE,
+                    parents: Vec::new(),
+                },
+                action,
+            )
+            .unwrap();
+            let commit = state.prepare(op, &root, wall).unwrap();
+            state.accept(commit).unwrap();
+        };
+        apply(
+            &mut node,
+            Action::AddMember(gov::AddMember {
+                group: None,
+                node: local,
+                expires: PERMANENT,
+                relay: true,
+                data: true,
+            }),
+        );
+        apply(
+            &mut node,
+            Action::PutPeeringRelation(gov::PeeringRelation {
+                remote_network: [2; 6],
+                remote_root: remote_root.public(),
+                generation: 1,
+                not_before: wall - 1,
+                expires: wall + 400,
+                expected_op: OpId::NONE,
+                enabled: true,
+            }),
+        );
+        apply(
+            &mut node,
+            Action::PutPeeringAccessRule(PeeringAccessRule {
+                rule: [1; 16].try_into().unwrap(),
+                relation,
+                direction: AccessDirection::LocalToRemote,
+                effect: Effect::Allow,
+                subject: PeeringMemberSelector::Fixed(local),
+                target: PeeringMemberSelector::Fixed(remote),
+                source: None,
+                destination: None,
+                protocol: 17,
+                source_ports: PortRange::ANY,
+                destination_ports: PortRange::ANY,
+                version: 1,
+                valid_until: wall + 350,
+                expected_op: OpId::NONE,
+            }),
+        );
+        let request = AccessRequest {
+            relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: local,
+            target: remote,
+            initiator_address: "10.2.0.1".parse().unwrap(),
+            target_address: "10.1.0.1".parse().unwrap(),
+            protocol: 17,
+            source_port: 30000,
+            destination_port: 53,
+        };
+        let credential = PeeringAccessCredential::new(relation, [2; 6], &request, 1, 1, wall - 1, wall + 200)
+            .unwrap()
+            .sign(&remote_root)
+            .unwrap();
+        node.install_peering_access_credential(
+            &credential.encode().unwrap(),
+            [2; 6],
+            relation,
+            remote_root.public(),
+            wall,
+        )
+        .unwrap();
+        let session = super::super::ForwardingSession {
+            identity: super::super::ForwardingIdentity::Dynamic([1; 16]),
+            generation: 1,
+            data_epoch: [1; 16],
+            authorized_until: wall + 300,
+            expires_at_ms: 300_000,
+            remote,
+        };
+        let forward = ipv4_udp([10, 2, 0, 1], [10, 1, 0, 1], 30000, 53);
+        let reverse = ipv4_udp([10, 1, 0, 1], [10, 2, 0, 1], 53, 30000);
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &forward, wall)
+                .is_ok()
+        );
+        assert!(
+            node.peering_authorize_relation(relation, session, local, false, &reverse, wall + 10)
+                .is_ok()
+        );
+        let newer = PeeringAccessCredential::new(relation, [2; 6], &request, 1, 2, wall - 1, wall + 280)
+            .unwrap()
+            .sign(&remote_root)
+            .unwrap();
+        node.install_peering_access_credential(
+            &newer.encode().unwrap(),
+            [2; 6],
+            relation,
+            remote_root.public(),
+            wall + 61,
+        )
+        .unwrap();
+        // 回复窗口到期后，不能被反向流量或新凭据复活为合法回包。
+        assert!(
+            node.peering_authorize_relation(relation, session, local, false, &reverse, wall + 61)
+                .is_err()
+        );
+        // 正向流量按当前规则与凭据重新建立新的业务关联。
+        assert!(
+            node.peering_authorize_relation(relation, session, local, true, &forward, wall + 61)
+                .is_ok()
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -838,8 +1183,9 @@ impl Node {
         use bee_core::{
             packet::PacketView,
             peering::authorization::{
-                AccessDecision, AccessDirection, AccessRequest, PROTOCOL_TCP, PROTOCOL_UDP, PeeringFlowKey,
-                PeeringMemberInfo, evaluate_access,
+                AccessDecision, AccessDirection, AccessRequest, PEERING_ICMP_REPLY_WINDOW_SECS,
+                PEERING_TCP_CLOSING_GRACE_SECS, PEERING_UDP_REPLY_WINDOW_SECS, PROTOCOL_ICMP, PROTOCOL_ICMPV6,
+                PROTOCOL_TCP, PROTOCOL_UDP, PeeringFlowKey, PeeringMemberInfo, evaluate_access,
             },
         };
         let denied = if outbound {
@@ -851,13 +1197,15 @@ impl Node {
         let transport = ip.firewall_transport().ok_or(Error::Rpc(denied))?;
         let protocol = transport.protocol();
         let (source_port, destination_port) = transport.ports().unwrap_or((0, 0));
-        let initiation = if protocol == PROTOCOL_TCP {
-            let flags = transport.tcp().ok_or(Error::Rpc(denied))?.flags;
-            flags & 0x02 != 0 && flags & 0x10 == 0
-        } else if protocol == PROTOCOL_UDP {
-            false
-        } else {
-            transport.echo().ok_or(Error::Rpc(denied))?.request
+        let echo = transport.echo();
+        let (initiation, closing) = match protocol {
+            PROTOCOL_TCP => {
+                let flags = transport.tcp().ok_or(Error::Rpc(denied))?.flags;
+                (flags & 0x02 != 0 && flags & 0x10 == 0, flags & 0x05 != 0)
+            }
+            PROTOCOL_UDP => (false, false),
+            PROTOCOL_ICMP | PROTOCOL_ICMPV6 => (echo.ok_or(Error::Rpc(denied))?.request, false),
+            _ => return Err(Error::Rpc(denied)),
         };
         let request = AccessRequest {
             relation,
@@ -874,9 +1222,12 @@ impl Node {
             source_port,
             destination_port,
         };
-        let key = PeeringFlowKey::from_request(&request);
-        let directory_group = self.peering_directory_member_group(relation, session.remote, wall);
-        let existing = self
+        let key = PeeringFlowKey::from_request(&request).with_echo(echo.map(|echo| (echo.identifier, echo.sequence)));
+        // 成员组只能来自已验证的目录记录或签发凭据；规则只负责匹配，不能作为身份事实来源。
+        let directory_group = self
+            .peering_directory_member_group(relation, session.remote, wall)
+            .flatten();
+        let mut existing = self
             .peering
             .enforcement
             .flows
@@ -888,128 +1239,153 @@ impl Node {
                     .flows
                     .active_flow(key.reverse(), wall)
                     .map(|entry| (key.reverse(), entry, true))
-            })
-            .or_else(|| {
-                self.peering
-                    .enforcement
-                    .flows
-                    .known_flow(key)
-                    .map(|entry| (key, entry, false))
-            })
-            .or_else(|| {
-                self.peering
-                    .enforcement
-                    .flows
-                    .known_flow(key.reverse())
-                    .map(|entry| (key.reverse(), entry, true))
             });
+        // 已进入关闭收尾的 TCP 流遇到新的 SYN 视为元组复用，按当前许可重新建立关联。
+        if let Some((original, active, false)) = existing
+            && protocol == PROTOCOL_TCP
+            && initiation
+            && active.closing
+        {
+            self.peering.enforcement.flows.remove(original);
+            existing = None;
+        }
         let state = self.management_state().ok_or(Error::Rpc(denied))?;
-        let Some(relation_entry) = state.peering_relation(&relation.bytes()).map(|entry| &entry.relation) else {
+        let Some(relation_entry) = state.peering_relation(&relation.bytes()) else {
             self.peering.enforcement.flows.remove_relation(relation);
             return Err(Error::Rpc(denied));
         };
-        if !relation_entry.active_at(wall) || state.member(&local, wall).is_none_or(|member| !member.data) {
+        if !relation_entry.relation.active_at(wall) {
             self.peering.enforcement.flows.remove_relation(relation);
             return Err(Error::Rpc(denied));
         }
+        let (local_member_group, local_member_expires) = {
+            let member = state
+                .member(&local, wall)
+                .filter(|member| member.data)
+                .ok_or(Error::Rpc(denied))?;
+            (member.group.map(|group| group.get()), member.expires)
+        };
+        let generation = relation_entry.relation.generation;
+        let relation_expires = relation_entry.relation.expires;
+        let remote_network = relation_entry.relation.remote_network;
+        let local_network = state.network();
+        let mut expires_cap = relation_expires.min(local_member_expires);
         if let Some(resources) = state.peering_resources(&relation.bytes()) {
             let policy = &resources.policy;
-            if !policy.enabled || (policy.valid_until != u64::MAX && policy.valid_until <= wall) {
+            if !policy.enabled || policy.valid_until <= wall {
                 self.peering.enforcement.flows.remove_relation(relation);
                 return Err(Error::Rpc(denied));
             }
+            expires_cap = expires_cap.min(policy.valid_until);
         }
-        let generation = relation_entry.generation;
-        let local_network = state.network();
-        let remote_network = relation_entry.remote_network;
-        let local_member = state
-            .member(&local, wall)
-            .filter(|member| member.data)
-            .ok_or(Error::Rpc(denied))?;
-        let mut canonical = request;
-        let (original_key, local_is_initiator, active_rule_group) = if let Some((original, active, reverse)) = existing
-        {
+        let (
+            mut canonical,
+            original_key,
+            local_is_initiator,
+            existing_closing,
+            existing_association_expires,
+            is_new,
+            is_reply,
+        ) = if let Some((original, active, reverse)) = existing {
             if reverse && initiation {
                 return Err(Error::Rpc(denied));
             }
-            let Some(rule_entry) = state.peering_access_rule(&active.rule).filter(|entry| {
-                entry.rule.relation == relation
-                    && entry.rule.version == active.policy_version
-                    && entry.rule.valid_until > wall
-                    && active.generation == generation
-            }) else {
+            if active.generation != generation {
                 self.peering.enforcement.flows.remove(original);
                 return Err(Error::Rpc(denied));
-            };
+            }
+            let mut canonical = request;
             canonical.initiator = original.initiator;
             canonical.target = original.target;
             canonical.initiator_address = original.source;
             canonical.target_address = original.destination;
             canonical.source_port = original.source_port;
             canonical.destination_port = original.destination_port;
-            let rule_group = match &rule_entry.rule.target {
-                bee_core::management::PeeringMemberSelector::Dynamic { group: Some(group), .. } => Some(*group),
-                _ => None,
-            };
             (
+                canonical,
                 Some(original),
-                rule_entry.rule.direction == AccessDirection::LocalToRemote,
-                rule_group,
+                original.initiator == local,
+                active.closing,
+                active.association_expires,
+                false,
+                reverse,
             )
         } else {
-            if protocol == PROTOCOL_TCP && !initiation
-                || protocol != PROTOCOL_TCP && protocol != PROTOCOL_UDP && !initiation
-            {
+            let can_start = match protocol {
+                PROTOCOL_TCP => initiation,
+                PROTOCOL_UDP => true,
+                PROTOCOL_ICMP | PROTOCOL_ICMPV6 => echo.is_some_and(|echo| echo.request),
+                _ => false,
+            };
+            if !can_start {
                 return Err(Error::Rpc(denied));
             }
-            (None, outbound, None)
+            (request, None, outbound, false, 0, true, false)
         };
         canonical.direction = AccessDirection::LocalToRemote;
-        let matches = |credential: &&PeeringAccessCredential| {
-            credential.issuing_network == remote_network
-                && credential.matches_request(&canonical, wall)
-                && self.peering.enforcement.floors.permits(
+        // 一次选定：同一份有效凭据提供授权范围、期限和主体组事实。
+        let mut selected: Option<&PeeringAccessCredential> = None;
+        for credential in self.peering.enforcement.credentials.values() {
+            if credential.issuing_network != remote_network
+                || credential.generation != generation
+                || !credential.matches_request(&canonical, wall)
+                || !self.peering.enforcement.floors.permits(
                     relation,
                     remote_network,
                     RevocationPurpose::Access,
                     credential.generation,
                     credential.policy_version,
                 )
+            {
+                continue;
+            }
+            let better = selected.is_none_or(|current| {
+                (credential.generation, credential.policy_version, credential.expires)
+                    > (current.generation, current.policy_version, current.expires)
+            });
+            if better {
+                selected = Some(credential);
+            }
+        }
+        let Some(credential) = selected else {
+            if let Some(original) = original_key {
+                self.peering.enforcement.flows.remove(original);
+            }
+            return Err(Error::Rpc(denied));
         };
-        let credential = self
-            .peering
-            .enforcement
-            .credentials
-            .values()
-            .filter(matches)
-            .max_by_key(|credential| (credential.generation, credential.policy_version, credential.expires))
-            .ok_or(Error::Rpc(denied))?;
-        let remote_group = if local_is_initiator {
-            directory_group.or(active_rule_group)
-        } else {
-            credential.subject_group
-        };
-        if !local_is_initiator
-            && self
-                .peering
-                .enforcement
-                .credentials
-                .values()
-                .filter(matches)
-                .any(|other| {
-                    (other.generation, other.policy_version) == (credential.generation, credential.policy_version)
-                        && other.subject_group != credential.subject_group
-                })
-        {
+        let credential_expires = credential.expires;
+        let credential_group = credential.subject_group;
+        let credential_generation = credential.generation;
+        let credential_version = credential.policy_version;
+        // 同一代次与版本下出现互相矛盾的已签名主体组事实时拒绝。
+        let conflicting_group = self.peering.enforcement.credentials.values().any(|other| {
+            other.issuing_network == remote_network
+                && other.generation == credential_generation
+                && other.policy_version == credential_version
+                && other.matches_request(&canonical, wall)
+                && self.peering.enforcement.floors.permits(
+                    relation,
+                    remote_network,
+                    RevocationPurpose::Access,
+                    other.generation,
+                    other.policy_version,
+                )
+                && other.subject_group != credential_group
+        });
+        if conflicting_group {
             if let Some(original) = original_key {
                 self.peering.enforcement.flows.remove(original);
             }
             return Err(Error::Rpc(denied));
         }
-        let credential_expires = credential.expires;
+        let remote_group = if local_is_initiator {
+            directory_group
+        } else {
+            credential_group
+        };
         let local_info = PeeringMemberInfo {
             node: local,
-            group: local_member.group.map(|group| group.get()),
+            group: local_member_group,
             active: true,
         };
         let remote_info = PeeringMemberInfo {
@@ -1040,8 +1416,6 @@ impl Node {
             }
             return Err(Error::Rpc(denied));
         };
-        let expires = expires.min(credential_expires).min(relation_entry.expires);
-        canonical.direction = AccessDirection::LocalToRemote;
         if !self.peering.enforcement.floors.permits(
             relation,
             local_network,
@@ -1052,19 +1426,35 @@ impl Node {
             self.peering.enforcement.flows.remove_relation(relation);
             return Err(Error::Rpc(denied));
         }
-        if !self.peering.enforcement.credentials.values().any(|credential| {
-            credential.issuing_network == remote_network
-                && credential.generation == generation
-                && credential.matches_request(&canonical, wall)
-                && self.peering.enforcement.floors.permits(
-                    relation,
-                    remote_network,
-                    RevocationPurpose::Access,
-                    credential.generation,
-                    credential.policy_version,
-                )
-        }) {
-            if let Some((original, _, _)) = existing {
+        let expires = expires.min(credential_expires).min(expires_cap);
+        let (association_expires, closing_now) = match protocol {
+            PROTOCOL_TCP => {
+                if existing_closing {
+                    (existing_association_expires.min(expires), true)
+                } else if closing {
+                    (expires.min(wall.saturating_add(PEERING_TCP_CLOSING_GRACE_SECS)), true)
+                } else {
+                    (expires, false)
+                }
+            }
+            PROTOCOL_UDP => {
+                if is_reply {
+                    (existing_association_expires.min(expires), false)
+                } else {
+                    (expires.min(wall.saturating_add(PEERING_UDP_REPLY_WINDOW_SECS)), false)
+                }
+            }
+            PROTOCOL_ICMP | PROTOCOL_ICMPV6 => {
+                if is_reply {
+                    (existing_association_expires.min(expires), false)
+                } else {
+                    (expires.min(wall.saturating_add(PEERING_ICMP_REPLY_WINDOW_SECS)), false)
+                }
+            }
+            _ => (expires, false),
+        };
+        if association_expires <= wall {
+            if let Some(original) = original_key {
                 self.peering.enforcement.flows.remove(original);
             }
             return Err(Error::Rpc(denied));
@@ -1074,19 +1464,34 @@ impl Node {
                 .peering
                 .enforcement
                 .flows
-                .renew(original, rule, generation, version, expires, wall)
+                .renew(
+                    original,
+                    rule,
+                    generation,
+                    version,
+                    expires,
+                    association_expires,
+                    closing_now,
+                    wall,
+                )
                 .is_err()
             {
                 self.peering.enforcement.flows.remove(original);
                 return Err(Error::Rpc(denied));
             }
         } else {
-            self.peering
-                .enforcement
-                .flows
-                .authorize_new(key, rule, generation, version, expires, wall)?;
+            self.peering.enforcement.flows.authorize_new(
+                key,
+                rule,
+                generation,
+                version,
+                expires,
+                association_expires,
+                closing_now,
+                wall,
+            )?;
         }
-        Ok((Some(relation), existing.is_none().then_some(key)))
+        Ok((Some(relation), is_new.then_some(key)))
     }
 
     pub(crate) fn peering_cancel_admission(&mut self, admission: (Option<PeeringRelationId>, Option<PeeringFlowKey>)) {

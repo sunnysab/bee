@@ -121,12 +121,15 @@ impl Node {
         }
     }
 
+    /// 返回经验证目录记录的成员组事实：外层 `None` 表示没有可用记录或未列出该成员（未知），
+    /// `Some(None)` 表示记录确认该成员未分组，`Some(Some(group))` 表示明确分组。
+    /// 规则仅负责匹配，不能作为成员组事实的来源。
     pub(crate) fn peering_directory_member_group(
         &mut self,
         relation: PeeringRelationId,
         node: bee_core::NodeId,
         wall: u64,
-    ) -> Option<u32> {
+    ) -> Option<Option<u32>> {
         let (active, relation_generation, relation_op, policy_op) = {
             let state = self.management_state()?;
             let relation_entry = state.peering_relation(&relation.bytes())?;
@@ -157,7 +160,7 @@ impl Node {
             .members
             .iter()
             .find(|member| member.node == node)
-            .and_then(|member| member.group)
+            .map(|member| member.group)
     }
 
     pub(crate) fn directory_datagram(

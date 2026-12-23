@@ -265,6 +265,157 @@ impl PortRange {
     }
 }
 
+/// 源端口范围与目的端口范围的笛卡尔积；用于描述规则允许或拒绝的端口空间。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PortRect {
+    pub source: PortRange,
+    pub destination: PortRange,
+}
+
+impl PortRect {
+    pub const ANY: Self = Self {
+        source: PortRange::ANY,
+        destination: PortRange::ANY,
+    };
+
+    pub fn contains(self, source_port: u16, destination_port: u16) -> bool {
+        self.source.contains(source_port) && self.destination.contains(destination_port)
+    }
+}
+
+fn rect_subtract(base: PortRect, cut: PortRect) -> Vec<PortRect> {
+    let (bs, be) = (u32::from(base.source.start), u32::from(base.source.end));
+    let (bds, bde) = (u32::from(base.destination.start), u32::from(base.destination.end));
+    let (cs, ce) = (u32::from(cut.source.start), u32::from(cut.source.end));
+    let (cds, cde) = (u32::from(cut.destination.start), u32::from(cut.destination.end));
+    if ce < bs || cs > be || cde < bds || cds > bde {
+        return vec![base];
+    }
+    let range = |start: u32, end: u32| PortRange {
+        start: start as u16,
+        end: end as u16,
+    };
+    let mut out = Vec::with_capacity(4);
+    if bs < cs {
+        out.push(PortRect {
+            source: range(bs, be.min(cs - 1)),
+            destination: base.destination,
+        });
+    }
+    if ce < be {
+        out.push(PortRect {
+            source: range(bs.max(ce + 1), be),
+            destination: base.destination,
+        });
+    }
+    let middle_source = range(bs.max(cs), be.min(ce));
+    if bds < cds {
+        out.push(PortRect {
+            source: middle_source,
+            destination: range(bds, bde.min(cds - 1)),
+        });
+    }
+    if cde < bde {
+        out.push(PortRect {
+            source: middle_source,
+            destination: range(bds.max(cde + 1), bde),
+        });
+    }
+    out
+}
+
+/// 按一侧规则语义解出某个结构匹配请求的实际有效端口集合。
+///
+/// 先合并所有有效 Allow 的端口矩形，再扣除所有有效 Deny 的端口矩形；Deny 优先于
+/// Allow，过期规则不参与。TCP/UDP 返回可能不连续的若干矩形；其他协议只要结构匹配
+/// 且没有拒绝规则就返回 `PortRect::ANY`，否则返回空集合。调用方不得把命中的单条
+/// Allow 规则原样当作有效范围。
+pub fn effective_access_ports<'a>(
+    rules: impl IntoIterator<Item = &'a PeeringAccessRule>,
+    request: &AccessRequest,
+    initiator: &PeeringMemberInfo,
+    target: &PeeringMemberInfo,
+    now: u64,
+) -> Vec<PortRect> {
+    let port_protocol = matches!(request.protocol, PROTOCOL_TCP | PROTOCOL_UDP);
+    let mut allows: Vec<PortRect> = Vec::new();
+    let mut denies: Vec<PortRect> = Vec::new();
+    for rule in rules {
+        if !rule.matches_structure_without_ports(request, initiator, target) {
+            continue;
+        }
+        if rule.valid_until != PERMANENT && now >= rule.valid_until {
+            continue;
+        }
+        let rect = if port_protocol {
+            PortRect {
+                source: rule.source_ports,
+                destination: rule.destination_ports,
+            }
+        } else {
+            PortRect::ANY
+        };
+        match rule.effect {
+            Effect::Allow => allows.push(rect),
+            Effect::Deny => denies.push(rect),
+        }
+    }
+    if !port_protocol {
+        return if denies.is_empty() && !allows.is_empty() {
+            vec![PortRect::ANY]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut effective = Vec::new();
+    for allow in allows {
+        let mut pieces = vec![allow];
+        for deny in &denies {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|piece| rect_subtract(piece, *deny))
+                .collect();
+            if pieces.is_empty() {
+                break;
+            }
+        }
+        effective.extend(pieces);
+    }
+    effective
+}
+
+/// 在有效集合中选择包含请求端口的可签发范围；优先选择面积最大的矩形。
+/// 没有安全子范围时返回 `None`，不得截断例外或扩大到集合之外。
+pub fn select_effective_ports(effective: &[PortRect], source_port: u16, destination_port: u16) -> Option<PortRect> {
+    effective
+        .iter()
+        .copied()
+        .filter(|rect| rect.contains(source_port, destination_port))
+        .max_by_key(|rect| {
+            let source = u64::from(rect.source.end) - u64::from(rect.source.start) + 1;
+            let destination = u64::from(rect.destination.end) - u64::from(rect.destination.start) + 1;
+            source.saturating_mul(destination)
+        })
+}
+
+/// 两个端口矩形的交集；任一边为空时返回 `None`。
+pub fn intersect_port_rects(first: PortRect, second: PortRect) -> Option<PortRect> {
+    let source_start = first.source.start.max(second.source.start);
+    let source_end = first.source.end.min(second.source.end);
+    let destination_start = first.destination.start.max(second.destination.start);
+    let destination_end = first.destination.end.min(second.destination.end);
+    (source_start <= source_end && destination_start <= destination_end).then_some(PortRect {
+        source: PortRange {
+            start: source_start,
+            end: source_end,
+        },
+        destination: PortRange {
+            start: destination_start,
+            end: destination_end,
+        },
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum AccessDirection {
@@ -716,7 +867,7 @@ impl PeeringAccessRule {
         self.matches_structure(request, initiator, target) && (self.valid_until == PERMANENT || now < self.valid_until)
     }
 
-    fn matches_structure(
+    fn matches_structure_without_ports(
         &self,
         request: &AccessRequest,
         initiator: &PeeringMemberInfo,
@@ -739,6 +890,18 @@ impl PeeringAccessRule {
         if let Some(prefix) = self.destination
             && !prefix.contains(request.target_address)
         {
+            return false;
+        }
+        true
+    }
+
+    fn matches_structure(
+        &self,
+        request: &AccessRequest,
+        initiator: &PeeringMemberInfo,
+        target: &PeeringMemberInfo,
+    ) -> bool {
+        if !self.matches_structure_without_ports(request, initiator, target) {
             return false;
         }
         match request.protocol {
@@ -1726,6 +1889,12 @@ impl PeeringAuthorizationFloor {
     }
 }
 
+/// UDP 回复窗口与 ICMP Echo 回复窗口；反向流量不会延长该窗口。
+pub const PEERING_UDP_REPLY_WINDOW_SECS: u64 = 60;
+pub const PEERING_ICMP_REPLY_WINDOW_SECS: u64 = 30;
+/// TCP FIN/RST 后的短暂关联保留期，只用于收尾报文，不再接受新的回包例外。
+pub const PEERING_TCP_CLOSING_GRACE_SECS: u64 = 10;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PeeringFlowKey {
     pub relation: PeeringRelationId,
@@ -1736,6 +1905,8 @@ pub struct PeeringFlowKey {
     pub protocol: u8,
     pub source_port: u16,
     pub destination_port: u16,
+    /// ICMP/ICMPv6 Echo 的标识与序号；反向键保持同一值。
+    pub echo: Option<(u16, u16)>,
 }
 
 impl PeeringFlowKey {
@@ -1749,7 +1920,13 @@ impl PeeringFlowKey {
             protocol: request.protocol,
             source_port: request.source_port,
             destination_port: request.destination_port,
+            echo: None,
         }
+    }
+
+    pub fn with_echo(mut self, echo: Option<(u16, u16)>) -> Self {
+        self.echo = echo;
+        self
     }
 
     pub fn reverse(self) -> Self {
@@ -1763,6 +1940,7 @@ impl PeeringFlowKey {
             protocol: self.protocol,
             source_port: if ports { self.destination_port } else { 0 },
             destination_port: if ports { self.source_port } else { 0 },
+            echo: self.echo,
         }
     }
 }
@@ -1800,7 +1978,12 @@ struct FlowEntry {
     rule: RuleId,
     generation: u64,
     policy_version: u64,
+    /// 授权依据（规则、凭据、关系）的截止时间。
     expires: u64,
+    /// 业务关联本身的存活截止时间；UDP/ICMP 的回复窗口不会因反向流量延长。
+    association_expires: u64,
+    /// TCP 已观察到 FIN/RST 后进入短暂收尾期。
+    closing: bool,
     created: u64,
 }
 
@@ -1810,6 +1993,8 @@ pub struct ActiveFlow {
     pub generation: u64,
     pub policy_version: u64,
     pub expires: u64,
+    pub association_expires: u64,
+    pub closing: bool,
 }
 
 /// 有界连接关联表。新发起需要两端当前许可；回包只能匹配已允许流。
@@ -1832,6 +2017,7 @@ impl PeeringFlowTable {
         self.entries.is_empty()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn authorize_new(
         &mut self,
         key: PeeringFlowKey,
@@ -1839,21 +2025,16 @@ impl PeeringFlowTable {
         generation: u64,
         policy_version: u64,
         expires: u64,
+        association_expires: u64,
+        closing: bool,
         now: u64,
     ) -> Result<()> {
-        if generation == 0 || policy_version == 0 || expires <= now {
+        if generation == 0 || policy_version == 0 || expires <= now || association_expires <= now {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
+        self.prune(now);
         if self.entries.len() >= PEERING_FLOW_CAPACITY {
-            self.prune(now);
-            if self.entries.len() >= PEERING_FLOW_CAPACITY {
-                return Err(Error::Rpc(RpcFailure::PeeringFlowCapacity));
-            }
-        }
-        if let Some(old) = self.entries.get(&key)
-            && (generation, policy_version) < (old.generation, old.policy_version)
-        {
-            return Ok(());
+            return Err(Error::Rpc(RpcFailure::PeeringFlowCapacity));
         }
         self.entries.insert(
             key,
@@ -1862,38 +2043,26 @@ impl PeeringFlowTable {
                 generation,
                 policy_version,
                 expires,
+                association_expires,
+                closing,
                 created: now,
             },
         );
         Ok(())
     }
 
-    /// 判断一个方向的数据包是现有允许流还是反向新建；
-    /// `current_generation`/`current_policy_version` 来自最新有效授权或撤销水位。
+    /// 判断一个方向的数据包是现有允许流还是反向新建。
     /// `initiation` 为真时拒绝对反向条目的新建匹配；没有新建语义时仅按已允许流关联回包。
-    pub fn check(
-        &mut self,
-        key: PeeringFlowKey,
-        current_generation: u64,
-        current_policy_version: u64,
-        initiation: bool,
-        now: u64,
-    ) -> FlowVerdict {
+    pub fn check(&mut self, key: PeeringFlowKey, current_generation: u64, initiation: bool, now: u64) -> FlowVerdict {
         self.prune(now);
         if let Some(entry) = self.entries.get(&key) {
-            if entry.expires <= now {
-                return FlowVerdict::Denied(FlowDenyReason::Expired);
-            }
-            if (entry.generation, entry.policy_version) != (current_generation, current_policy_version) {
+            if entry.generation != current_generation {
                 return FlowVerdict::Denied(FlowDenyReason::Revoked);
             }
             return FlowVerdict::Forward;
         }
         if let Some(entry) = self.entries.get(&key.reverse()) {
-            if entry.expires <= now {
-                return FlowVerdict::Denied(FlowDenyReason::Expired);
-            }
-            if (entry.generation, entry.policy_version) != (current_generation, current_policy_version) {
+            if entry.generation != current_generation {
                 return FlowVerdict::Denied(FlowDenyReason::Revoked);
             }
             if initiation {
@@ -1904,33 +2073,30 @@ impl PeeringFlowTable {
         FlowVerdict::Denied(FlowDenyReason::NoFlow)
     }
 
-    /// 查询某个精确流键上保存的授权依据；调用方可据此核对规则是否仍被当前治理状态保留。
     /// 删除单条流关联；不清理同一关系下其它已认证流。
     pub fn remove(&mut self, key: PeeringFlowKey) -> bool {
         self.entries.remove(&key).is_some()
     }
 
+    /// 只有授权期限和业务关联期限同时有效时，旧流才能继续承载或匹配回包。
     pub fn active_flow(&self, key: PeeringFlowKey, now: u64) -> Option<ActiveFlow> {
-        let entry = self.entries.get(&key).filter(|entry| entry.expires > now)?;
+        let entry = self
+            .entries
+            .get(&key)
+            .filter(|entry| entry.expires > now && entry.association_expires > now)?;
         Some(ActiveFlow {
             rule: entry.rule,
             generation: entry.generation,
             policy_version: entry.policy_version,
             expires: entry.expires,
+            association_expires: entry.association_expires,
+            closing: entry.closing,
         })
     }
 
-    /// 查看流键对应的记录，即使记录已过期。用于在凭据续签后重新评估并续期已有流。
-    pub fn known_flow(&self, key: PeeringFlowKey) -> Option<ActiveFlow> {
-        self.entries.get(&key).map(|entry| ActiveFlow {
-            rule: entry.rule,
-            generation: entry.generation,
-            policy_version: entry.policy_version,
-            expires: entry.expires,
-        })
-    }
-
-    /// 在重新授权后更新已有流的到期时间；不允许改变已有的规则代次。
+    /// 在连续有效授权存在时更新已有流的授权与关联期限。
+    /// 已过期或失去关联的记录不能续期；关系代次变化必须重新建立许可。
+    #[allow(clippy::too_many_arguments)]
     pub fn renew(
         &mut self,
         key: PeeringFlowKey,
@@ -1938,19 +2104,28 @@ impl PeeringFlowTable {
         generation: u64,
         policy_version: u64,
         expires: u64,
+        association_expires: u64,
+        closing: bool,
         now: u64,
     ) -> Result<()> {
-        if generation == 0 || policy_version == 0 || expires <= now {
+        if generation == 0 || policy_version == 0 || expires <= now || association_expires <= now {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
-        let Some(entry) = self.entries.get_mut(&key) else {
-            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        let Some(current) = self.entries.get(&key) else {
+            return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
         };
-        if (entry.generation, entry.policy_version) != (generation, policy_version) {
+        if current.expires <= now || current.association_expires <= now {
+            return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
+        }
+        if current.generation != generation {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
+        let entry = self.entries.get_mut(&key).expect("checked active entry");
         entry.rule = rule;
+        entry.policy_version = policy_version;
         entry.expires = expires;
+        entry.association_expires = association_expires;
+        entry.closing = closing;
         Ok(())
     }
 
@@ -1965,7 +2140,8 @@ impl PeeringFlowTable {
     }
 
     pub fn prune(&mut self, now: u64) {
-        self.entries.retain(|_, entry| entry.expires > now);
+        self.entries
+            .retain(|_, entry| entry.expires > now && entry.association_expires > now);
     }
 }
 
@@ -2319,40 +2495,106 @@ mod tests {
     }
 
     #[test]
-    fn flow_table_can_renew_an_expired_flow_without_changing_its_version() {
+    fn flow_table_renews_only_continuously_active_flows() {
         let request = request(NODE_A1, NODE_B1, AccessDirection::LocalToRemote, 22);
         let key = PeeringFlowKey::from_request(&request);
         let rule = RuleId::try_from([1; 16]).unwrap();
         let mut flows = PeeringFlowTable::new();
-        flows.authorize_new(key, rule, 1, 1, NOW + 10, NOW).unwrap();
-        assert!(flows.active_flow(key, NOW + 11).is_none());
-        assert!(flows.known_flow(key).is_some());
-        flows.renew(key, rule, 1, 1, NOW + 30, NOW + 11).unwrap();
-        assert!(flows.active_flow(key, NOW + 12).is_some());
-        assert!(flows.renew(key, rule, 1, 2, NOW + 30, NOW + 12).is_err());
+        flows
+            .authorize_new(key, rule, 1, 1, NOW + 10, NOW + 10, false, NOW)
+            .unwrap();
+        flows
+            .renew(key, rule, 1, 2, NOW + 30, NOW + 30, false, NOW + 9)
+            .unwrap();
+        assert_eq!(flows.active_flow(key, NOW + 12).unwrap().policy_version, 2);
+        // 授权到期后旧记录不再作为活跃流，也不允许借新凭据复活。
+        assert!(flows.active_flow(key, NOW + 31).is_none());
+        assert!(
+            flows
+                .renew(key, rule, 1, 2, NOW + 60, NOW + 60, false, NOW + 31)
+                .is_err()
+        );
+        assert!(flows.active_flow(key, NOW + 32).is_none());
+        flows.prune(NOW + 31);
+        flows
+            .authorize_new(key, rule, 1, 1, NOW + 100, NOW + 100, false, NOW + 31)
+            .unwrap();
+        assert!(
+            flows
+                .renew(key, rule, 2, 1, NOW + 120, NOW + 120, false, NOW + 32)
+                .is_err()
+        );
     }
 
     #[test]
     fn flow_table_allows_replies_but_denies_reverse_new_connection_after_revoke() {
-        let root = Identity::generate().unwrap();
         let request = request(NODE_A1, NODE_B1, AccessDirection::LocalToRemote, 22);
         let key = PeeringFlowKey::from_request(&request);
         let mut flows = PeeringFlowTable::new();
         flows
-            .authorize_new(key, RuleId::try_from([1; 16]).unwrap(), 1, 1, NOW + 60, NOW)
+            .authorize_new(
+                key,
+                RuleId::try_from([1; 16]).unwrap(),
+                1,
+                1,
+                NOW + 60,
+                NOW + 60,
+                false,
+                NOW,
+            )
             .unwrap();
-        assert_eq!(flows.check(key, 1, 1, false, NOW + 1), FlowVerdict::Forward);
-        assert_eq!(flows.check(key.reverse(), 1, 1, false, NOW + 1), FlowVerdict::Reply);
+        assert_eq!(flows.check(key, 1, false, NOW + 1), FlowVerdict::Forward);
+        assert_eq!(flows.check(key.reverse(), 1, false, NOW + 1), FlowVerdict::Reply);
         // SYN 等新建语义遇到反向流条目不能当作回包。
         assert_eq!(
-            flows.check(key.reverse(), 1, 1, true, NOW + 1),
+            flows.check(key.reverse(), 1, true, NOW + 1),
             FlowVerdict::Denied(FlowDenyReason::ReverseInitiation)
         );
         flows.advance_floor(relation(), 2, 1);
         assert_eq!(
-            flows.check(key, 2, 1, false, NOW + 1),
+            flows.check(key, 2, false, NOW + 1),
             FlowVerdict::Denied(FlowDenyReason::NoFlow)
         );
-        let _ = root;
+    }
+
+    #[test]
+    fn effective_access_ports_subtracts_denies_and_never_widens_past_exceptions() {
+        let mut broad = allow(
+            1,
+            PeeringMemberSelector::Dynamic {
+                group: None,
+                include_future: true,
+            },
+            PeeringMemberSelector::Dynamic {
+                group: None,
+                include_future: true,
+            },
+            AccessDirection::LocalToRemote,
+        );
+        broad.destination_ports = PortRange::ANY;
+        let mut deny_ssh = allow(
+            2,
+            PeeringMemberSelector::Fixed(NODE_A1),
+            PeeringMemberSelector::Fixed(NODE_B1),
+            AccessDirection::LocalToRemote,
+        );
+        deny_ssh.effect = Effect::Deny;
+        deny_ssh.destination_ports = PortRange::new(22, 22).unwrap();
+        let rules = [broad, deny_ssh];
+        let req = request(NODE_A1, NODE_B1, AccessDirection::LocalToRemote, 443);
+        let effective = effective_access_ports(&rules, &req, &member(NODE_A1, true), &member(NODE_B1, true), NOW);
+        assert!(!effective.is_empty());
+        assert!(effective.iter().all(|rect| !rect.destination.contains(22)));
+        let chosen = select_effective_ports(&effective, req.source_port, 443).unwrap();
+        assert!(!chosen.destination.contains(22));
+        assert!(select_effective_ports(&effective, req.source_port, 22).is_none());
+        let narrow = PortRect {
+            source: PortRange::ANY,
+            destination: PortRange::new(400, 500).unwrap(),
+        };
+        let intersection = intersect_port_rects(chosen, narrow).unwrap();
+        assert!(intersection.destination.start >= 400);
+        assert!(intersection.destination.end <= 500);
+        assert!(!intersection.destination.contains(22));
     }
 }
