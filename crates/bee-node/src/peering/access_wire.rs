@@ -20,11 +20,8 @@ use bee_core::{
 #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 use std::collections::BTreeMap;
 #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-use std::net::IpAddr;
-use std::{
-    net::{SocketAddr, SocketAddrV4},
-    path::PathBuf,
-};
+use std::net::{IpAddr, SocketAddrV4};
+use std::{net::SocketAddr, path::PathBuf};
 
 const QUERY_PREFIX: &[u8; 4] = b"PAQ1";
 const CREDENTIAL_PREFIX: &[u8; 4] = b"PAC1";
@@ -94,6 +91,8 @@ impl Node {
         wall: u64,
     ) -> Result<()> {
         let _ = self.privacy_relation_remote(relation, wall)?;
+        let generations = self.peering_endpoint_generations();
+        self.peering.enforcement.endpoints.prune(relation, wall, &generations);
         self.peering
             .enforcement
             .endpoints
@@ -819,6 +818,7 @@ impl Node {
     }
 
     /// 返回本机该 IPv4 socket 当前可用的外部 Mesh 入口及本地单调期限。
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
     pub(crate) fn peering_relation_external(&mut self, socket: usize, now: u64) -> Option<(SocketAddrV4, u64)> {
         if self.native_io.native.is_some() {
             return None;

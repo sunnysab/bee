@@ -117,7 +117,7 @@ impl Node {
                     "announce" => DhtMode::Announce,
                     _ => return Err(Error::Invalid("PEERING_CONTROL_DHT_MODE")),
                 };
-                if mode != DhtMode::Off && entry.key_file.as_os_str().is_empty() {
+                if mode != DhtMode::Off && (entry.key_file.as_os_str().is_empty() || !entry.key_file.is_absolute()) {
                     return Err(Error::Invalid("PEERING_CONTROL_KEY_FILE"));
                 }
                 if mode != DhtMode::Off && entry.key_generation == 0 {

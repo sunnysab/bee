@@ -326,7 +326,10 @@ impl Node {
             }
         };
         #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
-        let announce_external: Vec<SocketAddr> = Vec::new();
+        let announce_external: Vec<SocketAddr> = {
+            let _ = now;
+            Vec::new()
+        };
         let response = {
             let state = self
                 .management_state()

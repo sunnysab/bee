@@ -188,7 +188,9 @@ impl Node {
                     announce_renewals,
                 ) = (
                     bee_core::management::DhtMode::Off,
-                    Some("DHT_UNSUPPORTED"),
+                    (configured_dht != bee_core::management::DhtMode::Off
+                        || local_dht != bee_core::management::DhtMode::Off)
+                        .then_some("DHT_UNSUPPORTED"),
                     false,
                     false,
                     None,
