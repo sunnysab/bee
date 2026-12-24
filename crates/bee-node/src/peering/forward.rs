@@ -12,7 +12,7 @@ use bee_core::{
         authorization::{
             AccessDirection, AccessRequest, DELEGATION_PURPOSE_ACCESS, PeeringAccessQuery, PeeringRelationId,
         },
-        relation_link::PeeringMemberCredential,
+        relation_link::{PeeringMemberCredential, RELATION_TRANSPORT_OVERHEAD},
     },
 };
 use bee_path::manager::FlowKey;
@@ -29,6 +29,11 @@ const CREDENTIAL_MAX: usize = 512;
 const PENDING_FORWARD_LIMIT: usize = 64;
 const PENDING_FORWARD_TTL_SECS: u64 = 10;
 const CACHED_CREDENTIAL_LIMIT: usize = 128;
+const MAX_FORWARD_FRAGMENTS: u16 = 16;
+const FORWARD_FRAGMENT_TTL_SECS: u64 = 10;
+const FORWARD_ASSEMBLY_LIMIT: usize = 32;
+const FORWARD_ASSEMBLY_MAX_BYTES: usize = 32 * 1024;
+const FORWARD_ENVELOPE_FIXED_OVERHEAD: usize = 149;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ForwardKind {
@@ -78,6 +83,9 @@ pub(crate) struct ForwardEnvelope {
     pub target: NodeId,
     pub target_address: IpAddr,
     pub payload_kind: u8,
+    pub fragment_id: u32,
+    pub fragment_index: u16,
+    pub fragment_count: u16,
     pub credential: Option<Vec<u8>>,
     pub payload: Vec<u8>,
 }
@@ -90,6 +98,10 @@ impl ForwardEnvelope {
             || !valid_address(self.sender_address)
             || !valid_address(self.target_address)
             || !matches!(self.payload_kind, PAYLOAD_CONTROL | PAYLOAD_DATA)
+            || self.fragment_count == 0
+            || self.fragment_count > MAX_FORWARD_FRAGMENTS
+            || self.fragment_index >= self.fragment_count
+            || self.fragment_count > 1 && self.fragment_id == 0
             || self.payload.is_empty()
             || self
                 .credential
@@ -103,7 +115,7 @@ impl ForwardEnvelope {
         if payload_len > u16::MAX as usize || credential_len > u16::MAX as usize {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
-        let total = 4 + 1 + 32 + 32 + 17 + 32 + 17 + 1 + 1 + 2 + credential_len + 2 + payload_len;
+        let total = 4 + 1 + 32 + 32 + 17 + 32 + 17 + 1 + 8 + 1 + 2 + credential_len + 2 + payload_len;
         if total > ENVELOPE_MAX {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
@@ -116,6 +128,9 @@ impl ForwardEnvelope {
         out.extend(self.target);
         put_ip(&mut out, self.target_address);
         out.push(self.payload_kind);
+        out.extend(self.fragment_id.to_be_bytes());
+        out.extend(self.fragment_index.to_be_bytes());
+        out.extend(self.fragment_count.to_be_bytes());
         match &self.credential {
             Some(credential) => {
                 out.push(1);
@@ -141,7 +156,7 @@ impl ForwardEnvelope {
     }
 
     fn decode_with_magic(bytes: &[u8], magic: &[u8; 4]) -> Result<Self> {
-        if bytes.len() < 4 + 1 + 32 + 32 + 17 + 32 + 17 + 1 + 1 + 2 + 2
+        if bytes.len() < 4 + 1 + 32 + 32 + 17 + 32 + 17 + 1 + 8 + 1 + 2 + 2
             || bytes.len() > ENVELOPE_MAX
             || &bytes[..4] != magic
         {
@@ -165,6 +180,12 @@ impl ForwardEnvelope {
         let target_address = read_ip(bytes, &mut pos)?;
         let payload_kind = bytes[pos];
         pos += 1;
+        let fragment_id = u32::from_be_bytes(bytes[pos..pos + 4].try_into().expect("checked envelope length"));
+        pos += 4;
+        let fragment_index = u16::from_be_bytes(bytes[pos..pos + 2].try_into().expect("checked envelope length"));
+        pos += 2;
+        let fragment_count = u16::from_be_bytes(bytes[pos..pos + 2].try_into().expect("checked envelope length"));
+        pos += 2;
         let credential_flag = bytes[pos];
         pos += 1;
         let credential_len = usize::from(u16::from_be_bytes(
@@ -203,6 +224,9 @@ impl ForwardEnvelope {
             target,
             target_address,
             payload_kind,
+            fragment_id,
+            fragment_index,
+            fragment_count,
             credential,
             payload,
         };
@@ -212,6 +236,10 @@ impl ForwardEnvelope {
             || !valid_address(envelope.sender_address)
             || !valid_address(envelope.target_address)
             || !matches!(envelope.payload_kind, PAYLOAD_CONTROL | PAYLOAD_DATA)
+            || envelope.fragment_count == 0
+            || envelope.fragment_count > MAX_FORWARD_FRAGMENTS
+            || envelope.fragment_index >= envelope.fragment_count
+            || envelope.fragment_count > 1 && envelope.fragment_id == 0
         {
             return Err(Error::Decode(bee_core::DecodeError::InvalidValue {
                 field: "forward envelope",
@@ -407,10 +435,19 @@ pub(crate) fn member_udp_payload(packet: &[u8]) -> Option<&[u8]> {
     Some(&packet[offset + 8..])
 }
 
+struct FragmentAssembly {
+    count: u16,
+    parts: Vec<Option<Vec<u8>>>,
+    bytes: usize,
+    expires: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct ForwardState {
     pub(crate) credentials: BTreeMap<(PeeringRelationId, NodeId), PeeringMemberCredential>,
     pub(crate) pending: VecDeque<PendingForward>,
+    next_fragment_id: u32,
+    fragments: BTreeMap<(PeeringRelationId, NodeId, NodeId, u8, u8, u32), FragmentAssembly>,
 }
 
 pub(crate) struct PendingForward {
@@ -460,6 +497,80 @@ impl ForwardState {
         self.credentials.retain(|_, credential| credential.expires > wall);
         self.pending
             .retain(|pending| wall.saturating_sub(pending.queued_wall) < PENDING_FORWARD_TTL_SECS);
+        self.fragments.retain(|_, assembly| assembly.expires > wall);
+    }
+
+    fn fragment_id(&mut self) -> u32 {
+        self.next_fragment_id = self.next_fragment_id.wrapping_add(1);
+        if self.next_fragment_id == 0 {
+            self.next_fragment_id = 1;
+        }
+        self.next_fragment_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reassemble(
+        &mut self,
+        relation: PeeringRelationId,
+        sender: NodeId,
+        target: NodeId,
+        kind: ForwardKind,
+        payload_kind: u8,
+        fragment_id: u32,
+        fragment_index: u16,
+        fragment_count: u16,
+        payload: Vec<u8>,
+        wall: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        if fragment_count == 0
+            || fragment_count > MAX_FORWARD_FRAGMENTS
+            || fragment_index >= fragment_count
+            || fragment_count > 1 && fragment_id == 0
+        {
+            return Err(Error::Rpc(RpcFailure::InvalidArgument));
+        }
+        if fragment_count == 1 {
+            return Ok(Some(payload));
+        }
+        self.fragments.retain(|_, assembly| assembly.expires > wall);
+        let key = (relation, sender, target, kind.tag(), payload_kind, fragment_id);
+        if !self.fragments.contains_key(&key)
+            && self.fragments.len() >= FORWARD_ASSEMBLY_LIMIT
+            && let Some((victim, _)) = self.fragments.iter().min_by_key(|(_, assembly)| assembly.expires)
+        {
+            let victim = *victim;
+            self.fragments.remove(&victim);
+        }
+        let assembly = self.fragments.entry(key).or_insert_with(|| FragmentAssembly {
+            count: fragment_count,
+            parts: vec![None; usize::from(fragment_count)],
+            bytes: 0,
+            expires: wall.saturating_add(FORWARD_FRAGMENT_TTL_SECS),
+        });
+        if assembly.count != fragment_count {
+            return Err(Error::Rpc(RpcFailure::InvalidArgument));
+        }
+        let index = usize::from(fragment_index);
+        if assembly.parts[index].is_none() {
+            assembly.bytes = assembly.bytes.saturating_add(payload.len());
+            if assembly.bytes > FORWARD_ASSEMBLY_MAX_BYTES {
+                self.fragments.remove(&key);
+                return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+            }
+            assembly.parts[index] = Some(payload);
+        }
+        if assembly.parts.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        let assembly = self
+            .fragments
+            .remove(&key)
+            .ok_or(Error::Rpc(RpcFailure::InvalidArgument))?;
+        let mut complete = Vec::with_capacity(assembly.bytes);
+        for part in assembly.parts {
+            complete.extend(part.ok_or(Error::Rpc(RpcFailure::InvalidArgument))?);
+        }
+        Ok(Some(complete))
     }
 }
 
@@ -777,11 +888,17 @@ impl Node {
             target: request.target,
             target_address: request.target_address,
             payload_kind: PAYLOAD_CONTROL,
+            fragment_id: 0,
+            fragment_index: 0,
+            fragment_count: 1,
             credential: Some(credential.encode()?),
             payload: encoded_query,
         };
-        let encoded = envelope.encode_member()?;
-        self.peering_forward_send_member_to(forwarder, &encoded, wall, now)
+        for fragment in self.peering_forward_fragment_envelopes(envelope)? {
+            let encoded = fragment.encode_member()?;
+            self.peering_forward_send_member_to(forwarder, &encoded, wall, now)?;
+        }
+        Ok(())
     }
 
     /// 按公共路径控制器选中的转发路径发送：已知反向路由时走回复，否则按业务请求触发凭据。
@@ -813,6 +930,52 @@ impl Node {
             self.peering_forward_ensure_access_credential(meta.relation, request, meta.via, wall, now)?;
             Err(Error::Rpc(RpcFailure::PeeringNotReady))
         }
+    }
+
+    fn peering_forward_fragment_chunk(&self, credential_len: usize) -> Result<usize> {
+        let tun_mtu = self.transports.tun_mtu;
+        let mesh_overhead = bee_wire::HEADER_LEN + bee_wire::TAG_LEN + bee_wire::HOP_TAG_LEN;
+        let mut relation_limit = tun_mtu
+            .saturating_add(mesh_overhead)
+            .saturating_sub(RELATION_TRANSPORT_OVERHEAD);
+        if tun_mtu == bee_core::packetizer::DEFAULT_INNER_MTU {
+            relation_limit = relation_limit.min(
+                bee_core::packetizer::udp_payload_limit(bee_core::packetizer::DEFAULT_INNER_MTU, true)
+                    .saturating_sub(RELATION_TRANSPORT_OVERHEAD),
+            );
+        }
+        let member_limit = tun_mtu.saturating_sub(48);
+        let envelope_limit = relation_limit.min(member_limit).min(ENVELOPE_MAX);
+        let chunk = envelope_limit.saturating_sub(FORWARD_ENVELOPE_FIXED_OVERHEAD.saturating_add(credential_len));
+        if chunk < 64 {
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+        }
+        Ok(chunk)
+    }
+
+    fn peering_forward_fragment_envelopes(&mut self, mut envelope: ForwardEnvelope) -> Result<Vec<ForwardEnvelope>> {
+        let credential_len = envelope.credential.as_ref().map_or(0, Vec::len);
+        let chunk = self.peering_forward_fragment_chunk(credential_len)?;
+        let count = envelope.payload.len().div_ceil(chunk);
+        if count == 0 || count > usize::from(MAX_FORWARD_FRAGMENTS) {
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+        }
+        let id = self.peering.forward.fragment_id();
+        envelope.fragment_id = id;
+        envelope.fragment_count = u16::try_from(count).map_err(|_| Error::Rpc(RpcFailure::RequestTooLarge))?;
+        if count == 1 {
+            envelope.fragment_index = 0;
+            return Ok(vec![envelope]);
+        }
+        let payload = std::mem::take(&mut envelope.payload);
+        let mut fragments = Vec::with_capacity(count);
+        for (index, part) in payload.chunks(chunk).enumerate() {
+            let mut fragment = envelope.clone();
+            fragment.fragment_index = u16::try_from(index).map_err(|_| Error::Rpc(RpcFailure::RequestTooLarge))?;
+            fragment.payload = part.to_vec();
+            fragments.push(fragment);
+        }
+        Ok(fragments)
     }
 
     pub(crate) fn peering_forward_member_data(
@@ -848,15 +1011,21 @@ impl Node {
             target,
             target_address: ip.destination(),
             payload_kind: PAYLOAD_DATA,
+            fragment_id: 0,
+            fragment_index: 0,
+            fragment_count: 1,
             credential: Some(credential.encode()?),
             payload: packet.to_vec(),
         };
-        let encoded = envelope.encode_member()?;
-        if let Err(error) = self.peering_forward_send_member_to(forwarder, &encoded, wall, now) {
-            self.peering_cancel_admission(admission);
-            return Err(error);
+        let fragments = self.peering_forward_fragment_envelopes(envelope)?;
+        for fragment in fragments {
+            let encoded = fragment.encode_member()?;
+            if let Err(error) = self.peering_forward_send_member_to(forwarder, &encoded, wall, now) {
+                self.peering_cancel_admission(admission);
+                return Err(error);
+            }
+            self.peering_forwarded(admission.0, fragment.payload.len());
         }
-        self.peering_forwarded(admission.0, packet.len());
         Ok(())
     }
 
@@ -893,15 +1062,21 @@ impl Node {
             target,
             target_address: ip.destination(),
             payload_kind: PAYLOAD_DATA,
+            fragment_id: 0,
+            fragment_index: 0,
+            fragment_count: 1,
             credential: Some(credential.encode()?),
             payload: packet.to_vec(),
         };
-        let encoded = envelope.encode_relation()?;
-        if let Err(error) = self.peering_relation_send_plaintext(relation, forwarder, &encoded, wall) {
-            self.peering_cancel_admission(admission);
-            return Err(error);
+        let fragments = self.peering_forward_fragment_envelopes(envelope)?;
+        for fragment in fragments {
+            let encoded = fragment.encode_relation()?;
+            if let Err(error) = self.peering_relation_send_plaintext(relation, forwarder, &encoded, wall) {
+                self.peering_cancel_admission(admission);
+                return Err(error);
+            }
+            self.peering_forwarded(admission.0, fragment.payload.len());
         }
-        self.peering_forwarded(admission.0, packet.len());
         Ok(())
     }
 
@@ -1006,6 +1181,9 @@ impl Node {
             target: envelope.target,
             target_address: envelope.target_address,
             payload_kind: envelope.payload_kind,
+            fragment_id: envelope.fragment_id,
+            fragment_index: envelope.fragment_index,
+            fragment_count: envelope.fragment_count,
             credential: Some(credential_bytes.to_vec()),
             payload: envelope.payload,
         };
@@ -1045,12 +1223,27 @@ impl Node {
         self.peering
             .forward
             .cache_credential(relation, envelope.sender, credential, wall);
+        let payload = self.peering.forward.reassemble(
+            relation,
+            envelope.sender,
+            envelope.target,
+            envelope.kind,
+            envelope.payload_kind,
+            envelope.fragment_id,
+            envelope.fragment_index,
+            envelope.fragment_count,
+            envelope.payload,
+            wall,
+        )?;
+        let Some(payload) = payload else {
+            return Ok(());
+        };
         match (envelope.kind, envelope.payload_kind) {
             (ForwardKind::ControlResponse, PAYLOAD_CONTROL) => {
-                if envelope.payload.starts_with(b"PAC1") {
-                    self.access_credential_datagram(&envelope.payload, wall)?;
-                } else if envelope.payload.starts_with(b"PDR1") {
-                    self.directory_record_datagram(&envelope.payload, wall)?;
+                if payload.starts_with(b"PAC1") {
+                    self.access_credential_datagram(&payload, wall)?;
+                } else if payload.starts_with(b"PDR1") {
+                    self.directory_record_datagram(&payload, wall)?;
                 } else {
                     return Err(Error::Decode(bee_core::DecodeError::InvalidValue {
                         field: "forward control response",
@@ -1059,7 +1252,7 @@ impl Node {
                 }
             }
             (ForwardKind::DataReply, PAYLOAD_DATA) => {
-                let ip = PacketView::parse(&envelope.payload)?;
+                let ip = PacketView::parse(&payload)?;
                 let _ = ip.tun_transport()?;
                 if ip.source() != envelope.sender_address
                     || ip.destination() != envelope.target_address
@@ -1070,9 +1263,8 @@ impl Node {
                 let forwarding = ForwardingSession {
                     remote: envelope.sender,
                 };
-                let _ =
-                    self.peering_authorize_relation(relation, forwarding, self.id(), false, &envelope.payload, wall)?;
-                self.check_packet_acl(envelope.sender, false, &envelope.payload, Some(now))?;
+                let _ = self.peering_authorize_relation(relation, forwarding, self.id(), false, &payload, wall)?;
+                self.check_packet_acl(envelope.sender, false, &payload, Some(now))?;
                 if ip.protocol() == 6 {
                     let transport = ip.tun_transport()?;
                     let (_, destination_port) = transport
@@ -1082,7 +1274,7 @@ impl Node {
                         return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
                     }
                 }
-                self.peering_relation_push_inbox(relation, envelope.sender, envelope.payload)?;
+                self.peering_relation_push_inbox(relation, envelope.sender, payload)?;
             }
             _ => return Err(Error::Rpc(RpcFailure::PeeringDenied)),
         }
@@ -1166,11 +1358,26 @@ impl Node {
             route_expires,
             wall,
         );
+        let payload = self.peering.forward.reassemble(
+            relation,
+            envelope.sender,
+            envelope.target,
+            envelope.kind,
+            envelope.payload_kind,
+            envelope.fragment_id,
+            envelope.fragment_index,
+            envelope.fragment_count,
+            envelope.payload,
+            wall,
+        )?;
+        let Some(payload) = payload else {
+            return Ok(());
+        };
         if envelope.kind == ForwardKind::ControlRequest {
-            let response = if envelope.payload.starts_with(b"PAQ1") {
-                Some(self.peering_access_query_response(&envelope.payload, wall)?)
-            } else if envelope.payload.starts_with(b"PDQ1") {
-                self.peering_directory_query_response(&envelope.payload, wall)?
+            let response = if payload.starts_with(b"PAQ1") {
+                Some(self.peering_access_query_response(&payload, wall)?)
+            } else if payload.starts_with(b"PDQ1") {
+                self.peering_directory_query_response(&payload, wall)?
             } else {
                 None
             };
@@ -1194,14 +1401,19 @@ impl Node {
                 target: envelope.sender,
                 target_address: envelope.sender_address,
                 payload_kind: PAYLOAD_CONTROL,
+                fragment_id: 0,
+                fragment_index: 0,
+                fragment_count: 1,
                 credential: Some(local_credential.encode()?),
                 payload: response,
             };
-            let encoded = response_envelope.encode_relation()?;
-            self.peering_relation_send_plaintext(relation, outer_peer, &encoded, wall)?;
+            for fragment in self.peering_forward_fragment_envelopes(response_envelope)? {
+                let encoded = fragment.encode_relation()?;
+                self.peering_relation_send_plaintext(relation, outer_peer, &encoded, wall)?;
+            }
             return Ok(());
         }
-        let ip = PacketView::parse(&envelope.payload)?;
+        let ip = PacketView::parse(&payload)?;
         let _ = ip.tun_transport()?;
         if ip.source() != envelope.sender_address
             || ip.destination() != envelope.target_address
@@ -1212,8 +1424,8 @@ impl Node {
         let forwarding = ForwardingSession {
             remote: envelope.sender,
         };
-        let _ = self.peering_authorize_relation(relation, forwarding, self.id(), false, &envelope.payload, wall)?;
-        self.check_packet_acl(envelope.sender, false, &envelope.payload, Some(now))?;
+        let _ = self.peering_authorize_relation(relation, forwarding, self.id(), false, &payload, wall)?;
+        self.check_packet_acl(envelope.sender, false, &payload, Some(now))?;
         if ip.protocol() == 6 {
             let transport = ip.tun_transport()?;
             let (_, destination_port) = transport
@@ -1223,7 +1435,7 @@ impl Node {
                 return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
             }
         }
-        self.peering_relation_push_inbox(relation, envelope.sender, envelope.payload)?;
+        self.peering_relation_push_inbox(relation, envelope.sender, payload)?;
         Ok(())
     }
 
@@ -1253,6 +1465,9 @@ impl Node {
             target: envelope.target,
             target_address: envelope.target_address,
             payload_kind: envelope.payload_kind,
+            fragment_id: envelope.fragment_id,
+            fragment_index: envelope.fragment_index,
+            fragment_count: envelope.fragment_count,
             credential: envelope.credential,
             payload: envelope.payload,
         };

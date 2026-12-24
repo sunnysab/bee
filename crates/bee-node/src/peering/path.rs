@@ -258,12 +258,14 @@ impl Node {
         {
             sessions.push((PathKind::PrivacyRelay, peer, peer, socket, Some(address), expires));
         }
+        let mut forward_routes = BTreeMap::new();
         for (peer, forwarder, expires) in self
             .peering
             .enforcement
             .relation_wire
             .forward_routes_for_relation(relation, wall)
         {
+            forward_routes.insert(peer, forwarder);
             sessions.push((PathKind::Forwarded, peer, forwarder, 0, None, expires));
         }
         let current = sessions
@@ -276,12 +278,19 @@ impl Node {
             .entries
             .iter()
             .filter(|(path, entry)| {
-                entry.meta.relation == relation
-                    && !current.contains(path)
-                    && !(entry.meta.kind == PathKind::Forwarded
-                        && entry.meta.via != entry.meta.peer
-                        && entry.wall_expires > wall
-                        && entry.monotonic_expires > now)
+                let route_conflict = entry.meta.relation == relation
+                    && entry.meta.kind == PathKind::Forwarded
+                    && forward_routes
+                        .get(&entry.meta.peer)
+                        .is_some_and(|forwarder| *forwarder != entry.meta.via);
+                route_conflict
+                    || entry.meta.relation == relation
+                        && !current.contains(path)
+                        && !(entry.meta.kind == PathKind::Forwarded
+                            && entry.meta.via != entry.meta.peer
+                            && !forward_routes.contains_key(&entry.meta.peer)
+                            && entry.wall_expires > wall
+                            && entry.monotonic_expires > now)
             })
             .map(|(path, _)| *path)
             .collect::<Vec<_>>();
@@ -333,6 +342,9 @@ impl Node {
         wall: u64,
         now: u64,
     ) {
+        if self.peering_forward_route(relation, peer, wall).is_some() {
+            return;
+        }
         let Some((epoch, expires)) = self.peering_path_epoch(relation, wall).map(|(epoch, _)| {
             let expires = self
                 .management_state()
@@ -447,6 +459,13 @@ impl Node {
             let Some(meta) = self.peering.paths.meta(selected.path) else {
                 continue;
             };
+            if meta.kind == PathKind::Forwarded
+                && self
+                    .peering_forward_route(relation, peer, wall)
+                    .is_some_and(|forwarder| forwarder != meta.via)
+            {
+                continue;
+            }
             if meta.relation == relation && meta.peer == peer {
                 return Ok(Some((selected, meta)));
             }
