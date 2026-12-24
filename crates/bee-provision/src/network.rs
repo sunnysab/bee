@@ -132,6 +132,29 @@ pub fn create_network(
     dns_domain: Option<&str>,
     output: &Path,
 ) -> std::result::Result<NetworkCreated, CreateError> {
+    create_network_inner(name, cidrs, node_default, dns_domain, output, None)
+}
+
+/// Creates an offline network in a new directory using an existing root identity.
+pub fn create_network_with_authority(
+    name: &str,
+    cidrs: &[&str],
+    node_default: Effect,
+    dns_domain: Option<&str>,
+    output: &Path,
+    authority_path: &Path,
+) -> std::result::Result<NetworkCreated, CreateError> {
+    create_network_inner(name, cidrs, node_default, dns_domain, output, Some(authority_path))
+}
+
+fn create_network_inner(
+    name: &str,
+    cidrs: &[&str],
+    node_default: Effect,
+    dns_domain: Option<&str>,
+    output: &Path,
+    existing_authority: Option<&Path>,
+) -> std::result::Result<NetworkCreated, CreateError> {
     if name.is_empty()
         || name.len() > 64
         || name.starts_with('-')
@@ -182,7 +205,19 @@ pub fn create_network(
     let temporary = Temporary(temporary);
     fs::set_permissions(&temporary.0, fs::Permissions::from_mode(0o700))?;
     let authority_path = temporary.0.join("authority.identity");
-    let authority = bee_local_config::identity::create(&authority_path)?;
+    let authority = if let Some(source) = existing_authority {
+        let identity = bee_local_config::identity::load(source)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&authority_path)?;
+        identity.write_private(&mut file)?;
+        identity
+    } else {
+        bee_local_config::identity::create(&authority_path)?
+    };
     fs::set_permissions(&authority_path, fs::Permissions::from_mode(0o600))?;
     File::open(&authority_path)?.sync_all()?;
     let network = network_id(&authority.public());

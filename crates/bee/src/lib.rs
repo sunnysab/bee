@@ -104,6 +104,6 @@ pub mod network {
     pub use bee_provision::profile;
     pub use bee_provision::{
         CommittedMember, CreateError, MemberAdd, MemberPackage, NetworkCreated, add_member, create_network as create,
-        issue_committed_member, refresh_member,
+        create_network_with_authority, issue_committed_member, refresh_member,
     };
 }

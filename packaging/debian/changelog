@@ -1,3 +1,12 @@
+bee (0.6.0) unstable; urgency=medium
+
+  * 统一跨网 Peering 关系、发现、访问、中继与资源策略；普通成员按需自动申请和续签材料。
+  * 新增隐私中继临时身份、通道隔离及双端有效授权范围执法。
+  * 统一 Linux 与 Windows 成员会话、业务转发、路径选择及故障切换，新增 Windows 宿主模式转发支持。
+  * 旧静态网关、动态 Peering、成员授权与实名中继配置和生产路径已移除，需按新模型迁移网络治理与成员配置。
+
+ -- Bee Mesh contributors <i@sunnysab.cn>  Thu, 24 Dec 2026 14:00:00 +0800
+
 bee (0.5.0) unstable; urgency=medium
 
   * 控制协议切换为 Protobuf 有界帧，新增跨网加密流量中继和 Windows 服务模式。

@@ -35,7 +35,7 @@ pub use network::member::{
     CommittedMember, MemberAdd, MemberPackage, add_member, issue_committed_member, refresh_member,
 };
 #[cfg(target_os = "linux")]
-pub use network::{CreateError, NetworkCreated, create_network};
+pub use network::{CreateError, NetworkCreated, create_network, create_network_with_authority};
 #[cfg(any(target_os = "linux", windows))]
 pub use package::{JoinOptions, MemberInstallation, join};
 

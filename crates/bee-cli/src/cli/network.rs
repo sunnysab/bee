@@ -35,6 +35,9 @@ pub(super) struct Create {
     /// 随治理记录分发的网络域名，例如 office.bee
     #[arg(long, value_name = "DOMAIN")]
     dns_domain: Option<String>,
+    /// 复用的既有治理根身份文件；省略时生成新根
+    #[arg(long, value_name = "FILE")]
+    authority: Option<PathBuf>,
     /// 新建网络目录的绝对路径
     output: PathBuf,
     /// 输出 JSON
@@ -62,12 +65,26 @@ fn create(options: Create) -> ExitCode {
         NodeDefault::Allow => bee_core::management::Effect::Allow,
         NodeDefault::Deny => bee_core::management::Effect::Deny,
     };
-    let created = match bee::network::create(
-        &options.name,
-        &cidrs,
-        node_default,
-        options.dns_domain.as_deref(),
-        &options.output,
+    let created = match options.authority.as_deref().map_or_else(
+        || {
+            bee::network::create(
+                &options.name,
+                &cidrs,
+                node_default,
+                options.dns_domain.as_deref(),
+                &options.output,
+            )
+        },
+        |authority| {
+            bee::network::create_network_with_authority(
+                &options.name,
+                &cidrs,
+                node_default,
+                options.dns_domain.as_deref(),
+                &options.output,
+                authority,
+            )
+        },
     ) {
         Ok(created) => created,
         Err(error) => {

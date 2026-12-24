@@ -1,6 +1,6 @@
 # Maintainer: Bee Mesh contributors <i@sunnysab.cn>
 pkgname=bee-cli
-pkgver=0.5.0
+pkgver=0.6.0
 pkgrel=1
 pkgdesc='Bee Mesh member'
 arch=('x86_64' 'aarch64')
