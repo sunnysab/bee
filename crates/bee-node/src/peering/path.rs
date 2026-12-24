@@ -6,7 +6,10 @@
 use crate::Node;
 use bee_core::{
     EpochId, Error, NodeId, PathId, Result, RpcFailure,
-    peering::{authorization::PeeringRelationId, relation_link::RelationProbe},
+    peering::{
+        authorization::PeeringRelationId,
+        relation_link::{RELATION_PROBE_MAX_PACKET, RELATION_TRANSPORT_OVERHEAD, RelationProbe},
+    },
     transport::TransportKind,
 };
 use bee_path::manager::{FlowKey, ReadyPath, Selected};
@@ -613,6 +616,23 @@ impl Node {
     ) -> Option<PathMetrics> {
         self.peering.paths.metrics(path_id(relation, peer, peer, kind))
     }
+}
+
+/// 将探测载荷收缩到关系帧在已协商内层 MTU 对应的 UDP 预算内，避免封装后超过底层 MTU。
+pub(crate) fn clamp_probe_packet_size(tun_mtu: usize, requested: u16) -> u16 {
+    let mesh_overhead = bee_wire::HEADER_LEN + bee_wire::TAG_LEN + bee_wire::HOP_TAG_LEN;
+    let mut limit = tun_mtu
+        .saturating_add(mesh_overhead)
+        .saturating_sub(RELATION_TRANSPORT_OVERHEAD);
+    if tun_mtu == bee_core::packetizer::DEFAULT_INNER_MTU {
+        // 未探测到接口 MTU 时按 IPv6 最低链路预算保守处理。
+        limit = limit.min(
+            bee_core::packetizer::udp_payload_limit(bee_core::packetizer::DEFAULT_INNER_MTU, true)
+                .saturating_sub(RELATION_TRANSPORT_OVERHEAD),
+        );
+    }
+    let limit = limit.min(RELATION_PROBE_MAX_PACKET);
+    requested.min(u16::try_from(limit).unwrap_or(u16::MAX))
 }
 
 pub(crate) fn probe_request(nonce: u64, packet_size: u16) -> Result<Vec<u8>> {

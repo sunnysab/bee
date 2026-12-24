@@ -22,7 +22,7 @@ const CREDENTIAL_MAX_TTL_SECS: u64 = 300;
 const TRANSPORT_MAX_CIPHERTEXT: usize = 2048 + 64;
 pub const RELATION_HANDSHAKE_FRAME_MAX: usize = 4 + 32 + 32 + 2 + HANDSHAKE_MESSAGE_MAX;
 pub const MEMBER_HANDSHAKE_FRAME_MAX: usize = 4 + 32 + 2 + HANDSHAKE_MESSAGE_MAX;
-pub const RELATION_TRANSPORT_FRAME_MAX: usize = 4 + 32 + 2 + TRANSPORT_MAX_CIPHERTEXT;
+pub const RELATION_TRANSPORT_FRAME_MAX: usize = 4 + 32 + 8 + 2 + TRANSPORT_MAX_CIPHERTEXT;
 
 const PROBE_MAGIC: &[u8; 4] = b"PRB1";
 const PROBE_HEADER_LEN: usize = 4 + 1 + 8 + 2;
@@ -67,12 +67,15 @@ impl RelationProbe {
         if usize::from(self.packet_size) > RELATION_PROBE_MAX_PACKET {
             return Err(Error::Invalid("RELATION_PROBE_TOO_LARGE"));
         }
-        let mut out = Vec::with_capacity(PROBE_HEADER_LEN + usize::from(self.packet_size));
+        if usize::from(self.packet_size) < PROBE_HEADER_LEN {
+            return Err(Error::Invalid("RELATION_PROBE_TOO_SMALL"));
+        }
+        let mut out = Vec::with_capacity(usize::from(self.packet_size));
         out.extend(PROBE_MAGIC);
         out.push(u8::from(self.response));
         out.extend(self.nonce.to_be_bytes());
         out.extend(self.packet_size.to_be_bytes());
-        out.resize(PROBE_HEADER_LEN + usize::from(self.packet_size), 0);
+        out.resize(usize::from(self.packet_size), 0);
         Ok(out)
     }
 
@@ -98,12 +101,13 @@ impl RelationProbe {
         };
         let nonce = u64::from_be_bytes(bytes[5..13].try_into().expect("checked width"));
         let packet_size = u16::from_be_bytes(bytes[13..15].try_into().expect("checked width"));
-        if usize::from(packet_size) > RELATION_PROBE_MAX_PACKET
-            || bytes.len() != PROBE_HEADER_LEN + usize::from(packet_size)
+        if usize::from(packet_size) < PROBE_HEADER_LEN
+            || usize::from(packet_size) > RELATION_PROBE_MAX_PACKET
+            || bytes.len() != usize::from(packet_size)
         {
             return Err(DecodeError::InvalidLength {
                 field: "relation probe padding",
-                expected: PROBE_HEADER_LEN + usize::from(packet_size),
+                expected: usize::from(packet_size),
                 actual: bytes.len(),
             }
             .into());
@@ -506,9 +510,57 @@ enum RelationRole {
     Responder,
 }
 
+/// 不可靠传输上的显式 nonce 密文；接收方维护重放窗口，接受乱序但拒绝重复。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedRelation {
+    pub nonce: u64,
+    pub ciphertext: Vec<u8>,
+}
+
+const REPLAY_WINDOW_BITS: u32 = 128;
+
+#[derive(Default)]
+struct ReplayWindow {
+    initialized: bool,
+    highest: u64,
+    seen: u128,
+}
+
+impl ReplayWindow {
+    fn allows(&self, nonce: u64) -> bool {
+        if !self.initialized || nonce > self.highest {
+            return true;
+        }
+        let age = self.highest - nonce;
+        age < u64::from(REPLAY_WINDOW_BITS) && self.seen & (1u128 << age) == 0
+    }
+
+    fn commit(&mut self, nonce: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest = nonce;
+            self.seen = 1;
+            return;
+        }
+        if nonce > self.highest {
+            let delta = nonce - self.highest;
+            self.seen = if delta >= u64::from(REPLAY_WINDOW_BITS) {
+                0
+            } else {
+                self.seen << delta
+            };
+            self.highest = nonce;
+        }
+        let age = self.highest - nonce;
+        self.seen |= 1u128 << age;
+    }
+}
+
 pub struct RelationTransport {
-    state: snow::TransportState,
+    state: snow::StatelessTransportState,
     binding: [u8; 32],
+    next_nonce: u64,
+    replay: ReplayWindow,
 }
 
 impl RelationTransport {
@@ -516,23 +568,35 @@ impl RelationTransport {
         self.binding
     }
 
-    pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+    pub fn seal(&mut self, plaintext: &[u8]) -> Result<SealedRelation> {
         if plaintext.is_empty() || plaintext.len() > TRANSPORT_MAX_CIPHERTEXT - 32 {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
+        let nonce = self.next_nonce;
+        if nonce == u64::MAX {
+            return Err(Error::Invalid("RELATION_TRANSPORT_EXHAUSTED"));
+        }
         let mut out = vec![0u8; plaintext.len() + 64];
-        let n = self.state.write_message(plaintext, &mut out)?;
+        let n = self.state.write_message(nonce, plaintext, &mut out)?;
         out.truncate(n);
-        Ok(out)
+        self.next_nonce += 1;
+        Ok(SealedRelation { nonce, ciphertext: out })
     }
 
-    pub fn open(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+    pub fn open(&mut self, nonce: u64, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        if nonce == u64::MAX {
+            return Err(Error::Rpc(RpcFailure::InvalidArgument));
+        }
         if ciphertext.is_empty() || ciphertext.len() > TRANSPORT_MAX_CIPHERTEXT {
             return Err(Error::Rpc(RpcFailure::InvalidArgument));
         }
+        if !self.replay.allows(nonce) {
+            return Err(Error::Invalid("RELATION_TRANSPORT_REPLAY"));
+        }
         let mut out = vec![0u8; ciphertext.len()];
-        let n = self.state.read_message(ciphertext, &mut out)?;
+        let n = self.state.read_message(nonce, ciphertext, &mut out)?;
         out.truncate(n);
+        self.replay.commit(nonce);
         Ok(out)
     }
 }
@@ -822,8 +886,13 @@ impl RelationHandshake {
             return Err(Error::Invalid("RELATION_HANDSHAKE_INCOMPLETE"));
         }
         let binding = *blake3::hash(self.state.get_handshake_hash()).as_bytes();
-        let state = self.state.into_transport_mode()?;
-        Ok(RelationTransport { state, binding })
+        let state = self.state.into_stateless_transport_mode()?;
+        Ok(RelationTransport {
+            state,
+            binding,
+            next_nonce: 0,
+            replay: ReplayWindow::default(),
+        })
     }
 }
 
@@ -946,14 +1015,26 @@ impl RelationHandshakeFrame {
     }
 }
 
+const TRANSPORT_FRAME_HEADER_LEN: usize = 4 + 32 + 8 + 2;
+/// Relation 帧在 UDP 载荷中除明文外的固定开销：帧头与 Noise 认证标签。
+pub const RELATION_TRANSPORT_OVERHEAD: usize = TRANSPORT_FRAME_HEADER_LEN + 16;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelationTransportFrame {
     pub relation: PeeringRelationId,
+    pub nonce: u64,
     pub ciphertext: Vec<u8>,
 }
 
 impl RelationTransportFrame {
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if self.nonce == u64::MAX {
+            return Err(DecodeError::InvalidValue {
+                field: "relation transport nonce",
+                reason: "nonce must not be u64::MAX",
+            }
+            .into());
+        }
         if self.ciphertext.is_empty() || self.ciphertext.len() > TRANSPORT_MAX_CIPHERTEXT {
             return Err(DecodeError::OutOfRange {
                 field: "relation transport frame",
@@ -961,8 +1042,10 @@ impl RelationTransportFrame {
             }
             .into());
         }
-        let mut out = TRANSPORT_FRAME_MAGIC.to_vec();
+        let mut out = Vec::with_capacity(TRANSPORT_FRAME_HEADER_LEN + self.ciphertext.len());
+        out.extend(TRANSPORT_FRAME_MAGIC);
         out.extend(self.relation.bytes());
+        out.extend(self.nonce.to_be_bytes());
         out.extend((self.ciphertext.len() as u16).to_be_bytes());
         out.extend(&self.ciphertext);
         Ok(out)
@@ -973,7 +1056,10 @@ impl RelationTransportFrame {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 4 + 32 + 2 || bytes.len() > RELATION_TRANSPORT_FRAME_MAX || !Self::is_frame(bytes) {
+        if bytes.len() < TRANSPORT_FRAME_HEADER_LEN
+            || bytes.len() > RELATION_TRANSPORT_FRAME_MAX
+            || !Self::is_frame(bytes)
+        {
             return Err(DecodeError::InvalidLength {
                 field: "relation transport frame",
                 expected: RELATION_TRANSPORT_FRAME_MAX,
@@ -982,8 +1068,16 @@ impl RelationTransportFrame {
             .into());
         }
         let relation = PeeringRelationId::from_bytes(bytes[4..36].try_into().expect("fixed relation id"))?;
-        let len = u16::from_be_bytes(bytes[36..38].try_into().expect("fixed length")) as usize;
-        if len == 0 || len > TRANSPORT_MAX_CIPHERTEXT || bytes.len() != 38 + len {
+        let nonce = u64::from_be_bytes(bytes[36..44].try_into().expect("fixed nonce"));
+        let len = u16::from_be_bytes(bytes[44..46].try_into().expect("fixed length")) as usize;
+        if nonce == u64::MAX {
+            return Err(DecodeError::InvalidValue {
+                field: "relation transport nonce",
+                reason: "nonce must not be u64::MAX",
+            }
+            .into());
+        }
+        if len == 0 || len > TRANSPORT_MAX_CIPHERTEXT || bytes.len() != TRANSPORT_FRAME_HEADER_LEN + len {
             return Err(DecodeError::OutOfRange {
                 field: "relation transport frame length",
                 actual: len as u64,
@@ -992,7 +1086,8 @@ impl RelationTransportFrame {
         }
         Ok(Self {
             relation,
-            ciphertext: bytes[38..].to_vec(),
+            nonce,
+            ciphertext: bytes[TRANSPORT_FRAME_HEADER_LEN..].to_vec(),
         })
     }
 }
@@ -1179,7 +1274,7 @@ mod tests {
         let mut right = responder.finish().unwrap();
         assert_eq!(left.binding(), right.binding());
         let sealed = left.seal(b"member payload").unwrap();
-        assert_eq!(right.open(&sealed).unwrap(), b"member payload");
+        assert_eq!(right.open(sealed.nonce, &sealed.ciphertext).unwrap(), b"member payload");
 
         let frame = MemberHandshakeFrame {
             relation: relation(),
@@ -1224,8 +1319,11 @@ mod tests {
         let mut left = initiator.finish().unwrap();
         let mut right = responder.finish().unwrap();
         assert_eq!(left.binding(), right.binding());
-        let frame = left.seal(b"opaque business packet").unwrap();
-        assert_eq!(right.open(&frame).unwrap(), b"opaque business packet");
+        let sealed = left.seal(b"opaque business packet").unwrap();
+        assert_eq!(
+            right.open(sealed.nonce, &sealed.ciphertext).unwrap(),
+            b"opaque business packet"
+        );
 
         let handshake_frame = RelationHandshakeFrame {
             relation: relation(),
@@ -1244,6 +1342,7 @@ mod tests {
         );
         let transport_frame = RelationTransportFrame {
             relation: relation(),
+            nonce: 7,
             ciphertext: vec![0x44; 96],
         }
         .encode()
@@ -1252,6 +1351,7 @@ mod tests {
             RelationTransportFrame::decode(&transport_frame).unwrap(),
             RelationTransportFrame {
                 relation: relation(),
+                nonce: 7,
                 ciphertext: vec![0x44; 96],
             }
         );

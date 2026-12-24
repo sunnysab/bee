@@ -745,8 +745,13 @@ impl Node {
                 .sessions
                 .get_mut(&(relation, peer))
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            let ciphertext = session.transport.seal(plaintext)?;
-            RelationTransportFrame { relation, ciphertext }.encode()?
+            let sealed = session.transport.seal(plaintext)?;
+            RelationTransportFrame {
+                relation,
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
+            }
+            .encode()?
         };
         let (socket, address) = self
             .peering
@@ -793,6 +798,7 @@ impl Node {
         {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
+        let packet_size = crate::peering::path::clamp_probe_packet_size(self.transports.tun_mtu, packet_size);
         let request = crate::peering::path::probe_request(nonce, packet_size)?;
         let frame = {
             let session = self
@@ -803,8 +809,13 @@ impl Node {
                 .get_mut(&(relation, peer))
                 .filter(|session| session.expires > wall)
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            let ciphertext = session.transport.seal(&request)?;
-            RelationTransportFrame { relation, ciphertext }.encode()?
+            let sealed = session.transport.seal(&request)?;
+            RelationTransportFrame {
+                relation,
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
+            }
+            .encode()?
         };
         if self.send_udp_checked(socket, None, address, &frame)? != frame.len() {
             return Err(Error::Invalid("RELATION_PROBE_SHORT_WRITE"));
@@ -947,8 +958,13 @@ impl Node {
                 .sessions
                 .get_mut(&(relation, peer))
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            let ciphertext = session.transport.seal(packet)?;
-            RelationTransportFrame { relation, ciphertext }.encode()?
+            let sealed = session.transport.seal(packet)?;
+            RelationTransportFrame {
+                relation,
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
+            }
+            .encode()?
         };
         if let Err(error) = self.send_udp_checked(socket, None, address, &frame) {
             self.peering_cancel_admission(admission);
@@ -1191,7 +1207,7 @@ impl Node {
             if session.expires <= wall {
                 return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
             }
-            let plaintext = session.transport.open(&frame.ciphertext)?;
+            let plaintext = session.transport.open(frame.nonce, &frame.ciphertext)?;
             (
                 session.peer,
                 plaintext,
@@ -1229,8 +1245,13 @@ impl Node {
                     .sessions
                     .get_mut(&session_key)
                     .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-                let ciphertext = session.transport.seal(&response)?;
-                RelationTransportFrame { relation, ciphertext }.encode()?
+                let sealed = session.transport.seal(&response)?;
+                RelationTransportFrame {
+                    relation,
+                    nonce: sealed.nonce,
+                    ciphertext: sealed.ciphertext,
+                }
+                .encode()?
             };
             if self.send_udp_checked(socket_index, None, address, &frame)? != frame.len() {
                 return Err(Error::Invalid("RELATION_PROBE_SHORT_WRITE"));

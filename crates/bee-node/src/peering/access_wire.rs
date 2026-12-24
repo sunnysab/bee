@@ -1467,7 +1467,7 @@ mod tests {
         assert_eq!(metrics.probes_recv, 1);
         assert_eq!(metrics.rtt_us, Some(500_000));
         assert_eq!(metrics.loss_ppm, Some(0));
-        let expected_mtu = u16::try_from(a.transports.tun_mtu.clamp(128, 2000)).unwrap();
+        let expected_mtu = crate::peering::path::clamp_probe_packet_size(a.transports.tun_mtu, u16::MAX);
         assert_eq!(metrics.mtu, Some(expected_mtu));
 
         // 第二次探测不返回，超时后计入丢包；路径仍可用但指标上升。

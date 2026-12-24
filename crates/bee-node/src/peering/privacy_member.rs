@@ -346,6 +346,7 @@ impl Node {
         {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
+        let packet_size = crate::peering::path::clamp_probe_packet_size(self.transports.tun_mtu, packet_size);
         let request = crate::peering::path::probe_request(nonce, packet_size)?;
         let frame = {
             let session = self
@@ -356,8 +357,13 @@ impl Node {
                 .get_mut(&(peer, relation))
                 .filter(|session| session.expires > wall)
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            let ciphertext = session.transport.seal(&request)?;
-            RelationTransportFrame { relation, ciphertext }.encode()?
+            let sealed = session.transport.seal(&request)?;
+            RelationTransportFrame {
+                relation,
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
+            }
+            .encode()?
         };
         self.privacy_relay_send(relay_id, provider_address, socket, circuit, &frame, wall, now)?;
         Ok(true)
@@ -427,10 +433,11 @@ impl Node {
                 .sessions
                 .get_mut(&session_key)
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            let ciphertext = session.transport.seal(packet)?;
+            let sealed = session.transport.seal(packet)?;
             RelationTransportFrame {
                 relation: session_key.1,
-                ciphertext,
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
             }
             .encode()?
         };
@@ -638,7 +645,7 @@ impl Node {
             if session.expires <= wall {
                 return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
             }
-            let plaintext = session.transport.open(&frame.ciphertext)?;
+            let plaintext = session.transport.open(frame.nonce, &frame.ciphertext)?;
             (
                 session.peer,
                 plaintext,
@@ -680,8 +687,13 @@ impl Node {
                     .sessions
                     .get_mut(&session_key)
                     .ok_or(Error::Rpc(RpcFailure::PeeringRelayDenied))?;
-                let ciphertext = session.transport.seal(&response)?;
-                RelationTransportFrame { relation, ciphertext }.encode()?
+                let sealed = session.transport.seal(&response)?;
+                RelationTransportFrame {
+                    relation,
+                    nonce: sealed.nonce,
+                    ciphertext: sealed.ciphertext,
+                }
+                .encode()?
             };
             self.privacy_relay_send(
                 event.relay_id,
