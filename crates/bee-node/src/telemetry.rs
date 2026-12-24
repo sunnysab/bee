@@ -207,6 +207,7 @@ impl DropReason {
             Error::Dht(DhtError::CloseTimeout | DhtError::PutTimeout) => Self::Expired,
             Error::Capacity(_) | Error::Membership(_) => Self::Capacity,
             Error::Transport(TransportError::PolicyDatagramDenied) => Self::Unauthorized,
+            Error::Transport(TransportError::PendingTimedOut) => Self::Expired,
             Error::Transport(
                 TransportError::NativeConnectionLimited
                 | TransportError::NativeRateLimited

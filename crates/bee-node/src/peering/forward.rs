@@ -604,7 +604,8 @@ impl Node {
             .forward_route(relation, peer, wall)
     }
 
-    pub(crate) fn peering_forward_allowed(&self, relation: PeeringRelationId, wall: u64) -> bool {
+    /// 关系启用且资源策略仍有效；终点允许接收转发业务，不要求本机愿意替其他节点转发。
+    pub(crate) fn peering_forward_endpoint_allowed(&self, relation: PeeringRelationId, wall: u64) -> bool {
         let Some(state) = self.management_state() else {
             return false;
         };
@@ -614,11 +615,15 @@ impl Node {
             && state
                 .peering_resources(&relation.bytes())
                 .map(|entry| &entry.policy)
-                .is_some_and(|policy| {
-                    policy.enabled
-                        && policy.access_forward
-                        && (policy.valid_until == u64::MAX || policy.valid_until > wall)
-                })
+                .is_some_and(|policy| policy.enabled && (policy.valid_until == u64::MAX || policy.valid_until > wall))
+    }
+
+    pub(crate) fn peering_forward_allowed(&self, relation: PeeringRelationId, wall: u64) -> bool {
+        self.peering_forward_endpoint_allowed(relation, wall)
+            && self
+                .management_state()
+                .and_then(|state| state.peering_resources(&relation.bytes()))
+                .is_some_and(|entry| entry.policy.access_forward)
     }
 
     pub(crate) fn peering_forward_node_owns_address(&self, node: NodeId, address: IpAddr, wall: u64) -> bool {
@@ -1317,7 +1322,7 @@ impl Node {
     ) -> Result<()> {
         if envelope.target != self.id()
             || !self.peering_forward_node_owns_address(self.id(), envelope.target_address, wall)
-            || !self.peering_forward_allowed(relation, wall)
+            || !self.peering_forward_endpoint_allowed(relation, wall)
         {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }

@@ -3,7 +3,7 @@ use crate::{Node, service::flow::ip_flow};
 use bee_core::{
     EpochId, Error, NodeId, Result,
     management::AddressClaimKind,
-    peering::authorization::{AccessDirection, AccessRequest},
+    peering::authorization::{AccessDirection, AccessRequest, PeeringRelationId},
 };
 use bee_path::manager::FlowKey;
 pub(super) use bee_platform::tun::require_admin;
@@ -17,6 +17,9 @@ const BATCH: usize = 32;
 const PATH_WAIT_MS: u64 = 5_000;
 const MAX_WAITING_PACKETS: usize = 32;
 const MAX_WAITING_BYTES: usize = 32 * 1024;
+const RELATION_WAIT_MS: u64 = 5_000;
+const MAX_RELATION_WAITING_PACKETS: usize = 64;
+const MAX_RELATION_WAITING_BYTES: usize = 64 * 1024;
 
 struct WaitingPacket {
     deadline: u64,
@@ -25,6 +28,28 @@ struct WaitingPacket {
     epoch: Option<EpochId>,
     flow: FlowKey,
     packet: Vec<u8>,
+}
+
+struct RelationWait {
+    deadline: u64,
+    relation: PeeringRelationId,
+    peer: NodeId,
+    flow: FlowKey,
+    packet: Vec<u8>,
+}
+
+fn relation_request(relation: PeeringRelationId, local: NodeId, peer: NodeId, flow: &FlowKey) -> AccessRequest {
+    AccessRequest {
+        relation,
+        direction: AccessDirection::LocalToRemote,
+        initiator: local,
+        target: peer,
+        initiator_address: flow.source,
+        target_address: flow.destination,
+        protocol: flow.protocol,
+        source_port: flow.source_port,
+        destination_port: flow.destination_port,
+    }
 }
 
 pub(super) struct Host {
@@ -37,42 +62,12 @@ pub(super) struct Host {
     privacy_flows: BTreeMap<FlowKey, (NodeId, u64)>,
     waiting: Vec<WaitingPacket>,
     waiting_bytes: usize,
+    relation_waiting: Vec<RelationWait>,
+    relation_waiting_bytes: usize,
 }
 
-fn member_peer(
-    node: &Node,
-    plan: &AddressPlan,
-    peers: &BTreeMap<IpAddr, NodeId>,
-    local: IpAddr,
-    remote: IpAddr,
-    now: u64,
-) -> Option<NodeId> {
-    if let Some(&owner) = peers.get(&remote) {
-        return (owner != node.id()).then_some(owner);
-    }
-    let route = node.peering_import(remote)?;
-    if !route
-        .import_prefixes
-        .iter()
-        .any(|p| p.contains(remote) && plan.routes.contains(p))
-    {
-        return None;
-    }
-    let gateway = node.member_gateway(route)?;
-    node.peering_member_authorizes_remote(gateway, local, remote, now)?
-        .then_some(gateway)
-}
-
-// 生成待应用的路由时不能要求该版本已通过 TUN 回读；真正收发时再检查完整转发视图。
-fn gateway_allowed(node: &Node, gateway: NodeId, now: u64) -> bool {
-    let Some(view) = node.access_gate.management_view.as_ref() else {
-        return false;
-    };
-    let own = node.id();
-    let wall = view.wall_at(Some(now));
-    node.check_member_lease(gateway, now, true).is_ok()
-        && node.access_gate.check_node_acl(view, own, gateway, wall).is_ok()
-        && node.access_gate.check_node_acl(view, gateway, own, wall).is_ok()
+fn member_peer(peers: &BTreeMap<IpAddr, NodeId>, own: NodeId, remote: IpAddr) -> Option<NodeId> {
+    peers.get(&remote).copied().filter(|&owner| owner != own)
 }
 
 impl Host {
@@ -112,6 +107,8 @@ impl Host {
             privacy_flows: BTreeMap::new(),
             waiting: Vec::new(),
             waiting_bytes: 0,
+            relation_waiting: Vec::new(),
+            relation_waiting_bytes: 0,
         })
     }
     pub fn status(&self) -> crate::status::WindowsTunStatus {
@@ -120,8 +117,8 @@ impl Host {
             index: self.device.index(),
             mtu: MTU,
             ring_full_drops: self.ring_full,
-            waiting_packets: self.waiting.len(),
-            waiting_bytes: self.waiting_bytes,
+            waiting_packets: self.waiting.len().saturating_add(self.relation_waiting.len()),
+            waiting_bytes: self.waiting_bytes.saturating_add(self.relation_waiting_bytes),
             applied: self.applied.map(|a| crate::status::WindowsTunApplied {
                 version: a.version,
                 generation: a.generation,
@@ -145,6 +142,41 @@ impl Host {
         node.record_drop_count(Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"), self.waiting.len() as u64);
         self.waiting.clear();
         self.waiting_bytes = 0;
+    }
+
+    fn discard_relation_waiting(&mut self, node: &mut Node) {
+        node.record_drop_count(
+            Error::Invalid("MANAGEMENT_STALE_ROUTE_VIEW"),
+            self.relation_waiting.len() as u64,
+        );
+        self.relation_waiting.clear();
+        self.relation_waiting_bytes = 0;
+    }
+
+    fn enqueue_relation_waiting(
+        &mut self,
+        node: &mut Node,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        flow: FlowKey,
+        mut packet: Vec<u8>,
+        now: u64,
+    ) -> bool {
+        packet.shrink_to_fit();
+        let bytes = self.relation_waiting_bytes.saturating_add(packet.capacity());
+        if self.relation_waiting.len() >= MAX_RELATION_WAITING_PACKETS || bytes > MAX_RELATION_WAITING_BYTES {
+            node.record_drop(Error::Transport(bee_core::TransportError::PathLimited));
+            return false;
+        }
+        self.relation_waiting_bytes = bytes;
+        self.relation_waiting.push(RelationWait {
+            deadline: now.saturating_add(RELATION_WAIT_MS),
+            relation,
+            peer,
+            flow,
+            packet,
+        });
+        true
     }
 
     fn materialize(&mut self, node: &mut Node, mut plan: AddressPlan, view_version: u64, now: u64) -> Result<bool> {
@@ -189,6 +221,7 @@ impl Host {
         self.privacy_flows.retain(|_, (_, at)| now.saturating_sub(*at) < 60_000);
         let Some(view) = node.address_view() else {
             self.discard_waiting(node);
+            self.discard_relation_waiting(node);
             node.withdraw_address_forwarding();
             if self.applied.is_some() || !self.plan.addresses.is_empty() || !self.plan.routes.is_empty() {
                 self.applied = None;
@@ -235,21 +268,6 @@ impl Host {
             .filter(|&(&ip, &peer)| peer != own && if ip.is_ipv4() { ipv4 } else { ipv6 })
             .map(|(&ip, _)| host_prefix(ip))
             .collect();
-        for route in node.peering_routes() {
-            if !gateway_allowed(node, route.local_gateway, now) {
-                continue;
-            }
-            for prefix in &route.import_prefixes {
-                if plan
-                    .addresses
-                    .iter()
-                    .any(|&local| local.is_ipv4() == prefix.addr().is_ipv4() && route.exports(local))
-                    && !peers.keys().any(|&address| prefix.contains(address))
-                {
-                    plan.routes.insert(*prefix);
-                }
-            }
-        }
         let (relation_routes, relation_rejected) = node.peering_relation_host_routes(wall);
         if relation_rejected > 0 {
             node.record_drop_count(
@@ -272,6 +290,7 @@ impl Host {
             return Ok(());
         }
         self.flush_waiting(node, &peers, view.version, wall, now);
+        self.flush_relation_waiting(node, wall, now);
         self.deliver_relation(node, wall, now)?;
         self.deliver_privacy_relay(node, wall, now)?;
         self.deliver(node, &peers, wall, now)?;
@@ -306,22 +325,17 @@ impl Host {
                     {
                         match meta.kind {
                             crate::peering::path::PathKind::Direct => {
-                                let request = AccessRequest {
-                                    relation: meta.relation,
-                                    direction: AccessDirection::LocalToRemote,
-                                    initiator: node.id(),
-                                    target: meta.peer,
-                                    initiator_address: flow.source,
-                                    target_address: flow.destination,
-                                    protocol: flow.protocol,
-                                    source_port: flow.source_port,
-                                    destination_port: flow.destination_port,
-                                };
-                                if node.peering_relation_prepare_flow(request, wall, now)?
-                                    && node.peering_relation_session_ready(meta.relation, meta.peer, wall)
-                                {
+                                let request = relation_request(meta.relation, node.id(), meta.peer, &flow);
+                                let prepared = node.peering_relation_prepare_flow(request, wall, now)?;
+                                if prepared && node.peering_relation_session_ready(meta.relation, meta.peer, wall) {
                                     node.peering_relation_send_ip(meta.relation, meta.peer, &packet, wall, now)?;
+                                    return Ok(());
                                 }
+                                if prepared {
+                                    node.peering_relation_demand(request, wall, now)?;
+                                }
+                                let _ =
+                                    self.enqueue_relation_waiting(node, meta.relation, meta.peer, flow, packet, now);
                                 return Ok(());
                             }
                             crate::peering::path::PathKind::Forwarded => {
@@ -335,8 +349,10 @@ impl Host {
                             }
                         }
                     }
-                    if let Some((relation, peer)) = node.peering_relation_route(flow.destination, wall) {
-                        node.peering_relation_send_ip(relation, peer, &packet, wall, now)?;
+                    if let Some((relation, peer)) = node.peering_relation_destination(flow.destination, wall) {
+                        let request = relation_request(relation, node.id(), peer, &flow);
+                        node.peering_relation_demand(request, wall, now)?;
+                        let _ = self.enqueue_relation_waiting(node, relation, peer, flow, packet, now);
                         return Ok(());
                     }
                     if let Some(peer) = privacy_peer
@@ -346,7 +362,7 @@ impl Host {
                         self.privacy_flows.insert(flow, (peer, now));
                         return Ok(());
                     }
-                    let peer = member_peer(node, &self.plan, &peers, flow.source, flow.destination, now)
+                    let peer = member_peer(&peers, node.id(), flow.destination)
                         .ok_or(Error::Invalid("WINDOWS_HOST_DESTINATION"))?;
                     if peers.get(&flow.destination) == Some(&peer) {
                         let _ = node.privacy_relay_request_member(peer, wall);
@@ -394,12 +410,12 @@ impl Host {
             let flow = queued.flow;
             let epoch = node.session_epoch(peer);
             if now >= queued.deadline {
-                node.record_drop(Error::Invalid("WINDOWS_HOST_PATH_TIMEOUT"));
+                node.record_drop(Error::Transport(bee_core::TransportError::PendingTimedOut));
                 return false;
             }
             if queued.view_version != view_version
                 || !self.plan.addresses.contains(&flow.source)
-                || member_peer(node, &self.plan, peers, flow.source, flow.destination, now) != Some(peer)
+                || member_peer(peers, node.id(), flow.destination) != Some(peer)
                 || (!node.mesh_target_registered(peer) && !node.privacy_relay_member_ready(peer, wall))
                 || node.is_aggregate_flow(flow)
                 || queued.epoch.is_some() && queued.epoch != epoch
@@ -429,6 +445,102 @@ impl Host {
             }
             false
         });
+    }
+
+    fn flush_relation_waiting(&mut self, node: &mut Node, wall: u64, now: u64) {
+        if self.relation_waiting.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        let mut remaining_bytes = 0usize;
+        for queued in std::mem::take(&mut self.relation_waiting) {
+            let capacity = queued.packet.capacity();
+            let mut keep = false;
+            if now >= queued.deadline {
+                node.record_drop(Error::Transport(bee_core::TransportError::PendingTimedOut));
+                continue;
+            }
+            if !node.peering_relation_owns_address(queued.flow.source, wall) {
+                node.record_drop(Error::Invalid("WINDOWS_HOST_STALE_PACKET"));
+                continue;
+            }
+            let selected =
+                match node.peering_path_select(queued.flow.destination, queued.flow, queued.packet.len(), wall, now) {
+                    Ok(selected) => selected,
+                    Err(error) => {
+                        node.record_drop(error);
+                        continue;
+                    }
+                };
+            match selected {
+                Some((_, meta)) if meta.kind == crate::peering::path::PathKind::Direct => {
+                    if meta.relation != queued.relation || meta.peer != queued.peer {
+                        node.record_drop(Error::Invalid("WINDOWS_HOST_STALE_PACKET"));
+                        continue;
+                    }
+                    let request = relation_request(meta.relation, node.id(), meta.peer, &queued.flow);
+                    match node.peering_relation_prepare_flow(request, wall, now) {
+                        Ok(true) => {
+                            if node.peering_relation_session_ready(meta.relation, meta.peer, wall) {
+                                if let Err(error) =
+                                    node.peering_relation_send_ip(meta.relation, meta.peer, &queued.packet, wall, now)
+                                {
+                                    node.record_drop(error);
+                                }
+                            } else if let Err(error) = node.peering_relation_demand(request, wall, now) {
+                                node.record_drop(error);
+                            } else {
+                                keep = true;
+                            }
+                        }
+                        Ok(false) => keep = true,
+                        Err(error) => node.record_drop(error),
+                    }
+                }
+                Some((_, meta)) if meta.kind == crate::peering::path::PathKind::Forwarded => {
+                    match node.peering_forward_selected(meta, queued.flow, &queued.packet, wall, now) {
+                        Ok(()) => {}
+                        Err(Error::Rpc(
+                            bee_core::RpcFailure::PeeringNotReady
+                            | bee_core::RpcFailure::Conflict
+                            | bee_core::RpcFailure::PeeringMemberInactive,
+                        )) => keep = true,
+                        Err(error) => node.record_drop(error),
+                    }
+                }
+                Some((_, meta)) if meta.kind == crate::peering::path::PathKind::PrivacyRelay => {
+                    match node.privacy_relay_member_send_ip(meta.peer, &queued.packet, wall, now) {
+                        Ok(()) => {
+                            self.privacy_flows.insert(queued.flow, (meta.peer, now));
+                        }
+                        Err(error) => node.record_drop(error),
+                    }
+                }
+                Some(_) => node.record_drop(Error::Invalid("WINDOWS_HOST_STALE_PACKET")),
+                None => {
+                    if let Some((relation, peer)) = node.peering_relation_destination(queued.flow.destination, wall) {
+                        if relation != queued.relation || peer != queued.peer {
+                            node.record_drop(Error::Invalid("WINDOWS_HOST_STALE_PACKET"));
+                            continue;
+                        }
+                        let request = relation_request(relation, node.id(), peer, &queued.flow);
+                        if let Err(error) = node.peering_relation_demand(request, wall, now) {
+                            node.record_drop(error);
+                        } else {
+                            keep = true;
+                        }
+                    } else {
+                        node.record_drop(Error::Invalid("WINDOWS_HOST_STALE_PACKET"));
+                    }
+                }
+            }
+            if keep {
+                remaining_bytes = remaining_bytes.saturating_add(capacity);
+                remaining.push(queued);
+            }
+        }
+        self.relation_waiting = remaining;
+        self.relation_waiting_bytes = remaining_bytes;
     }
 
     fn deliver_relation(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
@@ -495,7 +607,7 @@ impl Host {
             }
             let valid = received.packet.len() <= MTU
                 && ip_flow(&received.packet).is_ok_and(|flow| {
-                    member_peer(node, &self.plan, peers, flow.destination, flow.source, now) == Some(received.peer)
+                    member_peer(peers, node.id(), flow.source) == Some(received.peer)
                         && self.plan.addresses.contains(&flow.destination)
                 });
             if !valid {

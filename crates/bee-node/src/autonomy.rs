@@ -13,7 +13,6 @@ pub use reflection::BootstrapObservation;
 pub(crate) use reflection::reflected_observation_refused;
 
 use crate::{Bucket, MAX_NEIGHBOR_ENDPOINTS, Node};
-#[cfg(target_os = "linux")]
 use bee_core::{
     Error, NetworkId, NodeId, Result,
     control::Payload,
@@ -33,7 +32,6 @@ const QUEUE: usize = 64;
 const MAX_GOSSIP_PEERS: usize = 64;
 const NODE_GOSSIP_HISTORY: usize = 8;
 const REFRESH: u64 = 10_000;
-#[cfg(target_os = "linux")]
 const MAX_LOCAL_LINKS: usize = 16;
 
 /// 逐邻居发送一条记录。路由广告有自己的专用载荷；把它们塞进 Autonomy 会让
@@ -49,7 +47,6 @@ fn record_payload(bytes: Vec<u8>) -> Payload {
 type LinkKey = (NodeId, TransportKind);
 type LinkFact = ([u8; 16], [u8; 32], u32);
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, PartialEq, Eq)]
 enum Key {
     Ticket(NodeId),
@@ -117,7 +114,6 @@ pub(crate) struct State {
     seeds: BTreeMap<NodeId, Vec<SocketAddr>>,
     boot: [u8; 16],
     links: BTreeMap<LinkKey, LinkFact>,
-    #[cfg(target_os = "linux")]
     first_links: BTreeMap<LinkKey, bee_core::EpochId>,
     prefer_first_link: bool,
     observed_hops: BTreeMap<NodeId, bee_core::EpochId>,
@@ -219,7 +215,6 @@ impl State {
             seeds: BTreeMap::new(),
             boot: bee_core::random()?,
             links: BTreeMap::new(),
-            #[cfg(target_os = "linux")]
             first_links: BTreeMap::new(),
             prefer_first_link: true,
             observed_hops: BTreeMap::new(),

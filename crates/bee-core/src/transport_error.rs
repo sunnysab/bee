@@ -47,6 +47,8 @@ pub enum TransportError {
     PathLimited,
     #[error("pending resource limit reached")]
     PendingLimited,
+    #[error("pending packet timed out")]
+    PendingTimedOut,
     #[error("rebind endpoint capacity reached")]
     RebindEndpointCapacity,
     #[error("path MTU discovery was not negotiated")]

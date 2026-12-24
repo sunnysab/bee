@@ -8,7 +8,7 @@ use bee_core::{
     management::{DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS, DISCOVERY_FIELD_SERVICES, PERMANENT},
     peering::authorization::{
         AccessDecision, AccessDirection, AccessRequest, DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_MEMBER,
-        PeeringAccessCredential, PeeringAccessQuery, PeeringMemberInfo, PeeringRelationId, PortRect,
+        PeeringAccessCredential, PeeringAccessQuery, PeeringFlowKey, PeeringMemberInfo, PeeringRelationId, PortRect,
         effective_access_ports, evaluate_access, intersect_port_rects, select_effective_ports,
     },
 };
@@ -378,12 +378,21 @@ impl Node {
     /// 由实际业务触发关系内授权与建链；返回时材料可能仍在异步签发或握手途中。
     pub(crate) fn peering_relation_demand(&mut self, request: AccessRequest, wall: u64, now: u64) -> Result<()> {
         let relation = request.relation;
-        self.peering_access_plan(relation, request, wall)?;
+        let reply = self
+            .peering
+            .enforcement
+            .flows
+            .has_active_reply(PeeringFlowKey::from_request(&request), wall);
+        if !reply {
+            self.peering_access_plan(relation, request, wall)?;
+        }
         let Some((socket, endpoint)) = self.peering_relation_peer_endpoint(relation, request.target, wall) else {
             return Err(Error::Rpc(RpcFailure::PeeringNotReady));
         };
         self.peering_ensure_member_credential(relation, wall, now)?;
-        self.peering_ensure_access_credential(request, socket, endpoint, wall, now, 5)?;
+        if !reply {
+            self.peering_ensure_access_credential(request, socket, endpoint, wall, now, 5)?;
+        }
         if self
             .peering
             .enforcement
@@ -406,7 +415,13 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<bool> {
-        if self.peering_access_credential_current(&request, wall, 5) {
+        if self.peering_access_credential_current(&request, wall, 5)
+            || self
+                .peering
+                .enforcement
+                .flows
+                .has_active_reply(PeeringFlowKey::from_request(&request), wall)
+        {
             return Ok(true);
         }
         self.peering_relation_demand(request, wall, now)?;

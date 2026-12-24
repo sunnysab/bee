@@ -351,6 +351,7 @@ fn domain_category(failure: &Error) -> RpcFailure {
             bee_core::TransportError::StunLimited => RpcFailure::ResourceExhausted,
             bee_core::TransportError::PathLimited => RpcFailure::ResourceExhausted,
             bee_core::TransportError::PendingLimited => RpcFailure::ResourceExhausted,
+            bee_core::TransportError::PendingTimedOut => RpcFailure::WaitTimeout,
             bee_core::TransportError::RebindEndpointCapacity => RpcFailure::ResourceExhausted,
             bee_core::TransportError::PmtuNotNegotiated => RpcFailure::Conflict,
             bee_core::TransportError::PmtuPlatformDisabled => RpcFailure::Unsupported,

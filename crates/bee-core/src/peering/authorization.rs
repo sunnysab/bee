@@ -1965,6 +1965,35 @@ impl PeeringFlowTable {
         })
     }
 
+    /// 判断一个方向的数据包是否可能是已有允许流的反向回复。
+    /// 真实授权仍由发送前的流表检查与当前规则复核完成；这里只用于区分回复与新建。
+    pub fn has_active_reply(&mut self, key: PeeringFlowKey, now: u64) -> bool {
+        self.prune(now);
+        let reverse = key.reverse();
+        if self
+            .entries
+            .get(&reverse)
+            .is_some_and(|entry| entry.expires > now && entry.association_expires > now)
+        {
+            return true;
+        }
+        if !matches!(key.protocol, PROTOCOL_ICMP | PROTOCOL_ICMPV6) {
+            return false;
+        }
+        self.entries.iter().any(|(stored, entry)| {
+            if entry.expires <= now || entry.association_expires <= now {
+                return false;
+            }
+            let reversed = stored.reverse();
+            reversed.relation == reverse.relation
+                && reversed.initiator == reverse.initiator
+                && reversed.target == reverse.target
+                && reversed.source == reverse.source
+                && reversed.destination == reverse.destination
+                && reversed.protocol == reverse.protocol
+        })
+    }
+
     /// 在连续有效授权存在时更新已有流的授权与关联期限。
     /// 已过期或失去关联的记录不能续期；关系代次变化必须重新建立许可。
     #[allow(clippy::too_many_arguments)]

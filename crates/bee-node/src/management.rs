@@ -3,7 +3,6 @@ use bee_core::RpcFailure;
 use bee_local_config::{ipam_store, management_store as store, management_store::Config};
 #[cfg(target_os = "linux")]
 pub mod epoch;
-#[cfg(target_os = "linux")]
 pub(crate) mod sync;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
@@ -342,7 +341,6 @@ impl Plane {
             ready,
             version,
             signer,
-            #[cfg(target_os = "linux")]
             sync: sync::Sync::new(network, config.epoch)?,
             sender: Some(sender),
             completed,
