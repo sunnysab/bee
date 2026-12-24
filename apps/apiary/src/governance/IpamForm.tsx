@@ -16,23 +16,23 @@
  */
 
 import { useMemo, useState } from 'react'
-import { Boxes, Trash2 } from 'lucide-react'
-import type { IpamClaim, IpamPool } from '../api/types'
+import { Boxes, Trash2, UserRound } from 'lucide-react'
+import type { GuestAddressStatusRecord, IpamClaim, IpamPool } from '../api/types'
 import { formatUnixSeconds, shortHex } from '../lib/format'
 import { Button, Input, Select } from '../shell/controls'
 import { Empty, Section } from '../shell/primitives'
 import { cn } from '../lib/cn'
-import { PERMANENT, newDraftId, randomRuleId } from './model'
+import { PERMANENT, isDecimal, isNonZeroHex, isTerm, newDraftId, randomRuleId } from './model'
 import type { DraftItem } from './model'
 import { useDraftQueue } from './draft'
-import { Field, FormStack, InfoBar } from './Fields'
-import { parseCidr, poolProblem, releaseAddressAction, setIpPoolAction } from './ipam'
+import { Field, FormStack, HexInput, InfoBar, TermField } from './Fields'
+import { parseCidr, poolProblem, releaseAddressAction, setGuestAddressAction, setIpPoolAction } from './ipam'
 
 const DEFAULT_LEASE = 3600
 
 /** 从列表行跳进表单时预选的对象；`nonce` 变化才会重新应用一次。 */
 export interface IpamFocus {
-  mode: 'pool' | 'release'
+  mode: 'pool' | 'release' | 'guest-address'
   pool?: string
   claim?: string
   nonce: number
@@ -41,6 +41,7 @@ export interface IpamFocus {
 export function IpamForm({
   pools,
   claims,
+  guestAddresses,
   realm,
   nowSeconds,
   draftBlockedReason,
@@ -50,6 +51,7 @@ export function IpamForm({
 }: {
   pools: readonly IpamPool[]
   claims: readonly IpamClaim[]
+  guestAddresses: readonly GuestAddressStatusRecord[]
   /** 本机 realm；`null` 表示本机没有可用的 realm，无法声明池。 */
   realm: string | null
   nowSeconds: number
@@ -58,7 +60,7 @@ export function IpamForm({
   focus?: IpamFocus | undefined
   onDrafted: () => void
 }) {
-  const [mode, setMode] = useState<'pool' | 'release'>(focus?.mode ?? 'pool')
+  const [mode, setMode] = useState<'pool' | 'release' | 'guest-address'>(focus?.mode ?? 'pool')
   // 行内「编辑 / 释放」只在同一挂载内改变 focus；用 nonce 跟随一次，避免把用户后来的
   // 手动切换又拽回去。
   const [applied, setApplied] = useState(focus?.nonce ?? 0)
@@ -76,7 +78,7 @@ export function IpamForm({
       {draftBlockedReason ? <InfoBar tone="denied" title="暂不能起草">{draftBlockedReason}</InfoBar> : null}
 
       <div className="flex flex-wrap items-center gap-4 border-b border-[var(--border)]">
-        {(['pool', 'release'] as const).map((value) => (
+        {(['pool', 'release', 'guest-address'] as const).map((value) => (
           <button
             key={value}
             type="button"
@@ -90,10 +92,12 @@ export function IpamForm({
           >
             {value === 'pool' ? (
               <Boxes size={16} strokeWidth={1.75} />
-            ) : (
+            ) : value === 'release' ? (
               <Trash2 size={16} strokeWidth={1.75} />
+            ) : (
+              <UserRound size={16} strokeWidth={1.75} />
             )}
-            {value === 'pool' ? '设置地址池' : '释放地址'}
+            {value === 'pool' ? '设置地址池' : value === 'release' ? '释放地址' : '声明访客地址'}
           </button>
         ))}
       </div>
@@ -110,10 +114,25 @@ export function IpamForm({
             onDrafted()
           }}
         />
+      ) : mode === 'guest-address' ? (
+        <SetGuestAddressForm
+          key={focus?.nonce ?? 0}
+          pools={pools}
+          guestAddresses={guestAddresses}
+          realm={realm}
+          nowSeconds={nowSeconds}
+          canDraft={canDraft}
+          initialClaim={focus?.mode === 'guest-address' ? focus.claim : undefined}
+          onDraft={(item) => {
+            add(item)
+            onDrafted()
+          }}
+        />
       ) : (
         <ReleaseClaim
           key={focus?.nonce ?? 0}
           claims={claims}
+          guestAddresses={guestAddresses}
           nowSeconds={nowSeconds}
           canDraft={canDraft}
           initialClaim={focus?.mode === 'release' ? focus.claim : undefined}
@@ -294,29 +313,230 @@ function SetPool({
   )
 }
 
+function SetGuestAddressForm({
+  pools,
+  guestAddresses,
+  realm,
+  nowSeconds,
+  canDraft,
+  initialClaim,
+  onDraft,
+}: {
+  pools: readonly IpamPool[]
+  guestAddresses: readonly GuestAddressStatusRecord[]
+  realm: string | null
+  nowSeconds: number
+  canDraft: boolean
+  initialClaim?: string | undefined
+  onDraft: (item: DraftItem) => void
+}) {
+  const guestPools = useMemo(() => pools.filter((pool) => pool.kind === 'guest'), [pools])
+  const initial = guestAddresses.find((status) => status.claim === initialClaim)
+  const [editing, setEditing] = useState(initial?.claim ?? '')
+  const [claim, setClaim] = useState(initial?.claim ?? randomRuleId())
+  const [pool, setPool] = useState(initial?.pool ?? guestPools[0]?.pool ?? '')
+  const [guestPublic, setGuestPublic] = useState(initial?.guest_public ?? '')
+  const [guestAddress, setGuestAddress] = useState(initial?.guest_address ?? '')
+  const [generation, setGeneration] = useState(
+    initial ? String(Number(initial.generation) + 1) : '1',
+  )
+  const [validUntil, setValidUntil] = useState(initial?.valid_until ?? PERMANENT)
+
+  const existing = guestAddresses.find((status) => status.claim === editing)
+  const effectiveRealm = existing?.realm ?? realm
+  const poolValid = guestPools.some((candidate) => candidate.pool === pool) || existing !== undefined
+  const generationNumber = Number(generation)
+  const generationError =
+    generation === '' || !isDecimal(generation) || generationNumber <= 0 || !Number.isSafeInteger(generationNumber)
+      ? 'generation 必须是正整数'
+      : null
+  const blocking =
+    !canDraft ||
+    effectiveRealm === null ||
+    !isNonZeroHex(claim, 16) ||
+    !isNonZeroHex(guestPublic, 32) ||
+    !poolValid ||
+    generationError !== null ||
+    !isTerm(validUntil, nowSeconds)
+
+  return (
+    <FormStack>
+      {effectiveRealm === null ? (
+        <InfoBar tone="warning" title="本机读不到 realm，无法声明访客地址">
+          realm 只从 `management.head.realm` 读取；若本机尚未配置 realm，请由已有管理端提交。
+        </InfoBar>
+      ) : null}
+      {guestPools.length === 0 && !existing ? (
+        <InfoBar tone="warning" title="没有 Guest 地址池">
+          先在「设置地址池」里声明 kind = guest 的地址池，再声明访客固定或动态地址。
+        </InfoBar>
+      ) : null}
+
+      <Field
+        label="修改已有声明"
+        hint="选择后按 claim ID 覆盖，必须使用更大的 generation；留空则新建。"
+      >
+        <Select
+          value={editing}
+          disabled={!canDraft}
+          onChange={(event) => {
+            const value = event.target.value
+            setEditing(value)
+            const selected = guestAddresses.find((status) => status.claim === value)
+            if (selected) {
+              setClaim(selected.claim)
+              setPool(selected.pool)
+              setGuestPublic(selected.guest_public)
+              setGuestAddress(selected.guest_address ?? '')
+              setGeneration(String(Number(selected.generation) + 1))
+              setValidUntil(selected.valid_until)
+            } else {
+              setClaim(randomRuleId())
+              setPool(guestPools[0]?.pool ?? '')
+              setGuestPublic('')
+              setGuestAddress('')
+              setGeneration('1')
+              setValidUntil(PERMANENT)
+            }
+          }}
+        >
+          <option value="">新建声明</option>
+          {guestAddresses.map((status) => (
+            <option key={status.claim} value={status.claim}>
+              {status.effective_address ?? status.guest_address ?? '动态'} · {shortHex(status.guest_public, 4, 4)} ·{' '}
+              {status.expired ? '已过期' : (status.phase ?? '已声明')}
+            </option>
+          ))}
+        </Select>
+      </Field>
+
+      <Field label="claim ID" hint="新声明在此表单打开时生成并冻结；已有声明沿用原 ID。">
+        <span className="break-all font-mono text-[15px]">{claim}</span>
+      </Field>
+
+      <Field label="Guest 身份公钥">
+        <HexInput
+          value={guestPublic}
+          onChange={setGuestPublic}
+          bytes={32}
+          disabled={!canDraft || existing !== undefined}
+        />
+      </Field>
+
+      <Field label="地址池" error={poolValid ? null : '请选择 Guest 地址池'}>
+        <Select value={pool} onChange={(event) => setPool(event.target.value)} disabled={!canDraft || existing !== undefined}>
+          <option value="">选择 Guest 池</option>
+          {guestPools.map((candidate) => (
+            <option key={candidate.pool} value={candidate.pool}>
+              {candidate.address}/{candidate.prefix_len} · {shortHex(candidate.pool, 4, 4)}
+            </option>
+          ))}
+        </Select>
+      </Field>
+
+      <Field label="固定地址（可选）" hint="留空表示动态分配，由持有池分配权限的成员选址；固定地址必须位于所选池内。">
+        <Input
+          value={guestAddress}
+          disabled={!canDraft}
+          spellCheck={false}
+          autoComplete="off"
+          placeholder="10.99.1.2 或 fd00:42::2"
+          onChange={(event) => setGuestAddress(event.target.value.trim())}
+          className="w-full font-mono"
+        />
+      </Field>
+
+      <Field label="generation" error={generationError}>
+        <Input
+          value={generation}
+          disabled={!canDraft}
+          inputMode="numeric"
+          onChange={(event) => setGeneration(event.target.value.trim())}
+          className="w-[160px] font-mono"
+        />
+      </Field>
+
+      <TermField label="声明有效期" value={validUntil} onChange={setValidUntil} nowSeconds={nowSeconds} disabled={!canDraft} />
+
+      <div className="flex flex-wrap items-center gap-3">
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={blocking || effectiveRealm === null}
+          onClick={() => {
+            if (effectiveRealm === null || blocking) return
+            const fixed = guestAddress.trim() || null
+            onDraft({
+              id: newDraftId(),
+              kind: 'ipam.guest_address',
+              action: setGuestAddressAction(claim, effectiveRealm, pool, guestPublic, fixed, generation, validUntil),
+              expectedOp: null,
+              resource: pool,
+              summary: `访客地址 ${shortHex(guestPublic, 4, 4)} · ${fixed ?? '动态'} · ${shortHex(claim, 4, 4)}`,
+              before: existing
+                ? `${existing.effective_address ?? existing.guest_address ?? '动态'} · gen ${existing.generation}`
+                : '无',
+              createdAt: Date.now(),
+            })
+            setEditing('')
+            setClaim(randomRuleId())
+            setGuestPublic('')
+            setGuestAddress('')
+            setGeneration('1')
+            setValidUntil(PERMANENT)
+            setPool(guestPools[0]?.pool ?? '')
+          }}
+        >
+          加入草稿
+        </Button>
+      </div>
+    </FormStack>
+  )
+}
+
 function ReleaseClaim({
   claims,
+  guestAddresses,
   nowSeconds,
   canDraft,
   initialClaim,
   onDraft,
 }: {
   claims: readonly IpamClaim[]
+  guestAddresses: readonly GuestAddressStatusRecord[]
   nowSeconds: number
   canDraft: boolean
   initialClaim?: string | undefined
   onDraft: (item: DraftItem) => void
 }) {
+  const options = [
+    ...claims.map((claim) => ({
+      claim: claim.claim,
+      pool: claim.pool,
+      address: claim.address,
+      node: claim.node,
+      kind: claim.kind,
+      valid_until: claim.valid_until,
+    })),
+    ...guestAddresses.map((status) => ({
+      claim: status.claim,
+      pool: status.pool,
+      address: status.effective_address ?? status.guest_address ?? '动态地址',
+      node: status.guest_public,
+      kind: 'guest-address',
+      valid_until: status.valid_until,
+    })),
+  ]
   const [claimId, setClaimId] = useState(
-    claims.some((claim) => claim.claim === initialClaim) ? (initialClaim ?? '') : '',
+    options.some((claim) => claim.claim === initialClaim) ? (initialClaim ?? '') : '',
   )
-  const selected = claims.find((claim) => claim.claim === claimId)
+  const selected = options.find((claim) => claim.claim === claimId)
   const expired = selected ? Number(selected.valid_until) <= nowSeconds : false
 
-  if (claims.length === 0) {
+  if (options.length === 0) {
     return (
       <Empty>
-        本机没有可释放的地址声明。释放只针对已提交的声明，可从 ipam.claims 查看；地址池本身没有删除动作。
+        本机没有可释放的地址声明。释放只针对已提交的声明，可从 ipam.claims 或 guest.addresses 查看；地址池本身没有删除动作。
       </Empty>
     )
   }
@@ -330,7 +550,7 @@ function ReleaseClaim({
       >
         <Select value={claimId} onChange={(event) => setClaimId(event.target.value)} disabled={!canDraft}>
           <option value="">选择声明</option>
-          {claims.map((claim) => (
+          {options.map((claim) => (
             <option key={claim.claim} value={claim.claim}>
               {claim.address} · {shortHex(claim.node, 6, 4)} · {claim.kind}
             </option>

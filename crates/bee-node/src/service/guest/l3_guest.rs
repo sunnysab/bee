@@ -1,0 +1,1271 @@
+//! Guest 侧节点级 L3 TUN 运行时：首包按需精确查询、有界排队、短证明续期、
+//! Guest 注册与外来授权流的最小回程；失败或超时绝不回退到宿主明文路由。
+
+use super::super::{
+    NodeEvent,
+    runtime::{commands, emit, keys, text, wait, wall},
+};
+use crate::{l3::L3Node, peering::guest::GuestPeering};
+use bee_core::{
+    Error, NetworkId, Result,
+    identity::{Identity, verify_signature},
+    l3::{self, L3Flow, L3Trust, SubjectKind, VerifiedL3Proof},
+    packet::PacketView,
+    routing::{CidrPrefix, reserved_destination},
+};
+use bee_local_config::toml_config::ConfigValue;
+use bee_platform::host::guest::Network as GuestNetwork;
+use bee_platform::tun::Tun;
+use bee_wire::cookie::Retry as CookieRetry;
+use bee_wire::l3 as wire;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::ErrorKind,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::signal::unix::{SignalKind, signal};
+
+const MAX_PENDING_FLOWS: usize = 64;
+const MAX_PENDING_PACKETS: usize = 32;
+const MAX_TUN_BATCH: usize = 64;
+const MAX_DELIVERY: usize = 32;
+const MAX_QUERY_DATAGRAMS: usize = 16;
+const MAX_LISTENER_DATAGRAMS: usize = 16;
+const QUERY_RETRY_MS: u64 = 300;
+const QUERY_DEADLINE_MS: u64 = 2_500;
+const QUERY_ATTEMPTS: u8 = 4;
+const QUERY_TTL_SECS: u64 = wire::MAX_QUERY_TTL_SECS;
+const PROOF_REFRESH_MARGIN_SECS: u64 = 8;
+const REGISTER_REFRESH_MS: u64 = 4_000;
+const REGISTER_RETRY_MS: u64 = 500;
+const REGISTER_ATTEMPTS: u8 = 4;
+const MAX_OFFER_SESSIONS: usize = 32;
+const MAX_RETURN_ROUTES: usize = 64;
+
+fn bad() -> Error {
+    Error::Invalid("BAD_GUEST_L3_CONFIG")
+}
+
+fn send_udp(socket: &UdpSocket, to: SocketAddr, query: &wire::Query) -> Result<()> {
+    let bytes = query.encode().map_err(|_| Error::Invalid("L3_QUERY"))?;
+    socket.send_to(&bytes, to)?;
+    Ok(())
+}
+
+fn sign_query(identity: &Identity, query: &mut wire::Query) -> Result<()> {
+    let input = query.signing_input().map_err(|_| Error::Invalid("L3_QUERY"))?;
+    query.signature = identity.sign(&input);
+    Ok(())
+}
+
+fn sign_register(identity: &Identity, register: &mut wire::Register) -> Result<()> {
+    let input = register.signing_input().map_err(|_| Error::Invalid("L3_REGISTER"))?;
+    register.signature = identity.sign(&input);
+    Ok(())
+}
+
+fn bind_socket(family: u8) -> Result<UdpSocket> {
+    let bind = if family == 4 {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    };
+    let socket = UdpSocket::bind(bind)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+fn text_list(value: &ConfigValue, allow_scalar: bool) -> Result<Vec<&str>> {
+    if let Some(text) = value.as_str() {
+        return if allow_scalar { Ok(vec![text]) } else { Err(bad()) };
+    }
+    let array = value.as_array().ok_or_else(bad)?;
+    if array.is_empty() || array.len() > 2 {
+        return Err(bad());
+    }
+    array.iter().map(|item| item.as_str().ok_or_else(bad)).collect()
+}
+
+pub(super) struct Config {
+    pub addresses: Vec<IpAddr>,
+    pub bootstraps: BTreeMap<u8, SocketAddr>,
+    pub routes: Vec<CidrPrefix>,
+    pub peering_routes: Vec<CidrPrefix>,
+    pub names: BTreeMap<String, IpAddr>,
+}
+
+impl Config {
+    pub(super) fn parse(value: &ConfigValue) -> Result<Self> {
+        let object = value.as_object().ok_or_else(bad)?;
+        if object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "address" | "addresses" | "bootstrap" | "routes" | "peering_routes" | "names"
+            )
+        }) {
+            return Err(bad());
+        }
+        let address_values = match (value.get("address"), value.get("addresses")) {
+            (Some(value), None) => text_list(value, true)?,
+            (None, Some(value)) => text_list(value, false)?,
+            _ => return Err(bad()),
+        };
+        let mut addresses = Vec::new();
+        let mut families = BTreeMap::new();
+        for text in address_values {
+            let address: IpAddr = text.parse().map_err(|_| bad())?;
+            if address.is_unspecified() {
+                return Err(bad());
+            }
+            let family = if address.is_ipv4() { 4 } else { 6 };
+            if families.insert(family, address).is_some() {
+                return Err(bad());
+            }
+            addresses.push(address);
+        }
+        if addresses.is_empty() || addresses.len() > 2 {
+            return Err(bad());
+        }
+        let bootstrap_value = value.get("bootstrap").ok_or_else(bad)?;
+        let mut bootstraps = BTreeMap::new();
+        let mut insert_bootstrap = |text: &str, expected: Option<u8>| -> Result<()> {
+            let bootstrap: SocketAddr = text.parse().map_err(|_| bad())?;
+            if bootstrap.ip().is_unspecified() || bootstrap.port() == 0 {
+                return Err(bad());
+            }
+            let family = if bootstrap.is_ipv4() { 4 } else { 6 };
+            if expected.is_some_and(|expected| expected != family) || bootstraps.insert(family, bootstrap).is_some() {
+                return Err(bad());
+            }
+            Ok(())
+        };
+        if let Some(object) = bootstrap_value.as_object() {
+            if object.is_empty() || object.keys().any(|key| !matches!(key.as_str(), "ipv4" | "ipv6")) {
+                return Err(bad());
+            }
+            for (family, entry) in object {
+                let expected = if family == "ipv4" { 4 } else { 6 };
+                insert_bootstrap(entry.as_str().ok_or_else(bad)?, Some(expected))?;
+            }
+        } else {
+            for text in text_list(bootstrap_value, true)? {
+                insert_bootstrap(text, None)?;
+            }
+        }
+        let mut parsed = Vec::new();
+        if let Some(routes) = value.get("routes") {
+            let routes = routes.as_array().ok_or_else(bad)?;
+            if routes.len() > 32 {
+                return Err(bad());
+            }
+            for route in routes {
+                let text = route.as_str().ok_or_else(bad)?;
+                let (address_text, length_text) = text.split_once('/').ok_or_else(bad)?;
+                let route_address: IpAddr = address_text.parse().map_err(|_| bad())?;
+                let length: u8 = length_text.parse().map_err(|_| bad())?;
+                let route = CidrPrefix::new(route_address, length)?;
+                let family = if route.addr().is_ipv4() { 4 } else { 6 };
+                if route.is_default() || !route.routable() || !families.contains_key(&family) || parsed.contains(&route)
+                {
+                    return Err(bad());
+                }
+                parsed.push(route);
+            }
+        }
+        let mut peering_routes = Vec::new();
+        if let Some(routes) = value.get("peering_routes") {
+            let routes = routes.as_array().ok_or_else(bad)?;
+            if routes.len() > 32 {
+                return Err(bad());
+            }
+            for route in routes {
+                let text = route.as_str().ok_or_else(bad)?;
+                let (address_text, length_text) = text.split_once('/').ok_or_else(bad)?;
+                let route_address: IpAddr = address_text.parse().map_err(|_| bad())?;
+                let length: u8 = length_text.parse().map_err(|_| bad())?;
+                let route = CidrPrefix::new(route_address, length)?;
+                let family = if route.addr().is_ipv4() { 4 } else { 6 };
+                if route.is_default()
+                    || !route.routable()
+                    || !families.contains_key(&family)
+                    || peering_routes.contains(&route)
+                    || parsed
+                        .iter()
+                        .any(|local| local.contains(route.addr()) || route.contains(local.addr()))
+                    || addresses.iter().any(|address| route.contains(*address))
+                {
+                    return Err(bad());
+                }
+                peering_routes.push(route);
+            }
+        }
+        let mut names = BTreeMap::new();
+        if let Some(table) = value.get("names") {
+            let table = table.as_object().ok_or_else(bad)?;
+            if table.len() > 32 {
+                return Err(bad());
+            }
+            for (name, target) in table {
+                let target: IpAddr = target.as_str().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+                let family = if target.is_ipv4() { 4 } else { 6 };
+                if !wire::valid_name(name)
+                    || target.is_unspecified()
+                    || !families.contains_key(&family)
+                    || !parsed.iter().any(|route| route.contains(target))
+                    || names.values().any(|existing| *existing == target)
+                {
+                    return Err(bad());
+                }
+                names.insert(name.to_ascii_lowercase(), target);
+            }
+        }
+        Ok(Self {
+            addresses,
+            bootstraps,
+            routes: parsed,
+            peering_routes,
+            names,
+        })
+    }
+
+    fn address_for(&self, family: u8) -> Option<IpAddr> {
+        self.addresses
+            .iter()
+            .copied()
+            .find(|address| address.is_ipv4() == (family == 4))
+    }
+
+    fn bootstrap_for(&self, family: u8) -> Option<SocketAddr> {
+        self.bootstraps
+            .get(&family)
+            .copied()
+            .or_else(|| self.bootstraps.get(&4).copied())
+            .or_else(|| self.bootstraps.get(&6).copied())
+    }
+
+    fn bootstrap_for_outer(&self, outer_family: u8) -> Option<SocketAddr> {
+        self.bootstraps.get(&outer_family).copied()
+    }
+
+    fn query_outer(&self, inner_family: u8) -> Option<(u8, SocketAddr)> {
+        let bootstrap = self.bootstrap_for(inner_family)?;
+        Some((if bootstrap.is_ipv4() { 4 } else { 6 }, bootstrap))
+    }
+
+    fn tun_routes(&self) -> Vec<CidrPrefix> {
+        let mut routes = self.routes.clone();
+        routes.extend(self.peering_routes.iter().copied());
+        routes
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FlowKey {
+    destination: IpAddr,
+    protocol: u8,
+    source_port: u16,
+    destination_port: u16,
+}
+
+struct PendingFlow {
+    query: wire::Query,
+    packets: VecDeque<Vec<u8>>,
+    attempts: u8,
+    next_send: u64,
+    deadline: u64,
+}
+
+struct Refresh {
+    query: wire::Query,
+    attempts: u8,
+    next_send: u64,
+    deadline: u64,
+}
+
+struct Session {
+    flow: Option<FlowKey>,
+    selector: Option<wire::TargetSelector>,
+    node: L3Node,
+    expires: u64,
+    refresh: Option<Refresh>,
+}
+
+struct Listener {
+    family: u8,
+    socket: UdpSocket,
+    registration: Option<wire::Register>,
+    next_refresh: u64,
+    next_send: u64,
+    attempts: u8,
+}
+
+struct Runtime {
+    identity: Arc<Identity>,
+    network: NetworkId,
+    config: Config,
+    trust: L3Trust,
+    guest_network: GuestNetwork,
+    tun: Tun,
+    query_sockets: BTreeMap<u8, UdpSocket>,
+    listeners: BTreeMap<u8, Listener>,
+    sessions: Vec<Session>,
+    pending: BTreeMap<FlowKey, PendingFlow>,
+    peering: GuestPeering,
+    return_routes: BTreeMap<IpAddr, u64>,
+}
+
+impl Runtime {
+    fn open(
+        identity: Arc<Identity>,
+        network: NetworkId,
+        roots: Vec<[u8; 32]>,
+        config: Config,
+        namespace: Option<(u32, u64)>,
+        #[cfg(target_os = "linux")] permit: Option<&crate::permit::HostPermit>,
+    ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if let Some(permit) = permit {
+            for bootstrap in config.bootstraps.values() {
+                permit
+                    .core()
+                    .check_endpoint(bee_core::native::Protocol::Udp, *bootstrap)?;
+            }
+        } else if config
+            .bootstraps
+            .values()
+            .any(|bootstrap| !bootstrap.ip().is_loopback())
+        {
+            return Err(Error::Service(
+                bee_core::ServiceError::ServiceGuestRealNetworkPermitRequired,
+            ));
+        }
+        let trust = L3Trust::new(network, roots.clone(), Vec::new())?;
+        let (tun, network_guard) = match namespace {
+            Some((pid, inode)) => {
+                let tun = Tun::open_in_owned_namespace(pid, inode, "bee-guest0")?;
+                let guard = GuestNetwork::open_l3(pid, inode, &config.addresses, &config.tun_routes())?;
+                (tun, guard)
+            }
+            None => {
+                let tun = Tun::open("bee-guest0")?;
+                let guard = GuestNetwork::open_l3_current(&config.addresses, &config.tun_routes())?;
+                (tun, guard)
+            }
+        };
+        let mut query_sockets = BTreeMap::new();
+        for family in config.bootstraps.keys() {
+            query_sockets.insert(*family, bind_socket(*family)?);
+        }
+        let mut listeners = BTreeMap::new();
+        for address in &config.addresses {
+            let family = if address.is_ipv4() { 4 } else { 6 };
+            let bootstrap = config.bootstrap_for(family).ok_or_else(bad)?;
+            let outer = if bootstrap.is_ipv4() { 4 } else { 6 };
+            listeners.insert(
+                family,
+                Listener {
+                    family,
+                    socket: bind_socket(outer)?,
+                    registration: None,
+                    next_refresh: 0,
+                    next_send: 0,
+                    attempts: 0,
+                },
+            );
+        }
+        let bootstrap = config
+            .bootstraps
+            .get(&4)
+            .or_else(|| config.bootstraps.get(&6))
+            .copied()
+            .ok_or_else(bad)?;
+        let peering = GuestPeering::open(
+            Arc::clone(&identity),
+            network,
+            roots.clone(),
+            config.addresses.clone(),
+            bootstrap,
+            config.peering_routes.clone(),
+            config.names.clone(),
+        )?;
+        Ok(Self {
+            identity,
+            network,
+            config,
+            trust,
+            guest_network: network_guard,
+            tun,
+            query_sockets,
+            listeners,
+            sessions: Vec::new(),
+            pending: BTreeMap::new(),
+            peering,
+            return_routes: BTreeMap::new(),
+        })
+    }
+
+    fn selector_for(&self, destination: IpAddr) -> wire::TargetSelector {
+        self.config
+            .names
+            .iter()
+            .find(|(_, address)| **address == destination)
+            .map_or(wire::TargetSelector::Ip(destination), |(name, _)| {
+                wire::TargetSelector::Name(name.clone())
+            })
+    }
+
+    fn query(&self, flow: FlowKey, selector: wire::TargetSelector, wall: u64) -> Result<wire::Query> {
+        let family = if flow.destination.is_ipv4() { 4 } else { 6 };
+        let address = self.config.address_for(family).ok_or_else(bad)?;
+        let request = loop {
+            let request = bee_core::random::<16>()?;
+            if request != [0; 16] {
+                break request;
+            }
+        };
+        let mut query = wire::Query {
+            network: self.network,
+            request,
+            guest_public: self.identity.public(),
+            guest_noise: self.identity.noise_public(),
+            guest_address: address,
+            selector,
+            family,
+            protocol: flow.protocol,
+            source_port: flow.source_port,
+            destination_port: flow.destination_port,
+            issued_at: wall,
+            expires: wall.saturating_add(QUERY_TTL_SECS),
+            cookie: [0; 16],
+            signature: [0; 64],
+        };
+        sign_query(&self.identity, &mut query)?;
+        Ok(query)
+    }
+
+    fn reply_authentic(&self, reply: &wire::Reply) -> bool {
+        if !self.trust.authorizes(&reply.issuer) {
+            return false;
+        }
+        let Ok(input) = reply.signing_input() else {
+            return false;
+        };
+        verify_signature(&reply.issuer, &input, &reply.signature).is_ok()
+    }
+
+    fn validate_reply(
+        &self,
+        reply: &wire::Reply,
+        flow: FlowKey,
+        wall: u64,
+    ) -> Result<([u8; wire::RECORD_LEN], VerifiedL3Proof, SocketAddr)> {
+        let proof_bytes = reply.proof.ok_or_else(bad)?;
+        let candidate = reply.candidate.ok_or_else(bad)?;
+        let family = if flow.destination.is_ipv4() { 4 } else { 6 };
+        if self.config.address_for(family).is_none() {
+            return Err(bad());
+        }
+        let outer = if candidate.is_ipv4() { 4 } else { 6 };
+        if candidate.ip().is_unspecified() || !self.config.bootstraps.contains_key(&outer) {
+            return Err(bad());
+        }
+        let proof = self.trust.verify(&proof_bytes, wall)?;
+        if proof.issuer() != reply.issuer {
+            return Err(bad());
+        }
+        let local = self.config.address_for(family).ok_or_else(bad)?;
+        if proof.initiator().subject().public() != self.identity.public()
+            || proof.initiator().subject().kind() != SubjectKind::Guest
+            || proof.initiator().address().address() != local
+            || proof.initiator().noise() != self.identity.noise_public()
+            || proof.target().address().address() != flow.destination
+        {
+            return Err(bad());
+        }
+        let matches = proof.matches_flow(
+            &L3Flow {
+                initiator_public: self.identity.public(),
+                target_public: proof.target().subject().public(),
+                source: local,
+                destination: flow.destination,
+                protocol: flow.protocol,
+                source_port: flow.source_port,
+                destination_port: flow.destination_port,
+            },
+            wall,
+        );
+        if proof.protocol() != flow.protocol || !matches {
+            return Err(bad());
+        }
+        Ok((proof_bytes, proof, candidate))
+    }
+
+    fn install(
+        &mut self,
+        proof_bytes: &[u8],
+        verified: VerifiedL3Proof,
+        candidate: SocketAddr,
+        wall: u64,
+    ) -> Result<L3Node> {
+        let address = verified.initiator().address();
+        let bind = if candidate.is_ipv4() {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        };
+        let mut node = L3Node::bind(
+            self.identity.as_ref().clone(),
+            SubjectKind::Guest,
+            address.address(),
+            address.generation(),
+            address.policy_epoch(),
+            self.trust.clone(),
+            bind,
+        )?;
+        node.set_peer(candidate)?;
+        node.install_proof(proof_bytes, wall)?;
+        Ok(node)
+    }
+
+    fn accept_offer(&mut self, family: u8, offer: wire::Offer, wall: u64) -> Result<bool> {
+        if self.sessions.len() >= MAX_OFFER_SESSIONS {
+            return Ok(false);
+        }
+        if offer.network != self.network {
+            return Ok(false);
+        }
+        let proof = self.trust.verify(&offer.proof, wall)?;
+        let target = proof.target();
+        let address = target.address().address();
+        if target.subject().public() != self.identity.public()
+            || target.subject().kind() != SubjectKind::Guest
+            || target.noise() != self.identity.noise_public()
+            || address.is_ipv4() != (family == 4)
+            || self.config.address_for(family) != Some(address)
+            || self
+                .sessions
+                .iter()
+                .any(|session| session.node.inbound_proof() == Some(proof))
+        {
+            return Ok(false);
+        }
+        let Some(listener) = self.listeners.remove(&family) else {
+            return Ok(false);
+        };
+        let mut node = L3Node::bind_socket(
+            self.identity.as_ref().clone(),
+            SubjectKind::Guest,
+            address,
+            target.address().generation(),
+            target.address().policy_epoch(),
+            self.trust.clone(),
+            listener.socket,
+        )?;
+        node.install_proof(&offer.proof, wall)?;
+        self.sessions.push(Session {
+            flow: None,
+            selector: None,
+            node,
+            expires: proof.expires(),
+            refresh: None,
+        });
+        let bootstrap = self.config.bootstrap_for(family).ok_or_else(bad)?;
+        let outer = if bootstrap.is_ipv4() { 4 } else { 6 };
+        self.listeners.insert(
+            family,
+            Listener {
+                family,
+                socket: bind_socket(outer)?,
+                registration: None,
+                next_refresh: 0,
+                next_send: 0,
+                attempts: 0,
+            },
+        );
+        Ok(true)
+    }
+
+    fn handle_cookie(&mut self, retry: &CookieRetry, now: u64) {
+        let identity = Arc::clone(&self.identity);
+        for pending in self.pending.values_mut() {
+            if pending.query.request == retry.handshake {
+                pending.query.cookie = retry.cookie;
+                if sign_query(&identity, &mut pending.query).is_ok() {
+                    pending.attempts = 0;
+                    pending.next_send = now;
+                }
+                return;
+            }
+        }
+        for session in &mut self.sessions {
+            if let Some(refresh) = session.refresh.as_mut()
+                && refresh.query.request == retry.handshake
+            {
+                refresh.query.cookie = retry.cookie;
+                if sign_query(&identity, &mut refresh.query).is_ok() {
+                    refresh.attempts = 0;
+                    refresh.next_send = now;
+                }
+                return;
+            }
+        }
+    }
+
+    fn handle_listener_cookie(&mut self, family: u8, retry: &CookieRetry, now: u64) -> Result<()> {
+        let identity = Arc::clone(&self.identity);
+        if let Some(listener) = self.listeners.get_mut(&family)
+            && let Some(register) = listener.registration.as_mut()
+            && register.request == retry.handshake
+        {
+            register.cookie = retry.cookie;
+            sign_register(&identity, register)?;
+            listener.attempts = 0;
+            listener.next_send = now;
+        }
+        Ok(())
+    }
+
+    fn handle_reply(&mut self, reply: &wire::Reply, wall: u64, now: u64) {
+        if !self.reply_authentic(reply) {
+            return;
+        }
+        if let Some(index) = self.sessions.iter().position(|session| {
+            session
+                .refresh
+                .as_ref()
+                .is_some_and(|refresh| refresh.query.request == reply.request)
+        }) {
+            match reply.status {
+                wire::ReplyStatus::Unavailable => {
+                    self.sessions.remove(index);
+                }
+                wire::ReplyStatus::Ok => {
+                    let flow = self.sessions[index].flow;
+                    let Some(flow) = flow else {
+                        self.sessions.remove(index);
+                        return;
+                    };
+                    let Ok((proof_bytes, proof, candidate)) = self.validate_reply(reply, flow, wall) else {
+                        self.sessions.remove(index);
+                        return;
+                    };
+                    if self.sessions[index].node.peer_addr() != Some(candidate) {
+                        let Ok(node) = self.install(&proof_bytes, proof, candidate, wall) else {
+                            self.sessions.remove(index);
+                            return;
+                        };
+                        self.sessions[index].node = node;
+                    } else if self.sessions[index].node.install_proof(&proof_bytes, wall).is_err() {
+                        self.sessions.remove(index);
+                        return;
+                    }
+                    self.sessions[index].expires = proof.expires();
+                    self.sessions[index].refresh = None;
+                }
+            }
+            return;
+        }
+        let Some(key) = self
+            .pending
+            .iter()
+            .find(|(_, pending)| pending.query.request == reply.request)
+            .map(|(key, _)| *key)
+        else {
+            return;
+        };
+        match reply.status {
+            wire::ReplyStatus::Unavailable => {
+                self.pending.remove(&key);
+            }
+            wire::ReplyStatus::Ok => {
+                let Some(pending) = self.pending.remove(&key) else {
+                    return;
+                };
+                let Ok((proof_bytes, proof, candidate)) = self.validate_reply(reply, key, wall) else {
+                    return;
+                };
+                let mut node = match self.install(&proof_bytes, proof, candidate, wall) {
+                    Ok(node) => node,
+                    Err(_) => return,
+                };
+                for packet in pending.packets {
+                    let _ = node.send_ip(&packet, wall, now);
+                }
+                self.sessions.push(Session {
+                    flow: Some(key),
+                    selector: Some(pending.query.selector.clone()),
+                    node,
+                    expires: proof.expires(),
+                    refresh: None,
+                });
+            }
+        }
+    }
+
+    fn pump_registrations(&mut self, wall: u64, now: u64) -> Result<()> {
+        let identity = Arc::clone(&self.identity);
+        for listener in self.listeners.values_mut() {
+            if listener.registration.is_none() || now >= listener.next_refresh {
+                let address = self.config.address_for(listener.family).ok_or_else(bad)?;
+                let request = loop {
+                    let request = bee_core::random::<16>()?;
+                    if request != [0; 16] {
+                        break request;
+                    }
+                };
+                let mut register = wire::Register {
+                    network: self.network,
+                    request,
+                    guest_public: identity.public(),
+                    guest_noise: identity.noise_public(),
+                    guest_address: address,
+                    issued_at: wall,
+                    expires: wall.saturating_add(QUERY_TTL_SECS),
+                    cookie: [0; 16],
+                    signature: [0; 64],
+                };
+                sign_register(&identity, &mut register)?;
+                listener.registration = Some(register);
+                listener.next_refresh = now.saturating_add(REGISTER_REFRESH_MS);
+                listener.next_send = 0;
+                listener.attempts = 0;
+            }
+            if now < listener.next_send || listener.attempts >= REGISTER_ATTEMPTS {
+                continue;
+            }
+            let Some(register) = listener.registration.as_ref() else {
+                continue;
+            };
+            let Some(bootstrap) = self.config.bootstrap_for(listener.family) else {
+                continue;
+            };
+            let Ok(encoded) = register.encode() else {
+                continue;
+            };
+            match listener.socket.send_to(&encoded, bootstrap) {
+                Ok(_) => {
+                    listener.attempts = listener.attempts.saturating_add(1);
+                    listener.next_send = now.saturating_add(REGISTER_RETRY_MS);
+                }
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    listener.next_send = now.saturating_add(100);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn pump_listeners(&mut self, wall: u64, now: u64) -> Result<()> {
+        for family in [4u8, 6u8] {
+            for _ in 0..MAX_LISTENER_DATAGRAMS {
+                let Some(listener) = self.listeners.get(&family) else {
+                    break;
+                };
+                let Some(bootstrap) = self.config.bootstrap_for(family) else {
+                    break;
+                };
+                let mut buffer = [0u8; 768];
+                let (length, from) = match listener.socket.recv_from(&mut buffer) {
+                    Ok(value) => value,
+                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => break,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if from != bootstrap {
+                    continue;
+                }
+                let datagram = &buffer[..length];
+                if let Ok(retry) = CookieRetry::decode(datagram) {
+                    self.handle_listener_cookie(family, &retry, now)?;
+                    continue;
+                }
+                if let Ok(offer) = wire::Offer::decode(datagram)
+                    && self.accept_offer(family, offer, wall)?
+                {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pump_queries(&mut self, wall: u64, now: u64) -> Result<()> {
+        for family in [4u8, 6u8] {
+            for _ in 0..MAX_QUERY_DATAGRAMS {
+                let Some(socket) = self.query_sockets.get(&family) else {
+                    break;
+                };
+                let Some(bootstrap) = self.config.bootstrap_for_outer(family) else {
+                    break;
+                };
+                let mut buffer = [0u8; 768];
+                let (length, from) = match socket.recv_from(&mut buffer) {
+                    Ok(value) => value,
+                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => break,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                if from != bootstrap {
+                    continue;
+                }
+                let datagram = &buffer[..length];
+                if let Ok(retry) = CookieRetry::decode(datagram) {
+                    self.handle_cookie(&retry, now);
+                    continue;
+                }
+                let Ok(reply) = wire::Reply::decode(datagram) else {
+                    continue;
+                };
+                if reply.network != self.network {
+                    continue;
+                }
+                self.handle_reply(&reply, wall, now);
+            }
+        }
+        Ok(())
+    }
+
+    fn pump_pending(&mut self, now: u64) {
+        let flows: Vec<FlowKey> = self.pending.keys().copied().collect();
+        for flow in flows {
+            let Some(entry) = self.pending.get_mut(&flow) else {
+                continue;
+            };
+            if now >= entry.deadline {
+                self.pending.remove(&flow);
+                continue;
+            }
+            if entry.attempts >= QUERY_ATTEMPTS || now < entry.next_send {
+                continue;
+            }
+            let inner = if entry.query.guest_address.is_ipv4() { 4 } else { 6 };
+            let Some((outer, bootstrap)) = self.config.query_outer(inner) else {
+                continue;
+            };
+            let Some(socket) = self.query_sockets.get(&outer) else {
+                continue;
+            };
+            let query = entry.query.clone();
+            match send_udp(socket, bootstrap, &query) {
+                Ok(()) => {
+                    entry.attempts = entry.attempts.saturating_add(1);
+                    entry.next_send = now.saturating_add(QUERY_RETRY_MS);
+                }
+                Err(Error::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    entry.next_send = now.saturating_add(50);
+                }
+                Err(_) => {
+                    entry.next_send = now.saturating_add(QUERY_RETRY_MS);
+                }
+            }
+        }
+    }
+
+    fn pump_sessions(&mut self, wall: u64, now: u64) {
+        let mut index = 0usize;
+        while index < self.sessions.len() {
+            let result = self.sessions[index].node.poll(wall, now);
+            if result.is_err() {
+                self.sessions.remove(index);
+                continue;
+            }
+            let mut delivered = 0usize;
+            while delivered < MAX_DELIVERY {
+                let packet = self.sessions[index].node.receive_ip(wall, now);
+                let Some(packet) = packet else {
+                    break;
+                };
+                delivered += 1;
+                if !self.accept_inbound(&packet, wall) {
+                    continue;
+                }
+                match self.tun.write_packet(&packet) {
+                    Ok(()) => {}
+                    Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+            if self.sessions[index].node.outbound_proof().is_none()
+                && self.sessions[index].node.inbound_proof().is_none()
+            {
+                self.sessions.remove(index);
+                continue;
+            }
+            let Some(flow) = self.sessions[index].flow else {
+                index += 1;
+                continue;
+            };
+            let expires = self.sessions[index].expires;
+            let retry = match &self.sessions[index].refresh {
+                Some(refresh) if now >= refresh.deadline => Some(Err(())),
+                Some(refresh) if refresh.attempts < QUERY_ATTEMPTS && now >= refresh.next_send => {
+                    Some(Ok(refresh.query.clone()))
+                }
+                Some(_) => None,
+                None if wall.saturating_add(PROOF_REFRESH_MARGIN_SECS) >= expires => None,
+                None => None,
+            };
+            match retry {
+                Some(Err(())) => {
+                    self.sessions[index].refresh = None;
+                }
+                Some(Ok(query)) => {
+                    let inner = if query.guest_address.is_ipv4() { 4 } else { 6 };
+                    let sent = self.config.query_outer(inner).is_some_and(|(outer, bootstrap)| {
+                        self.query_sockets
+                            .get(&outer)
+                            .is_some_and(|socket| send_udp(socket, bootstrap, &query).is_ok())
+                    });
+                    if let Some(refresh) = self.sessions[index].refresh.as_mut() {
+                        if sent {
+                            refresh.attempts = refresh.attempts.saturating_add(1);
+                        }
+                        refresh.next_send = now.saturating_add(QUERY_RETRY_MS);
+                    }
+                }
+                None if self.sessions[index].refresh.is_none()
+                    && wall.saturating_add(PROOF_REFRESH_MARGIN_SECS) >= expires =>
+                {
+                    let selector = self.sessions[index].selector.clone();
+                    if let Some(selector) = selector
+                        && let Ok(query) = self.query(flow, selector, wall)
+                    {
+                        let inner = if query.guest_address.is_ipv4() { 4 } else { 6 };
+                        let sent = self.config.query_outer(inner).is_some_and(|(outer, bootstrap)| {
+                            self.query_sockets
+                                .get(&outer)
+                                .is_some_and(|socket| send_udp(socket, bootstrap, &query).is_ok())
+                        });
+                        if sent {
+                            self.sessions[index].refresh = Some(Refresh {
+                                query,
+                                attempts: 1,
+                                next_send: now.saturating_add(QUERY_RETRY_MS),
+                                deadline: now.saturating_add(QUERY_DEADLINE_MS),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+
+    fn ensure_return_route(&mut self, source: IpAddr, wall: u64) -> bool {
+        let family = if source.is_ipv4() { 4 } else { 6 };
+        let Some(local) = self.config.address_for(family) else {
+            return false;
+        };
+        if source.is_unspecified()
+            || source == local
+            || reserved_destination(source)
+            || self.config.addresses.contains(&source)
+            || self
+                .config
+                .bootstraps
+                .values()
+                .any(|bootstrap| bootstrap.ip() == source)
+        {
+            return false;
+        }
+        if self.config.routes.iter().any(|route| route.contains(source))
+            || self.config.peering_routes.iter().any(|route| route.contains(source))
+        {
+            return true;
+        }
+        if let Some(last_seen) = self.return_routes.get_mut(&source) {
+            *last_seen = wall;
+            return true;
+        }
+        if self.return_routes.len() >= MAX_RETURN_ROUTES {
+            let Some(oldest) = self
+                .return_routes
+                .iter()
+                .min_by_key(|(_, last_seen)| **last_seen)
+                .map(|(source, _)| *source)
+            else {
+                return false;
+            };
+            if self.guest_network.remove_return_route(oldest).is_err() {
+                return false;
+            }
+            self.return_routes.remove(&oldest);
+        }
+        if self.guest_network.add_return_route(local, source).is_ok() {
+            self.return_routes.insert(source, wall);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn accept_inbound(&mut self, packet: &[u8], wall: u64) -> bool {
+        let Ok(view) = PacketView::parse(packet) else {
+            return false;
+        };
+        let family = if view.destination().is_ipv4() { 4 } else { 6 };
+        if self.config.address_for(family) != Some(view.destination()) {
+            return false;
+        }
+        self.ensure_return_route(view.source(), wall)
+    }
+
+    fn pump_peering(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.peering.poll(wall, now)?;
+        for _ in 0..MAX_DELIVERY {
+            let Some(packet) = self.peering.receive_ip(wall, now) else {
+                break;
+            };
+            if !self.accept_inbound(&packet, wall) {
+                continue;
+            }
+            match self.tun.write_packet(&packet) {
+                Ok(()) => {}
+                Err(Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn pump_tun(&mut self, wall: u64, now: u64) -> Result<()> {
+        for _ in 0..MAX_TUN_BATCH {
+            let Some(packet) = self.tun.read_packet()? else {
+                break;
+            };
+            let Ok(view) = PacketView::parse(&packet) else {
+                continue;
+            };
+            let family = if view.source().is_ipv4() { 4 } else { 6 };
+            let Some(local) = self.config.address_for(family) else {
+                continue;
+            };
+            // 先匹配已有跨网回包、出站流或待处理查询；不会因本网查询失败而回退跨网。
+            if self.peering.send_existing_ip(&packet, wall, now).unwrap_or(false) {
+                continue;
+            }
+            if view.source() != local || view.destination().is_ipv4() != (family == 4) {
+                continue;
+            }
+            let destination = view.destination();
+            // 新跨网流必须由 GuestPeering 的本地授权跨网前缀显式允许；拒绝或不可用也不落入本网查询。
+            if self.peering.allows_destination(destination) {
+                let _ = self.peering.send_ip(&packet, wall, now);
+                continue;
+            }
+            let Some(transport) = view.firewall_transport() else {
+                continue;
+            };
+            let (source_port, destination_port) = transport.ports().unwrap_or((0, 0));
+            if matches!(transport.protocol(), l3::PROTOCOL_TCP | l3::PROTOCOL_UDP)
+                && (source_port == 0 || destination_port == 0)
+            {
+                continue;
+            }
+            let flow = FlowKey {
+                destination,
+                protocol: transport.protocol(),
+                source_port,
+                destination_port,
+            };
+            // 先允许已有外来授权流的连接跟踪回包，即使目标未配置本网 routes（仅入站模式）。
+            // ICMP 的出站 FlowKey 端口恒为零，必须优先按入站证明的 connmark 回包匹配，
+            // 否则会误把入站 ping 的 echo reply 送进另一条同目标的出站会话。
+            let mut handled = false;
+            for session in &mut self.sessions {
+                if session.flow.is_none() && session.node.send_ip(&packet, wall, now).is_ok() {
+                    handled = true;
+                    break;
+                }
+            }
+            if handled {
+                continue;
+            }
+            if let Some(session) = self.sessions.iter_mut().find(|session| session.flow == Some(flow)) {
+                let _ = session.node.send_ip(&packet, wall, now);
+                continue;
+            }
+            if !self.config.routes.iter().any(|route| route.contains(destination)) {
+                continue;
+            }
+            if let Some(entry) = self.pending.get_mut(&flow) {
+                if entry.packets.len() < MAX_PENDING_PACKETS {
+                    entry.packets.push_back(packet);
+                }
+                continue;
+            }
+            if self.pending.len() >= MAX_PENDING_FLOWS {
+                continue;
+            }
+            let selector = self.selector_for(destination);
+            let query = self.query(flow, selector, wall)?;
+            let inner = if query.guest_address.is_ipv4() { 4 } else { 6 };
+            let sent = self.config.query_outer(inner).is_some_and(|(outer, bootstrap)| {
+                self.query_sockets
+                    .get(&outer)
+                    .is_some_and(|socket| send_udp(socket, bootstrap, &query).is_ok())
+            });
+            let mut packets = VecDeque::new();
+            packets.push_back(packet);
+            self.pending.insert(
+                flow,
+                PendingFlow {
+                    query,
+                    packets,
+                    attempts: u8::from(sent),
+                    next_send: now.saturating_add(if sent { QUERY_RETRY_MS } else { 50 }),
+                    deadline: now.saturating_add(QUERY_DEADLINE_MS),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn pump(&mut self, wall: u64, now: u64) -> Result<()> {
+        self.pump_registrations(wall, now)?;
+        self.pump_listeners(wall, now)?;
+        self.pump_peering(wall, now)?;
+        self.pump_tun(wall, now)?;
+        self.pump_pending(now);
+        self.pump_queries(wall, now)?;
+        self.pump_sessions(wall, now);
+        Ok(())
+    }
+}
+
+async fn stop_signal(interrupt: &mut tokio::signal::unix::Signal, terminate: &mut tokio::signal::unix::Signal) {
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+pub(super) struct RunArgs {
+    pub identity: Arc<Identity>,
+    pub network: NetworkId,
+    pub roots: Vec<[u8; 32]>,
+    pub config: Config,
+    pub namespace: Option<(u32, u64)>,
+    pub duration: Option<Duration>,
+    pub start: Instant,
+    #[cfg(target_os = "linux")]
+    pub permit: Option<crate::permit::HostPermit>,
+}
+
+pub(super) async fn run(args: RunArgs) -> Result<()> {
+    let RunArgs {
+        identity,
+        network,
+        roots,
+        config,
+        namespace,
+        duration,
+        start,
+        #[cfg(target_os = "linux")]
+        permit,
+    } = args;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut runtime = Runtime::open(
+        Arc::clone(&identity),
+        network,
+        roots,
+        config,
+        namespace,
+        #[cfg(target_os = "linux")]
+        permit.as_ref(),
+    )?;
+    let tun_name = runtime.tun.name().to_owned();
+    let (business_pid, business_inode) = namespace.unwrap_or((0, 0));
+    emit(NodeEvent::GuestReady {
+        guest: super::super::runtime::hex(&bee_core::service::grant::guest_id(network, &identity.public())),
+        public: super::super::runtime::hex(&identity.public()),
+        network: super::super::runtime::hex(&network),
+        tun: tun_name,
+        ordinary_member_node_created: false,
+        business_pid,
+        business_inode,
+        caps: 0,
+        pending_credentials: 0,
+    })?;
+    let mut input = commands();
+    let mut queued_command = None;
+    let mut stdin_open = true;
+    let mut stop = false;
+    while !stop && duration.is_none_or(|limit| start.elapsed() < limit) {
+        let now = elapsed_ms(start);
+        let wall = wall()?;
+        runtime.pump(wall, now)?;
+        for _ in 0..16 {
+            let next = match queued_command.take() {
+                Some(command) => Ok(command),
+                None if stdin_open => input.try_recv(),
+                None => break,
+            };
+            let bytes = match next {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    stdin_open = false;
+                    if duration.is_some() {
+                        stop = true;
+                    }
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            };
+            let command = (|| -> Result<NodeEvent> {
+                let value: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid("BAD_GUEST_CONFIG_OR_COMMAND"))?;
+                match text(&value, "op")? {
+                    "status" => {
+                        keys(&value, &["op"])?;
+                        Ok(NodeEvent::GuestStatus {
+                            pending_credentials: Vec::new(),
+                            caps: Vec::new(),
+                        })
+                    }
+                    "stop" => {
+                        keys(&value, &["op"])?;
+                        stop = true;
+                        Ok(NodeEvent::Stopping)
+                    }
+                    _ => Err(Error::Rpc(bee_core::RpcFailure::InvalidArgument)),
+                }
+            })();
+            match command {
+                Ok(event) => emit(event)?,
+                Err(error) => emit(NodeEvent::CommandError {
+                    reason: error.to_string(),
+                })?,
+            }
+        }
+        if stop {
+            break;
+        }
+        queued_command = tokio::select! {
+            biased;
+            _ = stop_signal(&mut interrupt, &mut terminate) => {
+                stop = true;
+                None
+            }
+            waited = wait(&mut input, stdin_open, Duration::from_millis(20), |cx| {
+                let mut readiness = crate::runtime::Readiness::default();
+                readiness.add(runtime.tun.poll_ready(cx));
+                readiness.finish()
+            }) => waited?,
+        };
+    }
+    drop(runtime);
+    emit(NodeEvent::GuestStopped {
+        ordinary_member_node_created: false,
+    })
+}

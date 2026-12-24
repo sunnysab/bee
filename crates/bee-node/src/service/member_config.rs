@@ -1494,6 +1494,7 @@ pub(super) struct Config {
     pub signer: Option<Identity>,
     pub bootstraps: Bootstraps,
     pub guest_bind: Option<SocketAddr>,
+    pub guest_l3_bind: Vec<SocketAddr>,
     /// DNS 在当前 namespace 中使用已确认的治理地址视图。
     pub dns: Option<SocketAddr>,
 }
@@ -1544,6 +1545,7 @@ impl Config {
             "multicast",
             "exposure_enabled",
             "guest_bind",
+            "guest_l3_bind",
             "dns",
             "tcp",
             "connectivity",
@@ -1560,10 +1562,12 @@ impl Config {
             Some(field) => super::output::log_level(field.text()?).ok_or_else(|| field.invalid())?,
             None => 1,
         };
-        if mode == runtime::Mode::Userspace
-            && let Some(field) = cfg.optional("guest_bind")
-        {
-            return Err(field.error("GUEST_HOST_REQUIRES_HOST_MODE"));
+        if mode == runtime::Mode::Userspace {
+            for key in ["guest_bind", "guest_l3_bind"] {
+                if let Some(field) = cfg.optional(key) {
+                    return Err(field.error("GUEST_HOST_REQUIRES_HOST_MODE"));
+                }
+            }
         }
         let host_config = cfg
             .optional("host_config")
@@ -1857,11 +1861,49 @@ impl Config {
                 Ok(address)
             })
             .transpose()?;
+        let guest_l3_bind = match cfg.optional("guest_l3_bind") {
+            None => Vec::new(),
+            Some(field) => {
+                let entries: Vec<(String, String)> = if let Some(text) = field.value.as_str() {
+                    vec![(field.path.clone(), text.to_owned())]
+                } else {
+                    field
+                        .array(1..=2)?
+                        .into_iter()
+                        .map(|item| Ok((item.path.clone(), item.text()?.to_owned())))
+                        .collect::<Result<Vec<_>>>()?
+                };
+                let mut parsed = Vec::new();
+                let mut families = [false; 2];
+                for (path, text) in entries {
+                    let address: SocketAddr = text.parse().map_err(|_| diagnostic("BAD_GUEST_L3_BIND", &path))?;
+                    if address.ip().is_unspecified() {
+                        return Err(diagnostic("BAD_GUEST_L3_BIND", &path));
+                    }
+                    let index = usize::from(address.is_ipv6());
+                    if families[index] {
+                        return Err(diagnostic("BAD_GUEST_L3_BIND", &path));
+                    }
+                    families[index] = true;
+                    if let Some(permit) = &permit {
+                        if address.port() == 0 {
+                            return Err(Error::Invalid("SERVICE_GUEST_L3_PORT_ZERO"));
+                        }
+                        permit.core().check_bind(bee_core::native::Protocol::Udp, address)?;
+                    } else if !address.ip().is_loopback() {
+                        return Err(diagnostic("BAD_GUEST_L3_BIND", &path));
+                    }
+                    parsed.push(address);
+                }
+                parsed
+            }
+        };
         if egress.is_some()
             && (tcp.is_some()
                 || relay_backend.is_some()
                 || endpoint_backend.is_some()
                 || guest_bind.is_some()
+                || !guest_l3_bind.is_empty()
                 || exposure_enabled
                 || routing.is_some()
                 || aggregate.is_some())
@@ -1938,6 +1980,7 @@ impl Config {
             signer,
             bootstraps,
             guest_bind,
+            guest_l3_bind,
             dns,
         })
     }

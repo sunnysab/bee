@@ -10,10 +10,12 @@ use bee_core::{
         authorization::{PeeringPurpose, PeeringRelationId},
         discovery::{
             DirectoryCacheKey, DirectoryCandidate, DirectoryMember, DirectoryQuery, DirectoryRecord, DiscoveryOutcome,
-            build_directory_view, evaluate_discovery,
+            build_directory_view, evaluate_discovery_subject,
         },
     },
 };
+use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 
 mod return_path;
@@ -353,10 +355,10 @@ impl Node {
             }
             let policy_entry = state.peering_discovery(&relation.bytes());
             let policy = policy_entry.map(|entry| &entry.policy);
-            let outcome = evaluate_discovery(
+            let outcome = evaluate_discovery_subject(
                 relation_entry,
                 policy,
-                &query.requester_info(),
+                &query.requester_subject_info(),
                 wall,
                 query.list,
                 query.fields,
@@ -366,8 +368,12 @@ impl Node {
                 return Ok(DirectoryReply::empty(relation));
             };
             let policy = policy.ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
-            let return_peer =
-                (fields & DISCOVERY_FIELD_CANDIDATES != 0).then_some((query.requester, query.group, query.expires));
+            let selector = query.target_selector();
+            if query.requester_identity.is_guest() && selector.is_none() {
+                return Ok(DirectoryReply::empty(relation));
+            }
+            let return_peer = (fields & DISCOVERY_FIELD_CANDIDATES != 0 && query.requester_identity.is_member())
+                .then_some((query.requester, query.group, query.expires));
             let claims = state.claims();
             let dynamic = self.address_view();
             let mut candidates = self
@@ -388,6 +394,7 @@ impl Node {
                         });
                     }
                 }
+                candidates.extend(self.guest_gateway_candidates(wall));
             }
             let mut members = Vec::new();
             for configured in state.configured_members() {
@@ -413,16 +420,93 @@ impl Node {
                 }
                 members.push(DirectoryMember {
                     node,
+                    subject: bee_core::peering::authorization::PeeringSubject::Member(node),
                     group: active.group.map(|group| group.get()),
                     addresses,
                     services: Vec::new(),
                 });
             }
-            let Some(mut view) = build_directory_view(relation, policy, outcome, query.target, members, candidates)?
+            let network = state.network();
+            let guest_entries = self.active_guest_entries(wall);
+            let mut guests: BTreeMap<bee_core::peering::authorization::PeeringSubject, Vec<IpAddr>> = BTreeMap::new();
+            for declaration in state.guest_addresses() {
+                if declaration.valid_until <= wall {
+                    continue;
+                }
+                let Ok(subject) =
+                    bee_core::peering::authorization::PeeringSubject::guest(network, declaration.guest_public)
+                else {
+                    continue;
+                };
+                if dynamic.is_none() {
+                    continue;
+                }
+                let proof =
+                    bee_core::ipam::guest_address_proof(network, &declaration.guest_public, declaration.pool).ok();
+                let owner = bee_core::identity::node_id(&declaration.guest_public);
+                let addresses = guests.entry(subject).or_default();
+                for entry in &guest_entries {
+                    if entry.kind != bee_core::management::AddressClaimKind::Guest
+                        || entry.phase != bee_core::ipam::Phase::Active
+                        || entry.valid_until <= wall
+                        || entry.node != owner
+                        || entry.pool != declaration.pool
+                        || proof.is_some_and(|proof| entry.authority_proof != proof)
+                        || declaration.guest_address.is_some_and(|fixed| entry.address != fixed)
+                    {
+                        continue;
+                    }
+                    if !addresses.contains(&entry.address) {
+                        addresses.push(entry.address);
+                    }
+                }
+            }
+            for (subject, addresses) in guests {
+                if addresses.is_empty() {
+                    continue;
+                }
+                members.push(DirectoryMember {
+                    node: subject.id(),
+                    subject,
+                    group: None,
+                    addresses,
+                    services: Vec::new(),
+                });
+            }
+            let has_selector = selector.is_some();
+            let requested_node = match selector {
+                None => None,
+                Some(bee_core::peering::discovery::DirectoryTarget::Node(node)) => members
+                    .iter()
+                    .find(|member| member.node == node)
+                    .map(|member| member.node),
+                Some(bee_core::peering::discovery::DirectoryTarget::Address(address)) => {
+                    let mut matches = members.iter().filter(|member| member.addresses.contains(&address));
+                    match (matches.next(), matches.next()) {
+                        (Some(member), None) => Some(member.node),
+                        _ => None,
+                    }
+                }
+                Some(bee_core::peering::discovery::DirectoryTarget::Name(name)) => {
+                    let normalized = name.trim_end_matches('.').to_ascii_lowercase();
+                    members.iter().find_map(|member| {
+                        let local = state
+                            .node_names()
+                            .get(&member.node)
+                            .is_some_and(|local| local.trim_end_matches('.').eq_ignore_ascii_case(&normalized));
+                        local.then_some(member.node)
+                    })
+                }
+            };
+            if has_selector && requested_node.is_none() {
+                return Ok(DirectoryReply::empty(relation));
+            }
+            let Some(mut view) = build_directory_view(relation, policy, outcome, requested_node, members, candidates)?
             else {
                 return Ok(DirectoryReply::empty(relation));
             };
             view.requester = query.requester;
+            view.requester_identity = query.requester_identity;
             let expires = wall
                 .saturating_add(RECORD_TTL_SECS)
                 .min(policy.valid_until)
@@ -537,7 +621,13 @@ impl Node {
             .candidates
             .first()
             .map(|candidate| candidate.node)
-            .filter(|node| record.candidates.iter().all(|candidate| candidate.node == *node));
+            .filter(|node| record.candidates.iter().all(|candidate| candidate.node == *node))
+            .filter(|node| {
+                record
+                    .members
+                    .iter()
+                    .any(|member| member.node == *node && !member.subject.is_guest())
+            });
         if let (Some((socket, address)), Some(node)) = (arrival, observed_node) {
             let observed_is_local = self
                 .addresses()
@@ -790,11 +880,13 @@ mod tests {
             relation,
             publisher_network: [2; 6],
             requester: own_id,
+            requester_identity: bee_core::peering::authorization::PeeringSubject::Member(own_id),
             version: 1,
             fields: DISCOVERY_FIELD_MEMBERS,
             members: vec![
                 bee_core::peering::discovery::DirectoryMember {
                     node: node1,
+                    subject: bee_core::peering::authorization::PeeringSubject::Member(node1),
                     group: None,
                     addresses: vec![
                         "10.1.0.1".parse().unwrap(),
@@ -805,12 +897,14 @@ mod tests {
                 },
                 bee_core::peering::discovery::DirectoryMember {
                     node: node2,
+                    subject: bee_core::peering::authorization::PeeringSubject::Member(node2),
                     group: None,
                     addresses: vec!["10.9.0.2".parse().unwrap()],
                     services: Vec::new(),
                 },
                 bee_core::peering::discovery::DirectoryMember {
                     node: node3,
+                    subject: bee_core::peering::authorization::PeeringSubject::Member(node3),
                     group: None,
                     addresses: vec!["10.9.0.3".parse().unwrap()],
                     services: Vec::new(),

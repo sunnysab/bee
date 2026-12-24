@@ -216,6 +216,19 @@ record!(GuestGrantStatusRecord {
     revocation: optconv,
     revoked_by: optconv
 });
+record!(GuestAddressStatusRecord {
+    claim: conv,
+    realm: conv,
+    pool: conv,
+    guest_public: conv,
+    guest_address: optconv,
+    generation: plain,
+    valid_until: plain,
+    op: conv,
+    phase: optconv,
+    effective_address: optconv,
+    expired: plain
+});
 record!(GuestAddressPreparation { state: conv });
 record!(GuestBundlePolicy {
     record: plain,

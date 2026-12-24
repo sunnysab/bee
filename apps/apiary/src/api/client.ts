@@ -8,6 +8,8 @@ import type {
   ConfigValidateResult,
   ConfigView,
   ConnectivityStatus,
+  GuestAddressPreparation,
+  GuestAddressStatusRecord,
   Head,
   IpamAddress,
   IpamClaim,
@@ -82,6 +84,9 @@ export const api = {
   ipamPools: paged<IpamPool>('ipam.pools'),
   ipamClaims: paged<IpamClaim>('ipam.claims'),
   ipamAddresses: paged<IpamAddress>('ipam.addresses'),
+  guestAddresses: paged<GuestAddressStatusRecord>('guest.address_status'),
+  guestAllocateAddress: (guestPublic: string, pool: string) =>
+    invoke<GuestAddressPreparation>('guest.allocate_address', { guest_public: guestPublic, pool }),
   commits: paged<ManagementCommit>('management.commits'),
   services: paged<ServiceDefinitionRecord>('services.list'),
   serviceCandidates: (service: string, cursor?: string | null) =>

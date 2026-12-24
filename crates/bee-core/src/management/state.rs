@@ -125,6 +125,28 @@ impl AddressClaimEntry {
 }
 
 #[derive(Clone)]
+struct GuestAddressEntry {
+    address: SetGuestAddress,
+    op: OpId,
+    released: Option<OpId>,
+}
+
+impl GuestAddressEntry {
+    fn view(&self) -> GuestAddressView {
+        GuestAddressView {
+            claim: self.address.claim,
+            realm: self.address.realm,
+            pool: self.address.pool,
+            guest_public: self.address.guest_public,
+            guest_address: self.address.guest_address,
+            generation: self.address.generation,
+            valid_until: self.address.valid_until,
+            op: self.op,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct GuestEntry {
     policy: SetGuestPolicy,
     op: OpId,
@@ -200,6 +222,7 @@ pub struct State {
     firewall_by_context: BTreeMap<[u8; 32], BTreeSet<RuleId>>,
     pools: BTreeMap<PoolId, PoolEntry>,
     claims: BTreeMap<AddressClaimId, AddressClaimEntry>,
+    guest_addresses: BTreeMap<AddressClaimId, GuestAddressEntry>,
     guests: BTreeMap<ResourceId, GuestEntry>,
     connectivity: BTreeMap<NodeId, ConnectivityEntry>,
     path_policies: BTreeMap<(NodeId, NodeId), PathPolicyEntry>,
@@ -254,6 +277,7 @@ impl State {
             firewall_by_context: BTreeMap::new(),
             pools: BTreeMap::new(),
             claims: BTreeMap::new(),
+            guest_addresses: BTreeMap::new(),
             guests: BTreeMap::new(),
             connectivity: BTreeMap::new(),
             path_policies: BTreeMap::new(),
@@ -1000,6 +1024,35 @@ impl State {
             .map(AddressClaimEntry::view)
     }
 
+    /// 节点级 Guest 地址声明；不含已释放项。调用方仍须检查 valid_until 与池授权。
+    pub fn guest_addresses(&self) -> Vec<GuestAddressView> {
+        if self.unavailable {
+            return Vec::new();
+        }
+        self.guest_addresses
+            .values()
+            .filter(|entry| entry.released.is_none())
+            .map(GuestAddressEntry::view)
+            .collect()
+    }
+
+    pub fn guest_address(&self, claim: &AddressClaimId) -> Option<GuestAddressView> {
+        if self.unavailable {
+            return None;
+        }
+        self.guest_addresses
+            .get(claim)
+            .filter(|entry| entry.released.is_none())
+            .map(GuestAddressEntry::view)
+    }
+
+    /// 曾声明为 Guest 公钥对应的节点身份；用于与成员添加互斥，防止身份复用。
+    pub fn has_guest_history(&self, node: &NodeId) -> bool {
+        self.guest_addresses
+            .values()
+            .any(|entry| crate::identity::node_id(&entry.address.guest_public) == *node)
+    }
+
     pub fn guest_policies(&self) -> Vec<GuestPolicyView> {
         if self.unavailable {
             return Vec::new();
@@ -1209,6 +1262,9 @@ impl State {
             }
             Action::AddMember(member) => {
                 require(mask, MANAGE_MEMBERS)?;
+                if self.has_guest_history(&member.node) {
+                    return Err(Error::Governance(GovernanceError::GuestIdentityConflict));
+                }
                 if member.group.is_some() && self.node_default.is_some() {
                     return Err(GovernanceError::LegacyGroupForbidden.into());
                 }
@@ -1337,6 +1393,9 @@ impl State {
             }
             Action::ReserveAddress(claim) => {
                 require(mask, ALLOCATE_ADDRESSES)?;
+                if self.guest_addresses.contains_key(&claim.claim) {
+                    return Err(Error::Governance(GovernanceError::GuestIdentityConflict));
+                }
                 if let Some(current) = self.claims.get(&claim.claim)
                     && !covers(scope, Scope::Resource(current.claim.pool.resource()))
                 {
@@ -1365,17 +1424,82 @@ impl State {
                     return Err(Error::ManagementState(crate::ManagementStateError::NotAMember));
                 }
             }
+            Action::SetGuestAddress(guest) => {
+                require(mask, ALLOCATE_ADDRESSES)?;
+                if let Some(current) = self.guest_addresses.get(&guest.claim) {
+                    if !covers(scope, Scope::Resource(current.address.pool.resource())) {
+                        return Err(Error::Governance(GovernanceError::ScopeForbidden));
+                    }
+                    if current.address.guest_public != guest.guest_public {
+                        return Err(Error::Governance(GovernanceError::GuestIdentityConflict));
+                    }
+                    if guest.generation <= current.address.generation {
+                        return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                            field: "guest address generation",
+                            reason: "must advance the declaration generation",
+                        }));
+                    }
+                }
+                if self.claims.contains_key(&guest.claim)
+                    || self.guest_addresses.iter().any(|(id, entry)| {
+                        *id != guest.claim
+                            && entry.released.is_none()
+                            && entry.address.pool == guest.pool
+                            && entry.address.guest_public == guest.guest_public
+                    })
+                {
+                    return Err(Error::Governance(GovernanceError::GuestIdentityConflict));
+                }
+                if !covers(scope, Scope::Resource(guest.pool.resource())) {
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
+                }
+                let pool = self
+                    .pools
+                    .get(&guest.pool)
+                    .ok_or(Error::ManagementState(crate::ManagementStateError::UnknownPool))?;
+                if pool.pool.kind != PoolKind::Guest {
+                    return Err(Error::Governance(GovernanceError::ScopeForbidden));
+                }
+                if guest.realm != pool.pool.realm {
+                    return Err(Error::ManagementState(crate::ManagementStateError::RealmMismatch));
+                }
+                crate::l3::SubjectIdentity::guest(self.network, guest.guest_public)?;
+                if self.has_member_history(&crate::identity::node_id(&guest.guest_public)) {
+                    return Err(Error::Governance(GovernanceError::GuestIdentityConflict));
+                }
+                if guest.generation == 0 {
+                    return Err(Error::Decode(crate::DecodeError::ZeroField {
+                        field: "guest address generation",
+                    }));
+                }
+                if guest.valid_until == 0 || (guest.valid_until != PERMANENT && guest.valid_until <= at) {
+                    return Err(Error::ManagementState(crate::ManagementStateError::Expired));
+                }
+                if let Some(address) = guest.guest_address {
+                    crate::ipam::validate_address(address)?;
+                    let cidr = crate::ipam::validate_pool(pool.pool.address, pool.pool.prefix_len)?;
+                    if !cidr.contains(address) || !cidr.usable(address) {
+                        return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                            field: "guest address",
+                            reason: "address is outside the usable pool",
+                        }));
+                    }
+                }
+            }
             Action::ReleaseAddress(release) => {
-                let entry = self
-                    .claims
-                    .get(&release.claim)
-                    .ok_or(Error::ManagementState(crate::ManagementStateError::UnknownClaim))?;
-                if entry.released.is_some() {
+                let (released, pool) = if let Some(entry) = self.claims.get(&release.claim) {
+                    (entry.released, entry.claim.pool)
+                } else if let Some(entry) = self.guest_addresses.get(&release.claim) {
+                    (entry.released, entry.address.pool)
+                } else {
+                    return Err(Error::ManagementState(crate::ManagementStateError::UnknownClaim));
+                };
+                if released.is_some() {
                     return Err(Error::Governance(GovernanceError::ClaimReleased));
                 }
                 require(mask, ALLOCATE_ADDRESSES)?;
                 // The scope comes from the committed claim, never from the caller's guess.
-                if !covers(scope, Scope::Resource(entry.claim.pool.resource())) {
+                if !covers(scope, Scope::Resource(pool.resource())) {
                     return Err(Error::Governance(GovernanceError::ScopeForbidden));
                 }
             }
@@ -1688,6 +1812,14 @@ impl State {
                 (existing >= crate::ipam::MAX_STATIC_RESERVATIONS_PER_REALM)
                     .then_some(CapacityKind::Table(CapacityTable::Claims))
             }
+            Action::SetGuestAddress(guest) => {
+                let existing = self
+                    .guest_addresses
+                    .iter()
+                    .filter(|(id, entry)| **id != guest.claim && entry.released.is_none())
+                    .count();
+                (existing >= MAX_GUEST_ADDRESSES).then_some(CapacityKind::Table(CapacityTable::GuestAddresses))
+            }
             // 其余操作只占用治理材料和镜像的字节预算。
             _ => None,
         }
@@ -1836,8 +1968,20 @@ impl State {
                     },
                 );
             }
+            Action::SetGuestAddress(guest) => {
+                self.guest_addresses.insert(
+                    guest.claim,
+                    GuestAddressEntry {
+                        address: guest.clone(),
+                        op: id,
+                        released: None,
+                    },
+                );
+            }
             Action::ReleaseAddress(release) => {
                 if let Some(entry) = self.claims.get_mut(&release.claim) {
+                    entry.released = Some(id);
+                } else if let Some(entry) = self.guest_addresses.get_mut(&release.claim) {
                     entry.released = Some(id);
                 }
             }
@@ -2076,6 +2220,14 @@ impl Declarations<'_> {
             .values()
             .filter(|entry| entry.released.is_none())
             .map(|entry| &entry.claim)
+    }
+
+    pub fn guest_addresses(&self) -> impl Iterator<Item = &SetGuestAddress> {
+        self.state
+            .guest_addresses
+            .values()
+            .filter(|entry| entry.released.is_none())
+            .map(|entry| &entry.address)
     }
 
     pub fn guest_policies(&self) -> impl Iterator<Item = &SetGuestPolicy> {

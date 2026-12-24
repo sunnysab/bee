@@ -25,7 +25,7 @@
 | `[auto_claim]` | 自动申请地址的策略，包括 `enabled`、`prefer_v4`、`prefer_v6`、`strict_preferred`、`auto_pin` |
 | `admin_socket`、`admin_public_key`、`admin_local_operator`、`admin_authority`、`admin_audit`、`admin_audit_rotate_segments`、`admin_audit_dir` | 本地管理 socket、签名权限及审计，见[管理 API](management-api.md) |
 | `packet_acl` | 本机 IP 包规则；网络规则经治理确认 |
-| `guest_bind`、`exposure_enabled` | Guest listener 和 Exposure 开关，要求 host 模式；参见[Guest](guest-runtime.md) |
+| `guest_bind`、`guest_l3_bind`、`exposure_enabled` | 旧 Guest TCP listener、节点级 L3 Guest UDP 发现/签发 listener（单个地址或 IPv4/IPv6 两项数组）和 Exposure 开关，要求 host 模式；参见[Guest](guest-runtime.md) |
 | `dns` | 可选 Magic DNS listener，`listen` 为 loopback 地址与非零端口 |
 | `tcp`、`connectivity`、`path_policy`、`path_mode`、`aggregate` | 外层承载、发现及路径选择，见[成员连通性](member-connectivity.md) |
 | `limits`、`statistics` | 协议容量和统计设置；协议容量不限制进程 RSS |

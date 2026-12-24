@@ -262,6 +262,7 @@ fn create_network_inner(
         packet_acl: Vec::new(),
         ip_pools,
         ip_reservations: BTreeMap::new(),
+        guest_addresses: BTreeMap::new(),
         guest_policies: BTreeMap::new(),
         connectivity_policies: BTreeMap::new(),
     };

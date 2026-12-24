@@ -121,6 +121,49 @@ impl Guest<'_> {
         decode_page!(outcome, GuestGrantStatus, required)
     }
 
+    pub fn address_status_page(
+        &self,
+        guest_public: Option<&[u8; 32]>,
+        cursor: Option<&str>,
+        limit: Option<u8>,
+    ) -> Result<Page<GuestAddressStatusRecord, GovernanceView>, ClientError> {
+        let params = p::GuestAddressStatusRequest {
+            guest_public: guest_public.map(|guest| guest.to_vec()),
+            cursor: cursor.map(str::to_owned),
+            limit: limit.map(u32::from),
+        };
+        let outcome = self
+            .client
+            .exchange_typed(Operation::GuestAddressStatus(params), None)?;
+        decode_page!(outcome, GuestAddressStatus, required)
+    }
+
+    pub fn address_status(
+        &self,
+        guest_public: Option<&[u8; 32]>,
+    ) -> Result<Listing<GuestAddressStatusRecord, GovernanceView>, ClientError> {
+        self.client
+            .collect_typed(bee_core::management::MAX_GUEST_ADDRESSES, |cursor| {
+                self.address_status_page(guest_public, cursor, Some(PAGE_LIMIT as u8))
+            })
+    }
+
+    pub fn allocate_address(
+        &self,
+        guest_public: &[u8; 32],
+        pool: &[u8; 16],
+    ) -> Result<GuestAddressPreparation, ClientError> {
+        let params = p::GuestAllocateAddressRequest {
+            guest_public: Some(guest_public.to_vec()),
+            pool: Some(pool.to_vec()),
+        };
+        self.client
+            .typed_call(Operation::GuestAllocateAddress(params), |outcome| match outcome {
+                Outcome::GuestAllocateAddress(value) => Some(value),
+                _ => None,
+            })
+    }
+
     pub fn prepare_addresses(&self, grant: &[u8; 32], index: u8) -> Result<GuestAddressPreparation, ClientError> {
         let params = p::GuestBundleRequest {
             grant: Some(grant.to_vec()),

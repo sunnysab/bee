@@ -1,7 +1,11 @@
-import { useIpamAddresses, useIpamClaims } from '../../api/queries'
-import { Boxes, Network } from 'lucide-react'
+import { useGuestAddresses, useIpamAddresses, useIpamClaims } from '../../api/queries'
+import { Boxes, Network, UserRound } from 'lucide-react'
+import { useState } from 'react'
+import { api } from '../../api/client'
 import type { IpamClaim, IpamPool } from '../../api/types'
 import { formatUnixSeconds, shortHex } from '../../lib/format'
+import { PERMANENT } from '../../governance/model'
+import { InfoBar } from '../../governance/Fields'
 import { DataTable } from '../../shell/DataTable'
 import type { ApiColumn } from '../../shell/DataTable'
 import { Button } from '../../shell/controls'
@@ -10,7 +14,7 @@ import { failureOf } from '../../lib/query'
 
 /** 行内「编辑 / 释放」把动作交给页脚的管理表单，而不是各自再开一套写路径。 */
 export interface IpamRequest {
-  mode: 'pool' | 'release'
+  mode: 'pool' | 'release' | 'guest-address'
   pool?: string
   claim?: string
 }
@@ -91,10 +95,27 @@ export function IpamTab({
 }) {
   const claims = useIpamClaims()
   const addresses = useIpamAddresses()
+  const guestAddresses = useGuestAddresses()
   const claimItems = claims.data?.items ?? []
   const addressItems = addresses.data?.items ?? []
+  const guestAddressItems = guestAddresses.data?.items ?? []
   // 地址视图读不到时计数保持未知，不写成 0。
   const addressesFailure = failureOf(addresses)
+  const guestFailure = failureOf(guestAddresses)
+  const [allocating, setAllocating] = useState<string | null>(null)
+  const [allocationError, setAllocationError] = useState<string | null>(null)
+  const allocateGuestAddress = async (guestPublic: string, pool: string, claim: string) => {
+    setAllocating(claim)
+    setAllocationError(null)
+    try {
+      await api.guestAllocateAddress(guestPublic, pool)
+      await guestAddresses.refetch()
+    } catch (error) {
+      setAllocationError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setAllocating(null)
+    }
+  }
 
   const usageFor = (pool: IpamPool) =>
     claimItems.filter((claim) => claim.pool === pool.pool).length
@@ -143,6 +164,74 @@ export function IpamTab({
                 </li>
               )
             })}
+          </ul>
+        )}
+      </Section>
+
+      <Section
+        title="访客地址"
+        icon={<UserRound size={16} strokeWidth={1.75} />}
+        meta={
+          guestFailure === 'ready'
+            ? `${guestAddressItems.length} 条声明 · 声明、提交与本机生效状态分开显示`
+            : '读不到访客地址声明'
+        }
+      >
+        {allocationError ? (
+          <InfoBar tone="warning" title="地址分配未受理">{allocationError}</InfoBar>
+        ) : null}
+        {guestFailure !== 'ready' ? (
+          <Empty>读取访客地址声明失败；需要全网 ALLOCATE_ADDRESSES 权限。</Empty>
+        ) : guestAddressItems.length === 0 ? (
+          <Empty>没有节点级访客地址声明。用下方的「声明访客地址」起草固定或动态地址。</Empty>
+        ) : (
+          <ul className="flex flex-col">
+            {guestAddressItems.map((status) => (
+              <li key={status.claim} className="flex min-h-10 flex-wrap items-center gap-3">
+                <span className="font-mono text-[12.5px]">
+                  {status.effective_address ?? status.guest_address ?? '动态待分配'}
+                </span>
+                <span className="font-mono text-[12.5px] text-[var(--muted-fg)]">
+                  {shortHex(status.guest_public, 5, 4)}
+                </span>
+                <span className="text-[12.5px] text-[var(--muted-fg)]">
+                  {status.expired ? '已过期' : (status.phase ?? '仅声明')}
+                </span>
+                <span className="text-[12.5px] text-[var(--muted-fg)]">
+                  {status.valid_until === PERMANENT ? '永久' : `至 ${formatUnixSeconds(status.valid_until)}`}
+                </span>
+                <span className="flex-1" />
+                {status.guest_address === null && !status.expired ? (
+                  <Button
+                    variant="text"
+                    size="sm"
+                    disabled={allocating === status.claim}
+                    title="调用本机 guest.allocate_address；需要本机成员签名者持有该池 ALLOCATE_ADDRESSES"
+                    onClick={() =>
+                      void allocateGuestAddress(status.guest_public, status.pool, status.claim)
+                    }
+                  >
+                    {allocating === status.claim ? '分配中…' : '分配'}
+                  </Button>
+                ) : null}
+                <Button
+                  variant="text"
+                  size="sm"
+                  title="把该声明载入「声明访客地址」草稿"
+                  onClick={() => onRequest({ mode: 'guest-address', claim: status.claim })}
+                >
+                  编辑
+                </Button>
+                <Button
+                  variant="text"
+                  size="sm"
+                  title="把该声明加入「释放地址」草稿"
+                  onClick={() => onRequest({ mode: 'release', claim: status.claim })}
+                >
+                  释放
+                </Button>
+              </li>
+            ))}
           </ul>
         )}
       </Section>

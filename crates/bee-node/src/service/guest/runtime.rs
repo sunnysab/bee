@@ -40,6 +40,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::signal::unix::{SignalKind, signal};
 // Keep every unvisited/current cap owned by final cleanup when one operation fails.
 fn poll_caps<T>(caps: &mut Vec<T>, mut operation: impl FnMut(&mut T) -> Result<bool>) -> Result<()> {
     for _ in 0..caps.len() {
@@ -57,6 +58,25 @@ fn poll_caps<T>(caps: &mut Vec<T>, mut operation: impl FnMut(&mut T) -> Result<b
 }
 fn bad() -> Error {
     Error::Invalid("BAD_GUEST_CONFIG_OR_COMMAND")
+}
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+const SEQUENCE_RESERVATION: u64 = 65_536;
+const SEQUENCE_REFILL_BELOW: u64 = 16_384;
+/// 在当前序号租约耗尽前再预留一段持久序号。空洞是安全的，
+/// 序号日志绝不回退或复用。
+fn refill_sequences(sender: &mut ControlSender, journal: &mut Journal) -> Result<()> {
+    if sender.remaining() <= SEQUENCE_REFILL_BELOW {
+        *sender = ControlSender::with_sequence_range(journal.reserve(SEQUENCE_RESERVATION)?)?;
+    }
+    Ok(())
+}
+async fn stop_signal(interrupt: &mut tokio::signal::unix::Signal, terminate: &mut tokio::signal::unix::Signal) {
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
 }
 
 enum GuestCommand {
@@ -786,14 +806,15 @@ pub async fn run_native_async(path: &Path, permit_path: &Path) -> Result<()> {
 #[serde(deny_unknown_fields)]
 struct RawGuestConfig {
     identity_file: String,
-    sequence_file: String,
+    sequence_file: Option<String>,
     network: String,
     roots: Vec<String>,
-    initialize: bool,
-    business_pid: u64,
-    business_inode: u64,
-    duration_seconds: u64,
-    capabilities: Vec<ConfigValue>,
+    initialize: Option<bool>,
+    business_pid: Option<u64>,
+    business_inode: Option<u64>,
+    duration_seconds: Option<u64>,
+    capabilities: Option<Vec<ConfigValue>>,
+    l3: Option<ConfigValue>,
 }
 
 struct GuestConfig {
@@ -802,33 +823,68 @@ struct GuestConfig {
     network: String,
     roots: Vec<String>,
     initialize: bool,
-    business_pid: u64,
-    business_inode: u64,
-    duration_seconds: u64,
+    business_pid: Option<u64>,
+    business_inode: Option<u64>,
+    duration: Option<Duration>,
     capabilities: Vec<Result<GuestCapConfig>>,
+    l3: Option<super::l3_guest::Config>,
 }
 
 fn parse_config(bytes: &[u8]) -> Result<GuestConfig> {
     let raw: RawGuestConfig = bee_local_config::toml_config::deserialize(bytes).map_err(|_| bad())?;
-    if raw.capabilities.is_empty() || raw.capabilities.len() > 4 {
-        return Err(bad());
-    }
-    let capabilities = raw.capabilities.iter().map(GuestCapConfig::parse).collect();
+    let duration = match raw.duration_seconds {
+        None => None,
+        Some(0) => return Err(bad()),
+        Some(seconds) => Some(Duration::from_secs(seconds)),
+    };
+    let (sequence_file, initialize, capabilities, l3) = if let Some(value) = raw.l3 {
+        if raw
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| !capabilities.is_empty())
+        {
+            return Err(bad());
+        }
+        (
+            String::new(),
+            false,
+            Vec::new(),
+            Some(super::l3_guest::Config::parse(&value)?),
+        )
+    } else {
+        let capabilities = raw.capabilities.ok_or_else(bad)?;
+        if capabilities.is_empty() || capabilities.len() > 4 {
+            return Err(bad());
+        }
+        let sequence_file = raw.sequence_file.ok_or_else(bad)?;
+        let initialize = raw.initialize.unwrap_or(false);
+        (sequence_file, initialize, capabilities, None)
+    };
+    let capabilities = capabilities.iter().map(GuestCapConfig::parse).collect::<Vec<_>>();
     Ok(GuestConfig {
         identity_file: raw.identity_file,
-        sequence_file: raw.sequence_file,
+        sequence_file,
         network: raw.network,
         roots: raw.roots,
-        initialize: raw.initialize,
+        initialize,
         business_pid: raw.business_pid,
         business_inode: raw.business_inode,
-        duration_seconds: raw.duration_seconds,
+        duration,
         capabilities,
+        l3,
     })
 }
 
 async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     let cfg = parse_config(&protected(path, 64 * 1024)?)?;
+    let namespace = match (cfg.business_pid, cfg.business_inode) {
+        (Some(pid), Some(inode)) => Some((u32::try_from(pid).map_err(|_| bad())?, inode)),
+        (None, None) => None,
+        _ => return Err(bad()),
+    };
+    let duration = cfg.duration;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
     let identity = Arc::new(identity::load(Path::new(&cfg.identity_file))?);
     let network = decode::<6>(&cfg.network)?;
     #[cfg(target_os = "linux")]
@@ -849,6 +905,21 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let start = Instant::now();
     let initial = wall()?;
+    if let Some(l3) = cfg.l3 {
+        return super::l3_guest::run(super::l3_guest::RunArgs {
+            identity: Arc::clone(&identity),
+            network,
+            roots,
+            config: l3,
+            namespace,
+            duration,
+            start,
+            #[cfg(target_os = "linux")]
+            permit,
+        })
+        .await;
+    }
+    let (pid, inode) = namespace.ok_or_else(bad)?;
     let sequence = Path::new(&cfg.sequence_file);
     let initialize = cfg.initialize;
     if !sequence.is_absolute() || sequence.try_exists()? == initialize {
@@ -858,14 +929,8 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     if journal.was_created() != initialize {
         return Err(Error::Guest(bee_core::GuestError::SequenceInitializeMismatch));
     }
-    let mut sender = ControlSender::with_sequence_range(journal.reserve(65536)?)?;
+    let mut sender = ControlSender::with_sequence_range(journal.reserve(SEQUENCE_RESERVATION)?)?;
     let mut labels = Labels::default();
-    let pid = u32::try_from(cfg.business_pid).map_err(|_| bad())?;
-    let inode = cfg.business_inode;
-    let duration = cfg.duration_seconds;
-    if !(1..=900).contains(&duration) {
-        return Err(bad());
-    }
     let run = GuestRun {
         identity: &identity,
         roots: &roots,
@@ -968,12 +1033,10 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 return Err(Error::Guest(bee_core::GuestError::MappingCollision));
             }
             let (network, io) = {
-                let connecting = dial
-                    .clone()
-                    .open(mapping, run.namespace, start.elapsed().as_millis() as u64);
+                let connecting = dial.clone().open(mapping, run.namespace, elapsed_ms(start));
                 let progress: Result<()> = async {
                     while !connecting.is_finished() {
-                        let now = start.elapsed().as_millis() as u64;
+                        let now = elapsed_ms(start);
                         let wall = wall()?;
                         poll_caps(&mut caps, |cap| {
                             if cap.io.is_some()
@@ -998,7 +1061,7 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 progress?;
                 connected?
             };
-            let now = start.elapsed().as_millis() as u64;
+            let now = elapsed_ms(start);
             let current_wall = wall()?;
             let ctx = proof.context(current_wall, now)?;
             // These leaf addresses and routes were installed before the connect; the link may only
@@ -1040,12 +1103,16 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
     })?;
     let mut input = commands();
     let mut queued_command = None;
+    let mut stdin_open = true;
     let mut stop = false;
     let mut next_proxy = 0;
     let mut retiring_jobs = Vec::new();
     let result: Result<()> = async {
-        while !stop && start.elapsed() < Duration::from_secs(duration) {
-            let now = start.elapsed().as_millis() as u64;
+        // duration 只限制进程寿命；每项能力仍在每次操作中执行自己的
+        // 当前 Grant、策略、凭证和地址期限检查。
+        while !stop && duration.is_none_or(|limit| start.elapsed() < limit) {
+            refill_sequences(&mut sender, &mut journal)?;
+            let now = elapsed_ms(start);
             let wall = wall()?;
             let mut occupied = [None; 4];
             for cap in &caps {
@@ -1201,17 +1268,23 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
                 next_proxy = now.saturating_add(100);
             }
             for _ in 0..16 {
-                let bytes = match queued_command.take().map(Ok).unwrap_or_else(|| input.try_recv()) {
+                let next = match queued_command.take() {
+                    Some(command) => Ok(command),
+                    None if stdin_open => input.try_recv(),
+                    None => break,
+                };
+                let bytes = match next {
                     Ok(Some(bytes)) => bytes,
-                    Ok(None) => {
-                        stop = true;
+                    // 常驻 Guest 在控制 stdin 关闭后继续运行；
+                    // 限时实验保留 EOF 作为优雅停止信号。
+                    Ok(None) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        stdin_open = false;
+                        if duration.is_some() {
+                            stop = true;
+                        }
                         break;
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    Err(_) => {
-                        stop = true;
-                        break;
-                    }
                 };
                 let command = (|| -> Result<NodeEvent> {
                     match GuestCommand::parse(&bytes)? {
@@ -1251,23 +1324,29 @@ async fn run_inner(path: &Path, permit_path: Option<&Path>) -> Result<()> {
             if stop {
                 break;
             }
-            queued_command = wait(&mut input, true, Duration::from_millis(20), |cx| {
-                let mut readiness = crate::runtime::Readiness::default();
-                readiness.add(tun.poll_ready(cx));
-                for cap in &mut caps {
-                    if let Some(io) = &mut cap.io {
-                        readiness.add(io.poll_ready(cx));
-                    }
+            queued_command = tokio::select! {
+                biased;
+                _ = stop_signal(&mut interrupt, &mut terminate) => {
+                    stop = true;
+                    None
                 }
-                readiness.finish()
-            })
-            .await?;
+                waited = wait(&mut input, stdin_open, Duration::from_millis(20), |cx| {
+                    let mut readiness = crate::runtime::Readiness::default();
+                    readiness.add(tun.poll_ready(cx));
+                    for cap in &mut caps {
+                        if let Some(io) = &mut cap.io {
+                            readiness.add(io.poll_ready(cx));
+                        }
+                    }
+                    readiness.finish()
+                }) => waited?,
+            };
         }
         Ok(())
     }
     .await;
     waiting.clear();
-    let now = start.elapsed().as_millis() as u64;
+    let now = elapsed_ms(start);
     let mut cleanup_error = None;
     for cap in &mut caps {
         if let Some((_, job)) = cap.connecting.take() {

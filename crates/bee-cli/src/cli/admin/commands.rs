@@ -190,6 +190,19 @@ fn guest() -> Command {
         action("bundle", "读取已有证明，不分配地址")
             .args(selection())
             .arg(option("--output", "FILE")),
+        page(action("addresses", "列出节点级访客地址声明与本机生效状态")).arg(option("--guest-public", "HEX")),
+        action("allocate-address", "由本机受权成员为动态访客声明分配或续期地址")
+            .args([required("--guest-public", "HEX"), required("--pool", "ID")]),
+        signed(action("set-address", "声明节点级访客固定或动态地址")).args([
+            required("--claim", "ID"),
+            required("--pool", "ID"),
+            option("--realm", "HEX"),
+            required("--guest-public", "HEX"),
+            option("--address", "IP"),
+            option("--generation", "N"),
+            option("--valid-until", "SECS"),
+        ]),
+        signed(action("remove-address", "释放节点级访客地址声明")).arg(required("--claim", "ID")),
     ])
 }
 

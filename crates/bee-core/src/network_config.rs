@@ -30,6 +30,7 @@ pub struct NetworkConfig {
     pub packet_acl: Vec<PacketAclSpec>,
     pub ip_pools: BTreeMap<PoolId, SetIpPool>,
     pub ip_reservations: BTreeMap<AddressClaimId, ReserveAddress>,
+    pub guest_addresses: BTreeMap<AddressClaimId, SetGuestAddress>,
     pub guest_policies: BTreeMap<ResourceId, SetGuestPolicy>,
     pub connectivity_policies: BTreeMap<crate::NodeId, SetConnectivityPolicy>,
 }
@@ -109,13 +110,17 @@ impl NetworkConfig {
             }
         }
         validate_packets(&self.packet_acl)?;
-        if self.members.len() > MAX_MEMBERS || !reservations_fit(self.ip_reservations.values()) {
+        if self.members.len() > MAX_MEMBERS
+            || self.guest_addresses.len() > MAX_GUEST_ADDRESSES
+            || !reservations_fit(self.ip_reservations.values())
+        {
             return Err(Error::Capacity(crate::CapacityError::NetworkConfig));
         }
         check_entries(&self.members, |m| m.node, Action::AddMember)?;
         check_entries(&self.acl, |r| r.rule, Action::PutAclRule)?;
         check_entries(&self.ip_pools, |p| p.pool, Action::SetIpPool)?;
         check_entries(&self.ip_reservations, |c| c.claim, Action::ReserveAddress)?;
+        check_entries(&self.guest_addresses, |g| g.claim, Action::SetGuestAddress)?;
         check_entries(&self.guest_policies, |p| p.resource, Action::SetGuestPolicy)?;
         check_entries(&self.connectivity_policies, |p| p.node, Action::SetConnectivityPolicy)
     }
@@ -596,6 +601,7 @@ pub fn read_declarations(view: &Declarations<'_>, network: NetworkId, epoch: u64
         packet_acl,
         ip_pools: view.pools().map(|p| (p.pool, p.clone())).collect(),
         ip_reservations: view.claims().map(|c| (c.claim, c.clone())).collect(),
+        guest_addresses: view.guest_addresses().map(|g| (g.claim, g.clone())).collect(),
         guest_policies: view.guest_policies().map(|p| (p.resource, p.clone())).collect(),
         connectivity_policies: view.connectivity_policies().map(|p| (p.node, p.clone())).collect(),
     })
@@ -923,6 +929,14 @@ pub fn plan_network_declarations(
         Action::ReserveAddress,
         |claim, _| Some(Action::ReleaseAddress(ReleaseAddress { claim: *claim })),
     );
+    let guest_addresses = diff(
+        "guest_addresses",
+        &desired.guest_addresses,
+        &current.guest_addresses,
+        &mut summary,
+        Action::SetGuestAddress,
+        |claim, _| Some(Action::ReleaseAddress(ReleaseAddress { claim: *claim })),
+    );
     let guests = diff(
         "guest_policies",
         &desired.guest_policies,
@@ -972,6 +986,37 @@ pub fn plan_network_declarations(
             }));
         }
     }
+    for action in &guest_addresses.upserts {
+        let Action::SetGuestAddress(guest) = action else {
+            unreachable!("guest address delta")
+        };
+        let pool = desired
+            .ip_pools
+            .get(&guest.pool)
+            .or_else(|| current.ip_pools.get(&guest.pool))
+            .ok_or(Error::ManagementState(crate::ManagementStateError::UnknownPool))?;
+        if pool.kind != PoolKind::Guest {
+            return Err(Error::Governance(GovernanceError::ScopeForbidden));
+        }
+        if guest.realm != pool.realm {
+            return Err(Error::ManagementState(crate::ManagementStateError::RealmMismatch));
+        }
+        if let Some(address) = guest.guest_address
+            && {
+                let cidr = crate::ipam::validate_pool(pool.address, pool.prefix_len)?;
+                !cidr.contains(address) || !cidr.usable(address)
+            }
+        {
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "guest address",
+                reason: "realm or address does not match usable pool",
+            }));
+        }
+        let node = crate::identity::node_id(&guest.guest_public);
+        if desired.members.contains_key(&node) || current.members.contains_key(&node) {
+            return Err(Error::Governance(GovernanceError::GuestIdentityConflict));
+        }
+    }
     // 拒绝策略先于放宽策略提交，避免规则替换时暂时扩大权限。
     let (acl_denies, acl_allows): (Vec<_>, Vec<_>) = acl
         .upserts
@@ -986,6 +1031,7 @@ pub fn plan_network_declarations(
         nodes.removals,
         services.removals,
         reservations.removals,
+        guest_addresses.removals,
         guests.removals,
         connectivity.removals,
         members.removals,
@@ -999,6 +1045,7 @@ pub fn plan_network_declarations(
         default_grant,
         pools.upserts,
         reservations.upserts,
+        guest_addresses.upserts,
         guests.upserts,
         connectivity.upserts,
         domain,

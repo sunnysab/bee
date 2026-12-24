@@ -44,6 +44,7 @@ reply_types! {
     ObservabilityNeighborsResult => ObservabilityNeighbors, ObservabilityTopologyResult => ObservabilityTopology,
     ObservabilityRoutingResult => ObservabilityRouting, ObservabilityNodesResult => ObservabilityNodes,
     IpamAddressesResult => IpamAddresses, ManagementCapabilitiesResult => ManagementCapabilities,
+    GuestAddressStatusResult => GuestAddressStatus,
 }
 
 fn view(state: &State, method: Method) -> Result<proto::GovernanceView> {
@@ -235,6 +236,70 @@ impl Dispatcher {
                 now
             },
             GuestGrantStatusResult
+        )
+    }
+
+    pub(super) fn guest_address_status(&self, params: Operation, admin: AdminAccess, context: &Context<'_>) -> Outcome {
+        let (wall, now) = (context.wall, context.now);
+        let Operation::GuestAddressStatus(p) = params else {
+            return Err(BAD);
+        };
+        let guest = p
+            .guest_public
+            .map(|bytes| -> Result<[u8; 32]> {
+                let bytes: [u8; 32] = wire(bytes)?;
+                if bytes == [0; 32] {
+                    return Err(BAD);
+                }
+                Ok(bytes)
+            })
+            .transpose()?;
+        let limit = page_limit(p.limit, 100)?;
+        let state = authorized(context.node)?;
+        let v = view(state, Method::GuestAddressStatus)?;
+        let items: Vec<proto::GuestAddressStatusRecord> = context
+            .node
+            .guest_address_statuses(wall)?
+            .into_iter()
+            .filter(|status| guest.is_none_or(|guest| status.declaration.guest_public == guest))
+            .map(|status| {
+                wire(GuestAddressStatusRecord {
+                    claim: status.declaration.claim,
+                    realm: status.declaration.realm,
+                    pool: status.declaration.pool,
+                    guest_public: status.declaration.guest_public,
+                    guest_address: status.declaration.guest_address,
+                    generation: status.declaration.generation,
+                    valid_until: status.declaration.valid_until,
+                    op: status.declaration.op,
+                    phase: status.phase.map(AddressPhase::from),
+                    effective_address: status.effective_address,
+                    expired: status.declaration.valid_until != PERMANENT && status.declaration.valid_until <= wall,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let mut binding = Sha256::new();
+        binding.update(admin.network);
+        binding.update(admin.public);
+        bind_view(&mut binding, Some(&v));
+        binding.update(guest.unwrap_or([0; 32]));
+        bind_items(&mut binding, &items);
+        let binding: [u8; 32] = binding.finalize().into();
+        let method = Method::GuestAddressStatus;
+        let start = self.offset(method, p.cursor.as_deref(), &binding, now)?;
+        let more = start.saturating_add(limit) < items.len();
+        finish!(
+            self,
+            Page {
+                method,
+                binding,
+                items: items.into_iter().skip(start).take(limit).collect(),
+                start,
+                more,
+                view: Some(observed(v, wall)),
+                now
+            },
+            GuestAddressStatusResult
         )
     }
 

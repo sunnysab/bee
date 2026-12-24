@@ -10,8 +10,9 @@ use bee_core::{
     peering::{
         authorization::{
             AccessDecision, AccessDirection, AccessRequest, DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_MEMBER,
-            PeeringAccessCredential, PeeringAccessQuery, PeeringFlowKey, PeeringMemberInfo, PeeringRelationId,
-            PortRect, effective_access_ports, evaluate_access, intersect_port_rects, select_effective_ports,
+            PeeringAccessCredential, PeeringAccessQuery, PeeringFlowKey, PeeringRelationId, PeeringSubject,
+            PeeringSubjectInfo, PortRect, effective_access_ports_subject, evaluate_access_subject,
+            intersect_port_rects, select_effective_ports,
         },
         service::PEERING_SERVICE_ENDPOINT_LIMIT,
     },
@@ -30,6 +31,8 @@ struct PeeringAccessPlan {
     local_network: bee_core::NetworkId,
     generation: u64,
     member_group: Option<u32>,
+    initiator_subject: PeeringSubject,
+    target_subject: PeeringSubject,
     ports: PortRect,
     version: u64,
     expiry: u64,
@@ -247,13 +250,19 @@ impl Node {
         }
         request.validate()?;
         let directory = self.peering_directory_cached(relation, wall);
-        let target_group = directory
-            .as_ref()
-            .and_then(|record| record.members.iter().find(|member| member.node == request.target))
-            .map(|member| member.group)
+        let record = directory.as_ref().ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        let target_member = record
+            .members
+            .iter()
+            .find(|member| member.node == request.target && member.subject.id() == request.target)
             .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
-        let target_info = PeeringMemberInfo {
-            node: request.target,
+        if !target_member.addresses.contains(&request.target_address) {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        let target_group = target_member.group;
+        let target_subject = target_member.subject;
+        let target_info = PeeringSubjectInfo {
+            subject: target_subject,
             group: target_group,
             active: true,
         };
@@ -272,8 +281,9 @@ impl Node {
             .member(&self.id(), wall)
             .filter(|member| member.data)
             .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
-        let initiator_info = PeeringMemberInfo {
-            node: self.id(),
+        let initiator_subject = PeeringSubject::Member(self.id());
+        let initiator_info = PeeringSubjectInfo {
+            subject: initiator_subject,
             group: member.group.map(|group| group.get()),
             active: true,
         };
@@ -285,7 +295,7 @@ impl Node {
             version,
             expires: rule_expires,
             ..
-        } = evaluate_access(rules.iter().copied(), &request, &initiator_info, &target_info, wall)
+        } = evaluate_access_subject(rules.iter().copied(), &request, &initiator_info, &target_info, wall)
         else {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         };
@@ -298,14 +308,19 @@ impl Node {
         ) {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
-        let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires).min(member.expires);
-        let effective = effective_access_ports(rules.iter().copied(), &request, &initiator_info, &target_info, wall);
+        let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires)
+            .min(member.expires)
+            .min(record.expires);
+        let effective =
+            effective_access_ports_subject(rules.iter().copied(), &request, &initiator_info, &target_info, wall);
         let ports = select_effective_ports(&effective, request.source_port, request.destination_port)
             .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
         Ok(PeeringAccessPlan {
             local_network: state.network(),
             generation: relation_entry.generation,
             member_group: member.group.map(|group| group.get()),
+            initiator_subject,
+            target_subject,
             ports,
             version,
             expiry,
@@ -328,6 +343,7 @@ impl Node {
             wall,
             plan.expiry,
         )?
+        .with_subjects(plan.initiator_subject, plan.target_subject)?
         .with_ports(plan.ports.source, plan.ports.destination)?
         .with_subject_group(plan.member_group)?;
         let credential = self.sign_peering_access_credential(credential, relation, wall)?;
@@ -797,8 +813,14 @@ impl Node {
         let query = PeeringAccessQuery::decode(bytes)?;
         let relation = query.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
-        let supplied_credential = query.verify_for_responder(remote_root, remote_network, relation, wall)?;
+        let local_network = self
+            .management_state()
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?
+            .network();
+        let supplied_credential =
+            query.verify_for_responder_context(remote_root, remote_network, relation, local_network, wall)?;
         let subject_group = supplied_credential.subject_group;
+        let initiator_subject = supplied_credential.subject_identity;
         let (response, supplied) = {
             let state = self
                 .management_state()
@@ -815,13 +837,21 @@ impl Node {
                 .member(&query.request.target, wall)
                 .filter(|member| member.data)
                 .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
-            let target_info = PeeringMemberInfo {
-                node: query.request.target,
-                group: target.group.map(|group| group.get()),
+            let target_subject = PeeringSubject::Member(query.request.target);
+            if supplied_credential.target_identity != target_subject
+                || supplied_credential.subject_identity.id() != query.request.initiator
+                || supplied_credential.target_identity.id() != query.request.target
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringDenied));
+            }
+            let target_group = target.group.map(|group| group.get());
+            let target_info = PeeringSubjectInfo {
+                subject: target_subject,
+                group: target_group,
                 active: true,
             };
-            let initiator_info = PeeringMemberInfo {
-                node: query.request.initiator,
+            let initiator_info = PeeringSubjectInfo {
+                subject: initiator_subject,
                 group: subject_group,
                 active: true,
             };
@@ -835,7 +865,7 @@ impl Node {
                 version,
                 expires: rule_expires,
                 ..
-            } = evaluate_access(
+            } = evaluate_access_subject(
                 rules.iter().copied(),
                 &local_request,
                 &initiator_info,
@@ -846,7 +876,7 @@ impl Node {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             };
             let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires).min(target.expires);
-            let effective = effective_access_ports(
+            let effective = effective_access_ports_subject(
                 rules.iter().copied(),
                 &local_request,
                 &initiator_info,
@@ -872,6 +902,7 @@ impl Node {
                 wall,
                 expiry,
             )?
+            .with_subjects(initiator_subject, target_subject)?
             .with_ports(ports.source, ports.destination)?
             .with_subject_group(subject_group)?;
             let credential = self.sign_peering_access_credential(credential, relation, wall)?;

@@ -9,6 +9,7 @@ import type {
   CapabilityGrant,
   ConfigView,
   ConnectivityStatus,
+  GuestAddressStatusRecord,
   IpamAddress,
   IpamClaim,
   IpamPool,
@@ -102,6 +103,10 @@ export function useIpamClaims() {
 
 export function useIpamAddresses() {
   return usePaged<IpamAddress>('ipam.addresses', api.ipamAddresses, 10_000)
+}
+
+export function useGuestAddresses() {
+  return usePaged<GuestAddressStatusRecord>('guest.address_status', api.guestAddresses, 10_000, true)
 }
 
 export function useCommits() {

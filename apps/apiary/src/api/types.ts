@@ -439,6 +439,25 @@ export interface IpamAddress {
   proof: Hex32
 }
 
+/** 节点级访客地址声明与本机 IPAM 阶段；仅 ALLOCATE_ADDRESSES 管理员可读。 */
+export interface GuestAddressStatusRecord {
+  claim: Hex32
+  realm: Hex16
+  pool: Hex16
+  guest_public: Hex32
+  guest_address: string | null
+  generation: Decimal
+  valid_until: Decimal
+  op: Hex32
+  phase: string | null
+  effective_address: string | null
+  expired: boolean
+}
+
+export interface GuestAddressPreparation {
+  state: 'active' | 'pending'
+}
+
 export interface ActionDto {
   type: string
   [field: string]: unknown

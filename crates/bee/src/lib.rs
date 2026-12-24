@@ -21,7 +21,7 @@ pub use bee_core::management::{
     Effect, GovernanceError, GrantCapability, Op, OpId, OperationClaims, PERMANENT, PacketAddrMatch, PacketFilterRule,
     PacketProto, PoolId, PoolKind, PrincipalId, PutAclRule, PutFirewallRule, PutPathPolicy, RealmId, ReleaseAddress,
     RemoveAclRule, RemoveFirewallRule, RemoveMember, RemovePacketAclRule, RemovePathPolicy, ReserveAddress, ResourceId,
-    RevokeCapability, RuleId, Scope, SetConnectivityPolicy, SetGuestPolicy, SetIpPool,
+    RevokeCapability, RuleId, Scope, SetConnectivityPolicy, SetGuestAddress, SetGuestPolicy, SetIpPool,
 };
 pub use bee_core::membership::{Ticket, TicketClaims};
 pub use bee_core::path_policy::{Enforcement, PathFamily, RoutePolicy};
@@ -40,14 +40,14 @@ pub use bee_node::management_rpc::{
     CommitRecord, ConfigChange, ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigPatch,
     ConfigReloadState, ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
     ConnectivityPolicyRecord, ExposureStateChange, ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView,
-    GuestAddressPreparation, GuestBindingStatus, GuestGrantDto, GuestGrantStatusRecord, GuestResourceStatus,
-    GuestRevocationKind, GuestRevocationTarget, GuestStatus, ManagementSelf, MemberDetail, MemberRecord, Method,
-    NetworkExportChunk, NodeAclRuleRecord, NodeDisconnectResponse, NodeDisconnectState, NodeStopState, NodeStopped,
-    ObjectCommit, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord, PeeringMaterialAccepted,
-    PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange, ProxyStatus,
-    QueuedSubmission, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
-    ServiceDelegateRecord, ServiceLifecycle, ServicePolicyDto, StunStartState, StunStarted, Submission,
-    TicketAdmission, TicketAdmissionState, TicketInspection, TicketIssuance, TicketIssueState,
+    GuestAddressPreparation, GuestAddressStatusRecord, GuestBindingStatus, GuestGrantDto, GuestGrantStatusRecord,
+    GuestResourceStatus, GuestRevocationKind, GuestRevocationTarget, GuestStatus, ManagementSelf, MemberDetail,
+    MemberRecord, Method, NetworkExportChunk, NodeAclRuleRecord, NodeDisconnectResponse, NodeDisconnectState,
+    NodeStopState, NodeStopped, ObjectCommit, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord,
+    PeeringMaterialAccepted, PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange,
+    ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord,
+    ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle, ServicePolicyDto, StunStartState, StunStarted,
+    Submission, TicketAdmission, TicketAdmissionState, TicketInspection, TicketIssuance, TicketIssueState,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::management_rpc::{

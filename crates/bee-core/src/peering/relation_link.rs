@@ -7,6 +7,8 @@ use super::authorization::{
     DELEGATION_PURPOSE_MEMBER, PEERING_ISSUER_DELEGATION_MAX_BYTES, PeeringIssuerDelegation, PeeringRelationId,
 };
 use crate::identity::{self, Identity, NOISE};
+use crate::l3::{SubjectKind, guest_id};
+use crate::peering::authorization::PeeringSubject;
 use crate::{DecodeError, Error, NetworkId, NodeId, Result, RpcFailure};
 
 const CREDENTIAL_MAGIC: &[u8; 4] = b"PMC1";
@@ -125,7 +127,9 @@ impl RelationProbe {
 pub struct PeeringMemberCredential {
     pub relation: PeeringRelationId,
     pub issuing_network: NetworkId,
+    /// Member 为 NodeID，Guest 为网络绑定的 GuestID。
     pub member: NodeId,
+    pub subject_kind: SubjectKind,
     pub holder_public: [u8; 32],
     pub holder_noise: [u8; 32],
     pub group: Option<u32>,
@@ -190,6 +194,7 @@ impl PeeringMemberCredential {
             relation,
             issuing_network,
             member,
+            subject_kind: SubjectKind::Member,
             holder_public,
             holder_noise,
             group,
@@ -205,6 +210,62 @@ impl PeeringMemberCredential {
         };
         value.validate()?;
         Ok(value)
+    }
+
+    /// 由本网签发服务为 Guest 构造关系身份凭据；Guest 只能作为数据终点，不能转发或代理。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_guest_public(
+        relation: PeeringRelationId,
+        issuing_network: NetworkId,
+        guest_public: [u8; 32],
+        holder_noise: [u8; 32],
+        generation: u64,
+        policy_version: u64,
+        not_before: u64,
+        expires: u64,
+    ) -> Result<Self> {
+        if issuing_network == [0; 6] || guest_public == [0; 32] {
+            return Err(DecodeError::ZeroField {
+                field: "peering guest identity",
+            }
+            .into());
+        }
+        let member = guest_id(issuing_network, &guest_public);
+        let value = Self {
+            relation,
+            issuing_network,
+            member,
+            subject_kind: SubjectKind::Guest,
+            holder_public: guest_public,
+            holder_noise,
+            group: None,
+            data: true,
+            relay: false,
+            generation,
+            policy_version,
+            not_before,
+            expires,
+            issuer: [0; 32],
+            delegation: None,
+            signature: [0; 64],
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    pub fn subject(&self) -> PeeringSubject {
+        match self.subject_kind {
+            SubjectKind::Member => PeeringSubject::Member(self.member),
+            SubjectKind::Guest => PeeringSubject::Guest {
+                network: self.issuing_network,
+                public: self.holder_public,
+                id: self.member,
+            },
+        }
+    }
+
+    pub fn is_guest(&self) -> bool {
+        self.subject_kind == SubjectKind::Guest
     }
 
     pub fn with_delegation(mut self, delegation: PeeringIssuerDelegation) -> Result<Self> {
@@ -239,7 +300,6 @@ impl PeeringMemberCredential {
         let public = ed25519_dalek::VerifyingKey::from_bytes(&self.holder_public)
             .map_err(|_| Error::Rpc(RpcFailure::BadPublicKey))?;
         if public.is_weak()
-            || identity::node_id(&self.holder_public) != self.member
             || self.relation.bytes() == [0; 32]
             || self.issuing_network == [0; 6]
             || self.member == [0; 32]
@@ -258,6 +318,30 @@ impl PeeringMemberCredential {
             }
             .into());
         }
+        match self.subject_kind {
+            SubjectKind::Member => {
+                if identity::node_id(&self.holder_public) != self.member {
+                    return Err(DecodeError::InvalidValue {
+                        field: "peering member credential",
+                        reason: "member id does not match public key",
+                    }
+                    .into());
+                }
+            }
+            SubjectKind::Guest => {
+                if guest_id(self.issuing_network, &self.holder_public) != self.member
+                    || self.group.is_some()
+                    || !self.data
+                    || self.relay
+                {
+                    return Err(DecodeError::InvalidValue {
+                        field: "peering member credential",
+                        reason: "guest id, group or permissions do not match guest class",
+                    }
+                    .into());
+                }
+            }
+        }
         if let Some(delegation) = &self.delegation
             && (delegation.relation != self.relation
                 || delegation.network != self.issuing_network
@@ -269,8 +353,15 @@ impl PeeringMemberCredential {
         Ok(())
     }
 
+    fn wire_version(&self) -> u8 {
+        if self.subject_kind == SubjectKind::Guest { 2 } else { 1 }
+    }
+
     fn body(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(300);
+        if self.subject_kind == SubjectKind::Guest {
+            out.push(4);
+        }
         out.extend(self.relation.bytes());
         out.extend(self.issuing_network);
         out.extend(self.member);
@@ -313,7 +404,7 @@ impl PeeringMemberCredential {
             .into());
         }
         let mut out = CREDENTIAL_MAGIC.to_vec();
-        out.push(1);
+        out.push(self.wire_version());
         out.extend(body);
         out.extend(self.signature);
         Ok(out)
@@ -328,12 +419,26 @@ impl PeeringMemberCredential {
             }
             .into());
         }
-        if bytes[4] != 1 {
-            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
+        let version = bytes[4];
+        if !matches!(version, 1 | 2) {
+            return Err(DecodeError::UnsupportedVersion(version).into());
         }
         let end = bytes.len() - 64;
         let signature = bytes[end..].try_into().expect("checked member credential signature");
         let mut r = Reader::new(&bytes[5..end], 0)?;
+        let subject_kind = if version == 2 {
+            let kind = r.byte()?;
+            if kind != 4 {
+                return Err(DecodeError::InvalidValue {
+                    field: "peering member credential",
+                    reason: "version 2 credential must carry guest subject",
+                }
+                .into());
+            }
+            SubjectKind::Guest
+        } else {
+            SubjectKind::Member
+        };
         let relation = PeeringRelationId::from_bytes(r.array()?)?;
         let issuing_network = r.array()?;
         let member = r.array()?;
@@ -381,6 +486,7 @@ impl PeeringMemberCredential {
             relation,
             issuing_network,
             member,
+            subject_kind,
             holder_public,
             holder_noise,
             group,
@@ -611,14 +717,23 @@ fn handshake_prologue(relation: PeeringRelationId, initiator: NodeId, responder:
 
 impl RelationHandshake {
     pub fn initiator(local: &Identity, relation: PeeringRelationId, remote: NodeId) -> Result<Self> {
-        if relation.bytes() == [0; 32] || remote == [0; 32] || local.id() == remote {
+        Self::initiator_subject(local, relation, local.id(), remote)
+    }
+
+    pub fn initiator_subject(
+        local: &Identity,
+        relation: PeeringRelationId,
+        local_subject: NodeId,
+        remote: NodeId,
+    ) -> Result<Self> {
+        if relation.bytes() == [0; 32] || remote == [0; 32] || local_subject == [0; 32] || local_subject == remote {
             return Err(DecodeError::InvalidValue {
                 field: "relation handshake",
                 reason: "invalid relation or peer identity",
             }
             .into());
         }
-        let prologue = handshake_prologue(relation, local.id(), remote);
+        let prologue = handshake_prologue(relation, local_subject, remote);
         let state = snow::Builder::new(NOISE.parse()?)
             .local_private_key(local.private())?
             .prologue(&prologue)?
@@ -634,14 +749,23 @@ impl RelationHandshake {
     }
 
     pub fn responder(local: &Identity, relation: PeeringRelationId, remote: NodeId) -> Result<Self> {
-        if relation.bytes() == [0; 32] || remote == [0; 32] || local.id() == remote {
+        Self::responder_subject(local, relation, local.id(), remote)
+    }
+
+    pub fn responder_subject(
+        local: &Identity,
+        relation: PeeringRelationId,
+        local_subject: NodeId,
+        remote: NodeId,
+    ) -> Result<Self> {
+        if relation.bytes() == [0; 32] || remote == [0; 32] || local_subject == [0; 32] || local_subject == remote {
             return Err(DecodeError::InvalidValue {
                 field: "relation handshake",
                 reason: "invalid relation or peer identity",
             }
             .into());
         }
-        let prologue = handshake_prologue(relation, remote, local.id());
+        let prologue = handshake_prologue(relation, remote, local_subject);
         let state = snow::Builder::new(NOISE.parse()?)
             .local_private_key(local.private())?
             .prologue(&prologue)?

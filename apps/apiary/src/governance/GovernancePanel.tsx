@@ -24,7 +24,7 @@ import type { Snapshot } from './submit'
 import type { HungVerdict } from './authorSeq'
 import { useGovernanceSubmit } from './useSubmit'
 import { useConnection } from '../state/connection'
-import type { AclRule, IpamClaim, IpamPool, MemberRecord } from '../api/types'
+import type { AclRule, GuestAddressStatusRecord, IpamClaim, IpamPool, MemberRecord } from '../api/types'
 
 /** 从管理面/节点的错误对象里读 RPC 错误码。 */
 function codeOf(error: unknown): string | undefined {
@@ -39,6 +39,7 @@ export function GovernancePanel({
   rules,
   claims = [],
   pools = [],
+  guestAddresses = [],
   ipamFocus,
   localNodeId,
 }: {
@@ -47,6 +48,7 @@ export function GovernancePanel({
   rules: readonly AclRule[]
   claims?: readonly IpamClaim[]
   pools?: readonly IpamPool[]
+  guestAddresses?: readonly GuestAddressStatusRecord[]
   ipamFocus?: IpamFocus | undefined
   localNodeId: string | null
 }) {
@@ -96,12 +98,18 @@ export function GovernancePanel({
         address: pool.address,
         prefix_len: pool.prefix_len,
       })),
+      guestAddresses: guestAddresses.map((status) => ({
+        claim: status.claim,
+        pool: status.pool,
+        generation: status.generation,
+      })),
       grants: context.self?.grants ?? [],
       // 「读到了，而且确实是空的」才算可核对；只读·无权时列表是空数组但不能当事实。
       membersRead: context.membersAccess.kind === 'ok',
       rulesRead: context.rulesAccess.kind === 'ok',
       claimsRead: context.claimsAccess.kind === 'ok',
       poolsRead: context.poolsAccess.kind === 'ok',
+      guestAddressesRead: context.guestAddressesAccess.kind === 'ok',
     }),
     [
       head,
@@ -109,11 +117,13 @@ export function GovernancePanel({
       rules,
       claims,
       pools,
+      guestAddresses,
       context.self,
       context.membersAccess,
       context.rulesAccess,
       context.claimsAccess,
       context.poolsAccess,
+      context.guestAddressesAccess,
     ],
   )
 
@@ -224,6 +234,7 @@ export function GovernancePanel({
         <IpamForm
           pools={pools}
           claims={claims}
+          guestAddresses={guestAddresses}
           realm={context.snapshot.head?.realm ?? null}
           nowSeconds={context.nowSeconds}
           draftBlockedReason={draftBlocked}

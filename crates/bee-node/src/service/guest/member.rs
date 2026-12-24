@@ -1,6 +1,6 @@
 //! Member-only Guest TUN/proxy seam; the ordinary Member bridge remains separate.
 use super::super::{runtime::hex, tcp};
-use super::{budget::Ledger, host::Host, mapping};
+use super::{budget::Ledger, host::Host, l3_member::MemberL3, mapping};
 use crate::Node;
 use crate::member_control::{LocalGuestBinding, LocalGuestStatus};
 use bee_core::Result;
@@ -29,7 +29,8 @@ fn renew_proxy(entry: OccupiedEntry<'_, Key, tcp::Proxy>, backend: SocketAddr) {
     }
 }
 pub(in crate::service) struct Member {
-    host: Host,
+    host: Option<Host>,
+    l3: Option<MemberL3>,
     policy: Config,
     reading: bool,
     tun: Tun,
@@ -39,20 +40,41 @@ pub(in crate::service) struct Member {
     networks: BTreeMap<Owned, Network>,
 }
 impl Member {
-    pub fn open(node: &Node, bind: SocketAddr, budget: Ledger, policy: Config) -> Result<Self> {
-        #[cfg(target_os = "linux")]
-        let host = match &node.native_io.native {
-            Some(permit) => Host::bind_native(node, permit, bind, budget)?,
-            None => Host::bind_with_budget(bind, || Ok(budget))?,
+    pub fn open(
+        node: &Node,
+        bind: Option<SocketAddr>,
+        l3_bind: Vec<SocketAddr>,
+        budget: Option<Ledger>,
+        policy: Config,
+    ) -> Result<Self> {
+        if bind.is_none() && l3_bind.is_empty() {
+            return Err(bee_core::Error::Invalid("GUEST_BIND_REQUIRED"));
+        }
+        let host = match bind {
+            Some(bind) => {
+                let budget = budget.ok_or(bee_core::Error::Invalid("GUEST_BUDGET_REQUIRED"))?;
+                #[cfg(target_os = "linux")]
+                {
+                    match &node.native_io.native {
+                        Some(permit) => Some(Host::bind_native(node, permit, bind, budget)?),
+                        None => Some(Host::bind_with_budget(bind, || Ok(budget))?),
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Some(Host::bind_with_budget(bind, || Ok(budget))?)
+                }
+            }
+            None => None,
         };
-        #[cfg(not(target_os = "linux"))]
-        let host = Host::bind_with_budget(bind, || Ok(budget))?;
+        let l3 = (!l3_bind.is_empty()).then(|| MemberL3::bind(l3_bind)).transpose()?;
         // Guest 通道没有协商 MTU，保持 IPv6 最低值。
         let file = create_exclusive_with_mtu("bee-guest0", false, MTU)?;
         let device = Device::current()?;
         let tun = Tun::from_file(file, "bee-guest0", device.index(), false)?;
         Ok(Self {
             host,
+            l3,
             policy,
             reading: false,
             tun,
@@ -67,20 +89,33 @@ impl Member {
             return std::task::Poll::Pending;
         }
         let mut readiness = crate::runtime::Readiness::default();
-        readiness.add(self.host.poll_ready(cx));
-        readiness.add(self.tun.poll_ready(cx));
+        if let Some(host) = &mut self.host {
+            readiness.add(host.poll_ready(cx));
+        }
+        if let Some(l3) = &mut self.l3 {
+            // UDP discovery is driven by the runtime's bounded tick; readiness stays on the TUN.
+            readiness.add(self.tun.poll_ready(cx));
+            let _ = l3;
+        } else {
+            readiness.add(self.tun.poll_ready(cx));
+        }
         readiness.finish()
     }
 
     pub fn pump(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
         self.reading = false;
         let started = Instant::now();
-        self.host.poll(node, wall, now)?;
+        if let Some(host) = &mut self.host {
+            host.poll(node, wall, now)?;
+        }
         if node.management_pending() || node.service_pending() {
             for proxy in self.proxies.values() {
                 proxy.pause();
             }
             return Ok(());
+        }
+        if let Some(l3) = &mut self.l3 {
+            l3.poll_and_deliver(node, &mut self.tun, &self.policy, self.device, wall, now)?;
         }
         self.reading = true;
         // Reconcile synchronously: the namespace worker is joined, so a binding is never marked
@@ -88,7 +123,7 @@ impl Member {
         // runtime can wait here on mapping changes (each ip/ss command has a 500 ms deadline).
         // Moving this off the runtime requires an explicit pending state that keeps delivery
         // and proxy renewal paused until reconciliation completes and authorization is refreshed.
-        let bindings = self.host.bindings();
+        let bindings = self.host.as_ref().map(Host::bindings).unwrap_or_default();
         let keys: BTreeSet<_> = bindings.iter().map(|b| (b.grant, b.index)).collect();
         let retired: Vec<_> = self
             .networks
@@ -102,11 +137,16 @@ impl Member {
             }
         }
 
+        let host_endpoints: Vec<_> = self
+            .host
+            .as_ref()
+            .map(|host| host.endpoints().collect())
+            .unwrap_or_default();
         for binding in &bindings {
             let key = (binding.grant, binding.index);
             if let Entry::Vacant(entry) = self.networks.entry(key) {
                 let mut endpoints = node.host_endpoints()?;
-                endpoints.extend(self.host.endpoints());
+                endpoints.extend(host_endpoints.iter().copied());
                 match Network::open_current(self.device, binding.mapping, &self.policy, &endpoints) {
                     Ok(network) => {
                         entry.insert(network);
@@ -122,7 +162,9 @@ impl Member {
                                 )
                         ) =>
                     {
-                        self.host.reject_binding(key, &error, node, wall, now);
+                        if let Some(host) = &mut self.host {
+                            host.reject_binding(key, &error, node, wall, now);
+                        }
                     }
                     Err(error) => return Err(error),
                 }
@@ -135,23 +177,33 @@ impl Member {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| bee_core::Error::Rpc(bee_core::RpcFailure::ProvisionClock))?
             .as_secs();
-        self.host.poll(node, wall, now)?;
+        if let Some(host) = &mut self.host {
+            host.poll(node, wall, now)?;
+        }
         let tun = &mut self.tun;
-        self.host.deliver_configured(
-            |key| self.networks.contains_key(&key),
-            |packet| tun.write_packet(packet),
-        )?;
+        if let Some(host) = &mut self.host {
+            host.deliver_configured(
+                |key| self.networks.contains_key(&key),
+                |packet| tun.write_packet(packet),
+            )?;
+        }
         for _ in 0..32 {
             let Some(packet) = self.tun.read_packet()? else {
                 break;
             };
-            let _ = self.host.send_ip(node, &packet, wall, now);
+            let handled = self
+                .l3
+                .as_mut()
+                .is_some_and(|l3| l3.send_from_tun(node, &packet, wall, now));
+            if !handled && let Some(host) = &mut self.host {
+                let _ = host.send_ip(node, &packet, wall, now);
+            }
         }
         if now < self.next {
             return Ok(());
         }
         self.next = now.saturating_add(100);
-        let bindings = self.host.bindings();
+        let bindings = self.host.as_ref().map(Host::bindings).unwrap_or_default();
         let configured: BTreeSet<Owned> = self.networks.keys().copied().collect();
         let mut valid = BTreeSet::new();
         let node4 = node.business_ip(node.id(), false, wall);
@@ -205,19 +257,24 @@ impl Member {
         Ok(())
     }
     pub(in crate::service) fn status(&self) -> LocalGuestStatus {
-        let diagnostics = self.host.diagnostics();
+        let Some(host) = &self.host else {
+            return LocalGuestStatus::Disabled {
+                enabled: self.l3.is_some(),
+                bindings: Vec::new(),
+            };
+        };
+        let diagnostics = host.diagnostics();
         let last_error = diagnostics.2.map(str::to_owned);
         LocalGuestStatus::Enabled {
             enabled: true,
-            listen: self.host.address().ok(),
+            listen: host.address().ok(),
             clients: diagnostics.0,
-            active_flows: self.host.total_flows(),
-            backpressure_drops: self.host.backpressure_drops(),
+            active_flows: host.total_flows(),
+            backpressure_drops: host.backpressure_drops(),
             rejected: diagnostics.1,
             last_error,
             tun: self.tun.name().to_owned(),
-            bindings: self
-                .host
+            bindings: host
                 .bindings()
                 .into_iter()
                 .map(|binding| LocalGuestBinding {
@@ -253,7 +310,9 @@ impl Member {
     /// 状态；配置已安装不保证可连通。
     pub(crate) fn resource_bindings(&self, resource: &[u8; 16]) -> Vec<([u8; 32], usize)> {
         self.host
-            .bindings()
+            .as_ref()
+            .map(Host::bindings)
+            .unwrap_or_default()
             .into_iter()
             // 只有服务资源（kind 1）且已安装网络的项才真正被本机配置转发。
             .filter(|binding| {
@@ -265,7 +324,12 @@ impl Member {
             .collect()
     }
     pub fn close(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<()> {
-        self.host.close(node, wall, now);
+        if let Some(host) = &mut self.host {
+            host.close(node, wall, now);
+        }
+        if let Some(l3) = &mut self.l3 {
+            l3.close();
+        }
         for proxy in self.proxies.values() {
             proxy.cancel();
         }

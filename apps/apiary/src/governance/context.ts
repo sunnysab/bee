@@ -18,9 +18,24 @@ import { useQuery } from '@tanstack/react-query'
 import { useCallback, useMemo } from 'react'
 import { api } from '../api/client'
 import { RpcError } from '../api/bridge'
-import type { AclRule, Head, IpamClaim, IpamPool, ManagementSelf, MemberRecord } from '../api/types'
+import type {
+  AclRule,
+  GuestAddressStatusRecord,
+  Head,
+  IpamClaim,
+  IpamPool,
+  ManagementSelf,
+  MemberRecord,
+} from '../api/types'
 import type { Page } from '../api/types'
-import { useAclRules, useIpamClaims, useIpamPools, useManagementHead, useMembers } from '../api/queries'
+import {
+  useAclRules,
+  useGuestAddresses,
+  useIpamClaims,
+  useIpamPools,
+  useManagementHead,
+  useMembers,
+} from '../api/queries'
 import { useConnection, useManagementSelf } from '../state/connection'
 import { chooseProof, requiredCapability } from './model'
 import type { GovernanceKind, ProofChoice } from './model'
@@ -56,6 +71,7 @@ export interface GovernanceSnapshot {
   rules: readonly AclRule[]
   claims: readonly IpamClaim[]
   pools: readonly IpamPool[]
+  guestAddresses: readonly GuestAddressStatusRecord[]
 }
 
 export interface GovernanceContext {
@@ -68,6 +84,7 @@ export interface GovernanceContext {
   rulesAccess: ReadAccess<readonly AclRule[]>
   claimsAccess: ReadAccess<readonly IpamClaim[]>
   poolsAccess: ReadAccess<readonly IpamPool[]>
+  guestAddressesAccess: ReadAccess<readonly GuestAddressStatusRecord[]>
   /** 写方法是否可用：管理面在、签名密钥就绪。 */
   canSign: boolean
   /** 不能签名时的原因；可签名时为 `null`。 */
@@ -103,6 +120,7 @@ export function useGovernanceContext(): GovernanceContext {
   const rules = useAclRules()
   const claims = useIpamClaims()
   const pools = useIpamPools()
+  const guestAddresses = useGuestAddresses()
 
   const selfData = self.data
   const canSign = health.data?.signer_ready !== false
@@ -126,6 +144,7 @@ export function useGovernanceContext(): GovernanceContext {
   const rulesAccess = accessOf<Page<AclRule>>(rules, 'MANAGE_ACL')
   const claimsAccess = accessOf<Page<IpamClaim>>(claims, 'ALLOCATE_ADDRESSES')
   const poolsAccess = accessOf<Page<IpamPool>>(pools, 'MANAGE_IP_POOLS')
+  const guestAddressesAccess = accessOf<Page<GuestAddressStatusRecord>>(guestAddresses, 'ALLOCATE_ADDRESSES')
 
   // `CapabilityGrant` 与 `ManagementSelfGrant` 形状相同，这里只用授权判定需要的字段。
   const grants = selfData?.grants ?? []
@@ -149,6 +168,7 @@ export function useGovernanceContext(): GovernanceContext {
       rules: rulesAccess.kind === 'ok' ? rulesAccess.data.items : [],
       claims: claimsAccess.kind === 'ok' ? claimsAccess.data.items : [],
       pools: poolsAccess.kind === 'ok' ? poolsAccess.data.items : [],
+      guestAddresses: guestAddressesAccess.kind === 'ok' ? guestAddressesAccess.data.items : [],
     },
     membersAccess:
       membersAccess.kind === 'ok'
@@ -160,6 +180,10 @@ export function useGovernanceContext(): GovernanceContext {
       claimsAccess.kind === 'ok' ? { kind: 'ok', data: claimsAccess.data.items } : claimsAccess,
     poolsAccess:
       poolsAccess.kind === 'ok' ? { kind: 'ok', data: poolsAccess.data.items } : poolsAccess,
+    guestAddressesAccess:
+      guestAddressesAccess.kind === 'ok'
+        ? { kind: 'ok', data: guestAddressesAccess.data.items }
+        : guestAddressesAccess,
     canSign,
     signerBlockedReason,
     draftBlockedReason,

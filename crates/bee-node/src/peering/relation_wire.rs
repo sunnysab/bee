@@ -1770,12 +1770,14 @@ fn directory_refresh_replaces_dynamic_addresses_and_candidates() {
             relation,
             publisher_network: [2; 6],
             requester: [3; 32],
+            requester_identity: bee_core::peering::authorization::PeeringSubject::Member([3; 32]),
             version: 1,
             fields: DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_CANDIDATES,
             members: members
                 .into_iter()
                 .map(|(node, addresses)| bee_core::peering::discovery::DirectoryMember {
                     node,
+                    subject: bee_core::peering::authorization::PeeringSubject::Member(node),
                     group: None,
                     addresses,
                     services: Vec::new(),
@@ -1853,6 +1855,7 @@ fn directory_refresh_keeps_valid_peer_candidates_and_both_families() {
         relation,
         publisher_network: [2; 6],
         requester: [1; 32],
+        requester_identity: bee_core::peering::authorization::PeeringSubject::Member([1; 32]),
         version: 1,
         fields: bee_core::management::DISCOVERY_FIELD_CANDIDATES,
         members: Vec::new(),

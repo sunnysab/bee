@@ -1260,10 +1260,12 @@ mod tests {
             relation,
             publisher_network: [2; 6],
             requester: local,
+            requester_identity: bee_core::peering::authorization::PeeringSubject::Member(local),
             version: 1,
             fields: DISCOVERY_FIELD_MEMBERS,
             members: vec![DirectoryMember {
                 node: remote,
+                subject: bee_core::peering::authorization::PeeringSubject::Member(remote),
                 group: Some(7),
                 addresses: vec![destination],
                 services: Vec::new(),
@@ -1804,13 +1806,15 @@ impl Node {
         expires_cap: u64,
         wall: u64,
     ) -> Result<(bee_core::management::RuleId, u64, u64)> {
-        use bee_core::peering::authorization::{AccessDecision, AccessDirection, PeeringMemberInfo, evaluate_access};
+        use bee_core::peering::authorization::{
+            AccessDecision, AccessDirection, PeeringSubject, PeeringSubjectInfo, evaluate_access_subject,
+        };
         let directory_group = if local_is_initiator {
             self.peering_directory_member_group(relation, remote, wall).flatten()
         } else {
             None
         };
-        let (credential_expires, credential_group) = {
+        let (credential_expires, credential_group, credential_subject, credential_target) = {
             let mut selected: Option<&PeeringAccessCredential> = None;
             for credential in self
                 .peering
@@ -1839,8 +1843,13 @@ impl Node {
             let Some(credential) = selected else {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             };
-            let (expires, group, credential_version) =
-                (credential.expires, credential.subject_group, credential.policy_version);
+            let (expires, group, credential_version, subject, target) = (
+                credential.expires,
+                credential.subject_group,
+                credential.policy_version,
+                credential.subject_identity,
+                credential.target_identity,
+            );
             let conflicting = self
                 .peering
                 .enforcement
@@ -1855,14 +1864,32 @@ impl Node {
                             other.generation,
                             other.policy_version,
                         )
-                        && other.subject_group != group
+                        && (other.subject_group != group
+                            || other.subject_identity != subject
+                            || other.target_identity != target)
                 });
             if conflicting {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             }
-            (expires, group)
+            (expires, group, subject, target)
         };
-        let remote_group = if local_is_initiator {
+        let (local_subject, remote_subject) = if local_is_initiator {
+            (credential_subject, credential_target)
+        } else {
+            (credential_target, credential_subject)
+        };
+        if local_subject != PeeringSubject::Member(local)
+            || remote_subject.id() != remote
+            || local_subject.id() != canonical.initiator && local_is_initiator
+            || remote_subject.id() != canonical.initiator && !local_is_initiator
+            || local_subject.id() != canonical.target && !local_is_initiator
+            || remote_subject.id() != canonical.target && local_is_initiator
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        let remote_group = if !remote_subject.is_member() {
+            None
+        } else if local_is_initiator {
             directory_group
         } else {
             credential_group
@@ -1880,13 +1907,13 @@ impl Node {
             .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?
             .group
             .map(|group| group.get());
-        let local_info = PeeringMemberInfo {
-            node: local,
+        let local_info = PeeringSubjectInfo {
+            subject: local_subject,
             group: local_member_group,
             active: true,
         };
-        let remote_info = PeeringMemberInfo {
-            node: remote,
+        let remote_info = PeeringSubjectInfo {
+            subject: remote_subject,
             group: remote_group,
             active: true,
         };
@@ -1914,7 +1941,7 @@ impl Node {
             if let Some(cached) = self.peering.enforcement.cached_flow_decision(&decision_key, wall) {
                 (cached.rule, cached.version, cached.expires)
             } else {
-                let AccessDecision::Allowed { rule, version, expires } = evaluate_access(
+                let AccessDecision::Allowed { rule, version, expires } = evaluate_access_subject(
                     state.peering_access_rules(&relation.bytes()).map(|entry| &entry.rule),
                     &policy_request,
                     initiator,
@@ -2385,7 +2412,11 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         let credential = PeeringAccessCredential::decode(bytes)?;
-        credential.verify_for_network(expected_network, expected_relation, remote_root, wall)?;
+        let local_network = self
+            .management_state()
+            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?
+            .network();
+        credential.verify_for_network_context(expected_network, expected_relation, remote_root, local_network, wall)?;
         let active_generation = self
             .management_state()
             .and_then(|state| state.peering_relation(&expected_relation.bytes()))

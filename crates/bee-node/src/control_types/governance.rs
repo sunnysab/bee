@@ -449,6 +449,10 @@ impl Wire<p::PeeringMemberSelector> for m::PeeringMemberSelectorDto {
                     group,
                     include_future: Some(include_future),
                 }),
+                Self::Guest { guest } => Kind::Guest(p::PeeringGuestSelector {
+                    guest: Some(wire(guest)?),
+                }),
+                Self::GuestAny => Kind::GuestAny(p::PeeringGuestAnySelector {}),
             }),
         })
     }
@@ -464,6 +468,10 @@ impl Wire<m::PeeringMemberSelectorDto> for p::PeeringMemberSelector {
                 group: v.group,
                 include_future: v.include_future.ok_or(BAD)?,
             },
+            Kind::Guest(v) => m::PeeringMemberSelectorDto::Guest {
+                guest: wire(v.guest.ok_or(BAD)?)?,
+            },
+            Kind::GuestAny(_) => m::PeeringMemberSelectorDto::GuestAny,
         })
     }
 }
@@ -473,6 +481,9 @@ macro_rules! action_to_proto_field {
         $value.0.map(wire).transpose()?
     };
     (destination, $value:expr) => {
+        $value.0.map(wire).transpose()?
+    };
+    (guest_address, $value:expr) => {
         $value.0.map(wire).transpose()?
     };
     ($field:ident, $value:expr) => {
@@ -485,6 +496,9 @@ macro_rules! action_from_proto_field {
     };
     (destination, $value:expr) => {
         m::OptionalPrefix($value.map(wire).transpose()?)
+    };
+    (guest_address, $value:expr) => {
+        m::OptionalAddress($value.map(wire).transpose()?)
     };
     ($field:ident, $value:expr) => {
         wire($value.ok_or(BAD)?)?
@@ -526,6 +540,7 @@ action_wire! {
     ReserveAddress => ReserveAddressAction { ; claim, realm, pool, node, address, kind, generation, valid_until ; ; },
     ReleaseAddress => ReleaseAddressAction { ; claim ; ; },
     SetGuestPolicy => SetGuestPolicyAction { enabled, max_lease_secs ; resource ; ; },
+    SetGuestAddress => SetGuestAddressAction { ; claim, realm, pool, guest_public, guest_address, generation, valid_until ; ; },
     SetConnectivityPolicy => SetConnectivityPolicyAction { mapping_allow ; node, dht_allow ; ; },
     PutPacketAclRule => PutPacketAclRuleAction { ; rule, priority, src, dst, proto, src_port_start, src_port_end, dst_port_start, dst_port_end, effect, valid_until ; ; },
     RemovePacketAclRule => RemovePacketAclRuleAction { ; rule, expected ; ; },

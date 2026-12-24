@@ -445,6 +445,7 @@ async fn serve_config(
         signer,
         bootstraps,
         guest_bind,
+        guest_l3_bind,
         dns: dns_bind,
         ..
     } = cfg;
@@ -606,7 +607,7 @@ async fn serve_config(
     let service_dir = directory.join("service");
     node.enable_service_plane(&service_dir, initialize, initial, 0)?;
     let mut last_host_mtu = None;
-    let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, initialized, |node, guest| {
+    let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, guest_l3_bind, initialized, |node, guest| {
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
         }
@@ -641,9 +642,9 @@ async fn serve_config(
             }
             None => Bridge::default(),
         };
-        let guest = guest.map(|(bind, budget)| {
+        let guest = guest.map(|(bind, budget, l3_bind)| {
             let policy = guest_policy.ok_or(Error::Guest(bee_core::GuestError::HostRequiresHostMode))?;
-            super::guest::member::Member::open(node, bind, budget, policy)
+            super::guest::member::Member::open(node, bind, l3_bind, budget, policy)
         }).transpose()?;
         Ok((bridge, guest))
     })?;
@@ -2751,17 +2752,33 @@ mod tests {
         let node = &mut lab.nodes[0];
         let mut initialized = false;
         let bind = Some("127.0.0.1:0".parse().unwrap());
-        let result = open_initialized_service(node, &directory.0, true, bind, &mut initialized, |_, guest| {
-            assert!(guest.is_some());
-            Err::<(), _>(Error::Invalid("GUEST_DEVICE_TEST_FAILURE"))
-        });
+        let result = open_initialized_service(
+            node,
+            &directory.0,
+            true,
+            bind,
+            Vec::new(),
+            &mut initialized,
+            |_, guest| {
+                assert!(guest.is_some());
+                Err::<(), _>(Error::Invalid("GUEST_DEVICE_TEST_FAILURE"))
+            },
+        );
         let error = abandon_first_start(&directory.0, Some(marker), initialized, result.unwrap_err());
         assert!(matches!(error, Error::Invalid("GUEST_DEVICE_TEST_FAILURE")));
         assert!(first_start_marker(&directory.0).unwrap().is_none());
-        open_initialized_service(node, &directory.0, false, bind, &mut initialized, |_, guest| {
-            assert!(guest.is_some());
-            Ok(())
-        })
+        open_initialized_service(
+            node,
+            &directory.0,
+            false,
+            bind,
+            Vec::new(),
+            &mut initialized,
+            |_, guest| {
+                assert!(guest.is_some());
+                Ok(())
+            },
+        )
         .unwrap();
     }
 

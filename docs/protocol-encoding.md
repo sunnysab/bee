@@ -308,6 +308,22 @@ ServiceID 为 BLAKE3(`mesh-service-id-v1\0 || network || owner_public || namespa
 
 Guest 与目标 Member 使用独立的 Noise TCP 凭证拉取，不使用 Mesh 信封。承载帧以 `0x00 || kind:u8` 开头，kind 依次为 `1` HELLO、`2` CHALLENGE、`3` QUERY、`4` REPLY、`5` CHUNK。签名回复的有效期为 1–30 秒，当前凭证回复还受 Grant 期限限制；回复可表示当前凭证、未变化、Grant 撤销或 Guest 撤销。
 
+### L3 最小授权证明
+
+`L3P1 || version:u8=1 || network[6] || initiator[130] || target[130] || protocol:u8 || source_ports[4] || destination_ports[4] || authorization[32] || generation:u64 || policy_version:u64 || not_before:u64 || expires:u64 || issuer[32] || signature[64]`，整数按大端编码，固定 440 字节；除末尾 64 字节签名外的 376 字节正文参与签名，签名域为 `mesh-l3-proof-v1\0`。它与 `SERV` TCP `GuestGrant`、`PAC1` 是不同记录，接收方不能把旧服务能力解释为 L3 通行证。
+
+每个端点固定 130 字节：`kind:u8 || public[32] || id[32] || noise[32] || address[17] || generation:u64 || policy_epoch:u64`。`kind` 1 为 Member、2 为 Guest，其他值拒绝；`id` 必须等于 `NodeID = BLAKE3(mesh-node-id-v1\0 || public)`（Member）或 `GuestID = BLAKE3(mesh-guest-id-v1\0 || network || public)`（Guest），不能把 GuestID 当 NodeID；`noise` 是该主体在最小会话中使用的 Noise 静态公钥，`public` 是 Ed25519 主体公钥。`address` 沿用 `family:u8 || address[16]`（4/6，IPv4 前 12 字节为零），`generation` 非零，`policy_epoch` 随签发时的地址视图绑定。两端点必须属于不同主体和地址，且地址族一致。
+
+`protocol` 为 0 ANY、1 ICMP、6 TCP、17 UDP、58 ICMPv6；port 字段为 `start:u16 || end:u16`，`0/0` 表示不限端口，否则要求 `start` 非零且 `start <= end`。TCP/UDP 可带端口范围；ANY、ICMP、ICMPv6 必须为 `0/0`。`protocol=0` 表示该地址族上的任意 L3 协议（本网规则展开为 TCP/UDP/对应 ICMP），不是只匹配字面协议号 0；ICMP 仅配 IPv4、ICMPv6 仅配 IPv6。
+
+`authorization` 是本次授权对象的非零引用，`generation` 与 `policy_version` 均非零；`not_before < expires`、`expires - not_before <= 300`（墙钟秒）。接收侧必须只信任独立配置的网络根或显式受权的签发公钥，任一普通成员签名不等于许可；Guest 无需取得 TCP `GuestGrant` 也可作为端点被授权。验签还必须核对两端主体派生、地址代次、签发方不在端点内、当前时间窗口和主体类别/角色边界；`(generation, policy_version)` 不高于本地撤销水位时拒绝。裸 wire 解码结果不是授权，只有通过独立信任根验证后的类型才能用于会话或包过滤；回包只沿用连接跟踪，不产生反向新建权限。最小 L3 会话使用独立 `SessionScope::L3(network)` 的 Noise XX 与证明绑定的静态公钥，不读取成员表。
+
+按需签发使用 `L3Q1`/`L3R1` 载荷：`L3Q1 || ver:u8=1 || network[6] || request[16] || guest_public[32] || guest_noise[32] || guest_address[17] || selector:u8 || family:u8 || target_address[17] || protocol:u8 || source_port:u16 || destination_port:u16 || issued_at:u64 || expires:u64 || cookie[16] || target_len:u16 || target[target_len] || signature[64]`；`selector` 1 为精确 IP（`target_len=0`）、2 为精确名称（ASCII 主机名，≤253 字节，目标地址字段清零）。`request` 非零且每次查询随机生成，`issued_at < expires` 且窗口不超过 5 秒；`signature` 是 Guest 对域 `mesh-l3-query-v1\0 || 查询正文（不含 signature）` 的 Ed25519 签名，覆盖网络、Guest 身份/Noise、完整选择器与端口、时效、请求号和 cookie。首次查询的 `cookie` 为全零；Member 只返回现有 `COOK1` 无状态 `Retry`（绑定查询源地址、请求号、网络作用域和 10 秒时间桶），Guest 写入 cookie 后使用同一请求号重新签名发送。Member 对带 cookie 的查询先验证源地址绑定的 cookie，再验签、校验时效、限制每源 10 秒内 16 次并限制全局/有界表项，按 `(guest_public, request)` 做有界去重（同源重放只返回已缓存应答，不重新签发）。`L3R1 || ver:u8=1 || network[6] || request[16] || status:u8 || candidate_present:u8 || candidate[19] || proof_len:u16 || proof[proof_len] || issuer[32] || signature[64]`；`status` 0 表示统一不可用（无 candidate/proof），1 要求 candidate 非零端口且 proof 恰为 440 字节 `L3P1`；`signature` 是签发方对域 `mesh-l3-reply-v1\0 || 应答正文（含 issuer，不含 signature）` 的 Ed25519 签名。Guest 先核对 `issuer` 受独立信任根授权并验签，成功应答还要求 `proof.issuer == reply.issuer`；不可用应答也必须签名，不能借伪造应答影响待处理查询。响应不包含成员表、目录或拒绝原因；成员端默认拒绝无显式 allow 的报文 ACL，证明到期不晚于命中 allow 规则、Guest 地址租约和目标地址租约的剩余期限。
+
+Guest 主动注册使用 `L3N1` 载荷：`L3N1 || ver:u8=1 || network[6] || request[16] || guest_public[32] || guest_noise[32] || guest_address[17] || issued_at:u64 || expires:u64 || cookie[16] || signature[64]`，固定 204 字节；`request` 非零且每次注册随机生成，`issued_at < expires` 且窗口不超过 5 秒，地址非未指定；`signature` 是 Guest 对域 `mesh-l3-register-v1\0 || 注册正文（不含 signature）` 的 Ed25519 签名。首次 `cookie` 为全零，Member 返回绑定源地址和请求号的 `COOK1`；Guest 将 cookie 写入同一注册并重签，Member 仅在验 cookie、验签、校验当前 Guest 地址/主体、限速后记录该源地址为有限期的主动来访物理端点。注册不授予连接权限，也不进入目录或 Gossip；Member 仍须以当前包 ACL 为实际首包签发最小证明。
+
+Member 主动发起的单流授权使用 `L3O1` 载荷：`L3O1 || ver:u8=1 || network[6] || proof[440]`，固定 451 字节；Guest 只接受来自可信 Member、证明目标为本机当前地址代次且通过独立信任根验证的 `L3P1`，并仅安装该外来流的回程；首个回包不得触发反向新建。既有会话续期时 Member 在自身 L3 socket 上重新签发同流证明并以 `L3O1` 投递，Guest 只接受既有会话对端地址上的续期，保持 Noise 会话与流表；过期、撤销或地址易主后旧 Offer 与缓存一律拒绝。
+
 ## 统一 Peering 对象
 
 统一跨网关系使用独立的签名对象与传输帧；整数按大端编码，地址为 `family:u8 || address[4 或 16]`，其中 4 为 IPv4、6 为 IPv6。Ed25519 签名均覆盖指定域前缀与对象正文，末尾固定 64 字节签名。
@@ -372,7 +388,9 @@ proof     = HMAC-SHA256(secret, "bee-peering-entry-reply-v1\0" || tag[8] || nonc
 
 签名域分别为 `mesh-config-op-v1\0`、`mesh-config-commit-v1\0`、`mesh-config-checkpoint-v1\0`、`mesh-config-snapshot-v1\0`、`mesh-address-claim-v1\0`，覆盖除末尾签名外的规范字节。相应 ID（Checkpoint 除外）用域里的 `-id-v1` 连接完整签名对象取 BLAKE3。ConfigOp epoch、seq 非零，父为非零且严格升序；root proof 为零，其他 proof 必须在父列表。提交从 seq 1 开始，首条 previous 全零，后续必须精确接续且时间不倒退。地址统一为 `family:u8 || address[16]`，IPv4 前 12 字节零；池前缀必须清主机位。
 
-Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network[6] || grant_id[32] || cap_index:u8`)，索引小于 4。Guest 编入本地地址键 `(node,pool,family,proof)`，普通 Dynamic 的附加键为零。持久 Guest 地址记录不能代替复验授权与本机租约。
+旧服务级 Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network[6] || grant_id[32] || cap_index:u8`)，索引小于 4。Guest 编入本地地址键 `(node,pool,family,proof)`，普通 Dynamic 的附加键为零。持久 Guest 地址记录不能代替复验授权与本机租约。
+
+节点级 Guest 地址声明使用独立的 BLAKE3(`mesh-guest-address-authority-v2\0 || network[6] || guest_subject_id[32] || pool[16]`) 作为 authority proof；`guest_subject_id` 是 `SubjectIdentity::guest(network, guest_public).id()`，即网络绑定的 GuestID。它与旧服务级 `mesh-guest-address-authority-v1\0` 域分离，不能把旧 Grant/cap 引用解释为节点级声明。固定地址声明由 IPAM 作为 static claim 物化，本地 claim ID 使用 `mesh-guest-static-claim-version-v1\0` 域派生；动态声明由持有该 Guest 池 `ALLOCATE_ADDRESSES` 的成员签发，generation 不低于声明代次，valid_until 不超过声明期限。两种声明共用 IPAM 冲突检查、代次下限和过期/撤销水位。
 
 `ConfigOp.action` 首字节为 tag，后接固定字段；布尔只接受 0/1，作用域 `kind:u8 || resource[16]` 中 0 是全网（resource 必须全零）、1 是精确资源（非零）：
 
@@ -407,6 +425,7 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 | 29 | RemovePeeringAccessRule | `relation[32], rule[16], expected_op[32]` |
 | 30 | PutPeeringRelayPolicy | `relation[32], role:u8, version:u64, members[38], providers[38], max_circuits:u16, max_pending:u16, max_queued_bytes:u32, max_bytes_per_sec:u32, valid_until:u64, expected_op[32], enabled:u8`；role 1 Borrow、2 Provide |
 | 31 | PutPeeringResources | `relation[32], version:u64, flags:u8, max_sessions:u16, max_circuits:u16, max_pending:u16, max_queued_bytes:u32, max_bytes_per_sec:u32, valid_until:u64, expected_op[32], enabled:u8`；flags bit0 访问转发、bit1 中继转发 |
+| 32 | SetGuestAddress | `claim[32], realm[16], pool[16], guest_public[32], guest_address[17], generation:u64, valid_until:u64`；`guest_address` 为全零表示动态声明，否则为固定 `family:u8 \|\| address[16]`。generation 非零且更新同一 claim 时严格递增；固定与动态声明均要求 pool kind 为 Guest、realm 一致且 `guest_public` 对应的节点身份没有成员历史 |
 
 动作 27 的 tag 后字段固定 160 字节，`dht` 1 字节位于 `enabled` 之后（0 Off、1 Lookup、2 Announce）；旧版不含该字节的 159 字节编码不兼容，按解码错误拒绝。
 

@@ -59,6 +59,8 @@ pub enum GovernanceError {
     AlreadySubmitted,
     #[error("member data access denied")]
     MemberDataDenied,
+    #[error("guest identity conflicts with member identity")]
+    GuestIdentityConflict,
     #[error("access denied by ACL")]
     AclDenied,
     #[error("proof is required")]

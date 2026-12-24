@@ -34,11 +34,14 @@ export interface Snapshot {
   claims: readonly { claim: string; pool: string }[]
   /** 地址池：同 realm 重叠预检用；不代表服务端一定接受。 */
   pools: readonly { pool: string; realm: string; address: string; prefix_len: number }[]
+  /** 节点级访客地址声明：释放与更新前核对 claim 与 generation。 */
+  guestAddresses: readonly { claim: string; pool: string; generation: string }[]
   grants: readonly ManagementSelfGrant[]
   membersRead: boolean
   rulesRead: boolean
   claimsRead: boolean
   poolsRead: boolean
+  guestAddressesRead: boolean
 }
 
 /**
@@ -114,11 +117,32 @@ export function staleness(item: DraftItem, snapshot: Snapshot): string | null {
     return null
   }
   if (item.kind === 'ipam.release') {
-    if (!snapshot.claimsRead) return '读不到地址声明，无法核对要释放的地址'
+    if (!snapshot.claimsRead && !snapshot.guestAddressesRead) {
+      return '读不到地址声明，无法核对要释放的地址'
+    }
     const claim = item.action.claim
     if (typeof claim !== 'string') return '草稿缺少声明 ID'
-    if (!snapshot.claims.some((candidate) => candidate.claim === claim)) {
-      return '该声明已不存在或已释放'
+    if (snapshot.claims.some((candidate) => candidate.claim === claim)) return null
+    if (snapshot.guestAddresses.some((candidate) => candidate.claim === claim)) return null
+    if (!snapshot.claimsRead || !snapshot.guestAddressesRead) {
+      return '地址声明列表未完整读取，无法核对要释放的目标'
+    }
+    return '该声明已不存在或已释放'
+  }
+  if (item.kind === 'ipam.guest_address') {
+    const claim = item.action.claim
+    if (typeof claim !== 'string') return '草稿缺少声明 ID'
+    if (!snapshot.guestAddressesRead || !snapshot.claimsRead) return null
+    const current = snapshot.guestAddresses.find((candidate) => candidate.claim === claim)
+    if (current) {
+      const generation = Number(item.action.generation)
+      if (!Number.isSafeInteger(generation) || generation <= Number(current.generation)) {
+        return '访客地址声明已变化，需使用更大的 generation 重新起草'
+      }
+      return null
+    }
+    if (snapshot.claims.some((candidate) => candidate.claim === claim)) {
+      return '声明 ID 已被其他地址声明占用'
     }
     return null
   }

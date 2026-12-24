@@ -306,6 +306,7 @@ fn privacy_relay_udp_handshake_forwarding_and_revocation() {
         relation,
         publisher_network: [2; 6],
         requester,
+        requester_identity: bee_core::peering::authorization::PeeringSubject::Member(requester),
         version: 1,
         fields: bee_core::management::DISCOVERY_FIELD_CANDIDATES,
         members: Vec::new(),

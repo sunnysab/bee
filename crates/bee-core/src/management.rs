@@ -56,6 +56,8 @@ pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
 pub const MAX_DNS_ALIASES: usize = 256;
 pub const MAX_DIAGNOSTICS: usize = 64;
 pub const MAX_PROOF_DEPTH: usize = 4;
+/// 节点级 Guest 地址声明上限；与 IPAM 的 Guest 租约预算一致。
+pub const MAX_GUEST_ADDRESSES: usize = crate::ipam::MAX_LEASES;
 
 /// Stable permission bits; every other mask bit is rejected.
 pub const MANAGE_MEMBERS: u16 = 1;
@@ -295,6 +297,19 @@ pub struct SetGuestPolicy {
     pub resource: ResourceId,
     pub enabled: bool,
     pub max_lease_secs: u32,
+}
+
+/// 节点级 Guest 地址声明。`guest_address` 为 None 表示从 Guest 池动态分配；
+/// Some 表示固定地址。GuestID 由网络和 `guest_public` 派生，不在对象中存储。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetGuestAddress {
+    pub claim: AddressClaimId,
+    pub realm: RealmId,
+    pub pool: PoolId,
+    pub guest_public: [u8; 32],
+    pub guest_address: Option<IpAddr>,
+    pub generation: u64,
+    pub valid_until: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -539,6 +554,7 @@ pub enum Action {
     SetIpPool(SetIpPool),
     ReserveAddress(ReserveAddress),
     ReleaseAddress(ReleaseAddress),
+    SetGuestAddress(SetGuestAddress),
     SetGuestPolicy(SetGuestPolicy),
     SetConnectivityPolicy(SetConnectivityPolicy),
     PutPacketAclRule(PutPacketAclRule),
@@ -629,6 +645,19 @@ pub struct AddressClaimView {
     pub node: NodeId,
     pub address: IpAddr,
     pub kind: AddressClaimKind,
+    pub generation: u64,
+    pub valid_until: u64,
+    pub op: OpId,
+}
+
+/// 节点级 Guest 地址声明投影；地址仍由 IPAM 冲突与治理期限共同判定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestAddressView {
+    pub claim: AddressClaimId,
+    pub realm: RealmId,
+    pub pool: PoolId,
+    pub guest_public: [u8; 32],
+    pub guest_address: Option<IpAddr>,
     pub generation: u64,
     pub valid_until: u64,
     pub op: OpId,
@@ -727,6 +756,7 @@ pub enum CapacityKind {
 pub enum CapacityTable {
     Members,
     Claims,
+    GuestAddresses,
 }
 
 impl CapacityTable {
@@ -734,6 +764,7 @@ impl CapacityTable {
         match self {
             Self::Members => "members",
             Self::Claims => "claims",
+            Self::GuestAddresses => "guest_addresses",
         }
     }
 }

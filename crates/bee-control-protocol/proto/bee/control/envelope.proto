@@ -131,6 +131,10 @@ message Request {
     GuestBundleRequest guest_bundle = 67;
     // @method guest.prepare_addresses
     GuestBundleRequest guest_prepare_addresses = 68;
+    // @method guest.address_status
+    GuestAddressStatusRequest guest_address_status = 90;
+    // @method guest.allocate_address
+    GuestAllocateAddressRequest guest_allocate_address = 91;
     // @method proxy.status
     ProxyStatusRequest proxy_status = 69;
     // @method proxy.start
@@ -355,6 +359,10 @@ message Response {
     GuestBundleResult guest_bundle = 67;
     // @method guest.prepare_addresses
     GuestAddressPreparation guest_prepare_addresses = 68;
+    // @method guest.address_status
+    GuestAddressStatusResult guest_address_status = 90;
+    // @method guest.allocate_address
+    GuestAddressPreparation guest_allocate_address = 91;
     // @method proxy.status
     ProxyStatus proxy_status = 69;
     // @method proxy.start

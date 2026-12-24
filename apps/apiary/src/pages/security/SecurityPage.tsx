@@ -1,7 +1,7 @@
 import { useSearch } from '@tanstack/react-router'
 import { useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
-import { useAclRules, useIpamClaims, useIpamPools, useMembers } from '../../api/queries'
+import { useAclRules, useGuestAddresses, useIpamClaims, useIpamPools, useMembers } from '../../api/queries'
 import { useNodeStatus } from '../../state/connection'
 import { Button } from '../../shell/controls'
 import { PageHeader } from '../../shell/primitives'
@@ -22,6 +22,7 @@ export function SecurityPage() {
   const acl = useAclRules()
   const pools = useIpamPools()
   const claims = useIpamClaims()
+  const guestAddresses = useGuestAddresses()
   const members = useMembers()
   const [ipamFocus, setIpamFocus] = useState<IpamFocus | null>(null)
   const focusSeq = useRef(0)
@@ -33,6 +34,7 @@ export function SecurityPage() {
   const aclFailure = failureOf(acl)
   const poolsFailure = failureOf(pools)
   const claimsFailure = failureOf(claims)
+  const guestFailure = failureOf(guestAddresses)
 
   return (
     <>
@@ -53,6 +55,8 @@ export function SecurityPage() {
             onClick={() => {
               void acl.refetch()
               void pools.refetch()
+              void claims.refetch()
+              void guestAddresses.refetch()
             }}
           >
             刷新
@@ -99,6 +103,13 @@ export function SecurityPage() {
           capability="ALLOCATE_ADDRESSES"
           loading="读取地址声明…"
         />
+      ) : guestFailure !== 'ready' ? (
+        <QueryFallback
+          failure={guestFailure}
+          error={guestAddresses.error}
+          capability="ALLOCATE_ADDRESSES"
+          loading="读取访客地址声明…"
+        />
       ) : (
         <>
           <IpamTab pools={pools.data?.items ?? []} onRequest={requestIpam} />
@@ -108,6 +119,7 @@ export function SecurityPage() {
             rules={[]}
             claims={claims.data?.items ?? []}
             pools={pools.data?.items ?? []}
+            guestAddresses={guestAddresses.data?.items ?? []}
             ipamFocus={ipamFocus ?? undefined}
             localNodeId={node.data?.node_id ?? null}
           />

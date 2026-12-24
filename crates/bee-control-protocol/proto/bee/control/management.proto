@@ -280,6 +280,23 @@ message GuestBundleRequest {
   optional uint32 index = 2;
 }
 
+message GuestAddressStatusRequest {
+  // @optional
+  // @len 32
+  optional bytes guest_public = 1;
+  // @optional
+  optional string cursor = 2;
+  // @optional
+  optional uint32 limit = 3;
+}
+
+message GuestAllocateAddressRequest {
+  // @len 32
+  optional bytes guest_public = 1;
+  // @len 16
+  optional bytes pool = 2;
+}
+
 message ExposureLeaseRequest {
   optional ExposureLeaseDto lease = 1;
 }
@@ -650,6 +667,16 @@ message AuditListResult {
 
 message GuestGrantStatusResult {
   repeated GuestGrantStatusRecord items = 1;
+  // @optional
+  // @json null
+  optional string next_cursor = 2;
+  // @optional
+  // @json null
+  optional GovernanceView view = 3;
+}
+
+message GuestAddressStatusResult {
+  repeated GuestAddressStatusRecord items = 1;
   // @optional
   // @json null
   optional string next_cursor = 2;

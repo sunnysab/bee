@@ -331,6 +331,7 @@ fn run_command(client: &Client, mut args: Args<'_>) -> anyhow::Result<()> {
         | ["firewall", "set" | "remove"]
         | ["acl", "set-default" | "put" | "remove" | "put-packet" | "remove-packet"]
         | ["ipam", "set-pool" | "reserve" | "release"]
+        | ["guest", "set-address" | "remove-address"]
         | ["connectivity", "set"] => {
             return governance::mutate(client, &mut args, &words);
         }

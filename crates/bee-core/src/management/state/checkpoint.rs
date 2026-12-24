@@ -666,6 +666,24 @@ impl State {
                 )?;
             }
         }
+        for entry in self.guest_addresses.values() {
+            add(
+                entry.op,
+                Action::SetGuestAddress(entry.address.clone()),
+                zero,
+                OpId::NONE,
+            )?;
+            if let Some(id) = entry.released {
+                add(
+                    id,
+                    Action::ReleaseAddress(ReleaseAddress {
+                        claim: entry.address.claim,
+                    }),
+                    zero,
+                    OpId::NONE,
+                )?;
+            }
+        }
         for entry in self.guests.values() {
             add(entry.op, Action::SetGuestPolicy(entry.policy.clone()), zero, OpId::NONE)?;
         }
@@ -877,6 +895,18 @@ impl State {
                         .filter(|entry| entry.released.is_none())
                         .map(|entry| &entry.claim),
                 ),
+        )?;
+        ensure(
+            self.guest_addresses
+                .values()
+                .filter(|entry| entry.released.is_none())
+                .count()
+                <= MAX_GUEST_ADDRESSES
+                && self
+                    .guest_addresses
+                    .values()
+                    .all(|entry| crate::l3::SubjectIdentity::guest(self.network, entry.address.guest_public).is_ok())
+                && self.claims.keys().all(|id| !self.guest_addresses.contains_key(id)),
         )?;
         if let Some((_, first)) = self.node_default_first {
             let first_seq = self.ops.get(&first).ok_or(GovernanceError::SnapshotConflict)?;

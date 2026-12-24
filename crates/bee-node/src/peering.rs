@@ -9,6 +9,8 @@ mod endpoints;
 mod enforcement;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod forward;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) mod guest;
 mod issuer;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod path;
@@ -36,6 +38,8 @@ pub(crate) struct ForwardingSession {
 #[derive(Default)]
 pub(crate) struct Peering {
     pub(crate) enforcement: enforcement::EnforcementState,
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) guest: guest::GuestGatewayState,
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) paths: path::PeeringPaths,
     #[cfg(any(target_os = "linux", windows))]

@@ -550,6 +550,32 @@ fn governance_action(client: &Client, args: &mut Args<'_>, words: &[&str], head:
         ["ipam", "release"] => Action::ReleaseAddress(gov::ReleaseAddress {
             claim: args.get("--claim")?.parse()?,
         }),
+        ["guest", "set-address"] => {
+            let guest_public = decode(args.get("--guest-public")?).map_err(|_| bad())?;
+            if guest_public == [0; 32] {
+                return Err(bad());
+            }
+            let text = args.take("--generation").unwrap_or("1");
+            let generation: u64 = number(text)?;
+            if generation.to_string() != text || generation == 0 {
+                return Err(bad());
+            }
+            Action::SetGuestAddress(gov::SetGuestAddress {
+                claim: args.get("--claim")?.parse()?,
+                realm: realm(args, head)?,
+                pool: args.get("--pool")?.parse()?,
+                guest_public,
+                guest_address: args
+                    .take("--address")
+                    .map(|value| value.parse().map_err(|_| bad()))
+                    .transpose()?,
+                generation,
+                valid_until: term(args.take("--valid-until"))?,
+            })
+        }
+        ["guest", "remove-address"] => Action::ReleaseAddress(gov::ReleaseAddress {
+            claim: args.get("--claim")?.parse()?,
+        }),
         ["connectivity", "set"] => Action::SetConnectivityPolicy(gov::SetConnectivityPolicy {
             node: decode(args.get("--node-id")?).map_err(|_| bad())?,
             mapping_allow: args.get("--mapping")?.parse().map_err(|_| bad())?,

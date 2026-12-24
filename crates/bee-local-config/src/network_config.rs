@@ -172,6 +172,8 @@ struct RawNetwork {
     #[serde(default)]
     ip_reservations: Vec<RawReservation>,
     #[serde(default)]
+    guest_addresses: Vec<RawGuestAddress>,
+    #[serde(default)]
     guest_policies: Vec<RawGuest>,
     #[serde(default)]
     connectivity_policies: Vec<RawConnectivity>,
@@ -266,6 +268,18 @@ struct RawReservation {
     address: IpAddr,
     #[serde(with = "AddressClaimKindName")]
     kind: AddressClaimKind,
+    generation: Unsigned,
+    valid_until: Term,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGuestAddress {
+    claim: Identifier<AddressClaimId>,
+    realm: Identifier<RealmId>,
+    pool: Identifier<PoolId>,
+    guest_public: Hex<32>,
+    guest_address: Option<IpAddr>,
     generation: Unsigned,
     valid_until: Term,
 }
@@ -393,6 +407,18 @@ pub fn parse(bytes: &[u8]) -> Result<NetworkConfig> {
                 valid_until: c.valid_until.0,
             }),
             |c| c.claim,
+        )?,
+        guest_addresses: index(
+            raw.guest_addresses.into_iter().map(|g| SetGuestAddress {
+                claim: g.claim.0,
+                realm: g.realm.0,
+                pool: g.pool.0,
+                guest_public: g.guest_public.0,
+                guest_address: g.guest_address,
+                generation: g.generation.0,
+                valid_until: g.valid_until.0,
+            }),
+            |g| g.claim,
         )?,
         guest_policies: index(
             raw.guest_policies.into_iter().map(|p| SetGuestPolicy {
@@ -610,6 +636,24 @@ pub fn export_declarations(
                 ("generation", unsigned(c.generation)),
                 ("valid_until", term(c.valid_until)),
             ])
+        }),
+    )?;
+    section(
+        &mut doc,
+        "guest_addresses",
+        "按节点身份的访客地址声明；未指定 guest_address 时由获授权成员在池内选址。",
+        c.guest_addresses.values().map(|g| {
+            let mut table = Table::new();
+            table.insert("claim", value(g.claim.to_string()));
+            table.insert("realm", value(g.realm.to_string()));
+            table.insert("pool", value(g.pool.to_string()));
+            table.insert("guest_public", value(hex(&g.guest_public)));
+            if let Some(address) = g.guest_address {
+                table.insert("guest_address", value(address.to_string()));
+            }
+            table.insert("generation", unsigned(g.generation));
+            table.insert("valid_until", term(g.valid_until));
+            table
         }),
     )?;
     section(

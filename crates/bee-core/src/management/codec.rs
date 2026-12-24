@@ -112,6 +112,24 @@ fn address_bytes(address: IpAddr) -> [u8; 17] {
     }
     out
 }
+fn optional_address(bytes: &[u8]) -> Result<Option<IpAddr>> {
+    if bytes.len() != 17 {
+        return Err(crate::DecodeError::length("guest address", 17, bytes.len()).into());
+    }
+    if bytes[0] == 0 {
+        if bytes[1..].iter().any(|byte| *byte != 0) {
+            return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                field: "guest address",
+                reason: "dynamic address must be all zero",
+            }));
+        }
+        return Ok(None);
+    }
+    Ok(Some(address(bytes)?))
+}
+fn optional_address_bytes(value: Option<IpAddr>) -> [u8; 17] {
+    value.map(address_bytes).unwrap_or([0; 17])
+}
 
 pub(super) fn contains(pool: IpAddr, prefix_len: u8, address: IpAddr) -> bool {
     prefix_len <= address_bits(pool) && Prefix::covering(pool, prefix_len).contains(address)
@@ -940,6 +958,30 @@ impl Action {
                     enabled,
                 }))
             }
+            32 => {
+                exact(body.len(), 129)?;
+                let generation = u64::from_be_bytes(fixed::<8>(&body[113..121]));
+                let valid_until = u64::from_be_bytes(fixed::<8>(&body[121..129]));
+                if generation == 0 {
+                    return Err(Error::Decode(crate::DecodeError::ZeroField {
+                        field: "guest address generation",
+                    }));
+                }
+                if valid_until == 0 {
+                    return Err(Error::Decode(crate::DecodeError::ZeroField {
+                        field: "guest address expiration",
+                    }));
+                }
+                Ok(Self::SetGuestAddress(SetGuestAddress {
+                    claim: AddressClaimId::try_from(fixed::<32>(&body[..32]))?,
+                    realm: RealmId::try_from(fixed::<16>(&body[32..48]))?,
+                    pool: PoolId::try_from(fixed::<16>(&body[48..64]))?,
+                    guest_public: nonzero(fixed::<32>(&body[64..96]), "guest public")?,
+                    guest_address: optional_address(&body[96..113])?,
+                    generation,
+                    valid_until,
+                }))
+            }
             _ => Err(Error::Decode(crate::DecodeError::InvalidValue {
                 field: "management action tag",
                 reason: "unknown action",
@@ -1039,6 +1081,16 @@ impl Action {
             Self::ReleaseAddress(release) => {
                 out.push(9);
                 out.extend_from_slice(release.claim.as_bytes());
+            }
+            Self::SetGuestAddress(guest) => {
+                out.push(32);
+                out.extend_from_slice(guest.claim.as_bytes());
+                out.extend_from_slice(guest.realm.as_bytes());
+                out.extend_from_slice(guest.pool.as_bytes());
+                out.extend_from_slice(&guest.guest_public);
+                out.extend_from_slice(&optional_address_bytes(guest.guest_address));
+                out.extend_from_slice(&guest.generation.to_be_bytes());
+                out.extend_from_slice(&guest.valid_until.to_be_bytes());
             }
             Self::SetGuestPolicy(policy) => {
                 out.push(10);

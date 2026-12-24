@@ -644,6 +644,23 @@ impl EndpointStore {
         )
     }
 
+    /// 按需 Guest 网关查询的入口选择：保留来源有效性检查，但不继承周期成员目录刷新的失败退避。
+    /// 普通成员目录刷新可能因受众只允许 Guest 而得到空回复，不能让该退避阻塞 Guest 的按需查询；
+    /// 单次 Guest 流已由自身的有界重试和期限约束。
+    pub(crate) fn select_sendable_for_guest(
+        &self,
+        relation: PeeringRelationId,
+        wall: u64,
+        generations: &[Option<u64>],
+        limit: usize,
+    ) -> Vec<(usize, SocketAddr)> {
+        self.ordered_candidates(
+            relation,
+            |candidate, socket| candidate.sendable(wall, generations, socket),
+            limit,
+        )
+    }
+
     /// 选择可下发给普通成员的具体入口；不套用本机发送失败退避，但仍只返回有效来源。
     pub(crate) fn select_publishable(
         &self,

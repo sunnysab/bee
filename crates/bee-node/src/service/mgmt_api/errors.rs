@@ -25,6 +25,7 @@ fn governance_code(reason: GovernanceError) -> RpcFailure {
         | RuleRemoved
         | MemberRemoved
         | ClaimReleased
+        | GuestIdentityConflict
         | AlreadyRevoked
         | NotAncestor
         | PreviousMismatch

@@ -464,6 +464,33 @@ message GuestGrantStatusRecord {
   optional bytes revoked_by = 6;
 }
 
+message GuestAddressStatusRecord {
+  // @len 32
+  optional bytes claim = 1;
+  // @len 16
+  optional bytes realm = 2;
+  // @len 16
+  optional bytes pool = 3;
+  // @len 32
+  optional bytes guest_public = 4;
+  // @optional
+  // @json null
+  optional string guest_address = 5;
+  // @json decimal
+  optional uint64 generation = 6;
+  // @json decimal
+  optional uint64 valid_until = 7;
+  // @len 32
+  optional bytes op = 8;
+  // @optional
+  // @json null
+  optional AddressPhase phase = 9;
+  // @optional
+  // @json null
+  optional string effective_address = 10;
+  optional bool expired = 11;
+}
+
 message GuestAddressPreparation {
   optional PreparationState state = 1;
 }
@@ -732,6 +759,24 @@ message ReleaseAddressAction {
   optional bytes claim = 1;
 }
 
+message SetGuestAddressAction {
+  // @len 32
+  optional bytes claim = 1;
+  // @len 16
+  optional bytes realm = 2;
+  // @len 16
+  optional bytes pool = 3;
+  // @len 32
+  optional bytes guest_public = 4;
+  // @optional
+  // @json null
+  optional string guest_address = 5;
+  // @json decimal
+  optional uint64 generation = 6;
+  // @json decimal
+  optional uint64 valid_until = 7;
+}
+
 message SetGuestPolicyAction {
   // @len 16
   optional bytes resource = 1;
@@ -828,11 +873,18 @@ message PeeringDynamicSelector {
   optional uint32 group = 1;
   optional bool include_future = 2;
 }
+message PeeringGuestSelector {
+  // @len 32
+  optional bytes guest = 1;
+}
+message PeeringGuestAnySelector {}
 message PeeringMemberSelector {
   // @oneof tagged kind
   oneof kind {
     PeeringFixedSelector fixed = 1;
     PeeringDynamicSelector dynamic = 2;
+    PeeringGuestSelector guest = 3;
+    PeeringGuestAnySelector guest_any = 4;
   }
 }
 message PortRangeDto {
@@ -971,6 +1023,7 @@ message Action {
     RemovePeeringAccessRuleAction remove_peering_access_rule = 28;
     PutPeeringRelayPolicyAction put_peering_relay_policy = 29;
     PutPeeringResourcesAction put_peering_resources = 30;
+    SetGuestAddressAction set_guest_address = 31;
   }
 }
 

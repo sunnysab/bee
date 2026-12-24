@@ -5,6 +5,8 @@ pub(super) mod bundle;
 pub(super) mod host;
 #[cfg(test)]
 mod ipam_tests;
+mod l3_guest;
+mod l3_member;
 mod mapping;
 pub(super) mod member;
 pub(super) mod runtime;

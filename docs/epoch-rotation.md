@@ -237,7 +237,7 @@ sed -i 's/^epoch = .*/epoch = <NEW>/' /root/epoch-<OLD>/network.toml
 
 重建顺序受依赖约束：`network apply` 会按成员的依赖顺序排列 action，但**授权仍是逐条治理判断**。`apply` 不是原子操作，中途失败会打印已提交的 OpId，重跑前先核对 head。
 
-地址池与保留会随 `[[ip_pools]]` / `[[ip_reservations]]` 重建，但 `.ipam` 的本地地址状态是空的：地址需要重新按策略分配。Guest 预算账本同理从零开始。
+地址池、保留与节点级 Guest 声明会随 `[[ip_pools]]` / `[[ip_reservations]]` / `[[guest_addresses]]` 重建，但 `.ipam` 的本地地址状态是空的：固定 Guest 地址需要重新物化，动态 Guest 地址需要由受权成员重新调用 `guest.allocate_address` 签约；旧 per-cap Guest 预算账本同理从零开始。
 
 ### 8. 重新 bootstrap 与验证
 

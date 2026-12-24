@@ -54,6 +54,8 @@ member_socket = "/run/bee/office/member.sock"
 | `acl.rules`、`acl.evaluate` | `page`；`{subject,resource,target_node?}` | `MANAGE_ACL`；后者只需精确 resource，返回 `allow` / `deny` / `absent`，不代替连接或服务策略验证 |
 | `ipam.pools` | `page` | `MANAGE_IP_POOLS`；治理池 |
 | `ipam.claims`、`ipam.addresses` | `page` | `ALLOCATE_ADDRESSES`；分别读治理声明和本机地址视图，不代表全网状态或业务可用 |
+| `guest.address_status` | `{guest_public?,cursor?,limit?}` | `ALLOCATE_ADDRESSES`；节点级 Guest 声明与**本机** IPAM 阶段，区分仅声明、已提交/提案、ACTIVE 生效；可按 32 字节 `guest_public` 过滤，不返回凭据或业务可达性 |
+| `guest.allocate_address` | `{guest_public,pool}` | 管理员需全网 `ALLOCATE_ADDRESSES`，本机成员签名者需对所选 Guest 池资源有 `ALLOCATE_ADDRESSES`；为动态声明签发或续期当前节点级 Guest claim，返回 `pending`/`active`。无幂等 key，可重复调用查询准备结果；固定声明不接受分配 |
 | `observability.statistics` | `{}` | `DELEGATE_ADMIN`；读本机已有遥测，不主动采样 |
 | `observability.paths`、`observability.neighbors`、`observability.topology` | `page` | `DELEGATE_ADMIN`；本机已有路径、邻接及公告，不能替代远端观测 |
 | `observability.routing` | `page` | `DELEGATE_ADMIN`；本机路由广告的运行时观察。与 `config.get` 的 `[routing]` 声明不同，这是解析结果：一次快照、`items` 恒为 1 项、不分页。`items[0].routing` 为 `null` 表示本机未启用路由广告 |
@@ -252,6 +254,8 @@ bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
 
 `bee admin network apply` 逐项提交。从默认允许切换到默认拒绝时，先提交收紧访问的变更；从默认拒绝切换到默认允许时，先配置必要的拒绝规则。应用过程不是原子切换。检查已提交的操作和当前成员声明后再继续。声明文件中的 `ip_reservations` 只比较手工 `static` 记录：省略手工 `static` 记录会计划释放；根节点自动写入的 `pinned` 记录由运行时管理，导出可见，但省略或写入声明文件不会自动删除它，需显式执行 `bee admin ipam release`。把导出的 `pinned` 记录改为 `static` 并应用可将其转为手工静态预留。
 
+网络声明还可包含 `[[guest_addresses]]` 节点级访客地址声明，每项字段为 `claim`（32 字节声明 ID）、`realm`、`pool`、`guest_public`（32 字节公钥）、可选 `guest_address`（固定地址，省略为动态）、`generation`（非零，更新同一 claim 时必须递增）和 `valid_until`（Unix 秒或 `permanent`）。省略已有声明会计划 `release_address`；固定地址需位于所选 Guest 池内，Guest 公钥对应的节点身份不能有成员历史。动态声明仍需由持有池分配权限的可信成员通过 `guest.allocate_address` 选址和续期；固定声明由各节点 IPAM 以 static claim 物化并参与统一冲突检查。声明本身不创建业务会话，也不代表地址已经 ACTIVE。
+
 `bee admin member add|remove` 保留 `--signer`、委派 `--proof` 和 `--wait [--timeout MS]`；`member list` 仍读 `members.list`，不发送 key。
 
 ### 统一 Peering 关系与策略
@@ -271,7 +275,7 @@ bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
 
 `put-discovery` 的 DHT 权限属于整条发现策略，CLI 必须显式给出 `--dht off|lookup|announce`；更新时须重新提交完整的可见级别、受众、目标、字段掩码和有效期，不能只修改这一项。该动作在规范编码末尾增加 1 字节 DHT 模式，不兼容旧编码。
 
-这些动作使用治理动作 tag 26–31；旧版本遇到未知 tag 会拒绝，提交前必须升级所有治理写入、同步、恢复和执行节点。节点状态投影在 `result.peering.relations[]`，没有关系时返回空的 `relations`。
+这些动作使用治理动作 tag 26–31；旧版本遇到未知 tag 会拒绝，提交前必须升级所有治理写入、同步、恢复和执行节点。节点状态投影在 `result.peering.relations[]`，没有关系时返回空的 `relations`。节点级 Guest 地址声明使用独立的治理动作 tag 32，见下文 Guest 小节；同样需要先升级所有治理写入、同步、恢复和执行节点。
 
 ### 能力授权与地址池
 
@@ -382,6 +386,13 @@ bee peering set-dht --relation HEX --bind-socket N --mode off|lookup|announce \
 - `guest.resource {guest,local_service}`：分别为 32 字节 GuestID 和 16 字节 Guest 本地服务 ID，均非零。需派生资源上的精确 `MANAGE_ACL`；返回 `{resource_id}`，不创建资源。CLI：`bee admin guest resource --guest HEX --service HEX`。
 - `guest.prepare_addresses {grant,index}`：签发 Grant 不触发地址准备。使用与 `guest.bundle` 相同的 Grant ID 和能力索引；管理员需全网 `ALLOCATE_ADDRESSES` 及所选能力资源的精确 `MANAGE_ACL`，能力目标须为本机。目标成员签名者还需对同 realm 的 IPv4 和 IPv6 Guest 地址池分别有 `ALLOCATE_ADDRESSES`；缺少合格的任一族时 RPC 返回 `CONFLICT`（内部原因 `MANAGEMENT_GUEST_DUAL_STACK_REQUIRED`）。为该能力准备地址，返回 `{state:"pending"}` 或 `{state:"active"}`；`pending` 不代表地址已经可用。此调用不带幂等 key，可再次调用查询准备结果。地址 ACTIVE 后，Guest 可配置 `credential_pin` 从目标成员拉取凭证续期，见[Guest 运行时](guest-runtime.md#启动和查看)。CLI：`bee admin guest prepare-addresses --grant HEX --index N`。
 - `guest.bundle {grant,index}`：grant 为非零 32 字节 Grant 对象 ID，index 为 0 起始的能力索引（0–3）。必须有被披露的 **Grant 所有能力项**对应资源的 `MANAGE_ACL`。返回 `{bundle}`，包含供 Guest 验证的签名 Grant、相关票据和策略证明；仅额外有全网 `ALLOCATE_ADDRESSES` 且已有 ACTIVE 地址对时附地址，不分配地址，不创建会话。CLI：`bee admin guest bundle --grant HEX --index N [--output FILE]`；指定文件时，仅将 `bundle` 对象写入新的 0600 JSON 文件，不覆盖已有文件，stdout 返回文件路径对象。`guest.resource` 和 `guest.bundle` 只读，不发送 key。
+
+节点级 Guest 地址使用治理动作 `set_guest_address`（动作 tag 32），与上述按能力准备的旧服务级地址分开：
+
+- 通过 `management.prepare_op` / `management.submit_op` 提交，签名者需在目标 Guest 池资源上持有 `ALLOCATE_ADDRESSES`；固定地址与动态声明都校验池类型、realm、非零 generation/有效期和无成员历史。CLI：`bee admin guest set-address --claim ID --pool ID --guest-public HEX [--address IP] [--generation N] [--valid-until SECS|permanent] --signer KEY --wait`；也可写入网络声明 TOML 后执行 `bee admin network plan/apply`。撤销用 `bee admin guest remove-address --claim ID` 或 `bee admin ipam release --claim ID`，两者都提交 `release_address`。
+- 固定声明由每个节点在 IPAM 中物化为 static claim；动态声明只接受匹配当前治理声明及池 `ALLOCATE_ADDRESSES` 签发的节点级 Guest claim，旧 Grant/cap 引用不能通过验证。`guest.allocate_address {guest_public,pool}` 由选定的受权成员调用（CLI：`bee admin guest allocate-address --guest-public HEX --pool ID`），以本地节点身份签发或续期动态 claim；返回 `{state:"pending"}` 表示本机已受理提案/尚未 ACTIVE，`active` 表示已有 ACTIVE 地址；管理写或声明变更在途时返回 `MANAGEMENT_COMMIT_BUSY`，可重试，不应把 `pending` 当成地址可用。
+- `guest.address_status {guest_public?,cursor?,limit?}` 返回分页记录 `claim,realm,pool,guest_public,guest_address,generation,valid_until,op,phase,effective_address,expired`。`guest_address` 是声明值（固定地址或 `null`）；`phase` 和 `effective_address` 只反映本机当前已发布 IPAM 视图：无 claim 时为 `null`，`proposed/tentative/renumbering/conflict` 不代表生效，只有 `active` 且未过期、经当前治理授权时给出 `effective_address`。状态查询需全网 `ALLOCATE_ADDRESSES`，只读本机视图，不代表所有成员已同步或业务可用；Guest 运行侧没有导出全网状态的入口。CLI：`bee admin guest addresses [--guest-public HEX] [--limit N] [--cursor TOKEN]`。
+- 既有 `guest.prepare_addresses` / `guest.bundle` 仍用于服务能力项携带的 IPv4/IPv6 地址对；节点级 `set_guest_address` 的 authority proof 使用 `mesh-guest-address-authority-v2` 域，两者不可互换。首次用节点级地址的部署需按 [Guest 运行时](guest-runtime.md)与隔离实验核对，不能仅凭管理状态认定端到端已启用。
 
 ### 代理与 Exposure
 

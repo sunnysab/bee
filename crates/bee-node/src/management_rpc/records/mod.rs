@@ -347,9 +347,9 @@ pub use governance::{
     OperationState, OperationStatus, PreparedOperation, QueuedSubmission, SecretRotation, Submission,
 };
 pub use guest::{
-    GuestAddressPreparation, GuestBindingStatus, GuestBundle, GuestBundleAddresses, GuestBundlePolicy,
-    GuestBundleResult, GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget, GuestStatus,
-    PreparationState,
+    GuestAddressPreparation, GuestAddressStatusRecord, GuestBindingStatus, GuestBundle, GuestBundleAddresses,
+    GuestBundlePolicy, GuestBundleResult, GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget,
+    GuestStatus, PreparationState,
 };
 pub use ipam::{AddressClaimRecord, AddressPhase, AddressRecord, PoolRecord};
 pub use member::{MemberDetail, MemberRecord};

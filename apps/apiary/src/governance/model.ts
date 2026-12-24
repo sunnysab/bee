@@ -27,6 +27,7 @@ export type GovernanceKind =
   | 'acl.remove'
   | 'ipam.pool'
   | 'ipam.release'
+  | 'ipam.guest_address'
   | 'peering.relation'
   | 'peering.discovery'
   | 'peering.access'
@@ -41,6 +42,7 @@ export const KIND_LABEL: Record<GovernanceKind, string> = {
   'acl.remove': '删除 ACL 规则',
   'ipam.pool': '设置地址池',
   'ipam.release': '释放地址',
+  'ipam.guest_address': '声明访客地址',
   'peering.relation': '设置跨网关系',
   'peering.discovery': '设置跨网发现策略',
   'peering.access': '设置跨网访问规则',
@@ -69,6 +71,7 @@ export function requiredCapability(kind: GovernanceKind): {
     case 'ipam.pool':
       return { mask: CAPABILITY.manageIpPools, label: 'MANAGE_IP_POOLS' }
     case 'ipam.release':
+    case 'ipam.guest_address':
       return { mask: CAPABILITY.allocateAddresses, label: 'ALLOCATE_ADDRESSES' }
     case 'peering.relation':
     case 'peering.discovery':

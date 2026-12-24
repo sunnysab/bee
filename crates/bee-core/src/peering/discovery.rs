@@ -4,9 +4,10 @@
 
 use super::authorization::{
     DELEGATION_PURPOSE_DISCOVERY, PEERING_ISSUER_DELEGATION_MAX_BYTES, PeeringIssuerDelegation, PeeringMemberInfo,
-    PeeringPurpose, PeeringRelationId,
+    PeeringPurpose, PeeringRelationId, PeeringSubject, PeeringSubjectInfo,
 };
 use crate::identity::{self, Identity};
+use crate::l3::guest_id;
 use crate::management::{
     DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_FORWARDING, DISCOVERY_FIELD_MEMBERS, DISCOVERY_FIELD_SERVICES,
     DISCOVERY_FIELDS_ALL, DiscoveryVisibility, OpId, PeeringDiscoveryPolicy, PeeringRelation,
@@ -19,7 +20,7 @@ const DIRECTORY_MAGIC: &[u8; 4] = b"PDR1";
 const DIRECTORY_QUERY_MAGIC: &[u8; 4] = b"PDQ1";
 const DIRECTORY_DOMAIN: &[u8] = b"bee-peering-directory-v1\0";
 const DIRECTORY_QUERY_DOMAIN: &[u8] = b"bee-peering-directory-query-v1\0";
-pub const DIRECTORY_QUERY_MAX_BYTES: usize = 512;
+pub const DIRECTORY_QUERY_MAX_BYTES: usize = 1024;
 pub const DIRECTORY_RECORD_MAX_BYTES: usize = 32 * 1024;
 pub const DIRECTORY_MAX_MEMBERS: usize = 256;
 pub const DIRECTORY_MAX_ADDRESSES: usize = 4;
@@ -54,6 +55,18 @@ pub fn evaluate_discovery(
     list: bool,
     requested_fields: u8,
 ) -> DiscoveryOutcome {
+    let requester = PeeringSubjectInfo::from_member(requester);
+    evaluate_discovery_subject(relation, policy, &requester, wall, list, requested_fields)
+}
+
+pub fn evaluate_discovery_subject(
+    relation: &PeeringRelation,
+    policy: Option<&PeeringDiscoveryPolicy>,
+    requester: &PeeringSubjectInfo,
+    wall: u64,
+    list: bool,
+    requested_fields: u8,
+) -> DiscoveryOutcome {
     if !relation.active_at(wall) {
         return DiscoveryOutcome::Unavailable;
     }
@@ -64,10 +77,14 @@ pub fn evaluate_discovery(
     }) else {
         return DiscoveryOutcome::Unavailable;
     };
-    if !policy.audience.matches(requester) {
+    if !policy
+        .audience
+        .matches_subject(&requester.subject, requester.group, requester.active)
+    {
         return DiscoveryOutcome::Unavailable;
     }
-    if list && policy.visibility == DiscoveryVisibility::OnDemand {
+    // Guest 永远没有批量枚举入口，即使策略的普通成员可见级别允许列表。
+    if list && (requester.subject.is_guest() || policy.visibility == DiscoveryVisibility::OnDemand) {
         return DiscoveryOutcome::EnumerationForbidden;
     }
     if requested_fields == 0 || requested_fields & !DISCOVERY_FIELDS_ALL != 0 || requested_fields & policy.fields == 0 {
@@ -89,6 +106,7 @@ pub struct DirectoryService {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryMember {
     pub node: NodeId,
+    pub subject: PeeringSubject,
     pub group: Option<u32>,
     pub addresses: Vec<IpAddr>,
     pub services: Vec<DirectoryService>,
@@ -105,6 +123,7 @@ pub struct DirectoryCandidate {
 pub struct DirectoryView {
     pub relation: PeeringRelationId,
     pub requester: NodeId,
+    pub requester_identity: PeeringSubject,
     pub version: u64,
     pub fields: u8,
     pub members: Vec<DirectoryMember>,
@@ -133,14 +152,10 @@ pub fn build_directory_view(
     let mut allowed_nodes = BTreeSet::new();
     let mut seen_members = 0usize;
     for mut member in members {
-        if member.node == [0; 32] {
+        if member.subject.validate().is_err() || member.node != member.subject.id() {
             continue;
         }
-        if !policy.targets.matches(&PeeringMemberInfo {
-            node: member.node,
-            group: member.group,
-            active: true,
-        }) {
+        if !policy.targets.matches_subject(&member.subject, member.group, true) {
             continue;
         }
         allowed_nodes.insert(member.node);
@@ -199,6 +214,7 @@ pub fn build_directory_view(
     Ok(Some(DirectoryView {
         relation,
         requester: [0; 32],
+        requester_identity: PeeringSubject::Member([0; 32]),
         version: policy.version,
         fields,
         members: if requested_target.is_some() && !show_members {
@@ -217,6 +233,7 @@ pub struct DirectoryRecord {
     pub relation: PeeringRelationId,
     pub publisher_network: NetworkId,
     pub requester: NodeId,
+    pub requester_identity: PeeringSubject,
     pub version: u64,
     pub fields: u8,
     pub members: Vec<DirectoryMember>,
@@ -236,8 +253,16 @@ impl DirectoryRecord {
         not_before: u64,
         expires: u64,
     ) -> Result<Self> {
+        let requester_identity =
+            if view.requester_identity == PeeringSubject::Member([0; 32]) && view.requester != [0; 32] {
+                PeeringSubject::Member(view.requester)
+            } else {
+                view.requester_identity
+            };
         if publisher_network == [0; 6]
             || view.requester == [0; 32]
+            || requester_identity.validate().is_err()
+            || requester_identity.id() != view.requester
             || view.version == 0
             || view.fields & !DISCOVERY_FIELDS_ALL != 0
             || expires <= not_before
@@ -256,6 +281,7 @@ impl DirectoryRecord {
             relation: view.relation,
             publisher_network,
             requester: view.requester,
+            requester_identity,
             version: view.version,
             fields: view.fields,
             members: view.members.clone(),
@@ -297,6 +323,8 @@ impl DirectoryRecord {
         if self.relation.bytes() == [0; 32]
             || self.publisher_network == [0; 6]
             || self.requester == [0; 32]
+            || self.requester_identity.validate().is_err()
+            || self.requester_identity.id() != self.requester
             || self.version == 0
             || self.fields == 0
             || self.fields & !DISCOVERY_FIELDS_ALL != 0
@@ -315,6 +343,9 @@ impl DirectoryRecord {
         }
         for member in &self.members {
             if member.node == [0; 32]
+                || member.subject.validate().is_err()
+                || member.subject.id() != member.node
+                || member.subject.is_guest() && (member.group.is_some() || member.node != member.subject.id())
                 || member.addresses.len() > DIRECTORY_MAX_ADDRESSES
                 || member.addresses.iter().any(|address| !valid_address(*address))
                 || member.services.iter().any(|service| {
@@ -353,16 +384,32 @@ impl DirectoryRecord {
         Ok(())
     }
 
+    fn wire_version(&self) -> u8 {
+        if self.requester_identity.is_guest() || self.members.iter().any(|member| member.subject.is_guest()) {
+            2
+        } else {
+            1
+        }
+    }
+
     fn body(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         out.extend(self.publisher_network);
         out.extend(self.relation.bytes());
-        out.extend(self.requester);
+        if self.wire_version() == 2 {
+            put_subject(&mut out, &self.requester_identity);
+        } else {
+            out.extend(self.requester);
+        }
         out.extend(self.version.to_be_bytes());
         out.push(self.fields);
         out.push(u8::try_from(self.members.len()).map_err(|_| Error::Rpc(RpcFailure::ResourceExhausted))?);
         for member in &self.members {
-            out.extend(member.node);
+            if self.wire_version() == 2 {
+                put_subject(&mut out, &member.subject);
+            } else {
+                out.extend(member.node);
+            }
             match member.group {
                 Some(group) if group != 0 => {
                     out.push(1);
@@ -412,7 +459,7 @@ impl DirectoryRecord {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
         let mut out = DIRECTORY_MAGIC.to_vec();
-        out.push(1);
+        out.push(self.wire_version());
         out.extend(body);
         out.extend(self.signature);
         Ok(out)
@@ -427,15 +474,21 @@ impl DirectoryRecord {
             }
             .into());
         }
-        if bytes[4] != 1 {
-            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
+        let version_byte = bytes[4];
+        if !matches!(version_byte, 1 | 2) {
+            return Err(DecodeError::UnsupportedVersion(version_byte).into());
         }
         let end = bytes.len() - 64;
         let signature = bytes[end..].try_into().expect("checked record signature");
         let mut r = Reader::new(&bytes[5..end]);
         let publisher_network = r.array()?;
         let relation = PeeringRelationId::from_bytes(r.array()?)?;
-        let requester = r.array()?;
+        let requester_identity = if version_byte == 1 {
+            PeeringSubject::Member(r.array()?)
+        } else {
+            read_subject(&mut r)?
+        };
+        let requester = requester_identity.id();
         let version = r.u64()?;
         let fields = r.byte()?;
         let member_count = r.byte()? as usize;
@@ -444,7 +497,12 @@ impl DirectoryRecord {
         }
         let mut members = Vec::with_capacity(member_count);
         for _ in 0..member_count {
-            let node = r.array()?;
+            let subject = if version_byte == 1 {
+                PeeringSubject::Member(r.array()?)
+            } else {
+                read_subject(&mut r)?
+            };
+            let node = subject.id();
             let group = match r.byte()? {
                 0 => None,
                 1 => {
@@ -483,6 +541,7 @@ impl DirectoryRecord {
             }
             members.push(DirectoryMember {
                 node,
+                subject,
                 group,
                 addresses,
                 services,
@@ -547,6 +606,7 @@ impl DirectoryRecord {
             relation,
             publisher_network,
             requester,
+            requester_identity,
             version,
             fields,
             members,
@@ -570,10 +630,27 @@ impl DirectoryRecord {
         expected_requester: NodeId,
         now: u64,
     ) -> Result<()> {
+        self.verify_for_requester_subject(
+            root,
+            expected_network,
+            expected_relation,
+            &PeeringSubject::Member(expected_requester),
+            now,
+        )
+    }
+
+    pub fn verify_for_requester_subject(
+        &self,
+        root: [u8; 32],
+        expected_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        expected_requester: &PeeringSubject,
+        now: u64,
+    ) -> Result<()> {
         self.validate()?;
         if self.publisher_network != expected_network
             || self.relation != expected_relation
-            || self.requester != expected_requester
+            || &self.requester_identity != expected_requester
             || !(self.not_before..self.expires).contains(&now)
         {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
@@ -600,16 +677,26 @@ impl DirectoryRecord {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectoryTarget {
+    Node(NodeId),
+    Address(IpAddr),
+    Name(String),
+}
+
 /// 由借用网络根或获准发现签发者签名的受限查询。回复方据此核验请求者主体和查询范围。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectoryQuery {
     pub relation: PeeringRelationId,
     pub requester_network: NetworkId,
     pub requester: NodeId,
+    pub requester_identity: PeeringSubject,
     pub group: Option<u32>,
     pub fields: u8,
     pub list: bool,
     pub target: Option<NodeId>,
+    pub target_address: Option<IpAddr>,
+    pub target_name: Option<String>,
     pub not_before: u64,
     pub expires: u64,
     pub issuer: [u8; 32],
@@ -630,14 +717,48 @@ impl DirectoryQuery {
         not_before: u64,
         expires: u64,
     ) -> Result<Self> {
-        let query = Self {
+        Self::new_subject(
             relation,
             requester_network,
-            requester,
+            PeeringSubject::Member(requester),
             group,
             fields,
             list,
-            target,
+            target.map(DirectoryTarget::Node),
+            not_before,
+            expires,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_subject(
+        relation: PeeringRelationId,
+        requester_network: NetworkId,
+        requester_identity: PeeringSubject,
+        group: Option<u32>,
+        fields: u8,
+        list: bool,
+        target: Option<DirectoryTarget>,
+        not_before: u64,
+        expires: u64,
+    ) -> Result<Self> {
+        let (target_node, target_address, target_name) = match target {
+            None => (None, None, None),
+            Some(DirectoryTarget::Node(node)) => (Some(node), None, None),
+            Some(DirectoryTarget::Address(address)) => (None, Some(address), None),
+            Some(DirectoryTarget::Name(name)) => (None, None, Some(name)),
+        };
+        let query = Self {
+            relation,
+            requester_network,
+            requester: requester_identity.id(),
+            requester_identity,
+            group,
+            fields,
+            list,
+            target: target_node,
+            target_address,
+            target_name,
             not_before,
             expires,
             issuer: [0; 32],
@@ -646,6 +767,24 @@ impl DirectoryQuery {
         };
         query.validate()?;
         Ok(query)
+    }
+
+    pub fn target_selector(&self) -> Option<DirectoryTarget> {
+        if let Some(node) = self.target {
+            Some(DirectoryTarget::Node(node))
+        } else if let Some(address) = self.target_address {
+            Some(DirectoryTarget::Address(address))
+        } else {
+            self.target_name.clone().map(DirectoryTarget::Name)
+        }
+    }
+
+    pub fn requester_subject_info(&self) -> PeeringSubjectInfo {
+        PeeringSubjectInfo {
+            subject: self.requester_identity,
+            group: self.group,
+            active: true,
+        }
     }
 
     pub fn with_delegation(mut self, delegation: PeeringIssuerDelegation) -> Result<Self> {
@@ -677,19 +816,33 @@ impl DirectoryQuery {
     }
 
     fn validate(&self) -> Result<()> {
+        let selector_count = usize::from(self.target.is_some())
+            + usize::from(self.target_address.is_some())
+            + usize::from(self.target_name.is_some());
         if self.requester_network == [0; 6]
             || self.requester == [0; 32]
+            || self.requester_identity.validate().is_err()
+            || self.requester_identity.id() != self.requester
+            || self.requester_identity.is_guest() && self.group.is_some()
+            || self.requester_identity.is_guest()
+                && matches!(&self.requester_identity, PeeringSubject::Guest { network, .. } if *network != self.requester_network)
             || self.group == Some(0)
             || self.fields == 0
             || self.fields & !DISCOVERY_FIELDS_ALL != 0
             || self.target == Some([0; 32])
+            || selector_count > 1
+            || self.target_address.is_some_and(|address| address.is_unspecified())
+            || self
+                .target_name
+                .as_ref()
+                .is_some_and(|name| name.is_empty() || name.len() > 255 || name.contains('\0'))
             || self.expires <= self.not_before
             || self.expires.saturating_sub(self.not_before) > 300
             || self.relation.bytes() == [0; 32]
         {
             return Err(DecodeError::InvalidValue {
                 field: "directory query",
-                reason: "invalid network, requester, fields or validity",
+                reason: "invalid network, subject, target selector, fields or validity",
             }
             .into());
         }
@@ -703,11 +856,23 @@ impl DirectoryQuery {
         Ok(())
     }
 
+    fn wire_version(&self) -> u8 {
+        if self.requester_identity.is_guest() || self.target_address.is_some() || self.target_name.is_some() {
+            2
+        } else {
+            1
+        }
+    }
+
     fn body(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(160);
+        let mut out = Vec::with_capacity(200);
         out.extend(self.relation.bytes());
         out.extend(self.requester_network);
-        out.extend(self.requester);
+        if self.wire_version() == 2 {
+            put_subject(&mut out, &self.requester_identity);
+        } else {
+            out.extend(self.requester);
+        }
         match self.group {
             Some(group) => {
                 out.push(1);
@@ -717,12 +882,23 @@ impl DirectoryQuery {
         }
         out.push(self.fields);
         out.push(u8::from(self.list));
-        match self.target {
-            Some(target) => {
-                out.push(1);
-                out.extend(target);
+        if self.target_address.is_some() || self.target_name.is_some() {
+            if let Some(address) = self.target_address {
+                out.push(2);
+                put_ip(&mut out, address);
+            } else if let Some(name) = &self.target_name {
+                out.push(3);
+                out.extend((name.len() as u16).to_be_bytes());
+                out.extend(name.as_bytes());
             }
-            None => out.push(0),
+        } else {
+            match self.target {
+                Some(target) => {
+                    out.push(1);
+                    out.extend(target);
+                }
+                None => out.push(0),
+            }
         }
         out.extend(self.not_before.to_be_bytes());
         out.extend(self.expires.to_be_bytes());
@@ -747,7 +923,7 @@ impl DirectoryQuery {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
         }
         let mut out = DIRECTORY_QUERY_MAGIC.to_vec();
-        out.push(1);
+        out.push(self.wire_version());
         out.extend(body);
         out.extend(self.signature);
         Ok(out)
@@ -763,15 +939,21 @@ impl DirectoryQuery {
             }
             .into());
         }
-        if bytes[4] != 1 {
-            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
+        let version_byte = bytes[4];
+        if !matches!(version_byte, 1 | 2) {
+            return Err(DecodeError::UnsupportedVersion(version_byte).into());
         }
         let end = bytes.len() - 64;
         let signature = bytes[end..].try_into().expect("checked query signature");
         let mut r = Reader::new(&bytes[5..end]);
         let relation = PeeringRelationId::from_bytes(r.array()?)?;
         let requester_network = r.array()?;
-        let requester = r.array()?;
+        let requester_identity = if version_byte == 1 {
+            PeeringSubject::Member(r.array()?)
+        } else {
+            read_subject(&mut r)?
+        };
+        let requester = requester_identity.id();
         let group = match r.byte()? {
             0 => None,
             1 => Some(r.u32()?),
@@ -795,17 +977,44 @@ impl DirectoryQuery {
                 .into());
             }
         };
-        let target = match r.byte()? {
-            0 => None,
-            1 => Some(r.array()?),
+        let mut target = None;
+        let mut target_address = None;
+        let mut target_name = None;
+        match r.byte()? {
+            0 => {}
+            1 => target = Some(r.array()?),
+            2 if version_byte == 2 => target_address = Some(r.ip()?),
+            3 if version_byte == 2 => {
+                let length = usize::from(r.u16()?);
+                if length == 0 || length > 255 {
+                    return Err(DecodeError::InvalidValue {
+                        field: "directory query target name",
+                        reason: "name length out of range",
+                    }
+                    .into());
+                }
+                let raw = r.take(length)?;
+                let name = std::str::from_utf8(raw).map_err(|_| DecodeError::InvalidValue {
+                    field: "directory query target name",
+                    reason: "name must be UTF-8",
+                })?;
+                if name.contains('\0') {
+                    return Err(DecodeError::InvalidValue {
+                        field: "directory query target name",
+                        reason: "name contains NUL",
+                    }
+                    .into());
+                }
+                target_name = Some(name.to_owned());
+            }
             _ => {
                 return Err(DecodeError::InvalidValue {
                     field: "directory query target",
-                    reason: "target flag must be zero or one",
+                    reason: "unknown target selector",
                 }
                 .into());
             }
-        };
+        }
         let not_before = r.u64()?;
         let expires = r.u64()?;
         let issuer = r.array()?;
@@ -827,10 +1036,13 @@ impl DirectoryQuery {
             relation,
             requester_network,
             requester,
+            requester_identity,
             group,
             fields,
             list,
             target,
+            target_address,
+            target_name,
             not_before,
             expires,
             issuer,
@@ -1011,6 +1223,49 @@ fn put_service(out: &mut Vec<u8>, service: &DirectoryService) {
     out.extend(service.port.to_be_bytes());
 }
 
+fn put_subject(out: &mut Vec<u8>, subject: &PeeringSubject) {
+    match subject {
+        PeeringSubject::Member(node) => {
+            out.push(1);
+            out.extend(node);
+        }
+        PeeringSubject::Guest { network, public, id } => {
+            out.push(4);
+            out.extend(network);
+            out.extend(public);
+            out.extend(id);
+        }
+    }
+}
+
+fn read_subject(r: &mut Reader<'_>) -> Result<PeeringSubject> {
+    let subject = match r.byte()? {
+        1 => PeeringSubject::Member(r.array()?),
+        4 => {
+            let network: NetworkId = r.array()?;
+            let public: [u8; 32] = r.array()?;
+            let id: NodeId = r.array()?;
+            if network == [0; 6] || public == [0; 32] || id != guest_id(network, &public) || id == [0; 32] {
+                return Err(DecodeError::InvalidValue {
+                    field: "directory subject",
+                    reason: "guest id does not match network and public key",
+                }
+                .into());
+            }
+            PeeringSubject::Guest { network, public, id }
+        }
+        _ => {
+            return Err(DecodeError::InvalidValue {
+                field: "directory subject",
+                reason: "unsupported subject category",
+            }
+            .into());
+        }
+    };
+    subject.validate()?;
+    Ok(subject)
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -1136,6 +1391,7 @@ mod tests {
     fn view_member(node: NodeId) -> DirectoryMember {
         DirectoryMember {
             node,
+            subject: PeeringSubject::Member(node),
             group: Some(1),
             addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 97, 0, 2))],
             services: vec![DirectoryService {

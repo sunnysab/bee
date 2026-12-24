@@ -98,15 +98,17 @@ const ADMIN_READS: &[&str] = &[
     "exposure.status",
     "guest.status",
     "guest.grant_status",
+    "guest.address_status",
     "tickets.inspect",
 ];
 
 /// 显式允许的写方法。
 ///
 /// 只收 GUI 日常管理需要的动作：节点启停、断连、配置重载、治理提交、成员增删、
-/// 服务发布与票据签发/撤销。设备重入、访客与暴露类写操作不在其中：它们要么需要
-/// root 流程，要么会扩大对外暴露面，应由本机运维完成。`node.stop` 还需要 bee 侧配置
-/// `admin_local_operator = true`，见 README。
+/// 服务发布、票据签发/撤销，以及节点级访客地址的分配/续期（`guest.allocate_address`
+/// 仍要求管理员与目标本机成员签名者各自持有池权限）。设备重入、旧服务级访客授权与
+/// 暴露类写操作不在其中：它们要么需要 root 流程，要么会扩大对外暴露面，应由本机运维完成。
+/// `node.stop` 还需要 bee 侧配置 `admin_local_operator = true`，见 README。
 ///
 /// 票据写操作放行的依据（逐条对照 `crates/bee-node/src/service/mgmt_api.rs`）：
 ///
@@ -133,6 +135,7 @@ const ADMIN_WRITES: &[&str] = &[
     "services.instance_put",
     "services.policy_put",
     "services.withdraw",
+    "guest.allocate_address",
     "tickets.issue",
     "tickets.revoke",
 ];

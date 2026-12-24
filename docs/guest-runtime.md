@@ -12,6 +12,14 @@ guest_bind = "127.0.0.1:47823"
 
 省略即不监听，签发 Grant 也不会创建 listener。`guest_bind` 只接受字面 `IP:PORT`（不像成员 `bind` 那样接受接口名），因此这里的地址必须已经在本机存在；不带 `--policy FILE` 时只能绑定 loopback，其他精确监听 tuple 必须由受保护的主机策略显式允许，不能从策略存在推导授权。成员的 host 模式在其当前 network namespace 运行。Guest 自身的业务 namespace 要求见下方配置。
 
+节点级 L3 Guest 入口使用独立的 UDP 发现/签发监听，不与旧 TCP Grant 混用：
+
+```toml
+guest_l3_bind = "127.0.0.1:47824"
+```
+
+该地址必须是非未指定 IP 和字面端口；不带 `--policy FILE` 时只能 loopback，带策略时按 UDP listener 校验。可写单个地址或最多两项的地址数组（IPv4 与 IPv6 各一项），两族共用同一发现端口和证明语义。Member 在管理视图中以当前节点管理签名者签发最短流证明，只按本次精确目标 IP/名称与当前网络包 ACL 判定，不导出成员表、地址池或策略祖先。证明有效期不超过 30 秒，Guest 到期前按同一流续期；Member→Guest 流由 Member 续发最小 Offer，Guest 只接受既有会话对端地址上的续期并保持既有会话。撤销、地址代次变化或 ACL 拒绝会在下一次校验关闭对应会话。Member 侧只安装指向该 Guest 地址的 `/32` 或 `/128` 回程路由，不安装默认路由。
+
 ## 身份、授权与证明
 
 ```bash
@@ -44,8 +52,8 @@ bee guest run [--policy FILE] [--json] <config>
 | --- | --- |
 | `identity_file`、`sequence_file` | 本地私钥与序号文件；`initialize` 只在首次建序号时为 `true`，之后 `false`，不补缺失日志 |
 | `network`、`roots` | 独立核验的 NetworkID 与 Authority 公钥，分别使用 12 位和 64 位小写十六进制 |
-| `business_pid`、`business_inode` | 本地存活业务 namespace keeper 的 PID 和 netns inode |
-| `duration_seconds` | 一次性运行的服务期限，1–900 秒 |
+| `business_pid`、`business_inode` | 可选但必须成对。本地存活业务 namespace keeper 的 PID 和 netns inode；省略时在当前网络 namespace 运行（节点级 L3 常驻的推荐方式），不得只写其中一个 |
+| `duration_seconds` | 可选。省略时常驻运行，直到收到停止信号或显式停止；显式值必须是正整数秒，可超过 900 秒。该期限只限制进程运行，不延长 Grant、策略、凭证或地址有效期 |
 | `capabilities` | 1–4 项，每项含 `endpoint`（指定 Member 的 Guest listener）和 `bundle`（导出 JSON 字段转换为 TOML 表，`format = "bee-guest-bundle-v1"`） |
 | `capabilities[].local_service`、`capabilities[].backend` | 仅 Member→Guest 方向：Guest 本地显式服务 ID（16 字节小写十六进制）和 loopback 后端；端口等于签名的 TargetPort |
 | `capabilities[].credential_pin` | 可选的目标 Member Ed25519 公钥，32 字节小写十六进制；其派生 NodeID 必须等于该能力的 `member`。配置后从目标成员拉取凭证续期 |
@@ -53,11 +61,46 @@ bee guest run [--policy FILE] [--json] <config>
 
 访客事件默认输出文本。脚本读取 stdout 时使用 `--json`，每个事件占一行。输入格式与输出选项独立。
 
+常驻模式下，SIGINT/SIGTERM 和 `{"op":"stop"}` 会停止接收新工作并走实际清理后退出；stdin EOF 不停止常驻进程。配置了 `duration_seconds` 的限时模式保留到期退出和 stdin EOF 停止语义，便于实验脚本收尾。两种模式都只在各项能力的真实授权有效期内工作，进程继续运行不会延长 Grant、策略、凭证或地址期限。
+
 Guest stdin 接受逐行 JSON：`{"op":"status"}`、`{"op":"stop_cap","index":0}`、`{"op":"stop"}`。`status` 给出 `member4/member6`、`guest4/guest6` 和签名端口；Guest→Member 访问该 cap 的 Member leaf 与端口，Member→Guest 仅由授权 Member 连接对应 Guest leaf 与端口。反向需要 Guest 明确配置后端并创建 Consent；缺映射时不产生 Consent。`stop_cap` 只停对应项，不授予反向权利。该 stdin 行协议只属于 Guest 进程，独立于成员的版本化本地控制 RPC；Guest 在入口把命令解析为类型化命令，事件与状态由类型化记录在输出边界编码。
 
 配置 `credential_pin` 后，同一 Grant 的凭证变化可就地更新；同 lineage 的后续 Grant 沿用额度，不因续期重置。Grant 撤销关闭对应能力，Guest 撤销关闭该身份的能力并退役 GuestID。拉取只由已准备好 ACTIVE 地址对的受管目标成员提供；协议见[Guest 凭证拉取](protocol-encoding.md#guest-凭证拉取)。
 
 受管模式需为 Guest 配置可分配的 IPv4 与 IPv6 ULA 地址池；缺任一族时无法准备地址，不回退到普通成员地址。地址是已授权 capability 的专用事实，重启或重分配后应重新取得对应证明包，不复用失效 tuple。
+
+## L3 按需模式
+
+节点级 L3 Guest 使用同一 `bee guest run` 配置，但省略 `capabilities` 并提供 `l3` 表；`l3` 与 `capabilities` 互斥：
+
+```toml
+identity_file = "/absolute/private/guest.id"
+network = "0123456789ab"
+roots = ["<trusted issuer/root public key>"]
+# 可选：省略 business_pid/business_inode 时在当前网络 namespace 运行；隔离 namespace
+# 仍可成对提供，由既有 keeper 转发 TUN 与路由操作。
+
+[l3]
+addresses = ["10.240.1.2", "fd00::2"]
+bootstrap = { ipv4 = "127.0.0.1:47824", ipv6 = "[::1]:47824" }
+# 本网授权目标前缀；仅需跨网或仅入站时可为空或省略。
+routes = ["172.29.0.1/32", "fd00::1/128"]
+# 本地授权跨网前缀；每个前缀须与地址族对应，且不得与本网 routes、默认路由或本机地址重叠。
+# 即使留空，每个已配置地址族仍会建立独立受限跨网端点用于入站与关联回包；只有此处前缀允许新跨网流。
+peering_routes = ["10.98.0.0/16", "fd98::/64"]
+# 可选：首次包进入 TUN 后按名称向可信 Member 精确查询，而非按 IP 查询（仅本网 routes）。
+names = { "server.bee" = "172.29.0.1" }
+```
+
+`address`（单个地址）或 `addresses`（IPv4/IPv6 各至多一项）必须由当前治理中的 `[[guest_addresses]]`（固定或动态）绑定到该 Guest 公钥且在目标 Member 的 IPAM 视图 ACTIVE；`routes` 是本网授权目标范围，`peering_routes` 是本地授权跨网目标前缀（均可省略；配置时只通过 TUN 安装精确路由，禁止默认路由，且两者不得重叠或覆盖本机地址）；`bootstrap` 是可信 Member 的 `guest_l3_bind`，可写成单个地址、地址数组或 `{ ipv4 = ..., ipv6 = ... }` 表。Guest 只持有自己的身份、地址、信任根、引导端点和本地路由范围，不预取成员目录或业务对端。
+
+跨网配置路径：先让引导 Member 配置 `guest_l3_bind`（并完成对 Guest 地址、双边关系与访问策略的治理发布），在 Guest 配置中把远端网络前缀列入 `peering_routes`；Guest 启动时仅向该引导 Member 注册自身，不下载目录。Guest 入口先匹配已有跨网回包、出站流或待处理查询；只有目标命中本地授权 `peering_routes` 时才显式发起新跨网流，未命中或本网查询不可用都不会自动回退到跨网。仅入站场景可省略 `routes` 与 `peering_routes`：只要配置了该地址族的地址与 `bootstrap`，仍会建立跨网端点并注册网关；Guest 收到已授权入站包后先确认对端不落在保留范围、本机地址或引导地址，再按对端源地址安装精确 `/32` 或 `/128` 回程路由，随后才交付 TUN；表项有界并在容量满时回收最久未用项，关联回包返回同一跨网端点，不会主动发起新流或拉取全网状态。
+
+内外层地址族互相独立：每个内层地址族需要一个 `bootstrap` 引导端点，但不要求外层也支持 IPv6。`bootstrap` 为外层可达地址；内层 IPv4/IPv6 双栈可共用 IPv4 外层引导与监听，也可在双栈外层下分别选择同族引导端点。
+
+启动后 Guest 在每个配置地址族上建立随机端口监听，并用自身签名向可信 Member 注册这个仅供 Member 主动来访的物理端点；注册只暴露可达性，不授予业务权限，Member 仍按当前包 ACL 签发最短证明。首个 TUN 包按精确目标 IP（或配置的精确名称）向可信 Member 发起带 Guest 签名、5 秒时效和一次性随机请求号的查询；首次请求只换取源地址绑定的无状态 Cookie，随后重签同一请求，Member 按源限速并按请求去重，只返回单个目标的签名应答、最小 `L3P1` 证明和物理候选。失败或超时直接丢弃首包，绝不回退到宿主明文路由；Member 主动发起的首包则先验证注册与目标/ACL，再通过 Offer 与最小证明建立同一套 Noise 会话。Guest 收到外来授权流后只安装该流的回程和必要路由，首个回包不会触发反向新建授权。
+
+当前限制：Member→Guest 的续期 Offer 是单向通知（无独立确认），UDP 持续丢失时需等旧证明过期后重新建流；host 模式下的注册与短期证明也需要可信 Member 持续可验证。撤销、地址易主和过期证明会在下一次轮询检查关闭会话，清除对应流表与路由，不影响其他 Guest 流。
 
 ## 限额与回收
 

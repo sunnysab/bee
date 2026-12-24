@@ -26,13 +26,13 @@ pub use records::{
     ConfigChange, ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigPatch, ConfigReloadState,
     ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation, ConnectivityPolicyRecord,
     ExposureStateChange, ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView, GuestAddressPreparation,
-    GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget, GuestStatus,
-    ManagementSelf, MemberDetail, MemberRecord, NetworkExportChunk, NodeAclRuleRecord, NodeDisconnectResponse,
-    NodeDisconnectState, NodeStopState, NodeStopped, ObjectCommit, OperationCommit, OperationState, OperationStatus,
-    PacketAclRuleRecord, PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange,
-    ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord,
-    ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle, StunStartState, StunStarted, Submission,
-    TicketAdmission, TicketAdmissionState, TicketInspection, TicketIssuance, TicketIssueState,
+    GuestAddressStatusRecord, GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget,
+    GuestStatus, ManagementSelf, MemberDetail, MemberRecord, NetworkExportChunk, NodeAclRuleRecord,
+    NodeDisconnectResponse, NodeDisconnectState, NodeStopState, NodeStopped, ObjectCommit, OperationCommit,
+    OperationState, OperationStatus, PacketAclRuleRecord, PoolRecord, PreparationState, PreparedOperation,
+    ProxyBackendStatus, ProxyStateChange, ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord,
+    ServiceDefinitionRecord, ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle, StunStartState,
+    StunStarted, Submission, TicketAdmission, TicketAdmissionState, TicketInspection, TicketIssuance, TicketIssueState,
 };
 pub use records::{
     BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt, BenchRunState, BenchSent,
@@ -175,6 +175,8 @@ impl Method {
             Operation::GuestResource(_) => Some(Self::GuestResource),
             Operation::GuestBundle(_) => Some(Self::GuestBundle),
             Operation::GuestPrepareAddresses(_) => Some(Self::GuestPrepareAddresses),
+            Operation::GuestAddressStatus(_) => Some(Self::GuestAddressStatus),
+            Operation::GuestAllocateAddress(_) => Some(Self::GuestAllocateAddress),
             Operation::ProxyStatus(_) => Some(Self::ProxyStatus),
             Operation::ProxyStart(_) => Some(Self::ProxyStart),
             Operation::ProxyStop(_) => Some(Self::ProxyStop),
@@ -288,6 +290,8 @@ define_methods! {
     GuestResource => "guest.resource",
     GuestBundle => "guest.bundle",
     GuestPrepareAddresses => "guest.prepare_addresses",
+    GuestAddressStatus => "guest.address_status",
+    GuestAllocateAddress => "guest.allocate_address",
     ProxyStatus => "proxy.status",
     ProxyStart => "proxy.start",
     ProxyStop => "proxy.stop",
@@ -619,12 +623,16 @@ impl From<RelationIdDto> for PeeringRelationId {
 pub enum PeeringMemberSelectorDto {
     Fixed { node: Hex<32> },
     Dynamic { group: Option<u32>, include_future: bool },
+    Guest { guest: Hex<32> },
+    GuestAny,
 }
 impl From<PeeringMemberSelector> for PeeringMemberSelectorDto {
     fn from(value: PeeringMemberSelector) -> Self {
         match value {
             PeeringMemberSelector::Fixed(node) => Self::Fixed { node: node.into() },
             PeeringMemberSelector::Dynamic { group, include_future } => Self::Dynamic { group, include_future },
+            PeeringMemberSelector::Guest(guest) => Self::Guest { guest: guest.into() },
+            PeeringMemberSelector::GuestAny => Self::GuestAny,
         }
     }
 }
@@ -633,6 +641,8 @@ impl From<PeeringMemberSelectorDto> for PeeringMemberSelector {
         match value {
             PeeringMemberSelectorDto::Fixed { node } => Self::Fixed(node.into()),
             PeeringMemberSelectorDto::Dynamic { group, include_future } => Self::Dynamic { group, include_future },
+            PeeringMemberSelectorDto::Guest { guest } => Self::Guest(guest.into()),
+            PeeringMemberSelectorDto::GuestAny => Self::GuestAny,
         }
     }
 }
@@ -671,6 +681,20 @@ impl From<Option<CidrPrefix>> for OptionalPrefix {
 impl From<OptionalPrefix> for Option<CidrPrefix> {
     fn from(value: OptionalPrefix) -> Self {
         value.0.map(Into::into)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OptionalAddress(pub Option<IpAddr>);
+impl From<Option<IpAddr>> for OptionalAddress {
+    fn from(value: Option<IpAddr>) -> Self {
+        Self(value)
+    }
+}
+impl From<OptionalAddress> for Option<IpAddr> {
+    fn from(value: OptionalAddress) -> Self {
+        value.0
     }
 }
 names!(
@@ -901,6 +925,7 @@ actions! {
     ReserveAddress => ReserveAddress { claim: Identifier<AddressClaimId>, realm: Identifier<RealmId>, pool: Identifier<PoolId>, node: Hex<32>, address: IpAddr, kind: AddressClaimKindName, generation: Decimal, valid_until: Decimal },
     ReleaseAddress => ReleaseAddress { claim: Identifier<AddressClaimId> },
     SetGuestPolicy => SetGuestPolicy { resource: Identifier<ResourceId>, enabled: bool, max_lease_secs: u32 },
+    SetGuestAddress => SetGuestAddress { claim: Identifier<AddressClaimId>, realm: Identifier<RealmId>, pool: Identifier<PoolId>, guest_public: Hex<32>, guest_address: OptionalAddress, generation: Decimal, valid_until: Decimal },
     SetConnectivityPolicy => SetConnectivityPolicy { node: Hex<32>, mapping_allow: bool, dht_allow: DhtModeName },
     PutPacketAclRule => PacketFilterRule { rule: Identifier<RuleId>, priority: u16, src: Selector, dst: Selector, proto: PacketProtocol,
         src_port_start: u16, src_port_end: u16, dst_port_start: u16, dst_port_end: u16, effect: EffectName, valid_until: Decimal },

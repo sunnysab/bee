@@ -14,8 +14,8 @@ use bee_core::{
     identity::Identity,
     ipam::{self, AddressClaim},
     management::{
-        AddressClaimId, AddressClaimKind, Commit, Op, OpId, OperationClaims, PERMANENT, ReleaseAddress, ReserveAddress,
-        State,
+        ALLOCATE_ADDRESSES, AddressClaimId, AddressClaimKind, Commit, Op, OpId, OperationClaims, PERMANENT,
+        ReleaseAddress, ReserveAddress, Scope, State,
     },
 };
 use std::{
@@ -723,13 +723,15 @@ impl Plane {
         if let Message::AddressClaim(bytes) = packet.message {
             let claim = AddressClaim::decode(&bytes)?;
             claim.verify()?;
-            if !self.busy
-                && (claim.kind != bee_core::management::AddressClaimKind::Guest
-                    || self
-                        .guest_leases
-                        .iter()
-                        .any(|lease| lease.proof() == claim.authority_proof))
-            {
+            let guest_authorized = claim.kind != bee_core::management::AddressClaimKind::Guest
+                || self
+                    .guest_leases
+                    .iter()
+                    .any(|lease| lease.proof() == claim.authority_proof)
+                || self
+                    .addresses
+                    .guest_claim_matches_declaration(&claim, &self.state, wall);
+            if !self.busy && guest_authorized {
                 let mut addresses = (*self.addresses).clone();
                 addresses.set_guest_leases(self.guest_leases.clone())?;
                 addresses.accept(claim, &self.state, wall, now)?;
@@ -959,6 +961,80 @@ impl Plane {
                     families.insert(family);
                     announcements.push(claim);
                 }
+            }
+        }
+        // 本机此前签发的节点级动态 Guest 租约只在临近到期时续期，其他受权成员签发
+        // 的租约由对应节点续期，避免每个有池权限的节点重复提案。
+        let author = identity.public();
+        let signer = bee_core::management::principal_id(&author);
+        let mut renewals: std::collections::BTreeMap<_, (bool, Option<u64>)> = std::collections::BTreeMap::new();
+        for lease in candidate.guest_dynamic_leases(&author, &self.state, wall) {
+            let entry = renewals
+                .entry((lease.guest_public, lease.pool))
+                .or_insert((false, None));
+            if matches!(
+                lease.phase,
+                ipam::Phase::Proposed | ipam::Phase::Tentative | ipam::Phase::Renumbering
+            ) {
+                entry.0 = true;
+            }
+            if lease.phase == ipam::Phase::Active {
+                entry.1 = Some(
+                    entry
+                        .1
+                        .map_or(lease.valid_until, |current| current.min(lease.valid_until)),
+                );
+            }
+        }
+        for ((guest_public, pool), (pending, active_until)) in renewals {
+            if pending {
+                continue;
+            }
+            let Some(valid_until) = active_until else {
+                continue;
+            };
+            let Some(pool_view) = self.state.pool(&pool) else {
+                continue;
+            };
+            if !self
+                .state
+                .permits(signer, ALLOCATE_ADDRESSES, Scope::Resource(pool.resource()), wall)
+            {
+                continue;
+            }
+            let threshold = (u64::from(pool_view.lease_secs) / 3).min(30);
+            if valid_until.saturating_sub(wall) > threshold {
+                continue;
+            }
+            let mut ceiling = wall.saturating_add(u64::from(pool_view.lease_secs));
+            if let Some(declaration) = self
+                .state
+                .guest_addresses()
+                .into_iter()
+                .find(|declaration| declaration.guest_public == guest_public && declaration.pool == pool)
+            {
+                ceiling = ceiling.min(declaration.valid_until);
+            }
+            if let Some(expiry) =
+                self.state
+                    .permission_expiry(signer, ALLOCATE_ADDRESSES, Scope::Resource(pool.resource()), wall)
+            {
+                ceiling = ceiling.min(expiry);
+            }
+            if ceiling <= valid_until {
+                continue;
+            }
+            if let Ok(claim) = candidate.propose_guest_with_preference(
+                identity,
+                &self.state,
+                guest_public,
+                pool,
+                ipam::DynamicPreference::default(),
+                PERMANENT,
+                wall,
+                now,
+            ) {
+                announcements.push(claim);
             }
         }
         if candidate.revision() != self.addresses.revision() {
@@ -1705,6 +1781,167 @@ impl Node {
             realm: view.addresses.realm(),
             entries,
         })
+    }
+
+    /// 单地址精确读取节点级 Guest 目标；只读当前视图，不混入普通成员地址视图。
+    pub(crate) fn guest_address_at(&self, address: std::net::IpAddr, wall: u64) -> Option<ipam::GuestAddress> {
+        let view = self.access_gate.management_view.as_ref()?;
+        if !view.ready.load(Ordering::Acquire) || self.management_pending() {
+            return None;
+        }
+        view.addresses
+            .guest_address_at(address, &view.state, wall.max(view.wall_at(None)))
+    }
+
+    /// 列出当前视图中 ACTIVE 且通过精确 Guest 声明确认的地址条目。普通成员地址视图明确排除
+    /// Guest，目录发布和跨网候选生成需要单独读取这些条目，但仍与单地址校验共用同一授权判定。
+    pub(crate) fn active_guest_entries(&self, wall: u64) -> Vec<ipam::Entry> {
+        let Some(view) = self.access_gate.management_view.as_ref() else {
+            return Vec::new();
+        };
+        if !view.ready.load(Ordering::Acquire) || self.management_pending() {
+            return Vec::new();
+        }
+        let wall = wall.max(view.wall_at(None));
+        view.addresses
+            .entries()
+            .into_iter()
+            .filter(|entry| {
+                entry.kind == AddressClaimKind::Guest
+                    && entry.phase == ipam::Phase::Active
+                    && entry.valid_until > wall
+                    && view
+                        .addresses
+                        .guest_address_at(entry.address, &view.state, wall)
+                        .is_some()
+            })
+            .collect()
+    }
+
+    /// 读取已发布的节点级 Guest 声明与本机地址阶段。管理写入在途时不给混合快照。
+    pub(crate) fn guest_address_statuses(&self, wall: u64) -> Result<Vec<ipam::GuestDeclarationStatus>> {
+        let view = self
+            .access_gate
+            .management_view
+            .as_ref()
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
+        if !view.ready.load(Ordering::Acquire) || view.state.is_unavailable() || self.management_pending() {
+            return Err(Error::Governance(GovernanceError::Unavailable));
+        }
+        Ok(view
+            .addresses
+            .guest_declaration_statuses(&view.state, wall.max(view.wall_at(None))))
+    }
+
+    /// 由持有该 Guest 池分配权限的成员签发/续期节点级动态地址；返回当前是否已有 ACTIVE 地址。
+    /// 尚未提交的声明地址返回 false，调用方可按 `guest.address_status` 继续核对。
+    pub(crate) fn prepare_guest_address(
+        &mut self,
+        guest_public: [u8; 32],
+        pool: bee_core::management::PoolId,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        self.check_management_available()?;
+        if self.management_pending() {
+            return Err(Error::Rpc(RpcFailure::ManagementCommitBusy));
+        }
+        let principal = bee_core::management::principal_id(&self.identity.public());
+        let owner = self.id();
+        let plane = self
+            .management_plane
+            .as_mut()
+            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
+        if plane.disabled || plane.owner != owner {
+            return Err(Error::Governance(GovernanceError::Unavailable));
+        }
+        let realm = plane.addresses.realm();
+        let declaration = plane
+            .state
+            .guest_addresses()
+            .into_iter()
+            .find(|declaration| {
+                declaration.realm == realm
+                    && declaration.pool == pool
+                    && declaration.guest_public == guest_public
+                    && declaration.valid_until > wall
+            })
+            .ok_or(Error::Rpc(RpcFailure::NotFound))?;
+        if declaration.guest_address.is_some() {
+            return Err(Error::Rpc(RpcFailure::InvalidArgument));
+        }
+        if !plane
+            .state
+            .permits(principal, ALLOCATE_ADDRESSES, Scope::Resource(pool.resource()), wall)
+        {
+            return Err(Error::Rpc(RpcFailure::PermissionDenied));
+        }
+        let proof = ipam::guest_address_proof(self.trust.network, &guest_public, pool)?;
+        let node = bee_core::identity::node_id(&guest_public);
+        let entries = plane.addresses.entries();
+        let active = entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == AddressClaimKind::Guest
+                    && entry.node == node
+                    && entry.pool == pool
+                    && entry.authority_proof == proof
+                    && entry.phase == ipam::Phase::Active
+                    && entry.valid_until > wall
+            })
+            .map(|entry| entry.valid_until)
+            .max();
+        let pending = entries.iter().any(|entry| {
+            entry.kind == AddressClaimKind::Guest
+                && entry.node == node
+                && entry.pool == pool
+                && entry.authority_proof == proof
+                && matches!(
+                    entry.phase,
+                    ipam::Phase::Proposed | ipam::Phase::Tentative | ipam::Phase::Renumbering
+                )
+        });
+        let Some(pool_view) = plane.state.pool(&pool) else {
+            return Err(Error::Rpc(RpcFailure::NotFound));
+        };
+        let threshold = (u64::from(pool_view.lease_secs) / 3).min(30);
+        let mut ceiling = wall.saturating_add(u64::from(pool_view.lease_secs));
+        ceiling = ceiling.min(declaration.valid_until);
+        if let Some(expiry) =
+            plane
+                .state
+                .permission_expiry(principal, ALLOCATE_ADDRESSES, Scope::Resource(pool.resource()), wall)
+        {
+            ceiling = ceiling.min(expiry);
+        }
+        if let Some(valid_until) = active {
+            if ceiling <= valid_until || valid_until.saturating_sub(wall) > threshold || pending {
+                return Ok(true);
+            }
+        } else if pending {
+            return Ok(false);
+        }
+        if plane.busy {
+            return Err(Error::Rpc(RpcFailure::ManagementCommitBusy));
+        }
+        let mut candidate = (*plane.addresses).clone();
+        candidate.set_guest_leases(plane.guest_leases.clone())?;
+        let claim = candidate.propose_guest_with_preference(
+            &self.identity,
+            &plane.state,
+            guest_public,
+            pool,
+            ipam::DynamicPreference::default(),
+            PERMANENT,
+            wall,
+            now,
+        )?;
+        plane.enqueue_candidate(Candidate {
+            configuration: None,
+            addresses: candidate,
+        })?;
+        plane.announcements.push(claim);
+        Ok(active.is_some())
     }
     /// 确认逻辑转发表版本，不表示已安装内核路由。
     pub fn confirm_address_forwarding(&mut self, version: u64) -> Result<()> {

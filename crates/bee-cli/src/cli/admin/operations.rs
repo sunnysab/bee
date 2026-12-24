@@ -150,6 +150,23 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyho
             let status = client.rpc.guest().resource(&guest, &service)?;
             Client::value(&status)?
         }
+        ["guest", "addresses"] => {
+            let guest_public = args.take("--guest-public").map(nonzero_bytes::<32>).transpose()?;
+            let (cursor, limit) = args.page_inputs()?;
+            args.finish()?;
+            let page = client
+                .rpc
+                .guest()
+                .address_status_page(guest_public.as_ref(), cursor, limit)?;
+            Client::value(&page)?
+        }
+        ["guest", "allocate-address"] => {
+            let guest_public = nonzero_bytes::<32>(args.get("--guest-public")?)?;
+            let pool = nonzero_bytes::<16>(args.get("--pool")?)?;
+            args.finish()?;
+            let prepared = client.rpc.guest().allocate_address(&guest_public, &pool)?;
+            Client::value(&prepared)?
+        }
         ["guest", "policy-put", scope @ ("epoch" | "local" | "service"), file] => {
             let scope = match *scope {
                 "epoch" => bee::PolicyScope::GuestEpoch,

@@ -689,6 +689,30 @@ impl Dispatcher {
             Method::GuestGrantStatus => {
                 self.grant_status(params, target, admin.ok_or(DENIED)?, context)
             }
+            Method::GuestAddressStatus => {
+                self.guest_address_status(params, admin.ok_or(DENIED)?, context)
+            }
+            Method::GuestAllocateAddress => {
+                let Operation::GuestAllocateAddress(p) = params else {
+                    return Err(BAD);
+                };
+                let guest_public: [u8; 32] = wire(p.guest_public.ok_or(BAD)?)?;
+                if guest_public == [0; 32] {
+                    return Err(BAD);
+                }
+                let pool: PoolId = wire(p.pool.ok_or(BAD)?)?;
+                if pool.as_bytes().iter().all(|byte| *byte == 0) {
+                    return Err(BAD);
+                }
+                let active = node.prepare_guest_address(guest_public, pool, wall, now)?;
+                Ok(Reply::GuestAllocateAddress(wire(GuestAddressPreparation {
+                    state: if active {
+                        PreparationState::Active
+                    } else {
+                        PreparationState::Pending
+                    },
+                })?))
+            }
             // 本机固定形状的统计快照：直接读固定原子表，不触发主动采样，也不报告
             // endpoint、relay punch 事件或任何 peer、flow 个体内容。
             Method::ObservabilityStatistics => {
@@ -1175,6 +1199,16 @@ pub(super) fn authorize(
                     && bee_core::management::ResourceId::new(cap.resource)
                         .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
             })
+        }
+        Method::GuestAddressStatus => network(ALLOCATE_ADDRESSES),
+        Method::GuestAllocateAddress => {
+            let Operation::GuestAllocateAddress(p) = params else {
+                return Err(BAD);
+            };
+            let pool: PoolId = wire(p.pool.clone().ok_or(BAD)?)?;
+            let signer = principal_id(&node.identity.public());
+            network(ALLOCATE_ADDRESSES)
+                && state.permits(signer, ALLOCATE_ADDRESSES, Scope::Resource(pool.resource()), wall)
         }
         Method::ServicesCandidates => {
             let Operation::ServicesCandidates(p) = params else {

@@ -31,6 +31,7 @@ const ACTION_LABELS: Record<string, string> = {
   reserve_address: '预留地址',
   release_address: '释放地址',
   set_guest_policy: '设置 Guest 策略',
+  set_guest_address: '声明访客地址',
   set_connectivity_policy: '设置连通性策略',
   put_packet_acl_rule: '写入 packet ACL',
   remove_packet_acl_rule: '删除 packet ACL',

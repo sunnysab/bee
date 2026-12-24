@@ -4,6 +4,7 @@
 //! 核对当前治理状态、签发资格、期限和撤销水位。
 
 use crate::identity::{self, Identity};
+use crate::l3::{SubjectKind, guest_id};
 use crate::management::{Effect, OpId, PERMANENT, RuleId};
 use crate::routing::CidrPrefix;
 use crate::{DecodeError, Error, NetworkId, NodeId, Result, RpcFailure, random};
@@ -13,7 +14,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 
 pub const PEERING_ISSUER_DELEGATION_MAX_BYTES: usize = 156;
-pub const PEERING_ACCESS_CREDENTIAL_MAX_BYTES: usize = 512;
+pub const PEERING_ACCESS_CREDENTIAL_MAX_BYTES: usize = 640;
 pub const PEERING_ACCESS_MAX_TTL_SECS: u64 = 300;
 pub const PEERING_REVOCATION_MAX_ENTRIES: usize = 1024;
 pub const PEERING_REVOCATION_FLOOR_MAX_BYTES: usize = 6 + PEERING_REVOCATION_MAX_ENTRIES * 80 + 32;
@@ -127,19 +128,141 @@ impl PeeringPurpose {
     }
 }
 
+/// Peering 主体身份。Member 仍以 NodeID 表示；Guest 显式保留类别、网络、
+/// 公钥和网络绑定的 GuestID，不能通过把 GuestID 填进成员字段来冒充成员。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PeeringSubject {
+    Member(NodeId),
+    Guest {
+        network: NetworkId,
+        public: [u8; 32],
+        id: NodeId,
+    },
+}
+
+impl PeeringSubject {
+    pub fn member(node: NodeId) -> Result<Self> {
+        if node == [0; 32] {
+            return Err(DecodeError::ZeroField {
+                field: "peering member subject",
+            }
+            .into());
+        }
+        Ok(Self::Member(node))
+    }
+
+    pub fn guest(network: NetworkId, public: [u8; 32]) -> Result<Self> {
+        if network == [0; 6] {
+            return Err(DecodeError::ZeroField {
+                field: "peering guest network",
+            }
+            .into());
+        }
+        if public == [0; 32] {
+            return Err(DecodeError::ZeroField {
+                field: "peering guest public key",
+            }
+            .into());
+        }
+        let id = guest_id(network, &public);
+        if id == [0; 32] {
+            return Err(DecodeError::ZeroField {
+                field: "peering guest identity",
+            }
+            .into());
+        }
+        Ok(Self::Guest { network, public, id })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Member(node) if *node == [0; 32] => Err(DecodeError::ZeroField {
+                field: "peering member subject",
+            }
+            .into()),
+            Self::Member(_) => Ok(()),
+            Self::Guest { network, public, id } => {
+                if *network == [0; 6] {
+                    return Err(DecodeError::ZeroField {
+                        field: "peering guest network",
+                    }
+                    .into());
+                }
+                if *public == [0; 32] {
+                    return Err(DecodeError::ZeroField {
+                        field: "peering guest public key",
+                    }
+                    .into());
+                }
+                if *id != guest_id(*network, public) || *id == [0; 32] {
+                    return Err(DecodeError::InvalidValue {
+                        field: "peering guest identity",
+                        reason: "id does not match network and public key",
+                    }
+                    .into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub const fn kind(&self) -> SubjectKind {
+        match self {
+            Self::Member(_) => SubjectKind::Member,
+            Self::Guest { .. } => SubjectKind::Guest,
+        }
+    }
+
+    pub const fn id(&self) -> NodeId {
+        match self {
+            Self::Member(node) => *node,
+            Self::Guest { id, .. } => *id,
+        }
+    }
+
+    pub const fn public(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Member(_) => None,
+            Self::Guest { public, .. } => Some(*public),
+        }
+    }
+
+    pub const fn network(&self) -> Option<NetworkId> {
+        match self {
+            Self::Member(_) => None,
+            Self::Guest { network, .. } => Some(*network),
+        }
+    }
+
+    pub const fn is_guest(&self) -> bool {
+        matches!(self, Self::Guest { .. })
+    }
+
+    pub const fn is_member(&self) -> bool {
+        matches!(self, Self::Member(_))
+    }
+}
+
 /// 成员选择器区分固定身份和动态集合，并显式记录动态集合是否包含未来入籍成员。
+/// Guest 只能被专门的 `GuestId` 选择器明确选中，不能继承成员动态规则。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PeeringMemberSelector {
     Fixed(NodeId),
-    Dynamic { group: Option<u32>, include_future: bool },
+    Dynamic {
+        group: Option<u32>,
+        include_future: bool,
+    },
+    Guest(NodeId),
+    /// 明确按 Guest 类别授权本关系对端网络中的任意 Guest；不会匹配 Member。
+    GuestAny,
 }
 
 impl PeeringMemberSelector {
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::Fixed(node) if *node == [0; 32] => Err(DecodeError::InvalidValue {
+            Self::Fixed(node) | Self::Guest(node) if *node == [0; 32] => Err(DecodeError::InvalidValue {
                 field: "peering member selector",
-                reason: "fixed member identity must be nonzero",
+                reason: "fixed identity must be nonzero",
             }
             .into()),
             Self::Dynamic { group: Some(0), .. } => Err(DecodeError::InvalidValue {
@@ -151,14 +274,27 @@ impl PeeringMemberSelector {
         }
     }
 
+    /// 成员选择器只匹配 Member；Guest 选择器只匹配 Guest。
     pub fn matches(&self, member: &PeeringMemberInfo) -> bool {
-        if !member.active {
+        self.matches_subject(&PeeringSubject::Member(member.node), member.group, member.active)
+    }
+
+    pub fn matches_subject(&self, subject: &PeeringSubject, group: Option<u32>, active: bool) -> bool {
+        if !active || subject.validate().is_err() {
             return false;
         }
-        match self {
-            Self::Fixed(node) => *node == member.node,
-            Self::Dynamic { group: None, .. } => true,
-            Self::Dynamic { group: Some(group), .. } => member.group == Some(*group),
+        match (self, subject) {
+            (Self::Fixed(node), PeeringSubject::Member(member)) => node == member,
+            (Self::Dynamic { group: None, .. }, PeeringSubject::Member(_)) => true,
+            (
+                Self::Dynamic {
+                    group: Some(wanted), ..
+                },
+                PeeringSubject::Member(_),
+            ) => group == Some(*wanted),
+            (Self::Guest(guest), PeeringSubject::Guest { id, .. }) => guest == id,
+            (Self::GuestAny, PeeringSubject::Guest { .. }) => true,
+            _ => false,
         }
     }
 
@@ -186,6 +322,18 @@ impl PeeringMemberSelector {
                 out.push(u8::from(*include_future));
                 out.extend([0u8; 32]);
             }
+            Self::Guest(guest) => {
+                out.push(4);
+                out.extend(0u32.to_be_bytes());
+                out.push(0);
+                out.extend(guest);
+            }
+            Self::GuestAny => {
+                out.push(5);
+                out.extend(0u32.to_be_bytes());
+                out.push(0);
+                out.extend([0u8; 32]);
+            }
         }
     }
 
@@ -204,6 +352,8 @@ impl PeeringMemberSelector {
                 group: None,
                 include_future: include == 1,
             },
+            (4, 0, 0, node) => Self::Guest(node),
+            (5, 0, 0, node) if node == [0; 32] => Self::GuestAny,
             _ => {
                 return Err(DecodeError::InvalidValue {
                     field: "peering member selector",
@@ -222,6 +372,41 @@ pub struct PeeringMemberInfo {
     pub node: NodeId,
     pub group: Option<u32>,
     pub active: bool,
+}
+
+/// 规则评估所需的真实主体事实。Member 仍可使用成员组；Guest 不携带成员组，
+/// 只能由显式 Guest 选择器匹配。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeeringSubjectInfo {
+    pub subject: PeeringSubject,
+    pub group: Option<u32>,
+    pub active: bool,
+}
+
+impl PeeringSubjectInfo {
+    pub fn member(node: NodeId, group: Option<u32>, active: bool) -> Self {
+        Self {
+            subject: PeeringSubject::Member(node),
+            group,
+            active,
+        }
+    }
+
+    pub fn guest(subject: PeeringSubject) -> Result<Self> {
+        if !subject.is_guest() {
+            return Err(Error::Invalid("PEERING_SUBJECT_NOT_GUEST"));
+        }
+        subject.validate()?;
+        Ok(Self {
+            subject,
+            group: None,
+            active: true,
+        })
+    }
+
+    pub fn from_member(member: &PeeringMemberInfo) -> Self {
+        Self::member(member.node, member.group, member.active)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -336,11 +521,23 @@ pub fn effective_access_ports<'a>(
     target: &PeeringMemberInfo,
     now: u64,
 ) -> Vec<PortRect> {
+    let initiator = PeeringSubjectInfo::from_member(initiator);
+    let target = PeeringSubjectInfo::from_member(target);
+    effective_access_ports_subject(rules, request, &initiator, &target, now)
+}
+
+pub fn effective_access_ports_subject<'a>(
+    rules: impl IntoIterator<Item = &'a PeeringAccessRule>,
+    request: &AccessRequest,
+    initiator: &PeeringSubjectInfo,
+    target: &PeeringSubjectInfo,
+    now: u64,
+) -> Vec<PortRect> {
     let port_protocol = matches!(request.protocol, PROTOCOL_TCP | PROTOCOL_UDP);
     let mut allows: Vec<PortRect> = Vec::new();
     let mut denies: Vec<PortRect> = Vec::new();
     for rule in rules {
-        if !rule.matches_structure_without_ports(request, initiator, target) {
+        if !rule.matches_structure_without_ports_subject(request, initiator, target) {
             continue;
         }
         if rule.valid_until != PERMANENT && now >= rule.valid_until {
@@ -596,6 +793,34 @@ impl PeeringAccessQuery {
         expected_relation: PeeringRelationId,
         now: u64,
     ) -> Result<PeeringAccessCredential> {
+        self.verify_for_responder_inner(root, expected_requester_network, expected_relation, None, now)
+    }
+
+    pub fn verify_for_responder_context(
+        &self,
+        root: [u8; 32],
+        expected_requester_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        local_network: NetworkId,
+        now: u64,
+    ) -> Result<PeeringAccessCredential> {
+        self.verify_for_responder_inner(
+            root,
+            expected_requester_network,
+            expected_relation,
+            Some(local_network),
+            now,
+        )
+    }
+
+    fn verify_for_responder_inner(
+        &self,
+        root: [u8; 32],
+        expected_requester_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        local_network: Option<NetworkId>,
+        now: u64,
+    ) -> Result<PeeringAccessCredential> {
         if self.request.relation != self.relation
             || self.relation != expected_relation
             || self.request.direction != AccessDirection::LocalToRemote
@@ -607,7 +832,17 @@ impl PeeringAccessQuery {
         if credential.issuing_network != expected_requester_network || credential.relation != expected_relation {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
-        credential.verify_for_network(expected_requester_network, expected_relation, root, now)?;
+        if let Some(local_network) = local_network {
+            credential.verify_for_network_context(
+                expected_requester_network,
+                expected_relation,
+                root,
+                local_network,
+                now,
+            )?;
+        } else {
+            credential.verify_for_network(expected_requester_network, expected_relation, root, now)?;
+        }
         if !credential.matches_request(&self.request, now) {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
@@ -706,19 +941,38 @@ impl PeeringAccessRule {
         target: &PeeringMemberInfo,
         now: u64,
     ) -> bool {
-        self.matches_structure(request, initiator, target) && (self.valid_until == PERMANENT || now < self.valid_until)
+        let initiator = PeeringSubjectInfo::from_member(initiator);
+        let target = PeeringSubjectInfo::from_member(target);
+        self.matches_subject(request, &initiator, &target, now)
     }
 
-    fn matches_structure_without_ports(
+    pub fn matches_subject(
         &self,
         request: &AccessRequest,
-        initiator: &PeeringMemberInfo,
-        target: &PeeringMemberInfo,
+        initiator: &PeeringSubjectInfo,
+        target: &PeeringSubjectInfo,
+        now: u64,
+    ) -> bool {
+        self.matches_structure_subject(request, initiator, target)
+            && (self.valid_until == PERMANENT || now < self.valid_until)
+    }
+
+    fn matches_structure_without_ports_subject(
+        &self,
+        request: &AccessRequest,
+        initiator: &PeeringSubjectInfo,
+        target: &PeeringSubjectInfo,
     ) -> bool {
         if self.relation != request.relation || self.direction != request.direction {
             return false;
         }
-        if !self.subject.matches(initiator) || !self.target.matches(target) {
+        if !self
+            .subject
+            .matches_subject(&initiator.subject, initiator.group, initiator.active)
+            || !self
+                .target
+                .matches_subject(&target.subject, target.group, target.active)
+        {
             return false;
         }
         if self.protocol != PROTOCOL_ANY && self.protocol != request.protocol {
@@ -737,13 +991,13 @@ impl PeeringAccessRule {
         true
     }
 
-    fn matches_structure(
+    fn matches_structure_subject(
         &self,
         request: &AccessRequest,
-        initiator: &PeeringMemberInfo,
-        target: &PeeringMemberInfo,
+        initiator: &PeeringSubjectInfo,
+        target: &PeeringSubjectInfo,
     ) -> bool {
-        if !self.matches_structure_without_ports(request, initiator, target) {
+        if !self.matches_structure_without_ports_subject(request, initiator, target) {
             return false;
         }
         match request.protocol {
@@ -806,7 +1060,22 @@ pub fn evaluate_access<'a>(
     target: &PeeringMemberInfo,
     now: u64,
 ) -> AccessDecision {
-    if request.validate().is_err() {
+    let initiator = PeeringSubjectInfo::from_member(initiator);
+    let target = PeeringSubjectInfo::from_member(target);
+    evaluate_access_subject(rules, request, &initiator, &target, now)
+}
+
+pub fn evaluate_access_subject<'a>(
+    rules: impl IntoIterator<Item = &'a PeeringAccessRule>,
+    request: &AccessRequest,
+    initiator: &PeeringSubjectInfo,
+    target: &PeeringSubjectInfo,
+    now: u64,
+) -> AccessDecision {
+    if request.validate().is_err()
+        || request.initiator != initiator.subject.id()
+        || request.target != target.subject.id()
+    {
         return AccessDecision::Denied {
             reason: AccessDenyReason::InvalidRequest,
             rule: None,
@@ -816,7 +1085,7 @@ pub fn evaluate_access<'a>(
     let mut best_allow: Option<&PeeringAccessRule> = None;
     let mut expired: Option<&PeeringAccessRule> = None;
     for rule in rules {
-        if !rule.matches_structure(request, initiator, target) {
+        if !rule.matches_structure_subject(request, initiator, target) {
             continue;
         }
         if rule.valid_until != PERMANENT && now >= rule.valid_until {
@@ -1023,6 +1292,9 @@ pub struct PeeringAccessCredential {
     pub issuing_network: NetworkId,
     pub subject: NodeId,
     pub target: NodeId,
+    /// 真实主体类别与 Guest 公钥绑定。`subject`/`target` 保留为身份 ID 以兼容旧调用方。
+    pub subject_identity: PeeringSubject,
+    pub target_identity: PeeringSubject,
     pub source: IpAddr,
     pub destination: IpAddr,
     pub protocol: u8,
@@ -1071,6 +1343,8 @@ impl PeeringAccessCredential {
             issuing_network,
             subject: request.initiator,
             target: request.target,
+            subject_identity: PeeringSubject::Member(request.initiator),
+            target_identity: PeeringSubject::Member(request.target),
             source: request.initiator_address,
             destination: request.target_address,
             protocol: request.protocol,
@@ -1093,6 +1367,22 @@ impl PeeringAccessCredential {
             delegation: None,
             signature: [0; 64],
         })
+    }
+
+    /// 绑定真实 Member/Guest 主体身份；Guest 必须携带完整类别、网络与公钥。
+    pub fn with_subjects(mut self, subject: PeeringSubject, target: PeeringSubject) -> Result<Self> {
+        subject.validate()?;
+        target.validate()?;
+        if subject.id() != self.subject || target.id() != self.target {
+            return Err(DecodeError::InvalidValue {
+                field: "peering access credential",
+                reason: "subject identity does not match request ids",
+            }
+            .into());
+        }
+        self.subject_identity = subject;
+        self.target_identity = target;
+        Ok(self)
     }
 
     pub fn with_ports(mut self, source: PortRange, destination: PortRange) -> Result<Self> {
@@ -1158,6 +1448,19 @@ impl PeeringAccessCredential {
     }
 
     fn validate(&self) -> Result<()> {
+        self.subject_identity.validate()?;
+        self.target_identity.validate()?;
+        if self.subject != self.subject_identity.id()
+            || self.target != self.target_identity.id()
+            || self.subject_identity == self.target_identity
+            || self.subject_identity.is_guest() && self.subject_group.is_some()
+        {
+            return Err(DecodeError::InvalidValue {
+                field: "peering access credential",
+                reason: "identity category does not match credential fields",
+            }
+            .into());
+        }
         if self.relation.bytes() == [0; 32]
             || self.issuing_network == [0; 6]
             || self.subject == [0; 32]
@@ -1198,12 +1501,50 @@ impl PeeringAccessCredential {
         Ok(())
     }
 
+    fn wire_version(&self) -> u8 {
+        if self.subject_identity.is_guest() || self.target_identity.is_guest() {
+            2
+        } else {
+            1
+        }
+    }
+
     fn body(&self) -> Vec<u8> {
+        if self.wire_version() == 2 {
+            return self.body_v2();
+        }
         let mut out = Vec::with_capacity(220);
         out.extend(self.relation.bytes());
         out.extend(self.issuing_network);
         out.extend(self.subject);
         out.extend(self.target);
+        put_ip(&mut out, self.source);
+        put_ip(&mut out, self.destination);
+        out.push(self.protocol);
+        self.source_ports.encode(&mut out);
+        self.destination_ports.encode(&mut out);
+        out.push(u8::from(self.subject_group.is_some()));
+        if let Some(group) = self.subject_group {
+            out.extend(group.to_be_bytes());
+        }
+        out.extend(self.generation.to_be_bytes());
+        out.extend(self.policy_version.to_be_bytes());
+        out.extend(self.not_before.to_be_bytes());
+        out.extend(self.expires.to_be_bytes());
+        out.extend(self.issuer);
+        out.push(u8::from(self.delegation.is_some()));
+        if let Some(delegation) = &self.delegation {
+            out.extend(delegation.encode());
+        }
+        out
+    }
+
+    fn body_v2(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(260);
+        out.extend(self.relation.bytes());
+        out.extend(self.issuing_network);
+        put_subject(&mut out, &self.subject_identity);
+        put_subject(&mut out, &self.target_identity);
         put_ip(&mut out, self.source);
         put_ip(&mut out, self.destination);
         out.push(self.protocol);
@@ -1236,7 +1577,7 @@ impl PeeringAccessCredential {
             .into());
         }
         let mut out = CREDENTIAL_MAGIC.to_vec();
-        out.push(1);
+        out.push(self.wire_version());
         out.extend(body);
         out.extend(self.signature);
         Ok(out)
@@ -1254,16 +1595,36 @@ impl PeeringAccessCredential {
             }
             .into());
         }
-        if bytes[4] != 1 {
-            return Err(DecodeError::UnsupportedVersion(bytes[4]).into());
+        let version = bytes[4];
+        if !matches!(version, 1 | 2) {
+            return Err(DecodeError::UnsupportedVersion(version).into());
         }
         let signature_at = bytes.len() - 64;
         let signature = bytes[signature_at..].try_into().expect("checked signature width");
         let mut r = Reader::new(&bytes[5..signature_at], 0)?;
         let relation = PeeringRelationId::from_bytes(r.array::<32>()?)?;
         let issuing_network = r.array::<6>()?;
-        let subject = r.array::<32>()?;
-        let target = r.array::<32>()?;
+        let (subject_identity, target_identity, subject, target) = if version == 1 {
+            let subject: NodeId = r.array()?;
+            let target: NodeId = r.array()?;
+            (
+                PeeringSubject::Member(subject),
+                PeeringSubject::Member(target),
+                subject,
+                target,
+            )
+        } else {
+            let subject = read_subject(&mut r)?;
+            let target = read_subject(&mut r)?;
+            if !subject.is_guest() && !target.is_guest() {
+                return Err(DecodeError::InvalidValue {
+                    field: "peering access credential",
+                    reason: "version 2 requires a guest subject or target",
+                }
+                .into());
+            }
+            (subject, target, subject.id(), target.id())
+        };
         let source = r.ip()?;
         let destination = r.ip()?;
         let protocol = r.byte()?;
@@ -1305,6 +1666,8 @@ impl PeeringAccessCredential {
             issuing_network,
             subject,
             target,
+            subject_identity,
+            target_identity,
             source,
             destination,
             protocol,
@@ -1359,6 +1722,26 @@ impl PeeringAccessCredential {
         }
         let body = self.body();
         identity::verify_signature(&self.issuer, &signing_input(ACCESS_DOMAIN, &body), &self.signature)
+    }
+
+    /// 除签名验证外核对 Guest 身份只属于本关系双方网络，防止凭据把地址绑定到第三方网络。
+    pub fn verify_for_network_context(
+        &self,
+        expected_network: NetworkId,
+        expected_relation: PeeringRelationId,
+        root: [u8; 32],
+        local_network: NetworkId,
+        now: u64,
+    ) -> Result<()> {
+        self.verify_for_network(expected_network, expected_relation, root, now)?;
+        for subject in [&self.subject_identity, &self.target_identity] {
+            if let PeeringSubject::Guest { network, .. } = subject
+                && (*network != expected_network && *network != local_network)
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringDenied));
+            }
+        }
+        Ok(())
     }
 
     pub fn matches_request(&self, request: &AccessRequest, now: u64) -> bool {
@@ -2067,6 +2450,54 @@ fn put_ip(out: &mut Vec<u8>, ip: IpAddr) {
             out.extend(value.octets());
         }
     }
+}
+
+fn put_subject(out: &mut Vec<u8>, subject: &PeeringSubject) {
+    match subject {
+        PeeringSubject::Member(node) => {
+            out.push(1);
+            out.extend(node);
+        }
+        PeeringSubject::Guest { network, public, id } => {
+            out.push(4);
+            out.extend(network);
+            out.extend(public);
+            out.extend(id);
+        }
+    }
+}
+
+fn read_subject(r: &mut Reader<'_>) -> Result<PeeringSubject> {
+    let subject = match r.byte()? {
+        1 => PeeringSubject::Member(r.array()?),
+        4 => {
+            let network: NetworkId = r.array()?;
+            let public: [u8; 32] = r.array()?;
+            let id: NodeId = r.array()?;
+            let expected = if network != [0; 6] && public != [0; 32] {
+                guest_id(network, &public)
+            } else {
+                [0; 32]
+            };
+            if id != expected || id == [0; 32] {
+                return Err(DecodeError::InvalidValue {
+                    field: "peering subject",
+                    reason: "guest id does not match network and public key",
+                }
+                .into());
+            }
+            PeeringSubject::Guest { network, public, id }
+        }
+        _ => {
+            return Err(DecodeError::InvalidValue {
+                field: "peering subject",
+                reason: "unsupported subject category",
+            }
+            .into());
+        }
+    };
+    subject.validate()?;
+    Ok(subject)
 }
 
 fn signing_input(domain: &[u8], body: &[u8]) -> Vec<u8> {

@@ -183,20 +183,28 @@ pub(super) fn open_initialized_service<T>(
     directory: &Path,
     initialize: bool,
     guest_bind: Option<SocketAddr>,
+    guest_l3_bind: Vec<SocketAddr>,
     initialized: &mut bool,
-    open: impl FnOnce(&mut Node, Option<(SocketAddr, super::guest::budget::Ledger)>) -> Result<T>,
+    open: impl FnOnce(
+        &mut Node,
+        Option<(
+            Option<SocketAddr>,
+            Option<super::guest::budget::Ledger>,
+            Vec<SocketAddr>,
+        )>,
+    ) -> Result<T>,
 ) -> Result<T> {
-    let guest = guest_bind
-        .map(|bind| {
+    let budget = guest_bind
+        .map(|_| {
             super::guest::budget::Ledger::open(
                 &directory.join("service").join(GUEST_BUDGET),
                 node.trust.network,
                 node.id(),
                 initialize,
             )
-            .map(|budget| (bind, budget))
         })
         .transpose()?;
+    let guest = (guest_bind.is_some() || !guest_l3_bind.is_empty()).then_some((guest_bind, budget, guest_l3_bind));
     // 必需的持久状态已建立，后续设备或监听失败时用原状态启动。
     *initialized = true;
     open(node, guest)

@@ -226,3 +226,34 @@ export function setIpPoolAction(
 export function releaseAddressAction(claim: string): { type: 'release_address'; claim: string } {
   return { type: 'release_address', claim }
 }
+
+/** `SetGuestAddress`：固定地址与动态声明共用池冲突检查；`guest_address` 为 null 时由受权成员选址。 */
+export function setGuestAddressAction(
+  claim: string,
+  realm: string,
+  pool: string,
+  guestPublic: string,
+  guestAddress: string | null,
+  generation: string,
+  validUntil: string,
+): {
+  type: 'set_guest_address'
+  claim: string
+  realm: string
+  pool: string
+  guest_public: string
+  guest_address: string | null
+  generation: string
+  valid_until: string
+} {
+  return {
+    type: 'set_guest_address',
+    claim,
+    realm,
+    pool,
+    guest_public: guestPublic,
+    guest_address: guestAddress,
+    generation,
+    valid_until: validUntil,
+  }
+}

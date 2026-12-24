@@ -47,6 +47,8 @@ const CLAIM_SIGN_DOMAIN: &[u8] = b"mesh-address-claim-v1\0";
 const CLAIM_ID_DOMAIN: &[u8] = b"mesh-address-claim-id-v1\0";
 const CANDIDATE_DOMAIN: &[u8] = b"mesh-address-candidate-v1\0";
 const GUEST_PROOF_DOMAIN: &[u8] = b"mesh-guest-address-authority-v1\0";
+const GUEST_ADDRESS_PROOF_DOMAIN: &[u8] = b"mesh-guest-address-authority-v2\0";
+const GUEST_STATIC_CLAIM_DOMAIN: &[u8] = b"mesh-guest-static-claim-version-v1\0";
 /// A GuestGrant carries at most four capabilities, so at most four cap references.
 const MAX_CAP_INDEX: usize = 4;
 
@@ -565,6 +567,37 @@ pub fn guest_proof(network: NetworkId, grant: [u8; 32], index: usize) -> Result<
     Ok(AuthorityProof(*hash.finalize().as_bytes()))
 }
 
+/// 节点级 Guest 地址声明的 authority proof；与旧 Grant/cap 域分离。
+pub fn guest_address_proof(network: NetworkId, guest_public: &[u8; 32], pool: PoolId) -> Result<AuthorityProof> {
+    let subject = crate::l3::SubjectIdentity::guest(network, *guest_public)?;
+    if pool.as_bytes().iter().all(|byte| *byte == 0) {
+        return Err(Error::Decode(DecodeError::ZeroField {
+            field: "guest address pool",
+        }));
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(GUEST_ADDRESS_PROOF_DOMAIN);
+    hash.update(&network);
+    hash.update(&subject.id());
+    hash.update(pool.as_bytes());
+    Ok(AuthorityProof(*hash.finalize().as_bytes()))
+}
+
+fn guest_static_claim_id(claim: &AddressClaim) -> Result<AddressClaimId> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(GUEST_STATIC_CLAIM_DOMAIN);
+    hash.update(&claim.network);
+    hash.update(claim.realm.as_bytes());
+    hash.update(claim.pool.as_bytes());
+    hash.update(&claim.node);
+    hash.update(&address_bytes(claim.address));
+    hash.update(&claim.generation.to_be_bytes());
+    hash.update(&claim.valid_until.to_be_bytes());
+    hash.update(&claim.policy_epoch.to_be_bytes());
+    hash.update(claim.authority_proof.as_bytes());
+    AddressClaimId::try_from(*hash.finalize().as_bytes())
+}
+
 /// Local address lifecycle. `Conflict` is terminal for a static reservation until
 /// governance releases or replaces the competing reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -793,6 +826,35 @@ impl GuestLease {
     }
 }
 
+/// 单地址精确读取结果：只包含本次已验证目标所需的主体与地址代次。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestAddress {
+    pub subject: crate::l3::SubjectIdentity,
+    pub address: IpAddr,
+    pub generation: u64,
+    pub policy_epoch: u64,
+    pub valid_until: u64,
+    pub fixed: bool,
+}
+
+/// 一条节点级 Guest 动态声明在当前 IPAM 状态下的投影。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestDeclarationStatus {
+    pub declaration: management::GuestAddressView,
+    pub phase: Option<Phase>,
+    pub address: Option<IpAddr>,
+    pub effective_address: Option<IpAddr>,
+}
+
+/// 某个本机签发者当前持有的节点级动态 Guest 租约。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestDynamicLease {
+    pub guest_public: [u8; 32],
+    pub pool: PoolId,
+    pub phase: Phase,
+    pub valid_until: u64,
+}
+
 /// Pure, bounded IPAM for exactly one `(Network, Realm)`. Nothing is evicted to make
 /// room: capacity fails closed and terminal phases keep their generation floors. Only a
 /// proof-scoped Guest floor past its immutable signed-Grant bound is reclaimed.
@@ -900,6 +962,237 @@ impl State {
         Some(entries)
     }
 
+    fn guest_static_declaration(
+        &self,
+        claim: &AddressClaim,
+        governance: &management::State,
+        wall: u64,
+    ) -> Option<management::GuestAddressView> {
+        if claim.kind != AddressClaimKind::Guest || claim.realm != self.realm || claim.valid_until <= wall {
+            return None;
+        }
+        if !governance
+            .pool(&claim.pool)
+            .is_some_and(|pool| pool.realm == self.realm && pool.kind == management::PoolKind::Guest)
+        {
+            return None;
+        }
+        governance.guest_addresses().into_iter().find(|declaration| {
+            declaration.realm == self.realm
+                && declaration.pool == claim.pool
+                && declaration.guest_address == Some(claim.address)
+                && declaration.generation == claim.generation
+                && declaration.valid_until == claim.valid_until
+                && declaration.valid_until > wall
+                && node_id(&declaration.guest_public) == claim.node
+                && guest_address_proof(self.network, &declaration.guest_public, declaration.pool)
+                    .is_ok_and(|proof| proof == claim.authority_proof)
+        })
+    }
+
+    fn guest_dynamic_declaration(
+        &self,
+        claim: &AddressClaim,
+        governance: &management::State,
+        wall: u64,
+    ) -> Option<management::GuestAddressView> {
+        if claim.kind != AddressClaimKind::Guest || claim.realm != self.realm || claim.valid_until <= wall {
+            return None;
+        }
+        if !governance
+            .pool(&claim.pool)
+            .is_some_and(|pool| pool.realm == self.realm && pool.kind == management::PoolKind::Guest)
+        {
+            return None;
+        }
+        governance.guest_addresses().into_iter().find(|declaration| {
+            declaration.realm == self.realm
+                && declaration.pool == claim.pool
+                && declaration.guest_address.is_none()
+                && declaration.valid_until >= claim.valid_until
+                && declaration.valid_until > wall
+                && declaration.generation <= claim.generation
+                && node_id(&declaration.guest_public) == claim.node
+                && guest_address_proof(self.network, &declaration.guest_public, declaration.pool)
+                    .is_ok_and(|proof| proof == claim.authority_proof)
+        })
+    }
+
+    fn guest_proposal_declaration(
+        &self,
+        node: NodeId,
+        pool: PoolId,
+        proof: AuthorityProof,
+        governance: &management::State,
+        wall: u64,
+    ) -> Option<management::GuestAddressView> {
+        if governance.is_unavailable() {
+            return None;
+        }
+        if !governance
+            .pool(&pool)
+            .is_some_and(|pool| pool.realm == self.realm && pool.kind == management::PoolKind::Guest)
+        {
+            return None;
+        }
+        governance.guest_addresses().into_iter().find(|declaration| {
+            declaration.realm == self.realm
+                && declaration.pool == pool
+                && declaration.guest_address.is_none()
+                && declaration.valid_until > wall
+                && node_id(&declaration.guest_public) == node
+                && guest_address_proof(self.network, &declaration.guest_public, pool)
+                    .is_ok_and(|expected| expected == proof)
+        })
+    }
+
+    /// 判断一条签名声明是否由当前节点级 Guest 动态声明授权（不涉及旧 per-cap Grant）。
+    pub fn guest_claim_matches_declaration(
+        &self,
+        claim: &AddressClaim,
+        governance: &management::State,
+        wall: u64,
+    ) -> bool {
+        self.guest_dynamic_declaration(claim, governance, wall).is_some()
+    }
+
+    /// 本机签发的节点级 Guest 动态租约；只返回仍匹配当前动态声明且处于活动、
+    /// 待定或冲突阶段的 claim，供续期与显式分配判定。
+    pub fn guest_dynamic_leases(
+        &self,
+        author_public: &[u8; 32],
+        governance: &management::State,
+        wall: u64,
+    ) -> Vec<GuestDynamicLease> {
+        if governance.is_unavailable() {
+            return Vec::new();
+        }
+        let wall = wall.max(self.wall);
+        self.claims
+            .values()
+            .filter_map(|slot| {
+                if slot.claim.kind != AddressClaimKind::Guest
+                    || slot.claim.author_public != *author_public
+                    || !matches!(
+                        slot.phase,
+                        Phase::Proposed | Phase::Tentative | Phase::Active | Phase::Renumbering | Phase::Conflict
+                    )
+                {
+                    return None;
+                }
+                let declaration = self.guest_dynamic_declaration(&slot.claim, governance, wall)?;
+                Some(GuestDynamicLease {
+                    guest_public: declaration.guest_public,
+                    pool: declaration.pool,
+                    phase: slot.phase,
+                    valid_until: slot.claim.valid_until,
+                })
+            })
+            .collect()
+    }
+
+    /// 节点级 Guest 声明及本机当前地址阶段；仅用于有权限的管理诊断。
+    pub fn guest_declaration_statuses(&self, governance: &management::State, wall: u64) -> Vec<GuestDeclarationStatus> {
+        if governance.is_unavailable() {
+            return Vec::new();
+        }
+        let wall = wall.max(self.wall);
+        let mut statuses = Vec::new();
+        for declaration in governance.guest_addresses() {
+            if declaration.realm != self.realm {
+                continue;
+            }
+            let expected = guest_address_proof(self.network, &declaration.guest_public, declaration.pool).ok();
+            let node = crate::identity::node_id(&declaration.guest_public);
+            let mut phase: Option<Phase> = None;
+            let mut address: Option<IpAddr> = None;
+            let mut effective_address: Option<IpAddr> = None;
+            for slot in self.claims.values() {
+                if slot.claim.kind != AddressClaimKind::Guest
+                    || slot.claim.node != node
+                    || slot.claim.pool != declaration.pool
+                    || expected != Some(slot.claim.authority_proof)
+                    || slot.claim.valid_until <= wall
+                    || !matches!(
+                        slot.phase,
+                        Phase::Proposed | Phase::Tentative | Phase::Active | Phase::Renumbering | Phase::Conflict
+                    )
+                {
+                    continue;
+                }
+                if let Some(fixed) = declaration.guest_address
+                    && slot.claim.address != fixed
+                {
+                    continue;
+                }
+                let rank = |phase: Phase| match phase {
+                    Phase::Active => 6,
+                    Phase::Renumbering => 5,
+                    Phase::Tentative => 4,
+                    Phase::Proposed => 3,
+                    Phase::Conflict => 2,
+                    _ => 1,
+                };
+                if phase.is_none_or(|current| rank(slot.phase) > rank(current)) {
+                    phase = Some(slot.phase);
+                    address = Some(slot.claim.address);
+                }
+                if slot.phase == Phase::Active
+                    && self.slot_authorized_at(slot, governance, wall)
+                    && effective_address.is_none()
+                {
+                    effective_address = Some(slot.claim.address);
+                }
+            }
+            statuses.push(GuestDeclarationStatus {
+                declaration,
+                phase,
+                address,
+                effective_address,
+            });
+        }
+        statuses
+    }
+
+    /// 精确读取一个地址对应的 ACTIVE、受治理 Guest 目标；不存在、冲突或未授权统一返回 None。
+    pub fn guest_address_at(&self, address: IpAddr, governance: &management::State, wall: u64) -> Option<GuestAddress> {
+        if governance.is_unavailable() {
+            return None;
+        }
+        let wall = wall.max(self.wall);
+        let mut found = None;
+        for slot in self.claims.values() {
+            if slot.phase != Phase::Active
+                || slot.claim.kind != AddressClaimKind::Guest
+                || slot.claim.address != address
+                || slot.claim.valid_until <= wall
+            {
+                continue;
+            }
+            let declaration = match slot.source {
+                Source::Static => self.guest_static_declaration(&slot.claim, governance, wall)?,
+                Source::Signed => self.guest_dynamic_declaration(&slot.claim, governance, wall)?,
+            };
+            if !self.slot_authorized_at(slot, governance, wall) {
+                continue;
+            }
+            let subject = crate::l3::SubjectIdentity::guest(self.network, declaration.guest_public).ok()?;
+            let value = GuestAddress {
+                subject,
+                address,
+                generation: slot.claim.generation,
+                policy_epoch: slot.claim.policy_epoch,
+                valid_until: slot.claim.valid_until,
+                fixed: slot.source == Source::Static,
+            };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value);
+        }
+        found
+    }
+
     /// Exactly one ACTIVE owner for the address, or nothing.
     pub fn owner(&self, address: IpAddr) -> Option<NodeId> {
         let mut found = None;
@@ -967,6 +1260,9 @@ impl State {
         slot.claim.valid_until > wall
             && match slot.source {
                 Source::Signed => self.authority(&slot.claim, governance, wall).is_ok(),
+                Source::Static if slot.claim.kind == AddressClaimKind::Guest => {
+                    self.guest_static_declaration(&slot.claim, governance, wall).is_some()
+                }
                 Source::Static => governance
                     .member(&slot.claim.node, wall)
                     .is_some_and(|member| member.data),
@@ -1079,6 +1375,12 @@ impl State {
                 && entry.valid_until > self.wall
                 && entry.realm == claim.realm
                 && ((entry.node == claim.node && entry.pool == claim.pool) || entry.address == claim.address)
+        }) || governance.guest_addresses().iter().any(|entry| {
+            entry.valid_until > self.wall
+                && entry.realm == claim.realm
+                && entry.guest_address.is_some()
+                && (entry.guest_address == Some(claim.address)
+                    || (node_id(&entry.guest_public) == claim.node && entry.pool == claim.pool))
         }) {
             return Err(Error::Ipam(crate::IpamError::StaticPinned));
         }
@@ -1116,13 +1418,16 @@ impl State {
         for id in withdrawn {
             self.set(id, Phase::Released, 0);
         }
-        // Only a cap-scoped Guest floor carries a reclaim bound: the immutable signed
-        // Grant expiry every claim of that proof stays at or below. A legacy floor
-        // without a bound stays unbounded and is therefore never reclaimed.
+        // 节点级 Guest 声明以声明期限作为 floor 界限；旧 per-cap Guest 仍以签名 Grant
+        // 的不可变到期时间作为界限，二者不互相解释。
         let lease_bound = if claim.kind == AddressClaimKind::Guest {
-            self.leases
-                .get(&claim.authority_proof)
-                .map_or(0, |lease| lease.grant_expires)
+            if let Some(declaration) = self.guest_dynamic_declaration(&claim, governance, self.wall) {
+                declaration.valid_until
+            } else {
+                self.leases
+                    .get(&claim.authority_proof)
+                    .map_or(0, |lease| lease.grant_expires)
+            }
         } else {
             0
         };
@@ -1255,6 +1560,40 @@ impl State {
         )
     }
 
+    /// 由持有该 Guest 池 `ALLOCATE_ADDRESSES` 的成员为其签发节点级动态租约；
+    /// 具体地址由 IPAM 在该池内选取，Guest 自身不选址也不能自报。
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_guest_with_preference(
+        &mut self,
+        identity: &Identity,
+        governance: &management::State,
+        guest_public: [u8; 32],
+        pool: PoolId,
+        preference: DynamicPreference,
+        valid_until: u64,
+        wall: u64,
+        now: u64,
+    ) -> Result<AddressClaim> {
+        let subject = crate::l3::SubjectIdentity::guest(self.network, guest_public)?;
+        let node = node_id(&subject.public());
+        let proof = guest_address_proof(self.network, &guest_public, pool)?;
+        self.propose_claim(
+            identity,
+            governance,
+            Allocation {
+                pool,
+                authority_proof: proof,
+            },
+            Proposal {
+                guest: Some(node),
+                preference,
+                valid_until,
+            },
+            wall,
+            now,
+        )
+    }
+
     fn propose_claim(
         &mut self,
         identity: &Identity,
@@ -1299,6 +1638,9 @@ impl State {
         }
         let author = management::principal_id(&identity.public());
         let author_node = identity.id();
+        let guest_decl = guest.and_then(|node| {
+            self.guest_proposal_declaration(node, allocation.pool, allocation.authority_proof, governance, wall)
+        });
         let mut expires = match guest {
             // Ordinary Dynamic still needs the exact Root grant it names.
             None => {
@@ -1344,23 +1686,27 @@ impl State {
         let node = match guest {
             None => author_node,
             Some(node) => {
-                let lease = *self
-                    .leases
-                    .get(&allocation.authority_proof)
-                    .ok_or(Error::Ipam(crate::IpamError::GuestLeaseMissing))?;
-                if lease.node != node || lease.principal != author || lease.expires <= wall {
-                    return Err(Error::Ipam(crate::IpamError::GuestAllocator));
-                }
                 if governance.member(&node, wall).is_some() {
                     return Err(Error::Ipam(crate::IpamError::GuestIsMember));
                 }
-                let policy = governance
-                    .guest_policy(&lease.resource)
-                    .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
-                    .ok_or(Error::Ipam(crate::IpamError::GuestPolicyDenied))?;
-                expires = expires
-                    .min(lease.expires)
-                    .min(wall.saturating_add(u64::from(policy.max_lease_secs)));
+                if let Some(declaration) = guest_decl {
+                    expires = expires.min(declaration.valid_until);
+                } else {
+                    let lease = *self
+                        .leases
+                        .get(&allocation.authority_proof)
+                        .ok_or(Error::Ipam(crate::IpamError::GuestLeaseMissing))?;
+                    if lease.node != node || lease.principal != author || lease.expires <= wall {
+                        return Err(Error::Ipam(crate::IpamError::GuestAllocator));
+                    }
+                    let policy = governance
+                        .guest_policy(&lease.resource)
+                        .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
+                        .ok_or(Error::Ipam(crate::IpamError::GuestPolicyDenied))?;
+                    expires = expires
+                        .min(lease.expires)
+                        .min(wall.saturating_add(u64::from(policy.max_lease_secs)));
+                }
                 node
             }
         };
@@ -1386,11 +1732,28 @@ impl State {
             state.tick(governance, wall, now)?;
         }
         let current = refreshed.as_ref().unwrap_or(self);
-        let reservations: Vec<_> = governance
+        let mut reservations: Vec<_> = governance
             .claims()
             .into_iter()
             .filter(|claim| claim.kind.is_static() && claim.realm == self.realm && claim.valid_until > self.wall)
             .collect();
+        reservations.extend(governance.guest_addresses().into_iter().filter_map(|declaration| {
+            if declaration.realm != self.realm || declaration.valid_until <= self.wall {
+                return None;
+            }
+            let address = declaration.guest_address?;
+            Some(management::AddressClaimView {
+                claim: declaration.claim,
+                realm: declaration.realm,
+                pool: declaration.pool,
+                node: node_id(&declaration.guest_public),
+                address,
+                kind: AddressClaimKind::Guest,
+                generation: declaration.generation,
+                valid_until: declaration.valid_until,
+                op: declaration.op,
+            })
+        }));
         // A missing floor stays missing: a synthetic zero-generation placeholder must
         // never reach the image, because it is no claim a successor could honor.
         let floor = current.floors.get(&key).copied();
@@ -1399,6 +1762,9 @@ impl State {
         let policy_epoch = self
             .policy_epoch(governance, allocation.pool)
             .ok_or(Error::ManagementState(crate::ManagementStateError::UnknownPool))?;
+        let generation = floor
+            .map_or(1, |floor| floor.generation.saturating_add(1))
+            .max(guest_decl.map_or(0, |declaration| declaration.generation));
         let claim = AddressClaim::signed(
             identity,
             AddressClaimFields {
@@ -1409,7 +1775,7 @@ impl State {
                 address,
                 kind,
                 policy_epoch,
-                generation: floor.map_or(1, |floor| floor.generation.saturating_add(1)),
+                generation,
                 valid_until: expires,
                 authority_proof: allocation.authority_proof,
             },
@@ -1730,6 +2096,38 @@ impl State {
                     live.insert(id, claim);
                 }
             }
+            for view in governance.guest_addresses() {
+                if view.realm != self.realm {
+                    continue;
+                }
+                let Some(address) = view.guest_address else {
+                    continue;
+                };
+                let Ok(proof) = guest_address_proof(self.network, &view.guest_public, view.pool) else {
+                    continue;
+                };
+                let Some(policy_epoch) = self.policy_epoch(governance, view.pool) else {
+                    continue;
+                };
+                let claim = AddressClaim {
+                    network: governance.network(),
+                    realm: view.realm,
+                    pool: view.pool,
+                    node: node_id(&view.guest_public),
+                    address,
+                    kind: AddressClaimKind::Guest,
+                    policy_epoch,
+                    generation: view.generation,
+                    valid_until: view.valid_until,
+                    authority_proof: proof,
+                    author_public: [0; 32],
+                    signature: [0; 64],
+                };
+                if self.static_valid(&claim, governance) {
+                    let id = guest_static_claim_id(&claim)?;
+                    live.insert(id, claim);
+                }
+            }
         }
         let stale: Vec<AddressClaimId> = self
             .claims
@@ -1781,6 +2179,9 @@ impl State {
         }
         if self.policy_epoch(governance, claim.pool) != Some(claim.policy_epoch) {
             return false;
+        }
+        if claim.kind == AddressClaimKind::Guest {
+            return self.guest_static_declaration(claim, governance, self.wall).is_some();
         }
         governance
             .member(&claim.node, self.wall)
@@ -2112,6 +2513,11 @@ impl State {
             return Err(Error::Ipam(crate::IpamError::ClaimExpired));
         }
         let principal = management::principal_id(&claim.author_public);
+        let guest_declaration = if claim.kind == AddressClaimKind::Guest {
+            self.guest_dynamic_declaration(claim, governance, wall)
+        } else {
+            None
+        };
         // A Guest cap reference is not a Root grant: the signing host must still hold
         // ALLOCATE_ADDRESSES on this exact pool in the current Root configuration.
         let mut limit = match claim.kind {
@@ -2153,6 +2559,9 @@ impl State {
             }
         };
         limit = limit.min(wall.saturating_add(u64::from(pool.lease_secs)));
+        if let Some(declaration) = guest_declaration {
+            limit = limit.min(declaration.valid_until);
+        }
         if claim.valid_until > limit {
             return Err(Error::Ipam(crate::IpamError::ClaimTerm));
         }
@@ -2166,25 +2575,34 @@ impl State {
                 }
             }
             AddressClaimKind::Guest => {
-                let lease = self
-                    .leases
-                    .get(&claim.authority_proof)
-                    .ok_or(Error::Ipam(crate::IpamError::GuestLeaseMissing))?;
-                if lease.network != self.network || lease.node != claim.node || lease.principal != principal {
-                    return Err(Error::Ipam(crate::IpamError::GuestAllocator));
-                }
-                if claim.valid_until > lease.expires {
-                    return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
-                }
-                if governance.member(&claim.node, wall).is_some() {
-                    return Err(Error::Ipam(crate::IpamError::GuestIsMember));
-                }
-                let policy = governance
-                    .guest_policy(&lease.resource)
-                    .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
-                    .ok_or(Error::Ipam(crate::IpamError::GuestPolicyDenied))?;
-                if claim.valid_until > wall.saturating_add(u64::from(policy.max_lease_secs)) {
-                    return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
+                if let Some(declaration) = guest_declaration {
+                    if claim.valid_until > declaration.valid_until {
+                        return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
+                    }
+                    if governance.member(&claim.node, wall).is_some() {
+                        return Err(Error::Ipam(crate::IpamError::GuestIsMember));
+                    }
+                } else {
+                    let lease = self
+                        .leases
+                        .get(&claim.authority_proof)
+                        .ok_or(Error::Ipam(crate::IpamError::GuestLeaseMissing))?;
+                    if lease.network != self.network || lease.node != claim.node || lease.principal != principal {
+                        return Err(Error::Ipam(crate::IpamError::GuestAllocator));
+                    }
+                    if claim.valid_until > lease.expires {
+                        return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
+                    }
+                    if governance.member(&claim.node, wall).is_some() {
+                        return Err(Error::Ipam(crate::IpamError::GuestIsMember));
+                    }
+                    let policy = governance
+                        .guest_policy(&lease.resource)
+                        .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
+                        .ok_or(Error::Ipam(crate::IpamError::GuestPolicyDenied))?;
+                    if claim.valid_until > wall.saturating_add(u64::from(policy.max_lease_secs)) {
+                        return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
+                    }
                 }
             }
             _ => {
