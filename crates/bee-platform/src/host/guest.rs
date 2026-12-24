@@ -7,7 +7,7 @@ use bee_core::{
     service::leaf::{Endpoint, Mapping},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     os::unix::fs::MetadataExt,
     process::{Command, Stdio},
@@ -189,9 +189,68 @@ impl Scope {
 pub struct Network {
     scope: Scope,
     undos: Vec<Vec<String>>,
+    return_routes: BTreeMap<IpAddr, Vec<String>>,
     sockets: Vec<Vec<String>>,
     aborted: bool,
 }
+fn l3_changes(locals: &[IpAddr], routes: &[CidrPrefix]) -> Result<Vec<Change>> {
+    if locals.is_empty() || locals.len() > 2 {
+        return Err(Error::Invalid("L3_ROUTE_SCOPE"));
+    }
+    let mut families = [false; 2];
+    for local in locals {
+        let index = usize::from(local.is_ipv6());
+        if families[index] || local.is_unspecified() {
+            return Err(Error::Invalid("L3_ROUTE_SCOPE"));
+        }
+        families[index] = true;
+    }
+    let mut changes = Vec::new();
+    for local in locals {
+        let v6 = local.is_ipv6();
+        let width = if v6 { 128 } else { 32 };
+        let mut add = if v6 { vec!["-6".to_owned()] } else { Vec::new() };
+        add.extend([
+            "address".to_owned(),
+            "add".to_owned(),
+            format!("{local}/{width}"),
+            "dev".to_owned(),
+            "bee-guest0".to_owned(),
+        ]);
+        if v6 {
+            add.push("nodad".to_owned());
+        }
+        let mut undo = add.clone();
+        undo[usize::from(v6) + 1] = "del".to_owned();
+        changes.push(Change { add, undo });
+    }
+    for route in routes {
+        let v6 = route.addr().is_ipv6();
+        let Some(local) = locals.iter().find(|local| local.is_ipv6() == v6) else {
+            return Err(Error::Invalid("L3_ROUTE_SCOPE"));
+        };
+        if route.is_default() || !route.routable() {
+            return Err(Error::Invalid("L3_ROUTE_SCOPE"));
+        }
+        let mut add = if v6 { vec!["-6".to_owned()] } else { Vec::new() };
+        add.extend([
+            "route".to_owned(),
+            "add".to_owned(),
+            route.to_string(),
+            "dev".to_owned(),
+            "bee-guest0".to_owned(),
+            "src".to_owned(),
+            local.to_string(),
+            "advmss".to_owned(),
+            "1096".to_owned(),
+        ]);
+        let mut undo = add.clone();
+        undo[usize::from(v6) + 1] = "del".to_owned();
+        changes.push(Change { add, undo });
+    }
+    Ok(changes)
+}
+
 impl Network {
     pub fn open(pid: u32, inode: u64, mapping: Mapping, endpoint: Endpoint) -> Result<Self> {
         Self::open_in(Scope::Sibling(pid, inode), mapping, endpoint)
@@ -211,6 +270,152 @@ impl Network {
         ]);
         resource::check_guest_binding(policy, &addresses, &routes, endpoints, Instant::now() + TIMEOUT)?;
         Self::open_in(Scope::Current(device), mapping, Endpoint::Member)
+    }
+
+    /// 在 Guest 自己的业务 namespace 中安装一个或两个 Guest 地址与按授权范围的路由，
+    /// 不覆盖默认路由；用于节点级 L3 TUN 运行路径。
+    pub fn open_l3(pid: u32, inode: u64, locals: &[IpAddr], routes: &[CidrPrefix]) -> Result<Self> {
+        let changes = l3_changes(locals, routes)?;
+        let scope = Scope::Sibling(pid, inode);
+        Self::install_l3(scope, changes)
+    }
+
+    /// 无专门业务 namespace 时，在当前 network namespace 安装同一组 Guest 地址和路由；
+    /// 只供已经由调用方隔离的运行环境使用，绝不修改宿主的默认路由或防火墙。
+    pub fn open_l3_current(locals: &[IpAddr], routes: &[CidrPrefix]) -> Result<Self> {
+        let device = Device::current()?;
+        let changes = l3_changes(locals, routes)?;
+        Self::install_l3(Scope::Current(device), changes)
+    }
+
+    fn install_l3(scope: Scope, changes: Vec<Change>) -> Result<Self> {
+        let undos = scope.run(move || {
+            scope.command(
+                "ip",
+                &[
+                    "link".to_owned(),
+                    "set".to_owned(),
+                    "bee-guest0".to_owned(),
+                    "up".to_owned(),
+                ],
+            )?;
+            let mut undos: Vec<Vec<String>> = Vec::new();
+            for change in changes {
+                if let Err(error) = scope.command("ip", &change.add) {
+                    for undo in undos.iter().rev() {
+                        let _ = scope.command("ip", undo);
+                    }
+                    return Err(error);
+                }
+                undos.push(change.undo);
+            }
+            Ok(undos)
+        })?;
+        Ok(Self {
+            scope,
+            undos,
+            return_routes: BTreeMap::new(),
+            sockets: Vec::new(),
+            aborted: false,
+        })
+    }
+
+    /// 仅入站业务交付前安装一条精确到对端 IP 的回程路由；只走本机专用 bee-guest0，
+    /// 不安装默认路由或覆盖已有路由，随 Network 结束精确撤销。
+    pub fn add_return_route(&mut self, local: IpAddr, remote: IpAddr) -> Result<()> {
+        if local.is_unspecified() || remote.is_unspecified() || local.is_ipv4() != remote.is_ipv4() || self.aborted {
+            return Err(Error::Invalid("L3_ROUTE_SCOPE"));
+        }
+        let v6 = remote.is_ipv6();
+        let width = if v6 { 128 } else { 32 };
+        let mut add = if v6 { vec!["-6".to_owned()] } else { Vec::new() };
+        add.extend([
+            "route".to_owned(),
+            "add".to_owned(),
+            format!("{remote}/{width}"),
+            "dev".to_owned(),
+            "bee-guest0".to_owned(),
+            "src".to_owned(),
+            local.to_string(),
+            "advmss".to_owned(),
+            "1096".to_owned(),
+        ]);
+        let mut undo = add.clone();
+        undo[usize::from(v6) + 1] = "del".to_owned();
+        let scope = self.scope;
+        scope.run(move || scope.command("ip", &add))?;
+        self.undos.push(undo.clone());
+        self.return_routes.insert(remote, undo);
+        Ok(())
+    }
+
+    /// 回收一条由 add_return_route 安装的精确回程路由；失败时保留在 Drop 清除集合中。
+    pub fn remove_return_route(&mut self, remote: IpAddr) -> Result<()> {
+        let Some(undo) = self.return_routes.get(&remote).cloned() else {
+            return Ok(());
+        };
+        let scope = self.scope;
+        let removal = undo.clone();
+        scope.run(move || scope.command("ip", &removal))?;
+        self.return_routes.remove(&remote);
+        self.undos.retain(|entry| entry != &undo);
+        Ok(())
+    }
+
+    /// 在 Member 已拥有的 TUN namespace 中安装一条精确到 Guest 地址的回报路由；
+    /// 删除整个授权/会话时由 [`Network`] 的 Drop 精确撤销。
+    pub fn open_route_current(device: Device, remote: IpAddr, source: Option<IpAddr>, policy: &Config) -> Result<Self> {
+        device.check()?;
+        policy.check_guest_addresses(std::iter::once(remote))?;
+        let v6 = remote.is_ipv6();
+        let width = if v6 { 128 } else { 32 };
+        let mut add = if v6 { vec!["-6".to_owned()] } else { Vec::new() };
+        add.extend([
+            "route".to_owned(),
+            "add".to_owned(),
+            format!("{remote}/{width}"),
+            "dev".to_owned(),
+            "bee-guest0".to_owned(),
+        ]);
+        if let Some(source) = source {
+            if source.is_ipv4() != remote.is_ipv4() {
+                return Err(Error::Invalid("L3_ROUTE_SCOPE"));
+            }
+            add.extend(["src".to_owned(), source.to_string()]);
+        }
+        let mut undo = add.clone();
+        undo[usize::from(v6) + 1] = "del".to_owned();
+        let changes = vec![Change { add, undo }];
+        let scope = Scope::Current(device);
+        let undos = scope.run(move || {
+            scope.command(
+                "ip",
+                &[
+                    "link".to_owned(),
+                    "set".to_owned(),
+                    "bee-guest0".to_owned(),
+                    "up".to_owned(),
+                ],
+            )?;
+            let mut undos: Vec<Vec<String>> = Vec::new();
+            for change in changes {
+                if let Err(error) = scope.command("ip", &change.add) {
+                    for undo in undos.iter().rev() {
+                        let _ = scope.command("ip", undo);
+                    }
+                    return Err(error);
+                }
+                undos.push(change.undo);
+            }
+            Ok(undos)
+        })?;
+        Ok(Self {
+            scope,
+            undos,
+            return_routes: BTreeMap::new(),
+            sockets: Vec::new(),
+            aborted: false,
+        })
     }
 
     fn open_in(scope: Scope, mapping: Mapping, endpoint: Endpoint) -> Result<Self> {
@@ -265,6 +470,7 @@ impl Network {
         Ok(Self {
             scope,
             undos,
+            return_routes: BTreeMap::new(),
             sockets,
             aborted: false,
         })

@@ -83,6 +83,7 @@ mod fs;
 mod install_fault;
 #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
 pub mod joint;
+pub mod l3;
 #[cfg(any(target_os = "linux", windows))]
 pub mod management;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]

@@ -38,7 +38,6 @@ fn non_zero<const N: usize>(field: &'static str, bytes: &[u8; N]) -> Result<()> 
     Ok(())
 }
 
-const GUEST_ID_DOMAIN: &[u8] = b"mesh-guest-id-v1\0";
 const GUEST_SERVICE_DOMAIN: &[u8] = b"mesh-guest-service-id-v1\0";
 const GRANT_PREFIX: usize = 128;
 const CAP_LEN: usize = 85;
@@ -47,14 +46,8 @@ const MAX_CONNECTIONS: u16 = 16;
 const CONSENT_LEN: usize = 106;
 const REVOCATION_LEN: usize = 33;
 
-/// GuestID: BLAKE3(`mesh-guest-id-v1\0` || NetworkID || GuestPublic), 32 bytes.
-pub fn guest_id(network: NetworkId, guest_public: &[u8; 32]) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(GUEST_ID_DOMAIN);
-    hash.update(&network);
-    hash.update(guest_public);
-    *hash.finalize().as_bytes()
-}
+/// GuestID 派生由 [`crate::l3::guest_id`] 统一持有，旧模块路径保留重导出。
+pub use crate::l3::guest_id;
 
 /// GuestLocalResourceID, first 16 bytes: BLAKE3(`mesh-guest-service-id-v1\0` ||
 /// NetworkID || GuestID || LocalServiceID).

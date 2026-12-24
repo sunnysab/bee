@@ -23,6 +23,7 @@ mod host_error;
 pub mod identity;
 pub mod ipam;
 mod ipam_error;
+pub mod l3;
 pub mod label;
 mod label_error;
 pub mod management;

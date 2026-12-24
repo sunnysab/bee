@@ -39,6 +39,16 @@ pub struct Identity {
     private: Zeroizing<Vec<u8>>,
     public_dh: [u8; 32],
 }
+impl Clone for Identity {
+    fn clone(&self) -> Self {
+        Self {
+            signing: self.signing.clone(),
+            id: self.id,
+            private: self.private.clone(),
+            public_dh: self.public_dh,
+        }
+    }
+}
 impl Identity {
     pub fn generate() -> Result<Self> {
         let seed = Zeroizing::new(random::<32>()?);

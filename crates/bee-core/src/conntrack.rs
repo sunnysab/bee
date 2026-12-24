@@ -417,6 +417,47 @@ impl Conntrack {
         self.advance_policy(scope, version, Some(before), after, affected);
     }
 
+    /// L3 证明续期时保留仍被新规则覆盖的既有流，避免长连接在证明续期边界被清空。
+    pub fn renew_scope(&mut self, scope: [u8; 32], version: u64, rules: &RuleSet, wall_deadline: u64) {
+        let policy = self.policies.entry(scope).or_insert_with(|| ScopePolicy {
+            version,
+            ..ScopePolicy::default()
+        });
+        if version <= policy.version {
+            return;
+        }
+        policy.version = version;
+        policy.static_cutoff = None;
+        policy.observed = None;
+        policy.rule_cutoffs.clear();
+        let entries = &rules.entries;
+        self.entries.retain(|flow, entry| {
+            if flow.context != scope {
+                return true;
+            }
+            let covered = entries.iter().any(|rule| {
+                if rule.context != scope {
+                    return false;
+                }
+                // 成员规则始终按发起方向记录；入站方向的既有流在续期时也要能匹配同一规则。
+                let mut candidate = *flow;
+                candidate.direction = rule.init_direction;
+                rule.matches(candidate)
+            });
+            if covered {
+                entry.version = version;
+                entry.wall_deadline = entry.wall_deadline.max(wall_deadline);
+                entry.policy_cutoff = None;
+            }
+            covered
+        });
+        self.expirations = self
+            .entries
+            .iter()
+            .map(|(flow, entry)| (entry.expiry(), *flow))
+            .collect();
+    }
+
     fn advance_policy(
         &mut self,
         scope: [u8; 32],

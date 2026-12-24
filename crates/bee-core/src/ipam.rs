@@ -526,7 +526,7 @@ fn ula(address: &Ipv6Addr) -> bool {
     address.octets()[0] == 0xfd
 }
 
-fn validate_address(address: IpAddr) -> Result<()> {
+pub(crate) fn validate_address(address: IpAddr) -> Result<()> {
     match address {
         IpAddr::V4(v4) => {
             if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_loopback() || v4.is_link_local() {

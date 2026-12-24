@@ -2,7 +2,7 @@
 use crate::RpcFailure;
 use crate::control::FUTURE_ISSUE_SKEW_SECS;
 use crate::fragment::AuthenticatedFragment;
-use crate::identity::{Identity, NOISE, Trust};
+use crate::identity::{Identity, NOISE, Trust, node_id};
 use crate::replay::Replay;
 use crate::{
     DecodeError, EpochId, Error, NetworkId, NodeId, PathId, Result, SessionError, SessionScope,
@@ -93,6 +93,8 @@ pub struct Handshake {
     mode: Mode,
     contribution: Option<Zeroizing<[u8; 32]>>,
     peer_contribution: Option<Zeroizing<[u8; 32]>>,
+    /// L3 握手只保存已验签证明对应的对端公钥和 Noise 静态公钥，不接受裸参数。
+    l3_peer: Option<([u8; 32], [u8; 32])>,
 }
 impl Handshake {
     pub fn new(
@@ -115,6 +117,44 @@ impl Handshake {
         now: u64,
     ) -> Result<Self> {
         Self::build(local, trust, peer, is_initiator, handshake, Mode::NeighborAuth, now)
+    }
+
+    /// 以已验证的 L3 证明和本机端点构造最小 Noise XX 会话；不读取成员表或治理副本。
+    pub fn new_l3(
+        local: &Identity,
+        local_endpoint: crate::l3::L3Endpoint,
+        proof: &crate::l3::VerifiedL3Proof,
+        is_initiator: bool,
+        handshake: PathId,
+        wall: u64,
+    ) -> Result<Self> {
+        let network = proof.network();
+        local_endpoint.validate(network)?;
+        if local_endpoint.subject().public() != local.public()
+            || local_endpoint.noise() != local.noise_public()
+            || network == [0; 6]
+        {
+            return Err(Error::Invalid("L3_HANDSHAKE_IDENTITY"));
+        }
+        let (expected, peer) = if is_initiator {
+            (proof.initiator(), proof.target())
+        } else {
+            (proof.target(), proof.initiator())
+        };
+        if local_endpoint != expected || peer == local_endpoint {
+            return Err(Error::Invalid("L3_HANDSHAKE_DIRECTION"));
+        }
+        let peer_id = node_id(&peer.subject().public());
+        let mut state = Self::build_scoped(
+            local,
+            (SessionScope::L3(network), network),
+            (peer_id, is_initiator),
+            handshake,
+            Mode::EndToEnd,
+            wall,
+        )?;
+        state.l3_peer = Some((peer.subject().public(), peer.noise()));
+        Ok(state)
     }
 
     fn build(
@@ -228,6 +268,7 @@ impl Handshake {
                 None
             },
             peer_contribution: None,
+            l3_peer: None,
         })
     }
     pub fn write(&mut self) -> Result<Vec<u8>> {
@@ -266,6 +307,31 @@ impl Handshake {
                 return Err(Error::Rpc(RpcFailure::DataDenied));
             }
             Ok(u64::MAX)
+        })
+    }
+
+    /// 读取 L3 会话握手消息：证书必须精确绑定构造握手时已验证证明中的主体公钥和 Noise 静态公钥。
+    pub fn read_l3(&mut self, message: &[u8], now: u64) -> Result<()> {
+        let Some((peer_public, peer_noise)) = self.l3_peer else {
+            return Err(Error::Invalid("BAD_L3_SIGNAL"));
+        };
+        let SessionScope::L3(network) = self.scope else {
+            return Err(Error::Invalid("BAD_L3_SIGNAL"));
+        };
+        if peer_public == [0; 32] || peer_noise == [0; 32] || self.mode != Mode::EndToEnd {
+            return Err(Error::Invalid("BAD_L3_SIGNAL"));
+        }
+        let peer = node_id(&peer_public);
+        self.read_payload(message, |certificate, expected, remote| {
+            if expected != peer || remote != peer_noise {
+                return Err(Error::Invalid("L3_IDENTITY_MISMATCH"));
+            }
+            crate::identity::verify_certificate(certificate, network, remote, now, |public, input, signature| {
+                if *public != peer_public {
+                    return Err(Error::Invalid("L3_IDENTITY_MISMATCH"));
+                }
+                crate::identity::verify_signature(public, input, signature)
+            })
         })
     }
 
