@@ -2,6 +2,22 @@
 
 本文件记录面向用户的变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。更早的打包记录见 [packaging/debian/changelog](packaging/debian/changelog)。
 
+## [0.6.3](https://github.com/sunnysab/bee/releases/tag/v0.6.3) - 2026-12-24
+
+### 变更
+
+- 跨网关系入口支持通过公共 Mainline DHT 发现：发现策略新增 `--dht off|lookup|announce`，本机可用 `bee peering set-dht` 登记关系发现密钥与绑定；固定入口和签发服务提示优先于 DHT 提示，DHT 候选须经入口确认后才用于目录查询。
+- 支持分别管理固定入口、DHT 提示和签发服务入口的有效期与确认状态，新增 `bee peering remove-bootstrap-endpoint`，本地发现控制与治理权限取交集。
+- 目标成员直连不可达时，同一关系内具备 `access_forward` 的目标网活动成员可转交端到端关系握手与业务密文；中继成员不解析内层 IP、端口、凭据或业务载荷，目标成员继续独立执行访问、流、包和服务 ACL 检查。
+- 统一隧道 MTU 预算：按实际绑定地址族、活动关系与隐私会话计算 TUN MTU，关系与隐私路径探测按本地出口和封装开销收缩，路径 MTU 只接受更新代次的有效回复。
+
+### 修复
+
+- 目录查询按来源记录候选并优先最近验证的入口；回程候选仅在完成成员身份握手后生效，`PDQ1` 观察按有界队列和代次调度。目录刷新会重新记录回复源地址，不再把已有成员候选当作本地保护地址。
+- 关系会话在成员凭据续签期间保留旧会话，握手完成后原子替换，跨过凭据截止时间的长连接保持不中断。
+- 修正 ICMP 回包与已存请求流的匹配，使已授权请求对应的回包通过流表检查。
+- 修正 Windows 发送超过路径 MTU 的 UDP 探测帧时因禁止分片失败的问题，必要时允许系统分片并重试。
+
 ## [0.6.0](https://github.com/sunnysab/bee/releases/tag/v0.6.0) - 2026-12-24
 
 ### 变更

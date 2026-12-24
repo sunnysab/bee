@@ -1,3 +1,11 @@
+bee (0.6.3) unstable; urgency=medium
+
+  * 跨网关系入口支持通过公共 Mainline DHT 发现，新增发现策略 DHT 权限、本机绑定、入口确认和候选来源管理。
+  * 支持目标网成员在直连不可达时转交端到端关系握手与业务密文，目标成员独立执行访问与 ACL 检查。
+  * 统一隧道 MTU 预算与关系路径探测，修正目录回程地址刷新、会话续签、ICMP 回包匹配和 Windows UDP 分片。
+
+ -- Bee Mesh contributors <i@sunnysab.cn>  Thu, 24 Dec 2026 21:00:00 +0800
+
 bee (0.6.0) unstable; urgency=medium
 
   * 统一跨网 Peering 关系、发现、访问、中继与资源策略；普通成员按需自动申请和续签材料。
