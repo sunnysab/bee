@@ -701,7 +701,11 @@ impl Plane {
                 if self.outgoing.len() >= QUEUE {
                     return Err(Error::Rpc(RpcFailure::ManagementQueueFull));
                 }
-                let response = node.answer_peering_service_request(peer, &parsed, wall)?;
+                let held = self.signer.take();
+                node.management_signer_override = held;
+                let answered = node.answer_peering_service_request(peer, &parsed, wall);
+                self.signer = node.management_signer_override.take();
+                let response = answered?;
                 let packet = self.packet(Message::PeeringServiceResponse {
                     request_id,
                     response: response.encode()?,
@@ -710,7 +714,11 @@ impl Plane {
                 return Ok(());
             }
             Message::PeeringServiceResponse { request_id, response } => {
-                return node.receive_peering_service_response(peer, request_id, &response, wall, now);
+                let held = self.signer.take();
+                node.management_signer_override = held;
+                let received = node.receive_peering_service_response(peer, request_id, &response, wall, now);
+                self.signer = node.management_signer_override.take();
+                return received;
             }
             _ => {}
         }
@@ -1925,7 +1933,9 @@ impl Node {
 
     /// Last durable facts for diagnostics; use authorized_config for enforcing current access.
     pub(crate) fn management_signer(&self) -> Option<&Identity> {
-        self.management_plane.as_ref().and_then(|plane| plane.signer.as_ref())
+        self.management_signer_override
+            .as_ref()
+            .or_else(|| self.management_plane.as_ref().and_then(|plane| plane.signer.as_ref()))
     }
 
     pub fn management_state(&self) -> Option<&State> {

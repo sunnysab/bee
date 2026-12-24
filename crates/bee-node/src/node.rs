@@ -198,6 +198,9 @@ pub struct Node {
     member_firewall: Option<Box<member_firewall::Policy>>,
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) management_plane: Option<management::Plane>,
+    /// Transient signer owner while the management plane is borrowed by a receive call.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) management_signer_override: Option<Identity>,
     #[cfg(any(target_os = "linux", windows))]
     pub(crate) enrollment: Option<enrollment::Enrollment>,
     #[cfg(target_os = "linux")]
