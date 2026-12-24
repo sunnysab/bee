@@ -70,6 +70,13 @@ pub(crate) struct EnforcementState {
     #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
     pub(crate) entry_confirmations:
         BTreeMap<(PeeringRelationId, usize, std::net::SocketAddr), super::relation_dht::EntryConfirmation>,
+    /// 每位分别记录 DHT 可用来源：目录、可发送入口、活动路径；任一来源从可用转为不可用都触发提前刷新。
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) relation_dht_availability: BTreeMap<PeeringRelationId, u8>,
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) relation_dht_quota: super::relation_dht::RelationDhtQuota,
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) relation_dht_clock: Option<(u64, std::time::Instant)>,
     pub(crate) directory_requested: BTreeMap<PeeringRelationId, u64>,
     pub(crate) directory_refreshed: BTreeMap<PeeringRelationId, u64>,
     pub(crate) access_requested: BTreeMap<AccessRequest, u64>,

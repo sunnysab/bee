@@ -544,7 +544,7 @@ impl Node {
                 .peering
                 .enforcement
                 .endpoints
-                .select_sendable(relation, wall, &generations, PEERING_SERVICE_ENDPOINT_LIMIT)
+                .select_publishable(relation, wall, &generations, PEERING_SERVICE_ENDPOINT_LIMIT)
                 .into_iter()
                 .map(|(_, endpoint)| endpoint)
                 .collect::<Vec<_>>();

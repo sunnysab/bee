@@ -16,6 +16,8 @@ mod privacy_member;
 mod privacy_wire;
 #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
 mod relation_dht;
+#[cfg(any(target_os = "linux", windows))]
+mod relation_dht_runtime;
 mod relation_wire;
 mod service;
 #[cfg(any(target_os = "linux", windows))]

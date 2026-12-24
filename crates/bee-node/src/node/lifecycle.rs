@@ -190,6 +190,8 @@ impl Node {
             self.peering.enforcement.relation_dht_status.clear();
             self.peering.enforcement.relation_dht_effective.clear();
             self.peering.enforcement.entry_confirmations.clear();
+            self.peering.enforcement.relation_dht_availability.clear();
+            self.peering.enforcement.relation_dht_clock = None;
             self.peering.enforcement.relation_dht_sent.clear();
             self.peering.enforcement.relation_dht_sent_at = 0;
         }
