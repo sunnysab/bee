@@ -91,6 +91,7 @@ impl Node {
     pub(crate) fn peering_material_tick(&mut self, wall: u64, now: u64) -> Result<()> {
         let (relations, inactive) = {
             let Some(state) = self.management_state() else {
+                self.peering_directory_return_tick(wall, now);
                 return Ok(());
             };
             let local_network = state.network();
@@ -190,6 +191,10 @@ impl Node {
                     first_error = Some(error);
                 }
             }
+        }
+        self.peering_directory_return_tick(wall, now);
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(())
     }

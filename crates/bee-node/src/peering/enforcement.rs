@@ -79,6 +79,7 @@ pub(crate) struct EnforcementState {
     pub(crate) relation_dht_clock: Option<(u64, std::time::Instant)>,
     pub(crate) directory_requested: BTreeMap<PeeringRelationId, u64>,
     pub(crate) directory_refreshed: BTreeMap<PeeringRelationId, u64>,
+    pub(crate) directory_return: super::directory::ReturnPathState,
     pub(crate) access_requested: BTreeMap<AccessRequest, u64>,
     pub(crate) issuer_delegations: BTreeMap<PeeringRelationId, PeeringIssuerDelegation>,
     pub(crate) relation_wire: super::relation_wire::RelationWireState,
@@ -187,6 +188,7 @@ impl EnforcementState {
             self.flows.remove_relation(relation);
             self.flow_decisions.retain(|key, _| key.relation != relation);
             self.relation_wire.revoke_access(relation);
+            self.directory_return.clear_relation(relation);
             self.service.revoke_pending(relation);
         }
         if matches!(
@@ -207,6 +209,7 @@ impl EnforcementState {
             self.directory.clear_relation(relation);
             self.directory_requested.remove(&relation);
             self.directory_refreshed.remove(&relation);
+            self.directory_return.clear_relation(relation);
             self.access_requested.retain(|request, _| request.relation != relation);
             self.service.revoke_relation(relation);
             self.relation_wire.revoke_relation(relation);
@@ -230,6 +233,7 @@ impl EnforcementState {
         self.directory.clear_relation(relation);
         self.directory_requested.remove(&relation);
         self.directory_refreshed.remove(&relation);
+        self.directory_return.clear_relation(relation);
         self.access_requested.retain(|request, _| request.relation != relation);
         self.service.revoke_relation(relation);
         self.relation_wire.revoke_relation(relation);

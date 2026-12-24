@@ -329,6 +329,8 @@ Guest 与目标 Member 使用独立的 Noise TCP 凭证拉取，不使用 Mesh �
 
 关系会话与隐私成员会话使用 Noise_XX：`RLH1` 携带 `relation[32] || peer[32] || message_len:u16 || handshake_message`；`RLT1` 携带 `relation[32] || nonce:u64 || ciphertext_len:u16 || ciphertext`。传输层使用显式 nonce 的无状态 Noise 传输状态，接收方维护 128 位重放窗口，因此丢包、乱序和大跨度 nonce 前进不会使后续帧永久失步，重复或过旧 nonce 被拒绝。`RLM1` 用于隐私通道内成员握手，`PRH1`/`PRT1`/`PRI1` 用于隐私中继临时握手、通道传输和通道内层路由。
 
+`RLH1` 握手同时可作为关系成员身份的往返确认：只有握手来自授权目录观察（候选字段与受众允许的 `PDQ1`）所绑定的成员、socket 与发起时代次，并在完成成员凭据与 Noise 公钥核验后，发起方或匹配该观察的响应方才可把该次收发对应的本机 socket 与远端 tuple 记为短期回程运输地址；`PDQ1` 收包只登记有界观察，握手尝试与凭据处理统一在下一轮 material tick 调度；两侧都先让出短暂窗口给正常业务发起（较小 NodeID 约 250ms、较大 NodeID 约 1s）。握手待处理状态保存该授权上下文，因此最后一次有界尝试之后在握手窗口内到达的合法响应仍可完成确认。该记录不改变帧编码，不绑定关系发现共享密钥，只在内存中保存，并受关系有效期限、发现策略期限与候选字段、关系代次、策略版本、本机 socket 代次和撤销水位约束；每次使用时重新核对，不用于其他成员。`PDR1` 不携带请求唯一标识，单次 `PDQ1`/`PDR1` 来源或到达地址不能证明入口可达，也不更新最近验证时间；只有完成上述成员身份握手后，才可更新对应已存在候选入口的验证时间。直接 `PDR1` 的到达源地址在候选只指向同一成员时只作为该成员的首选传输提示，不进入已认证回程状态，仍须通过 `RLH1` 成员握手验证。目录回复中的外部候选只来自本关系 DHT 绑定 socket 上经 STUN 或端口映射证明的 Mesh 地址。
+
 关系探测 `PRB1` 为 `magic || response:u8 || nonce:u64 || packet_size:u16 || padding`，总长度等于 `packet_size`；发送方按当前内层 MTU 与 `RLT1` 封装开销计算上限，避免探测本身超过底层 UDP 预算。
 
 普通成员经本网成员或对端成员转发时，同网成员信封使用 `RFL1`、关系转发信封使用 `RFW1`：`magic || kind:u8 || relation[32] || sender[32] || sender_ip || target[32] || target_ip || payload_kind:u8 || fragment_id:u32 || fragment_index:u16 || fragment_count:u16 || credential(flag:u8 + len:u16 + bytes) || payload_len:u16 || payload`。kind 1 控制请求、2 控制响应、3 数据、4 回包；单帧 payload 按关系与成员跳的 MTU 预算切分，目标端以 `(relation, sender, target, kind, payload_kind, fragment_id)` 有界重组，重组组 10 秒过期，最多 32 组且总字节不超过 32 KiB。转发者保留碎片字段按跳转交，最终目标在重组完整后重新执行成员、访问、流和包 ACL 授权。
@@ -354,7 +356,7 @@ proof     = HMAC-SHA256(secret, "bee-peering-entry-reply-v1\0" || tag[8] || nonc
 | `PEV1` 入口确认请求 | `PEV1 || tag[8] || nonce[16]` | 28 字节 |
 | `PER1` 入口确认应答 | `PER1 || tag[8] || nonce[16] || proof[32]` | 60 字节 |
 
-`nonce` 为 16 字节随机值。请求方只接受来自同一 UDP socket、同一目标地址、同一关系且未过期的待确认应答，并在校验 proof 匹配后才把该 DHT 候选标记为已确认。应答方只在关系有效、治理发现策略与本机绑定均为 `announce`、持有匹配 tag 的已加载密钥绑定且具备本关系发现签发权限时回复。固定入口和签发服务返回的入口不经过确认即可发送 `PDQ1`；未确认的 DHT 候选只发送 28 字节确认请求，确认后得到的候选本地有效期为 60 秒。
+`nonce` 为 16 字节随机值。请求方只接受来自同一 UDP socket、同一目标地址、同一关系且未过期的待确认应答，并在校验 proof 匹配后才把该 DHT 候选标记为已确认。应答方只在关系有效、治理发现策略与本机绑定均为 `announce`、持有匹配 tag 的已加载密钥绑定且具备本关系发现签发权限时回复。固定入口和签发服务返回的入口不经过确认即可发送 `PDQ1`；未确认的 DHT 候选只发送 28 字节确认请求，确认后得到的候选本地有效期为 60 秒。入口确认使用关系发现共享密钥，只证明对端持有该关系材料，不能作为成员身份或业务地址归属证明；短期的成员运输地址回程仍由上述 `RLH1` 成员握手确认。目录回复只能在关系本机绑定为 `announce`、有效模式为 `announce` 且外部地址证明有效时发布该绑定 socket 的外部 Mesh 候选；查询与策略未同时开放候选字段时不补发。
 
 ## 治理与 IPAM 对象
 

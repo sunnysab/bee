@@ -5,7 +5,7 @@
 use crate::Node;
 use bee_core::{
     Error, Result, RpcFailure,
-    management::OpId,
+    management::{DISCOVERY_FIELD_CANDIDATES, OpId},
     peering::{
         authorization::{PeeringPurpose, PeeringRelationId},
         discovery::{
@@ -16,11 +16,30 @@ use bee_core::{
 };
 use std::net::SocketAddr;
 
+mod return_path;
+pub(crate) use return_path::{ReturnAuthorization, ReturnPathState};
+
 const QUERY_PREFIX: &[u8; 4] = b"PDQ1";
 const RECORD_PREFIX: &[u8; 4] = b"PDR1";
 const QUERY_TTL_SECS: u64 = 60;
 const RECORD_TTL_SECS: u64 = 60;
 const UDP_DIRECTORY_MAX: usize = 1200;
+
+struct DirectoryReply {
+    relation: PeeringRelationId,
+    encoded: Option<Vec<u8>>,
+    return_peer: Option<(bee_core::NodeId, Option<u32>, u64)>,
+}
+
+impl DirectoryReply {
+    fn empty(relation: PeeringRelationId) -> Self {
+        Self {
+            relation,
+            encoded: None,
+            return_peer: None,
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
@@ -113,14 +132,13 @@ impl Node {
             .into_iter()
             .take(bee_core::peering::service::PEERING_SERVICE_ENDPOINT_LIMIT)
         {
+            // 所有尝试（包含失败和短写）都要更新候选排序。
+            self.peering
+                .enforcement
+                .endpoints
+                .note_attempt(relation, socket, endpoint, wall);
             match self.send_udp_checked(socket, None, endpoint, &encoded) {
-                Ok(length) if length == encoded.len() => {
-                    self.peering
-                        .enforcement
-                        .endpoints
-                        .note_attempt(relation, socket, endpoint, wall);
-                    sent += 1;
-                }
+                Ok(length) if length == encoded.len() => sent += 1,
                 Ok(_) => last_error = Some(Error::Invalid("DIRECTORY_QUERY_SHORT_WRITE")),
                 Err(error) => last_error = Some(error),
             }
@@ -286,43 +304,35 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<Option<Vec<u8>>> {
+        Ok(self.peering_directory_query_response_inner(bytes, wall, now)?.encoded)
+    }
+
+    fn peering_directory_query_response_inner(&mut self, bytes: &[u8], wall: u64, now: u64) -> Result<DirectoryReply> {
         let query = DirectoryQuery::decode(bytes)?;
         let relation = query.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
         query.verify_for_responder(remote_root, remote_network, relation, wall)?;
+        // 只发布本关系 DHT 绑定 socket 上、当前有效且具备外部证明的地址；不跨 socket 或跨关系复用。
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         let announce_external = {
-            let eligible = self
+            let socket = self
                 .peering
                 .enforcement
                 .relation_dht_effective
                 .get(&relation)
-                .is_some_and(|effective| effective.effective == bee_core::management::DhtMode::Announce);
-            if eligible {
-                let sockets = self
-                    .transports
-                    .sockets
-                    .slots()
-                    .filter_map(|(socket, _)| {
-                        (self.transports.udp_available(socket)
-                            && self.transports.udp_local(socket).is_ok_and(|address| address.is_ipv4()))
-                        .then_some(socket)
-                    })
-                    .collect::<Vec<_>>();
-                let mut endpoints = Vec::new();
-                for socket in sockets {
-                    if let Some((external, deadline)) = self.peering_relation_external(socket, now)
-                        && deadline > now
-                    {
-                        let endpoint = SocketAddr::V4(external);
-                        if !endpoints.contains(&endpoint) {
-                            endpoints.push(endpoint);
-                        }
-                    }
-                }
-                endpoints
-            } else {
-                Vec::new()
+                .filter(|effective| {
+                    effective.effective == bee_core::management::DhtMode::Announce && effective.announce_ready
+                })
+                .and_then(|_| self.peering.enforcement.relation_dht_bindings.get(&relation))
+                .filter(|binding| binding.mode == bee_core::management::DhtMode::Announce)
+                .map(|binding| binding.socket);
+            match socket {
+                Some(socket) => self
+                    .peering_relation_external(socket, now)
+                    .filter(|(_, deadline)| *deadline > now)
+                    .map(|(external, _)| vec![SocketAddr::V4(external)])
+                    .unwrap_or_default(),
+                None => Vec::new(),
             }
         };
         #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
@@ -330,7 +340,7 @@ impl Node {
             let _ = now;
             Vec::new()
         };
-        let response = {
+        let (response, return_peer) = {
             let state = self
                 .management_state()
                 .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
@@ -351,11 +361,13 @@ impl Node {
                 query.list,
                 query.fields,
             );
-            if !matches!(outcome, DiscoveryOutcome::Allowed { .. }) {
+            let DiscoveryOutcome::Allowed { fields, .. } = outcome else {
                 // 未授权、枚举禁止和未知目标不返回差异化证据。
-                return Ok(None);
-            }
+                return Ok(DirectoryReply::empty(relation));
+            };
             let policy = policy.ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+            let return_peer =
+                (fields & DISCOVERY_FIELD_CANDIDATES != 0).then_some((query.requester, query.group, query.expires));
             let claims = state.claims();
             let dynamic = self.address_view();
             let mut candidates = self
@@ -367,12 +379,14 @@ impl Node {
                     endpoint,
                 })
                 .collect::<Vec<_>>();
-            for endpoint in announce_external {
-                if !candidates.iter().any(|candidate| candidate.endpoint == endpoint) {
-                    candidates.push(DirectoryCandidate {
-                        node: self.id(),
-                        endpoint,
-                    });
+            if fields & DISCOVERY_FIELD_CANDIDATES != 0 {
+                for endpoint in announce_external {
+                    if !candidates.iter().any(|candidate| candidate.endpoint == endpoint) {
+                        candidates.push(DirectoryCandidate {
+                            node: self.id(),
+                            endpoint,
+                        });
+                    }
                 }
             }
             let mut members = Vec::new();
@@ -406,7 +420,7 @@ impl Node {
             }
             let Some(mut view) = build_directory_view(relation, policy, outcome, query.target, members, candidates)?
             else {
-                return Ok(None);
+                return Ok(DirectoryReply::empty(relation));
             };
             view.requester = query.requester;
             let expires = wall
@@ -414,13 +428,17 @@ impl Node {
                 .min(policy.valid_until)
                 .min(relation_entry.expires);
             let record = DirectoryRecord::from_view(&view, state.network(), wall, expires)?;
-            self.sign_peering_directory_record(record, relation, wall)?
+            (self.sign_peering_directory_record(record, relation, wall)?, return_peer)
         };
         let encoded = response.encode()?;
         if encoded.len() > UDP_DIRECTORY_MAX {
             return Err(Error::Rpc(RpcFailure::ResourceExhausted));
         }
-        Ok(Some(encoded))
+        Ok(DirectoryReply {
+            relation,
+            encoded: Some(encoded),
+            return_peer,
+        })
     }
 
     fn directory_query_datagram(
@@ -431,16 +449,33 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        let Some(encoded) = self.peering_directory_query_response(bytes, wall, now)? else {
+        let DirectoryReply {
+            relation,
+            encoded,
+            return_peer,
+        } = self.peering_directory_query_response_inner(bytes, wall, now)?;
+        let Some(encoded) = encoded else {
             return Ok(());
         };
         if self.send_udp_checked(socket_index, None, address, &encoded)? != encoded.len() {
             return Err(Error::Invalid("DIRECTORY_RESPONSE_SHORT_WRITE"));
         }
+        if let Some((peer, peer_group, query_expires)) = return_peer {
+            self.peering_observe_return_candidate(
+                relation,
+                peer,
+                peer_group,
+                socket_index,
+                address,
+                wall,
+                now,
+                query_expires,
+            );
+        }
         Ok(())
     }
 
-    /// 转发路径收到的目录记录不具备直接可达性证据，因此不更新入口验证时间。
+    /// 转发路径收到的目录记录没有可用于传输提示的本机到达地址；只有成员身份握手完成后才更新入口验证时间。
     pub(crate) fn directory_record_datagram(&mut self, bytes: &[u8], wall: u64) -> Result<()> {
         self.directory_record_datagram_from(None, bytes, wall)
     }
@@ -480,12 +515,6 @@ impl Node {
             .enforcement
             .directory
             .insert(key, Some(record.clone()), record.expires, wall)?;
-        if let Some((socket, address)) = arrival {
-            self.peering
-                .enforcement
-                .endpoints
-                .note_verified(relation, socket, address, wall);
-        }
         self.peering.enforcement.directory_refreshed.insert(relation, wall);
         let socket_v4 = self.transports.udp_local_for_family(false).map(|(socket, _)| socket);
         let socket_v6 = self.transports.udp_local_for_family(true).map(|(socket, _)| socket);
@@ -514,6 +543,7 @@ impl Node {
             && !bee_core::routing::reserved_destination(address.ip())
             && !local_protected.contains(&address.ip())
         {
+            // 仅记录为单一成员的首选传输提示；不记入口验证，不构成已认证回程，仍需 RLH1 握手。
             self.peering.enforcement.relation_wire.observe_peer_endpoint(
                 relation,
                 node,

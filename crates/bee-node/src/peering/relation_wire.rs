@@ -57,6 +57,8 @@ struct RelationPending {
     role: PendingRole,
     local_credential: PeeringMemberCredential,
     local_expires: u64,
+    socket_generation: Option<u64>,
+    return_authorization: Option<super::directory::ReturnAuthorization>,
     started: u64,
 }
 
@@ -177,8 +179,15 @@ impl RelationWireState {
         self.local_credential(relation, wall)
     }
 
-    /// 将已验证目录回复的真实到达地址作为该节点的首选候选。目录里公告的候选可能位于 NAT 后，
-    /// 到达地址只作为传输提示；后续关系握手仍会验证成员身份与凭据。
+    pub(crate) fn local_credential(&self, relation: PeeringRelationId, wall: u64) -> Option<PeeringMemberCredential> {
+        self.local_credentials
+            .get(&relation)
+            .cloned()
+            .filter(|credential| credential.expires > wall)
+    }
+
+    /// 将已通过签名校验的目录回复源地址记为单一成员的首选传输提示。目录里公告的候选可能位于 NAT 后，
+    /// 到达地址只是未认证传输提示：不记入口验证、不构成已认证回程，后续关系握手仍验证成员身份与凭据。
     pub(crate) fn observe_peer_endpoint(
         &mut self,
         relation: PeeringRelationId,
@@ -202,13 +211,6 @@ impl RelationWireState {
             },
         );
         entries.truncate(PEER_ENDPOINT_LIMIT);
-    }
-
-    pub(crate) fn local_credential(&self, relation: PeeringRelationId, wall: u64) -> Option<PeeringMemberCredential> {
-        self.local_credentials
-            .get(&relation)
-            .cloned()
-            .filter(|credential| credential.expires > wall)
     }
 
     pub(crate) fn needs_member_credential(&self, relation: PeeringRelationId, wall: u64) -> bool {
@@ -586,8 +588,39 @@ impl Node {
         endpoint: SocketAddr,
         wall: u64,
     ) -> Result<()> {
+        self.peering_relation_connect_inner(relation, peer, socket, endpoint, wall, None)
+    }
+
+    /// 仅为已授权的回程观察在该成员与 socket 代次上发起身份往返验证。
+    pub(crate) fn peering_relation_connect_authorized(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        socket: usize,
+        endpoint: SocketAddr,
+        wall: u64,
+        authorization: super::directory::ReturnAuthorization,
+    ) -> Result<()> {
+        self.peering_relation_connect_inner(relation, peer, socket, endpoint, wall, Some(authorization))
+    }
+
+    fn peering_relation_connect_inner(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        socket: usize,
+        endpoint: SocketAddr,
+        wall: u64,
+        return_authorization: Option<super::directory::ReturnAuthorization>,
+    ) -> Result<()> {
         if peer == self.id() || peer == [0; 32] {
             return Err(Error::Rpc(RpcFailure::PeeringRelayDenied));
+        }
+        let socket_generation = self.transports.sockets.get(socket).map(|io| io.generation());
+        if let Some(authorization) = &return_authorization
+            && (authorization.peer != peer || Some(authorization.generation) != socket_generation)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         let _ = self.relation_context(relation, wall)?;
         let local = self
@@ -643,6 +676,8 @@ impl Node {
                 role: PendingRole::Initiator { remote: peer },
                 local_expires: local.expires,
                 local_credential: local,
+                socket_generation,
+                return_authorization,
                 started: wall,
             },
         );
@@ -652,6 +687,7 @@ impl Node {
     /// 仅解析当前有效目录记录的地址归属，不要求会话已建立。
     pub(crate) fn peering_relation_protected_addresses(&self) -> BTreeSet<IpAddr> {
         let mut addresses = self.peering.enforcement.relation_wire.protected_underlay_addresses();
+        addresses.extend(self.peering.enforcement.directory_return.protected_addresses());
         #[cfg(target_os = "linux")]
         if let Ok(endpoints) = self.host_endpoints() {
             addresses.extend(endpoints);
@@ -857,13 +893,25 @@ impl Node {
         wall: u64,
     ) -> Option<(usize, SocketAddr)> {
         let wire = &self.peering.enforcement.relation_wire;
-        let entries = wire.peer_endpoints.get(&(relation, peer))?;
-        let mut active = entries.iter().filter(|entry| entry.expires > wall);
-        let preferred = active
-            .clone()
-            .find(|entry| !wire.pending.contains_key(&(relation, entry.endpoint, entry.socket)));
-        let chosen = preferred.or_else(|| active.next())?;
-        Some((chosen.socket, chosen.endpoint))
+        let mut endpoints = self.peering_return_endpoints(relation, peer, wall);
+        if let Some(entries) = wire.peer_endpoints.get(&(relation, peer)) {
+            endpoints.extend(
+                entries
+                    .iter()
+                    .filter(|entry| entry.expires > wall)
+                    .map(|entry| (entry.socket, entry.endpoint)),
+            );
+        }
+        let mut first = None;
+        for (socket, endpoint) in endpoints {
+            if first.is_none() {
+                first = Some((socket, endpoint));
+            }
+            if !wire.pending.contains_key(&(relation, endpoint, socket)) {
+                return Some((socket, endpoint));
+            }
+        }
+        first
     }
 
     pub fn peering_relation_route(&self, destination: IpAddr, wall: u64) -> Option<(PeeringRelationId, NodeId)> {
@@ -1054,6 +1102,13 @@ impl Node {
             if expected != frame.peer {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             }
+            let socket_generation = pending.socket_generation;
+            let return_authorization = pending.return_authorization;
+            if let Some(expected_generation) = socket_generation
+                && self.transports.sockets.get(socket_index).map(|io| io.generation()) != Some(expected_generation)
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
+            }
             let mut handshake = pending.handshake;
             handshake.read(
                 &frame.message,
@@ -1100,6 +1155,24 @@ impl Node {
                     );
                     let transport = handshake.finish()?;
                     self.relation_session_capacity(relation, remote, wall)?;
+                    self.peering
+                        .enforcement
+                        .endpoints
+                        .note_verified(relation, socket_index, address, wall);
+                    if let (Some(generation), Some(authorization)) = (socket_generation, return_authorization.as_ref())
+                    {
+                        self.peering_record_return_endpoint(
+                            relation,
+                            remote,
+                            socket_index,
+                            address,
+                            wall,
+                            generation,
+                            authorization,
+                            &peer_credential,
+                            relation_expires,
+                        );
+                    }
                     self.peering.enforcement.relation_wire.sessions.insert(
                         (relation, remote),
                         RelationSession {
@@ -1134,6 +1207,24 @@ impl Node {
                     }
                     let transport = handshake.finish()?;
                     self.relation_session_capacity(relation, remote, wall)?;
+                    self.peering
+                        .enforcement
+                        .endpoints
+                        .note_verified(relation, socket_index, address, wall);
+                    if let (Some(generation), Some(authorization)) = (socket_generation, return_authorization.as_ref())
+                    {
+                        self.peering_record_return_endpoint(
+                            relation,
+                            remote,
+                            socket_index,
+                            address,
+                            wall,
+                            generation,
+                            authorization,
+                            &peer_credential,
+                            relation_expires,
+                        );
+                    }
                     self.peering.enforcement.relation_wire.sessions.insert(
                         (relation, remote),
                         RelationSession {
@@ -1183,6 +1274,14 @@ impl Node {
             {
                 return Err(Error::Rpc(RpcFailure::ResourceExhausted));
             }
+            let socket_generation = self.transports.sockets.get(socket_index).map(|io| io.generation());
+            let return_authorization = socket_generation.and_then(|generation| {
+                self.peering
+                    .enforcement
+                    .directory_return
+                    .authorization_for(relation, frame.peer, socket_index, address, wall)
+                    .filter(|authorization| authorization.generation == generation)
+            });
             self.peering.enforcement.relation_wire.pending.insert(
                 key,
                 RelationPending {
@@ -1190,6 +1289,8 @@ impl Node {
                     role: PendingRole::Responder { remote: frame.peer },
                     local_expires: local.expires,
                     local_credential: local,
+                    socket_generation,
+                    return_authorization,
                     started: wall,
                 },
             );
