@@ -139,7 +139,9 @@ mode = "announce"
 
 外部 IP 或端口变化并重新获准后，节点提前查询并重新公告；距离上次公告尝试不足 5 秒时合并变更。相同地址续期沿用 60 秒周期。已连接的发现成员失去最后一条可用路径后，查询端会[提前查询](public-dht.md#恢复断开的邻居连接)。DHT 可能同时返回新旧地址，握手超时和网络过滤都会影响恢复时间。严格 NAT 下，应让受限一侧主动连接可接收入站的一侧。DHT 不转发业务包，也不能保证打洞成功。
 
-停用固定的 Mesh 对端地址前，先确认两端都能访问独立的 DHT UDP 端口，公告方的 `dht_announce_success_total` 增长且查询方取得候选。移除动态地址后重新启动双方，核实 `bee member show` 中的认证路径并验证双向业务。跨网握手单独使用[动态 peering](peering.md)，不使用同网 DHT 的查询结果。
+停用固定的 Mesh 对端地址前，先确认两端都能访问独立的 DHT UDP 端口，公告方的 `dht_announce_success_total` 增长且查询方取得候选。移除动态地址后重新启动双方，核实 `bee member show` 中的认证路径并验证双向业务。跨网握手使用独立的[关系 DHT 入口发现](peering.md#关系-dht-入口发现)，不复用同网 DHT 的密钥、种子或查询结果。
+
+关系入口发现使用自身的关系 DHT 绑定：由治理 `put-discovery --dht` 授权、由 `bee peering set-dht` 绑定本机 Mesh socket、关系发现密钥和引导路由器，具体配置与限制见[跨网 peering](peering.md#关系-dht-入口发现)。它不读取 `[connectivity.dht]` 的密钥、种子、模式或监听，也不把查询结果送入同网成员发现。
 
 ### TCP 同时打开
 

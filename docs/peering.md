@@ -26,10 +26,14 @@ bee peering install-issuer-delegation /secure/pid1.bin \
   --socket /run/bee/member.sock --admin-key /secure/admin.key
 ```
 
-3. 在签发服务节点登记对端的发现入口和本网会合材料：
+3. 在签发服务节点登记对端的固定发现入口和本网会合材料：
 
 ```bash
 bee peering set-bootstrap-endpoint --relation "$RELATION" \
+  --bind-socket 0 --endpoint 198.51.100.10:51820 \
+  --socket /run/bee/member.sock --admin-key /secure/admin.key
+
+bee peering remove-bootstrap-endpoint --relation "$RELATION" \
   --bind-socket 0 --endpoint 198.51.100.10:51820 \
   --socket /run/bee/member.sock --admin-key /secure/admin.key
 
@@ -39,9 +43,30 @@ bee peering set-rendezvous-endpoint --relation "$RELATION" \
   --socket /run/bee/member.sock --admin-key /secure/admin.key
 ```
 
-`--relation` 是 32 字节关系 ID 的 64 位小写十六进制；`--bind-socket` 是本机 UDP 绑定索引，不是管理 socket。同一关系最多保留 8 个发现入口，按地址去重。会合密钥为 32 字节原始文件，只用于本网索引和有界密文存取，不交给提供者。入口、委托、会合配置和访问凭据保存在管理状态目录的 `peering-control` 文件（权限 `0600`）；重启时只恢复仍满足当前关系、有效期、权限与撤销水位的条目。
+`--relation` 是 32 字节关系 ID 的 64 位小写十六进制；`--bind-socket` 是本机 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 按关系、绑定 socket 和地址登记管理员固定入口；`remove-bootstrap-endpoint` 精确移除该固定声明，与动态来源共用的同一地址不会被一并删除。单条关系的候选总数上限为 32，每轮目录查询最多发送 8 个入口。会合密钥为 32 字节原始文件，只用于本网索引和有界密文存取，不交给提供者。
+
+固定入口声明、关系 DHT 本地绑定、签发委托、会合配置和访问凭据保存在与治理状态同目录的 `peering-control` 文件（由 `management.state_file` 派生，如 `management.peering-control`，权限 `0600`），当前版本为 2。文件保存管理员声明与本机绑定，其中关系 DHT 绑定只记录密钥文件路径和密钥代次，不包含密钥内容；DHT 查询结果、签发服务返回地址和入口确认状态只在内存中。重启时，委托、会合材料和访问凭据只恢复仍通过当前治理关系、有效期、权限与撤销水位验证的条目，固定入口声明和关系 DHT 本地绑定按声明加载。旧版本 1 控制文件不加载，节点以 `PEERING_CONTROL_VERSION` 拒绝启动。
 
 普通成员不需要手工配置上述材料。成员通过已认证的本网管理直邻发送签名的 `PSQ1`，签发服务依据当前治理状态返回 `PSR1` 材料，并随成功响应下发远程目录入口和关系会合材料。申请按关系、用途和请求内容合并，失败后重新申请；已有有效材料在服务暂时不可用时继续使用到自身截止期限。
+
+### 关系 DHT 入口发现
+
+关系入口发现使用公共 Mainline DHT，独立于同网的 `[connectivity.dht]`。治理策略 `put-discovery --dht off|lookup|announce` 给出关系 DHT 权限上限；`--dht` 是必填参数，且属于整条发现策略，更新时必须提交完整的可见级别、受众、目标、字段掩码和有效期，不能把它当作只修改 DHT 的局部补丁。需要本机承担查询或公告的节点再登记关系 DHT 绑定：
+
+```bash
+bee peering set-dht --relation "$RELATION" --bind-socket 0 \
+  --mode announce --key-file /secure/relation-discovery.key --key-generation 1 \
+  --bootstrap 198.51.100.7:6881 \
+  --socket /run/bee/member.sock --admin-key /secure/admin.key
+```
+
+本机绑定模式与治理 DHT 权限取交集，任何一层都不能提升另一层：任一层为 `off` 时关闭；`lookup` 只查询对端入口；`announce` 同时查询并公告本侧入口。本机执行还要求持有本关系发现用途的签发能力（本机治理签名者或已安装含发现用途的 `PID1` 委托），否则不执行并报告 `DHT_ISSUER_NOT_DELEGATED`。公告还要求承接关系的本机 Mesh UDP socket 已由 STUN 或端口映射证明有效的外部地址；缺少证明时有效模式降为 `lookup`，查询仍可按授权运行，但不会公告。公告的仍是 Mesh UDP 端口，不是 DHT 监听端口；目录策略允许候选字段时，满足公告资格且具有有效外部证明的节点会将该外部 Mesh 地址作为本机候选随 `PDR1` 返回。
+
+`--bootstrap` 可重复给出最多 8 个引导路由器 `host:port`；省略时沿用已有绑定的列表，列表为空时使用公共 Mainline 默认路由器。`--mode off` 不要求重新提供密钥文件，关闭本机执行会保留已有绑定的 `key_file`、`key_generation` 和 `bootstrap` 声明；`lookup` 或 `announce` 省略 `--key-file`、`--key-generation` 时沿用已有值，首次启用必须显式提供。密钥文件为恰好 32 字节的原始密钥，Unix 权限必须为 `0600`；节点只读取该文件，密钥内容不进入状态、日志、错误或审计。普通成员不持有关系发现密钥，仍通过本网签发服务取得目录查询材料；签发服务返回的具体入口作为 60 秒有效的提示直接用于发送 `PDQ1`，不写回控制文件。
+
+DHT 只产生候选地址提示。DHT 查询结果只接受非保留、非受保护地址的 IPv4 单播提示，丢弃 0 端口和受保护地址。DHT 候选须先用关系发现密钥完成 `PEV1`/`PER1` 入口确认，之后才允许向该地址发送 `PDQ1`；固定入口和签发服务返回的入口直接发送。未确认候选每 5 秒至多重试一次确认，DHT 候选本地有效期为 60 秒。查询结果、确认状态和失败退避只保存在内存候选集合中；每轮目录查询按最久未尝试的候选先试、同等条件下优先最近验证候选的顺序选择，最多发送 8 个入口，单关系候选上限 32。公共 DHT 结果不构成身份或访问授权；入口确认只证明对端持有同一关系发现密钥，目录回复、凭据、会话和访问规则仍分别核验。
+
+关系 DHT 仅支持 IPv4，且不支持 Native 许可。未启用 `connectivity-dht` 的构建或非 Linux 平台不能执行本机关系 DHT，状态以 `blocked_reason` 报告 `DHT_UNSUPPORTED`；Native 许可下报告 `DHT_NATIVE_UNSUPPORTED`。其他本地条件缺失时也以 `blocked_reason` 区分（见[运维](operations.md#跨网关系故障排查)）；这些节点仍可作为普通成员经签发服务取得具体入口。当前入口来源为管理员固定入口、关系 DHT 与签发服务返回地址，尚未实现域名或指定解析器入口。
 
 ## 关系和四类策略
 
@@ -50,7 +75,7 @@ bee peering set-rendezvous-endpoint --relation "$RELATION" \
 | 命令 | 作用 |
 | --- | --- |
 | `bee peering put-relation` | 设置远端网络、远端根、代次、生效时间、期限和整关系开关 |
-| `bee peering put-discovery` | 设置可见级别、受众、目标、字段掩码和有效期 |
+| `bee peering put-discovery` | 设置可见级别、受众、目标、字段掩码、DHT 权限（`--dht` 取 `off`、`lookup` 或 `announce`，必填）和有效期 |
 | `bee peering put-access` | 增加或更新有状态的访问规则 |
 | `bee peering remove-access` | 按规则 ID 和 `expected_op` 移除访问规则 |
 | `bee peering put-relay-policy` | 设置本机在关系中的 `borrow` 或 `provide` 中继策略 |
@@ -76,7 +101,7 @@ bee peering set-rendezvous-endpoint --relation "$RELATION" \
 
 ### 撤销
 
-`PRV1` 推进本机持久撤销水位 `PEF1`；低于或等于水位的凭据、旧流、迟到握手和旧队列立即失效。节点启动和发布允许视图前先落盘新水位，读写失败时拒绝发布允许视图。按用途撤销分别清理 Access 或 Relay 运行状态；整关系撤销清理全部运行状态，但保留本机发现入口、签发委托和会合配置以便关系恢复后复用。
+`PRV1` 推进本机持久撤销水位 `PEF1`；低于或等于水位的凭据、旧流、迟到握手和旧队列立即失效。节点启动和发布允许视图前先落盘新水位，读写失败时拒绝发布允许视图。按用途撤销分别清理 Access 或 Relay 运行状态；整关系撤销清理全部运行状态，但保留本机发现入口声明、关系 DHT 本地绑定、签发委托和会合配置以便关系恢复后复用。
 
 Linux 管理命令可安装或移除原始材料：
 
@@ -89,7 +114,7 @@ bee peering install-revocation /secure/prv1.bin --socket /run/bee/member.sock --
 
 ## 按需发现、授权与建链
 
-周期调度和首个业务包都会触发签名的目录查询 `PDQ1`。查询发往关系的全部有效发现入口，回复 `PDR1` 按关系、关系代次、策略版本、主体和字段隔离缓存；对端候选按地址族分别保留。业务包不会因为目录列出大量成员而提前为无关成员申请材料或建立会话。
+周期调度和首个业务包都会触发签名的目录查询 `PDQ1`。查询从该关系的统一候选集合选出本轮可发送入口：固定入口、签发服务返回的短期地址和已确认且未过期的 DHT 候选；每轮最多发送 8 个，按轮转规则选择，DHT 候选在发送 `PDQ1` 前须先完成 `PEV1`/`PER1` 入口确认。回复 `PDR1` 按关系、关系代次、策略版本、主体和字段隔离缓存；对端候选按地址族分别保留。业务包不会因为目录列出大量成员而提前为无关成员申请材料或建立会话。
 
 TUN 收到尚无关系路由的包时，若本机持有源地址且存在活动关系，会先触发最小目录查询并在有界队列等待（最长 5 秒），不把业务载荷交给未获准路径。目录将目的地址唯一解析到对端成员后，节点按本侧规则、真实成员组和治理地址声明计算有效范围，只针对当前具体五元组申请最小 `PAC1`，通过本机委托或签发服务取得后，以 `PAQ1` 发往该对端入口。对端独立评估并返回本网络签发的 `PAC1`。排队报文在出队发送或写入 TUN 前重新检查关系、规则、凭据、撤销水位、会话和 ACL。
 
@@ -129,13 +154,15 @@ Linux 桥接在 TUN 出站时按目录或凭据索引选择关系目标。没有
 - 本机转发计数与目标最终交付（没有远端回执时保持未知）；
 - 缺失环节和拒绝原因。
 
+每项关系的 `dht` 字段报告关系 DHT 状态：`configured_mode`（发现策略已启用且有效时取其 DHT 权限，否则为 `off`）、`local_mode`（本机绑定模式，未绑定为 `off`）、`effective_mode`（两层交集及运行条件后的有效模式）、`blocked_reason`、`bootstrap_ready`、`has_announce_proof`、`fixed_endpoints`、`dht_candidates`、`service_candidates`、`confirmed_candidates`、`last_lookup_error`、`last_lookup_age_ms`、`last_announce_error`、`announced_external` 和 `announce_renewals`。模式值为 `off`、`lookup` 或 `announce`；候选计数只统计当前有效来源，`announced_external` 是本机最近成功公告的外部 Mesh 地址，`announce_renewals` 是同一外部地址的续期次数；状态不暴露关系发现密钥或完整 DHT 索引。未启用 `connectivity-dht` 的构建或非 Linux 平台报告 `effective_mode` 为 `off`、`blocked_reason` 为 `DHT_UNSUPPORTED`。
+
 `bee member status --json` 的 `peering.relations[]` 给出同一份状态。API 返回的队列、计数和批准事实不等于对端应用已经收到数据；端到端验收必须在两端应用层核对实际收发。Apiary 的“诊断 → 跨网管理”展示同一份关系、用途、材料、路径与交付状态，并提供治理草稿表单。
 
 排查顺序：
 
 1. 用 `bee doctor --only governance` 和 `bee peering status` 核对双方治理视图、关系和用途是否已批准并生效。
 2. 核对 `missing[]`：`member_credential`、`peer_access_credential`、`member_session`、`privacy_relay_credential`、`relay_registration` 或 `path_unavailable` 分别指向材料、会话或路径缺口。
-3. 核对发现入口、会合服务和签发服务节点的管理直邻是否可用；普通成员应通过 `PSQ1`/`PSR1` 自动取得材料。
+3. 核对固定发现入口、关系 DHT 绑定与引导/外部地址证明、会合服务和签发服务节点的管理直邻是否可用；查看 `dht` 状态的 `effective_mode`、`blocked_reason`、候选计数和最近查询/公告错误。普通成员不持有关系发现密钥，应通过 `PSQ1`/`PSR1` 自动取得材料。
 4. 检查两端访问规则的固定/动态选择器、方向、拒绝例外和协议端口；使用实际业务五元组验证双向发送、回包和反向主动连接拒绝。
 5. 撤销或过期后确认旧会话、旧流和旧队列被清理；关系恢复后重新检查材料、路径和转发计数。
 

@@ -333,6 +333,29 @@ Guest 与目标 Member 使用独立的 Noise TCP 凭证拉取，不使用 Mesh �
 
 普通成员经本网成员或对端成员转发时，同网成员信封使用 `RFL1`、关系转发信封使用 `RFW1`：`magic || kind:u8 || relation[32] || sender[32] || sender_ip || target[32] || target_ip || payload_kind:u8 || fragment_id:u32 || fragment_index:u16 || fragment_count:u16 || credential(flag:u8 + len:u16 + bytes) || payload_len:u16 || payload`。kind 1 控制请求、2 控制响应、3 数据、4 回包；单帧 payload 按关系与成员跳的 MTU 预算切分，目标端以 `(relation, sender, target, kind, payload_kind, fragment_id)` 有界重组，重组组 10 秒过期，最多 32 组且总字节不超过 32 KiB。转发者保留碎片字段按跳转交，最终目标在重组完整后重新执行成员、访问、流和包 ACL 授权。
 
+### 关系 DHT 索引与入口确认
+
+关系发现密钥为恰好 32 字节的原始密钥，不参与上述签名对象；Unix 上密钥文件权限必须为 `0600`。密钥内容不输出到状态、日志或错误。公共 Mainline DHT 的 20 字节 `info_hash` 与入口确认 tag、proof 由 HMAC-SHA256 域分离派生：
+
+```text
+entry_key = HMAC-SHA256(secret, "bee-peering-entry-v1\0" || relation[32]
+                        || publisher_network[6] || key_generation:u64_be)[0..20]
+tag       = HMAC-SHA256(secret, "bee-peering-entry-tag-v1\0" || relation[32]
+                        || publisher_network[6] || key_generation:u64_be)[0..8]
+proof     = HMAC-SHA256(secret, "bee-peering-entry-reply-v1\0" || tag[8] || nonce[16])[0..32]
+```
+
+本侧公告使用本网 NetworkID 作为 `publisher_network`，查询对端公告使用该关系的远端 NetworkID。公共 DHT 中公告的是 Mesh UDP 端口，不是 DHT 监听端口。
+
+入口确认帧为固定长度，不携带成员清单或业务内容：
+
+| 帧 | 规范字节 | 长度 |
+| --- | --- | --- |
+| `PEV1` 入口确认请求 | `PEV1 || tag[8] || nonce[16]` | 28 字节 |
+| `PER1` 入口确认应答 | `PER1 || tag[8] || nonce[16] || proof[32]` | 60 字节 |
+
+`nonce` 为 16 字节随机值。请求方只接受来自同一 UDP socket、同一目标地址、同一关系且未过期的待确认应答，并在校验 proof 匹配后才把该 DHT 候选标记为已确认。应答方只在关系有效、治理发现策略与本机绑定均为 `announce`、持有匹配 tag 的已加载密钥绑定且具备本关系发现签发权限时回复。固定入口和签发服务返回的入口不经过确认即可发送 `PDQ1`；未确认的 DHT 候选只发送 28 字节确认请求，确认后得到的候选本地有效期为 60 秒。
+
 ## 治理与 IPAM 对象
 
 | 对象 | 规范字节 |
@@ -375,11 +398,13 @@ Guest `authority_proof` 为 BLAKE3(`mesh-guest-address-authority-v1\0 || network
 | 17 | RemoveFirewallRule | `context[32], rule[16], expected_op[32]` |
 | 24 | SetDnsAlias | `name_len:u8, name[name_len], target`；target 省略表示删除，否则为单标签 ASCII |
 | 26 | PutPeeringRelation | `remote_network[6], remote_root[32], generation:u64, not_before:u64, expires:u64, expected_op[32], enabled:u8` |
-| 27 | PutPeeringDiscovery | `relation[32], version:u64, visibility:u8, audience[38], targets[38], fields:u8, valid_until:u64, expected_op[32], enabled:u8`；visibility 1 OnDemand、2 ListAllowed、3 SharedDirectory；fields bit0 成员、bit1 服务、bit2 候选、bit3 转发 |
+| 27 | PutPeeringDiscovery | `relation[32], version:u64, visibility:u8, audience[38], targets[38], fields:u8, valid_until:u64, expected_op[32], enabled:u8, dht:u8`；visibility 1 OnDemand、2 ListAllowed、3 SharedDirectory；fields bit0 成员、bit1 服务、bit2 候选、bit3 转发；dht 0 Off、1 Lookup、2 Announce |
 | 28 | PutPeeringAccessRule | `relation[32], rule[16], direction:u8, effect:u8, subject[38], target[38], source, destination, protocol:u8, src_ports:u16,u16, dst_ports:u16,u16, version:u64, valid_until:u64, expected_op[32]`；direction 1 LocalToRemote、2 RemoteToLocal；可选 CIDR 为 `0` 或 `1 \|\| address[17] \|\| prefix_len:u8` |
 | 29 | RemovePeeringAccessRule | `relation[32], rule[16], expected_op[32]` |
 | 30 | PutPeeringRelayPolicy | `relation[32], role:u8, version:u64, members[38], providers[38], max_circuits:u16, max_pending:u16, max_queued_bytes:u32, max_bytes_per_sec:u32, valid_until:u64, expected_op[32], enabled:u8`；role 1 Borrow、2 Provide |
 | 31 | PutPeeringResources | `relation[32], version:u64, flags:u8, max_sessions:u16, max_circuits:u16, max_pending:u16, max_queued_bytes:u32, max_bytes_per_sec:u32, valid_until:u64, expected_op[32], enabled:u8`；flags bit0 访问转发、bit1 中继转发 |
+
+动作 27 的 tag 后字段固定 160 字节，`dht` 1 字节位于 `enabled` 之后（0 Off、1 Lookup、2 Announce）；旧版不含该字节的 159 字节编码不兼容，按解码错误拒绝。
 
 统一 Peering 的成员选择器固定 38 字节：`kind:u8 || group:u32 || include_future:u8 || node[32]`。kind 1 为固定 `node`（group 和 flag 必须为零）；kind 2 为动态组（group 非零，node 全零，flag 0/1）；kind 3 为全部在籍成员（group/node 全零，flag 0/1）。动态集合必须明确 `include_future`。端口范围 `start:u16 || end:u16`，`start <= end`；非 TCP/UDP 的端口范围必须是 `0..65535`。
 

@@ -71,9 +71,11 @@ member_socket = "/run/bee/office/member.sock"
 
 ### 统一 Peering 关系状态
 
-`result.peering.relations[]` 来自本机当前治理视图与运行状态，无统一关系时整个字段省略。每项包含 `relation`（32 字节关系 ID）、`remote_network`、`remote_root`、`generation`、`active`、`expires`、`discovery`、`access`、`relay`、`resources`、`member_sessions`、`relation_sessions`、`privacy_member_sessions`、`forward_routes`、`ready_paths`、`active_flows`、`remote_members`、`peer_candidates`、`has_directory`、`local_member_credential`、`peer_access_credentials`、`selected_path`、`forwarded_frames`、`forwarded_bytes`、可选的 `target_delivered` 和 `missing[]`。四类用途各自报告 `approved`、`state`、`reason`、`version`、`expires`、`rules`；`state` 为 `approved`、`relation_revoked`、`relation_expired`、`relation_not_yet_active`、`policy_missing`、`policy_disabled` 或 `policy_expired`。
+`result.peering.relations[]` 来自本机当前治理视图与运行状态，无统一关系时整个字段省略。每项包含 `relation`（32 字节关系 ID）、`remote_network`、`remote_root`、`generation`、`active`、`expires`、`discovery`、`dht`、`access`、`relay`、`resources`、`member_sessions`、`relation_sessions`、`privacy_member_sessions`、`forward_routes`、`ready_paths`、`active_flows`、`remote_members`、`peer_candidates`、`has_directory`、`local_member_credential`、`peer_access_credentials`、`selected_path`、`forwarded_frames`、`forwarded_bytes`、可选的 `target_delivered` 和 `missing[]`。四类用途各自报告 `approved`、`state`、`reason`、`version`、`expires`、`rules`；`state` 为 `approved`、`relation_revoked`、`relation_expired`、`relation_not_yet_active`、`policy_missing`、`policy_disabled` 或 `policy_expired`。`dht` 对象字段见下文。
 
 `missing[]` 使用固定类别解释缺少的环节：`member_session` 表示没有已建立的关系成员或隐私内层成员会话，`path_unavailable` 表示路径控制器尚无就绪路径，`member_credential` 表示尚无有效本网成员凭据，`peer_access_credential` 表示尚无有效对端访问凭据；中继已批准但既无临时凭据会话也无提供方注册时同时报告 `privacy_relay_credential` 与 `relay_registration`。列表不会暴露远端真实成员、虚拟地址或提供者的临时身份映射。`selected_path` 只由活跃业务流或该关系路径发送字节形成，已建立会话本身不算已选路；`target_delivered` 没有远端回执时省略。`forwarded_frames` 与 `forwarded_bytes` 是本机成功检查并转发的计数，治理提交、`active` 或本地计数都不证明目标应用已经收包。
+
+每项关系的 `dht` 对象报告关系 DHT 的配置与运行状态：`configured_mode`（发现策略已启用且有效时取其 DHT 权限，否则为 `off`）、`local_mode`（本机绑定模式，未绑定为 `off`）、`effective_mode`（两层交集及运行条件后的有效模式）、`blocked_reason`、`bootstrap_ready`、`has_announce_proof`、`fixed_endpoints`、`dht_candidates`、`service_candidates`、`confirmed_candidates`、`last_lookup_error`、`last_lookup_age_ms`、`last_announce_error`、`announced_external` 和 `announce_renewals`。模式值为 `off`、`lookup` 或 `announce`；`blocked_reason` 使用 `DHT_UNSUPPORTED`、`DHT_NATIVE_UNSUPPORTED`、`DHT_POLICY_DENIED`、`DHT_LOCAL_OFF`、`DHT_ISSUER_NOT_DELEGATED`、`DHT_SOCKET_UNAVAILABLE`、`DHT_KEY_*` 或 `DHT_WAN_UNVERIFIED` 等短码。候选计数只统计当前有效来源；`last_lookup_error` 与 `last_lookup_age_ms` 是最近一次查询的错误和距今毫秒数，`last_announce_error` 是最近公告错误，`announced_external` 为最近成功公告的外部 Mesh 地址，`announce_renewals` 为同一外部地址的续期次数。状态不包含关系发现密钥或完整 DHT 索引。
 
 ### 提交日志的保留窗口
 
@@ -259,13 +261,15 @@ bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
 | 动作 / CLI | 字段 |
 | --- | --- |
 | `put_peering_relation` / `put-relation` | `remote_network`、`remote_root`、`generation`、`not_before`、`expires`、`expected_op`、`enabled`；关系 ID 由双方网络与根派生，入口、地址和会话变化不改变它。`expires` 可用 Unix 秒或 `never` |
-| `put_peering_discovery` / `put-discovery` | `relation`、`version`、`visibility`（`on-demand`、`list-allowed`、`shared-directory`）、`audience`、`targets`、`fields`（bit0 成员、bit1 服务、bit2 候选、bit3 转发）、`valid_until`、`expected_op`、`enabled` |
+| `put_peering_discovery` / `put-discovery` | `relation`、`version`、`visibility`（`on-demand`、`list-allowed`、`shared-directory`）、`audience`、`targets`、`fields`（bit0 成员、bit1 服务、bit2 候选、bit3 转发）、`dht`（`off`、`lookup`、`announce`，必填）、`valid_until`、`expected_op`、`enabled` |
 | `put_peering_access_rule` / `put-access` | `rule`、`relation`、`direction`（`local-to-remote`/`remote-to-local`）、`effect`、`subject`、`target`、可选源/目的 CIDR、`protocol`（0/1/6/17/58）、可选源/目的端口范围、`version`、`valid_until`、`expected_op` |
 | `remove_peering_access_rule` / `remove-access` | `relation`、`rule`、`expected_op` |
 | `put_peering_relay_policy` / `put-relay-policy` | `relation`、`role`（`borrow`/`provide`）、`version`、`members`、`providers`、最大通道/待建连接/队列字节/每秒字节、`valid_until`、`expected_op`、`enabled` |
 | `put_peering_resources` / `put-resources` | `relation`、`version`、是否参与访问转发/中继转发、最大会话/通道/待建连接/队列字节/每秒字节、`valid_until`、`expected_op`、`enabled`。`access_forward` 控制是否替其他成员转发；策略启用时目标关闭该位仍可接收转发业务 |
 
 选择器参数格式为 `node:HEX`、`group:N`、`group:N:future`、`all` 或 `all:future`。固定选择器只匹配明确身份；动态选择器按当前在籍成员或组匹配，`future` 明确表示未来加入该范围的成员也适用。隐私中继的 `provide` 策略只接受 `all:future` 成员范围，不保存借用者真实名单。四类策略与两种中继角色各自拥有版本和 `expected_op`，撤销其中一项不清除其余项；`put-relation --enabled` 以更高 `generation` 禁用整关系时保留历史事实。
+
+`put-discovery` 的 DHT 权限属于整条发现策略，CLI 必须显式给出 `--dht off|lookup|announce`；更新时须重新提交完整的可见级别、受众、目标、字段掩码和有效期，不能只修改这一项。该动作在规范编码末尾增加 1 字节 DHT 模式，不兼容旧编码。
 
 这些动作使用治理动作 tag 26–31；旧版本遇到未知 tag 会拒绝，提交前必须升级所有治理写入、同步、恢复和执行节点。节点状态投影在 `result.peering.relations[]`，没有关系时返回空的 `relations`。
 
@@ -309,9 +313,22 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 
 在线安装可通过上述管理请求完成；Linux 另提供 `bee peering install-access-credential FILE [--key KEY]` 和 `bee peering install-revocation FILE [--key KEY]`，文件为原始二进制，支持 `--socket`、`--instance`、`--admin-key`，结果为 JSON。不指定 key 时客户端生成随机 key。访问凭据只保存在运行中的节点内存；重启后须用新 key 重新安装仍有效的凭据，重放旧 key 只返回原收据，不重新执行安装。撤销水位由节点持久化。
 
-`peering.install_issuer_delegation`、`peering.set_bootstrap_endpoint` 和 `peering.set_rendezvous_endpoint` 也是需要幂等 key、`admin_local_operator` 和网络级 `MANAGE_PEERING` 的本机写请求。前者参数 `{delegation}` 为原始 PID1 委托的标准 Base64，节点验证本网治理根、已提交关系、有效期及受委托者是否为本节点。引导端点参数 `{relation,socket,endpoint}` 中，`relation` 是 32 字节关系 ID 的 64 位小写十六进制，`socket` 是本机 UDP 绑定索引的十进制字符串，`endpoint` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port` 字面地址。会合端点参数在引导端点基础上增加 `{key}`（32 字节原始会合密钥的标准 Base64），用于在本网成员间派生不透明索引和加解密位置记录；密钥只保存在运行内存，不应交给提供者。三者成功均返回 `{accepted:true}`。
+`peering.install_issuer_delegation`、`peering.set_bootstrap_endpoint`、`peering.remove_bootstrap_endpoint`、`peering.set_rendezvous_endpoint` 和 `peering.set_dht` 也是需要幂等 key、`admin_local_operator` 和网络级 `MANAGE_PEERING` 的本机写请求。
 
-管理请求可在 Linux 和 Windows 控制管道上使用；Linux 另提供 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`bee peering set-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR [--key KEY]` 及 `bee peering set-rendezvous-endpoint --relation HEX --bind-socket N --endpoint ADDR --key-file FILE [--key KEY]`。三者均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 为同一关系登记一个发现入口，重复地址更新对应绑定，最多保留 8 个 IPv4/IPv6 入口；在签发服务节点配置的入口和会合材料会随认证 `PSR1` 响应下发给普通成员。委托、发现入口、会合配置和访问凭据保存到管理状态目录下的 `peering-control` 文件（权限 `0600`），重启时只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目；活动会话与临时注册仍在运行内存中重新建立，旧 key 只回读收据。
+- 委托：参数 `{delegation}` 为原始 PID1 委托的标准 Base64，节点验证本网治理根、已提交关系、有效期及受委托者是否为本节点。
+- 固定入口：`set_bootstrap_endpoint` 参数 `{relation,socket,endpoint}`，其中 `relation` 是 32 字节关系 ID 的 64 位小写十六进制，`socket` 是本机 UDP 绑定索引的十进制字符串，`endpoint` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port` 字面地址。`remove_bootstrap_endpoint` 使用相同参数，精确移除该固定声明并返回 `{accepted:true,changed}`，同一地址若仍有 DHT 或签发服务提示则保留。
+- 会合：`set_rendezvous_endpoint` 在固定入口参数上增加 `{key}`（32 字节原始会合密钥的标准 Base64），用于在本网成员间派生不透明索引和加解密位置记录；密钥只保存在运行内存，不应交给提供者。
+- 关系 DHT：`set_dht` 参数 `{relation,socket,mode,key_file?,key_generation?,bootstrap}`，`mode` 为 `off`、`lookup`、`announce`；`key_file` 是 32 字节原始关系发现密钥文件路径，`key_generation` 为规范十进制字符串，`bootstrap` 为至多 8 个 `host:port` 字符串。`lookup` 或 `announce` 需提供或沿用已有的密钥文件路径和非零代次；`off` 可省略两者并保留已有绑定。`bootstrap` 为空时沿用已有列表，从未配置时使用公共 Mainline 默认路由器。成功返回 `{accepted:true,changed}`。
+
+委托、固定入口和会合端点成功返回 `{accepted:true}`；移除固定入口和设置关系 DHT 返回 `{accepted:true,changed}`。管理请求可在 Linux 和 Windows 控制管道上使用；Linux 另提供 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`set-bootstrap-endpoint`、`remove-bootstrap-endpoint`、`set-rendezvous-endpoint` 和 `set-dht`。命令形式：
+
+```bash
+bee peering remove-bootstrap-endpoint --relation HEX --bind-socket N --endpoint ADDR [--key KEY]
+bee peering set-dht --relation HEX --bind-socket N --mode off|lookup|announce \
+  [--key-file FILE] [--key-generation N] [--bootstrap HOST:PORT ...] [--key KEY]
+```
+
+`--bootstrap` 可重复，最多 8 项。上述命令均支持管理连接选项 `--socket PATH`、`--instance`、`--admin-key`；`--bind-socket` 是数据面的 UDP 绑定索引，不是管理 socket。`set-bootstrap-endpoint` 为同一关系登记固定入口，单关系候选总数上限为 32，每轮目录查询最多发送 8 个入口；在签发服务节点配置的入口和会合材料会随认证 `PSR1` 响应下发给普通成员，普通成员收到后作为 60 秒有效的服务提示使用。委托、固定入口声明、关系 DHT 本地绑定、会合配置和访问凭据保存到由 `management.state_file` 派生的 `peering-control` 文件（权限 `0600`，版本 2）；其中关系 DHT 本地绑定只记录密钥文件路径和密钥代次，不记录密钥内容，文件也不保存 DHT 查询结果、签发服务返回地址或入口确认状态。旧版本 1 文件不加载（`PEERING_CONTROL_VERSION`）。重启时委托、会合材料和访问凭据只恢复仍通过当前治理关系、有效期、权限和撤销水位验证的条目，固定入口声明和关系 DHT 本地绑定按声明加载；活动会话与临时注册仍在运行内存中重新建立，旧 key 只回读收据。
 
 ### 票据
 

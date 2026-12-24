@@ -68,7 +68,7 @@ bee doctor --target fd42::8 --udp 53 --json
 
 | 缺失或现象 | 含义与处理 |
 | --- | --- |
-| `member_credential` | 本机尚无有效 `PMC1`。确认本机是有效成员，且与已认证的本网签发服务直邻可达；检查 `PSQ1`/`PSR1` 申请与本地委托安装。 |
+| `member_credential` | 本机尚无有效 `PMC1`。确认本机是有效成员，且与已认证的本网签发服务直邻可达；检查 `PSQ1`/`PSR1` 申请与本地委托安装。普通成员不需要关系发现密钥。 |
 | `peer_access_credential` | 尚无对端签发的有效 `PAC1`。检查发现入口可用、目录能把目标地址唯一解析到对端成员，以及两端方向和拒绝规则确实允许该具体五元组。 |
 | `member_session` | 没有可用关系成员会话。确认目标候选地址族、本机 UDP socket、关系启用状态和按需建链是否已触发。 |
 | `privacy_relay_credential`、`relay_registration` | 关系启用隐私中继但本机尚无临时凭据或提供者注册。检查借用/提供策略、签发服务、会合配置和提供者资源额度。 |
@@ -79,9 +79,12 @@ bee doctor --target fd42::8 --udp 53 --json
 1. 查用途状态：`relation_revoked`、`relation_expired`、`relation_not_yet_active`、`policy_missing`、`policy_disabled` 或 `policy_expired` 分别指向治理、时间或单项策略。撤销仅按用途清理，恢复后重新等待材料和路径建立。
 2. 查访问规则：双方分别计算本侧有效范围并取交集；同一范围内的 `deny` 优先。确认固定选择器与带 `future` 的动态选择器差异，以及源/目的地址、协议、端口和方向。
 3. 查撤销和期限：`PRV1` 推进撤销水位后，旧 `PAC1`、旧会话、旧握手和队列表项都失效。核对双端系统时间和新水位；不要通过保留旧会话绕过撤销。
-4. 查签发与入口：普通成员依赖已认证的本网管理直邻取得材料、最多 8 个发现入口和关系会合材料。服务返回拒绝或不可用时看本机申请状态，不要要求普通成员持有根密钥。
-5. 查隐私中继：提供者的 `provide` 策略只接受 `all:future` 成员范围；注册、会话、待建连接和通道受 `max_sessions`、`max_pending`、`max_circuits` 约束，关系级速率窗口跨 `RelayID` 轮换累计。提供者状态只应按关系、临时会话和通道观测，不保存借用者真实名单。
-6. 查交付：本地 `forwarded_frames` / `forwarded_bytes` 只说明本机完成转发；`target_delivered` 未知时，在两端应用层核对实际收发和回包。跨网 TCP 重传对照见下一节。
+4. 查签发与入口：普通成员依赖已认证的本网管理直邻取得材料、最多 8 个本轮入口和关系会合材料，不持有关系发现密钥。服务返回拒绝或不可用时看本机申请状态，不要要求普通成员持有根密钥。固定入口声明、关系 DHT 本地绑定和签发服务返回地址共用候选池；单关系候选上限 32，每轮最多发送 8 个，按最久未尝试轮转。
+5. 查关系 DHT：`bee peering status` 的 `dht` 对象给出 `configured_mode`（治理 `put-discovery --dht`）、`local_mode`（`bee peering set-dht`）、`effective_mode`、`blocked_reason`、`bootstrap_ready`、`has_announce_proof`、`fixed_endpoints`、`dht_candidates`、`service_candidates`、`confirmed_candidates`、最近查询/公告错误和 `announced_external`。模式取两层交集，任何一层都不能提升另一层。核对绑定使用正确的本机 Mesh socket；密钥文件必须是恰好 32 字节的普通文件，Unix 权限 `0600`，双方 `key_generation` 非零且一致。`--bootstrap` 最多 8 项，主机名必须能解析出 IPv4 单播地址；未配置时使用公共 Mainline 默认路由器。`has_announce_proof` 只在有效模式为 `announce` 且存在与绑定 socket 代次匹配的 STUN 或端口映射外部地址证明时为真；为假时查询可继续但不会公告。`dht_candidates` 大于零而 `confirmed_candidates` 为零时，检查对端是否在监听、是否持有相同关系发现密钥与代次以及 UDP 入站；未确认候选不会发送 `PDQ1`，确认仅代表持有关系发现密钥，仍须通过目录、凭据、会话和访问规则。DHT 候选本地有效 60 秒。
+6. 查隐私中继：提供者的 `provide` 策略只接受 `all:future` 成员范围；注册、会话、待建连接和通道受 `max_sessions`、`max_pending`、`max_circuits` 约束，关系级速率窗口跨 `RelayID` 轮换累计。提供者状态只应按关系、临时会话和通道观测，不保存借用者真实名单。
+7. 查交付：本地 `forwarded_frames` / `forwarded_bytes` 只说明本机完成转发；`target_delivered` 未知时，在两端应用层核对实际收发和回包。跨网 TCP 重传对照见下一节。
+
+关系 DHT 仅支持 IPv4，且不支持 Native 许可。未启用 `connectivity-dht` 的构建或非 Linux 平台不能执行本机关系 DHT，此时 `effective_mode` 为 `off`、`blocked_reason` 为 `DHT_UNSUPPORTED`；Native 许可下为 `DHT_NATIVE_UNSUPPORTED`。其余 `blocked_reason`：`DHT_POLICY_DENIED`（治理权限为 `off` 或发现策略未批准）、`DHT_LOCAL_OFF`（本机绑定为 `off`）、`DHT_ISSUER_NOT_DELEGATED`（本机缺少本关系发现用途的签发能力）、`DHT_SOCKET_UNAVAILABLE`（绑定 socket 不是可用 IPv4 Mesh 监听）、`DHT_KEY_PERMISSIONS` / `DHT_KEY_NOT_FILE` / `DHT_KEY_LENGTH` / `DHT_KEY_UNREADABLE`（密钥文件权限不是 `0600`、不是普通文件、不是恰好 32 字节或不可读）、`DHT_WAN_UNVERIFIED`（要求公告但缺少与绑定 socket 代次匹配的外部地址证明，有效模式降为 `lookup`）。这些节点仍可作为普通成员经签发服务取得具体入口。当前不支持域名或指定解析器入口。启动时若报告 `PEERING_CONTROL_VERSION`，说明控制文件仍是旧版本 1：保留原文件供核对，移走后按新版本重新登记固定入口、关系 DHT 绑定、委托、会合和访问凭据，不要手工改写版本字段。运行错误码 `DHT_KEY_INVALID`、`DHT_BOOTSTRAP_UNRESOLVED`、`DHT_BOOTSTRAP_LIMIT`、`DHT_ANNOUNCE_DENIED`、`DHT_WAN_UNKNOWN`、`DHT_WAN_MISMATCH` 分别指向关系密钥、引导配置、公告权限或外部地址证明。
 
 ## 跨网 TCP 重传排查
 
@@ -157,6 +160,7 @@ Linux 用户态节点在以下情况下短暂推迟读取 UDP。
 | Guest `sequence_file` 附加 `.credential-<index>` | 各能力凭证拉取的持久 floor，防止已接受的凭证版本和撤销状态回退；须与 Guest 身份及序号文件一起保存，不能单独重建 |
 | `member.sequence`（`SEQJ` schema 3） | 前缀含不可变管理绑定：治理公钥、epoch、realm 与原 `state_file` 规范绝对路径。早期版本的独立 `.management-mode` 绑定文件已被并入前缀，不再单独存在 |
 | `management.state_file` 指向的文件（如 `management.state`）与追加 `.ipam` 的文件 | 治理状态双槽，每槽 8 MiB（镜像最多 8,388,564 字节）；地址状态独立双槽，每槽 1 MiB |
+| `management.state_file` 派生的 `peering-control`（如 `management.peering-control`） | 跨网本机控制声明，版本 2，上限 1 MiB；保存固定发现入口、关系 DHT 本地绑定（密钥文件路径和代次，不含密钥内容）、签发委托、会合配置和访问凭据；不保存 DHT 查询结果、签发服务返回地址或入口确认状态。旧版本 1 文件不加载（`PEERING_CONTROL_VERSION`），启动时拒绝继续 |
 | `state_dir/management-requests/` 和可配置的审计目录 | 持久请求日志及可选审计；恢复时也要核对绑定、权限与锁，见[管理 API](management-api.md#幂等写入与审计) |
 
 双槽更新不靠恢复旧槽修复。槽损坏、末尾多余字节、generation 关系不符或跨上下文绑定都拒绝；部分写入或目录同步不确定时，保留原文件并独占重开校验，不能通过删除或重算校验恢复。管理绑定不是独立的双槽文件，而是 `SEQJ` schema 3 成员日志前缀的一部分：成员日志不存在或版本不符时绑定额外无从表达。配置的治理公钥、epoch、realm 或 `state_file` 与既有前缀不一致会以 `MANAGEMENT_BINDING_CONFLICT` 拒绝，且不改写任何字节。缺成员序号、缺 floor 或缺服务状态对时，分别检查 `SEQUENCE_JOURNAL_REQUIRED`、`AUTHORIZATION_STORE_REQUIRED`、`SERVICE_STATE_REQUIRED`，不要补建。受管时先打开管理状态，再创建 Service / Guest / Exposure；SDK 已开服务时不能首次开启管理，持久提升途中失败则应销毁该 Node 并核对磁盘。

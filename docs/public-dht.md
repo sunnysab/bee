@@ -2,7 +2,7 @@
 
 以下 systemd 命令以已注册的 `office` 实例为例，请替换为本机的实例名。
 
-本文适用于已加入同一个 Bee 网络的两个 Linux 成员。发布端有动态公网 IPv4，能在 Mesh UDP 端口接收入站；查询端可以主动向它发包。双方都能从所选接口访问公共 Mainline DHT。查询端只需知道发布端的受信身份，不用在 `member.toml` 里填写它的公网地址。
+本文主要说明已加入同一个 Bee 网络的两个 Linux 成员如何用公共 Mainline DHT 发现动态公网地址；文末另述跨网关系入口发现与它的区别。发布端有动态公网 IPv4，能在 Mesh UDP 端口接收入站；查询端可以主动向它发包。双方都能从所选接口访问公共 Mainline DHT。查询端只需知道发布端的受信身份，不用在 `member.toml` 里填写它的公网地址。
 
 公共 DHT 只交换地址。**它不能转发业务，也不能保证两个严格 NAT 之间可以直连。** 要求隐藏成员公网地址、无法访问公共 DHT 或需要限制信息传播范围时，请使用[自建 DHT 入口或同网中继](member-connectivity.md)。
 
@@ -136,7 +136,7 @@ bootstrap = ["router.bittorrent.com:6881", "dht.transmissionbt.com:6881"]
 bootstraps = []
 ```
 
-这里的顶层 `bootstraps` 是同网 Mesh 入口；`[connectivity.dht].bootstrap` 是公共 DHT 路由器。跨网关系使用治理授权和独立的关系会话，不依赖公共 DHT 发布成员目录。检查两端治理关系与运行状态后，再通过业务地址核对应用收发。
+这里的顶层 `bootstraps` 是同网 Mesh 入口；`[connectivity.dht].bootstrap` 是公共 DHT 路由器。跨网关系不在公共 DHT 发布成员目录；其入口发现可在治理授权后使用独立的关系 DHT 绑定，见下文第 8 节。检查两端治理关系与运行状态后，再通过业务地址核对应用收发。
 
 ## 6. 验证冷启动和地址变化
 
@@ -191,3 +191,15 @@ HMAC-SHA256(共享发现密钥, b"mesh-mainline-discovery-v1\0" || NetworkID 原
 `NetworkID` 只在本机参与带密钥的计算，不以明文进入 DHT 请求。没有共享发现密钥，仅知道一个网络 ID 也不能直接算出对应的查询键。Bee 不把完整节点记录、Bee NodeID、成员票据、内网地址列表、发现密钥或身份私钥发布到公共 DHT。KRPC 节点标识与 Bee NodeID 是不同的标识。
 
 **公共 DHT 不具有成员授权能力。** 查询结果可能过期、错误或被伪造。Bee 只把候选地址与已有受信身份配对，仍须通过 Cookie、签名、成员资格与治理检查、Neighbor Noise 和双方 READY，之后才能建立认证邻接及路径。参见[公共 DHT 的信任边界](adr/public-dht-discovery.md)。
+
+## 8. 跨网关系入口发现
+
+跨网 peering 的入口发现也可使用公共 Mainline DHT，但与前面同网成员发现是两条独立路径：治理权限由 `put-discovery --dht off|lookup|announce` 给出，本机执行节点用 `bee peering set-dht --relation ... --bind-socket N --mode ... --key-file ... --key-generation ...` 登记绑定。它使用关系专用 32 字节发现密钥，不读取 `[connectivity.dht]` 的 `secret_file`、种子、模式或监听。`[connectivity.dht].bootstrap` 的空列表规则也不适用于关系 DHT：关系绑定未给出 `--bootstrap` 且没有已有列表时，使用公共 Mainline 默认路由器。
+
+- 关系 DHT 仅支持 IPv4，且不支持 Native 许可。未启用 `connectivity-dht` 的构建或非 Linux 平台不能执行本机关系 DHT，`effective_mode` 为 `off` 且 `blocked_reason` 为 `DHT_UNSUPPORTED`，Native 许可下为 `DHT_NATIVE_UNSUPPORTED`；普通成员仍可通过本网签发服务取得具体入口，不需要持有关系发现密钥。
+- 公告的是 Mesh UDP 端口，且还要求本机绑定 socket 具备 STUN 或端口映射外部地址证明。
+- Mainline 索引由 `HMAC-SHA256(关系发现密钥, "bee-peering-entry-v1\0" || relation[32] || publisher_network[6] || key_generation:u64_be)` 前 20 字节派生；本侧公告使用本网 NetworkID，查询对端公告使用关系的远端 NetworkID。入口确认 `PEV1`/`PER1` 帧与 tag/proof 派生见[协议编码](protocol-encoding.md#关系-dht-索引与入口确认)。
+- DHT 只返回地址提示。候选须先完成 `PEV1`/`PER1` 确认，才允许发送 `PDQ1`；固定入口和签发服务返回地址直接使用。DHT 候选本地有效 60 秒，单关系候选上限 32，每轮目录查询最多发送 8 个，按最久未尝试轮转。
+- 公共 DHT 结果和入口确认都不构成身份或访问授权。入口确认只证明对端持有同一关系发现密钥；仍需有效目录回复、成员凭据、访问规则和路径检查。
+
+关系 ID 和 NetworkID 不以明文进入 DHT 请求，但公共 DHT 节点仍可观察查询来源、端口、时间与键的关联；持有关系发现密钥者可查询对应入口。配置、密钥分发和排障见[跨网 peering](peering.md#关系-dht-入口发现)与[管理 API](management-api.md#统一跨网材料安装)。
