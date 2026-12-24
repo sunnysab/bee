@@ -318,6 +318,7 @@ Windows 用户态成员可通过普通控制管道运行 `bee member bench --soc
 - 委托：参数 `{delegation}` 为原始 PID1 委托的标准 Base64，节点验证本网治理根、已提交关系、有效期及受委托者是否为本节点。
 - 固定入口：`set_bootstrap_endpoint` 参数 `{relation,socket,endpoint}`，其中 `relation` 是 32 字节关系 ID 的 64 位小写十六进制，`socket` 是本机 UDP 绑定索引的十进制字符串，`endpoint` 是 IPv4 `IP:port` 或 IPv6 `[IP]:port` 字面地址。`remove_bootstrap_endpoint` 使用相同参数，精确移除该固定声明并返回 `{accepted:true,changed}`，同一地址若仍有 DHT 或签发服务提示则保留。
 - 会合：`set_rendezvous_endpoint` 在固定入口参数上增加 `{key}`（32 字节原始会合密钥的标准 Base64），用于在本网成员间派生不透明索引和加解密位置记录；密钥只保存在运行内存，不应交给提供者。
+- 密钥路径：`set_dht` 的 `key_file` 必须是绝对路径；节点在运行调度时读取并校验该文件，失败时报告对应 `blocked_reason` 且不执行该关系 DHT。
 - 关系 DHT：`set_dht` 参数 `{relation,socket,mode,key_file?,key_generation?,bootstrap}`，`mode` 为 `off`、`lookup`、`announce`；`key_file` 是 32 字节原始关系发现密钥文件路径，`key_generation` 为规范十进制字符串，`bootstrap` 为至多 8 个 `host:port` 字符串。`lookup` 或 `announce` 需提供或沿用已有的密钥文件路径和非零代次；`off` 可省略两者并保留已有绑定。`bootstrap` 为空时沿用已有列表，从未配置时使用公共 Mainline 默认路由器。成功返回 `{accepted:true,changed}`。
 
 委托、固定入口和会合端点成功返回 `{accepted:true}`；移除固定入口和设置关系 DHT 返回 `{accepted:true,changed}`。管理请求可在 Linux 和 Windows 控制管道上使用；Linux 另提供 `bee peering install-issuer-delegation FILE [--key KEY]`（FILE 为原始二进制 PID1）、`set-bootstrap-endpoint`、`remove-bootstrap-endpoint`、`set-rendezvous-endpoint` 和 `set-dht`。命令形式：
