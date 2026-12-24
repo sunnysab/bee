@@ -137,10 +137,9 @@ impl Node {
                         self.peering_directory_query_endpoints(relation, fields, false, None, endpoints, wall)?;
                         continue;
                     }
-                } else {
-                    self.peering_request_directory_query(relation, fields, false, None, wall, now)?;
-                    continue;
                 }
+                self.peering_request_directory_query(relation, fields, false, None, wall, now)?;
+                continue;
             }
             let Some(_) = cached else {
                 continue;
