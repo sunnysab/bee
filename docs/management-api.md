@@ -263,7 +263,7 @@ bee admin firewall set --members --new-rule --source 10.99.0.0/24 \
 | `put_peering_access_rule` / `put-access` | `rule`、`relation`、`direction`（`local-to-remote`/`remote-to-local`）、`effect`、`subject`、`target`、可选源/目的 CIDR、`protocol`（0/1/6/17/58）、可选源/目的端口范围、`version`、`valid_until`、`expected_op` |
 | `remove_peering_access_rule` / `remove-access` | `relation`、`rule`、`expected_op` |
 | `put_peering_relay_policy` / `put-relay-policy` | `relation`、`role`（`borrow`/`provide`）、`version`、`members`、`providers`、最大通道/待建连接/队列字节/每秒字节、`valid_until`、`expected_op`、`enabled` |
-| `put_peering_resources` / `put-resources` | `relation`、`version`、是否参与访问转发/中继转发、最大会话/通道/待建连接/队列字节/每秒字节、`valid_until`、`expected_op`、`enabled` |
+| `put_peering_resources` / `put-resources` | `relation`、`version`、是否参与访问转发/中继转发、最大会话/通道/待建连接/队列字节/每秒字节、`valid_until`、`expected_op`、`enabled`。`access_forward` 控制是否替其他成员转发；策略启用时目标关闭该位仍可接收转发业务 |
 
 选择器参数格式为 `node:HEX`、`group:N`、`group:N:future`、`all` 或 `all:future`。固定选择器只匹配明确身份；动态选择器按当前在籍成员或组匹配，`future` 明确表示未来加入该范围的成员也适用。隐私中继的 `provide` 策略只接受 `all:future` 成员范围，不保存借用者真实名单。四类策略与两种中继角色各自拥有版本和 `expected_op`，撤销其中一项不清除其余项；`put-relation --enabled` 以更高 `generation` 禁用整关系时保留历史事实。
 
