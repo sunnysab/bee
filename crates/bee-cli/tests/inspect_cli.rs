@@ -567,6 +567,10 @@ fn show_reports_unified_peering_relation_status() {
         "relation":"44".repeat(32),"remote_network":"07".repeat(6),"remote_root":node(0x22),
         "generation":1,"active":true,"expires":7000,
         "discovery":purpose,"access":purpose,"relay":purpose,"resources":purpose,
+        "dht":{"configured_mode":"announce","local_mode":"announce","effective_mode":"announce",
+            "bootstrap_ready":true,"has_announce_proof":true,"fixed_endpoints":1,"dht_candidates":2,
+            "service_candidates":1,"confirmed_candidates":1,"last_lookup_age_ms":1500,
+            "announce_renewals":1},
         "member_sessions":2,"relation_sessions":1,"privacy_member_sessions":1,
         "forward_routes":1,"ready_paths":1,"active_flows":1,"remote_members":2,
         "peer_candidates":1,"has_directory":true,"local_member_credential":true,
@@ -583,6 +587,9 @@ fn show_reports_unified_peering_relation_status() {
     assert!(text.contains(&format!("跨网关系  {} 活跃=是 已选路径=是", "44".repeat(32))));
     assert!(text.contains("用途  发现=approved 访问=approved 中继=approved 资源=approved"));
     assert!(text.contains("材料  本网成员凭据=是 对端访问凭据=1 目录=是 远端成员=2 候选=1"));
+    assert!(text.contains(
+        "DHT  配置=announce 本地=announce 生效=announce 固定入口=1 DHT候选=2 已确认=1 服务候选=1 公告证明=是"
+    ));
     assert!(text.contains("路径  关系会话=1 隐私会话=1 转发路由=1 就绪路径=1 活跃流=1"));
     assert!(
         text.contains("路径等待  等待=1 已发送=2 平均等待(ms)=635 最长等待(ms)=900 队列满=4 失效=3 发送失败=1 过期=2")

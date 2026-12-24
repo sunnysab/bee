@@ -1382,7 +1382,7 @@ impl Node {
             let response = if payload.starts_with(b"PAQ1") {
                 Some(self.peering_access_query_response(&payload, wall)?)
             } else if payload.starts_with(b"PDQ1") {
-                self.peering_directory_query_response(&payload, wall)?
+                self.peering_directory_query_response(&payload, wall, now)?
             } else {
                 None
             };

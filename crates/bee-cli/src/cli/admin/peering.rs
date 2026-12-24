@@ -211,6 +211,40 @@ pub(super) fn status(connection: crate::cli::endpoint::Connection, args: &mut Ar
             number("remote_members"),
             number("peer_candidates"),
         )?;
+        let dht = get("dht");
+        let dht_text = |key: &str| {
+            dht.and_then(|value| value.get(key))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-")
+        };
+        let dht_number = |key: &str| {
+            dht.and_then(|value| value.get(key))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        let dht_flag = |key: &str| {
+            dht.and_then(|value| value.get(key))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        writeln!(
+            out,
+            "  DHT  配置={} 本地={} 生效={} 固定入口={} DHT候选={} 已确认={} 服务候选={} 公告证明={}",
+            dht_text("configured_mode"),
+            dht_text("local_mode"),
+            dht_text("effective_mode"),
+            dht_number("fixed_endpoints"),
+            dht_number("dht_candidates"),
+            dht_number("confirmed_candidates"),
+            dht_number("service_candidates"),
+            if dht_flag("has_announce_proof") { "有" } else { "无" },
+        )?;
+        if let Some(reason) = dht
+            .and_then(|value| value.get("blocked_reason"))
+            .and_then(serde_json::Value::as_str)
+        {
+            writeln!(out, "    DHT 阻塞  {reason}")?;
+        }
         writeln!(
             out,
             "  路径  关系会话={} 隐私会话={} 转发路由={} 就绪路径={} 活跃流={}",

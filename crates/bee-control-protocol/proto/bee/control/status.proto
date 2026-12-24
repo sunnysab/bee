@@ -122,6 +122,34 @@ message PeeringPurposeStatus {
   optional uint64 rules = 6;
 }
 
+message PeeringDhtStatus {
+  optional string configured_mode = 1;
+  optional string local_mode = 2;
+  optional string effective_mode = 3;
+  // @optional
+  // @json null
+  optional string blocked_reason = 4;
+  optional bool bootstrap_ready = 5;
+  optional bool has_announce_proof = 6;
+  optional uint64 fixed_endpoints = 7;
+  optional uint64 dht_candidates = 8;
+  optional uint64 service_candidates = 9;
+  optional uint64 confirmed_candidates = 10;
+  // @optional
+  // @json null
+  optional string last_lookup_error = 11;
+  // @optional
+  // @json null
+  optional uint64 last_lookup_age_ms = 12;
+  // @optional
+  // @json null
+  optional string last_announce_error = 13;
+  // @optional
+  // @json null
+  optional string announced_external = 14;
+  optional uint64 announce_renewals = 15;
+}
+
 message PeeringRelationStatus {
   optional string relation = 1;
   optional string remote_network = 2;
@@ -150,6 +178,7 @@ message PeeringRelationStatus {
   optional uint64 peer_access_credentials = 26;
   // @optional
   optional uint64 target_delivered = 27;
+  optional PeeringDhtStatus dht = 28;
 }
 
 message PeeringStatus {

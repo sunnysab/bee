@@ -186,6 +186,30 @@ pub struct PeeringPurposeStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeeringDhtStatus {
+    pub configured_mode: String,
+    pub local_mode: String,
+    pub effective_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    pub bootstrap_ready: bool,
+    pub has_announce_proof: bool,
+    pub fixed_endpoints: u64,
+    pub dht_candidates: u64,
+    pub service_candidates: u64,
+    pub confirmed_candidates: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lookup_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lookup_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_announce_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced_external: Option<String>,
+    pub announce_renewals: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeeringRelationStatus {
     pub relation: String,
     pub remote_network: String,
@@ -197,6 +221,7 @@ pub struct PeeringRelationStatus {
     pub access: PeeringPurposeStatus,
     pub relay: PeeringPurposeStatus,
     pub resources: PeeringPurposeStatus,
+    pub dht: PeeringDhtStatus,
     pub member_sessions: u64,
     pub relation_sessions: u64,
     pub privacy_member_sessions: u64,

@@ -266,9 +266,10 @@ impl Node {
         address: SocketAddr,
         bytes: &[u8],
         wall: u64,
+        now: u64,
     ) -> Result<()> {
         if bytes.starts_with(QUERY_PREFIX) {
-            self.directory_query_datagram(socket_index, address, bytes, wall)
+            self.directory_query_datagram(socket_index, address, bytes, wall, now)
         } else if bytes.starts_with(RECORD_PREFIX) {
             self.directory_record_datagram_from(Some((socket_index, address)), bytes, wall)
         } else {
@@ -279,11 +280,53 @@ impl Node {
         }
     }
 
-    pub(crate) fn peering_directory_query_response(&mut self, bytes: &[u8], wall: u64) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn peering_directory_query_response(
+        &mut self,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<Option<Vec<u8>>> {
         let query = DirectoryQuery::decode(bytes)?;
         let relation = query.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
         query.verify_for_responder(remote_root, remote_network, relation, wall)?;
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        let announce_external = {
+            let eligible = self
+                .peering
+                .enforcement
+                .relation_dht_effective
+                .get(&relation)
+                .is_some_and(|effective| effective.effective == bee_core::management::DhtMode::Announce);
+            if eligible {
+                let sockets = self
+                    .transports
+                    .sockets
+                    .slots()
+                    .filter_map(|(socket, _)| {
+                        (self.transports.udp_available(socket)
+                            && self.transports.udp_local(socket).is_ok_and(|address| address.is_ipv4()))
+                        .then_some(socket)
+                    })
+                    .collect::<Vec<_>>();
+                let mut endpoints = Vec::new();
+                for socket in sockets {
+                    if let Some((external, deadline)) = self.peering_relation_external(socket, now)
+                        && deadline > now
+                    {
+                        let endpoint = SocketAddr::V4(external);
+                        if !endpoints.contains(&endpoint) {
+                            endpoints.push(endpoint);
+                        }
+                    }
+                }
+                endpoints
+            } else {
+                Vec::new()
+            }
+        };
+        #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+        let announce_external: Vec<SocketAddr> = Vec::new();
         let response = {
             let state = self
                 .management_state()
@@ -312,7 +355,7 @@ impl Node {
             let policy = policy.ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
             let claims = state.claims();
             let dynamic = self.address_view();
-            let candidates = self
+            let mut candidates = self
                 .addresses()
                 .unwrap_or_default()
                 .into_iter()
@@ -321,6 +364,14 @@ impl Node {
                     endpoint,
                 })
                 .collect::<Vec<_>>();
+            for endpoint in announce_external {
+                if !candidates.iter().any(|candidate| candidate.endpoint == endpoint) {
+                    candidates.push(DirectoryCandidate {
+                        node: self.id(),
+                        endpoint,
+                    });
+                }
+            }
             let mut members = Vec::new();
             for configured in state.configured_members() {
                 let Some(active) = state.member(&configured.node, wall) else {
@@ -375,8 +426,9 @@ impl Node {
         address: SocketAddr,
         bytes: &[u8],
         wall: u64,
+        now: u64,
     ) -> Result<()> {
-        let Some(encoded) = self.peering_directory_query_response(bytes, wall)? else {
+        let Some(encoded) = self.peering_directory_query_response(bytes, wall, now)? else {
             return Ok(());
         };
         if self.send_udp_checked(socket_index, None, address, &encoded)? != encoded.len() {

@@ -2,12 +2,11 @@
 //!
 //! 每条关系拥有独立的 DHT 后端实例和引导绑定；节点线程只提交配置与读取状态，
 //! 所有引导解析、查询、公告与关闭都在工作线程完成。密钥不进入 Debug、错误或状态。
-#![allow(dead_code)]
 
 use crate::connectivity::dht::{DhtBackend, MAX_BOOTSTRAP};
 use bee_core::{
-    DecodeError, DhtError, Error, NetworkId, Result, RpcFailure, peering::authorization::PeeringRelationId,
-    transport::is_unicast_target,
+    DecodeError, DhtError, Error, NetworkId, Result, RpcFailure, management::DhtMode,
+    peering::authorization::PeeringRelationId, transport::is_unicast_target,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -15,7 +14,7 @@ use std::{
     collections::BTreeMap,
     io::Read,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -31,7 +30,6 @@ pub(crate) const RELATION_DHT_ANNOUNCE_RENEW_MS: u64 = 60_000;
 /// 外部入口变化后的合并窗口。
 pub(crate) const RELATION_DHT_CHANGE_COALESCE_MS: u64 = 5_000;
 /// 查询提示在节点侧建议的短期有效时间。
-#[allow(dead_code)]
 pub(crate) const RELATION_DHT_HINT_TTL_MS: u64 = 60_000;
 
 const RELATION_DHT_RETRY_MS: u64 = 5_000;
@@ -74,6 +72,33 @@ pub(crate) struct RelationLookupResult {
     pub(crate) error: Option<&'static str>,
 }
 
+/// 已加载的关系发现密钥缓存；密钥不实现 Debug。
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RelationDhtKey {
+    pub(crate) key_file: PathBuf,
+    pub(crate) key_generation: u64,
+    pub(crate) key: [u8; 32],
+}
+
+/// 治理策略与本地绑定取交集后的有效模式及阻断原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RelationDhtEffective {
+    pub(crate) configured: DhtMode,
+    pub(crate) local: DhtMode,
+    pub(crate) effective: DhtMode,
+    pub(crate) blocked_reason: Option<&'static str>,
+    pub(crate) announce_ready: bool,
+}
+
+/// 一条待确认的 DHT 入口探测；`expires_at` 为 wall 秒。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EntryConfirmation {
+    pub(crate) tag: [u8; 8],
+    pub(crate) nonce: [u8; 16],
+    pub(crate) key_generation: u64,
+    pub(crate) expires_at: u64,
+}
+
 /// 状态快照；不包含密钥或完整发现索引。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RelationDhtStatus {
@@ -99,6 +124,7 @@ struct Shared {
 struct SharedState {
     configs: Vec<RelationDhtBindingConfig>,
     generation: u64,
+    heartbeat: u64,
     arrival: Option<Instant>,
     stop: bool,
     results: Vec<RelationLookupResult>,
@@ -200,17 +226,20 @@ impl RelationDht {
         })
     }
 
-    /// 提交当前绑定集合；输入完全相同时不重置工作线程、后端或调度状态。
+    /// 提交当前绑定集合并刷新输入到达心跳。
+    ///
+    /// 输入完全相同时只刷新到达时间与心跳，不 bump 代次、不清结果也不重启后端；
+    /// 只有配置变化才换代、清结果并更新槽位计划。
     pub(crate) fn update(&self, configs: Vec<RelationDhtBindingConfig>) {
         let mut state = lock(&self.shared.state);
-        if state.configs == configs {
-            return;
-        }
-        state.configs = configs;
-        state.generation = state.generation.wrapping_add(1);
         state.arrival = Some(Instant::now());
-        state.results.clear();
-        self.shared.generation.store(state.generation, Ordering::Release);
+        state.heartbeat = state.heartbeat.wrapping_add(1);
+        if state.configs != configs {
+            state.configs = configs;
+            state.generation = state.generation.wrapping_add(1);
+            state.results.clear();
+            self.shared.generation.store(state.generation, Ordering::Release);
+        }
         self.shared.wake.notify_all();
     }
 
@@ -272,6 +301,7 @@ fn age_ms(now: Instant, then: Instant) -> u64 {
 
 fn run_worker(shared: Arc<Shared>) {
     let mut applied_generation = 0u64;
+    let mut applied_heartbeat = 0u64;
     let mut slots: BTreeMap<PeeringRelationId, Slot> = BTreeMap::new();
     loop {
         if shared.stopping.load(Ordering::Acquire) {
@@ -282,17 +312,33 @@ fn run_worker(shared: Arc<Shared>) {
             if state.stop || shared.stopping.load(Ordering::Acquire) {
                 break;
             }
-            (state.generation != applied_generation).then(|| {
-                (
-                    state.generation,
+            if state.generation != applied_generation {
+                Some((
+                    Some(state.generation),
+                    state.heartbeat,
                     state.configs.clone(),
                     state.arrival.unwrap_or_else(Instant::now),
-                )
-            })
+                ))
+            } else if state.heartbeat != applied_heartbeat {
+                Some((
+                    None,
+                    state.heartbeat,
+                    Vec::new(),
+                    state.arrival.unwrap_or_else(Instant::now),
+                ))
+            } else {
+                None
+            }
         };
-        if let Some((generation, configs, arrival)) = pending {
-            apply_configs(&mut slots, configs, arrival);
-            applied_generation = generation;
+        if let Some((generation, heartbeat, configs, arrival)) = pending {
+            if let Some(generation) = generation {
+                apply_configs(&mut slots, configs, arrival);
+                applied_generation = generation;
+            }
+            for slot in slots.values_mut() {
+                slot.input_arrived = arrival;
+            }
+            applied_heartbeat = heartbeat;
             if shared.generation.load(Ordering::Acquire) == applied_generation {
                 sync_shared(&shared, &slots);
             }
@@ -314,7 +360,7 @@ fn run_worker(shared: Arc<Shared>) {
             }
             continue;
         }
-        if wait_for_wake(&shared, applied_generation, plan.deadline) {
+        if wait_for_wake(&shared, applied_generation, applied_heartbeat, plan.deadline) {
             break;
         }
     }
@@ -378,13 +424,13 @@ fn plan_actions(slots: &BTreeMap<PeeringRelationId, Slot>, now: Instant) -> Plan
     }
 }
 
-fn wait_for_wake(shared: &Shared, applied_generation: u64, deadline: Option<Instant>) -> bool {
+fn wait_for_wake(shared: &Shared, applied_generation: u64, applied_heartbeat: u64, deadline: Option<Instant>) -> bool {
     let mut state = lock(&shared.state);
     loop {
         if state.stop || shared.stopping.load(Ordering::Acquire) {
             return true;
         }
-        if state.generation != applied_generation {
+        if state.generation != applied_generation || state.heartbeat != applied_heartbeat {
             return false;
         }
         state = match deadline {
@@ -1015,11 +1061,11 @@ impl EntryConfirmRequest {
 
     /// 用本地密钥构造应答；调用方必须先核对 tag 属于本地有效绑定。
     pub(crate) fn reply(&self, secret: &[u8; 32]) -> EntryConfirmReply {
-        EntryConfirmReply {
-            tag: self.tag,
-            nonce: self.nonce,
-            proof: entry_confirm_proof(secret, &self.tag, &self.nonce),
-        }
+        EntryConfirmReply::new(
+            self.tag,
+            self.nonce,
+            entry_confirm_proof(secret, &self.tag, &self.nonce),
+        )
     }
 }
 

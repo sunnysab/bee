@@ -185,6 +185,13 @@ impl Node {
             // Dropping the handle only signals; the worker closes its own actor thread.
             self.discovery = None;
             self.discovery_cleanup = None;
+            self.peering.enforcement.relation_dht = None;
+            self.peering.enforcement.relation_dht_keys.clear();
+            self.peering.enforcement.relation_dht_status.clear();
+            self.peering.enforcement.relation_dht_effective.clear();
+            self.peering.enforcement.entry_confirmations.clear();
+            self.peering.enforcement.relation_dht_sent.clear();
+            self.peering.enforcement.relation_dht_sent_at = 0;
         }
         self.access_gate.invalidate();
     }

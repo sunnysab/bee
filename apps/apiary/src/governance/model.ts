@@ -263,6 +263,7 @@ export function peeringDiscoveryAction(input: {
   audience: PeeringSelectorDto
   targets: PeeringSelectorDto
   fields: number
+  dht: 'off' | 'lookup' | 'announce'
   validUntil: string
   expectedOp: Hex32
   enabled: boolean
@@ -275,6 +276,7 @@ export function peeringDiscoveryAction(input: {
     audience: input.audience,
     targets: input.targets,
     fields: input.fields,
+    dht: input.dht,
     valid_until: input.validUntil,
     expected_op: input.expectedOp,
     enabled: input.enabled,

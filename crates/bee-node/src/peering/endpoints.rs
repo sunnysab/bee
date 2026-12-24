@@ -2,7 +2,6 @@
 //!
 //! 固定入口没有期限；DHT 与签发服务返回的地址仅是短期提示，不写回控制文件。
 //! 候选按 `(socket, address)` 去重，同地址可以同时来自多个来源。
-#![allow(dead_code)]
 
 use crate::Node;
 use bee_core::{Error, Result, management::DhtMode, peering::authorization::PeeringRelationId};
@@ -196,6 +195,7 @@ impl EndpointStore {
     }
 
     /// 记录一条尚未确认的 DHT 地址提示。
+    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_dht(
         &mut self,
@@ -236,6 +236,7 @@ impl EndpointStore {
     }
 
     /// 入口确认通过后标记 DHT 地址可信；代次或期限不符时忽略。
+    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
     pub(crate) fn confirm(
         &mut self,
         relation: PeeringRelationId,
@@ -260,6 +261,7 @@ impl EndpointStore {
     }
 
     /// 记录一次入口确认请求的发送时间，用于限制重试频率。
+    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
     pub(crate) fn note_confirm_sent(
         &mut self,
         relation: PeeringRelationId,
@@ -393,6 +395,7 @@ impl EndpointStore {
     }
 
     /// 选择需要发送入口确认的 DHT 候选；固定或签发服务地址不参与确认。
+    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
     pub(crate) fn select_unconfirmed(
         &self,
         relation: PeeringRelationId,
@@ -405,6 +408,21 @@ impl EndpointStore {
             |candidate, socket| candidate.unconfirmed_eligible(wall, generations, socket),
             limit,
         )
+    }
+
+    /// 清理指定关系的 DHT 提示；固定声明与签发服务提示继续保留。
+    #[cfg_attr(not(all(target_os = "linux", feature = "connectivity-dht")), allow(dead_code))]
+    pub(crate) fn clear_dht(&mut self, relation: PeeringRelationId) {
+        let Some(entries) = self.relations.get_mut(&relation) else {
+            return;
+        };
+        entries.retain(|_, candidate| {
+            candidate.dht = None;
+            candidate.fixed || candidate.service.is_some()
+        });
+        if entries.is_empty() {
+            self.relations.remove(&relation);
+        }
     }
 
     /// 清理运行时提示，保留固定入口声明。
@@ -425,11 +443,13 @@ impl EndpointStore {
     }
 
     /// 测试清空全部候选。
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.relations.clear();
     }
 
     /// 返回一条关系的全部固定声明。
+    #[cfg(test)]
     pub(crate) fn fixed(&self, relation: PeeringRelationId) -> Vec<(usize, SocketAddr)> {
         self.relations
             .get(&relation)

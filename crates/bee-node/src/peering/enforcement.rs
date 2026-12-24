@@ -55,6 +55,21 @@ pub(crate) struct EnforcementState {
     pub(crate) directory: DirectoryCache<DirectoryRecord>,
     pub(crate) endpoints: super::endpoints::EndpointStore,
     pub(crate) relation_dht_bindings: BTreeMap<PeeringRelationId, super::endpoints::RelationDhtBinding>,
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) relation_dht: Option<super::relation_dht::RelationDht>,
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) relation_dht_keys: BTreeMap<PeeringRelationId, super::relation_dht::RelationDhtKey>,
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) relation_dht_status: BTreeMap<PeeringRelationId, super::relation_dht::RelationDhtStatus>,
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) relation_dht_effective: BTreeMap<PeeringRelationId, super::relation_dht::RelationDhtEffective>,
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) relation_dht_sent: Vec<super::relation_dht::RelationDhtBindingConfig>,
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) relation_dht_sent_at: u64,
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) entry_confirmations:
+        BTreeMap<(PeeringRelationId, usize, std::net::SocketAddr), super::relation_dht::EntryConfirmation>,
     pub(crate) directory_requested: BTreeMap<PeeringRelationId, u64>,
     pub(crate) directory_refreshed: BTreeMap<PeeringRelationId, u64>,
     pub(crate) access_requested: BTreeMap<AccessRequest, u64>,

@@ -485,6 +485,50 @@ impl Wire<status::PeeringPurposeStatus> for p::PeeringPurposeStatus {
     }
 }
 
+impl Wire<p::PeeringDhtStatus> for status::PeeringDhtStatus {
+    fn wire(self) -> Result<p::PeeringDhtStatus> {
+        Ok(p::PeeringDhtStatus {
+            configured_mode: Some(self.configured_mode),
+            local_mode: Some(self.local_mode),
+            effective_mode: Some(self.effective_mode),
+            blocked_reason: self.blocked_reason,
+            bootstrap_ready: Some(self.bootstrap_ready),
+            has_announce_proof: Some(self.has_announce_proof),
+            fixed_endpoints: Some(self.fixed_endpoints),
+            dht_candidates: Some(self.dht_candidates),
+            service_candidates: Some(self.service_candidates),
+            confirmed_candidates: Some(self.confirmed_candidates),
+            last_lookup_error: self.last_lookup_error,
+            last_lookup_age_ms: self.last_lookup_age_ms,
+            last_announce_error: self.last_announce_error,
+            announced_external: self.announced_external,
+            announce_renewals: Some(self.announce_renewals),
+        })
+    }
+}
+
+impl Wire<status::PeeringDhtStatus> for p::PeeringDhtStatus {
+    fn wire(self) -> Result<status::PeeringDhtStatus> {
+        Ok(status::PeeringDhtStatus {
+            configured_mode: self.configured_mode.ok_or(BAD)?,
+            local_mode: self.local_mode.ok_or(BAD)?,
+            effective_mode: self.effective_mode.ok_or(BAD)?,
+            blocked_reason: self.blocked_reason,
+            bootstrap_ready: self.bootstrap_ready.ok_or(BAD)?,
+            has_announce_proof: self.has_announce_proof.ok_or(BAD)?,
+            fixed_endpoints: self.fixed_endpoints.ok_or(BAD)?,
+            dht_candidates: self.dht_candidates.ok_or(BAD)?,
+            service_candidates: self.service_candidates.ok_or(BAD)?,
+            confirmed_candidates: self.confirmed_candidates.ok_or(BAD)?,
+            last_lookup_error: self.last_lookup_error,
+            last_lookup_age_ms: self.last_lookup_age_ms,
+            last_announce_error: self.last_announce_error,
+            announced_external: self.announced_external,
+            announce_renewals: self.announce_renewals.ok_or(BAD)?,
+        })
+    }
+}
+
 impl Wire<p::PeeringRelationStatus> for status::PeeringRelationStatus {
     fn wire(self) -> Result<p::PeeringRelationStatus> {
         Ok(p::PeeringRelationStatus {
@@ -498,6 +542,7 @@ impl Wire<p::PeeringRelationStatus> for status::PeeringRelationStatus {
             access: Some(wire(self.access)?),
             relay: Some(wire(self.relay)?),
             resources: Some(wire(self.resources)?),
+            dht: Some(wire(self.dht)?),
             member_sessions: Some(self.member_sessions),
             relation_sessions: Some(self.relation_sessions),
             privacy_member_sessions: Some(self.privacy_member_sessions),
@@ -531,6 +576,7 @@ impl Wire<status::PeeringRelationStatus> for p::PeeringRelationStatus {
             access: wire(self.access.ok_or(BAD)?)?,
             relay: wire(self.relay.ok_or(BAD)?)?,
             resources: wire(self.resources.ok_or(BAD)?)?,
+            dht: wire(self.dht.ok_or(BAD)?)?,
             member_sessions: self.member_sessions.ok_or(BAD)?,
             relation_sessions: self.relation_sessions.ok_or(BAD)?,
             privacy_member_sessions: self.privacy_member_sessions.ok_or(BAD)?,

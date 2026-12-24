@@ -97,6 +97,7 @@ export function PeeringForm({
     audience: 'all',
     targets: 'all',
     fields: '15',
+    dht: 'off',
     validUntil: PERMANENT,
     rule: randomRuleId(),
     direction: 'local_to_remote',
@@ -233,6 +234,7 @@ export function PeeringForm({
           audience: audience!,
           targets: targets!,
           fields: fields!,
+          dht: values.dht as 'off' | 'lookup' | 'announce',
           validUntil: values.validUntil,
           expectedOp,
           enabled,
@@ -383,6 +385,13 @@ export function PeeringForm({
             </Field>
             <Field label="字段位图 fields" hint="bit0 成员、bit1 服务、bit2 候选、bit3 转发">
               <Input value={values.fields} onChange={(event) => set('fields', event.target.value)} disabled={!canDraft} />
+            </Field>
+            <Field label="关系 DHT 模式" hint="治理权限上限；本机仍需显式绑定执行模式">
+              <Select value={values.dht} onChange={(event) => set('dht', event.target.value)} disabled={!canDraft}>
+                <option value="off">off · 禁用</option>
+                <option value="lookup">lookup · 仅查询</option>
+                <option value="announce">announce · 公告并查询</option>
+              </Select>
             </Field>
             <TermField label="有效至" value={values.validUntil} onChange={(value) => set('validUntil', value)} nowSeconds={nowSeconds} disabled={!canDraft} />
           </>

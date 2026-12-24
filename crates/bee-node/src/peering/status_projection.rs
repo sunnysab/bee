@@ -67,12 +67,22 @@ pub(super) fn missing_reasons(
 }
 
 #[cfg(any(target_os = "linux", windows))]
+fn dht_mode_name(mode: bee_core::management::DhtMode) -> &'static str {
+    match mode {
+        bee_core::management::DhtMode::Off => "off",
+        bee_core::management::DhtMode::Lookup => "lookup",
+        bee_core::management::DhtMode::Announce => "announce",
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
 impl Node {
     pub(crate) fn peering_relation_status(&self, wall: u64, now: u64) -> Vec<crate::status::PeeringRelationStatus> {
         use bee_core::management::RelayPolicyRole;
         let Some(state) = self.management_state() else {
             return Vec::new();
         };
+        let endpoint_generations = self.peering_endpoint_generations();
         state
             .peering_relations()
             .filter_map(|entry| {
@@ -119,6 +129,96 @@ impl Node {
                     }),
                     wall,
                 );
+                let configured_dht = state
+                    .peering_discovery(&key)
+                    .map(|entry| {
+                        let policy = &entry.policy;
+                        if policy.enabled && policy.valid_until > wall {
+                            policy.dht
+                        } else {
+                            bee_core::management::DhtMode::Off
+                        }
+                    })
+                    .unwrap_or(bee_core::management::DhtMode::Off);
+                let local_dht = self
+                    .peering
+                    .enforcement
+                    .relation_dht_bindings
+                    .get(&id)
+                    .map(|binding| binding.mode)
+                    .unwrap_or(bee_core::management::DhtMode::Off);
+                #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                let (
+                    effective_dht,
+                    blocked_reason,
+                    has_announce_proof,
+                    bootstrap_ready,
+                    last_lookup_error,
+                    last_lookup_age_ms,
+                    last_announce_error,
+                    announced_external,
+                    announce_renewals,
+                ) = {
+                    let effective = self.peering.enforcement.relation_dht_effective.get(&id);
+                    let status = self.peering.enforcement.relation_dht_status.get(&id);
+                    (
+                        effective
+                            .map(|entry| entry.effective)
+                            .unwrap_or(bee_core::management::DhtMode::Off),
+                        effective.and_then(|entry| entry.blocked_reason),
+                        effective.is_some_and(|entry| entry.announce_ready),
+                        status.is_some_and(|entry| entry.bootstrap_ready),
+                        status.and_then(|entry| entry.last_lookup_error),
+                        status.and_then(|entry| entry.last_lookup_age_ms),
+                        status.and_then(|entry| entry.last_announce_error),
+                        status.and_then(|entry| entry.announced_external),
+                        status.map_or(0, |entry| u64::from(entry.announce_renewals)),
+                    )
+                };
+                #[cfg(not(all(target_os = "linux", feature = "connectivity-dht")))]
+                let (
+                    effective_dht,
+                    blocked_reason,
+                    has_announce_proof,
+                    bootstrap_ready,
+                    last_lookup_error,
+                    last_lookup_age_ms,
+                    last_announce_error,
+                    announced_external,
+                    announce_renewals,
+                ) = (
+                    bee_core::management::DhtMode::Off,
+                    Some("DHT_UNSUPPORTED"),
+                    false,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None::<std::net::SocketAddrV4>,
+                    0u64,
+                );
+                let endpoint_stats = self
+                    .peering
+                    .enforcement
+                    .endpoints
+                    .stats(id, wall, &endpoint_generations);
+                let dht = crate::status::PeeringDhtStatus {
+                    configured_mode: dht_mode_name(configured_dht).to_owned(),
+                    local_mode: dht_mode_name(local_dht).to_owned(),
+                    effective_mode: dht_mode_name(effective_dht).to_owned(),
+                    blocked_reason: blocked_reason.map(str::to_owned),
+                    bootstrap_ready,
+                    has_announce_proof,
+                    fixed_endpoints: endpoint_stats.fixed as u64,
+                    dht_candidates: endpoint_stats.dht as u64,
+                    service_candidates: endpoint_stats.service as u64,
+                    confirmed_candidates: endpoint_stats.dht_confirmed as u64,
+                    last_lookup_error: last_lookup_error.map(str::to_owned),
+                    last_lookup_age_ms,
+                    last_announce_error: last_announce_error.map(str::to_owned),
+                    announced_external: announced_external.map(|address| address.to_string()),
+                    announce_renewals,
+                };
                 let peer_access_credentials = self
                     .peering
                     .enforcement
@@ -195,6 +295,7 @@ impl Node {
                     access,
                     relay,
                     resources,
+                    dht,
                     member_sessions,
                     relation_sessions,
                     privacy_member_sessions,

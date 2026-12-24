@@ -3,6 +3,8 @@
 //! 两端都先按本地规则验证具体请求，才把对向签发的短期凭据写入运行态。
 
 use crate::Node;
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+use bee_core::peering::authorization::DELEGATION_PURPOSE_DISCOVERY;
 use bee_core::{
     Error, Result, RpcFailure,
     management::{DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS, DISCOVERY_FIELD_SERVICES, DhtMode, PERMANENT},
@@ -15,7 +17,14 @@ use bee_core::{
         service::PEERING_SERVICE_ENDPOINT_LIMIT,
     },
 };
-use std::{net::SocketAddr, path::PathBuf};
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+use std::collections::BTreeMap;
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+use std::net::IpAddr;
+use std::{
+    net::{SocketAddr, SocketAddrV4},
+    path::PathBuf,
+};
 
 const QUERY_PREFIX: &[u8; 4] = b"PAQ1";
 const CREDENTIAL_PREFIX: &[u8; 4] = b"PAC1";
@@ -23,6 +32,35 @@ const QUERY_TTL_SECS: u64 = 30;
 const UDP_ACCESS_MAX: usize = 1200;
 const ACCESS_REQUEST_THROTTLE_SECS: u64 = 2;
 const ACCESS_CREDENTIAL_RENEW_BEFORE_SECS: u64 = 10;
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+const RELATION_DHT_ANNOUNCE_TTL_MS: u64 = 10_000;
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+const RELATION_DHT_HEARTBEAT_MS: u64 = 2_000;
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+const ENTRY_CONFIRM_BATCH: usize = 4;
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+const ENTRY_CONFIRM_PENDING_LIMIT: usize = 256;
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+const ENTRY_CONFIRM_TTL_SECS: u64 = 5;
+
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+fn intersect_dht_mode(configured: DhtMode, local: DhtMode) -> DhtMode {
+    match (configured, local) {
+        (DhtMode::Off, _) | (_, DhtMode::Off) => DhtMode::Off,
+        (DhtMode::Announce, DhtMode::Announce) => DhtMode::Announce,
+        _ => DhtMode::Lookup,
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+fn relation_key_error_code(error: &Error) -> &'static str {
+    match error {
+        Error::Invalid("PEERING_RELATION_KEY_PERMISSIONS") => "DHT_KEY_PERMISSIONS",
+        Error::Invalid("PEERING_RELATION_KEY_NOT_FILE") => "DHT_KEY_NOT_FILE",
+        Error::Invalid("PEERING_RELATION_KEY_LENGTH") => "DHT_KEY_LENGTH",
+        _ => "DHT_KEY_UNREADABLE",
+    }
+}
 
 struct PeeringAccessPlan {
     local_network: bee_core::NetworkId,
@@ -141,6 +179,9 @@ impl Node {
         } else {
             bootstrap
         };
+        if mode != DhtMode::Off && !key_file.is_absolute() {
+            return Err(Error::Invalid("PEERING_DHT_KEY_FILE"));
+        }
         let binding = super::endpoints::RelationDhtBinding {
             socket,
             mode,
@@ -185,11 +226,15 @@ impl Node {
         if cleaned_credentials {
             self.persist_peering_control()?;
         }
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        self.peering_relation_dht_tick(&relations, wall, now)?;
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         self.peering_forward_tick(wall, now)?;
         let generations = self.peering_endpoint_generations();
         for relation in relations {
             self.peering.enforcement.endpoints.prune(relation, wall, &generations);
+            #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+            self.peering_relation_confirm_tick(relation, wall, &generations)?;
             self.peering.enforcement.relation_wire.prune(wall);
             self.peering_ensure_member_credential(relation, wall, now)?;
             self.privacy_relay_tick(relation, wall)?;
@@ -246,6 +291,569 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    fn peering_relation_dht_tick(&mut self, relations: &[PeeringRelationId], wall: u64, now: u64) -> Result<()> {
+        struct RelationDhtInput {
+            relation: PeeringRelationId,
+            local_network: bee_core::NetworkId,
+            remote_network: bee_core::NetworkId,
+            configured: DhtMode,
+        }
+        let inputs = {
+            let Some(state) = self.management_state() else {
+                return Ok(());
+            };
+            let local_network = state.network();
+            let local_root = state.root();
+            let mut inputs = Vec::new();
+            for &relation in relations {
+                let Some(entry) = state
+                    .peering_relation(&relation.bytes())
+                    .filter(|entry| entry.relation.active_at(wall))
+                else {
+                    continue;
+                };
+                if entry.relation.id(local_network, local_root).ok() != Some(relation) {
+                    continue;
+                }
+                let configured = state
+                    .peering_discovery(&relation.bytes())
+                    .filter(|entry| entry.policy.enabled && entry.policy.valid_until > wall)
+                    .map_or(DhtMode::Off, |entry| entry.policy.dht);
+                inputs.push(RelationDhtInput {
+                    relation,
+                    local_network,
+                    remote_network: entry.relation.remote_network,
+                    configured,
+                });
+            }
+            inputs
+        };
+
+        let mut effective_modes = BTreeMap::new();
+        let mut configs = Vec::new();
+        let native_blocked = self.native_io.native.is_some();
+
+        for input in inputs {
+            let relation = input.relation;
+            let previous_effective = self
+                .peering
+                .enforcement
+                .relation_dht_effective
+                .get(&relation)
+                .map_or(DhtMode::Off, |previous| previous.effective);
+            let binding = self.peering.enforcement.relation_dht_bindings.get(&relation).cloned();
+            let local_mode = binding.as_ref().map_or(DhtMode::Off, |binding| binding.mode);
+            let mut effective = intersect_dht_mode(input.configured, local_mode);
+            let mut blocked_reason: Option<&'static str> = None;
+
+            if input.configured == DhtMode::Off && local_mode == DhtMode::Off {
+                effective = DhtMode::Off;
+            } else if native_blocked {
+                blocked_reason = Some("DHT_NATIVE_UNSUPPORTED");
+                effective = DhtMode::Off;
+            } else if input.configured == DhtMode::Off {
+                blocked_reason = Some("DHT_POLICY_DENIED");
+                effective = DhtMode::Off;
+            } else if local_mode == DhtMode::Off {
+                blocked_reason = Some("DHT_LOCAL_OFF");
+                effective = DhtMode::Off;
+            } else if !self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_DISCOVERY, wall) {
+                blocked_reason = Some("DHT_ISSUER_NOT_DELEGATED");
+                effective = DhtMode::Off;
+            }
+
+            let mut local_ip = None;
+            if effective != DhtMode::Off {
+                let address = binding.as_ref().and_then(|binding| {
+                    self.transports
+                        .udp_local(binding.socket)
+                        .ok()
+                        .and_then(|address| match address {
+                            SocketAddr::V4(address) => Some(*address.ip()),
+                            SocketAddr::V6(_) => None,
+                        })
+                });
+                match address {
+                    Some(address) => local_ip = Some(address),
+                    None => {
+                        blocked_reason = Some("DHT_SOCKET_UNAVAILABLE");
+                        effective = DhtMode::Off;
+                    }
+                }
+            }
+
+            let mut key = None;
+            let mut announce_external = None;
+            let mut announce_ready = false;
+
+            if effective != DhtMode::Off
+                && let Some(binding) = binding.as_ref()
+                && local_ip.is_some()
+            {
+                let cached_matches = self
+                    .peering
+                    .enforcement
+                    .relation_dht_keys
+                    .get(&relation)
+                    .is_some_and(|cached| {
+                        cached.key_file == binding.key_file && cached.key_generation == binding.key_generation
+                    });
+                let loaded = if cached_matches {
+                    self.peering
+                        .enforcement
+                        .relation_dht_keys
+                        .get(&relation)
+                        .map(|cached| cached.key)
+                } else {
+                    if self.peering.enforcement.relation_dht_keys.remove(&relation).is_some() {
+                        self.peering.enforcement.endpoints.clear_dht(relation);
+                        self.peering
+                            .enforcement
+                            .entry_confirmations
+                            .retain(|(pending_relation, _, _), _| *pending_relation != relation);
+                    }
+                    match super::relation_dht::load_relation_key(&binding.key_file) {
+                        Ok(key) => {
+                            self.peering.enforcement.relation_dht_keys.insert(
+                                relation,
+                                super::relation_dht::RelationDhtKey {
+                                    key_file: binding.key_file.clone(),
+                                    key_generation: binding.key_generation,
+                                    key,
+                                },
+                            );
+                            Some(key)
+                        }
+                        Err(error) => {
+                            blocked_reason = Some(relation_key_error_code(&error));
+                            effective = DhtMode::Off;
+                            None
+                        }
+                    }
+                };
+                if let Some(loaded_key) = loaded {
+                    if effective == DhtMode::Announce {
+                        match self.peering_relation_external(binding.socket, now) {
+                            Some((external, deadline))
+                                if deadline > now && bee_core::native::public_dht_target(external) =>
+                            {
+                                announce_ready = true;
+                                announce_external = Some(external);
+                            }
+                            _ => {
+                                effective = DhtMode::Lookup;
+                                blocked_reason = Some("DHT_WAN_UNVERIFIED");
+                                announce_ready = false;
+                                announce_external = None;
+                            }
+                        }
+                    }
+                    key = Some(loaded_key);
+                }
+            }
+
+            if effective == DhtMode::Off && previous_effective != DhtMode::Off {
+                self.peering.enforcement.endpoints.clear_dht(relation);
+                self.peering
+                    .enforcement
+                    .entry_confirmations
+                    .retain(|(pending_relation, _, _), _| *pending_relation != relation);
+            }
+            effective_modes.insert(
+                relation,
+                super::relation_dht::RelationDhtEffective {
+                    configured: input.configured,
+                    local: local_mode,
+                    effective,
+                    blocked_reason,
+                    announce_ready,
+                },
+            );
+
+            if effective != DhtMode::Off
+                && let (Some(binding), Some(local_ip), Some(key)) = (binding.as_ref(), local_ip, key)
+            {
+                configs.push(super::relation_dht::RelationDhtBindingConfig {
+                    relation,
+                    socket: binding.socket,
+                    local_ip,
+                    local_network: input.local_network,
+                    remote_network: input.remote_network,
+                    key,
+                    key_generation: binding.key_generation,
+                    lookup: true,
+                    announce: announce_ready && announce_external.is_some(),
+                    announce_external,
+                    announce_ttl_ms: RELATION_DHT_ANNOUNCE_TTL_MS,
+                    bootstrap: binding.bootstrap.clone(),
+                });
+            }
+        }
+
+        self.peering.enforcement.relation_dht_effective = effective_modes;
+
+        if configs.is_empty() {
+            if let Some(worker) = self.peering.enforcement.relation_dht.take() {
+                drop(worker);
+                self.peering.enforcement.relation_dht_sent.clear();
+                self.peering.enforcement.relation_dht_status.clear();
+            }
+            return Ok(());
+        }
+
+        if self.peering.enforcement.relation_dht.is_none() {
+            self.peering.enforcement.relation_dht = Some(super::relation_dht::RelationDht::start()?);
+            self.peering.enforcement.relation_dht_sent.clear();
+        }
+        if configs != self.peering.enforcement.relation_dht_sent
+            || now.saturating_sub(self.peering.enforcement.relation_dht_sent_at) >= RELATION_DHT_HEARTBEAT_MS
+        {
+            if let Some(worker) = &self.peering.enforcement.relation_dht {
+                worker.update(configs.clone());
+            }
+            self.peering.enforcement.relation_dht_sent = configs;
+            self.peering.enforcement.relation_dht_sent_at = now;
+        }
+
+        let (results, statuses) = match self.peering.enforcement.relation_dht.as_ref() {
+            Some(worker) => (worker.take_results(), worker.statuses()),
+            None => (Vec::new(), BTreeMap::new()),
+        };
+        self.peering.enforcement.relation_dht_status = statuses;
+
+        let current = self
+            .peering
+            .enforcement
+            .relation_dht_sent
+            .iter()
+            .map(|config| (config.relation, (config.key_generation, config.socket)))
+            .collect::<BTreeMap<_, _>>();
+        let generations = self.peering_endpoint_generations();
+        let protected = self.peering_dht_protected_addresses();
+        for result in results {
+            if result.error.is_some() {
+                continue;
+            }
+            let Some(&(key_generation, socket)) = current.get(&result.relation) else {
+                continue;
+            };
+            if result.key_generation != key_generation {
+                continue;
+            }
+            let Some(generation) = generations.get(socket).copied().flatten() else {
+                continue;
+            };
+            for address in result.addresses {
+                if address.port() == 0 {
+                    continue;
+                }
+                let ip = IpAddr::V4(*address.ip());
+                if bee_core::routing::reserved_destination(ip) || protected.contains(&ip) {
+                    continue;
+                }
+                let _ = self.peering.enforcement.endpoints.add_dht(
+                    result.relation,
+                    socket,
+                    SocketAddr::V4(address),
+                    generation,
+                    wall.saturating_add(super::relation_dht::RELATION_DHT_HINT_TTL_MS / 1000),
+                    wall,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    fn peering_relation_confirm_tick(
+        &mut self,
+        relation: PeeringRelationId,
+        wall: u64,
+        generations: &[Option<u64>],
+    ) -> Result<()> {
+        self.peering
+            .enforcement
+            .entry_confirmations
+            .retain(|_, pending| pending.expires_at > wall);
+        if self
+            .peering
+            .enforcement
+            .relation_dht_effective
+            .get(&relation)
+            .is_none_or(|effective| effective.effective == DhtMode::Off)
+        {
+            return Ok(());
+        }
+        let Some(binding) = self.peering.enforcement.relation_dht_bindings.get(&relation).cloned() else {
+            return Ok(());
+        };
+        if binding.mode == DhtMode::Off {
+            return Ok(());
+        }
+        let Some(cached) = self.peering.enforcement.relation_dht_keys.get(&relation) else {
+            return Ok(());
+        };
+        if cached.key_file != binding.key_file || cached.key_generation != binding.key_generation {
+            return Ok(());
+        }
+        let key = cached.key;
+        let key_generation = binding.key_generation;
+        let Some(remote_network) = self.management_state().and_then(|state| {
+            state
+                .peering_relation(&relation.bytes())
+                .filter(|entry| entry.relation.active_at(wall))
+                .map(|entry| entry.relation.remote_network)
+        }) else {
+            return Ok(());
+        };
+        let tag = super::relation_dht::relation_dht_tag(&key, relation, remote_network, key_generation);
+        let candidates =
+            self.peering
+                .enforcement
+                .endpoints
+                .select_unconfirmed(relation, wall, generations, ENTRY_CONFIRM_BATCH);
+        for (socket, address) in candidates {
+            if self
+                .peering
+                .enforcement
+                .entry_confirmations
+                .contains_key(&(relation, socket, address))
+            {
+                continue;
+            }
+            if self.peering.enforcement.entry_confirmations.len() >= ENTRY_CONFIRM_PENDING_LIMIT {
+                break;
+            }
+            let nonce = bee_core::random::<16>()?;
+            let request = super::relation_dht::EntryConfirmRequest::new(tag, nonce);
+            let encoded = request.encode();
+            let Ok(sent) = self.send_udp_checked(socket, None, address, &encoded) else {
+                continue;
+            };
+            if sent != encoded.len() {
+                continue;
+            }
+            self.peering
+                .enforcement
+                .endpoints
+                .note_confirm_sent(relation, socket, address, wall);
+            self.peering.enforcement.entry_confirmations.insert(
+                (relation, socket, address),
+                super::relation_dht::EntryConfirmation {
+                    tag,
+                    nonce,
+                    key_generation,
+                    expires_at: wall.saturating_add(ENTRY_CONFIRM_TTL_SECS),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    pub(crate) fn peering_entry_confirm_datagram(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let _ = now;
+        if bytes.starts_with(b"PEV1") {
+            let request = super::relation_dht::EntryConfirmRequest::decode(bytes)?;
+            if request.tag == [0u8; 8] {
+                return Ok(());
+            }
+            let reply = {
+                let Some(state) = self.management_state() else {
+                    return Ok(());
+                };
+                let local_network = state.network();
+                let local_root = state.root();
+                let mut key = None;
+                for (&relation, binding) in &self.peering.enforcement.relation_dht_bindings {
+                    if binding.mode != DhtMode::Announce {
+                        continue;
+                    }
+                    let Some(entry) = state
+                        .peering_relation(&relation.bytes())
+                        .filter(|entry| entry.relation.active_at(wall))
+                    else {
+                        continue;
+                    };
+                    if entry.relation.id(local_network, local_root).ok() != Some(relation) {
+                        continue;
+                    }
+                    let Some(policy) = state
+                        .peering_discovery(&relation.bytes())
+                        .filter(|entry| entry.policy.enabled && entry.policy.valid_until > wall)
+                        .map(|entry| &entry.policy)
+                    else {
+                        continue;
+                    };
+                    if policy.dht != DhtMode::Announce {
+                        continue;
+                    }
+                    if !self.peering_can_issue_purpose(relation, DELEGATION_PURPOSE_DISCOVERY, wall) {
+                        continue;
+                    }
+                    let Some(cached) = self.peering.enforcement.relation_dht_keys.get(&relation) else {
+                        continue;
+                    };
+                    if cached.key_file != binding.key_file || cached.key_generation != binding.key_generation {
+                        continue;
+                    }
+                    if super::relation_dht::relation_dht_tag(
+                        &cached.key,
+                        relation,
+                        local_network,
+                        binding.key_generation,
+                    ) == request.tag
+                    {
+                        key = Some(cached.key);
+                        break;
+                    }
+                }
+                key.map(|key| request.reply(&key).encode())
+            };
+            let Some(encoded) = reply else {
+                return Ok(());
+            };
+            if self.send_udp_checked(socket_index, None, address, &encoded)? != encoded.len() {
+                return Err(Error::Invalid("ENTRY_CONFIRM_REPLY_SHORT_WRITE"));
+            }
+            return Ok(());
+        }
+        if bytes.starts_with(b"PER1") {
+            let reply = super::relation_dht::EntryConfirmReply::decode(bytes)?;
+            let matched = {
+                let mut matched = None;
+                for ((relation, socket, pending_address), pending) in &self.peering.enforcement.entry_confirmations {
+                    if *socket != socket_index
+                        || *pending_address != address
+                        || pending.expires_at <= wall
+                        || pending.tag != reply.tag
+                    {
+                        continue;
+                    }
+                    let Some(cached) = self.peering.enforcement.relation_dht_keys.get(relation) else {
+                        continue;
+                    };
+                    if cached.key_generation != pending.key_generation {
+                        continue;
+                    }
+                    let request = super::relation_dht::EntryConfirmRequest::new(pending.tag, pending.nonce);
+                    if reply.verify_for(&cached.key, &request) {
+                        matched = Some(*relation);
+                        break;
+                    }
+                }
+                matched
+            };
+            let Some(relation) = matched else {
+                return Ok(());
+            };
+            self.peering
+                .enforcement
+                .entry_confirmations
+                .remove(&(relation, socket_index, address));
+            let generation = self
+                .transports
+                .sockets
+                .get(socket_index)
+                .map(|socket| socket.generation());
+            if let Some(generation) = generation
+                && self
+                    .peering
+                    .enforcement
+                    .endpoints
+                    .confirm(relation, socket_index, address, generation, wall)
+            {
+                self.peering.enforcement.directory_refreshed.remove(&relation);
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+    fn peering_dht_protected_addresses(&self) -> std::collections::BTreeSet<IpAddr> {
+        let mut addresses = std::collections::BTreeSet::new();
+        #[cfg(target_os = "linux")]
+        if let Ok(endpoints) = self.host_endpoints() {
+            addresses.extend(endpoints);
+        }
+        for socket in &self.transports.sockets {
+            if let Ok(local) = socket.local_addr() {
+                addresses.insert(local.ip());
+            }
+        }
+        for neighbor in self.transports.neighbors.values() {
+            addresses.extend(neighbor.configured.iter().map(|address| address.ip()));
+            addresses.extend(neighbor.endpoints.iter().map(|address| address.ip()));
+            addresses.extend(neighbor.validated.keys().map(|(_, address)| address.ip()));
+        }
+        for ((_, address), edge) in &self.transports.tcp {
+            addresses.insert(address.ip());
+            if let Ok(local) = edge.carrier.local_addr() {
+                addresses.insert(local.ip());
+            }
+            if let Ok(peer) = edge.carrier.peer_addr() {
+                addresses.insert(peer.ip());
+            }
+        }
+        addresses.extend(self.candidates.values().map(|(address, _)| address.ip()));
+        addresses.extend(self.transports.rebind_tuples.keys().map(|(_, address)| address.ip()));
+        addresses.extend(self.transports.rebind_selected.values().map(|address| address.ip()));
+        if let Some(state) = self.management_state() {
+            addresses.extend(state.claims().into_iter().map(|claim| claim.address));
+        }
+        if let Some(view) = self.address_view() {
+            addresses.extend(view.entries.into_iter().map(|entry| entry.address));
+        }
+        addresses
+    }
+
+    /// 返回本机该 IPv4 socket 当前可用的外部 Mesh 入口及本地单调期限。
+    pub(crate) fn peering_relation_external(&mut self, socket: usize, now: u64) -> Option<(SocketAddrV4, u64)> {
+        if self.native_io.native.is_some() {
+            return None;
+        }
+        let SocketAddr::V4(local) = self.transports.udp_local(socket).ok()? else {
+            return None;
+        };
+        let generation = self.transports.sockets.get(socket)?.generation();
+        #[cfg(all(target_os = "linux", feature = "connectivity-mapping"))]
+        if let Some(observation) = self.port_mapping_observation()
+            && observation.socket == socket
+            && observation.local == local
+            && observation.validation_deadline_ms > now
+            && bee_core::native::public_dht_target(observation.external)
+        {
+            return Some((observation.external, observation.validation_deadline_ms));
+        }
+        let observations = self
+            .stun_observations(now)
+            .into_iter()
+            .filter(|fact| {
+                fact.socket as usize == socket
+                    && fact.generation == generation
+                    && fact.local_addr == SocketAddr::V4(local)
+                    && fact.expires_at > now
+            })
+            .collect::<Vec<_>>();
+        let SocketAddr::V4(external) = crate::stun::consistent_mapping(&observations)? else {
+            return None;
+        };
+        if external.port() != local.port() || !bee_core::native::public_dht_target(external) {
+            return None;
+        }
+        let deadline = observations.iter().map(|fact| fact.expires_at).min()?;
+        Some((external, deadline))
     }
 
     fn peering_access_plan(

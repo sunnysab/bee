@@ -165,7 +165,14 @@ impl Node {
             && !matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
             && (bytes.starts_with(b"PDQ1") || bytes.starts_with(b"PDR1"))
         {
-            return self.directory_datagram(socket_index, address, bytes, wall);
+            return self.directory_datagram(socket_index, address, bytes, wall, now);
+        }
+        #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+        if forced_arrival.is_none()
+            && !matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
+            && (bytes.starts_with(b"PEV1") || bytes.starts_with(b"PER1"))
+        {
+            return self.peering_entry_confirm_datagram(socket_index, address, bytes, wall, now);
         }
         #[cfg(any(target_os = "linux", windows))]
         if forced_arrival.is_none()

@@ -102,6 +102,24 @@ export interface PeeringPurposeStatus {
   rules: number
 }
 
+export interface PeeringDhtStatus {
+  configured_mode: string
+  local_mode: string
+  effective_mode: string
+  blocked_reason?: string | null
+  bootstrap_ready: boolean
+  has_announce_proof: boolean
+  fixed_endpoints: number
+  dht_candidates: number
+  service_candidates: number
+  confirmed_candidates: number
+  last_lookup_error?: string | null
+  last_lookup_age_ms?: Decimal | null
+  last_announce_error?: string | null
+  announced_external?: string | null
+  announce_renewals: number
+}
+
 export interface PeeringRelationStatus {
   relation: Hex32
   remote_network: Hex6
@@ -113,6 +131,7 @@ export interface PeeringRelationStatus {
   access: PeeringPurposeStatus
   relay: PeeringPurposeStatus
   resources: PeeringPurposeStatus
+  dht: PeeringDhtStatus
   member_sessions: number
   relation_sessions?: number
   privacy_member_sessions?: number

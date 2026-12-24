@@ -281,6 +281,21 @@ fn show_peering(peering: Option<&PeeringStatus>, out: &mut impl Write) -> Result
         )?;
         writeln!(
             out,
+            "    DHT  配置={} 本地={} 生效={} 固定入口={} DHT候选={} 已确认={} 服务候选={} 公告证明={}",
+            relation.dht.configured_mode,
+            relation.dht.local_mode,
+            relation.dht.effective_mode,
+            relation.dht.fixed_endpoints,
+            relation.dht.dht_candidates,
+            relation.dht.confirmed_candidates,
+            relation.dht.service_candidates,
+            yes_no(relation.dht.has_announce_proof),
+        )?;
+        if let Some(reason) = &relation.dht.blocked_reason {
+            writeln!(out, "      DHT 阻塞  {reason}")?;
+        }
+        writeln!(
+            out,
             "    路径  关系会话={} 隐私会话={} 转发路由={} 就绪路径={} 活跃流={}",
             relation.relation_sessions,
             relation.privacy_member_sessions,
