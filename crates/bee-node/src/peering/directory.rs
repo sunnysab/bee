@@ -489,7 +489,8 @@ impl Node {
         self.peering.enforcement.directory_refreshed.insert(relation, wall);
         let socket_v4 = self.transports.udp_local_for_family(false).map(|(socket, _)| socket);
         let socket_v6 = self.transports.udp_local_for_family(true).map(|(socket, _)| socket);
-        let mut protected = self.peering_relation_protected_addresses();
+        let local_protected = self.peering_relation_protected_addresses();
+        let mut protected = local_protected.clone();
         protected.extend(record.candidates.iter().map(|candidate| candidate.endpoint.ip()));
         let rejected = record
             .members
@@ -504,6 +505,24 @@ impl Node {
             .enforcement
             .relation_wire
             .index_directory(&record, socket_v4, socket_v6, wall, &protected);
+        let observed_node = record
+            .candidates
+            .first()
+            .map(|candidate| candidate.node)
+            .filter(|node| record.candidates.iter().all(|candidate| candidate.node == *node));
+        if let (Some((socket, address)), Some(node)) = (arrival, observed_node)
+            && !bee_core::routing::reserved_destination(address.ip())
+            && !local_protected.contains(&address.ip())
+        {
+            self.peering.enforcement.relation_wire.observe_peer_endpoint(
+                relation,
+                node,
+                socket,
+                address,
+                record.expires,
+                wall,
+            );
+        }
         Ok(())
     }
 }

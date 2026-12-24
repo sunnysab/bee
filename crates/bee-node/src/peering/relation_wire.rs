@@ -177,6 +177,33 @@ impl RelationWireState {
         self.local_credential(relation, wall)
     }
 
+    /// 将已验证目录回复的真实到达地址作为该节点的首选候选。目录里公告的候选可能位于 NAT 后，
+    /// 到达地址只作为传输提示；后续关系握手仍会验证成员身份与凭据。
+    pub(crate) fn observe_peer_endpoint(
+        &mut self,
+        relation: PeeringRelationId,
+        node: NodeId,
+        socket: usize,
+        endpoint: SocketAddr,
+        expires: u64,
+        wall: u64,
+    ) {
+        if node == [0; 32] || endpoint.port() == 0 || expires <= wall || reserved_destination(endpoint.ip()) {
+            return;
+        }
+        let entries = self.peer_endpoints.entry((relation, node)).or_default();
+        entries.retain(|entry| !(entry.socket == socket && entry.endpoint == endpoint));
+        entries.insert(
+            0,
+            PeerEndpoint {
+                socket,
+                endpoint,
+                expires,
+            },
+        );
+        entries.truncate(PEER_ENDPOINT_LIMIT);
+    }
+
     pub(crate) fn local_credential(&self, relation: PeeringRelationId, wall: u64) -> Option<PeeringMemberCredential> {
         self.local_credentials
             .get(&relation)
