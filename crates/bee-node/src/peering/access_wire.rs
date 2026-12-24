@@ -5,14 +5,17 @@
 use crate::Node;
 use bee_core::{
     Error, Result, RpcFailure,
-    management::{DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS, DISCOVERY_FIELD_SERVICES, PERMANENT},
-    peering::authorization::{
-        AccessDecision, AccessDirection, AccessRequest, DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_MEMBER,
-        PeeringAccessCredential, PeeringAccessQuery, PeeringFlowKey, PeeringMemberInfo, PeeringRelationId, PortRect,
-        effective_access_ports, evaluate_access, intersect_port_rects, select_effective_ports,
+    management::{DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS, DISCOVERY_FIELD_SERVICES, DhtMode, PERMANENT},
+    peering::{
+        authorization::{
+            AccessDecision, AccessDirection, AccessRequest, DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_MEMBER,
+            PeeringAccessCredential, PeeringAccessQuery, PeeringFlowKey, PeeringMemberInfo, PeeringRelationId,
+            PortRect, effective_access_ports, evaluate_access, intersect_port_rects, select_effective_ports,
+        },
+        service::PEERING_SERVICE_ENDPOINT_LIMIT,
     },
 };
-use std::net::SocketAddr;
+use std::{net::SocketAddr, path::PathBuf};
 
 const QUERY_PREFIX: &[u8; 4] = b"PAQ1";
 const CREDENTIAL_PREFIX: &[u8; 4] = b"PAC1";
@@ -55,9 +58,102 @@ impl Node {
         let _ = self.privacy_relation_remote(relation, wall)?;
         self.peering
             .enforcement
-            .add_directory_endpoint(relation, socket, endpoint);
+            .endpoints
+            .set_fixed(relation, socket, endpoint)?;
         self.persist_peering_control()?;
         Ok(())
+    }
+
+    /// 精确移除一条关系固定入口声明；其他来源的同一地址不受影响。
+    pub fn peering_remove_bootstrap_endpoint(
+        &mut self,
+        relation: PeeringRelationId,
+        socket: usize,
+        endpoint: SocketAddr,
+        wall: u64,
+    ) -> Result<bool> {
+        let _ = self.privacy_relation_remote(relation, wall)?;
+        let changed = self
+            .peering
+            .enforcement
+            .endpoints
+            .remove_fixed(relation, socket, endpoint);
+        if changed {
+            self.persist_peering_control()?;
+        }
+        Ok(changed)
+    }
+
+    /// 登记或更新一条关系的本机 DHT 绑定；返回绑定是否发生变化。
+    #[allow(clippy::too_many_arguments)]
+    pub fn peering_set_dht_binding(
+        &mut self,
+        relation: PeeringRelationId,
+        socket: usize,
+        mode: DhtMode,
+        key_file: Option<PathBuf>,
+        key_generation: Option<u64>,
+        bootstrap: Vec<String>,
+        wall: u64,
+    ) -> Result<bool> {
+        let _ = self.privacy_relation_remote(relation, wall)?;
+        if socket >= crate::MAX_BIND_ADDRESSES {
+            return Err(Error::Invalid("PEERING_DHT_SOCKET"));
+        }
+        if !bootstrap.is_empty() {
+            super::endpoints::validate_dht_bootstrap(&bootstrap)?;
+        }
+        let existing = self.peering.enforcement.relation_dht_bindings.get(&relation).cloned();
+        let (key_file, key_generation) = match mode {
+            DhtMode::Off => match &existing {
+                Some(binding) => (binding.key_file.clone(), binding.key_generation),
+                None => (PathBuf::new(), 0),
+            },
+            _ => {
+                let key_file = match key_file {
+                    Some(path) => {
+                        if path.as_os_str().is_empty() {
+                            return Err(Error::Invalid("PEERING_DHT_KEY_FILE"));
+                        }
+                        path
+                    }
+                    None => match existing.as_ref() {
+                        Some(binding) if !binding.key_file.as_os_str().is_empty() => binding.key_file.clone(),
+                        _ => return Err(Error::Invalid("PEERING_DHT_KEY_FILE")),
+                    },
+                };
+                let key_generation = match key_generation {
+                    Some(0) => return Err(Error::Invalid("PEERING_DHT_KEY_GENERATION")),
+                    Some(generation) => generation,
+                    None => match existing.as_ref() {
+                        Some(binding) if binding.key_generation != 0 => binding.key_generation,
+                        _ => return Err(Error::Invalid("PEERING_DHT_KEY_GENERATION")),
+                    },
+                };
+                (key_file, key_generation)
+            }
+        };
+        let bootstrap = if bootstrap.is_empty() {
+            existing
+                .as_ref()
+                .map(|binding| binding.bootstrap.clone())
+                .unwrap_or_default()
+        } else {
+            bootstrap
+        };
+        let binding = super::endpoints::RelationDhtBinding {
+            socket,
+            mode,
+            key_file,
+            key_generation,
+            bootstrap,
+        };
+        if existing.as_ref() == Some(&binding) {
+            return Ok(false);
+        }
+        self.peering.enforcement.relation_dht_bindings.insert(relation, binding);
+        self.persist_peering_control()?;
+        Ok(true)
     }
 
     /// 周期执行：刷新受限目录，并按本机角色签发或向本网签发服务申请材料。
@@ -91,7 +187,9 @@ impl Node {
         }
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         self.peering_forward_tick(wall, now)?;
+        let generations = self.peering_endpoint_generations();
         for relation in relations {
+            self.peering.enforcement.endpoints.prune(relation, wall, &generations);
             self.peering.enforcement.relation_wire.prune(wall);
             self.peering_ensure_member_credential(relation, wall, now)?;
             self.privacy_relay_tick(relation, wall)?;
@@ -126,13 +224,12 @@ impl Node {
                     continue;
                 }
                 if self.peering_can_issue(relation, wall) {
-                    let endpoints = self
-                        .peering
-                        .enforcement
-                        .directory_endpoints
-                        .get(&relation)
-                        .cloned()
-                        .unwrap_or_default();
+                    let endpoints = self.peering.enforcement.endpoints.select_sendable(
+                        relation,
+                        wall,
+                        &generations,
+                        PEERING_SERVICE_ENDPOINT_LIMIT,
+                    );
                     if !endpoints.is_empty() {
                         self.peering_directory_query_endpoints(relation, fields, false, None, endpoints, wall)?;
                         continue;

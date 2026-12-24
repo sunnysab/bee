@@ -317,6 +317,8 @@ journal_operations! {
     PeeringInstallIssuerDelegation => "peering.install_issuer_delegation",
     PeeringSetBootstrapEndpoint => "peering.set_bootstrap_endpoint",
     PeeringSetRendezvousEndpoint => "peering.set_rendezvous_endpoint",
+    PeeringRemoveBootstrapEndpoint => "peering.remove_bootstrap_endpoint",
+    PeeringSetDht => "peering.set_dht",
     TicketsIssue => "tickets.issue",
     TicketsRevoke => "tickets.revoke",
     RejoinPrepare => "rejoin.prepare",

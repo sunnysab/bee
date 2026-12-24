@@ -514,6 +514,8 @@ impl Node {
         if intent.fields == 0 || intent.fields & !DISCOVERY_FIELDS_ALL != 0 {
             return Err(Error::Rpc(RpcFailure::InvalidArgument));
         }
+        let generations = self.peering_endpoint_generations();
+        self.peering.enforcement.endpoints.prune(relation, wall, &generations);
         let (network, group, expires, endpoints) = {
             let state = self
                 .management_state()
@@ -541,17 +543,14 @@ impl Node {
             let endpoints = self
                 .peering
                 .enforcement
-                .directory_endpoints
-                .get(&relation)
-                .map(|entries| {
-                    entries
-                        .iter()
-                        .take(PEERING_SERVICE_ENDPOINT_LIMIT)
-                        .map(|(_, endpoint)| *endpoint)
-                        .collect::<Vec<_>>()
-                })
-                .filter(|entries| !entries.is_empty())
-                .ok_or(Error::Rpc(RpcFailure::PeeringBadView))?;
+                .endpoints
+                .select_sendable(relation, wall, &generations, PEERING_SERVICE_ENDPOINT_LIMIT)
+                .into_iter()
+                .map(|(_, endpoint)| endpoint)
+                .collect::<Vec<_>>();
+            if endpoints.is_empty() {
+                return Err(Error::Rpc(RpcFailure::PeeringBadView));
+            }
             (
                 state.network(),
                 member.group.map(|group| group.get()),
@@ -897,13 +896,26 @@ impl Node {
                     let Some((socket, _)) = self.transports.udp_local_for_family(endpoint.is_ipv6()) else {
                         continue;
                     };
+                    let Some(socket_io) = self.transports.sockets.get(socket) else {
+                        continue;
+                    };
+                    let generation = socket_io.generation();
+                    let expires = wall.saturating_add(super::endpoints::SERVICE_HINT_TTL_SECS);
+                    if self
+                        .peering
+                        .enforcement
+                        .endpoints
+                        .add_service(pending.relation, socket, endpoint, generation, expires, wall)
+                        .is_err()
+                    {
+                        continue;
+                    }
                     targets.push((socket, endpoint));
                 }
                 self.peering_send_directory_query(pending.relation, &query, targets, wall)?;
                 if let Some(hint) = response.rendezvous {
                     self.peering_apply_service_rendezvous(pending.relation, hint, wall)?;
                 }
-                self.persist_peering_control()?;
             }
         }
         let _ = peer;
@@ -1157,11 +1169,15 @@ mod tests {
         lab.nodes[0]
             .peering
             .enforcement
-            .add_directory_endpoint(relation, 0, endpoint);
+            .endpoints
+            .set_fixed(relation, 0, endpoint)
+            .unwrap();
         lab.nodes[0]
             .peering
             .enforcement
-            .add_directory_endpoint(relation, 0, second);
+            .endpoints
+            .set_fixed(relation, 0, second)
+            .unwrap();
         let service_id = lab.nodes[0].id();
         let key = key_for(&mut lab.nodes[0], relation);
         lab.nodes[0]
@@ -1269,7 +1285,7 @@ mod tests {
             .answer_peering_service_request(member_id, &request, wall)
             .unwrap();
         assert_eq!(response.status, PEERING_SERVICE_OK);
-        assert_eq!(response.endpoints, vec![endpoint, second]);
+        assert_eq!(response.endpoints, vec![second, endpoint]);
         let query = DirectoryQuery::decode(&response.material).unwrap();
         assert_eq!(query.requester, member_id);
         assert_eq!(query.issuer, service_public);
@@ -2066,11 +2082,15 @@ mod tests {
         lab.nodes[0]
             .peering
             .enforcement
-            .add_directory_endpoint(relation, 0, first.local_addr().unwrap());
+            .endpoints
+            .set_fixed(relation, 0, first.local_addr().unwrap())
+            .unwrap();
         lab.nodes[0]
             .peering
             .enforcement
-            .add_directory_endpoint(relation, 0, second.local_addr().unwrap());
+            .endpoints
+            .set_fixed(relation, 0, second.local_addr().unwrap())
+            .unwrap();
         let rendezvous_key = [6u8; 32];
         let rendezvous_address = lab.nodes[0].transports.udp_local(0).unwrap();
         lab.nodes[0]
@@ -2092,14 +2112,15 @@ mod tests {
             let (length, _) = socket.recv_from(&mut buffer).unwrap();
             assert!(buffer[..length].starts_with(b"PDQ1"));
         }
-        let stored = lab.nodes[1]
+        let generations = lab.nodes[1].peering_endpoint_generations();
+        let stats = lab.nodes[1]
             .peering
             .enforcement
-            .directory_endpoints
-            .get(&relation)
-            .cloned()
-            .unwrap();
-        assert_eq!(stored.len(), 2);
+            .endpoints
+            .stats(relation, WALL + 10, &generations);
+        assert_eq!(stats.service, 2);
+        assert_eq!(stats.sendable, 2);
+        assert!(lab.nodes[1].peering.enforcement.endpoints.fixed(relation).is_empty());
         assert_eq!(
             lab.nodes[1]
                 .peering

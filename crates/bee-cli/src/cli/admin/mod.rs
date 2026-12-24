@@ -32,7 +32,7 @@ fn bad() -> CliError {
 struct Args<'a> {
     words: Vec<&'a str>,
     switches: BTreeSet<&'a str>,
-    options: BTreeMap<&'a str, &'a str>,
+    options: BTreeMap<&'a str, Vec<&'a str>>,
 }
 impl<'a> Args<'a> {
     fn from_matches(matches: &'a clap::ArgMatches) -> Self {
@@ -48,8 +48,11 @@ impl<'a> Args<'a> {
             }
             if let Ok(Some(true)) = matches.try_get_one::<bool>(key) {
                 args.switches.insert(key);
-            } else if let Some(value) = matches.get_one::<String>(key) {
-                args.options.insert(key, value);
+            } else if let Ok(Some(values)) = matches.try_get_many::<String>(key) {
+                let values: Vec<&'a str> = values.map(String::as_str).collect();
+                if !values.is_empty() {
+                    args.options.insert(key, values);
+                }
             }
         }
         for key in ["first", "second"] {
@@ -80,7 +83,10 @@ impl<'a> Args<'a> {
         Client::connect(self.connection()?)
     }
     fn take(&mut self, key: &str) -> Option<&'a str> {
-        self.options.remove(key)
+        self.options.remove(key).and_then(|values| values.into_iter().next())
+    }
+    fn values(&mut self, key: &str) -> Vec<&'a str> {
+        self.options.remove(key).unwrap_or_default()
     }
     fn get(&mut self, key: &str) -> Result<&'a str> {
         self.take(key).ok_or_else(bad)
@@ -341,7 +347,9 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
             | "install-revocation"
             | "install-issuer-delegation"
             | "set-bootstrap-endpoint"
+            | "remove-bootstrap-endpoint"
             | "set-rendezvous-endpoint"
+            | "set-dht"
             | "status"
     ) {
         let result = args
@@ -352,7 +360,9 @@ pub(super) fn peering(command: &str, matches: &clap::ArgMatches) -> ExitCode {
                     peering::install(command, connection, &mut args)
                 }
                 "set-bootstrap-endpoint" => peering::set_bootstrap_endpoint(connection, &mut args),
+                "remove-bootstrap-endpoint" => peering::remove_bootstrap_endpoint(connection, &mut args),
                 "set-rendezvous-endpoint" => peering::set_rendezvous_endpoint(connection, &mut args),
+                "set-dht" => peering::set_dht(connection, &mut args),
                 "status" => peering::status(connection, &mut args),
                 _ => unreachable!(),
             });

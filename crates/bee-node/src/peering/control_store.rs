@@ -7,17 +7,19 @@ use crate::Node;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bee_core::{
     Error, Result, encoding,
+    management::DhtMode,
     peering::authorization::{PeeringAccessCredential, PeeringIssuerDelegation, PeeringRelationId},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
 };
 
-const CONTROL_VERSION: u8 = 1;
+const CONTROL_VERSION: u8 = 2;
 const CONTROL_MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -27,6 +29,8 @@ struct PeeringControlFile {
     delegations: Vec<String>,
     #[serde(default)]
     bootstrap: Vec<BootstrapEntry>,
+    #[serde(default)]
+    dht: Vec<DhtBindingEntry>,
     #[serde(default)]
     rendezvous: Vec<RendezvousEntry>,
     #[serde(default)]
@@ -38,6 +42,16 @@ struct BootstrapEntry {
     relation: String,
     socket: u64,
     endpoint: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DhtBindingEntry {
+    relation: String,
+    socket: u64,
+    mode: String,
+    key_file: PathBuf,
+    key_generation: u64,
+    bootstrap: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +102,39 @@ impl Node {
 
         let previous = self.peering.enforcement.control_path.take();
         let loaded = (|| -> Result<()> {
+            let mut dht_bindings = BTreeMap::new();
+            for entry in &store.dht {
+                let relation = PeeringRelationId::from_bytes(
+                    encoding::decode::<32>(&entry.relation).ok_or(Error::Invalid("PEERING_CONTROL_RELATION"))?,
+                )?;
+                let socket = usize::try_from(entry.socket).map_err(|_| Error::Invalid("PEERING_CONTROL_SOCKET"))?;
+                if socket >= crate::MAX_BIND_ADDRESSES {
+                    return Err(Error::Invalid("PEERING_CONTROL_SOCKET"));
+                }
+                let mode = match entry.mode.as_str() {
+                    "off" => DhtMode::Off,
+                    "lookup" => DhtMode::Lookup,
+                    "announce" => DhtMode::Announce,
+                    _ => return Err(Error::Invalid("PEERING_CONTROL_DHT_MODE")),
+                };
+                if mode != DhtMode::Off && entry.key_file.as_os_str().is_empty() {
+                    return Err(Error::Invalid("PEERING_CONTROL_KEY_FILE"));
+                }
+                if mode != DhtMode::Off && entry.key_generation == 0 {
+                    return Err(Error::Invalid("PEERING_CONTROL_KEY_GENERATION"));
+                }
+                super::endpoints::validate_dht_bootstrap(&entry.bootstrap)?;
+                let binding = super::endpoints::RelationDhtBinding {
+                    socket,
+                    mode,
+                    key_file: entry.key_file.clone(),
+                    key_generation: entry.key_generation,
+                    bootstrap: entry.bootstrap.clone(),
+                };
+                if dht_bindings.insert(relation, binding).is_some() {
+                    return Err(Error::Invalid("PEERING_CONTROL_DHT_DUPLICATE"));
+                }
+            }
             for encoded in &store.delegations {
                 let bytes = STANDARD.decode(encoded).map_err(|_| {
                     Error::Decode(bee_core::DecodeError::InvalidValue {
@@ -109,7 +156,13 @@ impl Node {
                     .endpoint
                     .parse()
                     .map_err(|_| Error::Invalid("PEERING_CONTROL_ENDPOINT"))?;
-                let _ = self.peering_set_bootstrap_endpoint(relation, socket, endpoint, wall);
+                self.peering
+                    .enforcement
+                    .endpoints
+                    .set_fixed(relation, socket, endpoint)?;
+            }
+            for (relation, binding) in dht_bindings {
+                self.peering.enforcement.relation_dht_bindings.insert(relation, binding);
             }
             for entry in &store.rendezvous {
                 let relation = PeeringRelationId::from_bytes(
@@ -164,14 +217,27 @@ impl Node {
         for delegation in enforcement.issuer_delegations.values() {
             store.delegations.push(STANDARD.encode(delegation.encode()));
         }
-        for (relation, entries) in &enforcement.directory_endpoints {
-            for (socket, endpoint) in entries {
-                store.bootstrap.push(BootstrapEntry {
-                    relation: encoding::hex(&relation.bytes()),
-                    socket: u64::try_from(*socket).map_err(|_| Error::Invalid("PEERING_CONTROL_SOCKET"))?,
-                    endpoint: endpoint.to_string(),
-                });
-            }
+        for (relation, socket, endpoint) in enforcement.endpoints.fixed_snapshot() {
+            store.bootstrap.push(BootstrapEntry {
+                relation: encoding::hex(&relation.bytes()),
+                socket: u64::try_from(socket).map_err(|_| Error::Invalid("PEERING_CONTROL_SOCKET"))?,
+                endpoint: endpoint.to_string(),
+            });
+        }
+        for (relation, binding) in &enforcement.relation_dht_bindings {
+            store.dht.push(DhtBindingEntry {
+                relation: encoding::hex(&relation.bytes()),
+                socket: u64::try_from(binding.socket).map_err(|_| Error::Invalid("PEERING_CONTROL_SOCKET"))?,
+                mode: match binding.mode {
+                    DhtMode::Off => "off",
+                    DhtMode::Lookup => "lookup",
+                    DhtMode::Announce => "announce",
+                }
+                .to_owned(),
+                key_file: binding.key_file.clone(),
+                key_generation: binding.key_generation,
+                bootstrap: binding.bootstrap.clone(),
+            });
         }
         for (relation, socket, endpoint, key) in enforcement.privacy.rendezvous_snapshot() {
             store.rendezvous.push(RendezvousEntry {
@@ -331,6 +397,25 @@ mod tests {
             .unwrap();
         node.peering_set_bootstrap_endpoint(relation, 0, second_bootstrap, WALL)
             .unwrap();
+        let key_file = dir.path().join("relation-discovery.key");
+        let dht_bootstrap = vec!["127.0.0.1:5353".to_owned()];
+        node.peering
+            .enforcement
+            .endpoints
+            .add_service(relation, 0, "127.0.0.1:4569".parse().unwrap(), 1, WALL + 60, WALL)
+            .unwrap();
+        assert!(
+            node.peering_set_dht_binding(
+                relation,
+                0,
+                DhtMode::Lookup,
+                Some(key_file.clone()),
+                Some(7),
+                dht_bootstrap.clone(),
+                WALL,
+            )
+            .unwrap()
+        );
         let service = "127.0.0.1:5678".parse().unwrap();
         let key = [7u8; 32];
         node.privacy_relay_set_rendezvous_endpoint(relation, service, 0, key, WALL)
@@ -366,15 +451,30 @@ mod tests {
         }
 
         node.peering.enforcement.issuer_delegations.clear();
-        node.peering.enforcement.directory_endpoints.clear();
+        node.peering.enforcement.endpoints.clear();
+        node.peering.enforcement.relation_dht_bindings.clear();
         node.peering.enforcement.privacy.rendezvous_controls.clear();
         node.peering.enforcement.credentials.clear();
         node.attach_peering_control_file(&path, WALL).unwrap();
         assert_eq!(node.peering_issuer_delegation(relation), Some(&delegation));
         assert!(node.peering.enforcement.credentials.contains_key(&digest));
         assert_eq!(
-            node.peering.enforcement.directory_endpoints.get(&relation),
-            Some(&vec![(0, bootstrap), (0, second_bootstrap)])
+            node.peering.enforcement.endpoints.fixed(relation),
+            vec![(0, bootstrap), (0, second_bootstrap)]
+        );
+        assert_eq!(
+            node.peering.enforcement.endpoints.fixed_snapshot(),
+            vec![(relation, 0, bootstrap), (relation, 0, second_bootstrap)]
+        );
+        assert_eq!(
+            node.peering.enforcement.relation_dht_bindings.get(&relation),
+            Some(&super::super::endpoints::RelationDhtBinding {
+                socket: 0,
+                mode: DhtMode::Lookup,
+                key_file,
+                key_generation: 7,
+                bootstrap: dht_bootstrap,
+            })
         );
         assert_eq!(
             node.peering.enforcement.privacy.rendezvous_snapshot(),

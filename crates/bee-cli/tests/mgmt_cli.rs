@@ -112,6 +112,23 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
                     "key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
                 }),
             ),
+            (
+                "peering.remove_bootstrap_endpoint",
+                json!({
+                    "relation": expected_relation, "socket": "2", "endpoint": "[::1]:1234"
+                }),
+            ),
+            (
+                "peering.set_dht",
+                json!({
+                    "relation": expected_relation,
+                    "socket": "2",
+                    "mode": "lookup",
+                    "key_file": "/secure/relation-discovery.key",
+                    "key_generation": "3",
+                    "bootstrap": ["127.0.0.1:5353", "127.0.0.1:5354"],
+                }),
+            ),
         ] {
             let (mut stream, _) = listener.accept().unwrap();
             let request = common::control::read_request(&mut stream).unwrap();
@@ -119,47 +136,93 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
             assert_eq!(value["method"], method);
             assert_eq!(value["idempotency_key"], "explicit-request-key");
             assert_eq!(value["params"], params);
-            common::control::write_response(
-                &mut stream,
-                method,
-                &json!({"v":1,"id":"bee-cli","result":{"accepted":true}}),
-            )
-            .unwrap();
+            let result = if matches!(method, "peering.remove_bootstrap_endpoint" | "peering.set_dht") {
+                json!({"accepted":true,"changed":true})
+            } else {
+                json!({"accepted":true})
+            };
+            common::control::write_response(&mut stream, method, &json!({"v":1,"id":"bee-cli","result":result}))
+                .unwrap();
         }
     });
-    let mut commands: Vec<Vec<&str>> = vec![
-        vec![
-            "install-issuer-delegation",
-            file.to_str().unwrap(),
-            "--key",
-            "explicit-request-key",
-        ],
-        vec![
-            "set-bootstrap-endpoint",
-            "--relation",
-            &relation,
-            "--bind-socket",
-            "2",
-            "--endpoint",
-            "[::1]:1234",
-            "--key",
-            "explicit-request-key",
-        ],
+    let commands: Vec<(Vec<&str>, Value)> = vec![
+        (
+            vec![
+                "install-issuer-delegation",
+                file.to_str().unwrap(),
+                "--key",
+                "explicit-request-key",
+            ],
+            json!({"accepted":true}),
+        ),
+        (
+            vec![
+                "set-bootstrap-endpoint",
+                "--relation",
+                &relation,
+                "--bind-socket",
+                "2",
+                "--endpoint",
+                "[::1]:1234",
+                "--key",
+                "explicit-request-key",
+            ],
+            json!({"accepted":true}),
+        ),
+        (
+            vec![
+                "set-rendezvous-endpoint",
+                "--relation",
+                &relation,
+                "--bind-socket",
+                "2",
+                "--endpoint",
+                "[::1]:1234",
+                "--key-file",
+                rendezvous_file.to_str().unwrap(),
+                "--key",
+                "explicit-request-key",
+            ],
+            json!({"accepted":true}),
+        ),
+        (
+            vec![
+                "remove-bootstrap-endpoint",
+                "--relation",
+                &relation,
+                "--bind-socket",
+                "2",
+                "--endpoint",
+                "[::1]:1234",
+                "--key",
+                "explicit-request-key",
+            ],
+            json!({"accepted":true,"changed":true}),
+        ),
+        (
+            vec![
+                "set-dht",
+                "--relation",
+                &relation,
+                "--bind-socket",
+                "2",
+                "--mode",
+                "lookup",
+                "--key-file",
+                "/secure/relation-discovery.key",
+                "--key-generation",
+                "3",
+                "--bootstrap",
+                "127.0.0.1:5353",
+                "--bootstrap",
+                "127.0.0.1:5354",
+                "--key",
+                "explicit-request-key",
+            ],
+            json!({"accepted":true,"changed":true}),
+        ),
     ];
-    commands.push(vec![
-        "set-rendezvous-endpoint",
-        "--relation",
-        &relation,
-        "--bind-socket",
-        "2",
-        "--endpoint",
-        "[::1]:1234",
-        "--key-file",
-        rendezvous_file.to_str().unwrap(),
-        "--key",
-        "explicit-request-key",
-    ]);
-    for args in commands {
+    for (args, expected) in commands {
         let output = bee_command()
             .arg("peering")
             .args(args)
@@ -168,10 +231,7 @@ fn peering_material_and_bootstrap_commands_send_typed_requests() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-            json!({"accepted":true})
-        );
+        assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), expected);
     }
     server.join().unwrap();
     let output = bee_command()

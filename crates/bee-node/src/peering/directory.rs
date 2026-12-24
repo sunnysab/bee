@@ -117,7 +117,8 @@ impl Node {
                 Ok(length) if length == encoded.len() => {
                     self.peering
                         .enforcement
-                        .add_directory_endpoint(relation, socket, endpoint);
+                        .endpoints
+                        .note_attempt(relation, socket, endpoint, wall);
                     sent += 1;
                 }
                 Ok(_) => last_error = Some(Error::Invalid("DIRECTORY_QUERY_SHORT_WRITE")),
@@ -269,7 +270,7 @@ impl Node {
         if bytes.starts_with(QUERY_PREFIX) {
             self.directory_query_datagram(socket_index, address, bytes, wall)
         } else if bytes.starts_with(RECORD_PREFIX) {
-            self.directory_record_datagram(bytes, wall)
+            self.directory_record_datagram_from(Some((socket_index, address)), bytes, wall)
         } else {
             Err(Error::Decode(bee_core::DecodeError::InvalidValue {
                 field: "directory datagram",
@@ -384,7 +385,17 @@ impl Node {
         Ok(())
     }
 
+    /// 转发路径收到的目录记录不具备直接可达性证据，因此不更新入口验证时间。
     pub(crate) fn directory_record_datagram(&mut self, bytes: &[u8], wall: u64) -> Result<()> {
+        self.directory_record_datagram_from(None, bytes, wall)
+    }
+
+    fn directory_record_datagram_from(
+        &mut self,
+        arrival: Option<(usize, SocketAddr)>,
+        bytes: &[u8],
+        wall: u64,
+    ) -> Result<()> {
         let record = DirectoryRecord::decode(bytes)?;
         let relation = record.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
@@ -414,6 +425,12 @@ impl Node {
             .enforcement
             .directory
             .insert(key, Some(record.clone()), record.expires, wall)?;
+        if let Some((socket, address)) = arrival {
+            self.peering
+                .enforcement
+                .endpoints
+                .note_verified(relation, socket, address, wall);
+        }
         self.peering.enforcement.directory_refreshed.insert(relation, wall);
         let socket_v4 = self.transports.udp_local_for_family(false).map(|(socket, _)| socket);
         let socket_v6 = self.transports.udp_local_for_family(true).map(|(socket, _)| socket);

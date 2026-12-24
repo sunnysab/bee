@@ -102,6 +102,69 @@ impl Peering<'_> {
         )
     }
 
+    /// 移除跨网关系的固定发现入口。
+    pub fn remove_bootstrap_endpoint(
+        &self,
+        relation: [u8; 32],
+        socket: u64,
+        endpoint: std::net::SocketAddr,
+        key: Option<&str>,
+    ) -> Result<PeeringMaterialAccepted, ClientError> {
+        let params = p::PeeringRemoveBootstrapEndpointRequest {
+            relation: Some(relation.to_vec()),
+            socket: Some(socket),
+            endpoint: Some(endpoint.to_string()),
+        };
+        self.client.typed_write_checked(
+            Operation::PeeringRemoveBootstrapEndpoint(params),
+            key,
+            |outcome| match outcome {
+                Outcome::PeeringRemoveBootstrapEndpoint(value) => Some(value),
+                _ => None,
+            },
+            |value: &PeeringMaterialAccepted| value.accepted && value.changed.is_some(),
+        )
+    }
+
+    /// 登记或更新跨网关系的本机 DHT 绑定。
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_dht(
+        &self,
+        relation: [u8; 32],
+        socket: u64,
+        mode: DhtMode,
+        key_file: Option<&std::path::Path>,
+        key_generation: Option<u64>,
+        bootstrap: &[String],
+        key: Option<&str>,
+    ) -> Result<PeeringMaterialAccepted, ClientError> {
+        let key_file = match key_file {
+            Some(path) => Some(
+                path.to_str()
+                    .ok_or(ClientError::Transport(Error::Invalid("MANAGEMENT_BAD_ARGUMENTS")))?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        let params = p::PeeringSetDhtRequest {
+            relation: Some(relation.to_vec()),
+            socket: Some(socket),
+            mode: Some(wire(DhtModeName::from(mode)).map_err(ClientError::Transport)?),
+            key_file,
+            key_generation,
+            bootstrap: bootstrap.to_vec(),
+        };
+        self.client.typed_write_checked(
+            Operation::PeeringSetDht(params),
+            key,
+            |outcome| match outcome {
+                Outcome::PeeringSetDht(value) => Some(value),
+                _ => None,
+            },
+            |value: &PeeringMaterialAccepted| value.accepted && value.changed.is_some(),
+        )
+    }
+
     /// 安装对端根签发的原始 PRV1 撤销证明。
     pub fn install_revocation(
         &self,

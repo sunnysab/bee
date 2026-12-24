@@ -300,6 +300,42 @@ impl Dispatcher {
                     accepted: Some(true), changed: None,
                 }))
             }
+            Method::PeeringRemoveBootstrapEndpoint => {
+                let Operation::PeeringRemoveBootstrapEndpoint(p) = params else { return Err(BAD) };
+                let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
+                    p.relation.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
+                )?;
+                let socket = usize::try_from(p.socket.ok_or(BAD)?).map_err(|_| BAD)?;
+                let endpoint = p.endpoint.ok_or(BAD)?.parse().map_err(|_| BAD)?;
+                let changed = node.peering_remove_bootstrap_endpoint(relation, socket, endpoint, wall)?;
+                Ok(Reply::PeeringRemoveBootstrapEndpoint(proto::PeeringMaterialAccepted {
+                    accepted: Some(true),
+                    changed: Some(changed),
+                }))
+            }
+            Method::PeeringSetDht => {
+                let Operation::PeeringSetDht(p) = params else { return Err(BAD) };
+                let relation = bee_core::peering::authorization::PeeringRelationId::from_bytes(
+                    p.relation.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
+                )?;
+                let socket = usize::try_from(p.socket.ok_or(BAD)?).map_err(|_| BAD)?;
+                let mode: bee_core::management::DhtMode =
+                    wire::<crate::management_rpc::DhtModeName>(p.mode.ok_or(BAD)?)?.into();
+                let key_file = p.key_file.map(std::path::PathBuf::from);
+                let changed = node.peering_set_dht_binding(
+                    relation,
+                    socket,
+                    mode,
+                    key_file,
+                    p.key_generation,
+                    p.bootstrap,
+                    wall,
+                )?;
+                Ok(Reply::PeeringSetDht(proto::PeeringMaterialAccepted {
+                    accepted: Some(true),
+                    changed: Some(changed),
+                }))
+            }
             Method::PeeringInstallRevocation => {
                 let Operation::PeeringInstallRevocation(p) = params else { return Err(BAD) };
                 let bytes = p.revocation.ok_or(BAD)?;
@@ -930,7 +966,9 @@ pub(super) fn authorize(
         | Method::PeeringInstallRevocation
         | Method::PeeringInstallIssuerDelegation
         | Method::PeeringSetBootstrapEndpoint
-        | Method::PeeringSetRendezvousEndpoint => {
+        | Method::PeeringSetRendezvousEndpoint
+        | Method::PeeringRemoveBootstrapEndpoint
+        | Method::PeeringSetDht => {
             local()?;
             network(MANAGE_PEERING)
         }

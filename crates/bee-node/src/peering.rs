@@ -5,6 +5,7 @@ use bee_core::NodeId;
 mod access_wire;
 mod control_store;
 mod directory;
+mod endpoints;
 mod enforcement;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod forward;

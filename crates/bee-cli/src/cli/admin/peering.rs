@@ -50,6 +50,68 @@ pub(super) fn set_bootstrap_endpoint(
     client.output_mutation(&Client::value(&result)?)
 }
 
+pub(super) fn remove_bootstrap_endpoint(
+    connection: crate::cli::endpoint::Connection,
+    args: &mut Args<'_>,
+) -> anyhow::Result<()> {
+    let relation =
+        crate::cli::decode(args.get("--relation")?).map_err(|error| CliError::invalid_input(super::BAD, error))?;
+    let socket = super::number::<u64>(args.get("--bind-socket")?)?;
+    let endpoint = args.get("--endpoint")?.parse().map_err(|_| bad())?;
+    let key = args.take("--key");
+    args.finish()?;
+    let mut client = Client::connect(connection)?;
+    let result = client
+        .rpc
+        .peering()
+        .remove_bootstrap_endpoint(relation, socket, endpoint, key)?;
+    client.json = true;
+    client.output_mutation(&Client::value(&result)?)
+}
+
+pub(super) fn set_dht(connection: crate::cli::endpoint::Connection, args: &mut Args<'_>) -> anyhow::Result<()> {
+    let relation =
+        crate::cli::decode(args.get("--relation")?).map_err(|error| CliError::invalid_input(super::BAD, error))?;
+    let socket = super::number::<u64>(args.get("--bind-socket")?)?;
+    let mode = match args.get("--mode")? {
+        "off" => bee::DhtMode::Off,
+        "lookup" => bee::DhtMode::Lookup,
+        "announce" => bee::DhtMode::Announce,
+        _ => return Err(bad().into()),
+    };
+    let key_file = args.take("--key-file").map(Path::new);
+    let key_generation = args.take("--key-generation").map(super::number::<u64>).transpose()?;
+    if key_generation == Some(0) && mode != bee::DhtMode::Off {
+        return Err(bad().into());
+    }
+    let bootstrap = args.values("--bootstrap");
+    if bootstrap.len() > 8 || bootstrap.iter().any(|entry| !dht_bootstrap(entry)) {
+        return Err(bad().into());
+    }
+    let bootstrap: Vec<String> = bootstrap.into_iter().map(str::to_owned).collect();
+    let key = args.take("--key");
+    args.finish()?;
+    let mut client = Client::connect(connection)?;
+    let result = client
+        .rpc
+        .peering()
+        .set_dht(relation, socket, mode, key_file, key_generation, &bootstrap, key)?;
+    client.json = true;
+    client.output_mutation(&Client::value(&result)?)
+}
+
+fn dht_bootstrap(entry: &str) -> bool {
+    let Some((host, port)) = entry.split_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.chars().any(|c| c.is_whitespace() || c == ':' || c == '\0')
+        && !port.is_empty()
+        && !port.contains(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
 pub(super) fn set_rendezvous_endpoint(
     connection: crate::cli::endpoint::Connection,
     args: &mut Args<'_>,

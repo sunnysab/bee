@@ -187,6 +187,8 @@ message RequestsGetRequest {
     PeeringInstallIssuerDelegationRequest peering_install_issuer_delegation = 85;
     PeeringSetBootstrapEndpointRequest peering_set_bootstrap_endpoint = 86;
     PeeringSetRendezvousEndpointRequest peering_set_rendezvous_endpoint = 87;
+    PeeringRemoveBootstrapEndpointRequest peering_remove_bootstrap_endpoint = 88;
+    PeeringSetDhtRequest peering_set_dht = 89;
     TicketsIssueRequest tickets_issue = 79;
     TicketsRevokeRequest tickets_revoke = 80;
     RejoinPrepareRequest rejoin_prepare = 81;
@@ -303,6 +305,28 @@ message PeeringSetBootstrapEndpointRequest {
   // @json decimal
   optional uint64 socket = 2;
   optional string endpoint = 3;
+}
+
+message PeeringRemoveBootstrapEndpointRequest {
+  // @len 32
+  optional bytes relation = 1;
+  // @json decimal
+  optional uint64 socket = 2;
+  optional string endpoint = 3;
+}
+
+message PeeringSetDhtRequest {
+  // @len 32
+  optional bytes relation = 1;
+  // @json decimal
+  optional uint64 socket = 2;
+  optional DhtMode mode = 3;
+  // @optional
+  optional string key_file = 4;
+  // @optional
+  // @json decimal
+  optional uint64 key_generation = 5;
+  repeated string bootstrap = 6;
 }
 
 message PeeringSetRendezvousEndpointRequest {

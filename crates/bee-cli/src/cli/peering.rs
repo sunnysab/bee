@@ -106,6 +106,14 @@ pub(super) fn command() -> Command {
                 required("--endpoint", "ADDR").help("发现入口 IP:port，IPv6 使用 [地址]:port"),
                 option("--key", "KEY").allow_hyphen_values(true),
             ]),
+        connection(Command::new("remove-bootstrap-endpoint").about("移除跨网关系固定发现入口"))
+            .hide(true)
+            .args([
+                required("--relation", "HEX").help("关系 ID，64 位十六进制字符"),
+                required("--bind-socket", "N").help("socket：本机 UDP 绑定索引"),
+                required("--endpoint", "ADDR").help("发现入口 IP:port，IPv6 使用 [地址]:port"),
+                option("--key", "KEY").allow_hyphen_values(true),
+            ]),
         connection(Command::new("set-rendezvous-endpoint").about("登记隐私中继会合服务与本网会合密钥"))
             .hide(true)
             .args([
@@ -113,6 +121,19 @@ pub(super) fn command() -> Command {
                 required("--bind-socket", "N").help("socket：本机 UDP 绑定索引"),
                 required("--endpoint", "ADDR").help("会合服务 IP:port，IPv6 使用 [地址]:port"),
                 required("--key-file", "FILE").help("32 字节原始会合密钥文件"),
+                option("--key", "KEY").allow_hyphen_values(true),
+            ]),
+        connection(Command::new("set-dht").about("登记或更新跨网关系 DHT 本机绑定"))
+            .hide(true)
+            .args([
+                required("--relation", "HEX").help("关系 ID，64 位十六进制字符"),
+                required("--bind-socket", "N").help("socket：本机 UDP 绑定索引"),
+                required("--mode", "MODE").value_parser(["off", "lookup", "announce"]),
+                option("--key-file", "FILE").help("32 字节原始关系发现密钥文件"),
+                option("--key-generation", "N").help("关系发现密钥代次"),
+                option("--bootstrap", "ADDR")
+                    .action(clap::ArgAction::Append)
+                    .help("DHT 引导路由器 host:port，可重复"),
                 option("--key", "KEY").allow_hyphen_values(true),
             ]),
         connection(Command::new("status").about("查看跨网关系、用途、材料、路径与缺失原因")).args([

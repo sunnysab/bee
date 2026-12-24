@@ -13,7 +13,6 @@ use bee_core::{
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 const ACCESS_CREDENTIAL_LIMIT: usize = 256;
@@ -54,7 +53,8 @@ pub(crate) struct EnforcementState {
     pub(crate) channels: RelayChannelTable,
     pub(crate) privacy: super::privacy_wire::PrivacyWireState,
     pub(crate) directory: DirectoryCache<DirectoryRecord>,
-    pub(crate) directory_endpoints: BTreeMap<PeeringRelationId, Vec<(usize, SocketAddr)>>,
+    pub(crate) endpoints: super::endpoints::EndpointStore,
+    pub(crate) relation_dht_bindings: BTreeMap<PeeringRelationId, super::endpoints::RelationDhtBinding>,
     pub(crate) directory_requested: BTreeMap<PeeringRelationId, u64>,
     pub(crate) directory_refreshed: BTreeMap<PeeringRelationId, u64>,
     pub(crate) access_requested: BTreeMap<AccessRequest, u64>,
@@ -181,6 +181,7 @@ impl EnforcementState {
             self.service.revoke_pending(relation);
         }
         if revocation.purpose == RevocationPurpose::Relation {
+            self.endpoints.clear_runtime(relation);
             self.directory.clear_relation(relation);
             self.directory_requested.remove(&relation);
             self.directory_refreshed.remove(&relation);
@@ -189,18 +190,6 @@ impl EnforcementState {
             self.relation_wire.revoke_relation(relation);
         }
         Ok(true)
-    }
-
-    /// 登记关系发现入口；同一远程地址保留一个映射，数量受服务响应上限约束。
-    pub(crate) fn add_directory_endpoint(&mut self, relation: PeeringRelationId, socket: usize, endpoint: SocketAddr) {
-        let entries = self.directory_endpoints.entry(relation).or_default();
-        if let Some(existing) = entries.iter_mut().find(|(_, address)| *address == endpoint) {
-            *existing = (socket, endpoint);
-            return;
-        }
-        if entries.len() < bee_core::peering::service::PEERING_SERVICE_ENDPOINT_LIMIT {
-            entries.push((socket, endpoint));
-        }
     }
 
     pub(crate) fn clear_relation_runtime(&mut self, relation: PeeringRelationId) -> bool {
@@ -215,6 +204,7 @@ impl EnforcementState {
         self.channels.revoke_relation(relation);
         self.privacy.clear_relation_runtime(relation);
         self.privacy_member.revoke_relation(relation);
+        self.endpoints.clear_runtime(relation);
         self.directory.clear_relation(relation);
         self.directory_requested.remove(&relation);
         self.directory_refreshed.remove(&relation);
@@ -255,6 +245,7 @@ mod tests {
             },
         },
     };
+    use std::net::SocketAddr;
 
     fn credential(root: &Identity, relation: PeeringRelationId, version: u64, expires: u64) -> PeeringAccessCredential {
         let request = AccessRequest {
@@ -356,7 +347,18 @@ mod tests {
         let issuer = Identity::generate().unwrap();
         let relation = PeeringRelationId::from_bytes([4; 32]).unwrap();
         let mut state = EnforcementState::default();
-        state.add_directory_endpoint(relation, 0, "127.0.0.1:9".parse().unwrap());
+        let fixed: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        state.endpoints.set_fixed(relation, 0, fixed).unwrap();
+        state.relation_dht_bindings.insert(
+            relation,
+            super::super::endpoints::RelationDhtBinding {
+                socket: 0,
+                mode: bee_core::management::DhtMode::Lookup,
+                key_file: PathBuf::from("relation-discovery.key"),
+                key_generation: 1,
+                bootstrap: vec!["127.0.0.1:53".to_owned()],
+            },
+        );
         state.issuer_delegations.insert(
             relation,
             PeeringIssuerDelegation::sign(
@@ -407,9 +409,14 @@ mod tests {
             .unwrap();
         assert!(state.credentials.is_empty());
         assert!(state.flows.is_empty());
-        assert!(
-            state.directory_endpoints.contains_key(&relation),
+        assert_eq!(
+            state.endpoints.fixed(relation),
+            vec![(0, fixed)],
             "local bootstrap configuration must survive revocation"
+        );
+        assert!(
+            state.relation_dht_bindings.contains_key(&relation),
+            "local DHT binding must survive revocation"
         );
         assert!(
             state.issuer_delegations.contains_key(&relation),

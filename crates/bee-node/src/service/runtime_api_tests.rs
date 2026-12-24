@@ -23,7 +23,7 @@ const NOW: u64 = 3500;
 const NET: [u8; 6] = [7; 6];
 const KEY: &str = "durable-request-key";
 
-const METHODS: [(&str, bool); 22] = [
+const METHODS: [(&str, bool); 24] = [
     ("connectivity.mapping_set", true),
     ("connectivity.dht_set", true),
     ("connectivity.seeds_replace", true),
@@ -36,6 +36,8 @@ const METHODS: [(&str, bool); 22] = [
     ("peering.install_issuer_delegation", true),
     ("peering.set_bootstrap_endpoint", true),
     ("peering.set_rendezvous_endpoint", true),
+    ("peering.remove_bootstrap_endpoint", true),
+    ("peering.set_dht", true),
     ("tickets.issue", true),
     ("tickets.revoke", true),
     ("rejoin.prepare", true),
@@ -527,7 +529,7 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
                     lab.nodes[0].peering.enforcement.issuer_delegations.remove(&relation);
                 }
                 "peering.set_bootstrap_endpoint" => {
-                    lab.nodes[0].peering.enforcement.directory_endpoints.remove(&relation);
+                    lab.nodes[0].peering.enforcement.endpoints.clear();
                 }
                 _ => {
                     lab.nodes[0]
@@ -545,13 +547,7 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
                     assert!(lab.nodes[0].peering_issuer_delegation(relation).is_none());
                 }
                 "peering.set_bootstrap_endpoint" => {
-                    assert!(
-                        !lab.nodes[0]
-                            .peering
-                            .enforcement
-                            .directory_endpoints
-                            .contains_key(&relation)
-                    );
+                    assert!(lab.nodes[0].peering.enforcement.endpoints.fixed(relation).is_empty());
                 }
                 _ => {
                     assert!(
@@ -577,6 +573,186 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
             let other = root(&mut lab, &mut rpc, method, good, Some("another-request-key")).await;
             assert_eq!(other["result"], first["result"]);
         }
+        let remove_endpoint = json!({
+            "relation": Hex(relation.bytes()),
+            "socket": "0",
+            "endpoint": "[::1]:1234",
+        });
+        let removed = root(
+            &mut lab,
+            &mut rpc,
+            "peering.remove_bootstrap_endpoint",
+            remove_endpoint.clone(),
+            Some("remove-endpoint-key"),
+        )
+        .await;
+        assert_eq!(
+            removed["result"],
+            json!({"accepted": true, "changed": true}),
+            "{removed}"
+        );
+        assert!(lab.nodes[0].peering.enforcement.endpoints.fixed(relation).is_empty());
+        let replay = root(
+            &mut lab,
+            &mut rpc,
+            "peering.remove_bootstrap_endpoint",
+            remove_endpoint.clone(),
+            Some("remove-endpoint-key"),
+        )
+        .await;
+        assert_eq!(replay["result"], removed["result"]);
+        let lookup = root(
+            &mut lab,
+            &mut rpc,
+            "requests.get",
+            json!({
+                "method": "peering.remove_bootstrap_endpoint",
+                "idempotency_key": "remove-endpoint-key",
+                "params": remove_endpoint.clone(),
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(lookup["result"]["state"], "succeeded");
+        assert_eq!(lookup["result"]["result"], removed["result"]);
+        let repeated = root(
+            &mut lab,
+            &mut rpc,
+            "peering.remove_bootstrap_endpoint",
+            remove_endpoint,
+            Some("remove-endpoint-next-key"),
+        )
+        .await;
+        assert_eq!(repeated["result"], json!({"accepted": true, "changed": false}));
+        let restored = root(
+            &mut lab,
+            &mut rpc,
+            "peering.set_bootstrap_endpoint",
+            good_endpoint.clone(),
+            Some("restore-endpoint-key"),
+        )
+        .await;
+        assert_eq!(restored["result"], json!({"accepted": true}));
+
+        let dht_lookup = json!({
+            "relation": Hex(relation.bytes()),
+            "socket": "0",
+            "mode": "lookup",
+            "key_file": "/secure/relation-discovery.key",
+            "key_generation": "1",
+            "bootstrap": ["127.0.0.1:5353"],
+        });
+        let configured = root(
+            &mut lab,
+            &mut rpc,
+            "peering.set_dht",
+            dht_lookup.clone(),
+            Some("set-dht-first-key"),
+        )
+        .await;
+        assert_eq!(
+            configured["result"],
+            json!({"accepted": true, "changed": true}),
+            "{configured}"
+        );
+        let binding = lab.nodes[0]
+            .peering
+            .enforcement
+            .relation_dht_bindings
+            .get(&relation)
+            .expect("dht binding");
+        assert_eq!(binding.socket, 0);
+        assert_eq!(binding.mode, bee_core::management::DhtMode::Lookup);
+        assert_eq!(
+            binding.key_file,
+            std::path::PathBuf::from("/secure/relation-discovery.key")
+        );
+        assert_eq!(binding.key_generation, 1);
+        assert_eq!(binding.bootstrap, vec!["127.0.0.1:5353".to_owned()]);
+        lab.nodes[0].peering.enforcement.relation_dht_bindings.remove(&relation);
+        let replay = root(
+            &mut lab,
+            &mut rpc,
+            "peering.set_dht",
+            dht_lookup.clone(),
+            Some("set-dht-first-key"),
+        )
+        .await;
+        assert_eq!(replay["result"], configured["result"]);
+        assert!(
+            !lab.nodes[0]
+                .peering
+                .enforcement
+                .relation_dht_bindings
+                .contains_key(&relation)
+        );
+        let reapply = root(
+            &mut lab,
+            &mut rpc,
+            "peering.set_dht",
+            dht_lookup.clone(),
+            Some("set-dht-second-key"),
+        )
+        .await;
+        assert_eq!(reapply["result"], configured["result"]);
+        assert!(
+            lab.nodes[0]
+                .peering
+                .enforcement
+                .relation_dht_bindings
+                .contains_key(&relation)
+        );
+        let lookup = root(
+            &mut lab,
+            &mut rpc,
+            "requests.get",
+            json!({
+                "method": "peering.set_dht",
+                "idempotency_key": "set-dht-first-key",
+                "params": dht_lookup,
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(lookup["result"]["state"], "succeeded");
+        assert_eq!(lookup["result"]["result"], configured["result"]);
+        let dht_off = json!({
+            "relation": Hex(relation.bytes()),
+            "socket": "0",
+            "mode": "off",
+            "bootstrap": [],
+        });
+        let disabled = root(
+            &mut lab,
+            &mut rpc,
+            "peering.set_dht",
+            dht_off.clone(),
+            Some("set-dht-off-first-key"),
+        )
+        .await;
+        assert_eq!(disabled["result"], json!({"accepted": true, "changed": true}));
+        let binding = lab.nodes[0]
+            .peering
+            .enforcement
+            .relation_dht_bindings
+            .get(&relation)
+            .expect("dht binding");
+        assert_eq!(binding.mode, bee_core::management::DhtMode::Off);
+        assert_eq!(
+            binding.key_file,
+            std::path::PathBuf::from("/secure/relation-discovery.key")
+        );
+        assert_eq!(binding.key_generation, 1);
+        assert_eq!(binding.bootstrap, vec!["127.0.0.1:5353".to_owned()]);
+        let repeated = root(
+            &mut lab,
+            &mut rpc,
+            "peering.set_dht",
+            dht_off,
+            Some("set-dht-off-second-key"),
+        )
+        .await;
+        assert_eq!(repeated["result"], json!({"accepted": true, "changed": false}));
         let wrong_issuer = PeeringIssuerDelegation::sign(
             &lab.root,
             NET,
@@ -642,8 +818,8 @@ fn peering_delegation_and_bootstrap_are_authorized_journaled_writes() {
             assert!(response.get("error").is_some(), "{response}");
         }
         assert_eq!(
-            lab.nodes[0].peering.enforcement.directory_endpoints.get(&relation),
-            Some(&vec![(0, "[::1]:1234".parse().unwrap())])
+            lab.nodes[0].peering.enforcement.endpoints.fixed(relation),
+            vec![(0, "[::1]:1234".parse().unwrap())]
         );
     });
 }
@@ -818,6 +994,15 @@ fn minimal_valid_params(method: &str) -> Value {
         "peering.set_bootstrap_endpoint" => {
             json!({"relation": Hex([1; 32]), "socket": "0", "endpoint": "127.0.0.1:1234"})
         }
+        "peering.remove_bootstrap_endpoint" => {
+            json!({"relation": Hex([1; 32]), "socket": "0", "endpoint": "127.0.0.1:1234"})
+        }
+        "peering.set_dht" => json!({
+            "relation": Hex([1; 32]),
+            "socket": "0",
+            "mode": "off",
+            "bootstrap": [],
+        }),
         "peering.set_rendezvous_endpoint" => json!({
             "relation": Hex([1; 32]),
             "socket": "0",
@@ -891,6 +1076,8 @@ fn new_typed_methods_validate_parameters_and_guard_operator_privilege() {
                     | "peering.install_issuer_delegation"
                     | "peering.set_bootstrap_endpoint"
                     | "peering.set_rendezvous_endpoint"
+                    | "peering.remove_bootstrap_endpoint"
+                    | "peering.set_dht"
                     | "rejoin.prepare"
                     | "rejoin.import"
                     | "node.bench_start"

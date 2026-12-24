@@ -167,6 +167,10 @@ message Request {
     PeeringSetBootstrapEndpointRequest peering_set_bootstrap_endpoint = 86;
     // @method peering.set_rendezvous_endpoint
     PeeringSetRendezvousEndpointRequest peering_set_rendezvous_endpoint = 87;
+    // @method peering.remove_bootstrap_endpoint
+    PeeringRemoveBootstrapEndpointRequest peering_remove_bootstrap_endpoint = 88;
+    // @method peering.set_dht
+    PeeringSetDhtRequest peering_set_dht = 89;
     // @method local.status
     LocalStatusRequest local_status = 100;
     // @method local.statistics
@@ -387,6 +391,10 @@ message Response {
     PeeringMaterialAccepted peering_set_bootstrap_endpoint = 86;
     // @method peering.set_rendezvous_endpoint
     PeeringMaterialAccepted peering_set_rendezvous_endpoint = 87;
+    // @method peering.remove_bootstrap_endpoint
+    PeeringMaterialAccepted peering_remove_bootstrap_endpoint = 88;
+    // @method peering.set_dht
+    PeeringMaterialAccepted peering_set_dht = 89;
     // @method local.status
     MemberStatus local_status = 100;
     // @method local.statistics
