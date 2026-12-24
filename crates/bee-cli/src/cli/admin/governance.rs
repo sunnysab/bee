@@ -205,6 +205,24 @@ impl Writer {
             Action::RemoveFirewallRule(remove) if remove.expected_op != OpId::NONE => {
                 parents.insert(remove.expected_op);
             }
+            Action::PutPeeringRelation(relation) if relation.expected_op != OpId::NONE => {
+                parents.insert(relation.expected_op);
+            }
+            Action::PutPeeringDiscovery(policy) if policy.expected_op != OpId::NONE => {
+                parents.insert(policy.expected_op);
+            }
+            Action::PutPeeringAccessRule(rule) if rule.expected_op != OpId::NONE => {
+                parents.insert(rule.expected_op);
+            }
+            Action::RemovePeeringAccessRule(remove) if remove.expected_op != OpId::NONE => {
+                parents.insert(remove.expected_op);
+            }
+            Action::PutPeeringRelayPolicy(policy) if policy.expected_op != OpId::NONE => {
+                parents.insert(policy.expected_op);
+            }
+            Action::PutPeeringResources(policy) if policy.expected_op != OpId::NONE => {
+                parents.insert(policy.expected_op);
+            }
             _ => {}
         }
         let claims = OperationClaims {
