@@ -415,6 +415,7 @@ pub struct PeeringDiscoveryPolicy {
     pub valid_until: u64,
     pub expected_op: OpId,
     pub enabled: bool,
+    pub dht: DhtMode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1080,7 +1080,7 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::management::{DISCOVERY_FIELD_MEMBERS, PERMANENT, PeeringDiscoveryPolicy};
+    use crate::management::{DISCOVERY_FIELD_MEMBERS, DhtMode, PERMANENT, PeeringDiscoveryPolicy};
     use crate::peering::authorization::{PeeringMemberInfo, PeeringMemberSelector};
     use std::net::Ipv4Addr;
 
@@ -1121,6 +1121,7 @@ mod tests {
             valid_until: NOW + 300,
             expected_op: OpId::NONE,
             enabled: true,
+            dht: DhtMode::Off,
         }
     }
 

@@ -1464,6 +1464,7 @@ impl State {
                                 || old.audience != policy.audience
                                 || old.targets != policy.targets
                                 || old.fields != policy.fields
+                                || old.dht != policy.dht
                                 || old.valid_until != policy.valid_until
                                 || (old.enabled && policy.enabled)))
                     {

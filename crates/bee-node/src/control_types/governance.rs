@@ -534,7 +534,7 @@ action_wire! {
     PutFirewallRule => PutFirewallRuleAction { ; rule, expected_op ; ; },
     RemoveFirewallRule => RemoveFirewallRuleAction { ; context, rule, expected_op ; ; },
     PutPeeringRelation => PutPeeringRelationAction { enabled ; remote_network, remote_root, generation, not_before, expires, expected_op ; ; },
-    PutPeeringDiscovery => PutPeeringDiscoveryAction { enabled ; relation, version, visibility, audience, targets, fields, valid_until, expected_op ; ; },
+    PutPeeringDiscovery => PutPeeringDiscoveryAction { enabled ; relation, version, visibility, audience, targets, fields, valid_until, expected_op, dht ; ; },
     PutPeeringAccessRule => PutPeeringAccessRuleAction { ; rule, relation, direction, effect, subject, target, source, destination, protocol, source_ports, destination_ports, version, valid_until, expected_op ; ; },
     RemovePeeringAccessRule => RemovePeeringAccessRuleAction { ; relation, rule, expected_op ; ; },
     PutPeeringRelayPolicy => PutPeeringRelayPolicyAction { enabled, max_queued_bytes, max_bytes_per_sec ; relation, role, version, members, providers, max_circuits, max_pending, valid_until, expected_op ; ; },

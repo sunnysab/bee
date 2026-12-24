@@ -868,6 +868,7 @@ message PutPeeringDiscoveryAction {
   optional bytes expected_op = 7;
   optional bool enabled = 8;
   optional PeeringMemberSelector targets = 9;
+  optional DhtMode dht = 10;
 }
 message PutPeeringAccessRuleAction {
   // @len 16

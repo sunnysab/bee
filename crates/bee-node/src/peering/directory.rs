@@ -582,6 +582,7 @@ mod tests {
                     valid_until: WALL + 200,
                     expected_op: gov::OpId::NONE,
                     enabled: true,
+                    dht: gov::DhtMode::Off,
                 }),
             ],
         );

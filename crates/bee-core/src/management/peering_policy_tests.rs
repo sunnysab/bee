@@ -55,7 +55,13 @@ fn access_rule(relation: PeeringRelationId, expected_op: OpId, version: u64, eff
     })
 }
 
-fn discovery_action(relation: PeeringRelationId, expected_op: OpId, version: u64, enabled: bool) -> Action {
+fn discovery_action(
+    relation: PeeringRelationId,
+    expected_op: OpId,
+    version: u64,
+    dht: DhtMode,
+    enabled: bool,
+) -> Action {
     Action::PutPeeringDiscovery(PeeringDiscoveryPolicy {
         relation,
         version,
@@ -72,6 +78,7 @@ fn discovery_action(relation: PeeringRelationId, expected_op: OpId, version: u64
         valid_until: NOW + 3600,
         expected_op,
         enabled,
+        dht,
     })
 }
 
@@ -148,7 +155,7 @@ fn peering_action_tags_lengths_and_roundtrips_are_frozen() {
     let id = relation(&root(), REMOTE_NET);
     let actions = [
         (relation_action(OpId::NONE, 1, true), 26u8, 96usize),
-        (discovery_action(id, OpId::NONE, 1, true), 27, 160),
+        (discovery_action(id, OpId::NONE, 1, DhtMode::Announce, true), 27, 161),
         (access_rule(id, OpId::NONE, 1, Effect::Allow), 28, 222),
         (
             Action::RemovePeeringAccessRule(RemovePeeringAccessRule {
@@ -176,6 +183,15 @@ fn peering_action_tags_lengths_and_roundtrips_are_frozen() {
     let mut invalid = bytes.clone();
     invalid[49] = 0;
     assert!(Action::decode(&invalid).is_err());
+    let discovery = discovery_action(id, OpId::NONE, 1, DhtMode::Announce, true);
+    let bytes = discovery.encode().unwrap();
+    assert_eq!(bytes.len(), 161);
+    let mut invalid = bytes.clone();
+    invalid[160] = 3;
+    assert!(Action::decode(&invalid).is_err());
+    let mut legacy = bytes.clone();
+    legacy.truncate(160);
+    assert!(Action::decode(&legacy).is_err());
 }
 
 #[test]
@@ -184,7 +200,17 @@ fn peering_relation_policies_share_independent_versions_and_revocations() {
     let id = relation(&root(), REMOTE_NET);
     let rel_op = append(&mut state, relation_action(OpId::NONE, 1, true));
     assert!(state.peering_relation(&id.bytes()).unwrap().relation.active_at(NOW));
-    let discovery_op = append(&mut state, discovery_action(id, OpId::NONE, 1, true));
+    let discovery_op = append(&mut state, discovery_action(id, OpId::NONE, 1, DhtMode::Off, true));
+    let changed_dht = Op::signed(
+        &root(),
+        claims(state.next_root_sequence().unwrap(), NOW, OpId::NONE, vec![discovery_op]),
+        discovery_action(id, discovery_op, 1, DhtMode::Announce, true),
+    )
+    .unwrap();
+    assert!(matches!(
+        state.prepare(changed_dht, &root(), NOW),
+        Err(Error::Governance(GovernanceError::PeeringVersionConflict))
+    ));
     let borrow_op = append(
         &mut state,
         relay_action(id, RelayPolicyRole::Borrow, OpId::NONE, 1, true),
@@ -308,7 +334,7 @@ fn peering_policies_require_existing_relation_and_snapshot_successor_keeps_new_f
     let invalid = Op::signed(
         &root(),
         claims(state.next_root_sequence().unwrap(), NOW, OpId::NONE, vec![]),
-        discovery_action(id, OpId::NONE, 1, true),
+        discovery_action(id, OpId::NONE, 1, DhtMode::Off, true),
     )
     .unwrap();
     assert!(matches!(

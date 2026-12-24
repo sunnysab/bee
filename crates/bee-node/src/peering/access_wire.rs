@@ -941,6 +941,7 @@ mod tests {
                 valid_until: WALL + 200,
                 expected_op: gov::OpId::NONE,
                 enabled: true,
+                dht: gov::DhtMode::Off,
             }),
             access_action(AccessDirection::RemoteToLocal, a_id, b_id, relation),
         ];
@@ -1189,6 +1190,7 @@ mod tests {
                     valid_until: WALL + 200,
                     expected_op: gov::OpId::NONE,
                     enabled: true,
+                    dht: gov::DhtMode::Off,
                 }),
             ],
         );
@@ -1367,6 +1369,7 @@ mod tests {
                 valid_until: WALL + 200,
                 expected_op: gov::OpId::NONE,
                 enabled: true,
+                dht: gov::DhtMode::Off,
             }),
             rule(AccessDirection::RemoteToLocal, a_id, b_id),
         ];
@@ -1648,6 +1651,7 @@ mod tests {
                 valid_until: WALL + 200,
                 expected_op: gov::OpId::NONE,
                 enabled: true,
+                dht: gov::DhtMode::Off,
             })
         };
         let resources = || {

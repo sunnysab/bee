@@ -30,6 +30,9 @@ pub(super) fn command() -> Command {
             selector("--audience"),
             selector("--targets"),
             required("--fields", "MASK").help("字段位掩码：成员 1、服务 2、候选 4、转发 8"),
+            required("--dht", "off|lookup|announce")
+                .value_parser(["off", "lookup", "announce"])
+                .help("关系 DHT 权限：off 禁用、lookup 仅查询、announce 允许公告与查询"),
             expiry(),
             expected(),
             enabled(),

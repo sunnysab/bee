@@ -906,7 +906,7 @@ actions! {
     PutFirewallRule => PutFirewallRule { rule: FirewallRuleDto, expected_op: Identifier<OpId> },
     RemoveFirewallRule => RemoveFirewallRule { context: Hex<32>, rule: Identifier<RuleId>, expected_op: Identifier<OpId> },
     PutPeeringRelation => PeeringRelation { remote_network: Hex<6>, remote_root: Hex<32>, generation: Decimal, not_before: Decimal, expires: Decimal, expected_op: Identifier<OpId>, enabled: bool },
-    PutPeeringDiscovery => PeeringDiscoveryPolicy { relation: RelationIdDto, version: Decimal, visibility: DiscoveryVisibilityName, audience: PeeringMemberSelectorDto, targets: PeeringMemberSelectorDto, fields: u8, valid_until: Decimal, expected_op: Identifier<OpId>, enabled: bool },
+    PutPeeringDiscovery => PeeringDiscoveryPolicy { relation: RelationIdDto, version: Decimal, visibility: DiscoveryVisibilityName, audience: PeeringMemberSelectorDto, targets: PeeringMemberSelectorDto, fields: u8, valid_until: Decimal, expected_op: Identifier<OpId>, enabled: bool, dht: DhtModeName },
     PutPeeringAccessRule => PeeringAccessRule { rule: Identifier<RuleId>, relation: RelationIdDto, direction: AccessDirectionName, effect: EffectName, subject: PeeringMemberSelectorDto, target: PeeringMemberSelectorDto, source: OptionalPrefix, destination: OptionalPrefix, protocol: u8, source_ports: PortRangeDto, destination_ports: PortRangeDto, version: Decimal, valid_until: Decimal, expected_op: Identifier<OpId> },
     RemovePeeringAccessRule => RemovePeeringAccessRule { relation: RelationIdDto, rule: Identifier<RuleId>, expected_op: Identifier<OpId> },
     PutPeeringRelayPolicy => PeeringRelayPolicy { relation: RelationIdDto, role: RelayPolicyRoleName, version: Decimal, members: PeeringMemberSelectorDto, providers: PeeringMemberSelectorDto, max_circuits: u16, max_pending: u16, max_queued_bytes: u32, max_bytes_per_sec: u32, valid_until: Decimal, expected_op: Identifier<OpId>, enabled: bool },
@@ -1430,6 +1430,7 @@ mod tests {
                 valid_until: 600,
                 expected_op: expected,
                 enabled: true,
+                dht: DhtMode::Announce,
             }),
             Action::PutPeeringAccessRule(PeeringAccessRule {
                 rule,

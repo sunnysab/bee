@@ -84,6 +84,12 @@ pub(super) fn action(command: &str, args: &mut Args<'_>) -> Result<Action> {
             valid_until: expires(args)?,
             expected_op: expected(args)?,
             enabled: args.flag("--enabled"),
+            dht: match args.get("--dht")? {
+                "off" => g::DhtMode::Off,
+                "lookup" => g::DhtMode::Lookup,
+                "announce" => g::DhtMode::Announce,
+                _ => return Err(bad()),
+            },
         }),
         "put-access" => Action::PutPeeringAccessRule(g::PeeringAccessRule {
             relation: relation(args)?,
@@ -184,6 +190,7 @@ mod tests {
                     ("--audience", "group:42:future"),
                     ("--targets", "all"),
                     ("--fields", "3"),
+                    ("--dht", "announce"),
                     ("--expires", "700"),
                     ("--expected-op", &expected),
                 ],
@@ -267,6 +274,7 @@ mod tests {
                     assert_eq!(v.valid_until, 700);
                     assert_eq!(v.audience, selector("group:42:future").unwrap());
                     assert_eq!(v.targets, selector("all").unwrap());
+                    assert_eq!(v.dht, g::DhtMode::Announce);
                 }
                 Action::PutPeeringAccessRule(v) => {
                     assert_eq!(v.source_ports, PortRange::ANY);

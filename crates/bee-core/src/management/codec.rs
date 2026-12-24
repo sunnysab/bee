@@ -760,7 +760,7 @@ impl Action {
                 }))
             }
             27 => {
-                exact(body.len(), 159)?;
+                exact(body.len(), 160)?;
                 let relation = PeeringRelationId::from_bytes(fixed::<32>(&body[..32]))?;
                 let version = u64::from_be_bytes(fixed::<8>(&body[32..40]));
                 let visibility = DiscoveryVisibility::decode(body[40])?;
@@ -770,6 +770,17 @@ impl Action {
                 let valid_until = u64::from_be_bytes(fixed::<8>(&body[118..126]));
                 let expected_op = OpId::from_bytes(fixed::<32>(&body[126..158]));
                 let enabled = flag(body[158])?;
+                let dht = match body[159] {
+                    0 => DhtMode::Off,
+                    1 => DhtMode::Lookup,
+                    2 => DhtMode::Announce,
+                    _ => {
+                        return Err(Error::Decode(crate::DecodeError::InvalidValue {
+                            field: "peering discovery DHT mode",
+                            reason: "unknown mode",
+                        }));
+                    }
+                };
                 if version == 0 || fields & !DISCOVERY_FIELDS_ALL != 0 || valid_until == 0 {
                     return Err(Error::Decode(crate::DecodeError::InvalidValue {
                         field: "peering discovery policy",
@@ -786,6 +797,7 @@ impl Action {
                     valid_until,
                     expected_op,
                     enabled,
+                    dht,
                 }))
             }
             28 => {
@@ -1133,6 +1145,7 @@ impl Action {
                 out.extend_from_slice(&policy.valid_until.to_be_bytes());
                 out.extend_from_slice(policy.expected_op.as_bytes());
                 out.push(u8::from(policy.enabled));
+                out.push(policy.dht as u8);
             }
             Self::PutPeeringAccessRule(rule) => {
                 out.push(28);
