@@ -13,6 +13,8 @@ mod issuer;
 pub(crate) mod path;
 mod privacy_member;
 mod privacy_wire;
+#[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+mod relation_dht;
 mod relation_wire;
 mod service;
 #[cfg(any(target_os = "linux", windows))]

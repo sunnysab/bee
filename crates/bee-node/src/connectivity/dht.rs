@@ -374,6 +374,16 @@ impl DhtBackend {
         self.announce_with(key, external, Some(*mesh.ip()), Some(guard))
     }
 
+    /// Announce one relation index with the Node's explicit external-IP proof and live fence.
+    pub(crate) fn announce_relation_guarded(
+        &self,
+        key: [u8; 20],
+        external: SocketAddrV4,
+        guard: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<()> {
+        self.announce_with(key, external, Some(*external.ip()), Some(guard))
+    }
+
     /// The optional fence covers actor registration, token wait and every PUT send attempt.
     ///
     /// The caller supplies no separate mesh observation, so this entry point is only usable by a
