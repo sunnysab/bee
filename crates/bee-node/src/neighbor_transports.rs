@@ -45,6 +45,26 @@ pub(super) fn configure_windows_udp(socket: &std::net::UdpSocket) -> std::io::Re
     Ok(unsafe { setsockopt(socket_handle, level, option, Some(&enable)) } != SOCKET_ERROR)
 }
 
+/// 路径 PMTU 小于当前数据报时允许系统分片，避免关系探测帧或业务帧被永久拒绝。
+#[cfg(target_os = "windows")]
+pub(super) fn allow_windows_fragmentation(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        IP_DONTFRAGMENT, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG, SOCKET, SOCKET_ERROR, setsockopt,
+    };
+    let (level, option) = if socket.local_addr()?.is_ipv6() {
+        (IPPROTO_IPV6.0, IPV6_DONTFRAG)
+    } else {
+        (IPPROTO_IP.0, IP_DONTFRAGMENT)
+    };
+    let disable = 0u32.to_ne_bytes();
+    // SAFETY: socket 保持打开，disable 是 Winsock 所要求的四字节 BOOL。
+    if unsafe { setsockopt(SOCKET(socket.as_raw_socket() as usize), level, option, Some(&disable)) } == SOCKET_ERROR {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const PMTU_EGRESS_TTL_MS: u64 = 60_000;
 const PMTU_PROBE_TIMER_MS: u64 = 16_000;

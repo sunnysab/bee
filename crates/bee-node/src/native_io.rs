@@ -583,7 +583,15 @@ impl NativeIo {
             if let Some(lease) = &interface_lease {
                 lease.ensure_fresh()?;
             }
-            let sent = socket.send_to(bytes, address)?;
+            let sent = match socket.send_to(bytes, address) {
+                Ok(sent) => sent,
+                #[cfg(target_os = "windows")]
+                Err(error) if is_message_too_large(&error) => {
+                    super::neighbor_transports::allow_windows_fragmentation(socket)?;
+                    socket.send_to(bytes, address)?
+                }
+                Err(error) => return Err(error.into()),
+            };
             #[cfg(target_os = "windows")]
             if let Some(lease) = &interface_lease
                 && lease.ensure_fresh().is_err()
