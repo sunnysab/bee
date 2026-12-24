@@ -331,7 +331,7 @@ impl Node {
             if let Some(session) = wire
                 .sessions
                 .get(&(relation, peer))
-                .filter(|session| session.expires > wall)
+                .filter(|session| session.expires > wall && self.relation_session_socket_valid(session))
             {
                 return Some(session.peer_credential.group);
             }
@@ -452,7 +452,9 @@ impl Node {
             let active = wire
                 .sessions
                 .iter()
-                .filter(|((entry_relation, _), session)| *entry_relation == relation && session.expires > wall)
+                .filter(|((entry_relation, _), session)| {
+                    *entry_relation == relation && session.expires > wall && self.relation_session_socket_valid(session)
+                })
                 .count()
                 + wire
                     .relayed_sessions
@@ -690,7 +692,9 @@ impl Node {
                 .relation_wire
                 .sessions
                 .get(&(relation, gateway))
-                .filter(|gateway_session| gateway_session.expires > wall)
+                .filter(|gateway_session| {
+                    gateway_session.expires > wall && self.relation_session_socket_valid(gateway_session)
+                })
                 .map(|gateway_session| gateway_session.socket)
                 .unwrap_or(0);
             (
@@ -992,6 +996,7 @@ impl Node {
                                     local_credential: pending.local_credential,
                                     peer_credential,
                                     socket: 0,
+                                    socket_generation: None,
                                     address: SocketAddr::from(([0, 0, 0, 0], 0)),
                                     expires,
                                 },
@@ -1053,6 +1058,7 @@ impl Node {
                                     local_credential: pending.local_credential,
                                     peer_credential,
                                     socket: 0,
+                                    socket_generation: None,
                                     address: SocketAddr::from(([0, 0, 0, 0], 0)),
                                     expires,
                                 },
@@ -1215,7 +1221,7 @@ impl Node {
                     .relation_wire
                     .sessions
                     .get(&(relation, gateway))
-                    .filter(|session| session.expires > wall)
+                    .filter(|session| session.expires > wall && self.relation_session_socket_valid(session))
                     .map(|session| session.socket)
                     .unwrap_or(0);
                 let packet_size = self.peering_probe_packet_size(

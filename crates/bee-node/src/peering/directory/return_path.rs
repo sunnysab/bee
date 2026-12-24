@@ -182,6 +182,30 @@ impl ReturnPathState {
             })
     }
 
+    pub(crate) fn verified_authorization_for(
+        &self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        socket: usize,
+        address: SocketAddr,
+        wall: u64,
+    ) -> Option<ReturnAuthorization> {
+        self.verified
+            .get(&(relation, peer))
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.expires_wall > wall && entry.socket == socket && entry.address == address)
+            })
+            .map(|entry| ReturnAuthorization {
+                peer,
+                peer_group: entry.peer_group,
+                generation: entry.generation,
+                relation_generation: entry.relation_generation,
+                policy_version: entry.policy_version,
+            })
+    }
+
     pub(crate) fn is_verified(
         &self,
         observation: &ReturnObservation,
@@ -349,6 +373,41 @@ impl Node {
             .observe(observation, wall, now);
     }
 
+    /// 对已有经授权确认的同一 tuple 回程地址，在当前成员握手续期成功后随新对端凭据刷新期限；
+    /// 不新增地址，也不复活已过期或其他 tuple 的候选。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn peering_refresh_return_endpoint(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        socket: usize,
+        address: SocketAddr,
+        wall: u64,
+        socket_generation: u64,
+        peer_credential: &PeeringMemberCredential,
+        relation_expires: u64,
+    ) {
+        let Some(authorization) = self
+            .peering
+            .enforcement
+            .directory_return
+            .verified_authorization_for(relation, peer, socket, address, wall)
+        else {
+            return;
+        };
+        self.peering_record_return_endpoint(
+            relation,
+            peer,
+            socket,
+            address,
+            wall,
+            socket_generation,
+            &authorization,
+            peer_credential,
+            relation_expires,
+        );
+    }
+
     /// 在已完成身份验证的关系握手中记录该成员在本机 socket 上的短期回程地址。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn peering_record_return_endpoint(
@@ -435,6 +494,30 @@ impl Node {
             },
             wall,
         );
+    }
+
+    /// 直接会话端点作为临时回退时，必须仍满足当前发现候选字段、受众、关系/策略期限、
+    /// 对端成员凭据网络与撤销水位；只读检查，不写入新的发现入口或回程记录。
+    pub(crate) fn peering_session_endpoint_discovery_allowed(
+        &self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        peer_credential: &PeeringMemberCredential,
+        wall: u64,
+    ) -> bool {
+        let Some((_, _, _, remote_network)) = self.return_path_context(relation, wall) else {
+            return false;
+        };
+        peer_credential.issuing_network == remote_network
+            && peer_credential.expires > wall
+            && peer_credential.data
+            && self.return_path_member_allowed(relation, peer, peer_credential.group, wall)
+            && self.return_path_floors_permit(
+                relation,
+                peer_credential.issuing_network,
+                peer_credential.generation,
+                peer_credential.policy_version,
+            )
     }
 
     /// 当前仍获授权、绑定代次和策略版本均匹配的回程候选；只返回目标成员的地址。

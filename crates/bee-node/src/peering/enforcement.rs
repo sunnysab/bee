@@ -2335,7 +2335,7 @@ impl Node {
         credential: &PeeringMemberCredential,
         wall: u64,
     ) -> bool {
-        credential.expires > wall.saturating_add(15)
+        credential.expires > wall.saturating_add(super::relation_wire::RELATION_RENEW_BEFORE_SECS)
             && self.peering_member_credential_permits_floors(relation, credential.issuing_network, credential)
     }
 

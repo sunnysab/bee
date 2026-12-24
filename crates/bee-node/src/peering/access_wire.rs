@@ -157,6 +157,8 @@ impl Node {
         let fields = DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_SERVICES | DISCOVERY_FIELD_CANDIDATES;
         self.peering_forward_tick(wall, now)?;
         let generations = self.peering_endpoint_generations();
+        let local_id = self.id();
+        self.peering_relation_prune_stale_sessions(&generations);
         for relation in relations {
             let outcome = (|| -> Result<()> {
                 self.peering.enforcement.endpoints.prune(relation, wall, &generations);
@@ -176,7 +178,7 @@ impl Node {
                         self.peering
                             .enforcement
                             .relation_wire
-                            .renewal_candidate(relation, self.id(), wall)
+                            .renewal_candidate(relation, local_id, wall, &generations)
                 {
                     self.peering_relation_connect(relation, peer, socket, endpoint, wall)?;
                     return Ok(());
