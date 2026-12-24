@@ -308,6 +308,31 @@ ServiceID 为 BLAKE3(`mesh-service-id-v1\0 || network || owner_public || namespa
 
 Guest 与目标 Member 使用独立的 Noise TCP 凭证拉取，不使用 Mesh 信封。承载帧以 `0x00 || kind:u8` 开头，kind 依次为 `1` HELLO、`2` CHALLENGE、`3` QUERY、`4` REPLY、`5` CHUNK。签名回复的有效期为 1–30 秒，当前凭证回复还受 Grant 期限限制；回复可表示当前凭证、未变化、Grant 撤销或 Guest 撤销。
 
+## 统一 Peering 对象
+
+统一跨网关系使用独立的签名对象与传输帧；整数按大端编码，地址为 `family:u8 || address[4 或 16]`，其中 4 为 IPv4、6 为 IPv6。Ed25519 签名均覆盖指定域前缀与对象正文，末尾固定 64 字节签名。
+
+关系 ID 为 BLAKE3(`bee-peering-relation-id-v1\0 || low(network[6], root[32]) || high(network[6], root[32])`)，两端按 `(network, root)` 字典序排列后相等。身份与授权对象格式如下：
+
+| 对象 | 规范字节 |
+| --- | --- |
+| `PID1` 签发委托 | `magic || version:u8=1 || network[6] || relation[32] || issuer[32] || purposes:u8 || not_before:u64 || expires:u64 || signature[64]`；固定 156 字节，purposes 位 0/1/2/3 分别为访问（1）、中继（2）、发现（4）、成员（8） |
+| `PAC1` 访问凭据 | `magic || version:u8=1 || relation[32] || issuing_network[6] || subject[32] || target[32] || source_ip || destination_ip || protocol:u8 || source_ports || destination_ports || subject_group || generation:u64 || policy_version:u64 || not_before:u64 || expires:u64 || issuer[32] || delegation || signature[64]`；方向固定为 `LocalToRemote`，端口范围为 `start:u16,end:u16`，组为 0 或 `1 || group:u32`，delegation 为 0 或 `1 || PID1`，最大 512 字节 |
+| `PAQ1` 访问查询 | `magic || version:u8=2 || relation[32] || direction:u8 || initiator[32] || target[32] || initiator_ip || target_ip || protocol:u8 || source_port:u16 || destination_port:u16 || credential_len:u16 || PAC1`；最大 1024 字节 |
+| `PMC1` 关系成员凭据 | `magic || version:u8=1 || relation[32] || issuing_network[6] || member[32] || holder_public[32] || holder_noise[32] || group || permissions:u8 || generation:u64 || policy_version:u64 || not_before:u64 || expires:u64 || issuer[32] || delegation || signature[64]`；权限位 0 为数据、位 1 为中继，组与 delegation 带一字节存在标记，最大 512 字节 |
+| `PRC1` 隐私中继凭据 | `magic || version:u8=1 || relation[32] || issuing_network[6] || provider[32] || relay_id[16] || holder_public[32] || holder_noise[32] || generation:u64 || policy_version:u64 || max_circuits:u16 || max_pending:u16 || max_bytes_per_sec:u32 || not_before:u64 || expires:u64 || issuer[32] || delegation || signature[64]`；最大 512 字节 |
+| `PDQ1` 目录查询 | `magic || version:u8=1 || relation[32] || requester_network[6] || requester[32] || group || fields:u8 || list:u8 || target || not_before:u64 || expires:u64 || issuer[32] || delegation || signature[64]`；group 为 0 或 `1 || group:u32`，target 为 0 或 `1 || node[32]`，最大 512 字节 |
+| `PDR1` 目录记录 | `magic || version:u8=1 || publisher_network[6] || relation[32] || requester[32] || version:u64 || fields:u8 || members[...] || services[...] || candidates[...] || not_before:u64 || expires:u64 || issuer[32] || delegation || signature[64]`；成员最多 256、每成员地址最多 4、服务最多 32、候选最多 64，记录最大 32 KiB，按字段掩码裁剪 |
+| `PRV1` 撤销证明 | `magic || version:u8=1 || network[6] || relation[32] || purpose:u8 || generation:u64 || policy_version:u64 || signature[64]`；固定 121 字节，purpose 1 Access、2 Relay、3 Relation |
+| `PEF1` 撤销水位 | `magic || count:u16 || entries[count] || checksum[32]`；每项固定 80 字节，为 `key[32] || generation:u64 || policy_version:u64 || digest[32]`，按 key 升序，最多 1024 项，校验为 BLAKE3 |
+| `PSQ1` / `PSR1` 签发服务 | 请求为 `magic || version:u8=1 || relation[32] || requester[32] || requester_public[32] || kind:u8 || body_len:u16 || body || signature[64]`，kind 1 成员凭据、2 访问凭据、3 中继凭据、4 目录入口；响应为 `magic || version:u8=2 || kind:u8 || status:u8 || endpoints[...] || rendezvous || material_len:u16 || material` |
+
+关系会话与隐私成员会话使用 Noise_XX：`RLH1` 携带 `relation[32] || peer[32] || message_len:u16 || handshake_message`；`RLT1` 携带 `relation[32] || nonce:u64 || ciphertext_len:u16 || ciphertext`。传输层使用显式 nonce 的无状态 Noise 传输状态，接收方维护 128 位重放窗口，因此丢包、乱序和大跨度 nonce 前进不会使后续帧永久失步，重复或过旧 nonce 被拒绝。`RLM1` 用于隐私通道内成员握手，`PRH1`/`PRT1`/`PRI1` 用于隐私中继临时握手、通道传输和通道内层路由。
+
+关系探测 `PRB1` 为 `magic || response:u8 || nonce:u64 || packet_size:u16 || padding`，总长度等于 `packet_size`；发送方按当前内层 MTU 与 `RLT1` 封装开销计算上限，避免探测本身超过底层 UDP 预算。
+
+普通成员经本网成员或对端成员转发时，同网成员信封使用 `RFL1`、关系转发信封使用 `RFW1`：`magic || kind:u8 || relation[32] || sender[32] || sender_ip || target[32] || target_ip || payload_kind:u8 || fragment_id:u32 || fragment_index:u16 || fragment_count:u16 || credential(flag:u8 + len:u16 + bytes) || payload_len:u16 || payload`。kind 1 控制请求、2 控制响应、3 数据、4 回包；单帧 payload 按关系与成员跳的 MTU 预算切分，目标端以 `(relation, sender, target, kind, payload_kind, fragment_id)` 有界重组，重组组 10 秒过期，最多 32 组且总字节不超过 32 KiB。转发者保留碎片字段按跳转交，最终目标在重组完整后重新执行成员、访问、流和包 ACL 授权。
+
 ## 治理与 IPAM 对象
 
 | 对象 | 规范字节 |
