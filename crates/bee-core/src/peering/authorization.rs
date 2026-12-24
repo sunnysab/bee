@@ -1984,13 +1984,12 @@ impl PeeringFlowTable {
             if entry.expires <= now || entry.association_expires <= now {
                 return false;
             }
-            let reversed = stored.reverse();
-            reversed.relation == reverse.relation
-                && reversed.initiator == reverse.initiator
-                && reversed.target == reverse.target
-                && reversed.source == reverse.source
-                && reversed.destination == reverse.destination
-                && reversed.protocol == reverse.protocol
+            stored.relation == reverse.relation
+                && stored.initiator == reverse.initiator
+                && stored.target == reverse.target
+                && stored.source == reverse.source
+                && stored.destination == reverse.destination
+                && stored.protocol == reverse.protocol
         })
     }
 
