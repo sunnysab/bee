@@ -2422,6 +2422,13 @@ impl Node {
                 .enforcement
                 .install_revocation(&revocation, root, expected_network, expected_relation)?;
         if changed {
+            #[cfg(any(target_os = "linux", windows))]
+            if matches!(
+                revocation.purpose,
+                RevocationPurpose::Access | RevocationPurpose::Relation
+            ) {
+                self.peering.forward.revoke_relation(expected_relation);
+            }
             self.persist_peering_control()?;
         }
         Ok(changed)

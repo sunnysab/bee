@@ -2,6 +2,10 @@
 //!
 //! 该路径直接连接两个网络的最终成员，不经传统动态/静态 Peering 配置。
 
+mod relay;
+
+use relay::{RelayPending, RelayedFlowPin, RelayedSession};
+
 #[cfg(any(target_os = "linux", windows))]
 use super::ForwardingSession;
 use crate::Node;
@@ -9,16 +13,20 @@ use bee_core::routing::reserved_destination;
 use bee_core::{
     Error, NetworkId, NodeId, Result, RpcFailure,
     management::{DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS},
-    packet::PacketView,
+    packet::{PacketView, parse_quoted_transport},
     peering::{
-        authorization::PeeringRelationId,
-        discovery::DirectoryRecord,
+        authorization::{
+            AccessDirection, ActiveFlow, PROTOCOL_ICMP, PROTOCOL_ICMPV6, PeeringAccessCredential, PeeringAccessQuery,
+            PeeringFlowKey, PeeringMemberInfo, PeeringRelationId,
+        },
+        discovery::{DirectoryRecord, evaluate_discovery},
         relation_link::{
             PeeringMemberCredential, RelationHandshake, RelationHandshakeFrame, RelationProbe, RelationTransport,
             RelationTransportFrame,
         },
     },
 };
+use bee_path::manager::FlowKey as PathFlowKey;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::{IpAddr, SocketAddr},
@@ -41,6 +49,10 @@ pub(crate) struct RelationWireState {
     local_credentials: BTreeMap<PeeringRelationId, PeeringMemberCredential>,
     pending: BTreeMap<(PeeringRelationId, SocketAddr, usize), RelationPending>,
     sessions: BTreeMap<(PeeringRelationId, NodeId), RelationSession>,
+    direct_attempts: BTreeMap<(PeeringRelationId, NodeId), u64>,
+    relayed_pending: BTreeMap<(PeeringRelationId, NodeId), RelayPending>,
+    relayed_sessions: BTreeMap<(PeeringRelationId, NodeId), RelayedSession>,
+    relayed_flows: BTreeMap<(PeeringRelationId, PathFlowKey), RelayedFlowPin>,
     remote_addresses: BTreeMap<IpAddr, Vec<(PeeringRelationId, NodeId, u64)>>,
     peer_endpoints: BTreeMap<(PeeringRelationId, NodeId), Vec<PeerEndpoint>>,
     forward_routes: BTreeMap<(PeeringRelationId, NodeId), (NodeId, u64)>,
@@ -70,6 +82,23 @@ struct RelationSession {
     socket: usize,
     address: SocketAddr,
     expires: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PeeringIpAdmission {
+    admission: (Option<PeeringRelationId>, Option<PeeringFlowKey>),
+    flow: PeeringFlowKey,
+    path_flow: PathFlowKey,
+    expires: u64,
+}
+
+fn encode_relation_handshake_frame(relation: PeeringRelationId, peer: NodeId, message: Vec<u8>) -> Result<Vec<u8>> {
+    RelationHandshakeFrame {
+        relation,
+        peer,
+        message,
+    }
+    .encode()
 }
 
 fn seal_relation_transport_frame(
@@ -108,6 +137,7 @@ impl RelationWireState {
     pub(crate) fn revoke_access(&mut self, relation: PeeringRelationId) {
         self.pending.retain(|(entry, _, _), _| *entry != relation);
         self.sessions.retain(|(entry, _), _| *entry != relation);
+        self.revoke_relay_access(relation);
         self.forward_routes.retain(|(entry, _), _| *entry != relation);
         self.inbox.retain(|(entry, _, _)| *entry != relation);
     }
@@ -120,6 +150,7 @@ impl RelationWireState {
         self.local_credentials.remove(&relation);
         self.pending.retain(|(entry, _, _), _| *entry != relation);
         self.sessions.retain(|(entry, _), _| *entry != relation);
+        self.revoke_relay_relation(relation);
         for entries in self.remote_addresses.values_mut() {
             entries.retain(|(entry, _, _)| *entry != relation);
         }
@@ -133,6 +164,7 @@ impl RelationWireState {
         self.pending
             .retain(|_, pending| pending.started.saturating_add(10) > wall);
         self.sessions.retain(|_, session| session.expires > wall);
+        self.prune_relay(wall);
         self.peer_endpoints.retain(|_, entries| {
             entries.retain(|entry| entry.expires > wall);
             !entries.is_empty()
@@ -452,11 +484,263 @@ impl RelationWireState {
 
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
+    fn relation_session_credentials_permitted(
+        &self,
+        relation: PeeringRelationId,
+        local_credential: &PeeringMemberCredential,
+        peer_credential: &PeeringMemberCredential,
+    ) -> Result<()> {
+        if self.peering_member_credential_permits_data(relation, local_credential.issuing_network, local_credential)
+            && self.peering_member_credential_permits_data(relation, peer_credential.issuing_network, peer_credential)
+        {
+            Ok(())
+        } else {
+            Err(Error::Rpc(RpcFailure::PeeringRevoked))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn relation_handshake_credentials(
+        &self,
+        relation: PeeringRelationId,
+        remote_network: NetworkId,
+        handshake: &RelationHandshake,
+        local_credential: &PeeringMemberCredential,
+        local_expires: u64,
+        relation_expires: u64,
+        wall: u64,
+    ) -> Result<(PeeringMemberCredential, u64)> {
+        let peer_credential = handshake
+            .peer_credential()
+            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?
+            .clone();
+        if !self.peering_member_credential_permits_data(relation, remote_network, &peer_credential)
+            || !self.peering_member_credential_permits_data(
+                relation,
+                local_credential.issuing_network,
+                local_credential,
+            )
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
+        }
+        let expires = local_expires.min(peer_credential.expires).min(relation_expires);
+        if expires <= wall {
+            return Err(Error::Rpc(RpcFailure::PeeringSessionExpired));
+        }
+        Ok((peer_credential, expires))
+    }
+
+    fn relation_handshake_initiator(
+        &self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        wall: u64,
+    ) -> Result<(RelationHandshake, Vec<u8>)> {
+        let mut handshake = RelationHandshake::initiator(&self.identity, relation, peer)?;
+        let message = handshake.write(None, wall)?;
+        let frame = encode_relation_handshake_frame(relation, self.id(), message)?;
+        Ok((handshake, frame))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn relation_handshake_responder(
+        &self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        message: &[u8],
+        remote_root: [u8; 32],
+        remote_network: NetworkId,
+        wall: u64,
+    ) -> Result<(RelationHandshake, PeeringMemberCredential, Vec<u8>)> {
+        let local = self
+            .peering
+            .enforcement
+            .relation_wire
+            .local_credentials
+            .get(&relation)
+            .cloned()
+            .filter(|credential| credential.expires > wall && credential.data)
+            .ok_or(Error::Rpc(RpcFailure::PeeringMemberInactive))?;
+        let mut handshake = RelationHandshake::responder(&self.identity, relation, peer)?;
+        handshake.read(message, remote_root, remote_network, relation, peer, true, wall)?;
+        let message = handshake.write(Some(&local), wall)?;
+        let response = encode_relation_handshake_frame(relation, self.id(), message)?;
+        Ok((handshake, local, response))
+    }
+
     pub(crate) fn peering_relation_target_tun_fits(&self, packet: &[u8]) -> Result<()> {
         if packet.len() > self.transports.tun_mtu {
             return Err(Error::Transport(bee_core::TransportError::PeeringMtuExceeded));
         }
         Ok(())
+    }
+
+    fn peering_relation_packet_flow_key(
+        &self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        outbound: bool,
+        packet: &[u8],
+    ) -> Result<PeeringFlowKey> {
+        let denied = if outbound {
+            RpcFailure::PeeringMemberEgressDenied
+        } else {
+            RpcFailure::PeeringMemberIngressDenied
+        };
+        let ip = PacketView::parse(packet)?;
+        let transport = ip.firewall_related_transport().ok_or(Error::Rpc(denied))?;
+        let protocol = transport.protocol();
+        let echo = transport.echo();
+        if matches!(protocol, PROTOCOL_ICMP | PROTOCOL_ICMPV6) && echo.is_none() {
+            let quoted = parse_quoted_transport(transport.icmp_quote().map_err(|_| Error::Rpc(denied))?)?;
+            let (initiator, target) = if outbound { (peer, self.id()) } else { (self.id(), peer) };
+            return Ok(PeeringFlowKey {
+                relation,
+                initiator,
+                target,
+                source: quoted.source,
+                destination: quoted.destination,
+                protocol: quoted.protocol,
+                source_port: quoted.source_port,
+                destination_port: quoted.destination_port,
+                echo: quoted.echo,
+            });
+        }
+        let (source_port, destination_port) = transport.ports().unwrap_or((0, 0));
+        let (initiator, target) = if outbound { (self.id(), peer) } else { (peer, self.id()) };
+        Ok(PeeringFlowKey {
+            relation,
+            initiator,
+            target,
+            source: ip.source(),
+            destination: ip.destination(),
+            protocol,
+            source_port,
+            destination_port,
+            echo: echo.map(|echo| (echo.identifier, echo.sequence)),
+        })
+    }
+
+    fn peering_relation_resolve_active_flow(
+        &self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        outbound: bool,
+        packet: &[u8],
+        wall: u64,
+    ) -> Result<(PeeringFlowKey, ActiveFlow)> {
+        let key = self.peering_relation_packet_flow_key(relation, peer, outbound, packet)?;
+        if let Some(active) = self.peering.enforcement.flows.active_flow(key, wall) {
+            return Ok((key, active));
+        }
+        let reverse = key.reverse();
+        if let Some(active) = self.peering.enforcement.flows.active_flow(reverse, wall) {
+            return Ok((reverse, active));
+        }
+        Err(Error::Rpc(if outbound {
+            RpcFailure::PeeringMemberEgressDenied
+        } else {
+            RpcFailure::PeeringMemberIngressDenied
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn peering_relation_authorize_outbound_ip(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        local_credential: &PeeringMemberCredential,
+        peer_credential: &PeeringMemberCredential,
+        packet: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<PeeringIpAdmission> {
+        self.relation_session_credentials_permitted(relation, local_credential, peer_credential)?;
+        let forwarding = ForwardingSession { remote: peer };
+        let ip = PacketView::parse(packet)?;
+        let transport = ip.tun_transport()?;
+        if !self.peering_relation_owns_address(ip.source(), wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
+        }
+        self.check_packet_acl(peer, true, packet, Some(now))?;
+        let admission = self.peering_authorize_relation(relation, forwarding, self.id(), true, packet, wall)?;
+        let (flow, active) = match self.peering_relation_resolve_active_flow(relation, peer, true, packet, wall) {
+            Ok(value) => value,
+            Err(error) => {
+                self.peering_cancel_admission(admission);
+                return Err(error);
+            }
+        };
+        let (source_port, destination_port) = transport.ports().unwrap_or((0, 0));
+        Ok(PeeringIpAdmission {
+            admission,
+            flow,
+            path_flow: PathFlowKey {
+                source: ip.source(),
+                destination: ip.destination(),
+                source_port,
+                destination_port,
+                protocol: ip.protocol(),
+            },
+            expires: active.expires.min(active.association_expires),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn peering_relation_accept_inbound_ip(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        plaintext: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<PeeringIpAdmission> {
+        let forwarding = ForwardingSession { remote: peer };
+        let ip = PacketView::parse(plaintext)?;
+        let transport = ip.tun_transport()?;
+        self.peering_relation_target_tun_fits(plaintext)?;
+        if !self.peering_relation_owns_address(ip.destination(), wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
+        }
+        let admission = self.peering_authorize_relation(relation, forwarding, self.id(), false, plaintext, wall)?;
+        let (flow, active) = match self.peering_relation_resolve_active_flow(relation, peer, false, plaintext, wall) {
+            Ok(value) => value,
+            Err(error) => {
+                self.peering_cancel_admission(admission);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.check_packet_acl(peer, false, plaintext, Some(now)) {
+            self.peering_cancel_admission(admission);
+            return Err(error);
+        }
+        if ip.protocol() == 6 {
+            let Some((_, destination_port)) = transport.ports() else {
+                self.peering_cancel_admission(admission);
+                return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
+            };
+            if let Err(error) = self.service_external_tcp_allowed(destination_port, wall, now) {
+                self.peering_cancel_admission(admission);
+                return Err(error);
+            }
+        }
+        if self.peering.enforcement.relation_wire.inbox.len() >= RELATION_INBOX_LIMIT {
+            self.peering_cancel_admission(admission);
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        let (source_port, destination_port) = transport.ports().unwrap_or((0, 0));
+        Ok(PeeringIpAdmission {
+            admission,
+            flow,
+            path_flow: PathFlowKey {
+                source: ip.source(),
+                destination: ip.destination(),
+                source_port,
+                destination_port,
+                protocol: ip.protocol(),
+            },
+            expires: active.expires.min(active.association_expires),
+        })
     }
 
     fn relation_session_capacity(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> Result<()> {
@@ -869,11 +1153,7 @@ impl Node {
         else {
             return Ok(None);
         };
-        if !self.peering_member_credential_permits_data(relation, local_credential.issuing_network, &local_credential)
-            || !self.peering_member_credential_permits_data(relation, peer_credential.issuing_network, &peer_credential)
-        {
-            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
-        }
+        self.relation_session_credentials_permitted(relation, &local_credential, &peer_credential)?;
         let packet_size =
             self.peering_probe_packet_size(socket, bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD, packet_size);
         let request = crate::peering::path::probe_request(nonce, packet_size)?;
@@ -1022,19 +1302,16 @@ impl Node {
             )
         };
         self.peering_wire_frame_fits(socket, packet.len(), bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD)?;
-        if !self.peering_member_credential_permits_data(relation, local_credential.issuing_network, &local_credential)
-            || !self.peering_member_credential_permits_data(relation, peer_credential.issuing_network, &peer_credential)
-        {
-            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
-        }
-        let forwarding = ForwardingSession { remote: peer };
-        let ip = PacketView::parse(packet)?;
-        let _ = ip.tun_transport()?;
-        if !self.peering_relation_owns_address(ip.source(), wall) {
-            return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
-        }
-        self.check_packet_acl(peer, true, packet, Some(now))?;
-        let admission = self.peering_authorize_relation(relation, forwarding, self.id(), true, packet, wall)?;
+        let accepted = self.peering_relation_authorize_outbound_ip(
+            relation,
+            peer,
+            &local_credential,
+            &peer_credential,
+            packet,
+            wall,
+            now,
+        )?;
+        let admission = accepted.admission;
         let frame = {
             let session = self
                 .peering
@@ -1347,11 +1624,7 @@ impl Node {
                 session.peer_credential.clone(),
             )
         };
-        if !self.peering_member_credential_permits_data(relation, local_credential.issuing_network, &local_credential)
-            || !self.peering_member_credential_permits_data(relation, peer_credential.issuing_network, &peer_credential)
-        {
-            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
-        }
+        self.relation_session_credentials_permitted(relation, &local_credential, &peer_credential)?;
         if crate::peering::forward::is_relation_envelope(&plaintext) {
             return self.peering_forward_relation_datagram(relation, peer, &plaintext, wall, now);
         }
@@ -1389,30 +1662,11 @@ impl Node {
             }
             return Ok(());
         }
-        let forwarding = ForwardingSession { remote: peer };
-        let ip = PacketView::parse(&plaintext)?;
-        let transport = ip.tun_transport()?;
-        if !self.peering_relation_owns_address(ip.destination(), wall) {
-            return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
+        let accepted = self.peering_relation_accept_inbound_ip(relation, peer, &plaintext, wall, now)?;
+        if let Err(error) = self.peering_relation_push_inbox(relation, peer, plaintext) {
+            self.peering_cancel_admission(accepted.admission);
+            return Err(error);
         }
-        self.peering_authorize_relation(relation, forwarding, self.id(), false, &plaintext, wall)?;
-        self.check_packet_acl(peer, false, &plaintext, Some(now))?;
-        if ip.protocol() == 6 {
-            let (_, destination_port) = transport
-                .ports()
-                .ok_or(Error::Rpc(RpcFailure::PeeringMemberIngressDenied))?;
-            if !self.service_external_tcp_allowed(destination_port, wall, now)? {
-                return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
-            }
-        }
-        if self.peering.enforcement.relation_wire.inbox.len() >= RELATION_INBOX_LIMIT {
-            return Err(Error::Rpc(RpcFailure::RateLimited));
-        }
-        self.peering
-            .enforcement
-            .relation_wire
-            .inbox
-            .push_back((relation, peer, plaintext));
         Ok(())
     }
 }

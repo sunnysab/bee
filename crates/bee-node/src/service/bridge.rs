@@ -706,6 +706,28 @@ impl Bridge {
                         }
                     }
                 }
+                Some((_selected, meta)) if meta.kind == crate::peering::path::PathKind::Relayed => {
+                    let request = relation_request(meta.relation, node.id(), meta.peer, &queued.flow);
+                    match node.peering_relation_prepare_flow(request, wall, now) {
+                        Ok(true) => match self.local_relayed_relation(node, meta, &queued.packet, (wall, now)) {
+                            Ok(()) => self.stats.relation_queue.sent(queued.queued_at, now),
+                            Err(Error::Rpc(
+                                RpcFailure::PeeringNotReady | RpcFailure::Conflict | RpcFailure::PeeringMemberInactive,
+                            )) => keep = Some(queued),
+                            Err(error) => {
+                                self.stats.relation_queue.invalidated += 1;
+                                self.stats.dropped += 1;
+                                node.record_drop(error);
+                            }
+                        },
+                        Ok(false) => keep = Some(queued),
+                        Err(error) => {
+                            self.stats.relation_queue.invalidated += 1;
+                            self.stats.dropped += 1;
+                            node.record_drop(error);
+                        }
+                    }
+                }
                 Some(_) => {
                     self.stats.relation_queue.invalidated += 1;
                     self.stats.dropped += 1;
@@ -1219,6 +1241,35 @@ impl Bridge {
                                     | RpcFailure::Conflict
                                     | RpcFailure::PeeringMemberInactive,
                                 )) => {
+                                    self.enqueue_relation_waiting(meta.relation, meta.peer, flow, packet, now);
+                                }
+                                Err(error) => {
+                                    self.stats.dropped += 1;
+                                    node.record_drop(error);
+                                }
+                            }
+                        }
+                        crate::peering::path::PathKind::Relayed => {
+                            let request = relation_request(meta.relation, node.id(), meta.peer, &flow);
+                            match node.peering_relation_prepare_flow(request, clock.0, now) {
+                                Ok(true) => match self.local_relayed_relation(node, meta, &packet, clock) {
+                                    Ok(()) => {
+                                        node.peering_path_note_bytes(selected.path, packet_len, true, now);
+                                        self.privacy_flows.remove(&flow);
+                                    }
+                                    Err(Error::Rpc(
+                                        RpcFailure::PeeringNotReady
+                                        | RpcFailure::Conflict
+                                        | RpcFailure::PeeringMemberInactive,
+                                    )) => {
+                                        self.enqueue_relation_waiting(meta.relation, meta.peer, flow, packet, now);
+                                    }
+                                    Err(error) => {
+                                        self.stats.dropped += 1;
+                                        node.record_drop(error);
+                                    }
+                                },
+                                Ok(false) => {
                                     self.enqueue_relation_waiting(meta.relation, meta.peer, flow, packet, now);
                                 }
                                 Err(error) => {

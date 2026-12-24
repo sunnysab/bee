@@ -12,7 +12,7 @@ use bee_core::{
     },
     transport::TransportKind,
 };
-use bee_path::manager::{FlowKey, ReadyPath, Selected};
+use bee_path::manager::{FlowKey, REASON_STICKY, ReadyPath, Selected};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
@@ -28,6 +28,7 @@ pub(crate) enum PathKind {
     Direct,
     PrivacyRelay,
     Forwarded,
+    Relayed,
 }
 
 impl PathKind {
@@ -36,6 +37,7 @@ impl PathKind {
             Self::Direct => 0,
             Self::PrivacyRelay => 1,
             Self::Forwarded => 2,
+            Self::Relayed => 3,
         }
     }
 }
@@ -341,6 +343,14 @@ impl Node {
         {
             sessions.push((PathKind::PrivacyRelay, peer, peer, socket, Some(address), expires));
         }
+        for (peer, gateway, expires) in self
+            .peering
+            .enforcement
+            .relation_wire
+            .relayed_session_descriptors(relation, wall)
+        {
+            sessions.push((PathKind::Relayed, peer, gateway, 0, None, expires));
+        }
         let mut forward_routes = BTreeMap::new();
         for (peer, forwarder, expires) in self
             .peering
@@ -412,7 +422,7 @@ impl Node {
                 socket,
                 address,
                 expires,
-                u64::from(kind == PathKind::Forwarded),
+                u64::from(matches!(kind, PathKind::Forwarded | PathKind::Relayed)),
                 wall,
                 now,
             );
@@ -584,14 +594,45 @@ impl Node {
             targets.push((relation, peer, false));
         }
         let mut mtu_exceeded = false;
+        let mut pinned_missing = false;
         for (relation, peer, allow_forwarders) in targets {
             self.peering_paths_sync(relation, wall, now)?;
+            let pinned_gateway = self.peering_relation_relay_flow_gateway(relation, &flow, wall);
             if allow_forwarders {
                 self.peering_paths_register_local_forwarders(relation, peer, wall, now);
             }
             let Some((epoch, _)) = self.peering_path_epoch(relation, wall) else {
                 continue;
             };
+            if let Some(gateway) = pinned_gateway {
+                let path = path_id(relation, peer, gateway, PathKind::Relayed);
+                if let Some(entry) = self.peering.paths.entries.get(&path)
+                    && entry.meta.kind == PathKind::Relayed
+                    && entry.meta.via == gateway
+                    && entry.wall_expires > wall
+                    && entry.monotonic_expires > now
+                {
+                    if let Some(mtu) = entry.metrics.mtu
+                        && packet_bytes > usize::from(mtu)
+                    {
+                        return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
+                    }
+                    return Ok(Some((
+                        Selected {
+                            path,
+                            peer,
+                            epoch,
+                            transport: 1,
+                            kind: TransportKind::Udp4,
+                            next_hop: gateway,
+                            reason: REASON_STICKY,
+                        },
+                        entry.meta,
+                    )));
+                }
+                pinned_missing = true;
+                continue;
+            }
             let selected = self.enrollment.as_mut().and_then(|enrollment| {
                 match enrollment
                     .controller
@@ -618,12 +659,22 @@ impl Node {
             {
                 continue;
             }
+            if meta.kind == PathKind::Relayed
+                && self
+                    .peering_relation_relay_session(relation, peer, wall)
+                    .is_none_or(|(gateway, _)| gateway != meta.via)
+            {
+                continue;
+            }
             if meta.relation == relation && meta.peer == peer {
                 return Ok(Some((selected, meta)));
             }
         }
         if mtu_exceeded {
             return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
+        }
+        if pinned_missing {
+            return Err(Error::Rpc(RpcFailure::PeeringNotReady));
         }
         Ok(None)
     }
@@ -647,7 +698,7 @@ impl Node {
         {
             if entry.wall_expires > wall && entry.monotonic_expires > now {
                 ready = ready.saturating_add(1);
-                if entry.meta.kind == PathKind::Forwarded {
+                if matches!(entry.meta.kind, PathKind::Forwarded | PathKind::Relayed) {
                     forwarded = forwarded.saturating_add(1);
                 }
                 sent = sent.saturating_add(entry.metrics.bytes_sent);
@@ -711,6 +762,15 @@ impl Node {
                     self.privacy_member_send_probe(meta.relation, meta.peer, nonce, packet_size, wall, now)
                 }
                 PathKind::Forwarded => Ok(None),
+                PathKind::Relayed => self.peering_relation_relay_send_probe(
+                    meta.relation,
+                    meta.peer,
+                    meta.via,
+                    nonce,
+                    packet_size,
+                    wall,
+                    now,
+                ),
             };
             match sent {
                 Ok(Some(actual_size)) => {

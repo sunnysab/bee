@@ -18,7 +18,7 @@ use bee_core::{
 use bee_path::manager::FlowKey;
 use std::{
     collections::{BTreeMap, VecDeque},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
 };
 
 pub(crate) const FORWARD_PORT: u16 = 47890;
@@ -41,6 +41,8 @@ pub(crate) enum ForwardKind {
     ControlResponse,
     Data,
     DataReply,
+    /// 携带端到端关系会话帧（RLH1/RLT1）的不透明目标网传输信封；不参与源侧转发解释。
+    Relayed,
 }
 
 impl ForwardKind {
@@ -50,6 +52,7 @@ impl ForwardKind {
             Self::ControlResponse => 2,
             Self::Data => 3,
             Self::DataReply => 4,
+            Self::Relayed => 5,
         }
     }
 
@@ -59,6 +62,7 @@ impl ForwardKind {
             2 => Ok(Self::ControlResponse),
             3 => Ok(Self::Data),
             4 => Ok(Self::DataReply),
+            5 => Ok(Self::Relayed),
             _ => Err(Error::Decode(bee_core::DecodeError::InvalidValue {
                 field: "forward kind",
                 reason: "unknown forward envelope kind",
@@ -446,6 +450,7 @@ struct FragmentAssembly {
 pub(crate) struct ForwardState {
     pub(crate) credentials: BTreeMap<(PeeringRelationId, NodeId), PeeringMemberCredential>,
     pub(crate) pending: VecDeque<PendingForward>,
+    pub(crate) relay_windows: BTreeMap<PeeringRelationId, (u64, u64)>,
     next_fragment_id: u32,
     fragments: BTreeMap<(PeeringRelationId, NodeId, NodeId, u8, u8, u32), FragmentAssembly>,
 }
@@ -498,6 +503,16 @@ impl ForwardState {
         self.pending
             .retain(|pending| wall.saturating_sub(pending.queued_wall) < PENDING_FORWARD_TTL_SECS);
         self.fragments.retain(|_, assembly| assembly.expires > wall);
+        self.relay_windows
+            .retain(|_, (started, _)| wall.saturating_sub(*started) < 10);
+    }
+
+    /// 关系撤销或禁用时清理该关系的中转状态，不影响其他关系。
+    pub(crate) fn revoke_relation(&mut self, relation: PeeringRelationId) {
+        self.credentials.retain(|(entry, _), _| *entry != relation);
+        self.pending.retain(|pending| pending.relation != relation);
+        self.fragments.retain(|(entry, _, _, _, _, _), _| *entry != relation);
+        self.relay_windows.remove(&relation);
     }
 
     fn fragment_id(&mut self) -> u32 {
@@ -689,7 +704,7 @@ impl Node {
         Ok(credential)
     }
 
-    fn peering_forward_send_member_to(
+    pub(crate) fn peering_forward_send_member_to(
         &mut self,
         outer_dest: NodeId,
         encoded: &[u8],
@@ -839,9 +854,7 @@ impl Node {
             self.peering_request_access_credential_from_service(
                 relation,
                 request,
-                0,
-                SocketAddr::from(([0, 0, 0, 0], 0)),
-                Some(forwarder),
+                super::service::AccessQueryRoute::Forwarded(forwarder),
                 wall,
                 now,
             )?;
@@ -993,6 +1006,103 @@ impl Node {
         Ok(fragments)
     }
 
+    /// 目标网传输：本网成员加密 Mesh 上的不透明携带（B→C 或 C→B）。
+    pub(crate) fn peering_relay_send_member_envelope(
+        &mut self,
+        gateway: NodeId,
+        envelope: ForwardEnvelope,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if !self.mesh_path_ready(gateway, now) {
+            let _ = self.connect_mesh(gateway);
+            return Err(Error::Rpc(RpcFailure::PeeringNotReady));
+        }
+        let member_overhead = self.peering_forward_member_overhead(self.id(), gateway, wall);
+        let fragments = self.peering_forward_fragment_envelopes(envelope, member_overhead)?;
+        for fragment in fragments {
+            let encoded = fragment.encode_member()?;
+            self.peering_forward_send_member_to(gateway, &encoded, wall, now)?;
+        }
+        Ok(())
+    }
+
+    /// 目标网传输：A-B 已认证关系直连会话上的不透明携带（A→B 或 B→A）。
+    pub(crate) fn peering_relay_send_relation_envelope(
+        &mut self,
+        relation: PeeringRelationId,
+        gateway: NodeId,
+        envelope: ForwardEnvelope,
+        wall: u64,
+    ) -> Result<()> {
+        if !self.peering_relation_session_ready(relation, gateway, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringNotReady));
+        }
+        let member_overhead = self.peering_forward_member_overhead(self.id(), gateway, wall);
+        let fragments = self.peering_forward_fragment_envelopes(envelope, member_overhead)?;
+        for fragment in fragments {
+            let encoded = fragment.encode_relation()?;
+            self.peering_relation_send_plaintext(relation, gateway, &encoded, wall)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn peering_relay_reassemble(
+        &mut self,
+        relation: PeeringRelationId,
+        sender: NodeId,
+        target: NodeId,
+        kind: ForwardKind,
+        payload_kind: u8,
+        fragment_id: u32,
+        fragment_index: u16,
+        fragment_count: u16,
+        payload: Vec<u8>,
+        wall: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        self.peering.forward.reassemble(
+            relation,
+            sender,
+            target,
+            kind,
+            payload_kind,
+            fragment_id,
+            fragment_index,
+            fragment_count,
+            payload,
+            wall,
+        )
+    }
+
+    /// B 侧资源策略同时限制中转速率和单帧大小；资源位必须明确允许访问转发。
+    pub(crate) fn peering_relay_charge(&mut self, relation: PeeringRelationId, bytes: usize, wall: u64) -> Result<()> {
+        let Some(state) = self.management_state() else {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        };
+        let Some(entry) = state.peering_resources(&relation.bytes()) else {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        };
+        let policy = &entry.policy;
+        if !policy.enabled || !policy.access_forward || (policy.valid_until != u64::MAX && policy.valid_until <= wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        let max_bytes = u64::from(policy.max_bytes_per_sec);
+        let max_queued = usize::try_from(policy.max_queued_bytes).unwrap_or(usize::MAX);
+        if bytes == 0 || bytes > max_queued || max_bytes == 0 {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        let window = self.peering.forward.relay_windows.entry(relation).or_insert((wall, 0));
+        if wall.saturating_sub(window.0) >= 1 {
+            *window = (wall, 0);
+        }
+        if window.1.saturating_add(bytes as u64) > max_bytes {
+            return Err(Error::Rpc(RpcFailure::RateLimited));
+        }
+        window.1 = window.1.saturating_add(bytes as u64);
+        Ok(())
+    }
+
     pub(crate) fn peering_forward_member_data(
         &mut self,
         relation: PeeringRelationId,
@@ -1115,6 +1225,10 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         let envelope = ForwardEnvelope::decode_member(payload)?;
+        if envelope.kind == ForwardKind::Relayed {
+            self.peering_relay_member_envelope(outer_peer, envelope, wall, now)?;
+            return Ok(true);
+        }
         if envelope.kind.is_request() {
             if envelope.sender != outer_peer {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
@@ -1299,6 +1413,230 @@ impl Node {
         Ok(())
     }
 
+    fn peering_relay_inner_valid(inner: &[u8]) -> bool {
+        inner.starts_with(b"RLH1") || inner.starts_with(b"RLT1")
+    }
+
+    /// 目标网中继信封：关系跳入口。终点侧交给 A-C 端到端关系状态机，网关侧只按外层目标转交。
+    fn peering_relay_relation_envelope(
+        &mut self,
+        relation: PeeringRelationId,
+        outer_peer: NodeId,
+        envelope: ForwardEnvelope,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if envelope.credential.is_some() {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        if envelope.target == self.id() {
+            if envelope.sender == self.id()
+                || envelope.sender == outer_peer
+                || !self.peering_relation_owns_address(envelope.target_address, wall)
+                || !self.peering_relation_relay_gateway_pinned(relation, envelope.sender, outer_peer, wall)
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringDenied));
+            }
+            let Some(inner) = self.peering_relay_reassemble(
+                relation,
+                envelope.sender,
+                envelope.target,
+                ForwardKind::Relayed,
+                envelope.payload_kind,
+                envelope.fragment_id,
+                envelope.fragment_index,
+                envelope.fragment_count,
+                envelope.payload,
+                wall,
+            )?
+            else {
+                return Ok(());
+            };
+            if !Self::peering_relay_inner_valid(&inner) {
+                return Err(Error::Rpc(RpcFailure::PeeringDenied));
+            }
+            return self.peering_relation_relay_inner(
+                relation,
+                envelope.sender,
+                outer_peer,
+                envelope.target_address,
+                envelope.sender_address,
+                &inner,
+                wall,
+                now,
+            );
+        }
+        // B 网关：只接受外层 A 发来、目标为本网活动成员的不透明帧。
+        if envelope.sender != outer_peer
+            || envelope.target == self.id()
+            || envelope.target == outer_peer
+            || !self.peering_relation_relay_gateway_allowed(relation, self.id(), wall)
+            || !self.peering_relation_relay_relation_active(relation, wall)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        let Some(group) = self.peering_relation_relay_peer_group(relation, outer_peer, wall) else {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        };
+        if !self.peering_relation_relay_target_allowed(
+            relation,
+            outer_peer,
+            group,
+            envelope.target,
+            envelope.target_address,
+            wall,
+        ) {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        let Some(inner) = self.peering_relay_reassemble(
+            relation,
+            envelope.sender,
+            envelope.target,
+            ForwardKind::Relayed,
+            envelope.payload_kind,
+            envelope.fragment_id,
+            envelope.fragment_index,
+            envelope.fragment_count,
+            envelope.payload,
+            wall,
+        )?
+        else {
+            return Ok(());
+        };
+        if !Self::peering_relay_inner_valid(&inner) {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        self.peering_relay_charge(relation, inner.len(), wall)?;
+        let forwarded = ForwardEnvelope {
+            relation,
+            kind: ForwardKind::Relayed,
+            sender: envelope.sender,
+            sender_address: envelope.sender_address,
+            target: envelope.target,
+            target_address: envelope.target_address,
+            payload_kind: if inner.starts_with(b"RLH1") {
+                PAYLOAD_CONTROL
+            } else {
+                PAYLOAD_DATA
+            },
+            fragment_id: 0,
+            fragment_index: 0,
+            fragment_count: 1,
+            credential: None,
+            payload: inner,
+        };
+        let forwarded_len = forwarded.payload.len();
+        self.peering_relay_send_member_envelope(envelope.target, forwarded, wall, now)?;
+        self.peering_forwarded(Some(relation), forwarded_len);
+        Ok(())
+    }
+
+    /// 目标网中继信封：本网成员 Mesh 入口。C 作为终点，B 作为反向网关。
+    fn peering_relay_member_envelope(
+        &mut self,
+        outer_peer: NodeId,
+        envelope: ForwardEnvelope,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let relation = envelope.relation;
+        if envelope.credential.is_some() || !self.peering_relation_relay_relation_active(relation, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        if envelope.target == self.id() {
+            if envelope.sender == self.id()
+                || envelope.sender == outer_peer
+                || !self.peering_relation_owns_address(envelope.target_address, wall)
+                || !self.peering_relation_relay_gateway_allowed(relation, outer_peer, wall)
+            {
+                return Err(Error::Rpc(RpcFailure::PeeringDenied));
+            }
+            let Some(inner) = self.peering_relay_reassemble(
+                relation,
+                envelope.sender,
+                envelope.target,
+                ForwardKind::Relayed,
+                envelope.payload_kind,
+                envelope.fragment_id,
+                envelope.fragment_index,
+                envelope.fragment_count,
+                envelope.payload,
+                wall,
+            )?
+            else {
+                return Ok(());
+            };
+            if !Self::peering_relay_inner_valid(&inner) {
+                return Err(Error::Rpc(RpcFailure::PeeringDenied));
+            }
+            return self.peering_relation_relay_inner(
+                relation,
+                envelope.sender,
+                outer_peer,
+                envelope.target_address,
+                envelope.sender_address,
+                &inner,
+                wall,
+                now,
+            );
+        }
+        // B 网关：只接受本网 C 发往已认证关系对端 A 的回程/请求，不转发到另一跳。
+        let sender_active = self
+            .management_state()
+            .and_then(|state| state.member(&outer_peer, wall))
+            .is_some_and(|member| member.data);
+        if envelope.sender != outer_peer
+            || envelope.target == self.id()
+            || envelope.target == outer_peer
+            || !sender_active
+            || !self.peering_relation_relay_gateway_allowed(relation, self.id(), wall)
+            || !self.peering_relation_session_ready(relation, envelope.target, wall)
+        {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        let Some(inner) = self.peering_relay_reassemble(
+            relation,
+            envelope.sender,
+            envelope.target,
+            ForwardKind::Relayed,
+            envelope.payload_kind,
+            envelope.fragment_id,
+            envelope.fragment_index,
+            envelope.fragment_count,
+            envelope.payload,
+            wall,
+        )?
+        else {
+            return Ok(());
+        };
+        if !Self::peering_relay_inner_valid(&inner) {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        self.peering_relay_charge(relation, inner.len(), wall)?;
+        let forwarded = ForwardEnvelope {
+            relation,
+            kind: ForwardKind::Relayed,
+            sender: envelope.sender,
+            sender_address: envelope.sender_address,
+            target: envelope.target,
+            target_address: envelope.target_address,
+            payload_kind: if inner.starts_with(b"RLH1") {
+                PAYLOAD_CONTROL
+            } else {
+                PAYLOAD_DATA
+            },
+            fragment_id: 0,
+            fragment_index: 0,
+            fragment_count: 1,
+            credential: None,
+            payload: inner,
+        };
+        let forwarded_len = forwarded.payload.len();
+        self.peering_relay_send_relation_envelope(relation, envelope.target, forwarded, wall)?;
+        self.peering_forwarded(Some(relation), forwarded_len);
+        Ok(())
+    }
+
     /// 由目标关系会话接收到的转发信封：请求交给目标成员处理，响应交回本地成员。
     pub(crate) fn peering_forward_relation_datagram(
         &mut self,
@@ -1311,6 +1649,12 @@ impl Node {
         let envelope = ForwardEnvelope::decode_relation(plaintext)?;
         if envelope.relation != relation {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
+        if envelope.kind == ForwardKind::Relayed {
+            if !self.peering_relation_relay_relation_active(relation, wall) {
+                return Err(Error::Rpc(RpcFailure::PeeringDenied));
+            }
+            return self.peering_relay_relation_envelope(relation, outer_peer, envelope, wall, now);
         }
         if envelope.kind.is_request() {
             self.peering_forward_relation_request(relation, outer_peer, envelope, wall, now)

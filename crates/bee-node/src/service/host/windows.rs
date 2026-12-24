@@ -320,7 +320,7 @@ impl Host {
                         return Ok(());
                     }
                     self.privacy_flows.remove(&flow);
-                    if let Some((_, meta)) =
+                    if let Some((selected, meta)) =
                         node.peering_path_select(flow.destination, flow, packet.len(), wall, now)?
                     {
                         match meta.kind {
@@ -333,6 +333,25 @@ impl Host {
                                 }
                                 if prepared {
                                     node.peering_relation_demand(request, wall, now)?;
+                                }
+                                let _ =
+                                    self.enqueue_relation_waiting(node, meta.relation, meta.peer, flow, packet, now);
+                                return Ok(());
+                            }
+                            crate::peering::path::PathKind::Relayed => {
+                                let request = relation_request(meta.relation, node.id(), meta.peer, &flow);
+                                let prepared = node.peering_relation_prepare_flow(request, wall, now)?;
+                                if prepared {
+                                    node.peering_relation_send_ip_relayed(
+                                        meta.relation,
+                                        meta.peer,
+                                        meta.via,
+                                        &packet,
+                                        wall,
+                                        now,
+                                    )?;
+                                    node.peering_path_note_bytes(selected.path, packet.len(), true, now);
+                                    return Ok(());
                                 }
                                 let _ =
                                     self.enqueue_relation_waiting(node, meta.relation, meta.peer, flow, packet, now);
@@ -493,6 +512,29 @@ impl Host {
                                 keep = true;
                             }
                         }
+                        Ok(false) => keep = true,
+                        Err(error) => node.record_drop(error),
+                    }
+                }
+                Some((_, meta)) if meta.kind == crate::peering::path::PathKind::Relayed => {
+                    let request = relation_request(meta.relation, node.id(), meta.peer, &queued.flow);
+                    match node.peering_relation_prepare_flow(request, wall, now) {
+                        Ok(true) => match node.peering_relation_send_ip_relayed(
+                            meta.relation,
+                            meta.peer,
+                            meta.via,
+                            &queued.packet,
+                            wall,
+                            now,
+                        ) {
+                            Ok(()) => {}
+                            Err(bee_core::Error::Rpc(
+                                bee_core::RpcFailure::PeeringNotReady
+                                | bee_core::RpcFailure::Conflict
+                                | bee_core::RpcFailure::PeeringMemberInactive,
+                            )) => keep = true,
+                            Err(error) => node.record_drop(error),
+                        },
                         Ok(false) => keep = true,
                         Err(error) => node.record_drop(error),
                     }

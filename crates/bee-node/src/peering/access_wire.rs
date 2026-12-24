@@ -2,6 +2,7 @@
 //!
 //! 两端都先按本地规则验证具体请求，才把对向签发的短期凭据写入运行态。
 
+use super::service::AccessQueryRoute;
 use crate::Node;
 use bee_core::{
     Error, Result, RpcFailure,
@@ -15,6 +16,7 @@ use bee_core::{
         service::PEERING_SERVICE_ENDPOINT_LIMIT,
     },
 };
+use bee_path::manager::FlowKey as PathFlowKey;
 use std::net::SocketAddr;
 
 const QUERY_PREFIX: &[u8; 4] = b"PAQ1";
@@ -31,6 +33,32 @@ struct PeeringAccessPlan {
     ports: PortRect,
     version: u64,
     expiry: u64,
+}
+
+fn access_path_flow(request: &AccessRequest) -> PathFlowKey {
+    PathFlowKey {
+        source: request.initiator_address,
+        destination: request.target_address,
+        source_port: request.source_port,
+        destination_port: request.destination_port,
+        protocol: request.protocol,
+    }
+}
+
+fn direct_reachability_failure(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Io(_)
+            | Error::Transport(
+                bee_core::TransportError::PartialDatagram
+                    | bee_core::TransportError::PeeringMtuExceeded
+                    | bee_core::TransportError::PathMtuExceeded
+                    | bee_core::TransportError::MtuTooSmall
+                    | bee_core::TransportError::PeeringMtuUnsupported
+                    | bee_core::TransportError::AggregateMtuUnsupported
+            )
+            | Error::Invalid("ACCESS_QUERY_SHORT_WRITE" | "RELATION_HANDSHAKE_SHORT_WRITE")
+    )
 }
 
 fn bounded_expiry(wall: u64, rule_expires: u64, relation_expires: u64) -> u64 {
@@ -113,10 +141,14 @@ impl Node {
         let mut cleaned_credentials = false;
         for relation in inactive {
             cleaned_credentials |= self.peering.enforcement.clear_relation_runtime(relation);
+            #[cfg(any(target_os = "linux", windows))]
+            self.peering.forward.revoke_relation(relation);
         }
         if cleaned_credentials {
             self.persist_peering_control()?;
         }
+        #[cfg(any(target_os = "linux", windows))]
+        self.peering_relation_prune_inactive_relayed_flows(wall);
         let mut first_error = None;
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         if let Err(error) = self.peering_relation_dht_tick(&relations, wall, now) {
@@ -385,6 +417,50 @@ impl Node {
         Ok(())
     }
 
+    fn peering_ensure_access_credential_relayed(
+        &mut self,
+        request: AccessRequest,
+        wall: u64,
+        now: u64,
+        margin: u64,
+    ) -> Result<()> {
+        if self.peering_access_credential_current(&request, wall, margin) {
+            return Ok(());
+        }
+        let path_flow = access_path_flow(&request);
+        let pinned = self.peering_relation_relay_flow_gateway(request.relation, &path_flow, wall);
+        let session = self.peering_relation_relay_session(request.relation, request.target, wall);
+        let gateway = match (pinned, session) {
+            (Some(gateway), Some((current, _))) if gateway == current => gateway,
+            (Some(_), _) => return Err(Error::Rpc(RpcFailure::PeeringNotReady)),
+            (None, Some((gateway, _))) => gateway,
+            (None, None) => return Ok(()),
+        };
+        if self
+            .peering
+            .enforcement
+            .access_requested
+            .get(&request)
+            .is_some_and(|at| wall.saturating_sub(*at) < ACCESS_REQUEST_THROTTLE_SECS)
+        {
+            return Ok(());
+        }
+        self.peering.enforcement.access_requested.insert(request, wall);
+        self.peering_ensure_member_credential(request.relation, wall, now)?;
+        if self.peering_can_issue_purpose(request.relation, DELEGATION_PURPOSE_ACCESS, wall) {
+            let query = self.peering_signed_access_query_bytes(request.relation, request, wall)?;
+            self.peering_relation_relay_send_plaintext(request.relation, request.target, gateway, &query, wall, now)
+        } else {
+            self.peering_request_access_credential_from_service(
+                request.relation,
+                request,
+                AccessQueryRoute::Relayed(gateway),
+                wall,
+                now,
+            )
+        }
+    }
+
     fn peering_ensure_access_credential(
         &mut self,
         request: AccessRequest,
@@ -413,12 +489,29 @@ impl Node {
             self.peering_request_access_credential_from_service(
                 request.relation,
                 request,
-                socket,
-                endpoint,
-                None,
+                AccessQueryRoute::Direct { socket, endpoint },
                 wall,
                 now,
             )?;
+        }
+        Ok(())
+    }
+
+    fn peering_relation_demand_relayed(
+        &mut self,
+        request: AccessRequest,
+        wall: u64,
+        now: u64,
+        reply: bool,
+    ) -> Result<()> {
+        let relation = request.relation;
+        self.peering_ensure_member_credential(relation, wall, now)?;
+        match self.peering_relation_relay_ensure(relation, request.target, request.target_address, wall, now) {
+            Ok(()) | Err(Error::Rpc(RpcFailure::PeeringNotReady)) => {}
+            Err(error) => return Err(error),
+        }
+        if !reply {
+            self.peering_ensure_access_credential_relayed(request, wall, now, 5)?;
         }
         Ok(())
     }
@@ -435,23 +528,45 @@ impl Node {
             self.peering_access_plan(relation, request, wall)?;
         }
         let Some((socket, endpoint)) = self.peering_relation_peer_endpoint(relation, request.target, wall) else {
-            return Err(Error::Rpc(RpcFailure::PeeringNotReady));
+            return self.peering_relation_demand_relayed(request, wall, now, reply);
         };
-        self.peering_ensure_member_credential(relation, wall, now)?;
-        if !reply {
-            self.peering_ensure_access_credential(request, socket, endpoint, wall, now, 5)?;
-        }
-        if self
-            .peering
-            .enforcement
-            .relation_wire
-            .local_credential(relation, wall)
-            .is_some()
-            && !self.peering_relation_session_ready(relation, request.target, wall)
-            && let Err(error) = self.peering_relation_connect(relation, request.target, socket, endpoint, wall)
-            && !matches!(error, Error::Rpc(RpcFailure::Conflict))
+        let session_ready = self.peering_relation_session_ready(relation, request.target, wall);
+        if !session_ready
+            && (self.peering_relation_direct_stalled(relation, request.target, wall)
+                || self
+                    .peering_relation_relay_session(relation, request.target, wall)
+                    .is_some())
         {
+            return self.peering_relation_demand_relayed(request, wall, now, reply);
+        }
+        self.peering_ensure_member_credential(relation, wall, now)?;
+        if !reply && let Err(error) = self.peering_ensure_access_credential(request, socket, endpoint, wall, now, 5) {
+            if direct_reachability_failure(&error) {
+                self.peering.enforcement.access_requested.remove(&request);
+                return self.peering_relation_demand_relayed(request, wall, now, reply);
+            }
             return Err(error);
+        }
+        if !session_ready
+            && self
+                .peering
+                .enforcement
+                .relation_wire
+                .local_credential(relation, wall)
+                .is_some()
+        {
+            self.peering_relation_note_direct_attempt(relation, request.target, wall);
+            match self.peering_relation_connect(relation, request.target, socket, endpoint, wall) {
+                Ok(()) | Err(Error::Rpc(RpcFailure::Conflict)) => {}
+                Err(error) if direct_reachability_failure(&error) => {
+                    self.peering.enforcement.access_requested.remove(&request);
+                    return self.peering_relation_demand_relayed(request, wall, now, reply);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if session_ready {
+            self.peering_relation_clear_direct_attempt(relation, request.target);
         }
         Ok(())
     }
@@ -540,11 +655,35 @@ impl Node {
             if local_is_initiator
                 && !self.peering_access_credential_current(&request, wall, ACCESS_CREDENTIAL_RENEW_BEFORE_SECS)
             {
-                if let Some((socket, endpoint)) = self.peering_relation_peer_endpoint(relation, peer, wall) {
+                let path_flow = PathFlowKey {
+                    source: flow.source,
+                    destination: flow.destination,
+                    source_port: flow.source_port,
+                    destination_port: flow.destination_port,
+                    protocol: flow.protocol,
+                };
+                if self
+                    .peering_relation_relay_flow_gateway(relation, &path_flow, wall)
+                    .is_some()
+                {
+                    let _ = self.peering_ensure_access_credential_relayed(
+                        request,
+                        wall,
+                        now,
+                        ACCESS_CREDENTIAL_RENEW_BEFORE_SECS,
+                    );
+                } else if let Some((socket, endpoint)) = self.peering_relation_peer_endpoint(relation, peer, wall) {
                     let _ = self.peering_ensure_access_credential(
                         request,
                         socket,
                         endpoint,
+                        wall,
+                        now,
+                        ACCESS_CREDENTIAL_RENEW_BEFORE_SECS,
+                    );
+                } else {
+                    let _ = self.peering_ensure_access_credential_relayed(
+                        request,
                         wall,
                         now,
                         ACCESS_CREDENTIAL_RENEW_BEFORE_SECS,
@@ -569,21 +708,51 @@ impl Node {
             if expires <= wall {
                 continue;
             }
-            let _ = self.peering.enforcement.flows.renew(
-                flow,
-                rule,
-                generation,
-                version,
-                expires,
-                active.association_expires,
-                false,
-                wall,
-            );
+            if self
+                .peering
+                .enforcement
+                .flows
+                .renew(
+                    flow,
+                    rule,
+                    generation,
+                    version,
+                    expires,
+                    active.association_expires,
+                    false,
+                    wall,
+                )
+                .is_ok()
+            {
+                self.peering_relation_refresh_relayed_flow_pin(
+                    relation,
+                    flow,
+                    expires.min(active.association_expires),
+                    wall,
+                );
+            }
         }
         Ok(())
     }
 
     /// 用已签发的本侧 PAC1 构造并发送查询；服务返回凭据后由成员自行发出。
+    pub(crate) fn peering_send_access_query_relayed(
+        &mut self,
+        relation: PeeringRelationId,
+        request: AccessRequest,
+        credential_bytes: Vec<u8>,
+        gateway: bee_core::NodeId,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let query = PeeringAccessQuery::new(relation, request, credential_bytes)?;
+        let encoded = query.encode()?;
+        if encoded.len() > UDP_ACCESS_MAX {
+            return Err(Error::Rpc(RpcFailure::RequestTooLarge));
+        }
+        self.peering_relation_relay_send_plaintext(relation, request.target, gateway, &encoded, wall, now)
+    }
+
     pub(crate) fn peering_send_access_query(
         &mut self,
         relation: PeeringRelationId,
@@ -1566,6 +1735,7 @@ mod tests {
             ),
             "packets above measured path MTU must fail fast: {oversized_selected:?} mtu={expected_mtu}"
         );
+
         drop(a_tun);
     }
 

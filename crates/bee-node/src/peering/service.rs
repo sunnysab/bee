@@ -38,6 +38,12 @@ const PEER_REQUEST_LIMIT: u32 = 32;
 const PEER_TABLE_LIMIT: usize = 64;
 const SERVICE_PEER_FANOUT: usize = 8;
 
+pub(crate) enum AccessQueryRoute {
+    Direct { socket: usize, endpoint: SocketAddr },
+    Forwarded(NodeId),
+    Relayed(NodeId),
+}
+
 #[derive(Default)]
 pub(crate) struct ServiceState {
     pending: BTreeMap<[u8; 16], PendingRequest>,
@@ -49,9 +55,7 @@ pub(crate) enum PendingServiceContext {
     Member,
     Access {
         request: AccessRequest,
-        socket: usize,
-        endpoint: SocketAddr,
-        forwarder: Option<NodeId>,
+        route: AccessQueryRoute,
     },
     Relay {
         provider: NodeId,
@@ -699,9 +703,7 @@ impl Node {
         &mut self,
         relation: PeeringRelationId,
         request: AccessRequest,
-        socket: usize,
-        endpoint: SocketAddr,
-        forwarder: Option<NodeId>,
+        route: AccessQueryRoute,
         wall: u64,
         now: u64,
     ) -> Result<()> {
@@ -717,12 +719,7 @@ impl Node {
         let _ = self.peering_service_send(
             relation,
             service_request,
-            PendingServiceContext::Access {
-                request,
-                socket,
-                endpoint,
-                forwarder,
-            },
+            PendingServiceContext::Access { request, route },
             wall,
             now,
         )?;
@@ -806,12 +803,7 @@ impl Node {
                     self.peering_apply_service_rendezvous(pending.relation, hint, wall)?;
                 }
             }
-            PendingServiceContext::Access {
-                request,
-                socket,
-                endpoint,
-                forwarder,
-            } => {
+            PendingServiceContext::Access { request, route } => {
                 let credential = PeeringAccessCredential::decode(&response.material)?;
                 let (network, root, generation) = {
                     let state = self
@@ -837,18 +829,36 @@ impl Node {
                 {
                     return Err(Error::Rpc(RpcFailure::PeeringDenied));
                 }
-                if let Some(forwarder) = forwarder {
-                    self.peering_forward_send_access_query(
-                        pending.relation,
-                        request,
-                        response.material,
-                        forwarder,
-                        wall,
-                        now,
-                    )?;
-                } else {
-                    let _ =
-                        self.peering_send_access_query(pending.relation, request, response.material, socket, endpoint)?;
+                match route {
+                    AccessQueryRoute::Forwarded(forwarder) => {
+                        self.peering_forward_send_access_query(
+                            pending.relation,
+                            request,
+                            response.material,
+                            forwarder,
+                            wall,
+                            now,
+                        )?;
+                    }
+                    AccessQueryRoute::Relayed(gateway) => {
+                        self.peering_send_access_query_relayed(
+                            pending.relation,
+                            request,
+                            response.material,
+                            gateway,
+                            wall,
+                            now,
+                        )?;
+                    }
+                    AccessQueryRoute::Direct { socket, endpoint } => {
+                        let _ = self.peering_send_access_query(
+                            pending.relation,
+                            request,
+                            response.material,
+                            socket,
+                            endpoint,
+                        )?;
+                    }
                 }
             }
             PendingServiceContext::Relay {
@@ -1614,7 +1624,13 @@ mod tests {
             destination_port: 443,
         };
         lab.nodes[1]
-            .peering_request_access_credential_from_service(relation, request, 0, endpoint, None, WALL + 10, 10_000)
+            .peering_request_access_credential_from_service(
+                relation,
+                request,
+                AccessQueryRoute::Direct { socket: 0, endpoint },
+                WALL + 10,
+                10_000,
+            )
             .unwrap();
         lab.pump(10_000, 10_200);
         let mut buffer = [0u8; 2048];

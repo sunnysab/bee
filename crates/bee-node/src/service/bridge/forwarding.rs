@@ -41,6 +41,27 @@ impl Bridge {
         Ok(())
     }
 
+    pub(super) fn local_relayed_relation(
+        &mut self,
+        node: &mut Node,
+        meta: crate::peering::path::PathMeta,
+        packet: &[u8],
+        (wall, now): (u64, u64),
+    ) -> Result<()> {
+        let flow = ip_flow(packet)?;
+        if !node.peering_relation_owns_address(flow.source, wall) {
+            return Err(Error::Rpc(RpcFailure::PeeringMemberEgressDenied));
+        }
+        check_len(packet, node.transports.tun_mtu)?;
+        node.peering_relation_send_ip_relayed(meta.relation, meta.peer, meta.via, packet, wall, now)?;
+        if !self.first_peering_tx && self.host.is_some() {
+            super::super::runtime::startup_stage("first_peering_tx");
+            self.first_peering_tx = true;
+        }
+        self.stats.sent += 1;
+        Ok(())
+    }
+
     pub(super) fn local_forwarded(
         &mut self,
         node: &mut Node,
@@ -161,9 +182,9 @@ impl Bridge {
                 node.peering_path_note_bytes(selected.path, packet.len(), true, clock.1);
                 Ok(())
             }
-            crate::peering::path::PathKind::Direct | crate::peering::path::PathKind::Forwarded => {
-                Err(Error::Rpc(RpcFailure::PeeringNotReady))
-            }
+            crate::peering::path::PathKind::Direct
+            | crate::peering::path::PathKind::Forwarded
+            | crate::peering::path::PathKind::Relayed => Err(Error::Rpc(RpcFailure::PeeringNotReady)),
         }
     }
 
@@ -203,9 +224,9 @@ impl Bridge {
                 node.peering_path_note_bytes(selected.path, packet.len(), true, clock.1);
                 Ok(())
             }
-            crate::peering::path::PathKind::PrivacyRelay | crate::peering::path::PathKind::Forwarded => {
-                Err(Error::Rpc(RpcFailure::PeeringNotReady))
-            }
+            crate::peering::path::PathKind::PrivacyRelay
+            | crate::peering::path::PathKind::Forwarded
+            | crate::peering::path::PathKind::Relayed => Err(Error::Rpc(RpcFailure::PeeringNotReady)),
         }
     }
 
