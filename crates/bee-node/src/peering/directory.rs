@@ -518,8 +518,7 @@ impl Node {
         self.peering.enforcement.directory_refreshed.insert(relation, wall);
         let socket_v4 = self.transports.udp_local_for_family(false).map(|(socket, _)| socket);
         let socket_v6 = self.transports.udp_local_for_family(true).map(|(socket, _)| socket);
-        let local_protected = self.peering_relation_protected_addresses();
-        let mut protected = local_protected.clone();
+        let mut protected = self.peering_relation_protected_addresses();
         protected.extend(record.candidates.iter().map(|candidate| candidate.endpoint.ip()));
         let rejected = record
             .members
@@ -539,19 +538,27 @@ impl Node {
             .first()
             .map(|candidate| candidate.node)
             .filter(|node| record.candidates.iter().all(|candidate| candidate.node == *node));
-        if let (Some((socket, address)), Some(node)) = (arrival, observed_node)
-            && !bee_core::routing::reserved_destination(address.ip())
-            && !local_protected.contains(&address.ip())
-        {
-            // 仅记录为单一成员的首选传输提示；不记入口验证，不构成已认证回程，仍需 RLH1 握手。
-            self.peering.enforcement.relation_wire.observe_peer_endpoint(
-                relation,
-                node,
-                socket,
-                address,
-                record.expires,
-                wall,
-            );
+        if let (Some((socket, address)), Some(node)) = (arrival, observed_node) {
+            let observed_is_local = self
+                .addresses()
+                .is_ok_and(|addresses| addresses.iter().any(|local| local.ip() == address.ip()))
+                || self
+                    .management_state()
+                    .is_some_and(|state| state.claims().iter().any(|claim| claim.address == address.ip()))
+                || self
+                    .address_view()
+                    .is_some_and(|view| view.entries.iter().any(|entry| entry.address == address.ip()));
+            if !bee_core::routing::reserved_destination(address.ip()) && !observed_is_local {
+                // 仅记录为单一成员的首选传输提示；不记入口验证，不构成已认证回程，仍需 RLH1 握手。
+                self.peering.enforcement.relation_wire.observe_peer_endpoint(
+                    relation,
+                    node,
+                    socket,
+                    address,
+                    record.expires,
+                    wall,
+                );
+            }
         }
         Ok(())
     }
