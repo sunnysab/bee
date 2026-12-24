@@ -1734,6 +1734,7 @@ impl Node {
         use bee_core::packet::PacketView;
         let ip = PacketView::parse(packet)?;
         let transport = ip.tun_transport()?;
+        self.peering_relation_target_tun_fits(packet)?;
         if !self.peering_relation_owns_address(ip.destination(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
         }
@@ -1763,6 +1764,7 @@ impl Node {
         use bee_core::packet::PacketView;
         let ip = PacketView::parse(packet)?;
         let transport = ip.tun_transport()?;
+        self.peering_relation_target_tun_fits(packet)?;
         if !self.peering_relation_owns_address(ip.destination(), wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberIngressDenied));
         }

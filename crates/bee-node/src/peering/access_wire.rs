@@ -186,10 +186,10 @@ impl Node {
                 }
                 Ok(())
             })();
-            if let Err(error) = outcome {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
+            if let Err(error) = outcome
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
         }
         self.peering_directory_return_tick(wall, now);
@@ -1532,7 +1532,7 @@ mod tests {
         assert_eq!(metrics.probes_recv, 1);
         assert_eq!(metrics.rtt_us, Some(500_000));
         assert_eq!(metrics.loss_ppm, Some(0));
-        let expected_mtu = crate::peering::path::clamp_probe_packet_size(a.transports.tun_mtu, u16::MAX);
+        let expected_mtu = a.peering_probe_packet_size(0, bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD, u16::MAX);
         assert_eq!(metrics.mtu, Some(expected_mtu));
 
         // 第二次探测不返回，超时后计入丢包；路径仍可用但指标上升。
@@ -1558,12 +1558,13 @@ mod tests {
             .expect("direct path selected");
         assert_eq!(selected.1.kind, crate::peering::path::PathKind::Direct);
         let oversized = usize::from(expected_mtu) + 100;
-        let oversized_selected = a
-            .peering_path_select(flow.destination, flow, oversized, WALL + 45, 5_000)
-            .unwrap();
+        let oversized_selected = a.peering_path_select(flow.destination, flow, oversized, WALL + 45, 5_000);
         assert!(
-            oversized_selected.is_none(),
-            "packets above measured path MTU must not use this path: {oversized_selected:?} mtu={expected_mtu}"
+            matches!(
+                oversized_selected,
+                Err(bee_core::Error::Transport(bee_core::TransportError::PathMtuExceeded))
+            ),
+            "packets above measured path MTU must fail fast: {oversized_selected:?} mtu={expected_mtu}"
         );
         drop(a_tun);
     }

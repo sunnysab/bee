@@ -1252,6 +1252,8 @@ const TRANSPORT_FRAME_MAGIC: &[u8; 4] = b"PRT1";
 const INNER_MAGIC: &[u8; 4] = b"PRI1";
 pub const RELAY_HANDSHAKE_FRAME_MAX: usize = 4 + 16 + 2 + HANDSHAKE_MESSAGE_MAX;
 pub const RELAY_TRANSPORT_FRAME_MAX: usize = 4 + 16 + 2 + RELAY_FRAME_MAX_BYTES + 32;
+/// `PRT1` 帧头、Noise 标签与 `PRI1` `Data` 头的固定开销（不含内层 RLT1）。
+pub const RELAY_TRANSPORT_OVERHEAD: usize = 22 + 16 + 9;
 
 /// 未经实名 CONTROL 信封承载的临时身份中继握手帧；仅含随机 RelayID 和 Noise 消息。
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -529,7 +529,7 @@ impl RelationDht {
                 }
             }
         }
-        reap_finished(&mut *state);
+        reap_finished(&mut state);
         drop(state);
         if !removed.is_empty() || !changed.is_empty() {
             let mut report = lock(&self.shared.report.state);
@@ -609,10 +609,7 @@ impl RelationDht {
         self.shared.stopping.store(true, Ordering::Release);
         let handles: Vec<_> = {
             let mut state = lock(&self.shared.tasks);
-            let handles = std::mem::take(&mut state.tasks)
-                .into_iter()
-                .map(|(_, handle)| handle)
-                .collect();
+            let handles = std::mem::take(&mut state.tasks).into_values().collect();
             state.retired.clear();
             handles
         };
@@ -806,10 +803,10 @@ fn apply_runtime_update(slot: &mut TaskSlot, config: RelationDhtBindingConfig, n
     let is_ready = announce_configured_at(&slot.config, now);
     if !is_ready {
         slot.next_announce = None;
-    } else if !was_ready || slot.next_announce.is_none() {
-        if let Some(deadline) = slot.config.announce_deadline {
-            slot.next_announce = Some(coalesce_due(now, slot.last_announce, deadline));
-        }
+    } else if (!was_ready || slot.next_announce.is_none())
+        && let Some(deadline) = slot.config.announce_deadline
+    {
+        slot.next_announce = Some(coalesce_due(now, slot.last_announce, deadline));
     }
 }
 
@@ -871,10 +868,10 @@ fn prepare_task(task: &TaskShared, slot: &mut TaskSlot, epoch: u64) {
             slot.last_lookup_error = None;
             slot.last_announce_error = None;
             if announce_configured_at(&slot.config, now) && key_valid(&slot.config) {
-                if slot.next_announce.is_none() {
-                    if let Some(deadline) = slot.config.announce_deadline {
-                        slot.next_announce = Some(coalesce_due(now, slot.last_announce, deadline));
-                    }
+                if slot.next_announce.is_none()
+                    && let Some(deadline) = slot.config.announce_deadline
+                {
+                    slot.next_announce = Some(coalesce_due(now, slot.last_announce, deadline));
                 }
             } else {
                 slot.next_announce = None;

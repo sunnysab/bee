@@ -149,7 +149,7 @@ impl State {
         packet_bytes: usize,
         now: u64,
     ) -> Result<bee_path::manager::Selected> {
-        self.manager.select_packet(peer, flow, epoch, packet_bytes, now)
+        self.manager.select_packet_mtu(peer, flow, epoch, packet_bytes, now)
     }
 
     pub(crate) fn peering_path_invalidate(&mut self, path: PathId, now: u64) {

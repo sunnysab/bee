@@ -12,7 +12,7 @@ use bee_core::{
         authorization::{
             AccessDirection, AccessRequest, DELEGATION_PURPOSE_ACCESS, PeeringAccessQuery, PeeringRelationId,
         },
-        relation_link::{PeeringMemberCredential, RELATION_TRANSPORT_OVERHEAD},
+        relation_link::PeeringMemberCredential,
     },
 };
 use bee_path::manager::FlowKey;
@@ -776,11 +776,14 @@ impl Node {
                 continue;
             }
             if self.peering_relation_session_ready(item.relation, item.target, wall) {
-                if self
-                    .peering_relation_send_plaintext(item.relation, item.target, &item.envelope, wall)
-                    .is_err()
+                if let Err(error) =
+                    self.peering_relation_send_plaintext(item.relation, item.target, &item.envelope, wall)
                 {
-                    self.peering.forward.pending.push_back(item);
+                    if matches!(&error, Error::Transport(_) | Error::Io(_)) {
+                        self.record_drop(error);
+                    } else {
+                        self.peering.forward.pending.push_back(item);
+                    }
                 }
                 continue;
             }
@@ -899,7 +902,8 @@ impl Node {
             credential: Some(credential.encode()?),
             payload: encoded_query,
         };
-        for fragment in self.peering_forward_fragment_envelopes(envelope)? {
+        let member_overhead = self.peering_forward_member_overhead(self.id(), forwarder, wall);
+        for fragment in self.peering_forward_fragment_envelopes(envelope, member_overhead)? {
             let encoded = fragment.encode_member()?;
             self.peering_forward_send_member_to(forwarder, &encoded, wall, now)?;
         }
@@ -937,19 +941,21 @@ impl Node {
         }
     }
 
-    fn peering_forward_fragment_chunk(&self, credential_len: usize) -> Result<usize> {
+    pub(crate) fn peering_forward_member_overhead(&self, left: NodeId, right: NodeId, wall: u64) -> usize {
+        let ipv6 = [false, true]
+            .into_iter()
+            .find(|&ipv6| {
+                self.peering_forward_address(left, wall, ipv6).is_some()
+                    && self.peering_forward_address(right, wall, ipv6).is_some()
+            })
+            .unwrap_or(true);
+        bee_core::packetizer::inner_udp_overhead(ipv6)
+    }
+
+    fn peering_forward_fragment_chunk(&self, credential_len: usize, member_overhead: usize) -> Result<usize> {
         let tun_mtu = self.transports.tun_mtu;
-        let mesh_overhead = bee_wire::HEADER_LEN + bee_wire::TAG_LEN + bee_wire::HOP_TAG_LEN;
-        let mut relation_limit = tun_mtu
-            .saturating_add(mesh_overhead)
-            .saturating_sub(RELATION_TRANSPORT_OVERHEAD);
-        if tun_mtu == bee_core::packetizer::DEFAULT_INNER_MTU {
-            relation_limit = relation_limit.min(
-                bee_core::packetizer::udp_payload_limit(bee_core::packetizer::DEFAULT_INNER_MTU, true)
-                    .saturating_sub(RELATION_TRANSPORT_OVERHEAD),
-            );
-        }
-        let member_limit = tun_mtu.saturating_sub(48);
+        let relation_limit = self.peering_relation_plaintext_limit();
+        let member_limit = tun_mtu.saturating_sub(member_overhead);
         let envelope_limit = relation_limit.min(member_limit).min(ENVELOPE_MAX);
         let chunk = envelope_limit.saturating_sub(FORWARD_ENVELOPE_FIXED_OVERHEAD.saturating_add(credential_len));
         if chunk < 64 {
@@ -958,9 +964,13 @@ impl Node {
         Ok(chunk)
     }
 
-    fn peering_forward_fragment_envelopes(&mut self, mut envelope: ForwardEnvelope) -> Result<Vec<ForwardEnvelope>> {
+    pub(crate) fn peering_forward_fragment_envelopes(
+        &mut self,
+        mut envelope: ForwardEnvelope,
+        member_overhead: usize,
+    ) -> Result<Vec<ForwardEnvelope>> {
         let credential_len = envelope.credential.as_ref().map_or(0, Vec::len);
-        let chunk = self.peering_forward_fragment_chunk(credential_len)?;
+        let chunk = self.peering_forward_fragment_chunk(credential_len, member_overhead)?;
         let count = envelope.payload.len().div_ceil(chunk);
         if count == 0 || count > usize::from(MAX_FORWARD_FRAGMENTS) {
             return Err(Error::Rpc(RpcFailure::RequestTooLarge));
@@ -1022,7 +1032,8 @@ impl Node {
             credential: Some(credential.encode()?),
             payload: packet.to_vec(),
         };
-        let fragments = self.peering_forward_fragment_envelopes(envelope)?;
+        let member_overhead = self.peering_forward_member_overhead(self.id(), forwarder, wall);
+        let fragments = self.peering_forward_fragment_envelopes(envelope, member_overhead)?;
         for fragment in fragments {
             let encoded = fragment.encode_member()?;
             if let Err(error) = self.peering_forward_send_member_to(forwarder, &encoded, wall, now) {
@@ -1073,7 +1084,8 @@ impl Node {
             credential: Some(credential.encode()?),
             payload: packet.to_vec(),
         };
-        let fragments = self.peering_forward_fragment_envelopes(envelope)?;
+        let member_overhead = self.peering_forward_member_overhead(forwarder, target, wall);
+        let fragments = self.peering_forward_fragment_envelopes(envelope, member_overhead)?;
         for fragment in fragments {
             let encoded = fragment.encode_relation()?;
             if let Err(error) = self.peering_relation_send_plaintext(relation, forwarder, &encoded, wall) {
@@ -1279,6 +1291,7 @@ impl Node {
                         return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
                     }
                 }
+                self.peering_relation_target_tun_fits(&payload)?;
                 self.peering_relation_push_inbox(relation, envelope.sender, payload)?;
             }
             _ => return Err(Error::Rpc(RpcFailure::PeeringDenied)),
@@ -1412,7 +1425,8 @@ impl Node {
                 credential: Some(local_credential.encode()?),
                 payload: response,
             };
-            for fragment in self.peering_forward_fragment_envelopes(response_envelope)? {
+            let member_overhead = self.peering_forward_member_overhead(outer_peer, response_envelope.target, wall);
+            for fragment in self.peering_forward_fragment_envelopes(response_envelope, member_overhead)? {
                 let encoded = fragment.encode_relation()?;
                 self.peering_relation_send_plaintext(relation, outer_peer, &encoded, wall)?;
             }
@@ -1440,6 +1454,7 @@ impl Node {
                 return Err(Error::Rpc(RpcFailure::ServiceAclDenied));
             }
         }
+        self.peering_relation_target_tun_fits(&payload)?;
         self.peering_relation_push_inbox(relation, envelope.sender, payload)?;
         Ok(())
     }

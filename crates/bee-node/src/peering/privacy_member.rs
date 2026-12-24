@@ -78,6 +78,14 @@ impl PrivacyMemberState {
             .count() as u64
     }
 
+    pub(crate) fn active_sockets(&self, wall: u64) -> BTreeSet<usize> {
+        self.sessions
+            .values()
+            .filter(|session| session.expires > wall)
+            .map(|session| session.socket)
+            .collect()
+    }
+
     pub(crate) fn session_descriptors(
         &self,
         relation: PeeringRelationId,
@@ -312,7 +320,7 @@ impl Node {
         packet_size: u16,
         wall: u64,
         now: u64,
-    ) -> Result<bool> {
+    ) -> Result<Option<u16>> {
         self.peering.enforcement.privacy_member.prune(wall);
         let Some((relay_id, provider_address, socket, circuit, local_credential, peer_credential)) = self
             .peering
@@ -332,7 +340,7 @@ impl Node {
                 )
             })
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if !self.privacy_member_eligible(self.id(), wall) || !self.privacy_member_eligible(peer, wall) {
             return Err(Error::Rpc(RpcFailure::PeeringMemberInactive));
@@ -346,7 +354,8 @@ impl Node {
         {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
-        let packet_size = crate::peering::path::clamp_probe_packet_size(self.transports.tun_mtu, packet_size);
+        let packet_size =
+            self.peering_probe_packet_size(socket, bee_core::packetizer::PRIVACY_RELAY_INNER_OVERHEAD, packet_size);
         let request = crate::peering::path::probe_request(nonce, packet_size)?;
         let frame = {
             let session = self
@@ -366,7 +375,7 @@ impl Node {
             .encode()?
         };
         self.privacy_relay_send(relay_id, provider_address, socket, circuit, &frame, wall, now)?;
-        Ok(true)
+        Ok(Some(packet_size))
     }
 
     /// 通过已建立的隐私成员通道发送本网完整 IP 包。
@@ -425,6 +434,7 @@ impl Node {
                 session.circuit,
             )
         };
+        self.peering_wire_frame_fits(socket, packet.len(), bee_core::packetizer::PRIVACY_RELAY_INNER_OVERHEAD)?;
         let frame = {
             let session = self
                 .peering
@@ -678,7 +688,12 @@ impl Node {
                 );
                 return Ok(());
             }
-            let response = crate::peering::path::probe_response(probe.nonce, probe.packet_size)?;
+            let packet_size = self.peering_probe_packet_size(
+                event.socket,
+                bee_core::packetizer::PRIVACY_RELAY_INNER_OVERHEAD,
+                probe.packet_size,
+            );
+            let response = crate::peering::path::probe_response(probe.nonce, packet_size)?;
             let frame = {
                 let session = self
                     .peering

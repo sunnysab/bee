@@ -102,6 +102,65 @@ impl Node {
         self.privacy_relay_borrow_deadline(relation, provider, wall).is_some()
     }
 
+    /// 本机当前是否具备为该关系借用隐私中继的本地条件与会合配置。
+    pub(crate) fn privacy_relay_borrow_configured(&self, relation: PeeringRelationId, wall: u64) -> bool {
+        if !self
+            .peering
+            .enforcement
+            .privacy
+            .rendezvous_controls
+            .contains_key(&relation)
+            || !self.privacy_member_eligible(self.id(), wall)
+        {
+            return false;
+        }
+        let Some(state) = self.management_state() else {
+            return false;
+        };
+        let Some(entry) = state
+            .peering_relation(&relation.bytes())
+            .filter(|entry| entry.relation.active_at(wall))
+        else {
+            return false;
+        };
+        if entry.relation.id(state.network(), state.root()).ok() != Some(relation) {
+            return false;
+        }
+        let Some(member) = state
+            .member(&self.id(), wall)
+            .filter(|member| member.data && member.relay)
+        else {
+            return false;
+        };
+        let member_info = PeeringMemberInfo {
+            node: self.id(),
+            group: member.group.map(|group| group.get()),
+            active: true,
+        };
+        let Some(borrow) = state
+            .peering_relay_policy(&relation.bytes(), RelayPolicyRole::Borrow)
+            .map(|entry| &entry.policy)
+            .filter(|policy| {
+                policy.enabled
+                    && (policy.valid_until == u64::MAX || policy.valid_until > wall)
+                    && policy.members.matches(&member_info)
+            })
+        else {
+            return false;
+        };
+        let Some(resources) = state
+            .peering_resources(&relation.bytes())
+            .map(|entry| &entry.policy)
+            .filter(|policy| {
+                policy.enabled && policy.relay_forward && (policy.valid_until == u64::MAX || policy.valid_until > wall)
+            })
+        else {
+            return false;
+        };
+        borrow.max_circuits.min(resources.max_circuits) > 0
+            && borrow.max_bytes_per_sec.min(resources.max_bytes_per_sec) > 0
+    }
+
     fn privacy_relay_provide_allowed(&self, relation: PeeringRelationId, wall: u64) -> bool {
         let Some(state) = self.management_state() else {
             return false;

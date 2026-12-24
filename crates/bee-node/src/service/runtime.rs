@@ -707,6 +707,7 @@ async fn serve_config(
     let mut udp_buffer = vec![[0; 65536]; crate::native::UDP_BATCH];
     let mut next_proxy_refresh = 0;
     let mut next_bind_refresh = 0;
+    let mut host_udp_budget: Option<usize> = None;
     let mut network_changes = (!node.transports.tcp_only
         && (binds.iter().any(|a| !a.ip().is_loopback()) || dynamic_bindings.is_some()))
         .then(network::Changes::listen);
@@ -803,14 +804,17 @@ async fn serve_config(
                         node.record_drop(error);
                     }
                 }
-                if !node.transports.tcp_only && let Some(name) = bridge.tun_name() {
-                    let requested = host_tun_mtu(current.as_ref().ok()
-                        .and_then(|current| crate::bind::member_tun_mtu(current, &active_binds, &active_names, name)), host_ipv6);
-                    if last_host_mtu != Some(requested) {
-                        node.transports.tun_mtu = bridge.refresh_owned_mtu(requested)?;
-                        last_host_mtu = Some(requested);
-                    }
+                #[cfg(target_os = "linux")]
+                if let Ok(interfaces) = &current {
+                    let _ = node
+                        .transports
+                        .refresh_udp_links(interfaces, &active_binds, &active_names, now);
                 }
+                host_udp_budget = current.as_ref().ok().and_then(|interfaces| {
+                    tun_name.as_deref().and_then(|name| {
+                        crate::bind::member_udp_budget(interfaces, &active_binds, &active_names, name)
+                    })
+                });
             }
             // A probe with no answer must not block the next attempt forever: the lab controller
             // expires half-open handshakes itself, and a native loop has no other mechanism.
@@ -844,6 +848,17 @@ async fn serve_config(
             if node.management_pending() || node.service_pending() {
                 pause_proxies(&proxies, &exposures);
                 next_proxy_refresh = now;
+            }
+            if !node.transports.tcp_only && bridge.tun_name().is_some() {
+                let overhead = node.peering_tun_overhead(wall);
+                let requested = host_tun_mtu(
+                    crate::bind::member_tun_mtu_from_budget(host_udp_budget, overhead),
+                    host_ipv6,
+                );
+                if last_host_mtu != Some(requested) {
+                    node.transports.tun_mtu = bridge.refresh_owned_mtu(requested)?;
+                    last_host_mtu = Some(requested);
+                }
             }
             // 已有连接、授权和路由已由本批 poll 更新。先收发业务包，再建立新连接。
             if transport.is_some() {

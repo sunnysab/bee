@@ -8,7 +8,7 @@ use bee_core::{
     EpochId, Error, NodeId, PathId, Result, RpcFailure,
     peering::{
         authorization::PeeringRelationId,
-        relation_link::{RELATION_PROBE_MAX_PACKET, RELATION_TRANSPORT_OVERHEAD, RelationProbe},
+        relation_link::{RELATION_PROBE_MAX_PACKET, RelationProbe},
     },
     transport::TransportKind,
 };
@@ -67,12 +67,19 @@ struct PathEntry {
     metrics: PathMetrics,
     wall_expires: u64,
     monotonic_expires: u64,
+    next_mtu_probe_seq: u64,
+    applied_mtu_probe_seq: u64,
 }
 
 struct PendingProbe {
     path: PathId,
     sent_ms: u64,
+    /// 本机实际发出、经出口限额收缩后的探测载荷大小。
     packet_size: u16,
+    /// 该探测是否为完整 MTU 探测；普通小心跳不得降低 MTU。
+    mtu_probe: bool,
+    /// 发出时的 MTU 探测代次；仅比已应用代次更新的超时内回复可更新 MTU。
+    mtu_probe_seq: u64,
 }
 
 #[derive(Default)]
@@ -95,8 +102,7 @@ impl PeeringPaths {
                 continue;
             };
             if let Some(entry) = self.entries.get_mut(&pending.path) {
-                entry.metrics.probes_lost = entry.metrics.probes_lost.saturating_add(1);
-                entry.metrics.loss_ppm = loss_ppm(entry.metrics.probes_recv, entry.metrics.probes_lost);
+                note_probe_lost(entry);
             }
         }
     }
@@ -110,6 +116,78 @@ impl PeeringPaths {
         }
     }
 
+    fn note_probe_sent(&mut self, path: PathId, now: u64, mtu_probe: bool) -> u64 {
+        let Some(entry) = self.entries.get_mut(&path) else {
+            return 0;
+        };
+        entry.metrics.probes_sent = entry.metrics.probes_sent.saturating_add(1);
+        entry.metrics.last_probe_ms = now;
+        entry.metrics.probe_cycle = entry.metrics.probe_cycle.saturating_add(1);
+        if mtu_probe {
+            entry.next_mtu_probe_seq = entry.next_mtu_probe_seq.saturating_add(1);
+            entry.next_mtu_probe_seq
+        } else {
+            0
+        }
+    }
+
+    fn probe_response(
+        &mut self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        kind: PathKind,
+        nonce: u64,
+        packet_size: u16,
+        now: u64,
+    ) -> bool {
+        let Some(pending) = self.pending.get(&nonce).map(|pending| {
+            (
+                pending.path,
+                pending.sent_ms,
+                pending.packet_size,
+                pending.mtu_probe,
+                pending.mtu_probe_seq,
+            )
+        }) else {
+            return false;
+        };
+        let (path, sent_ms, pending_size, mtu_probe, mtu_probe_seq) = pending;
+        if now.saturating_sub(sent_ms) >= PROBE_TIMEOUT_MS {
+            self.pending.remove(&nonce);
+            if let Some(entry) = self.entries.get_mut(&path) {
+                note_probe_lost(entry);
+            }
+            return false;
+        }
+        let Some(entry) = self.entries.get_mut(&path) else {
+            self.pending.remove(&nonce);
+            return false;
+        };
+        if entry.meta.relation != relation || entry.meta.peer != peer || entry.meta.kind != kind {
+            return false;
+        }
+        self.pending.remove(&nonce);
+        let sample = now.saturating_sub(sent_ms).saturating_mul(1_000);
+        let sample = u32::try_from(sample).unwrap_or(u32::MAX);
+        entry.metrics.rtt_us = Some(match entry.metrics.rtt_us {
+            Some(current) => {
+                let weighted = u64::from(current)
+                    .saturating_mul(u64::from(PROBE_RTT_ALPHA_DENOMINATOR - 1))
+                    .saturating_add(u64::from(sample));
+                u32::try_from(weighted / u64::from(PROBE_RTT_ALPHA_DENOMINATOR)).unwrap_or(u32::MAX)
+            }
+            None => sample,
+        });
+        entry.metrics.probes_recv = entry.metrics.probes_recv.saturating_add(1);
+        entry.metrics.loss_ppm = loss_ppm(entry.metrics.probes_recv, entry.metrics.probes_lost);
+        if mtu_probe && mtu_probe_seq > entry.applied_mtu_probe_seq {
+            let size = packet_size.min(pending_size);
+            entry.metrics.mtu = Some(size);
+            entry.applied_mtu_probe_seq = mtu_probe_seq;
+        }
+        true
+    }
+
     pub(crate) fn meta(&self, path: PathId) -> Option<PathMeta> {
         self.entries.get(&path).map(|entry| entry.meta)
     }
@@ -118,6 +196,11 @@ impl PeeringPaths {
     pub(crate) fn metrics(&self, path: PathId) -> Option<PathMetrics> {
         self.entries.get(&path).map(|entry| entry.metrics)
     }
+}
+
+fn note_probe_lost(entry: &mut PathEntry) {
+    entry.metrics.probes_lost = entry.metrics.probes_lost.saturating_add(1);
+    entry.metrics.loss_ppm = loss_ppm(entry.metrics.probes_recv, entry.metrics.probes_lost);
 }
 
 fn loss_ppm(received: u64, lost: u64) -> Option<u32> {
@@ -315,6 +398,8 @@ impl Node {
                 metrics: PathMetrics::default(),
                 wall_expires: 0,
                 monotonic_expires: 0,
+                next_mtu_probe_seq: 0,
+                applied_mtu_probe_seq: 0,
             });
             if entry.meta != meta {
                 continue;
@@ -394,6 +479,8 @@ impl Node {
                 metrics: PathMetrics::default(),
                 wall_expires: 0,
                 monotonic_expires: 0,
+                next_mtu_probe_seq: 0,
+                applied_mtu_probe_seq: 0,
             });
             if entry.meta != meta {
                 continue;
@@ -419,6 +506,63 @@ impl Node {
         }
     }
 
+    /// 当前节点 TUN 出口所需的完整非分片封装开销。
+    /// 没有活动关系时保持普通 Mesh 预算；任何活动关系启用关系封装；若隐私中继可被借用
+    /// 或已有隐私成员会话，则按隐私中继完整开销计算，避免首个业务连接握手后才降低 MTU。
+    pub(crate) fn peering_tun_overhead(&self, wall: u64) -> usize {
+        let Some(state) = self.management_state() else {
+            return bee_core::packetizer::MESH_DATA_OVERHEAD;
+        };
+        let mut relation_active = false;
+        let mut privacy_relay = !self.peering.enforcement.privacy_member.active_sockets(wall).is_empty();
+        for entry in state.peering_relations() {
+            if !entry.relation.active_at(wall) {
+                continue;
+            }
+            let Ok(relation) = entry.relation.id(state.network(), state.root()) else {
+                continue;
+            };
+            relation_active = true;
+            privacy_relay |= self.privacy_relay_borrow_configured(relation, wall);
+        }
+        if privacy_relay {
+            bee_core::packetizer::PRIVACY_RELAY_INNER_OVERHEAD
+        } else if relation_active {
+            bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD
+        } else {
+            bee_core::packetizer::MESH_DATA_OVERHEAD
+        }
+    }
+
+    /// 关系明文在本地已知出口上的最大长度；未知出口沿用当前 TUN MTU。
+    pub(crate) fn peering_relation_plaintext_limit(&self) -> usize {
+        self.transports
+            .udp_frame_limit_min()
+            .map_or(self.transports.tun_mtu, |frame| {
+                frame.saturating_sub(bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD)
+            })
+    }
+
+    /// 按实际 socket 的本地出口帧预算与封装开销收缩探测载荷。
+    pub(crate) fn peering_probe_packet_size(&self, socket: usize, overhead: usize, requested: u16) -> u16 {
+        clamp_probe_packet_size(
+            self.transports.tun_mtu,
+            self.transports.udp_frame_limit(socket),
+            overhead,
+            requested,
+        )
+    }
+
+    /// 非分片关系/隐私帧必须在确认的本地出口预算内，避免进入内核后才因超限失败或排队。
+    pub(crate) fn peering_wire_frame_fits(&self, socket: usize, payload: usize, overhead: usize) -> Result<()> {
+        if let Some(frame_limit) = self.transports.udp_frame_limit(socket)
+            && payload.saturating_add(overhead) > frame_limit
+        {
+            return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
+        }
+        Ok(())
+    }
+
     /// 由公共路径控制器为当前业务流选择关系/隐私路径；只提交已注册且有有效会话的路径。
     pub(crate) fn peering_path_select(
         &mut self,
@@ -439,6 +583,7 @@ impl Node {
         {
             targets.push((relation, peer, false));
         }
+        let mut mtu_exceeded = false;
         for (relation, peer, allow_forwarders) in targets {
             self.peering_paths_sync(relation, wall, now)?;
             if allow_forwarders {
@@ -448,10 +593,17 @@ impl Node {
                 continue;
             };
             let selected = self.enrollment.as_mut().and_then(|enrollment| {
-                enrollment
+                match enrollment
                     .controller
                     .peering_path_select(peer, flow, epoch, packet_bytes, now)
-                    .ok()
+                {
+                    Ok(selected) => Some(selected),
+                    Err(Error::Transport(bee_core::TransportError::PathMtuExceeded)) => {
+                        mtu_exceeded = true;
+                        None
+                    }
+                    Err(_) => None,
+                }
             });
             let Some(selected) = selected else {
                 continue;
@@ -469,6 +621,9 @@ impl Node {
             if meta.relation == relation && meta.peer == peer {
                 return Ok(Some((selected, meta)));
             }
+        }
+        if mtu_exceeded {
+            return Err(Error::Transport(bee_core::TransportError::PathMtuExceeded));
         }
         Ok(None)
     }
@@ -520,7 +675,9 @@ impl Node {
         }
     }
 
-    /// 周期发送加密探测：时延/丢包用于比较，MTU 探测只在成功响应后提升可承载上限。
+    /// 周期发送加密探测：时延/丢包用于比较；超时内且代次较新的 MTU 探测可按实际发送与
+    /// 对侧回包的较小值更新可承载上限（允许下降或提升），普通小心跳绝不降低 MTU，
+    /// 迟到或过期回复不能覆盖已有新值。
     pub(crate) fn peering_paths_tick(&mut self, relation: PeeringRelationId, wall: u64, now: u64) -> Result<()> {
         self.peering_paths_sync(relation, wall, now)?;
         let candidates = self
@@ -553,25 +710,23 @@ impl Node {
                 PathKind::PrivacyRelay => {
                     self.privacy_member_send_probe(meta.relation, meta.peer, nonce, packet_size, wall, now)
                 }
-                PathKind::Forwarded => Ok(false),
+                PathKind::Forwarded => Ok(None),
             };
             match sent {
-                Ok(true) => {
-                    if let Some(entry) = self.peering.paths.entries.get_mut(&path) {
-                        entry.metrics.probes_sent = entry.metrics.probes_sent.saturating_add(1);
-                        entry.metrics.last_probe_ms = now;
-                        entry.metrics.probe_cycle = entry.metrics.probe_cycle.saturating_add(1);
-                    }
+                Ok(Some(actual_size)) => {
+                    let mtu_probe_seq = self.peering.paths.note_probe_sent(path, now, mtu_probe);
                     self.peering.paths.pending.insert(
                         nonce,
                         PendingProbe {
                             path,
                             sent_ms: now,
-                            packet_size,
+                            packet_size: actual_size,
+                            mtu_probe,
+                            mtu_probe_seq,
                         },
                     );
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(Error::Rpc(RpcFailure::PeeringNotReady)) => {}
                 Err(_) => self.peering_path_invalidate(path, now),
             }
@@ -588,42 +743,9 @@ impl Node {
         packet_size: u16,
         now: u64,
     ) -> bool {
-        let Some(pending) = self
-            .peering
+        self.peering
             .paths
-            .pending
-            .get(&nonce)
-            .map(|pending| (pending.path, pending.sent_ms, pending.packet_size))
-        else {
-            return false;
-        };
-        let (path, sent_ms, pending_size) = pending;
-        let Some(entry) = self.peering.paths.entries.get_mut(&path) else {
-            self.peering.paths.pending.remove(&nonce);
-            return false;
-        };
-        if entry.meta.relation != relation || entry.meta.peer != peer || entry.meta.kind != kind {
-            return false;
-        }
-        self.peering.paths.pending.remove(&nonce);
-        let sample = now.saturating_sub(sent_ms).saturating_mul(1_000);
-        let sample = u32::try_from(sample).unwrap_or(u32::MAX);
-        entry.metrics.rtt_us = Some(match entry.metrics.rtt_us {
-            Some(current) => {
-                let weighted = u64::from(current)
-                    .saturating_mul(u64::from(PROBE_RTT_ALPHA_DENOMINATOR - 1))
-                    .saturating_add(u64::from(sample));
-                u32::try_from(weighted / u64::from(PROBE_RTT_ALPHA_DENOMINATOR)).unwrap_or(u32::MAX)
-            }
-            None => sample,
-        });
-        entry.metrics.probes_recv = entry.metrics.probes_recv.saturating_add(1);
-        entry.metrics.loss_ppm = loss_ppm(entry.metrics.probes_recv, entry.metrics.probes_lost);
-        let size = packet_size.max(pending_size.min(packet_size));
-        if entry.metrics.mtu.is_none_or(|current| size > current) {
-            entry.metrics.mtu = Some(size);
-        }
-        true
+            .probe_response(relation, peer, kind, nonce, packet_size, now)
     }
 
     #[cfg(test)]
@@ -637,20 +759,16 @@ impl Node {
     }
 }
 
-/// 将探测载荷收缩到关系帧在已协商内层 MTU 对应的 UDP 预算内，避免封装后超过底层 MTU。
-pub(crate) fn clamp_probe_packet_size(tun_mtu: usize, requested: u16) -> u16 {
-    let mesh_overhead = bee_wire::HEADER_LEN + bee_wire::TAG_LEN + bee_wire::HOP_TAG_LEN;
-    let mut limit = tun_mtu
-        .saturating_add(mesh_overhead)
-        .saturating_sub(RELATION_TRANSPORT_OVERHEAD);
-    if tun_mtu == bee_core::packetizer::DEFAULT_INNER_MTU {
-        // 未探测到接口 MTU 时按 IPv6 最低链路预算保守处理。
-        limit = limit.min(
-            bee_core::packetizer::udp_payload_limit(bee_core::packetizer::DEFAULT_INNER_MTU, true)
-                .saturating_sub(RELATION_TRANSPORT_OVERHEAD),
-        );
-    }
-    let limit = limit.min(RELATION_PROBE_MAX_PACKET);
+/// 将探测载荷收缩到真实本地出口帧预算、当前 TUN MTU 与封装开销之内。
+/// 出口未知时以 TUN MTU 为准，避免虚构更小或更大的链路预算。
+pub(crate) fn clamp_probe_packet_size(
+    tun_mtu: usize,
+    frame_limit: Option<usize>,
+    overhead: usize,
+    requested: u16,
+) -> u16 {
+    let link_limit = frame_limit.map_or(tun_mtu, |frame| frame.saturating_sub(overhead));
+    let limit = tun_mtu.min(link_limit).min(RELATION_PROBE_MAX_PACKET);
     requested.min(u16::try_from(limit).unwrap_or(u16::MAX))
 }
 

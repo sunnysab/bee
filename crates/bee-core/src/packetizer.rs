@@ -17,6 +17,35 @@ pub const DEFAULT_INNER_MTU: usize = 1280;
 const IPV4_UDP_OVERHEAD: usize = 28;
 const IPV6_UDP_OVERHEAD: usize = 48;
 
+/// Mesh DATA 整帧相对内层 IP 包的固定开销（含 HopAuth 标签）。
+pub const MESH_DATA_OVERHEAD: usize = DATA_HEADER_LEN + TAG_LEN + HOP_TAG_LEN;
+/// 隐私中继 `PRT1`/`PRI1` 相对内层 RLT1 的固定开销。
+pub use crate::peering::privacy_relay::RELAY_TRANSPORT_OVERHEAD as PRIVACY_RELAY_TRANSPORT_OVERHEAD;
+/// 关系 `RLT1` 帧相对内层明文的固定开销。
+pub use crate::peering::relation_link::RELATION_TRANSPORT_OVERHEAD;
+/// 经关系会话再经隐私中继承载内层 IP 包时的完整固定开销。
+pub const PRIVACY_RELAY_INNER_OVERHEAD: usize = RELATION_TRANSPORT_OVERHEAD + PRIVACY_RELAY_TRANSPORT_OVERHEAD;
+
+/// 外层 IP/UDP 头开销；调用方必须按真实 socket 地址族选择。
+pub fn inner_udp_overhead(ipv6: bool) -> usize {
+    if ipv6 { IPV6_UDP_OVERHEAD } else { IPV4_UDP_OVERHEAD }
+}
+
+/// 一个非分片封装帧在保留固定开销后还能承载的内层 IP 长度。
+/// 低于 DATA 最小帧长的预算不构成可用路径。
+pub fn inner_ip_budget(frame_budget: usize, overhead: usize) -> Option<usize> {
+    (frame_budget >= DATA_FRAME_MIN).then(|| frame_budget.saturating_sub(overhead))
+}
+
+/// 按指定的非分片封装开销计算外网 IP 的可用内层 IP 上限。
+pub fn inner_ip_mtu_with_overhead(egresses: impl IntoIterator<Item = (usize, bool)>, overhead: usize) -> Option<usize> {
+    egresses
+        .into_iter()
+        .map(|(mtu, ipv6)| udp_payload_limit(mtu, ipv6))
+        .filter_map(|budget| inner_ip_budget(budget, overhead))
+        .min()
+}
+
 /// Maximum Mesh UDP payload implied by an outer IP MTU, even below the DATA floor.
 pub fn udp_payload_limit(mtu: usize, ipv6: bool) -> usize {
     let overhead = if ipv6 { IPV6_UDP_OVERHEAD } else { IPV4_UDP_OVERHEAD };
@@ -28,12 +57,7 @@ pub fn udp_payload_limit(mtu: usize, ipv6: bool) -> usize {
 /// 每项为链路 MTU 和外层地址族（`true` 表示 IPv6）。不足 DATA 最小帧长的
 /// 出口不参与计算；没有合规出口时返回 `None`。结果不应用 IPv6 设备 MTU 下限。
 pub fn inner_ip_mtu(egresses: impl IntoIterator<Item = (usize, bool)>) -> Option<usize> {
-    egresses
-        .into_iter()
-        .map(|(mtu, ipv6)| udp_payload_limit(mtu, ipv6))
-        .filter(|budget| *budget >= DATA_FRAME_MIN)
-        .map(|budget| budget.saturating_sub(DATA_HEADER_LEN + TAG_LEN + HOP_TAG_LEN))
-        .min()
+    inner_ip_mtu_with_overhead(egresses, MESH_DATA_OVERHEAD)
 }
 
 /// UDP payload budget for a verified link MTU, excluding outer UDP/IP overhead.

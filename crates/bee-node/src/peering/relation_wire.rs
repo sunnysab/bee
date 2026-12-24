@@ -72,6 +72,20 @@ struct RelationSession {
     expires: u64,
 }
 
+fn seal_relation_transport_frame(
+    relation: PeeringRelationId,
+    transport: &mut RelationTransport,
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let sealed = transport.seal(plaintext)?;
+    RelationTransportFrame {
+        relation,
+        nonce: sealed.nonce,
+        ciphertext: sealed.ciphertext,
+    }
+    .encode()
+}
+
 impl RelationWireState {
     pub(crate) fn has_pending(&self) -> bool {
         !self.inbox.is_empty()
@@ -438,6 +452,13 @@ impl RelationWireState {
 
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
+    pub(crate) fn peering_relation_target_tun_fits(&self, packet: &[u8]) -> Result<()> {
+        if packet.len() > self.transports.tun_mtu {
+            return Err(Error::Transport(bee_core::TransportError::PeeringMtuExceeded));
+        }
+        Ok(())
+    }
+
     fn relation_session_capacity(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> Result<()> {
         let Some(state) = self.management_state() else {
             return Ok(());
@@ -790,16 +811,22 @@ impl Node {
         plaintext: &[u8],
         wall: u64,
     ) -> Result<()> {
-        let session_exists = self
+        let Some((socket, address)) = self
             .peering
             .enforcement
             .relation_wire
             .sessions
             .get(&(relation, peer))
-            .is_some_and(|session| session.expires > wall);
-        if !session_exists {
+            .filter(|session| session.expires > wall)
+            .map(|session| (session.socket, session.address))
+        else {
             return Err(Error::Rpc(RpcFailure::PeeringNotReady));
-        }
+        };
+        self.peering_wire_frame_fits(
+            socket,
+            plaintext.len(),
+            bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD,
+        )?;
         let frame = {
             let session = self
                 .peering
@@ -808,22 +835,8 @@ impl Node {
                 .sessions
                 .get_mut(&(relation, peer))
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            let sealed = session.transport.seal(plaintext)?;
-            RelationTransportFrame {
-                relation,
-                nonce: sealed.nonce,
-                ciphertext: sealed.ciphertext,
-            }
-            .encode()?
+            seal_relation_transport_frame(relation, &mut session.transport, plaintext)?
         };
-        let (socket, address) = self
-            .peering
-            .enforcement
-            .relation_wire
-            .sessions
-            .get(&(relation, peer))
-            .map(|session| (session.socket, session.address))
-            .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
         if self.send_udp_checked(socket, None, address, &frame)? != frame.len() {
             return Err(Error::Invalid("RELATION_FORWARD_SHORT_WRITE"));
         }
@@ -837,7 +850,7 @@ impl Node {
         nonce: u64,
         packet_size: u16,
         wall: u64,
-    ) -> Result<bool> {
+    ) -> Result<Option<u16>> {
         let Some((socket, address, local_credential, peer_credential)) = self
             .peering
             .enforcement
@@ -854,14 +867,15 @@ impl Node {
                 )
             })
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if !self.peering_member_credential_permits_data(relation, local_credential.issuing_network, &local_credential)
             || !self.peering_member_credential_permits_data(relation, peer_credential.issuing_network, &peer_credential)
         {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
-        let packet_size = crate::peering::path::clamp_probe_packet_size(self.transports.tun_mtu, packet_size);
+        let packet_size =
+            self.peering_probe_packet_size(socket, bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD, packet_size);
         let request = crate::peering::path::probe_request(nonce, packet_size)?;
         let frame = {
             let session = self
@@ -872,18 +886,12 @@ impl Node {
                 .get_mut(&(relation, peer))
                 .filter(|session| session.expires > wall)
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            let sealed = session.transport.seal(&request)?;
-            RelationTransportFrame {
-                relation,
-                nonce: sealed.nonce,
-                ciphertext: sealed.ciphertext,
-            }
-            .encode()?
+            seal_relation_transport_frame(relation, &mut session.transport, &request)?
         };
         if self.send_udp_checked(socket, None, address, &frame)? != frame.len() {
             return Err(Error::Invalid("RELATION_PROBE_SHORT_WRITE"));
         }
-        Ok(true)
+        Ok(Some(packet_size))
     }
 
     pub(crate) fn peering_relation_peer_endpoint(
@@ -967,6 +975,7 @@ impl Node {
         peer: NodeId,
         packet: Vec<u8>,
     ) -> Result<()> {
+        self.peering_relation_target_tun_fits(&packet)?;
         if self.peering.enforcement.relation_wire.inbox.len() >= RELATION_INBOX_LIMIT {
             return Err(Error::Rpc(RpcFailure::RateLimited));
         }
@@ -1012,6 +1021,7 @@ impl Node {
                 session.peer_credential.clone(),
             )
         };
+        self.peering_wire_frame_fits(socket, packet.len(), bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD)?;
         if !self.peering_member_credential_permits_data(relation, local_credential.issuing_network, &local_credential)
             || !self.peering_member_credential_permits_data(relation, peer_credential.issuing_network, &peer_credential)
         {
@@ -1033,13 +1043,7 @@ impl Node {
                 .sessions
                 .get_mut(&(relation, peer))
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
-            let sealed = session.transport.seal(packet)?;
-            RelationTransportFrame {
-                relation,
-                nonce: sealed.nonce,
-                ciphertext: sealed.ciphertext,
-            }
-            .encode()?
+            seal_relation_transport_frame(relation, &mut session.transport, packet)?
         };
         if let Err(error) = self.send_udp_checked(socket, None, address, &frame) {
             self.peering_cancel_admission(admission);
@@ -1364,7 +1368,12 @@ impl Node {
                 );
                 return Ok(());
             }
-            let response = crate::peering::path::probe_response(probe.nonce, probe.packet_size)?;
+            let packet_size = self.peering_probe_packet_size(
+                socket_index,
+                bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD,
+                probe.packet_size,
+            );
+            let response = crate::peering::path::probe_response(probe.nonce, packet_size)?;
             let frame = {
                 let session = self
                     .peering
@@ -1373,13 +1382,7 @@ impl Node {
                     .sessions
                     .get_mut(&session_key)
                     .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-                let sealed = session.transport.seal(&response)?;
-                RelationTransportFrame {
-                    relation,
-                    nonce: sealed.nonce,
-                    ciphertext: sealed.ciphertext,
-                }
-                .encode()?
+                seal_relation_transport_frame(relation, &mut session.transport, &response)?
             };
             if self.send_udp_checked(socket_index, None, address, &frame)? != frame.len() {
                 return Err(Error::Invalid("RELATION_PROBE_SHORT_WRITE"));

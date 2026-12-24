@@ -712,6 +712,23 @@ impl NeighborTransports {
             .unwrap_or(bee_wire::DATA_FRAME_MAX as u16)
     }
 
+    /// 已确认的本地出口 UDP 帧预算；未知或不可用出口返回 None。
+    pub(super) fn udp_frame_limit(&self, socket: usize) -> Option<usize> {
+        self.udp_links
+            .get(socket)
+            .and_then(|state| state.link.frame_limit)
+            .map(usize::from)
+    }
+
+    /// 所有已确认本地出口中的最小 UDP 帧预算。
+    pub(super) fn udp_frame_limit_min(&self) -> Option<usize> {
+        self.udp_links
+            .iter()
+            .filter_map(|state| state.link.frame_limit)
+            .map(usize::from)
+            .min()
+    }
+
     pub(super) fn udp_available(&self, socket: usize) -> bool {
         self.sockets
             .get(socket)

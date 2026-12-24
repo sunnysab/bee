@@ -540,26 +540,25 @@ impl Node {
             }
         });
         let mut update_error = None;
-        if !sent_same
+        if (!sent_same
             || deadline_changed
-            || now.saturating_sub(self.peering.enforcement.relation_dht_sent_at) >= RELATION_DHT_HEARTBEAT_MS
+            || now.saturating_sub(self.peering.enforcement.relation_dht_sent_at) >= RELATION_DHT_HEARTBEAT_MS)
+            && let Some(worker) = &self.peering.enforcement.relation_dht
         {
-            if let Some(worker) = &self.peering.enforcement.relation_dht {
-                match worker.update(configs.clone()) {
-                    Ok(blocked) => {
-                        let next_sent = configs
-                            .iter()
-                            .filter(|config| !blocked.contains(&config.relation))
-                            .cloned()
-                            .collect();
-                        self.peering.enforcement.relation_dht_sent = next_sent;
-                        self.peering.enforcement.relation_dht_sent_at = now;
-                        if !blocked.is_empty() {
-                            update_error = Some(Error::Invalid("PEERING_RELATION_DHT_WORKERS"));
-                        }
+            match worker.update(configs.clone()) {
+                Ok(blocked) => {
+                    let next_sent = configs
+                        .iter()
+                        .filter(|config| !blocked.contains(&config.relation))
+                        .cloned()
+                        .collect();
+                    self.peering.enforcement.relation_dht_sent = next_sent;
+                    self.peering.enforcement.relation_dht_sent_at = now;
+                    if !blocked.is_empty() {
+                        update_error = Some(Error::Invalid("PEERING_RELATION_DHT_WORKERS"));
                     }
-                    Err(error) => update_error = Some(error),
                 }
+                Err(error) => update_error = Some(error),
             }
         }
 

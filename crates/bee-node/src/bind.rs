@@ -153,9 +153,9 @@ pub(crate) fn udp_link(
     result
 }
 
-/// 以实际许可的绑定地址计算成员 TUN 的内层 MTU。
-/// 无法确定出口或链路 MTU 时返回 None，由调用方采用保守值。
-pub(crate) fn member_tun_mtu(
+/// 实际许可绑定中最小的合规外层 UDP payload 预算；无可用出口时返回 None。
+/// 刷新接口后只需保留这个标量，动态封装开销变化时无需再次扫描接口。
+pub(crate) fn member_udp_budget(
     interfaces: &[InterfaceInfo],
     binds: &[SocketAddr],
     names: &[Option<String>],
@@ -164,7 +164,7 @@ pub(crate) fn member_tun_mtu(
     if binds.is_empty() || binds.len() != names.len() {
         return None;
     }
-    let mut links = Vec::new();
+    let mut budget = None;
     for (bind, name) in binds.iter().zip(names) {
         let ip = bind.ip();
         // 通配地址没有足够信息确定所有可能的出口。
@@ -182,19 +182,19 @@ pub(crate) fn member_tun_mtu(
             {
                 return None;
             }
-            let Some(interface) = interfaces.iter().find(|interface| &interface.name == name) else {
-                continue;
-            };
-            if !permitted(interface)
-                || !interface
+            if let Some(interface) = interfaces.iter().find(|interface| &interface.name == name)
+                && permitted(interface)
+                && interface
                     .addresses
                     .iter()
                     .any(|address| address.ip == ip && usable(address))
             {
-                continue;
+                let link_mtu = usize::try_from(interface.mtu.filter(|mtu| *mtu != 0)?).ok()?;
+                let limit = bee_core::packetizer::udp_payload_limit(link_mtu, ip.is_ipv6());
+                if bee_core::packetizer::inner_ip_budget(limit, 0).is_some() {
+                    budget = Some(budget.map_or(limit, |current: usize| current.min(limit)));
+                }
             }
-            let mtu = usize::try_from(interface.mtu.filter(|mtu| *mtu != 0)?).ok()?;
-            links.push((mtu, ip.is_ipv6()));
             continue;
         }
         let mut matched = false;
@@ -209,15 +209,37 @@ pub(crate) fn member_tun_mtu(
             if interface.name == tun_name || interface.name == "bee-guest0" || !permitted(interface) {
                 return None;
             }
-            let mtu = usize::try_from(interface.mtu.filter(|mtu| *mtu != 0)?).ok()?;
-            links.push((mtu, ip.is_ipv6()));
+            let link_mtu = usize::try_from(interface.mtu.filter(|mtu| *mtu != 0)?).ok()?;
+            let limit = bee_core::packetizer::udp_payload_limit(link_mtu, ip.is_ipv6());
+            if bee_core::packetizer::inner_ip_budget(limit, 0).is_some() {
+                budget = Some(budget.map_or(limit, |current: usize| current.min(limit)));
+            }
             matched = true;
         }
         if !matched {
             return None;
         }
     }
-    bee_core::packetizer::inner_ip_mtu(links)
+    budget
+}
+
+/// 由已刷新出口的最小 UDP payload 预算和当前封装开销计算内层 MTU。
+pub(crate) fn member_tun_mtu_from_budget(budget: Option<usize>, overhead: usize) -> Option<usize> {
+    budget.and_then(|budget| bee_core::packetizer::inner_ip_budget(budget, overhead))
+}
+
+/// 以实际许可的绑定地址计算成员 TUN 的内层 MTU。
+/// 无法确定出口或链路 MTU 时返回 None，由调用方采用保守值。
+pub(crate) fn member_tun_mtu(
+    interfaces: &[InterfaceInfo],
+    binds: &[SocketAddr],
+    names: &[Option<String>],
+    tun_name: &str,
+) -> Option<usize> {
+    member_tun_mtu_from_budget(
+        member_udp_budget(interfaces, binds, names, tun_name),
+        bee_core::packetizer::MESH_DATA_OVERHEAD,
+    )
 }
 
 /// 采集当前命名空间的网卡。失败时没有名字可供回退，只能整体失败。

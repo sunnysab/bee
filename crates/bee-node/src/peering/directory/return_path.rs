@@ -184,25 +184,23 @@ impl ReturnPathState {
 
     pub(crate) fn is_verified(
         &self,
-        relation: PeeringRelationId,
-        peer: NodeId,
+        observation: &ReturnObservation,
         relation_generation: u64,
         policy_version: u64,
-        peer_group: Option<u32>,
-        socket: usize,
-        address: SocketAddr,
         wall: u64,
     ) -> bool {
-        self.verified.get(&(relation, peer)).is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry.relation_generation == relation_generation
-                    && entry.policy_version == policy_version
-                    && entry.peer_group == peer_group
-                    && entry.socket == socket
-                    && entry.address == address
-                    && entry.expires_wall > wall
+        self.verified
+            .get(&(observation.relation, observation.peer))
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry.relation_generation == relation_generation
+                        && entry.policy_version == policy_version
+                        && entry.peer_group == observation.peer_group
+                        && entry.socket == observation.socket
+                        && entry.address == observation.address
+                        && entry.expires_wall > wall
+                })
             })
-        })
     }
 
     pub(crate) fn record_verified(&mut self, endpoint: ReturnEndpoint, wall: u64) {
@@ -520,13 +518,9 @@ impl Node {
                     wall,
                 )
                 || self.peering.enforcement.directory_return.is_verified(
-                    observation.relation,
-                    observation.peer,
+                    &observation,
                     relation_generation,
                     policy_version,
-                    observation.peer_group,
-                    observation.socket,
-                    observation.address,
                     wall,
                 )
                 || !self

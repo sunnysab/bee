@@ -664,6 +664,30 @@ impl Manager {
         Ok(selected)
     }
 
+    /// Like [`Self::select_packet`], but distinguishes a usable path whose recorded
+    /// MTU rejects the packet from having no usable path at all.
+    pub fn select_packet_mtu(
+        &mut self,
+        peer: NodeId,
+        flow: FlowKey,
+        epoch: EpochId,
+        ip_bytes: usize,
+        now: u64,
+    ) -> Result<Selected> {
+        match self.select_packet(peer, flow, epoch, ip_bytes, now) {
+            Err(Error::Path(bee_core::PathError::NoValidatedPath))
+                if !self.is_aggregate_flow(flow) && self.has_usable_path(peer, epoch, now) =>
+            {
+                Err(Error::Transport(bee_core::TransportError::PathMtuExceeded))
+            }
+            other => other,
+        }
+    }
+
+    fn has_usable_path(&self, peer: NodeId, epoch: EpochId, now: u64) -> bool {
+        self.paths.values().any(|view| self.usable(view, peer, epoch, now))
+    }
+
     fn sticky(
         &self,
         flow: FlowKey,
