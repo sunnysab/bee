@@ -205,6 +205,9 @@ pub struct Node {
     pub(crate) enrollment: Option<enrollment::Enrollment>,
     #[cfg(target_os = "linux")]
     pub(crate) service_plane: Option<service::Plane>,
+    /// Member 侧 Guest L3 运行时；读取由 Node 的唯一 Member socket 循环统一分发。
+    #[cfg(target_os = "linux")]
+    pub(crate) member_l3: Option<crate::service::guest::l3_member::MemberL3>,
     #[cfg(target_os = "linux")]
     pub(crate) routing: Option<bee_core::routing::Routes>,
     #[cfg(target_os = "linux")]
@@ -270,6 +273,60 @@ pub struct Node {
     pub(crate) telemetry_at: u64,
     pub(crate) telemetry_pending_since: Option<u64>,
 }
+#[cfg(target_os = "linux")]
+impl Node {
+    /// Reuse an actual Member listening tuple for Member-side Guest L3 egress.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn shared_guest_l3_sender(&self, local: SocketAddr) -> Result<Option<crate::udp::PermitUdpSender>> {
+        let Some((_, socket)) = self
+            .transports
+            .sockets
+            .slots()
+            .find(|(_, socket)| socket.local_addr().is_ok_and(|address| address == local))
+        else {
+            return Ok(None);
+        };
+        let sender = crate::udp::PermitUdpSender::shared(
+            socket,
+            self.native_io.native.clone(),
+            self.native_io.policy_arc(),
+            local,
+        )?;
+        Ok(Some(sender))
+    }
+
+    pub(crate) fn install_member_l3(&mut self, l3: crate::service::guest::l3_member::MemberL3) {
+        if let Some(mut previous) = self.member_l3.take() {
+            previous.close();
+        }
+        self.member_l3 = Some(l3);
+    }
+
+    pub(crate) fn clear_member_l3(&mut self) {
+        if let Some(mut l3) = self.member_l3.take() {
+            l3.close();
+        }
+    }
+
+    pub(crate) fn poll_member_l3(&mut self, tun: &mut bee_platform::tun::Tun, wall: u64, now: u64) -> Result<()> {
+        let Some(mut l3) = self.member_l3.take() else {
+            return Ok(());
+        };
+        let result = l3.poll_and_deliver(self, tun, wall, now);
+        self.member_l3 = Some(l3);
+        result
+    }
+
+    pub(crate) fn send_member_l3_from_tun(&mut self, packet: &[u8], wall: u64, now: u64) -> bool {
+        let Some(mut l3) = self.member_l3.take() else {
+            return false;
+        };
+        let handled = l3.send_from_tun(self, packet, wall, now);
+        self.member_l3 = Some(l3);
+        handled
+    }
+}
+
 impl Node {
     pub fn authorized_config(&self) -> Result<&bee_core::management::State> {
         self.check_management_available()?;

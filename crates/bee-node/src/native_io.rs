@@ -440,6 +440,11 @@ impl NativeIo {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn policy_arc(&self) -> Arc<dyn TransportPolicy> {
+        Arc::clone(&self.policy)
+    }
+
     pub(super) fn transport_policy(&self) -> &dyn TransportPolicy {
         #[cfg(target_os = "linux")]
         if let Some(permit) = &self.native {
@@ -680,6 +685,26 @@ impl NativeIo {
         #[cfg(not(target_os = "linux"))]
         let _ = (index, socket, buffers, received, budget);
         None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn recv_udp_shared(
+        &self,
+        socket: &runtime::Io<UdpSocket>,
+        buffer: &mut [u8],
+    ) -> Result<(usize, SocketAddr, bool)> {
+        if let Some(permit) = &self.native {
+            return bee_platform::socket::try_udp(socket, tokio::io::Interest::READABLE, |raw| {
+                native::recv_udp_shared(permit, raw, buffer)
+            });
+        }
+        let (length, remote) =
+            bee_platform::socket::try_udp(socket, tokio::io::Interest::READABLE, |raw| Ok(raw.recv_from(buffer)?))?;
+        let local = socket.local_addr()?;
+        let policy = self.transport_policy();
+        policy.check_accept(bee_core::native::Protocol::Udp, local, remote)?;
+        let endpoint_ok = policy.check_endpoint(bee_core::native::Protocol::Udp, remote).is_ok();
+        Ok((length, remote, endpoint_ok))
     }
 
     pub(super) fn recv_udp(&self, socket: &runtime::Io<UdpSocket>, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {

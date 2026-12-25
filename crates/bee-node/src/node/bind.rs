@@ -302,6 +302,8 @@ impl Node {
             #[cfg(target_os = "linux")]
             service_plane: None,
             #[cfg(target_os = "linux")]
+            member_l3: None,
+            #[cfg(target_os = "linux")]
             routing: None,
             #[cfg(target_os = "linux")]
             routing_store: None,

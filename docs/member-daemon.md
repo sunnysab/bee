@@ -25,7 +25,7 @@
 | `[auto_claim]` | 自动申请地址的策略，包括 `enabled`、`prefer_v4`、`prefer_v6`、`strict_preferred`、`auto_pin` |
 | `admin_socket`、`admin_public_key`、`admin_local_operator`、`admin_authority`、`admin_audit`、`admin_audit_rotate_segments`、`admin_audit_dir` | 本地管理 socket、签名权限及审计，见[管理 API](management-api.md) |
 | `packet_acl` | 本机 IP 包规则；网络规则经治理确认 |
-| `guest_bind`、`guest_l3_bind`、`exposure_enabled` | 旧 Guest TCP listener、节点级 L3 Guest UDP 发现/签发 listener（单个地址或 IPv4/IPv6 两项数组）和 Exposure 开关，要求 host 模式；参见[Guest](guest-runtime.md) |
+| `guest_bind`、`guest_l3_bind`、`exposure_enabled` | 旧 Guest TCP listener、节点级 L3 Guest UDP 发现/签发 listener（单个地址或 IPv4/IPv6 两项数组；若显式地址与某个实际 Member UDP 绑定 tuple 相同则复用该 Member socket 分流，不另建监听）和 Exposure 开关，要求 host 模式；参见[Guest](guest-runtime.md) |
 | `guest_l3_targets` | Guest L3 查询其他 Member 时使用的可信外层 UDP 候选表：最多 64 项，`node` 为 64 位小写十六进制 NodeID（不能是本机或全零），`address` 为非未指定 IP、非零端口；它保存目标 Member 的外层 L3 listener，内层目标与外层候选的地址族可不同，Member 按外层地址族选择实际可达的 `guest_l3_bind` socket；带 `--policy FILE` 时须为策略允许的 UDP endpoint |
 | `guest_l3_relay_binds` | 可选 Guest Gateway 精确 UDP 本地 tuple 池：单个或最多 8 项数组，每项唯一、非未指定 IP、非零端口；带策略时每项须为策略声明的 UDP listener，无策略时只允许 loopback；启动时校验并传入 Gateway |
 | `guest_publications` | 可选的本机精确 Guest 目录发布 opt-in 列表；每项必须给出 `relation` 和 64 位十六进制 `guest`（GuestID），可写正整数 `valid_until`（Unix 秒）或省略/写 `"never"` 表示永久；最多 256 项、每关系最多 64 项、不允许重复或通配。只影响本机目录响应，不授予访问权；详见[跨网 peering](peering.md#按需发现授权与建链) |

@@ -289,6 +289,42 @@ pub(crate) fn send_udp(
     Ok(socket.send_to(bytes, remote)?)
 }
 
+/// 共享 Member socket 的接收：先验证 listener 来源范围，再把目标 endpoint 结果交回调用方。
+///
+/// 普通 Member 流量仍要求 `endpoint_ok`；显式复用的 Guest L3 入口沿用既有
+/// `PermitUdp` 语义，只按 listener 来源接受并依靠已接受来源回包窗口回复。
+pub(crate) fn recv_udp_shared(
+    permit: &HostPermit,
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+) -> Result<(usize, SocketAddr, bool)> {
+    let local = check_udp_socket(permit, socket)?;
+    #[cfg(test)]
+    let received = socket_test::recv(socket, buffer);
+    #[cfg(not(test))]
+    let received: Option<Result<(usize, SocketAddr)>> = None;
+    let (n, remote) = match received {
+        Some(result) => result?,
+        None => socket.recv_from(buffer)?,
+    };
+    if let Err(error) = permit.core().check_accept(Protocol::Udp, local, remote) {
+        permit.core().charge_bytes(n)?;
+        return Err(error);
+    }
+    let endpoint_ok = if discovery_udp4(
+        permit.core().discovery_peers(),
+        local,
+        remote,
+        Some(TransportKind::Udp4),
+    ) {
+        permit.core().check_discovery_endpoint(Protocol::Udp, remote)
+    } else {
+        permit.core().check_endpoint(Protocol::Udp, remote)
+    }
+    .is_ok();
+    Ok((n, remote, endpoint_ok))
+}
+
 pub(crate) fn recv_udp(permit: &HostPermit, socket: &UdpSocket, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
     let local = check_udp_socket(permit, socket)?;
     #[cfg(test)]

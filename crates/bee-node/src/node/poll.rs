@@ -382,6 +382,11 @@ impl Node {
         };
         for socket_index in socket_indices {
             self.drain_udp_errors(socket_index, now, None);
+            #[cfg(target_os = "linux")]
+            if self.is_shared_l3_socket(socket_index) {
+                self.poll_shared_l3_socket(socket_index, wall, now)?;
+                continue;
+            }
             let mut remaining = Self::UDP_RECEIVE_BATCH;
             let mut received = [None; crate::native_io::UDP_BATCH];
             while remaining > 0 {
@@ -835,6 +840,128 @@ impl Node {
             SessionScope::Member(self.trust.network),
             &self.session_engine.sessions.keys().copied().collect(),
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_shared_l3_socket(&self, socket_index: usize) -> bool {
+        let Some(l3) = self.member_l3.as_ref() else {
+            return false;
+        };
+        let Ok(local) = self.transports.udp_local(socket_index) else {
+            return false;
+        };
+        l3.is_shared_local(local)
+    }
+
+    /// Member 已绑定且配置显式复用的 socket 仍由这里作为唯一读取者。
+    ///
+    /// 入口沿用 PermitUdp 的来源范围接受与回包窗口；非 L3 帧在通过原有目标 endpoint
+    /// 校验后回到同一成员入口路径，字节只按入口限额扣费一次。
+    #[cfg(target_os = "linux")]
+    fn poll_shared_l3_socket(&mut self, socket_index: usize, wall: u64, now: u64) -> Result<()> {
+        let local = self.transports.udp_local(socket_index)?;
+        let trusted = self.transports.trusted_sockets.contains(&socket_index);
+        for _ in 0..Self::UDP_RECEIVE_BATCH {
+            if !self.udp_receive_enabled() {
+                break;
+            }
+            let mut buffer = [0u8; 65536];
+            let received = self
+                .native_io
+                .recv_udp_shared(&self.transports.sockets[socket_index], &mut buffer);
+            let (length, remote, endpoint_ok) = match received {
+                Ok(received) => received,
+                Err(Error::Io(error))
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) =>
+                {
+                    break;
+                }
+                Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.check_native()?;
+                    if matches!(&error, Error::Io(error) if self.drain_udp_errors(socket_index, now, None)
+                        || crate::native_io::is_message_too_large(error))
+                    {
+                        continue;
+                    }
+                    if datagram_refused(&error) {
+                        self.record_drop(error);
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            if local.is_ipv6() != remote.is_ipv6() {
+                self.record_drop(Error::Path(bee_core::PathError::SocketFamilyMismatch));
+                continue;
+            }
+            if let Err(error) = self.transport_policy().charge_bytes(length) {
+                self.check_native()?;
+                if datagram_refused(&error) {
+                    self.record_drop(error);
+                    continue;
+                }
+                return Err(error);
+            }
+            let bytes = &mut buffer[..length];
+            if !Self::member_control_prefix(bytes) {
+                let consumed = if let Some(mut l3) = self.member_l3.take() {
+                    let result = l3.handle_shared_datagram(self, local, remote, bytes, wall, now);
+                    self.member_l3 = Some(l3);
+                    match result {
+                        Ok(consumed) => consumed,
+                        Err(error) => {
+                            self.record_drop(error);
+                            true
+                        }
+                    }
+                } else {
+                    false
+                };
+                if consumed {
+                    continue;
+                }
+            }
+            if !endpoint_ok {
+                self.record_drop(Error::Transport(bee_core::TransportError::PolicyDatagramDenied));
+                continue;
+            }
+            let transport = Some(if remote.is_ipv6() {
+                TransportKind::Udp6
+            } else {
+                TransportKind::Udp4
+            });
+            if let Err(error) =
+                self.datagram_checked_precharged(socket_index, remote, bytes, wall, now, (!trusted, transport))
+            {
+                self.record_drop(error);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn member_control_prefix(bytes: &[u8]) -> bool {
+        [
+            b"CTRL".as_slice(),
+            b"COOK".as_slice(),
+            b"PMTU".as_slice(),
+            b"PRG1".as_slice(),
+            b"PRH1".as_slice(),
+            b"PRT1".as_slice(),
+            b"PDQ1".as_slice(),
+            b"PDR1".as_slice(),
+            b"PEV1".as_slice(),
+            b"PER1".as_slice(),
+            b"PAQ1".as_slice(),
+            b"PAC1".as_slice(),
+            b"RLH1".as_slice(),
+            b"RLT1".as_slice(),
+            b"RVRQ".as_slice(),
+            b"RVRS".as_slice(),
+        ]
+        .iter()
+        .any(|prefix| bytes.starts_with(prefix))
     }
 
     fn recv_udp_batch_checked(

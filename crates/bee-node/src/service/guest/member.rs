@@ -13,6 +13,7 @@ use std::{
         btree_map::{Entry, OccupiedEntry},
     },
     net::SocketAddr,
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 type Key = ([u8; 32], usize, bool);
@@ -30,7 +31,7 @@ fn renew_proxy(entry: OccupiedEntry<'_, Key, tcp::Proxy>, backend: SocketAddr) {
 }
 pub(in crate::service) struct Member {
     host: Option<Host>,
-    l3: Option<MemberL3>,
+    l3: bool,
     policy: Config,
     reading: bool,
     tun: Tun,
@@ -41,7 +42,7 @@ pub(in crate::service) struct Member {
 }
 impl Member {
     pub fn open(
-        node: &Node,
+        node: &mut Node,
         bind: Option<SocketAddr>,
         l3_bind: Vec<SocketAddr>,
         budget: Option<Ledger>,
@@ -68,13 +69,17 @@ impl Member {
             }
             None => None,
         };
-        let l3 = (!l3_bind.is_empty())
-            .then(|| MemberL3::bind(node, l3_bind, l3_targets))
-            .transpose()?;
         // Guest 通道没有协商 MTU，保持 IPv6 最低值。
         let file = create_exclusive_with_mtu("bee-guest0", false, MTU)?;
         let device = Device::current()?;
         let tun = Tun::from_file(file, "bee-guest0", device.index(), false)?;
+        let l3 = if l3_bind.is_empty() {
+            false
+        } else {
+            let l3 = MemberL3::bind(node, l3_bind, l3_targets, Arc::new(policy.clone()), device)?;
+            node.install_member_l3(l3);
+            true
+        };
         Ok(Self {
             host,
             l3,
@@ -95,13 +100,8 @@ impl Member {
         if let Some(host) = &mut self.host {
             readiness.add(host.poll_ready(cx));
         }
-        if let Some(l3) = &mut self.l3 {
-            // UDP discovery is driven by the runtime's bounded tick; readiness stays on the TUN.
-            readiness.add(self.tun.poll_ready(cx));
-            let _ = l3;
-        } else {
-            readiness.add(self.tun.poll_ready(cx));
-        }
+        // UDP discovery is driven by the runtime's bounded tick; readiness stays on the TUN.
+        readiness.add(self.tun.poll_ready(cx));
         readiness.finish()
     }
 
@@ -117,8 +117,8 @@ impl Member {
             }
             return Ok(());
         }
-        if let Some(l3) = &mut self.l3 {
-            l3.poll_and_deliver(node, &mut self.tun, &self.policy, self.device, wall, now)?;
+        if self.l3 {
+            node.poll_member_l3(&mut self.tun, wall, now)?;
         }
         self.reading = true;
         // Reconcile synchronously: the namespace worker is joined, so a binding is never marked
@@ -194,10 +194,7 @@ impl Member {
             let Some(packet) = self.tun.read_packet()? else {
                 break;
             };
-            let handled = self
-                .l3
-                .as_mut()
-                .is_some_and(|l3| l3.send_from_tun(node, &packet, wall, now));
+            let handled = self.l3 && node.send_member_l3_from_tun(&packet, wall, now);
             if !handled && let Some(host) = &mut self.host {
                 let _ = host.send_ip(node, &packet, wall, now);
             }
@@ -262,7 +259,7 @@ impl Member {
     pub(in crate::service) fn status(&self) -> LocalGuestStatus {
         let Some(host) = &self.host else {
             return LocalGuestStatus::Disabled {
-                enabled: self.l3.is_some(),
+                enabled: self.l3,
                 bindings: Vec::new(),
             };
         };
@@ -330,8 +327,8 @@ impl Member {
         if let Some(host) = &mut self.host {
             host.close(node, wall, now);
         }
-        if let Some(l3) = &mut self.l3 {
-            l3.close();
+        if self.l3 {
+            node.clear_member_l3();
         }
         for proxy in self.proxies.values() {
             proxy.cancel();

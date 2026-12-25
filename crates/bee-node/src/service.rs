@@ -11,7 +11,7 @@ pub use event::{NodeEvent, StoppedDetails};
 pub mod exposure;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture;
-mod guest;
+pub(crate) mod guest;
 mod host_guard;
 mod local_protocol;
 mod mgmt_api;

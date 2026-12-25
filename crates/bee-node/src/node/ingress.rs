@@ -17,6 +17,7 @@ struct DatagramContext {
     transport: Option<TransportKind>,
     checked: Option<bee_core::session::CheckedFrame>,
     forced: Option<(NodeId, Endpoint)>,
+    precharged: bool,
 }
 
 pub(super) struct AdmittedControl<'a> {
@@ -98,6 +99,7 @@ impl Node {
                 transport: context.1,
                 checked: context.2,
                 forced: None,
+                precharged: false,
             },
         );
         #[cfg(target_os = "windows")]
@@ -109,6 +111,35 @@ impl Node {
             }
         });
         result
+    }
+
+    /// 共享 Member socket 的 Guest L3 分流入口：字节已按入口限额扣除一次，
+    /// 这里沿用完全相同的成员入口与协议校验，但不再重复扣费。
+    #[cfg(target_os = "linux")]
+    pub(super) fn datagram_checked_precharged(
+        &mut self,
+        socket_index: usize,
+        address: SocketAddr,
+        bytes: &mut [u8],
+        wall: u64,
+        now: u64,
+        context: (bool, Option<TransportKind>),
+    ) -> Result<()> {
+        self.check_native()?;
+        self.datagram_checked_active(
+            socket_index,
+            address,
+            bytes,
+            wall,
+            now,
+            DatagramContext {
+                require_hop_auth: context.0,
+                transport: context.1,
+                checked: None,
+                forced: None,
+                precharged: true,
+            },
+        )
     }
 
     fn datagram_checked_active(
@@ -125,6 +156,7 @@ impl Node {
             transport,
             checked,
             forced,
+            precharged,
         } = context;
         let forced_peer = forced.map(|(peer, _)| peer);
         let forced_arrival = forced.map(|(_, endpoint)| endpoint);
@@ -136,7 +168,7 @@ impl Node {
         let kind = classify(bytes);
         // DATA 前缀只决定是否推迟扣费。控制、探测和无 HopAuth 的实验端口先扣再处理。
         let defer_charge = udp_arrival && require_hop_auth && kind == FrameKind::Data;
-        if udp_arrival && !defer_charge {
+        if udp_arrival && !defer_charge && !precharged {
             self.transport_policy().charge_bytes(bytes.len())?;
         }
         let control_limit = if matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6)) {
@@ -230,7 +262,7 @@ impl Node {
         }
         if kind == FrameKind::Data {
             // 未验证地址最多触发一次受限的重绑定观察，必须先扣费再允许创建候选或发送挑战。
-            if defer_charge && !validated {
+            if defer_charge && !validated && !precharged {
                 self.transport_policy().charge_bytes(bytes.len())?;
             }
             let result = (|| {
@@ -271,7 +303,7 @@ impl Node {
                 self.dispatch_data(admitted, now)
             })();
             // 地址只能定位会话。中继须通过 HopAuth 和重放检查，本地交付还须通过 E2E 验证。
-            if defer_charge && validated && result.is_err() {
+            if defer_charge && validated && result.is_err() && !precharged {
                 self.transport_policy().charge_bytes(bytes.len())?;
             }
             return result;

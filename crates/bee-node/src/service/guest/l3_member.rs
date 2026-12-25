@@ -2,7 +2,7 @@
 //! 与最小回程路由；不导出成员表或目录。
 use crate::Node;
 use crate::l3::L3Node;
-use crate::udp::PermitUdp;
+use crate::udp::{PermitUdp, PermitUdpSender};
 use bee_core::{
     Error, NodeId, Result, RpcFailure,
     cookie::CookieKeys,
@@ -20,7 +20,7 @@ use bee_platform::host::guest::{Device, Network};
 use bee_platform::host::policy::Config;
 use bee_platform::tun::Tun;
 use bee_wire::l3 as wire;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     io::ErrorKind,
@@ -89,6 +89,53 @@ struct ServiceContext<'a> {
     device: Device,
 }
 
+enum L3Socket {
+    Independent(PermitUdp),
+    /// 显式 `guest_l3_bind` 与实际 Member socket 重合时，只取得发送端；
+    /// 读取和入口校验由 Node 的唯一成员 socket 循环持有。
+    Shared(PermitUdpSender),
+}
+
+impl L3Socket {
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            Self::Independent(socket) => socket.local_addr(),
+            Self::Shared(sender) => sender.local_addr(),
+        }
+    }
+
+    fn sender(&self) -> PermitUdpSender {
+        match self {
+            Self::Independent(socket) => socket.sender(),
+            Self::Shared(sender) => sender.clone(),
+        }
+    }
+
+    fn send_to(&self, peer: Option<NodeId>, remote: SocketAddr, bytes: &[u8]) -> Result<usize> {
+        match self {
+            Self::Independent(socket) => socket.send_to(peer, remote, bytes),
+            Self::Shared(sender) => sender.send_to(peer, remote, bytes),
+        }
+    }
+
+    fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        match self {
+            Self::Independent(socket) => socket.recv_from(buffer),
+            Self::Shared(_) => Err(Error::Invalid("L3_SOCKET_SHARED")),
+        }
+    }
+
+    fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared(_))
+    }
+
+    fn record_accepted(&self, remote: SocketAddr) {
+        if let Self::Shared(sender) = self {
+            sender.record_accepted(remote);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ReplyTarget {
     index: usize,
@@ -103,8 +150,8 @@ struct SeenQuery {
     reply: Vec<u8>,
 }
 
-pub(in crate::service) struct MemberL3 {
-    sockets: Vec<PermitUdp>,
+pub(crate) struct MemberL3 {
+    sockets: Vec<L3Socket>,
     targets: BTreeMap<NodeId, SocketAddr>,
     cookies: CookieKeys,
     next_cookie_rotate: u64,
@@ -114,6 +161,8 @@ pub(in crate::service) struct MemberL3 {
     sessions: Vec<L3Session>,
     routes: BTreeMap<IpAddr, Network>,
     next_revalidate: u64,
+    policy: Arc<Config>,
+    device: Device,
 }
 
 fn bad() -> Error {
@@ -436,13 +485,22 @@ impl MemberL3 {
         node: &Node,
         binds: Vec<SocketAddr>,
         targets: BTreeMap<NodeId, SocketAddr>,
+        policy: Arc<Config>,
+        device: Device,
     ) -> Result<Self> {
         if binds.is_empty() || binds.len() > 2 {
             return Err(bad());
         }
         let mut sockets = Vec::with_capacity(binds.len());
         for bind in &binds {
-            sockets.push(PermitUdp::bind(node.native_io.native.clone(), *bind)?);
+            if let Some(sender) = node.shared_guest_l3_sender(*bind)? {
+                sockets.push(L3Socket::Shared(sender));
+            } else {
+                sockets.push(L3Socket::Independent(PermitUdp::bind(
+                    node.native_io.native.clone(),
+                    *bind,
+                )?));
+            }
         }
         let cookies = CookieKeys::new()?;
         Ok(Self {
@@ -456,19 +514,23 @@ impl MemberL3 {
             sessions: Vec::new(),
             routes: BTreeMap::new(),
             next_revalidate: 0,
+            policy,
+            device,
         })
     }
 
-    pub(in crate::service) fn poll_and_deliver(
-        &mut self,
-        node: &mut Node,
-        tun: &mut Tun,
-        policy: &Config,
-        device: Device,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
-        let context = ServiceContext { policy, device };
+    pub(crate) fn is_shared_local(&self, local: SocketAddr) -> bool {
+        self.sockets
+            .iter()
+            .any(|socket| socket.is_shared() && socket.local_addr() == local)
+    }
+
+    pub(crate) fn poll_and_deliver(&mut self, node: &mut Node, tun: &mut Tun, wall: u64, now: u64) -> Result<()> {
+        let policy = Arc::clone(&self.policy);
+        let context = ServiceContext {
+            policy: &policy,
+            device: self.device,
+        };
         self.read_queries(node, &context, wall, now)?;
         let _ = node.guest_gateway_tick(wall, now);
         for (local, target, frame) in node.guest_gateway_drain_outbox() {
@@ -523,7 +585,7 @@ impl MemberL3 {
         Ok(())
     }
 
-    pub(in crate::service) fn send_from_tun(&mut self, node: &mut Node, packet: &[u8], wall: u64, now: u64) -> bool {
+    pub(crate) fn send_from_tun(&mut self, node: &mut Node, packet: &[u8], wall: u64, now: u64) -> bool {
         let Ok(view) = PacketView::parse(packet) else {
             return false;
         };
@@ -781,7 +843,7 @@ impl MemberL3 {
         true
     }
 
-    pub(in crate::service) fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.sessions.clear();
         self.registrations.clear();
         self.routes.clear();
@@ -1145,9 +1207,11 @@ impl MemberL3 {
             self.cookies.rotate()?;
             self.next_cookie_rotate = now.saturating_add(COOKIE_ROTATE_MS);
         }
-        let scope = SessionScope::L3(node.trust.network).bytes();
         let socket_count = self.sockets.len();
         for socket_index in 0..socket_count {
+            if self.sockets[socket_index].is_shared() {
+                continue;
+            }
             let discovery = self.sockets[socket_index].local_addr();
             for _ in 0..MAX_DATAGRAMS {
                 let mut buffer = [0u8; 2048];
@@ -1162,120 +1226,178 @@ impl MemberL3 {
                     Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error),
                 };
-                let datagram = &buffer[..length];
-                if datagram.starts_with(b"GGP1") {
-                    let _ = node.guest_gateway_guest_datagram(from, discovery, datagram, wall, now);
-                    continue;
-                }
-                if datagram.starts_with(&wire::REGISTER_MAGIC) {
-                    if let Ok(register) = wire::Register::decode(datagram) {
-                        self.handle_registration(
-                            node,
-                            context,
-                            ReplyTarget {
-                                index: socket_index,
-                                discovery,
-                            },
-                            &register,
-                            from,
-                            wall,
-                        )?;
-                    }
-                    continue;
-                }
-                if datagram.starts_with(&wire::OFFER_MAGIC) {
-                    if let Ok(offer) = wire::Offer::decode(datagram)
-                        && self.accept_offer(node, context, socket_index, offer, wall, now)?
-                    {
-                        continue;
-                    }
-                    if self.dispatch_l3_datagram(discovery, datagram, from, wall, now)? {
-                        continue;
-                    }
-                    continue;
-                }
-                let Ok(query) = wire::Query::decode(datagram) else {
-                    let _ = self.dispatch_l3_datagram(discovery, datagram, from, wall, now)?;
-                    continue;
-                };
-                if query.network != node.trust.network || !self.rate_allow(from, wall) {
-                    continue;
-                }
-                if !query_time_valid(&query, wall) {
-                    continue;
-                }
-                if query.cookie == [0; 16] {
-                    // 首次请求只发无状态 Cookie；Guest 必须用该 Cookie 重签完整查询。
-                    if !query_signature_valid(&query) {
-                        continue;
-                    }
-                    let Ok(retry) = self.cookies.retry(scope, from, query.request, wall) else {
-                        continue;
-                    };
-                    let Ok(encoded) = retry.encode() else {
-                        continue;
-                    };
-                    self.send_reply(socket_index, &encoded, from)?;
-                    continue;
-                }
-                if !self.cookies.verify(scope, from, query.request, &query.cookie, wall) {
-                    if query_signature_valid(&query)
-                        && let Ok(retry) = self.cookies.retry(scope, from, query.request, wall)
-                        && let Ok(encoded) = retry.encode()
-                    {
-                        self.send_reply(socket_index, &encoded, from)?;
-                    }
-                    continue;
-                }
-                if !query_signature_valid(&query) {
-                    continue;
-                }
-                while self.seen.front().is_some_and(|seen| seen.expires <= wall) {
-                    self.seen.pop_front();
-                }
-                if let Some(seen) = self
-                    .seen
-                    .iter()
-                    .find(|seen| seen.guest == query.guest_public && seen.request == query.request)
-                {
-                    if seen.source == from {
-                        let reply = seen.reply.clone();
-                        self.send_reply(socket_index, &reply, from)?;
-                    }
-                    continue;
-                }
-                let signer = current_signer(node);
-                let mut reply = match self.answer_query(node, context, discovery, &signer, &query, wall, now) {
-                    Ok((proof, candidate)) => wire::Reply {
-                        network: query.network,
-                        request: query.request,
-                        status: wire::ReplyStatus::Ok,
-                        candidate: Some(candidate),
-                        proof: Some(proof),
-                        issuer: [0; 32],
-                        signature: [0; 64],
-                    },
-                    Err(_) => wire::Reply::unavailable(query.network, query.request),
-                };
-                reply.issuer = signer.public();
-                let input = reply.signing_input().map_err(|_| bad())?;
-                reply.signature = signer.sign(&input);
-                let encoded = reply.encode().map_err(|_| bad())?;
-                if self.seen.len() >= SEEN_LIMIT {
-                    self.seen.pop_front();
-                }
-                let seen = SeenQuery {
-                    guest: query.guest_public,
-                    request: query.request,
-                    source: from,
-                    expires: wall.saturating_add(SEEN_TTL_SECS),
-                    reply: encoded.clone(),
-                };
-                self.seen.push_back(seen);
-                self.send_reply(socket_index, &encoded, from)?;
+                let _ = self.handle_datagram(
+                    node,
+                    context,
+                    socket_index,
+                    discovery,
+                    from,
+                    &buffer[..length],
+                    wall,
+                    now,
+                )?;
             }
         }
         Ok(())
+    }
+
+    /// 处理来自实际 Member socket 的唯一读取循环交付的 Guest L3/GGP1 报文。
+    ///
+    /// 返回 `Ok(true)` 表示该报文已由 Guest L3 入口接管（包括按既有规则静默拒绝的
+    /// 控制帧），`Ok(false)` 表示不属于 L3 会话，交回 Member 普通入口继续校验。
+    pub(crate) fn handle_shared_datagram(
+        &mut self,
+        node: &mut Node,
+        local: SocketAddr,
+        from: SocketAddr,
+        datagram: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        let Some(socket_index) = self
+            .sockets
+            .iter()
+            .position(|socket| socket.is_shared() && socket.local_addr() == local)
+        else {
+            return Err(bad());
+        };
+        if now >= self.next_cookie_rotate {
+            self.cookies.rotate()?;
+            self.next_cookie_rotate = now.saturating_add(COOKIE_ROTATE_MS);
+        }
+        self.sockets[socket_index].record_accepted(from);
+        let policy = Arc::clone(&self.policy);
+        let context = ServiceContext {
+            policy: &policy,
+            device: self.device,
+        };
+        self.handle_datagram(node, &context, socket_index, local, from, datagram, wall, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_datagram(
+        &mut self,
+        node: &mut Node,
+        context: &ServiceContext,
+        socket_index: usize,
+        discovery: SocketAddr,
+        from: SocketAddr,
+        datagram: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        if datagram.starts_with(b"GGP1") {
+            let _ = node.guest_gateway_guest_datagram(from, discovery, datagram, wall, now);
+            return Ok(true);
+        }
+        if datagram.starts_with(&wire::REGISTER_MAGIC) {
+            if let Ok(register) = wire::Register::decode(datagram) {
+                self.handle_registration(
+                    node,
+                    context,
+                    ReplyTarget {
+                        index: socket_index,
+                        discovery,
+                    },
+                    &register,
+                    from,
+                    wall,
+                )?;
+            }
+            return Ok(true);
+        }
+        if datagram.starts_with(&wire::OFFER_MAGIC) {
+            if let Ok(offer) = wire::Offer::decode(datagram)
+                && self.accept_offer(node, context, socket_index, offer, wall, now)?
+            {
+                return Ok(true);
+            }
+            let _ = self.dispatch_l3_datagram(discovery, datagram, from, wall, now)?;
+            return Ok(true);
+        }
+        let Ok(query) = wire::Query::decode(datagram) else {
+            if datagram.starts_with(&wire::QUERY_MAGIC) {
+                return Ok(true);
+            }
+            return self.dispatch_l3_datagram(discovery, datagram, from, wall, now);
+        };
+        let scope = SessionScope::L3(node.trust.network).bytes();
+        if query.network != node.trust.network || !self.rate_allow(from, wall) {
+            return Ok(true);
+        }
+        if !query_time_valid(&query, wall) {
+            return Ok(true);
+        }
+        if query.cookie == [0; 16] {
+            // 首次请求只发无状态 Cookie；Guest 必须用该 Cookie 重签完整查询。
+            if !query_signature_valid(&query) {
+                return Ok(true);
+            }
+            let Ok(retry) = self.cookies.retry(scope, from, query.request, wall) else {
+                return Ok(true);
+            };
+            let Ok(encoded) = retry.encode() else {
+                return Ok(true);
+            };
+            self.send_reply(socket_index, &encoded, from)?;
+            return Ok(true);
+        }
+        if !self.cookies.verify(scope, from, query.request, &query.cookie, wall) {
+            if query_signature_valid(&query)
+                && let Ok(retry) = self.cookies.retry(scope, from, query.request, wall)
+                && let Ok(encoded) = retry.encode()
+            {
+                self.send_reply(socket_index, &encoded, from)?;
+            }
+            return Ok(true);
+        }
+        if !query_signature_valid(&query) {
+            return Ok(true);
+        }
+        while self.seen.front().is_some_and(|seen| seen.expires <= wall) {
+            self.seen.pop_front();
+        }
+        if let Some(seen) = self
+            .seen
+            .iter()
+            .find(|seen| seen.guest == query.guest_public && seen.request == query.request)
+        {
+            if seen.source == from {
+                let reply = seen.reply.clone();
+                self.send_reply(socket_index, &reply, from)?;
+            }
+            return Ok(true);
+        }
+        let signer = current_signer(node);
+        let mut reply = match self.answer_query(node, context, discovery, &signer, &query, wall, now) {
+            Ok((proof, candidate)) => wire::Reply {
+                network: query.network,
+                request: query.request,
+                status: wire::ReplyStatus::Ok,
+                candidate: Some(candidate),
+                proof: Some(proof),
+                issuer: [0; 32],
+                signature: [0; 64],
+            },
+            Err(_) => wire::Reply::unavailable(query.network, query.request),
+        };
+        reply.issuer = signer.public();
+        let input = reply.signing_input().map_err(|_| bad())?;
+        reply.signature = signer.sign(&input);
+        let encoded = reply.encode().map_err(|_| bad())?;
+        if self.seen.len() >= SEEN_LIMIT {
+            self.seen.pop_front();
+        }
+        let seen = SeenQuery {
+            guest: query.guest_public,
+            request: query.request,
+            source: from,
+            expires: wall.saturating_add(SEEN_TTL_SECS),
+            reply: encoded.clone(),
+        };
+        self.seen.push_back(seen);
+        self.send_reply(socket_index, &encoded, from)?;
+        Ok(true)
     }
 
     fn handle_registration(

@@ -117,10 +117,35 @@ mod socket {
         accepted: Mutex<BTreeMap<SocketAddr, Instant>>,
     }
 
+    /// 反射 Member 实际监听 socket 的发送端；接收仍由 Node 的唯一读取循环负责。
+    #[cfg(target_os = "linux")]
+    struct SharedUdpInner {
+        local: SocketAddr,
+        /// 复制自实际 Member 描述符；仅用于发送，不参与接收竞争。
+        socket: Mutex<Option<UdpSocket>>,
+        /// 原 `runtime::Io` 的生命周期围栏；Member socket 被替换或回收后拒绝继续发送。
+        lifetime: std::sync::Weak<()>,
+        authority: SharedAuthority,
+        accepted: Mutex<BTreeMap<SocketAddr, Instant>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    enum SharedAuthority {
+        Permit(Permit),
+        Policy(Arc<dyn bee_core::policy::TransportPolicy>),
+    }
+
+    #[derive(Clone)]
+    enum SenderInner {
+        Owned(Arc<PermitUdpInner>),
+        #[cfg(target_os = "linux")]
+        Shared(Arc<SharedUdpInner>),
+    }
+
     /// 共享同一授权 UDP socket 的可克隆发送端，不拥有接收循环。
     #[derive(Clone)]
     pub(crate) struct PermitUdpSender {
-        inner: Arc<PermitUdpInner>,
+        inner: SenderInner,
     }
 
     /// 拥有唯一接收循环的授权 UDP tuple。
@@ -138,37 +163,162 @@ mod socket {
     }
 
     impl PermitUdpSender {
+        #[cfg(target_os = "linux")]
+        pub(crate) fn shared(
+            socket: &crate::runtime::Io<UdpSocket>,
+            permit: Option<Permit>,
+            policy: Arc<dyn bee_core::policy::TransportPolicy>,
+            local: SocketAddr,
+        ) -> Result<Self> {
+            let cloned = socket.try_clone()?;
+            cloned.set_nonblocking(true)?;
+            if cloned.local_addr()? != local {
+                return Err(Error::Invalid("NATIVE_SOCKET_TUPLE"));
+            }
+            let authority = match permit {
+                Some(permit) => {
+                    platform::check_socket(&permit, &cloned)?;
+                    SharedAuthority::Permit(permit)
+                }
+                None => {
+                    policy.check_alive()?;
+                    policy.check_bind(bee_core::native::Protocol::Udp, local)?;
+                    SharedAuthority::Policy(policy)
+                }
+            };
+            Ok(Self {
+                inner: SenderInner::Shared(Arc::new(SharedUdpInner {
+                    local,
+                    socket: Mutex::new(Some(cloned)),
+                    lifetime: socket.lifetime(),
+                    authority,
+                    accepted: Mutex::new(BTreeMap::new()),
+                })),
+            })
+        }
+
         pub(crate) fn local_addr(&self) -> SocketAddr {
-            self.inner.local
+            match &self.inner {
+                SenderInner::Owned(inner) => inner.local,
+                #[cfg(target_os = "linux")]
+                SenderInner::Shared(inner) => inner.local,
+            }
         }
 
         /// 校验候选对端地址后再将其安装为会话对端。
         pub(crate) fn check_remote(&self, remote: SocketAddr) -> Result<()> {
-            let Some(permit) = &self.inner.permit else {
-                return Ok(());
-            };
-            self.inner.check()?;
-            platform::check_remote(permit, remote).map_err(|_| Error::Rpc(RpcFailure::PermissionDenied))
+            match &self.inner {
+                SenderInner::Owned(inner) => {
+                    let Some(permit) = &inner.permit else {
+                        return Ok(());
+                    };
+                    inner.check()?;
+                    platform::check_remote(permit, remote).map_err(|_| Error::Rpc(RpcFailure::PermissionDenied))
+                }
+                #[cfg(target_os = "linux")]
+                SenderInner::Shared(inner) => match &inner.authority {
+                    SharedAuthority::Permit(permit) => {
+                        let guard = inner
+                            .socket
+                            .lock()
+                            .map_err(|_| Error::Invalid("NATIVE_SOCKET_POISONED"))?;
+                        if inner.lifetime.upgrade().is_none() {
+                            return Err(Error::Invalid("NO_SOCKET"));
+                        }
+                        let socket = guard.as_ref().ok_or(Error::Invalid("NO_SOCKET"))?;
+                        platform::check_socket(permit, socket)?;
+                        platform::check_remote(permit, remote).map_err(|_| Error::Rpc(RpcFailure::PermissionDenied))
+                    }
+                    SharedAuthority::Policy(_) => Ok(()),
+                },
+            }
         }
 
         pub(crate) fn send_to(&self, peer: Option<NodeId>, remote: SocketAddr, bytes: &[u8]) -> Result<usize> {
-            if let Some(permit) = &self.inner.permit {
-                self.inner.check()?;
-                let allowed = platform::allowed(permit, peer, remote);
-                let accepted = peer.is_none()
-                    && self
-                        .inner
-                        .accepted
-                        .lock()
-                        .map_err(|_| Error::Invalid("NATIVE_ACCEPTED_POISONED"))?
-                        .get(&remote)
-                        .is_some_and(|deadline| *deadline > Instant::now());
-                if !allowed && !accepted {
-                    return Err(Error::Rpc(RpcFailure::PermissionDenied));
+            match &self.inner {
+                SenderInner::Owned(inner) => {
+                    if let Some(permit) = &inner.permit {
+                        inner.check()?;
+                        let allowed = platform::allowed(permit, peer, remote);
+                        let accepted = peer.is_none()
+                            && inner
+                                .accepted
+                                .lock()
+                                .map_err(|_| Error::Invalid("NATIVE_ACCEPTED_POISONED"))?
+                                .get(&remote)
+                                .is_some_and(|deadline| *deadline > Instant::now());
+                        if !allowed && !accepted {
+                            return Err(Error::Rpc(RpcFailure::PermissionDenied));
+                        }
+                        platform::charge_datagram(permit, bytes.len())?;
+                    }
+                    Ok(inner.socket.send_to(bytes, remote)?)
                 }
-                platform::charge_datagram(permit, bytes.len())?;
+                #[cfg(target_os = "linux")]
+                SenderInner::Shared(inner) => {
+                    if peer.is_some() {
+                        return Err(Error::Invalid("NATIVE_PEER_REQUIRED"));
+                    }
+                    let mut guard = inner
+                        .socket
+                        .lock()
+                        .map_err(|_| Error::Invalid("NATIVE_SOCKET_POISONED"))?;
+                    if inner.lifetime.upgrade().is_none() || guard.is_none() {
+                        guard.take();
+                        return Err(Error::Invalid("NO_SOCKET"));
+                    }
+                    let socket = guard.as_ref().expect("checked shared socket");
+                    match &inner.authority {
+                        SharedAuthority::Permit(permit) => {
+                            platform::check_socket(permit, socket)?;
+                            let allowed = platform::allowed(permit, None, remote);
+                            let accepted = inner
+                                .accepted
+                                .lock()
+                                .map_err(|_| Error::Invalid("NATIVE_ACCEPTED_POISONED"))?
+                                .get(&remote)
+                                .is_some_and(|deadline| *deadline > Instant::now());
+                            if !allowed && !accepted {
+                                return Err(Error::Rpc(RpcFailure::PermissionDenied));
+                            }
+                            platform::charge_datagram(permit, bytes.len())?;
+                        }
+                        SharedAuthority::Policy(policy) => {
+                            policy.check_alive()?;
+                            if policy.check_endpoint(bee_core::native::Protocol::Udp, remote).is_err() {
+                                return Err(Error::Rpc(RpcFailure::PermissionDenied));
+                            }
+                            policy.charge_datagram(bytes.len())?;
+                        }
+                    }
+                    Ok(socket.send_to(bytes, remote)?)
+                }
             }
-            Ok(self.inner.socket.send_to(bytes, remote)?)
+        }
+
+        /// 记录由共享 Member socket 接受的实际来源，供既有回包窗口使用。
+        pub(crate) fn record_accepted(&self, remote: SocketAddr) {
+            match &self.inner {
+                SenderInner::Owned(inner) => record_remote(&inner.accepted, remote),
+                #[cfg(target_os = "linux")]
+                SenderInner::Shared(inner) => {
+                    if matches!(&inner.authority, SharedAuthority::Permit(_)) {
+                        record_remote(&inner.accepted, remote);
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_remote(accepted: &Mutex<BTreeMap<SocketAddr, Instant>>, remote: SocketAddr) {
+        let now = Instant::now();
+        let mut accepted = match accepted.lock() {
+            Ok(accepted) => accepted,
+            Err(_) => return,
+        };
+        accepted.retain(|_, deadline| *deadline > now);
+        if accepted.contains_key(&remote) || accepted.len() < MAX_ACCEPTED_REMOTES {
+            accepted.insert(remote, now + ACCEPTED_REPLY_TTL);
         }
     }
 
@@ -220,7 +370,7 @@ mod socket {
 
         pub(crate) fn sender(&self) -> PermitUdpSender {
             PermitUdpSender {
-                inner: Arc::clone(&self.inner),
+                inner: SenderInner::Owned(Arc::clone(&self.inner)),
             }
         }
 
