@@ -324,6 +324,8 @@ Guest 主动注册使用 `L3N1` 载荷：`L3N1 || ver:u8=1 || network[6] || requ
 
 Member 主动发起的单流授权使用 `L3O1` 载荷：`L3O1 || ver:u8=1 || network[6] || proof[440]`，固定 451 字节；Guest 只接受来自可信 Member、证明目标为本机当前地址代次且通过独立信任根验证的 `L3P1`，并仅安装该外来流的回程；首个回包不得触发反向新建。既有会话续期时 Member 在自身 L3 socket 上重新签发同流证明并以 `L3O1` 投递，Guest 只接受既有会话对端地址上的续期，保持 Noise 会话与流表；过期、撤销或地址易主后旧 Offer 与缓存一律拒绝。
 
+精确解析入口只有 Guest 进程 stdin 的 `{"op":"resolve","name":NAME,"protocol":PROTOCOL,"source_port":SPORT,"destination_port":DPORT,"family":FAMILY}`：`NAME` 为单个精确名称（≤253 字节、规范化后匹配），`protocol` 支持 `tcp`/`udp`/`icmp`/`icmpv6`/`any` 或协议号，`destination_port` 可写 `port`，`family` 为 4/6 并按协议或本机地址选择缺省。它映射为一个精确名称 `L3Q1`，不会生成前缀或目录查询；成功回复是单个目标 `L3R1`（含最小 `L3P1` 与候选），失败/未授权/不可见统一为不可用且不泄露目标资料。pending resolve 最多 64 个，单次最多 10 秒、4 次尝试；Member 按来源限速（每源 10 秒 16 次、64 个来源）并按请求号去重 15 秒，证明≤30 秒。该解析与旧 `SERV` 服务 Grant/地址对分域：旧 `GuestGrant`/`guest_addresses` v1 仅服务旧 TCP 能力，不能作为 `L3P1` 或节点级 v2 地址的依据；迁移时保留旧服务限制、Consent、额度和历史数据，但需重新发布节点级地址与策略。
+
 ## 统一 Peering 对象
 
 统一跨网关系使用独立的签名对象与传输帧；整数按大端编码，地址为 `family:u8 || address[4 或 16]`，其中 4 为 IPv4、6 为 IPv6。Ed25519 签名均覆盖指定域前缀与对象正文，末尾固定 64 字节签名。

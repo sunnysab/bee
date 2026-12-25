@@ -29,6 +29,7 @@ use std::{
 use tokio::signal::unix::{SignalKind, signal};
 
 const MAX_PENDING_FLOWS: usize = 64;
+const MAX_PENDING_RESOLVES: usize = 64;
 const MAX_PENDING_PACKETS: usize = 32;
 const MAX_TUN_BATCH: usize = 64;
 const MAX_DELIVERY: usize = 32;
@@ -1182,6 +1183,9 @@ impl Runtime {
         now: u64,
     ) -> Result<()> {
         if !wire::valid_name(name) || !matches!(family, 4 | 6) {
+            return Err(bad());
+        }
+        if self.pending_resolves.len() >= MAX_PENDING_RESOLVES {
             return Err(bad());
         }
         let local = self.config.address_for(family).ok_or_else(bad)?;

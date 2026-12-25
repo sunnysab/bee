@@ -441,13 +441,19 @@ fn l3_trust(node: &Node, signer: &Identity) -> Result<L3Trust> {
 }
 
 impl MemberL3 {
-    pub(in crate::service) fn bind(binds: Vec<SocketAddr>) -> Result<Self> {
+    pub(in crate::service) fn bind(node: &Node, binds: Vec<SocketAddr>) -> Result<Self> {
         if binds.is_empty() || binds.len() > 2 {
             return Err(bad());
         }
         let mut sockets = Vec::with_capacity(binds.len());
         for bind in &binds {
-            let socket = UdpSocket::bind(bind)?;
+            let socket = match node.native_io.native.as_ref() {
+                #[cfg(target_os = "linux")]
+                Some(permit) => crate::native::bind_udp(permit, *bind)?,
+                #[cfg(not(target_os = "linux"))]
+                Some(_) => UdpSocket::bind(bind)?,
+                None => UdpSocket::bind(bind)?,
+            };
             socket.set_nonblocking(true)?;
             sockets.push(socket);
         }

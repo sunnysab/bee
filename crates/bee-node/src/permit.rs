@@ -28,6 +28,7 @@ use std::io::Read;
 #[cfg(any(test, feature = "isolated-kernel-fixture"))]
 use std::net::Ipv6Addr;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -177,6 +178,9 @@ struct RawInterface {
     name: String,
     index: u32,
     addresses: Vec<String>,
+    /// The protected declaration explicitly opts this interface into the virtual-link class.
+    #[serde(default, rename = "virtual")]
+    virtual_link: bool,
 }
 #[derive(Deserialize)]
 #[serde(try_from = "String")]
@@ -236,73 +240,81 @@ fn hosts(raw: Vec<RawHost>) -> Result<Vec<HostBinding>> {
         .collect()
 }
 impl RawSubject {
-    fn into_spec(
+    fn into_spec_with_virtual(
         self,
         network_id: NetworkId,
         pins: Option<Pins>,
         created_at: Option<u64>,
         expires_at: Option<u64>,
         hosts: Vec<HostBinding>,
-    ) -> Result<Spec> {
-        Ok(Spec {
-            network_id,
-            local_node_id: hex(&self.local_node_id)?,
-            pins,
-            created_at,
-            expires_at,
-            hosts,
-            interfaces: self
-                .interfaces
-                .into_iter()
-                .map(|i| {
-                    Ok(Interface {
-                        name: i.name,
-                        index: i.index,
-                        addresses: i.addresses.iter().map(|s| ip(s)).collect::<Result<_>>()?,
-                    })
+    ) -> Result<(Spec, BTreeSet<String>)> {
+        let mut virtual_interfaces = BTreeSet::new();
+        let interfaces = self
+            .interfaces
+            .into_iter()
+            .map(|i| {
+                if i.virtual_link {
+                    virtual_interfaces.insert(i.name.clone());
+                }
+                Ok(Interface {
+                    name: i.name,
+                    index: i.index,
+                    addresses: i.addresses.iter().map(|s| ip(s)).collect::<Result<_>>()?,
                 })
-                .collect::<Result<_>>()?,
-            allowed_endpoints: self
-                .allowed_endpoints
-                .into_iter()
-                .map(|e| {
-                    Ok(Endpoint {
-                        host: Host::new(&e.host)?,
-                        protocol: e.protocol.into(),
-                        address: socket(&e.address)?,
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((
+            Spec {
+                network_id,
+                local_node_id: hex(&self.local_node_id)?,
+                pins,
+                created_at,
+                expires_at,
+                hosts,
+                interfaces,
+                allowed_endpoints: self
+                    .allowed_endpoints
+                    .into_iter()
+                    .map(|e| {
+                        Ok(Endpoint {
+                            host: Host::new(&e.host)?,
+                            protocol: e.protocol.into(),
+                            address: socket(&e.address)?,
+                        })
                     })
-                })
-                .collect::<Result<_>>()?,
-            listeners: self
-                .listeners
-                .into_iter()
-                .map(|l| {
-                    Ok(Listener {
-                        protocol: l.protocol.into(),
-                        address: socket(&l.address)?,
-                        sources: l
-                            .sources
-                            .into_iter()
-                            .map(|s| {
-                                Ok(Source {
-                                    network: ip(&s.network)?,
-                                    prefix: s.prefix,
+                    .collect::<Result<_>>()?,
+                listeners: self
+                    .listeners
+                    .into_iter()
+                    .map(|l| {
+                        Ok(Listener {
+                            protocol: l.protocol.into(),
+                            address: socket(&l.address)?,
+                            sources: l
+                                .sources
+                                .into_iter()
+                                .map(|s| {
+                                    Ok(Source {
+                                        network: ip(&s.network)?,
+                                        prefix: s.prefix,
+                                    })
                                 })
-                            })
-                            .collect::<Result<_>>()?,
+                                .collect::<Result<_>>()?,
+                        })
                     })
-                })
-                .collect::<Result<_>>()?,
-            limits: Limits {
-                max_connections: self.max_connections,
-                max_bytes_per_second: self.max_bytes_per_second,
-                control_objects_per_second: self.control_objects_per_second,
+                    .collect::<Result<_>>()?,
+                limits: Limits {
+                    max_connections: self.max_connections,
+                    max_bytes_per_second: self.max_bytes_per_second,
+                    control_objects_per_second: self.control_objects_per_second,
+                },
+                cleanup_id: optional_cleanup(self.cleanup_id)?,
+                public_dht: self.public_dht,
+                discovery_peers: self.discovery_peers,
+                gateway_mapping: self.gateway_mapping.map(RawGatewayMapping::into_mapping).transpose()?,
             },
-            cleanup_id: optional_cleanup(self.cleanup_id)?,
-            public_dht: self.public_dht,
-            discovery_peers: self.discovery_peers,
-            gateway_mapping: self.gateway_mapping.map(RawGatewayMapping::into_mapping).transpose()?,
-        })
+            virtual_interfaces,
+        ))
     }
 }
 /// Provenance pins are all-or-nothing: a declaration either records all three digests or none.
@@ -327,7 +339,11 @@ fn optional_cleanup(value: Option<String>) -> Result<Option<[u8; 16]>> {
 }
 
 impl RawPermit {
+    #[cfg(test)]
     fn into_spec(self) -> Result<Spec> {
+        Ok(self.into_spec_with_virtual()?.0)
+    }
+    fn into_spec_with_virtual(self) -> Result<(Spec, BTreeSet<String>)> {
         require(self.version == 1, "NATIVE_SCHEMA")?;
         // `purpose` is read here so an operator label stays part of the accepted schema; it never
         // selects a behaviour, which is why its value is not compared with anything.
@@ -350,7 +366,7 @@ impl RawPermit {
             discovery_peers: self.discovery_peers,
             gateway_mapping: self.gateway_mapping,
         };
-        subject.into_spec(
+        subject.into_spec_with_virtual(
             hex(&self.network_id)?,
             pins,
             self.created_at,
@@ -365,16 +381,24 @@ impl RawPermit {
 /// Failure is a refusal, never a downgrade: a permit that is malformed, out of date, addressed to
 /// another node or outside its own rate ceilings is an error, and the caller is then left with no
 /// policy at all.
+#[cfg(test)]
 pub(crate) fn authorized_spec(bytes: &[u8], actual_network: NetworkId, actual_local: NodeId) -> Result<Spec> {
-    let spec = parse::<RawPermit>(bytes)?.into_spec()?;
+    Ok(authorized_spec_with_virtual(bytes, actual_network, actual_local)?.0)
+}
+pub(crate) fn authorized_spec_with_virtual(
+    bytes: &[u8],
+    actual_network: NetworkId,
+    actual_local: NodeId,
+) -> Result<(Spec, BTreeSet<String>)> {
+    let (spec, virtual_interfaces) = parse::<RawPermit>(bytes)?.into_spec_with_virtual()?;
     require(
         spec.network_id == actual_network && spec.local_node_id == actual_local,
         "NATIVE_IDENTITY_CONTEXT",
     )?;
     // The declaration has to stand on its own: the same address, count and rate rules any derived
     // spec must satisfy are applied to the document itself.
-    NativePermit::authorize(spec.clone(), &spec)?;
-    Ok(spec)
+    NativePermit::authorize_with_virtual(spec.clone(), &spec, virtual_interfaces.iter().cloned().collect())?;
+    Ok((spec, virtual_interfaces))
 }
 
 fn check_file_metadata(metadata: &std::fs::Metadata, euid: u32) -> Result<()> {
@@ -406,6 +430,7 @@ struct Observed {
     index: u32,
     addresses: BTreeSet<IpAddr>,
     physical: bool,
+    virtual_link: bool,
 }
 /// One interface as the kernel reports it; `physical` is the production device-symlink fact and
 /// `loopback` the real `IFF_LOOPBACK` flag, so neither can be claimed by a JSON label.
@@ -413,6 +438,7 @@ struct Kernel {
     index: u32,
     addresses: BTreeSet<IpAddr>,
     physical: bool,
+    virtual_link: bool,
     #[cfg(feature = "isolated-kernel-fixture")]
     ipv6_complete: bool,
     #[cfg(feature = "isolated-kernel-fixture")]
@@ -429,12 +455,19 @@ struct Kernel {
 /// IPv6 link-local is the one documented exemption: the kernel adds `fe80::/10` to every up
 /// interface by itself, and the declaration grammar refuses to name it, so it can never be
 /// declared and can never be evidence of drift.
+#[cfg(test)]
 fn check_observed(interface: &Interface, observed: &Observed) -> Result<()> {
+    check_observed_with_virtual(interface, observed, false)
+}
+fn check_observed_with_virtual(interface: &Interface, observed: &Observed, allow_virtual: bool) -> Result<()> {
     require(interface.name == observed.name, "NATIVE_OS_NAME")?;
     require(interface.index == observed.index, "NATIVE_OS_INDEX")?;
-    // The device class is the whole point: a virtual link is never physical, whatever the permit
-    // says about its addresses.
-    require(observed.physical, "NATIVE_OS_PHYSICAL")?;
+    // Physical interfaces pass without an opt-in. A virtual interface is accepted only when the
+    // protected declaration explicitly opted that name in and the kernel reports a virtual link.
+    require(
+        observed.physical || (allow_virtual && observed.virtual_link),
+        "NATIVE_OS_PHYSICAL",
+    )?;
     require(
         interface
             .addresses
@@ -494,10 +527,12 @@ fn kernel_reference(interface: &Interface) -> Result<Kernel> {
             .join("device")
             .try_exists()
             .map_err(|_| Error::Invalid("NATIVE_OS_DEVICE"))?;
+    let virtual_link = virtual_link(&interface.name, index)?;
     Ok(Kernel {
         index,
         addresses,
         physical,
+        virtual_link,
         #[cfg(feature = "isolated-kernel-fixture")]
         ipv6_complete: true,
         #[cfg(feature = "isolated-kernel-fixture")]
@@ -512,6 +547,7 @@ fn observe(interface: &Interface) -> Result<Observed> {
             index: interface.index,
             addresses: interface.addresses.iter().copied().collect(),
             physical: true,
+            virtual_link: false,
         });
     }
     // The production policy rejects loopback by name before any OS fact is read.
@@ -522,7 +558,66 @@ fn observe(interface: &Interface) -> Result<Observed> {
         index: actual.index,
         addresses: actual.addresses,
         physical: actual.physical,
+        virtual_link: actual.virtual_link,
     })
+}
+
+const ETHTOOL_GDRVINFO: libc::c_uint = 0x0000_0003;
+const SIOCETHTOOL: libc::c_ulong = 0x8946;
+
+#[repr(C)]
+struct EthtoolDrvinfo {
+    cmd: libc::c_uint,
+    driver: [libc::c_char; 32],
+    version: [libc::c_char; 32],
+    fw_version: [libc::c_char; 32],
+    bus_info: [libc::c_char; 32],
+    erom_version: [libc::c_char; 32],
+    reserved2: [libc::c_char; 12],
+    n_priv_flags: libc::c_uint,
+    n_stats: libc::c_uint,
+    testinfo_len: libc::c_uint,
+    eedump_len: libc::c_uint,
+    regdump_len: libc::c_uint,
+}
+
+fn virtual_link_driver(name: &str) -> Result<bool> {
+    // A network namespace does not automatically remount sysfs; query the interface's driver in
+    // the current namespace so a private veth is recognized without trusting a stale sysfs mount.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    require(fd >= 0, "NATIVE_OS_DEVICE")?;
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let mut info: EthtoolDrvinfo = unsafe { std::mem::zeroed() };
+    info.cmd = ETHTOOL_GDRVINFO;
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, src) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *dst = src as libc::c_char;
+    }
+    request.ifr_ifru.ifru_data = (&mut info as *mut EthtoolDrvinfo).cast();
+    let result = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&fd), SIOCETHTOOL as _, &mut request) };
+    if result != 0 {
+        return Ok(false);
+    }
+    let driver = unsafe { std::ffi::CStr::from_ptr(info.driver.as_ptr()) }.to_bytes();
+    Ok(driver == b"veth")
+}
+
+fn virtual_link(name: &str, index: u32) -> Result<bool> {
+    if virtual_link_driver(name)? {
+        return Ok(true);
+    }
+    let path = Path::new("/sys/class/net").join(name).join("iflink");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let link = text
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| Error::Invalid("NATIVE_OS_DEVICE"))?;
+            Ok(link != 0 && link != index)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Error::Invalid("NATIVE_OS_DEVICE")),
+    }
 }
 
 /// Evidence that a policy value came from this crate's own permit loader.
@@ -587,7 +682,11 @@ impl HostPermit {
             }
         }
         for interface in self.native.interfaces() {
-            check_observed(interface, &observe(interface)?)?;
+            check_observed_with_virtual(
+                interface,
+                &observe(interface)?,
+                self.native.is_virtual_interface(&interface.name),
+            )?;
         }
         Ok(())
     }
@@ -762,9 +861,10 @@ impl TransportPolicy for HostPermit {
 /// outside its own ceilings, or whose interfaces and namespace do not match this process is
 /// refused, and no policy is produced.
 pub fn load(path: &Path, actual_network: NetworkId, actual_local: NodeId) -> Result<HostPermit> {
-    let spec = authorized_spec(&read_protected(path)?, actual_network, actual_local)?;
+    let (spec, virtual_interfaces) =
+        authorized_spec_with_virtual(&read_protected(path)?, actual_network, actual_local)?;
     let permit = HostPermit {
-        native: NativePermit::authorize(spec.clone(), &spec)?,
+        native: NativePermit::authorize_with_virtual(spec.clone(), &spec, virtual_interfaces.into_iter().collect())?,
     };
     permit.check()?;
     // The loader hands out the adoption token only after the declaration matched this process,
@@ -1371,6 +1471,7 @@ pub(crate) mod tests {
             index: interface.index,
             addresses: interface.addresses.iter().copied().collect(),
             physical: true,
+            virtual_link: false,
         };
         assert!(check_observed(&interface, &observed).is_ok());
         // Every refusal names its own predicate: a device-class mismatch must never be reported as
@@ -1458,6 +1559,7 @@ pub(crate) mod tests {
             index: lo.index,
             addresses: kernel.addresses.clone(),
             physical: kernel.physical,
+            virtual_link: kernel.virtual_link,
         };
         assert!(matches!(
             check_observed(&lo, &observed),

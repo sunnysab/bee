@@ -745,6 +745,8 @@ struct Inner {
     isolated_dht: Vec<SocketAddrV4>,
     /// Bounded original reservations survive a subject narrowing its endpoint subset.
     authority_endpoints: Vec<Endpoint>,
+    /// Interface names the protected declaration explicitly authorizes as virtual.
+    virtual_interfaces: BTreeSet<String>,
     topology: Topology,
     #[cfg(any(test, feature = "isolated-kernel-fixture"))]
     fixture: Option<Fixture>,
@@ -783,6 +785,33 @@ impl NativePermit {
             .map_err(|error| Error::Io(std::io::Error::other(error)))?;
         Self::authorize_at(spec, authority, wall, Instant::now())
     }
+    /// Authorize an otherwise validated declaration that explicitly names virtual interfaces.
+    ///
+    /// The loader must still compare those declarations with the live namespace and socket
+    /// topology; this entry point only carries the operator's explicit interface-class opt-in.
+    pub fn authorize_with_virtual(spec: Spec, authority: &Spec, virtual_interfaces: Vec<String>) -> Result<Self> {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| Error::Io(std::io::Error::other(error)))?;
+        let virtuals = virtual_interfaces.into_iter().collect::<BTreeSet<_>>();
+        require(
+            virtuals
+                .iter()
+                .all(|name| spec.interfaces.iter().any(|interface| &interface.name == name)),
+            Error::Rpc(crate::RpcFailure::PermissionDenied),
+        )?;
+        Self::mint(
+            spec,
+            authority,
+            Topology::Normal,
+            #[cfg(any(test, feature = "isolated-kernel-fixture"))]
+            None,
+            wall,
+            Instant::now(),
+            Vec::new(),
+            virtuals,
+        )
+    }
     /// Isolated fixture without the isolated DHT role; the common case.
     #[cfg(any(test, feature = "isolated-kernel-fixture"))]
     pub fn authorize_isolated_fixture(spec: Spec, authority: &Spec, fixture: Fixture) -> Result<Self> {
@@ -818,6 +847,7 @@ impl NativePermit {
                 wall,
                 Instant::now(),
                 isolated_dht,
+                BTreeSet::new(),
             )
         }
     }
@@ -831,12 +861,14 @@ impl NativePermit {
             wall,
             tick,
             Vec::new(),
+            BTreeSet::new(),
         )
     }
     /// Build one shared permit from a validated declaration pair.
     ///
     /// `wall` is sampled exactly once by the caller and converted into a monotonic deadline
     /// here, so a later wall-clock step cannot retire a live permit.
+    #[allow(clippy::too_many_arguments)]
     fn mint(
         spec: Spec,
         authority: &Spec,
@@ -845,6 +877,7 @@ impl NativePermit {
         wall: Duration,
         tick: Instant,
         isolated_dht: Vec<SocketAddrV4>,
+        virtual_interfaces: BTreeSet<String>,
     ) -> Result<Self> {
         #[cfg(any(test, feature = "isolated-kernel-fixture"))]
         check_namespace(topology, fixture)?;
@@ -908,6 +941,7 @@ impl NativePermit {
                 },
                 spec,
                 authority_endpoints: authority.allowed_endpoints.clone(),
+                virtual_interfaces,
                 topology,
                 #[cfg(any(test, feature = "isolated-kernel-fixture"))]
                 fixture,
@@ -1016,6 +1050,10 @@ impl NativePermit {
     /// Immutable declared metadata; observing it does not authorize an OS operation.
     pub fn interfaces(&self) -> &[Interface] {
         &self.inner.spec.interfaces
+    }
+    /// Whether the protected declaration explicitly opted this interface into the virtual class.
+    pub fn is_virtual_interface(&self, name: &str) -> bool {
+        self.inner.virtual_interfaces.contains(name)
     }
     /// Recorded isolated-namespace identity; `Some` only for a fixture permit.
     #[cfg(any(test, feature = "isolated-kernel-fixture"))]
@@ -3012,6 +3050,7 @@ mod tests {
                 wall,
                 Instant::now(),
                 Vec::new(),
+                BTreeSet::new(),
             )
         };
         let permit = normal(None).expect("the production topology needs no namespace facts");
@@ -3030,6 +3069,7 @@ mod tests {
                 wall,
                 Instant::now(),
                 Vec::new(),
+                BTreeSet::new(),
             ),
             Err(Error::Decode(crate::DecodeError::InvalidValue {
                 field: "fixture namespace",
@@ -3068,6 +3108,7 @@ mod tests {
                     wall,
                     Instant::now(),
                     Vec::new(),
+                    BTreeSet::new(),
                 ),
                 Err(Error::Decode(crate::DecodeError::InvalidValue {
                     field: "fixture namespace",
@@ -3195,6 +3236,7 @@ mod tests {
             wall,
             t,
             Vec::new(),
+            BTreeSet::new(),
         )
         .unwrap();
         let c = p.clone();

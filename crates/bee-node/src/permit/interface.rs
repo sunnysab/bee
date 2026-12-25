@@ -201,11 +201,13 @@ pub(super) fn kernel(interface: &Interface) -> Result<Kernel> {
             .join("device")
             .try_exists()
             .map_err(|_| Error::Invalid("NATIVE_OS_DEVICE"))?;
+    let virtual_link = super::virtual_link(&interface.name, index)?;
     self::index(&fd, &interface.name, interface.index)?;
     Ok(Kernel {
         index,
         addresses,
         physical,
+        virtual_link,
         #[cfg(feature = "isolated-kernel-fixture")]
         ipv6_complete,
         #[cfg(feature = "isolated-kernel-fixture")]

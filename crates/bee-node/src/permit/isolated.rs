@@ -184,6 +184,7 @@ fn incomplete_ipv6_cannot_hide_an_unapproved_fixture_address() {
         index: 1,
         addresses: declared.addresses.iter().copied().collect(),
         physical: false,
+        virtual_link: false,
         ipv6_complete: true,
         loopback: true,
     };

@@ -36,6 +36,8 @@ TUN MTU 保持 1280。超出已签预算时重新分片发送，不能让中继�
 
 Guest 证明与成员身份分离：私有双 Noise、专用 READY 和 deliver-only Label，不进入普通成员 Trust、Gossip、路径或管理。每项 capability 独立绑定资源、成员、端口、方向、当前策略头、地址对和额度。反向 Member→Guest 还须匹配 Guest 本机后端与签名 Consent；接纳及每次投递重验当前授权与额度，必须先持久预留字节再发送或交付。可靠承载的末段重传不扩大权限：仅在原窗口内处理完成状态的确认，撤销后关闭对应入口、流与专用 socket。Exposure 不提供 Mesh 身份，须有特定服务的租约、策略和本机许可；公网绑定仍需明确允许，后端负责应用认证。[服务与 Guest 决策](adr/service-and-guest.md)与[Guest 使用指南](guest-runtime.md)分别说明设计及操作。
 
+节点级 L3 的最小证明 `L3P1` 与旧 `SERV` TCP `GuestGrant` 分域独立：`L3P1` 绑定两端主体、地址代次、协议/端口、授权引用、生成号、策略版本、时间窗和可信签发方，旧 Grant capability、Consent 或服务端口授权不能作为 L3 通行证使用。Guest 只按精确 IP 或单个精确名称向可信 Member 发起 `L3Q1`（`guest` stdin 的 `resolve` 命令），回复只含单个目标的证明和候选；未授权、不存在和不可见返回相同不可用结果，不提供批量枚举、前缀展开或整目录订阅。查询有界（pending resolve 64、单次 10 秒/最多 4 次重试），Member 按来源限速并去重，证明不超过 30 秒；旧服务限制、反向 Consent、额度和历史数据保留，但迁移不能把旧 Grant 声明为 L3 授权。节点级地址与 `guest_l3_bind` 的非回环监听仍需精确主机策略和 `packet_acl`，具体编码与字段见[协议编码](protocol-encoding.md#l3-最小授权证明)。
+
 ## 治理、同步与 IPAM
 
 管理员持钥与成员数据权解耦。作者签名提案、能力证明和因果父引用仍须校验；只有治理根连续确认、原子持久化并完整物化的视图才供 DATA/Relay、服务及 IPAM 使用。反熵以本机连续 head 推进，远端 Ack 或单方面 head 不算本机提交；待依赖对象只在有界表中保存。冲突根 seal、损坏槽或不匹配快照不能降级到旧允许。物化失败与提交失败要区分，不能把持久提交当成内核路由完成。[治理决策](adr/governance.md)说明 authority、作用域和失败策略。

@@ -67,7 +67,9 @@ impl Member {
             }
             None => None,
         };
-        let l3 = (!l3_bind.is_empty()).then(|| MemberL3::bind(l3_bind)).transpose()?;
+        let l3 = (!l3_bind.is_empty())
+            .then(|| MemberL3::bind(node, l3_bind))
+            .transpose()?;
         // Guest 通道没有协商 MTU，保持 IPv6 最低值。
         let file = create_exclusive_with_mtu("bee-guest0", false, MTU)?;
         let device = Device::current()?;

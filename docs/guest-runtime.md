@@ -1,6 +1,6 @@
 # 受限 Guest 运行时
 
-Guest 只取得具体 TCP 资源、目标成员、端口和单一方向的能力，不加入成员 Trust、Gossip、路径规划或治理，不转发普通成员数据，也不提供 Guest VIP 或任意三层路由。接入证据和逐帧授权见[协议行为](protocol.md#服务和-guest)。
+Guest 的旧服务能力只取得具体 TCP 资源、目标成员、端口和单一方向的能力；节点级 L3 Guest 作为受限三层终点，按精确目标、协议、端口和策略收发，不能转发他人流量。两者都不加入成员 Trust、Gossip、路径规划或治理，不提供 Guest VIP 或任意三层路由。接入证据和逐帧授权见[协议行为](protocol.md#服务和-guest)。
 
 ## 启用成员侧入口
 
@@ -18,7 +18,7 @@ guest_bind = "127.0.0.1:47823"
 guest_l3_bind = "127.0.0.1:47824"
 ```
 
-该地址必须是非未指定 IP 和字面端口；不带 `--policy FILE` 时只能 loopback，带策略时按 UDP listener 校验。可写单个地址或最多两项的地址数组（IPv4 与 IPv6 各一项），两族共用同一发现端口和证明语义。Member 在管理视图中以当前节点管理签名者签发最短流证明，只按本次精确目标 IP/名称与当前网络包 ACL 判定，不导出成员表、地址池或策略祖先。证明有效期不超过 30 秒，Guest 到期前按同一流续期；Member→Guest 流由 Member 续发最小 Offer，Guest 只接受既有会话对端地址上的续期并保持既有会话。撤销、地址代次变化或 ACL 拒绝会在下一次校验关闭对应会话。Member 侧只安装指向该 Guest 地址的 `/32` 或 `/128` 回程路由，不安装默认路由。
+该地址必须是非未指定 IP 和字面端口；不带 `--policy FILE` 时只能 loopback，带策略时按 UDP listener 校验。可写单个地址或最多两项的地址数组（IPv4 与 IPv6 各一项），两族共用同一发现端口和证明语义。使用私有隔离 veth 等虚拟接口时，受保护策略的对应 `interfaces` 条目必须显式写 `virtual = true`；未标记的条目仍只接受物理设备，且策略必须精确列出该 UDP listener、接口和来源范围，实际监听通过同一策略绑定，不能仅凭策略文件存在绕过许可。Member 在管理视图中以当前节点管理签名者签发最短流证明，只按本次精确目标 IP/名称与当前网络包 ACL 判定，不导出成员表、地址池或策略祖先。证明有效期不超过 30 秒，Guest 到期前按同一流续期；Member→Guest 流由 Member 续发最小 Offer，Guest 只接受既有会话对端地址上的续期并保持既有会话。撤销、地址代次变化或 ACL 拒绝会在下一次校验关闭对应会话。Member 侧只安装指向该 Guest 地址的 `/32` 或 `/128` 回程路由，不安装默认路由。
 
 ## 身份、授权与证明
 
@@ -63,7 +63,7 @@ bee guest run [--policy FILE] [--json] <config>
 
 常驻模式下，SIGINT/SIGTERM 和 `{"op":"stop"}` 会停止接收新工作并走实际清理后退出；stdin EOF 不停止常驻进程。配置了 `duration_seconds` 的限时模式保留到期退出和 stdin EOF 停止语义，便于实验脚本收尾。两种模式都只在各项能力的真实授权有效期内工作，进程继续运行不会延长 Grant、策略、凭证或地址期限。
 
-Guest stdin 接受逐行 JSON：`{"op":"status"}`、`{"op":"stop_cap","index":0}`、`{"op":"stop"}`。`status` 给出 `member4/member6`、`guest4/guest6` 和签名端口；Guest→Member 访问该 cap 的 Member leaf 与端口，Member→Guest 仅由授权 Member 连接对应 Guest leaf 与端口。反向需要 Guest 明确配置后端并创建 Consent；缺映射时不产生 Consent。`stop_cap` 只停对应项，不授予反向权利。该 stdin 行协议只属于 Guest 进程，独立于成员的版本化本地控制 RPC；Guest 在入口把命令解析为类型化命令，事件与状态由类型化记录在输出边界编码。
+Guest stdin 接受逐行 JSON：`{"op":"status"}`、`{"op":"stop_cap","index":0}`、`{"op":"stop"}`，以及节点级 L3 的精确解析命令 `{"op":"resolve","name":"target.example","protocol":"tcp","source_port":49152,"destination_port":443,"family":4}`。`resolve` 只接受一个精确主机名，`protocol` 可为 `tcp`、`udp`、`icmp`、`icmpv6` 或 `any`（也可用协议号），`destination_port`（别名 `port`）缺省为 0，`source_port` 在 TCP/UDP 缺省为 1、其他协议为 0，`family` 可为 4 或 6 并按协议/本机地址选择缺省；成功输出 `guest_resolved`，包含 `name`、`available`、`address`、`candidate`、`target`、`public`、`expires`，未授权、不存在或不可见统一返回 `available:false` 且地址/证明/候选字段为 `null`。该命令只向可信 Member 查询本次精确目标，不提供批量枚举、前缀展开、整目录订阅或管理 RPC 入口；每次查询独立，最多 64 个 pending resolve，单次 10 秒内最多 4 次重试，Member 按来源限速并去重，证明最长 30 秒。`status` 给出 `member4/member6`、`guest4/guest6` 和签名端口；Guest→Member 访问该 cap 的 Member leaf 与端口，Member→Guest 仅由授权 Member 连接对应 Guest leaf 与端口。反向需要 Guest 明确配置后端并创建 Consent；缺映射时不产生 Consent。`stop_cap` 只停对应项，不授予反向权利。该 stdin 行协议只属于 Guest 进程，独立于成员的版本化本地控制 RPC；Guest 在入口把命令解析为类型化命令，事件与状态由类型化记录在输出边界编码。
 
 配置 `credential_pin` 后，同一 Grant 的凭证变化可就地更新；同 lineage 的后续 Grant 沿用额度，不因续期重置。Grant 撤销关闭对应能力，Guest 撤销关闭该身份的能力并退役 GuestID。拉取只由已准备好 ACTIVE 地址对的受管目标成员提供；协议见[Guest 凭证拉取](protocol-encoding.md#guest-凭证拉取)。
 
@@ -101,6 +101,10 @@ names = { "server.bee" = "172.29.0.1" }
 启动后 Guest 在每个配置地址族上建立随机端口监听，并用自身签名向可信 Member 注册这个仅供 Member 主动来访的物理端点；注册只暴露可达性，不授予业务权限，Member 仍按当前包 ACL 签发最短证明。首个 TUN 包按精确目标 IP（或配置的精确名称）向可信 Member 发起带 Guest 签名、5 秒时效和一次性随机请求号的查询；首次请求只换取源地址绑定的无状态 Cookie，随后重签同一请求，Member 按源限速并按请求去重，只返回单个目标的签名应答、最小 `L3P1` 证明和物理候选。失败或超时直接丢弃首包，绝不回退到宿主明文路由；Member 主动发起的首包则先验证注册与目标/ACL，再通过 Offer 与最小证明建立同一套 Noise 会话。Guest 收到外来授权流后只安装该流的回程和必要路由，首个回包不会触发反向新建授权。
 
 当前限制：Member→Guest 的续期 Offer 是单向通知（无独立确认），UDP 持续丢失时需等旧证明过期后重新建流；host 模式下的注册与短期证明也需要可信 Member 持续可验证。撤销、地址易主和过期证明会在下一次轮询检查关闭会话，清除对应流表与路由，不影响其他 Guest 流。
+
+## 精确解析、限制与迁移
+
+L3 节点地址不是旧 `GuestGrant` capability 的替代字段：`guest_addresses` 以 `mesh-guest-address-authority-v2` 绑定 Guest 公钥和节点级地址，旧服务 Grant、capability 和 `mesh-guest-address-authority-v1` 地址对仍只服务于原 TCP 服务模式，不能作为 `L3P1` 证明或节点级地址使用的依据。旧服务的资源所有权、反向 Consent 和额度限制保持不变；已有 Grant、绑定、地址与运行时数据不要求删除或改写，但也不能把它们声明为已经具备 L3 授权。启用节点级 L3 需另行发布 Guest 地址、授予精确 `packet_acl`（或等价策略），并为目标 Member 配置 `guest_l3_bind`；管理员应按当前视图确认 ACTIVE 地址和材料，旧数据保留在现场历史中。Guest 侧没有导出全网成员表、地址池或策略祖先的入口，解析结果只含本次目标的最小字段；诊断失败原因留在有权限的管理端。
 
 ## 限额与回收
 
