@@ -5,6 +5,7 @@
 //! 完成目录回复/双边访问凭据校验、关系 Noise 握手、流授权与 TUN 投递。
 
 use crate::Node;
+use crate::udp::PermitUdp;
 use bee_core::{
     Error, NetworkId, NodeId, Result, RpcFailure,
     identity::{self, Identity},
@@ -29,7 +30,7 @@ use bee_core::{
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::ErrorKind,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
 
@@ -760,7 +761,7 @@ pub(crate) struct GuestPeering {
     addresses: Vec<IpAddr>,
     bootstrap: SocketAddr,
     routes: Vec<CidrPrefix>,
-    socket: UdpSocket,
+    socket: PermitUdp,
     registered: bool,
     registration_expires: u64,
     next_register: u64,
@@ -868,6 +869,7 @@ impl GuestPeering {
         self.routes.iter().any(|route| route.contains(destination))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         identity: Arc<Identity>,
         network: NetworkId,
@@ -876,6 +878,7 @@ impl GuestPeering {
         bootstrap: SocketAddr,
         routes: Vec<CidrPrefix>,
         _names: BTreeMap<String, IpAddr>,
+        socket: PermitUdp,
     ) -> Result<Self> {
         if roots.is_empty() || roots.len() > 4 || roots.contains(&[0; 32]) {
             return Err(Error::Invalid("GUEST_PEERING_ROOTS"));
@@ -886,15 +889,12 @@ impl GuestPeering {
         if bootstrap.ip().is_unspecified() || bootstrap.port() == 0 {
             return Err(Error::Invalid("GUEST_PEERING_CONFIG"));
         }
-        // 物理 UDP socket 按引导成员地址族绑定；内层 Guest 地址可在另一地址族，
+        // 物理 UDP socket 的地址族必须对应引导端点；内层 Guest 地址可在另一地址族，
         // flow、PAC/PMC 与 TUN 投递始终使用内层地址。
-        let bind = if bootstrap.is_ipv4() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        };
-        let socket = UdpSocket::bind(bind)?;
-        socket.set_nonblocking(true)?;
+        if socket.local_addr().is_ipv4() != bootstrap.is_ipv4() {
+            return Err(Error::Invalid("GUEST_PEERING_CONFIG"));
+        }
+        socket.sender().check_remote(bootstrap)?;
         Ok(Self {
             identity,
             network,
@@ -935,14 +935,15 @@ impl GuestPeering {
         let message_id = self.message_id();
         let chunks = encode_gg(kind, message_id, body)?;
         for chunk in chunks {
-            match self.socket.send_to(&chunk, self.bootstrap) {
+            match self.socket.send_to(None, self.bootstrap, &chunk) {
                 Ok(length) if length == chunk.len() => {}
                 Ok(_) => return Err(Error::Invalid("GUEST_PEERING_SHORT_WRITE")),
-                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                Err(Error::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                     let _ = now;
                     return Ok(());
                 }
-                Err(error) => return Err(error.into()),
+                Err(Error::Rpc(RpcFailure::PermissionDenied)) => return Ok(()),
+                Err(error) => return Err(error),
             }
         }
         Ok(())
@@ -998,7 +999,7 @@ impl GuestPeering {
         let message_id = self.message_id();
         let wire = encode_gg(GG_KIND_FLOW_REQUEST, message_id, &request.encode()?)?;
         for chunk in &wire {
-            let _ = self.socket.send_to(chunk, self.bootstrap);
+            let _ = self.socket.send_to(None, self.bootstrap, chunk);
         }
         let mut packets = VecDeque::new();
         packets.push_back(packet);
@@ -1557,7 +1558,18 @@ impl GuestPeering {
     ) -> Result<()> {
         let peer = peer_subject.id();
         let key = (relation, peer);
-        if expires <= wall || (endpoint.is_none() && relay_session.is_none()) {
+        if expires <= wall {
+            return Ok(());
+        }
+        let mut endpoint = match endpoint {
+            Some(endpoint) => match self.socket.sender().check_remote(endpoint) {
+                Ok(()) => Some(endpoint),
+                Err(Error::Rpc(RpcFailure::PermissionDenied)) => None,
+                Err(error) => return Err(error),
+            },
+            None => None,
+        };
+        if endpoint.is_none() && relay_session.is_none() {
             return Ok(());
         }
         if endpoint.is_some() && self.direct_peers.get(&key).is_some_and(|peer| peer.expires > wall) {
@@ -1574,8 +1586,18 @@ impl GuestPeering {
             message: first,
         }
         .encode()?;
-        if let Some(endpoint) = endpoint {
-            let _ = self.socket.send_to(&frame, endpoint);
+        if let Some(target) = endpoint {
+            match self.socket.send_to(Some(peer), target, &frame) {
+                Ok(_) => {}
+                Err(Error::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(Error::Rpc(RpcFailure::PermissionDenied)) => {
+                    endpoint = None;
+                    if relay_session.is_none() {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
         if let Some(session_id) = relay_session {
             let mut body = Vec::with_capacity(4 + frame.len());
@@ -1647,7 +1669,7 @@ impl GuestPeering {
         .encode() else {
             return;
         };
-        let _ = self.socket.send_to(&response, from);
+        let _ = self.socket.send_to(None, from, &response);
         let Ok(transport) = pending.handshake.finish() else {
             return;
         };
@@ -1825,7 +1847,7 @@ impl GuestPeering {
         let endpoint = peer.endpoint;
         self.direct_peers.insert(key, peer);
         if let Some(frame) = reply {
-            let _ = self.socket.send_to(&frame, endpoint);
+            let _ = self.socket.send_to(None, endpoint, &frame);
         }
         if deliver && self.inbox.len() < INBOX_LIMIT {
             self.inbox.push_back(plaintext);
@@ -1864,7 +1886,7 @@ impl GuestPeering {
                 continue;
             };
             if let Some(endpoint) = endpoint {
-                let _ = self.socket.send_to(&frame, endpoint);
+                let _ = self.socket.send_to(Some(key.1), endpoint, &frame);
             }
             if let Some(session_id) = relay_session {
                 let mut body = Vec::with_capacity(4 + frame.len());
@@ -1918,7 +1940,7 @@ impl GuestPeering {
             let endpoint = peer.endpoint;
             peer.probe_sent = Some(now);
             peer.next_probe = now.saturating_add(DIRECT_PROBE_INTERVAL_MS);
-            let _ = self.socket.send_to(&frame, endpoint);
+            let _ = self.socket.send_to(Some(key.1), endpoint, &frame);
         }
         for key in failed {
             self.direct_peers.remove(&key);
@@ -1996,9 +2018,14 @@ impl GuestPeering {
             let mut buffer = [0u8; 2048];
             let (length, from) = match self.socket.recv_from(&mut buffer) {
                 Ok(value) => value,
-                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
+                Err(Error::Rpc(RpcFailure::PermissionDenied)) => continue,
+                Err(Error::Io(error))
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) =>
+                {
+                    break;
+                }
+                Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
             };
             if from != self.bootstrap {
                 let datagram = &buffer[..length];
@@ -2034,7 +2061,7 @@ impl GuestPeering {
             pending.attempts = pending.attempts.saturating_add(1);
             pending.next_send = now.saturating_add(FLOW_REQUEST_RETRY_MS);
             for chunk in &pending.wire {
-                let _ = self.socket.send_to(chunk, self.bootstrap);
+                let _ = self.socket.send_to(None, self.bootstrap, chunk);
             }
         }
         for request_id in expired {
@@ -2231,13 +2258,16 @@ impl GuestPeering {
             .encode()?;
             self.sessions.insert(session_id, session);
             if let Some(endpoint) = direct_endpoint {
-                let _ = self.socket.send_to(&frame, endpoint);
-            } else {
-                let mut body = Vec::with_capacity(4 + frame.len());
-                body.extend(session_id.to_be_bytes());
-                body.extend(frame);
-                self.send_gg(GG_KIND_OUTBOUND_RELATION, &body, now)?;
+                match self.socket.send_to(Some(peer.1), endpoint, &frame) {
+                    Ok(_) => return Ok(true),
+                    Err(Error::Rpc(RpcFailure::PermissionDenied)) => {}
+                    Err(_) => return Ok(true),
+                }
             }
+            let mut body = Vec::with_capacity(4 + frame.len());
+            body.extend(session_id.to_be_bytes());
+            body.extend(frame);
+            self.send_gg(GG_KIND_OUTBOUND_RELATION, &body, now)?;
             return Ok(true);
         }
         for pending in self.pending.values_mut() {
@@ -2303,6 +2333,8 @@ type GuestKey = ([u8; 32], IpAddr);
 
 #[derive(Default)]
 pub(crate) struct GuestGatewayState {
+    /// 显式配置的精确 UDP 本地 tuple 池；只在启用 HostPermit 时分配。
+    binds: Vec<SocketAddr>,
     registrations: BTreeMap<GuestKey, GatewayGuest>,
     by_source: BTreeMap<SocketAddr, Vec<GuestKey>>,
     relays: BTreeMap<u16, RelayGuest>,
@@ -2336,7 +2368,7 @@ struct GatewayGuest {
 
 struct RelayGuest {
     guest_id: [u8; 32],
-    socket: UdpSocket,
+    socket: PermitUdp,
 }
 
 struct GatewayPending {
@@ -2345,7 +2377,7 @@ struct GatewayPending {
     request: GuestFlowRequest,
     relations: VecDeque<PeeringRelationId>,
     relation: Option<PeeringRelationId>,
-    socket: Option<UdpSocket>,
+    socket: Option<PermitUdp>,
     probe: Vec<u8>,
     targets: Vec<SocketAddr>,
     stage: GatewayPendingStage,
@@ -2375,7 +2407,7 @@ struct GatewayFlow {
     guest_key: GuestKey,
     guest_source: SocketAddr,
     relation: PeeringRelationId,
-    socket: UdpSocket,
+    socket: PermitUdp,
     remote_endpoint: SocketAddr,
     expires: u64,
     last_seen: u64,
@@ -2446,15 +2478,55 @@ fn gateway_relation_snapshot(node: &Node, relation: PeeringRelationId, wall: u64
     })
 }
 
-fn gateway_socket_for_remote(endpoint: SocketAddr) -> Result<UdpSocket> {
-    let bind = if endpoint.is_ipv4() {
+fn gateway_ephemeral_for(endpoint: SocketAddr) -> SocketAddr {
+    if endpoint.is_ipv4() {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     } else {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    };
-    let socket = UdpSocket::bind(bind)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket)
+    }
+}
+
+fn gateway_bind_in_use(state: &GuestGatewayState, bind: SocketAddr) -> bool {
+    state.relays.values().any(|relay| relay.socket.local_addr() == bind)
+        || state.flows.values().any(|flow| flow.socket.local_addr() == bind)
+        || state.pending.values().any(|pending| {
+            pending
+                .socket
+                .as_ref()
+                .is_some_and(|socket| socket.local_addr() == bind)
+        })
+}
+
+fn gateway_pool_bind(
+    binds: &[SocketAddr],
+    ipv4: Option<bool>,
+    mut in_use: impl FnMut(SocketAddr) -> bool,
+) -> Result<SocketAddr> {
+    if binds.is_empty() {
+        return Err(Error::Invalid("GUEST_GATEWAY_BIND_UNCONFIGURED"));
+    }
+    binds
+        .iter()
+        .copied()
+        .find(|bind| ipv4.is_none_or(|ipv4| bind.is_ipv4() == ipv4) && !in_use(*bind))
+        .ok_or(Error::Rpc(RpcFailure::ResourceExhausted))
+}
+
+fn gateway_allocate_socket(
+    state: &GuestGatewayState,
+    node: &Node,
+    ephemeral: SocketAddr,
+    ipv4: Option<bool>,
+) -> Result<PermitUdp> {
+    if let Some(permit) = node.native_io.native.clone() {
+        let bind = gateway_pool_bind(&state.binds, ipv4, |bind| gateway_bind_in_use(state, bind))?;
+        return PermitUdp::bind(Some(permit), bind);
+    }
+    PermitUdp::bind(None, ephemeral)
+}
+
+fn gateway_socket_for_remote(state: &GuestGatewayState, node: &Node, endpoint: SocketAddr) -> Result<PermitUdp> {
+    gateway_allocate_socket(state, node, gateway_ephemeral_for(endpoint), Some(endpoint.is_ipv4()))
 }
 
 fn gateway_guest_current(node: &Node, guest: &GatewayGuest, wall: u64) -> bool {
@@ -2493,6 +2565,22 @@ fn gateway_relay_ip(node: &Node, guest_address: IpAddr) -> IpAddr {
 
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
+    /// 配置 Gateway 在 HostPermit 下可分配的精确 UDP 本地 tuple 池；默认空。
+    pub(crate) fn set_guest_gateway_binds(&mut self, binds: Vec<SocketAddr>) -> Result<()> {
+        if binds.len() > 8 || binds.iter().any(|bind| bind.ip().is_unspecified() || bind.port() == 0) {
+            return Err(Error::Invalid("GUEST_GATEWAY_BIND"));
+        }
+        let mut seen = BTreeSet::new();
+        if binds.iter().any(|bind| !seen.insert(*bind)) {
+            return Err(Error::Invalid("GUEST_GATEWAY_BIND"));
+        }
+        if self.native_io.native.is_none() && binds.iter().any(|bind| !bind.ip().is_loopback()) {
+            return Err(Error::Invalid("GUEST_GATEWAY_BIND"));
+        }
+        self.peering.guest.binds = binds;
+        Ok(())
+    }
+
     pub(crate) fn sign_guest_relation_descriptor(
         &self,
         descriptor: GuestRelationDescriptor,
@@ -2685,9 +2773,7 @@ impl Node {
             let Some(relay) = state.relays.get(&guest.relay_port) else {
                 continue;
             };
-            let Ok(endpoint) = relay.socket.local_addr() else {
-                continue;
-            };
+            let endpoint = relay.socket.local_addr();
             if endpoint.port() != 0 && !endpoint.ip().is_unspecified() {
                 out.push(bee_core::peering::discovery::DirectoryCandidate {
                     node: guest_id,
@@ -2748,18 +2834,8 @@ impl Node {
                     port
                 } else {
                     let bind_ip = gateway_relay_ip(node, register.address);
-                    let bind = SocketAddr::new(bind_ip, 0);
-                    let socket = match UdpSocket::bind(bind) {
-                        Ok(socket) => socket,
-                        Err(_) => return Ok(()),
-                    };
-                    if socket.set_nonblocking(true).is_err() {
-                        return Ok(());
-                    }
-                    let port = socket.local_addr().map(|a| a.port()).unwrap_or(0);
-                    if port == 0 {
-                        return Ok(());
-                    }
+                    let socket = gateway_allocate_socket(state, node, SocketAddr::new(bind_ip, 0), None)?;
+                    let port = socket.local_addr().port();
                     state.relays.insert(port, RelayGuest { guest_id, socket });
                     state.relay_for_guest.insert(guest_id, port);
                     port
@@ -2936,9 +3012,10 @@ impl Node {
             let Some(first) = endpoints.first().copied() else {
                 continue;
             };
-            let socket = match gateway_socket_for_remote(first) {
+            let socket = match gateway_socket_for_remote(state, node, first) {
                 Ok(socket) => socket,
-                Err(_) => continue,
+                Err(Error::Io(_)) => continue,
+                Err(error) => return Err(error),
             };
             let family_endpoints = endpoints
                 .into_iter()
@@ -2973,7 +3050,7 @@ impl Node {
             pending.deadline_ms = now.saturating_add(3_000);
             if let Some(socket) = &pending.socket {
                 for endpoint in &family_endpoints {
-                    let _ = socket.send_to(&encoded, endpoint);
+                    let _ = socket.send_to(None, *endpoint, &encoded);
                 }
             }
             return Ok(true);
@@ -3008,7 +3085,7 @@ impl Node {
             {
                 return Ok(());
             }
-            let _ = flow.socket.send_to(frame, flow.remote_endpoint);
+            let _ = flow.socket.send_to(None, flow.remote_endpoint, frame);
             flow.last_seen = wall;
             return Ok(());
         }
@@ -3036,7 +3113,7 @@ impl Node {
         let Some(relay) = state.relays.get(&inbound.relay_port) else {
             return Ok(());
         };
-        let _ = relay.socket.send_to(frame, inbound.remote_endpoint);
+        let _ = relay.socket.send_to(None, inbound.remote_endpoint, frame);
         inbound.last_seen = wall;
         Ok(())
     }
@@ -3124,10 +3201,13 @@ impl Node {
                         from,
                         bytes: buffer[..length].to_vec(),
                     }),
-                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => {
+                    Err(Error::Rpc(RpcFailure::PermissionDenied)) => continue,
+                    Err(Error::Io(error))
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) =>
+                    {
                         break;
                     }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -3141,10 +3221,13 @@ impl Node {
                         from,
                         bytes: buffer[..length].to_vec(),
                     }),
-                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => {
+                    Err(Error::Rpc(RpcFailure::PermissionDenied)) => continue,
+                    Err(Error::Io(error))
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) =>
+                    {
                         break;
                     }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -3161,10 +3244,13 @@ impl Node {
                         from,
                         bytes: buffer[..length].to_vec(),
                     }),
-                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => {
+                    Err(Error::Rpc(RpcFailure::PermissionDenied)) => continue,
+                    Err(Error::Io(error))
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) =>
+                    {
                         break;
                     }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -3416,7 +3502,7 @@ impl Node {
                     let Some(socket) = &pending.socket else {
                         return Ok(());
                     };
-                    let _ = socket.send_to(&encoded, target_endpoint);
+                    let _ = socket.send_to(None, target_endpoint, &encoded);
                     pending.stage = GatewayPendingStage::Access {
                         access_request,
                         target_subject: member.subject,
@@ -3498,7 +3584,7 @@ impl Node {
                             relation,
                             socket: match socket {
                                 Some(socket) => socket,
-                                None => gateway_socket_for_remote(target_endpoint)?,
+                                None => gateway_socket_for_remote(state, node, target_endpoint)?,
                             },
                             remote_endpoint: target_endpoint,
                             expires: expires.min(wall.saturating_add(300)),
@@ -3552,7 +3638,7 @@ impl Node {
                     pending.sent_at = now;
                     if let Some(socket) = &pending.socket {
                         for endpoint in &pending.targets {
-                            let _ = socket.send_to(&pending.probe, endpoint);
+                            let _ = socket.send_to(None, *endpoint, &pending.probe);
                         }
                     }
                 }
@@ -3740,7 +3826,7 @@ impl Node {
         let Some(relay) = state.relays.get(&port) else {
             return Ok(());
         };
-        let _ = relay.socket.send_to(&local_pac_bytes, from);
+        let _ = relay.socket.send_to(None, from, &local_pac_bytes);
         let inbound = InboundGuestSession {
             session_id,
             guest_key,

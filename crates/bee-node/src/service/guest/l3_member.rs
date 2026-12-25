@@ -2,8 +2,9 @@
 //! 与最小回程路由；不导出成员表或目录。
 use crate::Node;
 use crate::l3::L3Node;
+use crate::udp::PermitUdp;
 use bee_core::{
-    Error, NodeId, Result,
+    Error, NodeId, Result, RpcFailure,
     cookie::CookieKeys,
     identity::{Identity, node_id, verify_signature},
     l3::{
@@ -59,6 +60,7 @@ struct OfferOrigin {
 }
 
 struct L3Session {
+    local: SocketAddr,
     key: FlowKey,
     member_initiated: bool,
     created_ms: u64,
@@ -102,7 +104,8 @@ struct SeenQuery {
 }
 
 pub(in crate::service) struct MemberL3 {
-    sockets: Vec<UdpSocket>,
+    sockets: Vec<PermitUdp>,
+    targets: BTreeMap<NodeId, SocketAddr>,
     cookies: CookieKeys,
     next_cookie_rotate: u64,
     rate: BTreeMap<SocketAddr, (u64, u64)>,
@@ -277,7 +280,7 @@ fn local_query_target(node: &Node, entry: bee_core::ipam::Entry) -> Option<Query
 
 fn member_query_target(
     node: &Node,
-    sockets: &[UdpSocket],
+    targets: &BTreeMap<NodeId, SocketAddr>,
     entry: bee_core::ipam::Entry,
     wall: u64,
     now: u64,
@@ -297,28 +300,16 @@ fn member_query_target(
         .autonomy
         .topology
         .node_record(&entry.node, wall, now)?;
-    let Body::Node {
-        noise_static,
-        endpoints,
-        ..
-    } = &record.body
-    else {
+    let Body::Node { noise_static, .. } = &record.body else {
         return None;
     };
     if node_id(&record.public) != entry.node || *noise_static == [0; 32] {
         return None;
     }
-    let family = if entry.address.is_ipv4() { 4 } else { 6 };
-    let ip = endpoints
-        .iter()
-        .filter(|hint| hint.address.is_ipv4() == (family == 4))
-        .map(|hint| hint.address.ip())
-        .find(|ip| !ip.is_unspecified() && !ip.is_loopback())?;
-    let port = sockets
-        .iter()
-        .filter_map(|socket| socket.local_addr().ok())
-        .find(|local| local.is_ipv4() == (family == 4))?
-        .port();
+    let candidate = targets.get(&entry.node).copied()?;
+    if candidate.ip().is_unspecified() || candidate.port() == 0 {
+        return None;
+    }
     Some(QueryTarget {
         subject: SubjectIdentity::member(record.public).ok()?,
         noise: *noise_static,
@@ -327,7 +318,7 @@ fn member_query_target(
         policy_epoch: entry.policy_epoch,
         valid_until,
         kind: QueryTargetKind::Member,
-        candidate: Some(SocketAddr::new(ip, port)),
+        candidate: Some(candidate),
     })
 }
 
@@ -373,7 +364,7 @@ impl MemberL3 {
                 if let Some(entry) = entries.iter().copied().find(|entry| {
                     entry.address == *address && entry.valid_until > wall && entry.address.is_ipv4() == (family == 4)
                 }) {
-                    return member_query_target(node, &self.sockets, entry, wall, now);
+                    return member_query_target(node, &self.targets, entry, wall, now);
                 }
                 guest_query_target(node, &self.registrations, *address, wall)
             }
@@ -382,7 +373,7 @@ impl MemberL3 {
                 if let Some(entry) = entries.iter().copied().find(|entry| {
                     entry.node == id && entry.valid_until > wall && entry.address.is_ipv4() == (family == 4)
                 }) {
-                    return member_query_target(node, &self.sockets, entry, wall, now);
+                    return member_query_target(node, &self.targets, entry, wall, now);
                 }
                 let active = node.active_guest_entries(wall);
                 let entry = active
@@ -441,25 +432,22 @@ fn l3_trust(node: &Node, signer: &Identity) -> Result<L3Trust> {
 }
 
 impl MemberL3 {
-    pub(in crate::service) fn bind(node: &Node, binds: Vec<SocketAddr>) -> Result<Self> {
+    pub(in crate::service) fn bind(
+        node: &Node,
+        binds: Vec<SocketAddr>,
+        targets: BTreeMap<NodeId, SocketAddr>,
+    ) -> Result<Self> {
         if binds.is_empty() || binds.len() > 2 {
             return Err(bad());
         }
         let mut sockets = Vec::with_capacity(binds.len());
         for bind in &binds {
-            let socket = match node.native_io.native.as_ref() {
-                #[cfg(target_os = "linux")]
-                Some(permit) => crate::native::bind_udp(permit, *bind)?,
-                #[cfg(not(target_os = "linux"))]
-                Some(_) => UdpSocket::bind(bind)?,
-                None => UdpSocket::bind(bind)?,
-            };
-            socket.set_nonblocking(true)?;
-            sockets.push(socket);
+            sockets.push(PermitUdp::bind(node.native_io.native.clone(), *bind)?);
         }
         let cookies = CookieKeys::new()?;
         Ok(Self {
             sockets,
+            targets,
             cookies,
             next_cookie_rotate: 0,
             rate: BTreeMap::new(),
@@ -487,16 +475,14 @@ impl MemberL3 {
             let socket = self
                 .sockets
                 .iter()
-                .find(|socket| socket.local_addr().ok() == Some(local))
+                .find(|socket| socket.local_addr() == local)
                 .or_else(|| {
-                    self.sockets.iter().find(|socket| {
-                        socket
-                            .local_addr()
-                            .is_ok_and(|address| address.is_ipv4() == target.is_ipv4())
-                    })
+                    self.sockets
+                        .iter()
+                        .find(|socket| socket.local_addr().is_ipv4() == target.is_ipv4())
                 });
             if let Some(socket) = socket {
-                let _ = socket.send_to(&frame, target);
+                let _ = socket.send_to(None, target, &frame);
             }
         }
         self.prune_registrations(node, wall);
@@ -507,7 +493,7 @@ impl MemberL3 {
         let mut delivered = 0usize;
         let mut index = 0usize;
         while index < self.sessions.len() {
-            let result = self.sessions[index].node.poll(wall, now);
+            let result = self.sessions[index].node.tick(wall, now);
             if result.is_err() {
                 self.remove_session(index, node);
                 continue;
@@ -581,9 +567,9 @@ impl MemberL3 {
                 && let Some(socket) = self
                     .sockets
                     .iter()
-                    .find(|socket| socket.local_addr().ok() == Some(origin.discovery))
+                    .find(|socket| socket.local_addr() == origin.discovery)
             {
-                let _ = socket.send_to(&origin.bytes, origin.peer);
+                let _ = socket.send_to(None, origin.peer, &origin.bytes);
             }
             if let Some(session) = self.sessions.get_mut(index)
                 && session.node.send_ip(packet, wall, now).is_ok()
@@ -735,33 +721,40 @@ impl MemberL3 {
         let Some(socket_index) = self
             .sockets
             .iter()
-            .position(|socket| socket.local_addr().ok() == Some(registration.discovery))
+            .position(|socket| socket.local_addr() == registration.discovery)
         else {
             return true;
         };
         let Ok(trust) = l3_trust(node, &signer) else {
             return true;
         };
-        let Ok(mut l3) = L3Node::bind(
+        let sender = self.sockets[socket_index].sender();
+        let Ok(mut l3) = L3Node::bind_shared(
             node.identity.clone(),
             SubjectKind::Member,
             source,
             entry.generation,
             entry.policy_epoch,
             trust,
-            SocketAddr::new(registration.discovery.ip(), 0),
+            sender,
         ) else {
             return true;
         };
         if l3.set_peer(registration.source).is_err() || l3.install_proof(&proof, wall).is_err() {
             return true;
         }
-        let _ = self.sockets[socket_index].send_to(&offer, registration.source);
+        if self.sockets[socket_index]
+            .send_to(None, registration.source, &offer)
+            .is_err()
+        {
+            return true;
+        }
         let sent = l3.send_ip(packet, wall, now);
         if sent.is_err() {
             return true;
         }
         self.sessions.push(L3Session {
+            local: registration.discovery,
             key: FlowKey {
                 guest: guest.subject.id(),
                 guest_address: destination,
@@ -1088,6 +1081,7 @@ impl MemberL3 {
         if socket_index >= self.sockets.len() {
             return Ok(false);
         }
+        let discovery = self.sockets[socket_index].local_addr();
         let mut new_route = false;
         if let Entry::Vacant(entry) = self.routes.entry(flow.source) {
             let Ok(route) =
@@ -1098,15 +1092,15 @@ impl MemberL3 {
             entry.insert(route);
             new_route = true;
         }
-        let socket = self.sockets.remove(socket_index);
-        let mut l3 = match L3Node::bind_socket(
+        let sender = self.sockets[socket_index].sender();
+        let mut l3 = match L3Node::bind_shared(
             node.identity.clone(),
             SubjectKind::Member,
             flow.destination,
             target.address().generation(),
             target.address().policy_epoch(),
             trust,
-            socket,
+            sender,
         ) {
             Ok(l3) => l3,
             Err(_) => {
@@ -1123,6 +1117,7 @@ impl MemberL3 {
             return Ok(false);
         }
         self.sessions.push(L3Session {
+            local: discovery,
             key: FlowKey {
                 guest: initiator.subject().id(),
                 guest_address: flow.source,
@@ -1153,14 +1148,19 @@ impl MemberL3 {
         let scope = SessionScope::L3(node.trust.network).bytes();
         let socket_count = self.sockets.len();
         for socket_index in 0..socket_count {
-            let discovery = self.sockets[socket_index].local_addr()?;
+            let discovery = self.sockets[socket_index].local_addr();
             for _ in 0..MAX_DATAGRAMS {
-                let mut buffer = [0u8; 768];
+                let mut buffer = [0u8; 2048];
                 let (length, from) = match self.sockets[socket_index].recv_from(&mut buffer) {
                     Ok(value) => value,
-                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => break,
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error.into()),
+                    Err(Error::Rpc(RpcFailure::PermissionDenied)) => continue,
+                    Err(Error::Io(error))
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) =>
+                    {
+                        break;
+                    }
+                    Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
                 };
                 let datagram = &buffer[..length];
                 if datagram.starts_with(b"GGP1") {
@@ -1187,11 +1187,15 @@ impl MemberL3 {
                     if let Ok(offer) = wire::Offer::decode(datagram)
                         && self.accept_offer(node, context, socket_index, offer, wall, now)?
                     {
-                        return Ok(());
+                        continue;
+                    }
+                    if self.dispatch_l3_datagram(discovery, datagram, from, wall, now)? {
+                        continue;
                     }
                     continue;
                 }
                 let Ok(query) = wire::Query::decode(datagram) else {
+                    let _ = self.dispatch_l3_datagram(discovery, datagram, from, wall, now)?;
                     continue;
                 };
                 if query.network != node.trust.network || !self.rate_allow(from, wall) {
@@ -1358,11 +1362,42 @@ impl MemberL3 {
         let Some(socket) = self.sockets.get(socket_index) else {
             return Err(bad());
         };
-        match socket.send_to(bytes, to) {
+        match socket.send_to(None, to, bytes) {
             Ok(_) => Ok(()),
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(Error::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(()),
+            Err(Error::Rpc(RpcFailure::PermissionDenied)) => Ok(()),
+            Err(error) => Err(error),
         }
+    }
+
+    fn dispatch_l3_datagram(
+        &mut self,
+        local: SocketAddr,
+        datagram: &[u8],
+        from: SocketAddr,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        let mut candidates = Vec::new();
+        for (index, session) in self.sessions.iter().enumerate() {
+            if session.local == local && session.node.peer_addr() == Some(from) {
+                candidates.push(index);
+            }
+        }
+        for (index, session) in self.sessions.iter().enumerate() {
+            if session.local == local && session.node.peer_addr().is_none() && !candidates.contains(&index) {
+                candidates.push(index);
+            }
+        }
+        for index in candidates {
+            let Some(session) = self.sessions.get_mut(index) else {
+                continue;
+            };
+            if session.node.feed(datagram, from, wall, now)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1482,13 +1517,22 @@ impl MemberL3 {
             .encode()
             .map_err(|_| bad())?;
             if matches!(target.kind, QueryTargetKind::Member) {
-                let bind = if candidate.is_ipv4() {
-                    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+                if node.native_io.native.is_some() {
+                    let socket = self
+                        .sockets
+                        .iter()
+                        .find(|socket| socket.local_addr().is_ipv4() == candidate.is_ipv4())
+                        .ok_or_else(bad)?;
+                    socket.send_to(None, candidate, &offer).map_err(|_| bad())?;
                 } else {
-                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-                };
-                let socket = UdpSocket::bind(bind)?;
-                socket.send_to(&offer, candidate).map_err(|_| bad())?;
+                    let bind = if candidate.is_ipv4() {
+                        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+                    } else {
+                        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                    };
+                    let socket = UdpSocket::bind(bind)?;
+                    socket.send_to(&offer, candidate).map_err(|_| bad())?;
+                }
             } else {
                 let send_from = match &target.kind {
                     QueryTargetKind::Guest(registration) => registration.discovery,
@@ -1498,10 +1542,10 @@ impl MemberL3 {
                 let socket_index = self
                     .sockets
                     .iter()
-                    .position(|socket| socket.local_addr().ok() == Some(send_from))
+                    .position(|socket| socket.local_addr() == send_from)
                     .ok_or_else(bad)?;
                 self.sockets[socket_index]
-                    .send_to(&offer, candidate)
+                    .send_to(None, candidate, &offer)
                     .map_err(|_| bad())?;
             }
             return Ok((proof, candidate));
@@ -1520,7 +1564,7 @@ impl MemberL3 {
                 && session.target_generation == target.generation
         }) {
             if let Ok(()) = self.sessions[index].node.install_proof(&proof, wall) {
-                let candidate = SocketAddr::new(discovery.ip(), self.sessions[index].node.local_addr()?.port());
+                let candidate = self.sessions[index].local;
                 let session = &mut self.sessions[index];
                 session.guest_public = guest.subject.public();
                 session.authorization = verified.authorization();
@@ -1539,15 +1583,19 @@ impl MemberL3 {
                 Network::open_route_current(context.device, guest.address, Some(target.address), context.policy)?;
             entry.insert(route);
         }
-        let node_port = SocketAddr::new(discovery.ip(), 0);
-        let mut l3 = match L3Node::bind(
+        let Some(socket_index) = self.sockets.iter().position(|socket| socket.local_addr() == discovery) else {
+            self.drop_route_if_unused(guest.address);
+            return Err(bad());
+        };
+        let sender = self.sockets[socket_index].sender();
+        let mut l3 = match L3Node::bind_shared(
             node.identity.clone(),
             SubjectKind::Member,
             target.address,
             target.generation,
             target.policy_epoch,
             trust,
-            node_port,
+            sender,
         ) {
             Ok(l3) => l3,
             Err(error) => {
@@ -1559,14 +1607,9 @@ impl MemberL3 {
             self.drop_route_if_unused(guest.address);
             return Err(error);
         }
-        let candidate = match l3.local_addr() {
-            Ok(local) => SocketAddr::new(discovery.ip(), local.port()),
-            Err(error) => {
-                self.drop_route_if_unused(guest.address);
-                return Err(error);
-            }
-        };
+        let candidate = discovery;
         self.sessions.push(L3Session {
+            local: discovery,
             key,
             member_initiated: false,
             created_ms: 0,

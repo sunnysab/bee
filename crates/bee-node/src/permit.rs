@@ -769,6 +769,9 @@ impl HostPermit {
     pub(crate) fn core(&self) -> &NativePermit {
         &self.native
     }
+    pub(crate) fn udp_listeners(&self) -> Vec<SocketAddr> {
+        self.native.udp_listeners()
+    }
 }
 
 /// The permit is the allowlist implementation of the transport policy.

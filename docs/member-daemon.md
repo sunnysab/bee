@@ -26,6 +26,8 @@
 | `admin_socket`、`admin_public_key`、`admin_local_operator`、`admin_authority`、`admin_audit`、`admin_audit_rotate_segments`、`admin_audit_dir` | 本地管理 socket、签名权限及审计，见[管理 API](management-api.md) |
 | `packet_acl` | 本机 IP 包规则；网络规则经治理确认 |
 | `guest_bind`、`guest_l3_bind`、`exposure_enabled` | 旧 Guest TCP listener、节点级 L3 Guest UDP 发现/签发 listener（单个地址或 IPv4/IPv6 两项数组）和 Exposure 开关，要求 host 模式；参见[Guest](guest-runtime.md) |
+| `guest_l3_targets` | Guest L3 查询其他 Member 时使用的可信外层 UDP 候选表：最多 64 项，`node` 为 64 位小写十六进制 NodeID（不能是本机或全零），`address` 为非未指定 IP、非零端口；它保存目标 Member 的外层 L3 listener，内层目标与外层候选的地址族可不同，Member 按外层地址族选择实际可达的 `guest_l3_bind` socket；带 `--policy FILE` 时须为策略允许的 UDP endpoint |
+| `guest_l3_relay_binds` | 可选 Guest Gateway 精确 UDP 本地 tuple 池：单个或最多 8 项数组，每项唯一、非未指定 IP、非零端口；带策略时每项须为策略声明的 UDP listener，无策略时只允许 loopback；启动时校验并传入 Gateway |
 | `dns` | 可选 Magic DNS listener，`listen` 为 loopback 地址与非零端口 |
 | `tcp`、`connectivity`、`path_policy`、`path_mode`、`aggregate` | 外层承载、发现及路径选择，见[成员连通性](member-connectivity.md) |
 | `limits`、`statistics` | 协议容量和统计设置；协议容量不限制进程 RSS |
@@ -38,6 +40,19 @@
 `[management].signer_file` 指向本机治理根的身份文件，公钥必须匹配 `root`；配置后，本机可以对已授权提案签发治理根确认。省略时，提案需要由可连接的外部治理根确认。`admin_public_key` 和 CLI 的 `--admin-key` 用于管理 socket 认证，CLI 的 `--signer` 用于签署提案；它们不能替代成员进程的治理根签名配置。查看 `bee admin governance head` 的 `local_root` 可确认本机是否持有治理根签名器。身份文件须由成员运行用户拥有并限制访问。
 
 `--policy FILE` 以受保护的策略文件约束外层运输；省略时使用直接策略。配置本身不会代替成员、地址、服务或数据包授权。默认策略只接受物理接口；在私有隔离 veth 等虚拟接口上显式启用非回环 `guest_bind` 或 `guest_l3_bind` 时，策略的对应 `interfaces` 条目必须显式标记 `virtual = true`，并精确列出接口、UDP/TCP listener 与来源范围；未标记条目仍拒绝虚拟链路，实际 socket 通过该策略绑定。
+
+节点级 L3 的外层目标与 Gateway 绑定池示例：
+
+```toml
+guest_l3_bind = "10.200.0.1:47824"
+guest_l3_relay_binds = ["10.200.0.1:47825", "10.200.0.1:47826"]
+
+[[guest_l3_targets]]
+node = "<目标 Member 的 64 位小写十六进制 NodeID>"
+address = "10.200.0.2:47824"
+```
+
+`guest_l3_targets` 的 `address` 是目标 Member 可达的外层 UDP L3 listener，不是内层 Bee 地址；内层 IPv4 地址可以由外层 IPv4 或 IPv6 候选承载，实际发送 socket 由候选的外层地址族选择。未带 `--policy FILE` 时 `guest_l3_relay_binds` 只能使用 loopback；带策略时其每项和 `guest_l3_targets` 的目标 endpoint 都必须由策略明确允许。`guest_l3_targets` 与 `guest_l3_relay_binds` 只提供 L3 发现/中继路径，不替代 Guest 地址、关系或数据包 ACL 授权。Guest 侧 `[l3].peering_bind` 的配置、带 permit 时的精确绑定和禁用跨网边界见[Guest 运行时](guest-runtime.md#l3-按需模式)。
 
 `auto_claim.enabled` 只控制本机是否自动申请动态地址，省略时开启。`prefer_v4`、`prefer_v6` 与 `strict_preferred` 只影响本机候选选择。`auto_pin` 默认开启，并且只在持有治理根签名器的节点上生效：观察到有效激活的动态成员地址且 IPAM 或治理状态变化后，根会写入 `pinned` 持久保留。自动固定不会覆盖手工静态预留，也不会重新固定管理员显式释放过的同一地址；成员之后获得不同动态地址时仍可自动固定，完全关闭需设置 `auto_pin = false`。地址池地址范围改变时，旧的自动固定记录会先释放，再固定新地址。关闭本机 `auto_claim.enabled` 不会停止为其他成员自动固定地址。
 

@@ -1051,6 +1051,16 @@ impl NativePermit {
     pub fn interfaces(&self) -> &[Interface] {
         &self.inner.spec.interfaces
     }
+    /// Exact UDP listeners declared by the permit; callers still must bind through the permit.
+    pub fn udp_listeners(&self) -> Vec<SocketAddr> {
+        self.inner
+            .spec
+            .listeners
+            .iter()
+            .filter(|listener| listener.protocol == Protocol::Udp)
+            .map(|listener| listener.address)
+            .collect()
+    }
     /// Whether the protected declaration explicitly opted this interface into the virtual class.
     pub fn is_virtual_interface(&self, name: &str) -> bool {
         self.inner.virtual_interfaces.contains(name)

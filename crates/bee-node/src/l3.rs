@@ -2,6 +2,7 @@
 //! 用现有连接跟踪处理回包并拒绝未授权的反向新建。这里不构造成员表，也不依赖
 //! `service::guest` 的 TCP Grant。
 
+use crate::udp::{PermitUdp, PermitUdpSender};
 use bee_core::{
     Error, PathId, Result, RpcFailure,
     conntrack::{Conntrack, MAX_ENTRIES},
@@ -51,7 +52,8 @@ pub struct L3Node {
     identity: Identity,
     local: L3Endpoint,
     trust: L3Trust,
-    socket: UdpSocket,
+    sender: PermitUdpSender,
+    receiver: Option<PermitUdp>,
     peer_addr: Option<SocketAddr>,
     outbound: Option<VerifiedL3Proof>,
     inbound: Option<VerifiedL3Proof>,
@@ -80,12 +82,35 @@ impl L3Node {
         trust: L3Trust,
         bind: SocketAddr,
     ) -> Result<Self> {
-        let socket = UdpSocket::bind(bind)?;
-        socket.set_nonblocking(true)?;
-        Self::bind_socket(identity, kind, address, generation, policy_epoch, trust, socket)
+        let receiver = PermitUdp::bind(None, bind)?;
+        let sender = receiver.sender();
+        Self::bind_parts(
+            identity,
+            kind,
+            address,
+            generation,
+            policy_epoch,
+            trust,
+            sender,
+            Some(receiver),
+        )
     }
 
-    /// 直接接管已绑定并设为非阻塞的 UDP socket；用于 Guest 注册监听转交外来 Offer 会话。
+    /// Build a session node whose datagrams share an existing listener socket. The dispatcher
+    /// retains the sole receive loop; this node gets only the cloneable permit-checked sender.
+    pub(crate) fn bind_shared(
+        identity: Identity,
+        kind: SubjectKind,
+        address: IpAddr,
+        generation: u64,
+        policy_epoch: u64,
+        trust: L3Trust,
+        sender: PermitUdpSender,
+    ) -> Result<Self> {
+        Self::bind_parts(identity, kind, address, generation, policy_epoch, trust, sender, None)
+    }
+
+    /// Compatibility constructor for an explicitly owned raw socket (no permit checks).
     pub fn bind_socket(
         identity: Identity,
         kind: SubjectKind,
@@ -94,6 +119,31 @@ impl L3Node {
         policy_epoch: u64,
         trust: L3Trust,
         socket: UdpSocket,
+    ) -> Result<Self> {
+        let receiver = PermitUdp::from_socket(socket, None)?;
+        let sender = receiver.sender();
+        Self::bind_parts(
+            identity,
+            kind,
+            address,
+            generation,
+            policy_epoch,
+            trust,
+            sender,
+            Some(receiver),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_parts(
+        identity: Identity,
+        kind: SubjectKind,
+        address: IpAddr,
+        generation: u64,
+        policy_epoch: u64,
+        trust: L3Trust,
+        sender: PermitUdpSender,
+        receiver: Option<PermitUdp>,
     ) -> Result<Self> {
         let network = trust.network();
         let subject = match kind {
@@ -106,7 +156,8 @@ impl L3Node {
             identity,
             local,
             trust,
-            socket,
+            sender,
+            receiver,
             peer_addr: None,
             outbound: None,
             inbound: None,
@@ -127,7 +178,7 @@ impl L3Node {
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        Ok(self.socket.local_addr()?)
+        Ok(self.sender.local_addr())
     }
 
     pub const fn local_endpoint(&self) -> L3Endpoint {
@@ -178,6 +229,7 @@ impl L3Node {
         if address.ip().is_ipv4() != self.local_addr()?.ip().is_ipv4() {
             return Err(Error::Invalid("L3_PEER_FAMILY"));
         }
+        self.sender.check_remote(address)?;
         self.peer_addr = Some(address);
         Ok(())
     }
@@ -238,10 +290,10 @@ impl L3Node {
         }
         .encode()
         .map_err(|_| Error::Invalid("L3_OFFER"))?;
-        match self.socket.send_to(&offer, peer) {
+        match self.sender.send_to(None, peer, &offer) {
             Ok(_) => Ok(()),
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(()),
-            Err(error) => Err(error.into()),
+            Err(Error::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(()),
+            Err(error) => Err(error),
         }
     }
 
@@ -434,7 +486,7 @@ impl L3Node {
     }
 
     fn send_datagram(&self, bytes: &[u8], to: SocketAddr) -> Result<()> {
-        self.socket.send_to(bytes, to)?;
+        self.sender.send_to(None, to, bytes)?;
         Ok(())
     }
 
@@ -522,18 +574,18 @@ impl L3Node {
         }
         let frame = session.encrypt(packet, L3_LABEL, L3_TTL, now_ms / 1000)?;
         let peer_addr = self.peer_addr.ok_or(Error::Invalid("L3_NO_PEER_ADDR"))?;
-        match self.socket.send_to(&frame, peer_addr) {
+        match self.sender.send_to(None, peer_addr, &frame) {
             Ok(_) => {
                 change.commit();
                 Ok(())
             }
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+            Err(Error::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                 drop(change);
-                Err(error.into())
+                Err(Error::Io(error))
             }
             Err(error) => {
                 drop(change);
-                Err(error.into())
+                Err(error)
             }
         }
     }
@@ -684,13 +736,15 @@ impl L3Node {
             self.table = Conntrack::new(MAX_ENTRIES);
         }
         let reply = state.write()?;
-        if peer_addr_family_mismatch(self.socket.local_addr()?, from) {
+        if peer_addr_family_mismatch(self.sender.local_addr(), from) {
             return Ok(false);
         }
-        match self.socket.send_to(&reply, from) {
+        match self.sender.send_to(None, from, &reply) {
             Ok(_) => {}
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => return Ok(false),
-            Err(error) => return Err(error.into()),
+            Err(Error::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         }
         self.peer_addr = Some(from);
         self.handshake = Some(HandshakeState::Responder(state));
@@ -700,73 +754,100 @@ impl L3Node {
         Ok(true)
     }
 
+    /// Drive timers for a session whose inbound datagrams are delivered by a shared dispatcher.
+    pub fn tick(&mut self, wall: u64, now_ms: u64) -> Result<()> {
+        self.refresh(wall)?;
+        self.retry_handshake(now_ms);
+        self.flush_pending(wall, now_ms);
+        Ok(())
+    }
+
+    /// Deliver one inbound datagram from a shared dispatcher. Returns true when this node owns
+    /// or consumed the frame; false lets the bounded dispatcher try another matching session.
+    pub fn feed(&mut self, datagram: &[u8], from: SocketAddr, wall: u64, now_ms: u64) -> Result<bool> {
+        self.refresh(wall)?;
+        self.process_datagram(datagram, from, wall, now_ms)
+    }
+
+    fn process_datagram(&mut self, datagram: &[u8], from: SocketAddr, wall: u64, now_ms: u64) -> Result<bool> {
+        if self.peer_addr.is_some_and(|peer| peer != from) && !(self.inbound.is_some() && self.handshake.is_none()) {
+            return Ok(false);
+        }
+        if datagram.starts_with(&wire::OFFER_MAGIC) {
+            if self.peer_addr == Some(from)
+                && self.inbound.is_some()
+                && self.handshake.is_none()
+                && let Ok(offer) = wire::Offer::decode(datagram)
+                && offer.network == self.trust.network()
+            {
+                let _ = self.install_proof(&offer.proof, wall);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if let Some(session) = self.session.as_mut()
+            && let Ok(Decrypted::Packet(packet)) = session.decrypt_data(datagram)
+        {
+            self.accept_inbound(packet);
+            return Ok(true);
+        }
+        if self.handshake.is_some() {
+            let Some(state) = self.handshake.take() else {
+                return Ok(false);
+            };
+            match state {
+                HandshakeState::Initiator(mut state) => {
+                    if state.read_l3(datagram, wall).is_err() {
+                        self.handshake = Some(HandshakeState::Initiator(state));
+                        return Ok(false);
+                    }
+                    let third = match state.write() {
+                        Ok(bytes) => bytes,
+                        Err(_) => return Ok(true),
+                    };
+                    if let Some(peer) = self.peer_addr {
+                        let _ = self.sender.send_to(None, peer, &third);
+                    }
+                    self.finish_session(state, now_ms, wall);
+                    return Ok(true);
+                }
+                HandshakeState::Responder(mut state) => {
+                    if state.read_l3(datagram, wall).is_err() {
+                        self.handshake = Some(HandshakeState::Responder(state));
+                        return Ok(false);
+                    }
+                    self.finish_session(state, now_ms, wall);
+                    return Ok(true);
+                }
+            }
+        }
+        self.handle_initial_handshake(datagram, from, wall, now_ms)
+    }
+
     /// 处理一次有界非阻塞收包；握手成功后排队的首包继续经过同一授权检查。
     pub fn poll(&mut self, wall: u64, now_ms: u64) -> Result<()> {
-        self.refresh(wall)?;
+        self.tick(wall, now_ms)?;
         if self.peer_addr.is_none() && self.inbound.is_none() {
             return Ok(());
         }
-        self.retry_handshake(now_ms);
         for _ in 0..MAX_DATAGRAMS {
             let mut buffer = [0u8; 2048];
-            let (length, from) = match self.socket.recv_from(&mut buffer) {
-                Ok(value) => value,
-                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error.into()),
+            let received = match self.receiver.as_ref() {
+                Some(receiver) => receiver.recv_from(&mut buffer),
+                None => break,
             };
-            if self.peer_addr.is_some_and(|peer| peer != from) && !(self.inbound.is_some() && self.handshake.is_none())
-            {
-                continue;
-            }
-            let datagram = &buffer[..length];
-            if datagram.starts_with(&wire::OFFER_MAGIC) {
-                if self.peer_addr == Some(from)
-                    && self.inbound.is_some()
-                    && self.handshake.is_none()
-                    && let Ok(offer) = wire::Offer::decode(datagram)
-                    && offer.network == self.trust.network()
+            let (length, from) = match received {
+                Ok(value) => value,
+                Err(Error::Rpc(RpcFailure::PermissionDenied)) => continue,
+                Err(Error::Io(error))
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) =>
                 {
-                    let _ = self.install_proof(&offer.proof, wall);
+                    break;
                 }
-                continue;
-            }
-            if let Some(session) = self.session.as_mut()
-                && let Ok(Decrypted::Packet(packet)) = session.decrypt_data(datagram)
-            {
-                self.accept_inbound(packet);
-                continue;
-            }
-            if self.handshake.is_some() {
-                let Some(state) = self.handshake.take() else {
-                    continue;
-                };
-                match state {
-                    HandshakeState::Initiator(mut state) => {
-                        if state.read_l3(datagram, wall).is_err() {
-                            self.handshake = Some(HandshakeState::Initiator(state));
-                            continue;
-                        }
-                        let third = match state.write() {
-                            Ok(bytes) => bytes,
-                            Err(_) => continue,
-                        };
-                        if let Some(peer) = self.peer_addr {
-                            let _ = self.socket.send_to(&third, peer);
-                        }
-                        self.finish_session(state, now_ms, wall);
-                    }
-                    HandshakeState::Responder(mut state) => {
-                        if state.read_l3(datagram, wall).is_err() {
-                            self.handshake = Some(HandshakeState::Responder(state));
-                            continue;
-                        }
-                        self.finish_session(state, now_ms, wall);
-                    }
-                }
-            } else {
-                let _ = self.handle_initial_handshake(datagram, from, wall, now_ms);
-            }
+                Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            let _ = self.process_datagram(&buffer[..length], from, wall, now_ms)?;
         }
         self.flush_pending(wall, now_ms);
         Ok(())

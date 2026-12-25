@@ -83,6 +83,7 @@ mod fs;
 mod install_fault;
 #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
 pub mod joint;
+#[cfg(any(target_os = "linux", windows))]
 pub mod l3;
 #[cfg(any(target_os = "linux", windows))]
 pub mod management;
@@ -101,6 +102,8 @@ mod metrics_tests;
 mod mtu_tests;
 #[cfg(target_os = "linux")]
 mod native;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) mod udp;
 
 /// permit 是一份内核声明：它只描述某个网络命名空间里的接口、端点与速率上限。
 ///

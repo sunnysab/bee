@@ -1495,6 +1495,8 @@ pub(super) struct Config {
     pub bootstraps: Bootstraps,
     pub guest_bind: Option<SocketAddr>,
     pub guest_l3_bind: Vec<SocketAddr>,
+    pub guest_l3_targets: BTreeMap<NodeId, SocketAddr>,
+    pub guest_l3_relay_binds: Vec<SocketAddr>,
     /// DNS 在当前 namespace 中使用已确认的治理地址视图。
     pub dns: Option<SocketAddr>,
 }
@@ -1546,6 +1548,8 @@ impl Config {
             "exposure_enabled",
             "guest_bind",
             "guest_l3_bind",
+            "guest_l3_targets",
+            "guest_l3_relay_binds",
             "dns",
             "tcp",
             "connectivity",
@@ -1898,6 +1902,54 @@ impl Config {
                 parsed
             }
         };
+        let mut guest_l3_targets = BTreeMap::new();
+        if let Some(field) = cfg.optional("guest_l3_targets") {
+            for entry in field.array(1..=64)? {
+                entry.keys(&["node", "address"])?;
+                let node = entry.child("node").decode::<32>()?;
+                let address: SocketAddr = entry.child("address").parse()?;
+                if node == local || node == [0; 32] || address.ip().is_unspecified() || address.port() == 0 {
+                    return Err(entry.error("BAD_GUEST_L3_TARGET"));
+                }
+                if guest_l3_targets.insert(node, address).is_some() {
+                    return Err(entry.error("DUPLICATE_GUEST_L3_TARGET"));
+                }
+                if let Some(permit) = &permit {
+                    permit.core().check_endpoint(bee_core::native::Protocol::Udp, address)?;
+                }
+            }
+        }
+        let guest_l3_relay_binds = match cfg.optional("guest_l3_relay_binds") {
+            None => Vec::new(),
+            Some(field) => {
+                let entries: Vec<(String, String)> = if let Some(text) = field.value.as_str() {
+                    vec![(field.path.clone(), text.to_owned())]
+                } else {
+                    field
+                        .array(1..=8)?
+                        .into_iter()
+                        .map(|item| Ok((item.path.clone(), item.text()?.to_owned())))
+                        .collect::<Result<Vec<_>>>()?
+                };
+                let mut parsed = Vec::new();
+                for (path, text) in entries {
+                    let address: SocketAddr = text.parse().map_err(|_| diagnostic("BAD_GUEST_L3_RELAY_BIND", &path))?;
+                    if address.ip().is_unspecified() || address.port() == 0 {
+                        return Err(diagnostic("BAD_GUEST_L3_RELAY_BIND", &path));
+                    }
+                    if parsed.contains(&address) {
+                        return Err(diagnostic("DUPLICATE_GUEST_L3_RELAY_BIND", &path));
+                    }
+                    if let Some(permit) = &permit {
+                        permit.core().check_bind(bee_core::native::Protocol::Udp, address)?;
+                    } else if !address.ip().is_loopback() {
+                        return Err(diagnostic("BAD_GUEST_L3_RELAY_BIND", &path));
+                    }
+                    parsed.push(address);
+                }
+                parsed
+            }
+        };
         if egress.is_some()
             && (tcp.is_some()
                 || relay_backend.is_some()
@@ -1981,6 +2033,8 @@ impl Config {
             bootstraps,
             guest_bind,
             guest_l3_bind,
+            guest_l3_targets,
+            guest_l3_relay_binds,
             dns,
         })
     }

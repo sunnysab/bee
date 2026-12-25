@@ -446,6 +446,8 @@ async fn serve_config(
         bootstraps,
         guest_bind,
         guest_l3_bind,
+        guest_l3_targets,
+        guest_l3_relay_binds,
         dns: dns_bind,
         ..
     } = cfg;
@@ -642,9 +644,20 @@ async fn serve_config(
             }
             None => Bridge::default(),
         };
+        #[cfg(any(target_os = "linux", windows))]
+        if !guest_l3_relay_binds.is_empty() {
+            node.set_guest_gateway_binds(guest_l3_relay_binds.clone())?;
+        }
         let guest = guest.map(|(bind, budget, l3_bind)| {
             let policy = guest_policy.ok_or(Error::Guest(bee_core::GuestError::HostRequiresHostMode))?;
-            super::guest::member::Member::open(node, bind, l3_bind, budget, policy)
+            super::guest::member::Member::open(
+                node,
+                bind,
+                l3_bind,
+                budget,
+                policy,
+                guest_l3_targets.clone(),
+            )
         }).transpose()?;
         Ok((bridge, guest))
     })?;

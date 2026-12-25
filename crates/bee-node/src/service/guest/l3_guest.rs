@@ -5,9 +5,9 @@ use super::super::{
     NodeEvent,
     runtime::{commands, emit, hex, keys, text, wait, wall},
 };
-use crate::{l3::L3Node, peering::guest::GuestPeering};
+use crate::{l3::L3Node, peering::guest::GuestPeering, udp::PermitUdp};
 use bee_core::{
-    Error, NetworkId, Result,
+    Error, NetworkId, Result, RpcFailure,
     identity::{Identity, verify_signature},
     l3::{self, L3Flow, L3Trust, SubjectKind, VerifiedL3Proof},
     packet::PacketView,
@@ -22,7 +22,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     io::ErrorKind,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -35,7 +35,6 @@ const MAX_TUN_BATCH: usize = 64;
 const MAX_DELIVERY: usize = 32;
 const MAX_QUERY_DATAGRAMS: usize = 16;
 const RESOLVE_DEADLINE_MS: u64 = 10_000;
-const MAX_LISTENER_DATAGRAMS: usize = 16;
 const QUERY_RETRY_MS: u64 = 300;
 const QUERY_DEADLINE_MS: u64 = 2_500;
 const QUERY_ATTEMPTS: u8 = 4;
@@ -51,9 +50,9 @@ fn bad() -> Error {
     Error::Invalid("BAD_GUEST_L3_CONFIG")
 }
 
-fn send_udp(socket: &UdpSocket, to: SocketAddr, query: &wire::Query) -> Result<()> {
+fn send_udp(socket: &PermitUdp, to: SocketAddr, query: &wire::Query) -> Result<()> {
     let bytes = query.encode().map_err(|_| Error::Invalid("L3_QUERY"))?;
-    socket.send_to(&bytes, to)?;
+    socket.send_to(None, to, &bytes)?;
     Ok(())
 }
 
@@ -69,15 +68,12 @@ fn sign_register(identity: &Identity, register: &mut wire::Register) -> Result<(
     Ok(())
 }
 
-fn bind_socket(family: u8) -> Result<UdpSocket> {
-    let bind = if family == 4 {
+fn wildcard(family: u8) -> SocketAddr {
+    if family == 4 {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     } else {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    };
-    let socket = UdpSocket::bind(bind)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket)
+    }
 }
 
 fn text_list(value: &ConfigValue, allow_scalar: bool) -> Result<Vec<&str>> {
@@ -96,6 +92,7 @@ pub(super) struct Config {
     pub bootstraps: BTreeMap<u8, SocketAddr>,
     pub routes: Vec<CidrPrefix>,
     pub peering_routes: Vec<CidrPrefix>,
+    pub peering_bind: Option<SocketAddr>,
     pub names: BTreeMap<String, IpAddr>,
 }
 
@@ -105,7 +102,7 @@ impl Config {
         if object.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "address" | "addresses" | "bootstrap" | "routes" | "peering_routes" | "names"
+                "address" | "addresses" | "bootstrap" | "routes" | "peering_routes" | "peering_bind" | "names"
             )
         }) {
             return Err(bad());
@@ -204,6 +201,20 @@ impl Config {
                 peering_routes.push(route);
             }
         }
+        let peering_bind = match value.get("peering_bind") {
+            None => None,
+            Some(value) => {
+                let address: SocketAddr = value.as_str().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+                if address.ip().is_unspecified() || address.port() == 0 {
+                    return Err(bad());
+                }
+                let family = if address.is_ipv4() { 4 } else { 6 };
+                if !bootstraps.contains_key(&family) {
+                    return Err(bad());
+                }
+                Some(address)
+            }
+        };
         let mut names = BTreeMap::new();
         if let Some(table) = value.get("names") {
             let table = table.as_object().ok_or_else(bad)?;
@@ -229,6 +240,7 @@ impl Config {
             bootstraps,
             routes: parsed,
             peering_routes,
+            peering_bind,
             names,
         })
     }
@@ -299,13 +311,14 @@ struct Session {
     flow: Option<FlowKey>,
     selector: Option<wire::TargetSelector>,
     node: L3Node,
+    outer: u8,
     expires: u64,
     refresh: Option<Refresh>,
 }
 
 struct Listener {
     family: u8,
-    socket: UdpSocket,
+    outer: u8,
     registration: Option<wire::Register>,
     next_refresh: u64,
     next_send: u64,
@@ -319,12 +332,12 @@ struct Runtime {
     trust: L3Trust,
     guest_network: GuestNetwork,
     tun: Tun,
-    query_sockets: BTreeMap<u8, UdpSocket>,
+    ingress: BTreeMap<u8, PermitUdp>,
     listeners: BTreeMap<u8, Listener>,
     sessions: Vec<Session>,
     pending: BTreeMap<FlowKey, PendingFlow>,
     pending_resolves: BTreeMap<[u8; 16], PendingResolve>,
-    peering: GuestPeering,
+    peering: Option<GuestPeering>,
     return_routes: BTreeMap<IpAddr, u64>,
 }
 
@@ -335,14 +348,40 @@ impl Runtime {
         roots: Vec<[u8; 32]>,
         config: Config,
         namespace: Option<(u32, u64)>,
-        #[cfg(target_os = "linux")] permit: Option<&crate::permit::HostPermit>,
+        #[cfg(target_os = "linux")] permit: Option<crate::permit::HostPermit>,
     ) -> Result<Self> {
+        let bootstrap = config
+            .bootstraps
+            .get(&4)
+            .or_else(|| config.bootstraps.get(&6))
+            .copied()
+            .ok_or_else(bad)?;
+        let peering_outer = if bootstrap.is_ipv4() { 4 } else { 6 };
+        if let Some(bind) = config.peering_bind
+            && bind.is_ipv4() != bootstrap.is_ipv4()
+        {
+            return Err(bad());
+        }
         #[cfg(target_os = "linux")]
-        if let Some(permit) = permit {
-            for bootstrap in config.bootstraps.values() {
-                permit
-                    .core()
-                    .check_endpoint(bee_core::native::Protocol::Udp, *bootstrap)?;
+        let has_permit = permit.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let has_permit = false;
+        if has_permit && !config.peering_routes.is_empty() && config.peering_bind.is_none() {
+            return Err(bad());
+        }
+        if !has_permit && config.peering_bind.is_some_and(|bind| !bind.ip().is_loopback()) {
+            return Err(Error::Service(
+                bee_core::ServiceError::ServiceGuestRealNetworkPermitRequired,
+            ));
+        }
+        if has_permit {
+            #[cfg(target_os = "linux")]
+            if let Some(permit) = &permit {
+                for bootstrap in config.bootstraps.values() {
+                    permit
+                        .core()
+                        .check_endpoint(bee_core::native::Protocol::Udp, *bootstrap)?;
+                }
             }
         } else if config
             .bootstraps
@@ -366,20 +405,88 @@ impl Runtime {
                 (tun, guard)
             }
         };
-        let mut query_sockets = BTreeMap::new();
-        for family in config.bootstraps.keys() {
-            query_sockets.insert(*family, bind_socket(*family)?);
-        }
+        #[cfg(target_os = "linux")]
+        let (ingress, peering) = {
+            let peering_socket = match config.peering_bind {
+                Some(bind) => Some(PermitUdp::bind(permit.clone(), bind)?),
+                None if permit.is_some() => None,
+                None => Some(PermitUdp::bind(None, wildcard(peering_outer))?),
+            };
+            let peering = match peering_socket {
+                Some(socket) => Some(GuestPeering::open(
+                    Arc::clone(&identity),
+                    network,
+                    roots.clone(),
+                    config.addresses.clone(),
+                    bootstrap,
+                    config.peering_routes.clone(),
+                    config.names.clone(),
+                    socket,
+                )?),
+                None => None,
+            };
+            let mut ingress = BTreeMap::new();
+            for outer in config.bootstraps.keys().copied() {
+                let (permit_value, bind) = match &permit {
+                    Some(permit) => {
+                        let mut candidates = permit.udp_listeners().into_iter().filter(|address| {
+                            address.is_ipv4() == (outer == 4) && config.peering_bind != Some(*address)
+                        });
+                        let address = candidates.next().ok_or_else(bad)?;
+                        if candidates.next().is_some() {
+                            return Err(bad());
+                        }
+                        (Some(permit.clone()), address)
+                    }
+                    None => (None, wildcard(outer)),
+                };
+                ingress.insert(outer, PermitUdp::bind(permit_value, bind)?);
+            }
+            (ingress, peering)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (ingress, peering) = {
+            let peering = match config.peering_bind {
+                Some(bind) => Some(GuestPeering::open(
+                    Arc::clone(&identity),
+                    network,
+                    roots.clone(),
+                    config.addresses.clone(),
+                    bootstrap,
+                    config.peering_routes.clone(),
+                    config.names.clone(),
+                    PermitUdp::bind(None, bind)?,
+                )?),
+                None => Some(GuestPeering::open(
+                    Arc::clone(&identity),
+                    network,
+                    roots.clone(),
+                    config.addresses.clone(),
+                    bootstrap,
+                    config.peering_routes.clone(),
+                    config.names.clone(),
+                    PermitUdp::bind(None, wildcard(peering_outer))?,
+                )?),
+            };
+            let mut ingress = BTreeMap::new();
+            for outer in config.bootstraps.keys().copied() {
+                ingress.insert(outer, PermitUdp::bind(None, wildcard(outer))?);
+            }
+            (ingress, peering)
+        };
         let mut listeners = BTreeMap::new();
         for address in &config.addresses {
             let family = if address.is_ipv4() { 4 } else { 6 };
             let bootstrap = config.bootstrap_for(family).ok_or_else(bad)?;
             let outer = if bootstrap.is_ipv4() { 4 } else { 6 };
+            if !ingress.contains_key(&outer) {
+                return Err(bad());
+            }
             listeners.insert(
                 family,
                 Listener {
                     family,
-                    socket: bind_socket(outer)?,
+                    outer,
                     registration: None,
                     next_refresh: 0,
                     next_send: 0,
@@ -387,21 +494,6 @@ impl Runtime {
                 },
             );
         }
-        let bootstrap = config
-            .bootstraps
-            .get(&4)
-            .or_else(|| config.bootstraps.get(&6))
-            .copied()
-            .ok_or_else(bad)?;
-        let peering = GuestPeering::open(
-            Arc::clone(&identity),
-            network,
-            roots.clone(),
-            config.addresses.clone(),
-            bootstrap,
-            config.peering_routes.clone(),
-            config.names.clone(),
-        )?;
         Ok(Self {
             identity,
             network,
@@ -409,7 +501,7 @@ impl Runtime {
             trust,
             guest_network: network_guard,
             tun,
-            query_sockets,
+            ingress,
             listeners,
             sessions: Vec::new(),
             pending: BTreeMap::new(),
@@ -523,19 +615,16 @@ impl Runtime {
         wall: u64,
     ) -> Result<L3Node> {
         let address = verified.initiator().address();
-        let bind = if candidate.is_ipv4() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        };
-        let mut node = L3Node::bind(
+        let outer = if candidate.is_ipv4() { 4 } else { 6 };
+        let sender = self.ingress.get(&outer).ok_or_else(bad)?.sender();
+        let mut node = L3Node::bind_shared(
             self.identity.as_ref().clone(),
             SubjectKind::Guest,
             address.address(),
             address.generation(),
             address.policy_epoch(),
             self.trust.clone(),
-            bind,
+            sender,
         )?;
         node.set_peer(candidate)?;
         node.install_proof(proof_bytes, wall)?;
@@ -564,39 +653,29 @@ impl Runtime {
         {
             return Ok(false);
         }
-        let Some(listener) = self.listeners.remove(&family) else {
+        let Some(listener) = self.listeners.get(&family) else {
             return Ok(false);
         };
-        let mut node = L3Node::bind_socket(
+        let outer = listener.outer;
+        let sender = self.ingress.get(&outer).ok_or_else(bad)?.sender();
+        let mut node = L3Node::bind_shared(
             self.identity.as_ref().clone(),
             SubjectKind::Guest,
             address,
             target.address().generation(),
             target.address().policy_epoch(),
             self.trust.clone(),
-            listener.socket,
+            sender,
         )?;
         node.install_proof(&offer.proof, wall)?;
         self.sessions.push(Session {
             flow: None,
             selector: None,
             node,
+            outer,
             expires: proof.expires(),
             refresh: None,
         });
-        let bootstrap = self.config.bootstrap_for(family).ok_or_else(bad)?;
-        let outer = if bootstrap.is_ipv4() { 4 } else { 6 };
-        self.listeners.insert(
-            family,
-            Listener {
-                family,
-                socket: bind_socket(outer)?,
-                registration: None,
-                next_refresh: 0,
-                next_send: 0,
-                attempts: 0,
-            },
-        );
         Ok(true)
     }
 
@@ -678,12 +757,14 @@ impl Runtime {
                         self.sessions.remove(index);
                         return;
                     };
+                    let outer = if candidate.is_ipv4() { 4 } else { 6 };
                     if self.sessions[index].node.peer_addr() != Some(candidate) {
                         let Ok(node) = self.install(&proof_bytes, proof, candidate, wall) else {
                             self.sessions.remove(index);
                             return;
                         };
                         self.sessions[index].node = node;
+                        self.sessions[index].outer = outer;
                     } else if self.sessions[index].node.install_proof(&proof_bytes, wall).is_err() {
                         self.sessions.remove(index);
                         return;
@@ -720,10 +801,12 @@ impl Runtime {
                 for packet in pending.packets {
                     let _ = node.send_ip(&packet, wall, now);
                 }
+                let outer = if candidate.is_ipv4() { 4 } else { 6 };
                 self.sessions.push(Session {
                     flow: Some(key),
                     selector: Some(pending.query.selector.clone()),
                     node,
+                    outer,
                     expires: proof.expires(),
                     refresh: None,
                 });
@@ -771,88 +854,109 @@ impl Runtime {
             let Ok(encoded) = register.encode() else {
                 continue;
             };
-            match listener.socket.send_to(&encoded, bootstrap) {
+            let Some(ingress) = self.ingress.get(&listener.outer) else {
+                continue;
+            };
+            match ingress.send_to(None, bootstrap, &encoded) {
                 Ok(_) => {
                     listener.attempts = listener.attempts.saturating_add(1);
                     listener.next_send = now.saturating_add(REGISTER_RETRY_MS);
                 }
-                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                Err(Error::Io(error)) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                     listener.next_send = now.saturating_add(100);
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
         }
         Ok(())
     }
 
-    fn pump_listeners(&mut self, wall: u64, now: u64) -> Result<()> {
-        for family in [4u8, 6u8] {
-            for _ in 0..MAX_LISTENER_DATAGRAMS {
-                let Some(listener) = self.listeners.get(&family) else {
-                    break;
-                };
-                let Some(bootstrap) = self.config.bootstrap_for(family) else {
-                    break;
-                };
-                let mut buffer = [0u8; 768];
-                let (length, from) = match listener.socket.recv_from(&mut buffer) {
-                    Ok(value) => value,
-                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => break,
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                if from != bootstrap {
-                    continue;
-                }
-                let datagram = &buffer[..length];
-                if let Ok(retry) = CookieRetry::decode(datagram) {
-                    self.handle_listener_cookie(family, &retry, now)?;
-                    continue;
-                }
-                if let Ok(offer) = wire::Offer::decode(datagram)
-                    && self.accept_offer(family, offer, wall)?
-                {
-                    break;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn pump_queries(&mut self, wall: u64, now: u64) -> Result<()> {
-        for family in [4u8, 6u8] {
+    fn pump_ingress(&mut self, wall: u64, now: u64) -> Result<()> {
+        let mut buffer = [0u8; 2048];
+        for outer in [4u8, 6u8] {
             for _ in 0..MAX_QUERY_DATAGRAMS {
-                let Some(socket) = self.query_sockets.get(&family) else {
-                    break;
+                let (length, from) = {
+                    let Some(socket) = self.ingress.get(&outer) else {
+                        break;
+                    };
+                    match socket.recv_from(&mut buffer) {
+                        Ok(value) => value,
+                        Err(Error::Rpc(RpcFailure::PermissionDenied)) => continue,
+                        Err(Error::Io(error))
+                            if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) =>
+                        {
+                            break;
+                        }
+                        Err(Error::Io(error)) if error.kind() == ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error),
+                    }
                 };
-                let Some(bootstrap) = self.config.bootstrap_for_outer(family) else {
-                    break;
-                };
-                let mut buffer = [0u8; 768];
-                let (length, from) = match socket.recv_from(&mut buffer) {
-                    Ok(value) => value,
-                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => break,
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                if from != bootstrap {
-                    continue;
-                }
                 let datagram = &buffer[..length];
-                if let Ok(retry) = CookieRetry::decode(datagram) {
-                    self.handle_cookie(&retry, now);
-                    continue;
+                if self.config.bootstrap_for_outer(outer) == Some(from) {
+                    if let Ok(retry) = CookieRetry::decode(datagram) {
+                        self.handle_cookie(&retry, now);
+                        let families: Vec<u8> = self
+                            .listeners
+                            .values()
+                            .filter(|listener| listener.outer == outer)
+                            .map(|listener| listener.family)
+                            .collect();
+                        for family in families {
+                            self.handle_listener_cookie(family, &retry, now)?;
+                        }
+                        continue;
+                    }
+                    if let Ok(reply) = wire::Reply::decode(datagram) {
+                        if reply.network == self.network {
+                            self.handle_reply(&reply, wall, now);
+                        }
+                        continue;
+                    }
                 }
-                let Ok(reply) = wire::Reply::decode(datagram) else {
-                    continue;
-                };
-                if reply.network != self.network {
-                    continue;
+                if let Ok(offer) = wire::Offer::decode(datagram) {
+                    let families: Vec<u8> = self
+                        .listeners
+                        .values()
+                        .filter(|listener| listener.outer == outer)
+                        .map(|listener| listener.family)
+                        .collect();
+                    let mut accepted = false;
+                    for family in families {
+                        if self.accept_offer(family, offer.clone(), wall)? {
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    if accepted {
+                        continue;
+                    }
                 }
-                self.handle_reply(&reply, wall, now);
+                self.dispatch_guest_datagram(outer, datagram, from, wall, now)?;
             }
         }
         Ok(())
+    }
+
+    fn dispatch_guest_datagram(
+        &mut self,
+        outer: u8,
+        datagram: &[u8],
+        from: SocketAddr,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        for session in &mut self.sessions {
+            if session.outer != outer {
+                continue;
+            }
+            match session.node.feed(datagram, from, wall, now) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(Error::Rpc(RpcFailure::PermissionDenied)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
     }
 
     fn pump_pending(&mut self, now: u64) {
@@ -872,7 +976,7 @@ impl Runtime {
             let Some((outer, bootstrap)) = self.config.query_outer(inner) else {
                 continue;
             };
-            let Some(socket) = self.query_sockets.get(&outer) else {
+            let Some(socket) = self.ingress.get(&outer) else {
                 continue;
             };
             let query = entry.query.clone();
@@ -942,7 +1046,7 @@ impl Runtime {
                 Some(Ok(query)) => {
                     let inner = if query.guest_address.is_ipv4() { 4 } else { 6 };
                     let sent = self.config.query_outer(inner).is_some_and(|(outer, bootstrap)| {
-                        self.query_sockets
+                        self.ingress
                             .get(&outer)
                             .is_some_and(|socket| send_udp(socket, bootstrap, &query).is_ok())
                     });
@@ -962,7 +1066,7 @@ impl Runtime {
                     {
                         let inner = if query.guest_address.is_ipv4() { 4 } else { 6 };
                         let sent = self.config.query_outer(inner).is_some_and(|(outer, bootstrap)| {
-                            self.query_sockets
+                            self.ingress
                                 .get(&outer)
                                 .is_some_and(|socket| send_udp(socket, bootstrap, &query).is_ok())
                         });
@@ -1042,11 +1146,17 @@ impl Runtime {
     }
 
     fn pump_peering(&mut self, wall: u64, now: u64) -> Result<()> {
-        self.peering.poll(wall, now)?;
-        for _ in 0..MAX_DELIVERY {
-            let Some(packet) = self.peering.receive_ip(wall, now) else {
-                break;
-            };
+        let mut packets = VecDeque::new();
+        if let Some(peering) = self.peering.as_mut() {
+            peering.poll(wall, now)?;
+            for _ in 0..MAX_DELIVERY {
+                let Some(packet) = peering.receive_ip(wall, now) else {
+                    break;
+                };
+                packets.push_back(packet);
+            }
+        }
+        for packet in packets {
             if !self.accept_inbound(&packet, wall) {
                 continue;
             }
@@ -1072,7 +1182,11 @@ impl Runtime {
                 continue;
             };
             // 先匹配已有跨网回包、出站流或待处理查询；不会因本网查询失败而回退跨网。
-            if self.peering.send_existing_ip(&packet, wall, now).unwrap_or(false) {
+            if self
+                .peering
+                .as_mut()
+                .is_some_and(|peering| peering.send_existing_ip(&packet, wall, now).unwrap_or(false))
+            {
                 continue;
             }
             if view.source() != local || view.destination().is_ipv4() != (family == 4) {
@@ -1080,8 +1194,17 @@ impl Runtime {
             }
             let destination = view.destination();
             // 新跨网流必须由 GuestPeering 的本地授权跨网前缀显式允许；拒绝或不可用也不落入本网查询。
-            if self.peering.allows_destination(destination) {
-                let _ = self.peering.send_ip(&packet, wall, now);
+            if self
+                .config
+                .peering_routes
+                .iter()
+                .any(|route| route.contains(destination))
+            {
+                if let Some(peering) = self.peering.as_mut()
+                    && peering.allows_destination(destination)
+                {
+                    let _ = peering.send_ip(&packet, wall, now);
+                }
                 continue;
             }
             let Some(transport) = view.firewall_transport() else {
@@ -1132,7 +1255,7 @@ impl Runtime {
             let query = self.query(flow, selector, wall)?;
             let inner = if query.guest_address.is_ipv4() { 4 } else { 6 };
             let sent = self.config.query_outer(inner).is_some_and(|(outer, bootstrap)| {
-                self.query_sockets
+                self.ingress
                     .get(&outer)
                     .is_some_and(|socket| send_udp(socket, bootstrap, &query).is_ok())
             });
@@ -1214,7 +1337,7 @@ impl Runtime {
         sign_query(&self.identity, &mut query)?;
         query.validate().map_err(|_| bad())?;
         let (outer, bootstrap) = self.config.query_outer(family).ok_or_else(bad)?;
-        let socket = self.query_sockets.get(&outer).ok_or_else(bad)?;
+        let socket = self.ingress.get(&outer).ok_or_else(bad)?;
         send_udp(socket, bootstrap, &query)?;
         self.pending_resolves.insert(
             request,
@@ -1248,7 +1371,7 @@ impl Runtime {
             let Some((outer, bootstrap)) = self.config.query_outer(inner) else {
                 continue;
             };
-            let Some(socket) = self.query_sockets.get(&outer) else {
+            let Some(socket) = self.ingress.get(&outer) else {
                 continue;
             };
             let query = pending.query.clone();
@@ -1318,12 +1441,11 @@ impl Runtime {
 
     fn pump(&mut self, wall: u64, now: u64) -> Result<()> {
         self.pump_registrations(wall, now)?;
-        self.pump_listeners(wall, now)?;
+        self.pump_ingress(wall, now)?;
         self.pump_peering(wall, now)?;
         self.pump_tun(wall, now)?;
         self.pump_pending(now);
         self.pump_resolves(wall, now);
-        self.pump_queries(wall, now)?;
         self.pump_sessions(wall, now);
         Ok(())
     }
@@ -1373,7 +1495,7 @@ pub(super) async fn run(args: RunArgs) -> Result<()> {
         config,
         namespace,
         #[cfg(target_os = "linux")]
-        permit.as_ref(),
+        permit,
     )?;
     let tun_name = runtime.tun.name().to_owned();
     let (business_pid, business_inode) = namespace.unwrap_or((0, 0));

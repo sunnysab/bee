@@ -3,7 +3,7 @@ use super::super::{runtime::hex, tcp};
 use super::{budget::Ledger, host::Host, l3_member::MemberL3, mapping};
 use crate::Node;
 use crate::member_control::{LocalGuestBinding, LocalGuestStatus};
-use bee_core::Result;
+use bee_core::{NodeId, Result};
 use bee_platform::host::guest::{Device, Network};
 use bee_platform::host::policy::Config;
 use bee_platform::tun::{MTU, Tun, create_exclusive_with_mtu};
@@ -46,6 +46,7 @@ impl Member {
         l3_bind: Vec<SocketAddr>,
         budget: Option<Ledger>,
         policy: Config,
+        l3_targets: BTreeMap<NodeId, SocketAddr>,
     ) -> Result<Self> {
         if bind.is_none() && l3_bind.is_empty() {
             return Err(bee_core::Error::Invalid("GUEST_BIND_REQUIRED"));
@@ -68,7 +69,7 @@ impl Member {
             None => None,
         };
         let l3 = (!l3_bind.is_empty())
-            .then(|| MemberL3::bind(node, l3_bind))
+            .then(|| MemberL3::bind(node, l3_bind, l3_targets))
             .transpose()?;
         // Guest 通道没有协商 MTU，保持 IPv6 最低值。
         let file = create_exclusive_with_mtu("bee-guest0", false, MTU)?;
