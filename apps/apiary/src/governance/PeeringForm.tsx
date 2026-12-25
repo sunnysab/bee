@@ -317,7 +317,8 @@ export function PeeringForm({
     onDrafted()
   }
 
-  const selectorHint = '节点 64 位十六进制、group:N / group:N:future、group:any 或 all'
+  const selectorHint =
+    '节点 64 位十六进制、guest:<GuestID>、guest:*、group:N / group:N:future、group:any、all 或 all:current'
 
   return (
     <Section title="跨网关系与策略" meta={<span className="text-[12.5px] text-[var(--muted-fg)]">每次提交 1 op</span>}>

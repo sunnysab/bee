@@ -19,7 +19,10 @@ use bee_core::{
             evaluate_access_subject,
         },
         discovery::DirectoryRecord,
-        relation_link::{PeeringMemberCredential, RelationHandshake, RelationHandshakeFrame, RelationTransportFrame},
+        relation_link::{
+            PeeringMemberCredential, RelationHandshake, RelationHandshakeFrame, RelationProbe, RelationTransport,
+            RelationTransportFrame,
+        },
     },
     routing::CidrPrefix,
 };
@@ -42,6 +45,12 @@ const GG_KIND_OUTBOUND_RELATION: u8 = 5;
 const GG_KIND_INBOUND_SETUP: u8 = 6;
 const GG_KIND_INBOUND_RELATION: u8 = 7;
 const GG_KIND_SESSION_END: u8 = 8;
+const GG_KIND_DIRECT_HINT: u8 = 9;
+const DIRECT_HANDSHAKE_TIMEOUT_MS: u64 = 4_000;
+const DIRECT_HANDSHAKE_RETRY_MS: u64 = 500;
+const DIRECT_PROBE_INTERVAL_MS: u64 = 250;
+const DIRECT_PROBE_TIMEOUT_MS: u64 = 1_200;
+const DIRECT_PROBE_PACKET_SIZE: u16 = 64;
 
 const DESCRIPTOR_MAGIC: &[u8; 4] = b"PGD1";
 const DESCRIPTOR_DOMAIN: &[u8] = b"bee-peering-guest-relation-v1\0";
@@ -760,9 +769,37 @@ pub(crate) struct GuestPeering {
     next_request_id: u64,
     pending: BTreeMap<u64, PendingGuestFlow>,
     sessions: BTreeMap<u32, GuestSession>,
-    peer_transports: BTreeMap<(PeeringRelationId, NodeId), bee_core::peering::relation_link::RelationTransport>,
+    peer_transports: BTreeMap<(PeeringRelationId, NodeId), RelationTransport>,
+    direct_handshakes: BTreeMap<(PeeringRelationId, NodeId), GuestDirectHandshake>,
+    direct_peers: BTreeMap<(PeeringRelationId, NodeId), GuestDirectPeer>,
     inbox: VecDeque<Vec<u8>>,
     reassembly: GgReassembler,
+}
+
+struct GuestDirectHandshake {
+    relation: PeeringRelationId,
+    local_subject: PeeringSubject,
+    peer_subject: PeeringSubject,
+    local_credential: PeeringMemberCredential,
+    remote_network: NetworkId,
+    remote_root: [u8; 32],
+    endpoint: Option<SocketAddr>,
+    relay_session: Option<u32>,
+    handshake: RelationHandshake,
+    first_frame: Vec<u8>,
+    attempts: u8,
+    next_send: u64,
+    deadline: u64,
+    expires: u64,
+}
+
+struct GuestDirectPeer {
+    endpoint: SocketAddr,
+    transport: RelationTransport,
+    expires: u64,
+    next_probe: u64,
+    probe_nonce: u64,
+    probe_sent: Option<u64>,
 }
 
 struct PendingGuestFlow {
@@ -875,6 +912,8 @@ impl GuestPeering {
             pending: BTreeMap::new(),
             sessions: BTreeMap::new(),
             peer_transports: BTreeMap::new(),
+            direct_handshakes: BTreeMap::new(),
+            direct_peers: BTreeMap::new(),
             inbox: VecDeque::new(),
             reassembly: GgReassembler::default(),
         })
@@ -1234,6 +1273,9 @@ impl GuestPeering {
         let mut r = GgReader::new(body);
         let session_id = r.u32()?;
         let frame_bytes = r.take(r.bytes.len() - r.pos)?.to_vec();
+        if self.handle_relay_handshake(&frame_bytes, wall, now) {
+            return Ok(());
+        }
         let Some(mut session) = self.sessions.remove(&session_id) else {
             return Ok(());
         };
@@ -1461,6 +1503,461 @@ impl GuestPeering {
         Ok(())
     }
 
+    fn handle_direct_hint(&mut self, body: &[u8], wall: u64, now: u64) -> Result<()> {
+        let mut r = GgReader::new(body);
+        let relation = PeeringRelationId::from_bytes(r.array::<32>()?)?;
+        let session_id = r.u32()?;
+        let endpoint = SocketAddr::new(r.ip()?, r.u16()?);
+        r.done()?;
+        if endpoint.port() == 0 || endpoint.ip().is_unspecified() {
+            return Ok(());
+        }
+        let Some(session) = self
+            .sessions
+            .get(&session_id)
+            .filter(|session| session.role == 1 && session.relation == relation)
+        else {
+            return Ok(());
+        };
+        let local_subject = session.local_subject;
+        let peer_subject = session.peer_subject;
+        let local_credential = session.local_credential.clone();
+        let remote_network = session.remote_network;
+        let remote_root = session.remote_root;
+        let expires = session.expires;
+        self.start_direct_handshake(
+            relation,
+            local_subject,
+            peer_subject,
+            local_credential,
+            remote_network,
+            remote_root,
+            expires,
+            Some(endpoint),
+            None,
+            wall,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_direct_handshake(
+        &mut self,
+        relation: PeeringRelationId,
+        local_subject: PeeringSubject,
+        peer_subject: PeeringSubject,
+        local_credential: PeeringMemberCredential,
+        remote_network: NetworkId,
+        remote_root: [u8; 32],
+        expires: u64,
+        endpoint: Option<SocketAddr>,
+        relay_session: Option<u32>,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        let peer = peer_subject.id();
+        let key = (relation, peer);
+        if expires <= wall || (endpoint.is_none() && relay_session.is_none()) {
+            return Ok(());
+        }
+        if endpoint.is_some() && self.direct_peers.get(&key).is_some_and(|peer| peer.expires > wall) {
+            return Ok(());
+        }
+        if self.direct_handshakes.contains_key(&key) {
+            return Ok(());
+        }
+        let mut handshake = RelationHandshake::initiator_subject(&self.identity, relation, local_subject.id(), peer)?;
+        let first = handshake.write(None, wall)?;
+        let frame = RelationHandshakeFrame {
+            relation,
+            peer: local_subject.id(),
+            message: first,
+        }
+        .encode()?;
+        if let Some(endpoint) = endpoint {
+            let _ = self.socket.send_to(&frame, endpoint);
+        }
+        if let Some(session_id) = relay_session {
+            let mut body = Vec::with_capacity(4 + frame.len());
+            body.extend(session_id.to_be_bytes());
+            body.extend(&frame);
+            let _ = self.send_gg(GG_KIND_OUTBOUND_RELATION, &body, now);
+        }
+        self.direct_handshakes.insert(
+            key,
+            GuestDirectHandshake {
+                relation,
+                local_subject,
+                peer_subject,
+                local_credential,
+                remote_network,
+                remote_root,
+                endpoint,
+                relay_session,
+                handshake,
+                first_frame: frame,
+                attempts: 1,
+                next_send: now.saturating_add(DIRECT_HANDSHAKE_RETRY_MS),
+                deadline: now.saturating_add(DIRECT_HANDSHAKE_TIMEOUT_MS),
+                expires,
+            },
+        );
+        Ok(())
+    }
+
+    fn handle_direct_handshake(&mut self, bytes: &[u8], from: SocketAddr, wall: u64, now: u64) {
+        let Ok(frame) = RelationHandshakeFrame::decode(bytes) else {
+            return;
+        };
+        let key = (frame.relation, frame.peer);
+        let Some(mut pending) = self.direct_handshakes.remove(&key) else {
+            return;
+        };
+        if pending.endpoint.is_none() || pending.peer_subject.id() != frame.peer {
+            self.direct_handshakes.insert(key, pending);
+            return;
+        }
+        if pending
+            .handshake
+            .read(
+                &frame.message,
+                pending.remote_root,
+                pending.remote_network,
+                pending.relation,
+                pending.peer_subject.id(),
+                true,
+                wall,
+            )
+            .is_err()
+            || pending
+                .handshake
+                .peer_credential()
+                .is_none_or(|credential| credential.subject() != pending.peer_subject)
+        {
+            return;
+        }
+        let Ok(third) = pending.handshake.write(Some(&pending.local_credential), wall) else {
+            return;
+        };
+        let Ok(response) = RelationHandshakeFrame {
+            relation: pending.relation,
+            peer: pending.local_subject.id(),
+            message: third,
+        }
+        .encode() else {
+            return;
+        };
+        let _ = self.socket.send_to(&response, from);
+        let Ok(transport) = pending.handshake.finish() else {
+            return;
+        };
+        self.direct_peers.insert(
+            key,
+            GuestDirectPeer {
+                endpoint: from,
+                transport,
+                expires: pending.expires,
+                next_probe: now.saturating_add(DIRECT_PROBE_INTERVAL_MS),
+                probe_nonce: 1,
+                probe_sent: None,
+            },
+        );
+    }
+
+    fn handle_relay_handshake(&mut self, frame_bytes: &[u8], wall: u64, now: u64) -> bool {
+        if !frame_bytes.starts_with(b"RLH1") {
+            return false;
+        }
+        let Ok(frame) = RelationHandshakeFrame::decode(frame_bytes) else {
+            return false;
+        };
+        let key = (frame.relation, frame.peer);
+        let Some(pending) = self.direct_handshakes.get(&key) else {
+            return false;
+        };
+        if pending.relay_session.is_none() {
+            return false;
+        }
+        let mut pending = self.direct_handshakes.remove(&key).expect("checked pending");
+        if pending
+            .handshake
+            .read(
+                &frame.message,
+                pending.remote_root,
+                pending.remote_network,
+                pending.relation,
+                pending.peer_subject.id(),
+                true,
+                wall,
+            )
+            .is_err()
+            || pending
+                .handshake
+                .peer_credential()
+                .is_none_or(|credential| credential.subject() != pending.peer_subject)
+        {
+            return true;
+        }
+        let Ok(third) = pending.handshake.write(Some(&pending.local_credential), wall) else {
+            return true;
+        };
+        let Ok(response) = RelationHandshakeFrame {
+            relation: pending.relation,
+            peer: pending.local_subject.id(),
+            message: third,
+        }
+        .encode() else {
+            return true;
+        };
+        if let Some(session_id) = pending.relay_session {
+            let mut body = Vec::with_capacity(4 + response.len());
+            body.extend(session_id.to_be_bytes());
+            body.extend(&response);
+            let _ = self.send_gg(GG_KIND_OUTBOUND_RELATION, &body, now);
+        }
+        if let Ok(transport) = pending.handshake.finish() {
+            self.peer_transports.insert(key, transport);
+        }
+        true
+    }
+
+    fn packet_matches_session(&self, candidate: &GuestSession, plaintext: &[u8], wall: u64) -> bool {
+        let Some((source, destination, protocol, source_port, destination_port)) = packet_flow(plaintext) else {
+            return false;
+        };
+        if candidate.expires <= wall || candidate.protocol != protocol || !self.addresses.contains(&destination) {
+            return false;
+        }
+        let allowed = if candidate.role == 0 {
+            source == candidate.target_address
+                && source_port == candidate.destination_port
+                && destination_port == candidate.source_port
+        } else {
+            source == candidate.source_address
+                && source_port == candidate.source_port
+                && destination_port == candidate.destination_port
+        };
+        if !allowed {
+            return false;
+        }
+        let request = AccessRequest {
+            relation: candidate.relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: if candidate.role == 0 {
+                candidate.local_subject.id()
+            } else {
+                candidate.peer_subject.id()
+            },
+            target: if candidate.role == 0 {
+                candidate.peer_subject.id()
+            } else {
+                candidate.local_subject.id()
+            },
+            initiator_address: candidate.source_address,
+            target_address: candidate.target_address,
+            protocol: candidate.protocol,
+            source_port: candidate.source_port,
+            destination_port: candidate.destination_port,
+        };
+        candidate.local_access.matches_request(&request, wall)
+            && candidate.remote_access.matches_request(&request, wall)
+    }
+
+    fn handle_direct_transport(&mut self, bytes: &[u8], from: SocketAddr, wall: u64, now: u64) {
+        let Ok(frame) = RelationTransportFrame::decode(bytes) else {
+            return;
+        };
+        let relation = frame.relation;
+        let exact = self
+            .direct_peers
+            .iter()
+            .find(|((entry_relation, _), peer)| *entry_relation == relation && peer.endpoint == from)
+            .map(|(key, _)| *key);
+        let key = exact.or_else(|| {
+            let mut matching = self
+                .direct_peers
+                .iter()
+                .filter(|((entry_relation, _), _)| *entry_relation == relation);
+            let first = matching.next().map(|(key, _)| *key);
+            (matching.next().is_none()).then_some(first).flatten()
+        });
+        let Some(key) = key else {
+            return;
+        };
+        let Some(mut peer) = self.direct_peers.remove(&key) else {
+            return;
+        };
+        if peer.expires <= wall {
+            return;
+        }
+        let Ok(plaintext) = peer.transport.open(frame.nonce, &frame.ciphertext) else {
+            self.direct_peers.insert(key, peer);
+            return;
+        };
+        peer.endpoint = from;
+        peer.next_probe = now.saturating_add(DIRECT_PROBE_INTERVAL_MS);
+        peer.probe_sent = None;
+        let mut reply = None;
+        let mut deliver = false;
+        if RelationProbe::is_probe(&plaintext) {
+            if let Ok(probe) = RelationProbe::decode(&plaintext)
+                && !probe.response
+                && let Ok(response) = crate::peering::path::probe_response(probe.nonce, probe.packet_size)
+                && let Ok(sealed) = peer.transport.seal(&response)
+            {
+                let frame = RelationTransportFrame {
+                    relation: key.0,
+                    nonce: sealed.nonce,
+                    ciphertext: sealed.ciphertext,
+                };
+                if let Ok(frame) = frame.encode() {
+                    reply = Some(frame);
+                }
+            }
+        } else {
+            deliver = self.sessions.values().any(|session| {
+                session.role == 1
+                    && session.relation == key.0
+                    && session.peer_subject.id() == key.1
+                    && self.packet_matches_session(session, &plaintext, wall)
+            });
+        }
+        let endpoint = peer.endpoint;
+        self.direct_peers.insert(key, peer);
+        if let Some(frame) = reply {
+            let _ = self.socket.send_to(&frame, endpoint);
+        }
+        if deliver && self.inbox.len() < INBOX_LIMIT {
+            self.inbox.push_back(plaintext);
+        }
+    }
+
+    fn poll_direct(&mut self, wall: u64, now: u64) -> Result<()> {
+        let expired_peers: Vec<_> = self
+            .direct_peers
+            .iter()
+            .filter(|(_, peer)| peer.expires <= wall)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired_peers {
+            self.direct_peers.remove(&key);
+        }
+        let expired_handshakes: Vec<_> = self
+            .direct_handshakes
+            .iter()
+            .filter(|(_, pending)| pending.expires <= wall || pending.deadline <= now)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired_handshakes {
+            self.direct_handshakes.remove(&key);
+        }
+        let handshake_keys: Vec<_> = self.direct_handshakes.keys().copied().collect();
+        for key in handshake_keys {
+            let Some((frame, endpoint, relay_session)) = self.direct_handshakes.get_mut(&key).and_then(|pending| {
+                if now < pending.next_send {
+                    return None;
+                }
+                pending.attempts = pending.attempts.saturating_add(1);
+                pending.next_send = now.saturating_add(DIRECT_HANDSHAKE_RETRY_MS);
+                Some((pending.first_frame.clone(), pending.endpoint, pending.relay_session))
+            }) else {
+                continue;
+            };
+            if let Some(endpoint) = endpoint {
+                let _ = self.socket.send_to(&frame, endpoint);
+            }
+            if let Some(session_id) = relay_session {
+                let mut body = Vec::with_capacity(4 + frame.len());
+                body.extend(session_id.to_be_bytes());
+                body.extend(&frame);
+                let _ = self.send_gg(GG_KIND_OUTBOUND_RELATION, &body, now);
+            }
+        }
+        let peer_keys: Vec<_> = self.direct_peers.keys().copied().collect();
+        let mut failed = Vec::new();
+        for key in peer_keys {
+            let Some(peer) = self.direct_peers.get_mut(&key) else {
+                continue;
+            };
+            if now < peer.next_probe {
+                continue;
+            }
+            if let Some(sent) = peer.probe_sent {
+                if now.saturating_sub(sent) >= DIRECT_PROBE_TIMEOUT_MS {
+                    failed.push(key);
+                    continue;
+                }
+                peer.next_probe = now.saturating_add(DIRECT_PROBE_INTERVAL_MS);
+                continue;
+            }
+            peer.probe_nonce = peer.probe_nonce.wrapping_add(1).max(1);
+            let Ok(probe) = RelationProbe::request(peer.probe_nonce, DIRECT_PROBE_PACKET_SIZE) else {
+                failed.push(key);
+                continue;
+            };
+            let probe = match probe.encode() {
+                Ok(probe) => probe,
+                Err(_) => {
+                    failed.push(key);
+                    continue;
+                }
+            };
+            let sealed = match peer.transport.seal(&probe) {
+                Ok(sealed) => sealed,
+                Err(_) => {
+                    failed.push(key);
+                    continue;
+                }
+            };
+            let frame = RelationTransportFrame {
+                relation: key.0,
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
+            }
+            .encode()?;
+            let endpoint = peer.endpoint;
+            peer.probe_sent = Some(now);
+            peer.next_probe = now.saturating_add(DIRECT_PROBE_INTERVAL_MS);
+            let _ = self.socket.send_to(&frame, endpoint);
+        }
+        for key in failed {
+            self.direct_peers.remove(&key);
+            if self.direct_handshakes.contains_key(&key) {
+                continue;
+            }
+            let Some(session) = self.sessions.values().find(|session| {
+                session.role == 1
+                    && session.relation == key.0
+                    && session.peer_subject.id() == key.1
+                    && session.expires > wall
+            }) else {
+                continue;
+            };
+            let relation = session.relation;
+            let local_subject = session.local_subject;
+            let peer_subject = session.peer_subject;
+            let local_credential = session.local_credential.clone();
+            let remote_network = session.remote_network;
+            let remote_root = session.remote_root;
+            let expires = session.expires;
+            let session_id = session.session_id;
+            let _ = self.start_direct_handshake(
+                relation,
+                local_subject,
+                peer_subject,
+                local_credential,
+                remote_network,
+                remote_root,
+                expires,
+                None,
+                Some(session_id),
+                wall,
+                now,
+            );
+        }
+        Ok(())
+    }
+
     fn handle_message(&mut self, kind: u8, body: &[u8], wall: u64, now: u64) -> Result<()> {
         match kind {
             GG_KIND_REGISTER_ACK => {
@@ -1480,6 +1977,7 @@ impl GuestPeering {
             GG_KIND_FLOW_REPLY => self.handle_flow_reply(body, wall, now)?,
             GG_KIND_INBOUND_SETUP => self.handle_inbound_setup(body, wall, now)?,
             GG_KIND_INBOUND_RELATION => self.handle_inbound_relation(body, wall, now)?,
+            GG_KIND_DIRECT_HINT => self.handle_direct_hint(body, wall, now)?,
             GG_KIND_SESSION_END => {
                 let mut r = GgReader::new(body);
                 let session_id = r.u32()?;
@@ -1494,7 +1992,8 @@ impl GuestPeering {
 
     fn pump_socket(&mut self, wall: u64, now: u64) -> Result<()> {
         for _ in 0..MAX_DATAGRAMS {
-            let mut buffer = [0u8; 768];
+            // GG 控制分片最多 600 字节；直接关系帧可携带接近 TUN MTU 的密文。
+            let mut buffer = [0u8; 2048];
             let (length, from) = match self.socket.recv_from(&mut buffer) {
                 Ok(value) => value,
                 Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::ConnectionRefused) => break,
@@ -1502,6 +2001,12 @@ impl GuestPeering {
                 Err(error) => return Err(error.into()),
             };
             if from != self.bootstrap {
+                let datagram = &buffer[..length];
+                if datagram.starts_with(b"RLH1") {
+                    self.handle_direct_handshake(datagram, from, wall, now);
+                } else if datagram.starts_with(b"RLT1") {
+                    self.handle_direct_transport(datagram, from, wall, now);
+                }
                 continue;
             }
             let Some(chunk) = decode_gg(&buffer[..length]) else {
@@ -1645,11 +2150,14 @@ impl GuestPeering {
             .map(|session| (session.relation, session.peer_subject.id()))
             .collect();
         self.peer_transports.retain(|key, _| active.contains(key));
+        self.direct_handshakes.retain(|key, _| active.contains(key));
+        self.direct_peers.retain(|key, _| active.contains(key));
     }
 
     pub(crate) fn poll(&mut self, wall: u64, now: u64) -> Result<()> {
         self.poll_register(wall, now)?;
         self.pump_socket(wall, now)?;
+        self.poll_direct(wall, now)?;
         self.pump_pending(now)?;
         self.pump_sessions(wall, now)?;
         Ok(())
@@ -1686,12 +2194,18 @@ impl GuestPeering {
         if let Some(session_id) = session_id {
             let mut session = self.sessions.remove(&session_id).expect("checked session");
             let peer = (session.relation, session.peer_subject.id());
+            let mut direct_endpoint = None;
             let sealed = if let Some(transport) = session.transport.as_mut() {
                 Some(transport.seal(packet))
             } else if session.role == 1 {
-                self.peer_transports
-                    .get_mut(&peer)
-                    .map(|transport| transport.seal(packet))
+                if let Some(direct) = self.direct_peers.get_mut(&peer).filter(|peer| peer.expires > wall) {
+                    direct_endpoint = Some(direct.endpoint);
+                    Some(direct.transport.seal(packet))
+                } else {
+                    self.peer_transports
+                        .get_mut(&peer)
+                        .map(|transport| transport.seal(packet))
+                }
             } else {
                 None
             };
@@ -1715,11 +2229,15 @@ impl GuestPeering {
                 ciphertext: sealed.ciphertext,
             }
             .encode()?;
-            let mut body = Vec::with_capacity(4 + frame.len());
-            body.extend(session.session_id.to_be_bytes());
-            body.extend(frame);
             self.sessions.insert(session_id, session);
-            self.send_gg(GG_KIND_OUTBOUND_RELATION, &body, now)?;
+            if let Some(endpoint) = direct_endpoint {
+                let _ = self.socket.send_to(&frame, endpoint);
+            } else {
+                let mut body = Vec::with_capacity(4 + frame.len());
+                body.extend(session_id.to_be_bytes());
+                body.extend(frame);
+                self.send_gg(GG_KIND_OUTBOUND_RELATION, &body, now)?;
+            }
             return Ok(true);
         }
         for pending in self.pending.values_mut() {
@@ -1873,6 +2391,7 @@ struct InboundGuestSession {
     relation: PeeringRelationId,
     expires: u64,
     last_seen: u64,
+    direct_hint_sent: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2667,11 +3186,24 @@ impl Node {
                     {
                         let session_id = inbound.session_id;
                         let guest_source = inbound.guest_source;
+                        let relation = inbound.relation;
                         inbound.last_seen = wall;
+                        let hint = bytes.starts_with(b"RLT1") && !inbound.direct_hint_sent;
+                        if hint {
+                            inbound.direct_hint_sent = true;
+                        }
                         let mut body = Vec::with_capacity(4 + bytes.len());
                         body.extend(session_id.to_be_bytes());
                         body.extend(&bytes);
                         gateway_queue(state, guest_source, GG_KIND_INBOUND_RELATION, &body)?;
+                        if hint {
+                            let mut hint_body = Vec::with_capacity(32 + 4 + 19);
+                            hint_body.extend(relation.bytes());
+                            hint_body.extend(session_id.to_be_bytes());
+                            put_ip(&mut hint_body, from.ip());
+                            hint_body.extend(from.port().to_be_bytes());
+                            gateway_queue(state, guest_source, GG_KIND_DIRECT_HINT, &hint_body)?;
+                        }
                     }
                 }
                 GatewayArrival::Flow {
@@ -3218,6 +3750,7 @@ impl Node {
             relation,
             expires,
             last_seen: wall,
+            direct_hint_sent: false,
         };
         state.inbound.insert((port, from), inbound.clone());
         state.inbound_by_id.insert(session_id, inbound);

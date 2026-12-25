@@ -7,7 +7,7 @@ fn selector(text: &str) -> Result<Selector> {
     let mut parts = text.split(':');
     let result = match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some("node"), Some(node), None, None) => Selector::Fixed(decode(node).map_err(|_| bad())?),
-        (Some("guest"), Some("any" | "*"), None, None) => Selector::GuestAny,
+        (Some("guest"), Some("*"), None, None) => Selector::GuestAny,
         (Some("guest"), Some(guest), None, None) => Selector::Guest(decode(guest).map_err(|_| bad())?),
         (Some("all"), None, None, None) => Selector::Dynamic {
             group: None,

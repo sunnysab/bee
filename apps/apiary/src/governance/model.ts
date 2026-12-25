@@ -204,18 +204,25 @@ export function aclRemoveAction(rule: Hex16, expected: Hex32): ActionDto {
 export type PeeringSelectorDto =
   | { kind: 'fixed'; node: Hex32 }
   | { kind: 'dynamic'; group: number | null; include_future: boolean }
+  | { kind: 'guest'; guest: Hex32 }
+  | { kind: 'guest_any' }
 
 export interface PeeringPortRangeDto {
   start: number
   end: number
 }
 
-/** 把表单文本解析成服务端的成员选择器：`<node hex>`、`group:N`、`all`。 */
+/** 把表单文本解析成服务端的成员选择器：`<node hex>`、`guest:<GuestID>`、`guest:*`、`group:N`、`all`。 */
 export function parsePeeringSelector(value: string): PeeringSelectorDto | null {
   const text = value.trim()
   if (isNonZeroHex(text, 32)) return { kind: 'fixed', node: text }
   if (text === 'all') return { kind: 'dynamic', group: null, include_future: true }
   if (text === 'all:current') return { kind: 'dynamic', group: null, include_future: false }
+  const guest = /^guest:([1-9a-f]{64}|\*)$/.exec(text)
+  if (guest) {
+    if (guest[1] === '*') return { kind: 'guest_any' }
+    return { kind: 'guest', guest: guest[1] as Hex32 }
+  }
   const match = /^group:([0-9]+|any)(:future)?$/.exec(text)
   if (!match) return null
   const group = match[1] === 'any' ? null : Number(match[1])

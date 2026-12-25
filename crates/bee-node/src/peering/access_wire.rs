@@ -10,9 +10,9 @@ use bee_core::{
     peering::{
         authorization::{
             AccessDecision, AccessDirection, AccessRequest, DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_MEMBER,
-            PeeringAccessCredential, PeeringAccessQuery, PeeringFlowKey, PeeringRelationId, PeeringSubject,
-            PeeringSubjectInfo, PortRect, effective_access_ports_subject, evaluate_access_subject,
-            intersect_port_rects, select_effective_ports,
+            PROTOCOL_TCP, PROTOCOL_UDP, PeeringAccessCredential, PeeringAccessQuery, PeeringFlowKey, PeeringRelationId,
+            PeeringSubject, PeeringSubjectInfo, PortRange, PortRect, effective_access_ports_subject,
+            evaluate_access_subject, intersect_port_rects, select_effective_ports,
         },
         service::PEERING_SERVICE_ENDPOINT_LIMIT,
     },
@@ -315,6 +315,17 @@ impl Node {
             effective_access_ports_subject(rules.iter().copied(), &request, &initiator_info, &target_info, wall);
         let ports = select_effective_ports(&effective, request.source_port, request.destination_port)
             .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+        // Guest 目标按具体流签发最小端口凭据，使新 TCP 连接重新申请带对应源端口的
+        // 入站会话，而不是复用宽端口凭据却落不到 Guest 的逐流会话表。
+        let ports = if target_subject.is_guest() && matches!(request.protocol, PROTOCOL_TCP | PROTOCOL_UDP) {
+            let concrete = PortRect {
+                source: PortRange::new(request.source_port, request.source_port)?,
+                destination: PortRange::new(request.destination_port, request.destination_port)?,
+            };
+            intersect_port_rects(ports, concrete).ok_or(Error::Rpc(RpcFailure::PeeringDenied))?
+        } else {
+            ports
+        };
         Ok(PeeringAccessPlan {
             local_network: state.network(),
             generation: relation_entry.generation,
@@ -1415,11 +1426,31 @@ mod tests {
                 ),
             ],
         );
+        let b_pool: [u8; 16] = [2; 16];
+        let realm: [u8; 16] = [1; 16];
         apply_actions(
             &mut b,
             &root_b,
             vec![
+                Action::SetIpPool(gov::SetIpPool {
+                    pool: b_pool.try_into().unwrap(),
+                    realm: realm.try_into().unwrap(),
+                    address: [10, 2, 0, 0].into(),
+                    prefix_len: 24,
+                    kind: gov::PoolKind::Member,
+                    lease_secs: 3600,
+                }),
                 member(b_id),
+                Action::ReserveAddress(gov::ReserveAddress {
+                    claim: gov::AddressClaimId::new([2; 32]).unwrap(),
+                    realm: realm.try_into().unwrap(),
+                    pool: b_pool.try_into().unwrap(),
+                    node: b_id,
+                    address: [10, 2, 0, 1].into(),
+                    kind: gov::AddressClaimKind::Static,
+                    generation: 1,
+                    valid_until: PERMANENT,
+                }),
                 relation_action([1; 6], root_a.public()),
                 rule(
                     [3; 16],
