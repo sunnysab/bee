@@ -1,3 +1,11 @@
+bee (0.6.4) unstable; urgency=medium
+
+  * 新增节点级 Guest 地址治理、L3 证明与运行时、精确单目标解析和 Guest 名称；旧服务 Grant 与节点级 L3 授权分域独立。
+  * 跨网 Peering 支持精确 Guest 主体、双边访问凭据、GGP1 DIRECT_HINT 直连提示与 Guest Gateway 转发；Guest L3 UDP 监听按 permit 精确授权并跨流复用。
+  * 0.6.4 不自动兼容含 159 字节 tag-27 旧编码的 management.state，升级前须先迁移；虚拟接口须在受保护策略中显式标记 virtual = true。
+
+ -- Bee Mesh contributors <i@sunnysab.cn>  Fri, 25 Dec 2026 09:50:00 +0800
+
 bee (0.6.3) unstable; urgency=medium
 
   * 跨网关系入口支持通过公共 Mainline DHT 发现，新增发现策略 DHT 权限、本机绑定、入口确认和候选来源管理。

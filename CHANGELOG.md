@@ -2,6 +2,19 @@
 
 本文件记录面向用户的变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。更早的打包记录见 [packaging/debian/changelog](packaging/debian/changelog)。
 
+## [0.6.4](https://github.com/sunnysab/bee/releases/tag/v0.6.4) - 2026-12-25
+
+### 升级注意
+
+- 0.6.4 不自动兼容包含 159 字节 tag-27（关系发现策略）旧编码的 `management.state`。已有该格式状态的节点须先按迁移流程将旧状态迁移为新的 160 字节编码（DHT 模式为 `off`）并重新签署相关操作与提交；未迁移的旧状态不能直接由 0.6.4 加载。
+
+### 变更
+
+- 新增节点级 Guest 地址治理与 L3 运行时：支持固定/动态 `guest_addresses` 声明、地址分配与状态查询、Guest L3 证明（`L3P1`）和最小 L3 传输，支持双栈、路由归属与重连换址；节点级 L3 Guest 省略 `duration_seconds` 时可常驻运行。旧 TCP `GuestGrant`、capability 与节点级 L3 授权分域独立，不能互相替代。
+- 新增 Guest 名称发布和受信任侧单目标精确解析：Guest 进程通过标准输入的 `resolve` 命令精确查询单个目标，按当前源/目标流授权返回单个目标的证明与候选；未授权、不存在和不可见统一返回不可用，不暴露完整成员目录或提供前缀枚举。
+- 跨网 Peering 支持精确 Guest 与 GuestAny 主体，Guest 目标可经目录发布、双边访问凭据（按具体流端口收窄）、`GGP1` `DIRECT_HINT` 直连提示、转发和投递；Guest 主动跨网仍只按本地 `peering_routes` 授权，不借已有反向连接或目录响应扩展方向。
+- Guest L3 的 UDP 监听与数据面由 permit 精确授权：Linux 与 Windows 共享经 permit 校验的 UDP 授权；Member/Guest L3 监听可在不同远端流与目标端口间复用；新增 `guest_l3_bind`、`guest_l3_targets`、`guest_l3_relay_binds` 与 Guest `peering_bind` 配置。使用私有隔离 veth 等虚拟接口时，受保护策略的对应条目必须显式标记 `virtual = true`，并精确列出 listener、接口和来源范围。
+
 ## [0.6.3](https://github.com/sunnysab/bee/releases/tag/v0.6.3) - 2026-12-24
 
 ### 变更
