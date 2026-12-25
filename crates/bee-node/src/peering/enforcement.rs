@@ -7,7 +7,7 @@ use bee_core::{
             AccessRequest, PeeringAccessCredential, PeeringAuthorizationFloor, PeeringFlowKey, PeeringFlowTable,
             PeeringIssuerDelegation, PeeringRelationId, PeeringRevocation, RevocationPurpose,
         },
-        discovery::{DirectoryCache, DirectoryRecord},
+        discovery::{DirectoryCache, DirectoryMember, DirectoryRecord},
         privacy_relay::{RelayChannelTable, RelayCredential, RelayId, RelayRegistration, RelayRegistry},
         relation_link::PeeringMemberCredential,
     },
@@ -46,6 +46,14 @@ pub(crate) struct EnforcementState {
     pub(crate) floors: PeeringAuthorizationFloor,
     pub(super) floor_path: Option<PathBuf>,
     pub(crate) control_path: Option<PathBuf>,
+    /// Gateway-local exact Guest publication opt-in, keyed by relation and GuestID.
+    /// This list can only narrow publication; governance still authorizes the target and access.
+    pub(crate) guest_publications: BTreeMap<PeeringRelationId, BTreeMap<bee_core::NodeId, u64>>,
+    /// Pending address-targeted directory queries; replies only supplement the relation
+    /// address index instead of replacing the full Member directory cache.
+    pub(crate) directory_targets: BTreeMap<PeeringRelationId, BTreeMap<std::net::IpAddr, u64>>,
+    /// Address-targeted directory replies that are not part of the full Member directory view.
+    pub(crate) directory_target_members: BTreeMap<(PeeringRelationId, std::net::IpAddr), (DirectoryMember, u64)>,
     pub(crate) flows: PeeringFlowTable,
     pub(crate) registry: RelayRegistry,
     pub(crate) relay_credentials: BTreeMap<RelayId, RelayCredential>,
@@ -209,6 +217,8 @@ impl EnforcementState {
             self.directory.clear_relation(relation);
             self.directory_requested.remove(&relation);
             self.directory_refreshed.remove(&relation);
+            self.directory_targets.remove(&relation);
+            self.directory_target_members.retain(|(entry, _), _| *entry != relation);
             self.directory_return.clear_relation(relation);
             self.access_requested.retain(|request, _| request.relation != relation);
             self.service.revoke_relation(relation);
@@ -233,6 +243,8 @@ impl EnforcementState {
         self.directory.clear_relation(relation);
         self.directory_requested.remove(&relation);
         self.directory_refreshed.remove(&relation);
+        self.directory_targets.remove(&relation);
+        self.directory_target_members.retain(|(entry, _), _| *entry != relation);
         self.directory_return.clear_relation(relation);
         self.access_requested.retain(|request, _| request.relation != relation);
         self.service.revoke_relation(relation);

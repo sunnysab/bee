@@ -448,6 +448,7 @@ async fn serve_config(
         guest_l3_bind,
         guest_l3_targets,
         guest_l3_relay_binds,
+        guest_publications,
         dns: dns_bind,
         ..
     } = cfg;
@@ -596,6 +597,11 @@ async fn serve_config(
         node.attach_management_signer(signer)?;
     }
     node.attach_peering_control_file(&peering_control, initial)?;
+    node.set_guest_publications(
+        guest_publications
+            .into_iter()
+            .map(|entry| (entry.relation, entry.guest, entry.valid_until)),
+    )?;
     node.require_bridge_forwarding(host_mode && dataplane.is_none())?;
     if let Some(config) = aggregate {
         node.configure_aggregate(config)?;

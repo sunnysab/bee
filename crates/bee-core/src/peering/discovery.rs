@@ -139,6 +139,29 @@ pub fn build_directory_view(
     members: impl IntoIterator<Item = DirectoryMember>,
     candidates: impl IntoIterator<Item = DirectoryCandidate>,
 ) -> Result<Option<DirectoryView>> {
+    build_directory_view_with_extra(
+        relation,
+        policy,
+        outcome,
+        requested_target,
+        members,
+        candidates,
+        &BTreeSet::new(),
+    )
+}
+
+/// Same as [`build_directory_view`], plus an explicitly opted-in set of exact Guest
+/// targets. Extra Guests are admitted only for an exact targeted query; the original
+/// policy target selector and all ordinary directory semantics remain unchanged.
+pub fn build_directory_view_with_extra(
+    relation: PeeringRelationId,
+    policy: &PeeringDiscoveryPolicy,
+    outcome: DiscoveryOutcome,
+    requested_target: Option<NodeId>,
+    members: impl IntoIterator<Item = DirectoryMember>,
+    candidates: impl IntoIterator<Item = DirectoryCandidate>,
+    extra_guests: &BTreeSet<NodeId>,
+) -> Result<Option<DirectoryView>> {
     let DiscoveryOutcome::Allowed { fields, .. } = outcome else {
         return Ok(None);
     };
@@ -155,7 +178,10 @@ pub fn build_directory_view(
         if member.subject.validate().is_err() || member.node != member.subject.id() {
             continue;
         }
-        if !policy.targets.matches_subject(&member.subject, member.group, true) {
+        let policy_target = policy.targets.matches_subject(&member.subject, member.group, true);
+        let extra_guest =
+            requested_target == Some(member.node) && member.subject.is_guest() && extra_guests.contains(&member.node);
+        if !policy_target && !extra_guest {
             continue;
         }
         allowed_nodes.insert(member.node);

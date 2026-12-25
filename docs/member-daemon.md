@@ -28,6 +28,7 @@
 | `guest_bind`、`guest_l3_bind`、`exposure_enabled` | 旧 Guest TCP listener、节点级 L3 Guest UDP 发现/签发 listener（单个地址或 IPv4/IPv6 两项数组）和 Exposure 开关，要求 host 模式；参见[Guest](guest-runtime.md) |
 | `guest_l3_targets` | Guest L3 查询其他 Member 时使用的可信外层 UDP 候选表：最多 64 项，`node` 为 64 位小写十六进制 NodeID（不能是本机或全零），`address` 为非未指定 IP、非零端口；它保存目标 Member 的外层 L3 listener，内层目标与外层候选的地址族可不同，Member 按外层地址族选择实际可达的 `guest_l3_bind` socket；带 `--policy FILE` 时须为策略允许的 UDP endpoint |
 | `guest_l3_relay_binds` | 可选 Guest Gateway 精确 UDP 本地 tuple 池：单个或最多 8 项数组，每项唯一、非未指定 IP、非零端口；带策略时每项须为策略声明的 UDP listener，无策略时只允许 loopback；启动时校验并传入 Gateway |
+| `guest_publications` | 可选的本机精确 Guest 目录发布 opt-in 列表；每项必须给出 `relation` 和 64 位十六进制 `guest`（GuestID），可写正整数 `valid_until`（Unix 秒）或省略/写 `"never"` 表示永久；最多 256 项、每关系最多 64 项、不允许重复或通配。只影响本机目录响应，不授予访问权；详见[跨网 peering](peering.md#按需发现授权与建链) |
 | `dns` | 可选 Magic DNS listener，`listen` 为 loopback 地址与非零端口 |
 | `tcp`、`connectivity`、`path_policy`、`path_mode`、`aggregate` | 外层承载、发现及路径选择，见[成员连通性](member-connectivity.md) |
 | `limits`、`statistics` | 协议容量和统计设置；协议容量不限制进程 RSS |
@@ -53,6 +54,18 @@ address = "10.200.0.2:47824"
 ```
 
 `guest_l3_targets` 的 `address` 是目标 Member 可达的外层 UDP L3 listener，不是内层 Bee 地址；内层 IPv4 地址可以由外层 IPv4 或 IPv6 候选承载，实际发送 socket 由候选的外层地址族选择。未带 `--policy FILE` 时 `guest_l3_relay_binds` 只能使用 loopback；带策略时其每项和 `guest_l3_targets` 的目标 endpoint 都必须由策略明确允许。`guest_l3_targets` 与 `guest_l3_relay_binds` 只提供 L3 发现/中继路径，不替代 Guest 地址、关系或数据包 ACL 授权。Guest 侧 `[l3].peering_bind` 的配置、带 permit 时的精确绑定和禁用跨网边界见[Guest 运行时](guest-runtime.md#l3-按需模式)。
+
+`guest_publications` 是本机受控的目录发布 opt-in，放在成员 TOML 顶层，格式为：
+
+```toml
+[[guest_publications]]
+relation = "<32 字节关系 ID 的小写十六进制>"
+guest = "<32 字节 GuestID 的小写十六进制>"
+# 可省略或写 "never" 表示永久；否则为正整数 Unix 秒
+valid_until = 1799000000
+```
+
+每项只能明示精确 GuestID，不支持通配或 GuestAny。运行时仅对针对该精确 Guest 的单个目录查询生效，且仍须现有 discovery 策略的受众、字段和可见级别允许；同时要求当前治理中存在 ACTIVE 的 Guest 地址、以及匹配请求者的显式精确 `RemoteToLocal` Guest Allow 规则。任何治理 Deny（包括覆盖该 Guest 的 `GuestAny` 或分组 Deny）都会阻止额外发布；本地列表不能扩大治理授权，也不能代替包访问控制。修改列表可经 `bee admin config reload` 应用；撤销、规则过期、Guest 地址失效或关系/策略失效后不再发布新响应，已有目录缓存最多 60 秒且响应有效期不晚于本地/规则到期时间。该配置仅由安装本补丁的服务端读取，旧 Guest 客户端无需升级；回退到未包含该字段的旧服务端二进制前须移除 `guest_publications`，否则旧配置解析器会拒绝未知字段。
 
 `auto_claim.enabled` 只控制本机是否自动申请动态地址，省略时开启。`prefer_v4`、`prefer_v6` 与 `strict_preferred` 只影响本机候选选择。`auto_pin` 默认开启，并且只在持有治理根签名器的节点上生效：观察到有效激活的动态成员地址且 IPAM 或治理状态变化后，根会写入 `pinned` 持久保留。自动固定不会覆盖手工静态预留，也不会重新固定管理员显式释放过的同一地址；成员之后获得不同动态地址时仍可自动固定，完全关闭需设置 `auto_pin = false`。地址池地址范围改变时，旧的自动固定记录会先释放，再固定新地址。关闭本机 `auto_claim.enabled` 不会停止为其他成员自动固定地址。
 

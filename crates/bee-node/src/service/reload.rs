@@ -65,6 +65,7 @@ struct Candidate {
     changes: Vec<&'static str>,
     acl: Vec<bee_core::management::PacketFilterRule>,
     bootstraps: Option<member_config::Bootstraps>,
+    guest_publications: Option<Vec<member_config::GuestPublication>>,
     connectivity: connectivity::Config,
     path_policy: Option<(
         bee_core::path_policy::CompiledPathPolicy,
@@ -224,6 +225,7 @@ impl Reload {
         let mut changes = Vec::new();
         let mut fields = connectivity::ReloadFields::default();
         let mut reload_bootstraps = false;
+        let mut reload_guest_publications = false;
         let mut dataplane = None;
         for (field, value) in &mut patch {
             match field.as_str() {
@@ -251,6 +253,11 @@ impl Reload {
                 "packet_acl" => {
                     replace(document.as_table_mut(), "packet_acl", value)?;
                     changes.push("packet_acl");
+                }
+                "guest_publications" => {
+                    replace(document.as_table_mut(), "guest_publications", value)?;
+                    reload_guest_publications = true;
+                    changes.push("guest_publications");
                 }
                 "path_policy" => {
                     replace(document.as_table_mut(), "path_policy", value)?;
@@ -352,6 +359,9 @@ impl Reload {
             return Err(BAD);
         }
         let value = ConfigValue::from_document(&document).map_err(|_| BAD)?;
+        let guest_publications = reload_guest_publications
+            .then(|| member_config::parse_guest_publications(value.get("guest_publications")))
+            .transpose()?;
         let (acl, connectivity, bootstraps) =
             member_config::hot_options(&value, node, wall, reload_bootstraps, &self.bind_interfaces)?;
         if dataplane.is_some_and(|s| {
@@ -378,6 +388,7 @@ impl Reload {
             changes,
             acl: acl.iter().map(Into::into).collect(),
             bootstraps,
+            guest_publications,
             connectivity,
             path_policy,
         })
@@ -575,6 +586,26 @@ impl Reload {
             return self.record_status(status);
         }
         node.set_local_packet_acl(candidate.acl);
+        if let Some(publications) = candidate.guest_publications
+            && let Err(error) = node.set_guest_publications(
+                publications
+                    .into_iter()
+                    .map(|entry| (entry.relation, entry.guest, entry.valid_until)),
+            )
+        {
+            let message = error.to_string();
+            log_rejected(changed_field(&candidate.changes), &message);
+            let status = ConfigReloadStatus {
+                reload_id,
+                generation: self.generation,
+                changes: changes.clone(),
+                durable,
+                state: ConfigReloadState::Blocked,
+                error: Some(message),
+                effective: self.effective(),
+            };
+            return self.record_status(status);
+        }
         if let Some(pins) = candidate.bootstraps {
             let endpoints: Vec<_> = pins
                 .iter()
@@ -755,6 +786,7 @@ pub(super) fn flatten(patch: &ConfigPatch) -> Result<BTreeMap<String, ConfigValu
                 | "kernel_relay"
                 | "kernel_endpoint"
                 | "packet_acl"
+                | "guest_publications"
                 | "path_policy"
                 | "path_policy.governance"
                 | "path_policy.rules"

@@ -249,16 +249,9 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::PeeringGrantOutOfScope));
         }
         request.validate()?;
-        let directory = self.peering_directory_cached(relation, wall);
-        let record = directory.as_ref().ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
-        let target_member = record
-            .members
-            .iter()
-            .find(|member| member.node == request.target && member.subject.id() == request.target)
+        let (target_member, directory_expires) = self
+            .peering_directory_target_member(relation, request.target, request.target_address, wall)
             .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
-        if !target_member.addresses.contains(&request.target_address) {
-            return Err(Error::Rpc(RpcFailure::PeeringDenied));
-        }
         let target_group = target_member.group;
         let target_subject = target_member.subject;
         let target_info = PeeringSubjectInfo {
@@ -310,7 +303,7 @@ impl Node {
         }
         let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires)
             .min(member.expires)
-            .min(record.expires);
+            .min(directory_expires);
         let effective =
             effective_access_ports_subject(rules.iter().copied(), &request, &initiator_info, &target_info, wall);
         let ports = select_effective_ports(&effective, request.source_port, request.destination_port)

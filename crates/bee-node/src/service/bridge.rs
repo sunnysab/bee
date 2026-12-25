@@ -1320,6 +1320,7 @@ impl Bridge {
                 if node.peering_relation_owns_address(flow.source, clock.0) && node.peering_has_active_relation(clock.0)
                 {
                     let _ = node.peering_material_tick(clock.0, now);
+                    let _ = node.peering_directory_query_destination(flow.destination, clock.0);
                     if self.enqueue_discovery_waiting(flow, packet, now) {
                         continue;
                     }

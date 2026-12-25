@@ -8,9 +8,11 @@ use bee_core::RpcFailure;
 use bee_core::{
     DecodeError, Error, NodeId, Result,
     identity::{Identity, node_id},
+    management::PERMANENT,
     membership::{TICKET_LEN, Ticket},
     network_config::{PacketAclSpec, sort_packets},
     path_policy::{CompiledPathPolicy, PathFamily, PathPolicy, PathRule, PolicyAuthority, RoutePolicy},
+    peering::authorization::PeeringRelationId,
     policy::{DirectPolicy, TransportPolicy},
 };
 use bee_local_config::identity;
@@ -27,6 +29,15 @@ use std::{
 use toml_edit::DocumentMut;
 
 pub(super) const MAX_CONFIG_BYTES: usize = 64 * 1024;
+const MAX_GUEST_PUBLICATIONS: usize = 256;
+const MAX_GUEST_PUBLICATIONS_PER_RELATION: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GuestPublication {
+    pub relation: PeeringRelationId,
+    pub guest: NodeId,
+    pub valid_until: u64,
+}
 
 // Keep the established display text while retaining the location and reason as structured data.
 #[derive(thiserror::Error)]
@@ -1497,6 +1508,8 @@ pub(super) struct Config {
     pub guest_l3_bind: Vec<SocketAddr>,
     pub guest_l3_targets: BTreeMap<NodeId, SocketAddr>,
     pub guest_l3_relay_binds: Vec<SocketAddr>,
+    /// Local explicit publication opt-in; never grants access or overrides governance.
+    pub guest_publications: Vec<GuestPublication>,
     /// DNS 在当前 namespace 中使用已确认的治理地址视图。
     pub dns: Option<SocketAddr>,
 }
@@ -1550,6 +1563,7 @@ impl Config {
             "guest_l3_bind",
             "guest_l3_targets",
             "guest_l3_relay_binds",
+            "guest_publications",
             "dns",
             "tcp",
             "connectivity",
@@ -1919,6 +1933,7 @@ impl Config {
                 }
             }
         }
+        let guest_publications = parse_guest_publications(value.get("guest_publications"))?;
         let guest_l3_relay_binds = match cfg.optional("guest_l3_relay_binds") {
             None => Vec::new(),
             Some(field) => {
@@ -2035,9 +2050,60 @@ impl Config {
             guest_l3_bind,
             guest_l3_targets,
             guest_l3_relay_binds,
+            guest_publications,
             dns,
         })
     }
+}
+
+pub(super) fn parse_guest_publications(value: Option<&ConfigValue>) -> Result<Vec<GuestPublication>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let field = Field {
+        value,
+        path: "$.guest_publications".into(),
+    };
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut per_relation = BTreeMap::<PeeringRelationId, usize>::new();
+    for row in field.array(0..=MAX_GUEST_PUBLICATIONS)? {
+        row.keys(&["relation", "guest", "valid_until"])?;
+        let relation = PeeringRelationId::from_bytes(row.child("relation").decode::<32>()?)
+            .map_err(|_| row.error("BAD_GUEST_PUBLICATION"))?;
+        let guest = row.child("guest").decode::<32>()?;
+        if guest == [0; 32] {
+            return Err(row.error("BAD_GUEST_PUBLICATION"));
+        }
+        let valid_until = match row.optional("valid_until") {
+            None => PERMANENT,
+            Some(field) if field.value.as_str() == Some("never") => PERMANENT,
+            Some(field) => {
+                let value = field.number()?;
+                if value == 0 {
+                    return Err(field.error("BAD_GUEST_PUBLICATION"));
+                }
+                value
+            }
+        };
+        if !seen.insert((relation, guest)) {
+            return Err(row.error("DUPLICATE_GUEST_PUBLICATION"));
+        }
+        let count = per_relation.entry(relation).or_default();
+        *count += 1;
+        if *count > MAX_GUEST_PUBLICATIONS_PER_RELATION {
+            return Err(row.error("GUEST_PUBLICATION_LIMIT"));
+        }
+        entries.push(GuestPublication {
+            relation,
+            guest,
+            valid_until,
+        });
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

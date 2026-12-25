@@ -395,13 +395,39 @@ impl RelationWireState {
         wall: u64,
         protected: &BTreeSet<IpAddr>,
     ) {
+        self.index_directory_impl(record, socket_v4, socket_v6, wall, protected, true);
+    }
+
+    /// 地址目标查询的回复只补充新增地址，不能清掉原有完整成员视图的地址。
+    pub(crate) fn index_directory_targeted(
+        &mut self,
+        record: &DirectoryRecord,
+        socket_v4: Option<usize>,
+        socket_v6: Option<usize>,
+        wall: u64,
+        protected: &BTreeSet<IpAddr>,
+    ) {
+        self.index_directory_impl(record, socket_v4, socket_v6, wall, protected, false);
+    }
+
+    fn index_directory_impl(
+        &mut self,
+        record: &DirectoryRecord,
+        socket_v4: Option<usize>,
+        socket_v6: Option<usize>,
+        wall: u64,
+        protected: &BTreeSet<IpAddr>,
+        replace_members: bool,
+    ) {
         let expires = record.expires;
         if record.fields & DISCOVERY_FIELD_MEMBERS != 0 {
-            // 一条完整成员视图替代该关系旧地址；新记录期限变短也不能保留已移除的旧地址。
-            for entries in self.remote_addresses.values_mut() {
-                entries.retain(|(relation, _, _)| *relation != record.relation);
+            if replace_members {
+                // 一条完整成员视图替代该关系旧地址；新记录期限变短也不能保留已移除的旧地址。
+                for entries in self.remote_addresses.values_mut() {
+                    entries.retain(|(relation, _, _)| *relation != record.relation);
+                }
+                self.remote_addresses.retain(|_, entries| !entries.is_empty());
             }
-            self.remote_addresses.retain(|_, entries| !entries.is_empty());
             for member in &record.members {
                 for address in &member.addresses {
                     if reserved_destination(*address) || protected.contains(address) {
@@ -412,7 +438,11 @@ impl RelationWireState {
                         .iter_mut()
                         .find(|(relation, node, _)| *relation == record.relation && *node == member.node)
                     {
-                        existing.2 = expires;
+                        existing.2 = if replace_members {
+                            expires
+                        } else {
+                            existing.2.max(expires)
+                        };
                     } else {
                         entries.push((record.relation, member.node, expires));
                     }

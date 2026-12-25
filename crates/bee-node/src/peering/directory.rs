@@ -4,17 +4,20 @@
 
 use crate::Node;
 use bee_core::{
-    Error, Result, RpcFailure,
-    management::{DISCOVERY_FIELD_CANDIDATES, OpId},
+    Error, NodeId, Result, RpcFailure,
+    management::{DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_MEMBERS, Effect, OpId, PERMANENT},
     peering::{
-        authorization::{PeeringPurpose, PeeringRelationId},
+        authorization::{
+            AccessDirection, PeeringMemberSelector, PeeringPurpose, PeeringRelationId, PeeringSubject,
+            PeeringSubjectInfo,
+        },
         discovery::{
-            DirectoryCacheKey, DirectoryCandidate, DirectoryMember, DirectoryQuery, DirectoryRecord, DiscoveryOutcome,
-            build_directory_view, evaluate_discovery_subject,
+            DirectoryCacheKey, DirectoryCandidate, DirectoryMember, DirectoryQuery, DirectoryRecord, DirectoryTarget,
+            DiscoveryOutcome, build_directory_view_with_extra, evaluate_discovery_subject,
         },
     },
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::net::SocketAddr;
 
@@ -26,6 +29,76 @@ const RECORD_PREFIX: &[u8; 4] = b"PDR1";
 const QUERY_TTL_SECS: u64 = 60;
 const RECORD_TTL_SECS: u64 = 60;
 const UDP_DIRECTORY_MAX: usize = 1200;
+
+fn member_subject_may_match(selector: PeeringMemberSelector, requester: NodeId) -> bool {
+    match selector {
+        PeeringMemberSelector::Fixed(node) => node == requester,
+        PeeringMemberSelector::Dynamic { .. } => true,
+        PeeringMemberSelector::Guest(_) | PeeringMemberSelector::GuestAny => false,
+    }
+}
+
+/// Governance authorization ceiling for the local Guest publication opt-in.
+/// An exact Guest is publishable only when an active Allow rule targets that
+/// exact Guest for the requesting Member without relying on an unverified group.
+/// Any active Deny that could cover this Member/Guest wins, regardless of the
+/// local allowlist.
+fn guest_publication_authorization(
+    state: &bee_core::management::State,
+    relation: PeeringRelationId,
+    requester: &PeeringSubject,
+    guest: NodeId,
+    guest_addresses: &[IpAddr],
+    wall: u64,
+) -> Option<u64> {
+    let PeeringSubject::Member(requester_id) = requester else {
+        return None;
+    };
+    let requester_info = PeeringSubjectInfo::member(*requester_id, None, true);
+    let mut allow_expires: Option<u64> = None;
+    for entry in state.peering_access_rules(&relation.bytes()) {
+        let rule = &entry.rule;
+        if rule.relation != relation || rule.direction != AccessDirection::RemoteToLocal {
+            continue;
+        }
+        if rule.valid_until != PERMANENT && wall >= rule.valid_until {
+            continue;
+        }
+        if rule.effect == Effect::Deny {
+            let target_covers = matches!(
+                rule.target,
+                PeeringMemberSelector::Guest(id) if id == guest
+            ) || matches!(rule.target, PeeringMemberSelector::GuestAny);
+            let destination_covers = rule
+                .destination
+                .is_none_or(|prefix| guest_addresses.iter().any(|address| prefix.contains(*address)));
+            if target_covers
+                && destination_covers
+                && member_subject_may_match(rule.subject, requester_info.subject.id())
+            {
+                return None;
+            }
+            continue;
+        }
+        if rule.effect != Effect::Allow
+            || !matches!(rule.target, PeeringMemberSelector::Guest(id) if id == guest)
+            || !rule.subject.matches_subject(&requester_info.subject, None, true)
+        {
+            continue;
+        }
+        if rule
+            .destination
+            .is_some_and(|prefix| !guest_addresses.iter().any(|address| prefix.contains(*address)))
+        {
+            continue;
+        }
+        allow_expires = Some(match allow_expires {
+            Some(current) => current.max(rule.valid_until),
+            None => rule.valid_until,
+        });
+    }
+    allow_expires
+}
 
 struct DirectoryReply {
     relation: PeeringRelationId,
@@ -45,6 +118,23 @@ impl DirectoryReply {
 
 #[cfg(any(target_os = "linux", windows))]
 impl Node {
+    /// Replace the gateway-local exact Guest publication allowlist.
+    /// This is only an opt-in filter; it never grants access or overrides governance.
+    pub fn set_guest_publications(
+        &mut self,
+        entries: impl IntoIterator<Item = (PeeringRelationId, NodeId, u64)>,
+    ) -> Result<()> {
+        let mut publications: BTreeMap<PeeringRelationId, BTreeMap<NodeId, u64>> = BTreeMap::new();
+        for (relation, guest, valid_until) in entries {
+            if relation.bytes() == [0; 32] || guest == [0; 32] || valid_until == 0 {
+                return Err(Error::Invalid("BAD_GUEST_PUBLICATION"));
+            }
+            publications.entry(relation).or_default().insert(guest, valid_until);
+        }
+        self.peering.enforcement.guest_publications = publications;
+        Ok(())
+    }
+
     /// 由本网治理根签发受限目录查询并发送到对端入口。
     #[allow(clippy::too_many_arguments)]
     pub fn peering_directory_query(
@@ -68,6 +158,27 @@ impl Node {
         fields: u8,
         list: bool,
         target: Option<bee_core::NodeId>,
+        endpoints: Vec<(usize, SocketAddr)>,
+        wall: u64,
+    ) -> Result<DirectoryQuery> {
+        self.peering_directory_query_endpoints_target(
+            relation,
+            fields,
+            list,
+            target.map(DirectoryTarget::Node),
+            endpoints,
+            wall,
+        )
+    }
+
+    /// 对同一份受限查询只签名一次，再发送到关系配置的全部入口。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn peering_directory_query_endpoints_target(
+        &mut self,
+        relation: PeeringRelationId,
+        fields: u8,
+        list: bool,
+        target: Option<DirectoryTarget>,
         endpoints: Vec<(usize, SocketAddr)>,
         wall: u64,
     ) -> Result<DirectoryQuery> {
@@ -100,10 +211,10 @@ impl Node {
                 expires,
             )
         };
-        let query = DirectoryQuery::new(
+        let query = DirectoryQuery::new_subject(
             relation,
             requester_network,
-            requester,
+            PeeringSubject::Member(requester),
             group,
             fields,
             list,
@@ -114,6 +225,71 @@ impl Node {
         let query = self.sign_peering_directory_query(query, relation, wall)?;
         self.peering_send_directory_query(relation, &query, endpoints, wall)?;
         Ok(query)
+    }
+
+    /// 当 TUN 收到尚无关系路由的包时，向所有活动关系发出地址目标查询。
+    /// 只有本机具备发现签发能力时才可立即发出；回复由调用方按目标补充索引，不替换完整目录。
+    pub(crate) fn peering_directory_query_destination(&mut self, destination: IpAddr, wall: u64) -> Result<()> {
+        let relations = {
+            let Some(state) = self.management_state() else {
+                return Ok(());
+            };
+            let network = state.network();
+            let root = state.root();
+            state
+                .peering_relations()
+                .filter(|entry| entry.relation.active_at(wall))
+                .filter_map(|entry| entry.relation.id(network, root).ok())
+                .collect::<Vec<_>>()
+        };
+        let generations = self.peering_endpoint_generations();
+        for relation in relations {
+            self.peering
+                .enforcement
+                .directory_targets
+                .entry(relation)
+                .or_default()
+                .retain(|_, expiry| *expiry > wall);
+            if self
+                .peering
+                .enforcement
+                .directory_targets
+                .get(&relation)
+                .is_some_and(|targets| targets.contains_key(&destination))
+            {
+                continue;
+            }
+            if !self.peering_can_issue(relation, wall) {
+                continue;
+            }
+            let endpoints = self.peering.enforcement.endpoints.select_sendable(
+                relation,
+                wall,
+                &generations,
+                bee_core::peering::service::PEERING_SERVICE_ENDPOINT_LIMIT,
+            );
+            if endpoints.is_empty() {
+                continue;
+            }
+            self.peering
+                .enforcement
+                .directory_targets
+                .entry(relation)
+                .or_default()
+                .insert(destination, wall.saturating_add(QUERY_TTL_SECS));
+            if let Err(error) = self.peering_directory_query_endpoints_target(
+                relation,
+                DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_CANDIDATES,
+                false,
+                Some(DirectoryTarget::Address(destination)),
+                endpoints,
+                wall,
+            ) {
+                self.peering.enforcement.directory_targets.remove(&relation);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// 向关系的全部已配置入口发送同一份已签名查询；至少一个入口写入成功才视为已请求。
@@ -236,6 +412,41 @@ impl Node {
             Some(Some(record)) => Some(record.clone()),
             _ => None,
         }
+    }
+
+    pub(crate) fn peering_directory_target_member(
+        &mut self,
+        relation: PeeringRelationId,
+        target: NodeId,
+        address: IpAddr,
+        wall: u64,
+    ) -> Option<(DirectoryMember, u64)> {
+        if let Some(record) = self.peering_directory_cached(relation, wall)
+            && let Some(member) = record
+                .members
+                .iter()
+                .find(|member| member.node == target && member.subject.id() == target)
+        {
+            return member
+                .addresses
+                .contains(&address)
+                .then(|| (member.clone(), record.expires));
+        }
+        self.peering
+            .enforcement
+            .directory_target_members
+            .retain(|(relation_entry, _), (_, expires)| *relation_entry != relation || *expires > wall);
+        self.peering
+            .enforcement
+            .directory_target_members
+            .get(&(relation, address))
+            .filter(|(member, expires)| {
+                *expires > wall
+                    && member.node == target
+                    && member.subject.id() == target
+                    && member.addresses.contains(&address)
+            })
+            .map(|(member, expires)| (member.clone(), *expires))
     }
 
     /// 返回经验证目录记录的成员组事实：外层 `None` 表示没有可用记录或未列出该成员（未知），
@@ -501,16 +712,58 @@ impl Node {
             if has_selector && requested_node.is_none() {
                 return Ok(DirectoryReply::empty(relation));
             }
-            let Some(mut view) = build_directory_view(relation, policy, outcome, requested_node, members, candidates)?
+            let mut extra_guests = BTreeSet::new();
+            let mut extra_expiry = None;
+            if !query.list
+                && query.requester_identity.is_member()
+                && let Some(node) = requested_node
+                && let Some(member) = members
+                    .iter()
+                    .find(|member| member.node == node && member.subject.is_guest())
+                && let Some(local_expiry) = self
+                    .peering
+                    .enforcement
+                    .guest_publications
+                    .get(&relation)
+                    .and_then(|guests| guests.get(&node))
+                    .copied()
+                    .filter(|expiry| *expiry == PERMANENT || *expiry > wall)
+                && let Some(rule_expiry) = guest_publication_authorization(
+                    state,
+                    relation,
+                    &query.requester_identity,
+                    node,
+                    &member.addresses,
+                    wall,
+                )
+            {
+                let expiry = local_expiry.min(rule_expiry);
+                if expiry > wall {
+                    extra_guests.insert(node);
+                    extra_expiry = Some(expiry);
+                }
+            }
+            let Some(mut view) = build_directory_view_with_extra(
+                relation,
+                policy,
+                outcome,
+                requested_node,
+                members,
+                candidates,
+                &extra_guests,
+            )?
             else {
                 return Ok(DirectoryReply::empty(relation));
             };
             view.requester = query.requester;
             view.requester_identity = query.requester_identity;
-            let expires = wall
+            let mut expires = wall
                 .saturating_add(RECORD_TTL_SECS)
                 .min(policy.valid_until)
                 .min(relation_entry.expires);
+            if let Some(until) = extra_expiry {
+                expires = expires.min(until);
+            }
             let record = DirectoryRecord::from_view(&view, state.network(), wall, expires)?;
             (self.sign_peering_directory_record(record, relation, wall)?, return_peer)
         };
@@ -574,32 +827,27 @@ impl Node {
         let relation = record.relation;
         let (remote_network, remote_root) = self.privacy_relation_remote(relation, wall)?;
         record.verify_for_requester(remote_root, remote_network, relation, self.id(), wall)?;
-        let policy_op = self
-            .management_state()
-            .and_then(|state| state.peering_discovery(&relation.bytes()))
-            .map_or(OpId::NONE, |entry| entry.op);
-        let (relation_generation, relation_op) = {
-            let state = self
-                .management_state()
-                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
-            let entry = state
-                .peering_relation(&relation.bytes())
-                .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
-            (entry.relation.generation, entry.op)
-        };
-        let key = DirectoryCacheKey {
-            relation,
-            relation_generation,
-            relation_op,
-            requester: self.id(),
-            purpose: PeeringPurpose::Discovery,
-            policy_op,
-        };
-        self.peering
+        let matched_targets = self
+            .peering
             .enforcement
-            .directory
-            .insert(key, Some(record.clone()), record.expires, wall)?;
-        self.peering.enforcement.directory_refreshed.insert(relation, wall);
+            .directory_targets
+            .get_mut(&relation)
+            .map(|targets| {
+                targets.retain(|_, expiry| *expiry > wall);
+                targets
+                    .iter()
+                    .filter(|(address, _)| record.members.iter().any(|member| member.addresses.contains(address)))
+                    .map(|(address, _)| *address)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let supplemental = !matched_targets.is_empty()
+            && self.peering_directory_cached(relation, wall).is_none_or(|cached| {
+                !cached
+                    .members
+                    .iter()
+                    .all(|cached_member| record.members.iter().any(|member| member.node == cached_member.node))
+            });
         let socket_v4 = self.transports.udp_local_for_family(false).map(|(socket, _)| socket);
         let socket_v6 = self.transports.udp_local_for_family(true).map(|(socket, _)| socket);
         let mut protected = self.peering_relation_protected_addresses();
@@ -613,10 +861,60 @@ impl Node {
         if rejected > 0 {
             self.record_drop_count(Error::Rpc(RpcFailure::PeeringUnderlayPrefixConflict), rejected as u64);
         }
-        self.peering
-            .enforcement
-            .relation_wire
-            .index_directory(&record, socket_v4, socket_v6, wall, &protected);
+        if supplemental {
+            if let Some(targets) = self.peering.enforcement.directory_targets.get_mut(&relation) {
+                for address in matched_targets {
+                    targets.remove(&address);
+                }
+            }
+            self.peering
+                .enforcement
+                .directory_target_members
+                .retain(|(relation_entry, _), (_, expires)| *relation_entry != relation || *expires > wall);
+            for member in &record.members {
+                for address in &member.addresses {
+                    self.peering
+                        .enforcement
+                        .directory_target_members
+                        .insert((relation, *address), (member.clone(), record.expires));
+                }
+            }
+            self.peering
+                .enforcement
+                .relation_wire
+                .index_directory_targeted(&record, socket_v4, socket_v6, wall, &protected);
+        } else {
+            let policy_op = self
+                .management_state()
+                .and_then(|state| state.peering_discovery(&relation.bytes()))
+                .map_or(OpId::NONE, |entry| entry.op);
+            let (relation_generation, relation_op) = {
+                let state = self
+                    .management_state()
+                    .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+                let entry = state
+                    .peering_relation(&relation.bytes())
+                    .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+                (entry.relation.generation, entry.op)
+            };
+            let key = DirectoryCacheKey {
+                relation,
+                relation_generation,
+                relation_op,
+                requester: self.id(),
+                purpose: PeeringPurpose::Discovery,
+                policy_op,
+            };
+            self.peering
+                .enforcement
+                .directory
+                .insert(key, Some(record.clone()), record.expires, wall)?;
+            self.peering.enforcement.directory_refreshed.insert(relation, wall);
+            self.peering
+                .enforcement
+                .relation_wire
+                .index_directory(&record, socket_v4, socket_v6, wall, &protected);
+        }
         let observed_node = record
             .candidates
             .first()
