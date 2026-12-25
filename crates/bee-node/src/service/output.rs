@@ -200,6 +200,24 @@ impl NodeEvent {
             NodeEvent::GuestCapStopped { index } => {
                 json!({"event": "guest_cap_stopped", "index": index})
             }
+            NodeEvent::GuestResolved {
+                name,
+                available,
+                target,
+                public,
+                address,
+                candidate,
+                expires,
+            } => json!({
+                "event": "guest_resolved",
+                "name": name,
+                "available": available,
+                "target": target,
+                "public": public,
+                "address": address,
+                "candidate": candidate,
+                "expires": expires,
+            }),
             NodeEvent::Stopping => json!({"event": "stopping"}),
             NodeEvent::GuestCapError { reason } => {
                 json!({"event": "guest_cap_error", "reason": reason})

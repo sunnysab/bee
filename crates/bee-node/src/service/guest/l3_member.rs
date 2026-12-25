@@ -5,14 +5,15 @@ use crate::l3::L3Node;
 use bee_core::{
     Error, NodeId, Result,
     cookie::CookieKeys,
-    identity::{Identity, verify_signature},
+    identity::{Identity, node_id, verify_signature},
     l3::{
-        self, AddressGeneration, L3Authorization, L3Endpoint, L3IssueRequest, L3Trust, PortRange, SubjectIdentity,
-        SubjectKind,
+        self, AddressGeneration, L3Authorization, L3Endpoint, L3Flow, L3IssueRequest, L3Trust, PortRange,
+        SubjectIdentity, SubjectKind,
     },
     management::{Access, Effect, RuleId, evaluate_packet_rules},
     packet::PacketView,
     peering::SessionScope,
+    topology::Body,
 };
 use bee_platform::host::guest::{Device, Network};
 use bee_platform::host::policy::Config;
@@ -22,7 +23,7 @@ use std::sync::atomic::Ordering;
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     io::ErrorKind,
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
 };
 
 const L3_SESSION_LIMIT: usize = 64;
@@ -220,6 +221,204 @@ fn local_target(node: &Node, selector: &wire::TargetSelector, family: u8, wall: 
             entries.into_iter().find(|entry| owns(&entry))
         }
     }
+}
+
+#[derive(Clone)]
+enum QueryTargetKind {
+    Local,
+    Guest(GuestRegistration),
+    Member,
+}
+
+struct QueryTarget {
+    subject: SubjectIdentity,
+    noise: [u8; 32],
+    address: IpAddr,
+    generation: u64,
+    policy_epoch: u64,
+    valid_until: u64,
+    kind: QueryTargetKind,
+    candidate: Option<SocketAddr>,
+}
+
+fn resolve_name_id(node: &Node, name: &str) -> Option<NodeId> {
+    let state = node.management_state()?;
+    let normalize = |value: &str| value.trim_end_matches('.').to_ascii_lowercase();
+    let mut current = normalize(name);
+    for _ in 0..8 {
+        let Some(next) = state.dns_aliases().get(&current) else {
+            break;
+        };
+        let next = normalize(next);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    state
+        .node_names()
+        .iter()
+        .find(|(_, value)| normalize(value) == current)
+        .map(|(id, _)| *id)
+}
+
+fn local_query_target(node: &Node, entry: bee_core::ipam::Entry) -> Option<QueryTarget> {
+    Some(QueryTarget {
+        subject: SubjectIdentity::member(node.identity.public()).ok()?,
+        noise: node.identity.noise_public(),
+        address: entry.address,
+        generation: entry.generation,
+        policy_epoch: entry.policy_epoch,
+        valid_until: entry.valid_until,
+        kind: QueryTargetKind::Local,
+        candidate: None,
+    })
+}
+
+fn member_query_target(
+    node: &Node,
+    sockets: &[UdpSocket],
+    entry: bee_core::ipam::Entry,
+    wall: u64,
+    now: u64,
+) -> Option<QueryTarget> {
+    if entry.node == node.id() {
+        return local_query_target(node, entry);
+    }
+    let state = node.management_state()?;
+    let member = state.member(&entry.node, wall)?;
+    let valid_until = entry.valid_until.min(member.expires);
+    if valid_until <= wall {
+        return None;
+    }
+    let record = node
+        .enrollment
+        .as_ref()?
+        .autonomy
+        .topology
+        .node_record(&entry.node, wall, now)?;
+    let Body::Node {
+        noise_static,
+        endpoints,
+        ..
+    } = &record.body
+    else {
+        return None;
+    };
+    if node_id(&record.public) != entry.node || *noise_static == [0; 32] {
+        return None;
+    }
+    let family = if entry.address.is_ipv4() { 4 } else { 6 };
+    let ip = endpoints
+        .iter()
+        .filter(|hint| hint.address.is_ipv4() == (family == 4))
+        .map(|hint| hint.address.ip())
+        .find(|ip| !ip.is_unspecified() && !ip.is_loopback())?;
+    let port = sockets
+        .iter()
+        .filter_map(|socket| socket.local_addr().ok())
+        .find(|local| local.is_ipv4() == (family == 4))?
+        .port();
+    Some(QueryTarget {
+        subject: SubjectIdentity::member(record.public).ok()?,
+        noise: *noise_static,
+        address: entry.address,
+        generation: entry.generation,
+        policy_epoch: entry.policy_epoch,
+        valid_until,
+        kind: QueryTargetKind::Member,
+        candidate: Some(SocketAddr::new(ip, port)),
+    })
+}
+
+fn guest_query_target(
+    node: &Node,
+    registrations: &[GuestRegistration],
+    address: IpAddr,
+    wall: u64,
+) -> Option<QueryTarget> {
+    let guest = node.guest_address_at(address, wall)?;
+    if guest.address != address || guest.valid_until <= wall || guest.generation == 0 {
+        return None;
+    }
+    let registration = registrations
+        .iter()
+        .filter(|reg| reg.guest_address == address && reg.guest_public == guest.subject.public() && reg.expires > wall)
+        .max_by_key(|reg| reg.expires)
+        .copied()?;
+    Some(QueryTarget {
+        subject: guest.subject,
+        noise: registration.guest_noise,
+        address,
+        generation: guest.generation,
+        policy_epoch: guest.policy_epoch,
+        valid_until: guest.valid_until,
+        kind: QueryTargetKind::Guest(registration),
+        candidate: Some(registration.source),
+    })
+}
+
+impl MemberL3 {
+    fn query_target(
+        &self,
+        node: &Node,
+        selector: &wire::TargetSelector,
+        family: u8,
+        wall: u64,
+        now: u64,
+    ) -> Option<QueryTarget> {
+        let entries = node.address_view()?.entries;
+        match selector {
+            wire::TargetSelector::Ip(address) => {
+                if let Some(entry) = entries.iter().copied().find(|entry| {
+                    entry.address == *address && entry.valid_until > wall && entry.address.is_ipv4() == (family == 4)
+                }) {
+                    return member_query_target(node, &self.sockets, entry, wall, now);
+                }
+                guest_query_target(node, &self.registrations, *address, wall)
+            }
+            wire::TargetSelector::Name(name) => {
+                let id = resolve_name_id(node, name)?;
+                if let Some(entry) = entries.iter().copied().find(|entry| {
+                    entry.node == id && entry.valid_until > wall && entry.address.is_ipv4() == (family == 4)
+                }) {
+                    return member_query_target(node, &self.sockets, entry, wall, now);
+                }
+                let active = node.active_guest_entries(wall);
+                let entry = active
+                    .iter()
+                    .copied()
+                    .find(|entry| entry.node == id && entry.address.is_ipv4() == (family == 4))
+                    .or_else(|| {
+                        active.iter().copied().find(|entry| {
+                            entry.address.is_ipv4() == (family == 4)
+                                && node
+                                    .guest_address_at(entry.address, wall)
+                                    .is_some_and(|guest| guest.subject.id() == id)
+                        })
+                    })?;
+                guest_query_target(node, &self.registrations, entry.address, wall)
+            }
+        }
+    }
+}
+
+fn offer_trust(node: &Node) -> Result<L3Trust> {
+    let mut roots = node
+        .enrollment
+        .as_ref()
+        .map(|enrollment| enrollment.roots.clone())
+        .unwrap_or_default();
+    if let Ok(state) = node.authorized_config() {
+        let root = state.root();
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    if roots.is_empty() {
+        return Err(bad());
+    }
+    L3Trust::new(node.trust.network, roots, Vec::new())
 }
 
 fn l3_trust(node: &Node, signer: &Identity) -> Result<L3Trust> {
@@ -784,6 +983,162 @@ impl MemberL3 {
         true
     }
 
+    fn accept_offer(
+        &mut self,
+        node: &mut Node,
+        context: &ServiceContext,
+        socket_index: usize,
+        offer: wire::Offer,
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        if offer.network != node.trust.network {
+            return Ok(false);
+        }
+        let trust = offer_trust(node)?;
+        let proof = match trust.verify(&offer.proof, wall) {
+            Ok(proof) => proof,
+            Err(_) => return Ok(false),
+        };
+        let target = proof.target();
+        if target.subject().kind() != SubjectKind::Member
+            || target.subject().public() != node.identity.public()
+            || node_id(&target.subject().public()) != node.id()
+            || target.noise() != node.identity.noise_public()
+        {
+            return Ok(false);
+        }
+        let family = if target.address().address().is_ipv4() { 4 } else { 6 };
+        let Some(entry) = node.address_view().and_then(|view| {
+            view.entries.into_iter().find(|entry| {
+                entry.node == node.id()
+                    && entry.address == target.address().address()
+                    && entry.valid_until > wall
+                    && entry.address.is_ipv4() == (family == 4)
+                    && entry.generation == target.address().generation()
+                    && entry.policy_epoch == target.address().policy_epoch()
+            })
+        }) else {
+            return Ok(false);
+        };
+        let initiator = proof.initiator();
+        if initiator.subject().kind() != SubjectKind::Guest {
+            return Ok(false);
+        }
+        let Some(guest) = node.guest_address_at(initiator.address().address(), wall) else {
+            return Ok(false);
+        };
+        if guest.address != initiator.address().address()
+            || guest.subject.public() != initiator.subject().public()
+            || guest.subject.kind() != SubjectKind::Guest
+            || guest.generation != initiator.address().generation()
+            || guest.policy_epoch != initiator.address().policy_epoch()
+            || guest.valid_until <= wall
+        {
+            return Ok(false);
+        }
+        let protocol = proof.protocol();
+        let (source_port, destination_port) = match protocol {
+            l3::PROTOCOL_TCP | l3::PROTOCOL_UDP => (proof.source_ports().start, proof.destination_ports().start),
+            l3::PROTOCOL_ICMP | l3::PROTOCOL_ICMPV6 => (0, 0),
+            _ => return Ok(false),
+        };
+        if matches!(protocol, l3::PROTOCOL_TCP | l3::PROTOCOL_UDP) && (source_port == 0 || destination_port == 0) {
+            return Ok(false);
+        }
+        let flow = L3Flow {
+            initiator_public: initiator.subject().public(),
+            target_public: node.identity.public(),
+            source: initiator.address().address(),
+            destination: target.address().address(),
+            protocol,
+            source_port,
+            destination_port,
+        };
+        if !proof.matches_flow(&flow, wall) {
+            return Ok(false);
+        }
+        let Some(acl_expires) = policy_expiry(
+            node,
+            &PolicyFlow {
+                src_node: initiator.subject().id(),
+                dst_node: node.id(),
+                source: flow.source,
+                destination: flow.destination,
+                protocol,
+                source_port,
+                destination_port,
+            },
+            wall,
+        ) else {
+            return Ok(false);
+        };
+        if acl_expires <= wall || proof.expires() <= wall {
+            return Ok(false);
+        }
+        if self.sessions.len() >= L3_SESSION_LIMIT {
+            return Ok(false);
+        }
+        if socket_index >= self.sockets.len() {
+            return Ok(false);
+        }
+        let mut new_route = false;
+        if let Entry::Vacant(entry) = self.routes.entry(flow.source) {
+            let Ok(route) =
+                Network::open_route_current(context.device, flow.source, Some(flow.destination), context.policy)
+            else {
+                return Ok(false);
+            };
+            entry.insert(route);
+            new_route = true;
+        }
+        let socket = self.sockets.remove(socket_index);
+        let mut l3 = match L3Node::bind_socket(
+            node.identity.clone(),
+            SubjectKind::Member,
+            flow.destination,
+            target.address().generation(),
+            target.address().policy_epoch(),
+            trust,
+            socket,
+        ) {
+            Ok(l3) => l3,
+            Err(_) => {
+                if new_route {
+                    self.drop_route_if_unused(flow.source);
+                }
+                return Ok(false);
+            }
+        };
+        if l3.install_proof(&offer.proof, wall).is_err() {
+            if new_route {
+                self.drop_route_if_unused(flow.source);
+            }
+            return Ok(false);
+        }
+        self.sessions.push(L3Session {
+            key: FlowKey {
+                guest: initiator.subject().id(),
+                guest_address: flow.source,
+                target_address: flow.destination,
+                protocol,
+                source_port,
+                destination_port,
+            },
+            member_initiated: false,
+            created_ms: now,
+            offer: None,
+            node: l3,
+            guest_public: initiator.subject().public(),
+            guest_generation: guest.generation,
+            target_generation: entry.generation,
+            authorization: proof.authorization(),
+            policy_version: proof.policy_version(),
+            proof_expires: proof.expires(),
+        });
+        Ok(true)
+    }
+
     fn read_queries(&mut self, node: &mut Node, context: &ServiceContext, wall: u64, now: u64) -> Result<()> {
         if now >= self.next_cookie_rotate {
             self.cookies.rotate()?;
@@ -819,6 +1174,14 @@ impl MemberL3 {
                             from,
                             wall,
                         )?;
+                    }
+                    continue;
+                }
+                if datagram.starts_with(&wire::OFFER_MAGIC) {
+                    if let Ok(offer) = wire::Offer::decode(datagram)
+                        && self.accept_offer(node, context, socket_index, offer, wall, now)?
+                    {
+                        return Ok(());
                     }
                     continue;
                 }
@@ -872,7 +1235,7 @@ impl MemberL3 {
                     continue;
                 }
                 let signer = current_signer(node);
-                let mut reply = match self.answer_query(node, context, discovery, &signer, &query, wall) {
+                let mut reply = match self.answer_query(node, context, discovery, &signer, &query, wall, now) {
                     Ok((proof, candidate)) => wire::Reply {
                         network: query.network,
                         request: query.request,
@@ -996,6 +1359,7 @@ impl MemberL3 {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn answer_query(
         &mut self,
         node: &mut Node,
@@ -1004,6 +1368,7 @@ impl MemberL3 {
         signer: &Identity,
         query: &wire::Query,
         wall: u64,
+        now: u64,
     ) -> Result<([u8; wire::RECORD_LEN], SocketAddr)> {
         let family = query.family;
         let guest = node.guest_address_at(query.guest_address, wall).ok_or_else(bad)?;
@@ -1013,7 +1378,9 @@ impl MemberL3 {
         if guest.valid_until <= wall || guest.generation == 0 {
             return Err(bad());
         }
-        let target = local_target(node, &query.selector, family, wall).ok_or_else(bad)?;
+        let target = self
+            .query_target(node, &query.selector, family, wall, now)
+            .ok_or_else(bad)?;
         if target.address == guest.address {
             return Err(bad());
         }
@@ -1021,7 +1388,7 @@ impl MemberL3 {
             node,
             &PolicyFlow {
                 src_node: guest.subject.id(),
-                dst_node: node.id(),
+                dst_node: target.subject.id(),
                 source: guest.address,
                 destination: target.address,
                 protocol: query.protocol,
@@ -1036,7 +1403,7 @@ impl MemberL3 {
             return Err(bad());
         }
         let policy_version = view.version.load(Ordering::Acquire).max(1);
-        let target_subject = SubjectIdentity::member(node.identity.public())?;
+        let target_subject = target.subject;
         let guest_endpoint = L3Endpoint::new(
             guest.subject,
             query.guest_noise,
@@ -1044,7 +1411,7 @@ impl MemberL3 {
         )?;
         let target_endpoint = L3Endpoint::new(
             target_subject,
-            node.identity.noise_public(),
+            target.noise,
             AddressGeneration::new(target.address, target.generation, target.policy_epoch)?,
         )?;
         let (source_ports, destination_ports) = match query.protocol {
@@ -1097,6 +1464,42 @@ impl MemberL3 {
         let proof: [u8; wire::RECORD_LEN] = proof_bytes.try_into().map_err(|_| bad())?;
         let trust = l3_trust(node, signer)?;
         let verified = trust.verify(&proof, wall)?;
+        if !matches!(target.kind, QueryTargetKind::Local) {
+            let candidate = target.candidate.ok_or_else(bad)?;
+            if matches!(query.selector, wire::TargetSelector::Name(_)) {
+                return Ok((proof, candidate));
+            }
+            let offer = wire::Offer {
+                network: node.trust.network,
+                proof,
+            }
+            .encode()
+            .map_err(|_| bad())?;
+            if matches!(target.kind, QueryTargetKind::Member) {
+                let bind = if candidate.is_ipv4() {
+                    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+                } else {
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+                };
+                let socket = UdpSocket::bind(bind)?;
+                socket.send_to(&offer, candidate).map_err(|_| bad())?;
+            } else {
+                let send_from = match &target.kind {
+                    QueryTargetKind::Guest(registration) => registration.discovery,
+                    QueryTargetKind::Member => unreachable!(),
+                    QueryTargetKind::Local => unreachable!(),
+                };
+                let socket_index = self
+                    .sockets
+                    .iter()
+                    .position(|socket| socket.local_addr().ok() == Some(send_from))
+                    .ok_or_else(bad)?;
+                self.sockets[socket_index]
+                    .send_to(&offer, candidate)
+                    .map_err(|_| bad())?;
+            }
+            return Ok((proof, candidate));
+        }
         let key = FlowKey {
             guest: guest.subject.id(),
             guest_address: guest.address,

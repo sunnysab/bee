@@ -3,7 +3,7 @@
 
 use super::super::{
     NodeEvent,
-    runtime::{commands, emit, keys, text, wait, wall},
+    runtime::{commands, emit, hex, keys, text, wait, wall},
 };
 use crate::{l3::L3Node, peering::guest::GuestPeering};
 use bee_core::{
@@ -33,6 +33,7 @@ const MAX_PENDING_PACKETS: usize = 32;
 const MAX_TUN_BATCH: usize = 64;
 const MAX_DELIVERY: usize = 32;
 const MAX_QUERY_DATAGRAMS: usize = 16;
+const RESOLVE_DEADLINE_MS: u64 = 10_000;
 const MAX_LISTENER_DATAGRAMS: usize = 16;
 const QUERY_RETRY_MS: u64 = 300;
 const QUERY_DEADLINE_MS: u64 = 2_500;
@@ -285,6 +286,14 @@ struct Refresh {
     deadline: u64,
 }
 
+struct PendingResolve {
+    name: String,
+    query: wire::Query,
+    attempts: u8,
+    next_send: u64,
+    deadline: u64,
+}
+
 struct Session {
     flow: Option<FlowKey>,
     selector: Option<wire::TargetSelector>,
@@ -313,6 +322,7 @@ struct Runtime {
     listeners: BTreeMap<u8, Listener>,
     sessions: Vec<Session>,
     pending: BTreeMap<FlowKey, PendingFlow>,
+    pending_resolves: BTreeMap<[u8; 16], PendingResolve>,
     peering: GuestPeering,
     return_routes: BTreeMap<IpAddr, u64>,
 }
@@ -402,6 +412,7 @@ impl Runtime {
             listeners,
             sessions: Vec::new(),
             pending: BTreeMap::new(),
+            pending_resolves: BTreeMap::new(),
             peering,
             return_routes: BTreeMap::new(),
         })
@@ -600,6 +611,16 @@ impl Runtime {
                 return;
             }
         }
+        for pending in self.pending_resolves.values_mut() {
+            if pending.query.request == retry.handshake {
+                pending.query.cookie = retry.cookie;
+                if sign_query(&identity, &mut pending.query).is_ok() {
+                    pending.attempts = 0;
+                    pending.next_send = now;
+                }
+                return;
+            }
+        }
         for session in &mut self.sessions {
             if let Some(refresh) = session.refresh.as_mut()
                 && refresh.query.request == retry.handshake
@@ -630,6 +651,10 @@ impl Runtime {
 
     fn handle_reply(&mut self, reply: &wire::Reply, wall: u64, now: u64) {
         if !self.reply_authentic(reply) {
+            return;
+        }
+        if let Some(pending) = self.pending_resolves.remove(&reply.request) {
+            self.finish_resolve(pending, reply, wall);
             return;
         }
         if let Some(index) = self.sessions.iter().position(|session| {
@@ -1126,12 +1151,174 @@ impl Runtime {
         Ok(())
     }
 
+    fn emit_resolve(
+        &self,
+        name: &str,
+        available: bool,
+        proof: Option<&VerifiedL3Proof>,
+        address: Option<IpAddr>,
+        candidate: Option<SocketAddr>,
+    ) {
+        let _ = emit(NodeEvent::GuestResolved {
+            name: name.to_owned(),
+            available,
+            target: proof.map(|proof| hex(&proof.target().subject().id())),
+            public: proof.map(|proof| hex(&proof.target().subject().public())),
+            address: address.map(|address| address.to_string()),
+            candidate: candidate.map(|candidate| candidate.to_string()),
+            expires: proof.map(|proof| proof.expires()),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_resolve(
+        &mut self,
+        name: &str,
+        protocol: u8,
+        source_port: u16,
+        destination_port: u16,
+        family: u8,
+        wall: u64,
+        now: u64,
+    ) -> Result<()> {
+        if !wire::valid_name(name) || !matches!(family, 4 | 6) {
+            return Err(bad());
+        }
+        let local = self.config.address_for(family).ok_or_else(bad)?;
+        let request = loop {
+            let request = bee_core::random::<16>()?;
+            if request != [0; 16] {
+                break request;
+            }
+        };
+        let mut query = wire::Query {
+            network: self.network,
+            request,
+            guest_public: self.identity.public(),
+            guest_noise: self.identity.noise_public(),
+            guest_address: local,
+            selector: wire::TargetSelector::Name(name.trim_end_matches('.').to_ascii_lowercase()),
+            family,
+            protocol,
+            source_port,
+            destination_port,
+            issued_at: wall,
+            expires: wall.saturating_add(QUERY_TTL_SECS),
+            cookie: [0; 16],
+            signature: [0; 64],
+        };
+        sign_query(&self.identity, &mut query)?;
+        query.validate().map_err(|_| bad())?;
+        let (outer, bootstrap) = self.config.query_outer(family).ok_or_else(bad)?;
+        let socket = self.query_sockets.get(&outer).ok_or_else(bad)?;
+        send_udp(socket, bootstrap, &query)?;
+        self.pending_resolves.insert(
+            request,
+            PendingResolve {
+                name: name.trim_end_matches('.').to_ascii_lowercase(),
+                query,
+                attempts: 1,
+                next_send: now.saturating_add(QUERY_RETRY_MS),
+                deadline: now.saturating_add(RESOLVE_DEADLINE_MS),
+            },
+        );
+        Ok(())
+    }
+
+    fn pump_resolves(&mut self, wall: u64, now: u64) {
+        let _ = wall;
+        let requests = self.pending_resolves.keys().copied().collect::<Vec<_>>();
+        for request in requests {
+            let Some(pending) = self.pending_resolves.get(&request) else {
+                continue;
+            };
+            if now >= pending.deadline {
+                let pending = self.pending_resolves.remove(&request).expect("checked");
+                self.emit_resolve(&pending.name, false, None, None, None);
+                continue;
+            }
+            if pending.attempts >= QUERY_ATTEMPTS || now < pending.next_send {
+                continue;
+            }
+            let inner = pending.query.family;
+            let Some((outer, bootstrap)) = self.config.query_outer(inner) else {
+                continue;
+            };
+            let Some(socket) = self.query_sockets.get(&outer) else {
+                continue;
+            };
+            let query = pending.query.clone();
+            if send_udp(socket, bootstrap, &query).is_ok()
+                && let Some(pending) = self.pending_resolves.get_mut(&request)
+            {
+                pending.attempts = pending.attempts.saturating_add(1);
+                pending.next_send = now.saturating_add(QUERY_RETRY_MS);
+            }
+        }
+    }
+
+    fn finish_resolve(&mut self, pending: PendingResolve, reply: &wire::Reply, wall: u64) {
+        if reply.status == wire::ReplyStatus::Unavailable {
+            self.emit_resolve(&pending.name, false, None, None, None);
+            return;
+        }
+        let result = (|| -> Result<(VerifiedL3Proof, IpAddr, SocketAddr)> {
+            let proof_bytes = reply.proof.ok_or_else(bad)?;
+            let candidate = reply.candidate.ok_or_else(bad)?;
+            let outer = if candidate.is_ipv4() { 4 } else { 6 };
+            if candidate.ip().is_unspecified() || !self.config.bootstraps.contains_key(&outer) {
+                return Err(bad());
+            }
+            let proof = self.trust.verify(&proof_bytes, wall)?;
+            if proof.issuer() != reply.issuer {
+                return Err(bad());
+            }
+            let family = pending.query.family;
+            let local = self.config.address_for(family).ok_or_else(bad)?;
+            let target = proof.target();
+            let destination = target.address().address();
+            if proof.initiator().subject().public() != self.identity.public()
+                || proof.initiator().subject().kind() != SubjectKind::Guest
+                || proof.initiator().address().address() != local
+                || proof.initiator().noise() != self.identity.noise_public()
+                || destination.is_ipv4() != (family == 4)
+                || destination == local
+                || proof.protocol() != pending.query.protocol
+            {
+                return Err(bad());
+            }
+            let matches = proof.matches_flow(
+                &L3Flow {
+                    initiator_public: self.identity.public(),
+                    target_public: target.subject().public(),
+                    source: local,
+                    destination,
+                    protocol: pending.query.protocol,
+                    source_port: pending.query.source_port,
+                    destination_port: pending.query.destination_port,
+                },
+                wall,
+            );
+            if !matches {
+                return Err(bad());
+            }
+            Ok((proof, destination, candidate))
+        })();
+        match result {
+            Ok((proof, address, candidate)) => {
+                self.emit_resolve(&pending.name, true, Some(&proof), Some(address), Some(candidate));
+            }
+            Err(_) => self.emit_resolve(&pending.name, false, None, None, None),
+        }
+    }
+
     fn pump(&mut self, wall: u64, now: u64) -> Result<()> {
         self.pump_registrations(wall, now)?;
         self.pump_listeners(wall, now)?;
         self.pump_peering(wall, now)?;
         self.pump_tun(wall, now)?;
         self.pump_pending(now);
+        self.pump_resolves(wall, now);
         self.pump_queries(wall, now)?;
         self.pump_sessions(wall, now);
         Ok(())
@@ -1222,27 +1409,106 @@ pub(super) async fn run(args: RunArgs) -> Result<()> {
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
             };
-            let command = (|| -> Result<NodeEvent> {
+            let command = (|| -> Result<Option<NodeEvent>> {
                 let value: Value =
                     serde_json::from_slice(&bytes).map_err(|_| Error::Invalid("BAD_GUEST_CONFIG_OR_COMMAND"))?;
                 match text(&value, "op")? {
                     "status" => {
                         keys(&value, &["op"])?;
-                        Ok(NodeEvent::GuestStatus {
+                        Ok(Some(NodeEvent::GuestStatus {
                             pending_credentials: Vec::new(),
                             caps: Vec::new(),
-                        })
+                        }))
                     }
                     "stop" => {
                         keys(&value, &["op"])?;
                         stop = true;
-                        Ok(NodeEvent::Stopping)
+                        Ok(Some(NodeEvent::Stopping))
+                    }
+                    "resolve" => {
+                        keys(
+                            &value,
+                            &[
+                                "op",
+                                "name",
+                                "protocol",
+                                "family",
+                                "source_port",
+                                "destination_port",
+                                "port",
+                            ],
+                        )?;
+                        let name = text(&value, "name")?;
+                        let protocol = match value.get("protocol") {
+                            None => l3::PROTOCOL_TCP,
+                            Some(Value::String(value)) => match value.as_str() {
+                                "tcp" => l3::PROTOCOL_TCP,
+                                "udp" => l3::PROTOCOL_UDP,
+                                "icmp" => l3::PROTOCOL_ICMP,
+                                "icmpv6" | "icmp6" => l3::PROTOCOL_ICMPV6,
+                                "any" => l3::PROTOCOL_ANY,
+                                _ => return Err(Error::Rpc(bee_core::RpcFailure::InvalidArgument)),
+                            },
+                            Some(Value::Number(value)) => u8::try_from(
+                                value
+                                    .as_u64()
+                                    .ok_or(Error::Rpc(bee_core::RpcFailure::InvalidArgument))?,
+                            )
+                            .map_err(|_| Error::Rpc(bee_core::RpcFailure::InvalidArgument))?,
+                            _ => return Err(Error::Rpc(bee_core::RpcFailure::InvalidArgument)),
+                        };
+                        let destination = match value.get("destination_port").or_else(|| value.get("port")) {
+                            None => 0u16,
+                            Some(Value::Number(value)) => u16::try_from(
+                                value
+                                    .as_u64()
+                                    .ok_or(Error::Rpc(bee_core::RpcFailure::InvalidArgument))?,
+                            )
+                            .map_err(|_| Error::Rpc(bee_core::RpcFailure::InvalidArgument))?,
+                            _ => return Err(Error::Rpc(bee_core::RpcFailure::InvalidArgument)),
+                        };
+                        let source = match value.get("source_port") {
+                            None => {
+                                if matches!(protocol, l3::PROTOCOL_TCP | l3::PROTOCOL_UDP) {
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
+                            Some(Value::Number(value)) => u16::try_from(
+                                value
+                                    .as_u64()
+                                    .ok_or(Error::Rpc(bee_core::RpcFailure::InvalidArgument))?,
+                            )
+                            .map_err(|_| Error::Rpc(bee_core::RpcFailure::InvalidArgument))?,
+                            _ => return Err(Error::Rpc(bee_core::RpcFailure::InvalidArgument)),
+                        };
+                        let family = match value.get("family") {
+                            None if protocol == l3::PROTOCOL_ICMPV6 => 6,
+                            None if protocol == l3::PROTOCOL_ICMP => 4,
+                            None => {
+                                if runtime.config.address_for(4).is_some() {
+                                    4
+                                } else {
+                                    6
+                                }
+                            }
+                            Some(Value::Number(value)) => match value.as_u64() {
+                                Some(4) => 4,
+                                Some(6) => 6,
+                                _ => return Err(Error::Rpc(bee_core::RpcFailure::InvalidArgument)),
+                            },
+                            _ => return Err(Error::Rpc(bee_core::RpcFailure::InvalidArgument)),
+                        };
+                        runtime.request_resolve(name, protocol, source, destination, family, wall, now)?;
+                        Ok(None)
                     }
                     _ => Err(Error::Rpc(bee_core::RpcFailure::InvalidArgument)),
                 }
             })();
             match command {
-                Ok(event) => emit(event)?,
+                Ok(Some(event)) => emit(event)?,
+                Ok(None) => {}
                 Err(error) => emit(NodeEvent::CommandError {
                     reason: error.to_string(),
                 })?,

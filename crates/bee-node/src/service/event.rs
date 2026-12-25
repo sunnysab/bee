@@ -95,6 +95,15 @@ pub enum NodeEvent {
         pending_credentials: Vec<u8>,
         caps: Vec<GuestCapStatus>,
     },
+    GuestResolved {
+        name: String,
+        available: bool,
+        target: Option<String>,
+        public: Option<String>,
+        address: Option<String>,
+        candidate: Option<String>,
+        expires: Option<u64>,
+    },
     GuestCapStopped {
         index: usize,
     },

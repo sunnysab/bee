@@ -102,6 +102,15 @@ impl State {
             .map(|name| (name.as_str(), self.dns.aliases.get(name).map(String::as_str)))
     }
 
+    fn guest_node_active(&self, node: &NodeId, at: u64) -> bool {
+        self.guest_addresses.values().any(|entry| {
+            entry.released.is_none()
+                && entry.address.valid_until > at
+                && (crate::identity::node_id(&entry.address.guest_public) == *node
+                    || crate::l3::guest_id(self.network, &entry.address.guest_public) == *node)
+        })
+    }
+
     pub(super) fn check_dns(&self, op: &Op, at: u64) -> Result<()> {
         if op.author_public != self.root {
             return Err(GovernanceError::DnsRootRequired.into());
@@ -137,7 +146,7 @@ impl State {
         }
         let (owner, name) = match &op.action {
             Action::SetNodeName { node, name } => {
-                if name.is_some() && !self.member_active(node, at) {
+                if name.is_some() && !self.member_active(node, at) && !self.guest_node_active(node, at) {
                     return Err(GovernanceError::UnknownMember.into());
                 }
                 (NameOwner::Node(*node), name)
