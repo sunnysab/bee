@@ -459,7 +459,8 @@ impl Gateway {
         policy: Arc<Config>,
         device: Device,
     ) -> Result<Self> {
-        if binds.is_empty() || binds.len() > 2 {
+        // 复用 Member 的全部 UDP bind，不再限制为 IPv4/IPv6 两个监听。
+        if binds.is_empty() {
             return Err(bad());
         }
         let mut sockets = Vec::with_capacity(binds.len());

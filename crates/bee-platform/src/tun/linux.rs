@@ -15,6 +15,7 @@
 use bee_core::{DecodeError, Error, HostError, Result};
 use std::{
     collections::VecDeque,
+    ffi::CString,
     fs::{File, OpenOptions},
     io::{ErrorKind, Read, Write},
     os::{
@@ -109,8 +110,10 @@ impl Tun {
     pub fn open(name: &str) -> std::io::Result<Self> {
         // 隔离环境没有已知的成员 UDP 出口，使用保守回退值。
         let mtu = MTU;
+        check_name(name)?;
+        let (file, _) = create_file(name, false, false, mtu)?;
         Ok(Self {
-            file: Some(create_file(name, false, false, mtu)?.into()),
+            file: Some(file.into()),
             name: name.to_owned(),
             mtu,
             owned_identity: None,
@@ -153,6 +156,13 @@ impl Tun {
             rejected: 0,
             progressed: false,
         }
+    }
+
+    /// 创建由内核分配唯一名称的非持久 TUN，并回读实际接口名，避免多实例固定名称撞名。
+    pub fn create_dynamic(vnet: bool, mtu: usize) -> Result<Self> {
+        let (file, name) = create_file("", true, vnet, mtu)?;
+        let index = interface_index(&name)?;
+        Self::from_file(file, &name, index, vnet)
     }
 
     /// Opens a nonpersistent TUN in a verified live sibling owned by this harness's parent.
@@ -459,11 +469,12 @@ pub(crate) fn create_exclusive(name: &str, vnet: bool) -> std::io::Result<File> 
 }
 
 pub fn create_exclusive_with_mtu(name: &str, vnet: bool, mtu: usize) -> std::io::Result<File> {
-    create_file(name, true, vnet, mtu)
+    check_name(name)?;
+    create_file(name, true, vnet, mtu).map(|(file, _)| file)
 }
 
-fn create_file(name: &str, exclusive: bool, vnet: bool, mtu: usize) -> std::io::Result<File> {
-    check_name(name)?;
+fn create_file(name: &str, exclusive: bool, vnet: bool, mtu: usize) -> std::io::Result<(File, String)> {
+    // 空名称由内核分配唯一接口名；非空名称由命名入口先行校验，避免重复 check_name。
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -493,13 +504,40 @@ fn create_file(name: &str, exclusive: bool, vnet: bool, mtu: usize) -> std::io::
     if attached < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // 命名设备已按请求名创建；动态设备必须回读并校验内核分配的实际名称。
+    let actual = if name.is_empty() {
+        let actual = request_name(&request)?;
+        check_name(&actual)?;
+        actual
+    } else {
+        name.to_owned()
+    };
     // A plain device never calls the offload ioctls at all, so its behaviour is exactly the one
     // this module had before the header existed.
     if vnet {
-        negotiate(&file, name)?;
+        negotiate(&file, &actual)?;
     }
-    set_mtu(name, mtu)?;
-    Ok(file)
+    set_mtu(&actual, mtu)?;
+    Ok((file, actual))
+}
+
+fn request_name(request: &libc::ifreq) -> std::io::Result<String> {
+    // SAFETY: `ifr_name` is a fixed IFNAMSIZ byte array initialized by TUNSETIFF/TUNGETIFF.
+    let bytes = unsafe { std::slice::from_raw_parts(request.ifr_name.as_ptr().cast::<u8>(), request.ifr_name.len()) };
+    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    String::from_utf8(bytes[..end].to_vec())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "TUN_NAME_INVALID"))
+}
+
+fn interface_index(name: &str) -> std::io::Result<u32> {
+    let name = CString::new(name).map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "BAD_TUN_NAME"))?;
+    // SAFETY: `name` is a live NUL-terminated C string.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(index)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

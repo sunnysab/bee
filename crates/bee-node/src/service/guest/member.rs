@@ -4,7 +4,7 @@ use crate::Node;
 use bee_core::Result;
 use bee_platform::host::guest::Device;
 use bee_platform::host::policy::Config;
-use bee_platform::tun::{MTU, Tun, create_exclusive_with_mtu};
+use bee_platform::tun::{MTU, Tun};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(in crate::service) struct Member {
@@ -15,12 +15,12 @@ pub(in crate::service) struct Member {
 impl Member {
     pub fn open(node: &mut Node, policy: Config) -> Result<Self> {
         let binds = node.addresses()?;
-        if binds.is_empty() || binds.len() > 2 {
+        // 复用成员现有 UDP bind；TUN 由内核分配唯一名称，避免多实例撞名。
+        if binds.is_empty() {
             return Err(bee_core::Error::Invalid("GUEST_BIND_REQUIRED"));
         }
-        let file = create_exclusive_with_mtu("bee-guest0", false, MTU)?;
-        let device = Device::current()?;
-        let tun = Tun::from_file(file, "bee-guest0", device.index(), false)?;
+        let tun = Tun::create_dynamic(false, MTU)?;
+        let device = Device::open(tun.name())?;
         let gateway = Gateway::bind(node, binds, BTreeMap::new(), Arc::new(policy), device)?;
         node.install_guest_gateway(gateway);
         Ok(Self { tun, reading: false })

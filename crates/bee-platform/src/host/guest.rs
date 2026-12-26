@@ -45,18 +45,37 @@ fn run(program: &'static str, arguments: &[String]) -> Result<()> {
 pub struct Device {
     netns: (u64, u64),
     index: u32,
+    name: [u8; 16],
+    name_len: u8,
 }
 
 impl Device {
     pub fn current() -> Result<Self> {
+        Self::open("bee-guest0")
+    }
+
+    pub fn open(name: &str) -> Result<Self> {
+        // 记录实际接口名，后续校验与路由均按该名称定位，避免多实例固定 bee-guest0 撞名。
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes.len() >= 16 || bytes.contains(&0) {
+            return Err(Error::Host(HostError::GuestTunLost));
+        }
         let ns = std::fs::metadata("/proc/thread-self/ns/net")?;
         let socket = std::os::unix::net::UnixDatagram::unbound().map_err(|_| Error::Host(HostError::GuestTunLost))?;
-        let index = rustix::net::netdevice::name_to_index(&socket, "bee-guest0")
-            .map_err(|_| Error::Host(HostError::GuestTunLost))?;
+        let index =
+            rustix::net::netdevice::name_to_index(&socket, name).map_err(|_| Error::Host(HostError::GuestTunLost))?;
+        let mut stored = [0u8; 16];
+        stored[..bytes.len()].copy_from_slice(bytes);
         Ok(Self {
             netns: (ns.dev(), ns.ino()),
             index,
+            name: stored,
+            name_len: bytes.len() as u8,
         })
+    }
+
+    pub fn name(&self) -> &str {
+        std::str::from_utf8(&self.name[..usize::from(self.name_len)]).unwrap_or_default()
     }
 
     pub fn index(self) -> u32 {
@@ -64,7 +83,7 @@ impl Device {
     }
 
     fn check(self) -> Result<()> {
-        let live = Self::current()?;
+        let live = Self::open(self.name())?;
         if self.netns != live.netns || self.index != live.index {
             return Err(Error::Host(HostError::GuestTunLost));
         }
@@ -265,12 +284,14 @@ impl Network {
         let v6 = remote.is_ipv6();
         let width = if v6 { 128 } else { 32 };
         let mut add = if v6 { vec!["-6".to_owned()] } else { Vec::new() };
+        // 回程路由与 link up 使用设备实际接口名，避免多实例落到固定 bee-guest0。
+        let tun_name = device.name().to_owned();
         add.extend([
             "route".to_owned(),
             "add".to_owned(),
             format!("{remote}/{width}"),
             "dev".to_owned(),
-            "bee-guest0".to_owned(),
+            tun_name.clone(),
         ]);
         if let Some(source) = source {
             if source.is_ipv4() != remote.is_ipv4() {
@@ -285,12 +306,7 @@ impl Network {
         let undos = scope.run(move || {
             scope.command(
                 "ip",
-                &[
-                    "link".to_owned(),
-                    "set".to_owned(),
-                    "bee-guest0".to_owned(),
-                    "up".to_owned(),
-                ],
+                &["link".to_owned(), "set".to_owned(), tun_name.clone(), "up".to_owned()],
             )?;
             let mut undos: Vec<Vec<String>> = Vec::new();
             for change in changes {
