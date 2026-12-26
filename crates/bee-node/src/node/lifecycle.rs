@@ -86,7 +86,7 @@ impl Node {
             self.transports.sockets.clear();
             self.transports.tcp.clear();
             #[cfg(target_os = "linux")]
-            self.clear_member_l3();
+            self.clear_guest_gateway();
             return Err(error);
         }
         Ok(())
@@ -181,7 +181,7 @@ impl Node {
         #[cfg(target_os = "linux")]
         {
             self.service_plane = None;
-            self.clear_member_l3();
+            self.clear_guest_gateway();
         }
         #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
         {

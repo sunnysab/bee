@@ -1,4 +1,4 @@
-//! L3 与 Guest 运行时共用的跨平台 UDP socket 边界。
+//! 数据包授权与 Guest 运行时共用的跨平台 UDP socket 边界。
 //!
 //! 发送、接收、已接受来源回包窗口和授权拒绝语义只在 `PermitUdp` 中实现一次；Linux 与
 //! Windows 只提供各自的 permit 检查、绑定和计费差异。未支持平台不编译本模块，也不伪造
@@ -93,7 +93,7 @@ mod platform {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-pub(crate) use socket::{PermitUdp, PermitUdpSender};
+pub(crate) use socket::{PermitUdpSender, UdpSocketHandle};
 
 #[cfg(any(target_os = "linux", windows))]
 mod socket {
@@ -151,6 +151,62 @@ mod socket {
     /// 拥有唯一接收循环的授权 UDP tuple。
     pub(crate) struct PermitUdp {
         inner: Arc<PermitUdpInner>,
+    }
+
+    /// 同一物理端口在 Member/Guest 运行时中的统一句柄：拥有者负责唯一接收循环，
+    /// 共享者只取得发件端；认证后的会话分发由上层 socket owner 完成。
+    pub(crate) enum UdpSocketHandle {
+        Owned(PermitUdp),
+        Shared(PermitUdpSender),
+    }
+
+    impl UdpSocketHandle {
+        pub(crate) fn bind(permit: Option<Permit>, local: SocketAddr) -> Result<Self> {
+            Ok(Self::Owned(PermitUdp::bind(permit, local)?))
+        }
+
+        pub(crate) fn shared(sender: PermitUdpSender) -> Self {
+            Self::Shared(sender)
+        }
+
+        pub(crate) fn local_addr(&self) -> SocketAddr {
+            match self {
+                Self::Owned(socket) => socket.local_addr(),
+                Self::Shared(sender) => sender.local_addr(),
+            }
+        }
+
+        pub(crate) fn sender(&self) -> PermitUdpSender {
+            match self {
+                Self::Owned(socket) => socket.sender(),
+                Self::Shared(sender) => sender.clone(),
+            }
+        }
+
+        pub(crate) fn send_to(&self, peer: Option<NodeId>, remote: SocketAddr, bytes: &[u8]) -> Result<usize> {
+            match self {
+                Self::Owned(socket) => socket.send_to(peer, remote, bytes),
+                Self::Shared(sender) => sender.send_to(peer, remote, bytes),
+            }
+        }
+
+        pub(crate) fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
+            match self {
+                Self::Owned(socket) => socket.recv_from(buffer),
+                Self::Shared(_) => Err(Error::Invalid("UDP_SOCKET_SHARED")),
+            }
+        }
+
+        pub(crate) fn is_shared(&self) -> bool {
+            matches!(self, Self::Shared(_))
+        }
+
+        pub(crate) fn record_accepted(&self, remote: SocketAddr) {
+            match self {
+                Self::Owned(socket) => socket.sender().record_accepted(remote),
+                Self::Shared(sender) => sender.record_accepted(remote),
+            }
+        }
     }
 
     impl PermitUdpInner {
@@ -323,22 +379,6 @@ mod socket {
     }
 
     impl PermitUdp {
-        pub(crate) fn from_socket(socket: UdpSocket, permit: Option<Permit>) -> Result<Self> {
-            socket.set_nonblocking(true)?;
-            if let Some(permit) = &permit {
-                platform::check_socket(permit, &socket)?;
-            }
-            let local = socket.local_addr()?;
-            Ok(Self {
-                inner: Arc::new(PermitUdpInner {
-                    permit,
-                    socket,
-                    local,
-                    accepted: Mutex::new(BTreeMap::new()),
-                }),
-            })
-        }
-
         /// 精确绑定一个 UDP tuple；有 permit 时只能绑定已声明的 listener。
         pub(crate) fn bind(permit: Option<Permit>, local: SocketAddr) -> Result<Self> {
             let socket = match &permit {

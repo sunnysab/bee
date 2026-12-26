@@ -1,31 +1,23 @@
-//! 主体类别、地址代次与最小 L3 授权证明。
+//! 主体类别、地址代次与数据包流授权证明。
 //!
-//! 这里只依赖独立配置的信任根/显式受权签发者，不读取成员表、Guest Grant
-//! 或治理副本。Guest 可以仅凭自己的身份公钥和签发方给出的证明获得 L3
-//! 授权；TCP `GuestGrant` 仍然只是服务能力，不能被解释为 L3 通行证。
+//! 这里只依赖独立配置的信任根/显式受权签发者，不读取成员表或治理副本。
+//! Guest 可以仅凭自己的身份公钥和签发方给出的证明获得数据包流授权；历史
+//! `GuestGrant` 仅保留治理事实还原，不能作为流授权通行证。
 
-use crate::identity::{Identity, node_id, verify_signature};
+use crate::identity::{Identity, SubjectKind, guest_id, node_id, verify_signature};
 use crate::{DecodeError, Error, NetworkId, Result, RpcFailure};
-use bee_wire::l3 as wire;
+use bee_wire::authorization as wire;
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-pub use bee_wire::l3::{
-    PROTOCOL_ANY, PROTOCOL_ICMP, PROTOCOL_ICMPV6, PROTOCOL_TCP, PROTOCOL_UDP, PortRange, SubjectKind,
+pub use bee_wire::authorization::{
+    PROTOCOL_ANY, PROTOCOL_ICMP, PROTOCOL_ICMPV6, PROTOCOL_TCP, PROTOCOL_UDP, PortRange,
 };
 
 /// 与 `peering::authorization` 的访问凭据保持同一短租约上限。
 pub const MAX_TTL_SECS: u64 = wire::MAX_TTL_SECS;
 pub const MAX_TRUST_ROOTS: usize = 4;
 pub const MAX_TRUST_ISSUERS: usize = 256;
-
-/// GuestID 的唯一派生入口；`service::grant::guest_id` 只重导出本函数。
-pub fn guest_id(network: NetworkId, guest_public: &[u8; 32]) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"mesh-guest-id-v1\0");
-    hash.update(&network);
-    hash.update(guest_public);
-    *hash.finalize().as_bytes()
-}
 
 /// 同一对内网端点共享会话时使用的流表作用域；不依赖成员表或拓扑。
 pub fn flow_context(network: NetworkId, first: [u8; 32], second: [u8; 32]) -> [u8; 32] {
@@ -42,16 +34,16 @@ pub fn flow_context(network: NetworkId, first: [u8; 32], second: [u8; 32]) -> [u
     *hash.finalize().as_bytes()
 }
 
-fn wire_error(error: wire::L3Error) -> Error {
+fn wire_error(error: wire::Error) -> Error {
     let reason = match error {
-        wire::L3Error::Length => "invalid length",
-        wire::L3Error::Magic => "invalid magic",
-        wire::L3Error::Version => "unsupported version",
-        wire::L3Error::SubjectKind => "unknown subject kind",
-        wire::L3Error::Invalid(reason) => reason,
+        wire::Error::Length => "invalid length",
+        wire::Error::Magic => "invalid magic",
+        wire::Error::Version => "unsupported version",
+        wire::Error::SubjectKind => "unknown subject kind",
+        wire::Error::Invalid(reason) => reason,
     };
     Error::Decode(DecodeError::InvalidValue {
-        field: "L3 proof",
+        field: "authorization proof",
         reason,
     })
 }
@@ -185,13 +177,13 @@ impl AddressGeneration {
 
 /// 证明中的一端：Ed25519 主体、会话 Noise 静态公钥和固定/租约地址代次。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct L3Endpoint {
+pub struct Endpoint {
     subject: SubjectIdentity,
     noise: [u8; 32],
     address: AddressGeneration,
 }
 
-impl L3Endpoint {
+impl Endpoint {
     pub fn new(subject: SubjectIdentity, noise: [u8; 32], address: AddressGeneration) -> Result<Self> {
         if noise == [0; 32] {
             return Err(Error::Decode(DecodeError::ZeroField {
@@ -255,12 +247,12 @@ impl L3Endpoint {
     }
 }
 
-/// 管理工具签发最小证明所需的全部输入；验证只通过 [`L3Trust::verify`] 完成。
+/// 管理工具签发最小证明所需的全部输入；验证只通过 [`Trust::verify`] 完成。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct L3IssueRequest {
+pub struct IssueRequest {
     pub network: NetworkId,
-    pub initiator: L3Endpoint,
-    pub target: L3Endpoint,
+    pub initiator: Endpoint,
+    pub target: Endpoint,
     pub protocol: u8,
     pub source_ports: PortRange,
     pub destination_ports: PortRange,
@@ -273,8 +265,8 @@ pub struct L3IssueRequest {
 
 fn validate_record_fields(
     network: NetworkId,
-    initiator: &L3Endpoint,
-    target: &L3Endpoint,
+    initiator: &Endpoint,
+    target: &Endpoint,
     issuer: [u8; 32],
     record: &wire::Record,
 ) -> Result<()> {
@@ -282,7 +274,9 @@ fn validate_record_fields(
         return Err(Error::Decode(DecodeError::ZeroField { field: "network" }));
     }
     if issuer == [0; 32] {
-        return Err(Error::Decode(DecodeError::ZeroField { field: "L3 issuer" }));
+        return Err(Error::Decode(DecodeError::ZeroField {
+            field: "authorization issuer",
+        }));
     }
     initiator.validate(network)?;
     target.validate(network)?;
@@ -291,37 +285,38 @@ fn validate_record_fields(
         || initiator.subject().id() == target.subject().id()
         || initiator.address().address() == target.address().address()
     {
-        return Err(invalid("L3 endpoints", "must identify distinct subjects and addresses"));
+        return Err(invalid(
+            "authorization endpoints",
+            "must identify distinct subjects and addresses",
+        ));
     }
     if issuer == initiator.subject().public() || issuer == target.subject().public() {
-        return Err(invalid("L3 issuer", "must differ from endpoints"));
+        return Err(invalid("authorization issuer", "must differ from endpoints"));
     }
     if record.authorization == [0; 32] {
-        return Err(Error::Decode(DecodeError::ZeroField {
-            field: "L3 authorization",
-        }));
+        return Err(Error::Decode(DecodeError::ZeroField { field: "authorization" }));
     }
     if record.generation == 0 {
         return Err(Error::Decode(DecodeError::ZeroField {
-            field: "L3 authorization generation",
+            field: "authorization generation",
         }));
     }
     if record.policy_version == 0 {
         return Err(Error::Decode(DecodeError::ZeroField {
-            field: "L3 policy version",
+            field: "policy version",
         }));
     }
     if record.expires <= record.not_before
         || record.expires == u64::MAX
         || record.expires - record.not_before > MAX_TTL_SECS
     {
-        return Err(invalid("L3 proof", "invalid validity window"));
+        return Err(invalid("authorization proof", "invalid validity window"));
     }
     record.validate().map_err(wire_error)
 }
 
 /// 向管理工具暴露的唯一签发入口：校验后签名并返回可投递的 `L3P1` 字节。
-pub fn issue(issuer: &Identity, request: &L3IssueRequest) -> Result<Vec<u8>> {
+pub fn issue(issuer: &Identity, request: &IssueRequest) -> Result<Vec<u8>> {
     let mut record = wire::Record {
         network: request.network,
         initiator: request.initiator.to_wire(),
@@ -352,38 +347,38 @@ pub fn issue(issuer: &Identity, request: &L3IssueRequest) -> Result<Vec<u8>> {
 
 /// 独立固定的接收侧信任配置：网络根或显式受权的签发公钥。
 #[derive(Clone, Debug)]
-pub struct L3Trust {
+pub struct Trust {
     network: NetworkId,
     roots: Vec<[u8; 32]>,
     issuers: Vec<[u8; 32]>,
 }
 
-impl L3Trust {
+impl Trust {
     pub fn new(network: NetworkId, roots: Vec<[u8; 32]>, issuers: Vec<[u8; 32]>) -> Result<Self> {
         if network == [0; 6] {
             return Err(Error::Decode(DecodeError::ZeroField { field: "network" }));
         }
         if roots.len() > MAX_TRUST_ROOTS {
             return Err(Error::Decode(DecodeError::InvalidValue {
-                field: "L3 trust roots",
+                field: "trust roots",
                 reason: "at most four configured roots",
             }));
         }
         if issuers.len() > MAX_TRUST_ISSUERS {
             return Err(Error::Decode(DecodeError::InvalidValue {
-                field: "L3 trust issuers",
+                field: "trust issuers",
                 reason: "too many configured issuers",
             }));
         }
         if roots.is_empty() && issuers.is_empty() {
             return Err(Error::Decode(DecodeError::InvalidValue {
-                field: "L3 trust",
+                field: "trust",
                 reason: "at least one configured root or issuer is required",
             }));
         }
         if roots.iter().chain(&issuers).any(|key| *key == [0; 32]) {
             return Err(Error::Decode(DecodeError::ZeroField {
-                field: "L3 trust public key",
+                field: "trust public key",
             }));
         }
         Ok(Self {
@@ -403,7 +398,7 @@ impl L3Trust {
     }
 
     /// 唯一验证入口：解码、核对独立信任根、时间、身份派生、地址代次、角色边界和签名。
-    pub fn verify(&self, bytes: &[u8], wall: u64) -> Result<VerifiedL3Proof> {
+    pub fn verify(&self, bytes: &[u8], wall: u64) -> Result<VerifiedProof> {
         let record = wire::Record::decode(bytes).map_err(wire_error)?;
         if record.network != self.network {
             return Err(denied());
@@ -414,12 +409,12 @@ impl L3Trust {
         if record.not_before > wall || wall >= record.expires {
             return Err(denied());
         }
-        let initiator = L3Endpoint::from_wire(self.network, &record.initiator)?;
-        let target = L3Endpoint::from_wire(self.network, &record.target)?;
+        let initiator = Endpoint::from_wire(self.network, &record.initiator)?;
+        let target = Endpoint::from_wire(self.network, &record.target)?;
         validate_record_fields(record.network, &initiator, &target, record.issuer, &record)?;
         let input = record.signing_input().map_err(wire_error)?;
         verify_signature(&record.issuer, &input, &record.signature).map_err(|_| denied())?;
-        Ok(VerifiedL3Proof {
+        Ok(VerifiedProof {
             network: record.network,
             initiator,
             target,
@@ -438,7 +433,7 @@ impl L3Trust {
 
 /// 一次已证明流的匹配输入，避免把五元组和主体拆成过多裸参数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct L3Flow {
+pub struct Flow {
     pub initiator_public: [u8; 32],
     pub target_public: [u8; 32],
     pub source: IpAddr,
@@ -450,7 +445,7 @@ pub struct L3Flow {
 
 /// 授权对象引用及其绑定流的输入。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct L3Authorization {
+pub struct FlowScope {
     pub network: NetworkId,
     pub initiator: SubjectIdentity,
     pub target: SubjectIdentity,
@@ -463,10 +458,10 @@ pub struct L3Authorization {
 
 /// 已经通过独立信任根验证的证明；结构体字段私有，不能从裸 wire 构造。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VerifiedL3Proof {
+pub struct VerifiedProof {
     network: NetworkId,
-    initiator: L3Endpoint,
-    target: L3Endpoint,
+    initiator: Endpoint,
+    target: Endpoint,
     protocol: u8,
     source_ports: PortRange,
     destination_ports: PortRange,
@@ -478,16 +473,16 @@ pub struct VerifiedL3Proof {
     issuer: [u8; 32],
 }
 
-impl VerifiedL3Proof {
+impl VerifiedProof {
     pub const fn network(&self) -> NetworkId {
         self.network
     }
 
-    pub const fn initiator(&self) -> L3Endpoint {
+    pub const fn initiator(&self) -> Endpoint {
         self.initiator
     }
 
-    pub const fn target(&self) -> L3Endpoint {
+    pub const fn target(&self) -> Endpoint {
         self.target
     }
 
@@ -531,13 +526,8 @@ impl VerifiedL3Proof {
         self.not_before <= wall && wall < self.expires
     }
 
-    /// 与现有 peering 撤销水位一致：同代次或更早代次一律拒绝。
-    pub fn superseded_by(&self, generation: u64, policy_version: u64) -> bool {
-        (self.generation, self.policy_version) <= (generation, policy_version)
-    }
-
     /// 检查一次发起方向的流是否属于本证明；`PROTOCOL_ANY` 匹配该地址族上的任意协议。
-    pub fn matches_flow(&self, flow: &L3Flow, wall: u64) -> bool {
+    pub fn matches_flow(&self, flow: &Flow, wall: u64) -> bool {
         if !self.is_current(wall)
             || self.initiator.subject().public() != flow.initiator_public
             || self.target.subject().public() != flow.target_public
@@ -561,9 +551,149 @@ impl VerifiedL3Proof {
     }
 }
 
-/// 一次 L3 流授权的稳定引用；同一对被授权流在续期时保持不变，
+/// 单条授权的证明版本记录。比较顺序固定为 `(generation, policy_version)` 的
+/// 字典序：`generation` 优先，`policy_version` 只在同代次内比较。`revoked_through`
+/// 是包含端点的撤销水位；同代次、更高 `policy_version` 的续期仍可进入，但必须重新
+/// 通过证明签发与到期检查；`latest_seen` 记录已接受过的最高版本，用于拒绝旧版本
+/// 下载或重放。两字段都只前进，不因证明到期而回退。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProofVersionState {
+    latest_seen: (u64, u64),
+    revoked_through: Option<(u64, u64)>,
+    /// 该授权下已观察证明的最大有效期与撤销保留期的较大值；只有墙钟越过
+    /// 此值后才允许回收，避免仍在有效期内的旧证明因表项消失而复活。
+    retain_until: u64,
+}
+
+impl ProofVersionState {
+    fn is_revoked(&self, revision: (u64, u64)) -> bool {
+        self.revoked_through.is_some_and(|floor| revision <= floor)
+    }
+
+    fn rejects(&self, revision: (u64, u64)) -> bool {
+        self.is_revoked(revision) || revision < self.latest_seen
+    }
+
+    fn admit(&mut self, revision: (u64, u64)) -> bool {
+        if self.rejects(revision) {
+            return false;
+        }
+        if revision > self.latest_seen {
+            self.latest_seen = revision;
+        }
+        true
+    }
+
+    fn revoke(&mut self, revision: (u64, u64)) -> Result<()> {
+        if let Some(floor) = self.revoked_through
+            && revision < floor
+        {
+            return Err(Error::Invalid("PROOF_REVOCATION_REGRESSION"));
+        }
+        self.revoked_through = Some(revision);
+        if revision > self.latest_seen {
+            self.latest_seen = revision;
+        }
+        Ok(())
+    }
+}
+
+/// 每条授权只占一个表项的有界版本表。表项在最大证明有效期与撤销保留期结束前
+/// 不回收；容量满时只回收已过期项，仍不能容纳则拒绝新授权而不是驱逐仍需阻止
+/// 的旧凭据。回收后旧证明已超过时间窗或保留窗，不会重新生效。
+#[derive(Debug, Default)]
+pub struct ProofVersions {
+    entries: BTreeMap<[u8; 32], ProofVersionState>,
+}
+
+impl ProofVersions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn revision(proof: &VerifiedProof) -> (u64, u64) {
+        (proof.generation(), proof.policy_version())
+    }
+
+    /// 只判断显式撤销水位；同版本续期仍需要调用方检查证明时间和到期不倒退。
+    pub fn is_revoked(&self, proof: &VerifiedProof) -> bool {
+        self.entries
+            .get(&proof.authorization())
+            .is_some_and(|state| state.is_revoked(Self::revision(proof)))
+    }
+
+    /// 统一拒绝判断：已被撤销或被同一授权已接受的更高版本超过时返回 true。
+    pub fn rejects(&self, proof: &VerifiedProof) -> bool {
+        self.entries
+            .get(&proof.authorization())
+            .is_some_and(|state| state.rejects(Self::revision(proof)))
+    }
+
+    /// 承认一次证明观察。同版本允许续期（到期必须由调用方保证不倒退）；
+    /// 更高版本推进 `latest_seen`；被撤销或更旧版本一律拒绝。每次观察都把
+    /// 保留期推进到至少 `wall + MAX_TTL_SECS`，覆盖尚未见过的同授权证明。
+    pub fn admit(&mut self, proof: &VerifiedProof, wall: u64) -> bool {
+        self.prune(wall);
+        let revision = Self::revision(proof);
+        let retain_until = proof.expires().max(wall.saturating_add(MAX_TTL_SECS));
+        if let Some(state) = self.entries.get_mut(&proof.authorization()) {
+            state.retain_until = state.retain_until.max(retain_until);
+            return state.admit(revision);
+        }
+        if self.entries.len() >= MAX_PROOF_VERSIONS {
+            return false;
+        }
+        self.entries.insert(
+            proof.authorization(),
+            ProofVersionState {
+                latest_seen: revision,
+                revoked_through: None,
+                retain_until,
+            },
+        );
+        true
+    }
+
+    /// 推进显式撤销水位；只允许前进。未知授权也会建立撤销记录，并保留至少一个
+    /// 最大证明有效期，除非表满且无可回收项。
+    pub fn revoke(&mut self, authorization: [u8; 32], generation: u64, policy_version: u64, wall: u64) -> Result<()> {
+        if authorization == [0; 32] || generation == 0 {
+            return Err(Error::Decode(DecodeError::ZeroField {
+                field: "proof revocation",
+            }));
+        }
+        self.prune(wall);
+        let revision = (generation, policy_version);
+        let retain_until = wall.saturating_add(MAX_TTL_SECS);
+        if let Some(state) = self.entries.get_mut(&authorization) {
+            state.retain_until = state.retain_until.max(retain_until);
+            return state.revoke(revision);
+        }
+        if self.entries.len() >= MAX_PROOF_VERSIONS {
+            return Err(Error::Rpc(RpcFailure::ResourceExhausted));
+        }
+        self.entries.insert(
+            authorization,
+            ProofVersionState {
+                latest_seen: revision,
+                revoked_through: Some(revision),
+                retain_until,
+            },
+        );
+        Ok(())
+    }
+
+    /// 只回收保留期已经结束的表项；仍可能验证的旧证明不会被遗忘。
+    pub fn prune(&mut self, wall: u64) {
+        self.entries.retain(|_, state| state.retain_until > wall);
+    }
+}
+
+const MAX_PROOF_VERSIONS: usize = 16_384;
+
+/// 一次数据包流授权的稳定引用；同一对被授权流在续期时保持不变，
 /// 端口、协议、地址或主体变化会产生不同的撤销水位域。
-pub fn authorization_ref(parts: &L3Authorization) -> [u8; 32] {
+pub fn authorization_ref(parts: &FlowScope) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(b"mesh-l3-authorization-v1\0");
     hash.update(&parts.network);

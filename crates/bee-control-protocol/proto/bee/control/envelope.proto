@@ -12,6 +12,8 @@ message Request {
   string id = 1;
   // @optional
   optional string idempotency_key = 2;
+  // 旧 Guest 服务代理方法字段号已停用，禁止重用。
+  reserved 62 to 68, 119 to 122;
   oneof operation {
     // @method node.status
     NodeStatusRequest node_status = 10;
@@ -117,20 +119,6 @@ message Request {
     AuditListRequest audit_list = 60;
     // @method events.subscribe
     EventsSubscribeRequest events_subscribe = 61;
-    // @method guest.grant_status
-    GuestGrantStatusRequest guest_grant_status = 62;
-    // @method guest.grant
-    GuestGrantRequest guest_grant = 63;
-    // @method guest.revoke
-    GuestRevoke guest_revoke = 64;
-    // @method guest.status
-    GuestStatusRequest guest_status = 65;
-    // @method guest.resource
-    GuestResourceRequest guest_resource = 66;
-    // @method guest.bundle
-    GuestBundleRequest guest_bundle = 67;
-    // @method guest.prepare_addresses
-    GuestBundleRequest guest_prepare_addresses = 68;
     // @method guest.address_status
     GuestAddressStatusRequest guest_address_status = 90;
     // @method guest.allocate_address
@@ -213,14 +201,6 @@ message Request {
     LocalServiceRequest local_stop_proxy = 117;
     // @method local.proxy_status
     LocalServiceRequest local_proxy_status = 118;
-    // @method local.guest_resource
-    LocalGuestResourceRequest local_guest_resource = 119;
-    // @method local.guest_grant
-    LocalGuestGrantRequest local_guest_grant = 120;
-    // @method local.guest_bundle
-    LocalGuestBundleRequest local_guest_bundle = 121;
-    // @method local.guest_status
-    LocalGuestStatusRequest local_guest_status = 122;
     // @method local.exposure_lease
     LocalExposureLeaseRequest local_exposure_lease = 123;
     // @method local.expose
@@ -239,6 +219,8 @@ message Request {
 message Response {
   // @optional
   optional string id = 1;
+  // 旧 Guest 服务代理方法字段号已停用，禁止重用。
+  reserved 62 to 68, 119 to 122;
   oneof outcome {
     RpcError error = 2;
     // @method node.status
@@ -345,20 +327,6 @@ message Response {
     AuditListResult audit_list = 60;
     // @method events.subscribe
     EventsSubscribeResult events_subscribe = 61;
-    // @method guest.grant_status
-    GuestGrantStatusResult guest_grant_status = 62;
-    // @method guest.grant
-    ObjectCommit guest_grant = 63;
-    // @method guest.revoke
-    ObjectCommit guest_revoke = 64;
-    // @method guest.status
-    GuestStatus guest_status = 65;
-    // @method guest.resource
-    GuestResourceStatus guest_resource = 66;
-    // @method guest.bundle
-    GuestBundleResult guest_bundle = 67;
-    // @method guest.prepare_addresses
-    GuestAddressPreparation guest_prepare_addresses = 68;
     // @method guest.address_status
     GuestAddressStatusResult guest_address_status = 90;
     // @method guest.allocate_address
@@ -441,14 +409,6 @@ message Response {
     LocalProxyStopped local_stop_proxy = 117;
     // @method local.proxy_status
     LocalProxyStatus local_proxy_status = 118;
-    // @method local.guest_resource
-    LocalGuestResource local_guest_resource = 119;
-    // @method local.guest_grant
-    LocalObject local_guest_grant = 120;
-    // @method local.guest_bundle
-    LocalGuestBundle local_guest_bundle = 121;
-    // @method local.guest_status
-    LocalGuestStatus local_guest_status = 122;
     // @method local.exposure_lease
     LocalObject local_exposure_lease = 123;
     // @method local.expose

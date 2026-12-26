@@ -14,7 +14,8 @@ use bee_core::{
         authorization::{
             AccessDecision, AccessDirection, AccessRequest, DELEGATION_PURPOSE_ACCESS, DELEGATION_PURPOSE_DISCOVERY,
             DELEGATION_PURPOSE_MEMBER, DELEGATION_PURPOSE_RELAY, PeeringAccessCredential, PeeringMemberInfo,
-            PeeringRelationId, RevocationPurpose, effective_access_ports, evaluate_access, select_effective_ports,
+            PeeringRelationId, PeeringSubject, PeeringSubjectInfo, RevocationPurpose, effective_access_ports_subject,
+            evaluate_access_subject, select_effective_ports,
         },
         discovery::DirectoryQuery,
         privacy_relay::RelayCredential,
@@ -287,12 +288,16 @@ impl Node {
         let record = self
             .peering_directory_cached(relation, wall)
             .ok_or(Error::Rpc(RpcFailure::PeeringBadView))?;
-        let target_group = record
+        let target_entry = record
             .members
             .iter()
             .find(|member| member.node == intent.target && member.addresses.contains(&intent.target_address))
-            .map(|member| member.group)
             .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+        let target_group = target_entry.group;
+        let target_subject = target_entry.subject;
+        if target_subject.id() != intent.target {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        }
         let credential = {
             let state = self
                 .management_state()
@@ -325,13 +330,14 @@ impl Node {
                 source_port: intent.source_port,
                 destination_port: intent.destination_port,
             };
-            let initiator_info = PeeringMemberInfo {
-                node: requester,
+            let initiator_subject = PeeringSubject::Member(requester);
+            let initiator_info = PeeringSubjectInfo {
+                subject: initiator_subject,
                 group: member.group.map(|group| group.get()),
                 active: true,
             };
-            let target_info = PeeringMemberInfo {
-                node: intent.target,
+            let target_info = PeeringSubjectInfo {
+                subject: target_subject,
                 group: target_group,
                 active: true,
             };
@@ -343,7 +349,7 @@ impl Node {
                 version,
                 expires: rule_expires,
                 ..
-            } = evaluate_access(
+            } = evaluate_access_subject(
                 rules.iter().copied(),
                 &access_request,
                 &initiator_info,
@@ -353,7 +359,7 @@ impl Node {
             else {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             };
-            let effective = effective_access_ports(
+            let effective = effective_access_ports_subject(
                 rules.iter().copied(),
                 &access_request,
                 &initiator_info,
@@ -394,6 +400,7 @@ impl Node {
                 wall,
                 expires,
             )?
+            .with_subjects(initiator_subject, target_subject)?
             .with_ports(ports.source, ports.destination)?
             .with_subject_group(member.group.map(|group| group.get()))?
         };

@@ -1818,9 +1818,7 @@ impl Node {
         expires_cap: u64,
         wall: u64,
     ) -> Result<(bee_core::management::RuleId, u64, u64)> {
-        use bee_core::peering::authorization::{
-            AccessDecision, AccessDirection, PeeringSubject, PeeringSubjectInfo, evaluate_access_subject,
-        };
+        use bee_core::peering::authorization::{AccessDirection, PeeringSubject, PeeringSubjectInfo};
         let directory_group = if local_is_initiator {
             self.peering_directory_member_group(relation, remote, wall).flatten()
         } else {
@@ -1949,26 +1947,23 @@ impl Node {
             head_sequence,
             head,
         };
-        let (rule, version, expires) =
-            if let Some(cached) = self.peering.enforcement.cached_flow_decision(&decision_key, wall) {
-                (cached.rule, cached.version, cached.expires)
-            } else {
-                let AccessDecision::Allowed { rule, version, expires } = evaluate_access_subject(
-                    state.peering_access_rules(&relation.bytes()).map(|entry| &entry.rule),
-                    &policy_request,
-                    initiator,
-                    target,
-                    wall,
-                ) else {
-                    return Err(Error::Rpc(RpcFailure::PeeringDenied));
-                };
-                self.peering.enforcement.remember_flow_decision(
-                    decision_key,
-                    CachedFlowDecision { rule, version, expires },
-                    wall,
-                );
-                (rule, version, expires)
-            };
+        let (rule, version, expires) = if let Some(cached) =
+            self.peering.enforcement.cached_flow_decision(&decision_key, wall)
+        {
+            (cached.rule, cached.version, cached.expires)
+        } else {
+            let verdict = self.peering_authorize_access_request(relation, &policy_request, initiator, target, wall)?;
+            self.peering.enforcement.remember_flow_decision(
+                decision_key,
+                CachedFlowDecision {
+                    rule: verdict.rule,
+                    version: verdict.version,
+                    expires: verdict.rule_expires,
+                },
+                wall,
+            );
+            (verdict.rule, verdict.version, verdict.rule_expires)
+        };
         if !self.peering.enforcement.floors.permits(
             relation,
             local_network,

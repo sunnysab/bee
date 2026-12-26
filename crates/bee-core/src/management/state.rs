@@ -1463,7 +1463,7 @@ impl State {
                 if guest.realm != pool.pool.realm {
                     return Err(Error::ManagementState(crate::ManagementStateError::RealmMismatch));
                 }
-                crate::l3::SubjectIdentity::guest(self.network, guest.guest_public)?;
+                crate::authorization::SubjectIdentity::guest(self.network, guest.guest_public)?;
                 if self.has_member_history(&crate::identity::node_id(&guest.guest_public)) {
                     return Err(Error::Governance(GovernanceError::GuestIdentityConflict));
                 }

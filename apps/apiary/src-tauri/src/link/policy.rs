@@ -96,8 +96,6 @@ const ADMIN_READS: &[&str] = &[
     "network.export",
     "proxy.status",
     "exposure.status",
-    "guest.status",
-    "guest.grant_status",
     "guest.address_status",
     "tickets.inspect",
 ];

@@ -902,10 +902,9 @@ impl State {
                 .filter(|entry| entry.released.is_none())
                 .count()
                 <= MAX_GUEST_ADDRESSES
-                && self
-                    .guest_addresses
-                    .values()
-                    .all(|entry| crate::l3::SubjectIdentity::guest(self.network, entry.address.guest_public).is_ok())
+                && self.guest_addresses.values().all(|entry| {
+                    crate::authorization::SubjectIdentity::guest(self.network, entry.address.guest_public).is_ok()
+                })
                 && self.claims.keys().all(|id| !self.guest_addresses.contains_key(id)),
         )?;
         if let Some((_, first)) = self.node_default_first {

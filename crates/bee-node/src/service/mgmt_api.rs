@@ -34,11 +34,7 @@ use bee_core::{
     Error, NodeId, Result, RpcFailure,
     management::*,
     membership::Ticket,
-    service::{
-        exposure::Lease,
-        grant::{Grant, Revocation},
-        policy, registry,
-    },
+    service::{exposure::Lease, policy, registry},
 };
 use bee_local_config::toml_config::ConfigValue;
 use hmac::{Hmac, KeyInit, Mac};
@@ -492,8 +488,6 @@ impl Authorized {
             *self = Self::Resource(
                 match params {
                     Operation::AclEvaluate(p) => p.resource.as_deref(),
-                    Operation::GuestStatus(p) => p.resource.as_deref(),
-                    Operation::GuestGrantStatus(p) => p.resource.as_deref(),
                     Operation::ProxyStart(p) => p.service.as_deref(),
                     Operation::ProxyStop(p) => p.service.as_deref(),
                     Operation::ProxyStatus(p) => p.service.as_deref(),
@@ -618,8 +612,6 @@ fn object_reply(method: Method, object_id: [u8; 32]) -> Outcome {
         Method::ServicesInstancePut => Reply::ServicesInstancePut(value),
         Method::ServicesPolicyPut => Reply::ServicesPolicyPut(value),
         Method::ServicesWithdraw => Reply::ServicesWithdraw(value),
-        Method::GuestGrant => Reply::GuestGrant(value),
-        Method::GuestRevoke => Reply::GuestRevoke(value),
         Method::ExposureLease => Reply::ExposureLease(value),
         _ => return Err(INTERNAL),
     })
@@ -1865,8 +1857,6 @@ fn lookup_result(reply: Option<Reply>) -> Outcome {
                 | Reply::ServicesInstancePut(value)
                 | Reply::ServicesPolicyPut(value)
                 | Reply::ServicesWithdraw(value)
-                | Reply::GuestGrant(value)
-                | Reply::GuestRevoke(value)
                 | Reply::ExposureLease(value) => Kind::ObjectCommit(value),
                 Reply::ExposureStart(value) | Reply::ExposureStop(value) => Kind::ExposureStateChange(value),
                 Reply::ProxyStart(value) | Reply::ProxyStop(value) => Kind::ProxyStateChange(value),

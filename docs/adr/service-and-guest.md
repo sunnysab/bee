@@ -1,5 +1,7 @@
 # 服务所有权、因果策略与受限 Guest
 
+**历史规范说明。** 本文中 Guest TCP 服务授权（GuestGrant、GuestConsent、capability、leaf 绑定与旧 Guest 传输）已退出运行时，仅保留已签事实的只读验签还原与历史编码规范；现行 Guest 网络接入见 [Guest 运行时](../guest-runtime.md)与 [Guest 按需发现 ADR](0016-guest-on-demand-discovery.md)。下文 PolicyKey 与 Service 对象编码继续用于历史事实还原、GuestEpoch 策略和服务策略。
+
 服务委派、外部暴露和 Guest 接入不应将任何主体晋升为普通成员。签发者能限制访问不代表能修改或抢占他人的服务；能传输 TCP 也不等于能转发任意 IP。
 
 **决定。** ServiceID 绑定网络、所有者公钥与 namespace；只接收已委派的实例自报自己的端口。策略保留按 key 的因果 DAG；唯一完整 ALLOW 才扩权，DENY/REVOKE、冲突和过期头拒绝，不回落祖先。历史父对象仅证明依赖，不获得当前成员或单独授权。拒绝按时间戳最后写赢，也不以删除策略头消除冲突。

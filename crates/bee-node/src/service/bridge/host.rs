@@ -1,6 +1,6 @@
 //! Linux 宿主 TUN、路由、NAT 和后台核对。
 use crate::Node;
-use bee_core::{Error, HostError, NodeId, Result};
+use bee_core::{Error, HostError, NodeId, Result, peering::authorization::PeeringRelationId};
 use bee_platform::{
     host::{
         TIMEOUT,
@@ -22,6 +22,7 @@ pub(super) struct HostIo {
     pub(super) tun: Tun,
     pub(super) send_cpu: crate::native::SendCpu,
     endpoints: BTreeSet<IpAddr>,
+    locals: BTreeSet<IpAddr>,
     next_check: u64,
     check: Option<HostCheck>,
     check_generation: u64,
@@ -42,21 +43,35 @@ fn route_conflicts(prefix: bee_core::routing::CidrPrefix, local: &[IpAddr], endp
     local.iter().chain(endpoints).any(|address| prefix.contains(*address))
 }
 
+/// 仅安装关系的精确目标主机路由。同一关系经治理规则明确授权的父前缀可以覆盖该关系的
+/// 目标主机路由；与 LAN、路由计划、无关关系或其他关系前缀的重叠仍按冲突拒绝。
 #[allow(clippy::too_many_arguments)]
-fn import_relation_routes(
+fn import_relation_routes_scoped(
     routes: &mut BTreeSet<bee_core::routing::CidrPrefix>,
     peering_routes: &mut BTreeSet<bee_core::routing::CidrPrefix>,
-    relation_routes: impl IntoIterator<Item = bee_core::routing::CidrPrefix>,
+    relation_routes: impl IntoIterator<Item = (PeeringRelationId, bee_core::routing::CidrPrefix)>,
     local: &[IpAddr],
     addresses: &BTreeMap<IpAddr, NodeId>,
     endpoints: &BTreeSet<IpAddr>,
     private_table: bool,
+    governance_parents: &BTreeMap<PeeringRelationId, BTreeSet<bee_core::routing::CidrPrefix>>,
 ) -> u64 {
     let mut conflicts = 0u64;
-    for prefix in relation_routes {
+    for (relation, prefix) in relation_routes {
+        let parents = governance_parents.get(&relation);
+        let covered_by_same_relation_parent = parents.is_some_and(|parents| {
+            parents
+                .iter()
+                .any(|parent| parent.prefix_len() < prefix.prefix_len() && parent.contains(prefix.addr()))
+        });
+        let main_overlap = !private_table
+            && routes.iter().any(|other| {
+                other.overlaps(&prefix)
+                    && !(covered_by_same_relation_parent && parents.is_some_and(|parents| parents.contains(other)))
+            });
         if route_conflicts(prefix, local, endpoints)
             || addresses.keys().any(|address| prefix.contains(*address))
-            || (!private_table && routes.iter().any(|other| other.overlaps(&prefix)))
+            || main_overlap
         {
             conflicts = conflicts.saturating_add(1);
             continue;
@@ -68,6 +83,43 @@ fn import_relation_routes(
         }
     }
     conflicts
+}
+
+/// 将治理访问规则明确授权的目的前缀放入实例实际使用的路由表；仅接受管理员授权范围内、
+/// 不覆盖本机地址或底层端点、且不与已有主表/路由计划前缀重叠的前缀。
+#[allow(clippy::too_many_arguments)]
+fn install_governance_routes(
+    prefixes: impl IntoIterator<Item = bee_core::routing::CidrPrefix>,
+    routes: &mut BTreeSet<bee_core::routing::CidrPrefix>,
+    peering_routes: &mut BTreeSet<bee_core::routing::CidrPrefix>,
+    local: &[IpAddr],
+    addresses: &BTreeMap<IpAddr, NodeId>,
+    endpoints: &BTreeSet<IpAddr>,
+    plan_lan_prefixes: &BTreeSet<bee_core::routing::CidrPrefix>,
+    private_table: bool,
+    permitted: impl Fn(bee_core::routing::CidrPrefix) -> bool,
+) -> (u64, bool) {
+    let mut conflicts = 0u64;
+    let mut applied = false;
+    for prefix in prefixes {
+        let conflict = prefix.is_default()
+            || !prefix.routable()
+            || route_conflicts(prefix, local, endpoints)
+            || addresses.keys().any(|address| prefix.contains(*address))
+            || routes.iter().any(|other| other.overlaps(&prefix))
+            || plan_lan_prefixes.iter().any(|other| other.overlaps(&prefix));
+        if !permitted(prefix) || conflict {
+            conflicts = conflicts.saturating_add(1);
+            continue;
+        }
+        applied = true;
+        if private_table {
+            peering_routes.insert(prefix);
+        } else {
+            routes.insert(prefix);
+        }
+    }
+    (conflicts, applied)
 }
 
 fn confirm_host_routes(node: &mut Node, verified: bool, address: u64, kernel: u64) -> Result<bool> {
@@ -86,6 +138,7 @@ impl HostIo {
             tun,
             send_cpu: Default::default(),
             endpoints: BTreeSet::new(),
+            locals: BTreeSet::new(),
             next_check: 0,
             check: None,
             check_generation: 0,
@@ -123,6 +176,10 @@ impl HostIo {
     /// The address view disappeared: stop accepting new business traffic, fence installed routes,
     /// and withdraw the confirmed forwarding state.
     pub(super) fn withdraw_view(&mut self, node: &mut Node) -> Result<()> {
+        // 精确 Guest 源路由不能留在即将被 fence 撤下的本机源地址之后；先回收它们，
+        // 避免 Network 守卫留下过期内核状态。
+        node.withdraw_guest_gateway_routes();
+        self.locals.clear();
         node.withdraw_address_forwarding();
         self.write_blocked = false;
         self.verified = false;
@@ -149,6 +206,7 @@ impl HostIo {
         address_version: u64,
         local: &[IpAddr],
         addresses: &BTreeMap<IpAddr, NodeId>,
+        wall: u64,
         now: u64,
     ) -> Result<bool> {
         let endpoints = node.host_endpoints()?;
@@ -169,6 +227,7 @@ impl HostIo {
         // authorized advertiser take a receiver down merely by publishing. Such entries are
         // dropped and counted here, and the rest of the view still materializes.
         let mut conflicting = 0u64;
+        let mut plan_lan_prefixes = BTreeSet::new();
         if let Some(plan) = node.routing_plan() {
             for prefix in &plan.routes {
                 if route_conflicts(*prefix, local, &endpoints) {
@@ -192,6 +251,11 @@ impl HostIo {
             // filtering it before this line silently dropped every masqueraded prefix and the
             // helper was asked to NAT nothing.
             masquerade = plan.masquerade.clone();
+            for prefix in &plan.masquerade {
+                if !prefix.is_default() {
+                    plan_lan_prefixes.insert(*prefix);
+                }
+            }
             masquerade.retain(|prefix: &bee_core::routing::CidrPrefix| {
                 if prefix.is_default() || !local.iter().any(|address| prefix.contains(*address)) {
                     return true;
@@ -205,14 +269,49 @@ impl HostIo {
             }
         }
         // 跨网路由只为本机 TUN 引流，不打开内核转发或 NAT。配置了私有策略表时，
-        // 导入前缀进入该表并由策略规则选择；否则保持旧行为写入主表。
+        // 导入前缀和治理授权目的前缀进入该表并由策略规则选择；否则保持旧行为写入主表。
         let policy_table = self.routes.peering_table();
         let mut peering_routes = BTreeSet::new();
         let peering_sources = BTreeSet::new();
-        let (relation_routes, relation_rejected) = node.peering_relation_host_routes(node.clock_wall);
-        let applied_peering_routes = !relation_routes.is_empty();
+        let governance_by_relation = node.peering_access_target_prefixes_by_relation(wall);
+        let governance_prefixes = governance_by_relation
+            .values()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let (governance_conflicts, governance_applied) = install_governance_routes(
+            governance_prefixes,
+            &mut routes,
+            &mut peering_routes,
+            local,
+            addresses,
+            &endpoints,
+            &plan_lan_prefixes,
+            policy_table.is_some(),
+            |prefix| self.routes.host_route_permitted(prefix),
+        );
+        conflicting = conflicting.saturating_add(governance_conflicts);
+        let applied_governance: BTreeMap<PeeringRelationId, BTreeSet<bee_core::routing::CidrPrefix>> =
+            governance_by_relation
+                .into_iter()
+                .filter_map(|(relation, prefixes)| {
+                    let applied = prefixes
+                        .into_iter()
+                        .filter(|prefix| {
+                            if policy_table.is_some() {
+                                peering_routes.contains(prefix)
+                            } else {
+                                routes.contains(prefix)
+                            }
+                        })
+                        .collect::<BTreeSet<_>>();
+                    (!applied.is_empty()).then_some((relation, applied))
+                })
+                .collect();
+        let (relation_routes, relation_rejected) = node.peering_relation_host_routes_by_relation(node.clock_wall);
+        let applied_peering_routes = !relation_routes.is_empty() || (policy_table.is_some() && governance_applied);
         conflicting = conflicting.saturating_add(relation_rejected as u64);
-        conflicting = conflicting.saturating_add(import_relation_routes(
+        conflicting = conflicting.saturating_add(import_relation_routes_scoped(
             &mut routes,
             &mut peering_routes,
             relation_routes,
@@ -220,6 +319,7 @@ impl HostIo {
             addresses,
             &endpoints,
             policy_table.is_some(),
+            &applied_governance,
         ));
         if conflicting > 0 {
             node.record_drop_count(Error::Invalid("ROUTE_LOCAL_CONFLICT"), conflicting);
@@ -260,6 +360,9 @@ impl HostIo {
             self.next_check = 0;
         }
         if changed {
+            if self.locals.iter().any(|address| !desired.addresses.contains(address)) {
+                node.withdraw_guest_gateway_routes();
+            }
             node.withdraw_address_forwarding();
             let protected: BTreeSet<_> = desired
                 .addresses
@@ -277,6 +380,7 @@ impl HostIo {
                     self.verified = false;
                     node.withdraw_address_forwarding();
                 })?;
+            self.locals = desired.addresses.clone();
             if applied_peering_routes {
                 super::super::runtime::startup_stage("peering_routes_applied");
             }
@@ -340,20 +444,22 @@ mod tests {
     #[test]
     fn relation_host_routes_respect_local_protection_and_policy_table() {
         let prefix = bee_core::routing::CidrPrefix::new("10.9.0.3".parse().unwrap(), 32).unwrap();
+        let relation = PeeringRelationId::from_bytes([1; 32]).unwrap();
         let endpoint: IpAddr = "10.9.0.1".parse().unwrap();
         let local = vec!["10.1.0.1".parse().unwrap()];
         let addresses = BTreeMap::from([("10.1.0.2".parse().unwrap(), [1; 32])]);
         let mut routes = BTreeSet::new();
         let mut peering = BTreeSet::new();
         assert_eq!(
-            import_relation_routes(
+            import_relation_routes_scoped(
                 &mut routes,
                 &mut peering,
-                [prefix],
+                [(relation, prefix)],
                 &local,
                 &addresses,
                 &BTreeSet::from([endpoint]),
                 false,
+                &BTreeMap::new(),
             ),
             0
         );
@@ -362,39 +468,42 @@ mod tests {
         let mut routes = BTreeSet::new();
         let mut peering = BTreeSet::new();
         assert_eq!(
-            import_relation_routes(
+            import_relation_routes_scoped(
                 &mut routes,
                 &mut peering,
-                [prefix],
+                [(relation, prefix)],
                 &["10.9.0.3".parse().unwrap()],
                 &addresses,
                 &BTreeSet::from([endpoint]),
                 false,
+                &BTreeMap::new(),
             ),
             1
         );
         assert!(routes.is_empty() && peering.is_empty());
         assert_eq!(
-            import_relation_routes(
+            import_relation_routes_scoped(
                 &mut routes,
                 &mut peering,
-                [prefix],
+                [(relation, prefix)],
                 &local,
                 &BTreeMap::from([("10.9.0.3".parse().unwrap(), [1; 32])]),
                 &BTreeSet::from([endpoint]),
                 false,
+                &BTreeMap::new(),
             ),
             1
         );
         assert_eq!(
-            import_relation_routes(
+            import_relation_routes_scoped(
                 &mut routes,
                 &mut peering,
-                [prefix],
+                [(relation, prefix)],
                 &local,
                 &addresses,
                 &BTreeSet::from(["10.9.0.3".parse().unwrap()]),
                 false,
+                &BTreeMap::new(),
             ),
             1
         );
@@ -403,27 +512,29 @@ mod tests {
         routes.insert(parent);
         let mut peering = BTreeSet::new();
         assert_eq!(
-            import_relation_routes(
+            import_relation_routes_scoped(
                 &mut routes,
                 &mut peering,
-                [prefix],
+                [(relation, prefix)],
                 &local,
                 &addresses,
                 &BTreeSet::new(),
                 false,
+                &BTreeMap::new(),
             ),
             1
         );
         let mut routes = BTreeSet::from([parent]);
         assert_eq!(
-            import_relation_routes(
+            import_relation_routes_scoped(
                 &mut routes,
                 &mut peering,
-                [prefix],
+                [(relation, prefix)],
                 &local,
                 &addresses,
                 &BTreeSet::new(),
                 true,
+                &BTreeMap::new(),
             ),
             0
         );

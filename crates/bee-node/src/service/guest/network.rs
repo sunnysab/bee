@@ -1,23 +1,27 @@
-//! Guest 侧节点级 L3 TUN 运行时：首包按需精确查询、有界排队、短证明续期、
+//! Guest 侧网络接入运行时：首包按需精确查询、有界排队、短证明续期、
 //! Guest 注册与外来授权流的最小回程；失败或超时绝不回退到宿主明文路由。
 
 use super::super::{
     NodeEvent,
     runtime::{commands, emit, hex, keys, text, wait, wall},
 };
-use crate::{l3::L3Node, peering::guest::GuestPeering, udp::PermitUdp};
+use crate::{
+    peer_session::{FeedOutcome, PeerSession, SessionIndex, parse_data_label, parse_handshake_frame},
+    peering::guest::GuestPeering,
+    udp::UdpSocketHandle,
+};
 use bee_core::{
     Error, NetworkId, Result, RpcFailure,
-    identity::{Identity, verify_signature},
-    l3::{self, L3Flow, L3Trust, SubjectKind, VerifiedL3Proof},
+    authorization::{self, Flow, ProofVersions, SubjectIdentity, Trust, VerifiedProof},
+    identity::{Identity, SubjectKind, verify_signature},
     packet::PacketView,
     routing::{CidrPrefix, reserved_destination},
 };
 use bee_local_config::toml_config::ConfigValue;
 use bee_platform::host::guest::Network as GuestNetwork;
 use bee_platform::tun::Tun;
+use bee_wire::authorization as wire;
 use bee_wire::cookie::Retry as CookieRetry;
-use bee_wire::l3 as wire;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -47,23 +51,25 @@ const MAX_OFFER_SESSIONS: usize = 32;
 const MAX_RETURN_ROUTES: usize = 64;
 
 fn bad() -> Error {
-    Error::Invalid("BAD_GUEST_L3_CONFIG")
+    Error::Invalid("BAD_GUEST_NETWORK_CONFIG")
 }
 
-fn send_udp(socket: &PermitUdp, to: SocketAddr, query: &wire::Query) -> Result<()> {
-    let bytes = query.encode().map_err(|_| Error::Invalid("L3_QUERY"))?;
+fn send_udp(socket: &UdpSocketHandle, to: SocketAddr, query: &wire::Query) -> Result<()> {
+    let bytes = query.encode().map_err(|_| Error::Invalid("NETWORK_QUERY"))?;
     socket.send_to(None, to, &bytes)?;
     Ok(())
 }
 
 fn sign_query(identity: &Identity, query: &mut wire::Query) -> Result<()> {
-    let input = query.signing_input().map_err(|_| Error::Invalid("L3_QUERY"))?;
+    let input = query.signing_input().map_err(|_| Error::Invalid("NETWORK_QUERY"))?;
     query.signature = identity.sign(&input);
     Ok(())
 }
 
 fn sign_register(identity: &Identity, register: &mut wire::Register) -> Result<()> {
-    let input = register.signing_input().map_err(|_| Error::Invalid("L3_REGISTER"))?;
+    let input = register
+        .signing_input()
+        .map_err(|_| Error::Invalid("NETWORK_REGISTER"))?;
     register.signature = identity.sign(&input);
     Ok(())
 }
@@ -88,11 +94,11 @@ fn text_list(value: &ConfigValue, allow_scalar: bool) -> Result<Vec<&str>> {
 }
 
 pub(super) struct Config {
+    pub bind: Vec<SocketAddr>,
     pub addresses: Vec<IpAddr>,
     pub bootstraps: BTreeMap<u8, SocketAddr>,
     pub routes: Vec<CidrPrefix>,
     pub peering_routes: Vec<CidrPrefix>,
-    pub peering_bind: Option<SocketAddr>,
     pub names: BTreeMap<String, IpAddr>,
 }
 
@@ -102,10 +108,32 @@ impl Config {
         if object.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "address" | "addresses" | "bootstrap" | "routes" | "peering_routes" | "peering_bind" | "names"
+                "identity_file"
+                    | "network"
+                    | "roots"
+                    | "bind"
+                    | "address"
+                    | "addresses"
+                    | "bootstrap"
+                    | "routes"
+                    | "peering_routes"
+                    | "names"
+                    | "business_pid"
+                    | "business_inode"
+                    | "duration_seconds"
             )
         }) {
             return Err(bad());
+        }
+        let mut bind = Vec::new();
+        if let Some(value) = value.get("bind") {
+            for text in text_list(value, true)? {
+                let address: SocketAddr = text.parse().map_err(|_| bad())?;
+                if address.ip().is_unspecified() || address.port() == 0 || bind.contains(&address) {
+                    return Err(bad());
+                }
+                bind.push(address);
+            }
         }
         let address_values = match (value.get("address"), value.get("addresses")) {
             (Some(value), None) => text_list(value, true)?,
@@ -201,20 +229,6 @@ impl Config {
                 peering_routes.push(route);
             }
         }
-        let peering_bind = match value.get("peering_bind") {
-            None => None,
-            Some(value) => {
-                let address: SocketAddr = value.as_str().ok_or_else(bad)?.parse().map_err(|_| bad())?;
-                if address.ip().is_unspecified() || address.port() == 0 {
-                    return Err(bad());
-                }
-                let family = if address.is_ipv4() { 4 } else { 6 };
-                if !bootstraps.contains_key(&family) {
-                    return Err(bad());
-                }
-                Some(address)
-            }
-        };
         let mut names = BTreeMap::new();
         if let Some(table) = value.get("names") {
             let table = table.as_object().ok_or_else(bad)?;
@@ -236,11 +250,11 @@ impl Config {
             }
         }
         Ok(Self {
+            bind,
             addresses,
             bootstraps,
             routes: parsed,
             peering_routes,
-            peering_bind,
             names,
         })
     }
@@ -310,7 +324,7 @@ struct PendingResolve {
 struct Session {
     flow: Option<FlowKey>,
     selector: Option<wire::TargetSelector>,
-    node: L3Node,
+    peer: PeerSession,
     outer: u8,
     expires: u64,
     refresh: Option<Refresh>,
@@ -329,16 +343,19 @@ struct Runtime {
     identity: Arc<Identity>,
     network: NetworkId,
     config: Config,
-    trust: L3Trust,
+    trust: Arc<Trust>,
     guest_network: GuestNetwork,
     tun: Tun,
-    ingress: BTreeMap<u8, PermitUdp>,
+    ingress: BTreeMap<u8, UdpSocketHandle>,
     listeners: BTreeMap<u8, Listener>,
     sessions: Vec<Session>,
+    session_index: SessionIndex,
     pending: BTreeMap<FlowKey, PendingFlow>,
     pending_resolves: BTreeMap<[u8; 16], PendingResolve>,
     peering: Option<GuestPeering>,
     return_routes: BTreeMap<IpAddr, u64>,
+    versions: ProofVersions,
+    local_epochs: BTreeMap<IpAddr, (u64, u64)>,
 }
 
 impl Runtime {
@@ -357,23 +374,10 @@ impl Runtime {
             .copied()
             .ok_or_else(bad)?;
         let peering_outer = if bootstrap.is_ipv4() { 4 } else { 6 };
-        if let Some(bind) = config.peering_bind
-            && bind.is_ipv4() != bootstrap.is_ipv4()
-        {
-            return Err(bad());
-        }
         #[cfg(target_os = "linux")]
         let has_permit = permit.is_some();
         #[cfg(not(target_os = "linux"))]
         let has_permit = false;
-        if has_permit && !config.peering_routes.is_empty() && config.peering_bind.is_none() {
-            return Err(bad());
-        }
-        if !has_permit && config.peering_bind.is_some_and(|bind| !bind.ip().is_loopback()) {
-            return Err(Error::Service(
-                bee_core::ServiceError::ServiceGuestRealNetworkPermitRequired,
-            ));
-        }
         if has_permit {
             #[cfg(target_os = "linux")]
             if let Some(permit) = &permit {
@@ -383,97 +387,95 @@ impl Runtime {
                         .check_endpoint(bee_core::native::Protocol::Udp, *bootstrap)?;
                 }
             }
-        } else if config
-            .bootstraps
-            .values()
-            .any(|bootstrap| !bootstrap.ip().is_loopback())
-        {
+        } else if config.bind.is_empty() {
             return Err(Error::Service(
                 bee_core::ServiceError::ServiceGuestRealNetworkPermitRequired,
             ));
         }
-        let trust = L3Trust::new(network, roots.clone(), Vec::new())?;
+        let trust = Arc::new(Trust::new(network, roots.clone(), Vec::new())?);
         let (tun, network_guard) = match namespace {
             Some((pid, inode)) => {
                 let tun = Tun::open_in_owned_namespace(pid, inode, "bee-guest0")?;
-                let guard = GuestNetwork::open_l3(pid, inode, &config.addresses, &config.tun_routes())?;
+                let guard = GuestNetwork::open_routed(pid, inode, &config.addresses, &config.tun_routes())?;
                 (tun, guard)
             }
             None => {
                 let tun = Tun::open("bee-guest0")?;
-                let guard = GuestNetwork::open_l3_current(&config.addresses, &config.tun_routes())?;
+                let guard = GuestNetwork::open_routed_current(&config.addresses, &config.tun_routes())?;
                 (tun, guard)
             }
         };
         #[cfg(target_os = "linux")]
-        let (ingress, peering) = {
-            let peering_socket = match config.peering_bind {
-                Some(bind) => Some(PermitUdp::bind(permit.clone(), bind)?),
-                None if permit.is_some() => None,
-                None => Some(PermitUdp::bind(None, wildcard(peering_outer))?),
-            };
-            let peering = match peering_socket {
-                Some(socket) => Some(GuestPeering::open(
-                    Arc::clone(&identity),
-                    network,
-                    roots.clone(),
-                    config.addresses.clone(),
-                    bootstrap,
-                    config.peering_routes.clone(),
-                    config.names.clone(),
-                    socket,
-                )?),
-                None => None,
-            };
+        let ingress = {
             let mut ingress = BTreeMap::new();
             for outer in config.bootstraps.keys().copied() {
-                let (permit_value, bind) = match &permit {
-                    Some(permit) => {
-                        let mut candidates = permit.udp_listeners().into_iter().filter(|address| {
-                            address.is_ipv4() == (outer == 4) && config.peering_bind != Some(*address)
-                        });
-                        let address = candidates.next().ok_or_else(bad)?;
-                        if candidates.next().is_some() {
-                            return Err(bad());
+                let bind = if config.bind.is_empty() {
+                    match &permit {
+                        Some(permit) => {
+                            let mut candidates = permit
+                                .udp_listeners()
+                                .into_iter()
+                                .filter(|address| address.is_ipv4() == (outer == 4));
+                            let address = candidates.next().ok_or_else(bad)?;
+                            if candidates.next().is_some() {
+                                return Err(bad());
+                            }
+                            address
                         }
-                        (Some(permit.clone()), address)
+                        None => wildcard(outer),
                     }
-                    None => (None, wildcard(outer)),
+                } else {
+                    let mut candidates = config
+                        .bind
+                        .iter()
+                        .copied()
+                        .filter(|address| address.is_ipv4() == (outer == 4));
+                    let address = candidates.next().ok_or_else(bad)?;
+                    if candidates.next().is_some() {
+                        return Err(bad());
+                    }
+                    if let Some(permit) = &permit {
+                        permit.core().check_bind(bee_core::native::Protocol::Udp, address)?;
+                    }
+                    address
                 };
-                ingress.insert(outer, PermitUdp::bind(permit_value, bind)?);
+                ingress.insert(outer, UdpSocketHandle::bind(permit.clone(), bind)?);
             }
-            (ingress, peering)
+            ingress
         };
         #[cfg(not(target_os = "linux"))]
-        let (ingress, peering) = {
-            let peering = match config.peering_bind {
-                Some(bind) => Some(GuestPeering::open(
-                    Arc::clone(&identity),
-                    network,
-                    roots.clone(),
-                    config.addresses.clone(),
-                    bootstrap,
-                    config.peering_routes.clone(),
-                    config.names.clone(),
-                    PermitUdp::bind(None, bind)?,
-                )?),
-                None => Some(GuestPeering::open(
-                    Arc::clone(&identity),
-                    network,
-                    roots.clone(),
-                    config.addresses.clone(),
-                    bootstrap,
-                    config.peering_routes.clone(),
-                    config.names.clone(),
-                    PermitUdp::bind(None, wildcard(peering_outer))?,
-                )?),
-            };
+        let ingress = {
             let mut ingress = BTreeMap::new();
             for outer in config.bootstraps.keys().copied() {
-                ingress.insert(outer, PermitUdp::bind(None, wildcard(outer))?);
+                let bind = if config.bind.is_empty() {
+                    wildcard(outer)
+                } else {
+                    let mut candidates = config
+                        .bind
+                        .iter()
+                        .copied()
+                        .filter(|address| address.is_ipv4() == (outer == 4));
+                    let address = candidates.next().ok_or_else(bad)?;
+                    if candidates.next().is_some() {
+                        return Err(bad());
+                    }
+                    address
+                };
+                ingress.insert(outer, UdpSocketHandle::bind(None, bind)?);
             }
-            (ingress, peering)
+            ingress
         };
+        let peering_sender = ingress.get(&peering_outer).ok_or_else(bad)?.sender();
+        let peering = Some(GuestPeering::open(
+            Arc::clone(&identity),
+            network,
+            roots.clone(),
+            config.addresses.clone(),
+            bootstrap,
+            config.peering_routes.clone(),
+            config.names.clone(),
+            peering_sender,
+        )?);
         let mut listeners = BTreeMap::new();
         for address in &config.addresses {
             let family = if address.is_ipv4() { 4 } else { 6 };
@@ -504,11 +506,93 @@ impl Runtime {
             ingress,
             listeners,
             sessions: Vec::new(),
+            session_index: SessionIndex::default(),
             pending: BTreeMap::new(),
             pending_resolves: BTreeMap::new(),
             peering,
             return_routes: BTreeMap::new(),
+            versions: ProofVersions::new(),
+            local_epochs: BTreeMap::new(),
         })
+    }
+
+    fn rebuild_session_index(&mut self) -> Result<()> {
+        let Self {
+            session_index,
+            sessions,
+            ..
+        } = self;
+        session_index.rebuild(sessions.iter().map(|session| &session.peer))
+    }
+
+    fn remove_session_at(&mut self, index: usize) -> Session {
+        let session = self.sessions.remove(index);
+        let _ = self.rebuild_session_index();
+        session
+    }
+
+    fn local_epoch(proof: &VerifiedProof, local_public: [u8; 32]) -> Option<(IpAddr, (u64, u64))> {
+        let endpoint = if proof.target().subject().public() == local_public
+            && proof.target().subject().kind() == SubjectKind::Guest
+        {
+            proof.target()
+        } else if proof.initiator().subject().public() == local_public
+            && proof.initiator().subject().kind() == SubjectKind::Guest
+        {
+            proof.initiator()
+        } else {
+            return None;
+        };
+        let address = endpoint.address();
+        Some((address.address(), (address.generation(), address.policy_epoch())))
+    }
+
+    /// 承认一份已被信任根验证的证明：同一授权的证明代次只能前进，本机地址代次
+    /// 变化时立即撤销使用旧代次的会话，防止撤销后的旧证明借新会话复活。
+    fn admit_proof(&mut self, proof: &VerifiedProof, wall: u64) -> bool {
+        let local_public = self.identity.public();
+        let Some((address, epoch)) = Self::local_epoch(proof, local_public) else {
+            return false;
+        };
+        let current = self.local_epochs.get(&address).copied();
+        if current.is_some_and(|current| epoch < current) {
+            return false;
+        }
+        if !self.versions.admit(proof, wall) {
+            return false;
+        }
+        if current.is_none_or(|current| epoch > current) {
+            if current.is_some() {
+                self.supersede_local_epoch(address, epoch, wall);
+            }
+            self.local_epochs.insert(address, epoch);
+        }
+        true
+    }
+
+    fn supersede_local_epoch(&mut self, address: IpAddr, epoch: (u64, u64), wall: u64) {
+        let local_public = self.identity.public();
+        let mut index = 0usize;
+        while index < self.sessions.len() {
+            let stale = self.sessions[index].peer.outbound_proof().is_some_and(|proof| {
+                Self::local_epoch(&proof, local_public)
+                    .is_some_and(|(local, current)| local == address && current < epoch)
+            }) || self.sessions[index].peer.inbound_proof().is_some_and(|proof| {
+                Self::local_epoch(&proof, local_public)
+                    .is_some_and(|(local, current)| local == address && current < epoch)
+            });
+            if stale {
+                let mut session = self.remove_session_at(index);
+                if let Some(proof) = session.peer.outbound_proof().or(session.peer.inbound_proof()) {
+                    let _ =
+                        session
+                            .peer
+                            .revoke(proof.authorization(), proof.generation(), proof.policy_version(), wall);
+                }
+            } else {
+                index += 1;
+            }
+        }
     }
 
     fn selector_for(&self, destination: IpAddr) -> wire::TargetSelector {
@@ -560,12 +644,7 @@ impl Runtime {
         verify_signature(&reply.issuer, &input, &reply.signature).is_ok()
     }
 
-    fn validate_reply(
-        &self,
-        reply: &wire::Reply,
-        flow: FlowKey,
-        wall: u64,
-    ) -> Result<([u8; wire::RECORD_LEN], VerifiedL3Proof, SocketAddr)> {
+    fn validate_reply(&self, reply: &wire::Reply, flow: FlowKey, wall: u64) -> Result<(VerifiedProof, SocketAddr)> {
         let proof_bytes = reply.proof.ok_or_else(bad)?;
         let candidate = reply.candidate.ok_or_else(bad)?;
         let family = if flow.destination.is_ipv4() { 4 } else { 6 };
@@ -590,7 +669,7 @@ impl Runtime {
             return Err(bad());
         }
         let matches = proof.matches_flow(
-            &L3Flow {
+            &Flow {
                 initiator_public: self.identity.public(),
                 target_public: proof.target().subject().public(),
                 source: local,
@@ -604,38 +683,48 @@ impl Runtime {
         if proof.protocol() != flow.protocol || !matches {
             return Err(bad());
         }
-        Ok((proof_bytes, proof, candidate))
+        Ok((proof, candidate))
     }
 
     fn install(
         &mut self,
-        proof_bytes: &[u8],
-        verified: VerifiedL3Proof,
+        verified: VerifiedProof,
         candidate: SocketAddr,
         wall: u64,
-    ) -> Result<L3Node> {
+        label: u16,
+    ) -> Result<PeerSession> {
         let address = verified.initiator().address();
         let outer = if candidate.is_ipv4() { 4 } else { 6 };
         let sender = self.ingress.get(&outer).ok_or_else(bad)?.sender();
-        let mut node = L3Node::bind_shared(
-            self.identity.as_ref().clone(),
+        let mut peer = PeerSession::new(
+            Arc::clone(&self.identity),
             SubjectKind::Guest,
             address.address(),
             address.generation(),
             address.policy_epoch(),
-            self.trust.clone(),
+            Arc::clone(&self.trust),
             sender,
         )?;
-        node.set_peer(candidate)?;
-        node.install_proof(proof_bytes, wall)?;
-        Ok(node)
+        peer.set_local_label(label)?;
+        peer.set_peer(candidate)?;
+        peer.install_verified_proof(verified, wall)?;
+        Ok(peer)
     }
 
-    fn accept_offer(&mut self, family: u8, offer: wire::Offer, wall: u64) -> Result<bool> {
-        if self.sessions.len() >= MAX_OFFER_SESSIONS {
+    fn accept_offer(&mut self, family: u8, offer: wire::Offer, from: SocketAddr, wall: u64) -> Result<bool> {
+        if offer.network != self.network {
             return Ok(false);
         }
-        if offer.network != self.network {
+        // Offer 只能由本机为该地址族配置的可信 Member 入口发来，避免未授权来源
+        // 通过合法证明把会话的物理对端指向其他地址。
+        if self.config.bootstrap_for(family) != Some(from) {
+            return Ok(false);
+        }
+        let Some(listener) = self.listeners.get(&family) else {
+            return Ok(false);
+        };
+        let outer = listener.outer;
+        if (from.is_ipv4() && outer != 4) || (from.is_ipv6() && outer != 6) {
             return Ok(false);
         }
         let proof = self.trust.verify(&offer.proof, wall)?;
@@ -646,36 +735,132 @@ impl Runtime {
             || target.noise() != self.identity.noise_public()
             || address.is_ipv4() != (family == 4)
             || self.config.address_for(family) != Some(address)
-            || self
-                .sessions
-                .iter()
-                .any(|session| session.node.inbound_proof() == Some(proof))
         {
             return Ok(false);
         }
-        let Some(listener) = self.listeners.get(&family) else {
-            return Ok(false);
+        let protocol = proof.protocol();
+        let (source_port, destination_port) = match protocol {
+            authorization::PROTOCOL_TCP | authorization::PROTOCOL_UDP => {
+                let source = proof.source_ports();
+                let destination = proof.destination_ports();
+                if source == authorization::PortRange::ANY
+                    || destination == authorization::PortRange::ANY
+                    || source.start != source.end
+                    || destination.start != destination.end
+                    || source.start == 0
+                    || destination.start == 0
+                {
+                    return Ok(false);
+                }
+                (source.start, destination.start)
+            }
+            authorization::PROTOCOL_ICMP | authorization::PROTOCOL_ICMPV6 => {
+                if proof.source_ports() != authorization::PortRange::ANY
+                    || proof.destination_ports() != authorization::PortRange::ANY
+                {
+                    return Ok(false);
+                }
+                (0, 0)
+            }
+            _ => return Ok(false),
         };
-        let outer = listener.outer;
+        let flow = Flow {
+            initiator_public: proof.initiator().subject().public(),
+            target_public: self.identity.public(),
+            source: proof.initiator().address().address(),
+            destination: address,
+            protocol,
+            source_port,
+            destination_port,
+        };
+        if !proof.matches_flow(&flow, wall) {
+            return Ok(false);
+        }
+        if !self.admit_proof(&proof, wall) {
+            return Ok(false);
+        }
+        // 同一授权的续期 Offer 必须在既有 Noise 会话上更新证明，不能新建一条
+        // 平行会话抢走长连接；只有物理对端变化或证明端点代次变化才重建。
+        if let Some(index) = self.sessions.iter().position(|session| {
+            session.flow.is_none()
+                && session
+                    .peer
+                    .inbound_proof()
+                    .is_some_and(|old| old.authorization() == proof.authorization())
+        }) {
+            let old = self.sessions[index]
+                .peer
+                .inbound_proof()
+                .expect("checked inbound proof");
+            let old_epoch = (
+                old.initiator().address().generation(),
+                old.initiator().address().policy_epoch(),
+            );
+            let new_epoch = (
+                proof.initiator().address().generation(),
+                proof.initiator().address().policy_epoch(),
+            );
+            if new_epoch < old_epoch {
+                return Ok(false);
+            }
+            let remote_changed = old.initiator() != proof.initiator() || old.target() != proof.target();
+            if remote_changed {
+                if new_epoch == old_epoch && old.initiator().noise() != proof.initiator().noise() {
+                    return Ok(false);
+                }
+                let mut old_session = self.remove_session_at(index);
+                let _ = old_session
+                    .peer
+                    .revoke(old.authorization(), old.generation(), old.policy_version(), wall);
+            } else if self.sessions[index].peer.peer_addr().is_some_and(|peer| peer != from) {
+                let mut old_session = self.remove_session_at(index);
+                let _ = old_session
+                    .peer
+                    .revoke(old.authorization(), old.generation(), old.policy_version(), wall);
+            } else {
+                match self.sessions[index].peer.refresh_verified_proof(proof, wall) {
+                    Ok(true) => {
+                        self.sessions[index].expires = proof.expires();
+                        self.sessions[index].refresh = None;
+                        return Ok(true);
+                    }
+                    Ok(false) => return Ok(false),
+                    Err(_) => {
+                        let mut old_session = self.remove_session_at(index);
+                        let _ =
+                            old_session
+                                .peer
+                                .revoke(old.authorization(), old.generation(), old.policy_version(), wall);
+                    }
+                }
+            }
+        }
+        if self.sessions.iter().filter(|session| session.flow.is_none()).count() >= MAX_OFFER_SESSIONS {
+            return Ok(false);
+        }
         let sender = self.ingress.get(&outer).ok_or_else(bad)?.sender();
-        let mut node = L3Node::bind_shared(
-            self.identity.as_ref().clone(),
+        let label = self.session_index.allocate_label()?;
+        let mut peer = PeerSession::new(
+            Arc::clone(&self.identity),
             SubjectKind::Guest,
             address,
             target.address().generation(),
             target.address().policy_epoch(),
-            self.trust.clone(),
+            Arc::clone(&self.trust),
             sender,
         )?;
-        node.install_proof(&offer.proof, wall)?;
+        peer.set_local_label(label)?;
+        peer.set_peer(from)?;
+        peer.install_verified_proof(proof, wall)?;
         self.sessions.push(Session {
             flow: None,
             selector: None,
-            node,
+            peer,
             outer,
             expires: proof.expires(),
             refresh: None,
         });
+        let _ = self.rebuild_session_index();
         Ok(true)
     }
 
@@ -723,7 +908,10 @@ impl Runtime {
         {
             register.cookie = retry.cookie;
             sign_register(&identity, register)?;
-            listener.attempts = 0;
+            // The cookie-authenticated registration has no application ack; send it once
+            // and let the next periodic refresh retry if it was lost. Retrying here would
+            // burn the shared per-source registration rate budget on dual-stack listeners.
+            listener.attempts = REGISTER_ATTEMPTS.saturating_sub(1);
             listener.next_send = now;
         }
         Ok(())
@@ -745,29 +933,69 @@ impl Runtime {
         }) {
             match reply.status {
                 wire::ReplyStatus::Unavailable => {
-                    self.sessions.remove(index);
+                    let _ = self.remove_session_at(index);
                 }
                 wire::ReplyStatus::Ok => {
                     let flow = self.sessions[index].flow;
                     let Some(flow) = flow else {
-                        self.sessions.remove(index);
+                        let _ = self.remove_session_at(index);
                         return;
                     };
-                    let Ok((proof_bytes, proof, candidate)) = self.validate_reply(reply, flow, wall) else {
-                        self.sessions.remove(index);
+                    let Ok((proof, candidate)) = self.validate_reply(reply, flow, wall) else {
+                        let _ = self.remove_session_at(index);
                         return;
                     };
+                    let local_public = self.identity.public();
+                    let Some((address, epoch)) = Self::local_epoch(&proof, local_public) else {
+                        let _ = self.remove_session_at(index);
+                        return;
+                    };
+                    let current = self.local_epochs.get(&address).copied();
+                    if current.is_some_and(|current| epoch < current) {
+                        return;
+                    }
+                    if current.is_some_and(|current| epoch > current) {
+                        let _ = self.admit_proof(&proof, wall);
+                        return;
+                    }
+                    if !self.versions.admit(&proof, wall) {
+                        return;
+                    }
+                    if current.is_none() {
+                        self.local_epochs.insert(address, epoch);
+                    }
                     let outer = if candidate.is_ipv4() { 4 } else { 6 };
-                    if self.sessions[index].node.peer_addr() != Some(candidate) {
-                        let Ok(node) = self.install(&proof_bytes, proof, candidate, wall) else {
-                            self.sessions.remove(index);
+                    let old_target = self.sessions[index].peer.outbound_proof().map(|old| old.target());
+                    let target_changed = old_target.is_some_and(|old| old != proof.target());
+                    if target_changed {
+                        let old = old_target.expect("checked");
+                        let old_epoch = (old.address().generation(), old.address().policy_epoch());
+                        let new_epoch = (
+                            proof.target().address().generation(),
+                            proof.target().address().policy_epoch(),
+                        );
+                        if new_epoch < old_epoch {
+                            return;
+                        }
+                    }
+                    if target_changed || self.sessions[index].peer.peer_addr() != Some(candidate) {
+                        let label = self.sessions[index].peer.local_label();
+                        let Ok(peer) = self.install(proof, candidate, wall, label) else {
+                            let _ = self.remove_session_at(index);
                             return;
                         };
-                        self.sessions[index].node = node;
+                        self.sessions[index].peer = peer;
                         self.sessions[index].outer = outer;
-                    } else if self.sessions[index].node.install_proof(&proof_bytes, wall).is_err() {
-                        self.sessions.remove(index);
-                        return;
+                        let _ = self.rebuild_session_index();
+                    } else {
+                        match self.sessions[index].peer.refresh_verified_proof(proof, wall) {
+                            Ok(true) => {}
+                            Ok(false) => return,
+                            Err(_) => {
+                                let _ = self.remove_session_at(index);
+                                return;
+                            }
+                        }
                     }
                     self.sessions[index].expires = proof.expires();
                     self.sessions[index].refresh = None;
@@ -791,25 +1019,32 @@ impl Runtime {
                 let Some(pending) = self.pending.remove(&key) else {
                     return;
                 };
-                let Ok((proof_bytes, proof, candidate)) = self.validate_reply(reply, key, wall) else {
+                let Ok((proof, candidate)) = self.validate_reply(reply, key, wall) else {
                     return;
                 };
-                let mut node = match self.install(&proof_bytes, proof, candidate, wall) {
-                    Ok(node) => node,
+                if !self.admit_proof(&proof, wall) {
+                    return;
+                }
+                let Ok(label) = self.session_index.allocate_label() else {
+                    return;
+                };
+                let mut peer = match self.install(proof, candidate, wall, label) {
+                    Ok(peer) => peer,
                     Err(_) => return,
                 };
                 for packet in pending.packets {
-                    let _ = node.send_ip(&packet, wall, now);
+                    let _ = peer.send_ip(&packet, wall, now);
                 }
                 let outer = if candidate.is_ipv4() { 4 } else { 6 };
                 self.sessions.push(Session {
                     flow: Some(key),
                     selector: Some(pending.query.selector.clone()),
-                    node,
+                    peer,
                     outer,
                     expires: proof.expires(),
                     refresh: None,
                 });
+                let _ = self.rebuild_session_index();
             }
         }
     }
@@ -902,7 +1137,7 @@ impl Runtime {
                             .map(|listener| listener.family)
                             .collect();
                         for family in families {
-                            self.handle_listener_cookie(family, &retry, now)?;
+                            let _ = self.handle_listener_cookie(family, &retry, now);
                         }
                         continue;
                     }
@@ -913,6 +1148,11 @@ impl Runtime {
                         continue;
                     }
                 }
+                // 已解码的 Cookie/Reply 只接受配置 bootstrap 来源；其他来源
+                // 不得落入通用会话分发再被当作握手或数据帧解析。
+                if CookieRetry::decode(datagram).is_ok() || wire::Reply::decode(datagram).is_ok() {
+                    continue;
+                }
                 if let Ok(offer) = wire::Offer::decode(datagram) {
                     let families: Vec<u8> = self
                         .listeners
@@ -920,18 +1160,27 @@ impl Runtime {
                         .filter(|listener| listener.outer == outer)
                         .map(|listener| listener.family)
                         .collect();
-                    let mut accepted = false;
                     for family in families {
-                        if self.accept_offer(family, offer.clone(), wall)? {
-                            accepted = true;
+                        if self.accept_offer(family, offer.clone(), from, wall).unwrap_or(false) {
                             break;
                         }
                     }
-                    if accepted {
-                        continue;
-                    }
+                    // 已解码的 Offer 只允许走 guest_offer 校验入口，不再回落到
+                    // 通用会话分发或握手解析，防止未授权来源绕过入口检查。
+                    continue;
                 }
-                self.dispatch_guest_datagram(outer, datagram, from, wall, now)?;
+                match self
+                    .dispatch_guest_datagram(outer, datagram, from, wall, now)
+                    .unwrap_or(FeedOutcome::NotMine)
+                {
+                    FeedOutcome::Consumed | FeedOutcome::AuthFailed => continue,
+                    FeedOutcome::NotMine => {}
+                }
+                if (datagram.starts_with(b"GGP1") || datagram.starts_with(b"RLH1") || datagram.starts_with(b"RLT1"))
+                    && let Some(peering) = self.peering.as_mut()
+                {
+                    let _ = peering.feed(from, datagram, wall, now);
+                }
             }
         }
         Ok(())
@@ -944,19 +1193,24 @@ impl Runtime {
         from: SocketAddr,
         wall: u64,
         now: u64,
-    ) -> Result<bool> {
-        for session in &mut self.sessions {
-            if session.outer != outer {
-                continue;
-            }
-            match session.node.feed(datagram, from, wall, now) {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
-                Err(Error::Rpc(RpcFailure::PermissionDenied)) => {}
-                Err(error) => return Err(error),
-            }
+    ) -> Result<FeedOutcome> {
+        let index = if let Some((handshake, _, _)) = parse_handshake_frame(datagram) {
+            self.session_index.lookup_handshake(&handshake)
+        } else if let Some(label) = parse_data_label(datagram) {
+            self.session_index.lookup_label(label)
+        } else {
+            return Ok(FeedOutcome::NotMine);
+        };
+        let Some(index) = index else {
+            return Ok(FeedOutcome::NotMine);
+        };
+        let Some(session) = self.sessions.get_mut(index) else {
+            return Ok(FeedOutcome::NotMine);
+        };
+        if session.outer != outer {
+            return Ok(FeedOutcome::NotMine);
         }
-        Ok(false)
+        session.peer.feed(datagram, from, wall, now)
     }
 
     fn pump_pending(&mut self, now: u64) {
@@ -998,14 +1252,14 @@ impl Runtime {
     fn pump_sessions(&mut self, wall: u64, now: u64) {
         let mut index = 0usize;
         while index < self.sessions.len() {
-            let result = self.sessions[index].node.poll(wall, now);
+            let result = self.sessions[index].peer.tick(wall, now);
             if result.is_err() {
-                self.sessions.remove(index);
+                let _ = self.remove_session_at(index);
                 continue;
             }
             let mut delivered = 0usize;
             while delivered < MAX_DELIVERY {
-                let packet = self.sessions[index].node.receive_ip(wall, now);
+                let packet = self.sessions[index].peer.receive_ip(wall, now);
                 let Some(packet) = packet else {
                     break;
                 };
@@ -1019,10 +1273,10 @@ impl Runtime {
                     Err(_) => break,
                 }
             }
-            if self.sessions[index].node.outbound_proof().is_none()
-                && self.sessions[index].node.inbound_proof().is_none()
+            if self.sessions[index].peer.outbound_proof().is_none()
+                && self.sessions[index].peer.inbound_proof().is_none()
             {
-                self.sessions.remove(index);
+                let _ = self.remove_session_at(index);
                 continue;
             }
             let Some(flow) = self.sessions[index].flow else {
@@ -1211,8 +1465,10 @@ impl Runtime {
                 continue;
             };
             let (source_port, destination_port) = transport.ports().unwrap_or((0, 0));
-            if matches!(transport.protocol(), l3::PROTOCOL_TCP | l3::PROTOCOL_UDP)
-                && (source_port == 0 || destination_port == 0)
+            if matches!(
+                transport.protocol(),
+                authorization::PROTOCOL_TCP | authorization::PROTOCOL_UDP
+            ) && (source_port == 0 || destination_port == 0)
             {
                 continue;
             }
@@ -1227,7 +1483,7 @@ impl Runtime {
             // 否则会误把入站 ping 的 echo reply 送进另一条同目标的出站会话。
             let mut handled = false;
             for session in &mut self.sessions {
-                if session.flow.is_none() && session.node.send_ip(&packet, wall, now).is_ok() {
+                if session.flow.is_none() && session.peer.send_ip(&packet, wall, now).is_ok() {
                     handled = true;
                     break;
                 }
@@ -1236,7 +1492,7 @@ impl Runtime {
                 continue;
             }
             if let Some(session) = self.sessions.iter_mut().find(|session| session.flow == Some(flow)) {
-                let _ = session.node.send_ip(&packet, wall, now);
+                let _ = session.peer.send_ip(&packet, wall, now);
                 continue;
             }
             if !self.config.routes.iter().any(|route| route.contains(destination)) {
@@ -1279,7 +1535,7 @@ impl Runtime {
         &self,
         name: &str,
         available: bool,
-        proof: Option<&VerifiedL3Proof>,
+        proof: Option<&VerifiedProof>,
         address: Option<IpAddr>,
         candidate: Option<SocketAddr>,
     ) {
@@ -1389,7 +1645,7 @@ impl Runtime {
             self.emit_resolve(&pending.name, false, None, None, None);
             return;
         }
-        let result = (|| -> Result<(VerifiedL3Proof, IpAddr, SocketAddr)> {
+        let result = (|| -> Result<(VerifiedProof, IpAddr, SocketAddr)> {
             let proof_bytes = reply.proof.ok_or_else(bad)?;
             let candidate = reply.candidate.ok_or_else(bad)?;
             let outer = if candidate.is_ipv4() { 4 } else { 6 };
@@ -1415,7 +1671,7 @@ impl Runtime {
                 return Err(bad());
             }
             let matches = proof.matches_flow(
-                &L3Flow {
+                &Flow {
                     initiator_public: self.identity.public(),
                     target_public: target.subject().public(),
                     source: local,
@@ -1433,6 +1689,10 @@ impl Runtime {
         })();
         match result {
             Ok((proof, address, candidate)) => {
+                if !self.admit_proof(&proof, wall) {
+                    self.emit_resolve(&pending.name, false, None, None, None);
+                    return;
+                }
                 self.emit_resolve(&pending.name, true, Some(&proof), Some(address), Some(candidate));
             }
             Err(_) => self.emit_resolve(&pending.name, false, None, None, None),
@@ -1500,7 +1760,7 @@ pub(super) async fn run(args: RunArgs) -> Result<()> {
     let tun_name = runtime.tun.name().to_owned();
     let (business_pid, business_inode) = namespace.unwrap_or((0, 0));
     emit(NodeEvent::GuestReady {
-        guest: super::super::runtime::hex(&bee_core::service::grant::guest_id(network, &identity.public())),
+        guest: super::super::runtime::hex(&SubjectIdentity::guest(network, identity.public())?.id()),
         public: super::super::runtime::hex(&identity.public()),
         network: super::super::runtime::hex(&network),
         tun: tun_name,
@@ -1566,13 +1826,13 @@ pub(super) async fn run(args: RunArgs) -> Result<()> {
                         )?;
                         let name = text(&value, "name")?;
                         let protocol = match value.get("protocol") {
-                            None => l3::PROTOCOL_TCP,
+                            None => authorization::PROTOCOL_TCP,
                             Some(Value::String(value)) => match value.as_str() {
-                                "tcp" => l3::PROTOCOL_TCP,
-                                "udp" => l3::PROTOCOL_UDP,
-                                "icmp" => l3::PROTOCOL_ICMP,
-                                "icmpv6" | "icmp6" => l3::PROTOCOL_ICMPV6,
-                                "any" => l3::PROTOCOL_ANY,
+                                "tcp" => authorization::PROTOCOL_TCP,
+                                "udp" => authorization::PROTOCOL_UDP,
+                                "icmp" => authorization::PROTOCOL_ICMP,
+                                "icmpv6" | "icmp6" => authorization::PROTOCOL_ICMPV6,
+                                "any" => authorization::PROTOCOL_ANY,
                                 _ => return Err(Error::Rpc(bee_core::RpcFailure::InvalidArgument)),
                             },
                             Some(Value::Number(value)) => u8::try_from(
@@ -1595,7 +1855,7 @@ pub(super) async fn run(args: RunArgs) -> Result<()> {
                         };
                         let source = match value.get("source_port") {
                             None => {
-                                if matches!(protocol, l3::PROTOCOL_TCP | l3::PROTOCOL_UDP) {
+                                if matches!(protocol, authorization::PROTOCOL_TCP | authorization::PROTOCOL_UDP) {
                                     1
                                 } else {
                                     0
@@ -1610,8 +1870,8 @@ pub(super) async fn run(args: RunArgs) -> Result<()> {
                             _ => return Err(Error::Rpc(bee_core::RpcFailure::InvalidArgument)),
                         };
                         let family = match value.get("family") {
-                            None if protocol == l3::PROTOCOL_ICMPV6 => 6,
-                            None if protocol == l3::PROTOCOL_ICMP => 4,
+                            None if protocol == authorization::PROTOCOL_ICMPV6 => 6,
+                            None if protocol == authorization::PROTOCOL_ICMP => 4,
                             None => {
                                 if runtime.config.address_for(4).is_some() {
                                     4

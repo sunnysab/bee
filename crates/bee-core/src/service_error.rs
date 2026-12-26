@@ -22,6 +22,10 @@ pub enum ServiceError {
     ExposureResourceOrDuplicate,
     #[error("service object is not a registry object")]
     NotRegistryObject,
+    #[error("guest grant and consent records are historical facts only")]
+    RetiredGuestRecord,
+    #[error("service record issuer is not a current member")]
+    IssuerNotCurrentMember,
     #[error("service instance definition is not current")]
     InstanceDefinitionInvalid,
     #[error("revocation target is not a registry object")]

@@ -139,7 +139,7 @@ def inner(binary, lab_binary, outer_netns_fd):
                                          str(control_socket), '--json']))
             require(isinstance(status, dict), 'BAD_STATUS_RESPONSE')
             operations = [('local.status', 'status'), ('local.statistics', 'statistics'),
-                          ('local.guest_status', 'guest_host_status'),
+                          ('local.config_status', 'config_status'),
                           ('local.config_status', 'config_status'),
                           ('local.status', 'status'), ('local.statistics', 'statistics')]
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:

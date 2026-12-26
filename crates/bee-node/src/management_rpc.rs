@@ -9,7 +9,7 @@ use bee_core::{
     routing::CidrPrefix,
     service::{
         exposure::{Lease, Source},
-        grant::{Capability, Grant, Revocation},
+        grant::Revocation,
         policy,
         policy::Effect as PolicyEffect,
         registry,
@@ -26,8 +26,7 @@ pub use records::{
     ConfigChange, ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigPatch, ConfigReloadState,
     ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation, ConnectivityPolicyRecord,
     ExposureStateChange, ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView, GuestAddressPreparation,
-    GuestAddressStatusRecord, GuestBindingStatus, GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget,
-    GuestStatus, ManagementSelf, MemberDetail, MemberRecord, NetworkExportChunk, NodeAclRuleRecord,
+    GuestAddressStatusRecord, ManagementSelf, MemberDetail, MemberRecord, NetworkExportChunk, NodeAclRuleRecord,
     NodeDisconnectResponse, NodeDisconnectState, NodeStopState, NodeStopped, ObjectCommit, OperationCommit,
     OperationState, OperationStatus, PacketAclRuleRecord, PoolRecord, PreparationState, PreparedOperation,
     ProxyBackendStatus, ProxyStateChange, ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord,
@@ -36,8 +35,7 @@ pub use records::{
 };
 pub use records::{
     BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt, BenchRunState, BenchSent,
-    BenchStartState, BenchStarted, BenchStatus, GuestBundle, GuestBundleAddresses, GuestBundlePolicy,
-    GuestBundleResult,
+    BenchStartState, BenchStarted, BenchStatus,
 };
 pub use records::{
     ObservabilityNeighborRecord, ObservabilityNodeRecord, ObservabilityNodeSource, ObservabilityPathRecord,
@@ -168,13 +166,6 @@ impl Method {
             Operation::ServicesCandidates(_) => Some(Self::ServicesCandidates),
             Operation::AuditList(_) => Some(Self::AuditList),
             Operation::EventsSubscribe(_) => Some(Self::EventsSubscribe),
-            Operation::GuestGrantStatus(_) => Some(Self::GuestGrantStatus),
-            Operation::GuestGrant(_) => Some(Self::GuestGrant),
-            Operation::GuestRevoke(_) => Some(Self::GuestRevoke),
-            Operation::GuestStatus(_) => Some(Self::GuestStatus),
-            Operation::GuestResource(_) => Some(Self::GuestResource),
-            Operation::GuestBundle(_) => Some(Self::GuestBundle),
-            Operation::GuestPrepareAddresses(_) => Some(Self::GuestPrepareAddresses),
             Operation::GuestAddressStatus(_) => Some(Self::GuestAddressStatus),
             Operation::GuestAllocateAddress(_) => Some(Self::GuestAllocateAddress),
             Operation::ProxyStatus(_) => Some(Self::ProxyStatus),
@@ -216,10 +207,6 @@ impl Method {
             | Operation::LocalProxy(_)
             | Operation::LocalStopProxy(_)
             | Operation::LocalProxyStatus(_)
-            | Operation::LocalGuestResource(_)
-            | Operation::LocalGuestGrant(_)
-            | Operation::LocalGuestBundle(_)
-            | Operation::LocalGuestStatus(_)
             | Operation::LocalExposureLease(_)
             | Operation::LocalExpose(_)
             | Operation::LocalStopExposure(_)
@@ -283,13 +270,6 @@ define_methods! {
     ServicesCandidates => "services.candidates",
     AuditList => "audit.list",
     EventsSubscribe => "events.subscribe",
-    GuestGrantStatus => "guest.grant_status",
-    GuestGrant => "guest.grant",
-    GuestRevoke => "guest.revoke",
-    GuestStatus => "guest.status",
-    GuestResource => "guest.resource",
-    GuestBundle => "guest.bundle",
-    GuestPrepareAddresses => "guest.prepare_addresses",
     GuestAddressStatus => "guest.address_status",
     GuestAllocateAddress => "guest.allocate_address",
     ProxyStatus => "proxy.status",
@@ -341,8 +321,6 @@ impl Method {
                 | Self::ServicesInstancePut
                 | Self::ServicesWithdraw
                 | Self::ServicesPolicyPut
-                | Self::GuestGrant
-                | Self::GuestRevoke
                 | Self::ExposureLease
         )
     }
@@ -1109,8 +1087,6 @@ pub enum PolicyPut {
     Service(ServicePolicyDto),
     #[serde(rename = "guest_epoch")]
     GuestEpoch(ServicePolicyDto),
-    #[serde(rename = "guest_local_service")]
-    GuestLocalService(ServicePolicyDto),
 }
 
 impl PolicyPut {
@@ -1120,7 +1096,6 @@ impl PolicyPut {
         let (expected, dto) = match self {
             Self::Service(dto) => (1, dto),
             Self::GuestEpoch(dto) => (4, dto),
-            Self::GuestLocalService(dto) => (2, dto),
         };
         let (event, expires) = dto.into_parts();
         event.encode_body().map_err(|_| BAD)?;
@@ -1233,108 +1208,6 @@ pub struct ServiceWithdraw {
 }
 impl From<ServiceWithdraw> for Revocation {
     fn from(value: ServiceWithdraw) -> Self {
-        Self {
-            target_kind: value.kind.into(),
-            target: value.target.0,
-        }
-    }
-}
-
-/// 访客授权声明中的一个能力项，字段与 Core 的 85 字节布局一一对应。
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GuestCapabilityDto {
-    pub resource_kind: u8,
-    pub resource_id: Hex<16>,
-    pub member_id: Hex<32>,
-    pub target_port: u16,
-    pub action: u8,
-    pub direction: u8,
-    pub policy_head: Hex<32>,
-}
-impl From<GuestCapabilityDto> for Capability {
-    fn from(value: GuestCapabilityDto) -> Self {
-        Self {
-            resource_kind: value.resource_kind,
-            resource: value.resource_id.0,
-            member: value.member_id.0,
-            port: value.target_port,
-            action: value.action,
-            direction: value.direction,
-            policy_head: value.policy_head.0,
-        }
-    }
-}
-
-/// `guest.grant` 的声明体；GuestID、能力数量与顺序由 Core 编码时重新校验。
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GuestGrantDto {
-    pub guest_public: Hex<32>,
-    pub guest_id: Hex<32>,
-    pub nonce: Hex<16>,
-    pub guest_epoch: Hex<32>,
-    pub connection_limit: u16,
-    pub rate_bytes_per_second: u32,
-    pub byte_budget: Decimal,
-    pub flags: u8,
-    pub capabilities: Vec<GuestCapabilityDto>,
-    pub expires: Decimal,
-}
-impl GuestGrantDto {
-    /// 组装 Core 的 Grant 与记录期限。v1 没有 flags 位定义，只接受 0。
-    pub fn into_parts(self) -> Result<(Grant, u64)> {
-        if self.flags != 0 {
-            return Err(BAD);
-        }
-        Ok((
-            Grant {
-                guest_public: self.guest_public.0,
-                guest_id: self.guest_id.0,
-                nonce: self.nonce.0,
-                guest_epoch: self.guest_epoch.0,
-                connection_limit: self.connection_limit,
-                rate: self.rate_bytes_per_second,
-                byte_budget: self.byte_budget.0,
-                capabilities: self.capabilities.into_iter().map(Into::into).collect(),
-            },
-            self.expires.0,
-        ))
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GuestGrantPut {
-    pub grant: GuestGrantDto,
-}
-
-/// `guest.revoke` 的撤销目标类别：只表达 GrantID 与 GuestID。
-/// ExposureID 和服务对象由各自已有的撤销入口处理，这里不提供对应枚举值。
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GuestRevocationKind {
-    Grant,
-    Guest,
-}
-impl From<GuestRevocationKind> for u8 {
-    fn from(value: GuestRevocationKind) -> Self {
-        match value {
-            GuestRevocationKind::Grant => 1,
-            GuestRevocationKind::Guest => 2,
-        }
-    }
-}
-
-/// `guest.revoke` 的声明体；kind 与 target 的合法性仍由 Core 的 33 字节 Revocation 编码校验。
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GuestRevoke {
-    pub kind: GuestRevocationKind,
-    pub target: Hex<32>,
-}
-impl From<GuestRevoke> for Revocation {
-    fn from(value: GuestRevoke) -> Self {
         Self {
             target_kind: value.kind.into(),
             target: value.target.0,

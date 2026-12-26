@@ -331,8 +331,6 @@ journal_operations! {
     ServicesInstancePut => "services.instance_put",
     ServicesPolicyPut => "services.policy_put",
     ServicesWithdraw => "services.withdraw",
-    GuestGrant => "guest.grant",
-    GuestRevoke => "guest.revoke",
     ExposureStart => "exposure.start",
     ExposureStop => "exposure.stop",
     ExposureLease => "exposure.lease",

@@ -67,7 +67,7 @@ impl Carrier {
     }
     /// Charges one verified Member CONTROL unit to this carrier, never to plain framing.
     ///
-    /// Outbound Guest/TCP call sites charge through the carrier after verification; incoming
+    /// Outbound call sites charge through the carrier after verification; incoming
     /// control is already charged once by the Node's verified native path. Lab is a no-op.
     #[allow(dead_code)] // Outbound call sites land outside this file; framing never charges.
     pub(crate) fn charge_control(&self) -> Result<()> {
@@ -84,12 +84,11 @@ impl Carrier {
             Self::Native { frames, .. } => frames.enqueue_path(path, frame),
         }
     }
-    /// 无追踪的批次读取只被 Guest 数据面与测试使用。
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn poll(&mut self, now: u64) -> io::Result<Vec<Vec<u8>>> {
         self.poll_tracked(now, |_, _, _| {})
     }
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn poll_tracked(
         &mut self,
         now: u64,

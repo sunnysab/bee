@@ -113,7 +113,7 @@ impl Node {
         result
     }
 
-    /// 共享 Member socket 的 Guest L3 分流入口：字节已按入口限额扣除一次，
+    /// 共享 Member socket 的 Guest 数据包分流入口：字节已按入口限额扣除一次，
     /// 这里沿用完全相同的成员入口与协议校验，但不再重复扣费。
     #[cfg(target_os = "linux")]
     pub(super) fn datagram_checked_precharged(
@@ -211,12 +211,12 @@ impl Node {
             && !matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
             && (bytes.starts_with(b"PAQ1") || bytes.starts_with(b"PAC1"))
         {
-            return self.access_wire_datagram(socket_index, address, bytes, wall);
+            return self.access_wire_datagram(socket_index, address, bytes, wall, now);
         }
         #[cfg(any(target_os = "linux", windows))]
         if forced_arrival.is_none()
             && !matches!(transport, Some(TransportKind::Tcp4 | TransportKind::Tcp6))
-            && (bytes.starts_with(b"RLH1") || bytes.starts_with(b"RLT1"))
+            && (bytes.starts_with(b"RLH1") || bytes.starts_with(b"RLT1") || bytes.starts_with(b"GRT1"))
         {
             return self.relation_wire_datagram(socket_index, address, bytes, wall, now);
         }

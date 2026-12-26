@@ -260,13 +260,6 @@ impl State {
     pub fn unavailable(&self) -> bool {
         self.unavailable
     }
-    pub(super) fn channel_record(&self, id: Id) -> Option<&Record> {
-        self.entries.get(&id).map(|entry| &entry.fact.record)
-    }
-    pub(super) fn channel_deadline(&self, id: &Id) -> Option<u64> {
-        self.entries.get(id).map(|entry| entry.deadline)
-    }
-
     /// A specific persisted policy row, excluding Allows suppressed by overflow denies.
     pub fn proof_row(&self, id: &Id) -> Option<&Snapshot> {
         if let Some(entry) = self.entries.get(id)

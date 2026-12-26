@@ -22,7 +22,6 @@ use std::net::SocketAddr;
 
 const QUERY_PREFIX: &[u8; 4] = b"PAQ1";
 const CREDENTIAL_PREFIX: &[u8; 4] = b"PAC1";
-const QUERY_TTL_SECS: u64 = 30;
 const UDP_ACCESS_MAX: usize = 1200;
 const ACCESS_REQUEST_THROTTLE_SECS: u64 = 2;
 const ACCESS_CREDENTIAL_RENEW_BEFORE_SECS: u64 = 10;
@@ -36,6 +35,16 @@ struct PeeringAccessPlan {
     ports: PortRect,
     version: u64,
     expiry: u64,
+}
+
+pub(crate) struct PeeringAccessVerdict {
+    pub(crate) rule: bee_core::management::RuleId,
+    pub(crate) version: u64,
+    /// 访问凭据本身的短 TTL 截止时间。
+    pub(crate) expires: u64,
+    /// 当前规则/关系的截止时间，供已有流续期和缓存使用。
+    pub(crate) rule_expires: u64,
+    pub(crate) ports: PortRect,
 }
 
 fn access_path_flow(request: &AccessRequest) -> PathFlowKey {
@@ -62,18 +71,6 @@ fn direct_reachability_failure(error: &Error) -> bool {
             )
             | Error::Invalid("ACCESS_QUERY_SHORT_WRITE" | "RELATION_HANDSHAKE_SHORT_WRITE")
     )
-}
-
-fn bounded_expiry(wall: u64, rule_expires: u64, relation_expires: u64) -> u64 {
-    let ttl = wall.saturating_add(QUERY_TTL_SECS);
-    let mut expiry = ttl;
-    if rule_expires != PERMANENT {
-        expiry = expiry.min(rule_expires);
-    }
-    if relation_expires != PERMANENT {
-        expiry = expiry.min(relation_expires);
-    }
-    expiry
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -236,6 +233,74 @@ impl Node {
         Ok(())
     }
 
+    /// 当前治理规则与撤销水位的同源判定；建流、续期和最终投递都必须调用同一个入口。
+    pub(crate) fn peering_authorize_access_request(
+        &self,
+        relation: PeeringRelationId,
+        request: &AccessRequest,
+        initiator: &PeeringSubjectInfo,
+        target: &PeeringSubjectInfo,
+        wall: u64,
+    ) -> Result<PeeringAccessVerdict> {
+        request.validate()?;
+        let state = self
+            .management_state()
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        let relation_entry = state
+            .peering_relation(&relation.bytes())
+            .filter(|entry| entry.relation.active_at(wall))
+            .map(|entry| &entry.relation)
+            .ok_or(Error::Rpc(RpcFailure::PolicyUnavailable))?;
+        let local_network = state.network();
+        if relation_entry.id(local_network, state.root()).ok() != Some(relation) {
+            return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
+        }
+        let rules = state
+            .peering_access_rules(&relation.bytes())
+            .map(|entry| &entry.rule)
+            .collect::<Vec<_>>();
+        let AccessDecision::Allowed {
+            rule,
+            version,
+            expires: rule_expires,
+            ..
+        } = evaluate_access_subject(rules.iter().copied(), request, initiator, target, wall)
+        else {
+            return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        };
+        let minimum = self
+            .peering
+            .enforcement
+            .floors
+            .minimum_version(
+                relation,
+                local_network,
+                relation_entry.generation,
+                &[bee_core::peering::authorization::RevocationPurpose::Access],
+            )
+            .ok_or(Error::Rpc(RpcFailure::PeeringRevoked))?;
+        let version = minimum.max(version);
+        let mut expires = wall.saturating_add(30).min(relation_entry.expires);
+        if rule_expires != PERMANENT {
+            expires = expires.min(rule_expires);
+        }
+        let rule_expires = if rule_expires == PERMANENT {
+            relation_entry.expires
+        } else {
+            rule_expires.min(relation_entry.expires)
+        };
+        let effective = effective_access_ports_subject(rules.iter().copied(), request, initiator, target, wall);
+        let ports = select_effective_ports(&effective, request.source_port, request.destination_port)
+            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+        Ok(PeeringAccessVerdict {
+            rule,
+            version,
+            expires,
+            rule_expires,
+            ports,
+        })
+    }
+
     fn peering_access_plan(
         &mut self,
         relation: PeeringRelationId,
@@ -280,34 +345,9 @@ impl Node {
             group: member.group.map(|group| group.get()),
             active: true,
         };
-        let rules = state
-            .peering_access_rules(&relation.bytes())
-            .map(|entry| &entry.rule)
-            .collect::<Vec<_>>();
-        let AccessDecision::Allowed {
-            version,
-            expires: rule_expires,
-            ..
-        } = evaluate_access_subject(rules.iter().copied(), &request, &initiator_info, &target_info, wall)
-        else {
-            return Err(Error::Rpc(RpcFailure::PeeringDenied));
-        };
-        if !self.peering.enforcement.floors.permits(
-            relation,
-            state.network(),
-            bee_core::peering::authorization::RevocationPurpose::Access,
-            relation_entry.generation,
-            version,
-        ) {
-            return Err(Error::Rpc(RpcFailure::PeeringRevoked));
-        }
-        let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires)
-            .min(member.expires)
-            .min(directory_expires);
-        let effective =
-            effective_access_ports_subject(rules.iter().copied(), &request, &initiator_info, &target_info, wall);
-        let ports = select_effective_ports(&effective, request.source_port, request.destination_port)
-            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+        let verdict = self.peering_authorize_access_request(relation, &request, &initiator_info, &target_info, wall)?;
+        let expiry = verdict.expires.min(member.expires).min(directory_expires);
+        let ports = verdict.ports;
         // Guest 目标按具体流签发最小端口凭据，使新 TCP 连接重新申请带对应源端口的
         // 入站会话，而不是复用宽端口凭据却落不到 Guest 的逐流会话表。
         let ports = if target_subject.is_guest() && matches!(request.protocol, PROTOCOL_TCP | PROTOCOL_UDP) {
@@ -326,7 +366,7 @@ impl Node {
             initiator_subject,
             target_subject,
             ports,
-            version,
+            version: verdict.version,
             expiry,
         })
     }
@@ -600,13 +640,13 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<bool> {
-        if self.peering_access_credential_current(&request, wall, 5)
-            || self
-                .peering
-                .enforcement
-                .flows
-                .has_active_reply(PeeringFlowKey::from_request(&request), wall)
-        {
+        let credential = self.peering_access_credential_current(&request, wall, 5);
+        let reply = self
+            .peering
+            .enforcement
+            .flows
+            .has_active_reply(PeeringFlowKey::from_request(&request), wall);
+        if credential || reply {
             return Ok(true);
         }
         self.peering_relation_demand(request, wall, now)?;
@@ -800,7 +840,16 @@ impl Node {
         address: SocketAddr,
         bytes: &[u8],
         wall: u64,
+        now: u64,
     ) -> Result<()> {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let local = self.transports.udp_local(socket_index)?;
+            if self.guest_gateway_peer_datagram(local, address, bytes, wall, now)? {
+                return Ok(());
+            }
+        }
+        let _ = now;
         if bytes.starts_with(QUERY_PREFIX) {
             self.access_query_datagram(socket_index, address, bytes, wall)
         } else if bytes.starts_with(CREDENTIAL_PREFIX) {
@@ -861,35 +910,10 @@ impl Node {
             };
             let mut local_request = query.request;
             local_request.direction = AccessDirection::RemoteToLocal;
-            let rules = state
-                .peering_access_rules(&relation.bytes())
-                .map(|entry| &entry.rule)
-                .collect::<Vec<_>>();
-            let AccessDecision::Allowed {
-                version,
-                expires: rule_expires,
-                ..
-            } = evaluate_access_subject(
-                rules.iter().copied(),
-                &local_request,
-                &initiator_info,
-                &target_info,
-                wall,
-            )
-            else {
-                return Err(Error::Rpc(RpcFailure::PeeringDenied));
-            };
-            let expiry = bounded_expiry(wall, rule_expires, relation_entry.expires).min(target.expires);
-            let effective = effective_access_ports_subject(
-                rules.iter().copied(),
-                &local_request,
-                &initiator_info,
-                &target_info,
-                wall,
-            );
-            let local_ports =
-                select_effective_ports(&effective, query.request.source_port, query.request.destination_port)
-                    .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+            let verdict =
+                self.peering_authorize_access_request(relation, &local_request, &initiator_info, &target_info, wall)?;
+            let expiry = verdict.expires.min(target.expires);
+            let local_ports = verdict.ports;
             let supplied_ports = PortRect {
                 source: supplied_credential.source_ports,
                 destination: supplied_credential.destination_ports,
@@ -902,7 +926,7 @@ impl Node {
                 state.network(),
                 &query.request,
                 relation_entry.generation,
-                version,
+                verdict.version,
                 wall,
                 expiry,
             )?

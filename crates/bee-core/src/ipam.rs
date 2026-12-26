@@ -14,10 +14,8 @@
 //! The ADR's "fixed 372 bytes" total was an arithmetic slip: its own frozen field list
 //! sums to 246 and no 100-byte extension is defined, so [`CLAIM_LEN`] is 246.
 //!
-//! A Guest claim is keyed by node, pool, family *and* its verified capability reference
-//! ([`guest_proof`]), so one Guest keeps up to four independent dual-stack leases. Claim
-//! bytes and claim schema stay unchanged: only a Guest `authority_proof` moved from a
-//! Root grant to that cap reference.
+//! 节点级 Guest 地址声明以 Guest 公钥和池派生的 `authority_proof` 绑定到节点；历史旧
+//! capability 引用不再授予权限，只可能作为已还原记录保留并按当前声明重新校验。
 
 use crate::RpcFailure;
 
@@ -27,7 +25,6 @@ use crate::management::{
     PoolKind, PoolView, RealmId, Scope,
 };
 use crate::prefix::Prefix;
-use crate::service::channel::VerifiedGuestContext;
 use crate::{DecodeError, Error, NetworkId, NodeId, Result};
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -38,25 +35,19 @@ pub const CLAIM_LEN: usize = 246;
 /// Bytes covered by the signature (everything before the signature).
 const CLAIM_BODY: usize = CLAIM_LEN - 64;
 const CLAIM_MAGIC: [u8; 4] = *b"ADDR";
-/// The claim schema stays 1; the Guest change only reinterprets `authority_proof`.
+/// 声明 schema 保持 1；Guest 的 `authority_proof` 语义为节点级声明摘要。
 const SCHEMA: u16 = 1;
-/// Local image format; its schema includes the signed-Grant bound of a Guest floor.
+/// 本地镜像格式；schema 3 记录的 floor 上界可能来自历史已签 Grant 或节点级声明。
 const STORE_MAGIC: [u8; 4] = *b"IPAM";
 const STORE_SCHEMA: u16 = 3;
 const CLAIM_SIGN_DOMAIN: &[u8] = b"mesh-address-claim-v1\0";
 const CLAIM_ID_DOMAIN: &[u8] = b"mesh-address-claim-id-v1\0";
 const CANDIDATE_DOMAIN: &[u8] = b"mesh-address-candidate-v1\0";
-const GUEST_PROOF_DOMAIN: &[u8] = b"mesh-guest-address-authority-v1\0";
 const GUEST_ADDRESS_PROOF_DOMAIN: &[u8] = b"mesh-guest-address-authority-v2\0";
 const GUEST_STATIC_CLAIM_DOMAIN: &[u8] = b"mesh-guest-static-claim-version-v1\0";
-/// A GuestGrant carries at most four capabilities, so at most four cap references.
-const MAX_CAP_INDEX: usize = 4;
 
 /// Distinct ACTIVE Guest owners, not the number of dual-stack entries.
 pub const MAX_ACTIVE_GUEST: usize = 32;
-/// Locally verified Guest lease facts: one per cap of at most 32 distinct Guests. An
-/// expired lease is reclaimed instead of retained, so it never occupies this budget.
-pub const MAX_LEASES: usize = MAX_ACTIVE_GUEST * MAX_CAP_INDEX;
 /// Renumbering attempts per `(node, pool, family)`; exhaustion stops instead of looping.
 pub const MAX_ATTEMPTS: u8 = 16;
 /// Minimum conflict-free observation window before an address becomes ACTIVE.
@@ -84,8 +75,8 @@ const VIP6: Cidr = Cidr(Prefix::covering(
     96,
 ));
 
-/// 地址授权依据。成员使用治理操作 ID，访客使用按授权和能力序号派生的摘要。
-/// 解释证明时必须同时检查声明类型和对应的授权记录。
+/// 地址授权依据。成员使用治理操作 ID，节点级 Guest 使用声明摘要；历史旧 capability
+/// 摘要只留在已还原记录中，不再通过授权检查。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct AuthorityProof([u8; 32]);
@@ -445,9 +436,9 @@ impl Cidr {
     }
 }
 
-/// A submitted in-memory pool. For an ordinary Dynamic claim `authority_proof` must be a
-/// current Root grant of `allocate_own_address` or `allocate_addresses` on exactly this
-/// pool; for a Guest claim it is that cap's [`guest_proof`] reference instead.
+/// 提交到内存中的池。普通 Dynamic 声明的 `authority_proof` 必须是当前 Root 在本池上
+/// `allocate_own_address` 或 `allocate_addresses` 的授权操作；节点级 Guest 声明使用
+/// [`guest_address_proof`] 派生的摘要。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Allocation {
     pub pool: PoolId,
@@ -550,26 +541,9 @@ pub(crate) fn validate_address(address: IpAddr) -> Result<()> {
     Ok(())
 }
 
-/// A Guest cap reference: BLAKE3 over its own domain plus network, GrantID and cap index.
-/// Domain separation keeps a cap reference from ever passing for a Root-sealed grant.
-pub fn guest_proof(network: NetworkId, grant: [u8; 32], index: usize) -> Result<AuthorityProof> {
-    if network == [0; 6] || grant == [0; 32] || index >= MAX_CAP_INDEX {
-        return Err(Error::Decode(DecodeError::InvalidValue {
-            field: "guest proof",
-            reason: "invalid network, grant, or capability index",
-        }));
-    }
-    let mut hash = blake3::Hasher::new();
-    hash.update(GUEST_PROOF_DOMAIN);
-    hash.update(&network);
-    hash.update(&grant);
-    hash.update(&[index as u8]);
-    Ok(AuthorityProof(*hash.finalize().as_bytes()))
-}
-
-/// 节点级 Guest 地址声明的 authority proof；与旧 Grant/cap 域分离。
+/// 节点级 Guest 地址声明的 authority proof；与历史 Grant/cap 域分离。
 pub fn guest_address_proof(network: NetworkId, guest_public: &[u8; 32], pool: PoolId) -> Result<AuthorityProof> {
-    let subject = crate::l3::SubjectIdentity::guest(network, *guest_public)?;
+    let subject = crate::authorization::SubjectIdentity::guest(network, *guest_public)?;
     if pool.as_bytes().iter().all(|byte| *byte == 0) {
         return Err(Error::Decode(DecodeError::ZeroField {
             field: "guest address pool",
@@ -654,8 +628,7 @@ pub struct Entry {
     pub pool: PoolId,
     pub address: IpAddr,
     pub kind: AddressClaimKind,
-    /// The Guest cap reference, or the Root grant of an ordinary Dynamic claim; a static
-    /// reservation carries its governance op.
+    /// 节点级 Guest 地址声明摘要、普通动态声明的 Root grant，或静态声明的治理操作 ID。
     pub authority_proof: AuthorityProof,
     pub generation: u64,
     pub policy_epoch: u64,
@@ -668,7 +641,7 @@ struct Key {
     node: NodeId,
     pool: PoolId,
     family: u8,
-    /// Guest cap reference; always zero for an ordinary Dynamic or a static key.
+    /// 节点级 Guest 地址声明摘要；普通动态或静态键为零。
     proof: AuthorityProof,
 }
 
@@ -698,9 +671,8 @@ struct Floor {
     generation: u64,
     id: AddressClaimId,
     attempt: u8,
-    /// Immutable signed-Grant bound of a proof-scoped Guest floor: the `GuestLease`
-    /// expiry every claim of that cap stays at or below. `0` means no bound, so legacy
-    /// and ordinary floors are never reclaimed, exactly like the ADR's safety floors.
+    /// proof 作用域 Guest floor 的不可变到期上界：节点级声明有效期的上界，或历史已签
+    /// Grant 的到期时间。`0` 表示无上界，普通与历史无界 floor 永不回收。
     bound: u64,
 }
 
@@ -730,106 +702,10 @@ impl Slot {
     }
 }
 
-/// A finite Guest lease minted from a completed, verified Guest context. It is not a
-/// proof of possession and not membership; `fields` stay private so no arbitrary
-/// constructor exists. One lease covers exactly one cap reference.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GuestLease {
-    network: NetworkId,
-    node: NodeId,
-    principal: management::PrincipalId,
-    resource: management::ResourceId,
-    /// Locally narrowed finite lease: the minimum of the signed Grant, the allocator's
-    /// ticket, the GuestPolicy and any Consent. It bounds every claim of the cap and
-    /// may retire before the Grant itself does.
-    expires: u64,
-    /// The immutable signed Grant expiry itself. It is the same for every lease of one
-    /// cap reference and never depends on a renewed member or policy, so only it can
-    /// prove that the whole cap, and its proof-scoped floor, are time-dead.
-    grant_expires: u64,
-    proof: AuthorityProof,
-}
-
-impl GuestLease {
-    pub fn from_context(context: &VerifiedGuestContext, wall: u64, now: u64) -> Result<Self> {
-        let (network, node, principal, resource, expires) = context.allocation_lease(wall, now)?;
-        let proof = guest_proof(context.network_id(), context.grant_id(), context.cap_index())?;
-        Self::from_verified(
-            network,
-            node,
-            principal,
-            resource.try_into()?,
-            (expires, context.signed_grant_expiry()),
-            proof,
-        )
-    }
-
-    /// Crate-private: only the Core Guest state mints this, after the complete service and management
-    /// capability checks, so bare fields can never pass for a Root Guest authority.
-    pub(crate) fn from_verified(
-        network: NetworkId,
-        node: NodeId,
-        principal: management::PrincipalId,
-        resource: management::ResourceId,
-        (expires, grant_expires): (u64, u64),
-        proof: AuthorityProof,
-    ) -> Result<Self> {
-        if network == [0; 6]
-            || node == [0; 32]
-            || principal == management::PrincipalId([0; 32])
-            || proof == AuthorityProof::EMPTY
-            || expires == 0
-            || expires == u64::MAX
-            || grant_expires == 0
-            || grant_expires == u64::MAX
-            || expires > grant_expires
-        {
-            return Err(Error::Decode(DecodeError::InvalidValue {
-                field: "guest lease",
-                reason: "invalid or inconsistent lease",
-            }));
-        }
-        Ok(Self {
-            network,
-            node,
-            principal,
-            resource,
-            expires,
-            grant_expires,
-            proof,
-        })
-    }
-
-    pub fn node(&self) -> NodeId {
-        self.node
-    }
-
-    pub fn proof(&self) -> AuthorityProof {
-        self.proof
-    }
-
-    pub fn allocator(&self) -> management::PrincipalId {
-        self.principal
-    }
-
-    pub fn resource(&self) -> management::ResourceId {
-        self.resource
-    }
-
-    pub fn expires(&self) -> u64 {
-        self.expires
-    }
-
-    /// The immutable signed Grant expiry; the floor bound of this cap reference.
-    pub fn grant_expires(&self) -> u64 {
-        self.grant_expires
-    }
-}
-
 /// 单地址精确读取结果：只包含本次已验证目标所需的主体与地址代次。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestAddress {
-    pub subject: crate::l3::SubjectIdentity,
+    pub subject: crate::authorization::SubjectIdentity,
     pub address: IpAddr,
     pub generation: u64,
     pub policy_epoch: u64,
@@ -857,7 +733,7 @@ pub struct GuestDynamicLease {
 
 /// Pure, bounded IPAM for exactly one `(Network, Realm)`. Nothing is evicted to make
 /// room: capacity fails closed and terminal phases keep their generation floors. Only a
-/// proof-scoped Guest floor past its immutable signed-Grant bound is reclaimed.
+/// proof-scoped Guest floor past its declaration or historical Grant bound is reclaimed.
 #[derive(Clone)]
 pub struct State {
     network: NetworkId,
@@ -872,8 +748,6 @@ pub struct State {
     revision: u64,
     claims: BTreeMap<AddressClaimId, Slot>,
     floors: BTreeMap<Key, Floor>,
-    /// Keyed by cap reference, so two caps of one Guest never share a lease fact.
-    leases: BTreeMap<AuthorityProof, GuestLease>,
 }
 
 impl State {
@@ -894,7 +768,6 @@ impl State {
             revision: 1,
             claims: BTreeMap::new(),
             floors: BTreeMap::new(),
-            leases: BTreeMap::new(),
         })
     }
 
@@ -1154,6 +1027,13 @@ impl State {
         statuses
     }
 
+    /// 该地址是否曾由 Guest 声明/租约占用；用于撤销后拒绝回落到普通 Host 路径。
+    pub fn has_guest_claim(&self, address: IpAddr) -> bool {
+        self.claims
+            .values()
+            .any(|slot| slot.claim.kind == AddressClaimKind::Guest && slot.claim.address == address)
+    }
+
     /// 精确读取一个地址对应的 ACTIVE、受治理 Guest 目标；不存在、冲突或未授权统一返回 None。
     pub fn guest_address_at(&self, address: IpAddr, governance: &management::State, wall: u64) -> Option<GuestAddress> {
         if governance.is_unavailable() {
@@ -1176,7 +1056,7 @@ impl State {
             if !self.slot_authorized_at(slot, governance, wall) {
                 continue;
             }
-            let subject = crate::l3::SubjectIdentity::guest(self.network, declaration.guest_public).ok()?;
+            let subject = crate::authorization::SubjectIdentity::guest(self.network, declaration.guest_public).ok()?;
             let value = GuestAddress {
                 subject,
                 address,
@@ -1277,77 +1157,6 @@ impl State {
             .collect()
     }
 
-    /// Replaces the locally verified Guest leases; peers never supply these. A duplicate
-    /// cap reference or a lease of another network is rejected whole. A lease past its
-    /// own finite expiry is reclaimed instead of installed: it can never authorize a
-    /// claim again and must not occupy the bounded lease budget.
-    pub fn set_guest_leases(&mut self, leases: Vec<GuestLease>) -> Result<()> {
-        let mut replaced = BTreeMap::new();
-        let mut nodes = BTreeSet::new();
-        for lease in leases {
-            if lease.network != self.network || lease.expires == 0 {
-                return Err(Error::Decode(DecodeError::InvalidValue {
-                    field: "guest lease",
-                    reason: "invalid or inconsistent lease",
-                }));
-            }
-            if lease.expires <= self.wall {
-                continue;
-            }
-            nodes.insert(lease.node);
-            if replaced.insert(lease.proof, lease).is_some() {
-                return Err(Error::Decode(DecodeError::InvalidValue {
-                    field: "guest lease",
-                    reason: "invalid or inconsistent lease",
-                }));
-            }
-        }
-        if replaced.len() > MAX_LEASES || nodes.len() > MAX_ACTIVE_GUEST {
-            return Err(Error::Capacity(crate::CapacityError::GuestLeases));
-        }
-        if replaced != self.leases {
-            self.revision = self.revision.wrapping_add(1);
-            self.leases = replaced;
-        }
-        Ok(())
-    }
-
-    /// The one ACTIVE dual-stack pair of exactly this verified cap reference. Another
-    /// cap's address, a fallback and any ordinary Node route are never returned: a
-    /// missing or contested family is pending, not guessed.
-    pub fn guest_addresses(
-        &self,
-        proof: AuthorityProof,
-        node: NodeId,
-        allocator: management::PrincipalId,
-        governance: &management::State,
-        wall: u64,
-    ) -> Result<(Ipv4Addr, Ipv6Addr)> {
-        let wall = wall.max(self.wall);
-        let mut v4 = Vec::new();
-        let mut v6 = Vec::new();
-        for slot in self.claims.values() {
-            if slot.phase != Phase::Active
-                || slot.claim.kind != AddressClaimKind::Guest
-                || slot.claim.authority_proof != proof
-                || slot.claim.node != node
-                || management::principal_id(&slot.claim.author_public) != allocator
-                || slot.claim.valid_until <= wall
-                || self.authority(&slot.claim, governance, wall).is_err()
-            {
-                continue;
-            }
-            match slot.claim.address {
-                IpAddr::V4(address) => v4.push(address),
-                IpAddr::V6(address) => v6.push(address),
-            }
-        }
-        match (v4.as_slice(), v6.as_slice()) {
-            ([v4], [v6]) => Ok((*v4, *v6)),
-            _ => Err(Error::Rpc(RpcFailure::ManagementGuestAddressPending)),
-        }
-    }
-
     /// Verifies signature and authority, then takes a bounded slot. A repeated claim is
     /// idempotent; a stale generation or a same-generation rewrite is rejected.
     pub fn accept(&mut self, claim: AddressClaim, governance: &management::State, wall: u64, now: u64) -> Result<()> {
@@ -1418,16 +1227,10 @@ impl State {
         for id in withdrawn {
             self.set(id, Phase::Released, 0);
         }
-        // 节点级 Guest 声明以声明期限作为 floor 界限；旧 per-cap Guest 仍以签名 Grant
-        // 的不可变到期时间作为界限，二者不互相解释。
+        // 节点级 Guest 声明以声明有效期作为 floor 上界；无当前声明时不推断上界。
         let lease_bound = if claim.kind == AddressClaimKind::Guest {
-            if let Some(declaration) = self.guest_dynamic_declaration(&claim, governance, self.wall) {
-                declaration.valid_until
-            } else {
-                self.leases
-                    .get(&claim.authority_proof)
-                    .map_or(0, |lease| lease.grant_expires)
-            }
+            self.guest_dynamic_declaration(&claim, governance, self.wall)
+                .map_or(0, |declaration| declaration.valid_until)
         } else {
             0
         };
@@ -1574,7 +1377,7 @@ impl State {
         wall: u64,
         now: u64,
     ) -> Result<AddressClaim> {
-        let subject = crate::l3::SubjectIdentity::guest(self.network, guest_public)?;
+        let subject = crate::authorization::SubjectIdentity::guest(self.network, guest_public)?;
         let node = node_id(&subject.public());
         let proof = guest_address_proof(self.network, &guest_public, pool)?;
         self.propose_claim(
@@ -1666,8 +1469,8 @@ impl State {
                 }
                 limit
             }
-            // A Guest cap reference is no Root grant: the host's current delegation on
-            // this pool and its local lease fact are the whole authority.
+            // 节点级 Guest 地址声明是授权依据：主机需持有该池的 ALLOCATE_ADDRESSES，
+            // 且必须存在匹配当前 Guest 公钥、池与 proof 的动态声明。
             Some(_) => {
                 if governance.member(&author_node, wall).is_none_or(|member| !member.data) {
                     return Err(Error::ManagementState(crate::ManagementStateError::NotAMember));
@@ -1689,24 +1492,8 @@ impl State {
                 if governance.member(&node, wall).is_some() {
                     return Err(Error::Ipam(crate::IpamError::GuestIsMember));
                 }
-                if let Some(declaration) = guest_decl {
-                    expires = expires.min(declaration.valid_until);
-                } else {
-                    let lease = *self
-                        .leases
-                        .get(&allocation.authority_proof)
-                        .ok_or(Error::Ipam(crate::IpamError::GuestLeaseMissing))?;
-                    if lease.node != node || lease.principal != author || lease.expires <= wall {
-                        return Err(Error::Ipam(crate::IpamError::GuestAllocator));
-                    }
-                    let policy = governance
-                        .guest_policy(&lease.resource)
-                        .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
-                        .ok_or(Error::Ipam(crate::IpamError::GuestPolicyDenied))?;
-                    expires = expires
-                        .min(lease.expires)
-                        .min(wall.saturating_add(u64::from(policy.max_lease_secs)));
-                }
+                let declaration = guest_decl.ok_or(Error::Ipam(crate::IpamError::GuestLeaseMissing))?;
+                expires = expires.min(declaration.valid_until);
                 node
             }
         };
@@ -1789,11 +1576,9 @@ impl State {
         Ok(claim)
     }
 
-    /// Local image (IPAM): complete signed claims, phases, observation deadlines and the
-    /// proof-scoped safety floors with their signed-Grant bound. Private keys and
-    /// unverified Guest leases are never encoded, so a restored Guest row is not usable
-    /// until its lease is verified again, while its bounded floor can still be reclaimed
-    /// once the Grant expiry has passed.
+    /// 本地 IPAM 镜像：完整保存已签声明、阶段、观察截止与带到期上界的 proof 作用域
+    /// floor。历史旧 Guest cap 行只按当前节点级声明重新校验，未通过时转为 Released；
+    /// 有上界的 floor 在到期且无活动行后可被回收，schema 3 不变。
     pub fn encode_store(&self) -> Result<Vec<u8>> {
         let mut records: Vec<&Slot> = self
             .claims
@@ -1836,9 +1621,8 @@ impl State {
         Ok(out)
     }
 
-    /// Restores public rows and floors. Observation always restarts, terminal phases and
-    /// replaced generations never revive, and every live row is re-authorized. A Guest row
-    /// stays without a lease until the caller re-verifies one locally.
+    /// 还原公开行与 floor：观察窗口重新开始，终态和旧代次不复活，每条活动行重新授权。
+    /// 历史 Guest cap 行没有当前节点级声明时不再授权。
     pub fn decode_store(
         bytes: &[u8],
         governance: &management::State,
@@ -1987,9 +1771,8 @@ impl State {
         }
         for (key, floor) in &previous.floors {
             let Some(current) = self.floors.get(key) else {
-                // The only legal disappearance is a proof-scoped floor whose immutable
-                // signed-Grant bound already passed, so every claim under it is time-dead.
-                // A floor without a bound is never reclaimed.
+                // 唯一允许消失的是 proof 作用域 floor：其上界已过，且其下声明均已到期。
+                // 无上界的 floor 永不回收。
                 if floor.bound != 0 && floor.bound <= self.wall {
                     continue;
                 }
@@ -2212,16 +1995,11 @@ impl State {
         source == Source::Static || self.authority(claim, governance, self.wall).is_ok()
     }
 
-    /// Reclaims every expired local lease and, once a cap's immutable signed-Grant bound
-    /// has passed, its terminal Guest rows and proof-scoped floors. Every claim of that
-    /// cap stays at or below the Grant expiry, so a replay of a reclaimed generation
-    /// already fails on time and needs no floor. A floor without a bound (legacy or
-    /// ordinary) and any still-live row are kept.
+    /// 一旦 proof 作用域的上界（节点级声明有效期或历史已签 Grant 到期）已过且没有
+    /// 活动行，回收该 proof 的终态 Guest 行与 floor。上界为 0 的历史/普通 floor 与仍在
+    /// 使用的行保留；回收前过期声明本就无法通过当前授权检查，重放也受时间拒绝。
     fn reclaim(&mut self) {
         let wall = self.wall;
-        // Expired leases never authorize a claim again and never occupy the budget. This
-        // changes no address view, so it does not bump `revision`.
-        self.leases.retain(|_, lease| lease.expires > wall);
         let expired: BTreeSet<AuthorityProof> = self
             .floors
             .iter()
@@ -2251,7 +2029,7 @@ impl State {
                 .filter(|(_, slot)| slot.claim.kind == AddressClaimKind::Guest && slot.claim.authority_proof == proof)
                 .map(|(id, _)| *id)
                 .collect();
-            let mut changed = self.leases.remove(&proof).is_some();
+            let mut changed = false;
             for id in rows {
                 self.claims.remove(&id);
                 changed = true;
@@ -2518,8 +2296,8 @@ impl State {
         } else {
             None
         };
-        // A Guest cap reference is not a Root grant: the signing host must still hold
-        // ALLOCATE_ADDRESSES on this exact pool in the current Root configuration.
+        // 节点级 Guest 地址声明不是 Root grant：签名主机仍需在当前治理中持有该池的
+        // ALLOCATE_ADDRESSES，且声明必须存在。
         let mut limit = match claim.kind {
             AddressClaimKind::Guest => {
                 if !governance
@@ -2575,34 +2353,12 @@ impl State {
                 }
             }
             AddressClaimKind::Guest => {
-                if let Some(declaration) = guest_declaration {
-                    if claim.valid_until > declaration.valid_until {
-                        return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
-                    }
-                    if governance.member(&claim.node, wall).is_some() {
-                        return Err(Error::Ipam(crate::IpamError::GuestIsMember));
-                    }
-                } else {
-                    let lease = self
-                        .leases
-                        .get(&claim.authority_proof)
-                        .ok_or(Error::Ipam(crate::IpamError::GuestLeaseMissing))?;
-                    if lease.network != self.network || lease.node != claim.node || lease.principal != principal {
-                        return Err(Error::Ipam(crate::IpamError::GuestAllocator));
-                    }
-                    if claim.valid_until > lease.expires {
-                        return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
-                    }
-                    if governance.member(&claim.node, wall).is_some() {
-                        return Err(Error::Ipam(crate::IpamError::GuestIsMember));
-                    }
-                    let policy = governance
-                        .guest_policy(&lease.resource)
-                        .filter(|policy| policy.enabled && policy.max_lease_secs > 0)
-                        .ok_or(Error::Ipam(crate::IpamError::GuestPolicyDenied))?;
-                    if claim.valid_until > wall.saturating_add(u64::from(policy.max_lease_secs)) {
-                        return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
-                    }
+                let declaration = guest_declaration.ok_or(Error::Ipam(crate::IpamError::GuestLeaseMissing))?;
+                if claim.valid_until > declaration.valid_until {
+                    return Err(Error::Ipam(crate::IpamError::GuestLeaseExceeded));
+                }
+                if governance.member(&claim.node, wall).is_some() {
+                    return Err(Error::Ipam(crate::IpamError::GuestIsMember));
                 }
             }
             _ => {
@@ -2735,8 +2491,8 @@ impl State {
             hash.update(self.realm.as_bytes());
             hash.update(&key.node);
             hash.update(key.pool.as_bytes());
-            // Ordinary keys keep their frozen candidate stream; a Guest cap reference is
-            // mixed in so two caps of one Guest never derive the same address.
+            // 普通键保持冻结候选流；Guest 地址声明的 proof 混入，避免同一 Guest 的不同
+            // 声明或池推导出相同地址。
             if key.proof != AuthorityProof::EMPTY {
                 hash.update(key.proof.as_bytes());
             }

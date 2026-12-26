@@ -223,43 +223,6 @@ mod dht_mode_text {
     }
 }
 
-mod hex_bytes_vec {
-    use super::*;
-
-    fn decode(text: &str) -> std::result::Result<Vec<u8>, String> {
-        bee_core::encoding::decode_vec(text.as_bytes()).ok_or_else(|| "invalid lowercase hexadecimal".to_owned())
-    }
-
-    pub fn serialize<S: serde::Serializer>(value: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex(value))
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error> {
-        decode(&String::deserialize(deserializer)?).map_err(de::Error::custom)
-    }
-
-    pub fn decode_text(text: &str) -> std::result::Result<Vec<u8>, String> {
-        decode(text)
-    }
-}
-
-mod hex_bytes_sequence {
-    use super::*;
-
-    pub fn serialize<S: serde::Serializer>(value: &[Vec<u8>], serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_seq(value.iter().map(|bytes| hex(bytes)))
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Vec<Vec<u8>>, D::Error> {
-        Vec::<String>::deserialize(deserializer)?
-            .into_iter()
-            .map(|text| hex_bytes_vec::decode_text(&text).map_err(de::Error::custom))
-            .collect()
-    }
-}
-
 mod node_id_vec {
     use super::*;
 
@@ -346,11 +309,7 @@ pub use governance::{
     CapabilityGrant, CommitRecord, GovernanceHead, GovernanceView, ManagementSelf, ObjectCommit, OperationCommit,
     OperationState, OperationStatus, PreparedOperation, QueuedSubmission, SecretRotation, Submission,
 };
-pub use guest::{
-    GuestAddressPreparation, GuestAddressStatusRecord, GuestBindingStatus, GuestBundle, GuestBundleAddresses,
-    GuestBundlePolicy, GuestBundleResult, GuestGrantStatusRecord, GuestResourceStatus, GuestRevocationTarget,
-    GuestStatus, PreparationState,
-};
+pub use guest::{GuestAddressPreparation, GuestAddressStatusRecord, PreparationState};
 pub use ipam::{AddressClaimRecord, AddressPhase, AddressRecord, PoolRecord};
 pub use member::{MemberDetail, MemberRecord};
 pub use node::{NodeDisconnectResponse, NodeDisconnectState, NodeStopState, NodeStopped};

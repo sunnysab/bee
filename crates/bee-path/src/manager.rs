@@ -260,11 +260,21 @@ impl Manager {
 
     /// Install or refresh one caller-verified READY view; a rejected view never enters.
     pub fn ready(&mut self, view: ReadyPath, now: u64) -> Result<()> {
+        self.ready_inner(view, now, true)
+    }
+
+    /// Install a READY view whose endpoints were authenticated by the peering relation
+    /// layer (including Guest subjects that are not native permit hosts).
+    pub fn ready_peering(&mut self, view: ReadyPath, now: u64) -> Result<()> {
+        self.ready_inner(view, now, false)
+    }
+
+    fn ready_inner(&mut self, view: ReadyPath, now: u64, require_native_identity: bool) -> Result<()> {
         self.check_native()?;
         if view.network != self.network {
             return Err(Error::Path(bee_core::PathError::NetworkDenied));
         }
-        if let Some(permit) = &self.native {
+        if require_native_identity && let Some(permit) = &self.native {
             permit.check_identity(view.peer)?;
             permit.check_identity(view.next_hop)?;
         }

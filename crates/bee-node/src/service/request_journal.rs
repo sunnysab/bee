@@ -129,6 +129,51 @@ fn deserialize_records<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_map(Records).map(Arc::new)
 }
 
+/// 已退役 guest.grant / guest.revoke 的持久回执只读结构：公开协议已移除字段 63/64，
+/// 这里仅按严格 protobuf 字段与 ObjectCommit 结构校验旧记录，不参与请求分派或回放。
+fn retired_guest_receipt(bytes: &[u8]) -> bool {
+    use bee_control_protocol::schema::{ParsedValue, parse_wire_message, schema};
+    fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        for index in 0..10 {
+            let byte = *bytes.get(*at)?;
+            *at += 1;
+            if index == 9 && byte > 1 {
+                return None;
+            }
+            value |= u64::from(byte & 0x7f) << (index * 7);
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    let mut at = 0;
+    let Some(tag) = varint(bytes, &mut at) else {
+        return false;
+    };
+    let field = u32::try_from(tag >> 3).ok();
+    if tag & 7 != 2 || !matches!(field, Some(63 | 64)) {
+        return false;
+    }
+    let Some(len) = varint(bytes, &mut at).and_then(|len| usize::try_from(len).ok()) else {
+        return false;
+    };
+    if bytes.len().checked_sub(at) != Some(len) {
+        return false;
+    }
+    let payload = &bytes[at..];
+    let Ok(parsed) = parse_wire_message(schema(), "bee.control.ObjectCommit", payload) else {
+        return false;
+    };
+    parsed.fields.len() == 2
+        && matches!(
+            parsed.fields.get(&1).map(Vec::as_slice),
+            Some([ParsedValue::Bytes(id)]) if id.len() == 32 && id.iter().any(|byte| *byte != 0)
+        )
+        && matches!(parsed.fields.get(&2).map(Vec::as_slice), Some([ParsedValue::I32(1)]))
+}
+
 fn valid_outcome(outcome: &Stored) -> bool {
     let outcome = match outcome {
         Stored::Protobuf(text) => {
@@ -139,6 +184,7 @@ fn valid_outcome(outcome: &Stored) -> bool {
                     &bytes,
                 )
                 .is_ok_and(|msg| msg.fields.len() == 1)
+                    || retired_guest_receipt(&bytes)
             });
         }
         Stored::Legacy(value) => value,

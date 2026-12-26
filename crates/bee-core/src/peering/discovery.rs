@@ -6,8 +6,8 @@ use super::authorization::{
     DELEGATION_PURPOSE_DISCOVERY, PEERING_ISSUER_DELEGATION_MAX_BYTES, PeeringIssuerDelegation, PeeringMemberInfo,
     PeeringPurpose, PeeringRelationId, PeeringSubject, PeeringSubjectInfo,
 };
+use crate::identity::guest_id;
 use crate::identity::{self, Identity};
-use crate::l3::guest_id;
 use crate::management::{
     DISCOVERY_FIELD_CANDIDATES, DISCOVERY_FIELD_FORWARDING, DISCOVERY_FIELD_MEMBERS, DISCOVERY_FIELD_SERVICES,
     DISCOVERY_FIELDS_ALL, DiscoveryVisibility, OpId, PeeringDiscoveryPolicy, PeeringRelation,

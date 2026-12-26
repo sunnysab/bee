@@ -211,6 +211,7 @@ impl Persistence {
         Ok(self.unavailable)
     }
 
+    #[cfg(test)]
     pub(super) fn generation(&self) -> Result<u64> {
         self.ensure_healthy()?;
         Ok(self.generation)

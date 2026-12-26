@@ -1,6 +1,7 @@
 //! Ed25519 identity certificates binding the Noise static key to a member.
 use crate::RpcFailure;
 use crate::{Error, NetworkId, NodeId, Result, random};
+pub use bee_wire::authorization::SubjectKind;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -18,6 +19,15 @@ pub fn network_id(root: &[u8; 32]) -> NetworkId {
     let mut id = [0; 6];
     id.copy_from_slice(&full[..6]);
     id
+}
+
+/// GuestID 的唯一派生入口；`service::grant::guest_id` 只重导出本函数。
+pub fn guest_id(network: NetworkId, guest_public: &[u8; 32]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"mesh-guest-id-v1\0");
+    hash.update(&network);
+    hash.update(guest_public);
+    *hash.finalize().as_bytes()
 }
 fn hash_id(domain: &[u8], value: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();

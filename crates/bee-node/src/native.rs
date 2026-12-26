@@ -291,7 +291,7 @@ pub(crate) fn send_udp(
 
 /// 共享 Member socket 的接收：先验证 listener 来源范围，再把目标 endpoint 结果交回调用方。
 ///
-/// 普通 Member 流量仍要求 `endpoint_ok`；显式复用的 Guest L3 入口沿用既有
+/// 普通 Member 流量仍要求 `endpoint_ok`；显式复用的 Guest 数据包入口沿用既有
 /// `PermitUdp` 语义，只按 listener 来源接受并依靠已接受来源回包窗口回复。
 pub(crate) fn recv_udp_shared(
     permit: &HostPermit,

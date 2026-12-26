@@ -60,27 +60,6 @@ impl ControlSender {
         })
     }
 
-    pub fn encode_guest(
-        &mut self,
-        identity: &Identity,
-        network: crate::NetworkId,
-        recipient: NodeId,
-        payload: &Payload,
-        admission: Option<&bee_wire::guest::Admission>,
-        now: u64,
-    ) -> Result<Vec<u8>> {
-        if self.next >= self.end {
-            return Err(Error::Store(crate::StoreError::SequenceExhausted));
-        }
-        let id = random::<16>()?;
-        let sequence = self.next;
-        self.next = self
-            .next
-            .checked_add(1)
-            .ok_or(Error::Store(crate::StoreError::SequenceExhausted))?;
-        crate::service::guest_control::encode(identity, network, recipient, payload, admission, now, (id, sequence))
-    }
-
     pub fn remaining(&self) -> u64 {
         self.end.saturating_sub(self.next)
     }

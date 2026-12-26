@@ -40,25 +40,23 @@ pub use bee_node::management_rpc::{
     CommitRecord, ConfigChange, ConfigChangeClassification, ConfigEffective, ConfigEffectiveState, ConfigPatch,
     ConfigReloadState, ConfigReloadStatus, ConfigSnapshot, ConfigSourceFormat, ConfigValidation,
     ConnectivityPolicyRecord, ExposureStateChange, ExposureStatus, FirewallRuleRecord, GovernanceHead, GovernanceView,
-    GuestAddressPreparation, GuestAddressStatusRecord, GuestBindingStatus, GuestGrantDto, GuestGrantStatusRecord,
-    GuestResourceStatus, GuestRevocationKind, GuestRevocationTarget, GuestStatus, ManagementSelf, MemberDetail,
-    MemberRecord, Method, NetworkExportChunk, NodeAclRuleRecord, NodeDisconnectResponse, NodeDisconnectState,
-    NodeStopState, NodeStopped, ObjectCommit, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord,
-    PeeringMaterialAccepted, PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange,
-    ProxyStatus, QueuedSubmission, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord,
-    ServiceDefinitionTemplate, ServiceDelegateRecord, ServiceLifecycle, ServicePolicyDto, StunStartState, StunStarted,
-    Submission, TicketAdmission, TicketAdmissionState, TicketInspection, TicketIssuance, TicketIssueState,
+    GuestAddressPreparation, GuestAddressStatusRecord, ManagementSelf, MemberDetail, MemberRecord, Method,
+    NetworkExportChunk, NodeAclRuleRecord, NodeDisconnectResponse, NodeDisconnectState, NodeStopState, NodeStopped,
+    ObjectCommit, OperationCommit, OperationState, OperationStatus, PacketAclRuleRecord, PeeringMaterialAccepted,
+    PoolRecord, PreparationState, PreparedOperation, ProxyBackendStatus, ProxyStateChange, ProxyStatus,
+    QueuedSubmission, SecretRotation, ServiceCandidateRecord, ServiceDefinitionRecord, ServiceDefinitionTemplate,
+    ServiceDelegateRecord, ServiceLifecycle, ServicePolicyDto, StunStartState, StunStarted, Submission,
+    TicketAdmission, TicketAdmissionState, TicketInspection, TicketIssuance, TicketIssueState,
 };
 #[cfg(any(target_os = "linux", windows))]
 pub use bee_node::management_rpc::{
     BenchMeasurement, BenchMeasurementStatus, BenchReceive, BenchReply, BenchRoute, BenchRtt, BenchRunState, BenchSent,
-    BenchStartState, BenchStarted, BenchStatus, GuestBundle, GuestBundleAddresses, GuestBundlePolicy,
-    GuestBundleResult, ObservabilityNeighborRecord, ObservabilityNodeRecord, ObservabilityNodeSource,
-    ObservabilityPathRecord, ObservabilityRoutingRecord, ObservabilityStatistics, ObservabilityTopologyRecord,
-    OuterFamily, PathKind, PathPolicyFamily, PathPolicyOrigin, PathPolicyRoute, RejoinImported, RejoinInputFormat,
-    RejoinPrepareState, RejoinPrepared, RejoinPublishState, RejoinRequirements, RoutingAdvertiseMode,
-    RoutingAdvertisementRecord, RoutingConflictRecord, RoutingExpiryRecord, RoutingObservation, RoutingRefused,
-    RoutingRouteRecord, RoutingRouteStatus, StatisticsMode,
+    BenchStartState, BenchStarted, BenchStatus, ObservabilityNeighborRecord, ObservabilityNodeRecord,
+    ObservabilityNodeSource, ObservabilityPathRecord, ObservabilityRoutingRecord, ObservabilityStatistics,
+    ObservabilityTopologyRecord, OuterFamily, PathKind, PathPolicyFamily, PathPolicyOrigin, PathPolicyRoute,
+    RejoinImported, RejoinInputFormat, RejoinPrepareState, RejoinPrepared, RejoinPublishState, RejoinRequirements,
+    RoutingAdvertiseMode, RoutingAdvertisementRecord, RoutingConflictRecord, RoutingExpiryRecord, RoutingObservation,
+    RoutingRefused, RoutingRouteRecord, RoutingRouteStatus, StatisticsMode,
 };
 
 #[cfg(any(target_os = "linux", windows))]

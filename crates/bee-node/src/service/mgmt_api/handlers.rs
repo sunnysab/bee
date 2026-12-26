@@ -115,41 +115,6 @@ pub(super) fn connectivity_patch(method: Method, params: Operation, reload: &Rel
     Ok((base.unwrap_or_else(|| reload.generation()), config_patch(field, value)))
 }
 
-fn guest_resource(params: &Operation, network: [u8; 6]) -> Result<[u8; 16]> {
-    let Operation::GuestResource(p) = params else {
-        return Err(BAD);
-    };
-    let guest: [u8; 32] = wire(p.guest.clone().ok_or(BAD)?)?;
-    let local_service: [u8; 16] = wire(p.local_service.clone().ok_or(BAD)?)?;
-    if guest == [0; 32] || local_service == [0; 16] {
-        return Err(BAD);
-    }
-    Ok(bee_core::service::grant::guest_service_id(
-        network,
-        &guest,
-        &local_service,
-    ))
-}
-
-struct GuestBundle {
-    grant: Hex<32>,
-    index: u8,
-}
-
-fn guest_bundle(params: Operation) -> Result<GuestBundle> {
-    let p = match params {
-        Operation::GuestBundle(p) | Operation::GuestPrepareAddresses(p) => p,
-        _ => return Err(BAD),
-    };
-    let p = GuestBundle {
-        grant: wire(p.grant.ok_or(BAD)?)?,
-        index: wire(p.index.ok_or(BAD)?)?,
-    };
-    if p.grant.0 == [0; 32] || p.index >= 4 {
-        return Err(BAD);
-    }
-    Ok(p)
-}
 impl Dispatcher {
     pub(super) fn execute(
         &mut self,
@@ -218,40 +183,6 @@ impl Dispatcher {
                 }
                 let view = node.bench_status(id)?;
                 Ok(Reply::NodeBenchStatus(wire(view.status)?))
-            }
-            Method::GuestResource => Ok(Reply::GuestResource(wire(GuestResourceStatus {
-                resource_id: guest_resource(&params, node.trust.network)?,
-            })?)),
-            Method::GuestBundle => {
-                let p = guest_bundle(params)?;
-                let state = authorized(node)?;
-                let include_addresses = state.permits(
-                    principal_id(&admin.ok_or(DENIED)?.public),
-                    ALLOCATE_ADDRESSES,
-                    Scope::Network,
-                    wall,
-                );
-                Ok(Reply::GuestBundle(wire(GuestBundleResult {
-                    bundle: node.guest_bundle_read(
-                        p.grant.0,
-                        usize::from(p.index),
-                        wall,
-                        now,
-                        include_addresses,
-                    )?,
-                })?))
-            }
-            Method::GuestPrepareAddresses => {
-                let p = guest_bundle(params)?;
-                let prepared =
-                    node.prepare_guest_addresses(p.grant.0, usize::from(p.index), wall, now)?;
-                Ok(Reply::GuestPrepareAddresses(wire(GuestAddressPreparation {
-                    state: if prepared {
-                        PreparationState::Active
-                    } else {
-                        PreparationState::Pending
-                    },
-                })?))
             }
             Method::PeeringInstallAccessCredential => {
                 let Operation::PeeringInstallAccessCredential(p) = params else { return Err(BAD) };
@@ -612,23 +543,6 @@ impl Dispatcher {
                     selections: None,
                 }))?))
             }
-            // 只读当前本机已配置的转发绑定：按该精确服务资源（kind 1）过滤 Host 快照与已安装
-            // 网络的交集。不报告 host 全局状态、地址、访客身份或公钥、密钥、日志、同一 Grant
-            // 的其他能力项；配置已安装不保证可连通。
-            Method::GuestStatus => {
-                // 管理或服务写入在途时运行表可能尚未重建，不把过时快照当作当前配置态。
-                if node.management_pending() || node.service_pending() {
-                    return Err(UNAVAILABLE);
-                }
-
-                let resource = target.resource(&params, "resource")?;
-                let bindings = running
-                    .guest_bindings(&resource)
-                    .into_iter()
-                    .map(|(object_id, index)| GuestBindingStatus { object_id, index })
-                    .collect::<Vec<_>>();
-                Ok(Reply::GuestStatus(wire(GuestStatus { resource, bindings })?))
-            }
             // Exposure 启停只改本机运行表。启动沿用授权时同一映射：plan、来源、期限和原生
             // permit 都由既有 owner 路径给出，plan 解析出的服务与授权范围不同即拒绝。
             Method::ExposureStart => {
@@ -686,9 +600,6 @@ impl Dispatcher {
                 self.service_list(method, params, admin.ok_or(DENIED)?, context)
             }
             Method::AuditList => self.audit_list(params, admin.ok_or(DENIED)?, wall, now),
-            Method::GuestGrantStatus => {
-                self.grant_status(params, target, admin.ok_or(DENIED)?, context)
-            }
             Method::GuestAddressStatus => {
                 self.guest_address_status(params, admin.ok_or(DENIED)?, context)
             }
@@ -750,8 +661,6 @@ impl Dispatcher {
             | Method::ServicesPolicyPut
             | Method::ServicesWithdraw
             | Method::ExposureLease
-            | Method::GuestGrant
-            | Method::GuestRevoke
             | Method::TicketsIssue
             | Method::TicketsRevoke
             | Method::RejoinImport => Err(Error::Rpc(RpcFailure::Unsupported)),
@@ -808,22 +717,6 @@ fn service_scope(method: Method, params: &Operation, node: &Node, wall: u64, rec
     }
 }
 
-/// 访客授权声明：按 Core 的 wire 校验派生 GuestID、能力数量与顺序，并返回记录期限。
-fn guest_grant(params: &Operation, node: &Node, wall: u64, recorded: bool) -> Result<(Grant, u64)> {
-    node.service_store_healthy()?;
-    let Operation::GuestGrant(p) = params else {
-        return Err(BAD);
-    };
-    let dto: GuestGrantPut = wire(p.clone())?;
-    let (grant, expires) = dto.grant.into_parts()?;
-    grant.encode_body(node.trust.network).map_err(|_| BAD)?;
-    // 已持久化的结果可以晚于声明期限回读，仍按当前权限重新授权。
-    if !recorded && expires <= wall {
-        return Err(BAD);
-    }
-    Ok((grant, expires))
-}
-
 /// Exposure 租约声明：存储健康与 Core 的结构校验先于授权；期限只在新请求验证。
 ///
 /// 回读已持久结果时仍经过本函数与当前授权；晚期声明不因回读重新变成新请求，也不能因回读
@@ -873,21 +766,6 @@ pub(super) fn submit_object(method: Method, params: Operation, context: &mut Con
             let dto: ExposureLeasePut = wire(p)?;
             let (lease, expires) = dto.lease.into_parts()?;
             context.node.submit_exposure_lease(lease, expires, wall, now)
-        }
-        Method::GuestGrant => {
-            let Operation::GuestGrant(p) = params else {
-                return Err(BAD);
-            };
-            let dto: GuestGrantPut = wire(p)?;
-            let (grant, expires) = dto.grant.into_parts()?;
-            context.node.submit_guest_grant(grant, expires, wall, now)
-        }
-        Method::GuestRevoke => {
-            let Operation::GuestRevoke(p) = params else {
-                return Err(BAD);
-            };
-            let dto: GuestRevoke = wire(p)?;
-            context.node.submit_guest_revocation(dto.into(), wall, now)
         }
         Method::ServicesDefinitionPut => {
             let Operation::ServicesDefinitionPut(p) = params else {
@@ -1160,46 +1038,6 @@ pub(super) fn authorize(
         Method::EventsSubscribe => network(DELEGATE_ADMIN),
         // The query performs the looked-up method's authorization before reading its outcome.
         Method::RequestsGet => true,
-        // 访客授权声明查询只覆盖该精确资源：逐页仍按当前状态要求同一资源上的 `MANAGE_ACL`。
-        Method::GuestGrantStatus => permits(
-            MANAGE_ACL,
-            Scope::Resource(target.resource(params, "resource")?.try_into()?),
-        ),
-        // 访客运行绑定查询同范围：只看该精确服务资源（kind 1）当前下发的绑定。
-        Method::GuestStatus => permits(
-            MANAGE_ACL,
-            Scope::Resource(target.resource(params, "resource")?.try_into()?),
-        ),
-        Method::GuestResource => permits(
-            MANAGE_ACL,
-            Scope::Resource(guest_resource(params, state.network())?.try_into()?),
-        ),
-        Method::GuestBundle => {
-            let p = guest_bundle(params.clone())?;
-            let descriptor = node.guest_bundle_descriptor(p.grant.0)?;
-            if !descriptor.capabilities.iter().all(|cap| {
-                bee_core::management::ResourceId::new(cap.resource)
-                    .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
-            }) {
-                return Err(DENIED);
-            }
-            if usize::from(p.index) >= descriptor.capabilities.len() {
-                return Err(BAD);
-            }
-            true
-        }
-        Method::GuestPrepareAddresses => {
-            let p = guest_bundle(params.clone())?;
-            if !network(ALLOCATE_ADDRESSES) {
-                return Err(DENIED);
-            }
-            let descriptor = node.guest_bundle_descriptor(p.grant.0)?;
-            descriptor.capabilities.get(usize::from(p.index)).is_some_and(|cap| {
-                cap.member == node.id()
-                    && bee_core::management::ResourceId::new(cap.resource)
-                        .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
-            })
-        }
         Method::GuestAddressStatus => network(ALLOCATE_ADDRESSES),
         Method::GuestAllocateAddress => {
             let Operation::GuestAllocateAddress(p) = params else {
@@ -1216,29 +1054,6 @@ pub(super) fn authorize(
             };
             let service: [u8; 16] = wire(p.service.clone().ok_or(BAD)?)?;
             permits(PUBLISH_SERVICES, Scope::Resource(service.try_into()?))
-        }
-        // 管理调用者对每个能力项的精确资源分别重新检查，不要求全网范围。
-        Method::GuestGrant => {
-            let (grant, _) = guest_grant(params, node, wall, recorded)?;
-            grant.capabilities.iter().all(|cap| {
-                bee_core::management::ResourceId::new(cap.resource)
-                    .is_some_and(|id| permits(MANAGE_ACL, Scope::Resource(id)))
-            })
-        }
-        // 访客撤销：已知 Grant 按现有能力项的精确资源，Guest 和本地未知目标要求全网范围。
-        // 管理员与本机成员签名者都在当前状态上分别重验，已存在的同一撤销记录也不例外。
-        Method::GuestRevoke => {
-            let Operation::GuestRevoke(p) = params else {
-                return Err(BAD);
-            };
-            let dto: GuestRevoke = wire(p.clone())?;
-            let revoke: Revocation = dto.into();
-            revoke.encode_body().map_err(|_| BAD)?;
-            let scopes = node.guest_revocation_scopes(&revoke)?;
-            let signer = principal_id(&node.identity.public());
-            scopes
-                .into_iter()
-                .all(|(mask, scope)| permits(mask, scope) && state.permits(signer, mask, scope, wall))
         }
         // 本机 Exposure 租约声明只保存声明：管理员与本机成员签名者分别需要该租约所声明服务
         // 资源的 `PUBLISH_SERVICES`，与 ExposureID 无关。

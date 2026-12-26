@@ -411,11 +411,6 @@ impl Members {
         Ok(())
     }
 
-    /// Stored monotonic ceiling only; callers must first verify current eligibility with `get`.
-    pub(crate) fn channel_deadline(&self, id: &NodeId) -> Option<u64> {
-        self.entries.get(id).map(|entry| entry.deadline)
-    }
-
     /// Claims of a member currently valid for this network and wall clock.
     /// `now` is local monotonic milliseconds.
     pub fn get(&self, id: &NodeId, wall: u64, now: u64) -> Result<&TicketClaims> {
@@ -746,7 +741,6 @@ mod tests {
         let mut restored = table();
         restored.restore_floor(decoded, true, false, later, monotonic).unwrap();
         assert!(restored.get(&id, later, monotonic).is_ok());
-        assert_eq!(restored.channel_deadline(&id), Some(u64::MAX));
 
         let mut revoked = ticket.claims.clone();
         revoked.revision += 1;

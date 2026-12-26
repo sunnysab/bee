@@ -408,7 +408,7 @@ impl Store {
                         }
                         suppressed.insert(event.key);
                     }
-                    Kind::GuestGrant | Kind::Revocation => return Err(dropped()),
+                    Kind::GuestGrant | Kind::Revocation | Kind::GuestConsent => return Err(dropped()),
                     _ => {}
                 },
                 Some(new) => {
@@ -729,7 +729,7 @@ mod tests {
 
     #[test]
     fn immutable_facts_and_observed_flags_never_roll_back() {
-        for kind in [Kind::Policy, Kind::GuestGrant, Kind::Revocation] {
+        for kind in [Kind::Policy, Kind::GuestGrant, Kind::Revocation, Kind::GuestConsent] {
             let temp = Temp::new();
             let root = Identity::generate().unwrap();
             let subject = Identity::generate().unwrap();

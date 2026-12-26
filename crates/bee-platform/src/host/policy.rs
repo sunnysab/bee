@@ -262,7 +262,16 @@ impl Config {
         self.peering_routing.as_ref().map(|routing| routing.table)
     }
 
-    /// 核对策略路由规则的容量、优先区间和源前缀授权。
+    /// 该路由前缀是否在管理员授予的私有前缀范围内；默认路由不在授权范围内。
+    pub fn allows_route(&self, route: CidrPrefix) -> bool {
+        !route.is_default()
+            && self
+                .allowed_prefixes
+                .iter()
+                .any(|allowed| allowed.contains(route.addr()) && allowed.length <= route.prefix_len())
+    }
+
+    /// 核对策略路由规则的容量、优先区间和源/导入前缀授权。
     pub fn check_peering(&self, sources: &BTreeSet<CidrPrefix>, imports: &BTreeSet<CidrPrefix>) -> Result<()> {
         if sources.is_empty() && imports.is_empty() {
             return Ok(());
@@ -304,6 +313,11 @@ impl Config {
                 .iter()
                 .any(|allowed| allowed.contains(prefix.addr()) && allowed.length <= prefix.prefix_len());
             if !inside {
+                return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
+            }
+        }
+        for prefix in imports {
+            if !self.allows_route(*prefix) {
                 return Err(Error::Invalid(HOST_VIEW_OUTSIDE));
             }
         }
@@ -1371,7 +1385,7 @@ mod tests {
             CidrPrefix::new(address.parse().unwrap(), length.parse().unwrap()).unwrap()
         };
         let sources = BTreeSet::from([source_prefix("10.64.0.0/16")]);
-        let imports = BTreeSet::from([source_prefix("10.99.0.0/16")]);
+        let imports = BTreeSet::from([source_prefix("10.64.0.0/24")]);
         config.check_peering(&sources, &imports).unwrap();
         assert_eq!(
             code(config.check_peering(&BTreeSet::from([source_prefix("192.168.1.0/24")]), &empty)),

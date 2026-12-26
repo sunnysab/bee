@@ -7,7 +7,7 @@ use super::authorization::{
     DELEGATION_PURPOSE_MEMBER, PEERING_ISSUER_DELEGATION_MAX_BYTES, PeeringIssuerDelegation, PeeringRelationId,
 };
 use crate::identity::{self, Identity, NOISE};
-use crate::l3::{SubjectKind, guest_id};
+use crate::identity::{SubjectKind, guest_id};
 use crate::peering::authorization::PeeringSubject;
 use crate::{DecodeError, Error, NetworkId, NodeId, Result, RpcFailure};
 

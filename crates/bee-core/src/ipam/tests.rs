@@ -5,7 +5,7 @@ use crate::identity::Identity;
 use crate::management::{
     self, ALLOCATE_ADDRESSES, Action, AddMember, AddressClaimId, AddressClaimKind, GrantCapability, OpId,
     OperationClaims, PERMANENT, PoolId, PoolKind, RealmId, ReleaseAddress, ReserveAddress, RevokeCapability, Scope,
-    SetGuestPolicy, SetIpPool,
+    SetGuestAddress, SetGuestPolicy, SetIpPool,
 };
 use crate::{Error, IpamError, ManagementStateError, NetworkId, NodeId, StoreError};
 use std::net::IpAddr;
@@ -19,7 +19,7 @@ const POOL_GUEST: PoolId = PoolId::new([0x23; 16]).unwrap();
 const POOL_SMALL: PoolId = PoolId::new([0x24; 16]).unwrap();
 const POOL_GUEST6: PoolId = PoolId::new([0x25; 16]).unwrap();
 const GUEST_RESOURCE: management::ResourceId = management::ResourceId::new([0x31; 16]).unwrap();
-const GUEST_GRANT: [u8; 32] = [0x32; 32];
+const GUEST_CLAIM: AddressClaimId = AddressClaimId::new([0x51; 32]).unwrap();
 const STATIC_A: AddressClaimId = AddressClaimId::new([0x41; 32]).unwrap();
 const STATIC_B: AddressClaimId = AddressClaimId::new([0x42; 32]).unwrap();
 const STATIC_IP: &str = "10.0.0.200";
@@ -168,33 +168,6 @@ fn fields(gov: &management::State, pool: PoolId, node: NodeId, address: &str) ->
         valid_until: NOW + 600,
         authority_proof: AuthorityProof::EMPTY,
     }
-}
-
-/// The host principal that signs for a Guest, plus its local lease facts.
-fn allocator() -> management::PrincipalId {
-    management::principal_id(&host().public())
-}
-
-fn cap(index: usize) -> AuthorityProof {
-    guest_proof(NET, GUEST_GRANT, index).unwrap()
-}
-
-/// The lease fact the Core Guest state mints after the full service and management checks.
-fn guest_lease(index: usize, node: NodeId, expires: u64) -> GuestLease {
-    bounded_lease(index, node, expires, expires)
-}
-
-/// A lease whose narrowed local fact retires before its immutable signed Grant expiry.
-fn bounded_lease(index: usize, node: NodeId, expires: u64, grant_expires: u64) -> GuestLease {
-    GuestLease::from_verified(
-        NET,
-        node,
-        allocator(),
-        GUEST_RESOURCE,
-        (expires, grant_expires),
-        cap(index),
-    )
-    .unwrap()
 }
 
 fn floor_proofs(state: &State) -> Vec<(AuthorityProof, u64)> {
@@ -955,15 +928,28 @@ fn address_view_rejects_multiple_active_claims_at_one_address() {
 fn address_view_counts_authorized_guest_without_publishing_it() {
     let mut lab = lab();
     let mut state = State::new(NET, host().id(), REALM).unwrap();
-    state
-        .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
-        .unwrap();
+    let mut seq = 90;
+    seal(
+        &mut lab.gov,
+        &mut seq,
+        Action::SetGuestAddress(SetGuestAddress {
+            claim: GUEST_CLAIM,
+            realm: REALM,
+            pool: POOL_GUEST,
+            guest_public: guest().public(),
+            guest_address: None,
+            generation: 1,
+            valid_until: NOW + 200,
+        }),
+    );
     let claim = state
-        .propose(
+        .propose_guest_with_preference(
             &host(),
             &lab.gov,
-            allocation(POOL_GUEST, cap(0)),
-            Some(guest().id()),
+            guest().public(),
+            POOL_GUEST,
+            DynamicPreference::default(),
+            NOW + 200,
             NOW,
             0,
         )
@@ -1141,98 +1127,64 @@ fn restored_observation_uses_the_new_process_clock_origin() {
 }
 
 #[test]
-fn guest_lease_is_minted_locally_and_bounded() {
-    let lab = lab();
+fn guest_declaration_is_minted_locally_and_bounded() {
+    let mut lab = lab();
     let mut state = State::new(NET, host().id(), REALM).unwrap();
-    // A peer-supplied Guest claim never counts without a locally verified lease.
-    let mut claimed = fields(&lab.gov, POOL_GUEST, guest().id(), "10.9.0.5");
-    claimed.kind = AddressClaimKind::Guest;
-    claimed.valid_until = NOW + 120;
-    claimed.authority_proof = cap(0);
+    // 没有当前节点级 Guest 声明时不能提案或接受 Guest 声明。
     assert!(matches!(
-        state.accept(AddressClaim::signed(&host(), claimed).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Ipam(IpamError::GuestLeaseMissing))
-    ));
-    assert!(matches!(
-        state.propose(
+        state.propose_guest_with_preference(
             &host(),
             &lab.gov,
-            allocation(POOL_GUEST, cap(0)),
-            Some(guest().id()),
+            guest().public(),
+            POOL_GUEST,
+            DynamicPreference::default(),
+            NOW + 200,
             NOW,
             0
         ),
         Err(Error::Ipam(IpamError::GuestLeaseMissing))
     ));
-    let lease = guest_lease(0, guest().id(), NOW + 200);
-    assert_eq!((lease.node(), lease.proof()), (guest().id(), cap(0)));
-    assert_eq!(
-        (
-            lease.allocator(),
-            lease.resource(),
-            lease.expires(),
-            lease.grant_expires()
-        ),
-        (allocator(), GUEST_RESOURCE, NOW + 200, NOW + 200)
+    let mut seq = 200;
+    seal(
+        &mut lab.gov,
+        &mut seq,
+        Action::SetGuestAddress(SetGuestAddress {
+            claim: GUEST_CLAIM,
+            realm: REALM,
+            pool: POOL_GUEST,
+            guest_public: guest().public(),
+            guest_address: None,
+            generation: 1,
+            valid_until: NOW + 120,
+        }),
     );
-    // The narrowed local lease can never outlive its signed Grant.
-    assert!(matches!(
-        GuestLease::from_verified(
-            NET,
-            guest().id(),
-            allocator(),
-            GUEST_RESOURCE,
-            (NOW + 300, NOW + 200),
-            cap(0)
-        ),
-        Err(Error::Decode(DecodeError::InvalidValue {
-            field: "guest lease",
-            ..
-        }))
-    ));
-    let mut foreign = State::new([0x5b; 6], host().id(), REALM).unwrap();
-    assert!(matches!(
-        foreign.set_guest_leases(vec![lease]),
-        Err(Error::Decode(DecodeError::InvalidValue {
-            field: "guest lease",
-            ..
-        }))
-    ));
-    // One Guest never keeps two leases under the same cap reference.
-    assert!(matches!(
-        state.set_guest_leases(vec![lease, guest_lease(0, guest().id(), NOW + 300)]),
-        Err(Error::Decode(DecodeError::InvalidValue {
-            field: "guest lease",
-            ..
-        }))
-    ));
-
-    state.set_guest_leases(vec![lease]).unwrap();
     let claim = state
-        .propose(
+        .propose_guest_with_preference(
             &host(),
             &lab.gov,
-            allocation(POOL_GUEST, cap(0)),
-            Some(guest().id()),
+            guest().public(),
+            POOL_GUEST,
+            DynamicPreference::default(),
+            NOW + 200,
             NOW,
             0,
         )
         .unwrap();
     assert_eq!(claim.node, guest().id());
     assert_eq!(claim.kind, AddressClaimKind::Guest);
-    assert_eq!(claim.authority_proof, cap(0));
-    // min(pool 300s, GuestPolicy 120s, lease 200s)
+    assert_eq!(
+        claim.authority_proof,
+        guest_address_proof(NET, &guest().public(), POOL_GUEST).unwrap()
+    );
+    // min(pool 300s, declaration 120s)
     assert_eq!(claim.valid_until, NOW + 120);
     state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
     assert_eq!(state.owner(claim.address), Some(guest().id()));
-    // One family alone is no dual-stack pair yet.
-    assert!(matches!(
-        state.guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW),
-        Err(Error::Rpc(crate::RpcFailure::ManagementGuestAddressPending))
-    ));
+    assert!(state.guest_address_at(claim.address, &lab.gov, NOW).is_some());
 
-    let mut longer = claimed;
-    longer.valid_until = NOW + 201;
+    // 超过声明期限的签名声明不能匹配当前声明，也不能通过授权。
+    let mut longer = claim.fields();
+    longer.valid_until = NOW + 121;
     longer.generation = 2;
     assert!(matches!(
         state.accept(
@@ -1241,255 +1193,80 @@ fn guest_lease_is_minted_locally_and_bounded() {
             NOW,
             OBSERVE_MS
         ),
-        Err(Error::Ipam(IpamError::GuestLeaseExceeded))
-    ));
-    // A Guest is never a formal member, and a member never becomes one by claiming.
-    state
-        .set_guest_leases(vec![lease, guest_lease(1, host().id(), NOW + 200)])
-        .unwrap();
-    let mut member_guest = fields(&lab.gov, POOL_GUEST, host().id(), "10.9.0.6");
-    member_guest.kind = AddressClaimKind::Guest;
-    member_guest.valid_until = NOW + 60;
-    member_guest.authority_proof = cap(1);
-    assert!(matches!(
-        state.accept(
-            AddressClaim::signed(&host(), member_guest).unwrap(),
-            &lab.gov,
-            NOW,
-            OBSERVE_MS
-        ),
-        Err(Error::Ipam(IpamError::GuestIsMember))
-    ));
-}
-
-#[test]
-fn one_guest_keeps_an_independent_dual_stack_pair_per_cap() {
-    let lab = lab();
-    let mut state = State::new(NET, host().id(), REALM).unwrap();
-    // The cap reference is bounded and domain separated from every grant OpId.
-    assert!(matches!(
-        guest_proof(NET, GUEST_GRANT, MAX_CAP_INDEX),
-        Err(Error::Decode(DecodeError::InvalidValue {
-            field: "guest proof",
-            ..
-        }))
-    ));
-    assert!(matches!(
-        guest_proof([0; 6], GUEST_GRANT, 0),
-        Err(Error::Decode(DecodeError::InvalidValue {
-            field: "guest proof",
-            ..
-        }))
-    ));
-    assert!(matches!(
-        guest_proof(NET, [0; 32], 0),
-        Err(Error::Decode(DecodeError::InvalidValue {
-            field: "guest proof",
-            ..
-        }))
-    ));
-    assert_ne!(cap(0), cap(1));
-    state
-        .set_guest_leases(vec![
-            guest_lease(0, guest().id(), NOW + 200),
-            guest_lease(1, guest().id(), NOW + 200),
-        ])
-        .unwrap();
-    let mut addresses = vec![];
-    for (index, pool) in [(0, POOL_GUEST), (0, POOL_GUEST6), (1, POOL_GUEST), (1, POOL_GUEST6)] {
-        let claim = state
-            .propose(
-                &host(),
-                &lab.gov,
-                allocation(pool, cap(index)),
-                Some(guest().id()),
-                NOW,
-                0,
-            )
-            .unwrap();
-        assert_eq!(claim.authority_proof, cap(index));
-        addresses.push(claim.address);
-    }
-    addresses.sort();
-    addresses.dedup();
-    assert_eq!(addresses.len(), 4);
-    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
-    assert_eq!(state.active().len(), 4);
-
-    let (v4, v6) = state
-        .guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW)
-        .unwrap();
-    let (other4, other6) = state
-        .guest_addresses(cap(1), guest().id(), allocator(), &lab.gov, NOW)
-        .unwrap();
-    assert!(!v4.is_unspecified() && !v6.is_unspecified());
-    assert_ne!((v4, v6), (other4, other6));
-    let entries = state.active();
-    assert!(
-        entries.iter().any(|entry| entry.address == IpAddr::V4(v4)
-            && entry.node == guest().id()
-            && entry.authority_proof == cap(0))
-    );
-    assert!(
-        entries
-            .iter()
-            .any(|entry| entry.address == IpAddr::V6(v6) && entry.authority_proof == cap(0))
-    );
-
-    // Another cap reference, allocator or node never borrows this pair.
-    for (proof, node, signer) in [
-        (cap(2), guest().id(), allocator()),
-        (cap(0), peer().id(), allocator()),
-        (cap(0), guest().id(), management::principal_id(&peer().public())),
-    ] {
-        assert!(matches!(
-            state.guest_addresses(proof, node, signer, &lab.gov, NOW),
-            Err(Error::Rpc(crate::RpcFailure::ManagementGuestAddressPending))
-        ));
-    }
-}
-
-#[test]
-fn withdrawing_one_cap_lease_keeps_the_other_cap() {
-    let lab = lab();
-    let mut state = State::new(NET, host().id(), REALM).unwrap();
-    let leases = [
-        guest_lease(0, guest().id(), NOW + 200),
-        guest_lease(1, guest().id(), NOW + 200),
-    ];
-    state.set_guest_leases(leases.to_vec()).unwrap();
-    for (index, pool) in [(0, POOL_GUEST), (0, POOL_GUEST6), (1, POOL_GUEST), (1, POOL_GUEST6)] {
-        state
-            .propose(
-                &host(),
-                &lab.gov,
-                allocation(pool, cap(index)),
-                Some(guest().id()),
-                NOW,
-                0,
-            )
-            .unwrap();
-    }
-    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
-    assert_eq!(state.active().len(), 4);
-
-    state.set_guest_leases(vec![leases[0]]).unwrap();
-    state.tick(&lab.gov, NOW, OBSERVE_MS + 1).unwrap();
-    assert!(
-        state
-            .guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW)
-            .is_ok()
-    );
-    assert!(matches!(
-        state.guest_addresses(cap(1), guest().id(), allocator(), &lab.gov, NOW),
-        Err(Error::Rpc(crate::RpcFailure::ManagementGuestAddressPending))
-    ));
-    let withdrawn: Vec<Phase> = state
-        .entries()
-        .iter()
-        .filter(|entry| entry.authority_proof == cap(1))
-        .map(|entry| entry.phase)
-        .collect();
-    assert_eq!(withdrawn, vec![Phase::Released, Phase::Released]);
-    assert_eq!(state.active().len(), 2);
-}
-
-#[test]
-fn guest_address_authority_needs_the_verified_cap_reference() {
-    let mut lab = lab();
-    let mut sequence = 200;
-    let mut state = State::new(NET, host().id(), REALM).unwrap();
-    state
-        .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
-        .unwrap();
-    let mut base = fields(&lab.gov, POOL_GUEST, guest().id(), "10.9.0.9");
-    base.kind = AddressClaimKind::Guest;
-    base.valid_until = NOW + 60;
-    base.authority_proof = cap(0);
-    // Only the lease's allocator may sign for this cap reference.
-    assert!(matches!(
-        state.accept(AddressClaim::signed(&peer(), base).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Ipam(IpamError::GuestAllocator))
-    ));
-    assert!(matches!(
-        state.propose(
-            &peer(),
-            &lab.gov,
-            allocation(POOL_GUEST, cap(0)),
-            Some(guest().id()),
-            NOW,
-            0
-        ),
-        Err(Error::Ipam(IpamError::GuestAllocator))
-    ));
-    // An unknown cap reference is no authority even for the real allocator.
-    let mut unknown = base;
-    unknown.authority_proof = cap(2);
-    assert!(matches!(
-        state.accept(AddressClaim::signed(&host(), unknown).unwrap(), &lab.gov, NOW, 0),
         Err(Error::Ipam(IpamError::GuestLeaseMissing))
     ));
-    // A signer outside the current managed member set never gets Guest authority.
+
+    // 非成员且持有池分配权限的签名者可签发声明地址；权限撤销后立即拒绝。
+    let mut unsigned = fields(&lab.gov, POOL_GUEST, peer().id(), "10.9.0.9");
+    unsigned.kind = AddressClaimKind::Guest;
+    unsigned.valid_until = NOW + 60;
+    unsigned.authority_proof = claim.authority_proof;
     assert!(matches!(
-        state.accept(AddressClaim::signed(&admin(), base).unwrap(), &lab.gov, NOW, 0),
+        state.accept(AddressClaim::signed(&admin(), unsigned).unwrap(), &lab.gov, NOW, 0),
         Err(Error::ManagementState(ManagementStateError::NotAMember))
     ));
-    // A data member without allocate_addresses on this pool is refused as well.
     seal(
         &mut lab.gov,
-        &mut sequence,
+        &mut seq,
         Action::RevokeCapability(RevokeCapability { grant: lab.third_cap }),
     );
     assert!(matches!(
-        state.accept(AddressClaim::signed(&third(), base).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Governance(GovernanceError::MissingPermission))
-    ));
-    assert!(matches!(
-        state.propose(
+        state.propose_guest_with_preference(
             &third(),
             &lab.gov,
-            allocation(POOL_GUEST, cap(0)),
-            Some(guest().id()),
+            guest().public(),
+            POOL_GUEST,
+            DynamicPreference::default(),
+            NOW + 100,
             NOW,
             0
         ),
         Err(Error::Governance(GovernanceError::MissingPermission))
-    ));
-    // The ordinary Dynamic path still needs its own exact Root grant.
-    let mut dynamic = fields(&lab.gov, POOL4, peer().id(), "10.0.0.9");
-    dynamic.authority_proof = cap(0);
-    assert!(matches!(
-        state.accept(AddressClaim::signed(&peer(), dynamic).unwrap(), &lab.gov, NOW, 0),
-        Err(Error::Governance(GovernanceError::InvalidProof))
     ));
 }
 
 #[test]
 fn image_rejects_unknown_format_and_restores_proof_scoped_floors() {
-    let lab = lab();
+    let mut lab = lab();
     let mut state = State::new(NET, host().id(), REALM).unwrap();
-    let leases = || {
-        vec![
-            guest_lease(0, guest().id(), NOW + 200),
-            guest_lease(1, guest().id(), NOW + 200),
-        ]
-    };
-    state.set_guest_leases(leases()).unwrap();
-    for index in [0, 1] {
+    let mut seq = 190;
+    for (claim, pool, valid_until) in [
+        (GUEST_CLAIM, POOL_GUEST, NOW + 200),
+        (AddressClaimId::new([0x52; 32]).unwrap(), POOL_GUEST6, NOW + 400),
+    ] {
+        seal(
+            &mut lab.gov,
+            &mut seq,
+            Action::SetGuestAddress(SetGuestAddress {
+                claim,
+                realm: REALM,
+                pool,
+                guest_public: guest().public(),
+                guest_address: None,
+                generation: 1,
+                valid_until,
+            }),
+        );
+    }
+    for (pool, valid_until) in [(POOL_GUEST, NOW + 200), (POOL_GUEST6, NOW + 400)] {
         state
-            .propose(
+            .propose_guest_with_preference(
                 &host(),
                 &lab.gov,
-                allocation(POOL_GUEST, cap(index)),
-                Some(guest().id()),
+                guest().public(),
+                pool,
+                DynamicPreference::default(),
+                valid_until,
                 NOW,
                 0,
             )
             .unwrap();
     }
-    let mut expected = vec![(cap(0), 1), (cap(1), 1)];
+    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
+    assert_eq!(state.active().len(), 2);
+    let mut expected = floor_proofs(&state);
     expected.sort();
-    assert_eq!(floor_proofs(&state), expected);
+    assert_eq!(expected.len(), 2);
 
     let image = state.encode_store().unwrap();
     assert_eq!(&image[..4], &b"IPAM"[..]);
@@ -1510,40 +1287,8 @@ fn image_rejects_unknown_format_and_restores_proof_scoped_floors() {
     ));
     let mut restored = State::decode_store(&image, &lab.gov, host().id(), REALM, NOW, 0).unwrap();
     assert_eq!(floor_proofs(&restored), expected);
-    // A restored row keeps its floor but not an unverified lease, so it is terminal.
-    assert!(restored.entries().iter().all(|entry| entry.phase == Phase::Released));
-    assert!(matches!(
-        restored.guest_addresses(cap(0), guest().id(), allocator(), &lab.gov, NOW),
-        Err(Error::Rpc(crate::RpcFailure::ManagementGuestAddressPending))
-    ));
-
-    restored.set_guest_leases(leases()).unwrap();
-    // A new generation supersedes only its own cap reference.
-    let next = restored
-        .propose(
-            &host(),
-            &lab.gov,
-            allocation(POOL_GUEST, cap(0)),
-            Some(guest().id()),
-            NOW,
-            OBSERVE_MS,
-        )
-        .unwrap();
-    assert_eq!((next.authority_proof, next.generation), (cap(0), 2));
-    let mut expected = vec![(cap(0), 2), (cap(1), 1)];
-    expected.sort();
-    assert_eq!(floor_proofs(&restored), expected);
-    let other = restored
-        .propose(
-            &host(),
-            &lab.gov,
-            allocation(POOL_GUEST, cap(1)),
-            Some(guest().id()),
-            NOW,
-            OBSERVE_MS,
-        )
-        .unwrap();
-    assert_eq!((other.authority_proof, other.generation), (cap(1), 2));
+    restored.tick(&lab.gov, NOW, OBSERVE_MS * 2).unwrap();
+    assert_eq!(restored.active().len(), 2);
     restored.ensure_successor(&state).unwrap();
 }
 
@@ -1587,108 +1332,38 @@ fn a_failed_proposal_publishes_no_placeholder_floor() {
 }
 
 #[test]
-fn expired_guest_lease_reclaims_only_its_own_terminal_rows_and_floor() {
-    let lab = lab();
-    let mut state = State::new(NET, host().id(), REALM).unwrap();
-    // Both local leases expire now; only cap 1's signed Grant outlives them.
-    let leases = [
-        bounded_lease(0, guest().id(), NOW + 200, NOW + 200),
-        bounded_lease(1, guest().id(), NOW + 200, NOW + 400),
-    ];
-    state.set_guest_leases(leases.to_vec()).unwrap();
-    for (index, pool) in [(0, POOL_GUEST), (0, POOL_GUEST6), (1, POOL_GUEST), (1, POOL_GUEST6)] {
-        state
-            .propose(
-                &host(),
-                &lab.gov,
-                allocation(pool, cap(index)),
-                Some(guest().id()),
-                NOW,
-                0,
-            )
-            .unwrap();
-    }
-    state.tick(&lab.gov, NOW, OBSERVE_MS).unwrap();
-    assert_eq!(state.active().len(), 4);
-
-    // At cap 0's Grant bound only that cap is reclaimed; cap 1 keeps its floor because
-    // its signed Grant is still live even though its local lease is gone.
-    state.tick(&lab.gov, NOW + 200, OBSERVE_MS + 1).unwrap();
-    assert!(state.claims.values().all(|slot| slot.claim.authority_proof == cap(1)));
-    assert_eq!(state.floors.len(), 2);
-    let mut proofs = floor_proofs(&state);
-    proofs.dedup();
-    assert_eq!(proofs, vec![(cap(1), 1)]);
-    assert!(state.leases.is_empty());
-    assert!(matches!(
-        state.propose(
-            &host(),
-            &lab.gov,
-            allocation(POOL_GUEST, cap(0)),
-            Some(guest().id()),
-            NOW + 200,
-            OBSERVE_MS + 1
-        ),
-        Err(Error::Ipam(IpamError::GuestLeaseMissing))
-    ));
-
-    // The image round-trips without the reclaimed cap and keeps the surviving floor.
-    let image = state.encode_store().unwrap();
-    let restored = State::decode_store(&image, &lab.gov, host().id(), REALM, NOW + 200, OBSERVE_MS + 1).unwrap();
-    assert_eq!(restored.claims.len(), 2);
-    let mut proofs = floor_proofs(&restored);
-    proofs.dedup();
-    assert_eq!(proofs, vec![(cap(1), 1)]);
-
-    // A re-minted local lease under the same live Grant continues the same generation
-    // lineage: the floor was retained for exactly this reason.
-    state
-        .set_guest_leases(vec![bounded_lease(1, guest().id(), NOW + 350, NOW + 400)])
-        .unwrap();
-    let next = state
-        .propose(
-            &host(),
-            &lab.gov,
-            allocation(POOL_GUEST, cap(1)),
-            Some(guest().id()),
-            NOW + 200,
-            OBSERVE_MS + 1,
-        )
-        .unwrap();
-    assert_eq!((next.authority_proof, next.generation), (cap(1), 2));
-
-    // Only cap 1's immutable Grant bound reclaims the rest, including its lease fact.
-    state.tick(&lab.gov, NOW + 400, OBSERVE_MS + 2).unwrap();
-    assert!(state.claims.is_empty());
-    assert!(state.floors.is_empty());
-    assert!(state.leases.is_empty());
-    // An already expired lease is never installed again.
-    state
-        .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
-        .unwrap();
-    assert!(state.leases.is_empty());
-}
-
-#[test]
 fn only_an_expired_bounded_floor_may_disappear_from_a_successor() {
-    let lab = lab();
+    let mut lab = lab();
     let mut state = State::new(NET, host().id(), REALM).unwrap();
+    let mut seq = 200;
+    seal(
+        &mut lab.gov,
+        &mut seq,
+        Action::SetGuestAddress(SetGuestAddress {
+            claim: GUEST_CLAIM,
+            realm: REALM,
+            pool: POOL_GUEST,
+            guest_public: guest().public(),
+            guest_address: None,
+            generation: 1,
+            valid_until: NOW + 200,
+        }),
+    );
     state
-        .set_guest_leases(vec![guest_lease(0, guest().id(), NOW + 200)])
-        .unwrap();
-    state
-        .propose(
+        .propose_guest_with_preference(
             &host(),
             &lab.gov,
-            allocation(POOL_GUEST, cap(0)),
-            Some(guest().id()),
+            guest().public(),
+            POOL_GUEST,
+            DynamicPreference::default(),
+            NOW + 200,
             NOW,
             0,
         )
         .unwrap();
     let before = state.clone();
 
-    // Ahead of the signed-Grant bound, dropping the floor is still a regression.
+    // Ahead of the declaration bound, dropping the floor is still a regression.
     let mut early = before.clone();
     early.floors.clear();
     assert!(matches!(

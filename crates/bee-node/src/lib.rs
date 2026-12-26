@@ -84,8 +84,6 @@ mod install_fault;
 #[cfg(all(target_os = "linux", feature = "isolated-kernel-fixture"))]
 pub mod joint;
 #[cfg(any(target_os = "linux", windows))]
-pub mod l3;
-#[cfg(any(target_os = "linux", windows))]
 pub mod management;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod management_rpc;
@@ -93,6 +91,8 @@ pub mod management_rpc;
 pub mod member_control;
 #[cfg(any(target_os = "linux", windows))]
 pub mod member_status;
+#[cfg(any(target_os = "linux", windows))]
+pub mod peer_session;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub use management_rpc::valid_request_key;
 pub mod metrics;

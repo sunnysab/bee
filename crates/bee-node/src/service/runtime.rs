@@ -22,8 +22,8 @@ use super::{bridge::Bridge, member_config, *};
 use crate::Limits;
 use crate::management_rpc::{Hex, RoutingObservation};
 use crate::member_control::{
-    LocalExposed, LocalExposureStatus, LocalExposureStopped, LocalGuestStatus, LocalProxyBackend, LocalProxyStarted,
-    LocalProxyStatus, LocalProxyStopped,
+    LocalExposed, LocalExposureStatus, LocalExposureStopped, LocalProxyBackend, LocalProxyStarted, LocalProxyStatus,
+    LocalProxyStopped,
 };
 use crate::member_status::{
     AutonomyResourcesStatus, BridgeStatus, EnabledTopologyStatus, LocalNodeGossipStatus, MemberStatistics,
@@ -50,11 +50,6 @@ const MAX_JSON: usize = 64 * 1024;
 pub(super) fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v.get(k)
         .and_then(Value::as_str)
-        .ok_or(Error::Rpc(RpcFailure::InvalidArgument))
-}
-pub(super) fn number(v: &Value, k: &str) -> Result<u64> {
-    v.get(k)
-        .and_then(Value::as_u64)
         .ok_or(Error::Rpc(RpcFailure::InvalidArgument))
 }
 pub(super) fn keys(v: &Value, allowed: &[&str]) -> Result<()> {
@@ -444,10 +439,6 @@ async fn serve_config(
         routing,
         signer,
         bootstraps,
-        guest_bind,
-        guest_l3_bind,
-        guest_l3_targets,
-        guest_l3_relay_binds,
         guest_publications,
         dns: dns_bind,
         ..
@@ -615,7 +606,7 @@ async fn serve_config(
     let service_dir = directory.join("service");
     node.enable_service_plane(&service_dir, initialize, initial, 0)?;
     let mut last_host_mtu = None;
-    let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, guest_bind, guest_l3_bind, initialized, |node, guest| {
+    let (mut bridge, mut guest) = open_initialized_service(&mut node, &directory, initialize, initialized, |node| {
         for (ticket, endpoints) in bootstraps {
             node.add_bootstrap(ticket, endpoints, initial, 0)?;
         }
@@ -632,7 +623,10 @@ async fn serve_config(
             }
             node.dataplane = Some(selection);
         }
-        let guest_policy = guest.as_ref().and(host.as_ref()).cloned();
+        let guest = match host.as_ref() {
+            Some(policy) => Some(super::guest::member::Member::open(node, policy.clone())?),
+            None => None,
+        };
         let bridge = match host {
             Some(policy) => {
                 let mtu = if node.transports.tcp_only {
@@ -650,21 +644,6 @@ async fn serve_config(
             }
             None => Bridge::default(),
         };
-        #[cfg(any(target_os = "linux", windows))]
-        if !guest_l3_relay_binds.is_empty() {
-            node.set_guest_gateway_binds(guest_l3_relay_binds.clone())?;
-        }
-        let guest = guest.map(|(bind, budget, l3_bind)| {
-            let policy = guest_policy.ok_or(Error::Guest(bee_core::GuestError::HostRequiresHostMode))?;
-            super::guest::member::Member::open(
-                node,
-                bind,
-                l3_bind,
-                budget,
-                policy,
-                guest_l3_targets.clone(),
-            )
-        }).transpose()?;
         Ok((bridge, guest))
     })?;
     bridge.set_local_multicast(multicast);
@@ -699,7 +678,7 @@ async fn serve_config(
                     dns_published.publish(&node, server, []);
                 }
                 if let Some(permit) = &node.native_io.native { permit.check()?; }
-                if bridge.prepare(&mut node, now)? {
+                if bridge.prepare(&mut node, wall, now)? {
                     if let Some(server) = &dns {
                         dns_published.publish(&node, server, []);
                     }
@@ -767,7 +746,7 @@ async fn serve_config(
         )
     };
     let startup_wall = wall()?;
-    let mut ready = emit_startup(host_mode, &mut node, |node| bridge.prepare(node, now), |node, event| publish_startup(event, node, startup_wall))?;
+    let mut ready = emit_startup(host_mode, &mut node, |node| bridge.prepare(node, startup_wall, now), |node, event| publish_startup(event, node, startup_wall))?;
 
         while !stop {
             inputs.check().await?;
@@ -1135,27 +1114,6 @@ async fn serve_config(
                                         })
                                         .ok_or(Error::Rpc(RpcFailure::NotFound));
                                     LocalOutcome::Deferred(local_success(&id, result, bee_control_protocol::proto::response::Outcome::LocalProxyStatus))
-                                }
-                                Command::GuestResource(params) => LocalOutcome::Deferred(
-                                    local_success(&id, Ok(local::guest_resource(&node, &params)), bee_control_protocol::proto::response::Outcome::LocalGuestResource),
-                                ),
-                                Command::GuestGrant(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::guest_grant(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalGuestGrant)),
-                                Command::GuestBundle(params) => LocalOutcome::Deferred(local_success(
-                                    &id,
-                                    local::guest_bundle(&mut node, &params, wall, now),
-                                 bee_control_protocol::proto::response::Outcome::LocalGuestBundle)),
-                                Command::GuestStatus => {
-                                    let status = guest
-                                        .as_ref()
-                                        .map(|active| active.status())
-                                        .unwrap_or_else(|| LocalGuestStatus::Disabled {
-                                            enabled: false,
-                                            bindings: Vec::new(),
-                                        });
-                                    LocalOutcome::Deferred(local_success(&id, Ok(status), bee_control_protocol::proto::response::Outcome::LocalGuestStatus))
                                 }
                                 Command::ExposureLease(params) => LocalOutcome::Deferred(local_success(
                                     &id,
@@ -2260,7 +2218,6 @@ mod tests {
                 json!(["127.0.0.1:47817", "127.0.0.1:47817"]),
                 "BAD_BIND_ADDRESSES: $.bind[1]",
             ),
-            ("guest_bind", json!("private invalid address"), "$.guest_bind"),
         ] {
             let mut invalid = config.clone();
             invalid[key] = value;
@@ -2288,21 +2245,6 @@ mod tests {
         assert!(error.ends_with("BAD_BIND_ADDRESSES: $.bind[0]"), "{error}");
         assert!(!control_socket.exists());
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
-
-        // The permit-less guest control plane stays on loopback, so a wildcard and an ordinary
-        // off-host unicast address are both refused at their own configuration location.
-        for guest in ["0.0.0.0:40001", "192.0.2.10:40001"] {
-            invalid["bind"] = json!(["127.0.0.1:0"]);
-            invalid["guest_bind"] = json!(guest);
-            write_protected(&config_path, toml_edit::ser::to_string(&invalid).unwrap().as_bytes());
-            let error = run_userspace(&config_path, None).unwrap_err().to_string();
-            assert!(
-                error.ends_with("GUEST_HOST_REQUIRES_HOST_MODE: $.guest_bind"),
-                "{error}"
-            );
-            assert!(!control_socket.exists());
-            assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
-        }
     }
 
     #[test]
@@ -2760,45 +2702,6 @@ mod tests {
                 event == "ready"
             );
         }
-    }
-
-    #[test]
-    fn guest_device_failure_keeps_first_start_marker_and_reopens_ledger() {
-        let directory = Dir::new();
-        std::fs::set_permissions(&directory.0, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let marker = first_start_marker(&directory.0).unwrap().unwrap();
-        let mut lab = crate::autonomy::tests::Lab::new(2);
-        let node = &mut lab.nodes[0];
-        let mut initialized = false;
-        let bind = Some("127.0.0.1:0".parse().unwrap());
-        let result = open_initialized_service(
-            node,
-            &directory.0,
-            true,
-            bind,
-            Vec::new(),
-            &mut initialized,
-            |_, guest| {
-                assert!(guest.is_some());
-                Err::<(), _>(Error::Invalid("GUEST_DEVICE_TEST_FAILURE"))
-            },
-        );
-        let error = abandon_first_start(&directory.0, Some(marker), initialized, result.unwrap_err());
-        assert!(matches!(error, Error::Invalid("GUEST_DEVICE_TEST_FAILURE")));
-        assert!(first_start_marker(&directory.0).unwrap().is_none());
-        open_initialized_service(
-            node,
-            &directory.0,
-            false,
-            bind,
-            Vec::new(),
-            &mut initialized,
-            |_, guest| {
-                assert!(guest.is_some());
-                Ok(())
-            },
-        )
-        .unwrap();
     }
 
     #[test]

@@ -56,8 +56,8 @@ pub use crate::membership::{MAX_MEMBER_SLOTS, MAX_MEMBERS};
 pub const MAX_DNS_ALIASES: usize = 256;
 pub const MAX_DIAGNOSTICS: usize = 64;
 pub const MAX_PROOF_DEPTH: usize = 4;
-/// 节点级 Guest 地址声明上限；与 IPAM 的 Guest 租约预算一致。
-pub const MAX_GUEST_ADDRESSES: usize = crate::ipam::MAX_LEASES;
+/// 节点级 Guest 地址声明上限；保持既有治理与检查点容量。
+pub const MAX_GUEST_ADDRESSES: usize = 128;
 
 /// Stable permission bits; every other mask bit is rejected.
 pub const MANAGE_MEMBERS: u16 = 1;

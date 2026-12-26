@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{OwnedDir, bee_command, mode, set_mode, write};
+use common::{OwnedDir, bee_command, set_mode, write};
 use serde_json::{Value, json};
 use std::{
     os::unix::{fs::PermissionsExt, net::UnixListener},
@@ -366,55 +366,6 @@ fn rejoin_import_forwards_the_original_session_and_exact_package() {
         json!({"rejoin_id":id,"package":bee_node::management_rpc::signing_input_base64(package)})
     );
     assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap(), result);
-}
-
-#[test]
-fn guest_bundle_output_is_private_unwrapped_and_not_overwritten() {
-    let dir = OwnedDir::new("bee-mgmt-guest");
-    let output_path = dir.path().join("proof.json");
-    let grant = "12".repeat(32);
-    let args = [
-        "guest",
-        "bundle",
-        "--grant",
-        &grant,
-        "--index",
-        "2",
-        "--output",
-        output_path.to_str().unwrap(),
-    ];
-    let bundle = json!({
-        "format":"bee-guest-bundle-v1",
-        "network":"01".repeat(6),
-        "grant":"02".repeat(32),
-        "cap_index":2,
-        "tickets":["03"],
-        "policies":[],
-    });
-    let result = json!({"bundle":bundle});
-    let (output, request) = rpc(dir.path(), &args, result.clone());
-    assert!(output.status.success());
-    assert_eq!(
-        request,
-        json!({"v":1,"id":"bee-cli","method":"guest.bundle","params":{"grant":grant,"index":2}})
-    );
-    assert_eq!(mode(&output_path), 0o600);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&std::fs::read(&output_path).unwrap()).unwrap(),
-        bundle
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-        json!({"output":output_path})
-    );
-
-    let (output, _) = rpc(dir.path(), &args, json!({"bundle": bundle.clone()}));
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&std::fs::read(&output_path).unwrap()).unwrap(),
-        bundle
-    );
 }
 
 #[test]

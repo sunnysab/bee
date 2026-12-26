@@ -4,7 +4,7 @@
 //! 核对当前治理状态、签发资格、期限和撤销水位。
 
 use crate::identity::{self, Identity};
-use crate::l3::{SubjectKind, guest_id};
+use crate::identity::{SubjectKind, guest_id};
 use crate::management::{Effect, OpId, PERMANENT, RuleId};
 use crate::routing::CidrPrefix;
 use crate::{DecodeError, Error, NetworkId, NodeId, Result, RpcFailure, random};

@@ -136,7 +136,7 @@ impl State {
         priority: u64,
         now: u64,
     ) -> Result<()> {
-        self.manager.ready(view, now)?;
+        self.manager.ready_peering(view, now)?;
         self.manager.set_path_mtu(view.path, mtu)?;
         self.manager.prioritize(view.path, priority)
     }

@@ -22,6 +22,51 @@
 pub(super) use crate::management_rpc::{AuditMethod as Method, AuditOutcome as Outcome, AuditReason as Reason};
 use bee_core::{Error, Result};
 use serde::{Deserialize, Serialize};
+
+/// 审计日志中的方法标签：当前方法沿用公开枚举，已退役方法仅用于只读解析既有日志，
+/// 不能进入请求分派，也不作为公开枚举变体暴露。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogMethod {
+    Active(Method),
+    Retired(RetiredMethod),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetiredMethod {
+    GuestGrant,
+    GuestRevoke,
+}
+
+impl LogMethod {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Active(method) => method.name(),
+            Self::Retired(RetiredMethod::GuestGrant) => "guest.grant",
+            Self::Retired(RetiredMethod::GuestRevoke) => "guest.revoke",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        Method::parse(name).map(Self::Active).or(match name {
+            "guest.grant" => Some(Self::Retired(RetiredMethod::GuestGrant)),
+            "guest.revoke" => Some(Self::Retired(RetiredMethod::GuestRevoke)),
+            _ => None,
+        })
+    }
+}
+
+impl Serialize for LogMethod {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for LogMethod {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::parse(&name).ok_or_else(|| serde::de::Error::custom("unknown audit method"))
+    }
+}
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::{CString, OsStr},
@@ -100,7 +145,7 @@ pub(super) struct Record {
     pub(super) seq: u64,
     pub(super) wall: u64,
     pub(super) principal: [u8; 32],
-    pub(super) method: Method,
+    method: LogMethod,
     pub(super) outcome: Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) attempt: Option<u64>,
@@ -109,6 +154,10 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub(super) fn method_name(&self) -> &'static str {
+        self.method.name()
+    }
+
     fn valid(&self) -> bool {
         if self.seq == 0 || self.principal == [0; 32] {
             return false;
@@ -124,7 +173,7 @@ impl Record {
 /// 尚未写终态的 attempt，用于关联同主体、同方法的终态。
 struct Open {
     principal: [u8; 32],
-    method: Method,
+    method: LogMethod,
 }
 
 /// 独占打开的审计日志；`open` 完成校验，`append` 是唯一写入入口。
@@ -331,7 +380,7 @@ impl Audit {
             seq,
             wall: event.wall,
             principal: event.principal,
-            method: event.method,
+            method: LogMethod::Active(event.method),
             outcome,
             attempt,
             reason,

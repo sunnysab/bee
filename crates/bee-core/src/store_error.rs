@@ -9,14 +9,6 @@ pub enum StoreError {
     ManagementExists,
     #[error("management state is locked")]
     ManagementLocked,
-    #[error("guest budget context mismatch")]
-    GuestBudgetContext,
-    #[error("guest budget already exists")]
-    GuestBudgetExists,
-    #[error("guest budget is locked")]
-    GuestBudgetLocked,
-    #[error("guest budget limit mismatch")]
-    GuestBudgetLimitMismatch,
     #[error("IP address management context mismatch")]
     IpamContext,
     #[error("IP address management state already exists")]
@@ -29,10 +21,6 @@ pub enum StoreError {
     ManagementCorrupt,
     #[error("management binding is invalid")]
     ManagementBindingInvalid,
-    #[error("guest budget is corrupt")]
-    GuestBudgetCorrupt,
-    #[error("guest budget recovery is required")]
-    GuestBudgetRecoveryRequired,
     #[error("IP address management recovery is required")]
     IpamRecoveryRequired,
     #[error("IP address management state is poisoned")]
@@ -41,24 +29,14 @@ pub enum StoreError {
     IpamCorrupt,
     #[error("management state format is incompatible")]
     ManagementFormatIncompatible,
-    #[error("guest budget format is incompatible")]
-    GuestBudgetFormatIncompatible,
     #[error("IP address management format is incompatible")]
     IpamFormatIncompatible,
     #[error("management state is required")]
     ManagementRequired,
-    #[error("guest budget is required")]
-    GuestBudgetRequired,
     #[error("IP address management state is required")]
     IpamStateRequired,
     #[error("management state generation exhausted")]
     ManagementGenerationExhausted,
-    #[error("guest budget generation exhausted")]
-    GuestBudgetGenerationExhausted,
-    #[error("guest budget tombstones are full")]
-    GuestBudgetTombstonesFull,
-    #[error("guest budget overflow")]
-    GuestBudgetOverflow,
     #[error("IP address management generation exhausted")]
     IpamGenerationExhausted,
     #[error("management state image is too large")]
@@ -67,12 +45,8 @@ pub enum StoreError {
     IpamImageTooLarge,
     #[error("management state is unsafe")]
     UnsafeManagement,
-    #[error("guest budget is unsafe")]
-    UnsafeGuestBudget,
     #[error("IP address management state is unsafe")]
     UnsafeIpam,
-    #[error("guest budget has been retired")]
-    GuestBudgetRetired,
     #[error("route floor store is corrupt")]
     RouteFloorStoreCorrupt,
     #[error("service state is corrupt")]

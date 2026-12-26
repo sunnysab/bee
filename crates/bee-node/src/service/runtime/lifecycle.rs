@@ -1,11 +1,10 @@
 //! 常驻服务首次启动标记、启动事件和退出信号。
 use super::emit;
+use crate::Node;
 use crate::service::NodeEvent;
-use crate::{Node, service::GUEST_BUDGET};
 use bee_core::{Error, Result};
 use std::{
     fs::{self, OpenOptions},
-    net::SocketAddr,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -180,34 +179,14 @@ pub(super) fn abandon_first_start(
 
 pub(super) fn open_initialized_service<T>(
     node: &mut Node,
-    directory: &Path,
-    initialize: bool,
-    guest_bind: Option<SocketAddr>,
-    guest_l3_bind: Vec<SocketAddr>,
+    _directory: &Path,
+    _initialize: bool,
     initialized: &mut bool,
-    open: impl FnOnce(
-        &mut Node,
-        Option<(
-            Option<SocketAddr>,
-            Option<super::guest::budget::Ledger>,
-            Vec<SocketAddr>,
-        )>,
-    ) -> Result<T>,
+    open: impl FnOnce(&mut Node) -> Result<T>,
 ) -> Result<T> {
-    let budget = guest_bind
-        .map(|_| {
-            super::guest::budget::Ledger::open(
-                &directory.join("service").join(GUEST_BUDGET),
-                node.trust.network,
-                node.id(),
-                initialize,
-            )
-        })
-        .transpose()?;
-    let guest = (guest_bind.is_some() || !guest_l3_bind.is_empty()).then_some((guest_bind, budget, guest_l3_bind));
     // 必需的持久状态已建立，后续设备或监听失败时用原状态启动。
     *initialized = true;
-    open(node, guest)
+    open(node)
 }
 
 pub(super) fn emit_startup(

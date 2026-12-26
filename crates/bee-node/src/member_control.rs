@@ -3,10 +3,10 @@
 //! 信封、错误体与字段上限由 `bee-control-protocol` 的 v2 消息定义；这里只定义本地成员
 //! 控制自己的方法名、参数和结果，服务端与 CLI 共用这些记录。
 
-use crate::management_rpc::{BenchStatus, GuestBundle, Hex};
+use crate::management_rpc::{BenchStatus, Hex};
 use bee_core::{Error, Result, RpcFailure};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 /// 读取成员本地状态。
 pub const STATUS_METHOD: &str = "local.status";
@@ -46,14 +46,6 @@ pub const PROXY_METHOD: &str = "local.proxy";
 pub const STOP_PROXY_METHOD: &str = "local.stop_proxy";
 /// 读取本地服务代理状态。
 pub const PROXY_STATUS_METHOD: &str = "local.proxy_status";
-/// 计算 Guest 本地服务资源 ID。
-pub const GUEST_RESOURCE_METHOD: &str = "local.guest_resource";
-/// 提交 Guest 授权。
-pub const GUEST_GRANT_METHOD: &str = "local.guest_grant";
-/// 读取 Guest 授权包。
-pub const GUEST_BUNDLE_METHOD: &str = "local.guest_bundle";
-/// 读取成员侧 Guest 转发状态。
-pub const GUEST_STATUS_METHOD: &str = "local.guest_status";
 /// 提交 Exposure 租约。
 pub const EXPOSURE_LEASE_METHOD: &str = "local.exposure_lease";
 /// 启动 Exposure 监听。
@@ -64,7 +56,7 @@ pub const STOP_EXPOSURE_METHOD: &str = "local.stop_exposure";
 pub const EXPOSURE_STATUS_METHOD: &str = "local.exposure_status";
 /// 提交服务撤销。
 pub const WITHDRAW_METHOD: &str = "local.withdraw";
-/// 提交 Guest 撤销。
+/// 提交 Exposure 撤销。
 pub const REVOKE_METHOD: &str = "local.revoke";
 
 /// `local.stop` 的结果；此时成员已完成清理。
@@ -191,27 +183,6 @@ pub struct ServiceParams {
     pub service: Hex<16>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GuestResourceParams {
-    pub guest: Hex<32>,
-    pub local_service: Hex<16>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GuestGrantParams {
-    pub body: EncodedBody,
-    pub expires: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GuestBundleParams {
-    pub grant: Hex<32>,
-    pub index: usize,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureLeaseParams {
@@ -336,54 +307,6 @@ pub struct LocalCandidate {
 #[serde(deny_unknown_fields)]
 pub struct LocalCandidates {
     pub items: Vec<LocalCandidate>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LocalGuestResource {
-    pub id: Hex<16>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LocalGuestBundle {
-    pub bundle: GuestBundle,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LocalGuestBinding {
-    pub grant: String,
-    pub index: usize,
-    pub guest: String,
-    pub direction: u8,
-    pub port: u16,
-    pub guest4: Ipv4Addr,
-    pub member4: Ipv4Addr,
-    pub guest6: Ipv6Addr,
-    pub member6: Ipv6Addr,
-    pub proxies: usize,
-    pub healthy_backends: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum LocalGuestStatus {
-    Disabled {
-        enabled: bool,
-        bindings: Vec<LocalGuestBinding>,
-    },
-    Enabled {
-        enabled: bool,
-        listen: Option<SocketAddr>,
-        clients: usize,
-        active_flows: usize,
-        backpressure_drops: u64,
-        rejected: u64,
-        last_error: Option<String>,
-        tun: String,
-        bindings: Vec<LocalGuestBinding>,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

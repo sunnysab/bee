@@ -107,7 +107,7 @@ impl State {
             entry.released.is_none()
                 && entry.address.valid_until > at
                 && (crate::identity::node_id(&entry.address.guest_public) == *node
-                    || crate::l3::guest_id(self.network, &entry.address.guest_public) == *node)
+                    || crate::identity::guest_id(self.network, &entry.address.guest_public) == *node)
         })
     }
 

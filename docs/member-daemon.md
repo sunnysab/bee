@@ -15,7 +15,7 @@
 | `identity_file`、`ticket_file`、`roots` | 身份、成员票据及 1–4 个受信 Authority 公钥；票据必须匹配身份和受信根 |
 | `state_dir`、`initialize` | 成员状态目录和首次初始化标记；已有状态的使用和恢复见[运行与恢复](operations.md) |
 | `alias` | 本机别名，缺省为 `bee` |
-| `bind`、`listen_port`、`family_preference`、`interfaces` | Mesh UDP 监听与接口策略；支持 `IP:PORT` 或 `IFACE:PORT`，详见[连通性](member-connectivity.md) |
+| `bind`、`listen_port`、`family_preference`、`interfaces` | Mesh UDP 监听与接口策略；支持 `IP:PORT` 或 `IFACE:PORT`。Guest 网络接入复用该 UDP 绑定，详见[连通性](member-connectivity.md) |
 | `bootstraps` | 对端票据路径及其外层 endpoint，详见[双成员快速开始](two-member-quickstart.md) |
 | `kernel_relay` | Linux 专用中继支持布尔值或 [`"auto"`](#自动选择数据面)。省略时使用常规用户态成员。使用条件见[内核中继](#内核中继) |
 | `kernel_endpoint` | Linux 加密端点支持布尔值或 [`"auto"`](#自动选择数据面)，默认关闭。使用条件见[内核端点](#内核端点) |
@@ -25,9 +25,6 @@
 | `[auto_claim]` | 自动申请地址的策略，包括 `enabled`、`prefer_v4`、`prefer_v6`、`strict_preferred`、`auto_pin` |
 | `admin_socket`、`admin_public_key`、`admin_local_operator`、`admin_authority`、`admin_audit`、`admin_audit_rotate_segments`、`admin_audit_dir` | 本地管理 socket、签名权限及审计，见[管理 API](management-api.md) |
 | `packet_acl` | 本机 IP 包规则；网络规则经治理确认 |
-| `guest_bind`、`guest_l3_bind`、`exposure_enabled` | 旧 Guest TCP listener、节点级 L3 Guest UDP 发现/签发 listener（单个地址或 IPv4/IPv6 两项数组；若显式地址与某个实际 Member UDP 绑定 tuple 相同则复用该 Member socket 分流，不另建监听）和 Exposure 开关，要求 host 模式；参见[Guest](guest-runtime.md) |
-| `guest_l3_targets` | Guest L3 查询其他 Member 时使用的可信外层 UDP 候选表：最多 64 项，`node` 为 64 位小写十六进制 NodeID（不能是本机或全零），`address` 为非未指定 IP、非零端口；它保存目标 Member 的外层 L3 listener，内层目标与外层候选的地址族可不同，Member 按外层地址族选择实际可达的 `guest_l3_bind` socket；带 `--policy FILE` 时须为策略允许的 UDP endpoint |
-| `guest_l3_relay_binds` | 可选 Guest Gateway 精确 UDP 本地 tuple 池：单个或最多 8 项数组，每项唯一、非未指定 IP、非零端口；带策略时每项须为策略声明的 UDP listener，无策略时只允许 loopback；启动时校验并传入 Gateway |
 | `guest_publications` | 可选的本机精确 Guest 目录发布 opt-in 列表；每项必须给出 `relation` 和 64 位十六进制 `guest`（GuestID），可写正整数 `valid_until`（Unix 秒）或省略/写 `"never"` 表示永久；最多 256 项、每关系最多 64 项、不允许重复或通配。只影响本机目录响应，不授予访问权；详见[跨网 peering](peering.md#按需发现授权与建链) |
 | `dns` | 可选 Magic DNS listener，`listen` 为 loopback 地址与非零端口 |
 | `tcp`、`connectivity`、`path_policy`、`path_mode`、`aggregate` | 外层承载、发现及路径选择，见[成员连通性](member-connectivity.md) |
@@ -40,20 +37,9 @@
 
 `[management].signer_file` 指向本机治理根的身份文件，公钥必须匹配 `root`；配置后，本机可以对已授权提案签发治理根确认。省略时，提案需要由可连接的外部治理根确认。`admin_public_key` 和 CLI 的 `--admin-key` 用于管理 socket 认证，CLI 的 `--signer` 用于签署提案；它们不能替代成员进程的治理根签名配置。查看 `bee admin governance head` 的 `local_root` 可确认本机是否持有治理根签名器。身份文件须由成员运行用户拥有并限制访问。
 
-`--policy FILE` 以受保护的策略文件约束外层运输；省略时使用直接策略。配置本身不会代替成员、地址、服务或数据包授权。默认策略只接受物理接口；在私有隔离 veth 等虚拟接口上显式启用非回环 `guest_bind` 或 `guest_l3_bind` 时，策略的对应 `interfaces` 条目必须显式标记 `virtual = true`，并精确列出接口、UDP/TCP listener 与来源范围；未标记条目仍拒绝虚拟链路，实际 socket 通过该策略绑定。
+`--policy FILE` 以受保护的策略文件约束外层运输；省略时使用直接策略。配置本身不会代替成员、地址、服务或数据包授权。默认策略只接受物理接口；在私有隔离 veth 等虚拟接口上使用 `bind` 时，策略的对应 `interfaces` 条目必须显式标记 `virtual = true`，并精确列出接口、UDP listener 与来源范围；未标记条目仍拒绝虚拟链路，实际 socket 通过该策略绑定。
 
-节点级 L3 的外层目标与 Gateway 绑定池示例：
-
-```toml
-guest_l3_bind = "10.200.0.1:47824"
-guest_l3_relay_binds = ["10.200.0.1:47825", "10.200.0.1:47826"]
-
-[[guest_l3_targets]]
-node = "<目标 Member 的 64 位小写十六进制 NodeID>"
-address = "10.200.0.2:47824"
-```
-
-`guest_l3_targets` 的 `address` 是目标 Member 可达的外层 UDP L3 listener，不是内层 Bee 地址；内层 IPv4 地址可以由外层 IPv4 或 IPv6 候选承载，实际发送 socket 由候选的外层地址族选择。未带 `--policy FILE` 时 `guest_l3_relay_binds` 只能使用 loopback；带策略时其每项和 `guest_l3_targets` 的目标 endpoint 都必须由策略明确允许。`guest_l3_targets` 与 `guest_l3_relay_binds` 只提供 L3 发现/中继路径，不替代 Guest 地址、关系或数据包 ACL 授权。Guest 侧 `[l3].peering_bind` 的配置、带 permit 时的精确绑定和禁用跨网边界见[Guest 运行时](guest-runtime.md#l3-按需模式)。
+Guest 网络接入复用 Member 的既有 `bind` UDP 绑定作为注册、发现签发与跨网转发入口；跨网目标由关系目录按需发现。Guest 网络接入受 Guest 地址、双边关系访问规则与包 ACL 授权约束，见[Guest 运行时](guest-runtime.md#网络接入)。
 
 `guest_publications` 是本机受控的目录发布 opt-in，放在成员 TOML 顶层，格式为：
 
@@ -65,7 +51,7 @@ guest = "<32 字节 GuestID 的小写十六进制>"
 valid_until = 1799000000
 ```
 
-每项只能明示精确 GuestID，不支持通配或 GuestAny。运行时仅对针对该精确 Guest 的单个目录查询生效，且仍须现有 discovery 策略的受众、字段和可见级别允许；同时要求当前治理中存在 ACTIVE 的 Guest 地址、以及匹配请求者的显式精确 `RemoteToLocal` Guest Allow 规则。任何治理 Deny（包括覆盖该 Guest 的 `GuestAny` 或分组 Deny）都会阻止额外发布；本地列表不能扩大治理授权，也不能代替包访问控制。修改列表可经 `bee admin config reload` 应用；撤销、规则过期、Guest 地址失效或关系/策略失效后不再发布新响应，已有目录缓存最多 60 秒且响应有效期不晚于本地/规则到期时间。该配置仅由安装本补丁的服务端读取，旧 Guest 客户端无需升级；回退到未包含该字段的旧服务端二进制前须移除 `guest_publications`，否则旧配置解析器会拒绝未知字段。
+每项只能明示精确 GuestID，不支持通配。运行时仅对针对该精确 Guest 的单个目录查询生效，且仍须现有 discovery 策略的受众、字段和可见级别允许；同时要求当前治理中存在 ACTIVE 的 Guest 地址、以及匹配请求者的显式精确远端到本地 Guest Allow 规则。任何覆盖该 Guest 的治理 Deny 都会阻止额外发布；本地列表不能扩大治理授权，也不能代替包访问控制。修改列表可经 `bee admin config reload` 应用；撤销、规则过期、Guest 地址失效或关系/策略失效后不再发布新响应，已有目录缓存最多 60 秒且响应有效期不晚于本地/规则到期时间。
 
 `auto_claim.enabled` 只控制本机是否自动申请动态地址，省略时开启。`prefer_v4`、`prefer_v6` 与 `strict_preferred` 只影响本机候选选择。`auto_pin` 默认开启，并且只在持有治理根签名器的节点上生效：观察到有效激活的动态成员地址且 IPAM 或治理状态变化后，根会写入 `pinned` 持久保留。自动固定不会覆盖手工静态预留，也不会重新固定管理员显式释放过的同一地址；成员之后获得不同动态地址时仍可自动固定，完全关闭需设置 `auto_pin = false`。地址池地址范围改变时，旧的自动固定记录会先释放，再固定新地址。关闭本机 `auto_claim.enabled` 不会停止为其他成员自动固定地址。
 
@@ -228,7 +214,9 @@ source_priority = 10000
 fallback_priority = 10256
 ```
 
-也可以用 `bee member host-config --peering-table 100 [--peering-source-priority 10000] [--peering-fallback-priority 10256]` 渲染同样的配置。跨网关系产生的宿主路由以 `protocol 66` 标记装入私有表，并安装位于 `main` 之前的目的规则：先以 `suppress_prefixlength 0` 查主表具体路由，未命中时再查私有表。未绑定源地址的普通流量因此先使用本地成员 `/32` 等主表具体路由，默认路由不会抢先匹配，只有主表没有非默认匹配时才回退到 peering 表。其他 Bee 实例的主表冲突检查会跳过带该标记的私有表路由。路由内容只来自当期有效关系和目录，不在成员 TOML 中配置导入/导出前缀。
+也可以用 `bee member host-config --peering-table 100 [--peering-source-priority 10000] [--peering-fallback-priority 10256]` 渲染同样的配置。跨网关系产生的宿主路由以 `protocol 66` 标记装入私有表，并安装位于 `main` 之前的目的规则：先以 `suppress_prefixlength 0` 查主表具体路由，未命中时再查私有表。未绑定源地址的普通流量因此先使用本地成员 `/32` 等主表具体路由，默认路由不会抢先匹配，只有主表没有非默认匹配时才回退到 peering 表。其他 Bee 实例的主表冲突检查会跳过带该标记的私有表路由。路由内容只来自当期有效关系、目录与下述治理授权目的前缀，不在成员 TOML 中配置导入/导出前缀。
+
+宿主还会把当前治理中适用于本成员、已生效且明确写出目的前缀的本地到远端 `allow` 访问规则作为自动引流目的前缀。它们必须位于管理员 `allowed_prefixes` 内，非默认、可路由，且不得覆盖本机/成员地址或底层端点，也不得与路由计划或其他宿主已有 LAN 前缀重叠；冲突前缀会被丢弃并计数。配置 `[peering_routing]` 时，这类治理授权目的前缀与当前关系/目录产生的宿主路由一并只安装到私有表 `table`，不写入主表；未配置私有表时才保持旧行为写入主表并接受完整主表冲突检查。私有表与主表路由互斥，私有表路由不得与主表路由重叠；未经 `allowed_prefixes` 授权的默认路由或越权前缀始终拒绝。自动引流只把报文引入 TUN，仍须执行精确逐目标目录发现和当前具体流授权，不会枚举目录、预授权或扩大规则范围。
 
 在独立 user namespace 中以 root 运行 host 模式时，将宿主 UID/GID 0 映射为 namespace 内的 0。若成员文件或可执行文件位于普通用户的 `0700` 主目录内，再将该目录的 UID/GID 原样映射；仅映射 root 无法遍历所有者未映射的目录。成员文件和控制 socket 父目录仍须由运行用户所有，控制目录可使用 `0700`。如果实验需要与宿主的 `/etc/bee/host.toml` 分开，可显式指定另一个受保护的 `host_config`，或仅在独立 mount namespace 中遮盖 `/etc/bee`。使用 pasta 转发时，从外层附加到已建立的 network namespace（`--netns-only --netns`），保持 Bee 进程原有的 UID/GID 映射。
 

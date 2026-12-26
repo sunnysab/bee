@@ -323,6 +323,14 @@ impl Routes {
         self.version
     }
 
+    /// 当前宿主实例是否允许将此前缀引流到其 TUN。
+    pub fn host_route_permitted(&self, prefix: CidrPrefix) -> bool {
+        match &self.context {
+            Context::Host { resource, .. } => resource.allows_route(prefix),
+            Context::Owned { .. } => false,
+        }
+    }
+
     /// Converges the owned namespace to `desired`: withdraw stale routes, then stale addresses,
     /// then install new addresses, then new routes, then the gateway state. Each successful `ip`
     /// call updates the completed set immediately, so a failed call leaves the state at what the

@@ -69,7 +69,7 @@ impl NetworkConfig {
         for (&node, name) in &self.node_names {
             let guest = self.guest_addresses.values().any(|guest| {
                 crate::identity::node_id(&guest.guest_public) == node
-                    || crate::l3::guest_id(self.network, &guest.guest_public) == node
+                    || crate::identity::guest_id(self.network, &guest.guest_public) == node
             });
             if !self.members.contains_key(&node) && !guest {
                 return Err(GovernanceError::UnknownMember.into());

@@ -1,6 +1,6 @@
 # 集成测试工具
 
-这些工具为 NAT、直连、中继、故障切换、端口映射、DHT 和 Guest 准备测试拓扑，不是部署组件。正式使用从 [Bee 首页](../../README.md)开始。涉及网络变更的入口须显式执行，只在有权操作的隔离主机或自有 user/network namespace 中运行；先读对应的 `--help`，检查角色、端口和回收范围。
+这些工具为 NAT、直连、中继、故障切换、端口映射和 DHT 准备测试拓扑，不是部署组件。正式使用从 [Bee 首页](../../README.md)开始。涉及网络变更的入口须显式执行，只在有权操作的隔离主机或自有 user/network namespace 中运行；先读对应的 `--help`，检查角色、端口和回收范围。
 
 ## 构建与自检
 
@@ -18,11 +18,10 @@ cargo build -p bee-lab --locked --example network-fixture
 
 ```bash
 python3 -B scripts/harness/native-mapping.py --selfcheck
-python3 -B scripts/guest-kernel-lab.py --self-test
 cargo run -p bee-lab --locked -- scenario direct
 ```
 
-前两条核对脚本逻辑，不操作网关；第三条验证 loopback 协议收发，不开 TUN，不改路由。[开发指南](../../docs/development.md)列出构建与功能组合。
+第一条核对脚本逻辑，不操作网关；第二条验证 loopback 协议收发，不开 TUN，不改路由。[开发指南](../../docs/development.md)列出构建与功能组合。
 
 ## 内核与连通性验证
 
@@ -30,7 +29,6 @@ cargo run -p bee-lab --locked -- scenario direct
 | --- | --- |
 | [`member-daemon-check.py`](../member-daemon-check.py) | [本机隔离双成员](../../docs/two-member-quickstart.md)，检查双栈业务、控制与停止 |
 | [`dual-host-join.py`](../dual-host-join.py) | 在自建命名空间验证双成员的 provisioning、双栈业务与同身份恢复 |
-| [`guest-kernel-lab.py`](../guest-kernel-lab.py) | 验证受限 Guest 的真实内核 TCP 与清理；实际执行需 `--execute`、绝对二进制路径和全新输出目录 |
 | `mesh-*-fixture.py` | 在自有拓扑检查 NAT、直连、中继和故障切换 |
 | [`native-mapping.py`](native-mapping.py) | 在专用拓扑检查端口映射、DHT 和停止结果 |
 | [`connectivity-gateway/`](connectivity-gateway) | 网关测试程序 |

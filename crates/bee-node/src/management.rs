@@ -199,10 +199,6 @@ pub(crate) struct Plane {
     clock: (u64, u64),
     resource_at: u64,
     resource_cursor: usize,
-    guest_requests: std::collections::BTreeSet<ipam::AuthorityProof>,
-    guest_leases: Vec<ipam::GuestLease>,
-    #[cfg(target_os = "linux")]
-    guest_cache: Option<(u64, u64, u64, [u8; 32])>,
     gossip_at: u64,
     claims: VecDeque<(NodeId, AddressClaim)>,
     announcements: Vec<AddressClaim>,
@@ -350,10 +346,6 @@ impl Plane {
             clock: (wall, now),
             resource_at: 0,
             resource_cursor: 0,
-            guest_requests: std::collections::BTreeSet::new(),
-            guest_leases: Vec::new(),
-            #[cfg(target_os = "linux")]
-            guest_cache: None,
             gossip_at: 0,
             claims: VecDeque::new(),
             announcements: Vec::new(),
@@ -725,15 +717,10 @@ impl Plane {
             claim.verify()?;
             let guest_authorized = claim.kind != bee_core::management::AddressClaimKind::Guest
                 || self
-                    .guest_leases
-                    .iter()
-                    .any(|lease| lease.proof() == claim.authority_proof)
-                || self
                     .addresses
                     .guest_claim_matches_declaration(&claim, &self.state, wall);
             if !self.busy && guest_authorized {
                 let mut addresses = (*self.addresses).clone();
-                addresses.set_guest_leases(self.guest_leases.clone())?;
                 addresses.accept(claim, &self.state, wall, now)?;
                 if addresses.revision() != self.addresses.revision() {
                     self.enqueue_candidate(Candidate {
@@ -864,7 +851,6 @@ impl Plane {
         }
         self.clock = (wall, now);
         let mut candidate = (*self.addresses).clone();
-        candidate.set_guest_leases(self.guest_leases.clone())?;
         if let Err(error) = candidate.tick(&self.state, wall, now) {
             self.materialization_failed = true;
             self.ready.store(false, Ordering::Release);
@@ -891,78 +877,6 @@ impl Plane {
             (Vec::new(), None)
         };
         announcements.extend_from_slice(&proposals);
-        let guest_pools: Vec<_> = self
-            .state
-            .pools()
-            .into_iter()
-            .filter(|pool| pool.realm == candidate.realm() && pool.kind == bee_core::management::PoolKind::Guest)
-            .collect();
-        for lease in &self.guest_leases {
-            if !self.guest_requests.contains(&lease.proof())
-                || lease.allocator() != bee_core::management::principal_id(&identity.public())
-            {
-                continue;
-            }
-            let mut pools: Vec<_> = guest_pools.iter().collect();
-            pools.sort_by_key(|pool| {
-                (
-                    !entries.iter().any(|entry| {
-                        entry.node == lease.node()
-                            && entry.pool == pool.pool
-                            && entry.authority_proof == lease.proof()
-                            && matches!(
-                                entry.phase,
-                                ipam::Phase::Active | ipam::Phase::Proposed | ipam::Phase::Tentative
-                            )
-                    }),
-                    pool.pool,
-                )
-            });
-            let mut families = std::collections::BTreeSet::new();
-            for pool in pools {
-                let family = pool.address.is_ipv6();
-                if families.contains(&family)
-                    || !self.state.permits(
-                        lease.allocator(),
-                        bee_core::management::ALLOCATE_ADDRESSES,
-                        bee_core::management::Scope::Resource(pool.pool.resource()),
-                        wall,
-                    )
-                {
-                    continue;
-                }
-                // A leaf needs one pair; retain its pool instead of allocating every same-family pool.
-                if entries.iter().any(|entry| {
-                    entry.node == lease.node()
-                        && entry.pool == pool.pool
-                        && entry.authority_proof == lease.proof()
-                        && match entry.phase {
-                            ipam::Phase::Proposed | ipam::Phase::Tentative => true,
-                            ipam::Phase::Active => {
-                                entry.valid_until.saturating_sub(wall) > u64::from(pool.lease_secs / 3).min(30)
-                            }
-                            _ => false,
-                        }
-                }) {
-                    families.insert(family);
-                    continue;
-                }
-                if let Ok(claim) = candidate.propose(
-                    identity,
-                    &self.state,
-                    ipam::Allocation {
-                        pool: pool.pool,
-                        authority_proof: lease.proof(),
-                    },
-                    Some(lease.node()),
-                    wall,
-                    now,
-                ) {
-                    families.insert(family);
-                    announcements.push(claim);
-                }
-            }
-        }
         // 本机此前签发的节点级动态 Guest 租约只在临近到期时续期，其他受权成员签发
         // 的租约由对应节点续期，避免每个有池权限的节点重复提案。
         let author = identity.public();
@@ -1420,247 +1334,18 @@ impl Node {
         }
         let pending = plane.sync.resources().0 + plane.proposals.len() + plane.claims.len() + usize::from(plane.busy);
         let leases = plane
-            .guest_leases
-            .iter()
-            .filter(|lease| lease.expires() > wall && plane.guest_requests.contains(&lease.proof()))
+            .addresses
+            .entries()
+            .into_iter()
+            .filter(|entry| {
+                entry.kind == bee_core::management::AddressClaimKind::Guest
+                    && entry.phase == ipam::Phase::Active
+                    && entry.valid_until > wall
+            })
             .count();
         (pending, leases, claims, plane.state.head().0)
     }
 
-    #[cfg(target_os = "linux")]
-    fn collect_guest_leases(&mut self, wall: u64, now: u64) -> Result<Option<Vec<ipam::GuestLease>>> {
-        if !self.management_ready() || self.service_pending() {
-            return Ok(None);
-        }
-        let Some(service) = self.service_plane.as_mut() else {
-            return Ok(Some(Vec::new()));
-        };
-        let plane = self
-            .management_plane
-            .as_mut()
-            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
-        let mut needed = plane.guest_requests.clone();
-        for claim in plane
-            .addresses
-            .signed_claims()
-            .into_iter()
-            .chain(plane.claims.iter().map(|(_, claim)| *claim))
-            .filter(|claim| claim.kind == bee_core::management::AddressClaimKind::Guest)
-        {
-            needed.insert(claim.authority_proof);
-        }
-        let bytes: Vec<_> = needed
-            .iter()
-            .flat_map(|proof| proof.as_bytes().iter().copied())
-            .collect();
-        // Absolute expiry and request cleanup must advance even when no records change.
-        let stamp = (
-            plane.version.load(Ordering::Acquire),
-            service.address_revision()?,
-            wall,
-            bee_core::management::snapshot_id(&bytes),
-        );
-        if plane.guest_cache == Some(stamp) {
-            return Ok(None);
-        }
-        let enrollment = self
-            .enrollment
-            .as_ref()
-            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
-        let mut leases = service.address_leases(&needed, &enrollment.members, wall, now)?;
-        let previous: std::collections::BTreeSet<_> = plane.guest_leases.iter().map(ipam::GuestLease::node).collect();
-        leases.sort_by_key(|lease| (!previous.contains(&lease.node()), lease.proof()));
-        let mut owners = std::collections::BTreeSet::new();
-        leases.retain(|lease| {
-            if !owners.contains(&lease.node()) && owners.len() >= ipam::MAX_ACTIVE_GUEST {
-                return false;
-            }
-            owners.insert(lease.node());
-            true
-        });
-        plane.guest_cache = Some(stamp);
-        Ok(Some(leases))
-    }
-    /// Reserves only this cap's address resources; it never admits a Guest data session.
-    #[cfg(target_os = "linux")]
-    pub fn guest_address_pair(
-        &mut self,
-        grant: [u8; 32],
-        index: usize,
-        wall: u64,
-        now: u64,
-    ) -> Result<Option<(std::net::Ipv4Addr, std::net::Ipv6Addr)>> {
-        self.check_management_available()?;
-        if self.access_gate.management_view.is_none() {
-            return Ok(None);
-        }
-        let owner = self.id();
-        let principal = bee_core::management::principal_id(&self.identity.public());
-        let enrollment = self
-            .enrollment
-            .as_ref()
-            .ok_or(Error::Rpc(RpcFailure::MembershipNotEnabled))?;
-        let service = self
-            .service_plane
-            .as_mut()
-            .ok_or(Error::Rpc(RpcFailure::ServiceNotEnabled))?;
-        let lease = service.address_lease(grant, index, &enrollment.members, wall, now)?;
-        if lease.allocator() != principal {
-            return Err(Error::Rpc(RpcFailure::GuestWrongMemberEndpoint));
-        }
-        let plane = self
-            .management_plane
-            .as_mut()
-            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
-        if plane.owner != owner || plane.disabled {
-            return Err(Error::Governance(GovernanceError::Unavailable));
-        }
-        if plane.guest_requests.len() >= ipam::MAX_LEASES && !plane.guest_requests.contains(&lease.proof()) {
-            return Err(Error::Capacity(bee_core::CapacityError::GuestLeases));
-        }
-        let owners: std::collections::BTreeSet<_> = plane
-            .guest_leases
-            .iter()
-            .filter(|known| known.expires() > wall)
-            .map(ipam::GuestLease::node)
-            .collect();
-        if owners.len() >= ipam::MAX_ACTIVE_GUEST && !owners.contains(&lease.node()) {
-            return Err(Error::Capacity(bee_core::CapacityError::GuestLeases));
-        }
-        if !plane.guest_leases.iter().any(|known| known.proof() == lease.proof()) {
-            if plane.guest_leases.len() >= ipam::MAX_LEASES {
-                return Err(Error::Capacity(bee_core::CapacityError::GuestLeases));
-            }
-            plane.guest_leases.push(lease);
-        }
-        plane.guest_requests.insert(lease.proof());
-        if plane.busy {
-            return Err(Error::Rpc(RpcFailure::ManagementGuestAddressPending));
-        }
-        plane
-            .addresses
-            .guest_addresses(lease.proof(), lease.node(), principal, &plane.state, wall)
-            .map(Some)
-    }
-
-    /// Queues the target Member's existing claim worker for this exact verified cap.
-    /// `false` means only an address intent was accepted; read `guest.bundle` for confirmation.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn prepare_guest_addresses(
-        &mut self,
-        grant: [u8; 32],
-        index: usize,
-        wall: u64,
-        now: u64,
-    ) -> Result<bool> {
-        let plane = self
-            .management_plane
-            .as_ref()
-            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
-        let signer = bee_core::management::principal_id(&self.identity.public());
-        let mut families = [false; 2];
-        for pool in plane.state.pools() {
-            if pool.realm == plane.addresses.realm()
-                && pool.kind == bee_core::management::PoolKind::Guest
-                && plane.state.permits(
-                    signer,
-                    bee_core::management::ALLOCATE_ADDRESSES,
-                    bee_core::management::Scope::Resource(pool.pool.resource()),
-                    wall,
-                )
-            {
-                families[usize::from(pool.address.is_ipv6())] = true;
-            }
-        }
-        if families != [true; 2] {
-            return Err(Error::Rpc(RpcFailure::ManagementGuestDualStackRequired));
-        }
-        match self.guest_address_pair(grant, index, wall, now) {
-            Ok(Some(_)) => Ok(true),
-            Err(Error::Rpc(RpcFailure::ManagementGuestAddressPending)) => Ok(false),
-            Err(error) => Err(error),
-            Ok(None) => Err(Error::Governance(GovernanceError::NotEnabled)),
-        }
-    }
-
-    /// Reads only the published, currently ACTIVE address pair for this exact capability.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn published_guest_address_pair(
-        &self,
-        grant: [u8; 32],
-        index: usize,
-        wall: u64,
-    ) -> Result<Option<(std::net::Ipv4Addr, std::net::Ipv6Addr)>> {
-        let plane = self
-            .management_plane
-            .as_ref()
-            .ok_or(Error::Governance(GovernanceError::ViewUnavailable))?;
-        if plane.busy || plane.disabled || plane.owner != self.id() {
-            return Err(Error::Governance(GovernanceError::ViewUnavailable));
-        }
-        let proof = ipam::guest_proof(self.trust.network, grant, index)?;
-        let principal = bee_core::management::principal_id(&self.identity.public());
-        let Some(lease) = plane
-            .guest_leases
-            .iter()
-            .find(|lease| lease.proof() == proof && lease.allocator() == principal && lease.expires() > wall)
-        else {
-            return Ok(None);
-        };
-        match plane
-            .addresses
-            .guest_addresses(proof, lease.node(), principal, &plane.state, wall)
-        {
-            Ok(addresses) => Ok(Some(addresses)),
-            Err(Error::Rpc(RpcFailure::ManagementGuestAddressPending)) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-    #[cfg(target_os = "linux")]
-    pub fn bind_guest_address_context(
-        &mut self,
-        context: &mut bee_core::service::channel::VerifiedGuestContext,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
-        if self
-            .guest_address_pair(context.grant_id(), context.cap_index(), wall, now)?
-            .is_none()
-        {
-            return Ok(());
-        }
-        let plane = self
-            .management_plane
-            .as_ref()
-            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
-        context.bind_ipam(&plane.addresses, &plane.state, wall, now)
-    }
-    /// Staged admission needs the same verified pair before any Noise allocation reaches a
-    /// Guard, but that pass must not mint, queue or renew a lease and must not write a record.
-    /// This reads only the pair the management plane already confirmed for this exact cap, so
-    /// a missing, contested or unowned family fails as pending instead of a derived or hinted
-    /// address. An unmanaged Node is still a no-op.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn bind_staged_guest_context(
-        &self,
-        context: &mut bee_core::service::channel::VerifiedGuestContext,
-        wall: u64,
-        now: u64,
-    ) -> Result<()> {
-        if self.access_gate.management_view.is_none() {
-            return Ok(());
-        }
-        let plane = self
-            .management_plane
-            .as_ref()
-            .ok_or(Error::Governance(GovernanceError::NotEnabled))?;
-        if plane.owner != self.id() || plane.disabled {
-            return Err(Error::Governance(GovernanceError::Unavailable));
-        }
-        // `bind_ipam` itself re-checks the current management head, the address owner and the
-        // ACTIVE same-cap dual stack, and reports anything else as pending.
-        context.bind_ipam(&plane.addresses, &plane.state, wall, now)
-    }
     #[cfg(target_os = "linux")]
     pub(crate) fn endpoint_acl_pending(&self) -> bool {
         !self.kernel_endpoints.is_empty()
@@ -1791,6 +1476,20 @@ impl Node {
         }
         view.addresses
             .guest_address_at(address, &view.state, wall.max(view.wall_at(None)))
+    }
+
+    /// 判断目标地址是否属于 Guest 声明或 Guest 租约（包括已撤销/过期项），
+    /// 用于撤销后消费丢包而不是回落到旧 Host 路径。
+    pub(crate) fn guest_address_claimed(&self, address: std::net::IpAddr) -> bool {
+        let Some(view) = self.access_gate.management_view.as_ref() else {
+            return false;
+        };
+        view.addresses.has_guest_claim(address)
+            || view
+                .state
+                .guest_addresses()
+                .into_iter()
+                .any(|declaration| declaration.guest_address == Some(address))
     }
 
     /// 列出当前视图中 ACTIVE 且通过精确 Guest 声明确认的地址条目。普通成员地址视图明确排除
@@ -1925,7 +1624,6 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::ManagementCommitBusy));
         }
         let mut candidate = (*plane.addresses).clone();
-        candidate.set_guest_leases(plane.guest_leases.clone())?;
         let claim = candidate.propose_guest_with_preference(
             &self.identity,
             &plane.state,
@@ -2344,10 +2042,6 @@ impl Node {
         {
             self.port_mapping_suspend_native();
         }
-        #[cfg(target_os = "linux")]
-        if let Some(service) = &mut self.service_plane {
-            service.set_management_limit(plane.state.clone(), plane.ready.clone(), plane.version.clone());
-        }
         if let Some(view) = &mut self.access_gate.management_view {
             let previous = view.state.head();
             let effective_wall = view.wall_at(Some(now)).max(wall);
@@ -2405,16 +2099,7 @@ impl Node {
             return Ok(());
         }
         let peers = self.management_peers(wall, now);
-        #[cfg(target_os = "linux")]
-        let leases = self.collect_guest_leases(wall, now)?;
         let mut plane = self.management_plane.take().expect("checked");
-        #[cfg(target_os = "linux")]
-        if let Some(leases) = leases {
-            plane
-                .guest_requests
-                .retain(|proof| leases.iter().any(|lease| lease.proof() == *proof));
-            plane.guest_leases = leases;
-        }
         let result = plane
             .tick(&peers, wall, now)
             .and_then(|()| plane.resources(&self.identity, &peers, wall, now));

@@ -18,8 +18,6 @@ pub enum GrantError {
     Decode(#[from] crate::DecodeError),
     #[error("grant guest id does not match its public key and network")]
     GuestId,
-    #[error("grant capability index is out of range")]
-    CapabilityIndex,
     #[error("capability resource kind is not Service or GuestLocalService")]
     CapabilityKind,
     #[error("capability action is not CONNECT_TCP")]
@@ -46,12 +44,12 @@ const MAX_CONNECTIONS: u16 = 16;
 const CONSENT_LEN: usize = 106;
 const REVOCATION_LEN: usize = 33;
 
-/// GuestID 派生由 [`crate::l3::guest_id`] 统一持有，旧模块路径保留重导出。
-pub use crate::l3::guest_id;
+/// GuestID 派生统一由 [`crate::identity::guest_id`] 提供。
+pub use crate::identity::guest_id;
 
 /// GuestLocalResourceID, first 16 bytes: BLAKE3(`mesh-guest-service-id-v1\0` ||
 /// NetworkID || GuestID || LocalServiceID).
-pub fn guest_service_id(network: NetworkId, guest_id: &[u8; 32], local_service: &[u8; 16]) -> [u8; 16] {
+pub(crate) fn guest_service_id(network: NetworkId, guest_id: &[u8; 32], local_service: &[u8; 16]) -> [u8; 16] {
     let mut hash = blake3::Hasher::new();
     hash.update(GUEST_SERVICE_DOMAIN);
     hash.update(&network);
@@ -64,14 +62,14 @@ pub fn guest_service_id(network: NetworkId, guest_id: &[u8; 32], local_service: 
 /// One 85-byte Grant capability. Fields are declared in wire order, so the derived
 /// `Ord` matches the canonical byte order (`u16::cmp` is big-endian numeric order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Capability {
-    pub resource_kind: u8,
-    pub resource: [u8; 16],
-    pub member: [u8; 32],
-    pub port: u16,
-    pub action: u8,
-    pub direction: u8,
-    pub policy_head: [u8; 32],
+pub(crate) struct Capability {
+    pub(crate) resource_kind: u8,
+    pub(crate) resource: [u8; 16],
+    pub(crate) member: [u8; 32],
+    pub(crate) port: u16,
+    pub(crate) action: u8,
+    pub(crate) direction: u8,
+    pub(crate) policy_head: [u8; 32],
 }
 
 impl Capability {
@@ -95,6 +93,7 @@ impl Capability {
         non_zero("policy head", &self.policy_head)
     }
 
+    #[cfg(test)]
     fn encode_into(&self, out: &mut Vec<u8>) {
         out.push(self.resource_kind);
         out.extend_from_slice(&self.resource);
@@ -119,43 +118,22 @@ impl Capability {
 
 /// GuestGrant body: 128 fixed bytes plus `1..=4` capabilities (213..468 bytes).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Grant {
-    pub guest_public: [u8; 32],
+pub(crate) struct Grant {
+    pub(crate) guest_public: [u8; 32],
     /// Must equal `guest_id(network, guest_public)`; lookups use the derived value.
-    pub guest_id: [u8; 32],
-    pub nonce: [u8; 16],
-    pub guest_epoch: [u8; 32],
-    pub connection_limit: u16,
-    pub rate: u32,
-    pub byte_budget: u64,
-    pub capabilities: Vec<Capability>,
+    pub(crate) guest_id: [u8; 32],
+    pub(crate) nonce: [u8; 16],
+    pub(crate) guest_epoch: [u8; 32],
+    pub(crate) connection_limit: u16,
+    pub(crate) rate: u32,
+    pub(crate) byte_budget: u64,
+    pub(crate) capabilities: Vec<Capability>,
 }
 
 impl Grant {
-    /// A renewal may replace expiry, epoch and policy evidence, never the indexed authority
-    /// or its budget. Reusing the same nonce with another issuer is not a renewal.
-    pub fn lineage(&self, network: NetworkId, issuer: &[u8; 32]) -> [u8; 32] {
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"mesh-guest-grant-lineage-v1\0");
-        hash.update(&network);
-        hash.update(issuer);
-        hash.update(&self.guest_id);
-        hash.update(&self.nonce);
-        hash.update(&self.connection_limit.to_be_bytes());
-        hash.update(&self.rate.to_be_bytes());
-        hash.update(&self.byte_budget.to_be_bytes());
-        for cap in &self.capabilities {
-            hash.update(&[cap.resource_kind, cap.action, cap.direction]);
-            hash.update(&cap.resource);
-            hash.update(&cap.member);
-            hash.update(&cap.port.to_be_bytes());
-        }
-        *hash.finalize().as_bytes()
-    }
-
-    /// Encodes and validates structure, including the `network`-bound GuestID.
-    /// Not a signature, epoch/head freshness or authorization check.
-    pub fn encode_body(&self, network: NetworkId) -> Result<Vec<u8>> {
+    /// 仅测试构造历史记录体；运行时只保留只读解码与校验。
+    #[cfg(test)]
+    fn encode_body(&self, network: NetworkId) -> Result<Vec<u8>> {
         self.validate(network)?;
         let mut out = Vec::with_capacity(GRANT_PREFIX + CAP_LEN * self.capabilities.len());
         out.extend_from_slice(&self.guest_public);
@@ -174,7 +152,7 @@ impl Grant {
 
     /// Bytes only: exact length, count, fixed fields, derived GuestID, and capability
     /// structure/order. No signature, PolicyHead ledger, epoch binding or lifetime.
-    pub fn decode_body(bytes: &[u8], network: NetworkId) -> Result<Self> {
+    pub(crate) fn decode_body(bytes: &[u8], network: NetworkId) -> Result<Self> {
         if bytes.len() < GRANT_PREFIX {
             return Err(GrantError::Decode(DecodeError::length(
                 "grant body",
@@ -221,8 +199,8 @@ impl Grant {
         Ok(grant)
     }
 
-    /// Structural validation shared by encode/decode; no signature or permission.
-    pub fn validate(&self, network: NetworkId) -> Result<()> {
+    /// Structural validation; no signature or permission.
+    fn validate(&self, network: NetworkId) -> Result<()> {
         non_zero("guest public key", &self.guest_public)?;
         non_zero("guest id", &self.guest_id)?;
         non_zero("nonce", &self.nonce)?;
@@ -244,20 +222,6 @@ impl Grant {
             return Err(GrantError::Decode(DecodeError::Unordered { field: "capabilities" }));
         }
         Ok(())
-    }
-
-    /// Deterministic per-capability connection quota over the canonical sorted caps:
-    /// `limit / count`, with the first `limit % count` capabilities getting one more.
-    /// Sums to exactly `connection_limit`; the actual permit may be narrowed upstream.
-    pub fn connection_quota(&self, index: usize) -> Result<u16> {
-        let count = self.check_quota_bounds()?;
-        if index >= count {
-            return Err(GrantError::CapabilityIndex);
-        }
-        let limit = usize::from(self.connection_limit);
-        let base = limit / count;
-        let extra = if index < limit % count { 1 } else { 0 };
-        Ok((base + extra) as u16)
     }
 
     fn check_quota_bounds(&self) -> Result<usize> {
@@ -287,18 +251,19 @@ impl Grant {
 /// GuestConsent body (106 bytes). The issuer must be the Grant's GuestPublic, but that
 /// and the actual Grant/ACL/local mapping match are outer-layer checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Consent {
-    pub grant: [u8; 32],
-    pub local_service: [u8; 16],
-    pub member: [u8; 32],
-    pub port: u16,
-    pub revision: u64,
-    pub mapping_nonce: [u8; 16],
+pub(crate) struct Consent {
+    pub(crate) grant: [u8; 32],
+    pub(crate) local_service: [u8; 16],
+    pub(crate) member: [u8; 32],
+    pub(crate) port: u16,
+    pub(crate) revision: u64,
+    pub(crate) mapping_nonce: [u8; 16],
 }
 
 impl Consent {
-    /// Encodes and checks non-zero fields; no signature, Grant match or local consent.
-    pub fn encode_body(&self) -> Result<Vec<u8>> {
+    /// 仅测试构造历史记录体；运行时只保留只读解码与校验。
+    #[cfg(test)]
+    fn encode_body(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let mut out = Vec::with_capacity(CONSENT_LEN);
         out.extend_from_slice(&self.grant);
@@ -311,7 +276,7 @@ impl Consent {
     }
 
     /// Exact 106-byte body; no network, signature, Grant or consent-state check.
-    pub fn decode_body(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode_body(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != CONSENT_LEN {
             return Err(GrantError::Decode(DecodeError::length(
                 "consent body",
@@ -533,32 +498,10 @@ mod tests {
         assert_eq!(&cap[49..51], &8080u16.to_be_bytes());
         assert_eq!(&cap[51..53], &[1u8, 2]);
         assert_eq!(&cap[53..85], &forward.policy_head);
-
-        assert_eq!(grant.connection_quota(0).unwrap(), 2);
-        assert_eq!(grant.connection_quota(1).unwrap(), 2);
-        assert_invalid(grant.connection_quota(2), GrantError::CapabilityIndex);
     }
 
     #[test]
-    fn grant_quota_splits_with_remainder_and_bounds() {
-        for (count, limit) in [(1, 1), (1, 16), (2, 3), (2, 5), (3, 4), (4, 16)] {
-            let grant = bare_grant(count, limit);
-            let quota: Vec<u16> = (0..count).map(|i| grant.connection_quota(i).unwrap()).collect();
-            assert_eq!(quota.iter().sum::<u16>(), limit);
-            assert!(quota.iter().all(|q| *q >= 1));
-            let base = limit / count as u16;
-            let remainder = limit % count as u16;
-            for (i, q) in quota.iter().enumerate() {
-                let expected = base + if (i as u16) < remainder { 1 } else { 0 };
-                assert_eq!(*q, expected);
-            }
-        }
-        assert_invalid(bare_grant(2, 5).connection_quota(2), GrantError::CapabilityIndex);
-        assert_invalid(
-            bare_grant(2, 5).connection_quota(usize::MAX),
-            GrantError::CapabilityIndex,
-        );
-
+    fn grant_rejects_capability_count_and_connection_limit_bounds() {
         // Never divides by zero and never accepts a limit below the cap count.
         for (count, limit) in [(0, 4), (5, 16), (2, 0), (2, 1), (1, 17), (4, 3)] {
             let grant = bare_grant(count, limit);
@@ -573,8 +516,7 @@ mod tests {
                     actual: 0,
                 })
             };
-            assert_invalid(grant.connection_quota(0), expected.clone());
-            assert_invalid(grant.encode_body(NET), expected.clone());
+            assert_invalid(grant.encode_body(NET), expected);
         }
     }
 

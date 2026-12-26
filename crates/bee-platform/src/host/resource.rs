@@ -788,6 +788,11 @@ impl Resource {
         &self.name
     }
 
+    /// 宿主策略是否允许将该路由前缀引流到自有链路。
+    pub fn allows_route(&self, prefix: CidrPrefix) -> bool {
+        self.config.allows_route(prefix)
+    }
+
     /// Namespace, name and ifindex are still the recorded ones and the watcher saw no anomaly.
     /// Consumes queued link notifications only; it never forks a snapshot. Root uses it for idle
     /// supervision between requests.

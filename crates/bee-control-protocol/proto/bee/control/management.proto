@@ -170,7 +170,7 @@ message AuditListRequest {
 
 // 回查只允许原始写操作；分支号与 Request.operation 一致。
 message RequestsGetRequest {
-  reserved 1, 3;
+  reserved 1, 3, 63, 64;
   optional string idempotency_key = 2;
   oneof original {
     NodeDisconnectRequest node_disconnect = 12;
@@ -201,8 +201,6 @@ message RequestsGetRequest {
     ServicesInstancePutRequest services_instance_put = 55;
     ServicesPolicyPutRequest services_policy_put = 56;
     ServiceWithdraw services_withdraw = 57;
-    GuestGrantRequest guest_grant = 63;
-    GuestRevoke guest_revoke = 64;
     ExposureRequest exposure_start = 73;
     ExposureRequest exposure_stop = 74;
     ExposureLeaseRequest exposure_lease = 75;
@@ -220,11 +218,12 @@ message ServicesInstancePutRequest {
 }
 
 message ServicesPolicyPutRequest {
+  // 旧 Guest 本地服务策略字段号已停用，禁止重用。
+  reserved 3;
   // @oneof keyed
   oneof kind {
     ServicePolicyDto policy = 1;
     ServicePolicyDto guest_epoch = 2;
-    ServicePolicyDto guest_local_service = 3;
   }
 }
 
@@ -247,37 +246,6 @@ message ProxyStartRequest {
 message ProxyStopRequest {
   // @len 16
   optional bytes service = 1;
-}
-
-message GuestGrantRequest {
-  optional GuestGrantDto grant = 1;
-}
-
-message GuestResourceRequest {
-  // @len 32
-  optional bytes guest = 1;
-  // @len 16
-  optional bytes local_service = 2;
-}
-
-message GuestStatusRequest {
-  // @len 16
-  optional bytes resource = 1;
-}
-
-message GuestGrantStatusRequest {
-  // @len 16
-  optional bytes resource = 1;
-  // @optional
-  optional string cursor = 2;
-  // @optional
-  optional uint32 limit = 3;
-}
-
-message GuestBundleRequest {
-  // @len 32
-  optional bytes grant = 1;
-  optional uint32 index = 2;
 }
 
 message GuestAddressStatusRequest {
@@ -663,16 +631,6 @@ message AuditListResult {
   // @optional
   // @json null
   optional AuditWindow view = 3;
-}
-
-message GuestGrantStatusResult {
-  repeated GuestGrantStatusRecord items = 1;
-  // @optional
-  // @json null
-  optional string next_cursor = 2;
-  // @optional
-  // @json null
-  optional GovernanceView view = 3;
 }
 
 message GuestAddressStatusResult {

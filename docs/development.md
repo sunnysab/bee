@@ -57,7 +57,7 @@ fn status(socket: &std::path::Path) -> Result<bee::NodeStatusResponse, bee::Clie
 }
 ```
 
-`status()` 返回完整节点响应，包含节点、平台、管理面、跨网与连通性字段，缺少的扩展字段与关闭状态分别表达。其他常用查询通过强类型子接口访问，例如 `client.members().list()`、`client.members().get(&node_id)`、`client.firewall().list()`、`client.governance().head()`、`client.governance().op_status(&op_id)`、`client.acl().rules()`、`client.ipam().addresses()`、`client.services().list()`、`client.proxy().status(&service)`、`client.exposure().status(&exposure)`、`client.guest().grant_status(&resource)` 和 `client.config().get()`。治理提交使用 `client.governance().prepare(&op)` 与 `client.governance().submit(&op, token, key)`。可观测性、测速、重新入网、过境许可、请求查询和访客证明也提供强类型入口：`client.observability()`、`client.bench()`、`client.rejoin()`、`client.peering().transit_issue(...)`、`client.requests().get(...)` 与 `client.guest().bundle(...)`。
+`status()` 返回完整节点响应，包含节点、平台、管理面、跨网与连通性字段，缺少的扩展字段与关闭状态分别表达。其他常用查询通过强类型子接口访问，例如 `client.members().list()`、`client.members().get(&node_id)`、`client.firewall().list()`、`client.governance().head()`、`client.governance().op_status(&op_id)`、`client.acl().rules()`、`client.ipam().addresses()`、`client.services().list()`、`client.proxy().status(&service)`、`client.exposure().status(&exposure)`、`client.guest().address_status(None)` 和 `client.config().get()`。治理提交使用 `client.governance().prepare(&op)` 与 `client.governance().submit(&op, token, key)`。可观测性、测速、重新入网、过境许可和请求查询也提供强类型入口：`client.observability()`、`client.bench()`、`client.rejoin()`、`client.peering().transit_issue(...)` 与 `client.requests().get(...)`。
 
 在新设备上先调用 `bee::identity::create`，仅把返回的公钥提供给签发方。调用 `bee::member::join(bee::member::JoinOptions::new(package, directory))` 安装材料，确认返回的 `config_path` 后可用 `bee::member::run` 阻塞运行。安装成功只表示文件已写入。运行前须按平台准备设备权限，应用可达性仍需通过实际收发确认。
 
@@ -173,7 +173,7 @@ native 任务声明全部 Rust 源文件与 NDK 链接器为输入、复制后�
 - 编解码、签名域、重放窗口和持久化事务：运行相应 crate 的固定向量、属性测试和状态机测试。对照[协议行为](protocol.md)和[协议编码](protocol-encoding.md)，更新受影响的格式向量、恢复负例与文档；不声称独立实现互通。
 - 本机真实 socket：[双成员快速开始](two-member-quickstart.md)使用 userspace 模式验证连接；TUN 与内核业务需要 Linux、`/dev/net/tun`、必要能力以及适当隔离环境，部署方式见[两台 Linux 主机（host 模式）](two-member-quickstart.md#两台-linux-主机host-模式)。
 - 多台主机：按[host 模式部署](two-member-quickstart.md#两台-linux-主机host-模式)和[连通性](member-connectivity.md)核对实际外层路径、两端认证路由和应用往返。内部测试网、覆盖网络和公网的结果不能互相替代；涉及本机之外的设备、公共基础设施或网关状态时须先确认操作权限。
-- 受管 Guest 生命周期需要 Linux、可用的非特权 namespace、TUN、`unshare`、`nsenter`、`ip`、`ss` 和 Bee 二进制。
+
 
 默认 `cargo test` 和常规 CI 不自动运行 `#[ignore]` 用例。先用 `cargo test --locked -p bee-node --lib --all-features -- --ignored --list` 核对完整名称。`--exact` 零命中也可能返回成功，运行单项后必须确认实际执行了一个测试。
 

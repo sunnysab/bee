@@ -22,8 +22,6 @@ macro_rules! enums {
 
 enums!(m::ServiceLifecycle { Started = 1, Stopped = 2 });
 enums!(m::PreparationState { Active = 1, Pending = 2 });
-enums!(m::GuestRevocationTarget { Grant = 1, Guest = 2 });
-enums!(m::GuestRevocationKind { Grant = 1, Guest = 2 });
 enums!(m::ServiceWithdrawKind { Definition = 1, Instance = 2 });
 enums!(m::PolicyEffectName { Allow = 1, Deny = 2, Revoke = 3 });
 
@@ -58,9 +56,6 @@ macro_rules! encode {
     };
     (delegates, $v:expr) => {
         Some(p::ServiceDelegateList { items: wire($v)? })
-    };
-    (capabilities, $v:expr) => {
-        Some(p::GuestCapabilityList { items: wire($v)? })
     };
     (parents, $v:expr) => {
         Some(p::Hex32List { items: wire($v)? })
@@ -105,9 +100,6 @@ macro_rules! decode {
         wire($v)?
     };
     (delegates, $v:expr) => {
-        wire($v.ok_or(BAD)?.items)?
-    };
-    (capabilities, $v:expr) => {
         wire($v.ok_or(BAD)?.items)?
     };
     (parents, $v:expr) => {
@@ -199,23 +191,6 @@ record!(ExposureStateChange {
     exposure: conv,
     state: conv
 });
-record!(GuestBindingStatus {
-    object_id: conv,
-    index: num
-});
-record!(GuestStatus {
-    resource: conv,
-    bindings: list
-});
-record!(GuestResourceStatus { resource_id: conv });
-record!(GuestGrantStatusRecord {
-    object_id: conv,
-    resource: conv,
-    expires: plain,
-    expired: plain,
-    revocation: optconv,
-    revoked_by: optconv
-});
 record!(GuestAddressStatusRecord {
     claim: conv,
     realm: conv,
@@ -230,23 +205,6 @@ record!(GuestAddressStatusRecord {
     expired: plain
 });
 record!(GuestAddressPreparation { state: conv });
-record!(GuestBundlePolicy {
-    record: plain,
-    ticket: plain,
-    expired: plain,
-    historical: plain
-});
-record!(GuestBundleAddresses { ipv4: ip, ipv6: ip });
-record!(GuestBundle {
-    format: plain,
-    network: conv,
-    grant: plain,
-    cap_index: num,
-    tickets: direct,
-    policies: list,
-    guest_addresses: optconv
-});
-record!(GuestBundleResult { bundle: conv });
 record!(ServiceDelegateDto { node: conv, port: num });
 record!(ServiceDefinitionDto {
     service: optconv,
@@ -275,31 +233,6 @@ record!(ServicePolicyDto {
     expires: decimal
 });
 record!(ServiceWithdraw {
-    kind: conv,
-    target: conv
-});
-record!(GuestCapabilityDto {
-    resource_kind: num,
-    resource_id: conv,
-    member_id: conv,
-    target_port: num,
-    action: num,
-    direction: num,
-    policy_head: conv
-});
-record!(GuestGrantDto {
-    guest_public: conv,
-    guest_id: conv,
-    nonce: conv,
-    guest_epoch: conv,
-    connection_limit: num,
-    rate_bytes_per_second: plain,
-    byte_budget: decimal,
-    flags: num,
-    capabilities: capabilities,
-    expires: decimal
-});
-record!(GuestRevoke {
     kind: conv,
     target: conv
 });
@@ -335,7 +268,6 @@ macro_rules! request_wrapper {
 }
 request_wrapper!(ServiceDefinitionPut, ServicesDefinitionPutRequest, definition);
 request_wrapper!(ServiceInstancePut, ServicesInstancePutRequest, instance);
-request_wrapper!(GuestGrantPut, GuestGrantRequest, grant);
 request_wrapper!(ExposureLeasePut, ExposureLeaseRequest, lease);
 
 impl Wire<p::ServicesPolicyPutRequest> for m::PolicyPut {
@@ -344,7 +276,6 @@ impl Wire<p::ServicesPolicyPutRequest> for m::PolicyPut {
         let kind = match self {
             Self::Service(v) => Kind::Policy(wire(v)?),
             Self::GuestEpoch(v) => Kind::GuestEpoch(wire(v)?),
-            Self::GuestLocalService(v) => Kind::GuestLocalService(wire(v)?),
         };
         Ok(p::ServicesPolicyPutRequest { kind: Some(kind) })
     }
@@ -355,7 +286,6 @@ impl Wire<m::PolicyPut> for p::ServicesPolicyPutRequest {
         Ok(match self.kind.ok_or(BAD)? {
             Kind::Policy(v) => m::PolicyPut::Service(wire(v)?),
             Kind::GuestEpoch(v) => m::PolicyPut::GuestEpoch(wire(v)?),
-            Kind::GuestLocalService(v) => m::PolicyPut::GuestLocalService(wire(v)?),
         })
     }
 }

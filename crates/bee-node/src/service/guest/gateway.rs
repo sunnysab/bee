@@ -1,17 +1,17 @@
-//! Member 侧节点级 L3 Guest 端点：精确目标签发、持久 TUN 投递、短证明续期
+//! Member 侧 Guest 数据包网关：精确目标签发、持久 TUN 投递、短证明续期
 //! 与最小回程路由；不导出成员表或目录。
 use crate::Node;
-use crate::l3::L3Node;
-use crate::udp::{PermitUdp, PermitUdpSender};
+use crate::peer_session::{FeedOutcome, PeerSession, SessionIndex, parse_data_label, parse_handshake_frame};
+use crate::udp::UdpSocketHandle;
 use bee_core::{
     Error, NodeId, Result, RpcFailure,
-    cookie::CookieKeys,
-    identity::{Identity, node_id, verify_signature},
-    l3::{
-        self, AddressGeneration, L3Authorization, L3Endpoint, L3Flow, L3IssueRequest, L3Trust, PortRange,
-        SubjectIdentity, SubjectKind,
+    authorization::{
+        self, AddressGeneration, Endpoint, Flow, FlowScope, IssueRequest, PortRange, ProofVersions, SubjectIdentity,
+        Trust,
     },
-    management::{Access, Effect, RuleId, evaluate_packet_rules},
+    cookie::CookieKeys,
+    identity::{Identity, SubjectKind, node_id, verify_signature},
+    management::{Access, AddressClaimKind, Effect, RuleId, evaluate_packet_rules},
     packet::PacketView,
     peering::SessionScope,
     topology::Body,
@@ -19,7 +19,7 @@ use bee_core::{
 use bee_platform::host::guest::{Device, Network};
 use bee_platform::host::policy::Config;
 use bee_platform::tun::Tun;
-use bee_wire::l3 as wire;
+use bee_wire::authorization as wire;
 use std::sync::{Arc, atomic::Ordering};
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
@@ -27,7 +27,7 @@ use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
 };
 
-const L3_SESSION_LIMIT: usize = 64;
+const MAX_SESSIONS: usize = 64;
 const PROOF_TTL_SECS: u64 = 30;
 const REVALIDATE_MS: u64 = 100;
 const MAX_DATAGRAMS: usize = 32;
@@ -59,13 +59,13 @@ struct OfferOrigin {
     peer: SocketAddr,
 }
 
-struct L3Session {
+struct Session {
     local: SocketAddr,
     key: FlowKey,
     member_initiated: bool,
     created_ms: u64,
     offer: Option<OfferOrigin>,
-    node: L3Node,
+    peer: PeerSession,
     guest_public: [u8; 32],
     guest_generation: u64,
     target_generation: u64,
@@ -89,53 +89,6 @@ struct ServiceContext<'a> {
     device: Device,
 }
 
-enum L3Socket {
-    Independent(PermitUdp),
-    /// 显式 `guest_l3_bind` 与实际 Member socket 重合时，只取得发送端；
-    /// 读取和入口校验由 Node 的唯一成员 socket 循环持有。
-    Shared(PermitUdpSender),
-}
-
-impl L3Socket {
-    fn local_addr(&self) -> SocketAddr {
-        match self {
-            Self::Independent(socket) => socket.local_addr(),
-            Self::Shared(sender) => sender.local_addr(),
-        }
-    }
-
-    fn sender(&self) -> PermitUdpSender {
-        match self {
-            Self::Independent(socket) => socket.sender(),
-            Self::Shared(sender) => sender.clone(),
-        }
-    }
-
-    fn send_to(&self, peer: Option<NodeId>, remote: SocketAddr, bytes: &[u8]) -> Result<usize> {
-        match self {
-            Self::Independent(socket) => socket.send_to(peer, remote, bytes),
-            Self::Shared(sender) => sender.send_to(peer, remote, bytes),
-        }
-    }
-
-    fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        match self {
-            Self::Independent(socket) => socket.recv_from(buffer),
-            Self::Shared(_) => Err(Error::Invalid("L3_SOCKET_SHARED")),
-        }
-    }
-
-    fn is_shared(&self) -> bool {
-        matches!(self, Self::Shared(_))
-    }
-
-    fn record_accepted(&self, remote: SocketAddr) {
-        if let Self::Shared(sender) = self {
-            sender.record_accepted(remote);
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct ReplyTarget {
     index: usize,
@@ -150,23 +103,30 @@ struct SeenQuery {
     reply: Vec<u8>,
 }
 
-pub(crate) struct MemberL3 {
-    sockets: Vec<L3Socket>,
+pub(crate) struct Gateway {
+    sockets: Vec<UdpSocketHandle>,
     targets: BTreeMap<NodeId, SocketAddr>,
     cookies: CookieKeys,
     next_cookie_rotate: u64,
     rate: BTreeMap<SocketAddr, (u64, u64)>,
     seen: VecDeque<SeenQuery>,
     registrations: Vec<GuestRegistration>,
-    sessions: Vec<L3Session>,
+    sessions: Vec<Session>,
+    session_index: SessionIndex,
     routes: BTreeMap<IpAddr, Network>,
+    routes_suspended: bool,
     next_revalidate: u64,
     policy: Arc<Config>,
     device: Device,
+    versions: ProofVersions,
+    identity: Arc<Identity>,
+    proof_signer: [u8; 32],
+    proof_trust: Arc<Trust>,
+    offer_trust: Arc<Trust>,
 }
 
 fn bad() -> Error {
-    Error::Invalid("L3_MEMBER_REQUEST_UNAVAILABLE")
+    Error::Invalid("GATEWAY_REQUEST_UNAVAILABLE")
 }
 
 fn sample_packet(
@@ -180,7 +140,7 @@ fn sample_packet(
         return None;
     }
     let payload = match protocol {
-        l3::PROTOCOL_TCP => {
+        authorization::PROTOCOL_TCP => {
             if source_port == 0 || destination_port == 0 {
                 return None;
             }
@@ -191,7 +151,7 @@ fn sample_packet(
             payload[13] = 0x02;
             payload
         }
-        l3::PROTOCOL_UDP => {
+        authorization::PROTOCOL_UDP => {
             if source_port == 0 || destination_port == 0 {
                 return None;
             }
@@ -201,8 +161,8 @@ fn sample_packet(
             payload[4..6].copy_from_slice(&8u16.to_be_bytes());
             payload
         }
-        l3::PROTOCOL_ICMP if source.is_ipv4() => vec![8, 0, 0, 0, 0, 1, 0, 1],
-        l3::PROTOCOL_ICMPV6 if !source.is_ipv4() => vec![128, 0, 0, 0, 0, 1, 0, 1],
+        authorization::PROTOCOL_ICMP if source.is_ipv4() => vec![8, 0, 0, 0, 0, 1, 0, 1],
+        authorization::PROTOCOL_ICMPV6 if !source.is_ipv4() => vec![128, 0, 0, 0, 0, 1, 0, 1],
         _ => return None,
     };
     match (source, destination) {
@@ -233,6 +193,17 @@ fn sample_packet(
         }
         _ => None,
     }
+}
+
+fn local_source(node: &Node, guest: IpAddr, wall: u64) -> Option<IpAddr> {
+    let family = guest.is_ipv4();
+    node.address_view()?.entries.into_iter().find_map(|entry| {
+        (entry.kind != AddressClaimKind::Guest
+            && entry.node == node.id()
+            && entry.valid_until > wall
+            && entry.address.is_ipv4() == family)
+            .then_some(entry.address)
+    })
 }
 
 fn local_name(node: &Node, name: &str) -> bool {
@@ -398,7 +369,7 @@ fn guest_query_target(
     })
 }
 
-impl MemberL3 {
+impl Gateway {
     fn query_target(
         &self,
         node: &Node,
@@ -443,7 +414,7 @@ impl MemberL3 {
     }
 }
 
-fn offer_trust(node: &Node) -> Result<L3Trust> {
+fn offer_trust(node: &Node) -> Result<Trust> {
     let mut roots = node
         .enrollment
         .as_ref()
@@ -458,10 +429,10 @@ fn offer_trust(node: &Node) -> Result<L3Trust> {
     if roots.is_empty() {
         return Err(bad());
     }
-    L3Trust::new(node.trust.network, roots, Vec::new())
+    Trust::new(node.trust.network, roots, Vec::new())
 }
 
-fn l3_trust(node: &Node, signer: &Identity) -> Result<L3Trust> {
+fn proof_trust(node: &Node, signer: &Identity) -> Result<Trust> {
     let mut roots = node
         .enrollment
         .as_ref()
@@ -477,10 +448,10 @@ fn l3_trust(node: &Node, signer: &Identity) -> Result<L3Trust> {
     if !roots.contains(&signer.public()) {
         roots.push(signer.public());
     }
-    L3Trust::new(node.trust.network, roots, Vec::new())
+    Trust::new(node.trust.network, roots, Vec::new())
 }
 
-impl MemberL3 {
+impl Gateway {
     pub(in crate::service) fn bind(
         node: &Node,
         binds: Vec<SocketAddr>,
@@ -493,16 +464,16 @@ impl MemberL3 {
         }
         let mut sockets = Vec::with_capacity(binds.len());
         for bind in &binds {
-            if let Some(sender) = node.shared_guest_l3_sender(*bind)? {
-                sockets.push(L3Socket::Shared(sender));
+            if let Some(sender) = node.shared_guest_gateway_sender(*bind)? {
+                sockets.push(UdpSocketHandle::shared(sender));
             } else {
-                sockets.push(L3Socket::Independent(PermitUdp::bind(
-                    node.native_io.native.clone(),
-                    *bind,
-                )?));
+                sockets.push(UdpSocketHandle::bind(node.native_io.native.clone(), *bind)?);
             }
         }
         let cookies = CookieKeys::new()?;
+        let signer = current_signer(node);
+        let proof_trust = Arc::new(proof_trust(node, signer)?);
+        let offer_trust = Arc::new(offer_trust(node)?);
         Ok(Self {
             sockets,
             targets,
@@ -512,11 +483,26 @@ impl MemberL3 {
             seen: VecDeque::new(),
             registrations: Vec::new(),
             sessions: Vec::new(),
+            session_index: SessionIndex::default(),
             routes: BTreeMap::new(),
+            routes_suspended: false,
             next_revalidate: 0,
             policy,
             device,
+            versions: ProofVersions::new(),
+            identity: Arc::new(node.identity.clone()),
+            proof_signer: signer.public(),
+            proof_trust,
+            offer_trust,
         })
+    }
+
+    fn trust_for_signer(&mut self, node: &Node, signer: &Identity) -> Result<Arc<Trust>> {
+        if self.proof_signer != signer.public() {
+            self.proof_trust = Arc::new(proof_trust(node, signer)?);
+            self.proof_signer = signer.public();
+        }
+        Ok(Arc::clone(&self.proof_trust))
     }
 
     pub(crate) fn is_shared_local(&self, local: SocketAddr) -> bool {
@@ -533,18 +519,19 @@ impl MemberL3 {
         };
         self.read_queries(node, &context, wall, now)?;
         let _ = node.guest_gateway_tick(wall, now);
-        for (local, target, frame) in node.guest_gateway_drain_outbox() {
-            let socket = self
-                .sockets
-                .iter()
-                .find(|socket| socket.local_addr() == local)
-                .or_else(|| {
-                    self.sockets
-                        .iter()
-                        .find(|socket| socket.local_addr().is_ipv4() == target.is_ipv4())
-                });
-            if let Some(socket) = socket {
-                let _ = socket.send_to(None, target, &frame);
+        let mut pending = node.guest_gateway_drain_outbox().into_iter();
+        while let Some((local, target, frame)) = pending.next() {
+            let Some(socket) = self.outbox_socket(local, target) else {
+                continue;
+            };
+            if let Err(error) = socket.send_to(None, target, &frame)
+                && gateway_outbox_retryable(&error)
+            {
+                let mut retry = Vec::with_capacity(1 + pending.len());
+                retry.push((local, target, frame));
+                retry.extend(pending);
+                node.guest_gateway_requeue_outbox(retry);
+                break;
             }
         }
         self.prune_registrations(node, wall);
@@ -555,13 +542,13 @@ impl MemberL3 {
         let mut delivered = 0usize;
         let mut index = 0usize;
         while index < self.sessions.len() {
-            let result = self.sessions[index].node.tick(wall, now);
+            let result = self.sessions[index].peer.tick(wall, now);
             if result.is_err() {
                 self.remove_session(index, node);
                 continue;
             }
             while delivered < MAX_DELIVER {
-                let Some(packet) = self.sessions[index].node.receive_ip(wall, now) else {
+                let Some(packet) = self.sessions[index].peer.receive_ip(wall, now) else {
                     break;
                 };
                 delivered += 1;
@@ -574,8 +561,8 @@ impl MemberL3 {
                     }
                 }
             }
-            if self.sessions[index].node.outbound_proof().is_none()
-                && self.sessions[index].node.inbound_proof().is_none()
+            if self.sessions[index].peer.outbound_proof().is_none()
+                && self.sessions[index].peer.inbound_proof().is_none()
             {
                 self.remove_session(index, node);
                 continue;
@@ -590,6 +577,56 @@ impl MemberL3 {
             return false;
         };
         let destination = view.destination();
+        let active_guest = node.guest_address_at(destination, wall);
+        let mut revoked = Vec::new();
+        for (index, session) in self.sessions.iter().enumerate() {
+            if session.key.guest_address != destination {
+                continue;
+            }
+            let guest_epoch = if session.member_initiated {
+                session
+                    .peer
+                    .outbound_proof()
+                    .map(|proof| proof.target().address().policy_epoch())
+            } else {
+                session
+                    .peer
+                    .inbound_proof()
+                    .map(|proof| proof.initiator().address().policy_epoch())
+            };
+            let valid = active_guest.as_ref().is_some_and(|guest| {
+                guest.address == destination
+                    && guest.subject.public() == session.guest_public
+                    && guest.generation == session.guest_generation
+                    && guest_epoch.is_none_or(|epoch| guest.policy_epoch == epoch)
+            });
+            if !valid {
+                revoked.push(index);
+            }
+        }
+        for index in revoked.into_iter().rev() {
+            let session = &self.sessions[index];
+            let authorization = session.authorization;
+            let guest_generation = session.guest_generation;
+            let policy_version = session.policy_version;
+            let stale_authorization = active_guest.as_ref().is_none_or(|guest| {
+                guest.address != destination
+                    || guest.subject.public() != session.guest_public
+                    || guest.generation != guest_generation
+            });
+            if stale_authorization {
+                let _ = self
+                    .versions
+                    .revoke(authorization, guest_generation, policy_version, wall);
+                let _ = self.sessions[index]
+                    .peer
+                    .revoke(authorization, guest_generation, policy_version, wall);
+            }
+            self.remove_session(index, node);
+        }
+        if active_guest.is_none() && node.guest_address_claimed(destination) {
+            return true;
+        }
         let current_source = self
             .registrations
             .iter()
@@ -600,7 +637,7 @@ impl MemberL3 {
         for (index, session) in self.sessions.iter().enumerate() {
             if session.key.guest_address != destination
                 || !session.member_initiated
-                || session.node.session_ready()
+                || session.peer.session_ready()
                 || now.saturating_sub(session.created_ms) < PENDING_REHOME_MS
             {
                 continue;
@@ -615,6 +652,7 @@ impl MemberL3 {
         for index in stale.into_iter().rev() {
             let session = self.sessions.remove(index);
             self.seen.retain(|seen| seen.guest != session.guest_public);
+            let _ = self.rebuild_session_index();
         }
         let matching: Vec<usize> = self
             .sessions
@@ -625,7 +663,7 @@ impl MemberL3 {
             .collect();
         for index in matching {
             if let Some(origin) = self.sessions[index].offer.as_ref()
-                && !self.sessions[index].node.session_ready()
+                && !self.sessions[index].peer.session_ready()
                 && let Some(socket) = self
                     .sockets
                     .iter()
@@ -634,15 +672,15 @@ impl MemberL3 {
                 let _ = socket.send_to(None, origin.peer, &origin.bytes);
             }
             if let Some(session) = self.sessions.get_mut(index)
-                && session.node.send_ip(packet, wall, now).is_ok()
+                && session.peer.send_ip(packet, wall, now).is_ok()
             {
                 return true;
             }
         }
-        let Some(guest) = node.guest_address_at(destination, wall) else {
-            return false;
+        let Some(guest) = active_guest else {
+            return node.guest_address_claimed(destination);
         };
-        if self.sessions.len() >= L3_SESSION_LIMIT {
+        if self.sessions.len() >= MAX_SESSIONS {
             return true;
         }
         // 目标是受管 Guest 地址时，Policy 或注册失败都必须丢弃，不能回落到旧 Host 路径。
@@ -661,8 +699,10 @@ impl MemberL3 {
             return true;
         };
         let (source_port, destination_port) = transport.ports().unwrap_or((0, 0));
-        if matches!(transport.protocol(), l3::PROTOCOL_TCP | l3::PROTOCOL_UDP)
-            && (source_port == 0 || destination_port == 0)
+        if matches!(
+            transport.protocol(),
+            authorization::PROTOCOL_TCP | authorization::PROTOCOL_UDP
+        ) && (source_port == 0 || destination_port == 0)
         {
             return true;
         }
@@ -700,7 +740,7 @@ impl MemberL3 {
         let Ok(member_subject) = SubjectIdentity::member(node.identity.public()) else {
             return true;
         };
-        let Ok(initiator) = L3Endpoint::new(
+        let Ok(initiator) = Endpoint::new(
             member_subject,
             node.identity.noise_public(),
             match AddressGeneration::new(source, entry.generation, entry.policy_epoch) {
@@ -710,7 +750,7 @@ impl MemberL3 {
         ) else {
             return true;
         };
-        let Ok(target) = L3Endpoint::new(
+        let Ok(target) = Endpoint::new(
             guest.subject,
             registration.guest_noise,
             match AddressGeneration::new(destination, guest.generation, guest.policy_epoch) {
@@ -721,7 +761,7 @@ impl MemberL3 {
             return true;
         };
         let (source_ports, destination_ports) = match transport.protocol() {
-            l3::PROTOCOL_TCP | l3::PROTOCOL_UDP => (
+            authorization::PROTOCOL_TCP | authorization::PROTOCOL_UDP => (
                 PortRange {
                     start: source_port,
                     end: source_port,
@@ -731,10 +771,10 @@ impl MemberL3 {
                     end: destination_port,
                 },
             ),
-            l3::PROTOCOL_ICMP | l3::PROTOCOL_ICMPV6 => (PortRange::ANY, PortRange::ANY),
+            authorization::PROTOCOL_ICMP | authorization::PROTOCOL_ICMPV6 => (PortRange::ANY, PortRange::ANY),
             _ => return true,
         };
-        let authorization = l3::authorization_ref(&L3Authorization {
+        let authorization = authorization::authorization_ref(&FlowScope {
             network: node.trust.network,
             initiator: member_subject,
             target: guest.subject,
@@ -752,7 +792,7 @@ impl MemberL3 {
         if expires <= not_before {
             return true;
         }
-        let request = L3IssueRequest {
+        let request = IssueRequest {
             network: node.trust.network,
             initiator,
             target,
@@ -765,7 +805,7 @@ impl MemberL3 {
             not_before,
             expires,
         };
-        let Ok(proof_bytes) = l3::issue(&signer, &request) else {
+        let Ok(proof_bytes) = authorization::issue(signer, &request) else {
             return true;
         };
         let Ok(proof) = <[u8; wire::RECORD_LEN]>::try_from(proof_bytes) else {
@@ -787,12 +827,21 @@ impl MemberL3 {
         else {
             return true;
         };
-        let Ok(trust) = l3_trust(node, &signer) else {
+        let Ok(trust) = self.trust_for_signer(node, signer) else {
             return true;
         };
+        let Ok(verified) = trust.verify(&proof, wall) else {
+            return true;
+        };
+        if !self.versions.admit(&verified, wall) {
+            return true;
+        }
         let sender = self.sockets[socket_index].sender();
-        let Ok(mut l3) = L3Node::bind_shared(
-            node.identity.clone(),
+        let Ok(label) = self.session_index.allocate_label() else {
+            return true;
+        };
+        let Ok(mut peer) = PeerSession::new(
+            Arc::clone(&self.identity),
             SubjectKind::Member,
             source,
             entry.generation,
@@ -802,7 +851,10 @@ impl MemberL3 {
         ) else {
             return true;
         };
-        if l3.set_peer(registration.source).is_err() || l3.install_proof(&proof, wall).is_err() {
+        if peer.set_local_label(label).is_err()
+            || peer.set_peer(registration.source).is_err()
+            || peer.install_verified_proof(verified, wall).is_err()
+        {
             return true;
         }
         if self.sockets[socket_index]
@@ -811,11 +863,11 @@ impl MemberL3 {
         {
             return true;
         }
-        let sent = l3.send_ip(packet, wall, now);
+        let sent = peer.send_ip(packet, wall, now);
         if sent.is_err() {
             return true;
         }
-        self.sessions.push(L3Session {
+        self.sessions.push(Session {
             local: registration.discovery,
             key: FlowKey {
                 guest: guest.subject.id(),
@@ -832,7 +884,7 @@ impl MemberL3 {
                 discovery: registration.discovery,
                 peer: registration.source,
             }),
-            node: l3,
+            peer,
             guest_public: guest.subject.public(),
             guest_generation: guest.generation,
             target_generation: entry.generation,
@@ -840,13 +892,125 @@ impl MemberL3 {
             policy_version,
             proof_expires: expires,
         });
+        let _ = self.rebuild_session_index();
         true
+    }
+
+    /// Chooses the shared Member tuple that can actually reach the target. A relation peer is
+    /// never reachable from the loopback socket a Guest used as its bootstrap, even though the
+    /// gateway queued the frame against that discovery local address.
+    fn outbox_socket(&self, local: SocketAddr, target: SocketAddr) -> Option<&UdpSocketHandle> {
+        let family = target.is_ipv4();
+        let exact = || self.sockets.iter().find(|socket| socket.local_addr() == local);
+        if target.ip().is_loopback() {
+            return exact().or_else(|| {
+                self.sockets
+                    .iter()
+                    .find(|socket| socket.local_addr().is_ipv4() == family)
+            });
+        }
+        self.sockets
+            .iter()
+            .find(|socket| {
+                let address = socket.local_addr();
+                address.is_ipv4() == family && !address.ip().is_loopback()
+            })
+            .or_else(exact)
+            .or_else(|| {
+                self.sockets
+                    .iter()
+                    .find(|socket| socket.local_addr().is_ipv4() == family)
+            })
     }
 
     pub(crate) fn close(&mut self) {
         self.sessions.clear();
+        self.session_index = SessionIndex::default();
         self.registrations.clear();
         self.routes.clear();
+        self.routes_suspended = false;
+    }
+
+    /// Withdraw exact Guest routes before the host-owned address lifecycle removes their
+    /// preferred local source addresses. Sessions and registrations stay authoritative and are
+    /// filtered again when the view returns.
+    pub(crate) fn withdraw_routes(&mut self) {
+        self.routes.clear();
+        self.routes_suspended = true;
+    }
+
+    /// Recreate only missing exact Guest routes for currently valid registrations and sessions
+    /// after the host-owned address view is materialized again.
+    pub(crate) fn restore_routes(&mut self, node: &Node, wall: u64) {
+        if !self.routes_suspended || node.address_view().is_none() {
+            return;
+        }
+        let mut restored = BTreeMap::new();
+        for registration in &self.registrations {
+            if registration.expires <= wall
+                || self.routes.contains_key(&registration.guest_address)
+                || restored.contains_key(&registration.guest_address)
+            {
+                continue;
+            }
+            let Some(guest) = node.guest_address_at(registration.guest_address, wall) else {
+                continue;
+            };
+            if guest.address != registration.guest_address || guest.subject.public() != registration.guest_public {
+                continue;
+            }
+            let source = local_source(node, registration.guest_address, wall);
+            if let Ok(route) =
+                Network::open_route_current(self.device, registration.guest_address, source, &self.policy)
+            {
+                restored.insert(registration.guest_address, route);
+            }
+        }
+        for session in &self.sessions {
+            if session.proof_expires <= wall
+                || self.routes.contains_key(&session.key.guest_address)
+                || restored.contains_key(&session.key.guest_address)
+            {
+                continue;
+            }
+            let Some(guest) = node.guest_address_at(session.key.guest_address, wall) else {
+                continue;
+            };
+            if guest.address != session.key.guest_address
+                || guest.subject.public() != session.guest_public
+                || guest.generation != session.guest_generation
+            {
+                continue;
+            }
+            let family = if session.key.guest_address.is_ipv4() { 4 } else { 6 };
+            let target_ok = local_target(
+                node,
+                &wire::TargetSelector::Ip(session.key.target_address),
+                family,
+                wall,
+            )
+            .is_some_and(|entry| entry.generation == session.target_generation);
+            let source = if target_ok {
+                Some(session.key.target_address)
+            } else {
+                local_source(node, session.key.guest_address, wall)
+            };
+            if let Ok(route) = Network::open_route_current(self.device, session.key.guest_address, source, &self.policy)
+            {
+                restored.insert(session.key.guest_address, route);
+            }
+        }
+        self.routes.extend(restored);
+        self.routes_suspended = false;
+    }
+
+    fn rebuild_session_index(&mut self) -> Result<()> {
+        let Self {
+            session_index,
+            sessions,
+            ..
+        } = self;
+        session_index.rebuild(sessions.iter().map(|session| &session.peer))
     }
 
     fn drop_route_if_unused(&mut self, guest: IpAddr) {
@@ -860,7 +1024,7 @@ impl MemberL3 {
         }
     }
 
-    fn remove_session(&mut self, index: usize, _node: &mut Node) {
+    fn remove_session(&mut self, index: usize, _node: &Node) {
         if index >= self.sessions.len() {
             return;
         }
@@ -868,6 +1032,7 @@ impl MemberL3 {
         let guest = session.key.guest_address;
         self.seen.retain(|seen| seen.guest != session.guest_public);
         self.drop_route_if_unused(guest);
+        let _ = self.rebuild_session_index();
     }
 
     fn prune_registrations(&mut self, node: &Node, wall: u64) {
@@ -900,17 +1065,34 @@ impl MemberL3 {
             let target_generation = self.sessions[index].target_generation;
             let authorization = self.sessions[index].authorization;
             let proof_expires = self.sessions[index].proof_expires;
+            let proof_epochs = if member_initiated {
+                self.sessions[index].peer.outbound_proof().map(|proof| {
+                    (
+                        proof.target().address().policy_epoch(),
+                        proof.initiator().address().policy_epoch(),
+                    )
+                })
+            } else {
+                self.sessions[index].peer.inbound_proof().map(|proof| {
+                    (
+                        proof.initiator().address().policy_epoch(),
+                        proof.target().address().policy_epoch(),
+                    )
+                })
+            };
             let guest = node.guest_address_at(key.guest_address, wall);
             let guest_ok = guest.as_ref().is_some_and(|guest| {
                 guest.subject.public() == guest_public
                     && guest.generation == guest_generation
                     && guest.address == key.guest_address
+                    && proof_epochs.is_none_or(|(guest_epoch, _)| guest.policy_epoch == guest_epoch)
             });
             let family = if key.guest_address.is_ipv4() { 4 } else { 6 };
             let entry = local_target(node, &wire::TargetSelector::Ip(key.target_address), family, wall);
-            let target_ok = entry
-                .as_ref()
-                .is_some_and(|entry| entry.generation == target_generation);
+            let target_ok = entry.as_ref().is_some_and(|entry| {
+                entry.generation == target_generation
+                    && proof_epochs.is_none_or(|(_, target_epoch)| entry.policy_epoch == target_epoch)
+            });
             let acl_expires = guest.as_ref().and_then(|guest| {
                 if member_initiated {
                     policy_expiry(
@@ -943,6 +1125,22 @@ impl MemberL3 {
                 }
             });
             if !(guest_ok && target_ok && acl_expires.is_some()) || proof_expires <= wall {
+                if !guest_ok {
+                    let guest_removed = guest.as_ref().is_none_or(|guest| {
+                        guest.subject.public() != guest_public
+                            || guest.generation != guest_generation
+                            || guest.address != key.guest_address
+                    });
+                    if guest_removed {
+                        let policy_version = self.sessions[index].policy_version;
+                        let _ = self
+                            .versions
+                            .revoke(authorization, guest_generation, policy_version, wall);
+                        let _ = self.sessions[index]
+                            .peer
+                            .revoke(authorization, guest_generation, policy_version, wall);
+                    }
+                }
                 remove.push(index);
                 continue;
             }
@@ -962,7 +1160,7 @@ impl MemberL3 {
                 continue;
             }
             let policy_version = view.version.load(Ordering::Acquire).max(1);
-            let Some(proof) = self.sessions[index].node.outbound_proof() else {
+            let Some(proof) = self.sessions[index].peer.outbound_proof() else {
                 remove.push(index);
                 continue;
             };
@@ -982,7 +1180,7 @@ impl MemberL3 {
                 remove.push(index);
                 continue;
             }
-            let request = L3IssueRequest {
+            let request = IssueRequest {
                 network: node.trust.network,
                 initiator: proof.initiator(),
                 target: proof.target(),
@@ -995,10 +1193,24 @@ impl MemberL3 {
                 not_before,
                 expires,
             };
-            let Ok(proof_bytes) = l3::issue(&current_signer(node), &request) else {
+            let signer = current_signer(node);
+            let Ok(proof_bytes) = authorization::issue(signer, &request) else {
                 continue;
             };
-            if self.sessions[index].node.send_renewal_offer(&proof_bytes, wall).is_ok() {
+            let Ok(trust) = self.trust_for_signer(node, signer) else {
+                continue;
+            };
+            let Ok(verified) = trust.verify(&proof_bytes, wall) else {
+                continue;
+            };
+            if !self.versions.admit(&verified, wall) {
+                continue;
+            }
+            if self.sessions[index]
+                .peer
+                .send_renewal_offer_verified(&proof_bytes, verified, wall)
+                .is_ok()
+            {
                 let renewed = <[u8; wire::RECORD_LEN]>::try_from(proof_bytes.as_slice())
                     .ok()
                     .and_then(|proof| {
@@ -1056,8 +1268,7 @@ impl MemberL3 {
         if offer.network != node.trust.network {
             return Ok(false);
         }
-        let trust = offer_trust(node)?;
-        let proof = match trust.verify(&offer.proof, wall) {
+        let proof = match self.offer_trust.verify(&offer.proof, wall) {
             Ok(proof) => proof,
             Err(_) => return Ok(false),
         };
@@ -1100,14 +1311,18 @@ impl MemberL3 {
         }
         let protocol = proof.protocol();
         let (source_port, destination_port) = match protocol {
-            l3::PROTOCOL_TCP | l3::PROTOCOL_UDP => (proof.source_ports().start, proof.destination_ports().start),
-            l3::PROTOCOL_ICMP | l3::PROTOCOL_ICMPV6 => (0, 0),
+            authorization::PROTOCOL_TCP | authorization::PROTOCOL_UDP => {
+                (proof.source_ports().start, proof.destination_ports().start)
+            }
+            authorization::PROTOCOL_ICMP | authorization::PROTOCOL_ICMPV6 => (0, 0),
             _ => return Ok(false),
         };
-        if matches!(protocol, l3::PROTOCOL_TCP | l3::PROTOCOL_UDP) && (source_port == 0 || destination_port == 0) {
+        if matches!(protocol, authorization::PROTOCOL_TCP | authorization::PROTOCOL_UDP)
+            && (source_port == 0 || destination_port == 0)
+        {
             return Ok(false);
         }
-        let flow = L3Flow {
+        let flow = Flow {
             initiator_public: initiator.subject().public(),
             target_public: node.identity.public(),
             source: initiator.address().address(),
@@ -1137,15 +1352,61 @@ impl MemberL3 {
         if acl_expires <= wall || proof.expires() <= wall {
             return Ok(false);
         }
-        if self.sessions.len() >= L3_SESSION_LIMIT {
+        if !self.versions.admit(&proof, wall) {
             return Ok(false);
         }
         if socket_index >= self.sockets.len() {
             return Ok(false);
         }
         let discovery = self.sockets[socket_index].local_addr();
+        let key = FlowKey {
+            guest: initiator.subject().id(),
+            guest_address: flow.source,
+            target_address: flow.destination,
+            protocol,
+            source_port,
+            destination_port,
+        };
+        if let Some(index) = self
+            .sessions
+            .iter()
+            .position(|session| !session.member_initiated && session.key == key)
+        {
+            let endpoint_ok = self.sessions[index].peer.inbound_proof().is_some_and(|old| {
+                old.initiator().address().generation() == guest.generation
+                    && old.initiator().address().policy_epoch() == guest.policy_epoch
+                    && old.target().address().generation() == target.address().generation()
+                    && old.target().address().policy_epoch() == target.address().policy_epoch()
+            });
+            if endpoint_ok {
+                match self.sessions[index].peer.refresh_verified_proof(proof, wall) {
+                    Ok(true) => {
+                        let session = &mut self.sessions[index];
+                        session.local = discovery;
+                        session.guest_public = guest.subject.public();
+                        session.guest_generation = guest.generation;
+                        session.target_generation = entry.generation;
+                        session.authorization = proof.authorization();
+                        session.policy_version = proof.policy_version();
+                        session.proof_expires = proof.expires();
+                        return Ok(true);
+                    }
+                    Ok(false) => return Ok(false),
+                    Err(_) => {
+                        self.remove_session(index, node);
+                    }
+                }
+            } else {
+                self.remove_session(index, node);
+            }
+        }
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Ok(false);
+        }
         let mut new_route = false;
-        if let Entry::Vacant(entry) = self.routes.entry(flow.source) {
+        if !self.routes_suspended
+            && let Entry::Vacant(entry) = self.routes.entry(flow.source)
+        {
             let Ok(route) =
                 Network::open_route_current(context.device, flow.source, Some(flow.destination), context.policy)
             else {
@@ -1155,16 +1416,19 @@ impl MemberL3 {
             new_route = true;
         }
         let sender = self.sockets[socket_index].sender();
-        let mut l3 = match L3Node::bind_shared(
-            node.identity.clone(),
+        let Ok(label) = self.session_index.allocate_label() else {
+            return Ok(false);
+        };
+        let mut peer = match PeerSession::new(
+            Arc::clone(&self.identity),
             SubjectKind::Member,
             flow.destination,
             target.address().generation(),
             target.address().policy_epoch(),
-            trust,
+            Arc::clone(&self.offer_trust),
             sender,
         ) {
-            Ok(l3) => l3,
+            Ok(peer) => peer,
             Err(_) => {
                 if new_route {
                     self.drop_route_if_unused(flow.source);
@@ -1172,26 +1436,19 @@ impl MemberL3 {
                 return Ok(false);
             }
         };
-        if l3.install_proof(&offer.proof, wall).is_err() {
+        if peer.set_local_label(label).is_err() || peer.install_verified_proof(proof, wall).is_err() {
             if new_route {
                 self.drop_route_if_unused(flow.source);
             }
             return Ok(false);
         }
-        self.sessions.push(L3Session {
+        self.sessions.push(Session {
             local: discovery,
-            key: FlowKey {
-                guest: initiator.subject().id(),
-                guest_address: flow.source,
-                target_address: flow.destination,
-                protocol,
-                source_port,
-                destination_port,
-            },
+            key,
             member_initiated: false,
             created_ms: now,
             offer: None,
-            node: l3,
+            peer,
             guest_public: initiator.subject().public(),
             guest_generation: guest.generation,
             target_generation: entry.generation,
@@ -1199,6 +1456,7 @@ impl MemberL3 {
             policy_version: proof.policy_version(),
             proof_expires: proof.expires(),
         });
+        let _ = self.rebuild_session_index();
         Ok(true)
     }
 
@@ -1241,10 +1499,10 @@ impl MemberL3 {
         Ok(())
     }
 
-    /// 处理来自实际 Member socket 的唯一读取循环交付的 Guest L3/GGP1 报文。
+    /// 处理来自实际 Member socket 的唯一读取循环交付的 Guest 数据包/GGP1 报文。
     ///
-    /// 返回 `Ok(true)` 表示该报文已由 Guest L3 入口接管（包括按既有规则静默拒绝的
-    /// 控制帧），`Ok(false)` 表示不属于 L3 会话，交回 Member 普通入口继续校验。
+    /// 返回 `Ok(true)` 表示该报文已由 Guest 数据包入口接管（包括按既有规则静默拒绝的
+    /// 控制帧），`Ok(false)` 表示不属于数据包会话，交回 Member 普通入口继续校验。
     pub(crate) fn handle_shared_datagram(
         &mut self,
         node: &mut Node,
@@ -1307,21 +1565,27 @@ impl MemberL3 {
             return Ok(true);
         }
         if datagram.starts_with(&wire::OFFER_MAGIC) {
-            if let Ok(offer) = wire::Offer::decode(datagram)
-                && self.accept_offer(node, context, socket_index, offer, wall, now)?
-            {
-                return Ok(true);
+            if let Ok(offer) = wire::Offer::decode(datagram) {
+                let _ = self.accept_offer(node, context, socket_index, offer, wall, now)?;
             }
-            let _ = self.dispatch_l3_datagram(discovery, datagram, from, wall, now)?;
+            // Offer 只能经 accept_offer 的证明、地址代次与 ACL 校验进入，不再
+            // 回落给已有会话解析，避免被拒绝的旧代次 Offer 绕过共享水位。
             return Ok(true);
         }
         let Ok(query) = wire::Query::decode(datagram) else {
             if datagram.starts_with(&wire::QUERY_MAGIC) {
                 return Ok(true);
             }
-            return self.dispatch_l3_datagram(discovery, datagram, from, wall, now);
+            return match self.dispatch_datagram(discovery, datagram, from, wall, now)? {
+                FeedOutcome::NotMine => Ok(false),
+                FeedOutcome::Consumed => Ok(true),
+                FeedOutcome::AuthFailed => {
+                    node.record_drop(Error::Invalid("GUEST_SESSION_AUTH_FAILED"));
+                    Ok(true)
+                }
+            };
         };
-        let scope = SessionScope::L3(node.trust.network).bytes();
+        let scope = SessionScope::Authorized(node.trust.network).bytes();
         if query.network != node.trust.network || !self.rate_allow(from, wall) {
             return Ok(true);
         }
@@ -1369,7 +1633,8 @@ impl MemberL3 {
             return Ok(true);
         }
         let signer = current_signer(node);
-        let mut reply = match self.answer_query(node, context, discovery, &signer, &query, wall, now) {
+        let answer = self.answer_query(node, context, discovery, signer, &query, wall, now);
+        let mut reply = match answer {
             Ok((proof, candidate)) => wire::Reply {
                 network: query.network,
                 request: query.request,
@@ -1417,7 +1682,7 @@ impl MemberL3 {
         {
             return Ok(());
         }
-        let scope = SessionScope::L3(node.trust.network).bytes();
+        let scope = SessionScope::Authorized(node.trust.network).bytes();
         if register.cookie == [0; 16] {
             if register_signature_valid(register)
                 && let Ok(retry) = self.cookies.retry(scope, from, register.request, wall)
@@ -1448,16 +1713,10 @@ impl MemberL3 {
         if guest.address != register.guest_address || guest.subject.public() != register.guest_public {
             return Ok(());
         }
-        if let Entry::Vacant(entry) = self.routes.entry(register.guest_address) {
-            let family = if register.guest_address.is_ipv4() { 4 } else { 6 };
-            let source = node.address_view().and_then(|view| {
-                view.entries
-                    .into_iter()
-                    .find(|entry| {
-                        entry.node == node.id() && entry.valid_until > wall && entry.address.is_ipv4() == (family == 4)
-                    })
-                    .map(|entry| entry.address)
-            });
+        if !self.routes_suspended
+            && let Entry::Vacant(entry) = self.routes.entry(register.guest_address)
+        {
+            let source = local_source(node, register.guest_address, wall);
             let Ok(route) = Network::open_route_current(context.device, register.guest_address, source, context.policy)
             else {
                 return Ok(());
@@ -1477,6 +1736,19 @@ impl MemberL3 {
             discovery,
             expires: wall.saturating_add(REGISTRATION_TTL_SECS),
         });
+        if let Err(error) = node.guest_gateway_mirror_registration(
+            discovery,
+            crate::peering::guest::GuestGatewayMirror {
+                from,
+                public: register.guest_public,
+                noise: register.guest_noise,
+                address: register.guest_address,
+                issued_at: register.issued_at,
+            },
+            wall,
+        ) {
+            node.record_drop(error);
+        }
         Ok(())
     }
 
@@ -1492,40 +1764,37 @@ impl MemberL3 {
         }
     }
 
-    fn dispatch_l3_datagram(
+    fn dispatch_datagram(
         &mut self,
         local: SocketAddr,
         datagram: &[u8],
         from: SocketAddr,
         wall: u64,
         now: u64,
-    ) -> Result<bool> {
-        let mut candidates = Vec::new();
-        for (index, session) in self.sessions.iter().enumerate() {
-            if session.local == local && session.node.peer_addr() == Some(from) {
-                candidates.push(index);
-            }
+    ) -> Result<FeedOutcome> {
+        let index = if let Some((handshake, _, _)) = parse_handshake_frame(datagram) {
+            self.session_index.lookup_handshake(&handshake)
+        } else if let Some(label) = parse_data_label(datagram) {
+            self.session_index.lookup_label(label)
+        } else {
+            return Ok(FeedOutcome::NotMine);
+        };
+        let Some(index) = index else {
+            return Ok(FeedOutcome::NotMine);
+        };
+        let Some(session) = self.sessions.get_mut(index) else {
+            return Ok(FeedOutcome::NotMine);
+        };
+        if session.local != local {
+            return Ok(FeedOutcome::NotMine);
         }
-        for (index, session) in self.sessions.iter().enumerate() {
-            if session.local == local && session.node.peer_addr().is_none() && !candidates.contains(&index) {
-                candidates.push(index);
-            }
-        }
-        for index in candidates {
-            let Some(session) = self.sessions.get_mut(index) else {
-                continue;
-            };
-            if session.node.feed(datagram, from, wall, now)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        session.peer.feed(datagram, from, wall, now)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn answer_query(
         &mut self,
-        node: &mut Node,
+        node: &Node,
         context: &ServiceContext,
         discovery: SocketAddr,
         signer: &Identity,
@@ -1567,32 +1836,36 @@ impl MemberL3 {
         }
         let policy_version = view.version.load(Ordering::Acquire).max(1);
         let target_subject = target.subject;
-        let guest_endpoint = L3Endpoint::new(
+        let guest_endpoint = Endpoint::new(
             guest.subject,
             query.guest_noise,
             AddressGeneration::new(guest.address, guest.generation, guest.policy_epoch)?,
         )?;
-        let target_endpoint = L3Endpoint::new(
+        let target_endpoint = Endpoint::new(
             target_subject,
             target.noise,
             AddressGeneration::new(target.address, target.generation, target.policy_epoch)?,
         )?;
         let (source_ports, destination_ports) = match query.protocol {
-            l3::PROTOCOL_TCP | l3::PROTOCOL_UDP if query.source_port != 0 && query.destination_port != 0 => (
-                PortRange {
-                    start: query.source_port,
-                    end: query.source_port,
-                },
-                PortRange {
-                    start: query.destination_port,
-                    end: query.destination_port,
-                },
-            ),
-            l3::PROTOCOL_TCP | l3::PROTOCOL_UDP => return Err(bad()),
-            l3::PROTOCOL_ICMP | l3::PROTOCOL_ICMPV6 => (PortRange::ANY, PortRange::ANY),
+            authorization::PROTOCOL_TCP | authorization::PROTOCOL_UDP
+                if query.source_port != 0 && query.destination_port != 0 =>
+            {
+                (
+                    PortRange {
+                        start: query.source_port,
+                        end: query.source_port,
+                    },
+                    PortRange {
+                        start: query.destination_port,
+                        end: query.destination_port,
+                    },
+                )
+            }
+            authorization::PROTOCOL_TCP | authorization::PROTOCOL_UDP => return Err(bad()),
+            authorization::PROTOCOL_ICMP | authorization::PROTOCOL_ICMPV6 => (PortRange::ANY, PortRange::ANY),
             _ => return Err(bad()),
         };
-        let authorization = l3::authorization_ref(&L3Authorization {
+        let authorization = authorization::authorization_ref(&FlowScope {
             network: node.trust.network,
             initiator: guest.subject,
             target: target_subject,
@@ -1610,7 +1883,7 @@ impl MemberL3 {
         if expires <= not_before {
             return Err(bad());
         }
-        let request = L3IssueRequest {
+        let request = IssueRequest {
             network: node.trust.network,
             initiator: guest_endpoint,
             target: target_endpoint,
@@ -1623,9 +1896,9 @@ impl MemberL3 {
             not_before,
             expires,
         };
-        let proof_bytes = l3::issue(signer, &request)?;
+        let proof_bytes = authorization::issue(signer, &request)?;
         let proof: [u8; wire::RECORD_LEN] = proof_bytes.try_into().map_err(|_| bad())?;
-        let trust = l3_trust(node, signer)?;
+        let trust = self.trust_for_signer(node, signer)?;
         let verified = trust.verify(&proof, wall)?;
         if !matches!(target.kind, QueryTargetKind::Local) {
             let candidate = target.candidate.ok_or_else(bad)?;
@@ -1680,27 +1953,43 @@ impl MemberL3 {
             source_port: query.source_port,
             destination_port: query.destination_port,
         };
+        if !self.versions.admit(&verified, wall) {
+            return Err(bad());
+        }
         if let Some(index) = self.sessions.iter().position(|session| {
             session.key == key
                 && session.guest_generation == guest.generation
                 && session.target_generation == target.generation
         }) {
-            if let Ok(()) = self.sessions[index].node.install_proof(&proof, wall) {
-                let candidate = self.sessions[index].local;
-                let session = &mut self.sessions[index];
-                session.guest_public = guest.subject.public();
-                session.authorization = verified.authorization();
-                session.policy_version = verified.policy_version();
-                session.proof_expires = verified.expires();
-                return Ok((proof, candidate));
+            let endpoint_ok = self.sessions[index].peer.inbound_proof().is_some_and(|old| {
+                old.initiator().address().policy_epoch() == guest.policy_epoch
+                    && old.target().address().policy_epoch() == target.policy_epoch
+            });
+            if endpoint_ok {
+                match self.sessions[index].peer.refresh_verified_proof(verified, wall) {
+                    Ok(true) => {
+                        let candidate = self.sessions[index].local;
+                        let session = &mut self.sessions[index];
+                        session.guest_public = guest.subject.public();
+                        session.authorization = verified.authorization();
+                        session.policy_version = verified.policy_version();
+                        session.proof_expires = verified.expires();
+                        return Ok((proof, candidate));
+                    }
+                    Ok(false) => return Err(bad()),
+                    Err(_) => self.remove_session(index, node),
+                }
+            } else {
+                self.remove_session(index, node);
             }
-            self.remove_session(index, node);
         }
-        if self.sessions.len() >= L3_SESSION_LIMIT {
+        if self.sessions.len() >= MAX_SESSIONS {
             return Err(bad());
         }
         // 每个 Guest 地址只安装一次精确回程路由，由最后一个会话关闭时撤销。
-        if let Entry::Vacant(entry) = self.routes.entry(guest.address) {
+        if !self.routes_suspended
+            && let Entry::Vacant(entry) = self.routes.entry(guest.address)
+        {
             let route =
                 Network::open_route_current(context.device, guest.address, Some(target.address), context.policy)?;
             entry.insert(route);
@@ -1710,8 +1999,15 @@ impl MemberL3 {
             return Err(bad());
         };
         let sender = self.sockets[socket_index].sender();
-        let mut l3 = match L3Node::bind_shared(
-            node.identity.clone(),
+        let label = match self.session_index.allocate_label() {
+            Ok(label) => label,
+            Err(error) => {
+                self.drop_route_if_unused(guest.address);
+                return Err(error);
+            }
+        };
+        let mut peer = match PeerSession::new(
+            Arc::clone(&self.identity),
             SubjectKind::Member,
             target.address,
             target.generation,
@@ -1719,24 +2015,27 @@ impl MemberL3 {
             trust,
             sender,
         ) {
-            Ok(l3) => l3,
+            Ok(peer) => peer,
             Err(error) => {
                 self.drop_route_if_unused(guest.address);
                 return Err(error);
             }
         };
-        if let Err(error) = l3.install_proof(&proof, wall) {
+        if let Err(error) = peer
+            .set_local_label(label)
+            .and_then(|()| peer.install_verified_proof(verified, wall))
+        {
             self.drop_route_if_unused(guest.address);
             return Err(error);
         }
         let candidate = discovery;
-        self.sessions.push(L3Session {
+        self.sessions.push(Session {
             local: discovery,
             key,
             member_initiated: false,
             created_ms: 0,
             offer: None,
-            node: l3,
+            peer,
             guest_public: guest.subject.public(),
             guest_generation: guest.generation,
             target_generation: target.generation,
@@ -1744,14 +2043,13 @@ impl MemberL3 {
             policy_version: verified.policy_version(),
             proof_expires: verified.expires(),
         });
+        let _ = self.rebuild_session_index();
         Ok((proof, candidate))
     }
 }
 
-fn current_signer(node: &Node) -> Identity {
-    node.management_signer()
-        .cloned()
-        .unwrap_or_else(|| node.identity.clone())
+fn current_signer(node: &Node) -> &Identity {
+    node.management_signer().unwrap_or(&node.identity)
 }
 
 fn query_signature_valid(query: &wire::Query) -> bool {
@@ -1769,17 +2067,19 @@ fn query_time_valid(query: &wire::Query, wall: u64) -> bool {
 
 fn flow_ports(protocol: u8, source_port: u16, destination_port: u16) -> Option<(PortRange, PortRange)> {
     match protocol {
-        l3::PROTOCOL_TCP | l3::PROTOCOL_UDP if source_port != 0 && destination_port != 0 => Some((
-            PortRange {
-                start: source_port,
-                end: source_port,
-            },
-            PortRange {
-                start: destination_port,
-                end: destination_port,
-            },
-        )),
-        l3::PROTOCOL_ICMP | l3::PROTOCOL_ICMPV6 => Some((PortRange::ANY, PortRange::ANY)),
+        authorization::PROTOCOL_TCP | authorization::PROTOCOL_UDP if source_port != 0 && destination_port != 0 => {
+            Some((
+                PortRange {
+                    start: source_port,
+                    end: source_port,
+                },
+                PortRange {
+                    start: destination_port,
+                    end: destination_port,
+                },
+            ))
+        }
+        authorization::PROTOCOL_ICMP | authorization::PROTOCOL_ICMPV6 => Some((PortRange::ANY, PortRange::ANY)),
         _ => None,
     }
 }
@@ -1839,5 +2139,15 @@ fn policy_expiry(node: &Node, flow: &PolicyFlow, wall: u64) -> Option<u64> {
     match selected {
         Some((_, true, _, until)) => Some(until),
         _ => None,
+    }
+}
+
+fn gateway_outbox_retryable(error: &Error) -> bool {
+    match error {
+        Error::Transport(bee_core::TransportError::PolicyRateLimited | bee_core::TransportError::NativeRateLimited) => {
+            true
+        }
+        Error::Io(error) => matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+        _ => false,
     }
 }

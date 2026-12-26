@@ -430,40 +430,6 @@ message ExposureStateChange {
   optional ServiceLifecycle state = 2;
 }
 
-message GuestBindingStatus {
-  // @len 32
-  optional bytes object_id = 1;
-  optional uint64 index = 2;
-}
-
-message GuestStatus {
-  // @len 16
-  optional bytes resource = 1;
-  repeated GuestBindingStatus bindings = 2;
-}
-
-message GuestResourceStatus {
-  // @len 16
-  optional bytes resource_id = 1;
-}
-
-message GuestGrantStatusRecord {
-  // @len 32
-  optional bytes object_id = 1;
-  // @len 16
-  optional bytes resource = 2;
-  // @json decimal
-  optional uint64 expires = 3;
-  optional bool expired = 4;
-  // @optional
-  // @json null
-  optional GuestRevocationTarget revocation = 5;
-  // @optional
-  // @json null
-  // @len 32
-  optional bytes revoked_by = 6;
-}
-
 message GuestAddressStatusRecord {
   // @len 32
   optional bytes claim = 1;
@@ -493,77 +459,6 @@ message GuestAddressStatusRecord {
 
 message GuestAddressPreparation {
   optional PreparationState state = 1;
-}
-
-message GuestCapabilityList {
-  repeated GuestCapabilityDto items = 1;
-}
-
-message GuestCapabilityDto {
-  optional uint32 resource_kind = 1;
-  // @len 16
-  optional bytes resource_id = 2;
-  // @len 32
-  optional bytes member_id = 3;
-  optional uint32 target_port = 4;
-  optional uint32 action = 5;
-  optional uint32 direction = 6;
-  // @len 32
-  optional bytes policy_head = 7;
-}
-
-message GuestGrantDto {
-  // @len 32
-  optional bytes guest_public = 1;
-  // @len 32
-  optional bytes guest_id = 2;
-  // @len 16
-  optional bytes nonce = 3;
-  // @len 32
-  optional bytes guest_epoch = 4;
-  optional uint32 connection_limit = 5;
-  optional uint32 rate_bytes_per_second = 6;
-  // @json decimal
-  optional uint64 byte_budget = 7;
-  optional uint32 flags = 8;
-  // @json list
-  optional GuestCapabilityList capabilities = 9;
-  // @json decimal
-  optional uint64 expires = 10;
-}
-
-message GuestRevoke {
-  optional GuestRevocationKind kind = 1;
-  // @len 32
-  optional bytes target = 2;
-}
-
-message GuestBundlePolicy {
-  optional bytes record = 1;
-  optional bytes ticket = 2;
-  optional bool expired = 3;
-  optional bool historical = 4;
-}
-
-message GuestBundleAddresses {
-  optional string ipv4 = 1;
-  optional string ipv6 = 2;
-}
-
-message GuestBundle {
-  optional string format = 1;
-  // @len 6
-  optional bytes network = 2;
-  optional bytes grant = 3;
-  optional uint64 cap_index = 4;
-  repeated bytes tickets = 5;
-  repeated GuestBundlePolicy policies = 6;
-  // @optional
-  optional GuestBundleAddresses guest_addresses = 7;
-}
-
-message GuestBundleResult {
-  optional GuestBundle bundle = 1;
 }
 
 message TicketInspection {

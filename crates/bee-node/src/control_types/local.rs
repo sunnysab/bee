@@ -245,54 +245,6 @@ impl Wire<m::ServiceParams> for p::LocalServiceRequest {
         })
     }
 }
-impl Wire<p::LocalGuestResourceRequest> for m::GuestResourceParams {
-    fn wire(self) -> Result<p::LocalGuestResourceRequest> {
-        Ok(p::LocalGuestResourceRequest {
-            guest: Some(wire(self.guest)?),
-            local_service: Some(wire(self.local_service)?),
-        })
-    }
-}
-impl Wire<m::GuestResourceParams> for p::LocalGuestResourceRequest {
-    fn wire(self) -> Result<m::GuestResourceParams> {
-        Ok(m::GuestResourceParams {
-            guest: wire(self.guest.ok_or(BAD)?)?,
-            local_service: wire(self.local_service.ok_or(BAD)?)?,
-        })
-    }
-}
-impl Wire<p::LocalGuestGrantRequest> for m::GuestGrantParams {
-    fn wire(self) -> Result<p::LocalGuestGrantRequest> {
-        Ok(p::LocalGuestGrantRequest {
-            body: Some(self.body.decode(usize::MAX)?),
-            expires: Some(self.expires),
-        })
-    }
-}
-impl Wire<m::GuestGrantParams> for p::LocalGuestGrantRequest {
-    fn wire(self) -> Result<m::GuestGrantParams> {
-        Ok(m::GuestGrantParams {
-            body: m::EncodedBody(crate::management_rpc::hex(&self.body.ok_or(BAD)?)),
-            expires: self.expires.ok_or(BAD)?,
-        })
-    }
-}
-impl Wire<p::LocalGuestBundleRequest> for m::GuestBundleParams {
-    fn wire(self) -> Result<p::LocalGuestBundleRequest> {
-        Ok(p::LocalGuestBundleRequest {
-            grant: Some(wire(self.grant)?),
-            index: Some(self.index.try_into().map_err(|_| BAD)?),
-        })
-    }
-}
-impl Wire<m::GuestBundleParams> for p::LocalGuestBundleRequest {
-    fn wire(self) -> Result<m::GuestBundleParams> {
-        Ok(m::GuestBundleParams {
-            grant: wire(self.grant.ok_or(BAD)?)?,
-            index: self.index.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
-        })
-    }
-}
 impl Wire<p::LocalExposureLeaseRequest> for m::ExposureLeaseParams {
     fn wire(self) -> Result<p::LocalExposureLeaseRequest> {
         Ok(p::LocalExposureLeaseRequest {
@@ -539,68 +491,6 @@ impl Wire<m::LocalCandidates> for p::LocalCandidates {
         })
     }
 }
-impl Wire<p::LocalGuestResource> for m::LocalGuestResource {
-    fn wire(self) -> Result<p::LocalGuestResource> {
-        Ok(p::LocalGuestResource {
-            id: Some(wire(self.id)?),
-        })
-    }
-}
-impl Wire<m::LocalGuestResource> for p::LocalGuestResource {
-    fn wire(self) -> Result<m::LocalGuestResource> {
-        Ok(m::LocalGuestResource {
-            id: wire(self.id.ok_or(BAD)?)?,
-        })
-    }
-}
-impl Wire<p::LocalGuestBundle> for m::LocalGuestBundle {
-    fn wire(self) -> Result<p::LocalGuestBundle> {
-        Ok(p::LocalGuestBundle {
-            bundle: Some(wire(self.bundle)?),
-        })
-    }
-}
-impl Wire<m::LocalGuestBundle> for p::LocalGuestBundle {
-    fn wire(self) -> Result<m::LocalGuestBundle> {
-        Ok(m::LocalGuestBundle {
-            bundle: wire(self.bundle.ok_or(BAD)?)?,
-        })
-    }
-}
-impl Wire<p::LocalGuestBinding> for m::LocalGuestBinding {
-    fn wire(self) -> Result<p::LocalGuestBinding> {
-        Ok(p::LocalGuestBinding {
-            grant: Some(self.grant),
-            index: Some(self.index.try_into().map_err(|_| BAD)?),
-            guest: Some(self.guest),
-            direction: Some(u32::from(self.direction)),
-            port: Some(u32::from(self.port)),
-            guest4: Some(self.guest4.to_string()),
-            member4: Some(self.member4.to_string()),
-            guest6: Some(self.guest6.to_string()),
-            member6: Some(self.member6.to_string()),
-            proxies: Some(self.proxies.try_into().map_err(|_| BAD)?),
-            healthy_backends: Some(self.healthy_backends.try_into().map_err(|_| BAD)?),
-        })
-    }
-}
-impl Wire<m::LocalGuestBinding> for p::LocalGuestBinding {
-    fn wire(self) -> Result<m::LocalGuestBinding> {
-        Ok(m::LocalGuestBinding {
-            grant: self.grant.ok_or(BAD)?,
-            index: self.index.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
-            guest: self.guest.ok_or(BAD)?,
-            direction: self.direction.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
-            port: self.port.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
-            guest4: self.guest4.ok_or(BAD)?.parse().map_err(|_| BAD)?,
-            member4: self.member4.ok_or(BAD)?.parse().map_err(|_| BAD)?,
-            guest6: self.guest6.ok_or(BAD)?.parse().map_err(|_| BAD)?,
-            member6: self.member6.ok_or(BAD)?.parse().map_err(|_| BAD)?,
-            proxies: self.proxies.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
-            healthy_backends: self.healthy_backends.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
-        })
-    }
-}
 impl Wire<p::LocalProxyStarted> for m::LocalProxyStarted {
     fn wire(self) -> Result<p::LocalProxyStarted> {
         Ok(p::LocalProxyStarted {
@@ -726,61 +616,6 @@ impl Wire<m::LocalExposureStopped> for p::Empty {
     }
 }
 
-impl Wire<p::LocalGuestStatus> for m::LocalGuestStatus {
-    fn wire(self) -> Result<p::LocalGuestStatus> {
-        use p::local_guest_status::Kind;
-        let kind = match self {
-            Self::Disabled { enabled, bindings } => Kind::Disabled(p::LocalGuestDisabled {
-                enabled: Some(enabled),
-                bindings: wire(bindings)?,
-            }),
-            Self::Enabled {
-                enabled,
-                listen,
-                clients,
-                active_flows,
-                backpressure_drops,
-                rejected,
-                last_error,
-                tun,
-                bindings,
-            } => Kind::Enabled(p::LocalGuestEnabled {
-                enabled: Some(enabled),
-                listen: wire(listen)?,
-                clients: Some(clients.try_into().map_err(|_| BAD)?),
-                active_flows: Some(active_flows.try_into().map_err(|_| BAD)?),
-                backpressure_drops: Some(backpressure_drops),
-                rejected: Some(rejected),
-                last_error,
-                tun: Some(tun),
-                bindings: wire(bindings)?,
-            }),
-        };
-        Ok(p::LocalGuestStatus { kind: Some(kind) })
-    }
-}
-impl Wire<m::LocalGuestStatus> for p::LocalGuestStatus {
-    fn wire(self) -> Result<m::LocalGuestStatus> {
-        use p::local_guest_status::Kind;
-        Ok(match self.kind.ok_or(BAD)? {
-            Kind::Disabled(v) => m::LocalGuestStatus::Disabled {
-                enabled: v.enabled.ok_or(BAD)?,
-                bindings: wire(v.bindings)?,
-            },
-            Kind::Enabled(v) => m::LocalGuestStatus::Enabled {
-                enabled: v.enabled.ok_or(BAD)?,
-                listen: wire(v.listen)?,
-                clients: v.clients.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
-                active_flows: v.active_flows.ok_or(BAD)?.try_into().map_err(|_| BAD)?,
-                backpressure_drops: v.backpressure_drops.ok_or(BAD)?,
-                rejected: v.rejected.ok_or(BAD)?,
-                last_error: v.last_error,
-                tun: v.tun.ok_or(BAD)?,
-                bindings: wire(v.bindings)?,
-            },
-        })
-    }
-}
 impl Wire<p::LocalExposureStatus> for m::LocalExposureStatus {
     fn wire(self) -> Result<p::LocalExposureStatus> {
         use p::local_exposure_status::Kind;

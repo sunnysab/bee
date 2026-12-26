@@ -56,8 +56,6 @@ define_audit_methods! {
     ServicesInstancePut => "services.instance_put",
     ServicesPolicyPut => "services.policy_put",
     ServicesWithdraw => "services.withdraw",
-    GuestGrant => "guest.grant",
-    GuestRevoke => "guest.revoke",
     ExposureStart => "exposure.start",
     ExposureStop => "exposure.stop",
     ExposureLease => "exposure.lease",
@@ -118,7 +116,7 @@ pub struct AuditWindow {
     pub latest_seq: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRecord {
     #[serde(with = "decimal_text")]
     pub seq: u64,
@@ -126,7 +124,7 @@ pub struct AuditRecord {
     pub wall: u64,
     #[serde(with = "principal_text")]
     pub principal: PrincipalId,
-    pub method: AuditMethod,
+    pub method: String,
     pub outcome: AuditOutcome,
     #[serde(default, with = "optional_decimal_text")]
     pub attempt: Option<u64>,

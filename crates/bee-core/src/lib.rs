@@ -4,6 +4,7 @@
 //! OS fact or decides membership: [`policy::TransportPolicy`] answers whether one transport
 //! operation is admissible, and the caller that already holds the descriptor performs it.
 mod access_error;
+pub mod authorization;
 pub mod conntrack;
 pub mod control;
 mod control_state_error;
@@ -16,14 +17,12 @@ pub mod encoding;
 pub mod firewall;
 pub mod fragment;
 mod fragment_error;
-mod guest_error;
 mod hint_error;
 pub mod hop;
 mod host_error;
 pub mod identity;
 pub mod ipam;
 mod ipam_error;
-pub mod l3;
 pub mod label;
 mod label_error;
 pub mod management;
@@ -67,7 +66,6 @@ pub use decode_error::DecodeError;
 pub use dht_error::DhtError;
 pub use discovery_error::DiscoveryError;
 pub use fragment_error::{FragmentError, ReassemblyScope};
-pub use guest_error::GuestError;
 pub use hint_error::HintError;
 pub use host_error::HostError;
 pub use ipam_error::IpamError;
@@ -197,8 +195,6 @@ pub enum CapacityError {
     AddressStore,
     #[error("all address owners are in use")]
     AddressOwners,
-    #[error("guest lease capacity exhausted")]
-    GuestLeases,
     #[error("network configuration exceeds capacity")]
     NetworkConfig,
 }
@@ -245,8 +241,6 @@ pub enum Error {
     PortMapping(#[from] PortMappingError),
     #[error(transparent)]
     Punch(#[from] PunchError),
-    #[error(transparent)]
-    Guest(#[from] GuestError),
     #[error(transparent)]
     Grant(#[from] GrantError),
     #[error(transparent)]

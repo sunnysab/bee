@@ -1,6 +1,6 @@
-//! L3 最小授权证明的固定长度线格式。
+//! 数据包流授权证明的固定长度线格式。
 //!
-//! 该记录与 `SERV` TCP `GuestGrant` 以及跨网 `PAC1` 是不同记录类型，
+//! 该记录与历史 `SERV` `GuestGrant` 以及跨网 `PAC1` 是不同记录类型，
 //! 只绑定一对端点、一个地址代次、一个流和一条授权引用。接收方必须先用
 //! 独立固定的信任根验签，不能把这里解码出的裸记录当作已授权结果。
 
@@ -44,16 +44,16 @@ const _: () = assert!(RECORD_LEN == 440);
 const _: () = assert!(SIGNATURE_AT == BODY_LEN);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum L3Error {
-    #[error("L3 记录长度不匹配")]
+pub enum Error {
+    #[error("授权记录长度不匹配")]
     Length,
-    #[error("L3 记录魔数不匹配")]
+    #[error("授权记录魔数不匹配")]
     Magic,
-    #[error("不支持的 L3 记录版本")]
+    #[error("不支持的授权记录版本")]
     Version,
-    #[error("未知的 L3 主体类别")]
+    #[error("未知的授权主体类别")]
     SubjectKind,
-    #[error("无效的 L3 记录字段：{0}")]
+    #[error("无效的授权记录字段：{0}")]
     Invalid(&'static str),
 }
 
@@ -65,11 +65,11 @@ pub enum SubjectKind {
 }
 
 impl SubjectKind {
-    pub fn decode(value: u8) -> Result<Self, L3Error> {
+    pub fn decode(value: u8) -> Result<Self, Error> {
         match value {
             1 => Ok(Self::Member),
             2 => Ok(Self::Guest),
-            _ => Err(L3Error::SubjectKind),
+            _ => Err(Error::SubjectKind),
         }
     }
 }
@@ -84,11 +84,11 @@ pub struct PortRange {
 impl PortRange {
     pub const ANY: Self = Self { start: 0, end: 0 };
 
-    pub fn validate(self) -> Result<(), L3Error> {
+    pub fn validate(self) -> Result<(), Error> {
         if (self.start == 0 && self.end == 0) || (self.start != 0 && self.start <= self.end) {
             Ok(())
         } else {
-            Err(L3Error::Invalid("port range"))
+            Err(Error::Invalid("port range"))
         }
     }
 
@@ -141,7 +141,7 @@ fn address_bytes(address: IpAddr) -> [u8; 17] {
     out
 }
 
-fn address_from(bytes: &[u8]) -> Result<IpAddr, L3Error> {
+fn address_from(bytes: &[u8]) -> Result<IpAddr, Error> {
     match bytes[0] {
         4 if bytes[1..13].iter().all(|byte| *byte == 0) => {
             Ok(IpAddr::V4(Ipv4Addr::new(bytes[13], bytes[14], bytes[15], bytes[16])))
@@ -149,8 +149,8 @@ fn address_from(bytes: &[u8]) -> Result<IpAddr, L3Error> {
         6 => Ok(IpAddr::V6(Ipv6Addr::from(
             <[u8; 16]>::try_from(&bytes[1..17]).expect("固定地址宽度"),
         ))),
-        4 => Err(L3Error::Invalid("IPv4 padding")),
-        _ => Err(L3Error::Invalid("address family")),
+        4 => Err(Error::Invalid("IPv4 padding")),
+        _ => Err(Error::Invalid("address family")),
     }
 }
 
@@ -172,7 +172,7 @@ fn put_endpoint(out: &mut [u8], at: usize, endpoint: &Endpoint) {
     put_u64(out, at + 122, endpoint.policy_epoch);
 }
 
-fn endpoint_at(bytes: &[u8], at: usize) -> Result<Endpoint, L3Error> {
+fn endpoint_at(bytes: &[u8], at: usize) -> Result<Endpoint, Error> {
     let kind = SubjectKind::decode(bytes[at])?;
     Ok(Endpoint {
         kind,
@@ -206,30 +206,30 @@ fn ports_valid(protocol: u8, ports: PortRange) -> bool {
 }
 
 impl Record {
-    pub fn validate(&self) -> Result<(), L3Error> {
+    pub fn validate(&self) -> Result<(), Error> {
         if !matches!(
             self.protocol,
             PROTOCOL_ANY | PROTOCOL_ICMP | PROTOCOL_TCP | PROTOCOL_UDP | PROTOCOL_ICMPV6
         ) {
-            return Err(L3Error::Invalid("protocol"));
+            return Err(Error::Invalid("protocol"));
         }
         if !ports_valid(self.protocol, self.source_ports) || !ports_valid(self.protocol, self.destination_ports) {
-            return Err(L3Error::Invalid("ports"));
+            return Err(Error::Invalid("ports"));
         }
         let ipv4 = self.initiator.address.is_ipv4();
         if ipv4 != self.target.address.is_ipv4() {
-            return Err(L3Error::Invalid("address family"));
+            return Err(Error::Invalid("address family"));
         }
         if !matches!(
             (self.protocol, ipv4),
             (PROTOCOL_ICMP, true) | (PROTOCOL_ICMPV6, false) | (PROTOCOL_ANY | PROTOCOL_TCP | PROTOCOL_UDP, _)
         ) {
-            return Err(L3Error::Invalid("protocol address family"));
+            return Err(Error::Invalid("protocol address family"));
         }
         Ok(())
     }
 
-    pub fn encode_body(&self, out: &mut [u8; BODY_LEN]) -> Result<(), L3Error> {
+    pub fn encode_body(&self, out: &mut [u8; BODY_LEN]) -> Result<(), Error> {
         self.validate()?;
         out[..4].copy_from_slice(&MAGIC);
         out[4] = VERSION;
@@ -248,7 +248,7 @@ impl Record {
         Ok(())
     }
 
-    pub fn encode_into(&self, out: &mut [u8; RECORD_LEN]) -> Result<(), L3Error> {
+    pub fn encode_into(&self, out: &mut [u8; RECORD_LEN]) -> Result<(), Error> {
         let (body, signature) = out.split_at_mut(BODY_LEN);
         let body: &mut [u8; BODY_LEN] = body.try_into().expect("固定正文长度");
         self.encode_body(body)?;
@@ -256,14 +256,14 @@ impl Record {
         Ok(())
     }
 
-    pub fn encode(&self) -> Result<[u8; RECORD_LEN], L3Error> {
+    pub fn encode(&self) -> Result<[u8; RECORD_LEN], Error> {
         let mut out = [0; RECORD_LEN];
         self.encode_into(&mut out)?;
         Ok(out)
     }
 
     /// 签名输入；固定数组避免为每个证明再分配多个缓冲区。
-    pub fn signing_input(&self) -> Result<[u8; SIGNING_INPUT_LEN], L3Error> {
+    pub fn signing_input(&self) -> Result<[u8; SIGNING_INPUT_LEN], Error> {
         let mut out = [0; SIGNING_INPUT_LEN];
         let (domain, body) = out.split_at_mut(SIGNING_DOMAIN.len());
         domain.copy_from_slice(SIGNING_DOMAIN);
@@ -272,15 +272,15 @@ impl Record {
         Ok(out)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, L3Error> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != RECORD_LEN {
-            return Err(L3Error::Length);
+            return Err(Error::Length);
         }
         if bytes[..4] != MAGIC {
-            return Err(L3Error::Magic);
+            return Err(Error::Magic);
         }
         if bytes[4] != VERSION {
-            return Err(L3Error::Version);
+            return Err(Error::Version);
         }
         let record = Self {
             network: bytes[NETWORK_AT..NETWORK_AT + 6].try_into().expect("固定网络宽度"),
@@ -390,66 +390,66 @@ fn socket_bytes(address: std::net::SocketAddr) -> [u8; 19] {
     out
 }
 
-fn socket_from(bytes: &[u8]) -> Result<std::net::SocketAddr, L3Error> {
+fn socket_from(bytes: &[u8]) -> Result<std::net::SocketAddr, Error> {
     let ip = address_from(&bytes[..17])?;
     let port = u16::from_be_bytes([bytes[17], bytes[18]]);
     if port == 0 {
-        return Err(L3Error::Invalid("candidate port"));
+        return Err(Error::Invalid("candidate port"));
     }
     Ok(std::net::SocketAddr::new(ip, port))
 }
 
 impl Query {
-    fn validate_fields(&self) -> Result<(), L3Error> {
+    fn validate_fields(&self) -> Result<(), Error> {
         if self.network == [0; 6]
             || self.request == [0; 16]
             || self.guest_public == [0; 32]
             || self.guest_noise == [0; 32]
         {
-            return Err(L3Error::Invalid("query identity"));
+            return Err(Error::Invalid("query identity"));
         }
         if self.family != 4 && self.family != 6 {
-            return Err(L3Error::Invalid("family"));
+            return Err(Error::Invalid("family"));
         }
         if self.guest_address.is_ipv4() != (self.family == 4) {
-            return Err(L3Error::Invalid("guest address family"));
+            return Err(Error::Invalid("guest address family"));
         }
         if !port_pair_valid(self.protocol, self.source_port, self.destination_port) {
-            return Err(L3Error::Invalid("ports"));
+            return Err(Error::Invalid("ports"));
         }
         if self.issued_at == 0 || self.expires <= self.issued_at || self.expires - self.issued_at > MAX_QUERY_TTL_SECS {
-            return Err(L3Error::Invalid("query validity"));
+            return Err(Error::Invalid("query validity"));
         }
         match &self.selector {
             TargetSelector::Ip(address) => {
                 if address.is_ipv4() != (self.family == 4) || address.is_unspecified() {
-                    return Err(L3Error::Invalid("target address"));
+                    return Err(Error::Invalid("target address"));
                 }
             }
             TargetSelector::Name(name) => {
                 if !valid_name(name) {
-                    return Err(L3Error::Invalid("target name"));
+                    return Err(Error::Invalid("target name"));
                 }
             }
         }
         Ok(())
     }
 
-    pub fn validate(&self) -> Result<(), L3Error> {
+    pub fn validate(&self) -> Result<(), Error> {
         self.validate_fields()?;
         if self.signature == [0; 64] {
-            return Err(L3Error::Invalid("query signature"));
+            return Err(Error::Invalid("query signature"));
         }
         Ok(())
     }
 
-    fn body(&self) -> Result<Vec<u8>, L3Error> {
+    fn body(&self) -> Result<Vec<u8>, Error> {
         self.validate_fields()?;
         let (selector, target_address, name) = match &self.selector {
             TargetSelector::Ip(address) => (SELECTOR_IP, *address, &[][..]),
             TargetSelector::Name(name) => (SELECTOR_NAME, IpAddr::V4(Ipv4Addr::UNSPECIFIED), name.as_bytes()),
         };
-        let length = u16::try_from(name.len()).map_err(|_| L3Error::Invalid("target name"))?;
+        let length = u16::try_from(name.len()).map_err(|_| Error::Invalid("target name"))?;
         let mut out = Vec::with_capacity(QUERY_FIXED + name.len());
         out.extend_from_slice(&QUERY_MAGIC);
         out.push(VERSION);
@@ -472,28 +472,28 @@ impl Query {
         Ok(out)
     }
 
-    pub fn signing_input(&self) -> Result<Vec<u8>, L3Error> {
+    pub fn signing_input(&self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::with_capacity(QUERY_SIGNING_DOMAIN.len() + QUERY_FIXED + MAX_NAME_LEN);
         out.extend_from_slice(QUERY_SIGNING_DOMAIN);
         out.extend_from_slice(&self.body()?);
         Ok(out)
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, L3Error> {
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut out = self.body()?;
         out.extend_from_slice(&self.signature);
         Ok(out)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, L3Error> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() < QUERY_FIXED + SIGNATURE_LEN {
-            return Err(L3Error::Length);
+            return Err(Error::Length);
         }
         if bytes[..4] != QUERY_MAGIC {
-            return Err(L3Error::Magic);
+            return Err(Error::Magic);
         }
         if bytes[4] != VERSION {
-            return Err(L3Error::Version);
+            return Err(Error::Version);
         }
         let body = &bytes[..bytes.len() - SIGNATURE_LEN];
         let signature: [u8; SIGNATURE_LEN] = bytes[bytes.len() - SIGNATURE_LEN..].try_into().expect("固定签名宽度");
@@ -513,7 +513,7 @@ impl Query {
         let cookie = body[148..164].try_into().expect("固定 cookie 宽度");
         let length = usize::from(u16::from_be_bytes([body[164], body[165]]));
         if body.len() != QUERY_FIXED + length {
-            return Err(L3Error::Length);
+            return Err(Error::Length);
         }
         let selector = match selector {
             SELECTOR_IP if length == 0 => TargetSelector::Ip(target_address),
@@ -521,13 +521,13 @@ impl Query {
                 if length > 0 && length <= MAX_NAME_LEN && target_address == IpAddr::V4(Ipv4Addr::UNSPECIFIED) =>
             {
                 let name = std::str::from_utf8(&body[QUERY_FIXED..])
-                    .map_err(|_| L3Error::Invalid("target name"))?
+                    .map_err(|_| Error::Invalid("target name"))?
                     .to_owned();
                 TargetSelector::Name(name)
             }
-            SELECTOR_IP => return Err(L3Error::Invalid("target address")),
-            SELECTOR_NAME => return Err(L3Error::Invalid("target name")),
-            _ => return Err(L3Error::Invalid("selector")),
+            SELECTOR_IP => return Err(Error::Invalid("target address")),
+            SELECTOR_NAME => return Err(Error::Invalid("target name")),
+            _ => return Err(Error::Invalid("selector")),
         };
         let query = Self {
             network,
@@ -563,30 +563,30 @@ impl Reply {
         }
     }
 
-    fn validate_fields(&self) -> Result<(), L3Error> {
+    fn validate_fields(&self) -> Result<(), Error> {
         if self.network == [0; 6] || self.request == [0; 16] {
-            return Err(L3Error::Invalid("reply identity"));
+            return Err(Error::Invalid("reply identity"));
         }
         if self.issuer == [0; 32] {
-            return Err(L3Error::Invalid("reply issuer"));
+            return Err(Error::Invalid("reply issuer"));
         }
         match (self.status, self.candidate, self.proof) {
             (ReplyStatus::Unavailable, None, None) => Ok(()),
-            (ReplyStatus::Unavailable, _, _) => Err(L3Error::Invalid("unavailable reply fields")),
+            (ReplyStatus::Unavailable, _, _) => Err(Error::Invalid("unavailable reply fields")),
             (ReplyStatus::Ok, Some(_), Some(proof)) => Record::decode(&proof).map(|_| ()),
-            (ReplyStatus::Ok, _, _) => Err(L3Error::Invalid("ok reply fields")),
+            (ReplyStatus::Ok, _, _) => Err(Error::Invalid("ok reply fields")),
         }
     }
 
-    pub fn validate(&self) -> Result<(), L3Error> {
+    pub fn validate(&self) -> Result<(), Error> {
         self.validate_fields()?;
         if self.signature == [0; 64] {
-            return Err(L3Error::Invalid("reply signature"));
+            return Err(Error::Invalid("reply signature"));
         }
         Ok(())
     }
 
-    fn body(&self) -> Result<Vec<u8>, L3Error> {
+    fn body(&self) -> Result<Vec<u8>, Error> {
         self.validate_fields()?;
         let mut out = Vec::with_capacity(REPLY_FIXED + self.proof.map_or(0, |_| RECORD_LEN) + 32);
         out.extend_from_slice(&REPLY_MAGIC);
@@ -601,7 +601,7 @@ impl Reply {
         out.push(u8::from(self.candidate.is_some()));
         let candidate = self.candidate.map(socket_bytes).unwrap_or([0; 19]);
         out.extend_from_slice(&candidate);
-        let proof_len = u16::try_from(self.proof.map_or(0, |_| RECORD_LEN)).map_err(|_| L3Error::Invalid("proof"))?;
+        let proof_len = u16::try_from(self.proof.map_or(0, |_| RECORD_LEN)).map_err(|_| Error::Invalid("proof"))?;
         out.extend_from_slice(&proof_len.to_be_bytes());
         if let Some(proof) = &self.proof {
             out.extend_from_slice(proof);
@@ -610,7 +610,7 @@ impl Reply {
         Ok(out)
     }
 
-    pub fn signing_input(&self) -> Result<Vec<u8>, L3Error> {
+    pub fn signing_input(&self) -> Result<Vec<u8>, Error> {
         let body = self.body()?;
         let mut out = Vec::with_capacity(REPLY_SIGNING_DOMAIN.len() + body.len());
         out.extend_from_slice(REPLY_SIGNING_DOMAIN);
@@ -618,41 +618,41 @@ impl Reply {
         Ok(out)
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, L3Error> {
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut out = self.body()?;
         out.extend_from_slice(&self.signature);
         Ok(out)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, L3Error> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() < REPLY_FIXED + 32 + SIGNATURE_LEN {
-            return Err(L3Error::Length);
+            return Err(Error::Length);
         }
         if bytes[..4] != REPLY_MAGIC {
-            return Err(L3Error::Magic);
+            return Err(Error::Magic);
         }
         if bytes[4] != VERSION {
-            return Err(L3Error::Version);
+            return Err(Error::Version);
         }
         let network = bytes[5..11].try_into().expect("固定网络宽度");
         let request = bytes[11..27].try_into().expect("固定请求宽度");
         let status = match bytes[27] {
             STATUS_UNAVAILABLE => ReplyStatus::Unavailable,
             STATUS_OK => ReplyStatus::Ok,
-            _ => return Err(L3Error::Invalid("reply status")),
+            _ => return Err(Error::Invalid("reply status")),
         };
         let candidate = match bytes[28] {
             0 => None,
             1 => Some(socket_from(&bytes[29..48])?),
-            _ => return Err(L3Error::Invalid("candidate")),
+            _ => return Err(Error::Invalid("candidate")),
         };
         let proof_len = usize::from(u16::from_be_bytes([bytes[48], bytes[49]]));
         let expected = REPLY_FIXED
             .checked_add(proof_len)
             .and_then(|length| length.checked_add(32 + SIGNATURE_LEN))
-            .ok_or(L3Error::Length)?;
+            .ok_or(Error::Length)?;
         if bytes.len() != expected {
-            return Err(L3Error::Length);
+            return Err(Error::Length);
         }
         let proof = match proof_len {
             0 => None,
@@ -661,7 +661,7 @@ impl Reply {
                     .try_into()
                     .expect("固定证明宽度"),
             ),
-            _ => return Err(L3Error::Invalid("proof length")),
+            _ => return Err(Error::Invalid("proof length")),
         };
         let issuer_at = REPLY_FIXED + proof_len;
         let issuer = bytes[issuer_at..issuer_at + 32].try_into().expect("固定签发方宽度");
@@ -701,30 +701,30 @@ pub struct Register {
 }
 
 impl Register {
-    fn validate_fields(&self) -> Result<(), L3Error> {
+    fn validate_fields(&self) -> Result<(), Error> {
         if self.network == [0; 6]
             || self.request == [0; 16]
             || self.guest_public == [0; 32]
             || self.guest_noise == [0; 32]
             || self.guest_address.is_unspecified()
         {
-            return Err(L3Error::Invalid("register identity"));
+            return Err(Error::Invalid("register identity"));
         }
         if self.issued_at == 0 || self.expires <= self.issued_at || self.expires - self.issued_at > MAX_QUERY_TTL_SECS {
-            return Err(L3Error::Invalid("register validity"));
+            return Err(Error::Invalid("register validity"));
         }
         Ok(())
     }
 
-    pub fn validate(&self) -> Result<(), L3Error> {
+    pub fn validate(&self) -> Result<(), Error> {
         self.validate_fields()?;
         if self.signature == [0; 64] {
-            return Err(L3Error::Invalid("register signature"));
+            return Err(Error::Invalid("register signature"));
         }
         Ok(())
     }
 
-    fn body(&self) -> Result<Vec<u8>, L3Error> {
+    fn body(&self) -> Result<Vec<u8>, Error> {
         self.validate_fields()?;
         let mut out = Vec::with_capacity(REGISTER_FIXED);
         out.extend_from_slice(&REGISTER_MAGIC);
@@ -740,7 +740,7 @@ impl Register {
         Ok(out)
     }
 
-    pub fn signing_input(&self) -> Result<Vec<u8>, L3Error> {
+    pub fn signing_input(&self) -> Result<Vec<u8>, Error> {
         let body = self.body()?;
         let mut out = Vec::with_capacity(REGISTER_SIGNING_DOMAIN.len() + body.len());
         out.extend_from_slice(REGISTER_SIGNING_DOMAIN);
@@ -748,21 +748,21 @@ impl Register {
         Ok(out)
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, L3Error> {
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut out = self.body()?;
         out.extend_from_slice(&self.signature);
         Ok(out)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, L3Error> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != REGISTER_FIXED + SIGNATURE_LEN {
-            return Err(L3Error::Length);
+            return Err(Error::Length);
         }
         if bytes[..4] != REGISTER_MAGIC {
-            return Err(L3Error::Magic);
+            return Err(Error::Magic);
         }
         if bytes[4] != VERSION {
-            return Err(L3Error::Version);
+            return Err(Error::Version);
         }
         let network = bytes[5..11].try_into().expect("固定网络宽度");
         let request = bytes[11..27].try_into().expect("固定请求宽度");
@@ -797,14 +797,14 @@ pub struct Offer {
 }
 
 impl Offer {
-    pub fn validate(&self) -> Result<(), L3Error> {
+    pub fn validate(&self) -> Result<(), Error> {
         if self.network == [0; 6] {
-            return Err(L3Error::Invalid("offer network"));
+            return Err(Error::Invalid("offer network"));
         }
         Record::decode(&self.proof).map(|_| ())
     }
 
-    pub fn encode(&self) -> Result<[u8; OFFER_LEN], L3Error> {
+    pub fn encode(&self) -> Result<[u8; OFFER_LEN], Error> {
         self.validate()?;
         let mut out = [0; OFFER_LEN];
         out[..4].copy_from_slice(&OFFER_MAGIC);
@@ -814,15 +814,15 @@ impl Offer {
         Ok(out)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<Self, L3Error> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != OFFER_LEN {
-            return Err(L3Error::Length);
+            return Err(Error::Length);
         }
         if bytes[..4] != OFFER_MAGIC {
-            return Err(L3Error::Magic);
+            return Err(Error::Magic);
         }
         if bytes[4] != VERSION {
-            return Err(L3Error::Version);
+            return Err(Error::Version);
         }
         let offer = Self {
             network: bytes[5..11].try_into().expect("固定网络宽度"),

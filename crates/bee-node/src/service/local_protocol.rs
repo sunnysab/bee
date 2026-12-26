@@ -42,10 +42,6 @@ pub(super) enum Command {
     Proxy(mc::ProxyParams),
     StopProxy(mc::ServiceParams),
     ProxyStatus(mc::ServiceParams),
-    GuestResource(mc::GuestResourceParams),
-    GuestGrant(mc::GuestGrantParams),
-    GuestBundle(mc::GuestBundleParams),
-    GuestStatus,
     ExposureLease(mc::ExposureLeaseParams),
     Expose(mc::ExposureParams),
     StopExposure(mc::ExposureParams),
@@ -81,10 +77,6 @@ pub(super) fn parse_decoded(
             | Op::LocalProxy(_)
             | Op::LocalStopProxy(_)
             | Op::LocalProxyStatus(_)
-            | Op::LocalGuestResource(_)
-            | Op::LocalGuestGrant(_)
-            | Op::LocalGuestBundle(_)
-            | Op::LocalGuestStatus(_)
             | Op::LocalExposureLease(_)
             | Op::LocalExpose(_)
             | Op::LocalStopExposure(_)
@@ -134,10 +126,6 @@ pub(super) fn parse_decoded(
             Op::LocalProxy(v) => Command::Proxy(wire(v.clone())?),
             Op::LocalStopProxy(v) => Command::StopProxy(wire(v.clone())?),
             Op::LocalProxyStatus(v) => Command::ProxyStatus(wire(v.clone())?),
-            Op::LocalGuestResource(v) => Command::GuestResource(wire(v.clone())?),
-            Op::LocalGuestGrant(v) => Command::GuestGrant(wire(v.clone())?),
-            Op::LocalGuestBundle(v) => Command::GuestBundle(wire(v.clone())?),
-            Op::LocalGuestStatus(_) => Command::GuestStatus,
             Op::LocalExposureLease(v) => Command::ExposureLease(wire(v.clone())?),
             Op::LocalExpose(v) => Command::Expose(wire(v.clone())?),
             Op::LocalStopExposure(v) => Command::StopExposure(wire(v.clone())?),
@@ -340,41 +328,6 @@ pub(super) fn candidates(
         })
         .collect();
     Ok(mc::LocalCandidates { items })
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn guest_resource(node: &Node, params: &mc::GuestResourceParams) -> mc::LocalGuestResource {
-    mc::LocalGuestResource {
-        id: Hex(bee_core::service::grant::guest_service_id(
-            node.trust.network,
-            &params.guest.0,
-            &params.local_service.0,
-        )),
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn guest_grant(
-    node: &mut Node,
-    params: &mc::GuestGrantParams,
-    wall: u64,
-    now: u64,
-) -> Result<mc::LocalObject> {
-    let body = params.body.decode(625)?;
-    let grant = bee_core::service::grant::Grant::decode_body(&body, node.trust.network)?;
-    let id = node.submit_guest_grant(grant, params.expires, wall, now)?;
-    Ok(mc::LocalObject { id: Hex(id) })
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn guest_bundle(
-    node: &mut Node,
-    params: &mc::GuestBundleParams,
-    wall: u64,
-    now: u64,
-) -> Result<mc::LocalGuestBundle> {
-    let bundle = node.guest_bundle(params.grant.0, params.index, wall, now)?;
-    Ok(mc::LocalGuestBundle { bundle })
 }
 
 #[cfg(target_os = "linux")]

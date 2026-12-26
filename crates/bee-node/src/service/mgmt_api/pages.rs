@@ -39,7 +39,7 @@ reply_types! {
     ManagementConnectivityPoliciesResult => ManagementConnectivityPolicies,
     ManagementDnsResult => ManagementDns, ManagementFirewallRulesResult => ManagementFirewallRules,
     NetworkExportResult => NetworkExport, ServicesListResult => ServicesList,
-    ServicesCandidatesResult => ServicesCandidates, GuestGrantStatusResult => GuestGrantStatus,
+    ServicesCandidatesResult => ServicesCandidates,
     AuditListResult => AuditList, ObservabilityPathsResult => ObservabilityPaths,
     ObservabilityNeighborsResult => ObservabilityNeighbors, ObservabilityTopologyResult => ObservabilityTopology,
     ObservabilityRoutingResult => ObservabilityRouting, ObservabilityNodesResult => ObservabilityNodes,
@@ -184,61 +184,6 @@ impl Dispatcher {
         }
     }
 
-    pub(super) fn grant_status(
-        &self,
-        params: Operation,
-        target: &mut Authorized,
-        admin: AdminAccess,
-        context: &mut Context<'_>,
-    ) -> Outcome {
-        let (wall, now) = (context.wall, context.now);
-        let state = authorized(context.node)?;
-        let v = view(state, Method::GuestGrantStatus)?;
-        let resource = target.resource(&params, "resource")?;
-        let Operation::GuestGrantStatus(p) = params else {
-            return Err(BAD);
-        };
-        let limit = page_limit(p.limit, 100)?;
-        let items: Vec<proto::GuestGrantStatusRecord> = context
-            .node
-            .guest_grant_status(resource, wall)?
-            .into_iter()
-            .map(|row| {
-                wire(GuestGrantStatusRecord {
-                    object_id: row.object_id,
-                    resource,
-                    expires: row.expires,
-                    expired: row.expired,
-                    revocation: row.revocation,
-                    revoked_by: row.revoked_by,
-                })
-            })
-            .collect::<Result<_>>()?;
-        let mut binding = Sha256::new();
-        binding.update(admin.network);
-        binding.update(admin.public);
-        bind_view(&mut binding, Some(&v));
-        binding.update(resource);
-        bind_items(&mut binding, &items);
-        let binding: [u8; 32] = binding.finalize().into();
-        let method = Method::GuestGrantStatus;
-        let start = self.offset(method, p.cursor.as_deref(), &binding, now)?;
-        let more = start.saturating_add(limit) < items.len();
-        finish!(
-            self,
-            Page {
-                method,
-                binding,
-                items: items.into_iter().skip(start).take(limit).collect(),
-                start,
-                more,
-                view: Some(observed(v, wall)),
-                now
-            },
-            GuestGrantStatusResult
-        )
-    }
-
     pub(super) fn guest_address_status(&self, params: Operation, admin: AdminAccess, context: &Context<'_>) -> Outcome {
         let (wall, now) = (context.wall, context.now);
         let Operation::GuestAddressStatus(p) = params else {
@@ -345,7 +290,7 @@ impl Dispatcher {
                     seq: record.seq,
                     wall: record.wall,
                     principal: PrincipalId(record.principal),
-                    method: record.method,
+                    method: record.method_name().to_owned(),
                     outcome: record.outcome,
                     attempt: record.attempt,
                     reason: record.reason,

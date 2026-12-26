@@ -13,8 +13,8 @@ use bee_core::{
 };
 use bee_node::management_rpc::{decode, signing_input_base64};
 use serde::{Deserialize, Deserializer, de};
-use serde_json::{Map, Value, json};
-use std::{fmt, io::Write, net::IpAddr, path::Path};
+use serde_json::{Map, Value};
+use std::{fmt, net::IpAddr, path::Path};
 
 // The typed import leaves room for metadata in the admin socket's request frame.
 const MAX_REJOIN_BYTES: usize = (REQUEST_LIMIT - 768) / 4 * 3;
@@ -143,13 +143,6 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyho
             bee_control_json::outcome_json(&bee_control_protocol::proto::response::Outcome::RequestsGet(result))
                 .map_err(|_| CliError::bad_response())?
         }
-        ["guest", "resource"] => {
-            let guest = nonzero_bytes::<32>(args.get("--guest")?)?;
-            let service = nonzero_bytes::<16>(args.get("--service")?)?;
-            args.finish()?;
-            let status = client.rpc.guest().resource(&guest, &service)?;
-            Client::value(&status)?
-        }
         ["guest", "addresses"] => {
             let guest_public = args.take("--guest-public").map(nonzero_bytes::<32>).transpose()?;
             let (cursor, limit) = args.page_inputs()?;
@@ -167,10 +160,9 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyho
             let prepared = client.rpc.guest().allocate_address(&guest_public, &pool)?;
             Client::value(&prepared)?
         }
-        ["guest", "policy-put", scope @ ("epoch" | "local" | "service"), file] => {
+        ["guest", "policy-put", scope @ ("epoch" | "service"), file] => {
             let scope = match *scope {
                 "epoch" => bee::PolicyScope::GuestEpoch,
-                "local" => bee::PolicyScope::GuestLocalService,
                 "service" => bee::PolicyScope::Service,
                 _ => return Err(bad().into()),
             };
@@ -181,33 +173,6 @@ pub(super) fn run(client: &Client, args: &mut Args<'_>, words: &[&str]) -> anyho
             let result = client.rpc.guest().policy_put(scope, policy, key)?;
             return client.output_mutation(&Client::value(&result)?);
         }
-        ["guest", "grant", file] => {
-            let grant: bee::GuestGrantDto =
-                serde_json::from_value(request_params(file)?).map_err(|error| CliError::invalid_input(BAD, error))?;
-            let key = args.take("--key");
-            args.finish()?;
-            let result = client.rpc.guest().grant(grant, key)?;
-            return client.output_mutation(&Client::value(&result)?);
-        }
-        ["guest", "revoke", kind @ ("grant" | "guest"), target] => {
-            let kind = match *kind {
-                "grant" => bee::GuestRevocationKind::Grant,
-                "guest" => bee::GuestRevocationKind::Guest,
-                _ => return Err(bad().into()),
-            };
-            let target = nonzero_bytes::<32>(target)?;
-            let key = args.take("--key");
-            args.finish()?;
-            let result = client.rpc.guest().revoke(kind, &target, key)?;
-            return client.output_mutation(&Client::value(&result)?);
-        }
-        ["guest", "prepare-addresses"] => {
-            let (grant, index) = guest_selection(args)?;
-            args.finish()?;
-            let prepared = client.rpc.guest().prepare_addresses(&grant, index)?;
-            Client::value(&prepared)?
-        }
-        ["guest", "bundle"] => return guest_bundle(client, args),
         ["bench", "start", target] => {
             let target = match target.parse::<IpAddr>() {
                 Ok(ip) if ip.to_string() == *target => BenchTarget::Address(ip),
@@ -321,36 +286,6 @@ fn rejoin_package(file: &str) -> Result<String> {
     }
     let package = bee_core::encoding::decode_vec(text).ok_or_else(bad)?;
     Ok(signing_input_base64(&package))
-}
-
-fn guest_selection(args: &mut Args<'_>) -> Result<([u8; 32], u8)> {
-    let grant = nonzero_bytes::<32>(args.get("--grant")?)?;
-    let index: u8 = number(args.get("--index")?)?;
-    if index >= 4 {
-        return Err(bad());
-    }
-    Ok((grant, index))
-}
-
-fn guest_bundle(client: &Client, args: &mut Args<'_>) -> anyhow::Result<()> {
-    let (grant, index) = guest_selection(args)?;
-    let output = args.take("--output");
-    args.finish()?;
-    let bundle = client.rpc.guest().bundle(&grant, index)?;
-    let bundle = Client::value(&bundle)?;
-    if let Some(path) = output {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
-        serde_json::to_writer_pretty(&mut file, &bundle)?;
-        writeln!(file)?;
-        client.output(&json!({"output":path}))
-    } else {
-        client.output(&json!({"bundle":bundle}))
-    }
 }
 
 fn bench_status(client: &Client, args: &mut Args<'_>, id: &str) -> anyhow::Result<()> {

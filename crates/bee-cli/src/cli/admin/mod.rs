@@ -261,23 +261,6 @@ fn run_command(client: &Client, mut args: Args<'_>) -> anyhow::Result<()> {
             let page = client.rpc.audit().page(after_seq, cursor, limit)?;
             Client::value(&page)?
         }
-        ["guest", "grants"] => {
-            let resource = args.get("--resource")?;
-            let resource = resource.parse::<ResourceId>()?;
-            let (cursor, limit) = args.page_inputs()?;
-            args.finish()?;
-            let page = client
-                .rpc
-                .guest()
-                .grant_status_page(resource.as_bytes(), cursor, limit)?;
-            Client::value(&page)?
-        }
-        ["guest", "bindings"] => {
-            let resource = args.get("--resource")?;
-            let resource = resource.parse::<ResourceId>()?;
-            args.finish()?;
-            Client::value(&client.rpc.guest().status(resource.as_bytes())?)?
-        }
         ["acl", "evaluate", subject, resource] => {
             let subject = decode::<32>(subject).map_err(|_| bad())?;
             let (resource, target_node) = if let Some(node) = resource.strip_prefix("node:") {

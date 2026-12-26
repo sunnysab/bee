@@ -14,11 +14,6 @@ const MIN_FRAME: usize = bee_wire::MIN_LEN;
 pub const MAX_QUEUE: usize = 64;
 /// Whole queued wire bytes, including every two-byte prefix.
 pub const MAX_QUEUE_BYTES: usize = 120 * 1024;
-/// Guest DATA leaves eight existing queue slots for signed control progress.
-///
-/// Guest 数据面由 Linux 的 `service/guest` 承担；Android 上还没有 Guest 接入通道。
-#[cfg(any(test, target_os = "linux"))]
-pub(crate) const GUEST_DATA_QUEUE: usize = MAX_QUEUE - 8;
 const PARTIAL_MS: u64 = 5000;
 /// Permit one missed probe interval plus scheduling/network grace before closing an idle stream.
 pub(crate) const IDLE_MS: u64 = 2 * crate::PROBE_INTERVAL_MS + 5_000;
@@ -59,8 +54,6 @@ pub struct Framed<S> {
     partial: Option<u64>,
     terminal: Option<io::Error>,
     closed: bool,
-    /// Guest reliable carriers keep both DATA and CONTROL inside the DATA frame budget.
-    guest: bool,
     pub received_frames: u64,
     pub sent_frames: u64,
 }
@@ -76,17 +69,17 @@ fn error(kind: io::ErrorKind, message: &'static str) -> io::Error {
 }
 
 /// The longest frame this exact payload may occupy on this carrier.
-/// Member CONTROL uses the stream budget; DATA, Guest DATA and Guest CONTROL keep the DATA budget.
-fn frame_budget(guest: bool, frame: &[u8]) -> usize {
-    if !guest && bee_wire::classify(frame) == bee_wire::FrameKind::Control {
+/// CONTROL uses the stream budget; DATA keeps the DATA budget.
+fn frame_budget(frame: &[u8]) -> usize {
+    if bee_wire::classify(frame) == bee_wire::FrameKind::Control {
         MAX_CONTROL_FRAME
     } else {
         MAX_FRAME
     }
 }
 
-fn fits(guest: bool, frame: &[u8]) -> bool {
-    (MIN_FRAME..=frame_budget(guest, frame)).contains(&frame.len())
+fn fits(frame: &[u8]) -> bool {
+    (MIN_FRAME..=frame_budget(frame)).contains(&frame.len())
 }
 
 fn viable_prefix(len: usize) -> bool {
@@ -94,18 +87,15 @@ fn viable_prefix(len: usize) -> bool {
     (MIN_FRAME..=MAX_CONTROL_FRAME).contains(&len)
 }
 
-fn oversized_without_control_header(guest: bool, len: usize, buffered: &[u8]) -> bool {
+fn oversized_without_control_header(len: usize, buffered: &[u8]) -> bool {
     if len <= MAX_FRAME {
         return false;
     }
-    guest || (buffered.len() >= 6 && bee_wire::classify(&buffered[2..6]) != bee_wire::FrameKind::Control)
+    buffered.len() >= 6 && bee_wire::classify(&buffered[2..6]) != bee_wire::FrameKind::Control
 }
 
 impl<S: StreamIo> Framed<S> {
     fn new(io: S, now: u64) -> Self {
-        Self::with_guest(io, now, false)
-    }
-    fn with_guest(io: S, now: u64, guest: bool) -> Self {
         Self {
             io,
             input: Vec::with_capacity(MAX_FRAME + 2),
@@ -117,17 +107,9 @@ impl<S: StreamIo> Framed<S> {
             partial: None,
             terminal: None,
             closed: false,
-            guest,
             received_frames: 0,
             sent_frames: 0,
         }
-    }
-    /// Converts a Member lab/native constructor result to the Guest reliable carrier budget.
-    /// Native listener/connect callers choose this explicitly; default constructors stay Member.
-    #[cfg(any(test, target_os = "linux"))]
-    pub(crate) fn into_guest(mut self) -> Self {
-        self.guest = true;
-        self
     }
     fn check_carrier(&mut self) -> io::Result<()> {
         self.io.check()
@@ -160,7 +142,7 @@ impl<S: StreamIo> Framed<S> {
         publication: Option<u64>,
     ) -> io::Result<()> {
         self.check_carrier()?;
-        if !fits(self.guest, frame) {
+        if !fits(frame) {
             return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
         }
         if self.output.len() >= MAX_QUEUE || self.output_bytes.saturating_add(frame.len() + 2) > MAX_QUEUE_BYTES {
@@ -275,7 +257,7 @@ impl<S: StreamIo> Framed<S> {
         let input = &self.input[self.input_start..];
         input.get(..2).is_some_and(|prefix| {
             let len = u16::from_be_bytes([prefix[0], prefix[1]]) as usize;
-            !viable_prefix(len) || oversized_without_control_header(self.guest, len, input) || input.len() >= len + 2
+            !viable_prefix(len) || oversized_without_control_header(len, input) || input.len() >= len + 2
         })
     }
 
@@ -399,7 +381,7 @@ impl<S: StreamIo> Framed<S> {
             while self.input.len() - self.input_start >= 2 {
                 let input = &self.input[self.input_start..];
                 let len = u16::from_be_bytes([input[0], input[1]]) as usize;
-                if !viable_prefix(len) || oversized_without_control_header(self.guest, len, input) {
+                if !viable_prefix(len) || oversized_without_control_header(len, input) {
                     return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
                 }
                 if len > MAX_FRAME && input.len() < 6 {
@@ -410,7 +392,7 @@ impl<S: StreamIo> Framed<S> {
                 }
                 self.check_carrier()?;
                 let frame = self.input[self.input_start + 2..self.input_start + 2 + len].to_vec();
-                if !fits(self.guest, &frame) {
+                if !fits(&frame) {
                     return Err(error(io::ErrorKind::InvalidData, "STREAM_FRAME_LENGTH"));
                 }
                 frames.push(frame);
@@ -473,19 +455,6 @@ impl Framed<crate::runtime::Io<TcpStream>> {
     /// only bounds lengths, queues and progress.
     pub(crate) fn from_stream(socket: TcpStream, now: u64) -> Self {
         Framed::new(socket.into(), now)
-    }
-    /// Explicit Guest-only constructor; both endpoints must remain on loopback.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn guest(socket: TcpStream, now: u64) -> io::Result<Self> {
-        if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
-            return Err(error(
-                io::ErrorKind::PermissionDenied,
-                "SERVICE_GUEST_REAL_NETWORK_PERMIT_REQUIRED",
-            ));
-        }
-        socket.set_nonblocking(true)?;
-        socket.set_nodelay(true)?;
-        Ok(Self::with_guest(socket.into(), now, true))
     }
 }
 
@@ -1133,7 +1102,7 @@ mod tests {
         assert!(blocked.poll(IDLE_MS).is_err());
     }
     #[test]
-    fn member_control_uses_the_stream_budget_while_data_and_guest_stay_bounded() {
+    fn member_control_uses_the_stream_budget_while_data_stays_bounded() {
         let mut control = vec![0u8; MAX_CONTROL_FRAME];
         control[..4].copy_from_slice(b"CTRL");
         let mut wire = (control.len() as u16).to_be_bytes().to_vec();
@@ -1147,7 +1116,7 @@ mod tests {
             }
         }
         assert_eq!(received, [control]);
-        // The same length without the CONTROL prefix is outside the DATA/Guest carrier budget.
+        // The same length without the CONTROL prefix is outside the DATA carrier budget.
         let mut data = vec![0u8; MAX_CONTROL_FRAME];
         data[0] = bee_wire::DATA_PREFIX;
         let mut wire = (data.len() as u16).to_be_bytes().to_vec();
@@ -1165,34 +1134,6 @@ mod tests {
         let mut wire = (MAX_FRAME as u16 + 1).to_be_bytes().to_vec();
         wire.extend(b"DATA");
         assert_eq!(mock(wire, 1).poll(0).unwrap_err().kind(), io::ErrorKind::InvalidData);
-    }
-    #[test]
-    fn guest_carrier_keeps_control_and_data_inside_the_1472_budget() {
-        let mut frames = mock(Vec::new(), MAX_FRAME + 2).into_guest();
-        let mut control = vec![0u8; MAX_FRAME];
-        control[..4].copy_from_slice(b"CTRL");
-        frames.enqueue(&control).unwrap();
-        assert_eq!(frames.queued_frames(), 1);
-        let mut oversized = vector_with_prefix(MAX_FRAME + 1, b"CTRL");
-        assert_eq!(
-            frames.enqueue(&oversized[2..]).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        oversized[2] = bee_wire::DATA_PREFIX;
-        assert_eq!(
-            frames.enqueue(&oversized[2..]).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        // Incoming Guest lengths above the DATA budget fail as soon as the prefix arrives.
-        let mut framed = mock(vector_with_prefix(MAX_FRAME + 1, b"CTRL"), 1).into_guest();
-        assert_eq!(framed.poll(0).unwrap_err().kind(), io::ErrorKind::InvalidData);
-    }
-    fn vector_with_prefix(len: usize, header: &[u8; 4]) -> Vec<u8> {
-        let mut wire = (len as u16).to_be_bytes().to_vec();
-        let mut frame = vec![0u8; len];
-        frame[..4].copy_from_slice(header);
-        wire.extend(frame);
-        wire
     }
     #[test]
     fn queued_wire_bytes_are_capped_independently_of_the_frame_count() {
@@ -1328,24 +1269,5 @@ mod tests {
         receiver.io.read_exact(&mut wire).unwrap();
         assert_eq!(&wire[..2], &44u16.to_be_bytes());
         assert_eq!(&wire[2..], &frame);
-    }
-}
-
-#[cfg(test)]
-mod guest_queue_tests {
-    use super::*;
-    impl StreamIo for std::io::Cursor<Vec<u8>> {}
-    #[test]
-    fn guest_data_ceiling_preserves_control_slots() {
-        let mut frames = Framed::new(std::io::Cursor::new(Vec::new()), 0);
-        for _ in 0..GUEST_DATA_QUEUE {
-            frames.enqueue(&[0; 28]).unwrap();
-        }
-        assert_eq!(frames.queued_frames(), 56);
-        for _ in GUEST_DATA_QUEUE..MAX_QUEUE {
-            frames.enqueue(&[0; 28]).unwrap();
-        }
-        assert_eq!(frames.queued_frames(), MAX_QUEUE);
-        assert!(frames.enqueue(&[0; 28]).is_err());
     }
 }

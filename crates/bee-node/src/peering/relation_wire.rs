@@ -8,6 +8,7 @@ use relay::{RelayPending, RelayedFlowPin, RelayedSession};
 
 #[cfg(any(target_os = "linux", windows))]
 use super::ForwardingSession;
+use super::gateway_wire::{self, RouteId};
 use crate::Node;
 use bee_core::routing::reserved_destination;
 use bee_core::{
@@ -16,8 +17,8 @@ use bee_core::{
     packet::{PacketView, parse_quoted_transport},
     peering::{
         authorization::{
-            AccessDirection, ActiveFlow, PROTOCOL_ICMP, PROTOCOL_ICMPV6, PeeringAccessCredential, PeeringAccessQuery,
-            PeeringFlowKey, PeeringMemberInfo, PeeringRelationId,
+            AccessDirection, AccessRequest, ActiveFlow, PROTOCOL_ICMP, PROTOCOL_ICMPV6, PeeringAccessCredential,
+            PeeringAccessQuery, PeeringFlowKey, PeeringMemberInfo, PeeringRelationId,
         },
         discovery::{DirectoryRecord, evaluate_discovery},
         relation_link::{
@@ -43,6 +44,7 @@ struct PeerEndpoint {
     socket: usize,
     endpoint: SocketAddr,
     expires: u64,
+    gateway: bool,
 }
 
 #[derive(Default)]
@@ -74,6 +76,15 @@ struct RelationPending {
     socket_generation: Option<u64>,
     return_authorization: Option<super::directory::ReturnAuthorization>,
     started: u64,
+    gateway_route: Option<RouteId>,
+}
+
+impl RelationPending {
+    fn remote(&self) -> NodeId {
+        match &self.role {
+            PendingRole::Initiator { remote } | PendingRole::Responder { remote } => *remote,
+        }
+    }
 }
 
 struct RelationSession {
@@ -85,6 +96,15 @@ struct RelationSession {
     socket_generation: Option<u64>,
     address: SocketAddr,
     expires: u64,
+    gateway_route: Option<RouteId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelationTransportBinding {
+    /// GRT1 已把路由绑定到具体 Guest；只允许该 Guest 的网关关系会话。
+    Gateway { route_id: RouteId, peer: NodeId },
+    /// 无封装的物理关系帧：只匹配普通 Member 或已认证的 direct 候选会话。
+    Plain,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +117,17 @@ struct PeeringIpAdmission {
 
 fn socket_generation_matches(generations: &[Option<u64>], socket: usize, generation: Option<u64>) -> bool {
     generation.is_some_and(|generation| generations.get(socket).copied().flatten() == Some(generation))
+}
+
+fn unique_plain_transport_key<I>(candidates: I) -> Option<(PeeringRelationId, NodeId)>
+where
+    I: IntoIterator<Item = ((PeeringRelationId, NodeId), bool)>,
+{
+    let mut plain = candidates
+        .into_iter()
+        .filter_map(|(key, gateway_bound)| (!gateway_bound).then_some(key));
+    let key = plain.next()?;
+    plain.next().is_none().then_some(key)
 }
 
 fn renewal_attempt_allowed(
@@ -286,6 +317,7 @@ impl RelationWireState {
                 socket,
                 endpoint,
                 expires,
+                gateway: false,
             },
         );
         entries.truncate(PEER_ENDPOINT_LIMIT);
@@ -465,6 +497,10 @@ impl RelationWireState {
                 }
             }
             for ((node, ipv6), endpoints) in grouped {
+                let gateway = record
+                    .members
+                    .iter()
+                    .any(|member| member.node == node && member.subject.is_guest());
                 let mut entries = self.peer_endpoints.remove(&(record.relation, node)).unwrap_or_default();
                 // 同一地址族的新提示替换旧候选；另一地址族的仍在有效期内的候选保留。
                 entries.retain(|entry| entry.endpoint.is_ipv6() != ipv6 && entry.expires > wall);
@@ -474,6 +510,7 @@ impl RelationWireState {
                             socket,
                             endpoint,
                             expires,
+                            gateway,
                         });
                     }
                 }
@@ -572,6 +609,173 @@ impl Node {
         } else {
             Err(Error::Rpc(RpcFailure::PeeringRevoked))
         }
+    }
+
+    fn peering_gateway_route_ids(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> Vec<RouteId> {
+        let Some(state) = self.management_state() else {
+            return Vec::new();
+        };
+        let Some(entry) = state.peering_relation(&relation.bytes()) else {
+            return Vec::new();
+        };
+        let remote_network = entry.relation.remote_network;
+        let generation = entry.relation.generation;
+        self.peering
+            .enforcement
+            .credentials_for(relation, remote_network, generation)
+            .filter(move |credential| {
+                credential.expires > wall
+                    && credential.generation == generation
+                    && ((credential.subject_identity.is_guest() && credential.subject_identity.id() == peer)
+                        || (credential.target_identity.is_guest() && credential.target_identity.id() == peer))
+                    && self.peering.enforcement.floors.permits(
+                        relation,
+                        remote_network,
+                        bee_core::peering::authorization::RevocationPurpose::Access,
+                        credential.generation,
+                        credential.policy_version,
+                    )
+            })
+            .filter_map(|credential| gateway_wire::route_id_for_credential(credential).ok())
+            .collect()
+    }
+
+    fn peering_gateway_route_id(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> Option<RouteId> {
+        self.peering_gateway_route_ids(relation, peer, wall).last().copied()
+    }
+
+    /// 按当前出站流匹配到的访问凭据绑定 GRT1 路由，避免同一 Guest 的并发流 PAC 之间
+    /// 按 route_id 字典序任取一个。凭据必须仍满足当前策略水位与请求匹配条件。
+    fn peering_gateway_flow_route(
+        &self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        packet: &[u8],
+        wall: u64,
+    ) -> Option<RouteId> {
+        let ip = PacketView::parse(packet).ok()?;
+        let transport = ip.firewall_related_transport()?;
+        let (source_port, destination_port) = transport.ports().unwrap_or((0, 0));
+        let request = AccessRequest {
+            relation,
+            direction: AccessDirection::LocalToRemote,
+            initiator: self.id(),
+            target: peer,
+            initiator_address: ip.source(),
+            target_address: ip.destination(),
+            protocol: transport.protocol(),
+            source_port,
+            destination_port,
+        };
+        let state = self.management_state()?;
+        let entry = state.peering_relation(&relation.bytes())?;
+        let remote_network = entry.relation.remote_network;
+        let generation = entry.relation.generation;
+        let routes = self.peering_gateway_route_ids(relation, peer, wall);
+        let mut selected: Option<((u64, u64, u64), RouteId)> = None;
+        for credential in self
+            .peering
+            .enforcement
+            .credentials_for(relation, remote_network, generation)
+        {
+            if credential.expires <= wall
+                || credential.generation != generation
+                || !credential.matches_request(&request, wall)
+                || !self.peering.enforcement.floors.permits(
+                    relation,
+                    remote_network,
+                    bee_core::peering::authorization::RevocationPurpose::Access,
+                    credential.generation,
+                    credential.policy_version,
+                )
+            {
+                continue;
+            }
+            let Ok(route_id) = gateway_wire::route_id_for_credential(credential) else {
+                continue;
+            };
+            if !routes.contains(&route_id) {
+                continue;
+            }
+            let score = (credential.generation, credential.policy_version, credential.expires);
+            if selected.is_none_or(|(current, _)| score > current) {
+                selected = Some((score, route_id));
+            }
+        }
+        selected.map(|(_, route_id)| route_id)
+    }
+
+    fn peering_gateway_route_allows(
+        &self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        route_id: RouteId,
+        wall: u64,
+    ) -> bool {
+        self.peering_gateway_route_ids(relation, peer, wall).contains(&route_id)
+    }
+
+    fn peering_gateway_route_known(
+        &self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        route_id: RouteId,
+        wall: u64,
+    ) -> bool {
+        if self.peering_gateway_route_allows(relation, peer, route_id, wall) {
+            return true;
+        }
+        let wire = &self.peering.enforcement.relation_wire;
+        wire.sessions
+            .get(&(relation, peer))
+            .is_some_and(|session| session.expires > wall && session.gateway_route == Some(route_id))
+            || wire.pending.iter().any(|((entry, _, _), pending)| {
+                *entry == relation
+                    && pending.started.saturating_add(10) > wall
+                    && pending.gateway_route == Some(route_id)
+                    && matches!(
+                        pending.role,
+                        PendingRole::Initiator { remote } | PendingRole::Responder { remote } if remote == peer
+                    )
+            })
+    }
+
+    fn peering_gateway_endpoint(
+        &self,
+        relation: PeeringRelationId,
+        peer: NodeId,
+        endpoint: SocketAddr,
+        wall: u64,
+    ) -> bool {
+        self.peering
+            .enforcement
+            .relation_wire
+            .peer_endpoints
+            .get(&(relation, peer))
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.gateway && entry.endpoint == endpoint && entry.expires > wall)
+            })
+    }
+
+    fn wrap_relation_frame(&self, gateway_route: Option<RouteId>, frame: &[u8]) -> Result<Vec<u8>> {
+        match gateway_route {
+            Some(route_id) => gateway_wire::encode(&route_id, frame),
+            None => Ok(frame.to_vec()),
+        }
+    }
+
+    pub(crate) fn guest_gateway_outbound_fits(&self, local: SocketAddr, frame_len: usize) -> bool {
+        let Some(socket) = self
+            .transports
+            .sockets
+            .iter()
+            .position(|io| io.local_addr().ok() == Some(local))
+        else {
+            return false;
+        };
+        self.peering_wire_frame_fits(socket, frame_len, 0).is_ok()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -890,6 +1094,22 @@ impl Node {
         Ok(())
     }
 
+    fn relation_session_endpoint_matches(
+        &self,
+        relation: PeeringRelationId,
+        socket_index: usize,
+        address: SocketAddr,
+        wall: u64,
+        session_relation: PeeringRelationId,
+        session: &RelationSession,
+    ) -> bool {
+        session_relation == relation
+            && session.socket == socket_index
+            && session.address == address
+            && session.expires > wall
+            && self.relation_session_socket_valid(session)
+    }
+
     fn relation_session_socket_valid(&self, session: &RelationSession) -> bool {
         let Some(generation) = session.socket_generation else {
             return false;
@@ -1079,6 +1299,13 @@ impl Node {
         if !self.peering_member_credential_permits_data(relation, local.issuing_network, &local) {
             return Err(Error::Rpc(RpcFailure::PeeringRevoked));
         }
+        let existing_session = self
+            .peering
+            .enforcement
+            .relation_wire
+            .sessions
+            .get(&(relation, peer))
+            .map(|session| (session.expires, session.gateway_route, session.address));
         let existing_session_valid = self
             .peering
             .enforcement
@@ -1086,6 +1313,18 @@ impl Node {
             .sessions
             .get(&(relation, peer))
             .is_some_and(|session| self.relation_session_socket_valid(session));
+        let existing_gateway_route = existing_session.and_then(|(_, route, _)| route);
+        let selected_gateway_route = self.peering_gateway_route_id(relation, peer, wall);
+        let gateway_route =
+            if self.peering_gateway_endpoint(relation, peer, endpoint, wall) || existing_gateway_route.is_some() {
+                Some(
+                    selected_gateway_route
+                        .or(existing_gateway_route)
+                        .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?,
+                )
+            } else {
+                None
+            };
         let key = (relation, endpoint, socket);
         let wire = &mut self.peering.enforcement.relation_wire;
         wire.prune(wall);
@@ -1113,7 +1352,9 @@ impl Node {
             return Err(Error::Rpc(RpcFailure::ResourceExhausted));
         }
         // 续期握手与旧会话重叠进行，完成前保留旧会话用于业务收发，避免空窗掉包。
-        let (handshake, frame) = self.relation_handshake_initiator(relation, peer, wall)?;
+        let (handshake, inner) = self.relation_handshake_initiator(relation, peer, wall)?;
+        let frame = self.wrap_relation_frame(gateway_route, &inner)?;
+        self.peering_wire_frame_fits(socket, frame.len(), 0)?;
         self.send_udp_checked(socket, None, endpoint, &frame)?;
         self.peering.enforcement.relation_wire.pending.insert(
             key,
@@ -1125,6 +1366,7 @@ impl Node {
                 socket_generation,
                 return_authorization,
                 started: wall,
+                gateway_route,
             },
         );
         Ok(())
@@ -1183,19 +1425,85 @@ impl Node {
             .any(|(entry, count)| entry == address && count > 1)
     }
 
+    /// 活动关系上由治理规则明确授权的本地到远端目的前缀。
+    ///
+    /// 这里只生成引流前缀路由：规则必须是当前生效、适用于本成员的本地到远端允许规则，
+    /// 且明确写出目的前缀。这些路由只把报文引入 TUN，仍由普通按需目录查询与精确流授权
+    /// 决定是否允许投递；它们本身不授权投递，也不包含默认路由。
+    pub(crate) fn peering_access_target_prefixes_by_relation(
+        &self,
+        wall: u64,
+    ) -> BTreeMap<PeeringRelationId, BTreeSet<bee_core::routing::CidrPrefix>> {
+        let Some(state) = self.management_state() else {
+            return BTreeMap::new();
+        };
+        let local = self.id();
+        let group = state
+            .member(&local, wall)
+            .and_then(|member| member.group.map(|group| group.get()));
+        let local_subject = bee_core::peering::authorization::PeeringSubject::Member(local);
+        let mut prefixes: BTreeMap<PeeringRelationId, BTreeSet<bee_core::routing::CidrPrefix>> = BTreeMap::new();
+        for relation in state.peering_relations() {
+            if !relation.relation.active_at(wall) {
+                continue;
+            }
+            let Ok(relation_id) = relation.relation.id(state.network(), state.root()) else {
+                continue;
+            };
+            for entry in state.peering_access_rules(&relation_id.bytes()) {
+                let rule = &entry.rule;
+                if rule.direction != AccessDirection::LocalToRemote
+                    || rule.effect != bee_core::management::Effect::Allow
+                    || (rule.valid_until != bee_core::management::PERMANENT && rule.valid_until <= wall)
+                {
+                    continue;
+                }
+                let Some(prefix) = rule.destination else {
+                    continue;
+                };
+                if !rule.subject.matches_subject(&local_subject, group, true) {
+                    continue;
+                }
+                if matches!(
+                    rule.target,
+                    bee_core::peering::authorization::PeeringMemberSelector::Fixed(node) if node == local
+                ) {
+                    continue;
+                }
+                prefixes.entry(relation_id).or_default().insert(prefix);
+            }
+        }
+        prefixes
+    }
+
     /// 为宿主安装远程关系成员的单主机路由；仅唯一且不触碰本机地址/底层端点的地址获准。
+    #[cfg(any(test, windows))]
     pub(crate) fn peering_relation_host_routes(&self, wall: u64) -> (Vec<bee_core::routing::CidrPrefix>, usize) {
+        let (routes, conflicts) = self.peering_relation_host_routes_by_relation(wall);
+        (routes.into_iter().map(|(_, prefix)| prefix).collect(), conflicts)
+    }
+
+    /// 与 [`Self::peering_relation_host_routes`] 相同的主机路由，并附带来源关系。
+    pub(crate) fn peering_relation_host_routes_by_relation(
+        &self,
+        wall: u64,
+    ) -> (Vec<(PeeringRelationId, bee_core::routing::CidrPrefix)>, usize) {
         let protected = self.peering_relation_protected_addresses();
         let mut routes = Vec::new();
         let mut conflicts = 0usize;
-        for (address, count) in self.peering.enforcement.relation_wire.remote_address_counts(wall) {
-            if count != 1 || reserved_destination(address) || protected.contains(&address) {
+        for (address, entries) in &self.peering.enforcement.relation_wire.remote_addresses {
+            let active = entries
+                .iter()
+                .filter(|(_, _, expires)| *expires > wall)
+                .collect::<Vec<_>>();
+            if active.len() != 1 || reserved_destination(*address) || protected.contains(address) {
                 conflicts += 1;
                 continue;
             }
+            let &(relation, _, _) = active[0];
             let length = if address.is_ipv4() { 32 } else { 128 };
-            if let Ok(prefix) = bee_core::routing::CidrPrefix::new(address, length) {
-                routes.push(prefix);
+            if let Ok(prefix) = bee_core::routing::CidrPrefix::new(*address, length) {
+                routes.push((relation, prefix));
             }
         }
         routes.sort_unstable();
@@ -1236,21 +1544,26 @@ impl Node {
         plaintext: &[u8],
         wall: u64,
     ) -> Result<()> {
-        let Some((socket, address)) = self
+        let Some((socket, address, gateway_route)) = self
             .peering
             .enforcement
             .relation_wire
             .sessions
             .get(&(relation, peer))
             .filter(|session| session.expires > wall && self.relation_session_socket_valid(session))
-            .map(|session| (session.socket, session.address))
+            .map(|session| (session.socket, session.address, session.gateway_route))
         else {
             return Err(Error::Rpc(RpcFailure::PeeringNotReady));
+        };
+        let route_overhead = if gateway_route.is_some() {
+            gateway_wire::ROUTE_HEADER_LEN
+        } else {
+            0
         };
         self.peering_wire_frame_fits(
             socket,
             plaintext.len(),
-            bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD,
+            bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD + route_overhead,
         )?;
         let frame = {
             let session = self
@@ -1262,6 +1575,7 @@ impl Node {
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
             seal_relation_transport_frame(relation, &mut session.transport, plaintext)?
         };
+        let frame = self.wrap_relation_frame(gateway_route, &frame)?;
         if self.send_udp_checked(socket, None, address, &frame)? != frame.len() {
             return Err(Error::Invalid("RELATION_FORWARD_SHORT_WRITE"));
         }
@@ -1276,7 +1590,7 @@ impl Node {
         packet_size: u16,
         wall: u64,
     ) -> Result<Option<u16>> {
-        let Some((socket, address, local_credential, peer_credential)) = self
+        let Some((socket, address, local_credential, peer_credential, gateway_route)) = self
             .peering
             .enforcement
             .relation_wire
@@ -1289,14 +1603,23 @@ impl Node {
                     session.address,
                     session.local_credential.clone(),
                     session.peer_credential.clone(),
+                    session.gateway_route,
                 )
             })
         else {
             return Ok(None);
         };
         self.relation_session_credentials_permitted(relation, &local_credential, &peer_credential)?;
-        let packet_size =
-            self.peering_probe_packet_size(socket, bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD, packet_size);
+        let route_overhead = if gateway_route.is_some() {
+            gateway_wire::ROUTE_HEADER_LEN
+        } else {
+            0
+        };
+        let packet_size = self.peering_probe_packet_size(
+            socket,
+            bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD + route_overhead,
+            packet_size,
+        );
         let request = crate::peering::path::probe_request(nonce, packet_size)?;
         let frame = {
             let session = self
@@ -1309,6 +1632,7 @@ impl Node {
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
             seal_relation_transport_frame(relation, &mut session.transport, &request)?
         };
+        let frame = self.wrap_relation_frame(gateway_route, &frame)?;
         if self.send_udp_checked(socket, None, address, &frame)? != frame.len() {
             return Err(Error::Invalid("RELATION_PROBE_SHORT_WRITE"));
         }
@@ -1440,7 +1764,7 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
-        let (socket, address, local_credential, peer_credential) = {
+        let (socket, address, local_credential, peer_credential, gateway_route) = {
             let session = self
                 .peering
                 .enforcement
@@ -1454,9 +1778,25 @@ impl Node {
                 session.address,
                 session.local_credential.clone(),
                 session.peer_credential.clone(),
+                session.gateway_route,
             )
         };
-        self.peering_wire_frame_fits(socket, packet.len(), bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD)?;
+        let gateway_route = if gateway_route.is_some() {
+            self.peering_gateway_flow_route(relation, peer, packet, wall)
+                .or(gateway_route)
+        } else {
+            None
+        };
+        let route_overhead = if gateway_route.is_some() {
+            gateway_wire::ROUTE_HEADER_LEN
+        } else {
+            0
+        };
+        self.peering_wire_frame_fits(
+            socket,
+            packet.len(),
+            bee_core::packetizer::RELATION_TRANSPORT_OVERHEAD + route_overhead,
+        )?;
         let accepted = self.peering_relation_authorize_outbound_ip(
             relation,
             peer,
@@ -1477,6 +1817,7 @@ impl Node {
                 .ok_or(Error::Rpc(RpcFailure::PeeringNotReady))?;
             seal_relation_transport_frame(relation, &mut session.transport, packet)?
         };
+        let frame = self.wrap_relation_frame(gateway_route, &frame)?;
         if let Err(error) = self.send_udp_checked(socket, None, address, &frame) {
             self.peering_cancel_admission(admission);
             return Err(error);
@@ -1497,10 +1838,65 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
+        #[cfg(any(target_os = "linux", windows))]
+        if gateway_wire::is_route_frame(bytes) {
+            let local = self.transports.udp_local(socket_index)?;
+            let Some((route_id, inner)) = gateway_wire::decode(bytes)? else {
+                return Ok(());
+            };
+            if self.guest_gateway_has_route(&route_id) {
+                let _ = self.guest_gateway_peer_datagram(local, address, bytes, wall, now)?;
+                return Ok(());
+            }
+            if inner.starts_with(b"RLH1") {
+                let frame = RelationHandshakeFrame::decode(inner)?;
+                if !self.peering_gateway_route_known(frame.relation, frame.peer, route_id, wall) {
+                    return Ok(());
+                }
+                return self.relation_handshake_datagram(socket_index, address, inner, wall, Some(route_id));
+            }
+            if inner.starts_with(b"RLT1") {
+                let frame = RelationTransportFrame::decode(inner)?;
+                let peers = self
+                    .peering
+                    .enforcement
+                    .relation_wire
+                    .sessions
+                    .iter()
+                    .filter(|((relation, _), session)| {
+                        *relation == frame.relation
+                            && session.gateway_route.is_some()
+                            && session.address == address
+                            && session.socket == socket_index
+                            && session.expires > wall
+                    })
+                    .filter_map(|((relation, peer), session)| {
+                        (session.gateway_route == Some(route_id)
+                            || self.peering_gateway_route_allows(*relation, *peer, route_id, wall))
+                        .then_some(*peer)
+                    })
+                    .collect::<Vec<_>>();
+                if peers.len() != 1 {
+                    return Ok(());
+                }
+                return self.relation_transport_datagram(
+                    socket_index,
+                    address,
+                    inner,
+                    wall,
+                    now,
+                    RelationTransportBinding::Gateway {
+                        route_id,
+                        peer: peers[0],
+                    },
+                );
+            }
+            return Ok(());
+        }
         if bytes.starts_with(b"RLH1") {
-            self.relation_handshake_datagram(socket_index, address, bytes, wall)
+            self.relation_handshake_datagram(socket_index, address, bytes, wall, None)
         } else if bytes.starts_with(b"RLT1") {
-            self.relation_transport_datagram(socket_index, address, bytes, wall, now)
+            self.relation_transport_datagram(socket_index, address, bytes, wall, now, RelationTransportBinding::Plain)
         } else {
             Err(Error::Decode(bee_core::DecodeError::InvalidValue {
                 field: "relation frame",
@@ -1515,6 +1911,7 @@ impl Node {
         address: SocketAddr,
         bytes: &[u8],
         wall: u64,
+        gateway_route: Option<RouteId>,
     ) -> Result<()> {
         let frame = RelationHandshakeFrame::decode(bytes)?;
         let relation = frame.relation;
@@ -1523,21 +1920,29 @@ impl Node {
         }
         let (remote_network, remote_root, relation_expires) = self.relation_context(relation, wall)?;
         let key = (relation, address, socket_index);
-        let pending = self
-            .peering
-            .enforcement
-            .relation_wire
-            .pending
-            .remove(&key)
-            .filter(|pending| pending.started.saturating_add(10) > wall);
-        let mut response = None;
-        if let Some(pending) = pending {
-            let expected = match &pending.role {
-                PendingRole::Initiator { remote } | PendingRole::Responder { remote } => *remote,
-            };
-            if expected != frame.peer {
-                return Err(Error::Rpc(RpcFailure::PeeringDenied));
+        let pending_binding = self.peering.enforcement.relation_wire.pending.get(&key).map(|pending| {
+            (
+                pending.started.saturating_add(10) > wall,
+                pending.gateway_route,
+                pending.remote(),
+            )
+        });
+        let pending = match pending_binding {
+            Some((true, route, remote)) if route == gateway_route && remote == frame.peer => {
+                self.peering.enforcement.relation_wire.pending.remove(&key)
             }
+            Some((true, _, _)) => return Err(Error::Rpc(RpcFailure::PeeringDenied)),
+            Some((false, _, _)) => {
+                self.peering.enforcement.relation_wire.pending.remove(&key);
+                None
+            }
+            None => None,
+        };
+        let mut response = None;
+        let response_route;
+        if let Some(pending) = pending {
+            response_route = pending.gateway_route;
+            let expected = pending.remote();
             let socket_generation = pending.socket_generation;
             let return_authorization = pending.return_authorization;
             if let Some(expected_generation) = socket_generation
@@ -1605,6 +2010,7 @@ impl Node {
                             socket_generation,
                             address,
                             expires,
+                            gateway_route: pending.gateway_route,
                         },
                     );
                     self.peering_relation_clear_direct_attempt(relation, remote);
@@ -1647,12 +2053,14 @@ impl Node {
                             socket_generation,
                             address,
                             expires,
+                            gateway_route: pending.gateway_route,
                         },
                     );
                     self.peering_relation_clear_direct_attempt(relation, remote);
                 }
             }
         } else {
+            response_route = gateway_route;
             let (handshake, local, response_bytes) = self.relation_handshake_responder(
                 relation,
                 frame.peer,
@@ -1686,13 +2094,16 @@ impl Node {
                     socket_generation,
                     return_authorization,
                     started: wall,
+                    gateway_route,
                 },
             );
         }
-        if let Some(response) = response
-            && self.send_udp_checked(socket_index, None, address, &response)? != response.len()
-        {
-            return Err(Error::Invalid("RELATION_HANDSHAKE_SHORT_WRITE"));
+        if let Some(response) = response {
+            let response = self.wrap_relation_frame(response_route, &response)?;
+            self.peering_wire_frame_fits(socket_index, response.len(), 0)?;
+            if self.send_udp_checked(socket_index, None, address, &response)? != response.len() {
+                return Err(Error::Invalid("RELATION_HANDSHAKE_SHORT_WRITE"));
+            }
         }
         Ok(())
     }
@@ -1704,24 +2115,64 @@ impl Node {
         bytes: &[u8],
         wall: u64,
         now: u64,
+        binding: RelationTransportBinding,
     ) -> Result<()> {
         let frame = RelationTransportFrame::decode(bytes)?;
         let relation = frame.relation;
-        let session_key = self
-            .peering
-            .enforcement
-            .relation_wire
-            .sessions
-            .iter()
-            .find(|((entry_relation, _), session)| {
-                *entry_relation == relation
-                    && session.socket == socket_index
-                    && session.address == address
-                    && session.expires > wall
-                    && self.relation_session_socket_valid(session)
-            })
-            .map(|(key, _)| *key)
-            .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
+        let session_key = match binding {
+            RelationTransportBinding::Plain => {
+                let candidates = self
+                    .peering
+                    .enforcement
+                    .relation_wire
+                    .sessions
+                    .iter()
+                    .filter(|((entry_relation, _), session)| {
+                        self.relation_session_endpoint_matches(
+                            relation,
+                            socket_index,
+                            address,
+                            wall,
+                            *entry_relation,
+                            session,
+                        )
+                    })
+                    .map(|(key, session)| (*key, session.gateway_route.is_some()));
+                unique_plain_transport_key(candidates).ok_or(Error::Rpc(RpcFailure::PeeringDenied))?
+            }
+            RelationTransportBinding::Gateway {
+                route_id,
+                peer: expected,
+            } => {
+                let mut candidates = self
+                    .peering
+                    .enforcement
+                    .relation_wire
+                    .sessions
+                    .iter()
+                    .filter(|((entry_relation, peer), session)| {
+                        self.relation_session_endpoint_matches(
+                            relation,
+                            socket_index,
+                            address,
+                            wall,
+                            *entry_relation,
+                            session,
+                        ) && *peer == expected
+                            && session.gateway_route.is_some()
+                            && (session.gateway_route == Some(route_id)
+                                || self.peering_gateway_route_allows(relation, *peer, route_id, wall))
+                    })
+                    .map(|(key, _)| *key);
+                let Some(session_key) = candidates.next() else {
+                    return Err(Error::Rpc(RpcFailure::PeeringDenied));
+                };
+                if candidates.next().is_some() {
+                    return Err(Error::Rpc(RpcFailure::PeeringDenied));
+                }
+                session_key
+            }
+        };
         let (peer, plaintext, local_credential, peer_credential) = {
             let session = self
                 .peering
@@ -1764,7 +2215,7 @@ impl Node {
                 probe.packet_size,
             );
             let response = crate::peering::path::probe_response(probe.nonce, packet_size)?;
-            let frame = {
+            let (frame, gateway_route) = {
                 let session = self
                     .peering
                     .enforcement
@@ -1772,8 +2223,16 @@ impl Node {
                     .sessions
                     .get_mut(&session_key)
                     .ok_or(Error::Rpc(RpcFailure::PeeringDenied))?;
-                seal_relation_transport_frame(relation, &mut session.transport, &response)?
+                (
+                    seal_relation_transport_frame(relation, &mut session.transport, &response)?,
+                    session.gateway_route,
+                )
             };
+            let gateway_route = match binding {
+                RelationTransportBinding::Gateway { route_id, .. } if gateway_route.is_some() => Some(route_id),
+                _ => gateway_route,
+            };
+            let frame = self.wrap_relation_frame(gateway_route, &frame)?;
             if self.send_udp_checked(socket_index, None, address, &frame)? != frame.len() {
                 return Err(Error::Invalid("RELATION_PROBE_SHORT_WRITE"));
             }

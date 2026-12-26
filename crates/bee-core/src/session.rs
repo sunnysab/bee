@@ -93,8 +93,8 @@ pub struct Handshake {
     mode: Mode,
     contribution: Option<Zeroizing<[u8; 32]>>,
     peer_contribution: Option<Zeroizing<[u8; 32]>>,
-    /// L3 握手只保存已验签证明对应的对端公钥和 Noise 静态公钥，不接受裸参数。
-    l3_peer: Option<([u8; 32], [u8; 32])>,
+    /// 授权会话握手只保存已验签证明对应的对端公钥和 Noise 静态公钥，不接受裸参数。
+    authorized_peer: Option<([u8; 32], [u8; 32])>,
 }
 impl Handshake {
     pub fn new(
@@ -119,11 +119,11 @@ impl Handshake {
         Self::build(local, trust, peer, is_initiator, handshake, Mode::NeighborAuth, now)
     }
 
-    /// 以已验证的 L3 证明和本机端点构造最小 Noise XX 会话；不读取成员表或治理副本。
-    pub fn new_l3(
+    /// 以已验证的授权证明和本机端点构造最小 Noise XX 会话；不读取成员表或治理副本。
+    pub fn new_authorized(
         local: &Identity,
-        local_endpoint: crate::l3::L3Endpoint,
-        proof: &crate::l3::VerifiedL3Proof,
+        local_endpoint: crate::authorization::Endpoint,
+        proof: &crate::authorization::VerifiedProof,
         is_initiator: bool,
         handshake: PathId,
         wall: u64,
@@ -134,7 +134,7 @@ impl Handshake {
             || local_endpoint.noise() != local.noise_public()
             || network == [0; 6]
         {
-            return Err(Error::Invalid("L3_HANDSHAKE_IDENTITY"));
+            return Err(Error::Invalid("AUTHORIZED_HANDSHAKE_IDENTITY"));
         }
         let (expected, peer) = if is_initiator {
             (proof.initiator(), proof.target())
@@ -142,18 +142,18 @@ impl Handshake {
             (proof.target(), proof.initiator())
         };
         if local_endpoint != expected || peer == local_endpoint {
-            return Err(Error::Invalid("L3_HANDSHAKE_DIRECTION"));
+            return Err(Error::Invalid("AUTHORIZED_HANDSHAKE_DIRECTION"));
         }
         let peer_id = node_id(&peer.subject().public());
         let mut state = Self::build_scoped(
             local,
-            (SessionScope::L3(network), network),
+            (SessionScope::Authorized(network), network),
             (peer_id, is_initiator),
             handshake,
             Mode::EndToEnd,
             wall,
         )?;
-        state.l3_peer = Some((peer.subject().public(), peer.noise()));
+        state.authorized_peer = Some((peer.subject().public(), peer.noise()));
         Ok(state)
     }
 
@@ -268,7 +268,7 @@ impl Handshake {
                 None
             },
             peer_contribution: None,
-            l3_peer: None,
+            authorized_peer: None,
         })
     }
     pub fn write(&mut self) -> Result<Vec<u8>> {
@@ -310,25 +310,25 @@ impl Handshake {
         })
     }
 
-    /// 读取 L3 会话握手消息：证书必须精确绑定构造握手时已验证证明中的主体公钥和 Noise 静态公钥。
-    pub fn read_l3(&mut self, message: &[u8], now: u64) -> Result<()> {
-        let Some((peer_public, peer_noise)) = self.l3_peer else {
-            return Err(Error::Invalid("BAD_L3_SIGNAL"));
+    /// 读取授权会话握手消息：证书必须精确绑定构造握手时已验证证明中的主体公钥和 Noise 静态公钥。
+    pub fn read_authorized(&mut self, message: &[u8], now: u64) -> Result<()> {
+        let Some((peer_public, peer_noise)) = self.authorized_peer else {
+            return Err(Error::Invalid("BAD_AUTHORIZED_SIGNAL"));
         };
-        let SessionScope::L3(network) = self.scope else {
-            return Err(Error::Invalid("BAD_L3_SIGNAL"));
+        let SessionScope::Authorized(network) = self.scope else {
+            return Err(Error::Invalid("BAD_AUTHORIZED_SIGNAL"));
         };
         if peer_public == [0; 32] || peer_noise == [0; 32] || self.mode != Mode::EndToEnd {
-            return Err(Error::Invalid("BAD_L3_SIGNAL"));
+            return Err(Error::Invalid("BAD_AUTHORIZED_SIGNAL"));
         }
         let peer = node_id(&peer_public);
         self.read_payload(message, |certificate, expected, remote| {
             if expected != peer || remote != peer_noise {
-                return Err(Error::Invalid("L3_IDENTITY_MISMATCH"));
+                return Err(Error::Invalid("AUTHORIZED_IDENTITY_MISMATCH"));
             }
             crate::identity::verify_certificate(certificate, network, remote, now, |public, input, signature| {
                 if *public != peer_public {
-                    return Err(Error::Invalid("L3_IDENTITY_MISMATCH"));
+                    return Err(Error::Invalid("AUTHORIZED_IDENTITY_MISMATCH"));
                 }
                 crate::identity::verify_signature(public, input, signature)
             })

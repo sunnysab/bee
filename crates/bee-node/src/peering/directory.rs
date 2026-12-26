@@ -259,10 +259,11 @@ impl Node {
             {
                 continue;
             }
-            if !self.peering_can_issue(relation, wall) {
+            let can_issue = self.peering_can_issue(relation, wall);
+            if !can_issue {
                 continue;
             }
-            let endpoints = self.peering.enforcement.endpoints.select_sendable(
+            let endpoints = self.peering.enforcement.endpoints.select_sendable_for_guest(
                 relation,
                 wall,
                 &generations,
@@ -277,14 +278,15 @@ impl Node {
                 .entry(relation)
                 .or_default()
                 .insert(destination, wall.saturating_add(QUERY_TTL_SECS));
-            if let Err(error) = self.peering_directory_query_endpoints_target(
+            let sent = self.peering_directory_query_endpoints_target(
                 relation,
                 DISCOVERY_FIELD_MEMBERS | DISCOVERY_FIELD_CANDIDATES,
                 false,
                 Some(DirectoryTarget::Address(destination)),
                 endpoints,
                 wall,
-            ) {
+            );
+            if let Err(error) = sent {
                 self.peering.enforcement.directory_targets.remove(&relation);
                 return Err(error);
             }
@@ -499,6 +501,13 @@ impl Node {
         wall: u64,
         now: u64,
     ) -> Result<()> {
+        #[cfg(any(target_os = "linux", windows))]
+        if bytes.starts_with(RECORD_PREFIX) {
+            let local = self.transports.udp_local(socket_index)?;
+            if self.guest_gateway_peer_datagram(local, address, bytes, wall, now)? {
+                return Ok(());
+            }
+        }
         if bytes.starts_with(QUERY_PREFIX) {
             self.directory_query_datagram(socket_index, address, bytes, wall, now)
         } else if bytes.starts_with(RECORD_PREFIX) {
@@ -605,7 +614,11 @@ impl Node {
                         });
                     }
                 }
-                candidates.extend(self.guest_gateway_candidates(wall));
+                let member_endpoints = candidates
+                    .iter()
+                    .map(|candidate| candidate.endpoint)
+                    .collect::<Vec<_>>();
+                candidates.extend(self.guest_gateway_candidates(wall, &member_endpoints));
             }
             let mut members = Vec::new();
             for configured in state.configured_members() {

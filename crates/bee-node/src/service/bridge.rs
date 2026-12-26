@@ -333,9 +333,9 @@ impl Bridge {
     }
 
     /// Startup materialization must never consume or forward a business packet.
-    pub(crate) fn prepare(&mut self, node: &mut Node, now: u64) -> Result<bool> {
+    pub(crate) fn prepare(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<bool> {
         node.check_host_routes()?;
-        Ok(Self::startup_ready(self.refresh_view(node, now)?))
+        Ok(Self::startup_ready(self.refresh_view(node, wall, now)?))
     }
 
     fn startup_ready(materialized: Option<AddressView>) -> bool {
@@ -850,7 +850,7 @@ impl Bridge {
             self.sync_queue_stats();
         }
     }
-    fn refresh_view(&mut self, node: &mut Node, now: u64) -> Result<Option<AddressView>> {
+    fn refresh_view(&mut self, node: &mut Node, wall: u64, now: u64) -> Result<Option<AddressView>> {
         let Some(view) = node.address_view() else {
             // 地址未变，内核端点的 ACL 已由治理发布路径按对端撤销。
             if self.host.is_none() && node.management_pending() && node.endpoint_acl_pending() {
@@ -860,6 +860,7 @@ impl Bridge {
             if let Some(host) = &mut self.host {
                 host.withdraw_view(node)?;
             } else {
+                node.withdraw_guest_gateway_routes();
                 node.withdraw_address_forwarding();
             }
             self.invalidate_membership_authorization();
@@ -882,13 +883,14 @@ impl Bridge {
             node.routing_observe_members(addresses.clone(), now);
         }
         if let Some(host) = &mut self.host
-            && !host.materialize(node, view.version, &local, &addresses, now)?
+            && !host.materialize(node, view.version, &local, &addresses, wall, now)?
         {
             self.invalidate_membership_authorization();
             self.discard_queue();
             return Ok(None);
         }
         node.confirm_address_forwarding(view.version)?;
+        node.restore_guest_gateway_routes(wall);
         local.sort();
         local.dedup();
         if self.interface_locals != local {
@@ -921,7 +923,7 @@ impl Bridge {
         self.delivery_pending = false;
         node.check_host_routes()?;
         self.privacy_flows.retain(|_, (_, at)| now.saturating_sub(*at) < 60_000);
-        let view = self.refresh_view(node, now)?;
+        let view = self.refresh_view(node, wall, now)?;
         if view.is_some() {
             self.reconcile_effective_membership(node, now);
             if node.multicast_enabled() {
@@ -1321,7 +1323,8 @@ impl Bridge {
                 {
                     let _ = node.peering_material_tick(clock.0, now);
                     let _ = node.peering_directory_query_destination(flow.destination, clock.0);
-                    if self.enqueue_discovery_waiting(flow, packet, now) {
+                    let enqueued = self.enqueue_discovery_waiting(flow, packet, now);
+                    if enqueued {
                         continue;
                     }
                 }

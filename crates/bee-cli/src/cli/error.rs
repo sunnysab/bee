@@ -220,7 +220,6 @@ fn core_text(error: &bee_core::Error) -> String {
             NetworkConfig => "网络配置超过容量，请核对成员、地址预留和报文规则数量。".to_owned(),
             AddressState | AddressStore => "地址状态空间不足，请核对声明和保留的历史记录。".to_owned(),
             AddressOwners => "可用的地址持有人名额已满。".to_owned(),
-            GuestLeases => "访客租约已满，请核对现有租约和有效期。".to_owned(),
         };
         return format!("{error}  {hint}");
     }

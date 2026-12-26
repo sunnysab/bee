@@ -1,18 +1,12 @@
-//! Signed service objects (`SERV`): the byte and signature seam only.
+//! 已签服务对象（`SERV`）的字节与签名边界，不授予任何权限。
 //!
-//! `decode` and `verify_signature` check bytes and the Ed25519 signature. They do not
-//! check FullMember eligibility, Proof of Possession, Guest grants, ACL/Policy
-//! semantics, or the meaning of the body, and never return an "authorized" result.
-//! Replay floors, issuer revision anchoring, revocation tombstones and renewal belong
-//! to the service store, not to this codec. Typed body validation belongs to the service policy and registry.
+//! `decode` 与 `verify_signature` 只检查字节、字段和 Ed25519 签名，不检查成员资格、
+//! 策略、ACL 或对象语义。`GuestGrant`、`GuestConsent` 与 Guest 撤销只保留已签历史
+//! 记录的结构与还原校验（标签不复用），不再承载 Guest TCP 服务代理的运行时授权。
 use crate::RpcFailure;
-pub mod channel;
 pub mod exposure;
 pub mod grant;
 pub mod guest;
-pub mod guest_control;
-pub mod leaf;
-pub mod link;
 pub mod policy;
 pub mod registry;
 
@@ -37,7 +31,7 @@ fn array<const N: usize>(bytes: &[u8], start: usize) -> [u8; N] {
     bytes[start..start + N].try_into().expect("width checked")
 }
 
-/// Object kind, signed in the prefix so types are domain separated.
+/// 对象类别；字节标签已签署，历史 Guest 记录标签不复用。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Policy = 1,

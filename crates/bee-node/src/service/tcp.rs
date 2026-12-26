@@ -347,22 +347,9 @@ struct Live {
     cancelled: Arc<AtomicBool>,
 }
 
-/// Where backend and health-probe sockets may be created. A failed owned-namespace
-/// attempt is never replaced by a host connection.
-#[derive(Clone, Copy)]
-enum BackendScope {
-    Host,
-    #[cfg(target_os = "linux")]
-    Owned {
-        pid: u32,
-        inode: u64,
-    },
-}
-
 struct Inner {
     limits: Limits,
     listener_addr: SocketAddr,
-    scope: BackendScope,
     started: Instant,
     stop: AtomicBool,
     task_failed: AtomicBool,
@@ -384,13 +371,12 @@ struct Inner {
 }
 
 impl Inner {
-    fn new(limits: Limits, listener_addr: SocketAddr, scope: BackendScope) -> Arc<Self> {
+    fn new(limits: Limits, listener_addr: SocketAddr) -> Arc<Self> {
         let buffer = limits.buffer_bytes;
         Arc::new(Self {
             rate: Rate::new(limits.bytes_per_second, buffer),
             limits,
             listener_addr,
-            scope,
             started: Instant::now(),
             stop: AtomicBool::new(false),
             task_failed: AtomicBool::new(false),
@@ -410,35 +396,14 @@ impl Inner {
         })
     }
 
-    /// Opens one backend or probe socket and returns it in non-blocking mode.
+    /// Opens one backend or probe socket in non-blocking mode.
     async fn connect(&self, addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-        match self.scope {
-            BackendScope::Host => {
-                let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| io::Error::new(ErrorKind::TimedOut, "connect timeout"))??;
-                let stream = stream.into_std()?;
-                stream.set_nonblocking(true)?;
-                Ok(stream)
-            }
-            // The backend and probe sockets are created only inside the verified owned
-            // namespace; a failure closes this attempt without a host fallback.
-            #[cfg(target_os = "linux")]
-            BackendScope::Owned { pid, inode } => {
-                // Entering a namespace is a blocking syscall pair, so it runs on the blocking
-                // pool: no runtime worker thread ever changes its own network namespace.
-                let stream = tokio::task::spawn_blocking(move || {
-                    bee_platform::tun::in_owned_namespace(pid, inode, move || {
-                        Ok(TcpStream::connect_timeout(&addr, timeout)?)
-                    })
-                    .map_err(|error| io::Error::other(error.to_string()))
-                })
-                .await
-                .map_err(|error| io::Error::other(error.to_string()))??;
-                stream.set_nonblocking(true)?;
-                Ok(stream)
-            }
-        }
+        let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
+            .await
+            .map_err(|_| io::Error::new(ErrorKind::TimedOut, "connect timeout"))??;
+        let stream = stream.into_std()?;
+        stream.set_nonblocking(true)?;
+        Ok(stream)
     }
 
     async fn wait_unpaused(&self, cancelled: &AtomicBool) -> io::Result<()> {
@@ -682,37 +647,22 @@ impl Proxy {
     /// Start a disabled proxy around a caller-opened listener. This never binds
     /// a public address and never probes a backend until authorization.
     pub fn start(listener: TcpListener, limits: Limits) -> io::Result<Self> {
-        Self::start_scoped(listener, limits, BackendScope::Host)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn start_owned(listener: TcpListener, limits: Limits, pid: u32, inode: u64) -> io::Result<Self> {
-        Self::start_scoped(listener, limits, BackendScope::Owned { pid, inode })
-    }
-
-    fn start_scoped(listener: TcpListener, limits: Limits, scope: BackendScope) -> io::Result<Self> {
         limits.validate()?;
         let listener_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
-        let inner = Inner::new(limits, listener_addr, scope);
+        let inner = Inner::new(limits, listener_addr);
         schedule(&inner, accept_loop(inner.clone(), listener));
         Ok(start_monitors(&inner))
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn start_native_host(listener: crate::native::tcp::GuardedListener, limits: Limits) -> io::Result<Self> {
-        Self::start_native_scoped(listener, limits, BackendScope::Host)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn start_native_scoped(
+    pub(crate) fn start_native_host(
         mut listener: crate::native::tcp::GuardedListener,
         limits: Limits,
-        scope: BackendScope,
     ) -> io::Result<Self> {
         limits.validate()?;
         let listener_addr = listener.local_addr()?;
-        let inner = Inner::new(limits, listener_addr, scope);
+        let inner = Inner::new(limits, listener_addr);
         schedule(&inner, accept_native_loop(inner.clone(), listener));
         Ok(start_monitors(&inner))
     }
@@ -2180,26 +2130,6 @@ mod tests {
             .is_err()
         );
     }
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn invalid_owned_backend_scope_never_connects_on_the_host() {
-        let backend = listening();
-        let address = backend.local_addr().unwrap();
-        backend.set_nonblocking(true).unwrap();
-        let inner = Inner::new(
-            Limits::default(),
-            address,
-            BackendScope::Owned {
-                pid: std::process::id(),
-                inode: 0,
-            },
-        );
-        // Invalid owned context must fail before setns; this creates no namespace.
-        let result = crate::runtime::handle().block_on(inner.connect(address, Duration::from_millis(100)));
-        assert!(result.is_err());
-        assert_eq!(backend.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn native_accept_keeps_only_connection_local_faults_and_full_budget() {

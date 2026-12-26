@@ -9,6 +9,7 @@ mod endpoints;
 mod enforcement;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod forward;
+mod gateway_wire;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod guest;
 mod issuer;

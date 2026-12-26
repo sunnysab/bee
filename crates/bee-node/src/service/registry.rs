@@ -225,7 +225,30 @@ impl Node {
         if plane.store.unavailable()? || plane.registry.unavailable() {
             return Err(Error::Rpc(RpcFailure::ServiceStateUnavailable));
         }
-        let resources = plane.revoked_resources(revoke);
+        let snapshot = plane.registry.snapshot();
+        let resources: Vec<([u8; 16], u16)> = if revoke.target_kind == 5 {
+            snapshot
+                .instances
+                .into_iter()
+                .filter(|fact| fact.record.id().is_ok_and(|id| id == revoke.target))
+                .filter_map(|fact| {
+                    Instance::decode_body(&fact.record.body)
+                        .ok()
+                        .map(|instance| (instance.service, PUBLISH_SERVICES))
+                })
+                .collect()
+        } else {
+            snapshot
+                .definitions
+                .into_iter()
+                .filter(|fact| fact.record.id().is_ok_and(|id| id == revoke.target))
+                .filter_map(|fact| {
+                    Definition::decode_body(&fact.record.body)
+                        .ok()
+                        .map(|definition| (definition.service, PUBLISH_SERVICES))
+                })
+                .collect()
+        };
         let Some((resource, mask)) = resources.first().copied() else {
             return Ok(None);
         };

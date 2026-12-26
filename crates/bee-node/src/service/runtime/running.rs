@@ -101,7 +101,6 @@ pub(in crate::service) struct Running<'a> {
     exposures: &'a mut BTreeMap<[u8; 16], ManagedExposure>,
     retiring: &'a mut RetiringProxies,
     host_io: bool,
-    guest: Option<&'a crate::service::guest::member::Member>,
 }
 impl<'a> Running<'a> {
     pub(super) fn new(
@@ -109,14 +108,13 @@ impl<'a> Running<'a> {
         exposures: &'a mut BTreeMap<[u8; 16], ManagedExposure>,
         retiring: &'a mut RetiringProxies,
         host_io: bool,
-        guest: Option<&'a crate::service::guest::member::Member>,
+        _guest: Option<&'a crate::service::guest::member::Member>,
     ) -> Self {
         Self {
             proxies,
             exposures,
             retiring,
             host_io,
-            guest,
         }
     }
 
@@ -219,12 +217,6 @@ impl<'a> Running<'a> {
     /// 把一项移出运行表；已经在表外时原样返回。
     pub(in crate::service) fn stop_exposure(&mut self, id: [u8; 16]) {
         retire_exposure(&mut *self.exposures, &mut *self.retiring, id);
-    }
-
-    /// 该服务资源当前本机已配置的转发绑定；没有访客入口时为空。
-    pub(in crate::service) fn guest_bindings(&self, resource: &[u8; 16]) -> Vec<([u8; 32], usize)> {
-        self.guest
-            .map_or_else(Vec::new, |guest| guest.resource_bindings(resource))
     }
 
     pub(in crate::service) fn proxy(&self, service: &[u8; 16]) -> Option<ProxyStatus> {

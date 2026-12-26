@@ -170,26 +170,12 @@ fn governance() -> Command {
 }
 
 fn guest() -> Command {
-    let selection = || [required("--grant", "HEX"), required("--index", "N")];
-    group("guest", "管理访客授权与证明").subcommands([
-        page(action("grants", "查看一页访客授权，需要资源级 MANAGE_ACL 权限")).arg(required("--resource", "HEX")),
-        action("bindings", "查看本机访客绑定").arg(required("--resource", "HEX")),
-        action("resource", "推导访客本地资源 ID").args([required("--guest", "HEX"), required("--service", "HEX")]),
-        action("policy-put", "从 JSON 文件发布访客或服务策略").args([
+    group("guest", "管理节点级访客地址与策略").subcommands([
+        action("policy-put", "从 JSON 文件发布 GuestEpoch 或服务策略").args([
             key(),
-            first("SCOPE").value_parser(["service", "epoch", "local"]),
+            first("SCOPE").value_parser(["service", "epoch"]),
             second("FILE"),
         ]),
-        action("grant", "从 JSON 文件发布访客授权").args([key(), first("FILE")]),
-        action("revoke", "撤销授权或访客身份").args([
-            key(),
-            first("KIND").value_parser(["grant", "guest"]),
-            second("TARGET"),
-        ]),
-        action("prepare-addresses", "为访客能力准备地址").args(selection()),
-        action("bundle", "读取已有证明，不分配地址")
-            .args(selection())
-            .arg(option("--output", "FILE")),
         page(action("addresses", "列出节点级访客地址声明与本机生效状态")).arg(option("--guest-public", "HEX")),
         action("allocate-address", "由本机受权成员为动态访客声明分配或续期地址")
             .args([required("--guest-public", "HEX"), required("--pool", "ID")]),

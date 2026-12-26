@@ -205,9 +205,9 @@ pub struct Node {
     pub(crate) enrollment: Option<enrollment::Enrollment>,
     #[cfg(target_os = "linux")]
     pub(crate) service_plane: Option<service::Plane>,
-    /// Member 侧 Guest L3 运行时；读取由 Node 的唯一 Member socket 循环统一分发。
+    /// Member 侧 Guest 数据包网关；读取由 Node 的唯一 Member socket 循环统一分发。
     #[cfg(target_os = "linux")]
-    pub(crate) member_l3: Option<crate::service::guest::l3_member::MemberL3>,
+    pub(crate) guest_gateway: Option<crate::service::guest::gateway::Gateway>,
     #[cfg(target_os = "linux")]
     pub(crate) routing: Option<bee_core::routing::Routes>,
     #[cfg(target_os = "linux")]
@@ -275,9 +275,9 @@ pub struct Node {
 }
 #[cfg(target_os = "linux")]
 impl Node {
-    /// Reuse an actual Member listening tuple for Member-side Guest L3 egress.
+    /// 复用实际 Member 监听 tuple 作为 Guest 数据包网关的共享发件端。
     #[cfg(target_os = "linux")]
-    pub(crate) fn shared_guest_l3_sender(&self, local: SocketAddr) -> Result<Option<crate::udp::PermitUdpSender>> {
+    pub(crate) fn shared_guest_gateway_sender(&self, local: SocketAddr) -> Result<Option<crate::udp::PermitUdpSender>> {
         let Some((_, socket)) = self
             .transports
             .sockets
@@ -295,34 +295,50 @@ impl Node {
         Ok(Some(sender))
     }
 
-    pub(crate) fn install_member_l3(&mut self, l3: crate::service::guest::l3_member::MemberL3) {
-        if let Some(mut previous) = self.member_l3.take() {
+    pub(crate) fn install_guest_gateway(&mut self, gateway: crate::service::guest::gateway::Gateway) {
+        if let Some(mut previous) = self.guest_gateway.take() {
             previous.close();
         }
-        self.member_l3 = Some(l3);
+        self.guest_gateway = Some(gateway);
     }
 
-    pub(crate) fn clear_member_l3(&mut self) {
-        if let Some(mut l3) = self.member_l3.take() {
-            l3.close();
+    pub(crate) fn clear_guest_gateway(&mut self) {
+        if let Some(mut gateway) = self.guest_gateway.take() {
+            gateway.close();
         }
     }
 
-    pub(crate) fn poll_member_l3(&mut self, tun: &mut bee_platform::tun::Tun, wall: u64, now: u64) -> Result<()> {
-        let Some(mut l3) = self.member_l3.take() else {
+    /// Reclaim Guest source routes before host-owned addresses are fenced.
+    pub(crate) fn withdraw_guest_gateway_routes(&mut self) {
+        if let Some(gateway) = self.guest_gateway.as_mut() {
+            gateway.withdraw_routes();
+        }
+    }
+
+    /// Restore Guest source routes after the host-owned address view is materialized again.
+    pub(crate) fn restore_guest_gateway_routes(&mut self, wall: u64) {
+        let Some(mut gateway) = self.guest_gateway.take() else {
+            return;
+        };
+        gateway.restore_routes(self, wall);
+        self.guest_gateway = Some(gateway);
+    }
+
+    pub(crate) fn poll_guest_gateway(&mut self, tun: &mut bee_platform::tun::Tun, wall: u64, now: u64) -> Result<()> {
+        let Some(mut gateway) = self.guest_gateway.take() else {
             return Ok(());
         };
-        let result = l3.poll_and_deliver(self, tun, wall, now);
-        self.member_l3 = Some(l3);
+        let result = gateway.poll_and_deliver(self, tun, wall, now);
+        self.guest_gateway = Some(gateway);
         result
     }
 
-    pub(crate) fn send_member_l3_from_tun(&mut self, packet: &[u8], wall: u64, now: u64) -> bool {
-        let Some(mut l3) = self.member_l3.take() else {
+    pub(crate) fn send_guest_gateway_from_tun(&mut self, packet: &[u8], wall: u64, now: u64) -> bool {
+        let Some(mut gateway) = self.guest_gateway.take() else {
             return false;
         };
-        let handled = l3.send_from_tun(self, packet, wall, now);
-        self.member_l3 = Some(l3);
+        let handled = gateway.send_from_tun(self, packet, wall, now);
+        self.guest_gateway = Some(gateway);
         handled
     }
 }

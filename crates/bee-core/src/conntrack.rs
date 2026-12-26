@@ -417,7 +417,7 @@ impl Conntrack {
         self.advance_policy(scope, version, Some(before), after, affected);
     }
 
-    /// L3 证明续期时保留仍被新规则覆盖的既有流，避免长连接在证明续期边界被清空。
+    /// 授权证明续期时保留仍被新规则覆盖的既有流，避免长连接在证明续期边界被清空。
     pub fn renew_scope(&mut self, scope: [u8; 32], version: u64, rules: &RuleSet, wall_deadline: u64) {
         let policy = self.policies.entry(scope).or_insert_with(|| ScopePolicy {
             version,

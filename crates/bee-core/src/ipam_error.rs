@@ -9,14 +9,10 @@ pub enum IpamError {
     StaleGeneration,
     #[error("conflicting address allocation generation")]
     GenerationEquivocation,
-    #[error("guest lease is missing")]
+    #[error("guest address declaration is missing")]
     GuestLeaseMissing,
-    #[error("guest address allocator is invalid")]
-    GuestAllocator,
     #[error("guest is already a member")]
     GuestIsMember,
-    #[error("guest address allocation denied by policy")]
-    GuestPolicyDenied,
     #[error("invalid address claim term")]
     ClaimTerm,
     #[error("guest claim exceeds the permitted lease duration")]

@@ -1504,10 +1504,6 @@ pub(super) struct Config {
     pub routing: Option<bee_core::routing::Config>,
     pub signer: Option<Identity>,
     pub bootstraps: Bootstraps,
-    pub guest_bind: Option<SocketAddr>,
-    pub guest_l3_bind: Vec<SocketAddr>,
-    pub guest_l3_targets: BTreeMap<NodeId, SocketAddr>,
-    pub guest_l3_relay_binds: Vec<SocketAddr>,
     /// Local explicit publication opt-in; never grants access or overrides governance.
     pub guest_publications: Vec<GuestPublication>,
     /// DNS 在当前 namespace 中使用已确认的治理地址视图。
@@ -1559,10 +1555,6 @@ impl Config {
             "packet_acl",
             "multicast",
             "exposure_enabled",
-            "guest_bind",
-            "guest_l3_bind",
-            "guest_l3_targets",
-            "guest_l3_relay_binds",
             "guest_publications",
             "dns",
             "tcp",
@@ -1580,13 +1572,6 @@ impl Config {
             Some(field) => super::output::log_level(field.text()?).ok_or_else(|| field.invalid())?,
             None => 1,
         };
-        if mode == runtime::Mode::Userspace {
-            for key in ["guest_bind", "guest_l3_bind"] {
-                if let Some(field) = cfg.optional(key) {
-                    return Err(field.error("GUEST_HOST_REQUIRES_HOST_MODE"));
-                }
-            }
-        }
         let host_config = cfg
             .optional("host_config")
             .map(|field| field.absolute_path())
@@ -1864,113 +1849,11 @@ impl Config {
             };
             return Err(diagnostic("DCO_INCOMPATIBLE_CONFIG", field));
         }
-        let guest_bind = cfg
-            .optional("guest_bind")
-            .map(|field| {
-                let address = field.parse::<SocketAddr>()?;
-                if let Some(permit) = &permit {
-                    if address.port() == 0 {
-                        return Err(Error::Invalid("SERVICE_GUEST_PORT_ZERO"));
-                    }
-                    permit.core().check_bind(bee_core::native::Protocol::Tcp, address)?;
-                } else if !address.ip().is_loopback() {
-                    return Err(field.error("BAD_GUEST_BIND"));
-                }
-                Ok(address)
-            })
-            .transpose()?;
-        let guest_l3_bind = match cfg.optional("guest_l3_bind") {
-            None => Vec::new(),
-            Some(field) => {
-                let entries: Vec<(String, String)> = if let Some(text) = field.value.as_str() {
-                    vec![(field.path.clone(), text.to_owned())]
-                } else {
-                    field
-                        .array(1..=2)?
-                        .into_iter()
-                        .map(|item| Ok((item.path.clone(), item.text()?.to_owned())))
-                        .collect::<Result<Vec<_>>>()?
-                };
-                let mut parsed = Vec::new();
-                let mut families = [false; 2];
-                for (path, text) in entries {
-                    let address: SocketAddr = text.parse().map_err(|_| diagnostic("BAD_GUEST_L3_BIND", &path))?;
-                    if address.ip().is_unspecified() {
-                        return Err(diagnostic("BAD_GUEST_L3_BIND", &path));
-                    }
-                    let index = usize::from(address.is_ipv6());
-                    if families[index] {
-                        return Err(diagnostic("BAD_GUEST_L3_BIND", &path));
-                    }
-                    families[index] = true;
-                    if let Some(permit) = &permit {
-                        if address.port() == 0 {
-                            return Err(Error::Invalid("SERVICE_GUEST_L3_PORT_ZERO"));
-                        }
-                        permit.core().check_bind(bee_core::native::Protocol::Udp, address)?;
-                    } else if !address.ip().is_loopback() {
-                        return Err(diagnostic("BAD_GUEST_L3_BIND", &path));
-                    }
-                    parsed.push(address);
-                }
-                parsed
-            }
-        };
-        let mut guest_l3_targets = BTreeMap::new();
-        if let Some(field) = cfg.optional("guest_l3_targets") {
-            for entry in field.array(1..=64)? {
-                entry.keys(&["node", "address"])?;
-                let node = entry.child("node").decode::<32>()?;
-                let address: SocketAddr = entry.child("address").parse()?;
-                if node == local || node == [0; 32] || address.ip().is_unspecified() || address.port() == 0 {
-                    return Err(entry.error("BAD_GUEST_L3_TARGET"));
-                }
-                if guest_l3_targets.insert(node, address).is_some() {
-                    return Err(entry.error("DUPLICATE_GUEST_L3_TARGET"));
-                }
-                if let Some(permit) = &permit {
-                    permit.core().check_endpoint(bee_core::native::Protocol::Udp, address)?;
-                }
-            }
-        }
         let guest_publications = parse_guest_publications(value.get("guest_publications"))?;
-        let guest_l3_relay_binds = match cfg.optional("guest_l3_relay_binds") {
-            None => Vec::new(),
-            Some(field) => {
-                let entries: Vec<(String, String)> = if let Some(text) = field.value.as_str() {
-                    vec![(field.path.clone(), text.to_owned())]
-                } else {
-                    field
-                        .array(1..=8)?
-                        .into_iter()
-                        .map(|item| Ok((item.path.clone(), item.text()?.to_owned())))
-                        .collect::<Result<Vec<_>>>()?
-                };
-                let mut parsed = Vec::new();
-                for (path, text) in entries {
-                    let address: SocketAddr = text.parse().map_err(|_| diagnostic("BAD_GUEST_L3_RELAY_BIND", &path))?;
-                    if address.ip().is_unspecified() || address.port() == 0 {
-                        return Err(diagnostic("BAD_GUEST_L3_RELAY_BIND", &path));
-                    }
-                    if parsed.contains(&address) {
-                        return Err(diagnostic("DUPLICATE_GUEST_L3_RELAY_BIND", &path));
-                    }
-                    if let Some(permit) = &permit {
-                        permit.core().check_bind(bee_core::native::Protocol::Udp, address)?;
-                    } else if !address.ip().is_loopback() {
-                        return Err(diagnostic("BAD_GUEST_L3_RELAY_BIND", &path));
-                    }
-                    parsed.push(address);
-                }
-                parsed
-            }
-        };
         if egress.is_some()
             && (tcp.is_some()
                 || relay_backend.is_some()
                 || endpoint_backend.is_some()
-                || guest_bind.is_some()
-                || !guest_l3_bind.is_empty()
                 || exposure_enabled
                 || routing.is_some()
                 || aggregate.is_some())
@@ -2046,10 +1929,6 @@ impl Config {
             routing,
             signer,
             bootstraps,
-            guest_bind,
-            guest_l3_bind,
-            guest_l3_targets,
-            guest_l3_relay_binds,
             guest_publications,
             dns,
         })
