@@ -32,7 +32,6 @@ pub mod runtime;
 pub mod tcp;
 mod transport;
 use crate::{Bucket, Node};
-#[cfg_attr(not(test), allow(unused_imports))]
 use bee_core::{
     Error, NodeId, Result,
     identity::{Identity, node_id},
@@ -40,6 +39,7 @@ use bee_core::{
     membership::{Members, Ticket},
     service::{
         Kind, Record, RecordClaims,
+        exposure::Lease,
         grant::Revocation,
         policy::{self, Apply, Decision, Event, Key},
         registry::{Definition, Instance},
@@ -47,7 +47,8 @@ use bee_core::{
 };
 use bee_local_config::journal::Journal;
 use bee_local_config::service_store::{self as store, SERVICE_SEQUENCE, SERVICE_STATE};
-#[cfg_attr(not(test), allow(unused_imports))]
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::{
     collections::VecDeque,
     fs::{self, DirBuilder},
@@ -56,7 +57,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -107,6 +108,30 @@ pub(crate) fn check_state(path: &Path, initialize: bool) -> Result<()> {
     Ok(())
 }
 
+/// Read-only management limit over the legacy service plane; never serialized into the service store.
+#[derive(Clone)]
+pub(crate) struct Management {
+    state: Arc<management::State>,
+    ready: Arc<AtomicBool>,
+}
+impl Management {
+    fn active(&self) -> Result<&management::State> {
+        if !self.ready.load(Ordering::Acquire) || self.state.is_unavailable() {
+            return Err(Error::Governance(
+                bee_core::management::GovernanceError::ViewUnavailable,
+            ));
+        }
+        Ok(self.state.as_ref())
+    }
+}
+/// Permission class a revocation needs when its target is unknown locally.
+fn revocation_mask(target_kind: u8) -> u16 {
+    if matches!(target_kind, 1 | 2) {
+        MANAGE_ACL
+    } else {
+        PUBLISH_SERVICES
+    }
+}
 struct Flood {
     row: store::Row,
     targets: VecDeque<NodeId>,
@@ -137,6 +162,7 @@ pub(crate) struct Plane {
     owner: NodeId,
     policy: policy::State,
     guests: bee_core::service::guest::State,
+    management: Option<Management>,
     registry: bee_core::service::registry::Registry,
     exposures: exposure::Table,
     local_instances: std::collections::BTreeMap<([u8; 16], [u8; 16]), (u16, u64)>,
@@ -269,6 +295,7 @@ impl Plane {
             owner,
             policy,
             guests,
+            management: None,
             registry,
             exposures,
             local_instances: Default::default(),
@@ -289,6 +316,11 @@ impl Plane {
     }
     fn persist(&mut self, candidate: policy::State) -> Result<()> {
         self.persist_all(candidate, self.guests.clone())
+    }
+    /// Binds the current management view as a read-only ceiling for this plane.
+    /// The shared handles make later publication and failure visible without a re-bind.
+    pub(crate) fn set_management_limit(&mut self, state: Arc<management::State>, ready: Arc<AtomicBool>) {
+        self.management = Some(Management { state, ready });
     }
     fn persist_all(&mut self, policy: policy::State, guests: bee_core::service::guest::State) -> Result<()> {
         self.persist_components(policy, guests, self.registry.clone(), self.exposures.clone())
@@ -428,6 +460,7 @@ impl Plane {
     }
     fn accept(&mut self, r: Record, ticket: Option<Ticket>, members: &Members, wall: u64, now: u64) -> Result<Apply> {
         self.advance_state(wall, now)?;
+        self.governance(&r, wall)?;
         if !self.input.take(1, now) {
             return Err(Error::Invalid("SERVICE_RECORD_RATE_LIMITED"));
         }
@@ -459,6 +492,118 @@ impl Plane {
             return Err(Error::Rpc(RpcFailure::PolicyUnavailable));
         }
         Ok(result)
+    }
+    /// The management limit for every service governance write and reception. `None` keeps
+    /// the unmanaged behaviour; a record that can only withdraw access stays acceptable.
+    fn governance(&self, r: &Record, wall: u64) -> Result<()> {
+        let Some(management) = &self.management else {
+            return Ok(());
+        };
+        if management.active().is_ok_and(|state| self.scoped(state, r, wall)) || self.narrowing(r) {
+            return Ok(());
+        }
+        Err(Error::Rpc(RpcFailure::ManagementServiceUnauthorized))
+    }
+    /// Exact (mask, scope) proof for this record, derived from its typed body only.
+    fn scoped(&self, state: &management::State, r: &Record, wall: u64) -> bool {
+        let principal = principal_id(&r.origin);
+        let permitted = |mask: u16, scope: Scope| state.permits(principal, mask, scope, wall);
+        let permits_resource =
+            |mask, bytes| management::ResourceId::new(bytes).is_some_and(|id| permitted(mask, Scope::Resource(id)));
+        match r.claims.kind {
+            Kind::Policy => Event::decode_body(&r.body).is_ok_and(|event| {
+                event.effect == policy::Effect::Allow
+                    && if event.key.resource_kind == 4 {
+                        permitted(MANAGE_ACL, Scope::Network)
+                    } else {
+                        permits_resource(MANAGE_ACL, event.key.resource)
+                    }
+            }),
+            Kind::ServiceDefinition => Definition::decode_body(&r.body)
+                .is_ok_and(|definition| permits_resource(PUBLISH_SERVICES, definition.service)),
+            Kind::ServiceInstance => Instance::decode_body(&r.body)
+                .is_ok_and(|instance| permits_resource(PUBLISH_SERVICES, instance.service)),
+            Kind::ExposureLease => {
+                Lease::decode_body(&r.body).is_ok_and(|lease| permits_resource(PUBLISH_SERVICES, lease.service))
+            }
+            Kind::Revocation => Revocation::decode_body(&r.body).is_ok_and(|revoke| {
+                let resources = self.revoked_resources(&revoke);
+                if resources.is_empty() {
+                    permitted(revocation_mask(revoke.target_kind), Scope::Network)
+                } else {
+                    resources
+                        .iter()
+                        .all(|(resource, mask)| permits_resource(*mask, *resource))
+                }
+            }),
+            // Legacy Guest records remain retired and gain no management authority here.
+            Kind::GuestGrant | Kind::GuestConsent => false,
+        }
+    }
+    /// Records that can only withdraw access: any non-Allow Policy event, and a
+    /// Revocation whose exact body is already a locally verified fact. A Deny never becomes an Allow here.
+    fn narrowing(&self, r: &Record) -> bool {
+        match r.claims.kind {
+            Kind::Policy => Event::decode_body(&r.body).is_ok_and(|event| event.effect != policy::Effect::Allow),
+            Kind::Revocation => {
+                self.guests
+                    .snapshot()
+                    .into_iter()
+                    .any(|fact| fact.record.body == r.body)
+                    || self
+                        .registry
+                        .snapshot()
+                        .revocations
+                        .into_iter()
+                        .any(|fact| fact.record.body == r.body)
+            }
+            _ => false,
+        }
+    }
+    /// Exact resources a revocation really reaches, taken from locally verified records.
+    /// An empty result means the target is unknown here, so no narrow scope can be claimed.
+    fn revoked_resources(&self, revoke: &Revocation) -> Vec<([u8; 16], u16)> {
+        match revoke.target_kind {
+            // GrantID and GuestID revocations are retired; require network authority.
+            1 | 2 => Vec::new(),
+            // ExposureID is the 16-byte id padded to 32.
+            3 => self
+                .exposures
+                .snapshot()
+                .into_iter()
+                .filter(|row| row.record.id().is_ok_and(|id| id == revoke.target))
+                .filter_map(|row| {
+                    Lease::decode_body(&row.record.body)
+                        .ok()
+                        .map(|lease| (lease.service, PUBLISH_SERVICES))
+                })
+                .collect(),
+            // Service instance and definition object IDs.
+            5 | 6 => {
+                let snapshot = self.registry.snapshot();
+                let facts = if revoke.target_kind == 5 {
+                    snapshot.instances
+                } else {
+                    snapshot.definitions
+                };
+                facts
+                    .into_iter()
+                    .filter(|fact| fact.record.id().is_ok_and(|id| id == revoke.target))
+                    .filter_map(|fact| {
+                        if revoke.target_kind == 5 {
+                            Instance::decode_body(&fact.record.body)
+                                .ok()
+                                .map(|instance| (instance.service, PUBLISH_SERVICES))
+                        } else {
+                            Definition::decode_body(&fact.record.body)
+                                .ok()
+                                .map(|definition| (definition.service, PUBLISH_SERVICES))
+                        }
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
     }
     fn make_record(
         &mut self,
@@ -492,6 +637,7 @@ impl Plane {
             },
             body,
         )?;
+        self.governance(&r, wall)?;
         Ok(r)
     }
     fn sign(
@@ -651,7 +797,10 @@ impl Node {
             .enrollment
             .as_ref()
             .ok_or(Error::Rpc(RpcFailure::ServiceRequiresEnrollment))?;
-        let p = Plane::open(path, &e.members, self.id(), e.roots.clone(), initialize, wall, now)?;
+        let mut p = Plane::open(path, &e.members, self.id(), e.roots.clone(), initialize, wall, now)?;
+        if let Some(view) = &self.access_gate.management_view {
+            p.set_management_limit(view.state.clone(), view.ready.clone());
+        }
         self.service_plane = Some(p);
         self.enrollment.as_mut().expect("checked").autonomy.request_refresh();
         Ok(())

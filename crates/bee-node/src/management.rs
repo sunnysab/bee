@@ -2042,6 +2042,10 @@ impl Node {
         {
             self.port_mapping_suspend_native();
         }
+        #[cfg(target_os = "linux")]
+        if let Some(service) = &mut self.service_plane {
+            service.set_management_limit(plane.state.clone(), plane.ready.clone());
+        }
         if let Some(view) = &mut self.access_gate.management_view {
             let previous = view.state.head();
             let effective_wall = view.wall_at(Some(now)).max(wall);
