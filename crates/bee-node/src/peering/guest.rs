@@ -66,6 +66,8 @@ const GATEWAY_ROUTE_LIMIT: usize = 256;
 const PENDING_PACKETS: usize = 32;
 const MAX_DELIVERY: usize = 32;
 const REGISTER_REFRESH_SECS: u64 = 30;
+const SESSION_RENEW_BEFORE_SECS: u64 = 15;
+const SESSION_RENEW_RETRY_MS: u64 = 2_000;
 const INBOX_LIMIT: usize = 64;
 
 /// 关系元数据凭据：由本地网络根/受委托发现签发者签发，向 Guest 证明远端网络根与关系代次。
@@ -753,6 +755,11 @@ impl GuestRelationGrant {
     }
 }
 
+enum GuestPacketRoute {
+    Direct(SocketAddr),
+    Gateway,
+}
+
 pub(crate) struct GuestPeering {
     identity: Arc<Identity>,
     network: NetworkId,
@@ -799,14 +806,20 @@ struct GuestPeerExecution {
     probe_sent: Option<u64>,
 }
 
-struct PendingGuestFlow {
-    wire: Vec<Vec<u8>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuestFlowTuple {
     source: IpAddr,
     destination: IpAddr,
     protocol: u8,
     source_port: u16,
     destination_port: u16,
+}
+
+struct PendingGuestFlow {
+    wire: Vec<Vec<u8>>,
+    flow: GuestFlowTuple,
     packets: VecDeque<Vec<u8>>,
+    renew_session: Option<u32>,
     attempts: u8,
     next_send: u64,
     deadline: u64,
@@ -816,11 +829,7 @@ struct GuestSession {
     session_id: u32,
     role: u8,
     relation: PeeringRelationId,
-    source_address: IpAddr,
-    target_address: IpAddr,
-    protocol: u8,
-    source_port: u16,
-    destination_port: u16,
+    flow: GuestFlowTuple,
     local_subject: PeeringSubject,
     peer_subject: PeeringSubject,
     local_credential: PeeringMemberCredential,
@@ -831,13 +840,25 @@ struct GuestSession {
     queued_packets: VecDeque<Vec<u8>>,
     expires: u64,
     started_ms: u64,
+    next_renew_ms: u64,
+    closing: bool,
 }
 
 fn local_guest_subject(network: NetworkId, identity: &Identity) -> Result<PeeringSubject> {
     PeeringSubject::guest(network, identity.public())
 }
 
-fn packet_flow(packet: &[u8]) -> Option<(IpAddr, IpAddr, u8, u16, u16)> {
+fn packet_closes_tcp(packet: &[u8]) -> bool {
+    let Ok(view) = PacketView::parse(packet) else {
+        return false;
+    };
+    let Some(transport) = view.firewall_transport() else {
+        return false;
+    };
+    transport.protocol() == PROTOCOL_TCP && transport.tcp().is_some_and(|tcp| tcp.flags & 0x05 != 0)
+}
+
+fn packet_flow(packet: &[u8]) -> Option<GuestFlowTuple> {
     let view = PacketView::parse(packet).ok()?;
     let transport = view.firewall_transport()?;
     let protocol = transport.protocol();
@@ -848,13 +869,13 @@ fn packet_flow(packet: &[u8]) -> Option<(IpAddr, IpAddr, u8, u16, u16)> {
     if matches!(protocol, PROTOCOL_TCP | PROTOCOL_UDP) && (source_port == 0 || destination_port == 0) {
         return None;
     }
-    Some((
-        view.source(),
-        view.destination(),
+    Some(GuestFlowTuple {
+        source: view.source(),
+        destination: view.destination(),
         protocol,
         source_port,
         destination_port,
-    ))
+    })
 }
 
 impl GuestPeering {
@@ -997,16 +1018,11 @@ impl GuestPeering {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn new_pending_flow(
+    fn queue_flow_request(
         &mut self,
-        source: IpAddr,
-        destination: IpAddr,
-        protocol: u8,
-        source_port: u16,
-        destination_port: u16,
-        packet: Vec<u8>,
-        wall: u64,
+        flow: GuestFlowTuple,
+        packet: Option<Vec<u8>>,
+        renew_session: Option<u32>,
         now: u64,
     ) -> Result<()> {
         if self.pending.len() >= PENDING_FLOW_LIMIT {
@@ -1016,11 +1032,11 @@ impl GuestPeering {
         let request = GuestFlowRequest::signed(
             &self.identity,
             self.network,
-            source,
-            destination,
-            protocol,
-            source_port,
-            destination_port,
+            flow.source,
+            flow.destination,
+            flow.protocol,
+            flow.source_port,
+            flow.destination_port,
             request_id,
         )?;
         let message_id = self.message_id();
@@ -1029,30 +1045,36 @@ impl GuestPeering {
             let _ = self.sender.send_to(None, self.bootstrap, chunk);
         }
         let mut packets = VecDeque::new();
-        packets.push_back(packet);
+        if let Some(packet) = packet {
+            packets.push_back(packet);
+        }
         self.pending.insert(
             request_id,
             PendingGuestFlow {
                 wire,
-                source,
-                destination,
-                protocol,
-                source_port,
-                destination_port,
+                flow,
                 packets,
+                renew_session,
                 attempts: 1,
                 next_send: now.saturating_add(FLOW_REQUEST_RETRY_MS),
                 deadline: now.saturating_add(FLOW_REQUEST_DEADLINE_MS),
             },
         );
-        let _ = wall;
         Ok(())
+    }
+
+    fn stop_session_renewal(&mut self, session_id: Option<u32>) {
+        if let Some(session_id) = session_id
+            && let Some(session) = self.sessions.get_mut(&session_id)
+        {
+            session.next_renew_ms = u64::MAX;
+        }
     }
 
     fn validate_grant(
         &mut self,
         grant: &GuestRelationGrant,
-        expected_destination: Option<(IpAddr, u8, u16, u16)>,
+        expected_flow: Option<GuestFlowTuple>,
         wall: u64,
     ) -> Result<GuestSession> {
         let local_subject = local_guest_subject(self.network, &self.identity)?;
@@ -1140,16 +1162,23 @@ impl GuestPeering {
                 }
                 _ => return Err(Error::Rpc(RpcFailure::PeeringDenied)),
             };
+        let flow = GuestFlowTuple {
+            source: source_address,
+            destination: target_address,
+            protocol,
+            source_port,
+            destination_port,
+        };
         let request = AccessRequest {
             relation: grant.relation,
             direction: AccessDirection::LocalToRemote,
             initiator: initiator.id(),
             target: target.id(),
-            initiator_address: source_address,
-            target_address,
-            protocol,
-            source_port,
-            destination_port,
+            initiator_address: flow.source,
+            target_address: flow.destination,
+            protocol: flow.protocol,
+            source_port: flow.source_port,
+            destination_port: flow.destination_port,
         };
         if matches!(request.protocol, PROTOCOL_TCP | PROTOCOL_UDP)
             && (request.source_port == 0 || request.destination_port == 0)
@@ -1160,14 +1189,11 @@ impl GuestPeering {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         if role == 0 {
-            if !self.addresses.contains(&source_address) || target_address.is_ipv4() != source_address.is_ipv4() {
+            if !self.addresses.contains(&flow.source) || flow.destination.is_ipv4() != flow.source.is_ipv4() {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             }
-            if let Some((destination, expected_protocol, expected_source, expected_destination)) = expected_destination
-                && (destination != target_address
-                    || expected_protocol != protocol
-                    || expected_source != source_port
-                    || expected_destination != destination_port)
+            if let Some(expected) = expected_flow
+                && flow != expected
             {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             }
@@ -1182,11 +1208,11 @@ impl GuestPeering {
             let target_matches = directory
                 .members
                 .iter()
-                .any(|member| member.subject == target && member.addresses.contains(&target_address));
+                .any(|member| member.subject == target && member.addresses.contains(&flow.destination));
             if !target_matches || directory.members.len() != 1 {
                 return Err(Error::Rpc(RpcFailure::PeeringDenied));
             }
-        } else if !self.addresses.contains(&target_address) {
+        } else if !self.addresses.contains(&flow.destination) {
             return Err(Error::Rpc(RpcFailure::PeeringDenied));
         }
         let expires = local_access
@@ -1201,11 +1227,7 @@ impl GuestPeering {
             session_id: grant.session_id,
             role,
             relation: grant.relation,
-            source_address,
-            target_address,
-            protocol,
-            source_port,
-            destination_port,
+            flow,
             local_subject,
             peer_subject: if role == 0 { target } else { initiator },
             local_credential,
@@ -1216,6 +1238,8 @@ impl GuestPeering {
             queued_packets: VecDeque::new(),
             expires,
             started_ms: 0,
+            next_renew_ms: 0,
+            closing: false,
         })
     }
 
@@ -1228,30 +1252,50 @@ impl GuestPeering {
         let Some(pending) = self.pending.remove(&request_id) else {
             return Ok(());
         };
+        let renew_session = pending.renew_session;
         if status != 0 || payload.is_empty() {
+            self.stop_session_renewal(renew_session);
             return Ok(());
         }
         let grant = GuestRelationGrant::decode(&payload)?;
         if grant.role != 0 {
+            self.stop_session_renewal(renew_session);
             return Ok(());
         }
-        let mut session = match self.validate_grant(
-            &grant,
-            Some((
-                pending.destination,
-                pending.protocol,
-                pending.source_port,
-                pending.destination_port,
-            )),
-            wall,
-        ) {
+        let mut session = match self.validate_grant(&grant, Some(pending.flow), wall) {
             Ok(session) => session,
-            Err(_) => return Ok(()),
+            Err(_) => {
+                self.stop_session_renewal(renew_session);
+                return Ok(());
+            }
         };
-        if self.sessions.len() >= SESSION_LIMIT {
+        let mut preserved_packets = pending.packets;
+        if let Some(old_session_id) = renew_session {
+            let Some(old_session) = self.sessions.get(&old_session_id) else {
+                return Ok(());
+            };
+            if old_session.role != 0
+                || old_session.expires <= wall
+                || session.role != 0
+                || old_session.relation != session.relation
+                || old_session.local_subject != session.local_subject
+                || old_session.peer_subject != session.peer_subject
+                || old_session.flow != session.flow
+            {
+                self.stop_session_renewal(renew_session);
+                return Ok(());
+            }
+            if self.sessions.len() >= SESSION_LIMIT {
+                let mut old_session = self.sessions.remove(&old_session_id).expect("checked session");
+                old_session.queued_packets.extend(preserved_packets);
+                preserved_packets = old_session.queued_packets;
+            } else if let Some(old_session) = self.sessions.get_mut(&old_session_id) {
+                old_session.next_renew_ms = u64::MAX;
+            }
+        } else if self.sessions.len() >= SESSION_LIMIT {
             return Ok(());
         }
-        session.queued_packets = pending.packets;
+        session.queued_packets = preserved_packets;
         session.started_ms = now;
         let relation = session.relation;
         let local_id = session.local_subject.id();
@@ -1333,7 +1377,7 @@ impl GuestPeering {
         let mut r = GgReader::new(body);
         let session_id = r.u32()?;
         let frame_bytes = r.take(r.bytes.len() - r.pos)?.to_vec();
-        let Some(session) = self.sessions.remove(&session_id) else {
+        let Some(mut session) = self.sessions.remove(&session_id) else {
             return Ok(());
         };
         let key = (session.relation, session.peer_subject.id());
@@ -1412,7 +1456,7 @@ impl GuestPeering {
                 } else {
                     execution.handshake = Some(handshake);
                 }
-            } else if session.role == 1 {
+            } else {
                 let mut handshake = RelationHandshake::responder_subject(
                     &self.identity,
                     session.relation,
@@ -1513,6 +1557,26 @@ impl GuestPeering {
                         && candidate.peer_subject.id() == peer
                         && self.packet_matches_session(candidate, &plaintext, wall)
                 });
+            if allowed && packet_closes_tcp(&plaintext) {
+                if self.packet_matches_session(&session, &plaintext, wall) {
+                    session.closing = true;
+                }
+                let closing_ids = self
+                    .sessions
+                    .iter()
+                    .filter(|(_, candidate)| {
+                        candidate.relation == session.relation
+                            && candidate.peer_subject.id() == peer
+                            && self.packet_matches_session(candidate, &plaintext, wall)
+                    })
+                    .map(|(session_id, _)| *session_id)
+                    .collect::<Vec<_>>();
+                for closing_id in closing_ids {
+                    if let Some(candidate) = self.sessions.get_mut(&closing_id) {
+                        candidate.closing = true;
+                    }
+                }
+            }
             if allowed && self.inbox.len() < INBOX_LIMIT {
                 self.inbox.push_back(plaintext);
             }
@@ -1738,20 +1802,23 @@ impl GuestPeering {
     }
 
     fn packet_matches_session(&self, candidate: &GuestSession, plaintext: &[u8], wall: u64) -> bool {
-        let Some((source, destination, protocol, source_port, destination_port)) = packet_flow(plaintext) else {
+        let Some(flow) = packet_flow(plaintext) else {
             return false;
         };
-        if candidate.expires <= wall || candidate.protocol != protocol || !self.addresses.contains(&destination) {
+        if candidate.expires <= wall
+            || candidate.flow.protocol != flow.protocol
+            || !self.addresses.contains(&flow.destination)
+        {
             return false;
         }
         let allowed = if candidate.role == 0 {
-            source == candidate.target_address
-                && source_port == candidate.destination_port
-                && destination_port == candidate.source_port
+            flow.source == candidate.flow.destination
+                && flow.source_port == candidate.flow.destination_port
+                && flow.destination_port == candidate.flow.source_port
         } else {
-            source == candidate.source_address
-                && source_port == candidate.source_port
-                && destination_port == candidate.destination_port
+            flow.source == candidate.flow.source
+                && flow.source_port == candidate.flow.source_port
+                && flow.destination_port == candidate.flow.destination_port
         };
         if !allowed {
             return false;
@@ -1769,11 +1836,11 @@ impl GuestPeering {
             } else {
                 candidate.local_subject.id()
             },
-            initiator_address: candidate.source_address,
-            target_address: candidate.target_address,
-            protocol: candidate.protocol,
-            source_port: candidate.source_port,
-            destination_port: candidate.destination_port,
+            initiator_address: candidate.flow.source,
+            target_address: candidate.flow.destination,
+            protocol: candidate.flow.protocol,
+            source_port: candidate.flow.source_port,
+            destination_port: candidate.flow.destination_port,
         };
         candidate.local_access.matches_request(&request, wall)
             && candidate.remote_access.matches_request(&request, wall)
@@ -2068,6 +2135,35 @@ impl GuestPeering {
             self.sessions.remove(&session_id);
         }
         self.prune_peer_executions();
+        let renewals = self
+            .sessions
+            .iter()
+            .filter_map(|(session_id, session)| {
+                (session.role == 0
+                    && !session.closing
+                    && session.flow.protocol == PROTOCOL_TCP
+                    && session.expires > wall
+                    && session.expires <= wall.saturating_add(SESSION_RENEW_BEFORE_SECS)
+                    && now >= session.next_renew_ms)
+                    .then_some((*session_id, session.flow))
+            })
+            .collect::<Vec<_>>();
+        for (session_id, flow) in renewals {
+            if self.pending.len() >= PENDING_FLOW_LIMIT {
+                continue;
+            }
+            let pending_same_flow = self
+                .pending
+                .values()
+                .any(|pending| pending.renew_session == Some(session_id) || pending.flow == flow);
+            if pending_same_flow {
+                continue;
+            }
+            if let Some(session) = self.sessions.get_mut(&session_id) {
+                session.next_renew_ms = now.saturating_add(SESSION_RENEW_RETRY_MS);
+            }
+            self.queue_flow_request(flow, None, Some(session_id), now)?;
+        }
         let mut ready = Vec::new();
         for (session_id, session) in &self.sessions {
             if session.queued_packets.is_empty() {
@@ -2081,76 +2177,135 @@ impl GuestPeering {
                 ready.push(*session_id);
             }
         }
-        let mut outbound = Vec::new();
         for session_id in ready {
             let Some(mut session) = self.sessions.remove(&session_id) else {
                 continue;
             };
             let peer = (session.relation, session.peer_subject.id());
             while let Some(packet) = session.queued_packets.pop_front() {
-                let Some((source, destination, protocol, source_port, destination_port)) = packet_flow(&packet) else {
+                let Some(flow) = packet_flow(&packet) else {
                     continue;
                 };
                 let (expected_source, expected_destination, expected_source_port, expected_destination_port) =
                     if session.role == 0 {
                         (
-                            session.source_address,
-                            session.target_address,
-                            session.source_port,
-                            session.destination_port,
+                            session.flow.source,
+                            session.flow.destination,
+                            session.flow.source_port,
+                            session.flow.destination_port,
                         )
                     } else {
                         (
-                            session.target_address,
-                            session.source_address,
-                            session.destination_port,
-                            session.source_port,
+                            session.flow.destination,
+                            session.flow.source,
+                            session.flow.destination_port,
+                            session.flow.source_port,
                         )
                     };
-                if source != expected_source
-                    || destination != expected_destination
-                    || protocol != session.protocol
-                    || source_port != expected_source_port
-                    || destination_port != expected_destination_port
-                    || !self.addresses.contains(&source)
+                if flow.source != expected_source
+                    || flow.destination != expected_destination
+                    || flow.protocol != session.flow.protocol
+                    || flow.source_port != expected_source_port
+                    || flow.destination_port != expected_destination_port
+                    || !self.addresses.contains(&flow.source)
                 {
                     continue;
                 }
                 if wall >= session.expires {
                     break;
                 }
-                let sealed = match self
-                    .peer_executions
-                    .get_mut(&peer)
-                    .and_then(|execution| execution.transport.as_mut())
-                {
-                    Some(transport) => transport.seal(&packet),
-                    None => {
+                match self.dispatch_guest_packet(&session, peer, &packet, wall, now) {
+                    Ok(true) => {}
+                    Ok(false) => {
                         session.queued_packets.push_front(packet);
                         break;
                     }
-                };
-                let sealed = match sealed {
-                    Ok(sealed) => sealed,
-                    Err(_) => continue,
-                };
-                let frame = RelationTransportFrame {
-                    relation: session.relation,
-                    nonce: sealed.nonce,
-                    ciphertext: sealed.ciphertext,
+                    Err(error) => {
+                        self.sessions.insert(session_id, session);
+                        return Err(error);
+                    }
                 }
-                .encode()?;
-                let mut body = Vec::with_capacity(4 + frame.len());
-                body.extend(session.session_id.to_be_bytes());
-                body.extend(frame);
-                outbound.push(body);
             }
             self.sessions.insert(session_id, session);
         }
-        for body in outbound {
-            self.send_gg(GG_KIND_OUTBOUND_RELATION, &body, now)?;
-        }
         Ok(())
+    }
+
+    /// 选择并发送一条已授权会话报文。direct 传输只允许走已认证且未在重握手的直连路径；
+    /// 直连路径不可用时保留在队列，绝不能把 direct 密文经网关 GRT1 转发。
+    fn dispatch_guest_packet(
+        &mut self,
+        session: &GuestSession,
+        peer: (PeeringRelationId, NodeId),
+        packet: &[u8],
+        wall: u64,
+        now: u64,
+    ) -> Result<bool> {
+        if session.expires <= wall {
+            return Ok(false);
+        }
+        let route = {
+            let Some(execution) = self.peer_executions.get(&peer) else {
+                return Ok(false);
+            };
+            if execution.expires <= wall || execution.transport.is_none() {
+                return Ok(false);
+            }
+            if execution.transport_direct {
+                if execution.handshake.is_some() {
+                    return Ok(false);
+                }
+                let Some(endpoint) = execution.endpoint else {
+                    return Ok(false);
+                };
+                if self.sender.check_remote(endpoint).is_err() {
+                    if let Some(execution) = self.peer_executions.get_mut(&peer) {
+                        execution.endpoint = None;
+                        execution.probe_sent = None;
+                    }
+                    return Ok(false);
+                }
+                GuestPacketRoute::Direct(endpoint)
+            } else {
+                GuestPacketRoute::Gateway
+            }
+        };
+        let sealed = match self
+            .peer_executions
+            .get_mut(&peer)
+            .and_then(|execution| execution.transport.as_mut())
+            .map(|transport| transport.seal(packet))
+        {
+            Some(Ok(sealed)) => sealed,
+            Some(Err(error)) => return Err(error),
+            None => return Ok(false),
+        };
+        let frame = RelationTransportFrame {
+            relation: session.relation,
+            nonce: sealed.nonce,
+            ciphertext: sealed.ciphertext,
+        }
+        .encode()?;
+        match route {
+            GuestPacketRoute::Direct(endpoint) => match self.sender.send_to(Some(peer.1), endpoint, &frame) {
+                Ok(_) => Ok(true),
+                Err(Error::Rpc(RpcFailure::PermissionDenied)) => {
+                    if let Some(execution) = self.peer_executions.get_mut(&peer) {
+                        execution.endpoint = None;
+                        execution.probe_sent = None;
+                    }
+                    Ok(false)
+                }
+                Err(_) => Ok(false),
+            },
+            GuestPacketRoute::Gateway => {
+                let mut body = Vec::with_capacity(4 + frame.len());
+                body.extend(session.session_id.to_be_bytes());
+                body.extend(frame);
+                self.send_gg(GG_KIND_OUTBOUND_RELATION, &body, now)?;
+                Ok(true)
+            }
+        }
     }
 
     fn prune_peer_executions(&mut self) {
@@ -2172,91 +2327,53 @@ impl GuestPeering {
 
     /// 仅匹配已有入站流的回包、已有出站流或正在查询的流；不创建新跨网请求。
     pub(crate) fn send_existing_ip(&mut self, packet: &[u8], wall: u64, now: u64) -> Result<bool> {
-        let Some((source, destination, protocol, source_port, destination_port)) = packet_flow(packet) else {
+        let Some(flow) = packet_flow(packet) else {
             return Ok(false);
         };
-        if !self.addresses.contains(&source) || destination.is_ipv4() != source.is_ipv4() {
+        if !self.addresses.contains(&flow.source) || flow.destination.is_ipv4() != flow.source.is_ipv4() {
             return Ok(false);
         }
         let session_id = self
             .sessions
             .iter()
             .find(|(_, session)| {
-                if session.expires <= wall || session.protocol != protocol {
+                if session.expires <= wall || session.flow.protocol != flow.protocol {
                     return false;
                 }
                 if session.role == 0 {
-                    destination == session.target_address
-                        && source == session.source_address
-                        && source_port == session.source_port
-                        && destination_port == session.destination_port
+                    flow.destination == session.flow.destination
+                        && flow.source == session.flow.source
+                        && flow.source_port == session.flow.source_port
+                        && flow.destination_port == session.flow.destination_port
                 } else {
-                    destination == session.source_address
-                        && source == session.target_address
-                        && source_port == session.destination_port
-                        && destination_port == session.source_port
+                    flow.destination == session.flow.source
+                        && flow.source == session.flow.destination
+                        && flow.source_port == session.flow.destination_port
+                        && flow.destination_port == session.flow.source_port
                 }
             })
             .map(|(session_id, _)| *session_id);
         if let Some(session_id) = session_id {
             let mut session = self.sessions.remove(&session_id).expect("checked session");
+            if packet_closes_tcp(packet) {
+                session.closing = true;
+            }
             let peer = (session.relation, session.peer_subject.id());
-            let direct_endpoint = self
-                .peer_executions
-                .get(&peer)
-                .filter(|execution| execution.expires > wall)
-                .and_then(|execution| execution.endpoint);
-            let sealed = self
-                .peer_executions
-                .get_mut(&peer)
-                .and_then(|execution| execution.transport.as_mut())
-                .map(|transport| transport.seal(packet));
-            let sealed = match sealed {
-                Some(Ok(sealed)) => sealed,
-                Some(Err(error)) => {
+            let sent = match self.dispatch_guest_packet(&session, peer, packet, wall, now) {
+                Ok(sent) => sent,
+                Err(error) => {
                     self.sessions.insert(session_id, session);
                     return Err(error);
                 }
-                None => {
-                    if session.queued_packets.len() < PENDING_PACKETS {
-                        session.queued_packets.push_back(packet.to_vec());
-                    }
-                    self.sessions.insert(session_id, session);
-                    return Ok(true);
-                }
             };
-            let frame = RelationTransportFrame {
-                relation: session.relation,
-                nonce: sealed.nonce,
-                ciphertext: sealed.ciphertext,
+            if !sent && session.queued_packets.len() < PENDING_PACKETS {
+                session.queued_packets.push_back(packet.to_vec());
             }
-            .encode()?;
             self.sessions.insert(session_id, session);
-            if let Some(endpoint) = direct_endpoint {
-                match self.sender.send_to(Some(peer.1), endpoint, &frame) {
-                    Ok(_) => return Ok(true),
-                    Err(Error::Rpc(RpcFailure::PermissionDenied)) => {
-                        if let Some(execution) = self.peer_executions.get_mut(&peer) {
-                            execution.endpoint = None;
-                            execution.probe_sent = None;
-                        }
-                    }
-                    Err(_) => return Ok(true),
-                }
-            }
-            let mut body = Vec::with_capacity(4 + frame.len());
-            body.extend(session_id.to_be_bytes());
-            body.extend(frame);
-            self.send_gg(GG_KIND_OUTBOUND_RELATION, &body, now)?;
             return Ok(true);
         }
         for pending in self.pending.values_mut() {
-            if pending.source == source
-                && pending.destination == destination
-                && pending.protocol == protocol
-                && pending.source_port == source_port
-                && pending.destination_port == destination_port
-            {
+            if pending.flow == flow {
                 if pending.packets.len() < PENDING_PACKETS {
                     pending.packets.push_back(packet.to_vec());
                 }
@@ -2267,16 +2384,16 @@ impl GuestPeering {
     }
 
     pub(crate) fn send_ip(&mut self, packet: &[u8], wall: u64, now: u64) -> Result<bool> {
-        let Some((source, destination, protocol, source_port, destination_port)) = packet_flow(packet) else {
+        let Some(flow) = packet_flow(packet) else {
             return Ok(false);
         };
-        if !self.addresses.contains(&source) || destination.is_ipv4() != source.is_ipv4() {
+        if !self.addresses.contains(&flow.source) || flow.destination.is_ipv4() != flow.source.is_ipv4() {
             return Ok(false);
         }
         if self.send_existing_ip(packet, wall, now)? {
             return Ok(true);
         }
-        if !self.routes.iter().any(|route| route.contains(destination)) {
+        if !self.routes.iter().any(|route| route.contains(flow.destination)) {
             return Ok(false);
         }
         if self.pending.len() >= PENDING_FLOW_LIMIT {
@@ -2285,16 +2402,7 @@ impl GuestPeering {
         if !self.registered {
             self.send_register(wall, now)?;
         }
-        self.new_pending_flow(
-            source,
-            destination,
-            protocol,
-            source_port,
-            destination_port,
-            packet.to_vec(),
-            wall,
-            now,
-        )?;
+        self.queue_flow_request(flow, Some(packet.to_vec()), None, now)?;
         Ok(true)
     }
 

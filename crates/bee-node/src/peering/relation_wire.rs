@@ -36,6 +36,7 @@ use std::{
 const RELATION_PENDING_LIMIT: usize = 256;
 const RELATION_INBOX_LIMIT: usize = 1024;
 pub(crate) const RELATION_RENEW_BEFORE_SECS: u64 = 20;
+const GATEWAY_RELATION_RENEW_BEFORE_SECS: u64 = 10;
 const RELATION_RENEW_RETRY_SECS: u64 = 2;
 const PEER_ENDPOINT_LIMIT: usize = 8;
 
@@ -358,6 +359,7 @@ impl RelationWireState {
         local: NodeId,
         wall: u64,
         generations: &[Option<u64>],
+        gateway_tcp_active: bool,
     ) -> Option<(NodeId, usize, SocketAddr)> {
         // 本侧成员凭据尚未刷新时先用旧会话等待，避免用同一临近到期凭据反复握手。
         let local_credential = self
@@ -365,9 +367,14 @@ impl RelationWireState {
             .get(&relation)
             .filter(|credential| credential.expires > wall.saturating_add(RELATION_RENEW_BEFORE_SECS))?;
         let candidate = self.sessions.iter().find_map(|((entry, peer), session)| {
+            let renew_required = if session.gateway_route.is_some() {
+                gateway_tcp_active
+            } else {
+                local < *peer
+            };
             if *entry != relation
                 || session.expires <= wall
-                || local >= *peer
+                || !renew_required
                 || !socket_generation_matches(generations, session.socket, session.socket_generation)
             {
                 return None;
@@ -376,7 +383,12 @@ impl RelationWireState {
                 return None;
             }
             let local_changed = *local_credential != session.local_credential;
-            let near_expiry = session.expires <= wall.saturating_add(RELATION_RENEW_BEFORE_SECS);
+            let renewal_margin = if session.gateway_route.is_some() {
+                GATEWAY_RELATION_RENEW_BEFORE_SECS
+            } else {
+                RELATION_RENEW_BEFORE_SECS
+            };
+            let near_expiry = session.expires <= wall.saturating_add(renewal_margin);
             if !local_changed && !near_expiry {
                 return None;
             }
@@ -641,7 +653,39 @@ impl Node {
     }
 
     fn peering_gateway_route_id(&self, relation: PeeringRelationId, peer: NodeId, wall: u64) -> Option<RouteId> {
-        self.peering_gateway_route_ids(relation, peer, wall).last().copied()
+        let state = self.management_state()?;
+        let entry = state.peering_relation(&relation.bytes())?;
+        let remote_network = entry.relation.remote_network;
+        let generation = entry.relation.generation;
+        let mut selected: Option<((u64, u64, u64), RouteId)> = None;
+        for credential in self
+            .peering
+            .enforcement
+            .credentials_for(relation, remote_network, generation)
+        {
+            if credential.expires <= wall
+                || credential.generation != generation
+                || !((credential.subject_identity.is_guest() && credential.subject_identity.id() == peer)
+                    || (credential.target_identity.is_guest() && credential.target_identity.id() == peer))
+                || !self.peering.enforcement.floors.permits(
+                    relation,
+                    remote_network,
+                    bee_core::peering::authorization::RevocationPurpose::Access,
+                    credential.generation,
+                    credential.policy_version,
+                )
+            {
+                continue;
+            }
+            let Ok(route_id) = gateway_wire::route_id_for_credential(credential) else {
+                continue;
+            };
+            let score = (credential.generation, credential.policy_version, credential.expires);
+            if selected.is_none_or(|(current, _)| score > current) {
+                selected = Some((score, route_id));
+            }
+        }
+        selected.map(|(_, route_id)| route_id)
     }
 
     /// 按当前出站流匹配到的访问凭据绑定 GRT1 路由，避免同一 Guest 的并发流 PAC 之间
@@ -1646,18 +1690,24 @@ impl Node {
         wall: u64,
     ) -> Option<(usize, SocketAddr)> {
         let wire = &self.peering.enforcement.relation_wire;
+        let guest_peer = wire
+            .sessions
+            .get(&(relation, peer))
+            .is_some_and(|session| session.peer_credential.is_guest());
         let mut endpoints = self.peering_return_endpoints(relation, peer, wall);
         if let Some(entries) = wire.peer_endpoints.get(&(relation, peer)) {
             endpoints.extend(
                 entries
                     .iter()
-                    .filter(|entry| entry.expires > wall)
+                    .filter(|entry| entry.expires > wall && (!guest_peer || entry.gateway))
                     .map(|entry| (entry.socket, entry.endpoint)),
             );
         }
         // 仅在没有任何已验证回程/目录候选时，才把当前已认证且仍满足发现条款的直接会话
-        // tuple 作为临时端点回退；不新增发现入口，也不抢占已有入口。
+        // tuple 作为临时端点回退；不新增发现入口，也不抢占已有入口。Guest 的直连会话
+        // 只承载 Guest 数据传输，PAC 控制/握手仍必须走其成员网关。
         if endpoints.is_empty()
+            && !guest_peer
             && let Some(session) = wire
                 .sessions
                 .get(&(relation, peer))

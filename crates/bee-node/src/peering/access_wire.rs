@@ -160,66 +160,80 @@ impl Node {
         let local_id = self.id();
         self.peering_relation_prune_stale_sessions(&generations);
         for relation in relations {
-            let outcome = (|| -> Result<()> {
-                self.peering.enforcement.endpoints.prune(relation, wall, &generations);
-                #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
-                self.peering_relation_confirm_tick(relation, wall, &generations)?;
-                self.peering.enforcement.relation_wire.prune(wall);
-                self.peering_ensure_member_credential(relation, wall, now)?;
-                self.privacy_relay_tick(relation, wall)?;
-                self.peering_paths_tick(relation, wall, now)?;
-                if self
-                    .peering
-                    .enforcement
-                    .relation_wire
-                    .local_credential(relation, wall)
-                    .is_some()
-                    && let Some((peer, socket, endpoint)) =
-                        self.peering
-                            .enforcement
-                            .relation_wire
-                            .renewal_candidate(relation, local_id, wall, &generations)
-                {
-                    self.peering_relation_connect(relation, peer, socket, endpoint, wall)?;
-                    return Ok(());
-                }
-                self.peering_renew_active_flows(relation, wall, now)?;
-                let cached = self.peering_directory_cached(relation, wall);
-                let refreshed = self.peering.enforcement.directory_refreshed.get(&relation).copied();
-                let refresh_due = cached.is_none() || refreshed.is_none_or(|at| wall.saturating_sub(at) >= 45);
-                if refresh_due {
+            let outcome =
+                (|| -> Result<()> {
+                    self.peering.enforcement.endpoints.prune(relation, wall, &generations);
+                    #[cfg(all(target_os = "linux", feature = "connectivity-dht"))]
+                    self.peering_relation_confirm_tick(relation, wall, &generations)?;
+                    self.peering.enforcement.relation_wire.prune(wall);
+                    self.peering_ensure_member_credential(relation, wall, now)?;
+                    self.privacy_relay_tick(relation, wall)?;
+                    self.peering_paths_tick(relation, wall, now)?;
+                    let gateway_tcp_active = {
+                        let flows = self.peering.enforcement.flows.keys().copied().collect::<Vec<_>>();
+                        flows.into_iter().any(|flow| {
+                            flow.relation == relation
+                                && flow.protocol == PROTOCOL_TCP
+                                && self
+                                    .peering
+                                    .enforcement
+                                    .flows
+                                    .active_flow(flow, wall)
+                                    .is_some_and(|active| !active.closing)
+                        })
+                    };
                     if self
                         .peering
                         .enforcement
-                        .directory_requested
-                        .get(&relation)
-                        .is_some_and(|sent| wall.saturating_sub(*sent) < 5)
+                        .relation_wire
+                        .local_credential(relation, wall)
+                        .is_some()
+                        && let Some((peer, socket, endpoint)) = self
+                            .peering
+                            .enforcement
+                            .relation_wire
+                            .renewal_candidate(relation, local_id, wall, &generations, gateway_tcp_active)
                     {
+                        self.peering_relation_connect(relation, peer, socket, endpoint, wall)?;
                         return Ok(());
                     }
-                    if self.peering_can_issue(relation, wall) {
-                        let endpoints = self.peering.enforcement.endpoints.select_sendable(
-                            relation,
-                            wall,
-                            &generations,
-                            PEERING_SERVICE_ENDPOINT_LIMIT,
-                        );
-                        if !endpoints.is_empty() {
-                            self.peering_directory_query_endpoints(relation, fields, false, None, endpoints, wall)?;
+                    self.peering_renew_active_flows(relation, wall, now)?;
+                    let cached = self.peering_directory_cached(relation, wall);
+                    let refreshed = self.peering.enforcement.directory_refreshed.get(&relation).copied();
+                    let refresh_due = cached.is_none() || refreshed.is_none_or(|at| wall.saturating_sub(at) >= 45);
+                    if refresh_due {
+                        if self
+                            .peering
+                            .enforcement
+                            .directory_requested
+                            .get(&relation)
+                            .is_some_and(|sent| wall.saturating_sub(*sent) < 5)
+                        {
                             return Ok(());
                         }
+                        if self.peering_can_issue(relation, wall) {
+                            let endpoints = self.peering.enforcement.endpoints.select_sendable(
+                                relation,
+                                wall,
+                                &generations,
+                                PEERING_SERVICE_ENDPOINT_LIMIT,
+                            );
+                            if !endpoints.is_empty() {
+                                self.peering_directory_query_endpoints(relation, fields, false, None, endpoints, wall)?;
+                                return Ok(());
+                            }
+                        }
+                        self.peering_request_directory_query(relation, fields, false, None, wall, now)?;
+                        return Ok(());
                     }
-                    self.peering_request_directory_query(relation, fields, false, None, wall, now)?;
-                    return Ok(());
-                }
-                let Some(_) = cached else {
-                    return Ok(());
-                };
-                if self.privacy_relay_auto_start(relation, wall, now)?.is_some() {
-                    return Ok(());
-                }
-                Ok(())
-            })();
+                    let Some(_) = cached else {
+                        return Ok(());
+                    };
+                    if self.privacy_relay_auto_start(relation, wall, now)?.is_some() {
+                        return Ok(());
+                    }
+                    Ok(())
+                })();
             if let Err(error) = outcome
                 && first_error.is_none()
             {
@@ -590,6 +604,9 @@ impl Node {
             self.peering_access_plan(relation, request, wall)?;
         }
         let Some((socket, endpoint)) = self.peering_relation_peer_endpoint(relation, request.target, wall) else {
+            if !reply {
+                let _ = self.peering_directory_query_destination(request.target_address, wall);
+            }
             return self.peering_relation_demand_relayed(request, wall, now, reply);
         };
         let session_ready = self.peering_relation_session_ready(relation, request.target, wall);
@@ -714,9 +731,22 @@ impl Node {
                 source_port: flow.source_port,
                 destination_port: flow.destination_port,
             };
-            if local_is_initiator
-                && !self.peering_access_credential_current(&request, wall, ACCESS_CREDENTIAL_RENEW_BEFORE_SECS)
-            {
+            let credential_current =
+                self.peering_access_credential_current(&request, wall, ACCESS_CREDENTIAL_RENEW_BEFORE_SECS);
+            if local_is_initiator && !credential_current {
+                if flow.protocol == PROTOCOL_TCP {
+                    let refresh_target =
+                        match self.peering_directory_target_member(relation, flow.target, flow.destination, wall) {
+                            Some((member, expires)) => {
+                                member.subject.is_guest()
+                                    && expires <= wall.saturating_add(ACCESS_CREDENTIAL_RENEW_BEFORE_SECS)
+                            }
+                            None => true,
+                        };
+                    if refresh_target {
+                        let _ = self.peering_directory_query_destination(flow.destination, wall);
+                    }
+                }
                 let path_flow = PathFlowKey {
                     source: flow.source,
                     destination: flow.destination,
@@ -744,6 +774,7 @@ impl Node {
                         ACCESS_CREDENTIAL_RENEW_BEFORE_SECS,
                     );
                 } else {
+                    let _ = self.peering_directory_query_destination(flow.destination, wall);
                     let _ = self.peering_ensure_access_credential_relayed(
                         request,
                         wall,
