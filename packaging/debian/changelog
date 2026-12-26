@@ -1,3 +1,11 @@
+bee (0.6.5) unstable; urgency=medium
+
+  * Guest 网络接入统一复用 Member 既有 UDP bind 监听，支持受限三层、双边访问规则、精确目标/名称解析和跨网 Guest Peering；移除旧 Guest TCP 服务代理、Grant/Consent/capability 与独立 guest_bind/guest_l3_bind 配置。
+  * 自动宿主引流按当前治理规则安装目的前缀路由，并修复 Guest 路由生命周期、流续期/撤销竞态与活跃路径绑定。
+  * 升级前须按 0.6.5 说明迁移 v0.6.4 的 guest_bind、guest_l3_bind、guest_l3_targets、guest_l3_relay_binds 与 Guest [l3]/capabilities 配置；旧 Guest 管理/本地入口已移除。
+
+ -- Bee Mesh contributors <i@sunnysab.cn>  Sun, 27 Dec 2026 00:08:20 +0800
+
 bee (0.6.4) unstable; urgency=medium
 
   * 新增节点级 Guest 地址治理、L3 证明与运行时、精确单目标解析和 Guest 名称；旧服务 Grant 与节点级 L3 授权分域独立。

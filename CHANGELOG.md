@@ -2,6 +2,20 @@
 
 本文件记录面向用户的变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。更早的打包记录见 [packaging/debian/changelog](packaging/debian/changelog)。
 
+## [0.6.5](https://github.com/sunnysab/bee/releases/tag/v0.6.5) - 2026-12-27
+
+### 升级注意
+
+- 本版本不兼容已发布 `v0.6.4` 的旧 Guest 配置，升级前须迁移：Member 配置删除 `guest_bind`、`guest_l3_bind`、`guest_l3_targets`（含 `node`/`address` 项）、`guest_l3_relay_binds`，Guest 网络入口改为复用 Member 既有 `bind` UDP 监听；Guest 配置移除旧 TCP 服务字段 `sequence_file`、`initialize`、`capabilities`（含 `endpoint`、`bundle` 及能力项内的 `local_service`、`backend`、`credential_pin`、`credential_source`），并将原 `[l3]` 表的 `address`/`addresses`、`bootstrap`、`routes`、`peering_routes`、`names` 提升为顶层字段；原 `[l3].peering_bind` 由顶层 `bind` 取代，`bootstrap` 改指可信 Member 的既有 `bind` 地址。Member 配置仍拒绝已移除的 `duration_seconds`、`business_pid`、`business_inode`（`v0.6.4` 已采用同样限制）。
+- 旧 Guest TCP 服务代理、`GuestGrant`、Guest 同意、capability 与证明包及对应入口已移除：本地控制方法 `local.guest_resource`、`local.guest_grant`、`local.guest_bundle`、`local.guest_status`，管理 RPC 方法 `guest.grant`、`guest.revoke`、`guest.grant_status`、`guest.status`、`guest.resource`、`guest.bundle`、`guest.prepare_addresses`，以及 CLI `bee admin guest grants`、`bindings`、`resource`、`grant`、`revoke`、`prepare-addresses`、`bundle` 和 `policy-put local` 均不再提供；历史管理状态中的旧 Guest 事实只用于严格验签还原与审核，不再授予运行时访问权限。节点级 Guest 地址、`guest_publications`、GuestEpoch/服务策略、Exposure 租约与撤销，以及 `guest.address_status`、`guest.allocate_address` 保留。
+
+### 变更
+
+- Guest 网络接入统一为受限三层网络，Member 与 Guest 共享同一 UDP 运输：Member 复用既有 `bind` 监听和平台 permit，支持 IPv4/IPv6、精确 IP 或单个名称解析、按流授权、双边访问规则和包 ACL；Guest 注册、目录查询、跨网 Peering 授权（精确 Guest 与目标、双边凭据、直接提示、转发/中继）以及排队报文均绑定当前活跃路径。
+- TCP 流按证明期限续期；撤销、地址易主、注册失效或证明过期会关闭会话并清除流表与路由，续期与撤销竞态不再恢复旧流或继承旧授权。
+- 自动宿主引流：当前治理中对本成员生效、明确写出目的前缀且本机到远端的 `allow` 规则会自动安装目的前缀路由，受 `allowed_prefixes` 及既有路由、本机地址、端点前缀排除约束，不安装默认路由；`host.toml` 配置 `[peering_routing]` 时仅写入实例私有表并维持主表与私有表互斥，否则写入主表。自动路由只影响宿主引流，不预授权、不枚举目录，Guest 仍按精确目标发现和具体五元组授权。
+- Guest 路由随 HostIo 地址视图 fence 或本机地址变化先回收精确源路由，再按当前有效注册与会话重建；修复 Guest 源路由回收遗漏，并避免主机路由变更覆盖既有路由。
+
 ## [0.6.4](https://github.com/sunnysab/bee/releases/tag/v0.6.4) - 2026-12-25
 
 ### 升级注意
